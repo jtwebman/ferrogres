@@ -724,6 +724,9 @@ struct Solver<'s, 'a> {
     /// free parameter number.
     pvars: RefCell<Vec<(Var, usize)>>,
     next_param: Cell<usize>,
+    /// Semi join RHSs made unique, with their rows
+    /// (`adjust_rowcount_for_semijoins`).
+    semi_unique: RefCell<Vec<(BTreeSet<usize>, f64)>>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -1146,7 +1149,12 @@ impl<'a> Solver<'_, 'a> {
             }
         }
         let loop_count = (req.iter())
-            .map(|x| self.est.est(self.plan_of(*x, 0), LVL).rows)
+            .map(|x| {
+                let rows = self.est.est(self.plan_of(*x, 0), LVL).rows;
+                (self.semi_unique.borrow().iter())
+                    .filter(|(rhs, _)| rhs.contains(x) && !rhs.contains(&r))
+                    .fold(rows, |n, u| n.min(u.1))
+            })
             .fold(f64::INFINITY, f64::min);
         let found = super::indxpath::param_path(
             self.est.cat,
@@ -1505,9 +1513,9 @@ impl<'a> Solver<'_, 'a> {
                             })
                             .collect();
                         let s2 = JoinSides { quals: &rest, ..*s };
-                        let qc = self.est.qual_cost(
-                            self.exprs(&rest).into_iter().chain(self.exprs(s.filter)),
-                        );
+                        let qc = self
+                            .est
+                            .qual_cost(self.exprs(&rest).into_iter().chain(self.exprs(s.filter)));
                         let e =
                             cp.nestloop_ex(o.est, ip.est, self.rescan(&ip), s.rows, qc, s.factors);
                         let p = self.join_path(
@@ -2262,6 +2270,9 @@ impl<'a> Solver<'_, 'a> {
                 },
             );
         }
+        if !list.is_empty() {
+            (self.semi_unique.borrow_mut()).push((x.relids.clone(), rows));
+        }
         (!list.is_empty()).then_some((list, rows))
     }
 }
@@ -2503,6 +2514,7 @@ impl Planner<'_, '_> {
                 ppaths: RefCell::default(),
                 pvars: RefCell::default(),
                 next_param: Cell::new(g.nparams),
+                semi_unique: RefCell::default(),
             };
             solver.query = (order.iter())
                 .map(|pk| {

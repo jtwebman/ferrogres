@@ -6658,3 +6658,15 @@ fn p1_139() {
         );
     }
 }
+
+/// `sql/param_index_scans.sql` (P1-123 slice 2: parameterized inner index
+/// scans on nested loops, plain and LEFT joins, equivalence-class index
+/// conditions, semi joins made unique).
+#[test]
+fn param_index_scans() {
+    difftest_file(
+        "param_index_scans.sql",
+        include_str!("sql/param_index_scans.sql"),
+        60,
+    );
+}

@@ -332,8 +332,11 @@ struct Rel<'a, 'q> {
     /// opfamilies of the equality (EquivalenceClasses with constants).
     consts: Vec<(Expr, Vec<Oid>)>,
     consider_startup: bool,
-    /// A parameterized path's `get_loop_count` (1: not parameterized).
+    /// A parameterized path's `get_loop_count` (1: not parameterized),
+    /// and the rows of the relation's plain scan (`rows` are the
+    /// parameterized scan's).
     loop_count: f64,
+    base_rows: f64,
     /// The last `nppi` of `r.quals` are join clauses moved into the scan
     /// (`ppi_clauses`): only index paths using one of them are made.
     nppi: usize,
@@ -425,16 +428,19 @@ fn rel_paths_ex<T>(
         consts: const_exprs(cat, &r.quals),
         consider_startup: want.limit.is_some(),
         loop_count: param.map_or(1.0, |p| p.1),
+        base_rows: 0.0,
         nppi: param.map_or(0, |p| p.0),
         ec_clauses: param.map_or(Vec::new(), |p| p.2.to_vec()),
     };
     rel.indexes = rel.relation_info(env)?;
     rel.rows = clamp_row_est(tuples * rel.selectivity(&r.quals.iter().collect::<Vec<_>>()));
+    rel.base_rows = rel.rows;
     let mut paths: Vec<Path> = Vec::new();
     if rel.nppi > 0 {
         // get_parameterized_baserel_size: never more than the plain scan's
         let base: Vec<&Expr> = r.quals[..r.quals.len() - rel.nppi].iter().collect();
-        rel.rows = rel.rows.min(clamp_row_est(tuples * rel.selectivity(&base)));
+        rel.base_rows = clamp_row_est(tuples * rel.selectivity(&base));
+        rel.rows = rel.rows.min(rel.base_rows);
         rel.index_paths(&mut paths);
         return Ok(f(&rel, paths));
     }
@@ -452,7 +458,7 @@ fn rel_paths_ex<T>(
 /// equivalence-class join clauses with their classes) as an index
 /// condition count, costed for `loop_count` scans. The plan, (startup,
 /// total, rows) and disabled nodes.
-/// ponytail: btree and hash indexes only, no parameterized bitmap scans.
+/// ponytail: btree and hash indexes only (bitmap scans over any).
 pub(crate) fn param_path(
     cat: &CatalogSnapshot,
     env: &Env,
@@ -473,17 +479,24 @@ pub(crate) fn param_path(
         qual_level: r.qual_level,
     };
     let want = Want::default();
-    rel_paths_ex(cat, env, &want, &pr, Some((ppi.len(), loop_count, ecs)), |rel, paths| {
-        if paths.is_empty() {
-            return None;
-        }
-        let best = &paths[cheapest(&paths)];
-        Some((
-            rel.create_plan(best),
-            (best.startup, best.total, best.rows),
-            best.disabled,
-        ))
-    })
+    rel_paths_ex(
+        cat,
+        env,
+        &want,
+        &pr,
+        Some((ppi.len(), loop_count, ecs)),
+        |rel, paths| {
+            if paths.is_empty() {
+                return None;
+            }
+            let best = &paths[cheapest(&paths)];
+            Some((
+                rel.create_plan(best),
+                (best.startup, best.total, best.rows),
+                best.disabled,
+            ))
+        },
+    )
 }
 
 /// Restriction clauses `expr = constant` by a btree equality: the
@@ -1018,6 +1031,37 @@ impl Rel<'_, '_> {
 
     fn add_path(&self, list: &mut Vec<Path>, p: Path) {
         add_path(list, p, self.consider_startup);
+    }
+
+    /// A join clause (a parameterized path's index condition).
+    fn is_join(&self, c: &IClause) -> bool {
+        self.ec_class(&c.rinfo).is_some()
+            || self.r.quals[self.r.quals.len() - self.nppi..].contains(&c.rinfo)
+    }
+
+    /// The loop count and rows of an index path on `clauses`:
+    /// parameterized if a join clause is among them.
+    fn param_of(&self, clauses: &[IClause]) -> (f64, f64) {
+        if clauses.iter().any(|c| self.is_join(c)) {
+            (self.loop_count, self.rows)
+        } else {
+            (1.0, self.base_rows)
+        }
+    }
+
+    fn tree_is_join(&self, b: &Bitmap) -> bool {
+        match b {
+            Bitmap::Index(ip) => ip.clauses.iter().any(|c| self.is_join(c)),
+            Bitmap::And(cs, ..) | Bitmap::Or(cs, ..) => cs.iter().any(|c| self.tree_is_join(c)),
+        }
+    }
+
+    /// `get_indexpath_pages`.
+    fn tree_pages(&self, b: &Bitmap) -> f64 {
+        match b {
+            Bitmap::Index(ip) => self.indexes[ip.index].pages,
+            Bitmap::And(cs, ..) | Bitmap::Or(cs, ..) => cs.iter().map(|c| self.tree_pages(c)).sum(),
+        }
     }
 
     /// The equivalence class of a class-made join clause.
@@ -1580,14 +1624,11 @@ impl Rel<'_, '_> {
     /// paths into `paths`, then the best bitmap heap path.
     fn index_paths(&self, paths: &mut Vec<Path>) {
         let mut bitindexpaths: Vec<Bitmap> = Vec::new();
-        let ppi = &self.r.quals[self.r.quals.len() - self.nppi..];
         for (i, ix) in self.indexes.iter().enumerate() {
             if !ix.pred.is_empty() && !ix.pred_ok {
                 continue;
             }
-            if self.nppi > 0 && (ix.gin.is_some() || ix.brin.is_some() || ix.gist) {
-                continue;
-            }
+            let plain_ok = !(ix.gin.is_some() || ix.brin.is_some() || ix.gist);
             let mut set = vec![Vec::new(); ix.nkeycolumns];
             let mut restrict: Vec<&Expr> =
                 ix.restrict.iter().filter(|q| self.promotable(q)).collect();
@@ -1624,9 +1665,25 @@ impl Rel<'_, '_> {
                 set.clone()
             };
             if self.nppi > 0 {
-                let join = |c: &IClause| ppi.contains(&c.rinfo) || self.ec_class(&c.rinfo).is_some();
-                if plain.iter().flatten().any(join) {
+                // get_index_paths of the restriction clauses alone (plain
+                // paths for the bitmap scans), then with the join clauses
+                let rset: Vec<Vec<IClause>> = (plain.iter())
+                    .map(|cs| cs.iter().filter(|c| !self.is_join(c)).cloned().collect())
+                    .collect();
+                for ip in self.build_index_paths(i, &rset, ix.pred_ok, false) {
+                    if ip.pathkeys.is_empty() || ip.indexselectivity < 1.0 {
+                        bitindexpaths.push(Bitmap::Index(Rc::new(ip)));
+                    }
+                }
+                if plain.iter().flatten().any(|c| self.is_join(c)) {
                     for ip in self.build_index_paths(i, &plain, ix.pred_ok, false) {
+                        let ip = Rc::new(ip);
+                        if ip.pathkeys.is_empty() || ip.indexselectivity < 1.0 {
+                            bitindexpaths.push(Bitmap::Index(ip.clone()));
+                        }
+                        if !plain_ok {
+                            continue;
+                        }
                         let p = Path {
                             startup: ip.startup,
                             total: ip.total,
@@ -1634,7 +1691,7 @@ impl Rel<'_, '_> {
                             disabled: ip.disabled,
                             pathkeys: ip.pathkeys.clone(),
                             tag: 0,
-                            kind: Kind::Index(Rc::new(ip)),
+                            kind: Kind::Index(ip),
                         };
                         self.add_path(paths, p);
                     }
@@ -1665,11 +1722,21 @@ impl Rel<'_, '_> {
             }
             bitindexpaths.extend(nonnative.into_iter().map(|p| Bitmap::Index(Rc::new(p))));
         }
-        if self.nppi > 0 {
-            return;
-        }
         let quals: Vec<&Expr> = self.r.quals.iter().filter(|q| self.promotable(q)).collect();
         bitindexpaths.extend(self.bitmap_or_paths(&quals, &[]));
+        if self.nppi > 0 {
+            // the parameterized bitmap scan: some index condition is a
+            // join clause
+            if !bitindexpaths.iter().any(|b| self.tree_is_join(b)) {
+                return;
+            }
+            let bq = self.choose_bitmap_and(bitindexpaths);
+            if self.tree_is_join(&bq) {
+                let p = self.bitmap_heap_path(bq);
+                self.add_path(paths, p);
+            }
+            return;
+        }
         if !bitindexpaths.is_empty() {
             let bq = self.choose_bitmap_and(bitindexpaths);
             let p = self.bitmap_heap_path(bq);
@@ -1899,7 +1966,7 @@ impl Rel<'_, '_> {
             self.btcostestimate(ix, &clauses)
         };
         let tuples_fetched = clamp_row_est(isel * self.tuples);
-        let lc = self.loop_count;
+        let (lc, rows) = self.param_of(&clauses);
         let fetched = |n: f64| {
             let p = index_pages_fetched(
                 n,
@@ -1966,7 +2033,7 @@ impl Rel<'_, '_> {
             indexselectivity: isel,
             startup,
             total: startup + run,
-            rows: self.rows,
+            rows,
             disabled: !en as u32,
         }
     }
@@ -2088,7 +2155,8 @@ impl Rel<'_, '_> {
         };
         // genericcostestimate: page fetches of all scans (array keys and
         // outer rows), pro-rated per outer scan
-        let num_scans = num_sa_scans * self.loop_count;
+        let lc = self.param_of(clauses).0;
+        let num_scans = num_sa_scans * lc;
         let mut total = if num_scans > 1.0 {
             let pf = index_pages_fetched(
                 num_pages * num_scans,
@@ -2097,7 +2165,7 @@ impl Rel<'_, '_> {
                 self.r.total_table_pages,
                 cp.effective_cache_size,
             );
-            pf * cp.random_page_cost / self.loop_count
+            pf * cp.random_page_cost / lc
         } else {
             num_pages * cp.random_page_cost
         };
@@ -2260,7 +2328,8 @@ impl Rel<'_, '_> {
         } else {
             1.0
         };
-        let num_scans = num_sa_scans * self.loop_count;
+        let lc = self.param_of(clauses).0;
+        let num_scans = num_sa_scans * lc;
         let io = if num_scans > 1.0 {
             let fetched = index_pages_fetched(
                 num_pages * num_scans,
@@ -2269,7 +2338,7 @@ impl Rel<'_, '_> {
                 self.r.total_table_pages,
                 cp.effective_cache_size,
             );
-            fetched * cp.random_page_cost / self.loop_count
+            fetched * cp.random_page_cost / lc
         } else {
             num_pages * cp.random_page_cost
         };
@@ -2556,6 +2625,16 @@ impl Rel<'_, '_> {
         let heap_pages = pages_fetched.min(self.pages);
         // tbm_calculate_entries: 64-byte entries
         let maxentries = ((cp.work_mem * 1024.0 / 64.0).floor()).max(16.0);
+        let join = self.tree_is_join(&bq);
+        if join && self.loop_count > 1.0 {
+            pages_fetched = index_pages_fetched(
+                tuples_fetched * self.loop_count,
+                self.pages,
+                self.tree_pages(&bq),
+                self.r.total_table_pages,
+                cp.effective_cache_size,
+            ) / self.loop_count;
+        }
         pages_fetched = if pages_fetched >= t {
             t
         } else {
@@ -2584,7 +2663,7 @@ impl Rel<'_, '_> {
             kind: Kind::Bitmap(bq),
             startup,
             total: startup + run,
-            rows: self.rows,
+            rows: if join { self.rows } else { self.base_rows },
             disabled: !self.en.bitmapscan as u32,
             pathkeys: Vec::new(),
             tag: 0,
@@ -2872,6 +2951,8 @@ impl Rel<'_, '_> {
                     .iter()
                     .filter(|q| {
                         !indexquals.contains(q)
+                            && !(self.ec_class(q))
+                                .is_some_and(|k| bqual.iter().any(|i| self.ec_class(i) == Some(k)))
                             && (cost::func_volatility(self.cat, q, b's')
                                 || !implied_by(self.cat, q, &indexquals))
                     })
