@@ -691,6 +691,26 @@ pub(crate) fn prepare_full(
         opened: Default::default(),
     };
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
+    // enum_in runs at parse time upstream, so an unsafe new value in a
+    // literal is reported with a cursor position.
+    if !ctx.session.enum_state().2.is_empty() {
+        let mut bad = None;
+        nodes::walk_query(&query, 0, &mut |e, _| {
+            if let nodes::Expr::Const(c) = e
+                && let Some(d) = &c.value
+                && bad.is_none()
+                && cx.cat.typ(c.consttype).is_some_and(|t| t.typtype == b'e')
+                && ctx.session.check_safe_enum_use(cx.cat, cx.sp, d.as_oid()).is_err()
+            {
+                bad = Some((d.as_oid(), c.location.0));
+            }
+            true
+        });
+        if let Some((v, loc)) = bad {
+            let e = ctx.session.check_safe_enum_use(cx.cat, cx.sp, v).unwrap_err();
+            return Err(cx.pos(e, loc));
+        }
+    }
     if let Some(pp) = pp {
         pp.check(&cx, &query)?;
     }
@@ -847,10 +867,19 @@ fn io_cx<'a>(ctx: &'a QueryCtx) -> IoCx<'a> {
 fn run_datums(
     cx: &exec::ExecCx,
     p: &Prepared,
+    early: bool,
     sink: &mut dyn FnMut(exec::expr::Row) -> Result<()>,
 ) -> Result<u64> {
     exec::record::check_function_vars(&cx.io, &p.query)?;
     if let nodes::Plan::ModifyTable { .. } = p.plan.plan {
+        // early: COPY's receiver gets RETURNING rows before the AFTER
+        // triggers fire; a portal stores them and sends them at the end
+        if early {
+            let (count, _) = exec::modify::run_with(cx, &p.plan.plan, &mut |rows| {
+                rows.iter().try_for_each(|r| sink(r.clone()))
+            })?;
+            return Ok(count);
+        }
         let (count, rows) = exec::modify::run(cx, &p.plan.plan)?;
         for r in rows {
             sink(r)?;
@@ -947,6 +976,27 @@ pub fn execute_params(
     ext: &[Option<types::Datum>],
     sink: &mut dyn FnMut(Vec<Option<String>>, Vec<PgError>) -> Result<()>,
 ) -> Result<(String, Vec<PgError>)> {
+    execute_params_ex(p, ctx, ext, false, sink)
+}
+
+/// [`execute_with`] for COPY (DML RETURNING) TO: the rows go to `sink` before
+/// the statement's AFTER triggers fire.
+pub fn execute_copy(
+    p: &Prepared,
+    ctx: &QueryCtx,
+    sink: &mut dyn FnMut(Vec<Option<String>>, Vec<PgError>) -> Result<()>,
+) -> Result<(String, Vec<PgError>)> {
+    execute_params_ex(p, ctx, &[], true, sink)
+}
+
+#[allow(clippy::type_complexity)]
+fn execute_params_ex(
+    p: &Prepared,
+    ctx: &QueryCtx,
+    ext: &[Option<types::Datum>],
+    early_rows: bool,
+    sink: &mut dyn FnMut(Vec<Option<String>>, Vec<PgError>) -> Result<()>,
+) -> Result<(String, Vec<PgError>)> {
     aclchk::check(ctx, &p.perms)?;
     // PortalRunMulti: the rules' statements around the main one, each
     // after a CommandCounterIncrement.
@@ -1007,7 +1057,7 @@ pub fn execute_params(
             let mut cx = exec_cx(p, ctx);
             cx.snapshot = &snap;
             cx.ext_params = ext.to_vec();
-            count = run_datums(&cx, p, &mut |r| {
+            count = run_datums(&cx, p, false, &mut |r| {
                 rows.push(r);
                 Ok(())
             })?;
@@ -1040,7 +1090,7 @@ pub fn execute_params(
         let mut cx = exec_cx(p, ctx);
         cx.snapshot = &snap;
         cx.ext_params = ext.to_vec();
-        count = run_datums(&cx, p, &mut |r| {
+        count = run_datums(&cx, p, early_rows, &mut |r| {
             let out = output_row(&cx.io, cols, r)?;
             let mut n = Vec::new();
             if first {

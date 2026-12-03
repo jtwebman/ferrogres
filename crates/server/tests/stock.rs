@@ -7437,6 +7437,18 @@ fn near_pass_126() {
     );
 }
 
+/// `sql/near_pass_138.sql` (P1-175: unsafe enum literal position, COPY DML
+/// RETURNING row order, composite NullTest deparse, range_agg and
+/// comparison over user-defined range types); both protocols.
+#[test]
+fn near_pass_138() {
+    difftest_file(
+        "near_pass_138.sql",
+        include_str!("sql/near_pass_138.sql"),
+        15,
+    );
+}
+
 /// P1-165: ALTER COLUMN TYPE under a view over a composite-returning
 /// function (wrong type / dropped column errors) and under statistics.
 #[test]

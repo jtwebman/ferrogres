@@ -3963,7 +3963,7 @@ pub(crate) fn create_table_as(
         ecx.ext_params = vals;
     }
     let mut rows = Vec::new();
-    crate::run_datums(&ecx, &p, &mut |r| {
+    crate::run_datums(&ecx, &p, false, &mut |r| {
         rows.push(r);
         Ok(())
     })?;

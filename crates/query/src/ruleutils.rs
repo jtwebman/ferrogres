@@ -1079,9 +1079,18 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::NullTest(n) => {
                 self.open();
                 self.expr_paren(&n.arg, true, e);
-                self.buf.push_str(match n.nulltesttype {
-                    NullTestType::IsNull => " IS NULL",
-                    NullTestType::IsNotNull => " IS NOT NULL",
+                // matches ruleutils.c get_rule_expr T_NullTest
+                let t = n.arg.typ();
+                let rowtype = t == catalog::pseudo::RECORD
+                    || self
+                        .cat()
+                        .typ(self.cat().base_type(t))
+                        .is_some_and(|t| t.typrelid != 0);
+                self.buf.push_str(match (n.nulltesttype, n.argisrow || !rowtype) {
+                    (NullTestType::IsNull, true) => " IS NULL",
+                    (NullTestType::IsNotNull, true) => " IS NOT NULL",
+                    (NullTestType::IsNull, false) => " IS NOT DISTINCT FROM NULL",
+                    (NullTestType::IsNotNull, false) => " IS DISTINCT FROM NULL",
                 });
                 self.close();
             }

@@ -285,7 +285,7 @@ fn run_query(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Ro
         .filter(|a| !a.attisdropped)
         .count();
     let mut rows = Vec::new();
-    crate::run_datums(&ecx, &p, &mut |mut r| {
+    crate::run_datums(&ecx, &p, false, &mut |mut r| {
         r.truncate(n);
         rows.push(r);
         Ok(())
