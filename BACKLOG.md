@@ -1012,7 +1012,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: largeobject, stats, txid, async, portals no longer show these errors run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-136 temp schema cleanup must cascade (correctness)
-- status: doing (agent p1-136)
+- status: done
 - deps: P1-117
 - owns: crates/catalog (tablecmds `drop_relations_in`), crates/query (tablecmds `remove_temp_relations`, namespace init for temp schemas), dependency walk entry points
 - do: `RemoveTempRelations` (session end, DISCARD ALL/TEMP) and `InitTempTableNamespace`'s cleanup of a leftover `pg_temp_N` from an earlier session with the same proc number drop only `relkind = 'r'` tables one by one with RESTRICT, so any dependent object (views, sequences, types, functions, indexes on other temp tables, partitions) makes it fail with "cannot drop table X because other objects depend on it" — seen in every regress server log, and it breaks `foreign_data` (its `CREATE TEMP TABLE` inherits another session's leftovers). Do it like namespace.c `RemoveTempRelations`: delete every object in the namespace via the shared perform_deletion walk (P1-117) with DROP_CASCADE and PERFORM_DELETION_INTERNAL | QUIETLY | SKIP_ORIGINAL | SKIP_EXTENSIONS (no NOTICEs), including `pg_toast_temp_N`. Also check leftovers aren't left on server restart (stock removes them lazily at first use, same path).
@@ -1202,6 +1202,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-136 temp schema cleanup (`drop_relations_in`) = `find_dependent_objects` from the namespace with cascade, root skipped, quiet; `pg_toast_temp_N` cleaned too, at session end, DISCARD and when a session inherits a leftover namespace. Test `temp_cleanup` (3 rounds of sessions with dependent views/sequences/types/functions/partitions).
 - Regress 60/243 after P4-4 + P1-134 (async, largeobject, spgist, txid, xid). foreign_data dropped: temp-schema cleanup doesn't cascade (P1-136); kept in passlist.
 - P1-134 large objects (`catalog::largeobject`: pg_largeobject/_metadata rows, all lo_* fns, GRANT/ALTER OWNER/COMMENT ON LARGE OBJECT, psql \lo_* via fastpath FunctionCall); txid_*/pg_current_xact_id/pg_snapshot/pg_xact_status (`Cluster::next_full_xid`); ALTER DATABASE options/RENAME/OWNER, ALTER TABLESPACE RENAME/OWNER/SET/RESET; LISTEN/NOTIFY delivery across sessions (`query::NotifyHub`, NotificationResponse before next command/ReadyForQuery), pg_notify, pg_listening_channels. async regress file 0 diffs. Tests `largeobjects`, `alter_database`, `notify_two_sessions`.
 - P4-4 SP-GiST `storage::spgist` (stock on-disk format page for page, full insert algorithm, index/bitmap/ordered-distance scans, VACUUM, all 8 WAL records + redo); opclasses quad_point, kd_point, text (radix), box, poly in `types::spgist*`; CREATE INDEX/REINDEX/TRUNCATE/unlogged/planner (`spgcostestimate`)/VACUUM wiring; commuted clause implied by its index cond; INSERT … SELECT coerces unknown literals. spgist regress file matches. Tests `spgist`, `spgist_index_files`, `spgist_wal_records_match_stock`, `spgist_wal_recovery`. Left → P4-4b, P1-135.
