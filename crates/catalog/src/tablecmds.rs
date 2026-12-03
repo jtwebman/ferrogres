@@ -1149,26 +1149,29 @@ impl CatalogSnapshot {
             .filter(|&t| t != 0)
             .collect();
         self.update_types(x, &mut rows, &types, |_, e| e.set("typowner", oid(owner)))?;
-        // changeDependencyOnOwner (shdepChangeDep)
-        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
-        self.delete_where(x, PG_SHDEPEND, 7, |v| {
-            o(v, 0) == self.db.oid
-                && (o(v, 1), o(v, 2)) == (PG_CLASS, relid)
-                && v[6].as_ref().map_or(0, |d| d.as_char()) == b'o'
-        })?;
-        if !is_pinned(PG_AUTHID, owner) {
-            Writer { snap: self, x }.insert(
-                PG_SHDEPEND,
-                vec![
-                    ("dbid", oid(self.db.oid)),
-                    ("classid", oid(PG_CLASS)),
-                    ("objid", oid(relid)),
-                    ("objsubid", int4(0)),
-                    ("refclassid", oid(PG_AUTHID)),
-                    ("refobjid", oid(owner)),
-                    ("deptype", ch(b'o')),
-                ],
-            )?;
+        // changeDependencyOnOwner (shdepChangeDep); a composite type has
+        // none (its pg_type row carries it), nor do indexes and TOAST tables
+        if !matches!(rel.relkind, b'c' | b'i' | b'I' | b't') {
+            let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+            self.delete_where(x, PG_SHDEPEND, 7, |v| {
+                o(v, 0) == self.db.oid
+                    && (o(v, 1), o(v, 2)) == (PG_CLASS, relid)
+                    && v[6].as_ref().map_or(0, |d| d.as_char()) == b'o'
+            })?;
+            if !is_pinned(PG_AUTHID, owner) {
+                Writer { snap: self, x }.insert(
+                    PG_SHDEPEND,
+                    vec![
+                        ("dbid", oid(self.db.oid)),
+                        ("classid", oid(PG_CLASS)),
+                        ("objid", oid(relid)),
+                        ("objsubid", int4(0)),
+                        ("refclassid", oid(PG_AUTHID)),
+                        ("refobjid", oid(owner)),
+                        ("deptype", ch(b'o')),
+                    ],
+                )?;
+            }
         }
         Ok(CatalogSnapshot::new(self.db, rows))
     }

@@ -1121,13 +1121,19 @@ impl CatalogSnapshot {
         }
 
         // pg_depend / pg_shdepend for the relation and its columns.
-        if !composite && !is_pinned(PG_AUTHID, def.owner) {
+        // (a composite type's owner is recorded for its pg_type row)
+        if !is_pinned(PG_AUTHID, def.owner) {
+            let (class, obj) = if composite {
+                (PG_TYPE, type_oid)
+            } else {
+                (PG_CLASS, relid)
+            };
             w.insert(
                 PG_SHDEPEND,
                 vec![
                     ("dbid", oid(self.db.oid)),
-                    ("classid", oid(PG_CLASS)),
-                    ("objid", oid(relid)),
+                    ("classid", oid(class)),
+                    ("objid", oid(obj)),
                     ("objsubid", int4(0)),
                     ("refclassid", oid(PG_AUTHID)),
                     ("refobjid", oid(def.owner)),
