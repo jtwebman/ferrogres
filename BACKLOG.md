@@ -962,6 +962,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: (1) "index out of bounds" panics (5 regress files): SQL functions with OUT params / composite results in FROM (`select * from mki8(1,2)`, `testrngfunc()`, `rngfuncbar()` returning `(1, 2.1)` — rangefuncs, rowtypes, window, join) and `insert … on conflict (a) do select returning *, tableoid::regclass` on a partitioned table (insert_conflict). Each panic → correct behaviour like stock (or stock's error); also make sure no panic can escape as an ERROR with a Rust message (grep for the catch_unwind site and keep it, but fix causes). (2) planner error "variable not found in subplan target list" in constraints, create_index, insert_conflict, join, join_hash, rowsecurity, triggers: find the queries, fix setrefs-style target-list building.
 - done when: no "index out of bounds" / "variable not found in subplan target list" in a regress run; stock test with the minimal repros 0 diffs; regress count not lower.
 
+### P1-127 ALTER TABLE rewrites of indexed tables, ALTER COLUMN TYPE with constraints/indexes
+- status: doing (agent p1-127)
+- deps: P2-4a, P1-122
+- owns: crates/query (tablecmds.rs), crates/catalog (index rebuild, constraint re-add)
+- do: today `tablecmds.rs` refuses "rewriting a table with indexes" (11 regress files), ALTER COLUMN TYPE "cannot be performed on relation X" (8) and "of a column used by a constraint" (6), and some writes say "cannot write to table X: indexes are not supported yet" (6). Do it like tablecmds.c: ATRewriteTables rebuilds every index (reindex into new relfilenodes), ALTER COLUMN TYPE re-creates dependent indexes/constraints from their definitions (`ATPostAlterTypeParse`: pg_get_indexdef/constraintdef-equivalent re-parse), changes typed indexes' opclasses, refuses where stock refuses (views/rules depending on the column → stock's errors), and the stock rewrite-vs-no-rewrite decisions (binary-coercible changes skip the rewrite but may rebuild indexes). Also ALTER TABLE SET ACCESS METHOD/SET TABLESPACE/SET LOGGED|UNLOGGED if they hit the same refusal.
+- done when: none of those errors in a regress run; a stock test (`tests/sql/alter_rewrite.sql`) covering rewrites with btree/hash/gin/gist indexes, PK/UNIQUE/CHECK/FK on the altered column, partitioned tables, 0 diffs; stock opens the folder and indexes pass amcheck; regress count not lower.
+
+### P1-128 btree opclasses for record/range/enum/arrays, partitioning by them
+- status: doing (agent p1-128)
+- deps: P2-4a
+- owns: crates/types (comparison fns), crates/catalog (index.rs opclass support), crates/query (partition.rs, exec/record.rs, exec/arrayfuncs.rs)
+- do: `btree operator class "record_ops"/"range_ops"/"enum_ops"/"record_image_ops"/… is not supported yet` (12 files, `catalog/src/index.rs:618`), "partitioning with operator class X" (11, `query/src/partition.rs:113`), "comparison of arrays of type N" (6, `exec/arrayfuncs.rs:243`), "comparing record columns of type N" (5, `exec/record.rs:99`): one shared type-comparison path driven by the type's default btree opclass support fn 1 (typcache.c `lookup_type_cache` with TYPECACHE_CMP_PROC, rowtypes.c `btrecordcmp`/`record_image_cmp`, rangetypes.c `range_cmp`, enum.c `enum_cmp` with pg_enum sort order, arrayfuncs.c `array_cmp` for any element type) used by btree index builds/inserts/scans, sorts, partition bounds/routing/pruning, and record/array comparisons, instead of per-type lists.
+- done when: none of those errors in a regress run; stock opens btree indexes we built on record/range/enum/array columns (amcheck clean) and we read stock's; stock test (`tests/sql/opclass_types.sql`) 0 diffs; regress count not lower.
+
 ### P1-125 regress-impact queue (2026-12-02, 46/243)
 - status: note
 - Groups of failing files by new error, for picking next tasks (root causes only; "does not exist"/"transaction is aborted" are cascades):
