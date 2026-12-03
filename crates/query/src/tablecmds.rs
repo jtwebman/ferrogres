@@ -517,11 +517,6 @@ struct Altered<'a> {
     verify: Vec<(Oid, String, Expr)>,
     /// New FOREIGN KEY constraints the rows must satisfy.
     verify_fks: Vec<Oid>,
-    /// SET LOGGED / UNLOGGED: the rewrite also rebuilds the indexes.
-    chg_persistence: bool,
-    /// A stored generated column's new values: the rewrite keeps every
-    /// column's type, so the indexes are just rebuilt.
-    gen_rewrite: bool,
     /// The stored generated columns among `newvals`: their expressions read
     /// the new row, so other changed columns are substituted in.
     gen_attnums: Vec<i16>,
@@ -1296,8 +1291,6 @@ fn alter_table_rec(
         recursing,
         verify: Vec::new(),
         verify_fks: Vec::new(),
-        chg_persistence: false,
-        gen_rewrite: false,
         gen_attnums: Vec::new(),
         new_tablespace,
         stats_rebuild: Vec::new(),
@@ -1664,7 +1657,6 @@ fn exec_cmd<'a>(
                 if is_volatile(&tab.cur, e) {
                     tab.rewrite = true;
                     tab.rewrite_reason |= 2;
-                    tab.gen_rewrite = true;
                 } else {
                     let r = run_plan(
                         &tab.cur,
@@ -1742,7 +1734,6 @@ fn exec_cmd<'a>(
                 if col.generated == b's' {
                     tab.rewrite = true;
                     tab.rewrite_reason |= 2;
-                    tab.gen_rewrite = true;
                     tab.gen_attnums.push(attnum);
                     tab.newvals.push((attnum, c.expr));
                 }
@@ -2052,7 +2043,6 @@ fn exec_cmd<'a>(
             if a.attgenerated == b's' {
                 tab.rewrite = true;
                 tab.rewrite_reason |= 2;
-                tab.gen_rewrite = true;
                 tab.gen_attnums.push(a.attnum);
                 tab.newvals.push((a.attnum, c.expr));
             } else if a.attnotnull {
@@ -2569,11 +2559,8 @@ fn exec_cmd<'a>(
             tab.verify.extend(verify);
         }
         Work::AddIndex(stmt) => {
-            if tab.rewrite || !tab.newvals.is_empty() {
-                return Err(not_supported(
-                    "adding an index in the same command as a table rewrite",
-                ));
-            }
+            // ATExecAddIndex: skip_build when the table is rewritten (phase 3
+            // builds every index).
             let pcx = Cx {
                 cat: &tab.cur,
                 sp: cx.sp,
@@ -2583,7 +2570,10 @@ fn exec_cmd<'a>(
                 opened: Default::default(),
                 dt: cx.dt,
             };
-            if let Some(next) = crate::indexcmds::define_index(&pcx, &stmt, ctx, notices, true)? {
+            let build = !tab.rewrite;
+            if let Some(next) =
+                crate::indexcmds::define_index_with(&pcx, &stmt, ctx, notices, true, None, build)?
+            {
                 tab.cur = next;
             }
         }
@@ -2731,12 +2721,6 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                 "cannot rewrite temporary tables of other sessions"
             ));
         }
-        if !tab.chg_persistence
-            && !tab.gen_rewrite
-            && tab.old.rel(relid).is_some_and(|r| r.relhasindex)
-        {
-            return Err(not_supported("rewriting a table with indexes"));
-        }
         // The new row: kept columns read from the old row, changed and
         // added ones computed.
         let natts = tab.cur.columns(relid).len();
@@ -2782,16 +2766,15 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             heapam::insert(x, st.new, &desc, &vals)?;
         }
         note_new_files(ctx, relid)?;
-        if tab.chg_persistence || tab.gen_rewrite {
-            // finish_heap_swap's reindex_relation
+        // finish_heap_swap's reindex_relation: every index, the ones made
+        // by this command included (they were left unbuilt).
+        x.command_counter_increment()?;
+        let mut ixs: Vec<Oid> = (tab.cur.indexes_of(relid)).map(|i| i.indexrelid).collect();
+        ixs.sort_unstable();
+        for ix in ixs {
+            let next = tab.cur.reindex_new_file(x, ix)?;
             x.command_counter_increment()?;
-            let mut ixs: Vec<Oid> = (tab.cur.indexes_of(relid)).map(|i| i.indexrelid).collect();
-            ixs.sort_unstable();
-            for ix in ixs {
-                let next = tab.cur.reindex_new_file(x, ix)?;
-                x.command_counter_increment()?;
-                tab.cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
-            }
+            tab.cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
         }
     } else if tab.verify_not_null {
         let cols: Vec<_> = (tab.cur.columns(relid).iter())

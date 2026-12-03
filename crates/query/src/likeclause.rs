@@ -327,6 +327,7 @@ pub(crate) fn expand(
                 notices,
                 true,
                 Some(&cooked),
+                true,
             )?;
             if let Some(n) = made {
                 snap = n;

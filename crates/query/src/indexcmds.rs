@@ -336,7 +336,7 @@ pub(crate) fn define_index(
     notices: &mut Vec<PgError>,
     alter: bool,
 ) -> Result<Option<CatalogSnapshot>> {
-    define_index_with(cx, stmt, ctx, notices, alter, None)
+    define_index_with(cx, stmt, ctx, notices, alter, None, true)
 }
 
 /// Already-cooked index expressions and predicate (a cloned index of
@@ -354,6 +354,7 @@ pub(crate) fn define_index_with(
     notices: &mut Vec<PgError>,
     alter: bool,
     cooked: Option<&CookedIndex>,
+    build: bool,
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let rv = stmt.relation.as_ref().expect("CREATE INDEX relation");
@@ -947,7 +948,7 @@ pub(crate) fn define_index_with(
         partitioned: rel.relkind == b'p',
         parent: None,
     };
-    let (snap, _) = create_index_tree(ctx, cat, def, rv.inh)?;
+    let (snap, _) = create_index_tree(ctx, cat, def, rv.inh, build)?;
     Ok(Some(snap))
 }
 
@@ -1151,11 +1152,14 @@ fn check_unique_partition_key(
 /// `index_create` + the build, or for a partitioned table its partitioned
 /// index and (unless ONLY) each partition's: an equivalent index it has
 /// already is attached, else one is made (`DefineIndex`'s recursion).
+/// `build` false: a plain index is left empty (`skip_build`: ALTER TABLE
+/// builds it after rewriting the table, or reuses the old index's file).
 pub(crate) fn create_index_tree(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     def: CreateIndex,
     recurse: bool,
+    build: bool,
 ) -> Result<(CatalogSnapshot, Oid)> {
     let x = ctx.xact;
     if def.partitioned && def.unique {
@@ -1165,6 +1169,9 @@ pub(crate) fn create_index_tree(
     let (index, snap) = cat.create_index(x, &def)?;
     x.command_counter_increment()?;
     if !def.partitioned {
+        if !build {
+            return Ok((snap, index));
+        }
         return Ok((build_index(ctx, &snap, index, false)?, index));
     }
     let mut snap = snap.index_update_stats(x, def.heap, true, -1.0, false)?;
@@ -1272,7 +1279,7 @@ pub(crate) fn attach_or_clone_index(
         return Ok(snap);
     }
     let def = clone_index(cat, parent_index, child, &map)?;
-    Ok(create_index_tree(ctx, cat, def, true)?.0)
+    Ok(create_index_tree(ctx, cat, def, true, true)?.0)
 }
 
 /// `CompareIndexInfo`: index `c` of `child` is `p` of `parent`.
