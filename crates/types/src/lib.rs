@@ -71,6 +71,7 @@ pub mod pgmcv;
 pub mod pgstats;
 pub mod range;
 pub mod regexp;
+pub mod spgist;
 mod strfuncs;
 mod text;
 pub mod tid;

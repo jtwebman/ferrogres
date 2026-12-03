@@ -69,6 +69,7 @@ pub mod page;
 pub mod relmap;
 pub mod sequence;
 pub mod smgr;
+pub mod spgist;
 pub mod subtrans;
 pub mod toast;
 pub mod xact;
