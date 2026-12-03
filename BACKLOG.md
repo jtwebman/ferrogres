@@ -917,6 +917,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-149 near-pass sweep from the 106/243 run
+- status: doing (agent p1-149)
+- deps: —
+- owns: crates/parser, crates/query, crates/catalog, crates/types (not plan/ pull-up code — P1-123 slice 4)
+- do: smallest diffs first (106-run diffs in main checkout `build/scratch/diffs106.txt`): publication, database (ALTER DATABASE SET TABLESPACE), mvcc (btree kill_prior_tuple), portals_inflight, select, namespace (ANALYZE index exprs, CLUSTER sort path), strings (SQL-fn CONTEXT lines, toast_tuple_target), copydml, tsearch, create_table, index_including (row-comparison index quals), create_procedure (INOUT record→composite), alter_column_type, copy (pg_stat_progress_copy), truncate (RESTART IDENTITY), insert_conflict (arbiter inference on expression/partial indexes), event_trigger/create_index/privileges (REINDEX SCHEMA/SYSTEM/DATABASE), compression*, generated_stored, hash_part, create_schema, combocid, enum, gist, portals, sqljson_jsontable, gin, select_into, tidscan, then the 38–65 band. Skip regress.so C functions and numa.
+- done when: each fixed file matches individually (or its remaining diff noted here); stock test 0 diffs; regress count ≥ 106.
+
 ### P1-148 missing built-in functions and encodings
 - status: done (left: sysviews pg_config, pg_show_all_file_settings, pg_hba_file_rules, pg_ident_file_mappings, pg_prepared_xact, pg_get_wait_events, Bump-context row, pg_locks rows; combined-char maps (EUC_JIS_2004/SHIFT_JIS_2004), direct non-UTF8↔non-UTF8 conversions; client_encoding conversion on the wire (only COPY honours it); pg_stat_file, pg_ls_waldir, has_largeobject_privilege, width_bucket, in_range, float8_regr_accum, pg_get_acl, table_to_xml; NFC normalize linear scan (`ponytail:`))
 - deps: —
