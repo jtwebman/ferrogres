@@ -600,6 +600,12 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.expr(o, false);
         }
         if let Some(c) = &q.limit_count {
+            if q.limit_with_ties {
+                self.keyword(" FETCH FIRST ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+                self.expr(c, false);
+                self.buf.push_str(" ROWS WITH TIES");
+                return;
+            }
             self.keyword(" LIMIT ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
             if matches!(c, Expr::Const(k) if k.value.is_none()) {
                 self.buf.push_str("ALL");

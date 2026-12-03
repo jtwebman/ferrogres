@@ -1574,7 +1574,11 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     opt(s, q.limit_offset.as_ref());
     s.push_str(" :limitCount ");
     opt(s, q.limit_count.as_ref());
-    s.push_str(" :limitOption 0 :rowMarks <> :setOperations ");
+    s.push_str(if q.limit_with_ties {
+        " :limitOption 2 :rowMarks <> :setOperations "
+    } else {
+        " :limitOption 0 :rowMarks <> :setOperations "
+    });
     match &q.set_operations {
         Some(op) => set_op(s, &SetOpChild::Op(op.clone())),
         None => s.push_str("<>"),

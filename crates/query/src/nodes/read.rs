@@ -1744,7 +1744,8 @@ impl Reader<'_> {
         q.sort_clause = self.list_field("sortClause", Reader::sort_clause)?;
         q.limit_offset = self.node_field("limitOffset")?;
         q.limit_count = self.node_field("limitCount")?;
-        self.fixed("limitOption", "0")?;
+        self.expect(":limitOption")?;
+        q.limit_with_ties = self.token() == Some("2");
         self.fixed("rowMarks", "<>")?;
         self.expect(":setOperations")?;
         if self.peek() == Some("<>") {

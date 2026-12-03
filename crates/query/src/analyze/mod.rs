@@ -926,6 +926,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         has_aggs: false,
         limit_offset: None,
         limit_count: None,
+        limit_with_ties: false,
         result_relation: 0,
         returning_list: Vec::new(),
         returning_old_alias: None,

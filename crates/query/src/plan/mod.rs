@@ -2829,9 +2829,16 @@ impl Planner<'_, '_> {
                 Some(_) => true,
             };
             if needed(&q.limit_offset, true) || needed(&q.limit_count, false) {
+                let ties = if q.limit_with_ties {
+                    let by: Vec<_> = q.sort_clause.iter().collect();
+                    sort_keys(cat, &q.target_list, &by)?
+                } else {
+                    Vec::new()
+                };
                 plan = Plan::Limit {
                     offset: q.limit_offset.clone(),
                     count: q.limit_count.clone(),
+                    ties,
                     child: Box::new(plan),
                 };
             }
