@@ -1096,6 +1096,25 @@ impl<'a> Ex<'a> {
         .collect()
     }
 
+    /// `show_window_keys`: the child's own tlist entries, as they are when
+    /// the child computes them (the projection under a window whose input
+    /// came sorted), else as references to its input's (a Sort's).
+    fn window_keys(&self, child: &'a Plan, lvl: usize, keys: &[SortKey]) -> String {
+        if let Plan::Result {
+            tlist, child: c, ..
+        } = child
+        {
+            let prefix = self.rtable_size > 1 || self.opts.verbose;
+            let ctx = c.as_deref().unwrap_or(child);
+            let keys = keys
+                .iter()
+                .map(|k| self.deparse(&tlist[k.col], ctx, lvl, prefix, true));
+            return keys.collect::<Vec<_>>().join(", ");
+        }
+        self.keys_as(child, lvl, keys.iter().map(|k| (k.col, None)), false)
+            .join(", ")
+    }
+
     /// `ExplainTargetRel`.
     fn target_rel(&mut self, p: &Plan, lvl: usize) {
         let (rti, objectname, tag): (usize, Option<String>, &str) = match p {
@@ -2123,22 +2142,14 @@ impl<'a> Ex<'a> {
                 );
                 if !partition.is_empty() {
                     w.push_str("PARTITION BY ");
-                    w.push_str(
-                        &self
-                            .keys_as(child, lvl, partition.iter().map(|k| (k.col, None)), false)
-                            .join(", "),
-                    );
+                    w.push_str(&self.window_keys(child, lvl, partition));
                 }
                 if !order.is_empty() {
                     if !partition.is_empty() {
                         w.push(' ');
                     }
                     w.push_str("ORDER BY ");
-                    w.push_str(
-                        &self
-                            .keys_as(child, lvl, order.iter().map(|k| (k.col, None)), false)
-                            .join(", "),
-                    );
+                    w.push_str(&self.window_keys(child, lvl, order));
                 }
                 let f = self.frame_options(clause, p, lvl, upper);
                 if !f.is_empty() {

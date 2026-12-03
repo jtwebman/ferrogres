@@ -2631,7 +2631,7 @@ impl Planner<'_, '_> {
         }
         let mut out = Vec::new();
         for (mut plan, sorted) in cands {
-            let satisfied = self.presorted
+            let satisfied = (self.presorted && !q.has_window_funcs)
                 || (q.sort_clause.len() <= sorted.len()
                     && q.sort_clause.iter().zip(&sorted).all(|(a, b)| {
                         a.tle_sort_group_ref == b.tle_sort_group_ref
@@ -2846,7 +2846,6 @@ impl Planner<'_, '_> {
             && !q.has_aggs
             && q.group_clause.is_empty()
             && q.having_qual.is_none()
-            && !q.has_window_funcs
             && q.distinct_clause.is_empty()
             && !q.target_list.iter().any(|t| has_srf(&t.expr));
         if !simple {
@@ -2854,11 +2853,21 @@ impl Planner<'_, '_> {
         }
         let empty = Vec::new();
         let quals = self.pushed.get(rti).unwrap_or(&empty);
-        let Some(pathkeys) = indxpath::sort_pathkeys(cat, &q.target_list, &q.sort_clause, quals)
-        else {
+        // standard_qp_callback: the first window's sort
+        // (make_pathkeys_for_window) comes before ORDER BY's
+        let clauses = if q.has_window_funcs {
+            let tlist: Vec<Expr> = q.target_list.iter().map(|t| t.expr.clone()).collect();
+            match active_windows(cat, q, &tlist).2.into_iter().next() {
+                Some((_, keys)) => keys,
+                None => return,
+            }
+        } else {
+            q.sort_clause.clone()
+        };
+        let Some(pathkeys) = indxpath::sort_pathkeys(cat, &q.target_list, &clauses, quals) else {
             return;
         };
-        let limit = (q.limit_count.is_some() || q.limit_offset.is_some())
+        let limit = (!q.has_window_funcs && (q.limit_count.is_some() || q.limit_offset.is_some()))
             .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()));
         let width = q
             .target_list
@@ -3730,7 +3739,43 @@ fn optimize_window_clauses(
 
 /// `common_prefix_cmp` (planner.c): windows needing the same sort end up
 /// next to each other, a stronger sort before a weaker prefix of it.
-fn common_prefix_cmp(a: &[&SortGroupClause], b: &[&SortGroupClause]) -> std::cmp::Ordering {
+/// A window some function uses, with its sort clauses.
+type ActiveWindow = (WindowClause, Vec<SortGroupClause>);
+
+/// `select_active_windows`: the window functions of `tlist` (as written,
+/// and with frames optimized) and the windows they use, each with its sort clauses
+/// (PARTITION BY, then the ORDER BY ones not in it), in the order their
+/// sorts are done.
+fn active_windows(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    tlist: &[Expr],
+) -> (Vec<WindowFunc>, Vec<WindowFunc>, Vec<ActiveWindow>) {
+    let mut funcs = Vec::new();
+    for e in tlist {
+        window_funcs(e, &mut funcs);
+    }
+    let mut wfuncs = funcs.clone();
+    let clauses = optimize_window_clauses(cat, &q.window_clause, &mut wfuncs);
+    let mut active: Vec<ActiveWindow> = clauses
+        .into_iter()
+        .filter(|w| wfuncs.iter().any(|f| f.winref == w.winref))
+        .map(|w| {
+            let mut u: Vec<SortGroupClause> = w.partition_clause.clone();
+            for o in &w.order_clause {
+                if !u.contains(o) {
+                    u.push(o.clone());
+                }
+            }
+            (w, u)
+        })
+        .collect();
+    // pg's qsort is an insertion sort at these sizes: stable.
+    active.sort_by(|a, b| common_prefix_cmp(&a.1, &b.1));
+    (funcs, wfuncs, active)
+}
+
+fn common_prefix_cmp(a: &[SortGroupClause], b: &[SortGroupClause]) -> std::cmp::Ordering {
     for (x, y) in a.iter().zip(b) {
         let o = y
             .tle_sort_group_ref
@@ -3761,27 +3806,7 @@ impl Planner<'_, '_> {
             unreachable!()
         };
         let (q, cat) = (self.q, self.cat);
-        let mut funcs = Vec::new();
-        for e in &tlist {
-            window_funcs(e, &mut funcs);
-        }
-        let mut wfuncs = funcs.clone();
-        let clauses = optimize_window_clauses(cat, &q.window_clause, &mut wfuncs);
-        let mut active: Vec<(&WindowClause, Vec<&SortGroupClause>)> = clauses
-            .iter()
-            .filter(|w| wfuncs.iter().any(|f| f.winref == w.winref))
-            .map(|w| {
-                let mut u: Vec<&SortGroupClause> = w.partition_clause.iter().collect();
-                for o in &w.order_clause {
-                    if !u.contains(&o) {
-                        u.push(o);
-                    }
-                }
-                (w, u)
-            })
-            .collect();
-        // pg's qsort is an insertion sort at these sizes: stable.
-        active.sort_by(|a, b| common_prefix_cmp(&a.1, &b.1));
+        let (funcs, wfuncs, active) = active_windows(cat, q, &tlist);
         // name_active_windows: made-up names for EXPLAIN.
         let mut names: Vec<String> = Vec::new();
         let mut next = 1;
@@ -3861,7 +3886,7 @@ impl Planner<'_, '_> {
             qual,
             child,
         };
-        for ((w, order), name) in active.into_iter().zip(names) {
+        for (k, ((w, order), name)) in active.into_iter().zip(names).enumerate() {
             let col = |sc: &SortGroupClause| {
                 let i = sort_group_col(&q.target_list, sc);
                 keys.iter().position(|&k| k == i).expect("window key")
@@ -3870,8 +3895,9 @@ impl Planner<'_, '_> {
                 l.map(|sc| sort_key(cat, sc, col(sc)))
                     .collect::<Result<Vec<_>>>()
             };
-            let sort = sk(&mut order.into_iter())?;
-            if !sort.is_empty() {
+            let sort = sk(&mut order.iter())?;
+            // the first window's input may come sorted (the scan's order)
+            if !sort.is_empty() && !(self.presorted && k == 0) {
                 plan = Plan::Sort {
                     keys: sort,
                     exprs: Vec::new(),
