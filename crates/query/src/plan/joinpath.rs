@@ -39,12 +39,13 @@
 
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
 use super::equivclass::{self, Ec, Ecs};
-use super::indxpath::{Enable, ScanPaths};
+use super::indxpath::{Enable, Env, ScanPaths, ScanRel};
 use super::{Planner, conjuncts, dummy, is_const_false, rels_of};
 use crate::explain::Estimator;
 use crate::nodes::*;
 use errors::{Result, error, sqlstate};
 use parser::ast::JoinType;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use storage::Oid;
@@ -473,6 +474,11 @@ struct MClause {
 #[derive(Clone, PartialEq)]
 enum Method {
     Nest,
+    /// A nested loop over a parameterized inner scan, with the join
+    /// relation's rows.
+    NestParam {
+        rows: f64,
+    },
     /// A nested loop over a Material of the inner side.
     NestMat,
     Hash {
@@ -492,6 +498,8 @@ enum Method {
 enum Shape {
     /// A scan path of a relation (its scan paths' index).
     Rel(usize, usize),
+    /// A parameterized scan of a relation.
+    Param(usize, Rc<ParamPath>),
     Join {
         method: Method,
         jointype: JoinType,
@@ -514,6 +522,20 @@ enum Shape {
         sort: Option<Vec<Pk>>,
         hash: Option<AggHash>,
     },
+}
+
+/// A parameterized index scan of a base relation (an `IndexPath` with
+/// `param_info`).
+struct ParamPath {
+    plan: Plan,
+    est: Est,
+    disabled: u32,
+    /// The nested loop parameters it reads (`NestLoopParam`s).
+    params: Vec<(usize, Expr)>,
+    /// The join clauses it enforces (`ppi_clauses`), and the equivalence
+    /// classes of those that are class-made.
+    clauses: Vec<usize>,
+    ecs: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -660,6 +682,7 @@ struct JoinRel {
 }
 
 /// What one `add_paths_to_joinrel` call joins.
+#[derive(Clone, Copy)]
 struct JoinSides<'p> {
     jointype: JoinType,
     outer: &'p [Path],
@@ -692,6 +715,15 @@ struct Solver<'s, 'a> {
     /// ORDER BY's pathkeys (`query_pathkeys`), on whole classes.
     query: Vec<Pk>,
     en: Enable,
+    env: &'s Env<'a>,
+    /// The tables whose parameterized index scans a nested loop can use.
+    scanrels: HashMap<usize, ScanRel<'a>>,
+    /// Their parameterized paths by (relation, required outer relations).
+    ppaths: RefCell<HashMap<(usize, BTreeSet<usize>), Option<Rc<ParamPath>>>>,
+    /// The parameter of each outer Var such a scan reads, and the next
+    /// free parameter number.
+    pvars: RefCell<Vec<(Var, usize)>>,
+    next_param: Cell<usize>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -707,6 +739,7 @@ impl<'a> Solver<'_, 'a> {
     fn rescan(&self, p: &Path) -> (f64, f64) {
         match &*p.shape {
             Shape::Rel(r, k) => self.est.rescan(self.plan_of(*r, *k), p.est, LVL),
+            Shape::Param(_, pp) => self.est.rescan(&pp.plan, p.est, LVL),
             Shape::Join {
                 method: Method::Hash { batches },
                 ..
@@ -1018,6 +1051,165 @@ impl<'a> Solver<'_, 'a> {
     // --- join paths (joinpath.c) ---
 
     #[allow(clippy::too_many_arguments)]
+    /// `cheapest_parameterized_paths` of the inner side when it is a
+    /// table: one per set of outer relations a join clause needs
+    /// (`consider_index_join_outer_rels`), within the outer side.
+    /// ponytail: no unions of clauses' outer relations (an index on
+    /// columns joined to two other tables uses one of them).
+    fn param_paths(&self, s: &JoinSides) -> Vec<(usize, Rc<ParamPath>)> {
+        let Some(&r) = s.irels.first() else {
+            return Vec::new();
+        };
+        if s.irels.len() != 1 || !self.scanrels.contains_key(&r) {
+            return Vec::new();
+        }
+        let rset = BTreeSet::from([r]);
+        let mut reqs: Vec<BTreeSet<usize>> = Vec::new();
+        let mut push = |v: BTreeSet<usize>| {
+            if !v.is_empty() && v.is_subset(s.orels) && !reqs.contains(&v) {
+                reqs.push(v);
+            }
+        };
+        for &c in s.quals {
+            let mut v = varnos(&self.clauses[c]);
+            if !self.ec.of.contains_key(&c) && v.remove(&r) {
+                push(v);
+            }
+        }
+        for keys in &self.ec.keys {
+            if keys.iter().any(|&m| *self.member_rels(m) == rset) {
+                for &m in keys {
+                    if self.member_rels(m).is_disjoint(&rset) {
+                        push(self.member_rels(m).clone());
+                    }
+                }
+            }
+        }
+        reqs.into_iter()
+            .filter_map(|req| Some((r, self.param_path(r, req, s)?)))
+            .collect()
+    }
+
+    /// The cheapest parameterized index scan of `r` given `req`'s rows
+    /// (`get_baserel_parampathinfo`: the join clauses movable into it,
+    /// one per equivalence class; `get_loop_count`).
+    fn param_path(&self, r: usize, req: BTreeSet<usize>, s: &JoinSides) -> Option<Rc<ParamPath>> {
+        let key = (r, req);
+        if let Some(p) = self.ppaths.borrow().get(&key) {
+            return p.clone();
+        }
+        let req = &key.1;
+        let rset = BTreeSet::from([r]);
+        let jr: BTreeSet<usize> = req | &rset;
+        let mut clauses: Vec<usize> = (s.quals.iter().copied())
+            .filter(|c| {
+                let v = varnos(&self.clauses[*c]);
+                !self.ec.of.contains_key(c) && v.contains(&r) && v.is_subset(&jr)
+            })
+            .collect();
+        let mut ecs = Vec::new();
+        for k in 0..self.ec.keys.len() {
+            let c = self.ec.join_clause(
+                &self.hashop,
+                self.members,
+                k,
+                |v| self.member_rels(v).is_subset(req),
+                |v| *self.member_rels(v) == rset,
+            );
+            if let Some(c) = c {
+                clauses.push(c);
+                ecs.push(k);
+            }
+        }
+        let mut params = Vec::new();
+        let ppi: Vec<Expr> = (clauses.iter())
+            .map(|&c| self.parameterize(&self.clauses[c], req, &mut params))
+            .collect();
+        // generate_implied_equalities_for_column: each member of `r` with
+        // the first member of `req`
+        let mut ec_clauses: Vec<(Expr, usize)> = Vec::new();
+        for (k, keys) in self.ec.keys.iter().enumerate() {
+            let Some(&x) = keys.iter().find(|&&x| self.member_rels(x).is_subset(req)) else {
+                continue;
+            };
+            for &m in keys.iter().filter(|&&m| *self.member_rels(m) == rset) {
+                if let Some(&c) = self.ec.pair.get(&(k, x, m)) {
+                    let e = self.parameterize(&self.clauses[c], req, &mut params);
+                    ec_clauses.push((e, k));
+                }
+            }
+        }
+        for (i, &c) in clauses.iter().enumerate() {
+            if let Some(&k) = self.ec.of.get(&c) {
+                ec_clauses.retain(|(e, _)| *e != ppi[i]);
+                ec_clauses.insert(0, (ppi[i].clone(), k));
+            }
+        }
+        let loop_count = (req.iter())
+            .map(|x| self.est.est(self.plan_of(*x, 0), LVL).rows)
+            .fold(f64::INFINITY, f64::min);
+        let found = super::indxpath::param_path(
+            self.est.cat,
+            self.env,
+            &self.scanrels[&r],
+            &ppi,
+            &ec_clauses,
+            loop_count,
+        )
+        .ok()
+        .flatten();
+        let pp = found.map(|(plan, _, disabled)| {
+            Rc::new(ParamPath {
+                est: self.est.est(&plan, LVL),
+                plan,
+                disabled,
+                params,
+                clauses,
+                ecs,
+            })
+        });
+        self.ppaths.borrow_mut().insert(key, pp.clone());
+        pp
+    }
+
+    /// `replace_nestloop_params`: `e` with the Vars of `req` as the
+    /// nested loop's parameters (one per Var).
+    fn parameterize(
+        &self,
+        e: &Expr,
+        req: &BTreeSet<usize>,
+        params: &mut Vec<(usize, Expr)>,
+    ) -> Expr {
+        let mut e = e.clone();
+        crate::nodes::read::map_vars(&mut e, 0, &mut |v, depth| {
+            if v.varlevelsup != 0 || depth != 0 || !req.contains(&v.varno) {
+                return None;
+            }
+            let mut pv = self.pvars.borrow_mut();
+            let id = match pv.iter().find(|(x, _)| x == v) {
+                Some(&(_, id)) => id,
+                None => {
+                    let id = self.next_param.get();
+                    self.next_param.set(id + 1);
+                    pv.push((v.clone(), id));
+                    id
+                }
+            };
+            if !params.iter().any(|(i, _)| *i == id) {
+                params.push((id, Expr::Var(v.clone())));
+            }
+            Some(Expr::Param(Param {
+                paramkind: ParamKind::Exec,
+                paramid: id,
+                paramtype: v.vartype,
+                paramtypmod: v.vartypmod,
+                paramcollid: v.varcollid,
+                location: Loc(-1),
+            }))
+        });
+        e
+    }
+
     fn join_path(
         &self,
         s: &JoinSides,
@@ -1253,6 +1445,14 @@ impl<'a> Solver<'_, 'a> {
             let matpath =
                 (nest_ok && self.en.nestloop && self.en.material && !self.materializes(&ci))
                     .then(|| cp.material(ci.est));
+            let pps = if matches!(
+                s.jointype,
+                JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
+            ) {
+                self.param_paths(s)
+            } else {
+                Vec::new()
+            };
             for o in s.outer {
                 let pathkeys = self.join_pathkeys(s, &o.pathkeys);
                 if nest_ok {
@@ -1285,6 +1485,39 @@ impl<'a> Solver<'_, 'a> {
                             Vec::new(),
                             e,
                             0,
+                            pathkeys.clone(),
+                        );
+                        add_path(list, p);
+                    }
+                    for (r, pp) in &pps {
+                        let ip = Path {
+                            disabled: pp.disabled,
+                            est: pp.est,
+                            shape: Rc::new(Shape::Param(*r, pp.clone())),
+                            pathkeys: Vec::new(),
+                        };
+                        // create_nestloop_path: the clauses the scan
+                        // enforces leave the join
+                        let rest: Vec<usize> = (s.quals.iter().copied())
+                            .filter(|c| {
+                                !pp.clauses.contains(c)
+                                    && !self.ec.of.get(c).is_some_and(|k| pp.ecs.contains(k))
+                            })
+                            .collect();
+                        let s2 = JoinSides { quals: &rest, ..*s };
+                        let qc = self.est.qual_cost(
+                            self.exprs(&rest).into_iter().chain(self.exprs(s.filter)),
+                        );
+                        let e =
+                            cp.nestloop_ex(o.est, ip.est, self.rescan(&ip), s.rows, qc, s.factors);
+                        let p = self.join_path(
+                            &s2,
+                            Method::NestParam { rows: s.rows },
+                            o,
+                            &ip,
+                            Vec::new(),
+                            e,
+                            !self.en.nestloop as u32,
                             pathkeys.clone(),
                         );
                         add_path(list, p);
@@ -2226,8 +2459,27 @@ impl Planner<'_, '_> {
             .iter()
             .map(|t| cost::expr_width(cat, &t.expr))
             .sum();
-        let (best, sorted) = {
+        let param_scans = std::mem::take(&mut self.param_scans);
+        let empty = BTreeSet::new();
+        let (best, sorted, nparams) = {
             let g = &*self.g;
+            let scanrels = (param_scans.iter())
+                .filter(|(r, _)| !self.virt.contains_key(r))
+                .map(|(&rti, (relid, cols, quals))| {
+                    let sr = ScanRel {
+                        rti,
+                        relid: *relid,
+                        cols: cols.clone(),
+                        quals: quals.clone(),
+                        reltarget: self.upper_needed.get(&rti).unwrap_or(&empty),
+                        total_table_pages: self.total_table_pages,
+                        is_target: rti == q.result_relation,
+                        security: &q.rte(rti).security_quals,
+                        qual_level: super::qual_level(&q.rtable),
+                    };
+                    (rti, sr)
+                })
+                .collect();
             let mut est = Estimator::new(cat, env.cluster, env.cp);
             est.ctes = (g.ctes.iter().enumerate())
                 .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
@@ -2246,6 +2498,11 @@ impl Planner<'_, '_> {
                 joinclauses,
                 query: Vec::new(),
                 en: env.enable,
+                env,
+                scanrels,
+                ppaths: RefCell::default(),
+                pvars: RefCell::default(),
+                next_param: Cell::new(g.nparams),
             };
             solver.query = (order.iter())
                 .map(|pk| {
@@ -2260,8 +2517,10 @@ impl Planner<'_, '_> {
                 .collect::<Option<_>>()
                 .unwrap_or_default();
             let paths = solver.solve(&top)?;
-            solver.ordered(&paths, width)
+            let (best, sorted) = solver.ordered(&paths, width);
+            (best, sorted, solver.next_param.get())
         };
+        self.g.nparams = nparams;
         self.presorted = sorted;
         let b = Builder {
             cat,
@@ -2453,7 +2712,7 @@ impl EcInfo {
 /// The relations a plan shape reads.
 fn shape_rels(s: &Shape) -> BTreeSet<usize> {
     match s {
-        Shape::Rel(r, _) => BTreeSet::from([*r]),
+        Shape::Rel(r, _) | Shape::Param(r, _) => BTreeSet::from([*r]),
         Shape::Dummy(c, _) | Shape::Unique { child: c, .. } => shape_rels(c),
         Shape::Join { outer, inner, .. } => &shape_rels(outer) | &shape_rels(inner),
     }
@@ -2556,6 +2815,7 @@ impl Builder<'_> {
     fn build(&self, s: &Shape) -> Plan {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
+            Shape::Param(_, pp) => pp.plan.clone(),
             Shape::Dummy(inner, relids) => dummy(&self.build(inner), relids.clone()),
             Shape::Unique {
                 child,
@@ -2691,7 +2951,7 @@ impl Builder<'_> {
                             qual,
                         }
                     }
-                    Method::Nest | Method::NestMat => Plan::NestLoop {
+                    Method::Nest | Method::NestMat | Method::NestParam { .. } => Plan::NestLoop {
                         jointype: *jointype,
                         outer: Box::new(outer),
                         inner: Box::new(if *method == Method::NestMat {
@@ -2704,7 +2964,14 @@ impl Builder<'_> {
                         }),
                         joinqual,
                         qual,
-                        params: Vec::new(),
+                        params: match &**si {
+                            Shape::Param(_, pp) => pp.params.clone(),
+                            _ => Vec::new(),
+                        },
+                        rows: match method {
+                            Method::NestParam { rows } => Some(*rows),
+                            _ => None,
+                        },
                     },
                 }
             }

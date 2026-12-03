@@ -1104,6 +1104,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         total_table_pages: 0.0,
         join_wants: HashMap::new(),
         scan_paths: HashMap::new(),
+        param_scans: HashMap::new(),
         virt: HashMap::new(),
     };
     let cat = p.cat;
@@ -1241,6 +1242,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     joinqual: Vec::new(),
                     qual: Vec::new(),
                     params,
+                    rows: None,
                 },
             });
         }
@@ -1589,6 +1591,9 @@ struct Planner<'a, 'g> {
     join_wants: HashMap<usize, indxpath::Want>,
     /// The scan paths of such a relation (`indxpath::scan_paths`).
     scan_paths: HashMap<usize, indxpath::ScanPaths>,
+    /// Such a relation's table, scan columns and restriction clauses, for
+    /// its parameterized scans.
+    param_scans: HashMap<usize, (Oid, Vec<i16>, Vec<Expr>)>,
     /// Per relation: its output columns and the VIRTUAL ones among them
     /// that its scan computes ([`Planner::virtual_scan`]).
     virt: HashMap<usize, VirtScan>,
@@ -3072,6 +3077,7 @@ impl Planner<'_, '_> {
                     joinqual,
                     qual: Vec::new(),
                     params,
+                    rows: None,
                 };
                 if empty {
                     let mut relids = BTreeSet::new();
@@ -3252,6 +3258,8 @@ impl Planner<'_, '_> {
                             {
                                 let paths = indxpath::scan_paths(self.cat, env, jw, &sr)?;
                                 let plan = paths[0].0.clone();
+                                self.param_scans
+                                    .insert(rti, (sr.relid, sr.cols.clone(), sr.quals.clone()));
                                 self.scan_paths.insert(rti, paths);
                                 plan
                             } else {
