@@ -252,6 +252,13 @@ fn get_fragment(cx: &FnCx, id: Oid, offset: i64, nbytes: i32) -> Result<Vec<u8>>
     } else {
         0
     };
+    // MaxAllocSize - VARHDRSZ
+    if len > 0x3fff_ffff - 4 {
+        return Err(error!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "large object read request is too large"
+        ));
+    }
     check_seek(offset)?;
     cx.io
         .cat

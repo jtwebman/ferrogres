@@ -627,9 +627,14 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     send_ready = true;
                     sess.simple_query(out, &mut c.r, &q)
                 }
-                F::FunctionCall { .. } => {
+                F::FunctionCall {
+                    oid,
+                    arg_formats,
+                    args,
+                    result_format,
+                } => {
                     send_ready = true;
-                    sess.function_call()
+                    sess.function_call(out, &mut c.r, oid, &arg_formats, &args, result_format)
                 }
                 F::Parse {
                     name,
