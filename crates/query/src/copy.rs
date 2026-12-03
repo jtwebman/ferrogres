@@ -2764,7 +2764,7 @@ fn bin_support(cat: &catalog::CatalogSnapshot, typ: storage::Oid, out: bool) -> 
 }
 
 /// `typsend` of a value.
-fn bin_send(cx: &IoCx, typ: storage::Oid, d: &types::Datum) -> Result<Vec<u8>> {
+pub(crate) fn bin_send(cx: &IoCx, typ: storage::Oid, d: &types::Datum) -> Result<Vec<u8>> {
     if let Some(io) = cx.cat.type_io(typ) {
         return Ok((io.send)(d));
     }
