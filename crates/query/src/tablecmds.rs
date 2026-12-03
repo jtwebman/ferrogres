@@ -406,6 +406,12 @@ enum Work<'a> {
     ReAddStatistics(crate::statscmds::Rebuild),
     /// ALTER TYPE makes an index or constraint again.
     ReAdd(rebuild::ReAdd),
+    /// ADD PRIMARY KEY's column `col`: queue its NOT NULL constraint if it
+    /// has none by now (`ATPrepAddPrimaryKey`; `inh`: not ONLY).
+    PkNotNull {
+        col: String,
+        inh: bool,
+    },
     /// ALTER TYPE re-adds a column's NOT NULL constraint by name.
     ReAddNotNull {
         attnum: i16,
@@ -712,6 +718,7 @@ fn alter_table_rec(
     const ADD_COL: usize = 2;
     const OLD_INDEX: usize = 4;
     const OLD_CONSTR: usize = 5;
+    const PK_NOT_NULL: usize = 6;
     const COL_ATTRS: usize = 7;
     const ADD_INDEX: usize = 8;
     const ADD_CONSTR: usize = 9;
@@ -983,7 +990,10 @@ fn alter_table_rec(
                     ConstrType::Check => (ADD_CONSTR, Work::AddCheck((**c).clone())),
                     ConstrType::Unique | ConstrType::Primary => {
                         let primary = c.contype == ConstrType::Primary;
-                        let rv = crate::constraints::rangevar_of(cat, relid);
+                        let rv = ast::RangeVar {
+                            inh: stmt.relation.inh,
+                            ..crate::constraints::rangevar_of(cat, relid)
+                        };
                         if rel.relkind == b'p'
                             && let Some(e) =
                                 crate::indexcmds::unique_foreign_partition_error(cat, relid, true)
@@ -1010,18 +1020,14 @@ fn alter_table_rec(
                         } else {
                             let inh = stmt.relation.inh;
                             let stmt = crate::constraints::index_stmt(cx, c, &rv, None)?;
+                            // ATPrepAddPrimaryKey runs after the drops and
+                            // explicit constraints (before COL_ATTRS)
                             if primary {
                                 for col in &c.keys {
-                                    if pk_needs_not_null(cat, relid, col, inh)? {
-                                        passes[COL_ATTRS].push(Work::AddNotNull {
-                                            col: col.clone(),
-                                            name: None,
-                                            propagate: true,
-                                            set: false,
-                                            pk: true,
-                                            not_valid: false,
-                                        });
-                                    }
+                                    passes[PK_NOT_NULL].push(Work::PkNotNull {
+                                        col: col.clone(),
+                                        inh,
+                                    });
                                 }
                             }
                             (ADD_INDEX, Work::AddIndex(stmt))
@@ -1033,7 +1039,10 @@ fn alter_table_rec(
                         Work::AddIndex(crate::constraints::index_stmt(
                             cx,
                             c,
-                            &crate::constraints::rangevar_of(cat, relid),
+                            &ast::RangeVar {
+                                inh: stmt.relation.inh,
+                                ..crate::constraints::rangevar_of(cat, relid)
+                            },
                             None,
                         )?),
                     ),
@@ -1802,7 +1811,10 @@ fn exec_cmd<'a>(
                 let mut tc = crate::constraints::TableConstraints::default();
                 let folded = crate::constraints::constraint_attrs(cx, &def.constraints)?;
                 crate::constraints::collect_column(cx, &def.colname, &folded, &mut tc)?;
-                let rv = crate::constraints::rangevar_of(&tab.cur, relid);
+                let rv = ast::RangeVar {
+                    inh: tab.recurse,
+                    ..crate::constraints::rangevar_of(&tab.cur, relid)
+                };
                 for c in tc.checks {
                     passes[9].push(Work::AddCheck(c));
                 }
@@ -1990,6 +2002,18 @@ fn exec_cmd<'a>(
             }
         }
         Work::ReAdd(r) => rebuild::exec(cx, ctx, tab, r, notices)?,
+        Work::PkNotNull { col, inh } => {
+            if pk_needs_not_null(&tab.cur, relid, &col, inh)? {
+                passes[7].push(Work::AddNotNull {
+                    col,
+                    name: None,
+                    propagate: true,
+                    set: false,
+                    pk: true,
+                    not_valid: false,
+                });
+            }
+        }
         Work::ReAddNotNull { attnum, name } => {
             tab.cur = tab.cur.add_not_null(x, relid, attnum, &name)?;
         }

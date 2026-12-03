@@ -11,7 +11,7 @@ insert into pk1c values (null);
 insert into nn5c values (null);
 create extension if not exists amcheck;
 select count(*) as checked from pg_index
-  where indrelid::regclass::text ~ '^(pk|ex[0-9])' and bt_index_check(indexrelid, true)::text = '';
+  where indrelid::regclass::text ~ '^(pk[0-9]|ex[0-9])' and bt_index_check(indexrelid, true)::text = '';
 \d+ ex1
 \d+ pk1c
 \d+ nn5c

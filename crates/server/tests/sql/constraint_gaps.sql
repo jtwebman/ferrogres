@@ -204,3 +204,15 @@ alter table exd5 add exclude using gist (c1 with &&, (c2::circle) with &&);
 create table exd6 (a int, b text);
 create unique index exd6_x on exd6 (a, lower(b), (a + 1));
 insert into exd6 values (1, 'A'), (1, 'a');
+-- ADD PRIMARY KEY queues its NOT NULL after the same command's drops
+create table pkr1 (id int not null);
+alter table pkr1 alter column id drop not null, add primary key (id);
+create table pkr2 (id int constraint pkr2_nn not null);
+alter table pkr2 drop constraint pkr2_nn, add primary key (id);
+create table pkr3 (id int not null);
+alter table pkr3 alter column id drop not null, add primary key (id), add constraint pkr3_nn not null id;
+create table pkr4 (id int not null) partition by range (id);
+create table pkr4_1 partition of pkr4 for values from (0) to (10);
+alter table pkr4 alter column id drop not null, add primary key (id);
+select conrelid::regclass::text as rel, conname, contype, coninhcount, conislocal
+  from pg_constraint where conrelid::regclass::text like 'pkr%' order by 1, 2;

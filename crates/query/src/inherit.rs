@@ -704,10 +704,18 @@ pub(crate) fn merge_into_existing(cat: &CatalogSnapshot, child: Oid, parent: Oid
                 "child table is missing constraint \"%s\"", &pc.conname
             ));
         };
-        if !same_expr(
-            pc.conbin.as_deref().unwrap_or_default(),
-            cc.conbin.as_deref().unwrap_or_default(),
-        )? {
+        // constraints_equivalent compares the decompiled expressions: the
+        // child's columns may be in another order
+        let mut pe = string_to_node(pc.conbin.as_deref().unwrap_or_default())?;
+        let map: Vec<i16> = (cat.columns(parent).iter())
+            .map(|a| {
+                (cat.attribute_by_name(child, &a.attname))
+                    .filter(|_| !a.attisdropped)
+                    .map_or(0, |c| c.attnum)
+            })
+            .collect();
+        map_attnos(&mut pe, &map);
+        if pe != string_to_node(cc.conbin.as_deref().unwrap_or_default())? {
             return Err(error!(
                 sqlstate::DATATYPE_MISMATCH,
                 "child table \"%s\" has different definition for check constraint \"%s\"",
