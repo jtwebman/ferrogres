@@ -682,6 +682,14 @@ impl Ece<'_, '_> {
                 Expr::FieldSelect(f)
             }
             Expr::WindowFunc(mut w) => {
+                // clauses.c: defaults and named arguments, like a FuncExpr's
+                let nargs = self
+                    .cat()
+                    .proc(w.winfnoid)
+                    .map_or(0, |p| p.pronargs as usize);
+                if w.args.len() < nargs || w.args.iter().any(|a| matches!(a, Expr::NamedArg(_))) {
+                    w.args = crate::exec::expr::expand_args(self.cat(), w.winfnoid, &w.args)?;
+                }
                 w.args = self.fold_all(std::mem::take(&mut w.args))?;
                 if let Some(f) = &mut w.aggfilter {
                     self.fold_mut(f)?;

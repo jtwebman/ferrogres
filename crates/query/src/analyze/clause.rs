@@ -1373,12 +1373,8 @@ impl ParseState<'_> {
                 .collect());
         }
         if self.cx.is_complex(rettype) {
-            // Only SQL functions can produce rows of a named type yet.
-            let sql = matches!(e, Expr::Func(f)
-                if cat.proc(f.funcid).is_some_and(|p| p.prolang == catalog::SQL_LANGUAGE_ID
-                    || matches!(crate::exec::funcs::native(&p.prosrc), Some(crate::exec::funcs::Native::Set(_)))));
             let relid = cat.typ(rettype).map_or(0, |t| t.typrelid);
-            if !sql || cat.columns(relid).iter().any(|a| a.attisdropped) {
+            if cat.columns(relid).iter().any(|a| a.attisdropped) {
                 return Err(self.pos(
                     not_supported("functions returning composite types in FROM"),
                     e.location(),

@@ -544,7 +544,8 @@ impl<'a> Input {
 /// call, or an expression giving one value.
 enum FromCall {
     Set(expr::SetCall),
-    Value(ExprState),
+    /// The expected columns of a composite result.
+    Value(ExprState, Option<Vec<Oid>>),
     /// A registered transition table, by name.
     Enr(String),
 }
@@ -916,7 +917,23 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                         c.coldefs = f.coldefs.clone();
                         FromCall::Set(c)
                     }
-                    e => FromCall::Value(compile(cat, e, &l)?),
+                    e => {
+                        // a composite result is its columns (execSRF.c)
+                        let t = cat.base_type(e.typ());
+                        let expected = if !f.coldefs.is_empty() {
+                            Some(f.coldefs.iter().map(|c| c.1).collect())
+                        } else if cat.typ(t).is_some_and(|t| t.typrelid != 0) {
+                            Some(
+                                record::named_desc(cat, t)?
+                                    .iter()
+                                    .map(|a| a.typid)
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                        FromCall::Value(compile(cat, e, &l)?, expected)
+                    }
                 };
                 calls.push((call, f.colcount));
             }
@@ -1260,8 +1277,13 @@ impl<'a> Node {
                     for (c, _) in &f.calls {
                         let it: funcs::Rows = match c {
                             FromCall::Set(s) => s.start(&input, cx)?,
-                            FromCall::Value(e) => {
-                                Box::new(std::iter::once(Ok(vec![e.eval(&input, cx, None)?])))
+                            FromCall::Value(e, expected) => {
+                                let v = e.eval(&input, cx, None)?;
+                                let r = match expected {
+                                    Some(x) => record::split_result(&cx.io, v, Some(x))?,
+                                    None => vec![v],
+                                };
+                                Box::new(std::iter::once(Ok(r)))
                             }
                             FromCall::Enr(name) => {
                                 let rows = (cx.io.env)

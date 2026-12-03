@@ -236,6 +236,55 @@ fn deform_builtin(d: &Datum) -> Result<Record> {
     deform_with(d, &|_, ids| ids.iter().map(|&t| builtin_attr(t)).collect())
 }
 
+/// execSRF.c `tupledesc_match`: the columns `got` of a row a FROM function
+/// returned against the `expected` column types (0: dropped).
+pub fn tupledesc_match(io: &IoCx, expected: &[Oid], got: &[Attr]) -> Result<()> {
+    let mismatch = || {
+        error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "function return row and query-specified return row do not match"
+        )
+    };
+    let (n, want) = (got.len() as i32, expected.len() as i32);
+    if n != want {
+        let id = if n == 1 {
+            "Returned row contains %d attribute, but query expects %d."
+        } else {
+            "Returned row contains %d attributes, but query expects %d."
+        };
+        return Err(mismatch().detail(id, errors::args![n, want]));
+    }
+    for (i, (&d, s)) in expected.iter().zip(got).enumerate() {
+        if d == 0 || io.cat.is_binary_coercible(s.typid, d) {
+            continue;
+        }
+        let name = |t| crate::analyze::format_type_be(io.cat, io.sp, t);
+        return Err(mismatch().detail(
+            "Returned type %s at ordinal position %d, but query expects %s.",
+            errors::args![name(s.typid), (i + 1) as i32, name(d)],
+        ));
+    }
+    Ok(())
+}
+
+/// `ExecMakeTableFunctionResult` storing a composite result of a FROM
+/// function: its columns (all NULL for a NULL result), checked against
+/// `expected` when known.
+pub fn split_result(
+    io: &IoCx,
+    v: Option<Datum>,
+    expected: Option<&[Oid]>,
+) -> Result<Vec<Option<Datum>>> {
+    let Some(d) = v else {
+        return Ok(vec![None; expected.map_or(0, <[Oid]>::len)]);
+    };
+    let r = deform(io.cat, &d)?;
+    if let Some(e) = expected {
+        tupledesc_match(io, e, &r.desc)?;
+    }
+    Ok(r.vals)
+}
+
 /// `record_out`.
 pub fn record_out(io: &IoCx, d: &Datum) -> Result<String> {
     let r = deform(io.cat, d)?;

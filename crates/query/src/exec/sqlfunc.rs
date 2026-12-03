@@ -592,35 +592,13 @@ impl SqlFnCall {
             .and_then(|r| r.into_iter().next().flatten()))
     }
 
-    /// A set-returning (or row-returning) call: all its rows.
-    pub fn rows(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<Vec<Row>> {
+    /// A set-returning (or row-returning) call: all its rows, and whether
+    /// they are whole rows (else one value each).
+    pub fn rows(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<(Vec<Row>, bool)> {
         let Some(vals) = self.arg_values(row, cx, None)? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         };
-        let (rows, tuple) = self.run(vals, cx, true)?;
-        // A RECORD function without declared columns returns each row as
-        // one record value: its fields are the row.
-        let cat = cx.io.cat;
-        let undeclared = self.rettype == RECORD
-            && !tuple
-            && cat
-                .proc(self.funcid)
-                .is_some_and(|p| result_columns(cat, p, RECORD).is_none())
-            && cat
-                .proc(self.funcid)
-                .is_some_and(|p| p.prolang != catalog::SQL_LANGUAGE_ID);
-        if !undeclared {
-            return Ok(rows);
-        }
-        rows.into_iter()
-            .map(|r| match r.into_iter().next().flatten() {
-                Some(d) => Ok(super::record::deform(cat, &d)?
-                    .vals
-                    .into_iter()
-                    .collect::<Row>()),
-                None => Ok(Vec::new()),
-            })
-            .collect()
+        self.run(vals, cx, true)
     }
 
     /// `fmgr_sql`: run every statement; the final one's projected rows
