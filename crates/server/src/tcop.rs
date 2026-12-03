@@ -1186,8 +1186,8 @@ impl Session {
                 }
                 Ok(Done::tag("LOAD"))
             }
-            s if query::utility::handles_utility(s) => self.run_utility(sql, s),
             s if crate::dbcommands::handles(s) => Ok(Done::tag(self.database_stmt(sql, s)?)),
+            s if query::utility::handles_utility(s) => self.run_utility(sql, s),
             _ => Err(not_implemented()),
         }
     }

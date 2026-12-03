@@ -93,7 +93,7 @@ fn def_bool(d: &DefElem) -> Result<bool> {
 }
 
 /// `defGetString`.
-fn def_string(d: &DefElem) -> Result<String> {
+pub(crate) fn def_string(d: &DefElem) -> Result<String> {
     Ok(match &d.arg {
         Some(Node::String(s)) | Some(Node::Float(s)) => s.clone(),
         Some(Node::Integer(i)) => i.to_string(),
@@ -568,7 +568,7 @@ fn count(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, vacuum: bool) -> Res
 // --- CREATE TABLESPACE, DROP TABLESPACE ---
 
 /// `tablespace_reloptions`' names.
-const TABLESPACE_OPTIONS: [&str; 4] = [
+pub(crate) const TABLESPACE_OPTIONS: [&str; 4] = [
     "random_page_cost",
     "seq_page_cost",
     "effective_io_concurrency",

@@ -90,6 +90,104 @@ impl CatalogSnapshot {
         Ok(spcoid)
     }
 
+    /// ALTER TABLESPACE ... RENAME TO (`RenameTableSpace`, after the
+    /// caller's checks).
+    pub fn rename_tablespace(&self, x: &Transaction, spc: &PgTablespace, new: &str) -> Result<()> {
+        if self.tablespace_by_name(x, new)?.is_some() {
+            return Err(error!(
+                sqlstate::DUPLICATE_OBJECT,
+                "tablespace \"%s\" already exists", new
+            ));
+        }
+        self.update_cols(x, PG_TABLESPACE, &[("oid", spc.oid as i64)], &[("spcname", name(new))])?;
+        x.command_counter_increment()
+    }
+
+    /// ALTER TABLESPACE ... OWNER TO, after the caller's checks: the owner,
+    /// the ACL (`aclnewowner`) and the dependencies on both.
+    pub fn change_tablespace_owner(
+        &self,
+        x: &Transaction,
+        spc: &PgTablespace,
+        new_owner: Oid,
+    ) -> Result<()> {
+        let row = self
+            .scan_raw(x, PG_TABLESPACE, 4)?
+            .into_iter()
+            .find(|v| v[0].as_ref().map(|d| d.as_oid()) == Some(spc.oid))
+            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "cache lookup failed for tablespace %u", spc.oid))?;
+        let old_acl = row[3].as_ref().and_then(crate::acl_from_datum);
+        let new_acl = old_acl
+            .as_ref()
+            .map(|a| CatalogSnapshot::aclnewowner(a, spc.spcowner, new_owner));
+        let mut sets = vec![("spcowner", oid(new_owner))];
+        if let Some(a) = &new_acl {
+            sets.push(("spcacl", Some(crate::acl_to_datum(a))));
+        }
+        self.update_cols(x, PG_TABLESPACE, &[("oid", spc.oid as i64)], &sets)?;
+        self.delete_where(x, PG_SHDEPEND, 7, |v| {
+            let o = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+            o(0) == 0
+                && o(1) == PG_TABLESPACE
+                && o(2) == spc.oid
+                && v[6].as_ref().map(|d| d.as_char()) == Some(b'o')
+        })?;
+        if new_owner != BOOTSTRAP_SUPERUSERID {
+            Writer { snap: self, x }.insert(
+                PG_SHDEPEND,
+                vec![
+                    ("dbid", oid(0)),
+                    ("classid", oid(PG_TABLESPACE)),
+                    ("objid", oid(spc.oid)),
+                    ("objsubid", int4(0)),
+                    ("refclassid", oid(PG_AUTHID)),
+                    ("refobjid", oid(new_owner)),
+                    ("deptype", ch(b'o')),
+                ],
+            )?;
+        }
+        if let (Some(old), Some(new)) = (&old_acl, &new_acl) {
+            let strip = |a: &[crate::AclItem], who: Oid| -> Vec<Oid> {
+                let mut m = CatalogSnapshot::aclmembers(a);
+                m.retain(|&r| r != who);
+                m
+            };
+            self.update_acl_dependencies(
+                x,
+                PG_TABLESPACE,
+                spc.oid,
+                0,
+                0,
+                &strip(old, spc.spcowner),
+                &strip(new, new_owner),
+            )?;
+        }
+        x.command_counter_increment()
+    }
+
+    /// The `spcoptions` of a tablespace (`name=value` items).
+    pub fn tablespace_options(&self, x: &Transaction, spc: Oid) -> Result<Vec<String>> {
+        use crate::rows::FromDatum;
+        Ok(self
+            .scan_raw(x, PG_TABLESPACE, 5)?
+            .into_iter()
+            .find(|v| v[0].as_ref().map(|d| d.as_oid()) == Some(spc))
+            .and_then(|v| <Vec<String>>::from_datum(v[4].as_ref()))
+            .unwrap_or_default())
+    }
+
+    /// Replace a tablespace's `spcoptions` (ALTER TABLESPACE SET/RESET,
+    /// after the caller's checks); no items store NULL.
+    pub fn set_tablespace_options(&self, x: &Transaction, spc: Oid, items: &[String]) -> Result<()> {
+        self.update_cols(
+            x,
+            PG_TABLESPACE,
+            &[("oid", spc as i64)],
+            &[("spcoptions", crate::ddl::text_array(items))],
+        )?;
+        x.command_counter_increment()
+    }
+
     /// DROP TABLESPACE after the caller's existence and owner checks.
     pub fn drop_tablespace(&self, x: &Transaction, spc: &PgTablespace) -> Result<()> {
         self.delete_where(x, PG_TABLESPACE, 1, |v| {

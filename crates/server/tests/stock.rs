@@ -4526,6 +4526,17 @@ fn largeobjects() {
     difftest_file("largeobjects.sql", include_str!("sql/largeobjects.sql"), 100);
 }
 
+/// `sql/alter_database.sql` (P1-134: ALTER DATABASE options / RENAME /
+/// OWNER TO, ALTER TABLESPACE) through `difftest`, both protocols.
+#[test]
+fn alter_database() {
+    difftest_file(
+        "alter_database.sql",
+        include_str!("sql/alter_database.sql"),
+        70,
+    );
+}
+
 /// `sql/stack_depth.sql` (P1-131: deep recursion in SQL and PL/pgSQL
 /// functions, triggers and nested expressions errors with
 /// `check_stack_depth`'s error and the server keeps serving; composite
