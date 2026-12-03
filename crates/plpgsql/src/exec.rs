@@ -2524,7 +2524,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         options: i32,
     ) -> Result<String> {
         let func = self.func;
-        let xact = self.spi.xact as *const _ as usize;
+        let xact = self.spi.xact.serial() as usize;
         with_state(self.spi.session(), |st| {
             if st.portal_xact != xact {
                 st.portals.clear();

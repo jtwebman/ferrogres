@@ -92,17 +92,41 @@ impl FailingRow for PgError {
         {
             return Ok(self);
         }
-        Ok(self.detail(
-            "Failing row contains %s.",
-            errors::args![row_description(cx, attrs, row)?],
-        ))
+        match row_description(cx, attrs, row)? {
+            Some(d) => Ok(self.detail("Failing row contains %s.", errors::args![d])),
+            None => Ok(self),
+        }
     }
 }
 
-/// `ExecBuildSlotValueDescription`: `(v1, v2, ...)`.
-fn row_description(cx: &ExecCx, attrs: &[PgAttribute], row: &Row) -> Result<String> {
+/// `ExecBuildSlotValueDescription`: `(v1, v2, ...)`, or `(c1, c2) = (...)`
+/// when the user may see only some columns (those with SELECT or being
+/// written); None when none.
+fn row_description(cx: &ExecCx, attrs: &[PgAttribute], row: &Row) -> Result<Option<String>> {
+    use catalog::{ACL_SELECT, MaskHow};
     let mut vals = Vec::new();
+    let mut cols = Vec::new();
+    let cat = cx.io.cat;
+    let who = cx
+        .io
+        .env
+        .filter(|e| !e.superuser)
+        .zip(attrs.first())
+        .map(|(e, a)| (e.role, a.attrelid));
+    let table_perm = who
+        .is_none_or(|(role, rel)| cat.pg_class_aclmask(rel, role, ACL_SELECT, MaskHow::Any) != 0);
+    let modified = cx.modified_cols.borrow();
     for (a, v) in attrs.iter().zip(row).filter(|(a, _)| !a.attisdropped) {
+        if !table_perm {
+            let (role, rel) = who.unwrap();
+            if modified.contains(&a.attnum)
+                || cat.pg_attribute_aclcheck(rel, a.attnum, role, ACL_SELECT)
+            {
+                cols.push(a.attname.clone());
+            } else {
+                continue;
+            }
+        }
         let s = match v {
             _ if a.attgenerated == b'v' => "virtual".to_string(),
             None => "null".to_string(),
@@ -110,7 +134,15 @@ fn row_description(cx: &ExecCx, attrs: &[PgAttribute], row: &Row) -> Result<Stri
         };
         vals.push(clip(s, 64));
     }
-    Ok(format!("({})", vals.join(", ")))
+    if !table_perm && cols.is_empty() {
+        return Ok(None);
+    }
+    let body = format!("({})", vals.join(", "));
+    Ok(Some(if table_perm {
+        body
+    } else {
+        format!("({}) = {body}", cols.join(", "))
+    }))
 }
 
 /// `ExecRelCheck`'s constraints: the table's enforced CHECK constraints,
@@ -1091,6 +1123,16 @@ pub(crate) fn run_into(
 }
 
 fn run_rows(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u64, Vec<Row>)> {
+    let Plan::ModifyTable { attnums, .. } = plan else {
+        unreachable!("not a ModifyTable")
+    };
+    let saved = cx.modified_cols.replace(attnums.clone());
+    let r = run_rows_inner(cx, plan, after);
+    cx.modified_cols.replace(saved);
+    r
+}
+
+fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u64, Vec<Row>)> {
     let Plan::ModifyTable {
         operation,
         relid,

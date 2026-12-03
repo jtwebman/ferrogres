@@ -1032,6 +1032,7 @@ fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         worktables: Default::default(),
         instr: None,
         cte_after: Default::default(),
+        modified_cols: Default::default(),
     })
 }
 

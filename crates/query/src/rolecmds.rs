@@ -1532,6 +1532,17 @@ impl St<'_, '_> {
                 if d.6 != b'o' {
                     continue;
                 }
+                // shdepReassignOwned_Owner: AlterDatabaseOwner
+                if d.1 == catalog::PG_DATABASE_RELID {
+                    let name = self.cat().database(d.2).map(|x| x.datname.clone());
+                    if let Some(name) = name {
+                        let (me, su) = (self.me(), self.superuser());
+                        self.cat()
+                            .change_database_owner(self.ctx.xact, &name, newrole, me, su)?;
+                        self.cci()?;
+                    }
+                    continue;
+                }
                 let snap = match d.1 {
                     1259 => match self.cat().rel(d.2).map(|c| c.relkind) {
                         Some(b'i' | b'I' | b't') | None => continue,

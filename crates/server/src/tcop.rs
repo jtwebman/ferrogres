@@ -99,6 +99,8 @@ impl ClientIo for Capture {
 struct CopyFe<'a> {
     out: &'a mut Vec<u8>,
     io: &'a mut dyn ClientIo,
+    /// `client_min_messages`.
+    min: Severity,
 }
 
 impl CopyFe<'_> {
@@ -113,6 +115,11 @@ impl CopyFe<'_> {
 }
 
 impl query::copy::Frontend for CopyFe<'_> {
+    fn notice(&mut self, e: &PgError) {
+        if e.severity >= self.min || e.severity == Severity::Info {
+            B::from_error(e).encode(self.out);
+        }
+    }
     fn copy_in_start(&mut self, binary: bool, natts: usize) -> Result<(), PgError> {
         B::CopyInResponse(wire::CopyResponse {
             format: binary as i8,
@@ -1109,7 +1116,12 @@ impl Session {
     ) -> Result<Done, PgError> {
         self.send_notices(out);
         let r = {
-            let mut fe = CopyFe { out: &mut *out, io };
+            let min = self.min_messages();
+            let mut fe = CopyFe {
+                out: &mut *out,
+                io,
+                min,
+            };
             self.with_query_ctx(|ctx| query::copy::run(sql, c, ctx, &mut fe))?
         };
         self.notices.extend(r.notices);

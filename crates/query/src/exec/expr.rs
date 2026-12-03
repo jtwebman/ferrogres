@@ -516,6 +516,16 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
         Some(f) => f,
         None => match super::funcs::native(&p.prosrc) {
             Some(n) if p.prolang == catalog::INTERNAL_LANGUAGE_ID => Impl::Native(n),
+            // typinput / typoutput of a built-in type, called by name
+            _ if p.prosrc.ends_with("in")
+                && p.proargtypes.first() == Some(&2275)
+                && p.prorettype != 2275 =>
+            {
+                Impl::Native(Native::Scalar(super::funcs::io_in))
+            }
+            _ if p.prosrc.ends_with("out") && p.prorettype == 2275 && p.proargtypes.len() == 1 => {
+                Impl::Native(Native::Scalar(super::funcs::io_out))
+            }
             _ => {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -817,6 +827,7 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
         worktables: Default::default(),
         instr: None,
         cte_after: Default::default(),
+        modified_cols: Default::default(),
     };
     st.eval(&[], &ecx, None).map(drop)
 }
@@ -842,7 +853,11 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 ));
             }
             let (imp, strict) = implementation(cat, f.funcid)?;
-            let (args, argtypes) = call_args(cat, f, layout)?;
+            let (args, mut argtypes) = call_args(cat, f, layout)?;
+            let mut rettype = f.funcresulttype;
+            if matches!(imp, Impl::Native(Native::Scalar(_))) {
+                super::funcs::io_retarget(cat, f.funcid, &mut argtypes, &mut rettype);
+            }
             match imp {
                 Impl::Sql => ExprState::SqlFunc(Box::new(super::sqlfunc::SqlFnCall::new(
                     f.funcid,
@@ -875,7 +890,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     strict,
                     args,
                     argtypes,
-                    rettype: f.funcresulttype,
+                    rettype,
                     variadic: f.funcvariadic,
                     collation: f.inputcollid,
                 })),

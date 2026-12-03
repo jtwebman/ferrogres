@@ -267,6 +267,7 @@ fn create_and_drop_like_stock() {
         options: Vec::new(),
         tablespace: 0,
         parents: Vec::new(),
+        reserved_constraint_names: Vec::new(),
         inherited_not_nulls: Vec::new(),
         kind: b'r',
     };

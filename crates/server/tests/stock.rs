@@ -6710,6 +6710,33 @@ fn near_pass_60() {
     assert!(sum.statements >= 80, "{sum:?}");
 }
 
+/// `sql/near_pass_91.sql` (P1-145: type I/O functions by name, oidvector
+/// operators, user types with built-in I/O, publication object addresses,
+/// REASSIGN OWNED of databases, extended range/record hashes, currtid2,
+/// COPY (DML) with rules, ...) through `difftest`: zero differences.
+#[test]
+fn near_pass_91() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/near_pass_91.sql"));
+    let (stock, ours) = both(&bin);
+    for extended in [false, true] {
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let mut out = Vec::new();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let sum = difftest::compare(&mut a, &mut b, &script, "near_pass_91.sql", &opts, &mut out)
+            .unwrap();
+        assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+        assert!(sum.statements >= 80, "{sum:?}");
+    }
+}
+
 /// `sql/analyze_stats.sql` (P2-9: ANALYZE's pg_statistic rows through
 /// pg_stats, column lists, SET STATISTICS, n_distinct, and the planner's
 /// estimates from the statistics).

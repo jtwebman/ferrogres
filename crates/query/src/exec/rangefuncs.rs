@@ -233,7 +233,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "range_after", "range_adjacent", "range_overlaps", "range_overleft", "range_overright",
         "range_minus", "range_union", "range_merge", "range_intersect",
         "range_intersect_agg_transfn", "range_cmp", "range_lt", "range_le", "range_ge",
-        "range_gt", "hash_range", "range_constructor2", "range_constructor3",
+        "range_gt", "hash_range", "hash_range_extended", "hash_multirange_extended",
+        "range_constructor2", "range_constructor3",
         "range_merge_from_multirange",
         "multirange_lower", "multirange_upper", "multirange_empty", "multirange_lower_inc",
         "multirange_upper_inc", "multirange_lower_inf", "multirange_upper_inf",
@@ -406,6 +407,25 @@ fn call(cx: &FnCx, a: &[Option<Datum>], name: &str) -> Result<Option<Datum>> {
         "hash_range" => {
             hash_check(cx, &rc)?;
             int(rg::hash_range(&i, &r(&a[0], &i)?)? as i32)
+        }
+        "hash_range_extended" | "hash_multirange_extended" => {
+            let seed = a[1].as_ref().unwrap().as_i64();
+            let sub = cx.io.cat.type_hash_extended(rc.elem.typ).map_err(|_| {
+                error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not identify a hash function for type %s",
+                    crate::analyze::format_type_be(cx.io.cat, cx.io.sp, rc.elem.typ)
+                )
+            })?;
+            let h = |v: &Datum| -> Result<u64> {
+                Ok(sub.call(&[v.clone(), Datum::from_i64(seed)])?.as_i64() as u64)
+            };
+            let x = if name == "hash_range_extended" {
+                rg::hash_range_extended(&r(&a[0], &i)?, seed, &h)?
+            } else {
+                mr::hash_multirange_extended(&m(&a[0], &i)?, seed, &h)?
+            };
+            Ok(Some(Datum::from_i64(x as i64)))
         }
         "hash_multirange" => {
             hash_check(cx, &rc)?;

@@ -103,6 +103,9 @@ pub struct CreateTable {
     /// The parents' NOT NULL constraints, `(attnum here, name)`
     /// (MergeAttributes' `supnotnulls`).
     pub inherited_not_nulls: Vec<(i16, String)>,
+    /// Names of CHECK constraints the statement names itself: generated
+    /// NOT NULL names avoid them.
+    pub reserved_constraint_names: Vec<String>,
     /// `relkind`: `r`, `p` (partitioned: no storage), or `c` for a
     /// composite type (`CREATE TYPE ... AS (...)`, no storage, no system
     /// columns).
@@ -920,6 +923,7 @@ impl CatalogSnapshot {
         // inherited ones on the same column, then the inherited rest (one
         // per column, the first parent's name unless taken).
         let mut nn_names: Vec<String> = Vec::new();
+        let reserved = &def.reserved_constraint_names;
         let mut notnulls = Vec::new();
         let mut old = def.inherited_not_nulls.clone();
         for (i, col) in def.columns.iter().enumerate().filter(|(_, c)| c.not_null) {
@@ -933,7 +937,7 @@ impl CatalogSnapshot {
                     &col.name,
                     "not_null",
                     def.namespace,
-                    &nn_names,
+                    &[nn_names.as_slice(), reserved.as_slice()].concat(),
                 ),
             };
             nn_names.push(conname.clone());

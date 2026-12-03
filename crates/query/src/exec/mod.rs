@@ -78,6 +78,9 @@ pub struct ExecCx<'a> {
     /// queue their AFTER events: the same query's (its transition tables
     /// are shared, and the events fire with the statement's).
     pub(crate) cte_after: RefCell<Option<crate::trigger::AfterQueue>>,
+    /// The running ModifyTable's target columns (`modifiedCols` of
+    /// `ExecBuildSlotValueDescription`).
+    pub(crate) modified_cols: RefCell<Vec<i16>>,
 }
 
 /// A materialized WITH query: computed as its scans need rows, once.
@@ -118,6 +121,7 @@ impl<'a> ExecCx<'a> {
             worktables: RefCell::new((0..p.nworktables).map(|_| Rc::default()).collect()),
             instr: None,
             cte_after: RefCell::new(None),
+            modified_cols: RefCell::new(Vec::new()),
         }
     }
 

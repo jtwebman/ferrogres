@@ -1104,11 +1104,16 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
             "array_ge" => (|a: &[Datum]| Ok(Datum::from_bool(array_cmp(&a[0], &a[1])?.is_ge()))) as Builtin,
             "btarraycmp" => (|a: &[Datum]| Ok(Datum::from_i32(array_cmp(&a[0], &a[1])? as i32))) as Builtin,
             // nbtcompare.c btoidvectorcmp: the length first (pg_proc's index on proargtypes).
-            "btoidvectorcmp" => (|a: &[Datum]| {
-                let len = |d: &Datum| cardinality(d.as_bytes());
-                let c = len(&a[0])?.cmp(&len(&a[1])?).then(array_cmp(&a[0], &a[1])?);
-                Ok(Datum::from_i32(c as i32))
-            }) as Builtin,
+            "btoidvectorcmp" => (|a: &[Datum]| Ok(Datum::from_i32(oidvector_cmp(&a[0], &a[1])? as i32))) as Builtin,
+            // oid.c oidvectoreq..oidvectorgt: oidvectorcmp (length first), hashoidvector (hash_any over the OIDs)
+            "oidvectoreq" => (|a: &[Datum]| Ok(Datum::from_bool(oidvector_cmp(&a[0], &a[1])?.is_eq()))) as Builtin,
+            "oidvectorne" => (|a: &[Datum]| Ok(Datum::from_bool(oidvector_cmp(&a[0], &a[1])?.is_ne()))) as Builtin,
+            "oidvectorlt" => (|a: &[Datum]| Ok(Datum::from_bool(oidvector_cmp(&a[0], &a[1])?.is_lt()))) as Builtin,
+            "oidvectorle" => (|a: &[Datum]| Ok(Datum::from_bool(oidvector_cmp(&a[0], &a[1])?.is_le()))) as Builtin,
+            "oidvectorgt" => (|a: &[Datum]| Ok(Datum::from_bool(oidvector_cmp(&a[0], &a[1])?.is_gt()))) as Builtin,
+            "oidvectorge" => (|a: &[Datum]| Ok(Datum::from_bool(oidvector_cmp(&a[0], &a[1])?.is_ge()))) as Builtin,
+            "hashoidvector" => (|a: &[Datum]| Ok(Datum::from_i32(hashfn::hash_bytes(&oidvector_bytes(&a[0])?) as i32))) as Builtin,
+            "hashoidvectorextended" => (|a: &[Datum]| Ok(Datum::from_i64(hashfn::hash_bytes_extended(&oidvector_bytes(&a[0])?, a[1].as_i64() as u64) as i64))) as Builtin,
             "array_larger" => (|a: &[Datum]| Ok(if array_cmp(&a[0], &a[1])?.is_gt() { a[0].clone() } else { a[1].clone() })) as Builtin,
             "array_smaller" => (|a: &[Datum]| Ok(if array_cmp(&a[0], &a[1])?.is_lt() { a[0].clone() } else { a[1].clone() })) as Builtin,
             "hash_array" => (|a: &[Datum]| Ok(Datum::from_i32(hash_array(&a[0])? as i32))) as Builtin,
@@ -1119,6 +1124,23 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     }
     m
 });
+
+/// oid.c oidvectorcmp: the length first, then the OIDs.
+fn oidvector_cmp(a: &Datum, b: &Datum) -> Result<std::cmp::Ordering> {
+    let len = |d: &Datum| array::cardinality(d.as_bytes());
+    Ok(len(a)?.cmp(&len(b)?).then(array::array_cmp(a, b)?))
+}
+
+/// The OIDs of an oidvector as native-endian bytes (what hashoidvector hashes).
+fn oidvector_bytes(d: &Datum) -> Result<Vec<u8>> {
+    let ops = array::elem_ops(typoid::OID).unwrap();
+    let x = array::Array::decode(d.as_bytes(), &ops.elem)?;
+    Ok(x.items
+        .iter()
+        .flatten()
+        .flat_map(|v| v.as_oid().to_le_bytes())
+        .collect())
+}
 
 /// A built-in with full call semantics: arguments may be NULL (non-strict
 /// functions like `overlaps`) and the result may be NULL

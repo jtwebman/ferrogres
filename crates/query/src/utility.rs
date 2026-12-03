@@ -636,6 +636,25 @@ pub(crate) fn reloptions(
     reloptions_for(old, defs, reset, heap_option)
 }
 
+/// [`reloptions`] for CREATE TABLE and CREATE TABLE AS (`acceptOidsOff`):
+/// `oids = false` is accepted and skipped, `oids = true` is an error.
+pub(crate) fn reloptions_create(defs: &[ast::DefElem]) -> Result<Vec<String>> {
+    let mut rest = Vec::new();
+    for d in defs {
+        if d.defnamespace.is_none() && d.defname == "oids" {
+            if crate::basetype::def_get_boolean(d)? {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "tables declared WITH OIDS are not supported"
+                ));
+            }
+        } else {
+            rest.push(d.clone());
+        }
+    }
+    reloptions(&[], &rest, false)
+}
+
 /// [`reloptions`] for the options `kind` knows (kind, bounds).
 pub(crate) fn reloptions_for(
     old: &[String],
@@ -1147,7 +1166,7 @@ pub(crate) fn create_relation_ext(
     }
     // DefineRelation
     check_on_commit(stmt.oncommit, persistence)?;
-    let options = reloptions(&[], &stmt.options, false)?;
+    let options = reloptions_create(&stmt.options)?;
     // partitioned_table_reloptions
     if kind == b'p' && !options.is_empty() {
         return Err(error!(
@@ -1283,6 +1302,11 @@ pub(crate) fn create_relation_ext(
         tablespace,
         parents: m.parents,
         inherited_not_nulls: m.not_nulls,
+        reserved_constraint_names: tcons
+            .checks
+            .iter()
+            .filter_map(|c| c.conname.clone())
+            .collect(),
         kind,
     };
     let (relid, mut snap) = cat.create_table(ctx.xact, &def)?;

@@ -1566,6 +1566,26 @@ pub struct Query {
     pub row_marks: Vec<RowMark>,
 }
 
+impl Query {
+    /// `CommandIsReadOnly` is false: the command's tag when a read-only
+    /// (non-volatile function) context can't run it.
+    pub fn not_read_only(&self) -> Option<&'static str> {
+        use parser::ast::LockClauseStrength::*;
+        match self.command_type {
+            CmdType::Select => self.row_marks.first().map(|m| match m.strength {
+                ForKeyShare => "SELECT FOR KEY SHARE",
+                ForShare => "SELECT FOR SHARE",
+                ForNoKeyUpdate => "SELECT FOR NO KEY UPDATE",
+                _ => "SELECT FOR UPDATE",
+            }),
+            CmdType::Insert => Some("INSERT"),
+            CmdType::Update => Some("UPDATE"),
+            CmdType::Merge => Some("MERGE"),
+            _ => Some("DELETE"),
+        }
+    }
+}
+
 /// `RowMarkClause`: rows of range table entry `rti` get locked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RowMark {

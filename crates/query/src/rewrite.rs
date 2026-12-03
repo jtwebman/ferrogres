@@ -73,6 +73,41 @@ pub(crate) fn query_rewrite(
     Ok((out, tag.or(last_instead)))
 }
 
+/// BeginCopy's check of what `COPY (INSERT/UPDATE/DELETE ...)` rewrites to.
+pub(crate) fn copy_rule_check(cat: &CatalogSnapshot, sp: &SearchPath, q: Query) -> Result<()> {
+    let list = rewrite_query(cat, sp, q, Source::Original, &mut Vec::new())?;
+    if list.is_empty() {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "DO INSTEAD NOTHING rules are not supported for COPY"
+        ));
+    }
+    if list.len() > 1 {
+        for (_, s) in &list {
+            match s {
+                Source::QualInstead => {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "conditional DO INSTEAD rules are not supported for COPY"
+                    ));
+                }
+                Source::NonInstead => {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "DO ALSO rules are not supported for COPY"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "multi-statement DO INSTEAD rules are not supported for COPY"
+        ));
+    }
+    Ok(())
+}
+
 /// Where a rewritten query came from (`QuerySource`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Source {

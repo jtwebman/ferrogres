@@ -138,6 +138,7 @@ pub(crate) fn create(
         tablespace: 0,
         parents: Vec::new(),
         inherited_not_nulls: Vec::new(),
+        reserved_constraint_names: Vec::new(),
         kind: b'm',
     };
     let action = crate::nodes::out::actions_to_string(cat, std::slice::from_ref(&q));
