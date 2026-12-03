@@ -85,12 +85,12 @@ fn prevent_ro(env: &Env, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn compat(env: &Env) -> bool {
+pub(super) fn compat(env: &Env) -> bool {
     env.guc.guc().bool("lo_compat_privileges")
 }
 
 /// `pg_largeobject_aclmask_snapshot` for one privilege.
-fn has_priv(cat: &CatalogSnapshot, role: Oid, m: &LoMeta, mask: catalog::AclMode) -> bool {
+pub(super) fn has_priv(cat: &CatalogSnapshot, role: Oid, m: &LoMeta, mask: catalog::AclMode) -> bool {
     if cat.is_superuser(role) {
         return true;
     }
