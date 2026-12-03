@@ -7,9 +7,12 @@
 
 use crate::{BLCKSZ, Oid, RELSEG_SIZE};
 use errors::{PgError, Result, error, sqlstate};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// `GLOBALTABLESPACE_OID` (pg_global) and `DEFAULTTABLESPACE_OID` (pg_default).
 pub const GLOBAL_TABLESPACE: Oid = 1664;
@@ -109,15 +112,96 @@ fn fsync_error(path: &str, e: &io::Error) -> PgError {
     error!(code, "could not fsync file \"%s\": %m", path, m)
 }
 
-/// File access rooted at a data folder.
+/// `max_files_per_process`: how many files [`Smgr`] keeps open.
+const MAX_FILES: usize = 1000;
+
+/// Files kept open for reuse, by path (fd.c's VFD cache, which md.c's
+/// `MdfdVec` segments sit on): `(file, last use)`. Everything that removes
+/// or replaces a file drops its entry under the same lock that opens and
+/// inserts, so no entry outlives its file.
+#[derive(Debug, Default)]
+struct Fds {
+    files: HashMap<String, (Arc<File>, u64)>,
+    clock: u64,
+}
+
+impl Fds {
+    fn forget(&mut self, path: &str) {
+        self.files.remove(path);
+    }
+
+    /// Entries for every file under directory `dir`.
+    fn forget_dir(&mut self, dir: &str) {
+        let pre = format!("{}/", dir.trim_end_matches('/'));
+        self.files.retain(|p, _| !p.starts_with(&pre));
+    }
+
+    /// `ReleaseLruFile`: close the least recently used file.
+    fn release_lru(&mut self) -> bool {
+        let Some(k) = (self.files.iter())
+            .min_by_key(|(_, (_, used))| *used)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        self.files.remove(&k);
+        true
+    }
+}
+
+/// File access rooted at a data folder. Clones share the open files.
 #[derive(Clone, Debug)]
 pub struct Smgr {
     root: PathBuf,
+    fds: Arc<Mutex<Fds>>,
 }
 
 impl Smgr {
     pub fn new(root: impl Into<PathBuf>) -> Smgr {
-        Smgr { root: root.into() }
+        Smgr {
+            root: root.into(),
+            fds: Arc::default(),
+        }
+    }
+
+    fn fds(&self) -> std::sync::MutexGuard<'_, Fds> {
+        self.fds.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `path` opened read-write (created if `create`), from the cache if
+    /// it's there (`FileAccess`/`LruInsert`); on EMFILE/ENFILE close
+    /// cached files and retry, as fd.c `BasicOpenFilePerm` does.
+    fn file(&self, path: &str, create: bool) -> io::Result<Arc<File>> {
+        let mut fds = self.fds();
+        fds.clock += 1;
+        let now = fds.clock;
+        if let Some((f, used)) = fds.files.get_mut(path) {
+            *used = now;
+            return Ok(f.clone());
+        }
+        let full = self.root.join(path);
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(create)
+                .truncate(false)
+                .open(&full)
+        };
+        let f = loop {
+            match open() {
+                // ENFILE, EMFILE
+                Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) && fds.release_lru() => {}
+                // A read-only file is still readable.
+                Err(e) if !create && e.kind() == io::ErrorKind::PermissionDenied => {
+                    return File::open(&full).map(Arc::new);
+                }
+                r => break Arc::new(r?),
+            }
+        };
+        while fds.files.len() >= MAX_FILES && fds.release_lru() {}
+        fds.files.insert(path.to_string(), (f.clone(), now));
+        Ok(f)
     }
 
     /// The data folder.
@@ -125,19 +209,14 @@ impl Smgr {
         &self.root
     }
 
-    fn open(&self, path: &str) -> io::Result<File> {
-        File::open(self.root.join(path))
-    }
-
     /// Up to `buf.len()` bytes of `path` (relative to the data folder) at
     /// `offset`; returns how many were read (short at end of file). Errors
     /// keep the OS error so callers can word their own message.
     pub fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let mut f = self.open(path)?;
-        f.seek(SeekFrom::Start(offset))?;
+        let f = self.file(path, false)?;
         let mut n = 0;
         while n < buf.len() {
-            match f.read(&mut buf[n..]) {
+            match f.read_at(&mut buf[n..], offset + n as u64) {
                 Ok(0) => break,
                 Ok(k) => n += k,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -173,25 +252,14 @@ impl Smgr {
     /// Write `buf` to `path` at `offset`, creating the file (not its
     /// directory) if missing. Not synced; see [`Smgr::sync`].
     pub fn write_at(&self, path: &str, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.root.join(path))
-            .map_err(|e| open_error(path, &e))?;
-        f.seek(SeekFrom::Start(offset))
-            .and_then(|_| f.write_all(buf))
+        let f = self.file(path, true).map_err(|e| open_error(path, &e))?;
+        f.write_all_at(buf, offset)
             .map_err(|e| write_error(path, &e))
     }
 
     /// Make the file at `path` at least `len` bytes (new bytes read as zeros).
     pub fn extend_file(&self, path: &str, len: u64) -> Result<()> {
-        let f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.root.join(path))
-            .map_err(|e| open_error(path, &e))?;
+        let f = self.file(path, true).map_err(|e| open_error(path, &e))?;
         let cur = f.metadata().map_err(|e| open_error(path, &e))?.len();
         if cur < len {
             f.set_len(len).map_err(|e| write_error(path, &e))?;
@@ -205,7 +273,12 @@ impl Smgr {
         let f = File::create(self.root.join(tmp)).map_err(|e| open_error(tmp, &e))?;
         (&f).write_all(buf).map_err(|e| write_error(tmp, &e))?;
         crate::fsync::fsync_file(&f).map_err(|e| fsync_error(tmp, &e))?;
-        std::fs::rename(self.root.join(tmp), self.root.join(path)).map_err(|e| {
+        let mut fds = self.fds();
+        fds.forget(tmp);
+        fds.forget(path);
+        let renamed = std::fs::rename(self.root.join(tmp), self.root.join(path));
+        drop(fds);
+        renamed.map_err(|e| {
             let (code, m) = file_error(&e);
             error!(
                 code,
@@ -241,6 +314,7 @@ impl Smgr {
                 error!(code, "could not create directory \"%s\": %m", &dir, m)
             })?;
         }
+        self.fds().forget(&path);
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -257,9 +331,11 @@ impl Smgr {
     /// relfilenode isn't reused meanwhile; our OID counter only wraps after
     /// 4 billion OIDs, so we unlink right away.
     pub fn unlink(&self, rel: &RelFileLocator) -> Result<()> {
+        let mut fds = self.fds();
         for fork in [Fork::Main, Fork::Fsm, Fork::Vm, Fork::Init] {
             for segno in 0.. {
                 let path = Self::seg_path(rel, fork, segno);
+                fds.forget(&path);
                 match std::fs::remove_file(self.root.join(&path)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => break,
@@ -276,6 +352,7 @@ impl Smgr {
     /// Cut a fork down to `nblocks` blocks (`mdtruncate`): later segments
     /// go, the last kept one is shortened. A missing fork is fine.
     pub fn truncate(&self, rel: &RelFileLocator, fork: Fork, nblocks: u32) -> Result<()> {
+        let mut fds = self.fds();
         for segno in 0.. {
             let path = Self::seg_path(rel, fork, segno);
             let full = self.root.join(&path);
@@ -285,6 +362,7 @@ impl Smgr {
             let first = segno * RELSEG_SIZE;
             let keep = nblocks.saturating_sub(first).min(RELSEG_SIZE) as u64 * BLCKSZ as u64;
             let r = if keep == 0 && segno > 0 {
+                fds.forget(&path);
                 std::fs::remove_file(&full)
             } else {
                 OpenOptions::new()
@@ -376,6 +454,7 @@ impl Smgr {
         use std::fs;
         let linkloc = format!("pg_tblspc/{oid}");
         let versioned = format!("{linkloc}/{TABLESPACE_VERSION_DIRECTORY}");
+        self.fds().forget_dir(&linkloc);
         let rm_err = |what: &str, p: &str, e: &io::Error| {
             let (code, m) = file_error(e);
             error!(code, "could not %s \"%s\": %m", what, p, m)
@@ -429,6 +508,7 @@ impl Smgr {
     /// temporary relations of dead sessions go (fd.c `RemovePgTempFiles`).
     pub fn reset_unlogged(&self) -> Result<()> {
         use std::fs;
+        self.fds().files.clear();
         let fail = |what: &str, p: &std::path::Path, e: &io::Error| {
             let (code, m) = file_error(e);
             error!(
@@ -534,6 +614,8 @@ impl Smgr {
     /// `remove_dbtablespaces`, failure is only a WARNING upstream; the
     /// caller decides.
     pub fn remove_dir(&self, path: &str) -> io::Result<()> {
+        let mut fds = self.fds();
+        fds.forget_dir(path);
         match std::fs::remove_dir_all(self.root.join(path)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             r => r,
@@ -671,5 +753,60 @@ mod tests {
             ..r
         };
         assert_eq!(tmp.path(Fork::Init), "base/5/t3_16384_init");
+    }
+
+    /// Cached files never outlive their path: a file removed or replaced
+    /// and made again reads as the new one, through any clone.
+    #[test]
+    fn fd_cache_follows_files() {
+        let dir = std::env::temp_dir().join(format!("smgr-fds-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("base/5")).unwrap();
+        let s = Smgr::new(&dir);
+        let other = s.clone();
+        let r = RelFileLocator {
+            spc: DEFAULT_TABLESPACE,
+            db: 5,
+            rel: 16384,
+            backend: None,
+        };
+        let page = |b: u8| [b; BLCKSZ];
+        let read = |s: &Smgr, blk| {
+            let mut p = [0; BLCKSZ];
+            s.read_block(&r, Fork::Main, blk, &mut p).map(|_| p[0])
+        };
+        s.create(&r, Fork::Main).unwrap();
+        s.write_block(&r, Fork::Main, 0, &page(1)).unwrap();
+        assert_eq!(read(&other, 0).unwrap(), 1);
+        // unlink + create: the old file's handle is gone.
+        other.unlink(&r).unwrap();
+        assert!(read(&s, 0).is_err());
+        s.create(&r, Fork::Main).unwrap();
+        other.write_block(&r, Fork::Main, 0, &page(2)).unwrap();
+        assert_eq!(read(&s, 0).unwrap(), 2);
+        // truncate away a later segment, then extend into it again.
+        s.write_block(&r, Fork::Main, RELSEG_SIZE, &page(3))
+            .unwrap();
+        assert_eq!(read(&other, RELSEG_SIZE).unwrap(), 3);
+        other.truncate(&r, Fork::Main, 1).unwrap();
+        assert_eq!(s.nblocks(&r, Fork::Main).unwrap(), 1);
+        s.write_block(&r, Fork::Main, RELSEG_SIZE, &page(4))
+            .unwrap();
+        assert!(dir.join("base/5/16384.1").exists());
+        assert_eq!(read(&other, RELSEG_SIZE).unwrap(), 4);
+        // replace_file (pg_filenode.map) is seen at once.
+        s.write_at("base/5/map", 0, b"old").unwrap();
+        assert_eq!(other.read_file("base/5/map", 3).unwrap(), b"old");
+        s.replace_file("base/5/map.tmp", "base/5/map", b"new")
+            .unwrap();
+        assert_eq!(other.read_file("base/5/map", 3).unwrap(), b"new");
+        // Bounded like max_files_per_process.
+        for i in 0..MAX_FILES + 5 {
+            s.write_at(&format!("base/5/f{i}"), 0, b"x").unwrap();
+        }
+        assert_eq!(s.fds().files.len(), MAX_FILES);
+        // A dropped database directory takes its handles with it.
+        other.remove_dir("base/5").unwrap();
+        assert!(s.fds().files.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
