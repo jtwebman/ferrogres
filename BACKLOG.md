@@ -933,7 +933,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: polymorphism and tablesample pass in a full parallel regress run (lead verifies); root cause of (1) named in the Done log; stock test 0 diffs.
 
 ### P1-172 P1-170 follow-ups: ANALYZE panic on zero-column table, ALTER TYPE vs statistics objects
-- status: doing (agent, branch p1-172)
+- status: done
 - deps: —
 - owns: crates/query (extstats_build.rs, analyzestats.rs, tablecmds ALTER TYPE dependency checks)
 - do: (1) join: `create temp table onerow(); insert into onerow default values; analyze onerow;` panics at extstats_build.rs:470 ("index out of bounds: the len is 0 but the index is 0"); match stock (no error). Check other degenerate inputs there too (no sample rows, all-null columns). (2) alter_column_type: `ALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE` must fail with "cannot alter type \"%s\" because statistics object %s uses it" (tablecmds.c find_composite_type_dependencies / ATPrepAlterColumnType for statistic-ext deps); today it succeeds and the next read of pg_statistic_ext_data.stxdexpr errors "row type of datum tuple was altered after the datum's creation".
@@ -1504,6 +1504,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-172: extstats_build returns early on zero-column tables (was cat.columns()[0] panic); CREATE STATISTICS records a dependency on each expression's result type, so ALTER TYPE refuses (statscmds.rs expr_refs). Cases added to stock test ext_stats_build.
 - P1-158: grouping and DISTINCT over presorted index/subquery/merge-join input, GROUP BY keys reordered to the input order, EC-redundant GROUP BY keys dropped, EXPLAIN Presorted Key without direction. Stock test group_presorted.
 - P1-170: ANALYZE builds pg_statistic_ext_data (extstats_build.rs: ndistinct, functional dependencies, MCV lists, expression stats, stattarget, warnings with schema/table). Stock test ext_stats_build.
 - P1-168: polymorphism — anycompatiblerange/multirange in check/enforce_generic_type_consistency, polymorphic args rechecked after defaults (recheck_cast_function_args), SQL inlining rejects pseudo-type results and reports internal position/QUERY, cstring datums (textin/array_in), array_larger/smaller over rows. polymorphism 749→0, multirangetypes 43→13, rangefuncs 227→197, rangetypes 133→113 (individual runs). Stock test poly_ranges.
