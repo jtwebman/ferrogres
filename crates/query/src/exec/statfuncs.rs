@@ -2,7 +2,10 @@
 //! over [`crate::pgstat`], and `pg_notify` & co.
 
 use super::funcs::{FnCx, Native};
-use crate::pgstat::{Consistency, DbEntry, FuncEntry, Local, StatsHub, TabCounts, TabEntry};
+use crate::pgstat::{
+    Backend, Consistency, DbEntry, Fixed, FuncEntry, IoView, Local, SHARED_KINDS, SLRU_NAMES,
+    StatsHub, TabCounts, TabEntry,
+};
 use errors::{Result, error, sqlstate};
 use storage::Oid;
 use types::Datum;
@@ -167,6 +170,478 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     Ok(Box::new(rows.into_iter()))
 }
 
+/// `pg_stat_get_progress_info`: the sessions running a command of the
+/// given type that reports progress.
+fn progress_info(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    use crate::pgstat::ProgressCommand as P;
+    let env = cx.env()?;
+    let name = text_arg(a, 0).unwrap_or_default();
+    let cmd = match name.to_ascii_lowercase().as_str() {
+        "vacuum" => P::Vacuum,
+        "analyze" => P::Analyze,
+        "cluster" => P::Cluster,
+        "create index" => P::CreateIndex,
+        "basebackup" => P::Basebackup,
+        "copy" => P::Copy,
+        _ => {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid command name: \"%s\"", name
+            ));
+        }
+    };
+    let Some(hub) = &env.session.stats_hub else {
+        return Ok(Box::new(std::iter::empty()));
+    };
+    let mut rows = Vec::new();
+    for (pid, b) in hub.backends() {
+        let Some((c, relid, params)) = b.progress else {
+            continue;
+        };
+        if c != cmd {
+            continue;
+        }
+        let mut r: Vec<Option<Datum>> = vec![None; 23];
+        r[0] = Some(Datum::from_i32(pid));
+        r[1] = Some(Datum::from_oid(b.db));
+        // HAS_PGSTAT_PERMISSIONS
+        if env.superuser || b.user == env.role {
+            r[2] = Some(Datum::from_oid(relid));
+            for (i, p) in params.iter().enumerate() {
+                r[3 + i] = Some(Datum::from_i64(*p));
+            }
+        }
+        rows.push(Ok(r));
+    }
+    Ok(Box::new(rows.into_iter()))
+}
+
+/// The fixed-amount stats, and the cluster's I/O and WAL counts now.
+fn fixed(cx: &FnCx) -> Result<Option<(Fixed, IoView)>> {
+    let env = cx.env()?;
+    let Some(hub) = &env.session.stats_hub else {
+        return Ok(None);
+    };
+    let f = hub.store().fixed.clone();
+    let cur = IoView::of(env.xact.cluster(), f.hits, f.reads);
+    Ok(Some((f, cur)))
+}
+
+fn one(r: Vec<Option<Datum>>) -> Result<super::funcs::Rows> {
+    Ok(Box::new(std::iter::once(Ok(r))))
+}
+
+fn empty() -> Result<super::funcs::Rows> {
+    Ok(Box::new(std::iter::empty()))
+}
+
+fn num(n: i64) -> Option<Datum> {
+    Some(Datum::from_bytes(types::int8_numeric(n)))
+}
+
+fn i8d(n: i64) -> Option<Datum> {
+    Some(Datum::from_i64(n))
+}
+
+fn txt(s: &str) -> Option<Datum> {
+    Some(Datum::from_bytes(s.as_bytes()))
+}
+
+/// `pg_stat_get_wal` / `pg_stat_get_backend_wal`'s row.
+fn wal_row(v: &IoView, reset: i64) -> Vec<Option<Datum>> {
+    vec![
+        i8d(v.wal_records),
+        i8d(0),
+        num(v.wal_bytes),
+        num(0),
+        i8d(0),
+        ts(reset),
+    ]
+}
+
+/// Backend types, in `BackendType` order.
+const BKTYPES: [&str; 14] = [
+    "client backend",
+    "autovacuum launcher",
+    "autovacuum worker",
+    "background worker",
+    "walsender",
+    "slotsync worker",
+    "standalone backend",
+    "background writer",
+    "checkpointer",
+    "io worker",
+    "startup",
+    "walreceiver",
+    "walsummarizer",
+    "walwriter",
+];
+const IO_OBJECTS: [&str; 3] = ["relation", "temp relation", "wal"];
+const IO_CONTEXTS: [&str; 5] = ["bulkread", "bulkwrite", "init", "normal", "vacuum"];
+/// `IOOp`s (evict, fsync, hit, reuse, writeback, extend, read, write) with
+/// their count, time and bytes columns of `pg_stat_get_io`.
+type IoCols = (usize, Option<usize>, Option<usize>);
+const IO_OPS: [IoCols; 8] = [
+    (15, None, None),
+    (17, Some(18), None),
+    (14, None, None),
+    (16, None, None),
+    (9, Some(10), None),
+    (11, Some(13), Some(12)),
+    (3, Some(5), Some(4)),
+    (6, Some(8), Some(7)),
+];
+
+/// `pgstat_tracks_io_object`.
+fn tracks_io_object(bk: &str, obj: usize, ctx: usize) -> bool {
+    const TEMP: usize = 1;
+    const WAL: usize = 2;
+    if obj == WAL && ctx != 3 && ctx != 2 {
+        return false;
+    }
+    if ctx != 3 && obj == TEMP {
+        return false;
+    }
+    let no_temp = matches!(
+        bk,
+        "autovacuum launcher"
+            | "background writer"
+            | "checkpointer"
+            | "autovacuum worker"
+            | "standalone backend"
+            | "startup"
+            | "walsummarizer"
+            | "walwriter"
+            | "walreceiver"
+    );
+    if no_temp && ctx == 3 && obj == TEMP {
+        return false;
+    }
+    if matches!(bk, "walsummarizer" | "walreceiver" | "walwriter") && obj != WAL {
+        return false;
+    }
+    if matches!(bk, "checkpointer" | "background writer") && matches!(ctx, 0 | 1 | 4) {
+        return false;
+    }
+    if bk == "autovacuum launcher" && ctx == 4 {
+        return false;
+    }
+    !(matches!(bk, "autovacuum worker" | "autovacuum launcher") && ctx == 1)
+}
+
+/// `pgstat_tracks_io_op`.
+fn tracks_io_op(bk: &str, obj: usize, ctx: usize, op: usize) -> bool {
+    const EVICT: usize = 0;
+    const FSYNC: usize = 1;
+    const HIT: usize = 2;
+    const REUSE: usize = 3;
+    const WRITEBACK: usize = 4;
+    const EXTEND: usize = 5;
+    const READ: usize = 6;
+    const WRITE: usize = 7;
+    if !tracks_io_object(bk, obj, ctx) {
+        return false;
+    }
+    let wal = obj == 2;
+    if bk == "background writer" && matches!(op, READ | EVICT | HIT) {
+        return false;
+    }
+    if bk == "checkpointer" && ((!wal && op == READ) || matches!(op, EVICT | HIT)) {
+        return false;
+    }
+    if matches!(bk, "background writer" | "checkpointer") && op == EXTEND {
+        return false;
+    }
+    if wal
+        && op == READ
+        && matches!(
+            bk,
+            "walreceiver"
+                | "background writer"
+                | "autovacuum launcher"
+                | "autovacuum worker"
+                | "walwriter"
+        )
+    {
+        return false;
+    }
+    if obj == 1 && matches!(op, FSYNC | WRITEBACK) {
+        return false;
+    }
+    if ctx == 0 && op == EXTEND {
+        return false;
+    }
+    let strategy = matches!(ctx, 0 | 1 | 4);
+    if !strategy && op == REUSE {
+        return false;
+    }
+    if wal && ctx == 2 && !matches!(op, WRITE | FSYNC) {
+        return false;
+    }
+    if wal && ctx == 3 && !matches!(op, WRITE | READ | FSYNC) {
+        return false;
+    }
+    !(strategy && op == FSYNC)
+}
+
+/// The count of an I/O cell: the client backend's hits, reads and extends
+/// and WAL writes; the checkpointer's relation writes and fsyncs.
+fn io_count(bk: &str, obj: usize, ctx: usize, op: usize, v: &IoView) -> i64 {
+    match (bk, obj, ctx, op) {
+        ("client backend", 0, 3, 2) => v.hits,
+        ("client backend", 0, 3, 6) => v.reads,
+        ("client backend", 0, 3, 5) => v.extends,
+        ("client backend", 2, 3, 7) => v.wal_writes,
+        ("client backend", 2, 3, 1) => v.wal_fsyncs,
+        ("checkpointer", 0, 3, 7) => v.writes,
+        ("checkpointer", 0, 3, 1) => v.fsyncs,
+        _ => 0,
+    }
+}
+
+type RowList = Vec<Result<Vec<Option<Datum>>>>;
+
+/// `pg_stat_io_build_tuples` for the backend types `bks`.
+fn io_rows(bks: &[&str], v: &IoView, reset: i64) -> RowList {
+    let mut rows = Vec::new();
+    for bk in bks {
+        for (obj, on) in IO_OBJECTS.iter().enumerate() {
+            for (ctx, cn) in IO_CONTEXTS.iter().enumerate() {
+                if !tracks_io_object(bk, obj, ctx) {
+                    continue;
+                }
+                let mut r: Vec<Option<Datum>> = vec![None; 20];
+                r[0] = txt(bk);
+                r[1] = txt(on);
+                r[2] = txt(cn);
+                r[19] = ts(reset);
+                for (op, &(c, t, b)) in IO_OPS.iter().enumerate() {
+                    if !tracks_io_op(bk, obj, ctx, op) {
+                        continue;
+                    }
+                    let n = io_count(bk, obj, ctx, op, v);
+                    r[c] = i8d(n);
+                    if let Some(t) = t {
+                        r[t] = Some(Datum::from_f64(0.0));
+                    }
+                    if let Some(b) = b {
+                        r[b] = num(if obj == 0 { n * 8192 } else { 0 });
+                    }
+                }
+                rows.push(Ok(r));
+            }
+        }
+    }
+    rows
+}
+
+/// `pg_stat_get_io`.
+fn stat_io(cx: &FnCx, _: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    let Some((f, cur)) = fixed(cx)? else {
+        return empty();
+    };
+    let v = cur.since(&f.io_base);
+    Ok(Box::new(io_rows(&BKTYPES, &v, f.reset[3]).into_iter()))
+}
+
+/// The session's I/O and WAL counts since its backend stats began (or
+/// were reset), when `pid` is the session's.
+fn backend_view(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<(IoView, i64)>> {
+    let env = cx.env()?;
+    let Some(pid) = a.first().and_then(|d| d.as_ref()).map(|d| d.as_i32()) else {
+        return Ok(None);
+    };
+    if pid != env.session.backend_pid || env.session.stats_hub.is_none() {
+        return Ok(None);
+    }
+    let Some((_, cur)) = fixed(cx)? else {
+        return Ok(None);
+    };
+    let mut l = env.session.stats.borrow_mut();
+    let mine = IoView {
+        hits: l.io_hits,
+        reads: l.io_reads,
+        ..cur
+    };
+    let base = *l.backend_base.get_or_insert(IoView {
+        hits: 0,
+        reads: 0,
+        ..mine
+    });
+    Ok(Some((mine.since(&base), l.backend_reset)))
+}
+
+fn backend_io(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    let Some((v, reset)) = backend_view(cx, a)? else {
+        return empty();
+    };
+    Ok(Box::new(
+        io_rows(&["client backend"], &v, reset).into_iter(),
+    ))
+}
+
+fn backend_wal(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    let Some((v, reset)) = backend_view(cx, a)? else {
+        return empty();
+    };
+    one(wal_row(&v, reset))
+}
+
+fn stat_wal(cx: &FnCx, _: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    let Some((f, cur)) = fixed(cx)? else {
+        return empty();
+    };
+    one(wal_row(&cur.since(&f.wal_base), f.reset[6]))
+}
+
+fn stat_slru(cx: &FnCx, _: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    let Some((f, _)) = fixed(cx)? else {
+        return empty();
+    };
+    let rows: Vec<_> = (SLRU_NAMES.iter().zip(f.slru_reset))
+        .map(|(n, t)| {
+            let mut r = vec![txt(n)];
+            r.extend((0..7).map(|_| i8d(0)));
+            r.push(ts(t));
+            Ok(r)
+        })
+        .collect();
+    Ok(Box::new(rows.into_iter()))
+}
+
+fn stat_archiver(cx: &FnCx, _: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    let Some((f, _)) = fixed(cx)? else {
+        return empty();
+    };
+    one(vec![i8d(0), None, None, i8d(0), None, None, ts(f.reset[0])])
+}
+
+fn stat_prefetch(cx: &FnCx, _: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    let Some((f, _)) = fixed(cx)? else {
+        return empty();
+    };
+    let mut r = vec![ts(f.reset[5])];
+    r.extend((0..6).map(|_| i8d(0)));
+    r.extend((0..3).map(|_| Some(Datum::from_i32(0))));
+    one(r)
+}
+
+/// `pg_stat_get_lock`: a row per lock type (`LockTagTypeNames`).
+fn stat_lock(cx: &FnCx, _: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    const NAMES: [&str; 12] = [
+        "relation",
+        "extend",
+        "frozenid",
+        "page",
+        "tuple",
+        "transactionid",
+        "virtualxid",
+        "spectoken",
+        "object",
+        "userlock",
+        "advisory",
+        "applytransaction",
+    ];
+    let Some((f, _)) = fixed(cx)? else {
+        return empty();
+    };
+    let rows: Vec<_> = (NAMES.iter())
+        .map(|n| {
+            Ok(vec![
+                txt(n),
+                i8d(0),
+                Some(Datum::from_f64(0.0)),
+                i8d(0),
+                ts(f.reset[4]),
+            ])
+        })
+        .collect();
+    Ok(Box::new(rows.into_iter()))
+}
+
+/// A scalar from the fixed-amount stats.
+fn fixed_scalar(cx: &FnCx, f: fn(&Fixed) -> Datum) -> Result<Option<Datum>> {
+    Ok(fixed(cx)?.map(|(x, _)| f(&x)))
+}
+
+/// The session backend ID `a[0]` names.
+fn backend_by_id(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<(i32, Backend)>> {
+    let env = cx.env()?;
+    let Some(id) = a.first().and_then(|d| d.as_ref()).map(|d| d.as_i32()) else {
+        return Ok(None);
+    };
+    Ok(env
+        .session
+        .stats_hub
+        .as_ref()
+        .and_then(|h| (h.backends().into_iter()).find(|(_, b)| b.proc_number as i64 == id as i64)))
+}
+
+/// `pg_stat_get_backend_*`: the session's value, if the caller may see it
+/// (`HAS_PGSTAT_PERMISSIONS`).
+fn backend_field(
+    cx: &FnCx,
+    a: &[Option<Datum>],
+    f: fn(&Backend, bool) -> Option<Datum>,
+) -> Result<Option<Datum>> {
+    let env = cx.env()?;
+    Ok(backend_by_id(cx, a)?.and_then(|(_, b)| f(&b, env.superuser || b.user == env.role)))
+}
+
+/// `pg_stat_reset_shared`.
+fn reset_shared(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let kind = text_arg(a, 0);
+    if let Some(t) = kind.as_deref()
+        && t != "slru"
+        && !SHARED_KINDS.contains(&t)
+    {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "unrecognized reset target: \"%s\"", t
+        )
+        .hint(
+            "Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"lock\", \"recovery_prefetch\", \"slru\", or \"wal\".",
+            errors::args![],
+        ));
+    }
+    let env = cx.env()?;
+    if let (Some(h), Some((_, cur))) = (&env.session.stats_hub, fixed(cx)?) {
+        h.reset_shared(kind.as_deref(), cur);
+    }
+    void()
+}
+
+/// `pg_stat_reset_slru`: an unknown name is the "other" SLRU.
+fn reset_slru(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    if let Some(h) = &cx.env()?.session.stats_hub {
+        h.reset_slru(
+            text_arg(a, 0)
+                .map(|n| (SLRU_NAMES.iter().position(|x| *x == n)).unwrap_or(SLRU_NAMES.len() - 1)),
+        );
+    }
+    void()
+}
+
+/// `pg_stat_reset_backend_stats`: only our own backend is reachable.
+fn reset_backend(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let env = cx.env()?;
+    let pid = a.first().and_then(|d| d.as_ref()).map(|d| d.as_i32());
+    if pid == Some(env.session.backend_pid)
+        && let Some((_, cur)) = fixed(cx)?
+    {
+        let mut l = env.session.stats.borrow_mut();
+        l.backend_base = Some(IoView {
+            hits: 0,
+            reads: 0,
+            ..cur
+        });
+        l.io_hits = 0;
+        l.io_reads = 0;
+        l.backend_reset = crate::pgstat::now();
+    }
+    void()
+}
+
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::{Scalar, Set};
     macro_rules! rel {
@@ -322,27 +797,6 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         "pg_stat_reset_single_table_counters" => Scalar(|cx, a| reset_one(cx, a, false)),
         "pg_stat_reset_single_function_counters" => Scalar(|cx, a| reset_one(cx, a, true)),
-        "pg_stat_reset_shared" => Scalar(|_, a| {
-            match text_arg(a, 0).as_deref() {
-                None
-                | Some(
-                    "archiver" | "bgwriter" | "checkpointer" | "io" | "lock" | "recovery_prefetch"
-                    | "slru" | "wal",
-                ) => {}
-                Some(t) => {
-                    return Err(error!(
-                        sqlstate::INVALID_PARAMETER_VALUE,
-                        "unrecognized reset target: \"%s\"", t
-                    )
-                    .hint(
-                        "Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"lock\", \"recovery_prefetch\", \"slru\", or \"wal\".",
-                        errors::args![],
-                    ));
-                }
-            }
-            void()
-        }),
-        "pg_stat_reset_slru" | "pg_stat_reset_backend_stats" => Scalar(|_, _| void()),
         "pg_stat_have_stats" => Scalar(|cx, a| {
             let kind = text_arg(a, 0).unwrap_or_default();
             let db = a.get(1).and_then(|d| d.as_ref()).map_or(0, |d| d.as_oid());
@@ -370,8 +824,90 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(Datum::from_bool(have)))
         }),
         "pg_stat_get_activity" => Set(activity),
-        // no command reports progress
-        "pg_stat_get_progress_info" => Set(|_, _| Ok(Box::new(std::iter::empty()))),
+        "pg_stat_get_io" => Set(stat_io),
+        "pg_stat_get_backend_io" => Set(backend_io),
+        "pg_stat_get_wal" => Set(stat_wal),
+        "pg_stat_get_backend_wal" => Set(backend_wal),
+        "pg_stat_get_slru" => Set(stat_slru),
+        "pg_stat_get_archiver" => Set(stat_archiver),
+        "pg_stat_get_recovery_prefetch" => Set(stat_prefetch),
+        "pg_stat_get_lock" => Set(stat_lock),
+        // no standby, replication slot, subscription or walsender
+        "pg_stat_get_wal_receiver"
+        | "pg_stat_get_recovery"
+        | "pg_stat_get_replication_slot"
+        | "pg_stat_get_subscription_stats"
+        | "pg_stat_get_subscription"
+        | "pg_stat_get_wal_senders" => Set(|_, _| empty()),
+        "pg_stat_get_bgwriter_buf_written_clean"
+        | "pg_stat_get_bgwriter_maxwritten_clean"
+        | "pg_stat_get_buf_alloc"
+        | "pg_stat_get_checkpointer_num_timed"
+        | "pg_stat_get_checkpointer_restartpoints_timed"
+        | "pg_stat_get_checkpointer_restartpoints_requested"
+        | "pg_stat_get_checkpointer_restartpoints_performed"
+        | "pg_stat_get_checkpointer_buffers_written"
+        | "pg_stat_get_checkpointer_slru_written" => Scalar(zero_i64),
+        "pg_stat_get_checkpointer_write_time" | "pg_stat_get_checkpointer_sync_time" => {
+            Scalar(zero_f64)
+        }
+        "pg_stat_get_checkpointer_num_requested" => {
+            Scalar(|cx, _| fixed_scalar(cx, |f| Datum::from_i64(f.ckpt_requested)))
+        }
+        "pg_stat_get_checkpointer_num_performed" => {
+            Scalar(|cx, _| fixed_scalar(cx, |f| Datum::from_i64(f.ckpt_performed)))
+        }
+        "pg_stat_get_bgwriter_stat_reset_time" => {
+            Scalar(|cx, _| Ok(fixed(cx)?.and_then(|(f, _)| ts(f.reset[1]))))
+        }
+        "pg_stat_get_checkpointer_stat_reset_time" => {
+            Scalar(|cx, _| Ok(fixed(cx)?.and_then(|(f, _)| ts(f.reset[2]))))
+        }
+        "pg_stat_get_backend_idset" => Set(|cx, _| {
+            let env = cx.env()?;
+            let mut ids: Vec<u32> = (env.session.stats_hub.as_ref()).map_or_else(Vec::new, |h| {
+                h.backends().iter().map(|b| b.1.proc_number).collect()
+            });
+            ids.sort();
+            Ok(Box::new(
+                ids.into_iter()
+                    .map(|i| Ok(vec![Some(Datum::from_i32(i as i32))])),
+            ))
+        }),
+        "pg_stat_get_backend_pid" => {
+            Scalar(|cx, a| Ok(backend_by_id(cx, a)?.map(|(pid, _)| Datum::from_i32(pid))))
+        }
+        "pg_stat_get_backend_dbid" => {
+            Scalar(|cx, a| backend_field(cx, a, |b, ok| ok.then(|| Datum::from_oid(b.db))))
+        }
+        "pg_stat_get_backend_userid" => {
+            Scalar(|cx, a| backend_field(cx, a, |b, _| Some(Datum::from_oid(b.user))))
+        }
+        "pg_stat_get_backend_activity" => Scalar(|cx, a| {
+            backend_field(cx, a, |b, ok| {
+                txt(if ok {
+                    &b.query
+                } else {
+                    "<insufficient privilege>"
+                })
+            })
+        }),
+        "pg_stat_get_backend_start" => {
+            Scalar(|cx, a| backend_field(cx, a, |b, ok| ok.then(|| ts(b.backend_start)).flatten()))
+        }
+        "pg_stat_get_backend_xact_start" => {
+            Scalar(|cx, a| backend_field(cx, a, |b, ok| ok.then(|| ts(b.xact_start)).flatten()))
+        }
+        "pg_stat_get_backend_activity_start" => {
+            Scalar(|cx, a| backend_field(cx, a, |b, ok| ok.then(|| ts(b.query_start)).flatten()))
+        }
+        "pg_stat_get_backend_wait_event_type" | "pg_stat_get_backend_wait_event" => {
+            Scalar(|_, _| Ok(None))
+        }
+        "pg_stat_reset_shared" => Scalar(reset_shared),
+        "pg_stat_reset_slru" => Scalar(reset_slru),
+        "pg_stat_reset_backend_stats" => Scalar(reset_backend),
+        "pg_stat_get_progress_info" => Set(progress_info),
         // pg_notify (async.c): the same checks as NOTIFY
         "pg_notify" => Scalar(|cx, a| {
             let env = cx.io.env.ok_or_else(|| {

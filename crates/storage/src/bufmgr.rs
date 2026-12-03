@@ -54,6 +54,16 @@ pub struct Pool {
     /// Relations whose touched pages are logged as standard pages, holes
     /// left out whatever they hold (`log_newpage_range`'s `page_std`).
     std_pages: HashSet<RelFileLocator>,
+    /// Block I/O since startup (`pg_stat_io`).
+    counters: IoCounters,
+}
+
+/// Relation block I/O done by the pool.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct IoCounters {
+    pub extends: u64,
+    pub writes: u64,
+    pub fsyncs: u64,
 }
 
 /// The locked pool. Dropping it logs the pages changed under it that no
@@ -209,6 +219,7 @@ impl Pool {
         init: impl FnOnce(&mut [u8]),
     ) -> Result<(u32, &mut [u8; BLCKSZ])> {
         let blk = self.nblocks(smgr, rel, fork)?;
+        self.counters.extends += 1;
         self.nblocks.insert((rel, fork), blk + 1);
         let mut p: Page = Box::new([0; BLCKSZ]);
         init(&mut p[..]);
@@ -334,6 +345,13 @@ impl Buffers {
             control: control.raw.clone(),
             shut_down: control.state == crate::control::DbState::Shutdowned,
         }
+    }
+
+    /// The block I/O counts and the WAL's (zeros if it isn't open).
+    pub fn io_counters(&self) -> (IoCounters, xlog::WalStats) {
+        let io = self.lock().counters;
+        let wal = (self.wal.lock().unwrap_or_else(|e| e.into_inner()).as_ref()).map(|w| w.stats);
+        (io, wal.unwrap_or_default())
     }
 
     pub fn lock(&self) -> PoolGuard<'_> {
@@ -494,10 +512,12 @@ impl Buffers {
             }
             smgr.write_block(&t.0, t.1, t.2, p)?;
         }
+        pool.counters.writes += tags.len() as u64;
         tags.dedup_by_key(|t| (t.0, t.1));
         for t in &tags {
             smgr.sync_rel(&t.0, t.1)?;
         }
+        pool.counters.fsyncs += tags.len() as u64;
         pool.pages.retain(|t, _| t.0.backend.is_some());
         pool.nblocks.retain(|t, _| t.0.backend.is_some());
         Ok(())

@@ -147,7 +147,114 @@ pub struct Store {
     pub tabs: HashMap<(Oid, Oid), TabEntry>,
     pub funcs: HashMap<(Oid, Oid), FuncEntry>,
     pub dbs: HashMap<Oid, DbEntry>,
+    pub fixed: Fixed,
 }
+
+/// The block I/O and WAL counts the statistics report, cumulative since
+/// the cluster was opened (a reset records the counts as the new base).
+#[derive(Default, Clone, Copy, Debug)]
+pub struct IoView {
+    pub hits: i64,
+    pub reads: i64,
+    pub extends: i64,
+    pub writes: i64,
+    pub fsyncs: i64,
+    pub wal_writes: i64,
+    pub wal_fsyncs: i64,
+    pub wal_records: i64,
+    pub wal_bytes: i64,
+}
+
+impl IoView {
+    /// The cluster's counts plus the hits and reads sessions flushed.
+    pub fn of(c: &storage::Cluster, hits: i64, reads: i64) -> IoView {
+        let (io, wal) = c.io_counters();
+        IoView {
+            hits,
+            reads,
+            extends: io.extends as i64,
+            writes: io.writes as i64,
+            fsyncs: io.fsyncs as i64,
+            wal_writes: wal.writes as i64,
+            wal_fsyncs: wal.fsyncs as i64,
+            wal_records: wal.records as i64,
+            wal_bytes: wal.bytes as i64,
+        }
+    }
+
+    pub fn since(&self, b: &IoView) -> IoView {
+        IoView {
+            hits: self.hits - b.hits,
+            reads: self.reads - b.reads,
+            extends: self.extends - b.extends,
+            writes: self.writes - b.writes,
+            fsyncs: self.fsyncs - b.fsyncs,
+            wal_writes: self.wal_writes - b.wal_writes,
+            wal_fsyncs: self.wal_fsyncs - b.wal_fsyncs,
+            wal_records: self.wal_records - b.wal_records,
+            wal_bytes: self.wal_bytes - b.wal_bytes,
+        }
+    }
+}
+
+/// The fixed-amount statistics (archiver, bgwriter, checkpointer, I/O,
+/// lock, recovery prefetch, SLRU and WAL; pgstat_*.c): reset times, the
+/// counts we have activity for, and the bases a reset leaves.
+// ponytail: no archiver, bgwriter, lock, SLRU or prefetch activity to
+// count: those report zeros, with stock's shape and reset behaviour.
+#[derive(Clone, Debug)]
+pub struct Fixed {
+    /// `stat_reset_timestamp` of archiver, bgwriter, checkpointer, io,
+    /// lock, recovery_prefetch and wal, then of each SLRU.
+    pub reset: [i64; 7],
+    pub slru_reset: [i64; 8],
+    pub ckpt_requested: i64,
+    pub ckpt_performed: i64,
+    /// Block hits and reads the sessions flushed (since the last reset).
+    pub hits: i64,
+    pub reads: i64,
+    pub io_base: IoView,
+    pub wal_base: IoView,
+}
+
+impl Default for Fixed {
+    fn default() -> Fixed {
+        let t = now();
+        Fixed {
+            reset: [t; 7],
+            slru_reset: [t; 8],
+            ckpt_requested: 0,
+            ckpt_performed: 0,
+            hits: 0,
+            reads: 0,
+            io_base: IoView::default(),
+            wal_base: IoView::default(),
+        }
+    }
+}
+
+/// The kinds `pg_stat_reset_shared` takes, in [`Fixed::reset`] order.
+pub const SHARED_KINDS: [&str; 7] = [
+    "archiver",
+    "bgwriter",
+    "checkpointer",
+    "io",
+    "lock",
+    "recovery_prefetch",
+    "wal",
+];
+
+/// The SLRUs `pg_stat_slru` lists (`slru_names`).
+pub const SLRU_NAMES: [&str; 8] = [
+    "commit_timestamp",
+    "multixact_member",
+    "multixact_offset",
+    "notify",
+    "serializable",
+    "subtransaction",
+    "transaction",
+    "other",
+];
 
 /// One session as `pg_stat_activity` shows it (`PgBackendStatus`).
 #[derive(Default, Clone, Debug)]
@@ -164,6 +271,69 @@ pub struct Backend {
     pub state_change: i64,
     /// `client_addr`, `client_port` (None: Unix socket).
     pub client: Option<(String, i32)>,
+    /// `st_progress_command`, `st_progress_command_target` and
+    /// `st_progress_param` (backend_progress.c); None: no command reports.
+    pub progress: Option<(ProgressCommand, Oid, [i64; 20])>,
+    /// `ProcNumber`, the backend ID of `pg_stat_get_backend_idset`.
+    pub proc_number: u32,
+}
+
+/// `ProgressCommandType`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProgressCommand {
+    Vacuum = 1,
+    Analyze,
+    Cluster,
+    CreateIndex,
+    Basebackup,
+    Copy,
+}
+
+/// A command reporting progress (`pgstat_progress_start_command` ..
+/// `pgstat_progress_end_command`, which dropping this does).
+pub struct Progress(Option<(std::sync::Arc<StatsHub>, i32)>);
+
+impl Progress {
+    pub fn start(
+        hub: &Option<std::sync::Arc<StatsHub>>,
+        pid: i32,
+        cmd: ProgressCommand,
+        relid: Oid,
+    ) -> Progress {
+        let Some(h) = hub else { return Progress(None) };
+        h.set_backend(pid, |b| b.progress = Some((cmd, relid, [0; 20])));
+        Progress(Some((h.clone(), pid)))
+    }
+
+    /// Adds to a parameter (`bytes_processed` of COPY TO).
+    pub fn add(&self, index: usize, delta: i64) {
+        if let Some((h, pid)) = &self.0 {
+            h.set_backend(*pid, |b| {
+                if let Some(p) = &mut b.progress {
+                    p.2[index] += delta;
+                }
+            });
+        }
+    }
+
+    /// `pgstat_progress_update_param`.
+    pub fn set(&self, index: usize, val: i64) {
+        if let Some((h, pid)) = &self.0 {
+            h.set_backend(*pid, |b| {
+                if let Some(p) = &mut b.progress {
+                    p.2[index] = val;
+                }
+            });
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if let Some((h, pid)) = &self.0 {
+            h.set_backend(*pid, |b| b.progress = None);
+        }
+    }
 }
 
 /// State shared by all sessions.
@@ -234,6 +404,54 @@ impl StatsHub {
         e.last_analyze_time = ts;
         e.analyze_count += 1;
         e.total_analyze_time += (ts - start).max(0) / 1000;
+    }
+
+    /// `pg_stat_reset_shared`: kind `kind` (None: all) of fixed-amount
+    /// stats, `cur` being the counts now.
+    pub fn reset_shared(&self, kind: Option<&str>, cur: IoView) {
+        let ts = now();
+        let mut s = self.store();
+        let f = &mut s.fixed;
+        for (i, k) in SHARED_KINDS.iter().enumerate() {
+            if kind.is_some_and(|x| x != *k) {
+                continue;
+            }
+            f.reset[i] = ts;
+            match *k {
+                "checkpointer" => (f.ckpt_requested, f.ckpt_performed) = (0, 0),
+                "io" => {
+                    f.hits = 0;
+                    f.reads = 0;
+                    f.io_base = IoView {
+                        hits: 0,
+                        reads: 0,
+                        ..cur
+                    };
+                }
+                "wal" => f.wal_base = cur,
+                _ => {}
+            }
+        }
+        if kind == Some("slru") || kind.is_none() {
+            f.slru_reset = [ts; 8];
+        }
+    }
+
+    /// `pg_stat_reset_slru`: one SLRU, or all.
+    pub fn reset_slru(&self, name: Option<usize>) {
+        let ts = now();
+        let mut s = self.store();
+        match name {
+            Some(i) => s.fixed.slru_reset[i] = ts,
+            None => s.fixed.slru_reset = [ts; 8],
+        }
+    }
+
+    /// `CHECKPOINT`: a requested checkpoint was performed.
+    pub fn count_checkpoint(&self) {
+        let mut s = self.store();
+        s.fixed.ckpt_requested += 1;
+        s.fixed.ckpt_performed += 1;
     }
 
     /// `pgstat_reset_counters`: every entry of database `db`.
@@ -336,6 +554,17 @@ pub struct Local {
     last_flush: i64,
     pending_since: i64,
     snap: Option<Snap>,
+    /// Block hits and reads: since the session began or its backend stats
+    /// were reset, and not yet flushed to the shared counts.
+    pub io_hits: i64,
+    pub io_reads: i64,
+    io_pend: (i64, i64),
+    /// What `pg_stat_get_backend_io`/`_wal` count from (the cluster's
+    /// counts when first asked or reset), and the reset time (0: never).
+    // ponytail: WAL and extends are the cluster's, so concurrent sessions'
+    // are counted too; storage keeps no per-session counters.
+    pub backend_base: Option<IoView>,
+    pub backend_reset: i64,
 }
 
 impl Local {
@@ -353,6 +582,26 @@ impl Local {
             });
         }
         t.trans.last_mut().unwrap()
+    }
+
+    /// `pgstat_count_buffer_read` / `_hit`: `hits` of `hits + reads` blocks
+    /// of `rel` were in the pool.
+    pub fn count_blocks(&mut self, rel: Oid, hits: u32, reads: u32) {
+        let c = &mut self.tab(rel).counts;
+        c.blocks_fetched += (hits + reads) as Counter;
+        c.blocks_hit += hits as Counter;
+        self.io_hits += hits as i64;
+        self.io_reads += reads as i64;
+        self.io_pend.0 += hits as i64;
+        self.io_pend.1 += reads as i64;
+    }
+
+    /// An index scan: the scan, and the index's metapage and a leaf page.
+    // ponytail: the btree reads pages through storage without session
+    // counters; a fixed two pages per scan stand in for them.
+    pub fn count_index_scan(&mut self, index: Oid, n: Counter) {
+        self.count_scan(index, n);
+        self.count_blocks(index, 2 * n as u32, 0);
     }
 
     /// `pgstat_count_heap_scan` / `pgstat_count_index_scan`.
@@ -606,6 +855,9 @@ impl Local {
         let db = self.db;
         let ts = now();
         let mut s = hub.store();
+        let (h, r) = std::mem::take(&mut self.io_pend);
+        s.fixed.hits += h;
+        s.fixed.reads += r;
         let mut d = DbEntry::default();
         for (rel, t) in self.tabs.drain() {
             let l = t.counts;

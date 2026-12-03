@@ -115,3 +115,33 @@ SELECT pg_stat_clear_snapshot();
 COMMIT;
 SELECT pg_stat_reset_shared('nope');
 SELECT pg_stat_have_stats('zaphod', 0, 0);
+-- COPY progress (copy.sql's tab_progress_reporting)
+CREATE TABLE ps_prog (a int, b text);
+CREATE FUNCTION ps_prog_report() RETURNS trigger AS $$
+DECLARE report record;
+BEGIN
+  WITH d AS (SELECT relid::regclass::text AS relname, command, type,
+      bytes_processed > 0 AS has_bytes_processed, bytes_total > 0 AS has_bytes_total,
+      tuples_processed, tuples_excluded, tuples_skipped
+    FROM pg_stat_progress_copy WHERE pid = pg_backend_pid())
+  SELECT INTO report (to_jsonb(r)) AS value FROM d r;
+  RAISE INFO 'progress: %', report.value::text;
+  RETURN new;
+END $$ LANGUAGE plpgsql;
+CREATE TRIGGER ps_prog_t AFTER INSERT ON ps_prog FOR EACH STATEMENT
+  EXECUTE FUNCTION ps_prog_report();
+COPY ps_prog FROM stdin;
+1	x
+2	y
+3	z
+\.
+COPY ps_prog FROM stdin WHERE (a < 3);
+1	x
+2	y
+3	z
+\.
+COPY ps_prog FROM stdin (ON_ERROR ignore);
+q	x
+5	y
+\.
+SELECT count(*) FROM pg_stat_progress_copy;

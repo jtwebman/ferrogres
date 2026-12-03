@@ -860,6 +860,10 @@ pub struct HeapScan<'a> {
     off: u16,
     max_off: u16,
     done: bool,
+    /// Blocks read since `take_blocks`: from our modified pages (hits) and
+    /// from disk.
+    hits: u32,
+    reads: u32,
     /// WARNINGs raised while reading (checksum failures), for the caller to
     /// pass on to the client and log.
     pub notices: Vec<PgError>,
@@ -889,6 +893,8 @@ impl<'a> HeapScan<'a> {
             off: 0,
             max_off: 0,
             done: false,
+            hits: 0,
+            reads: 0,
             notices: Vec::new(),
         })
     }
@@ -898,6 +904,11 @@ impl<'a> HeapScan<'a> {
         let ours = c
             .buffers
             .read(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
+        if ours {
+            self.hits += 1;
+        } else {
+            self.reads += 1;
+        }
         // Pages we modified have no up-to-date checksum until written.
         let checked = if ours {
             Ok(())
@@ -920,6 +931,15 @@ impl<'a> HeapScan<'a> {
         };
         self.off = 0;
         Ok(())
+    }
+
+    /// The blocks read since the last call as (hits, reads), for the
+    /// statistics (`pgstat_count_buffer_hit` / `_read`).
+    pub fn take_blocks(&mut self) -> (u32, u32) {
+        (
+            std::mem::take(&mut self.hits),
+            std::mem::take(&mut self.reads),
+        )
     }
 
     fn step(&mut self) -> Result<Option<HeapTuple>> {

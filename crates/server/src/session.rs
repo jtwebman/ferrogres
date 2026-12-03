@@ -392,6 +392,7 @@ fn run<S: Read + Write>(
         b.user = role.oid;
         b.application_name = sess.guc.str("application_name").to_string();
         b.backend_start = now;
+        b.proc_number = sess.query.proc_number;
         b.state = "idle";
         b.state_change = now;
     });

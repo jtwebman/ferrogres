@@ -332,6 +332,17 @@ pub struct Wal {
     pub control: Vec<u8>,
     /// `pg_control` says "in production" (we wrote since the last shutdown).
     pub writing: bool,
+    /// What `pg_stat_wal` counts, since this WAL was opened.
+    pub stats: WalStats,
+}
+
+/// `WalUsage` and the WAL I/O counts.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct WalStats {
+    pub records: u64,
+    pub bytes: u64,
+    pub writes: u64,
+    pub fsyncs: u64,
 }
 
 impl Wal {
@@ -398,6 +409,7 @@ impl Wal {
             failed: None,
             control: control[..CONTROL_DATA_SIZE].to_vec(),
             writing: false,
+            stats: WalStats::default(),
         };
         let page = w.read_page(smgr, ckpt - ckpt % XLOG_BLCKSZ)?;
         w.magic = u16_at(&page, 0);
@@ -502,6 +514,8 @@ impl Wal {
             return Err(e.clone());
         }
         let start = self.insert_lsn();
+        self.stats.records += 1;
+        self.stats.bytes += rec.len() as u64;
         rec[8..16].copy_from_slice(&self.prev.to_le_bytes());
         let crc = record_crc(&rec);
         rec[20..24].copy_from_slice(&crc.to_le_bytes());
@@ -597,6 +611,8 @@ impl Wal {
             return Ok(());
         }
         self.write_out(smgr, true)?;
+        self.stats.writes += 1;
+        self.stats.fsyncs += self.unsynced.len() as u64;
         for p in std::mem::take(&mut self.unsynced) {
             if let Err(e) = smgr.sync(&p) {
                 self.failed = Some(e.clone());
