@@ -533,7 +533,11 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 p = c;
             }
             Plan::SubqueryScan {
-                qual, child, level, ..
+                qual,
+                child,
+                level,
+                projects: false,
+                ..
             } if qual.is_empty() => {
                 p = child;
                 if let Some(l) = level {
@@ -2265,6 +2269,8 @@ impl<'a> Ex<'a> {
                 partition,
                 order,
                 child,
+                run_condition,
+                qual,
                 ..
             } => {
                 let mut w = format!(
@@ -2291,6 +2297,9 @@ impl<'a> Ex<'a> {
                 }
                 w.push(')');
                 self.out.text("Window", &w);
+                self.show_qual("Run Condition", &own(run_condition), upper);
+                let mut merged = merged;
+                merged.extend(own(qual));
                 let has_qual = !merged.is_empty();
                 self.show_qual("Filter", &merged, upper);
                 if has_qual {
@@ -2560,6 +2569,14 @@ impl<'a> Estimator<'a> {
             }
             Plan::Limit { offset, count, .. } => {
                 v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
+            }
+            Plan::WindowAgg {
+                run_condition,
+                qual,
+                ..
+            } => {
+                own(run_condition, &mut v);
+                own(qual, &mut v);
             }
             Plan::ModifyTable {
                 returning,

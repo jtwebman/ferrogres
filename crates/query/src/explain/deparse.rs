@@ -219,9 +219,13 @@ impl<'a> Ex<'a> {
                 });
             }
         } else if let Some(Plan::SubqueryScan {
-            qual, child, level, ..
+            qual,
+            child,
+            level,
+            projects,
+            ..
         }) = find(ctx, &|p| scanrelid(p) == Some(varno))
-            && (qual.is_empty() || varno == SETOP_VARNO)
+            && ((qual.is_empty() && !projects) || varno == SETOP_VARNO)
             && a > 0
             && let Some(c) = out_col(child, a - 1, level.unwrap_or(lvl))
         {

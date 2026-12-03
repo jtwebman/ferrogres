@@ -2158,6 +2158,10 @@ pub enum Plan {
         /// `child`'s query level (`Planned::levels`); `None`: this one's
         /// (a set operation's inner node).
         level: Option<usize>,
+        /// Not `trivial_subqueryscan`: stock's would return other columns
+        /// than the subquery's own (junk columns, or the projection above
+        /// returns others), so EXPLAIN shows it even without quals.
+        projects: bool,
     },
     /// With `params` (a LATERAL inner side), each outer row sets them
     /// (expressions over the outer row) and the inner side runs again.
@@ -2346,6 +2350,14 @@ pub enum Plan {
         /// The frame (options, offsets, RANGE support functions).
         clause: Box<WindowClause>,
         layout: Vec<(usize, i16)>,
+        /// `runCondition`: once false (over the output row), the rest of
+        /// the partition needs no window function values (pass-through) or,
+        /// the top window without PARTITION BY, no more rows at all.
+        run_condition: Vec<Expr>,
+        /// The top window's filter: the lower windows' run conditions.
+        qual: Vec<Expr>,
+        /// `topWindow`.
+        top: bool,
         child: Box<Plan>,
     },
     /// Set-returning functions in the target list (nodeProjectSet.c): per

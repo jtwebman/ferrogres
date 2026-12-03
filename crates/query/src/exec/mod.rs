@@ -939,17 +939,30 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             order,
             clause,
             layout,
+            run_condition,
+            qual,
+            top,
             child,
             ..
-        } => Node::Window(Box::new(window::WindowNode::new(
-            cx,
-            funcs,
-            partition,
-            order,
-            clause,
-            &layout_of(layout),
-            init(cx, child)?,
-        )?)),
+        } => {
+            let out = layout_of(&plan.layout());
+            let comp = |es: &[crate::nodes::Expr]| {
+                es.iter()
+                    .map(|e| expr::compile(cat, e, &out))
+                    .collect::<Result<Vec<_>>>()
+            };
+            let mut w = window::WindowNode::new(
+                cx,
+                funcs,
+                partition,
+                order,
+                clause,
+                &layout_of(layout),
+                init(cx, child)?,
+            )?;
+            w.set_run_condition(comp(run_condition)?, comp(qual)?, *top);
+            Node::Window(Box::new(w))
+        }
         Plan::ProjectSet {
             srfs, qual, child, ..
         } => {
