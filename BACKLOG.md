@@ -7,8 +7,8 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 ## Resume here (paused 2026-12-03)
 
 - main = regress **126/243** (tests/passcount.txt). Last regress diffs: `build/scratch/diffs126.txt` (main checkout).
-- Merged since 126: P1-153, P1-73 slice 3, P1-155, P1-154. Run the full regress after P1-157/P1-160 merge (CPU: not while agents run).
-- Next candidates by regress impact (from diffs126): whole-row Vars (create_view, P1-123/P1-132 leftovers), toast. reloptions (alter_table, reloptions, vacuum), temporal FKs `PERIOD` (without_overlaps, 453 lines), object_address unsupported object types, privileges (pg_get_acl, pg_temp), P1-123 PHV leftovers (join, subselect).
+- Merged since 126: P1-153, P1-73 slice 3, P1-155, P1-154. Merged later: P1-157, P1-160. Run the full regress after P1-161 merges (CPU: not while agents run).
+- Next candidates by regress impact (from diffs126): whole-row Vars (create_view, P1-123/P1-132 leftovers), toast. reloptions (alter_table, reloptions, vacuum), object_address unsupported object types, privileges (pg_get_acl, pg_temp), P1-123 PHV leftovers (join, subselect).
 - Stale stock `postgres` servers from old test runs are still up (PIDs 2967, 14862, 14877, 14907, 46319, 73705, 83440, 89701, 89854, 99590); the human hasn't OK'd killing them. All ferrogres servers were stopped at pause.
 
 ## Questions
@@ -932,7 +932,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the One-Time Filter: false / Replaces hunks gone from join, predicate, union, generated_virtual, subselect (run individually); stock test 0 diffs; regress count not lower.
 
 ### P1-160 temporal foreign keys (PERIOD) and WITHOUT OVERLAPS leftovers
-- status: doing (agent, branch p1-160)
+- status: done (left: changed-period re-check compares bytes, not contained-by (extra checks only); parse-time domain check in range/array literals only for CHECKs of built-in immutable fns)
 - deps: —
 - owns: crates/query (fkeys.rs, RI triggers, tablecmds constraint add/validate), crates/catalog
 - do: `FOREIGN KEY (.., PERIOD x) REFERENCES t (.., PERIOD y)` like upstream ri_triggers.c hasperiod (check query with range_agg + `<@`, NO ACTION re-check for replacement rows, period_intersect), tablecmds.c FK validation (equality/overlaps/contained-by operators via GiST opclass, error msgids), pg_constraint conperiod; plus the other without_overlaps hunks: WITHOUT OVERLAPS PK/UNIQUE on partitioned tables, "could not identify an equality operator for foreign key", domain-over-int input (int4_d).
@@ -1426,6 +1426,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-160: temporal FKs (PERIOD) — tablecmds validation + msgids, FindFKPeriodOpers, pg_constraint.conperiod, RI range_agg/<@ check and NO ACTION replacement-row queries, pg_get_constraintdef PERIOD; WITHOUT OVERLAPS PK/UNIQUE on partitioned tables (partition key matched by equality op); domain CHECKs folded inside range/array literals; USING INDEX default opclass for ranges. without_overlaps 1265→0 (individual run). Stock test temporal_fk.
 - P1-157: regress.so stand-ins in exec::funcs::c_function — interpt_pp, test_enc_setup/conversion, test_mblen_func, test_valid_server_encoding, test_pglz_(de)compress, reverse_name, overpaid, widget_in/out, pt_in_widget, int44in/out, test_instr_time, test_translation, make_tuple_unversioned; make_tuple_indirect is identity (no indirect TOAST pointers); test_pg_locale_apis/test_relpath/test_atomic_ops are no-ops (they test C internals we don't have). compression_pglz, indirect_toast, lock, nls at 0; select_views ~900→12, conversion 432→100. Stock test regress_cfuncs (stock side loads regress.dylib).
 - P1-154: Incremental Sort — nodeIncrementalSort executor (full/prefix modes, rescans, bounded), EXPLAIN Presorted Key, cost_incremental_sort; used for ORDER BY, windows, DISTINCT (get_useful_pathkeys_for_distinct), merge join outer side, query_pathkeys under LIMIT; joined subqueries export their ORDER BY pathkeys. incremental_sort 499→259, window 111→68, select_distinct 121→114 (individual runs). Stock test incremental_sort.
 - P1-155: correctness bugs — VACUUM (ONLY_DATABASE_STATS) touches no relation, database-wide VACUUM skips dropped tables; CheckTableNotInUse for DROP/REINDEX/CREATE INDEX/PARTITION OF; ON CONFLICT DO UPDATE skips rows the same command updated; rule actions with ON CONFLICT (rewrite + deparse), whole-row ROW() deparses as t.*; BEFORE-trigger self-modification + MERGE msgids, ALTER TRIGGER RENAME per-partition duplicate check. triggers 137→129. Stock test correctness_126.
