@@ -43,6 +43,7 @@ pub const RM_STANDBY_ID: u8 = 8;
 pub const RM_HEAP2_ID: u8 = 9;
 pub const RM_HEAP_ID: u8 = 10;
 pub const RM_BTREE_ID: u8 = 11;
+pub const RM_HASH_ID: u8 = 12;
 pub const RM_SEQ_ID: u8 = 15;
 pub const RM_MAX_BUILTIN_ID: u8 = 21;
 
@@ -87,6 +88,8 @@ pub const REGBUF_NO_IMAGE: u8 = 0x02;
 pub const REGBUF_WILL_INIT: u8 = 0x04 | 0x02;
 pub const REGBUF_STANDARD: u8 = 0x08;
 pub const REGBUF_KEEP_DATA: u8 = 0x10;
+/// Registered only to hold a lock; the page is not changed (nor stamped).
+pub const REGBUF_NO_CHANGE: u8 = 0x20;
 
 // xlogrecord.h
 const BKPBLOCK_HAS_IMAGE: u8 = 0x10;
