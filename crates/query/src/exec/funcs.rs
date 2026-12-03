@@ -1229,10 +1229,33 @@ fn input_check(cx: &FnCx, s: &[u8], typname: &[u8]) -> Result<Option<PgError>> {
     let typname = String::from_utf8_lossy(typname);
     let (typ, typmod) = crate::analyze::parse_type_string(cx.io.cat, cx.io.sp, &typname)?;
     let s = String::from_utf8_lossy(s);
-    match typeio::input(cx.io, typ, &s, typmod) {
+    match input_soft(cx.io, typ, &s, typmod)? {
         // the reg types raise most of their errors outright
         Err(e) if super::regproc::is_reg_type(typ) && !super::regproc::is_soft(&e) => Err(e),
         r => Ok(r.err()),
+    }
+}
+
+/// `typeio::input`, except that for a domain only the base type's input
+/// errors and the domain's own violations are soft (`domain_in` errsaves
+/// those); an error raised while evaluating a CHECK expression is returned
+/// as the outer `Err`.
+fn input_soft(io: &typeio::IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Result<Datum>> {
+    let Some(t) = io.cat.typ(typ).filter(|t| t.typtype == b'd') else {
+        return Ok(typeio::input(io, typ, s, typmod));
+    };
+    let d = match input_soft(io, t.typbasetype, s, t.typtypmod)? {
+        Ok(d) => d,
+        e => return Ok(e),
+    };
+    match super::expr::domain_check(io, typ, Some(d.clone())) {
+        Err(e)
+            if !(e.datatype.is_some()
+                && matches!(e.code, sqlstate::CHECK_VIOLATION | sqlstate::NOT_NULL_VIOLATION)) =>
+        {
+            Err(e)
+        }
+        r => Ok(r.map(|()| d)),
     }
 }
 

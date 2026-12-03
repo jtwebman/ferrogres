@@ -101,7 +101,7 @@ pub(crate) fn check_retval(
     };
     // A ROW(...) column becomes the composite in place (coerce_fn_result_column
     // casts the TLE itself when it may): a record Var can't be cast.
-    let complex = |t: Oid| cx.cat.typ(t).is_some_and(|t| t.typtype == b'c');
+    let complex = |t: Oid| cx.is_complex(t); // ISCOMPLEX: domains over composites too
     let single = tlist.iter().filter(|t| !t.resjunk).count() == 1;
     let targets: Vec<Option<(Oid, i32)>> = if single && prokind != b'p' {
         vec![Some((rettype, -1))]

@@ -1533,7 +1533,7 @@ impl ParseState<'_> {
         }
         if self.cx.is_complex(rettype) {
             // a dropped column stays as ("", 0): attnos keep their places
-            let relid = cat.typ(rettype).map_or(0, |t| t.typrelid);
+            let relid = cat.typ(cat.base_type(rettype)).map_or(0, |t| t.typrelid);
             return Ok(cat
                 .columns(relid)
                 .iter()
