@@ -384,6 +384,12 @@ PgCollation = 3456; {
     collversion: Option<String>,
 });
 
+catalog_row!(/// `pg_conversion`.
+PgConversion = 2607; {
+    oid: Oid, conname: String, connamespace: Oid, conowner: Oid, conforencoding: i32,
+    contoencoding: i32, conproc: Oid, condefault: bool,
+});
+
 catalog_row!(/// `pg_index`.
 PgIndex = 2610; {
     indexrelid: Oid, indrelid: Oid, indnatts: i16, indnkeyatts: i16, indisunique: bool,

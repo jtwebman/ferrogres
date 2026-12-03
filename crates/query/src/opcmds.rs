@@ -59,16 +59,19 @@ pub fn handles(stmt: &Stmt) -> bool {
             matches!(r.rename_type, ObjectType::Opclass | ObjectType::Opfamily)
                 || crate::tsearchcmds::is_ts_type(r.rename_type)
                 || r.rename_type == ObjectType::Collation
+                || r.rename_type == ObjectType::Conversion
         }
         Stmt::AlterOwner(a) => {
             is_op_type(a.object_type)
                 || crate::tsearchcmds::is_ts_type(a.object_type)
                 || a.object_type == ObjectType::Collation
+                || a.object_type == ObjectType::Conversion
         }
         Stmt::AlterObjectSchema(a) => {
             is_op_type(a.object_type)
                 || crate::tsearchcmds::is_ts_type(a.object_type)
                 || a.object_type == ObjectType::Collation
+                || a.object_type == ObjectType::Conversion
         }
         _ => false,
     }
@@ -111,6 +114,11 @@ fn tag(stmt: &Stmt) -> &'static str {
         Stmt::Rename(r) if r.rename_type == ObjectType::Collation => "ALTER COLLATION",
         Stmt::AlterOwner(a) if a.object_type == ObjectType::Collation => "ALTER COLLATION",
         Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::Collation => "ALTER COLLATION",
+        Stmt::Rename(r) if r.rename_type == ObjectType::Conversion => "ALTER CONVERSION",
+        Stmt::AlterOwner(a) if a.object_type == ObjectType::Conversion => "ALTER CONVERSION",
+        Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::Conversion => {
+            "ALTER CONVERSION"
+        }
         Stmt::Rename(r) => pick(r.rename_type, alter),
         Stmt::AlterOwner(a) => pick(a.object_type, alter),
         Stmt::AlterObjectSchema(a) => pick(a.object_type, alter),
@@ -2103,6 +2111,22 @@ fn alter_target(cx: &Cx, t: ObjectType, obj: &Node, missing_ok: bool) -> Result<
             objtype: t,
         }));
     }
+    if t == ObjectType::Conversion {
+        let names = names_of(obj);
+        let Some(id) = crate::conversioncmds::lookup(cx, &names, missing_ok)? else {
+            return Ok(None);
+        };
+        let c = cx.cat.conversion(id).unwrap();
+        return Ok(Some(Target {
+            class: catalog::PG_CONVERSION,
+            id,
+            name: c.conname.clone(),
+            ns: c.connamespace,
+            owner: c.conowner,
+            am: 0,
+            objtype: t,
+        }));
+    }
     if let Some(class) = crate::tsearchcmds::class_of(t) {
         let names = names_of(obj);
         let Some(id) = crate::tsearchcmds::lookup(cx, class, &names, missing_ok)? else {
@@ -2152,6 +2176,19 @@ fn check_no_opcf_conflict(cx: &Cx, t: &Target, name: &str, ns: Oid) -> Result<()
     if t.class == catalog::PG_COLLATION {
         return crate::collationcmds::is_there_in_namespace(cx.cat, name, ns);
     }
+    if t.class == catalog::PG_CONVERSION {
+        // report_namespace_conflict
+        return if cx.cat.conversion_by_name(name, ns).is_some() {
+            Err(error!(
+                sqlstate::DUPLICATE_OBJECT,
+                "conversion \"%s\" already exists in schema \"%s\"",
+                name,
+                ns_name(cx.cat, ns)
+            ))
+        } else {
+            Ok(())
+        };
+    }
     if crate::tsearchcmds::is_ts_class(t.class) {
         return if crate::tsearchcmds::exists_in(cx.cat, t.class, name, ns) {
             Err(crate::tsearchcmds::namespace_conflict(
@@ -2199,6 +2236,8 @@ fn alter_any(
 ) -> Result<CatalogSnapshot> {
     if class == catalog::PG_COLLATION {
         cat.alter_collation_object(x, id, vals)
+    } else if class == catalog::PG_CONVERSION {
+        cat.alter_conversion_object(x, id, vals)
     } else if crate::tsearchcmds::is_ts_class(class) {
         cat.alter_ts_object(x, class, id, vals)
     } else {
@@ -2228,6 +2267,8 @@ fn rename(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<CatalogSnapsho
     check_no_opcf_conflict(cx, &t, &r.newname, t.ns)?;
     let col = if t.class == catalog::PG_COLLATION {
         "collname"
+    } else if t.class == catalog::PG_CONVERSION {
+        "conname"
     } else if crate::tsearchcmds::is_ts_class(t.class) {
         crate::tsearchcmds::columns(t.class).0
     } else if t.class == PG_OPCLASS {
@@ -2295,6 +2336,7 @@ fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Catal
     }
     let col = match t.class {
         catalog::PG_COLLATION => "collowner",
+        catalog::PG_CONVERSION => "conowner",
         c if crate::tsearchcmds::is_ts_class(c) => crate::tsearchcmds::columns(c).2,
         PG_OPERATOR => "oprowner",
         PG_OPCLASS => "opcowner",
@@ -2355,6 +2397,10 @@ fn alter_schema(
         catalog::PG_COLLATION => {
             check_no_opcf_conflict(cx, &t, &t.name, new)?;
             "collnamespace"
+        }
+        catalog::PG_CONVERSION => {
+            check_no_opcf_conflict(cx, &t, &t.name, new)?;
+            "connamespace"
         }
         c if crate::tsearchcmds::is_ts_class(c) => {
             check_no_opcf_conflict(cx, &t, &t.name, new)?;

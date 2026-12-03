@@ -1089,6 +1089,7 @@ impl CatalogSnapshot {
             .drop_ts_objects(x, plan)?
             .drop_statext_objects(x, plan)?)
         .drop_collation_objects(x, plan)?
+        .drop_conversion_objects(x, plan)?
         .drop_foreign_objects(x, plan)?
         .drop_event_trigger_objects(x, plan)?
         .drop_misc_objects(x, plan)?
@@ -1153,6 +1154,7 @@ impl CatalogSnapshot {
                     | crate::PG_TS_CONFIG
                     | crate::PG_TS_TEMPLATE
                     | crate::PG_COLLATION
+                    | crate::PG_CONVERSION
                     | 2618 // pg_rewrite
                     | crate::PG_TRIGGER
                     | crate::PG_POLICY

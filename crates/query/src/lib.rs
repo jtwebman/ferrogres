@@ -84,6 +84,7 @@ mod basetype;
 mod castagg;
 mod cluster;
 mod collationcmds;
+mod conversioncmds;
 mod comment;
 mod constraints;
 pub mod copy;

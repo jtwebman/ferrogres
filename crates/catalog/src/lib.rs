@@ -33,6 +33,7 @@ mod aclcheck;
 mod altertable;
 mod castagg;
 mod collation;
+mod conversion;
 mod constraint;
 mod database;
 mod ddl;
@@ -68,6 +69,7 @@ pub use aclcheck::*;
 pub use altertable::ConstraintChange;
 pub use castagg::AggDef;
 pub use collation::{NewCollation, PG_COLLATION};
+pub use conversion::PG_CONVERSION;
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
@@ -135,6 +137,7 @@ pub struct Rows {
     pub attrdef: Vec<PgAttrdef>,
     pub constraint: Vec<PgConstraint>,
     pub collation: Vec<PgCollation>,
+    pub conversion: Vec<PgConversion>,
     pub am: Vec<PgAm>,
     pub opclass: Vec<PgOpclass>,
     pub opfamily: Vec<PgOpfamily>,
@@ -332,6 +335,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         attrdef: _,
         constraint: _,
         collation: _,
+        conversion: _,
         am: _,
         opclass: _,
         opfamily: _,
@@ -427,6 +431,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         attrdef,
         constraint,
         collation,
+        conversion,
         am,
         opclass,
         opfamily,
@@ -974,6 +979,15 @@ impl CatalogSnapshot {
     pub fn collation_by_name(&self, name: &str, encoding: i32, nsp: Oid) -> Option<&PgCollation> {
         let key = (name.to_owned(), encoding, nsp);
         get(&self.rows.collation, &self.coll_key, &key)
+    }
+    /// CONVOID
+    pub fn conversion(&self, oid: Oid) -> Option<&PgConversion> {
+        self.rows.conversion.iter().find(|c| c.oid == oid)
+    }
+    /// CONNAMENSP
+    // ponytail: linear scan (about 100 rows)
+    pub fn conversion_by_name(&self, name: &str, nsp: Oid) -> Option<&PgConversion> {
+        (self.rows.conversion.iter()).find(|c| c.conname == name && c.connamespace == nsp)
     }
     /// AMOID
     pub fn am(&self, oid: Oid) -> Option<&PgAm> {
