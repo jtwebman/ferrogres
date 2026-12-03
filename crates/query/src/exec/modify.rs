@@ -997,6 +997,13 @@ fn on_conflict_update(
         keys,
     )? {
         Ok(n) => n,
+        // ExecUpdate's TM_SelfModified: already updated by this command
+        // (a data-modifying WITH query the SET read), nothing to do.
+        Err(TmFailure::SelfModified { cmax })
+            if t.trigs.is_none() && cmax == cx.xact.command_id(false) =>
+        {
+            return Ok(None);
+        }
         Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
     };
     cx.stat(|s, n| s.count_update(t.rel.oid, n, false, newtid.0 != tid.0));
