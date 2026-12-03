@@ -2814,7 +2814,8 @@ impl Planner<'_, '_> {
                         quals: quals.clone(),
                         reltarget: self.upper_needed.get(&rti).unwrap_or(&empty),
                         total_table_pages: self.total_table_pages,
-                        is_target: rti == q.result_relation,
+                        is_target: rti == q.result_relation
+                            || q.row_marks.iter().any(|m| m.rti == rti),
                         security: &q.rte(rti).security_quals,
                         qual_level: super::qual_level(&q.rtable),
                     };

@@ -3366,7 +3366,9 @@ impl Planner<'_, '_> {
                                 quals: qual,
                                 reltarget: self.upper_needed.get(&rti).unwrap_or(&empty),
                                 total_table_pages: self.total_table_pages,
-                                is_target: rti == self.q.result_relation,
+                                // check_index_predicates is_target_rel: result relation or FOR UPDATE
+                                is_target: rti == self.q.result_relation
+                                    || self.q.row_marks.iter().any(|m| m.rti == rti),
                                 security: &self.q.rte(rti).security_quals,
                                 qual_level: qual_level(&self.q.rtable),
                             };

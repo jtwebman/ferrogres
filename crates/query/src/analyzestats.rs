@@ -165,7 +165,30 @@ pub(crate) fn analyze_rel(
             }
         }
     }
-    let targrows = cols.iter().map(|c| 300 * c.target).fold(100, i32::max) as usize;
+    // AnlIndexData: indexes with expressions (their columns' statistics,
+    // unless only some columns were named) or a predicate
+    let mut indexes = Vec::new();
+    for ind in cat.indexes_of(relid) {
+        if ind.indexprs.is_none() && ind.indpred.is_none() {
+            continue;
+        }
+        let mut icols = Vec::new();
+        if va_cols.is_empty() && ind.indexprs.is_some() {
+            let iatts = cat.columns(ind.indexrelid);
+            for (i, &k) in ind.indkey.iter().enumerate().take(ind.indnatts as usize) {
+                if k == 0
+                    && let Some(a) = iatts.get(i)
+                    && let Some(c) = examine(cat, a, default_target)?
+                {
+                    icols.push((i, c));
+                }
+            }
+        }
+        indexes.push((ind, icols));
+    }
+    let targrows = (cols.iter().chain(indexes.iter().flat_map(|i| i.1.iter().map(|c| &c.1))))
+        .map(|c| 300 * c.target)
+        .fold(100, i32::max) as usize;
     let (pages, rows, totalrows, deadrows) = acquire_sample_rows(ctx, cat, relid, targrows)?;
     let mut stats = Vec::new();
     if !rows.is_empty() {
@@ -190,6 +213,9 @@ pub(crate) fn analyze_rel(
                 stats.push(statistic_tuple(c, relid, &s)?);
             }
         }
+        for (ind, icols) in &indexes {
+            stats.extend(compute_index_stats(ctx, cat, relid, ind, icols, &rows, totalrows)?);
+        }
     }
     Ok(Analyzed {
         pages,
@@ -197,6 +223,77 @@ pub(crate) fn analyze_rel(
         deadrows,
         stats,
     })
+}
+
+/// `compute_index_stats` for one index: its predicate and expressions
+/// over the sampled rows, the expression columns' statistics.
+// matches src/backend/commands/analyze.c compute_index_stats
+fn compute_index_stats(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    ind: &catalog::PgIndex,
+    icols: &[(usize, Col)],
+    rows: &Rows,
+    totalrows: f64,
+) -> Result<Vec<Tuple>> {
+    use crate::exec::expr::compile;
+    let layout = crate::indexcmds::heap_layout(cat, relid);
+    let pred = match &ind.indpred {
+        Some(s) => Some(compile(cat, &crate::nodes::read::string_to_node(s)?, &layout)?),
+        None => None,
+    };
+    let exprs = match &ind.indexprs {
+        Some(s) => crate::nodes::read::string_to_list(s)?
+            .iter()
+            .map(|e| compile(cat, e, &layout))
+            .collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    let cx = crate::copy::bare_cx(ctx);
+    // the expression number of each index column that has one
+    let mut expr_no = Vec::new();
+    let mut n = 0;
+    for &k in &ind.indkey {
+        expr_no.push((k == 0).then(|| {
+            n += 1;
+            n - 1
+        }));
+    }
+    let mut vals: Vec<Vec<Option<Datum>>> = vec![Vec::new(); icols.len()];
+    let mut numindexrows = 0usize;
+    for row in rows {
+        if let Some(p) = &pred
+            && !p.eval(row, &cx, None)?.is_some_and(|v| v.as_bool())
+        {
+            continue;
+        }
+        numindexrows += 1;
+        if icols.is_empty() {
+            continue;
+        }
+        // FormIndexDatum
+        let mut v = Vec::with_capacity(exprs.len());
+        for e in &exprs {
+            v.push(e.eval(row, &cx, None)?);
+        }
+        for (j, (i, _)) in icols.iter().enumerate() {
+            vals[j].push(expr_no[*i].and_then(|x| v[x].clone()));
+        }
+    }
+    let totalindexrows = (numindexrows as f64 / rows.len() as f64 * totalrows).ceil();
+    let mut out = Vec::new();
+    if numindexrows > 0 {
+        for ((_, c), v) in icols.iter().zip(&vals) {
+            let refs: Vec<Option<&Datum>> = v.iter().map(Option::as_ref).collect();
+            let s = compute(c, &refs, totalindexrows)
+                .unwrap_or_else(|_| compute_trivial_stats(c, &refs));
+            if s.valid {
+                out.push(statistic_tuple(c, ind.indexrelid, &s)?);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `get_attribute_options(...)->n_distinct`.

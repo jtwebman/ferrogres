@@ -686,6 +686,10 @@ impl<'a> IndexScanNode {
             let (tid, _) = r?;
             cx.stat(|s, _| s.count_returned(id, 1));
             let Some(row) = self.heap.fetch(cx, tid)? else {
+                // kill_prior_tuple (index_fetch_heap's all_dead)
+                if cx.xact.surely_dead(self.heap.loc, tid)? {
+                    self.cur.as_mut().unwrap().kill_prior();
+                }
                 continue;
             };
             cx.stat(|s, _| s.count_fetched(id, 1));
