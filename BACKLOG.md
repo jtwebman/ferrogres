@@ -7,7 +7,8 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 ## Resume here (paused 2026-12-03)
 
 - main = regress **134/243** (tests/passcount.txt; was 126: +compression_pglz, create_aggregate, functional_deps, indirect_toast, lock, nls, object_address, without_overlaps, nothing lost). Last regress diffs: `build/scratch/diffs134.txt` (main checkout).
-- Next candidates by regress impact (from diffs126): whole-row Vars (create_view, P1-123/P1-132 leftovers), toast. reloptions (alter_table, reloptions, vacuum), privileges (pg_get_acl, pg_temp), P1-123 PHV leftovers (join, subselect).
+- Next candidates by regress impact (from diffs134): misc functional notation (`p.hobbies`, `name(equipment_r)`, 18 errors), indexing/identity ALTER TABLE on partitioned tables ("ALTER action … cannot be performed", 15), toast. reloptions (reloptions, vacuum, alter_table), create_am SET ACCESS METHOD (7), P1-158/P1-159 planner, P1-123 PHV leftovers (join, subselect).
+- 134 run had 5 new 5 s statement timeouts (tsearch websearch_to_tsquery, btree_index DO loop, foreign_key, join, aggregates) while an agent was also building; websearch_to_tsquery is instant alone, so likely load or a lock wait. Recheck on the next run with no agents busy.
 - Stale stock `postgres` servers from old test runs are still up (PIDs 2967, 14862, 14877, 14907, 46319, 73705, 83440, 89701, 89854, 99590); the human hasn't OK'd killing them. All ferrogres servers were stopped at pause.
 
 ## Questions
@@ -922,6 +923,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (analyze/transform of targets and FROM functions, exec of FieldStore/record expansion), crates/parser if needed
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
+
+### P1-165 Datum type-confusion panics (134 run)
+- status: doing (agent, branch p1-165)
+- deps: —
+- owns: crates/query (exec expr Var/whole-row checks, tablecmds ALTER COLUMN TYPE stats rebuild, statsext use), crates/catalog (statext)
+- do: three caught panics in the 134 run's server log: (1) create_view `select * from tt14v` and (2) rangefuncs `select * from usersview` after ALTER COLUMN TYPE under a view/function → "by-value/by-reference Datum used as …" instead of stock's "attribute %d of type %s has wrong type" + DETAIL "Table has type %s, but query expects %s." (execExprInterp.c CheckVarSlotCompatibility / ExecEvalWholeRowVar run-time checks); (3) stats_ext: ALTER TABLE … ALTER COLUMN c TYPE numeric then a query using extended stats reads stale pg_statistic_ext_data with the old type (tablecmds.c RememberStatisticsForRebuilding: stats objects are rebuilt and their data dropped). Root-cause each; no panic should be reachable from SQL here.
+- done when: those three hunks match stock run individually, no panics in the server log for those files; stock test 0 diffs; regress count not lower.
 
 ### P1-164 near-pass sweep from the 126/243 run (non-planner)
 - status: doing (agent, branch p1-164)
