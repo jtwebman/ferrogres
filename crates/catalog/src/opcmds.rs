@@ -626,7 +626,7 @@ impl CatalogSnapshot {
 }
 
 /// The error a unique index of a catalog gives.
-fn unique_violation(table: &str, index: &str, cols: &str, vals: String) -> errors::PgError {
+pub(crate) fn unique_violation(table: &str, index: &str, cols: &str, vals: String) -> errors::PgError {
     let mut e = error!(
         sqlstate::UNIQUE_VIOLATION,
         "duplicate key value violates unique constraint \"%s\"", index

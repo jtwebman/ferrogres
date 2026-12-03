@@ -55,6 +55,7 @@ impl CatalogSnapshot {
             PG_DATABASE_RELID => AclKind::Database,
             PG_FDW_RELID => AclKind::Fdw,
             PG_FOREIGN_SERVER_RELID => AclKind::ForeignServer,
+            crate::PG_LARGEOBJECT => AclKind::LargeObject,
             _ => return None,
         })
     }

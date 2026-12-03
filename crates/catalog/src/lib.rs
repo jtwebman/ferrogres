@@ -35,6 +35,7 @@ mod castagg;
 mod collation;
 mod constraint;
 mod conversion;
+mod largeobject;
 mod database;
 mod ddl;
 mod defacl;
@@ -71,6 +72,9 @@ pub use castagg::AggDef;
 pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use conversion::PG_CONVERSION;
+pub use largeobject::{
+    LOBLKSIZE, LoMeta, MAX_LARGE_OBJECT_SIZE, PG_LARGEOBJECT, PG_LARGEOBJECT_METADATA,
+};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use defacl::{PG_DEFAULT_ACL, aclitemsort};

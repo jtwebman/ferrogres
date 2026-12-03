@@ -299,6 +299,8 @@ struct Grant<'a, 'b> {
     privileges: AclMode,
     /// ACLs written by this statement (`None` = NULL), over the catalog's.
     pending: HashMap<(Oid, Oid, i16), Option<Acl>>,
+    /// The owner and ACL of the large object being granted on.
+    lo_acl: Option<(Oid, Acl)>,
     notices: &'a mut Vec<PgError>,
 }
 
@@ -341,6 +343,10 @@ impl Grant<'_, '_> {
                 AclKind::Table | AclKind::Sequence => {
                     cat.pg_class_aclmask(objid, grantor, m, MaskHow::Any)
                 }
+                AclKind::LargeObject => match &self.lo_acl {
+                    Some((owner, acl)) => cat.aclmask(acl, grantor, *owner, m, MaskHow::Any),
+                    None => 0,
+                },
                 _ => {
                     let class = class_of(kind);
                     cat.object_aclmask(class, objid, grantor, m, MaskHow::Any)
@@ -495,6 +501,42 @@ impl Grant<'_, '_> {
         )?;
         self.pending.insert((classid, objid, 0), Some(new));
         self.ctx.xact.command_counter_increment()
+    }
+
+    /// `ExecGrant_Largeobject`: the ACL lives in `pg_largeobject_metadata`,
+    /// read from the heap, not the catalog snapshot.
+    fn large_object(&mut self, loid: Oid) -> Result<()> {
+        let (cat, x) = (self.ctx.catalog, self.ctx.xact);
+        let m = cat.lo_meta(x, &x.snapshot(), loid)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "large object %u does not exist", loid
+            )
+        })?;
+        let privileges = if self.all_privs && self.privileges == 0 {
+            catalog::ACL_SELECT | catalog::ACL_UPDATE
+        } else {
+            self.privileges
+        };
+        let old = (m.acl.clone()).unwrap_or_else(|| acl_default(AclKind::LargeObject, m.owner));
+        let (grantor, avail) =
+            cat.select_best_grantor(self.ctx.role, self.grantor, privileges, &old, m.owner)?;
+        let name = format!("large object {loid}");
+        self.lo_acl = Some((m.owner, old.clone()));
+        let this = self.restrict_and_check(
+            avail,
+            self.all_privs,
+            privileges,
+            loid,
+            grantor,
+            AclKind::LargeObject,
+            &name,
+            0,
+            None,
+        )?;
+        let new = self.merge(&old, this, grantor, m.owner)?;
+        cat.lo_set_acl(x, loid, m.owner, m.acl.as_ref(), Some(&new))?;
+        x.command_counter_increment()
     }
 
     /// `ExecGrant_Attribute`.
@@ -735,6 +777,7 @@ fn objtype_of(kind: AclKind) -> ObjectType {
         AclKind::Tablespace => ObjectType::Tablespace,
         AclKind::Fdw => ObjectType::Fdw,
         AclKind::ForeignServer => ObjectType::ForeignServer,
+        AclKind::LargeObject => ObjectType::Largeobject,
         _ => ObjectType::Table,
     }
 }
@@ -781,7 +824,16 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         opened: Default::default(),
     };
     let mut notices = Vec::new();
-    let objects = target_oids(&cx, g)?;
+    let objects = if g.objtype == ObjectType::Largeobject {
+        // objectNamesToOids: each must exist
+        let mut v = Vec::new();
+        for n in &g.objects {
+            v.push(crate::locmds::lookup(ctx, n)?.0);
+        }
+        v
+    } else {
+        target_oids(&cx, g)?
+    };
     let mut grantees = Vec::new();
     for r in &g.grantees {
         grantees.push(match r.roletype {
@@ -805,6 +857,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         ObjectType::Type => (ACL_ALL_RIGHTS_TYPE, "type"),
         ObjectType::Fdw => (ACL_USAGE, "foreign-data wrapper"),
         ObjectType::ForeignServer => (ACL_USAGE, "foreign server"),
+        ObjectType::Largeobject => (catalog::ACL_SELECT | catalog::ACL_UPDATE, "large object"),
         _ => return Err(not_supported("this object type")),
     };
     let (mut all_privs, mut privileges) = (false, 0);
@@ -877,6 +930,10 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                         sqlstate::INVALID_GRANT_OPERATION,
                         "invalid privilege type %s for foreign server", pn
                     ),
+                    "large object" => error!(
+                        sqlstate::INVALID_GRANT_OPERATION,
+                        "invalid privilege type %s for large object", pn
+                    ),
                     _ => error!(
                         sqlstate::INVALID_GRANT_OPERATION,
                         "invalid privilege type %s for type", pn
@@ -904,6 +961,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         all_privs,
         privileges,
         pending: HashMap::new(),
+        lo_acl: None,
         notices: &mut notices,
     };
     for &o in &objects {
@@ -965,6 +1023,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             ObjectType::ForeignServer => {
                 gr.common(catalog::PG_FOREIGN_SERVER_RELID, o, ACL_USAGE)?
             }
+            ObjectType::Largeobject => gr.large_object(o)?,
             _ => unreachable!(),
         }
     }
@@ -997,6 +1056,7 @@ pub(crate) fn revoke_role_from_objects(
         all_privs: true,
         privileges: 0,
         pending: HashMap::new(),
+        lo_acl: None,
         notices,
     };
     for &(class, obj) in targets {

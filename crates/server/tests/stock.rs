@@ -4518,6 +4518,14 @@ fn small_gaps() {
     difftest_file("small_gaps.sql", include_str!("sql/small_gaps.sql"), 90);
 }
 
+/// `sql/largeobjects.sql` (P1-134: lo_* functions, pg_largeobject rows,
+/// GRANT / ALTER OWNER / COMMENT ON LARGE OBJECT) through `difftest`, both
+/// protocols.
+#[test]
+fn largeobjects() {
+    difftest_file("largeobjects.sql", include_str!("sql/largeobjects.sql"), 100);
+}
+
 /// `sql/stack_depth.sql` (P1-131: deep recursion in SQL and PL/pgSQL
 /// functions, triggers and nested expressions errors with
 /// `check_stack_depth`'s error and the server keeps serving; composite

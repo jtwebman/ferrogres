@@ -87,6 +87,7 @@ mod collationcmds;
 mod comment;
 mod constraints;
 mod conversioncmds;
+mod locmds;
 pub mod copy;
 pub mod domaincmds;
 mod evtrig;
@@ -216,6 +217,9 @@ pub struct Session {
     pub(crate) regex: RefCell<types::regexp::RegexCache>,
     /// `currval`/`lastval` state (sequence.c `seqhashtab`, `last_used_seq`).
     pub(crate) seqs: RefCell<exec::seqfuncs::SeqState>,
+    /// The large-object descriptors of the running transaction (be-fsstubs.c
+    /// `cookies`).
+    pub(crate) lo: RefCell<exec::lofuncs::LoState>,
     /// The channels LISTEN names (async.c `listenChannels`).
     pub(crate) listen: RefCell<std::collections::BTreeSet<String>>,
     /// How deeply SQL-language function calls are nested right now.
