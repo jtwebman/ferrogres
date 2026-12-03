@@ -759,3 +759,158 @@ fn make_greater_string(p: &[u8]) -> Option<Vec<u8>> {
     }
     None
 }
+
+/// `get_variable_range`: the least and greatest values of a column by
+/// `sortop` (a `<`), from the histogram's ends (one sorted by `sortop`,
+/// else scanned) and the MCVs (alone only if they cover the table).
+fn variable_range(
+    cat: &CatalogSnapshot,
+    st: Option<ColStat>,
+    sortop: Oid,
+) -> Option<(Datum, Datum)> {
+    let s = st.filter(|s| s.stats.is_some())?;
+    let f = op_fn(cat, sortop)?;
+    let mut range: Option<(Datum, Datum)> = None;
+    let scan = |range: &mut Option<(Datum, Datum)>, values: &[Datum]| {
+        for v in values {
+            match range {
+                None => *range = Some((v.clone(), v.clone())),
+                Some((lo, hi)) => {
+                    if call(f, v, lo) {
+                        *lo = v.clone();
+                    }
+                    if call(f, hi, v) {
+                        *hi = v.clone();
+                    }
+                }
+            }
+        }
+    };
+    if let Some(h) = slot(cat, s.relid, s.attno, STATISTIC_KIND_HISTOGRAM) {
+        if h.op == sortop {
+            if let (Some(lo), Some(hi)) = (h.values.first(), h.values.last()) {
+                range = Some((lo.clone(), hi.clone()));
+            }
+        } else {
+            scan(&mut range, &h.values);
+        }
+    }
+    if let Some(m) = slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV)
+        && (range.is_some() || m.numbers.iter().sum::<f64>() + nullfrac(st) > 0.99999)
+    {
+        scan(&mut range, &m.values);
+    }
+    range
+}
+
+/// `mergejoinscansel`: the fractions of the left and right inputs of
+/// merge clause `op` (`left = right`, sorted by btree `family`, descending
+/// if `reverse`) read before the first join pair and through the last:
+/// (leftstart, leftend, rightstart, rightend). `col`: a Var's statistics.
+pub(crate) fn mergejoinscansel(
+    cat: &CatalogSnapshot,
+    op: &OpExpr,
+    family: Oid,
+    reverse: bool,
+    nulls_first: bool,
+    col: &dyn Fn(&Var) -> Option<ColStat>,
+) -> (f64, f64, f64, f64) {
+    use super::cost::{DEFAULT_INEQ_SEL, strip};
+    let mut sel = (0.0, 1.0, 0.0, 1.0);
+    let (Some(Expr::Var(lv)), Some(Expr::Var(rv))) =
+        (op.args.first().map(strip), op.args.get(1).map(strip))
+    else {
+        return sel;
+    };
+    let (lst, rst) = (col(lv), col(rv));
+    let Some(am) = cat.amops_of(op.opno).find(|a| a.amopfamily == family) else {
+        return sel;
+    };
+    let (lt, rt) = (am.amoplefttype, am.amoprighttype);
+    let member =
+        |l: Oid, r: Oid, strategy: i16| cat.amop(family, l, r, strategy).map(|a| a.amopopr);
+    // btree strategies: < 1, <= 2, >= 4, > 5
+    let (less, lesseq) = if reverse { (5, 4) } else { (1, 2) };
+    let ops = (|| {
+        let ltop = member(lt, rt, less)?;
+        let leop = member(lt, rt, lesseq)?;
+        let (lstatop, rstatop, revltop, revleop) = if lt == rt {
+            let stat = if reverse { member(lt, lt, 1)? } else { ltop };
+            (stat, stat, ltop, leop)
+        } else {
+            member(lt, lt, less)?;
+            member(rt, rt, less)?;
+            (
+                member(lt, lt, 1)?,
+                member(rt, rt, 1)?,
+                member(rt, lt, less)?,
+                member(rt, lt, lesseq)?,
+            )
+        };
+        Some((ltop, leop, lstatop, rstatop, revltop, revleop))
+    })();
+    let Some((ltop, leop, lstatop, rstatop, revltop, revleop)) = ops else {
+        return sel;
+    };
+    let (Some(lrange), Some(rrange)) = (
+        variable_range(cat, lst, lstatop),
+        variable_range(cat, rst, rstatop),
+    ) else {
+        return sel;
+    };
+    // (descending: the "min" is the greatest value)
+    let ((lmin, lmax), (rmin, rmax)) = if reverse {
+        ((lrange.1, lrange.0), (rrange.1, rrange.0))
+    } else {
+        (lrange, rrange)
+    };
+    let ineq = |v: &Var, st: Option<ColStat>, opno: Oid, iseq: bool, d: &Datum, typ: Oid| {
+        let c = Const {
+            consttype: typ,
+            consttypmod: -1,
+            constcollid: 0,
+            constlen: cat.typ(typ).map_or(-1, |t| t.typlen),
+            value: Some(d.clone()),
+            location: Loc(-1),
+        };
+        scalarineqsel(cat, v, st, opno, reverse, iseq, &c).filter(|&s| s != DEFAULT_INEQ_SEL)
+    };
+    if let Some(s) = ineq(lv, lst, leop, true, &rmax, rt) {
+        sel.1 = s;
+    }
+    if let Some(s) = ineq(rv, rst, revleop, true, &lmax, lt) {
+        sel.3 = s;
+    }
+    // only the smaller end fraction is believed (neither if equal)
+    if sel.1 > sel.3 {
+        sel.1 = 1.0;
+    } else if sel.1 < sel.3 {
+        sel.3 = 1.0;
+    } else {
+        (sel.1, sel.3) = (1.0, 1.0);
+    }
+    if let Some(s) = ineq(lv, lst, ltop, false, &rmin, rt) {
+        sel.0 = s;
+    }
+    if let Some(s) = ineq(rv, rst, revltop, false, &lmin, lt) {
+        sel.2 = s;
+    }
+    if sel.0 < sel.2 {
+        sel.0 = 0.0;
+    } else if sel.0 > sel.2 {
+        sel.2 = 0.0;
+    } else {
+        (sel.0, sel.2) = (0.0, 0.0);
+    }
+    if nulls_first {
+        if lst.is_some_and(|s| s.stats.is_some()) {
+            sel.0 = (sel.0 + nullfrac(lst)).clamp(0.0, 1.0);
+            sel.1 = (sel.1 + nullfrac(lst)).clamp(0.0, 1.0);
+        }
+        if rst.is_some_and(|s| s.stats.is_some()) {
+            sel.2 = (sel.2 + nullfrac(rst)).clamp(0.0, 1.0);
+            sel.3 = (sel.3 + nullfrac(rst)).clamp(0.0, 1.0);
+        }
+    }
+    sel
+}

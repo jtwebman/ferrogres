@@ -716,11 +716,15 @@ impl Params {
         tuples: f64,
         rows: f64,
     ) -> (Est, Est, bool) {
-        self.mergejoin_ex(outer, inner, merge_qc, other_qc, tuples, rows, false)
+        let whole = (0.0, 1.0, 0.0, 1.0);
+        self.mergejoin_ex(outer, inner, merge_qc, other_qc, tuples, rows, false, whole)
     }
 
     /// [`Params::mergejoin`]; `no_rescan`: no inner rows are fetched again
-    /// (`skip_mark_restore`, or a unique-ified outer side).
+    /// (`skip_mark_restore`, or a unique-ified outer side); `sel`: the
+    /// fractions of the outer and inner inputs read before the first join
+    /// pair and through the last (`mergejoinscansel`: outer start, outer
+    /// end, inner start, inner end).
     #[allow(clippy::too_many_arguments)]
     pub fn mergejoin_ex(
         &self,
@@ -731,13 +735,22 @@ impl Params {
         tuples: f64,
         rows: f64,
         no_rescan: bool,
+        sel: (f64, f64, f64, f64),
     ) -> (Est, Est, bool) {
+        let outer_path_rows = if outer.rows <= 0.0 { 1.0 } else { outer.rows };
         let inner_path_rows = if inner.rows <= 0.0 { 1.0 } else { inner.rows };
-        let outer_rows = clamp_row_est(if outer.rows <= 0.0 { 1.0 } else { outer.rows });
-        let inner_rows = clamp_row_est(inner_path_rows);
-        let mut startup = outer.startup + inner.startup;
-        let run = outer.total - outer.startup;
-        let inner_run = inner.total - inner.startup;
+        let outer_skip = (outer_path_rows * sel.0).round_ties_even();
+        let inner_skip = (inner_path_rows * sel.2).round_ties_even();
+        let outer_rows = clamp_row_est(outer_path_rows * sel.1);
+        let inner_rows = clamp_row_est(inner_path_rows * sel.3);
+        let (ostart, oend) = (outer_skip / outer_path_rows, outer_rows / outer_path_rows);
+        let (istart, iend) = (inner_skip / inner_path_rows, inner_rows / inner_path_rows);
+        let mut startup = outer.startup
+            + (outer.total - outer.startup) * ostart
+            + inner.startup
+            + (inner.total - inner.startup) * istart;
+        let run = (outer.total - outer.startup) * (oend - ostart);
+        let inner_run = (inner.total - inner.startup) * (iend - istart);
         let rescanned = if no_rescan {
             0.0
         } else {
@@ -747,10 +760,12 @@ impl Params {
         let bare_inner = inner_run * ratio;
         let mat_inner = inner_run + self.cpu_operator_cost * inner_rows * ratio;
         startup += merge_qc.startup;
+        startup += merge_qc.per_tuple * (outer_skip + inner_skip * ratio);
         startup += other_qc.startup;
         let est = |inner_cost: f64| {
             let mut run = run + inner_cost;
-            run += merge_qc.per_tuple * (outer_rows + inner_rows * ratio);
+            run += merge_qc.per_tuple
+                * ((outer_rows - outer_skip) + (inner_rows - inner_skip) * ratio);
             run += (self.cpu_tuple_cost + other_qc.per_tuple) * tuples;
             Est {
                 startup,
@@ -773,13 +788,15 @@ impl Params {
         rows: f64,
         qc: QualCost,
     ) -> Est {
-        self.nestloop_ex(outer, inner, rescan, rows, qc, None)
+        self.nestloop_ex(outer, inner, rescan, rows, qc, None, false)
     }
 
     /// [`Params::nestloop`]; `factors`: a semi or anti join's (or one
     /// with a unique inner side) (`outer_match_frac`, `match_count`), the
-    /// inner scan stopping at the first match (no inner index scans on
-    /// the join quals: `has_indexed_join_quals` is false).
+    /// inner scan stopping at the first match; `indexed`:
+    /// `has_indexed_join_quals` (the inner side is an index scan
+    /// enforcing all the join's quals).
+    #[allow(clippy::too_many_arguments)]
     pub fn nestloop_ex(
         &self,
         outer: Est,
@@ -788,6 +805,7 @@ impl Params {
         rows: f64,
         qc: QualCost,
         factors: Option<(f64, f64)>,
+        indexed: bool,
     ) -> Est {
         let orows = outer.rows.max(1.0);
         let irows = inner.rows.max(1.0);
@@ -801,6 +819,22 @@ impl Params {
             let mut matched = (orows * frac).round_ties_even();
             let mut unmatched = orows - matched;
             let scan_frac = 2.0 / (count + 1.0);
+            if indexed {
+                // an unmatched outer row costs an empty index scan's start
+                run += inner_run * scan_frac;
+                if matched > 1.0 {
+                    run += (matched - 1.0) * inner_rescan_run * scan_frac;
+                }
+                run += unmatched * inner_rescan_run / irows;
+                let startup = outer.startup + inner.startup + qc.startup;
+                run += (self.cpu_tuple_cost + qc.per_tuple) * matched * irows * scan_frac;
+                return Est {
+                    startup,
+                    total: startup + run,
+                    rows,
+                    width: outer.width + inner.width,
+                };
+            }
             let ntuples = matched * irows * scan_frac + unmatched * irows;
             run += inner_run;
             if unmatched >= 1.0 {

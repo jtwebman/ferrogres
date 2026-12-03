@@ -1683,13 +1683,23 @@ impl<'a> Ex<'a> {
         if self.opts.verbose {
             self.show_tlist(&sh);
         }
-        // ponytail: inner_unique is never proven (innerrel_is_unique),
-        // only known for a unique-ified semi join RHS
-        if let Plan::NestLoop { jointype, .. }
-        | Plan::HashJoin { jointype, .. }
-        | Plan::MergeJoin { jointype, .. } = p
+        if let Plan::NestLoop {
+            jointype,
+            inner_unique,
+            ..
+        }
+        | Plan::HashJoin {
+            jointype,
+            inner_unique,
+            ..
+        }
+        | Plan::MergeJoin {
+            jointype,
+            inner_unique,
+            ..
+        } = p
         {
-            let unique = *jointype == JoinType::UniqueInner;
+            let unique = *jointype == JoinType::UniqueInner || inner_unique.is_some();
             if !text || (self.opts.verbose && unique) {
                 self.out.boolean("Inner Unique", unique);
             }
@@ -3307,8 +3317,9 @@ impl<'a> Estimator<'a> {
                 inner,
                 joinqual,
                 qual,
+                params,
                 rows: planned,
-                ..
+                inner_unique,
             } => {
                 let o = self.est(outer, lvl);
                 let i = self.est(inner, lvl);
@@ -3324,8 +3335,15 @@ impl<'a> Estimator<'a> {
                     self.join_rows(*jointype, o.rows, i.rows, &all_jq, &fq, &rhs, rhs_rows, lvl)
                 });
                 let qc = self.qual_cost(all_jq.iter().chain(&fq).copied());
-                let f = self.join_factors(*jointype, &all_jq, &fq, &rhs, rhs_rows, i.rows, lvl);
-                cp.nestloop_ex(o, i, self.rescan(inner, i, lvl), rows, qc, f)
+                let f = inner_unique.or_else(|| {
+                    self.join_factors(*jointype, &all_jq, &fq, &rhs, rhs_rows, i.rows, lvl)
+                });
+                // has_indexed_join_quals
+                let indexed = all_jq.is_empty()
+                    && fq.is_empty()
+                    && !params.is_empty()
+                    && crate::plan::indxpath::is_simple_index_scan(inner);
+                cp.nestloop_ex(o, i, self.rescan(inner, i, lvl), rows, qc, f, indexed)
             }
             Plan::HashJoin {
                 jointype,
@@ -3334,6 +3352,7 @@ impl<'a> Estimator<'a> {
                 hashclauses,
                 joinqual,
                 qual,
+                inner_unique,
             } => {
                 let o = self.est(outer, lvl);
                 let i = self.est(inner, lvl);
@@ -3350,7 +3369,9 @@ impl<'a> Estimator<'a> {
                 let others: Vec<&Expr> = jq[hc.len()..].iter().chain(&fq).copied().collect();
                 let keys: Vec<&Expr> = hc.iter().map(|c| inner_key(c)).collect();
                 let sc = cost::SemiCost {
-                    factors: self.join_factors(*jointype, &jq, &fq, &rhs, rhs_rows, i.rows, lvl),
+                    factors: inner_unique.or_else(|| {
+                        self.join_factors(*jointype, &jq, &fq, &rhs, rhs_rows, i.rows, lvl)
+                    }),
                     anti: *jointype == JoinType::Anti,
                     unique_inner_rel: matches!(
                         jointype,
@@ -3370,9 +3391,10 @@ impl<'a> Estimator<'a> {
                 outer,
                 inner,
                 mergeclauses,
+                strategies,
                 joinqual,
                 qual,
-                ..
+                inner_unique,
             } => {
                 let o = self.est(outer, lvl);
                 let (i, mat) = match &**inner {
@@ -3400,11 +3422,18 @@ impl<'a> Estimator<'a> {
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner_plan, o, i, lvl);
                 let rows = self.join_rows(*jointype, o.rows, i.rows, &jq, &fq, &rhs, rhs_rows, lvl);
                 let others: Vec<&Expr> = jq[mc.len()..].iter().chain(&fq).copied().collect();
-                let f = self.join_factors(*jointype, &jq, &fq, &rhs, rhs_rows, i.rows, lvl);
+                let f = inner_unique.or_else(|| {
+                    self.join_factors(*jointype, &jq, &fq, &rhs, rhs_rows, i.rows, lvl)
+                });
                 // skip_mark_restore, or a unique-ified outer side
                 let no_rescan =
                     (f.is_some() && others.is_empty()) || *jointype == JoinType::UniqueOuter;
-                let (bare, m, _) = self.mergejoin_est(o, i, &mc, &others, rows, no_rescan, lvl);
+                // (the merge clauses have the outer side first)
+                let strategy = strategies.first().copied().unwrap_or_default();
+                let scansel =
+                    self.merge_scansel(mc.first().copied(), true, strategy, *jointype, lvl);
+                let (bare, m, _) =
+                    self.mergejoin_est(o, i, &mc, &others, rows, no_rescan, scansel, lvl);
                 if mat { m } else { bare }
             }
             Plan::Material {
@@ -4044,7 +4073,8 @@ impl<'a> Estimator<'a> {
     /// through a Material, and whether the Material looks cheaper
     /// ([`Params::mergejoin`]): `o` and `i` are the inputs as joined
     /// (sorted), `others` the quals evaluated at the join besides the
-    /// merge clauses, `rows` the join's rows.
+    /// merge clauses, `rows` the join's rows, `scansel` the inputs' scan
+    /// fractions ([`Self::merge_scansel`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mergejoin_est(
         &self,
@@ -4054,6 +4084,7 @@ impl<'a> Estimator<'a> {
         others: &[&'a Expr],
         rows: f64,
         no_rescan: bool,
+        scansel: (f64, f64, f64, f64),
         lvl: usize,
     ) -> (Est, Est, bool) {
         let sel: f64 = mergeclauses
@@ -4069,7 +4100,53 @@ impl<'a> Estimator<'a> {
             tuples,
             rows,
             no_rescan,
+            scansel,
         )
+    }
+
+    /// initial_cost_mergejoin's `mergejoinscansel` of the first merge
+    /// clause `clause` (sorted by `strategy`: btree opfamily, descending,
+    /// nulls first): the fractions of the outer and inner inputs read
+    /// before the first join pair and through the last (outer start,
+    /// outer end, inner start, inner end); an outer join's preserved side
+    /// is read whole.
+    pub(crate) fn merge_scansel(
+        &self,
+        clause: Option<&Expr>,
+        outer_is_left: bool,
+        strategy: (storage::Oid, bool, bool),
+        jointype: JoinType,
+        lvl: usize,
+    ) -> (f64, f64, f64, f64) {
+        let whole = (0.0, 1.0, 0.0, 1.0);
+        let Some(Expr::Op(op)) = clause else {
+            return whole;
+        };
+        if jointype == JoinType::Full {
+            return whole;
+        }
+        let rels = self.rels.borrow();
+        let col = |v: &Var| self.col_stat(&rels, lvl, v);
+        let (family, reverse, nulls_first) = strategy;
+        let (ls, le, rs, re) = crate::plan::selfuncs::mergejoinscansel(
+            self.cat,
+            op,
+            family,
+            reverse,
+            nulls_first,
+            &col,
+        );
+        let mut sel = if outer_is_left {
+            (ls, le, rs, re)
+        } else {
+            (rs, re, ls, le)
+        };
+        match jointype {
+            JoinType::Left | JoinType::Anti => (sel.0, sel.1) = (0.0, 1.0),
+            JoinType::Right | JoinType::RightAnti => (sel.2, sel.3) = (0.0, 1.0),
+            _ => {}
+        }
+        sel
     }
 
     /// `estimate_hash_bucket_stats` without statistics: the fraction of
