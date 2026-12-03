@@ -1570,12 +1570,7 @@ impl CatalogSnapshot {
 impl CatalogSnapshot {
     /// `AlterTypeOwner_oid`: `typ` (a composite type's relation too, with
     /// its array type, or a range's multirange) and its owner dependency.
-    pub fn set_type_owner(
-        &self,
-        x: &Transaction,
-        typ: Oid,
-        owner: Oid,
-    ) -> Result<CatalogSnapshot> {
+    pub fn set_type_owner(&self, x: &Transaction, typ: Oid, owner: Oid) -> Result<CatalogSnapshot> {
         let t = self.typ(typ).ok_or_else(|| crate::lookup_failed(typ))?;
         let (typtype, typrelid) = (t.typtype, t.typrelid);
         let cur = if typtype == b'c' {
@@ -1668,8 +1663,7 @@ impl CatalogSnapshot {
         if typtype == b'c' {
             let cur = self.set_namespace(x, typrelid, nsp)?;
             self.delete_where(x, PG_DEPEND, 5, |v| {
-                (o(v, 0), o(v, 1)) == (PG_TYPE, typ)
-                    && (o(v, 3), o(v, 4)) == (PG_NAMESPACE, old)
+                (o(v, 0), o(v, 1)) == (PG_TYPE, typ) && (o(v, 3), o(v, 4)) == (PG_NAMESPACE, old)
             })?;
             w.depend((PG_TYPE, typ, 0), (PG_NAMESPACE, nsp, 0), b'n')?;
             return Ok(cur);

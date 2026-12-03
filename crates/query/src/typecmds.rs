@@ -683,6 +683,21 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
         | catalog::PG_AMOP
         | catalog::PG_AMPROC => crate::opcmds::describe(cx, class, obj),
         catalog::PG_COLLATION => crate::collationcmds::describe(cx, obj),
+        catalog::PG_LANGUAGE => Msg {
+            id: "language %s",
+            args: args![
+                cat.language(obj)
+                    .map_or(String::new(), |l| l.lanname.clone())
+            ],
+        },
+        catalog::PG_AM => Msg {
+            id: "access method %s",
+            args: args![
+                (cat.rows.am.iter())
+                    .find(|a| a.oid == obj)
+                    .map_or(String::new(), |a| a.amname.clone())
+            ],
+        },
         catalog::PG_TS_DICT
         | catalog::PG_TS_CONFIG
         | catalog::PG_TS_TEMPLATE

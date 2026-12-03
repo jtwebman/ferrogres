@@ -899,7 +899,10 @@ fn alter_table_rec(
             }
             T::DropExpression => {
                 // ATPrepDropExpression
-                if !stmt.relation.inh && !prep_recursing && !cat.inheritance_children(relid).is_empty() {
+                if !stmt.relation.inh
+                    && !prep_recursing
+                    && !cat.inheritance_children(relid).is_empty()
+                {
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
                         "ALTER TABLE / DROP EXPRESSION must be applied to child tables too"
@@ -3118,10 +3121,12 @@ fn typed_tables(
     if !out.is_empty() && behavior == ast::DropBehavior::Restrict {
         return Err(error!(
             sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
-            "cannot alter type \"%s\" because it is the type of a typed table",
-            &rel.relname
+            "cannot alter type \"%s\" because it is the type of a typed table", &rel.relname
         )
-        .hint("Use ALTER ... CASCADE to alter the typed tables too.", vec![]));
+        .hint(
+            "Use ALTER ... CASCADE to alter the typed tables too.",
+            vec![],
+        ));
     }
     Ok(out)
 }

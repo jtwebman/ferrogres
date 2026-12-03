@@ -72,6 +72,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::evtrig::handles(stmt)
         || crate::publicationcmds::handles(stmt)
         || crate::subscriptioncmds::handles(stmt)
+        || crate::misccmds::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -309,6 +310,9 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
     }
     if crate::subscriptioncmds::handles(stmt) {
         return crate::subscriptioncmds::run(sql, stmt, ctx);
+    }
+    if crate::misccmds::handles(stmt) {
+        return crate::misccmds::run(sql, stmt, ctx);
     }
     if let Stmt::ConstraintsSet(s) = stmt {
         crate::trigger::set_constraints(ctx, s)?;

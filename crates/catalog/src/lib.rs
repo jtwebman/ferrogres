@@ -41,6 +41,7 @@ mod evtrig;
 mod extension;
 mod foreign;
 mod index;
+mod misccmds;
 mod namespace;
 mod opcmds;
 mod partition;
@@ -75,6 +76,7 @@ pub use foreign::{
     FdwAlter, PG_FOREIGN_DATA_WRAPPER, PG_FOREIGN_SERVER, PG_FOREIGN_TABLE, PG_USER_MAPPING,
 };
 pub use index::{CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
+pub use misccmds::PG_LANGUAGE;
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use opcmds::{
     FamilyMember, OpclassDef, PG_AM, PG_AMOP, PG_AMPROC, PG_OPCLASS, PG_OPERATOR, PG_OPFAMILY,

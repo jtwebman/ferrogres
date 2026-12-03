@@ -416,13 +416,10 @@ pub(crate) fn alter_index_attach(
             rv.catalogname.as_deref(),
             rv.schemaname.as_deref(),
             &rv.relname,
-            true,
+            false,
         )?
         else {
-            return Err(error!(
-                sqlstate::UNDEFINED_OBJECT,
-                "index \"%s\" does not exist", &rv.relname
-            ));
+            unreachable!("missing_ok is false");
         };
         let crel = snap.rel(cidx).unwrap().clone();
         if !matches!(crel.relkind, b'i' | b'I') {

@@ -107,6 +107,7 @@ mod jsondeparse;
 mod likeclause;
 mod lockcmds;
 mod matview;
+mod misccmds;
 pub mod nodes;
 mod objaddr;
 mod objaddr_sql;

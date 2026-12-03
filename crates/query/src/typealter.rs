@@ -118,8 +118,12 @@ pub(crate) fn alter_owner(
                 "must be able to SET ROLE \"%s\"", n
             ));
         }
-        if !cat.object_aclcheck(catalog::PG_NAMESPACE_RELID, t.typnamespace, new, catalog::ACL_CREATE)
-        {
+        if !cat.object_aclcheck(
+            catalog::PG_NAMESPACE_RELID,
+            t.typnamespace,
+            new,
+            catalog::ACL_CREATE,
+        ) {
             let ns = cat
                 .namespace(t.typnamespace)
                 .map_or("", |n| n.nspname.as_str());
@@ -243,7 +247,10 @@ fn recurse(
                 };
                 let Some(att) = att else { continue };
                 // RELKIND_HAS_STORAGE, RELKIND_HAS_PARTITIONS, foreign tables
-                if matches!(rel.relkind, b'r' | b'i' | b'S' | b't' | b'm' | b'p' | b'I' | b'f') {
+                if matches!(
+                    rel.relkind,
+                    b'r' | b'i' | b'S' | b't' | b'm' | b'p' | b'I' | b'f'
+                ) {
                     let (what, tail) = match orig_rel.relkind {
                         b'c' => ("type", "uses it"),
                         b'f' => ("foreign table", "uses its row type"),
