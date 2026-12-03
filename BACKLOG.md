@@ -897,7 +897,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: inet and rangetypes SP-GiST parts match stock individually; regress count not lower.
 
 ### P1-135 planner/heap gaps found by P4-4
-- status: todo
+- status: doing (agent p1-135)
 - deps: —
 - owns: crates/query (plan: pathkeys for window ORDER BY, indxpath support-function index conditions), crates/storage (heap free-space map, VACUUM dead tuples)
 - do: (1) window functions' ORDER BY never uses an index order — include window pathkeys in the wanted orderings (planner.c `standard_qp_callback` / `make_pathkeys_for_window`) — last diff in box/polygon, part of create_index_spgist; (2) index conditions from planner support functions (`SupportRequestIndexCondition`: `starts_with()` → `^@`, LIKE/regex prefix → range quals for btree) (like.c/`match_pattern_prefix`); (3) heap: no free space map backfill (rows land on different pages than stock), multi-column row layout differs (74 vs 75 pages), **VACUUM never treats committed deletes as dead so their index entries stay** (correctness of VACUUM, bloat).
