@@ -32,3 +32,18 @@ reindex table concurrently np_r;
 rollback;
 reindex table concurrently np_r;
 drop table np_r;
+
+-- ALTER TYPE ALTER ATTRIBUTE: a composite used by an expression index column,
+-- or as a partition key expression's result type
+CREATE TYPE np_ty AS (a int, b text);
+CREATE TABLE np_t1 (x int, y text);
+CREATE INDEX np_t1_idx ON np_t1((row(x,y)::np_ty));
+ALTER TYPE np_ty ALTER ATTRIBUTE b TYPE varchar;
+DROP INDEX np_t1_idx;
+CREATE FUNCTION np_f(int) RETURNS np_ty IMMUTABLE LANGUAGE sql AS $$ SELECT ROW($1, 'x')::np_ty $$;
+CREATE TABLE np_p (c int) PARTITION BY LIST (np_f(c));
+ALTER TYPE np_ty ALTER ATTRIBUTE b TYPE varchar;
+DROP TABLE np_p;
+DROP FUNCTION np_f(int);
+DROP TABLE np_t1;
+DROP TYPE np_ty;
