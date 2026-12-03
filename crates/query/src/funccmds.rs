@@ -413,8 +413,7 @@ fn lookup_type_oid(cx: &Cx, t: &TypeName, notices: &mut Vec<PgError>) -> Result<
             schema.map(String::as_str),
             rel,
             false,
-        )
-        .map_err(|e| cx.pos(e, t.location))?
+        )?
         .unwrap();
     let Some(att) = cx
         .cat

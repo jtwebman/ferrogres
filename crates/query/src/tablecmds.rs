@@ -736,17 +736,13 @@ fn alter_table_rec(
         );
         // transformPartitionCmd: the parent has to be partitioned (this runs
         // before ATSimplePermissions).
-        if matches!(cmd.subtype, T::AttachPartition | T::DetachPartition) {
-            let bound = matches!(&cmd.def, Some(Node::PartitionCmd(pc)) if pc.bound.is_some());
-            let c = sqlstate::INVALID_OBJECT_DEFINITION;
-            match rel.relkind {
-                b'I' if bound => {
-                    return Err(error!(c, "\"%s\" is not a partitioned table", &rel.relname));
-                }
-                b'r' => return Err(error!(c, "table \"%s\" is not partitioned", &rel.relname)),
-                b'i' => return Err(error!(c, "index \"%s\" is not partitioned", &rel.relname)),
-                _ => {}
-            }
+        if rel.relkind == b'I'
+            && matches!(&cmd.def, Some(Node::PartitionCmd(pc)) if pc.bound.is_some())
+        {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "\"%s\" is not a partitioned table", &rel.relname
+            ));
         }
         // ATSimplePermissions: what partitioned tables take.
         let partitioned_ok = rel.relkind == b'p'

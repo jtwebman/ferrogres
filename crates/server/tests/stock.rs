@@ -7290,3 +7290,14 @@ fn near_pass_126() {
 fn datum_panics() {
     difftest_file("datum_panics.sql", include_str!("sql/datum_panics.sql"), 30);
 }
+
+/// P1-166: `%TYPE` function types, `rel.col` functional notation, ALTER
+/// TABLE ADD CONSTRAINT / ATTACH PARTITION on partitioned relations.
+#[test]
+fn pcttype_partalter() {
+    difftest_file(
+        "pcttype_partalter.sql",
+        include_str!("sql/pcttype_partalter.sql"),
+        30,
+    );
+}
