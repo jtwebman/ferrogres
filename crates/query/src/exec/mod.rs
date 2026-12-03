@@ -11,6 +11,7 @@ pub mod fdwfuncs;
 pub mod funcs;
 pub mod genfile;
 pub(crate) mod hashjoin;
+mod incsort;
 mod indexscan;
 pub mod instr;
 pub mod jsonfuncs;
@@ -383,6 +384,7 @@ pub enum Node {
     NestLoop(Box<NestLoop>),
     HashJoin(Box<hashjoin::HashJoin>),
     MergeJoin(Box<mergejoin::MergeJoin>),
+    IncSort(Box<incsort::IncSort>),
     Sort {
         child: Box<Node>,
         sort: sort::Tuplesort,
@@ -817,7 +819,19 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::Hash { child } | Plan::Material { child, .. } | Plan::Memoize { child, .. } => {
             init(cx, child)?
         }
-        Plan::Sort { keys, exprs, child } => Node::Sort {
+        Plan::Sort {
+            keys,
+            presorted,
+            child,
+            ..
+        } if *presorted > 0 => Node::IncSort(Box::new(incsort::IncSort::new(
+            init(cx, child)?,
+            sort_fns(cat, keys)?,
+            *presorted,
+        ))),
+        Plan::Sort {
+            keys, exprs, child, ..
+        } => Node::Sort {
             child: Box::new(init(cx, child)?),
             sort: sort::Tuplesort::new(&sort_fns(cat, keys)?),
             rows: None,
@@ -1208,6 +1222,7 @@ impl<'a> Node {
         match self {
             Node::Instr(i) => i.inner.set_bound(n),
             Node::Sort { sort, .. } => sort.set_bound(n),
+            Node::IncSort(s) => s.set_bound(n),
             Node::Result {
                 child: Some(c),
                 qual,
@@ -1510,6 +1525,7 @@ impl<'a> Node {
                 }
             },
             Node::RecursiveUnion(u) => u.next(cx),
+            Node::IncSort(s) => s.next(cx),
             Node::Sort {
                 child,
                 sort,

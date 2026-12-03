@@ -3156,6 +3156,7 @@ impl Builder<'_> {
         Plan::Sort {
             keys: sk,
             exprs,
+            presorted: 0,
             child: Box::new(child),
         }
     }

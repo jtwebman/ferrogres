@@ -2297,8 +2297,10 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
     let mut n = 0;
     loop {
         p = match p {
-            Plan::Sort { child, .. } => {
-                n += !en.sort as u32;
+            Plan::Sort {
+                child, presorted, ..
+            } => {
+                n += (!en.sort && *presorted == 0) as u32;
                 child
             }
             Plan::Agg {
@@ -2410,6 +2412,19 @@ fn add_path(list: &mut Vec<(usize, Path)>, new: (usize, Path), startup: bool) {
         }
     }
     list.push(new);
+}
+
+/// `pathkeys_count_contained_in` over sort clauses: how many leading
+/// clauses of `want` the rows sorted on `have` are sorted on already.
+fn common_prefix(want: &[&SortGroupClause], have: &[&SortGroupClause]) -> usize {
+    want.iter()
+        .zip(have)
+        .take_while(|(a, b)| {
+            a.tle_sort_group_ref == b.tle_sort_group_ref
+                && a.sortop == b.sortop
+                && a.nulls_first == b.nulls_first
+        })
+        .count()
 }
 
 /// A column of an `Agg`'s output.
@@ -2774,12 +2789,14 @@ impl Planner<'_, '_> {
                 input = Plan::Sort {
                     keys: agg_sort,
                     exprs: Vec::new(),
+                    presorted: 0,
                     child: Box::new(input),
                 };
             } else if !group.is_empty() {
                 input = Plan::Sort {
                     keys: group.clone(),
                     exprs: Vec::new(),
+                    presorted: 0,
                     child: Box::new(input),
                 };
             }
@@ -2853,13 +2870,21 @@ impl Planner<'_, '_> {
                     };
                 let keys = sort_keys(cat, &q.target_list, &by)?;
                 let dkeys = sort_keys(cat, &q.target_list, &dclauses)?;
-                let unique = Plan::Unique {
-                    keys: dkeys,
-                    child: Box::new(Plan::Sort {
+                // make_ordered_path
+                let n = common_prefix(&by, &sorted);
+                let child = if n == by.len() {
+                    plan
+                } else {
+                    Plan::Sort {
                         keys,
                         exprs: Vec::new(),
+                        presorted: if self.incremental_sort() { n } else { 0 },
                         child: Box::new(plan),
-                    }),
+                    }
+                };
+                let unique = Plan::Unique {
+                    keys: dkeys,
+                    child: Box::new(child),
                 };
                 cands.insert(0, (unique, by));
             }
@@ -2885,18 +2910,15 @@ impl Planner<'_, '_> {
         }
         let mut out = Vec::new();
         for (mut plan, sorted) in cands {
-            let satisfied = (self.presorted && !q.has_window_funcs)
-                || (order.len() <= sorted.len()
-                    && order.iter().zip(&sorted).all(|(a, b)| {
-                        a.tle_sort_group_ref == b.tle_sort_group_ref
-                            && a.sortop == b.sortop
-                            && a.nulls_first == b.nulls_first
-                    }));
+            // pathkeys_count_contained_in
+            let n = common_prefix(&order, &sorted);
+            let satisfied = (self.presorted && !q.has_window_funcs) || n == order.len();
             if !satisfied {
                 let keys = sort_keys(cat, &q.target_list, &order)?;
                 plan = Plan::Sort {
                     keys,
                     exprs: Vec::new(),
+                    presorted: if self.incremental_sort() { n } else { 0 },
                     child: Box::new(plan),
                 };
             }
@@ -2983,6 +3005,11 @@ impl Planner<'_, '_> {
     }
 
     /// An estimator of this level's plans (with costs only).
+    /// `enable_incremental_sort` (and costs to plan with).
+    fn incremental_sort(&self) -> bool {
+        self.g.env.is_some_and(|e| e.enable.incremental_sort)
+    }
+
     fn estimator(&self) -> Option<crate::explain::Estimator<'_>> {
         let env = self.g.env?;
         let g = &*self.g;
@@ -3808,6 +3835,7 @@ impl Planner<'_, '_> {
                         child: Box::new(Plan::Sort {
                             keys,
                             exprs: Vec::new(),
+                            presorted: 0,
                             child: Box::new(plan),
                         }),
                     },
@@ -3894,6 +3922,7 @@ impl Planner<'_, '_> {
                 Box::new(Plan::Sort {
                     keys: keys.clone(),
                     exprs: Vec::new(),
+                    presorted: 0,
                     child: Box::new(child),
                 })
             };
@@ -4245,17 +4274,15 @@ impl Planner<'_, '_> {
             if k == 0 && self.presorted {
                 cur = pathkeys.clone();
             }
-            // pathkeys_count_contained_in
-            let sorted = pathkeys.len() <= cur.len()
-                && pathkeys.iter().zip(&cur).all(|(a, b)| {
-                    a.tle_sort_group_ref == b.tle_sort_group_ref
-                        && a.sortop == b.sortop
-                        && a.nulls_first == b.nulls_first
-                });
-            if !sorted {
+            // pathkeys_count_contained_in; with presorted keys an
+            // incremental sort (create_one_window_path)
+            let want: Vec<&SortGroupClause> = pathkeys.iter().collect();
+            let n = common_prefix(&want, &cur.iter().collect::<Vec<_>>());
+            if n < pathkeys.len() {
                 plan = Plan::Sort {
                     keys: sk(&mut pathkeys.iter())?,
                     exprs: Vec::new(),
+                    presorted: if self.incremental_sort() { n } else { 0 },
                     child: Box::new(plan),
                 };
                 cur = pathkeys;

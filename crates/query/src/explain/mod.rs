@@ -1057,6 +1057,47 @@ impl<'a> Ex<'a> {
     }
 
     /// Sort or group keys of `child`'s output columns.
+    /// `show_incremental_sort_group_info`.
+    fn incsort_group(&mut self, g: &crate::exec::instr::GroupInfo, label: &str) {
+        let methods: Vec<String> = [(1, "top-N heapsort"), (2, "quicksort")]
+            .into_iter()
+            .filter(|(b, _)| g.methods & b != 0)
+            .map(|(_, m)| m.to_string())
+            .collect();
+        let avg = (g.total_kb / g.count) as i64;
+        if self.out.format == Format::Text {
+            self.out.indent_text();
+            let s = if methods.len() > 1 { "s" } else { "" };
+            self.out.buf.push_str(&format!(
+                "{label} Groups: {}  Sort Method{s}: {}",
+                g.count,
+                methods.join(", ")
+            ));
+            if g.max_kb > 0 {
+                self.out.buf.push_str(&format!(
+                    "  Average Memory: {avg}kB  Peak Memory: {}kB",
+                    g.max_kb
+                ));
+            }
+            self.out.buf.push('\n');
+        } else {
+            let name = format!("{label} Groups");
+            self.out
+                .open_group("Incremental Sort Groups", Some(&name), true);
+            self.out.integer("Group Count", None, g.count as i64);
+            self.out.list("Sort Methods Used", &methods);
+            if g.max_kb > 0 {
+                self.out
+                    .open_group("Sort Space", Some("Sort Space Memory"), true);
+                self.out.integer("Average Sort Space Used", Some("kB"), avg);
+                self.out
+                    .integer("Peak Sort Space Used", Some("kB"), g.max_kb as i64);
+                self.out.close_group("Sort Space", true);
+            }
+            self.out.close_group("Incremental Sort Groups", true);
+        }
+    }
+
     fn keys(
         &self,
         child: &'a Plan,
@@ -1310,7 +1351,8 @@ impl<'a> Ex<'a> {
                 Plan::Hash { .. } => ("Hash".into(), "Hash", None, None),
                 Plan::Material { .. } => ("Materialize".into(), "Materialize", None, None),
                 Plan::Memoize { .. } => ("Memoize".into(), "Memoize", None, None),
-                Plan::Sort { .. } => ("Sort".into(), "Sort", None, None),
+                Plan::Sort { presorted: 0, .. } => ("Sort".into(), "Sort", None, None),
+                Plan::Sort { .. } => ("Incremental Sort".into(), "Incremental Sort", None, None),
                 Plan::Limit { .. } => ("Limit".into(), "Limit", None, None),
                 Plan::LockRows { .. } => ("LockRows".into(), "LockRows", None, None),
                 Plan::Unique { .. } => ("Unique".into(), "Unique", None, None),
@@ -1483,7 +1525,8 @@ impl<'a> Ex<'a> {
             Plan::IndexScan { .. } => !en.indexscan,
             Plan::BitmapHeapScan { .. } => !en.bitmapscan,
             Plan::TidScan { .. } => !en.tidscan,
-            Plan::Sort { .. } => !en.sort,
+            // cost_incremental_sort: never disabled itself
+            Plan::Sort { presorted: 0, .. } => !en.sort,
             Plan::NestLoop { .. } => !en.nestloop,
             Plan::HashJoin { .. } => !en.hashjoin,
             Plan::MergeJoin { .. } => !en.mergejoin,
@@ -2206,9 +2249,25 @@ impl<'a> Ex<'a> {
             Plan::Hash { .. } => self.show_hash_info(sh),
             Plan::Material { .. } | Plan::RecursiveUnion { .. } => self.show_storage(sh),
             Plan::Memoize { .. } => self.show_memoize_info(p, sh, lvl),
-            Plan::Sort { keys, .. } => {
+            Plan::Sort {
+                keys, presorted, ..
+            } => {
                 let k = self.keys(p, lvl, keys.iter().map(|k| (k.col, Some(k))));
                 self.out.list("Sort Key", &k);
+                if *presorted > 0 {
+                    // show_incremental_sort_keys
+                    self.out.list("Presorted Key", &k[..*presorted]);
+                    if let Some(Extra::IncSort { full, prefix }) =
+                        self.own_stats(sh).map(|i| i.extra)
+                        && full.count > 0
+                    {
+                        // show_incremental_sort_info
+                        self.incsort_group(&full, "Full-sort");
+                        if prefix.count > 0 {
+                            self.incsort_group(&prefix, "Pre-sorted");
+                        }
+                    }
+                }
                 if let Some(Extra::Sort {
                     method,
                     space_type,
@@ -3101,6 +3160,17 @@ impl<'a> Estimator<'a> {
                     total: e.total + cp.cpu_tuple_cost * e.rows,
                     ..e
                 }
+            }
+            Plan::Sort {
+                child, presorted, ..
+            } if *presorted > 0 => {
+                let Plan::Sort { keys, .. } = p else {
+                    unreachable!()
+                };
+                let input = self.est(child, lvl);
+                let cols = keys[..*presorted].iter().map(|k| k.col);
+                let groups = self.groups(child, lvl, cols, input.rows.max(2.0));
+                cp.incremental_sort(input, Some(groups), bound)
             }
             Plan::Sort { child, .. } => cp.sort(self.est(child, lvl), bound),
             Plan::Limit {

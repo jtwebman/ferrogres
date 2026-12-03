@@ -19,6 +19,11 @@ pub enum Extra {
         space_type: &'static str,
         kb: u64,
     },
+    /// `IncrementalSortInfo`: its full-sort and prefix-sort groups.
+    IncSort {
+        full: GroupInfo,
+        prefix: GroupInfo,
+    },
     Hash {
         buckets: u64,
         batches: u64,
@@ -36,6 +41,16 @@ pub enum Extra {
         overflows: u64,
         peak_bytes: u64,
     },
+}
+
+/// `IncrementalSortGroupInfo` (memory only: sorts never spill).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GroupInfo {
+    pub count: u64,
+    /// `TuplesortMethod` bits: 1 top-N heapsort, 2 quicksort.
+    pub methods: u32,
+    pub total_kb: u64,
+    pub max_kb: u64,
 }
 
 /// `Instrumentation`.
