@@ -25,8 +25,8 @@
 //!
 //! `Cluster::scan` is "committed as of now" (`heap::visible`);
 //! `Transaction::scan` is MVCC (`heap::satisfies_mvcc`). Neither has
-//! multixacts (a non-lock-only multi xmax is an error), subtransactions
-//! (`SUB_COMMITTED` counts as not committed), or pre-9.0 `HEAP_MOVED`.
+//! subtransactions (`SUB_COMMITTED` counts as not committed) or pre-9.0
+//! `HEAP_MOVED`.
 //! Missing trailing attributes deform as NULL (`atthasmissing` defaults are
 //! the catalog's job). `HeapTuple::deform` returns plain values: compressed
 //! (pglz/lz4) ones are decompressed and external ones read from the TOAST
@@ -62,7 +62,7 @@ pub mod heap;
 pub mod heapam;
 mod heapam_xlog;
 pub mod lmgr;
-mod multixact;
+pub mod multixact;
 pub mod nbtree;
 pub mod page;
 pub mod relmap;
@@ -115,6 +115,8 @@ pub struct Cluster {
     pub(crate) clog: clog::Clog,
     pub(crate) subtrans: subtrans::Subtrans,
     pub(crate) transam: xact::Transam,
+    /// `pg_multixact` ([`multixact`]).
+    pub(crate) multixact: multixact::MultiXact,
     /// One checkpoint at a time (the checkpointer's and SQL CHECKPOINT's).
     pub(crate) checkpointing: std::sync::Mutex<()>,
     /// Relation map changes of running transactions ([`relmap`]).
@@ -132,6 +134,7 @@ impl Cluster {
         let control = ControlFile::read(&smgr)?;
         let transam = xact::Transam::new(control.next_xid, control.next_oid);
         let buffers = bufmgr::Buffers::new(smgr.clone(), &control);
+        let multixact = multixact::MultiXact::new(&control);
         Ok(Cluster {
             smgr,
             control,
@@ -139,6 +142,7 @@ impl Cluster {
             clog: Default::default(),
             subtrans: Default::default(),
             transam,
+            multixact,
             checkpointing: Default::default(),
             relmap_pending: Default::default(),
             relmap_write: Default::default(),

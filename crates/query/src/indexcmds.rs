@@ -1882,6 +1882,31 @@ impl IndexInfo {
     }
 }
 
+/// Whether an update from `old` to `new` changes a column a foreign key
+/// could reference: a key column of a unique index without expressions or
+/// a predicate (relcache.c `RelationGetIndexAttrBitmap`'s
+/// `INDEX_ATTR_BITMAP_KEY`, heapam.c `HeapDetermineColumnsInfo`'s binary
+/// comparison).
+pub(crate) fn keys_updated(
+    indexes: &[IndexInfo],
+    old: &[Option<Datum>],
+    new: &[Option<Datum>],
+) -> bool {
+    indexes.iter().any(|ix| {
+        ix.is_fk_key()
+            && ix.attnums[..ix.bt.keys.len().min(ix.attnums.len())]
+                .iter()
+                .any(|&a| old.get(a as usize - 1) != new.get(a as usize - 1))
+    })
+}
+
+impl IndexInfo {
+    /// Could a foreign key reference this index (`isKey`)?
+    pub(crate) fn is_fk_key(&self) -> bool {
+        self.bt.unique && self.pred.is_none() && self.excl.is_none() && !self.attnums.contains(&0)
+    }
+}
+
 /// `a op b` for an exclusion operator.
 fn op_holds(cx: &ExecCx, opno: Oid, typ: Oid, a: &Datum, b: &Datum) -> Result<bool> {
     let cat = cx.io.cat;

@@ -352,12 +352,30 @@ pub(crate) fn xmax_locked_only(infomask: u16) -> bool {
         || infomask & (HEAP_XMAX_IS_MULTI | HEAP_LOCK_MASK) == HEAP_XMAX_EXCL_LOCK
 }
 
-pub(crate) fn multi_unsupported() -> PgError {
-    // ponytail: no pg_multixact reader yet; add with multixacts (phase 2).
-    error!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "MultiXact updaters are not supported yet"
-    )
+/// `MultiXactIdGetUpdateXid` for a tuple whose xmax is a multixact and
+/// not lock-only, else the plain xmax (`HeapTupleHeaderGetUpdateXid`
+/// once lock-only xmaxes are ruled out): the updater, 0 if none.
+pub fn update_xid(t: &HeapTuple, c: &Cluster) -> Result<TransactionId> {
+    if t.infomask & HEAP_XMAX_IS_MULTI == 0 || xmax_locked_only(t.infomask) {
+        return Ok(t.xmax);
+    }
+    multi_update_xid(c, t.xmax)
+}
+
+/// `MultiXactIdGetUpdateXid`: the updating member of `multi`, 0 if none.
+pub(crate) fn multi_update_xid(c: &Cluster, multi: u32) -> Result<TransactionId> {
+    Ok((c.multi_members(multi)?.into_iter())
+        .find(|m| m.1.is_update())
+        .map_or(INVALID_XID, |m| m.0))
+}
+
+/// `HeapTupleHeaderGetUpdateXid`: the xid a `TmFailure` names.
+pub(crate) fn header_update_xid(t: &HeapTuple, c: &Cluster) -> Result<TransactionId> {
+    if t.infomask & HEAP_XMAX_INVALID == 0 {
+        update_xid(t, c)
+    } else {
+        Ok(t.xmax)
+    }
 }
 
 /// Simple visibility: the tuple's inserter committed (hint bits, frozen,
@@ -365,8 +383,8 @@ pub(crate) fn multi_unsupported() -> PgError {
 ///
 /// Not MVCC: no snapshot, so this is "the latest committed version", right
 /// for a stopped cluster and for loading catalogs. In-progress and
-/// sub-committed xids count as not committed. An updating MultiXact xmax is
-/// an error. Hint bits are read, never set.
+/// sub-committed xids count as not committed. Hint bits are read, never
+/// set.
 pub fn visible(t: &HeapTuple, c: &Cluster) -> Result<bool> {
     let m = t.infomask;
     let xmin_ok = if m & HEAP_XMIN_COMMITTED != 0 {
@@ -382,13 +400,10 @@ pub fn visible(t: &HeapTuple, c: &Cluster) -> Result<bool> {
     if m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID || xmax_locked_only(m) {
         return Ok(true);
     }
-    if m & HEAP_XMAX_IS_MULTI != 0 {
-        return Err(multi_unsupported());
-    }
     if m & HEAP_XMAX_COMMITTED != 0 {
         return Ok(false);
     }
-    Ok(!c.xid_did_commit(t.xmax)?)
+    Ok(!c.xid_did_commit(update_xid(t, c)?)?)
 }
 
 impl HeapTuple {
@@ -419,7 +434,7 @@ fn xmin_invalid(m: u16) -> bool {
 
 /// `HeapTupleSatisfiesMVCC`, without setting hint bits (ponytail: stock
 /// sets them on read; ours would need the page dirtied, add with the
-/// buffer manager). MultiXact xmax is an error; no subtransactions.
+/// buffer manager).
 pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result<bool> {
     let m = t.infomask;
     let c = x.cluster();
@@ -434,10 +449,7 @@ pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result
             if m & HEAP_XMAX_INVALID != 0 || xmax_locked_only(m) {
                 return Ok(true);
             }
-            if m & HEAP_XMAX_IS_MULTI != 0 {
-                return Err(multi_unsupported());
-            }
-            if !x.is_current(t.xmax) {
+            if !x.is_current(update_xid(t, c)?) {
                 return Ok(true); // deleting subtransaction aborted
             }
             return Ok(t.cmax(x) >= snap.curcid); // deleted after scan started?
@@ -452,17 +464,15 @@ pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result
     if m & HEAP_XMAX_INVALID != 0 || xmax_locked_only(m) {
         return Ok(true);
     }
-    if m & HEAP_XMAX_IS_MULTI != 0 {
-        return Err(multi_unsupported());
-    }
     if m & HEAP_XMAX_COMMITTED == 0 {
-        if x.is_current(t.xmax) {
+        let xmax = update_xid(t, c)?;
+        if x.is_current(xmax) {
             return Ok(t.cmax(x) >= snap.curcid);
         }
-        if snap.xid_in_snapshot(c, t.xmax) {
+        if snap.xid_in_snapshot(c, xmax) {
             return Ok(true);
         }
-        return Ok(!c.xid_did_commit(t.xmax)?); // aborted or crashed deleter
+        return Ok(!c.xid_did_commit(xmax)?); // aborted or crashed deleter
     }
     Ok(snap.xid_in_snapshot(c, t.xmax))
 }
@@ -521,20 +531,19 @@ pub fn satisfies_update(
             if m & HEAP_XMAX_INVALID != 0 {
                 return Ok(Ok(()));
             }
+            let multi = m & HEAP_XMAX_IS_MULTI != 0;
             if xmax_locked_only(m) {
-                if m & HEAP_XMAX_IS_MULTI != 0 {
-                    return Err(multi_unsupported());
-                }
-                return if c.xid_in_progress(t.xmax) || x.is_current(t.xmax) {
-                    being()
+                let running = if multi {
+                    c.multi_is_running(t.xmax)?
                 } else {
-                    Ok(Ok(()))
+                    c.xid_in_progress(t.xmax) || x.is_current(t.xmax)
                 };
+                return if running { being() } else { Ok(Ok(())) };
             }
-            if m & HEAP_XMAX_IS_MULTI != 0 {
-                return Err(multi_unsupported());
-            }
-            if !x.is_current(t.xmax) {
+            if !x.is_current(update_xid(t, c)?) {
+                if multi && c.multi_is_running(t.xmax)? {
+                    return being();
+                }
                 return Ok(Ok(()));
             }
             return self_modified(t.cmax(x));
@@ -546,24 +555,38 @@ pub fn satisfies_update(
     if m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID {
         return Ok(Ok(()));
     }
-    let gone = || {
+    let gone = |xmax| {
         if t.ctid != t.tid {
-            TmFailure::Updated {
-                ctid: t.ctid,
-                xmax: t.xmax,
-            }
+            TmFailure::Updated { ctid: t.ctid, xmax }
         } else {
-            TmFailure::Deleted { xmax: t.xmax }
+            TmFailure::Deleted { xmax }
         }
     };
     if m & HEAP_XMAX_COMMITTED != 0 {
         if xmax_locked_only(m) {
             return Ok(Ok(()));
         }
-        return Ok(Err(gone()));
+        return Ok(Err(gone(t.xmax)));
     }
     if m & HEAP_XMAX_IS_MULTI != 0 {
-        return Err(multi_unsupported());
+        if xmax_locked_only(m) {
+            return if c.multi_is_running(t.xmax)? {
+                being()
+            } else {
+                Ok(Ok(()))
+            };
+        }
+        let xmax = update_xid(t, c)?;
+        if x.is_current(xmax) {
+            return self_modified(t.cmax(x));
+        }
+        if c.multi_is_running(t.xmax)? {
+            return being();
+        }
+        if c.xid_did_commit(xmax)? {
+            return Ok(Err(gone(xmax)));
+        }
+        return Ok(Ok(())); // updater aborted, lockers gone
     }
     if x.is_current(t.xmax) {
         if xmax_locked_only(m) {
@@ -577,7 +600,7 @@ pub fn satisfies_update(
     if !c.xid_did_commit(t.xmax)? || xmax_locked_only(m) {
         return Ok(Ok(())); // deleter aborted, or a locker that's gone
     }
-    Ok(Err(gone()))
+    Ok(Err(gone(t.xmax)))
 }
 
 /// `HeapTupleSatisfiesVacuum` results.
@@ -590,8 +613,7 @@ pub enum VacStatus {
     DeleteInProgress,
 }
 
-/// `HeapTupleSatisfiesVacuum` against `oldest_xmin` (no hint bits set,
-/// no multixacts).
+/// `HeapTupleSatisfiesVacuum` against `oldest_xmin` (no hint bits set).
 pub fn satisfies_vacuum(
     t: &HeapTuple,
     c: &Cluster,
@@ -617,18 +639,16 @@ pub fn satisfies_vacuum(
     if xmax_live {
         return Ok(VacStatus::Live);
     }
-    if m & HEAP_XMAX_IS_MULTI != 0 {
-        return Err(multi_unsupported());
-    }
+    let xmax = update_xid(t, c)?;
     if m & HEAP_XMAX_COMMITTED == 0 {
-        if c.xid_in_progress(t.xmax) {
+        if c.xid_in_progress(xmax) {
             return Ok(VacStatus::DeleteInProgress);
         }
-        if !c.xid_did_commit(t.xmax)? {
+        if !c.xid_did_commit(xmax)? {
             return Ok(VacStatus::Live); // deleter aborted
         }
     }
-    Ok(if crate::xact::xid_precedes(t.xmax, oldest_xmin) {
+    Ok(if crate::xact::xid_precedes(xmax, oldest_xmin) {
         VacStatus::Dead
     } else {
         VacStatus::RecentlyDead
@@ -653,10 +673,7 @@ pub fn satisfies_dirty(
             if xmax_live {
                 return Ok(Some((None, None)));
             }
-            if m & HEAP_XMAX_IS_MULTI != 0 {
-                return Err(multi_unsupported());
-            }
-            return Ok((!x.is_current(t.xmax)).then_some((None, None)));
+            return Ok((!x.is_current(update_xid(t, c)?)).then_some((None, None)));
         }
         if c.xid_in_progress(t.xmin) {
             xmin_wait = Some(t.xmin);
@@ -667,16 +684,14 @@ pub fn satisfies_dirty(
     if xmax_live {
         return Ok(Some((xmin_wait, None)));
     }
-    if m & HEAP_XMAX_IS_MULTI != 0 {
-        return Err(multi_unsupported());
-    }
-    if m & HEAP_XMAX_COMMITTED != 0 || x.is_current(t.xmax) {
+    let xmax = update_xid(t, c)?;
+    if m & HEAP_XMAX_COMMITTED != 0 || x.is_current(xmax) {
         return Ok(None);
     }
-    if c.xid_in_progress(t.xmax) {
-        return Ok(Some((xmin_wait, Some(t.xmax))));
+    if c.xid_in_progress(xmax) {
+        return Ok(Some((xmin_wait, Some(xmax))));
     }
-    if c.xid_did_commit(t.xmax)? {
+    if c.xid_did_commit(xmax)? {
         return Ok(None);
     }
     Ok(Some((xmin_wait, None))) // deleter aborted

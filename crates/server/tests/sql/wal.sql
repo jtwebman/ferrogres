@@ -63,6 +63,12 @@ drop database walgone;
 create table indb (x int primary key);
 insert into indb select generate_series(1, 500);
 \c postgres
+-- multixacts: a locker and an updater (subtransaction), two lockers
+create table mx (id int, v text);
+insert into mx values (1, 'a'), (2, 'b'), (3, 'c');
+begin; select * from mx where id = 1 for key share; savepoint s; update mx set v = 'a1' where id = 1; release s; commit;
+begin; select * from mx where id = 2 for share; savepoint s; select * from mx where id = 2 for update; commit;
+begin; select * from mx where id = 3 for key share; savepoint s; delete from mx where id = 3; commit;
 -- the last commits: only nextval's own (its xid) makes the record durable
 create sequence s6;
 select nextval('s6');

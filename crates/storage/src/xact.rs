@@ -213,10 +213,13 @@ impl Cluster {
         self.buffers.flush(&self.smgr, self.checksums())?;
         self.clog.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
+        self.multixact.flush(&self.smgr)?;
+        let multi = self.multixact.counters();
         let (next_xid, next_oid) = (st.next_xid, st.next_oid);
         // The record says exactly where OIDs continue.
         st.oid_count = 0;
         self.buffers.with_wal(false, |w, smgr| {
+            w.set_multi(multi);
             w.checkpoint(smgr, true, next_xid, next_oid, 0)?;
             w.writing = false;
             Ok(())
@@ -240,6 +243,8 @@ impl Cluster {
         self.buffers.flush(&self.smgr, self.checksums())?;
         self.clog.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
+        self.multixact.flush(&self.smgr)?;
+        let multi = self.multixact.counters();
         let st = self.transam.lock();
         let next = st.next_xid as u32;
         let (mut xids, mut subxids, mut overflow) = (Vec::new(), Vec::new(), false);
@@ -274,6 +279,7 @@ impl Cluster {
             .fold(next, |m, x| if xid_precedes(x, m) { x } else { m });
         self.buffers.with_wal(true, |w, smgr| {
             w.insert_simple(smgr, &r)?;
+            w.set_multi(multi);
             w.checkpoint(smgr, false, next_xid, next_oid, active)
         })
     }
