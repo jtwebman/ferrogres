@@ -23,6 +23,8 @@ pub mod oid {
     pub const OIDVECTOR: Oid = 30;
     pub const PG_NODE_TREE: Oid = 194;
     pub const UNKNOWN: Oid = 705;
+    pub const CSTRING: Oid = 2275;
+    pub const ANYARRAY: Oid = 2277;
     pub const ACLITEM: Oid = 1033;
     pub const NUMERIC: Oid = 1700;
     pub const REGPROCEDURE: Oid = 2202;
@@ -152,7 +154,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
             }
             Ok(catalog::make_array(types::typoid::OID, 0, &v, 4, b'i'))
         }
-        PG_NODE_TREE => Ok(Datum::from_bytes(s.as_bytes())),
+        PG_NODE_TREE | CSTRING => Ok(Datum::from_bytes(s.as_bytes())),
         ACLITEM => catalog::aclitem_in(cx.cat, s).map(|a| a.to_datum()),
         RECORD => super::record::record_in(cx, typ, s),
         142 => Err(no_xml_support()), // xml_in
@@ -181,6 +183,11 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
                     )),
                 }
             }
+            // anyrange_in and friends
+            Some(t) if t.typtype == b'p' => Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot accept a value of type %s", &t.typname
+            )),
             _ => Err(not_supported(cx.cat, "input", typ)),
         },
     }
@@ -261,7 +268,7 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
             let v = d.word();
             format!("{:X}/{:08X}", v >> 32, v as u32)
         }
-        PG_NODE_TREE => String::from_utf8_lossy(d.as_bytes()).into_owned(),
+        PG_NODE_TREE | CSTRING => String::from_utf8_lossy(d.as_bytes()).into_owned(),
         OIDVECTOR => vector(d, types::typoid::OID, 4, b'i', |e| e.as_oid().to_string())?,
         INT2VECTOR => vector(d, types::typoid::INT2, 2, b's', |e| e.as_i16().to_string())?,
         REGCLASS => regclassout(cx, d.as_oid()),

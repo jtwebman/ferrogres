@@ -7314,3 +7314,10 @@ fn subquery_stats() {
         40,
     );
 }
+
+/// P1-168: anycompatiblerange/multirange resolution, defaults of polymorphic
+/// parameters, cstring literals, `array_larger` over row arrays.
+#[test]
+fn poly_ranges() {
+    difftest_file("poly_ranges.sql", include_str!("sql/poly_ranges.sql"), 30);
+}

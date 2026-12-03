@@ -563,7 +563,12 @@ impl Cx<'_> {
         Ok(fargs.iter().map(Expr::typ).collect())
     }
 
-    fn make_fn_arguments(&self, args: &mut [Expr], actual: &[Oid], declared: &[Oid]) -> Result<()> {
+    pub(crate) fn make_fn_arguments(
+        &self,
+        args: &mut [Expr],
+        actual: &[Oid],
+        declared: &[Oid],
+    ) -> Result<()> {
         for (i, a) in args.iter_mut().enumerate() {
             if actual[i] != declared[i] {
                 // A named argument's own expression is coerced.
