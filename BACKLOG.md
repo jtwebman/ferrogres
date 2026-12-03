@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-173 reloptions: toast.* namespace, validation; VACUUM option leftovers
+- status: doing (agent, branch p1-173)
+- deps: —
+- owns: crates/query (reloptions parsing/validation, tablecmds SET/RESET, vacuum option handling), crates/catalog if toast pg_class rows need it
+- do: reloptions.c: `toast.` namespace (stored on the toast relation's pg_class.reloptions, created with it in NewRelationCreateToastTable/create_toast; ALTER TABLE SET/RESET (toast.x)), "unrecognized parameter namespace \"%s\"", "parameter \"%s\" specified more than once", vacuum_truncate / autovacuum_enabled etc.; vacuum_index_cleanup enum option accepting boolean spellings (reloptions.c enum with bool values: on/off/auto/true/false); vacuum.c "ANALYZE cannot be executed from VACUUM or ANALYZE" (nested from SQL function), parallel-vacuum temp-table WARNING, VACUUM (ONLY ...)/inheritance and partition stats rows (vacuum only_parted1/only_inh_child hunks). btree oversized internal tuple hunk is P2-4e, not here.
+- done when: reloptions passes run individually; vacuum hunks for the above gone; stock test 0 diffs; regress count not lower.
+
 ### P1-171 138 run: stray int4_tbl row (polymorphism) and tablesample plan regression
 - status: doing (agent, branch p1-171)
 - deps: —
@@ -1455,7 +1462,7 @@ Test for the phase: data folders swap both ways with stock.
 - status: todo
 - deps: P2-4a
 - owns: crates/storage (nbtree, heapam), crates/query (tablecmds), fuzz/
-- do: fuzz target `fuzz/fuzz_targets/storage_nbtree*.rs` + harden page parsing (corrupt pages can panic); HOT updates (heap-only tuples, pruning) so UPDATE doesn't add index entries; ALTER TABLE rewrites of indexed tables (today refused) rebuilding indexes; compress index values > ~510 bytes like stock; LP_DEAD marking + bottom-up deletion; in-place pg_class stats updates like stock; lock waits for unique conflicts / concurrent CREATE INDEX (with P2-5).
+- do: fuzz target `fuzz/fuzz_targets/storage_nbtree*.rs` + harden page parsing (corrupt pages can panic); HOT updates (heap-only tuples, pruning) so UPDATE doesn't add index entries; ALTER TABLE rewrites of indexed tables (today refused) rebuilding indexes; compress index values > ~510 bytes like stock; LP_DEAD marking + bottom-up deletion; in-place pg_class stats updates like stock; lock waits for unique conflicts / concurrent CREATE INDEX (with P2-5). Also (138 run, vacuum): "cannot insert oversized tuple of size 2712 on internal page of index \"no_index_cleanup_idx\"" where stock succeeds (pivot tuple suffix truncation / _bt_check_third_page limits).
 - done when: update-heavy oracle test keeps index files byte-identical to stock; fuzz target runs clean.
 - P2-5 (slices 1+2 done: xid waits, row locks, multixacts. Next: P1-122 table locks; then EvalPlanQual, `heap_lock_updated_tuple`, rowmarks through views/subqueries/inheritance children, ON CONFLICT/exclusion waits, deadlock detection + pg_locks, missing FOR UPDATE error checks, multixact truncation/freezing/wraparound, `pg_get_multixact_stats`, per-session multixact member cache) Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates. **Today FOR SHARE/FOR UPDATE take no row lock at all** (no LockRows node, no heap_lock_tuple, no XLOG_HEAP_LOCK, no waits). Includes multixacts from P2-2b: `compute_new_xmax_infomask`, `MultiXactIdCreate/Expand` writing pg_multixact pages + `XLOG_MULTIXACT_CREATE_ID` (reuse `storage::multixact` page code), checkpoint counters, `MultiXactIdGetUpdateXid` in visibility/UPDATE/DELETE. Also `pg_get_sequence_data` page_lsn is still 0.
 ### P2-6 TOAST writes
