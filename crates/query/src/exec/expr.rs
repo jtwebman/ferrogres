@@ -152,11 +152,25 @@ pub struct SubPlanState {
     /// ARRAY: the result's element type and whether the rows are arrays.
     array: Option<(Elem, bool)>,
     cache: std::cell::OnceCell<Cached>,
+    /// A hashed ANY (`useHashTable`): per test operator, the outer
+    /// expression with its hash function and the subquery output column
+    /// with its.
+    hash: Option<Vec<HashKey>>,
 }
+
+/// A hashed ANY key: outer expression, its hash function, subquery column, its hash function.
+type HashKey = (ExprState, Builtin, usize, Builtin);
 
 enum Cached {
     Value(Option<Datum>),
     Rows(Vec<Row>),
+    /// `buildSubPlanHash`: rows whose keys are all non-NULL by hash value,
+    /// and those with a NULL key (only they can make the answer NULL).
+    Hashed {
+        rows: Vec<Row>,
+        table: HashMap<u32, Vec<usize>>,
+        nulls: Vec<usize>,
+    },
 }
 
 /// A compiled `SubscriptingRef` (`ExecInitSubscriptingRef`).
@@ -1146,8 +1160,49 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 _ => None,
             },
             cache: Default::default(),
+            hash: if sp.use_hash_table {
+                hashed_keys(cat, sp, &c)?
+            } else {
+                None
+            },
         })),
     })
+}
+
+/// The hash keys of a hashed ANY's test operators; `None` if the test
+/// isn't in the plain `outer op $param` form (then it's scanned).
+fn hashed_keys(
+    cat: &CatalogSnapshot,
+    sp: &SubPlan,
+    c: &dyn Fn(&Expr) -> Result<ExprState>,
+) -> Result<Option<Vec<HashKey>>> {
+    let Some(t) = &sp.testexpr else {
+        return Ok(None);
+    };
+    let ops: Vec<&Expr> = match t {
+        Expr::Bool(b) => b.args.iter().collect(),
+        e => vec![e],
+    };
+    let mut keys = Vec::new();
+    for e in ops {
+        let Expr::Op(o) = e else { return Ok(None) };
+        let (Some((lf, rf)), [l, r]) = (
+            super::hashjoin::hash_procs(cat, o.opno),
+            o.args.as_slice(),
+        ) else {
+            return Ok(None);
+        };
+        let mut r = r;
+        while let Expr::Relabel(x) = r {
+            r = &x.arg;
+        }
+        let Expr::Param(p) = r else { return Ok(None) };
+        let Some(col) = sp.param_ids.iter().position(|&i| i == p.paramid) else {
+            return Ok(None);
+        };
+        keys.push((c(l)?, function(cat, lf)?.0, col, function(cat, rf)?.0));
+    }
+    Ok(Some(keys))
 }
 
 impl ExprState {
@@ -1758,6 +1813,28 @@ impl SubPlanState {
             return self.scan(&mut || node.next(cx), row, cx);
         }
         let c = match self.kind {
+            SubLinkType::Any if self.hash.is_some() => {
+                let keys = self.hash.as_ref().unwrap();
+                let (mut rows, mut table, mut nulls) = (Vec::new(), HashMap::new(), Vec::new());
+                while let Some(r) = node.next(cx)? {
+                    cx.check_cancel()?;
+                    let mut h = Some(0u32);
+                    for (_, _, col, f) in keys {
+                        h = match (h, &r[*col]) {
+                            (Some(h), Some(v)) => {
+                                Some(h.rotate_left(1) ^ f(std::slice::from_ref(v))?.as_i32() as u32)
+                            }
+                            _ => None,
+                        };
+                    }
+                    match h {
+                        Some(h) => table.entry(h).or_insert_with(Vec::new).push(rows.len()),
+                        None => nulls.push(rows.len()),
+                    }
+                    rows.push(r);
+                }
+                Cached::Hashed { rows, table, nulls }
+            }
             SubLinkType::Exists
             | SubLinkType::Expr
             | SubLinkType::MultiExpr
@@ -1780,6 +1857,32 @@ impl SubPlanState {
             Cached::Value(v) => Ok(v.clone()),
             Cached::Rows(rows) => {
                 let mut it = rows.iter();
+                self.scan(&mut || Ok(it.next().cloned()), row, cx)
+            }
+            // `ExecHashSubPlan`
+            Cached::Hashed { rows, table, nulls } => {
+                let keys = self.hash.as_ref().unwrap();
+                let mut h = Some(0u32);
+                for (l, f, _, _) in keys {
+                    h = match (h, l.eval(row, cx, None)?) {
+                        (Some(h), Some(v)) => {
+                            Some(h.rotate_left(1) ^ f(std::slice::from_ref(&v))?.as_i32() as u32)
+                        }
+                        _ => None,
+                    };
+                }
+                let Some(h) = h else {
+                    // a NULL outer key: NULL unless the subquery is empty
+                    let mut it = rows.iter();
+                    return self.scan(&mut || Ok(it.next().cloned()), row, cx);
+                };
+                let mut it = table.get(&h).into_iter().flatten().map(|&i| &rows[i]);
+                let r = self.scan(&mut || Ok(it.next().cloned()), row, cx)?;
+                if r.as_ref().is_some_and(|d| d.as_bool()) {
+                    return Ok(r);
+                }
+                // not found: NULL if a row with a NULL key could match
+                let mut it = nulls.iter().map(|&i| &rows[i]);
                 self.scan(&mut || Ok(it.next().cloned()), row, cx)
             }
         }

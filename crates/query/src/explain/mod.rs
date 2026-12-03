@@ -606,6 +606,10 @@ pub struct Estimator<'a> {
     pub(crate) roots: HashSet<*const Plan>,
     /// Per Append with initial pruning: the children that survive it.
     pruned: HashMap<*const Plan, Vec<bool>>,
+    /// Per finished query level, and for the one being planned
+    /// (`LVL`): the attnums used above each scan (`reltarget`).
+    pub(crate) reltargets: Vec<&'a HashMap<usize, BTreeSet<i16>>>,
+    pub(crate) reltarget_cur: Option<&'a HashMap<usize, BTreeSet<i16>>>,
 }
 
 impl<'a> Estimator<'a> {
@@ -621,6 +625,8 @@ impl<'a> Estimator<'a> {
             worktables: RefCell::default(),
             roots: HashSet::new(),
             pruned: HashMap::new(),
+            reltargets: Vec::new(),
+            reltarget_cur: None,
         }
     }
 }
@@ -700,6 +706,7 @@ impl<'a> Ex<'a> {
             .map(|(c, i)| Some((c, i.1)))
             .collect();
         e.level_ctes = p.levels.iter().map(|l| &l.ctes[..]).collect();
+        e.reltargets = p.levels.iter().map(|l| &l.reltarget).collect();
         let mut ex = Ex {
             e,
             sp: ctx.search_path,
@@ -849,6 +856,8 @@ impl<'a> Ex<'a> {
         for sp in sps {
             let kind = if is_init_plan(sp) {
                 "InitPlan"
+            } else if sp.use_hash_table {
+                "hashed SubPlan"
             } else {
                 "SubPlan"
             };
@@ -2485,6 +2494,11 @@ impl<'a> Estimator<'a> {
             // charged to the level's root (SS_charge_for_initplans)
             return c;
         }
+        if sp.use_hash_table {
+            // a one-time cost: the subquery and loading the hash table
+            c.startup += e.total + self.cp.cpu_operator_cost * e.rows;
+            return c;
+        }
         match sp.sub_link_type {
             SubLinkType::Exists => c.per_tuple += run / clamp_row_est(e.rows),
             SubLinkType::Any | SubLinkType::All => {
@@ -2521,9 +2535,17 @@ impl<'a> Estimator<'a> {
     }
 
     /// The width of a table scan returning `cols`.
-    fn cols_width(&self, relid: storage::Oid, cols: &[i16]) -> i32 {
+    /// Only the columns in the rel's reltarget count (`set_rel_width`):
+    /// those used above the scan, not just in its own filter.
+    fn cols_width(&self, lvl: usize, rti: usize, relid: storage::Oid, cols: &[i16]) -> i32 {
         let attrs = self.cat.columns(relid);
+        let rt = match lvl {
+            usize::MAX => self.reltarget_cur,
+            _ => self.reltargets.get(lvl).copied(),
+        }
+        .and_then(|m| m.get(&rti));
         cols.iter()
+            .filter(|a| rt.is_none_or(|s| s.contains(a)))
             .map(|&a| match a {
                 a if a > 0 => attrs.get(a as usize - 1).map_or(0, |at| {
                     cost::typavgwidth(self.cat, at.atttypid, at.atttypmod)
@@ -2593,7 +2615,7 @@ impl<'a> Estimator<'a> {
                 self.rels
                     .borrow_mut()
                     .insert((lvl, *scanrelid), (tuples, e.rows, *relid));
-                e.width = self.cols_width(*relid, cols);
+                e.width = self.cols_width(lvl, *scanrelid, *relid, cols);
                 e
             }
             Plan::IndexScan {
@@ -2624,7 +2646,7 @@ impl<'a> Estimator<'a> {
                     startup: c.startup,
                     total: c.total,
                     rows: c.rows,
-                    width: self.cols_width(*relid, cols),
+                    width: self.cols_width(lvl, *scanrelid, *relid, cols),
                 }
             }
             Plan::BitmapIndexScan { cost: c, .. }

@@ -715,6 +715,9 @@ pub struct SubPlan {
     pub typ: Oid,
     pub typmod: i32,
     pub collid: Oid,
+    /// `useHashTable`: an uncorrelated ANY is answered by probing a hash
+    /// table of the subquery's rows.
+    pub use_hash_table: bool,
 }
 
 impl Expr {
