@@ -1279,6 +1279,12 @@ impl CatalogSnapshot {
             if rel.relpersistence == b'u' {
                 storage::gin::build::build_empty(x.cluster(), new, storage::Fork::Init)?;
             }
+        } else if index && rel.relam == storage::hash::HASH_AM_OID {
+            let ix = self.hash_index(relid, new);
+            storage::hash::insert::build_empty(x, &ix, storage::Fork::Main)?;
+            if rel.relpersistence == b'u' {
+                storage::hash::insert::build_empty(x, &ix, storage::Fork::Init)?;
+            }
         } else if index && rel.relam == storage::gist::GIST_AM_OID {
             storage::gist::build::build_empty(x.cluster(), new, storage::Fork::Main)?;
             if rel.relpersistence == b'u' {

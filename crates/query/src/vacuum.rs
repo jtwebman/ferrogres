@@ -432,6 +432,7 @@ pub(crate) fn exec_vacuum(
                     let (pages, live) = count(ctx, cat, relid, true)?;
                     let frozen = if o.freeze { pages } else { 0 };
                     set_stats(&mut cur, relid, pages, live, Some((pages, frozen)))?;
+                    hash_bulk_delete(ctx, cat, relid)?;
                 }
                 if o.process_toast && r.reltoastrelid != 0 {
                     let t = r.reltoastrelid;
@@ -481,6 +482,28 @@ pub(crate) fn exec_vacuum(
 }
 
 /// `validate_va_cols_list`.
+/// `lazy_vacuum_all_indexes` for the table's hash indexes
+/// (`hashbulkdelete`); other AMs' entries stay.
+fn hash_bulk_delete(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<()> {
+    let c = ctx.xact.cluster();
+    let hash: Vec<Oid> = (cat.indexes_of(relid))
+        .map(|i| i.indexrelid)
+        .filter(|&i| {
+            cat.rel(i)
+                .is_some_and(|r| r.relam == storage::hash::HASH_AM_OID)
+        })
+        .collect();
+    if hash.is_empty() {
+        return Ok(());
+    }
+    let dead = storage::hash::vacuum::dead_heap_tids(c, cat.locator(c, relid)?)?;
+    for i in hash {
+        let h = crate::hashutil::hash_index(cat, c, i)?;
+        storage::hash::vacuum::bulk_delete(ctx.xact, &h.ix, &dead)?;
+    }
+    Ok(())
+}
+
 fn validate_va_cols(
     cat: &CatalogSnapshot,
     relid: Oid,

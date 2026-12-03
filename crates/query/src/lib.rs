@@ -100,6 +100,7 @@ mod generated;
 mod ginutil;
 mod gistutil;
 mod grantcmds;
+mod hashutil;
 mod indexcmds;
 mod inherit;
 mod inline;

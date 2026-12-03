@@ -23,7 +23,11 @@ fn out_of_overflow_pages(name: &str) -> errors::PgError {
 /// `_hash_init`: the metapage, the first buckets and the first bitmap page
 /// of an empty fork for `num_tuples` rows; returns the number of buckets.
 pub(crate) fn init(r: &mut Rel, num_tuples: f64, procid: Oid, fillfactor: usize) -> Result<u32> {
-    if r.nblocks()? != 0 {
+    // a new relfilenode (REINDEX) starts as an empty index: built over
+    let fresh = r.nblocks()? == 0
+        || r.meta()
+            .is_ok_and(|(_, m)| m.ntuples == 0.0 && m.maxbucket == 1);
+    if !fresh {
         return Err(error!(
             sqlstate::INTERNAL_ERROR,
             "cannot initialize non-empty hash index \"%s\"", r.name
