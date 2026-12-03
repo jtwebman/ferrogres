@@ -970,7 +970,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: none of those errors in a regress run; a stock test (`tests/sql/alter_rewrite.sql`) covering rewrites with btree/hash/gin/gist indexes, PK/UNIQUE/CHECK/FK on the altered column, partitioned tables, 0 diffs; stock opens the folder and indexes pass amcheck; regress count not lower.
 
 ### P1-130 composite datums in stock's on-disk format (compat/correctness)
-- status: todo
+- status: doing (agent p1-130)
 - deps: P1-128
 - owns: crates/types (record datum layout), crates/catalog (record.rs deform/form), crates/query (record construction sites)
 - do: found by P1-128: stock can't read the composite (record/row-type) datums we store — ours lack the tuple-descriptor version fields stock writes (HeapTupleHeader `t_choice.t_datum`: datum_len_, datum_typmod, datum_typeid) — and we can't read stock's, which lack our type trailer. Any table with a composite-typed column breaks the folder swap both ways. Store composites exactly like heaptuple.c `heap_form_tuple` + `HeapTupleHeaderSetDatumLength/TypeId/TypMod` (anonymous records: typmod from the session's record-type registry — `assign_record_type_typmod`; check how stock persists those), read stock's, drop the trailer.

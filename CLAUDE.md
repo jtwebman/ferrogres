@@ -93,7 +93,7 @@ The lead session coordinates; agents do the tasks in git worktrees.
   few seconds); commit after each working piece; reply with a short summary (branch, what
   landed, metrics, gaps).
 - Commit a merge only after its checks pass; never chain `git commit` after the checks with `;`
-  (a conflicted merge once got committed with markers that way) Never chain `git rebase`/`git merge` through a pipe
+  (a conflicted merge once got committed with markers that way). Never chain `git rebase`/`git merge` through a pipe
   (`| tail`) with `&&`: the pipe hides the failure and the next command runs anyway.
 - After each merge: `cargo fmt --check && cargo clippy -q --all-targets -- -D warnings`
   (merges without conflicts still break the build) plus the merged task's own stock test;
