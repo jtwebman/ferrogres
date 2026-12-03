@@ -156,6 +156,7 @@ pub fn opclass(prosrc: &str) -> Option<Box<dyn SpgOpclass>> {
     Some(match prosrc {
         "spg_quad_config" => Box::new(QuadPoint),
         "spg_kd_config" => Box::new(KdPoint),
+        "spg_text_config" => Box::new(crate::spgist_text::TextOps),
         _ => return None,
     })
 }
