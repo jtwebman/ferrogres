@@ -2146,7 +2146,17 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         .collect();
     layout.insert((*rti, -1), n);
     layout.insert((*rti, -6), n + 1);
-    old_new_layout(&mut layout, *rti, attrs, n + 2);
+    // then the FROM/USING tables' columns RETURNING reads, which come
+    // before the old row (whole_row_junk, instead_target)
+    let extras = match operation {
+        CmdType::Insert => Vec::new(),
+        _ => crate::analyze::returning_extras(*rti, returning),
+    };
+    for (i, v) in extras.iter().enumerate() {
+        layout.insert((v.varno, v.varattno), n + 2 + i);
+    }
+    let nx = extras.len();
+    old_new_layout(&mut layout, *rti, attrs, n + 2 + nx);
     let ret: Vec<ExprState> = returning
         .iter()
         .map(|e| compile(cat, e, &layout))
@@ -2162,6 +2172,10 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     let (mut count, mut out) = (0u64, Vec::new());
     while let Some(input) = node.next(cx)? {
         cx.check_cancel()?;
+        let extra: Row = match operation {
+            CmdType::Insert => Vec::new(),
+            _ => input[input.len() - n - nx..input.len() - n].to_vec(),
+        };
         let (mut new, old) = match operation {
             CmdType::Insert => {
                 let mut row: Row = vec![None; n];
@@ -2192,6 +2206,7 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             let mut row = new.or(old).unwrap();
             row.push(None);
             row.push(Some(Datum::from_oid(*relid)));
+            row.extend(extra);
             row.extend(ext);
             out.push(
                 ret.iter()
