@@ -1125,6 +1125,7 @@ pub(crate) fn excluded_by_constraints(
     child: Oid,
     rti: usize,
     quals: &[Expr],
+    partition: bool,
 ) -> Result<bool> {
     let immutable = |e: &Expr| {
         let mut ok = true;
@@ -1191,6 +1192,13 @@ pub(crate) fn excluded_by_constraints(
         match e {
             Expr::Bool(b) if b.boolop == BoolExprType::And => preds.extend(b.args),
             e => preds.push(e),
+        }
+    }
+    // include_partition: a partition scanned directly
+    if partition {
+        for mut e in crate::partition::partition_qual(cat, child)? {
+            map_to_root(&mut e, &tmap, rti);
+            preds.push(e);
         }
     }
     let virt = crate::generated::virtual_columns(cat, child).unwrap_or_default();

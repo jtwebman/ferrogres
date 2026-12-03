@@ -3566,7 +3566,7 @@ impl Planner<'_, '_> {
                 && relkind != b'p'
                 && !p.inh.contains_key(&rti)
                 && !qual.is_empty()
-                && partprune::excluded_by_constraints(p.cat, relid, relid, rti, &qual)?)
+                && partprune::excluded_by_constraints(p.cat, relid, relid, rti, &qual, true)?)
         };
         if let RteKind::Relation { relid, .. } = self.q.rte(rti).kind
             && (qual.iter().any(is_const_false) || refuted(self)?)
@@ -3617,7 +3617,9 @@ impl Planner<'_, '_> {
             if enable.constraint_exclusion != ConstraintExclusion::Off {
                 let mut keep = Vec::new();
                 for c in &self.inh[&rti] {
-                    if !partprune::excluded_by_constraints(self.cat, relid, c.relid, rti, &qual)? {
+                    if !partprune::excluded_by_constraints(
+                        self.cat, relid, c.relid, rti, &qual, false,
+                    )? {
                         keep.push(c.clone());
                     }
                 }
