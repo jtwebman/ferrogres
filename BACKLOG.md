@@ -996,7 +996,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: without_overlaps hunks for those gone (run individually); stock test 0 diffs; regress count not lower.
 
 ### P1-158 GROUP BY key reordering and presorted grouping input
-- status: todo
+- status: doing (agent, branch p1-158; also P1-169 item "GROUP BY over a sorted subquery")
 - deps: —
 - owns: crates/query (plan: grouping paths, pathkeys)
 - do: upstream get_useful_group_keys_orderings (pathkeys.c) + planner.c add_paths_to_grouping_rel using presorted/incremental-sorted input instead of a full Sort on top; also DISTINCT over a single table picking the index ordering (select_distinct `DISTINCT hundred, two FROM tenk1`).
