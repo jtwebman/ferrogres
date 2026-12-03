@@ -416,6 +416,13 @@ fn prune(session: &Session, x: &Transaction) {
         .retain(|_, c| c.held || c.xact_gen == g && x.subid_live(c.subid));
 }
 
+/// Whether an open cursor's executor holds `relid` open (its portal's
+/// `rd_refcnt` share, for `CheckTableNotInUse`).
+pub(crate) fn holds(ctx: &QueryCtx, relid: Oid) -> bool {
+    prune(ctx.session, ctx.xact);
+    (ctx.session.cursors.borrow().values()).any(|c| !c.held && c.portal.state.holds(relid))
+}
+
 /// Whether a SQL cursor named `name` is open (`GetPortalByName`), for
 /// protocol portals sharing its name space.
 pub fn cursor_exists(ctx: &QueryCtx, name: &str) -> bool {

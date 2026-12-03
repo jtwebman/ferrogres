@@ -1438,6 +1438,7 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
         instr: None,
         cte_after: Default::default(),
         modified_cols: Default::default(),
+        held: Default::default(),
     }
 }
 

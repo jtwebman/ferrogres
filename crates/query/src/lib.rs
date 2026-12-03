@@ -300,8 +300,9 @@ pub struct Session {
     /// Relations whose files this transaction made (`rd_createSubid`,
     /// `rd_newRelfilelocatorSubid`): TRUNCATE empties those in place.
     pub(crate) new_files: RefCell<Vec<(Oid, storage::TransactionId)>>,
-    /// Relations held open by a running statistics import: DDL on them
-    /// fails like stock's `CheckTableNotInUse` (`rd_refcnt`).
+    /// Relations held open by running queries, REINDEX CONCURRENTLY and
+    /// statistics imports (`rd_refcnt` > 1): DDL on them fails like
+    /// stock's `CheckTableNotInUse`. See [`Session::hold_rels`].
     pub(crate) rels_open: RefCell<Vec<Oid>>,
     /// The procedural language (PL/pgSQL) handler, if the server has one.
     pub pl: Option<&'static dyn spi::ProcLanguage>,
@@ -362,6 +363,20 @@ pub struct Session {
     pub stats: std::rc::Rc<RefCell<pgstat::Local>>,
     /// The shared statistics; set by the server.
     pub stats_hub: Option<Arc<pgstat::StatsHub>>,
+}
+
+/// Relations [`Session::hold_rels`] holds open (`relation_close` on drop).
+pub(crate) struct RelsHeld<'a>(&'a Session, Vec<Oid>);
+
+impl Drop for RelsHeld<'_> {
+    fn drop(&mut self) {
+        let mut v = self.0.rels_open.borrow_mut();
+        for r in &self.1 {
+            if let Some(i) = v.iter().rposition(|x| x == r) {
+                v.remove(i);
+            }
+        }
+    }
 }
 
 /// What the server does to end a transaction from inside a statement
@@ -449,6 +464,12 @@ impl Session {
         !self.on_commit.borrow().is_empty()
             || trigger::has_deferred(self)
             || portalcmds::has_unheld(self)
+    }
+
+    /// Hold `rels` open (`relation_open`) until the guard drops.
+    pub(crate) fn hold_rels(&self, rels: Vec<Oid>) -> RelsHeld<'_> {
+        self.rels_open.borrow_mut().extend(&rels);
+        RelsHeld(self, rels)
     }
 
     /// Procedural code changed the catalogs to `c`.

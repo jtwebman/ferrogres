@@ -572,6 +572,13 @@ fn target<'c>(
             "could not open relation with OID %u", relid
         )
     })?;
+    // ExecInitResultRelation, ExecOpenIndices (not for DELETE)
+    cx.hold(relid);
+    if operation != CmdType::Delete {
+        for i in cat.indexes_of(relid) {
+            cx.hold(i.indexrelid);
+        }
+    }
     let attrs = cat.columns(relid);
     let part_check = match operation {
         CmdType::Delete => None,

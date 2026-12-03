@@ -136,25 +136,6 @@ impl<'a, 'b> Ctx<'a, 'b> {
     }
 }
 
-/// The target relation held open for the length of an import.
-pub(crate) struct Held<'a>(&'a crate::Session, Oid);
-
-impl<'a> Held<'a> {
-    pub fn new(c: &Ctx<'a, '_>, relid: Oid) -> Held<'a> {
-        c.env.session.rels_open.borrow_mut().push(relid);
-        Held(c.env.session, relid)
-    }
-}
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        let mut v = self.0.rels_open.borrow_mut();
-        if let Some(i) = v.iter().rposition(|&r| r == self.1) {
-            v.remove(i);
-        }
-    }
-}
-
 pub(crate) fn text_of(d: &Datum) -> String {
     String::from_utf8_lossy(d.as_bytes())
         .trim_end_matches('\0')
@@ -675,7 +656,7 @@ fn attribute_update(c: &Ctx, a: &Args) -> Result<bool> {
     required(a, ATT_ARGS, ATTRELNAME)?;
     let relname = text_of(a[ATTRELNAME].as_ref().unwrap());
     let relid = lookup_target(c, &text_of(a[ATTRELSCHEMA].as_ref().unwrap()), &relname)?;
-    let _held = Held::new(c, relid);
+    let _held = c.env.session.hold_rels(vec![relid]); // held for the import
     let cat = c.cat();
     let (attname, attnum);
     if let Some(n) = &a[ATTNAME] {

@@ -1397,7 +1397,7 @@ fn deferred_state<'s>(
 /// `CheckTableNotInUse`'s check of deferred events
 /// (`AfterTriggerPendingOnRel`), for statement `stmt`.
 pub(crate) fn check_not_in_use(ctx: &QueryCtx, relid: Oid, stmt: &str) -> Result<()> {
-    if ctx.session.rels_open.borrow().contains(&relid) {
+    if ctx.session.rels_open.borrow().contains(&relid) || crate::portalcmds::holds(ctx, relid) {
         return Err(error!(
             sqlstate::OBJECT_IN_USE,
             "cannot %s \"%s\" because it is being used by active queries in this session",

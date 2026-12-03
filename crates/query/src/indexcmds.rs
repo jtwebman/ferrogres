@@ -433,6 +433,9 @@ pub(crate) fn define_index_with(
             "cannot create indexes on temporary tables of other sessions"
         ));
     }
+    if !alter {
+        crate::trigger::check_not_in_use(ctx, relid, "CREATE INDEX")?;
+    }
     let exclusion = !stmt.exclude_op_names.is_empty() || stmt.iswithoutoverlaps;
     let namespace = rel.relnamespace;
     // reset_default_tblspc: as if default_tablespace were empty
@@ -2531,6 +2534,8 @@ fn drop_index(
     }
     let mut snap: Option<CatalogSnapshot> = None;
     for relid in targets {
+        // index_drop
+        crate::trigger::check_not_in_use(ctx, relid, "DROP INDEX")?;
         let cur = snap.as_ref().unwrap_or(cat);
         let next = cur.drop_index(ctx.xact, relid)?;
         ctx.xact.command_counter_increment()?;
@@ -2585,7 +2590,8 @@ fn reindex(
                     idxs.extend(cat.indexes_of(r.reltoastrelid).map(|i| i.indexrelid));
                 }
             }
-            return reindex_all(ctx, cat, idxs);
+            let concurrent = stmt.params.iter().any(|p| p.defname == "concurrently");
+            return reindex_all(ctx, cat, idxs, concurrent);
         }
         _ => return Err(not_supported("REINDEX SYSTEM and DATABASE")),
     };
@@ -2686,7 +2692,8 @@ fn reindex(
             v
         }
     };
-    reindex_all(ctx, cat, indexes)
+    let concurrent = stmt.params.iter().any(|p| p.defname == "concurrently");
+    reindex_all(ctx, cat, indexes, concurrent)
 }
 
 /// The ordinary tables and materialized views of schema `nsp`, other
@@ -2700,15 +2707,30 @@ pub(crate) fn schema_tables(cat: &CatalogSnapshot, nsp: Oid) -> Vec<Oid> {
     v
 }
 
-/// Rebuild each of `indexes` in turn.
+/// Rebuild each of `indexes` in turn. `concurrent`: the tables and
+/// indexes stay open throughout (indexcmds.c `ReindexPinRelations`), else
+/// each index and its table while it is rebuilt (index.c `reindex_index`).
 fn reindex_all(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     indexes: Vec<Oid>,
+    concurrent: bool,
 ) -> Result<Option<CatalogSnapshot>> {
     let x = ctx.xact;
+    let heap = |i: Oid| cat.index(i).map_or(0, |i| i.indrelid);
+    let _pinned = concurrent.then(|| {
+        let mut v: Vec<Oid> = indexes.iter().map(|&i| heap(i)).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.extend(&indexes);
+        ctx.session.hold_rels(v)
+    });
     let mut snap: Option<CatalogSnapshot> = None;
     for index in indexes {
+        if !concurrent {
+            crate::trigger::check_not_in_use(ctx, index, "REINDEX INDEX")?;
+        }
+        let _open = (!concurrent).then(|| ctx.session.hold_rels(vec![heap(index), index]));
         let cur = snap.as_ref().unwrap_or(cat);
         let next = cur.reindex_new_file(x, index)?;
         x.command_counter_increment()?;

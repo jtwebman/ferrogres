@@ -533,6 +533,33 @@ impl CatalogSnapshot {
     // ponytail: derived data (ACLs, SQL bodies, identity sequences) isn't
     // reread; a commit of the change rereads it for other sessions.
     pub fn reread(&self, x: &storage::Transaction, relid: Oid) -> Result<Option<CatalogSnapshot>> {
+        self.reread_where(x, |r, _| r == relid)
+    }
+
+    /// `self` (the catalogs procedural code left during a statement) with
+    /// the catalogs the statement itself changed from `base` to `ours`,
+    /// where `self` doesn't have that change, reread as `x` sees them: both
+    /// sets of changes show (stock's command-counter invalidations).
+    /// Derived data as in [`Self::reread`].
+    pub fn reread_changed(
+        &self,
+        x: &storage::Transaction,
+        base: &CatalogSnapshot,
+        ours: &CatalogSnapshot,
+    ) -> Result<CatalogSnapshot> {
+        let (b, o) = (&base.rows, &ours.rows);
+        let s = self.reread_where(x, |_, changed| changed(b, o))?;
+        Ok(s.unwrap_or_else(|| CatalogSnapshot::new(self.db, self.rows.clone())))
+    }
+
+    /// [`Self::reread`] of the catalogs `want(relid, changed)` picks;
+    /// `changed(base, ours)`: whether `ours` changed that catalog from
+    /// `base` and `self`'s differs from `ours`.
+    fn reread_where(
+        &self,
+        x: &storage::Transaction,
+        want: impl Fn(Oid, &dyn Fn(&Rows, &Rows) -> bool) -> bool,
+    ) -> Result<Option<CatalogSnapshot>> {
         fn relid_of<R: Row>(_: &[R]) -> Oid {
             R::RELID
         }
@@ -559,7 +586,9 @@ impl CatalogSnapshot {
         let mut hit = false;
         macro_rules! reread {
             ($($f:ident),* $(,)?) => {$(
-                if relid_of(&rows.$f) == relid {
+                if want(relid_of(&rows.$f), &|b: &Rows, o: &Rows| {
+                    b.$f != o.$f && self.rows.$f != o.$f
+                }) {
                     rows.$f = get_in(x, self, &rows.$f)?;
                     hit = true;
                 }

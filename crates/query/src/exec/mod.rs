@@ -86,6 +86,22 @@ pub struct ExecCx<'a> {
     /// The running ModifyTable's target columns (`modifiedCols` of
     /// `ExecBuildSlotValueDescription`).
     pub(crate) modified_cols: RefCell<Vec<i16>>,
+    /// The relations the plan's nodes opened (`ExecOpenScanRelation`,
+    /// `ExecOpenIndices`), in the session's `rels_open` until this drops.
+    pub(crate) held: RefCell<Vec<Oid>>,
+}
+
+impl Drop for ExecCx<'_> {
+    fn drop(&mut self) {
+        if let Some(env) = &self.io.env {
+            let mut v = env.session.rels_open.borrow_mut();
+            for r in self.held.get_mut().iter() {
+                if let Some(i) = v.iter().rposition(|x| x == r) {
+                    v.remove(i);
+                }
+            }
+        }
+    }
 }
 
 /// A materialized WITH query: computed as its scans need rows, once.
@@ -127,6 +143,17 @@ impl<'a> ExecCx<'a> {
             instr: None,
             cte_after: RefCell::new(None),
             modified_cols: RefCell::new(Vec::new()),
+            held: Default::default(),
+        }
+    }
+
+    /// `relation_open` of `relid` for as long as this runs.
+    pub(crate) fn hold(&self, relid: Oid) {
+        if let Some(env) = &self.io.env
+            && !self.held.borrow().contains(&relid)
+        {
+            env.session.rels_open.borrow_mut().push(relid);
+            self.held.borrow_mut().push(relid);
         }
     }
 
@@ -244,6 +271,15 @@ pub struct ExecState {
     ext_params: Vec<Option<Datum>>,
     ctes: Vec<RefCell<CteState>>,
     worktables: RefCell<Vec<Rc<Vec<Row>>>>,
+    /// The relations its nodes hold open (see [`Self::holds`]).
+    held: RefCell<Vec<Oid>>,
+}
+
+impl ExecState {
+    /// Whether the suspended executor holds `relid` open.
+    pub(crate) fn holds(&self, relid: Oid) -> bool {
+        self.held.borrow().contains(&relid)
+    }
 }
 
 impl ExecCx<'_> {
@@ -265,6 +301,18 @@ impl ExecCx<'_> {
         std::mem::swap(&mut self.ext_params, &mut s.ext_params);
         std::mem::swap(&mut self.ctes, &mut s.ctes);
         std::mem::swap(&mut self.worktables, &mut s.worktables);
+        // A suspended executor's relations count only through its portal
+        // (`portalcmds::holds`), so `rels_open` gets them while it runs.
+        std::mem::swap(&mut self.held, &mut s.held);
+        if let Some(env) = &self.io.env {
+            let mut v = env.session.rels_open.borrow_mut();
+            for r in s.held.get_mut().iter() {
+                if let Some(i) = v.iter().rposition(|x| x == r) {
+                    v.remove(i);
+                }
+            }
+            v.extend(self.held.get_mut().iter());
+        }
     }
 
     /// How waits for other transactions on rows of `rel` end early: a
@@ -657,6 +705,18 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
 
 fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     let cat = cx.io.cat;
+    // ExecOpenScanRelation, and index_open of a scan's index
+    match plan {
+        Plan::SeqScan { relid, .. }
+        | Plan::BitmapHeapScan { relid, .. }
+        | Plan::TidScan { relid, .. } => cx.hold(*relid),
+        Plan::IndexScan { relid, index, .. } => {
+            cx.hold(*relid);
+            cx.hold(index.indexid);
+        }
+        Plan::BitmapIndexScan { index, .. } => cx.hold(index.indexid),
+        _ => {}
+    }
     // ExecOpenScanRelation: RelationIsScannable
     if let Plan::SeqScan { relid, .. }
     | Plan::IndexScan { relid, .. }

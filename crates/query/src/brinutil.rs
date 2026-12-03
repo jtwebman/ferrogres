@@ -1033,6 +1033,7 @@ fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         instr: None,
         cte_after: Default::default(),
         modified_cols: Default::default(),
+        held: Default::default(),
     })
 }
 
