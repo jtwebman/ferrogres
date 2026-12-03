@@ -424,7 +424,11 @@ impl CatalogSnapshot {
         x.command_counter_increment()?;
         let tname = format!("pg_toast_temp_{proc}");
         let toast = match cur.namespace_by_name(&tname) {
-            Some(n) => n.oid,
+            Some(n) => {
+                let o = n.oid;
+                cur = cur.drop_relations_in(x, o)?;
+                o
+            }
             None => {
                 let (o, s) = cur.create_namespace(x, &tname)?;
                 x.command_counter_increment()?;
@@ -455,17 +459,21 @@ impl CatalogSnapshot {
         Ok((o, CatalogSnapshot::new(self.db, rows)))
     }
 
-    /// `RemoveTempRelations`: drop every table in namespace `nsp`.
+    /// `RemoveTempRelations`: delete everything in namespace `nsp` (the
+    /// namespace itself stays) through the shared dependency walk with
+    /// DROP_CASCADE, PERFORM_DELETION_INTERNAL | QUIETLY | SKIP_ORIGINAL.
+    // matches src/backend/catalog/namespace.c RemoveTempRelations
     pub fn drop_relations_in(&self, x: &Transaction, nsp: Oid) -> Result<CatalogSnapshot> {
-        let relids: Vec<Oid> = (self.rows.class.iter())
-            .filter(|r| r.relnamespace == nsp && r.relkind == b'r')
-            .map(|r| r.oid)
-            .collect();
-        let mut cur = CatalogSnapshot::new(self.db, self.rows.clone());
-        for r in relids {
-            cur = cur.drop_table(x, r)?;
-            x.command_counter_increment()?;
+        let root = (crate::ddl::PG_NAMESPACE, nsp, 0);
+        let (mut plan, _) = self.find_dependent_objects(x, &[root], true)?;
+        // SKIP_ORIGINAL; objects owned by extensions go with their extension
+        // (SKIP_EXTENSIONS) -- none live in a temp namespace
+        plan.objects.retain(|p| p.0 != root);
+        if plan.objects.is_empty() {
+            return Ok(CatalogSnapshot::new(self.db, self.rows.clone()));
         }
+        let cur = self.drop_type_objects(x, &plan)?;
+        x.command_counter_increment()?;
         Ok(cur)
     }
 

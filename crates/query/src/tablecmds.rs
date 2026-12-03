@@ -3681,7 +3681,13 @@ pub fn pre_commit(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
 /// `RemoveTempRelations` at session end: drop the session's temp tables.
 pub fn remove_temp_relations(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
     match ctx.session.temp_namespace(ctx.xact) {
-        Some(nsp) => Ok(Some(ctx.catalog.drop_relations_in(ctx.xact, nsp)?)),
+        Some(nsp) => {
+            let cat = ctx.catalog.drop_relations_in(ctx.xact, nsp)?;
+            Ok(Some(match ctx.session.temp.get() {
+                Some(t) => cat.drop_relations_in(ctx.xact, t.toast)?,
+                None => cat,
+            }))
+        }
         None => Ok(None),
     }
 }

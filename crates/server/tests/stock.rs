@@ -6061,3 +6061,50 @@ fn notify_two_sessions() {
     let (sa, oa) = (run(&stock), run(&ours));
     assert!(sa == oa, "{sa:?}\nvs\n{oa:?}");
 }
+
+/// Temp-schema cleanup cascades (P1-136): a session leaves temp tables with
+/// dependent views, sequences, types, functions, indexes and partitions;
+/// after it exits (and after DISCARD TEMP) the same names are creatable
+/// again, with the same output as stock.
+#[test]
+fn temp_cleanup() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let setup = "create temp table t(a serial, b int, primary key (a, b)) partition by range (b); \
+        create temp table t1 partition of t for values from (0) to (10); \
+        create temp view v as select * from t; \
+        create temp sequence sq; create temp table u(x int default nextval('sq')); \
+        create index u_x on u(x); create type pg_temp.ty as (a int); \
+        create temp table tt(c pg_temp.ty); \
+        create function pg_temp.f() returns pg_temp.ty language sql as 'select null::pg_temp.ty'; \
+        select count(*) from pg_class where relnamespace = pg_my_temp_schema()";
+    let run = |srv: &Server| {
+        let mut out = Vec::new();
+        for round in 0..3 {
+            let (mut a, mut ra) = srv.connect();
+            until_ready(&mut ra);
+            let mut qs = vec![
+                "select count(*) from pg_class c join pg_namespace n on n.oid = relnamespace \
+                 where nspname like 'pg\\_%temp\\_%'",
+                setup,
+            ];
+            if round == 1 {
+                qs.push("discard temp");
+                qs.push(setup);
+            }
+            for q in qs {
+                F::Query(q.into()).write(&mut a).unwrap();
+                out.extend(until_ready(&mut ra).into_iter().map(comparable));
+            }
+            drop((a, ra));
+            // backend exit runs the cleanup; let it finish
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+        out
+    };
+    let (sa, oa) = (run(&stock), run(&ours));
+    assert!(sa == oa, "{sa:?}\nvs\n{oa:?}");
+}
