@@ -826,12 +826,7 @@ pub(crate) fn check_using_index(
     }
     for i in 0..ind.indnkeyatts as usize {
         let att = cat.attribute(relid, ind.indkey[i]).unwrap();
-        let defopc = cat
-            .rows
-            .opclass
-            .iter()
-            .find(|o| o.opcmethod == 403 && o.opcdefault && o.opcintype == att.atttypid)
-            .map_or(0, |o| o.oid);
+        let defopc = cat.default_opclass(att.atttypid, 403)?.unwrap_or(0);
         if ind.indclass[i] != defopc
             || att.attcollation != ind.indcollation[i]
             || ind.indoption[i] != 0
