@@ -3189,7 +3189,8 @@ fn note_new_files(ctx: &QueryCtx, relid: Oid) -> Result<()> {
 
 /// The files of `relid` were made by this transaction.
 fn files_are_new(ctx: &QueryCtx, relid: Oid) -> bool {
-    (ctx.session.new_files.borrow().iter()).any(|&(r, x)| r == relid && ctx.xact.is_current(x))
+    (ctx.session.new_files.borrow().iter())
+        .any(|&(r, x)| r == relid && ctx.xact.is_current_level(x))
 }
 
 pub(crate) fn note_created(ctx: &QueryCtx, relid: Oid) -> Result<()> {

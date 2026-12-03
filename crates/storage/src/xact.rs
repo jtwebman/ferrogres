@@ -618,6 +618,15 @@ impl Transaction {
             .any(|l| l.xid == Some(xid) || l.children.binary_search(&xid).is_ok())
     }
 
+    /// Whether `xid` is the innermost level's own or one of its committed
+    /// children's (`rd_createSubid == GetCurrentSubTransactionId()` once
+    /// committed subtransactions' ids are folded into the parent).
+    pub fn is_current_level(&self, xid: TransactionId) -> bool {
+        let l = self.levels.borrow();
+        l.last()
+            .is_some_and(|l| l.xid == Some(xid) || l.children.binary_search(&xid).is_ok())
+    }
+
     /// `GetCurrentTransactionNestLevel` - 1: 0 at top level.
     pub fn nest_level(&self) -> usize {
         self.levels.borrow().len() - 1
