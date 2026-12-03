@@ -7,6 +7,9 @@
 
 use std::fmt;
 
+pub mod stack;
+pub use stack::check_stack_depth;
+
 /// A five-character SQLSTATE code.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SqlState(pub [u8; 5]);

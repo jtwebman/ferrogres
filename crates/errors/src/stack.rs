@@ -1,0 +1,102 @@
+//! `check_stack_depth` (utils/misc/stack_depth.c): error out of deep
+//! recursion before the thread's stack overflows (which aborts the whole
+//! server, not just the session).
+//!
+//! The base and limit are per thread, like the stack itself: a session
+//! thread calls [`set_stack_base`] when it starts and
+//! [`set_max_stack_depth`] when `max_stack_depth` may have changed. On a
+//! thread that never set a base the check does nothing.
+
+use crate::{Arg, PgError, Result, Severity, sqlstate};
+use std::cell::Cell;
+
+/// Our frames are bigger than C's: `max_stack_depth` kB allow this many
+/// times as much Rust stack (about stock's recursion depth in a release
+/// build; debug builds' frames are ~20 times bigger still, so they get
+/// all of the thread's stack).
+const FRAME_FACTOR: usize = if cfg!(debug_assertions) { 1000 } else { 10 };
+/// Stack left unchecked between two checks (the deepest frames between
+/// recursion points, and the error path itself).
+const MARGIN: usize = 4 << 20;
+
+thread_local! {
+    /// (stack base address, thread stack size, max_stack_depth in kB)
+    static STACK: Cell<(usize, usize, i32)> = const { Cell::new((0, 0, 2048)) };
+}
+
+fn here() -> usize {
+    let x = 0u8;
+    std::hint::black_box(&x) as *const u8 as usize
+}
+
+/// `set_stack_base`: the calling frame is the base of a thread whose stack
+/// is `size` bytes.
+pub fn set_stack_base(size: usize) {
+    STACK.with(|s| {
+        let (_, _, kb) = s.get();
+        s.set((here(), size, kb));
+    });
+}
+
+/// `assign_max_stack_depth`.
+pub fn set_max_stack_depth(kb: i32) {
+    STACK.with(|s| {
+        let (base, size, _) = s.get();
+        s.set((base, size, kb));
+    });
+}
+
+/// `stack_is_too_deep`.
+pub fn stack_is_too_deep() -> bool {
+    let (base, size, kb) = STACK.with(Cell::get);
+    if base == 0 {
+        return false;
+    }
+    let limit = (kb.max(100) as usize * 1024 * FRAME_FACTOR).min(size.saturating_sub(MARGIN));
+    base.abs_diff(here()) > limit
+}
+
+/// `check_stack_depth`.
+pub fn check_stack_depth() -> Result<()> {
+    if !stack_is_too_deep() {
+        return Ok(());
+    }
+    let kb = STACK.with(Cell::get).2;
+    Err(PgError::new(
+        Severity::Error,
+        sqlstate::STATEMENT_TOO_COMPLEX,
+        "stack depth limit exceeded",
+        vec![],
+    )
+    .hint(
+        "Increase the configuration parameter \"max_stack_depth\" (currently %dkB), after ensuring the platform's stack depth limit is adequate.",
+        vec![Arg::from(kb)],
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deep(n: u64) -> Result<u64> {
+        check_stack_depth()?;
+        let pad = std::hint::black_box([n; 64]);
+        Ok(deep(n + 1)? + pad[0])
+    }
+
+    #[test]
+    fn deep_recursion_errors() {
+        let size = 16 << 20;
+        let r = std::thread::Builder::new()
+            .stack_size(size)
+            .spawn(move || {
+                set_stack_base(size);
+                set_max_stack_depth(100);
+                deep(0)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(r.unwrap_err().code, sqlstate::STATEMENT_TOO_COMPLEX);
+    }
+}

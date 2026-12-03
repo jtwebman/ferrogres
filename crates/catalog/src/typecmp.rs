@@ -350,6 +350,8 @@ impl CatalogSnapshot {
     /// btree operator class of `typid` (`TYPECACHE_CMP_PROC`), taking and
     /// returning like `BTORDER_PROC` (see [`Support::compare`]).
     pub fn type_cmp(&self, typid: Oid) -> Result<Support> {
+        // recurses through composite, array and range column types
+        errors::check_stack_depth()?;
         let t = self.base_type(typid);
         if let Some(o) = array::elem_ops(t) {
             return Ok(Support::from(o.cmp));

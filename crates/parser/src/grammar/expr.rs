@@ -319,6 +319,8 @@ impl Parser<'_, '_> {
 
     /// Prefix operators, else c_expr.
     fn prefix_expr(&mut self, b: bool) -> Result<Node> {
+        // stock's bison stack is bounded (YYMAXDEPTH); our descent recurses
+        errors::check_stack_depth()?;
         match self.tok()? {
             T::Ch('+') => {
                 let loc = self.skip()?;

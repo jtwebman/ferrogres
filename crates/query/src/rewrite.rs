@@ -1276,9 +1276,17 @@ fn rewrite_target_view(
     };
     q.rtable.push(vq.rtable[b - 1].clone());
     let new = q.rtable.len();
-    let RteKind::Relation { relid: base, .. } = q.rtable[new - 1].kind else {
+    let RteKind::Relation {
+        relid: base, inh, ..
+    } = &mut q.rtable[new - 1].kind
+    else {
         unreachable!()
     };
+    // rewriteHandler.c rewriteTargetView: INSERTs never inherit.
+    if q.command_type == CmdType::Insert {
+        *inh = false;
+    }
+    let base = *base;
     // The view's columns over the new entry.
     let to_new = |e: &Expr| {
         let mut e = e.clone();

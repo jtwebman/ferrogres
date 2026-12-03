@@ -2600,6 +2600,13 @@ impl Planner<'_, '_> {
                     })
                     .collect::<Vec<_>>();
                 cands.push((self.hashed_distinct(plan.clone(), group, procs), Vec::new()));
+            } else if !can_sort {
+                // planner.c create_distinct_paths
+                return Err(error!(sqlstate::FEATURE_NOT_SUPPORTED, "could not implement DISTINCT")
+                    .detail(
+                        "Some of the datatypes only support hashing, while others only support sorting.",
+                        vec![],
+                    ));
             }
             if can_sort {
                 // DISTINCT ON sorts by the ORDER BY if that is longer.

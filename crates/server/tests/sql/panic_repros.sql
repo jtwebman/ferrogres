@@ -292,3 +292,42 @@ select * from array_to_set(array['one', 'two']) as t(f1 point,f2 text);
 create function rec_row() returns setof record as $$ select row(1, 'a'::text) $$ language sql;
 select * from rec_row() as t(a int, b text);
 select * from rec_row() as t(a int, b int);
+
+-- P1-131: INSERT through a view over a partitioned or inheritance parent
+-- (updatable_views: INSERTs never inherit, rewriteTargetView)
+create table uv_pt (a int, b int) partition by range (a);
+create table uv_pt1 partition of uv_pt for values from (0) to (10);
+create view uv_ptv as select * from uv_pt;
+insert into uv_ptv values (1, 2);
+insert into uv_ptv values (1, 3) returning *;
+select tableoid::regclass, * from uv_pt order by b;
+create view uv_ptv_wco as select * from uv_pt where a = 0 with check option;
+insert into uv_ptv_wco values (1, 2);
+create table uv_inh (a int);
+create table uv_inh1 () inherits (uv_inh);
+create view uv_inhv as select * from uv_inh where a < 10 with check option;
+insert into uv_inhv values (1);
+insert into uv_inhv values (11);
+select tableoid::regclass, * from uv_inh;
+-- polymorphic OUT parameters coerced to the resolved type (create_procedure)
+CREATE PROCEDURE ptest6c(inout a anyelement, inout b anyelement)
+LANGUAGE SQL
+AS $$
+SELECT $1, 1;
+$$;
+CALL ptest6c(1, null);
+CALL ptest6c(1.1, null);
+-- DISTINCT on aclitem, a type with only a hash opclass (hash_func)
+SELECT count(*) FROM (SELECT DISTINCT(relacl[1]) FROM pg_class WHERE relname LIKE 'pg_%') x;
+SELECT hash_aclitem(relacl[1]), hash_aclitem_extended(relacl[1], 0),
+       hash_aclitem_extended(relacl[1], 1), relacl[1] = relacl[1]
+FROM pg_class WHERE relname = 'pg_class';
+-- a stored ROW() of a view whose row type has gained a column since
+-- (alter_table): the new column reads as NULL in the row, not a panic
+create table at_base_table(id int, stuff text);
+insert into at_base_table values (23, 'skidoo');
+create view at_view_1 as select * from at_base_table bt;
+create view at_view_2 as select *, to_json(v1) as j from at_view_1 v1;
+select * from at_view_2;
+create or replace view at_view_1 as select *, 2+2 as more from at_base_table bt;
+select id, stuff, j->>'id' from at_view_2;
