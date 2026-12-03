@@ -179,7 +179,10 @@ fn ls_dir(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
 /// `pg_stat_file(filename [, missing_ok])`.
 fn stat_file(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     use std::os::unix::fs::MetadataExt;
-    let missing_ok = a.get(1).and_then(|d| d.as_ref()).is_some_and(|d| d.as_bool());
+    let missing_ok = a
+        .get(1)
+        .and_then(|d| d.as_ref())
+        .is_some_and(|d| d.as_bool());
     let path = check_filename(cx, &s(&a[0]))?;
     let m = match std::fs::metadata(&path) {
         Ok(m) => m,
@@ -272,14 +275,15 @@ fn tablespace_databases(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
         .collect();
     ids.sort();
     Ok(Box::new(
-        ids.into_iter()
-            .map(|d| Ok(vec![Some(Datum::from_oid(d))])),
+        ids.into_iter().map(|d| Ok(vec![Some(Datum::from_oid(d))])),
     ))
 }
 
 /// `IsXLogFileName`.
 fn is_wal_name(n: &str) -> bool {
-    n.len() == 24 && n.bytes().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c))
+    n.len() == 24
+        && n.bytes()
+            .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c))
 }
 
 pub fn native(prosrc: &str) -> Option<Native> {
@@ -299,7 +303,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_tablespace_databases" => Set(tablespace_databases),
         "pg_stat_file" | "pg_stat_file_1arg" => Set(stat_file),
         "pg_ls_waldir" => Set(|cx, _| ls_files(cx, "pg_wal", false, is_wal_name)),
-        "pg_ls_archive_statusdir" => Set(|cx, _| ls_files(cx, "pg_wal/archive_status", true, |_| true)),
+        "pg_ls_archive_statusdir" => {
+            Set(|cx, _| ls_files(cx, "pg_wal/archive_status", true, |_| true))
+        }
         "pg_ls_summariesdir" => Set(|cx, _| ls_files(cx, "pg_wal/summaries", true, |_| true)),
         "pg_ls_logicalsnapdir" => Set(|cx, _| ls_files(cx, "pg_logical/snapshots", true, |_| true)),
         "pg_ls_logicalmapdir" => Set(|cx, _| ls_files(cx, "pg_logical/mappings", true, |_| true)),

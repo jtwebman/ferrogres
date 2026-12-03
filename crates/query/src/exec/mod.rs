@@ -4,8 +4,6 @@
 pub mod aclfuncs;
 pub mod agg;
 pub mod amutils;
-pub mod walfuncs;
-mod sysfk;
 pub mod arrayfuncs;
 pub mod dbsizefuncs;
 pub mod expr;
@@ -30,12 +28,14 @@ mod sort;
 pub mod sqlfunc;
 pub mod sqljson;
 pub mod statfuncs;
+mod sysfk;
 pub mod sysfuncs;
 mod tablefunc;
 pub(crate) mod tidscan;
 pub mod tsfuncs;
 mod tuplehash;
 pub mod typeio;
+pub mod walfuncs;
 pub mod window;
 pub mod xidfuncs;
 

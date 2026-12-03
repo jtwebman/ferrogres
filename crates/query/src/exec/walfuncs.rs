@@ -32,7 +32,11 @@ fn split_walfile_name(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let fname = String::from_utf8_lossy(name.as_bytes()).into_owned();
     let up = fname.to_ascii_uppercase();
     // IsXLogFileName
-    if up.len() != 24 || !up.bytes().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c)) {
+    if up.len() != 24
+        || !up
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c))
+    {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
             "invalid WAL file name \"%s\"",
@@ -52,15 +56,16 @@ fn split_walfile_name(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     ])
 }
 
-fn walfile_name(cx: &FnCx, a: &[Option<Datum>], offset: bool) -> Result<Option<Vec<Option<Datum>>>> {
+fn walfile_name(
+    cx: &FnCx,
+    a: &[Option<Datum>],
+    offset: bool,
+) -> Result<Option<Vec<Option<Datum>>>> {
     let lsn = a[0].as_ref().unwrap().as_i64() as u64;
     let (seg_size, tli) = seg_geometry(cx)?;
     let name = file_name(tli, lsn / seg_size, seg_size);
     Ok(Some(if offset {
-        vec![
-            text(name),
-            Some(Datum::from_i32((lsn % seg_size) as i32)),
-        ]
+        vec![text(name), Some(Datum::from_i32((lsn % seg_size) as i32))]
     } else {
         vec![text(name)]
     }))
@@ -69,9 +74,9 @@ fn walfile_name(cx: &FnCx, a: &[Option<Datum>], offset: bool) -> Result<Option<V
 pub fn native(prosrc: &str) -> Option<Native> {
     Some(match prosrc {
         "pg_split_walfile_name" => Native::Set(split_walfile_name),
-        "pg_walfile_name" => Native::Scalar(|cx, a| {
-            Ok(walfile_name(cx, a, false)?.and_then(|mut r| r.remove(0)))
-        }),
+        "pg_walfile_name" => {
+            Native::Scalar(|cx, a| Ok(walfile_name(cx, a, false)?.and_then(|mut r| r.remove(0))))
+        }
         "pg_walfile_name_offset" => Native::Set(|cx, a| match walfile_name(cx, a, true)? {
             Some(r) => one(r),
             None => Ok(Box::new(std::iter::empty())),
@@ -96,9 +101,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 text(file_name(c.timeline, c.redo / seg_size, seg_size)),
                 Some(Datum::from_i32(c.timeline as i32)),
                 Some(Datum::from_i32(c.timeline as i32)),
-                Some(Datum::from_bool(
-                    env.guc.guc().bool("full_page_writes"),
-                )),
+                Some(Datum::from_bool(env.guc.guc().bool("full_page_writes"))),
                 Some(Datum::from_bool(false)),
                 text(format!("{}:{}", c.next_xid >> 32, c.next_xid as u32)),
                 Some(Datum::from_oid(c.next_oid)),
@@ -148,9 +151,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
 
 /// A file's modification time as a timestamptz (microseconds since 2000).
 pub(super) fn to_timestamptz(t: std::time::SystemTime) -> i64 {
-    let d = t
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     (d.as_secs() as i64 - 946_684_800) * 1_000_000 + d.subsec_micros() as i64
 }
 

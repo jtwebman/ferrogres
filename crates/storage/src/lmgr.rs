@@ -526,9 +526,7 @@ impl SessionLocks {
     }
 
     pub fn held(&self) -> Vec<(RelTag, i32)> {
-        (self.held.borrow().iter())
-            .map(|h| (h.0, h.1))
-            .collect()
+        (self.held.borrow().iter()).map(|h| (h.0, h.1)).collect()
     }
 }
 
