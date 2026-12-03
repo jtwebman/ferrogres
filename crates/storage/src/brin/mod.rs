@@ -78,6 +78,9 @@ pub struct Values {
     pub allnulls: bool,
     /// The opclass's stored values (`oi_nstored` of them unless allnulls).
     pub values: Vec<Datum>,
+    /// `bv_mem_value`: minmax-multi's unserialized range buffer; written
+    /// into `values` by the opclass before the tuple is formed.
+    pub mem: Option<types::brin::Ranges>,
 }
 
 /// `BrinMemTuple`.
@@ -101,6 +104,7 @@ impl MemTuple {
                     hasnulls: false,
                     allnulls: true,
                     values: Vec::new(),
+                    mem: None,
                 };
                 natts
             ],
@@ -906,6 +910,7 @@ mod tests {
             hasnulls: true,
             allnulls: false,
             values: vec![Datum::from_i32(1), Datum::from_i32(9)],
+            mem: None,
         };
         let t = form_tuple(&stored, 7, &mt, b'p').unwrap();
         // 5-byte header + 1 bitmap byte, MAXALIGNed; two int4s
