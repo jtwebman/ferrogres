@@ -2640,8 +2640,12 @@ impl Builder<'_> {
                     let (o, i) = (shape_rels(so), shape_rels(si));
                     let ids: Vec<usize> = cond_ids.iter().map(|c| c.0).collect();
                     let derived = self.joined(&ids, &o, &i, true);
-                    if derived.len() == conds.len() {
-                        conds = derived;
+                    // (only the class-made ones: the others keep the
+                    // orientation the path chose)
+                    for (k, d) in derived.into_iter().enumerate() {
+                        if self.ec.of.contains_key(&ids[k]) {
+                            conds[k] = d;
+                        }
                     }
                     joinqual = self.joined(joinqual_ids, &o, &i, false);
                     qual = self.joined(qual_ids, &o, &i, false);

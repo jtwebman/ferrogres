@@ -854,6 +854,13 @@ pub(crate) fn define_index_with(
         }
         columns.push(col);
     }
+    // DefineIndex: nor in expressions or the predicate
+    if (exprs.iter().chain(&pred)).any(|e| e.vars().iter().any(|v| v.varattno < 0)) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "index creation on system columns is not supported"
+        ));
+    }
     if stmt.primary {
         // index_check_primary_key
         if alter && cat.indexes_of(relid).any(|i| i.indisprimary) {

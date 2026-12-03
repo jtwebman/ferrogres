@@ -4199,6 +4199,17 @@ fn psql_file(file: &str, needle: &str) {
     assert!(a == b, "{file}: {}", first_diff(&a, &b));
 }
 
+/// `sql/panic_repros.sql` (P1-126: statements that panicked or lost a
+/// Var in the executor) through `difftest`, both protocols.
+#[test]
+fn panic_repros() {
+    difftest_file(
+        "panic_repros.sql",
+        include_str!("sql/panic_repros.sql"),
+        150,
+    );
+}
+
 /// `sql/publication.sql` (P1-112: upstream's publication.sql without the
 /// psql commands) through `difftest`, both protocols.
 #[test]

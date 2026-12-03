@@ -93,15 +93,24 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let (x, e) = decode(cx, a[0].as_ref().unwrap())?;
             // In FROM a composite element is expanded into its columns.
             let cat = cx.io.cat;
-            let split = !cx.scalar && cat.typ(e.typ).is_some_and(|t| t.typtype == b'c');
-            let width = cat.columns(cat.typ(e.typ).map_or(0, |t| t.typrelid)).len();
+            let split = !cx.scalar
+                && (e.typ == catalog::pseudo::RECORD
+                    || cat.typ(e.typ).is_some_and(|t| t.typtype == b'c'));
+            // execSRF.c checks each row against the column definition list
+            let expected: Option<Vec<Oid>> = if !cx.coldefs.is_empty() {
+                Some(cx.coldefs.iter().map(|c| c.1).collect())
+            } else if e.typ == catalog::pseudo::RECORD {
+                None
+            } else {
+                let relid = cat.typ(e.typ).map_or(0, |t| t.typrelid);
+                Some(cat.columns(relid).iter().map(|a| a.atttypid).collect())
+            };
             let rows = x
                 .items
                 .into_iter()
-                .map(|v| match (split, v) {
-                    (true, Some(d)) => Ok(record::deform(cat, &d)?.vals),
-                    (true, None) => Ok(vec![None; width]),
-                    (false, v) => Ok(vec![v]),
+                .map(|v| match split {
+                    true => record::split_result(cx.io, v, expected.as_deref()),
+                    false => Ok(vec![v]),
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(Box::new(rows.into_iter().map(Ok)))

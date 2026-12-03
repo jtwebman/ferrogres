@@ -2450,7 +2450,7 @@ pub(crate) fn run_call(
     ecx.read_only = ctx.read_only;
     ecx.ext_params = params.to_vec();
     let row = if f.funcresulttype == RECORD {
-        call.rows(&[], &ecx)?.into_iter().next()
+        call.rows(&[], &ecx)?.0.into_iter().next()
     } else {
         call.eval(&[], &ecx, None)?;
         None

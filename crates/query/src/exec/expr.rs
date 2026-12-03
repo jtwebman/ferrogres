@@ -289,7 +289,42 @@ impl SetCall {
                 };
                 f(&cx, &vals)?
             }
-            SetImpl::Sql(s) => Box::new(s.rows(row, cx)?.into_iter().map(Ok)),
+            SetImpl::Sql(s) => {
+                let (rows, tuple) = s.rows(row, cx)?;
+                let rettype = io.cat.base_type(self.rettype);
+                let rowtype = rettype == catalog::pseudo::RECORD
+                    || io.cat.typ(rettype).is_some_and(|t| t.typrelid != 0);
+                if tuple && self.scalar && self.form.is_none() && rowtype {
+                    // a row of unknown columns as one value
+                    return Err(crate::analyze::not_supported(
+                        "SQL functions returning rows outside FROM",
+                    ));
+                } else if tuple || !rowtype {
+                    Box::new(rows.into_iter().map(Ok))
+                } else if self.scalar {
+                    // already one composite value per row
+                    return Ok(Box::new(rows.into_iter().map(Ok)));
+                } else {
+                    // ExecMakeTableFunctionResult: a composite result in FROM
+                    // is its columns
+                    let expected: Option<Vec<Oid>> = if !self.coldefs.is_empty() {
+                        Some(self.coldefs.iter().map(|c| c.1).collect())
+                    } else {
+                        io.cat
+                            .proc(s.funcid)
+                            .and_then(|p| super::sqlfunc::result_columns(io.cat, p, rettype))
+                            .map(|c| c.iter().map(|c| c.map_or(0, |c| c.0)).collect())
+                    };
+                    let rows = rows
+                        .into_iter()
+                        .map(|r| {
+                            let v = r.into_iter().next().flatten();
+                            super::record::split_result(io, v, expected.as_deref())
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Box::new(rows.into_iter().map(Ok))
+                }
+            }
         };
         Ok(match &self.form {
             None => rows,
@@ -639,9 +674,15 @@ pub fn function_defaults(
 // ponytail: no recheck_cast_function_args, so a default of a polymorphic
 // parameter keeps its stored type.
 pub fn expand_function_arguments(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<Vec<Expr>> {
-    let pronargs = cat.proc(f.funcid).map_or(0, |p| p.pronargs as usize);
-    let mut slots: Vec<Option<Expr>> = vec![None; pronargs.max(f.args.len())];
-    for (i, a) in f.args.iter().enumerate() {
+    expand_args(cat, f.funcid, &f.args)
+}
+
+/// [`expand_function_arguments`] of a call of `funcid` with `args` (also
+/// window functions).
+pub fn expand_args(cat: &CatalogSnapshot, funcid: Oid, args: &[Expr]) -> Result<Vec<Expr>> {
+    let pronargs = cat.proc(funcid).map_or(0, |p| p.pronargs as usize);
+    let mut slots: Vec<Option<Expr>> = vec![None; pronargs.max(args.len())];
+    for (i, a) in args.iter().enumerate() {
         let (at, e) = match a {
             Expr::NamedArg(n) => (n.argnumber as usize, &n.arg),
             e => (i, e),
@@ -657,7 +698,7 @@ pub fn expand_function_arguments(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<
         }
     }
     let missing: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_none()).collect();
-    let mut defaults = function_defaults(cat, f.funcid, missing)?.into_iter();
+    let mut defaults = function_defaults(cat, funcid, missing)?.into_iter();
     Ok(slots
         .into_iter()
         .map(|s| s.or_else(|| defaults.next()).expect("one default per hole"))
