@@ -399,14 +399,18 @@ pub(crate) fn alter_index_attach(
     let cat = cx.cat;
     let pidx = named_rel(cx, cat, &stmt.relation)?;
     let prel = cat.rel(pidx).unwrap();
-    if prel.relkind != b'I' {
+    // RangeVarCallbackForAlterRelation, then transformPartitionCmd
+    if !matches!(prel.relkind, b'i' | b'I') {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
-            "ALTER action %s cannot be performed on relation \"%s\"",
-            "ATTACH PARTITION",
-            &prel.relname
-        )
-        .detail(crate::tablecmds::relkind_detail(prel.relkind), vec![]));
+            "\"%s\" is not an index", &prel.relname
+        ));
+    }
+    if prel.relkind == b'i' {
+        return Err(error!(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "index \"%s\" is not partitioned", &prel.relname
+        ));
     }
     let mut snap = CatalogSnapshot::new(cat.db, cat.rows.clone());
     let x = ctx.xact;

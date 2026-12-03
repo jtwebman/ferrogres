@@ -734,6 +734,20 @@ fn alter_table_rec(
             cmd.subtype,
             T::AttachPartition | T::DetachPartition | T::DetachPartitionFinalize
         );
+        // transformPartitionCmd: the parent has to be partitioned (this runs
+        // before ATSimplePermissions).
+        if matches!(cmd.subtype, T::AttachPartition | T::DetachPartition) {
+            let bound = matches!(&cmd.def, Some(Node::PartitionCmd(pc)) if pc.bound.is_some());
+            let c = sqlstate::INVALID_OBJECT_DEFINITION;
+            match rel.relkind {
+                b'I' if bound => {
+                    return Err(error!(c, "\"%s\" is not a partitioned table", &rel.relname));
+                }
+                b'r' => return Err(error!(c, "table \"%s\" is not partitioned", &rel.relname)),
+                b'i' => return Err(error!(c, "index \"%s\" is not partitioned", &rel.relname)),
+                _ => {}
+            }
+        }
         // ATSimplePermissions: what partitioned tables take.
         let partitioned_ok = rel.relkind == b'p'
             && (part_cmd
@@ -764,10 +778,7 @@ fn alter_table_rec(
                         | T::EnableReplicaRule
                         | T::DisableRule
                 )
-                || (cmd.subtype == T::AddConstraint
-                    && matches!(&cmd.def, Some(Node::Constraint(c))
-                        if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary | ConstrType::NotNull | ConstrType::Foreign)
-                            && c.indexname.is_none())));
+                || matches!(cmd.subtype, T::AddConstraint | T::AddIdentity | T::SetIdentity | T::DropIdentity));
         let kinds = altertable::relkinds(cmd.subtype);
         // ATSimplePermissions: what views take.
         let view_ok = rel.relkind == b'v' && matches!(cmd.subtype, T::ColumnDefault);
@@ -811,7 +822,8 @@ fn alter_table_rec(
             cmd.subtype,
             T::GenericOptions | T::AlterColumnGenericOptions
         );
-        if (part_cmd && rel.relkind != b'p')
+        if (part_cmd && rel.relkind != b'p'
+            && !(cmd.subtype == T::AttachPartition && rel.relkind == b'I'))
             || (foreign_only && rel.relkind != b'f')
             || match kinds {
                 Some(k) => !k.contains(&rel.relkind),

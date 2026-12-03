@@ -369,16 +369,80 @@ pub(crate) fn func_signature(cx: &Cx, name: &[String], argtypes: &[Oid]) -> Stri
     format!("{}({})", name.join("."), args.join(", "))
 }
 
-/// `LookupTypeName` for a parameter: the type and whether it's a shell.
-fn lookup_type(cx: &Cx, t: &TypeName) -> Result<Option<(Oid, bool)>> {
-    if t.pct_type {
-        return Err(crate::analyze::not_supported("%TYPE"));
+/// `LookupTypeName`: the type (None if missing); `%TYPE` is the type of
+/// an existing column, with the nuisance NOTICE.
+fn lookup_type_oid(cx: &Cx, t: &TypeName, notices: &mut Vec<PgError>) -> Result<Option<Oid>> {
+    if !t.pct_type {
+        let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
+        return cx
+            .cat
+            .lookup_type_name(cx.sp, &names, !t.array_bounds.is_empty(), false)
+            .map_err(|e| cx.pos(e, t.location));
     }
-    let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
-    let typ = cx
+    let n = &t.names;
+    let (cat_name, schema, rel, field) = match n.len() {
+        2 => (None, None, &n[0], &n[1]),
+        3 => (None, Some(&n[0]), &n[1], &n[2]),
+        4 => (Some(&n[0]), Some(&n[1]), &n[2], &n[3]),
+        1 => {
+            return Err(cx.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "improper %%TYPE reference (too few dotted names): %s",
+                    n.join(".")
+                ),
+                t.location,
+            ))
+        }
+        _ => {
+            return Err(cx.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "improper %%TYPE reference (too many dotted names): %s",
+                    n.join(".")
+                ),
+                t.location,
+            ))
+        }
+    };
+    let relid = cx
         .cat
-        .lookup_type_name(cx.sp, &names, !t.array_bounds.is_empty(), false)
-        .map_err(|e| cx.pos(e, t.location))?;
+        .range_var_get_relid(
+            cx.sp,
+            cat_name.map(String::as_str),
+            schema.map(String::as_str),
+            rel,
+            false,
+        )
+        .map_err(|e| cx.pos(e, t.location))?
+        .unwrap();
+    let Some(att) = cx
+        .cat
+        .attribute_by_name(relid, field)
+        .filter(|a| !a.attisdropped)
+    else {
+        return Err(cx.pos(
+            error!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column \"%s\" of relation \"%s\" does not exist", field, rel
+            ),
+            t.location,
+        ));
+    };
+    let typ = att.atttypid;
+    notices.push(report!(
+        Notice,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "type reference %s converted to %s",
+        type_name_to_string(t),
+        cx.format_type(typ)
+    ));
+    Ok(Some(typ))
+}
+
+/// `LookupTypeName` for a parameter: the type and whether it's a shell.
+fn lookup_type(cx: &Cx, t: &TypeName, notices: &mut Vec<PgError>) -> Result<Option<(Oid, bool)>> {
+    let typ = lookup_type_oid(cx, t, notices)?;
     Ok(typ.map(|o| (o, !cx.cat.typ(o).is_some_and(|t| t.typisdefined))))
 }
 
@@ -665,7 +729,7 @@ fn interpret_parameters(
             fp.mode
         };
         let t = &fp.arg_type;
-        let toid = match lookup_type(cx, t)? {
+        let toid = match lookup_type(cx, t, notices)? {
             Some((o, shell)) => {
                 if shell {
                     if lang == SQL_LANGUAGE_ID {
@@ -1183,10 +1247,7 @@ fn create_function(
         )
     } else if let Some(rt) = &s.return_type {
         // compute_return_type
-        let names: Vec<&str> = rt.names.iter().map(String::as_str).collect();
-        let t = cat
-            .lookup_type_name(cx.sp, &names, !rt.array_bounds.is_empty(), false)
-            .map_err(|e| cx.pos(e, rt.location))?;
+        let t = lookup_type_oid(cx, rt, notices)?;
         let t = match t {
             Some(t) => {
                 if !cat.typ(t).is_some_and(|t| t.typisdefined) {
