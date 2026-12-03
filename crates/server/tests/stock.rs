@@ -79,9 +79,43 @@ impl Drop for Server {
     }
 }
 
+/// A killed test run (timeout, Ctrl-C) skips `Drop`, leaving its pg_ctl-started
+/// stock servers and `/tmp/fgst-<pid>-*` dirs behind: stop and remove those
+/// whose test process is gone.
+fn sweep_orphans(bin: &Path) {
+    let Ok(entries) = std::fs::read_dir("/tmp") else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix("fgst-").and_then(|r| r.split('-').next()) else {
+            continue;
+        };
+        let alive = Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if alive {
+            continue;
+        }
+        let data = e.path().join("data");
+        if data.join("postmaster.pid").exists() {
+            let _ = Command::new(bin.join("pg_ctl"))
+                .arg("-D")
+                .arg(&data)
+                .args(["-m", "immediate", "-w", "stop"])
+                .output();
+        }
+        let _ = std::fs::remove_dir_all(e.path());
+    }
+}
+
 impl Server {
     /// `tag`: from [`next_tag`], shared only by a stock/ours pair.
     fn start(bin: &Path, stock: bool, tag: usize) -> Server {
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        SWEEP.call_once(|| sweep_orphans(bin));
         // Short: Unix socket paths are limited to ~104 bytes.
         let dir = PathBuf::from(format!(
             "/tmp/fgst-{}-{tag}{}",
