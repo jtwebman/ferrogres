@@ -2669,7 +2669,7 @@ fn copy_to(
         prog.set(2, count as i64);
         Ok(())
     };
-    let (_, late) = crate::execute_with(&prep, ctx, &mut |r, mine| {
+    let (_, late) = crate::execute_copy(&prep, ctx, &mut |r, mine| {
         let mut raised = std::mem::take(&mut *ctx.session.notices.borrow_mut());
         raised.splice(0..0, mine);
         if no_cols {
