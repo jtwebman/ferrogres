@@ -157,9 +157,10 @@ impl Ecs {
             return Err(c);
         }
         let (r1, r2) = (level0(&i1), level0(&i2));
-        // (make_restrictinfo's can_join: sides of overlapping relations,
-        // like `t1.x = s.y + t1.x`, aren't mergejoinable)
-        if r1.is_empty() && r2.is_empty() || !r1.is_disjoint(&r2) {
+        // ponytail: a member spanning two relations another member reads
+        // (`t1.x = s.y + t1.x`) would need generate_join_implied_equalities'
+        // new_members; such a clause stays a plain join clause
+        if r1.is_empty() && r2.is_empty() || !r1.is_disjoint(&r2) && r1.union(&r2).count() > 1 {
             return Err(c);
         }
         let Some(op) = cat.oper(o.opno) else {
