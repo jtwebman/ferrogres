@@ -6,6 +6,7 @@ pub mod agg;
 pub mod arrayfuncs;
 pub mod dbsizefuncs;
 pub mod lofuncs;
+pub mod statfuncs;
 pub mod xidfuncs;
 pub mod expr;
 pub mod fdwfuncs;

@@ -540,6 +540,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .or_else(|| super::dbsizefuncs::native(prosrc))
                 .or_else(|| super::lofuncs::native(prosrc))
                 .or_else(|| super::xidfuncs::native(prosrc))
+                .or_else(|| super::statfuncs::native(prosrc))
                 .or_else(|| super::regproc::native(prosrc))
                 .or_else(|| super::tsfuncs::native(prosrc))
                 .or_else(|| super::fdwfuncs::native(prosrc))
