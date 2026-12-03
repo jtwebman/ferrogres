@@ -925,6 +925,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-181 wrong result: DISTINCT ON subquery with a set-returning function flattened
+- status: doing (agent, branch p1-181)
+- deps: —
+- owns: crates/query (plan: pullup / subquery flattening, SRF placement)
+- do: correctness. join regress, "join removal is not possible when the subquery has DISTINCT ON and a set-returning function": returns 3 rows, stock 4. The DISTINCT ON subquery is flattened so the SRF runs before Unique. Match prepjointree.c is_simple_subquery (no pull-up with distinctClause / hasTargetSRFs / ...) and planner.c SRF placement (ProjectSet above Unique); audit pull-up guards for the other is_simple_subquery conditions (LIMIT, GROUP BY, aggregates, window fns, set ops, FOR UPDATE, volatile in target with outer join) since the same hole may exist.
+- done when: that query returns stock's rows; audited guards match upstream; stock test 0 diffs.
+
+### P1-180 self-join elimination
+- status: todo
+- deps: —
+- owns: crates/query (plan: analyzejoins.rs)
+- do: analyzejoins.c remove_useless_self_joins / enable_self_join_elimination (~42 hunks in join's self-join section): EC-derived self-join clauses, rewrite the removed rel's Vars to the kept one, `x = x` → `x IS NOT NULL`, rowmark transfer, outer-join side checks.
+- done when: join's self-join section hunks gone run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-179 sweep: alter_generic permission order, copy2, domain
 - status: doing (agent, branch p1-179)
 - deps: —
@@ -940,7 +954,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from select_into, update, create_function_sql run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-176 join removal and semijoin reduction
-- status: doing (agent, branch p1-176)
+- status: done (left: self-join elimination → P1-180; PHV computed at the removable rel blocks removal (stock sometimes removes); join-removal-section non-removal hunks: GROUP BY key reduction via PK, GROUP BY () → Result, bugs #17773/#17786 over-eager dummy, semijoin kept un-uniquified with all-constant RHS, verbose PHV outputs; LATERAL generate_series over a removed-join subquery prints Function Scan with child (FROM-order path))
 - deps: —
 - owns: crates/query (plan: analyzejoins.rs, joins)
 - do: upstream analyzejoins.c remove_useless_joins / join_is_removable (left joins to a provably unique inner rel whose columns aren't used above; ~20 join hunks, reuse rel_is_distinct_for in analyzejoins.rs), reduce_unique_semijoins, self-join elimination (remove_useless_self_joins, enable_self_join_elimination); EXPLAIN shows the removed rels as stock does.
@@ -1553,6 +1567,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-176: plan/analyzejoins.rs remove_useless_outer_joins (join-tree based, iterates; uniqueness via rel_is_distinct_for/query_is_distinct_for; attr use incl. PHVs, lateral refs, sublinks, rowmarks) + reduce_unique_semijoins. join individual 7719→6992; subselect unchanged (tenk1 indexes aren't unique in stock either). Stock test join_removal.
 - P1-178: EXPLAIN [ANALYZE] SELECT INTO / CTAS EXECUTE (incl. WITH NO DATA never executed); DECLARE CURSOR ... INTO analyzed before the transaction-block check; hash partition keys with user SQL/plpgsql support fns (routing + satisfies_hash_partition, CONTEXT lines). select_into 38→0, update 80→53, create_function_sql 98→86. Stock test explain_ctas_partopclass.
 - P1-175: enum unsafe-value error at analysis with position; range_agg/multirange_agg over user-defined ranges, composite range subtypes compare via record/array cmp; COPY (DML RETURNING) emits each row before AFTER triggers (execute_copy); composite NullTest deparses IS [NOT] DISTINCT FROM NULL. enum, multirangetypes pass individually; copydml 33→13. Stock test near_pass_138.
 - P1-169: plan/analyzejoins.rs innerrel_is_unique (unique indexes, DISTINCT/GROUP BY/agg/set-op subqueries), Inner Unique in EXPLAIN, first-match join costs, memoize rules; mergejoinscansel + initial_cost_mergejoin scaling. join individual 7885→7720; subselect/union/with unchanged (their gaps are join removal, set-op qual pushdown, Merge Append). Stock test planner_costs.
