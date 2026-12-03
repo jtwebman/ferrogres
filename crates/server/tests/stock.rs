@@ -7557,6 +7557,13 @@ fn planner_costs() {
     );
 }
 
+/// `sql/setop_plans.sql` (P1-177: quals pushed into set-operation leaves,
+/// DISTINCT and grouped subqueries); results and plans, both protocols.
+#[test]
+fn setop_plans() {
+    difftest_file("setop_plans.sql", include_str!("sql/setop_plans.sql"), 20);
+}
+
 /// P1-168: anycompatiblerange/multirange resolution, defaults of polymorphic
 /// parameters, cstring literals, `array_larger` over row arrays.
 #[test]
