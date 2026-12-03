@@ -47,10 +47,10 @@ pub enum ExprState {
     Native(Box<NativeCall>),
     /// A record-returning function outside FROM: its (single) row.
     RowCall(Box<SetCall>),
-    Distinct(Builtin, Box<[ExprState; 2]>),
-    NullIf(Builtin, Box<[ExprState; 2]>),
+    Distinct(types::Support, Box<[ExprState; 2]>),
+    NullIf(types::Support, Box<[ExprState; 2]>),
     ScalarArrayOp {
-        f: Builtin,
+        f: types::Support,
         strict: bool,
         use_or: bool,
         scalar: Box<ExprState>,
@@ -110,7 +110,7 @@ pub enum ExprState {
     Row {
         typid: Oid,
         desc: Vec<storage::heap::Attr>,
-        trailer: Vec<u8>,
+        stamp: super::record::Stamp,
         args: Vec<ExprState>,
     },
     /// `(composite).field` (1-based).
@@ -119,7 +119,7 @@ pub enum ExprState {
     /// strategy (1 `<`, 2 `<=`, 4 `>=`, 5 `>`) applied to the first nonzero.
     RowCompare {
         strategy: i16,
-        cmps: Vec<Builtin>,
+        cmps: Vec<types::Support>,
         l: Vec<ExprState>,
         r: Vec<ExprState>,
     },
@@ -159,7 +159,7 @@ pub struct SubPlanState {
 }
 
 /// A hashed ANY key: outer expression, its hash function, subquery column, its hash function.
-type HashKey = (ExprState, Builtin, usize, Builtin);
+type HashKey = (ExprState, types::Support, usize, types::Support);
 
 enum Cached {
     Value(Option<Datum>),
@@ -216,9 +216,8 @@ pub struct SetCall {
 
 /// How a function's result row becomes one composite datum.
 pub struct RowForm {
-    typid: Oid,
     desc: Vec<storage::heap::Attr>,
-    trailer: Vec<u8>,
+    stamp: super::record::Stamp,
 }
 
 impl SetCall {
@@ -253,11 +252,9 @@ impl SetCall {
         } else {
             return Ok(());
         };
-        let trailer = record::trailer(cat, &desc);
         self.form = Some(std::sync::Arc::new(RowForm {
-            typid,
+            stamp: record::stamp(cat, typid, &desc)?,
             desc,
-            trailer,
         }));
         Ok(())
     }
@@ -342,12 +339,7 @@ impl SetCall {
                             vec![errors::Arg::from(r.len() as i32), errors::Arg::from(rf.desc.len() as i32)],
                         ));
                     }
-                    Ok(vec![Some(super::record::form(
-                        rf.typid,
-                        &rf.desc,
-                        &rf.trailer,
-                        &r,
-                    )?)])
+                    Ok(vec![Some(super::record::form(&rf.stamp, &rf.desc, &r)?)])
                 }))
             }
         })
@@ -415,43 +407,6 @@ fn local_builtin(prosrc: &str) -> Option<Builtin> {
                 .map(Datum::from_i64)
                 .ok_or_else(|| error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))
         }),
-        // rowtypes.c (built-in column types only, see record::compare)
-        "record_eq" => Some(|a| {
-            Ok(Datum::from_bool(
-                super::record::compare(&a[0], &a[1], true)? == 0,
-            ))
-        }),
-        "record_ne" => Some(|a| {
-            Ok(Datum::from_bool(
-                super::record::compare(&a[0], &a[1], true)? != 0,
-            ))
-        }),
-        "record_lt" => Some(|a| {
-            Ok(Datum::from_bool(
-                super::record::compare(&a[0], &a[1], false)? < 0,
-            ))
-        }),
-        "record_gt" => Some(|a| {
-            Ok(Datum::from_bool(
-                super::record::compare(&a[0], &a[1], false)? > 0,
-            ))
-        }),
-        "record_le" => Some(|a| {
-            Ok(Datum::from_bool(
-                super::record::compare(&a[0], &a[1], false)? <= 0,
-            ))
-        }),
-        "record_ge" => Some(|a| {
-            Ok(Datum::from_bool(
-                super::record::compare(&a[0], &a[1], false)? >= 0,
-            ))
-        }),
-        "hash_record" => Some(|a| Ok(Datum::from_i32(super::record::hash_record(&a[0])? as i32))),
-        "btrecordcmp" => Some(|a| {
-            Ok(Datum::from_i32(super::record::compare(
-                &a[0], &a[1], false,
-            )?))
-        }),
         // mbutils.c; ponytail: only UTF8 (6) is multibyte here.
         "pg_encoding_max_length_sql" => {
             Some(|a| Ok(Datum::from_i32(if a[0].as_i32() == 6 { 4 } else { 1 })))
@@ -518,8 +473,7 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
             return Ok((Impl::Native(n), p.proisstrict));
         }
     }
-    let f = match (super::record::array_override(&p.prosrc).map(Impl::Builtin))
-        .or_else(|| types::builtin_full(&p.prosrc).map(Impl::Full))
+    let f = match (types::builtin_full(&p.prosrc).map(Impl::Full))
         .or_else(|| cat.builtin(funcid).map(Impl::Builtin))
         .or_else(|| local_builtin(&p.prosrc).map(Impl::Builtin))
         .or_else(|| types::builtin_cx(&p.prosrc).map(Impl::Cx))
@@ -546,7 +500,20 @@ pub fn sort_function(cat: &CatalogSnapshot, funcid: Oid) -> Result<types::Suppor
     if let Some(s) = cat.cmp_support_any(funcid)? {
         return Ok(s);
     }
-    Ok(types::Support::from(function(cat, funcid)?.0))
+    Ok(function_support(cat, funcid)?.0)
+}
+
+/// [`function`], with the comparison and hash functions of records (and
+/// arrays of them) resolved against the catalog's record directory.
+pub fn function_support(cat: &CatalogSnapshot, funcid: Oid) -> Result<(types::Support, bool)> {
+    if let Some(p) = cat.proc(funcid)
+        && p.prolang == catalog::INTERNAL_LANGUAGE_ID
+        && let Some(s) = super::record::record_support(cat, &p.prosrc)
+    {
+        return Ok((s, p.proisstrict));
+    }
+    let (f, strict) = function(cat, funcid)?;
+    Ok((types::Support::from(f), strict))
 }
 
 /// A strict [`types::Builtin`] function `funcid` (operators, sort and
@@ -936,15 +903,18 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     _ => {}
                 }
             }
-            let (func, strict) = function(cat, o.opfuncid)?;
             let args = all(&o.args)?;
             match o.kind {
-                OpKind::Op => ExprState::Func {
-                    f: func,
-                    strict,
-                    args,
-                },
+                OpKind::Op => {
+                    let (func, strict) = function(cat, o.opfuncid)?;
+                    ExprState::Func {
+                        f: func,
+                        strict,
+                        args,
+                    }
+                }
                 OpKind::Distinct | OpKind::NullIf => {
+                    let func = function_support(cat, o.opfuncid)?.0;
                     let [a, b]: [ExprState; 2] = args.try_into().ok().unwrap();
                     if o.kind == OpKind::Distinct {
                         ExprState::Distinct(func, Box::new([a, b]))
@@ -955,7 +925,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             }
         }
         Expr::ScalarArrayOp(o) => {
-            let (func, strict) = function(cat, o.opfuncid)?;
+            let (func, strict) = function_support(cat, o.opfuncid)?;
             let et = cat.element_type(cat.base_type(o.args[1].typ()));
             ExprState::ScalarArrayOp {
                 f: func,
@@ -1153,17 +1123,20 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             ExprState::RowNullTest(Box::new(c(&n.arg)?), n.nulltesttype == NullTestType::IsNull)
         }
         Expr::Row(r) => {
-            let desc = if r.row_typeid == catalog::pseudo::RECORD {
-                r.args
-                    .iter()
-                    .map(|a| super::record::attr_of_type(cat, a.typ()))
+            let desc: Vec<_> = if r.row_typeid == catalog::pseudo::RECORD {
+                // ExecTypeFromExprList + ExecTypeSetColNames
+                (r.args.iter().enumerate())
+                    .map(|(i, a)| storage::heap::Attr {
+                        name: r.colnames.get(i).cloned().unwrap_or_default(),
+                        ..super::record::attr_of_type(cat, a.typ())
+                    })
                     .collect()
             } else {
                 super::record::named_desc(cat, r.row_typeid)?
             };
             ExprState::Row {
                 typid: r.row_typeid,
-                trailer: super::record::trailer_named(cat, &desc, &r.colnames),
+                stamp: super::record::stamp(cat, r.row_typeid, &desc)?,
                 desc,
                 args: all(&r.args)?,
             }
@@ -1188,7 +1161,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                         *fam
                     )
                 })?;
-                cmps.push(function(cat, p.amproc)?.0);
+                cmps.push(function_support(cat, p.amproc)?.0);
             }
             ExprState::RowCompare {
                 strategy: r.rctype,
@@ -1265,7 +1238,12 @@ fn hashed_keys(
         let Some(col) = sp.param_ids.iter().position(|&i| i == p.paramid) else {
             return Ok(None);
         };
-        keys.push((c(l)?, function(cat, lf)?.0, col, function(cat, rf)?.0));
+        keys.push((
+            c(l)?,
+            function_support(cat, lf)?.0,
+            col,
+            function_support(cat, rf)?.0,
+        ));
     }
     Ok(Some(keys))
 }
@@ -1359,13 +1337,13 @@ impl ExprState {
             ExprState::Distinct(f, ab) => match (ev(&ab[0])?, ev(&ab[1])?) {
                 (None, None) => Some(Datum::from_bool(false)),
                 (None, _) | (_, None) => Some(Datum::from_bool(true)),
-                (Some(a), Some(b)) => Some(Datum::from_bool(!f(&[a, b])?.as_bool())),
+                (Some(a), Some(b)) => Some(Datum::from_bool(!f.call(&[a, b])?.as_bool())),
             },
             ExprState::NullIf(f, ab) => {
                 let a = ev(&ab[0])?;
                 let b = ev(&ab[1])?;
                 match (&a, b) {
-                    (Some(x), Some(y)) if f(&[x.clone(), y.clone()])?.as_bool() => None,
+                    (Some(x), Some(y)) if f.call(&[x.clone(), y.clone()])?.as_bool() => None,
                     _ => a,
                 }
             }
@@ -1395,7 +1373,7 @@ impl ExprState {
                         have_null = true;
                         continue;
                     };
-                    let r = f(&[sv.clone(), x])?.as_bool();
+                    let r = f.call(&[sv.clone(), x])?.as_bool();
                     if r == *use_or {
                         return Ok(Some(Datum::from_bool(r)));
                     }
@@ -1561,13 +1539,10 @@ impl ExprState {
                 Some(d) => super::record::all_fields(io.cat, &d, *is_null)?,
             })),
             ExprState::Row {
-                typid,
-                desc,
-                trailer,
-                args,
+                desc, stamp, args, ..
             } => {
                 let vals = args.iter().map(ev).collect::<Result<Vec<_>>>()?;
-                Some(super::record::form(*typid, desc, trailer, &vals)?)
+                Some(super::record::form(stamp, desc, &vals)?)
             }
             ExprState::Field(a, n) => match ev(a)? {
                 None => None,
@@ -1595,7 +1570,7 @@ impl ExprState {
                     let (Some(a), Some(b)) = (ev(a)?, ev(b)?) else {
                         return Ok(None);
                     };
-                    cmp = f(&[a, b])?.as_i32();
+                    cmp = f.call(&[a, b])?.as_i32();
                     if cmp != 0 {
                         break;
                     }
@@ -1886,9 +1861,9 @@ impl SubPlanState {
                     let mut h = Some(0u32);
                     for (_, _, col, f) in keys {
                         h = match (h, &r[*col]) {
-                            (Some(h), Some(v)) => {
-                                Some(h.rotate_left(1) ^ f(std::slice::from_ref(v))?.as_i32() as u32)
-                            }
+                            (Some(h), Some(v)) => Some(
+                                h.rotate_left(1) ^ f.call(std::slice::from_ref(v))?.as_i32() as u32,
+                            ),
                             _ => None,
                         };
                     }
@@ -1930,9 +1905,9 @@ impl SubPlanState {
                 let mut h = Some(0u32);
                 for (l, f, _, _) in keys {
                     h = match (h, l.eval(row, cx, None)?) {
-                        (Some(h), Some(v)) => {
-                            Some(h.rotate_left(1) ^ f(std::slice::from_ref(&v))?.as_i32() as u32)
-                        }
+                        (Some(h), Some(v)) => Some(
+                            h.rotate_left(1) ^ f.call(std::slice::from_ref(&v))?.as_i32() as u32,
+                        ),
                         _ => None,
                     };
                 }

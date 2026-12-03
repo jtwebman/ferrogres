@@ -20,7 +20,7 @@ use errors::{Result, error, sqlstate};
 use parser::ast::JoinType;
 use std::collections::HashMap;
 use storage::Oid;
-use types::Builtin;
+use types::Support;
 
 const HASH_AM_OID: Oid = 405;
 /// `HTEqualStrategyNumber`, `HASHSTANDARD_PROC`.
@@ -52,8 +52,8 @@ pub struct HashJoin {
     /// Where the Hash node's statistics go.
     hash_key: usize,
     /// Per hash clause: the outer key, the inner key, their hash functions.
-    outer_keys: Vec<(ExprState, Builtin)>,
-    inner_keys: Vec<(ExprState, Builtin)>,
+    outer_keys: Vec<(ExprState, Support)>,
+    inner_keys: Vec<(ExprState, Support)>,
     hashclauses: Vec<ExprState>,
     joinqual: Vec<ExprState>,
     qual: Vec<ExprState>,
@@ -74,7 +74,7 @@ pub struct HashJoin {
 /// `ExecHashGetHashValue`: the combined hash of `keys` over `row`, `None`
 /// if one is NULL.
 fn hash_value(
-    keys: &[(ExprState, Builtin)],
+    keys: &[(ExprState, Support)],
     row: &[Option<types::Datum>],
     cx: &ExecCx,
 ) -> Result<Option<u32>> {
@@ -83,7 +83,7 @@ fn hash_value(
         let Some(v) = e.eval(row, cx, None)? else {
             return Ok(None);
         };
-        h = h.rotate_left(1) ^ f(std::slice::from_ref(&v))?.as_i32() as u32;
+        h = h.rotate_left(1) ^ f.call(std::slice::from_ref(&v))?.as_i32() as u32;
     }
     Ok(Some(h))
 }
@@ -128,7 +128,7 @@ impl<'a> HashJoin {
                     "could not find hash function for hash operator %u", op.opno
                 )
             })?;
-            let f = |p: Oid| super::expr::function(cat, p).map(|f| f.0);
+            let f = |p: Oid| super::expr::function_support(cat, p).map(|f| f.0);
             outer_keys.push((compile(cat, &op.args[0], &ol)?, f(lf)?));
             inner_keys.push((compile(cat, &op.args[1], &il)?, f(rf)?));
         }

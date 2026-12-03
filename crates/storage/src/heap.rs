@@ -48,7 +48,7 @@ pub const HEAP_ONLY_TUPLE: u16 = 0x8000;
 
 /// One column of a tuple descriptor: the `pg_attribute` fields that
 /// deforming (and later forming) needs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Attr {
     pub name: String,
     pub typid: Oid,
@@ -59,6 +59,44 @@ pub struct Attr {
     pub align: u8,
     /// `attstorage`: `p`, `e`, `m` or `x` (only writers care).
     pub storage: u8,
+}
+
+/// The blessed anonymous row types (typcache.c `assign_record_type_typmod`
+/// / `lookup_rowtype_tupdesc` for `RECORDOID`): a `record` datum's typmod
+/// indexes its column descriptors here. Stock keeps one per backend (and
+/// `SharedRecordTypmodRegistry` for parallel workers); this one is shared
+/// by the whole cluster, so a typmod stays valid whatever snapshot or
+/// session reads it. Entries are deduplicated and never removed.
+// ponytail: grows with the distinct row shapes ever blessed; per-session
+// registries if that ever matters.
+#[derive(Debug, Default)]
+pub struct RecordTypes(std::sync::Mutex<RecordTypesInner>);
+
+type RecordTypesInner = (
+    Vec<std::sync::Arc<[Attr]>>,
+    std::collections::HashMap<std::sync::Arc<[Attr]>, i32>,
+);
+
+impl RecordTypes {
+    /// `assign_record_type_typmod`: the typmod of row type `desc`.
+    pub fn bless(&self, desc: &[Attr]) -> i32 {
+        let mut g = self.0.lock().unwrap();
+        if let Some(&m) = g.1.get(desc) {
+            return m;
+        }
+        let d: std::sync::Arc<[Attr]> = desc.into();
+        let m = g.0.len() as i32;
+        g.0.push(d.clone());
+        g.1.insert(d, m);
+        m
+    }
+    /// The row type blessed as `typmod`.
+    pub fn lookup(&self, typmod: i32) -> Option<std::sync::Arc<[Attr]>> {
+        let g = self.0.lock().unwrap();
+        usize::try_from(typmod)
+            .ok()
+            .and_then(|i| g.0.get(i).cloned())
+    }
 }
 
 pub fn alignby(align: u8) -> usize {

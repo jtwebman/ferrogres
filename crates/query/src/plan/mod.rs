@@ -2020,7 +2020,7 @@ fn group_hash_procs(cat: &CatalogSnapshot, eqop: Oid) -> Option<(Oid, Oid)> {
     }
     let (hf, _) = crate::exec::hashjoin::hash_procs(cat, eqop)?;
     let eq = cat.oper(eqop)?.oprcode;
-    let runs = |f| crate::exec::expr::function(cat, f).is_ok();
+    let runs = |f| crate::exec::expr::function_support(cat, f).is_ok();
     (runs(hf) && runs(eq)).then_some((hf, eq))
 }
 

@@ -128,6 +128,8 @@ pub struct Cluster {
     pub(crate) toast_rels: toast::RelCache,
     /// The relation lock table ([`lmgr`]).
     pub(crate) locks: lmgr::LockTable,
+    /// The blessed anonymous row types ([`heap::RecordTypes`]).
+    pub record_types: std::sync::Arc<heap::RecordTypes>,
 }
 
 impl Cluster {
@@ -151,6 +153,7 @@ impl Cluster {
             relmap_write: Default::default(),
             toast_rels: Default::default(),
             locks: Default::default(),
+            record_types: Default::default(),
         })
     }
 

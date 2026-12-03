@@ -180,6 +180,8 @@ pub struct Rows {
     /// (`Cluster::pending_relmap`; 0: none). Once it ends they are in
     /// `pg_filenode.map` or gone, so a published snapshot needs no reset.
     pub relmap_xid: storage::TransactionId,
+    /// The blessed anonymous row types (`Cluster::record_types`).
+    pub record_types: std::sync::Arc<storage::heap::RecordTypes>,
 }
 
 type Ix<K> = HashMap<K, usize>;
@@ -246,6 +248,8 @@ pub struct CatalogSnapshot {
     io_procs: HashMap<Oid, Oid>,
     /// Text search dictionaries and configurations, built on first use.
     ts: std::sync::OnceLock<types::tsearch::config::TsCache>,
+    /// What comparing records needs without the catalog, built on first use.
+    record_dir: std::sync::OnceLock<std::sync::Arc<typecmp::RecordDir>>,
 }
 
 fn ix<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Ix<K> {
@@ -364,6 +368,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         sqlbody: _,
         identity_seqs: _,
         relmap_xid: _,
+        record_types: _,
     } = rows;
     macro_rules! changed {
         ($f:ident) => {
@@ -492,6 +497,7 @@ impl CatalogSnapshot {
         };
         let mut rows = Rows {
             database,
+            record_types: c.record_types.clone(),
             ..Rows::default()
         };
         fill(c, db, &mut rows, None)?;
@@ -680,6 +686,7 @@ impl CatalogSnapshot {
             type_io,
             io_procs,
             ts: Default::default(),
+            record_dir: Default::default(),
             rows,
         }
     }

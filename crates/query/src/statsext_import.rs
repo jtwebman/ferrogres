@@ -475,7 +475,7 @@ fn import_expressions(
     }
     let typid = statistic_typid(cat);
     let desc = record::named_desc(cat, typid)?;
-    let trailer = record::trailer(cat, &desc);
+    let stamp = record::stamp(cat, typid, &desc)?;
     let mut out: Vec<Option<Datum>> = Vec::new();
     let mut num_ok = 0;
     for (i, elem) in elems.iter().enumerate() {
@@ -484,7 +484,7 @@ fn import_expressions(
             Jv::Object(_) | Jv::Array(_) => {
                 match import_pg_statistic(c, cat, elem, exprnum, atts[i])? {
                     Some(t) => {
-                        out.push(Some(record::form(typid, &desc, &trailer, &t)?));
+                        out.push(Some(record::form(&stamp, &desc, &t)?));
                         num_ok += 1;
                     }
                     None => out.push(None),

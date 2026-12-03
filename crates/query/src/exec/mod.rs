@@ -38,7 +38,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
 use storage::{Attr, Cluster, HeapScan, Oid, Snapshot, Transaction};
 use typeio::IoCx;
-use types::{Builtin, Datum, Support};
+use types::{Datum, Support};
 
 /// What a running plan reads.
 pub struct ExecCx<'a> {
@@ -430,7 +430,7 @@ pub struct RecursiveUnion {
 /// Rows hashed by their columns' hash functions, compared by their
 /// equality operators (TupleHashTable).
 pub struct RowSet {
-    cols: Vec<(Builtin, Builtin)>,
+    cols: Vec<(Support, Support)>,
     map: std::collections::HashMap<u32, Vec<Row>>,
 }
 
@@ -460,7 +460,10 @@ impl RowSet {
                     "could not identify a hash function for type %u", t
                 ));
             };
-            cols.push((expr::function(cat, hash)?.0, expr::function(cat, eq)?.0));
+            cols.push((
+                expr::function_support(cat, hash)?.0,
+                expr::function_support(cat, eq)?.0,
+            ));
         }
         Ok(RowSet {
             cols,
@@ -473,7 +476,7 @@ impl RowSet {
         let mut h: u32 = 0;
         for (v, (hash, _)) in r.iter().zip(&self.cols) {
             let x = match v {
-                Some(d) => hash(std::slice::from_ref(d))?.as_i32() as u32,
+                Some(d) => hash.call(std::slice::from_ref(d))?.as_i32() as u32,
                 None => 0,
             };
             h = h.rotate_left(1) ^ x;
@@ -483,7 +486,7 @@ impl RowSet {
             for ((a, b), (_, eq)) in other.iter().zip(r).zip(&self.cols) {
                 match (a, b) {
                     (None, None) => {}
-                    (Some(a), Some(b)) if eq(&[a.clone(), b.clone()])?.as_bool() => {}
+                    (Some(a), Some(b)) if eq.call(&[a.clone(), b.clone()])?.as_bool() => {}
                     _ => continue 'rows,
                 }
             }
@@ -789,7 +792,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         } => {
             let width = layout.len() - aggs.len() - grouping.len();
             let input = layout_of(&layout[..width]);
-            let f = |p| Ok(expr::function(cat, p)?.0);
+            let f = |p| Ok(expr::function_support(cat, p)?.0);
             let hash = match hashed {
                 Some(h) => Some((
                     tuplehash::Keys(
@@ -1006,7 +1009,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             },
             hash: match hashed {
                 Some(h) => {
-                    let f = |p| Ok(expr::function(cat, p)?.0);
+                    let f = |p| Ok(expr::function_support(cat, p)?.0);
                     Some((
                         tuplehash::Keys(
                             (keys.iter().zip(&h.procs))

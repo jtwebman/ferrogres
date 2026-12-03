@@ -7,10 +7,10 @@
 //! were first seen); the caller keeps the groups.
 
 use errors::{Result, error, sqlstate};
-use types::{Builtin, Datum};
+use types::{Datum, Support};
 
 /// The key columns of a table: column, hash function, equality function.
-pub struct Keys(pub Vec<(usize, Builtin, Builtin)>);
+pub struct Keys(pub Vec<(usize, Support, Support)>);
 
 /// `murmurhash32` (common/hashfn.h).
 fn murmurhash32(mut h: u32) -> u32 {
@@ -30,7 +30,7 @@ impl Keys {
         for (col, f, _) in &self.0 {
             h = h.rotate_left(1);
             if let Some(v) = &row[*col] {
-                h ^= f(std::slice::from_ref(v))?.as_i32() as u32;
+                h ^= f.call(std::slice::from_ref(v))?.as_i32() as u32;
             }
         }
         Ok(murmurhash32(h))
@@ -42,7 +42,7 @@ impl Keys {
             match (&a[*col], &b[*col]) {
                 (None, None) => {}
                 (Some(x), Some(y)) => {
-                    if !eq(&[x.clone(), y.clone()])?.as_bool() {
+                    if !eq.call(&[x.clone(), y.clone()])?.as_bool() {
                         return Ok(false);
                     }
                 }
