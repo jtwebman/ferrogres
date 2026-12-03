@@ -924,6 +924,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-164 near-pass sweep from the 126/243 run (non-planner)
+- status: doing (agent, branch p1-164)
+- deps: —
+- owns: whatever each hunk needs, except crates/query plan/ and EXPLAIN (P1-161); keep each fix small
+- do: first oidjoins (correctness: dangling pg_attribute.attcollation, pg_class.relnamespace, pg_index.indrelid/indcollation rows after drops); then the small hunks in compression, strings, event_trigger, gin, namespace, portals, portals_inflight, enum, copydml, copy, psql_pipeline, alter_column_type (re-run each on current main first: some may already pass).
+- done when: as many of those files as possible pass run individually (oidjoins first); stock test 0 diffs; regress count not lower.
+
 ### P1-163 transforms: pg_transform, CREATE/DROP TRANSFORM, TRANSFORM FOR TYPE
 - status: done (left: transforms never applied at call time — no PL/Python-style languages)
 - deps: —
