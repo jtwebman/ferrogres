@@ -1904,7 +1904,41 @@ fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
     }
 }
 
-/// The base relations under a join tree node.
+/// LATERAL references of a scan's expressions to other items of the same
+/// query become parameters the nested loop above supplies: the
+/// (parameter, Var) pairs.
+fn lateral_params<'e>(
+    g: &mut Glob,
+    exprs: impl Iterator<Item = &'e mut Expr>,
+) -> Vec<(usize, Expr)> {
+    let mut params: Vec<(usize, Expr)> = Vec::new();
+    for e in exprs {
+        crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
+            if v.varlevelsup != 0 || depth != 0 {
+                return None;
+            }
+            let var = Expr::Var(v.clone());
+            let id = match params.iter().find(|(_, x)| *x == var) {
+                Some((id, _)) => *id,
+                None => {
+                    let id = g.new_param();
+                    params.push((id, var.clone()));
+                    id
+                }
+            };
+            Some(Expr::Param(Param {
+                paramkind: ParamKind::Exec,
+                paramid: id,
+                paramtype: var.typ(),
+                paramtypmod: var.typmod(),
+                paramcollid: var.collation(),
+                location: Loc(-1),
+            }))
+        });
+    }
+    params
+}
+
 /// A constant FALSE or NULL qual.
 fn is_const_false(e: &Expr) -> bool {
     matches!(e, Expr::Const(k) if !k.value.as_ref().is_some_and(|d| d.as_bool()))
@@ -3150,6 +3184,7 @@ impl Planner<'_, '_> {
                     cols: (self.needed.get(&rti))
                         .map_or(Vec::new(), |s| s.iter().copied().collect()),
                     qual: Vec::new(),
+                    sample: None,
                 }
             };
             return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
@@ -3243,6 +3278,7 @@ impl Planner<'_, '_> {
                         relid: *relid,
                         cols,
                         qual: Vec::new(),
+                        sample: None,
                     };
                     dummy(&scan, BTreeSet::from([rti]))
                 }
@@ -3256,6 +3292,7 @@ impl Planner<'_, '_> {
                         // to date yet (P2-4c), so catalogs are always seq scanned.
                         Some(env)
                             if *relid >= FIRST_NORMAL_OBJECT_ID
+                                && self.q.rte(rti).tablesample.is_none()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
                                     // a TID scan is a path too
                                     || qual.iter().any(|q| {
@@ -3299,17 +3336,27 @@ impl Planner<'_, '_> {
                                 plan
                             }
                         }
-                        _ => Plan::SeqScan {
-                            scanrelid: rti,
-                            relid: *relid,
-                            cols,
-                            qual: order_qual_clauses(
+                        _ => {
+                            let qual = order_qual_clauses(
                                 self.cat,
                                 qual,
                                 &self.q.rte(rti).security_quals,
                                 qual_level(&self.q.rtable),
-                            ),
-                        },
+                            );
+                            let mut sample = self.q.rte(rti).tablesample.clone();
+                            let params = match &mut sample {
+                                Some(ts) => lateral_params(self.g, ts.exprs_mut()),
+                                None => Vec::new(),
+                            };
+                            let plan = Plan::SeqScan {
+                                scanrelid: rti,
+                                relid: *relid,
+                                cols,
+                                qual,
+                                sample,
+                            };
+                            return Ok((plan, params));
+                        }
                     }
                 }
                 RteKind::Values { lists, .. }
@@ -3322,32 +3369,7 @@ impl Planner<'_, '_> {
                     // A rule action's VALUES reading OLD/NEW (LATERAL): the
                     // columns it reads become parameters of the nested loop.
                     let mut lists = lists.clone();
-                    let mut params: Vec<(usize, Expr)> = Vec::new();
-                    let g = &mut *self.g;
-                    for e in lists.iter_mut().flatten() {
-                        crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
-                            if v.varlevelsup != 0 || depth != 0 {
-                                return None;
-                            }
-                            let var = Expr::Var(v.clone());
-                            let id = match params.iter().find(|(_, x)| *x == var) {
-                                Some((id, _)) => *id,
-                                None => {
-                                    let id = g.new_param();
-                                    params.push((id, var.clone()));
-                                    id
-                                }
-                            };
-                            Some(Expr::Param(Param {
-                                paramkind: ParamKind::Exec,
-                                paramid: id,
-                                paramtype: var.typ(),
-                                paramtypmod: var.typmod(),
-                                paramcollid: var.collation(),
-                                location: Loc(-1),
-                            }))
-                        });
-                    }
+                    let params = lateral_params(self.g, lists.iter_mut().flatten());
                     let plan = Plan::ValuesScan {
                         scanrelid: rti,
                         lists,
@@ -3403,32 +3425,7 @@ impl Planner<'_, '_> {
                     // The columns it reads become parameters of the nested
                     // loop above (as for a LATERAL subquery).
                     let mut tf = tf.clone();
-                    let mut params: Vec<(usize, Expr)> = Vec::new();
-                    let g = &mut *self.g;
-                    for e in tf.exprs_mut() {
-                        crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
-                            if v.varlevelsup != 0 || depth != 0 {
-                                return None;
-                            }
-                            let var = Expr::Var(v.clone());
-                            let id = match params.iter().find(|(_, x)| *x == var) {
-                                Some((id, _)) => *id,
-                                None => {
-                                    let id = g.new_param();
-                                    params.push((id, var.clone()));
-                                    id
-                                }
-                            };
-                            Some(Expr::Param(Param {
-                                paramkind: ParamKind::Exec,
-                                paramid: id,
-                                paramtype: var.typ(),
-                                paramtypmod: var.typmod(),
-                                paramcollid: var.collation(),
-                                location: Loc(-1),
-                            }))
-                        });
-                    }
+                    let params = lateral_params(self.g, tf.exprs_mut());
                     let plan = Plan::TableFuncScan {
                         scanrelid: rti,
                         tf,
@@ -3448,11 +3445,22 @@ impl Planner<'_, '_> {
                         .iter()
                         .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != rti)) =>
                 {
-                    // ponytail: only a FROM-list item can read the items before
-                    // it; inside JOIN ... ON that needs parameterized nested loops.
-                    return Err(crate::analyze::not_supported(
-                        "LATERAL references to other FROM items inside a JOIN",
-                    ));
+                    // Inside a JOIN: the columns it reads become parameters
+                    // of the nested loop above.
+                    let mut functions = functions.clone();
+                    let params =
+                        lateral_params(self.g, functions.iter_mut().map(|f| &mut f.funcexpr));
+                    let RteKind::Function { ordinality, .. } = self.q.rte(rti).kind else {
+                        unreachable!()
+                    };
+                    let plan = Plan::FunctionScan {
+                        scanrelid: rti,
+                        functions,
+                        ordinality,
+                        qual,
+                        child: None,
+                    };
+                    return Ok((plan, params));
                 }
                 RteKind::Function {
                     functions,

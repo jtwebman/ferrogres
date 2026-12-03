@@ -488,6 +488,7 @@ pub(crate) fn verify_checks(
             relid,
             cols,
             qual: Vec::new(),
+            sample: None,
         })),
     };
     for row in crate::tablecmds::run_plan(cat, ctx, plan)? {

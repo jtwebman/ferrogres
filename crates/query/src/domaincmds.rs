@@ -590,6 +590,7 @@ fn validate_domain(
                 relid,
                 cols,
                 qual: Vec::new(),
+                sample: None,
             })),
         };
         let relname = cat

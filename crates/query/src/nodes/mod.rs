@@ -1395,6 +1395,8 @@ pub struct RangeTblEntry {
     /// kept when a view's entry becomes its subquery, so the view itself
     /// is still checked.
     pub perm: Option<Box<crate::aclchk::RelPerm>>,
+    /// `TABLESAMPLE` of a relation entry.
+    pub tablesample: Option<Box<TableSampleClause>>,
 }
 
 impl RangeTblEntry {
@@ -1407,7 +1409,28 @@ impl RangeTblEntry {
             security_barrier: false,
             security_quals: Vec::new(),
             perm: None,
+            tablesample: None,
         }
+    }
+}
+
+/// `TableSampleClause`: the sampling method's handler (`system` or
+/// `bernoulli`), its arguments (the percentage, as `real`) and the
+/// REPEATABLE seed (`double precision`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableSampleClause {
+    pub tsmhandler: Oid,
+    pub args: Vec<Expr>,
+    pub repeatable: Option<Expr>,
+}
+
+impl TableSampleClause {
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.args.iter().chain(&self.repeatable)
+    }
+
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.args.iter_mut().chain(&mut self.repeatable)
     }
 }
 
@@ -1706,6 +1729,7 @@ impl Query {
         }
         for rte in &self.rtable {
             out.extend(&rte.security_quals);
+            out.extend(rte.tablesample.iter().flat_map(|t| t.exprs()));
             match &rte.kind {
                 RteKind::Function { functions, .. } => {
                     out.extend(functions.iter().map(|f| &f.funcexpr))
@@ -1759,6 +1783,7 @@ impl Query {
         }
         for rte in &mut self.rtable {
             out.extend(&mut rte.security_quals);
+            out.extend(rte.tablesample.iter_mut().flat_map(|t| t.exprs_mut()));
             match &mut rte.kind {
                 RteKind::Function { functions, .. } => {
                     out.extend(functions.iter_mut().map(|f| &mut f.funcexpr))
@@ -2005,6 +2030,8 @@ pub enum Plan {
         /// The attnums we read, in output order (system columns too).
         cols: Vec<i16>,
         qual: Vec<Expr>,
+        /// `TABLESAMPLE`: a Sample Scan (nodeSamplescan.c).
+        sample: Option<Box<TableSampleClause>>,
     },
     /// A btree index scan (nodeIndexscan.c, nodeIndexonlyscan.c): the
     /// rows of `relid` whose `indexid` entries satisfy `indexqual`, in

@@ -1194,6 +1194,7 @@ impl Reader<'_> {
         self.expect(":eref")?;
         let eref = self.alias()?.ok_or_else(|| self.bad())?;
         let mut security_barrier = false;
+        let mut tablesample = None;
         let kind = match self.int("rtekind")? {
             0 => {
                 let relid = self.oid("relid")?;
@@ -1201,7 +1202,22 @@ impl Reader<'_> {
                 let relkind = self.char_field("relkind")?;
                 self.int("rellockmode")?;
                 self.int("perminfoindex")?;
-                self.fixed("tablesample", "<>")?;
+                self.expect(":tablesample")?;
+                if self.peek() == Some("<>") {
+                    self.token();
+                } else {
+                    self.expect("{")?;
+                    self.expect("TABLESAMPLECLAUSE")?;
+                    let tsmhandler = self.oid("tsmhandler")?;
+                    let args = self.list_field("args", Reader::expr)?;
+                    let repeatable = self.node_field("repeatable")?;
+                    self.expect("}")?;
+                    tablesample = Some(Box::new(TableSampleClause {
+                        tsmhandler,
+                        args,
+                        repeatable,
+                    }));
+                }
                 RteKind::Relation {
                     relid,
                     relkind,
@@ -1286,6 +1302,7 @@ impl Reader<'_> {
                 security_barrier,
                 security_quals: Vec::new(),
                 perm: None,
+                tablesample,
             },
             lateral,
         ))

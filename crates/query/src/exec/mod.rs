@@ -20,6 +20,7 @@ pub mod pubfuncs;
 pub mod rangefuncs;
 pub mod record;
 pub(crate) mod regproc;
+pub mod sample;
 pub mod seqfuncs;
 mod sort;
 pub mod sqlfunc;
@@ -340,6 +341,8 @@ pub enum Node {
         qual: Vec<ExprState>,
         /// The tuple returned last (`ss_ScanTupleSlot`'s).
         last: Option<storage::Tid>,
+        /// A Sample Scan's sampler.
+        sample: Option<Box<sample::SampleState>>,
     },
     IndexScan(Box<indexscan::IndexScanNode>),
     BitmapHeapScan(Box<indexscan::BitmapHeapNode>),
@@ -656,7 +659,11 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             }
         }
         Plan::SeqScan {
-            relid, cols, qual, ..
+            relid,
+            cols,
+            qual,
+            sample,
+            ..
         } => {
             let maxatt = cols.iter().copied().max().unwrap_or(0).max(0) as usize;
             let attrs = cat.columns(*relid);
@@ -671,6 +678,10 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 missing,
                 qual: quals(qual, &layout_of(&plan.layout()))?,
                 last: None,
+                sample: sample
+                    .as_ref()
+                    .map(|ts| sample::SampleState::new(cat, ts).map(Box::new))
+                    .transpose()?,
             }
         }
         Plan::IndexScan { .. } => {
@@ -1212,12 +1223,22 @@ impl<'a> Node {
                 missing,
                 qual: q,
                 last,
+                sample,
             } => loop {
                 cx.check_cancel()?;
                 let t = scan.next().transpose();
                 cx.notices.borrow_mut().append(&mut scan.notices);
                 *last = None;
-                let Some(t) = t? else {
+                let t = t?;
+                if let Some(s) = sample
+                    && !s.keep(cx, t.as_ref().map(|t| t.tid))?
+                {
+                    if t.is_none() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                let Some(t) = t else {
                     return Ok(None);
                 };
                 // The scan outlives its borrows (a portal resumes it), so

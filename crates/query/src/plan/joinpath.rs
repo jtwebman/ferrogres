@@ -2601,6 +2601,11 @@ impl Planner<'_, '_> {
                     return None;
                 }
                 RteKind::TableFunc(tf) if tf.is_lateral() => return None,
+                RteKind::Relation { .. } if let Some(ts) = &q.rte(r).tablesample => (ts.exprs())
+                    .flat_map(|e| e.vars())
+                    .filter(|v| v.varlevelsup == 0 && v.varno != r)
+                    .map(|v| v.varno)
+                    .collect(),
                 RteKind::Values { lists, .. } => (lists.iter().flatten())
                     .flat_map(|e| e.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)

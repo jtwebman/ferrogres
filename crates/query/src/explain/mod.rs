@@ -1246,6 +1246,9 @@ impl<'a> Ex<'a> {
             match p {
                 Plan::Result { .. } | Plan::Dummy { .. } => ("Result".into(), "Result", None, None),
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
+                Plan::SeqScan {
+                    sample: Some(_), ..
+                } => ("Sample Scan".into(), "Sample Scan", None, None),
                 Plan::SeqScan { .. } => ("Seq Scan".into(), "Seq Scan", None, None),
                 Plan::IndexScan {
                     index_only: false, ..
@@ -1964,6 +1967,41 @@ impl<'a> Ex<'a> {
             | Plan::FunctionScan { qual, .. }
             | Plan::TableFuncScan { qual, .. }
             | Plan::SubqueryScan { qual, .. } => {
+                // show_tablesample
+                if let Plan::SeqScan {
+                    sample: Some(ts), ..
+                } = p
+                {
+                    let prefix = self.rtable_size > 1;
+                    let method = self
+                        .cat
+                        .proc(ts.tsmhandler)
+                        .map_or_else(String::new, |f| f.proname.clone());
+                    let params: Vec<String> = ts
+                        .args
+                        .iter()
+                        .map(|a| self.deparse(a, p, lvl, prefix, false))
+                        .collect();
+                    let rep = ts
+                        .repeatable
+                        .as_ref()
+                        .map(|r| self.deparse(r, p, lvl, prefix, false));
+                    if self.out.format == Format::Text {
+                        self.out.indent_text();
+                        let mut s = format!("Sampling: {method} ({})", params.join(", "));
+                        if let Some(r) = &rep {
+                            s.push_str(&format!(" REPEATABLE ({r})"));
+                        }
+                        s.push('\n');
+                        self.out.buf.push_str(&s);
+                    } else {
+                        self.out.text("Sampling Method", &method);
+                        self.out.list("Sampling Parameters", &params);
+                        if let Some(r) = &rep {
+                            self.out.text("Repeatable Seed", r);
+                        }
+                    }
+                }
                 if let Plan::TableFuncScan { tf, .. } = p
                     && self.opts.verbose
                 {
@@ -2283,6 +2321,7 @@ impl<'a> Ex<'a> {
                         relid: c.relid,
                         cols: Vec::new(),
                         qual: Vec::new(),
+                        sample: None,
                     };
                     self.target_rel(&target, lvl);
                     if text {
@@ -2716,6 +2755,7 @@ impl<'a> Estimator<'a> {
                 relid,
                 cols,
                 qual,
+                ..
             } => {
                 let cur = self
                     .cat

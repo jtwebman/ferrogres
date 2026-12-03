@@ -113,6 +113,7 @@ pub(super) fn transform_set_operation_stmt(
         security_barrier: false,
         security_quals: Vec::new(),
         perm: None,
+        tablesample: None,
     });
     let sv_namespace = std::mem::replace(
         &mut ps.namespace,
@@ -212,6 +213,7 @@ impl ParseState<'_> {
                 security_barrier: false,
                 security_quals: Vec::new(),
                 perm: None,
+                tablesample: None,
             });
             return Ok((SetOpChild::Leaf(rti), cols));
         }

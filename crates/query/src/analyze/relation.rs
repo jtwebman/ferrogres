@@ -149,6 +149,7 @@ impl ParseState<'_> {
             security_barrier: false,
             security_quals: Vec::new(),
             perm: None,
+            tablesample: None,
         });
         Ok(NsItem {
             rtindex,
