@@ -1029,6 +1029,16 @@ fn on_conflict_update(
 /// Run a `Plan::ModifyTable`: the number of rows written and the
 /// RETURNING rows.
 pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
+    run_with(cx, plan, &mut |_| Ok(()))
+}
+
+/// [`run`], handing the RETURNING rows to `emit` before the AFTER triggers
+/// fire (rows reach the receiver as ExecutePlan produces them).
+pub fn run_with(
+    cx: &ExecCx,
+    plan: &Plan,
+    emit: &mut dyn FnMut(&[Row]) -> Result<()>,
+) -> Result<(u64, Vec<Row>)> {
     // matches execMain.c standard_ExecutorStart: a data-modifying command
     // claims its command id even when it writes no rows
     cx.xact.command_id(true);
@@ -1043,6 +1053,7 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     });
     cx.cte_after.replace(saved);
     let out = out?;
+    emit(&out.1)?;
     after.fire(cx)?;
     Ok(out)
 }

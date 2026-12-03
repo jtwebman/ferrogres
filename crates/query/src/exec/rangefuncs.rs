@@ -81,6 +81,11 @@ fn subtype_cmp<'a>(cat: &'a CatalogSnapshot, subtype: Oid, subopc: Oid) -> Resul
             f(&[a.clone(), b.clone()]).map(|d| d.as_i32())
         }));
     }
+    // composite, array-of-composite and other types with no direct
+    // support function: the catalog's record/array comparison
+    if let Ok(s) = cat.type_cmp(subtype) {
+        return Ok(Box::new(move |a, b| s.compare(a, b)));
+    }
     Err(error!(
         sqlstate::UNDEFINED_FUNCTION,
         "could not identify a comparison function for type %s",
@@ -314,6 +319,36 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }
         _ => return None,
     })
+}
+
+/// `range_agg_finalfn` / `multirange_agg`'s result over any range type:
+/// the multirange of `inputs` (an empty multirange counts as one empty
+/// range), `None` if there are none.
+// matches src/backend/utils/adt/multirangetypes.c range_agg_transfn/finalfn
+pub fn range_agg(
+    cat: &CatalogSnapshot,
+    typ: Oid,
+    from_multi: bool,
+    inputs: &[Datum],
+) -> Result<Option<Datum>> {
+    if inputs.is_empty() {
+        return Ok(None);
+    }
+    let rc = range_cx(cat, if from_multi { cat.get_multirange_range(typ) } else { typ })?;
+    let i = rc.info();
+    let mut all = Vec::new();
+    for d in inputs {
+        if from_multi {
+            let v = mr::decode(d.as_bytes(), &i)?;
+            if v.is_empty() {
+                all.push(Range::empty());
+            }
+            all.extend(v);
+        } else {
+            all.push(Range::decode(d.as_bytes(), &i)?);
+        }
+    }
+    mr::make_multirange(rc.multi, &i, all).map(Some)
 }
 
 fn r(d: &Option<Datum>, info: &RangeInfo) -> Result<Range> {

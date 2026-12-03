@@ -2669,7 +2669,7 @@ fn copy_to(
         prog.set(2, count as i64);
         Ok(())
     };
-    crate::execute_with(&prep, ctx, &mut |r, mine| {
+    let (_, late) = crate::execute_with(&prep, ctx, &mut |r, mine| {
         let mut raised = std::mem::take(&mut *ctx.session.notices.borrow_mut());
         raised.splice(0..0, mine);
         if no_cols {
@@ -2678,6 +2678,12 @@ fn copy_to(
             emit(&r, raised)
         }
     })?;
+    // raised after the last row (AFTER triggers)
+    if let Sink::Fe(fe) = &mut sink {
+        for n in &late {
+            fe.notice(n);
+        }
+    }
     if json && o.force_array {
         sink.send(&prog, b"]\n")?;
     }

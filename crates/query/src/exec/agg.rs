@@ -1057,7 +1057,7 @@ impl AggRun {
                     unreachable!()
                 };
                 let items: Vec<Datum> = b.into_items().into_iter().flatten().collect();
-                types::range::builtin_range_agg(*typ, *from_multi, &items)?
+                super::rangefuncs::range_agg(cx.io.cat, *typ, *from_multi, &items)?
             }
             (Final::Json, State::Json(s)) => super::jsonfuncs::agg_finish(s)?,
             _ => unreachable!("final function of another transition"),
