@@ -2555,10 +2555,7 @@ pub(crate) fn describe(cx: &Cx, class: Oid, obj: Oid) -> Msg {
                     Arg::from(cx.format_type(a.amoplefttype)),
                     Arg::from(cx.format_type(a.amoprighttype)),
                     Arg::Msg(family_msg(a.amopfamily)),
-                    Arg::Msg(Msg {
-                        id: "operator %s",
-                        args: args![format_operator(cx, a.amopopr)],
-                    }),
+                    Arg::from(format_operator(cx, a.amopopr)),
                 ],
             },
             None => Msg {
@@ -2574,10 +2571,7 @@ pub(crate) fn describe(cx: &Cx, class: Oid, obj: Oid) -> Msg {
                     Arg::from(cx.format_type(a.amproclefttype)),
                     Arg::from(cx.format_type(a.amprocrighttype)),
                     Arg::Msg(family_msg(a.amprocfamily)),
-                    Arg::Msg(Msg {
-                        id: "function %s",
-                        args: args![format_procedure(cx, a.amproc)],
-                    }),
+                    Arg::from(format_procedure(cx, a.amproc)),
                 ],
             },
             None => Msg {

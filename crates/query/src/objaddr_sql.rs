@@ -67,6 +67,39 @@ fn identify_x(
     }
 }
 
+/// Whether `getObjectDescription(.., missing_ok)` has a description: the
+/// object exists (or is of a class we can't look up).
+pub(crate) fn exists(
+    cat: &CatalogSnapshot,
+    temp: Option<Oid>,
+    x: Option<&Transaction>,
+    a: (Oid, Oid, i32),
+) -> bool {
+    const PG_AUTH_MEMBERS: Oid = 1261;
+    identify_x(cat, temp, x, a).is_some()
+        || type_description(cat, temp, a).is_none()
+        || (a.0 == PG_AUTH_MEMBERS && cat.rows.auth_members.iter().any(|m| m.oid == a.1))
+}
+
+/// `getObjectDescription` for the classes whose rows need a transaction.
+pub(crate) fn describe_x(
+    cat: &CatalogSnapshot,
+    x: Option<&Transaction>,
+    a: (Oid, Oid, i32),
+) -> Option<String> {
+    match a.0 {
+        catalog::PG_TABLESPACE_RELID => Some(format!(
+            "tablespace {}",
+            cat.tablespace_name(x?, a.1).ok()??
+        )),
+        catalog::PG_LARGEOBJECT => {
+            identify_x(cat, None, x, a)?;
+            Some(format!("large object {}", a.1))
+        }
+        _ => None,
+    }
+}
+
 /// `pg_identify_object`.
 pub(crate) fn pg_identify_object(
     cat: &CatalogSnapshot,

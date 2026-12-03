@@ -651,14 +651,8 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
                         Arg::Msg(describe(cx, (PG_CLASS, c.conrelid, 0))),
                     ],
                 },
-                Some(c) => Msg {
-                    id: "constraint %s on %s",
-                    args: vec![
-                        Arg::from(name),
-                        Arg::Msg(describe(cx, (PG_TYPE, c.contypid, 0))),
-                    ],
-                },
-                None => Msg {
+                // domain constraints have no "on" part
+                Some(_) | None => Msg {
                     id: "constraint %s",
                     args: args![name],
                 },
@@ -714,6 +708,25 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
         | catalog::PG_TS_CONFIG
         | catalog::PG_TS_TEMPLATE
         | catalog::PG_TS_PARSER => crate::tsearchcmds::describe(cx, class, obj),
+        1260 => Msg {
+            id: "role %s",
+            args: args![cat.authid(obj).map_or("", |r| r.rolname.as_str())],
+        },
+        1261 => {
+            let m = cat.rows.auth_members.iter().find(|m| m.oid == obj);
+            let role = |r: Oid| cat.authid(r).map_or(String::new(), |a| a.rolname.clone());
+            Msg {
+                id: "membership of role %s in role %s",
+                args: args![
+                    role(m.map_or(0, |m| m.member)),
+                    role(m.map_or(0, |m| m.roleid))
+                ],
+            }
+        }
+        catalog::PG_DATABASE_RELID => Msg {
+            id: "database %s",
+            args: args![cat.database(obj).map_or("", |d| d.datname.as_str())],
+        },
         _ => Msg {
             id: "object %u of catalog %u",
             args: args![obj, class],
