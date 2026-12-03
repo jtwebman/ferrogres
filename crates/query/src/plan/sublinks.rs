@@ -349,6 +349,11 @@ fn sublink_params_to_vars(e: &mut Expr, f: &dyn Fn(usize) -> Option<Expr>) {
         *e = v;
         return;
     }
+    // a sublink inside (`f1 IN (...)` in the tested expression) has
+    // Params of its own
+    if matches!(e, Expr::SubLink(_)) {
+        return;
+    }
     for c in e.children_mut() {
         sublink_params_to_vars(c, f);
     }
