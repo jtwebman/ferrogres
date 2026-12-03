@@ -140,6 +140,9 @@ pub(crate) fn not_auto_updatable(q: &Query, check_cols: bool) -> Option<&'static
     ) {
         return Some(SINGLE);
     }
+    if q.rte(rti).tablesample.is_some() {
+        return Some("Views containing TABLESAMPLE are not automatically updatable.");
+    }
     if check_cols
         && !q
             .target_list

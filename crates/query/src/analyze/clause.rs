@@ -123,8 +123,102 @@ impl ParseState<'_> {
             }
             TableRef::JsonTable(jt) => self.transform_json_table(jt),
             TableRef::JoinExpr(j) => self.transform_join(j),
+            TableRef::RangeTableSample(rts) => {
+                let (node, top, ns) = self.transform_from_item(&rts.relation)?;
+                let rte = &self.rtable[top.rtindex - 1];
+                if !matches!(
+                    rte.kind,
+                    RteKind::Relation {
+                        relkind: b'r' | b'm' | b'p',
+                        ..
+                    }
+                ) {
+                    let loc = match &rts.relation {
+                        TableRef::RangeVar(rv) => rv.location,
+                        _ => -1,
+                    };
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "TABLESAMPLE clause can only be applied to tables and materialized views"
+                        ),
+                        loc,
+                    ));
+                }
+                let ts = self.transform_range_table_sample(rts)?;
+                self.rtable[top.rtindex - 1].tablesample = Some(Box::new(ts));
+                Ok((node, top, ns))
+            }
             _ => Err(not_supported("this FROM item")),
         }
+    }
+
+    /// `transformRangeTableSample`.
+    // matches src/backend/parser/parse_clause.c transformRangeTableSample
+    fn transform_range_table_sample(
+        &mut self,
+        rts: &ast::RangeTableSample,
+    ) -> Result<TableSampleClause> {
+        const INTERNAL: Oid = 2281;
+        const TSM_HANDLER: Oid = 3310;
+        let method = super::func::name_list(&rts.method);
+        let Some(handler) = crate::typecmds::lookup_func(self.cx, &rts.method, &[INTERNAL]) else {
+            return Err(self.pos(
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "tablesample method %s does not exist", &method
+                ),
+                rts.location,
+            ));
+        };
+        if self.cx.cat.proc(handler).map(|p| p.prorettype) != Some(TSM_HANDLER) {
+            return Err(self.pos(
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "function %s must return type %s", &method, "tsm_handler"
+                ),
+                rts.location,
+            ));
+        }
+        // GetTsmRoutine: only the built-in methods, which both take the
+        // percentage and support REPEATABLE.
+        if !crate::exec::sample::is_builtin_handler(handler) {
+            return Err(not_supported("this tablesample method"));
+        }
+        let param_types = [types::typoid::FLOAT4];
+        if rts.args.len() != param_types.len() {
+            return Err(self.pos(
+                error!(
+                    sqlstate::INVALID_TABLESAMPLE_ARGUMENT,
+                    "tablesample method %s requires %d argument, not %d",
+                    &method,
+                    param_types.len() as i32,
+                    rts.args.len() as i32
+                ),
+                rts.location,
+            ));
+        }
+        let mut args = Vec::new();
+        for (a, &t) in rts.args.iter().zip(&param_types) {
+            let e = self.with_kind(ExprKind::FromFunction, |ps| ps.transform_expr(a))?;
+            let mut e = self.cx.coerce_to_specific_type(e, t, "TABLESAMPLE")?;
+            super::collate::assign_expr_collations(self.cx.cat, &mut e);
+            args.push(e);
+        }
+        let repeatable = match &rts.repeatable {
+            Some(r) => {
+                let e = self.with_kind(ExprKind::FromFunction, |ps| ps.transform_expr(r))?;
+                let mut e = self.cx.coerce_to_specific_type(e, types::typoid::FLOAT8, "REPEATABLE")?;
+                super::collate::assign_expr_collations(self.cx.cat, &mut e);
+                Some(e)
+            }
+            None => None,
+        };
+        Ok(TableSampleClause {
+            tsmhandler: handler,
+            args,
+            repeatable,
+        })
     }
 
     fn transform_join(&mut self, j: &ast::JoinExpr) -> Result<(JoinNode, NsItem, Vec<NsItem>)> {

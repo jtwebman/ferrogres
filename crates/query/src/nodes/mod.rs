@@ -2028,6 +2028,8 @@ pub enum Plan {
         /// The attnums we read, in output order (system columns too).
         cols: Vec<i16>,
         qual: Vec<Expr>,
+        /// `TABLESAMPLE`: a Sample Scan (nodeSamplescan.c).
+        sample: Option<Box<TableSampleClause>>,
     },
     /// A btree index scan (nodeIndexscan.c, nodeIndexonlyscan.c): the
     /// rows of `relid` whose `indexid` entries satisfy `indexqual`, in
