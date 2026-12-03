@@ -818,7 +818,7 @@ pub(crate) fn check_using_index(
             vec![],
         )));
     }
-    if ix.relam != 403 {
+    if cat.am_kind(ix.relam) != 403 {
         return Err(at(error!(
             sqlstate::WRONG_OBJECT_TYPE,
             "index \"%s\" is not a btree", index_name

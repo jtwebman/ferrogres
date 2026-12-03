@@ -386,7 +386,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     "\"%s\" is not an index", &r.relname
                 ));
             }
-            if r.relam != storage::gin::GIN_AM_OID {
+            if cat.am_kind(r.relam) != storage::gin::GIN_AM_OID {
                 return Err(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
                     "\"%s\" is not a GIN index", &r.relname

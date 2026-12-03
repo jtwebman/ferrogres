@@ -719,7 +719,10 @@ fn lazy_vacuum_rel(
             .unwrap_or(true)
     });
     let indexes: Vec<(Oid, Oid)> = (cat.indexes_of(relid))
-        .filter_map(|i| cat.rel(i.indexrelid).map(|ir| (i.indexrelid, ir.relam)))
+        .filter_map(|i| {
+            cat.rel(i.indexrelid)
+                .map(|ir| (i.indexrelid, cat.am_kind(ir.relam)))
+        })
         .collect();
     // An index whose entries we can't remove: dead line pointers stay dead
     // (never reused), as with INDEX_CLEANUP OFF.

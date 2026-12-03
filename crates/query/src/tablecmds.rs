@@ -2672,7 +2672,7 @@ fn exec_cmd<'a>(
                 b'v' => crate::view::alter_view_options(cx, &tab.cur, relid, &have, &defs, reset)?,
                 b'i' | b'I' => {
                     use storage::{brin, gin, gist, hash, spgist};
-                    let am = tab.cur.rel(relid).unwrap().relam;
+                    let am = tab.cur.rel_am(relid);
                     crate::utility::reloptions_for(
                         &have,
                         &defs,

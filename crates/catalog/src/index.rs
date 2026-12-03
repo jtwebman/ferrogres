@@ -384,17 +384,18 @@ impl CatalogSnapshot {
         }
         let snap = CatalogSnapshot::new(self.db, rows);
         // ambuildempty
-        if heap.relpersistence == b'u' && def.am == storage::gist::GIST_AM_OID {
+        let am = snap.am_kind(def.am);
+        if heap.relpersistence == b'u' && am == storage::gist::GIST_AM_OID {
             storage::gist::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
-        } else if heap.relpersistence == b'u' && def.am == storage::hash::HASH_AM_OID {
+        } else if heap.relpersistence == b'u' && am == storage::hash::HASH_AM_OID {
             let ix = snap.hash_index(ioid, loc);
             storage::hash::insert::build_empty(x, &ix, storage::Fork::Init)?;
-        } else if heap.relpersistence == b'u' && def.am == storage::spgist::SPGIST_AM_OID {
+        } else if heap.relpersistence == b'u' && am == storage::spgist::SPGIST_AM_OID {
             storage::spgist::insert::build_empty(x.cluster(), loc, storage::Fork::Init)?;
-        } else if heap.relpersistence == b'u' && def.am == storage::brin::BRIN_AM_OID {
+        } else if heap.relpersistence == b'u' && am == storage::brin::BRIN_AM_OID {
             let ppr = snap.brin_pages_per_range(ioid);
             storage::brin::build_empty(x.cluster(), loc, storage::Fork::Init, ppr)?;
-        } else if heap.relpersistence == b'u' && def.am == storage::gin::GIN_AM_OID {
+        } else if heap.relpersistence == b'u' && am == storage::gin::GIN_AM_OID {
             storage::gin::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
         } else if heap.relpersistence == b'u' {
             let all = snap.index_allequalimage(ioid);

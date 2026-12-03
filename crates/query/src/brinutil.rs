@@ -987,7 +987,7 @@ pub(crate) fn vacuum_cleanup(
         .map(|i| i.indexrelid)
         .collect::<Vec<_>>()
     {
-        if cat.rel(i).is_some_and(|r| r.relam == BRIN_AM_OID) {
+        if cat.rel_am(i) == BRIN_AM_OID {
             let d = brin_index(cat, ecx.cluster, i)?;
             brin::vacuum_scan(ecx.cluster, &d.ix)?;
             d.summarize(&ecx, brin::ALL_BLOCKRANGES, false)?;
@@ -1053,7 +1053,7 @@ fn control_index(cx: &ExecCx, oid: Oid) -> Result<Option<BrinDesc>> {
             "\"%s\" is not an index", &r.relname
         ));
     }
-    if r.relkind != b'i' || r.relam != BRIN_AM_OID {
+    if r.relkind != b'i' || cat.am_kind(r.relam) != BRIN_AM_OID {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
             "\"%s\" is not a BRIN index", &r.relname

@@ -1146,6 +1146,21 @@ impl CatalogSnapshot {
     pub fn am_by_name(&self, name: &str) -> Option<&PgAm> {
         get(&self.rows.am, &self.am_name, name)
     }
+    /// The built-in access method whose handler `am` shares (`CREATE ACCESS
+    /// METHOD gist2 TYPE INDEX HANDLER gisthandler` makes a `gist`): code
+    /// dispatches on the built-in AM's OID, as upstream does on `amhandler`.
+    pub fn am_kind(&self, am: Oid) -> Oid {
+        let Some(a) = self.am(am).filter(|a| a.oid >= 16384) else {
+            return am;
+        };
+        (self.rows.am.iter())
+            .find(|b| b.oid < 16384 && b.amhandler == a.amhandler)
+            .map_or(am, |b| b.oid)
+    }
+    /// [`Self::am_kind`] of a relation's `relam` (0 when the relation is gone).
+    pub fn rel_am(&self, relid: Oid) -> Oid {
+        self.rel(relid).map_or(0, |r| self.am_kind(r.relam))
+    }
     /// CLAOID
     pub fn opclass(&self, oid: Oid) -> Option<&PgOpclass> {
         get(&self.rows.opclass, &self.opc_oid, &oid)

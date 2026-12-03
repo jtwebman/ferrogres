@@ -1189,7 +1189,7 @@ fn am_props(cx: &Cx, am: Oid) -> Result<AmProps> {
         canhash,
         storage: false,
     };
-    match am {
+    match cx.cat.am_kind(am) {
         BTREE_AM => Ok(p(5, 6, 5, true, false)),
         HASH_AM => Ok(p(1, 3, 3, false, true)),
         // gist.c / ginutil.c (the AMs themselves are Phase 4)

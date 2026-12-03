@@ -103,7 +103,7 @@ fn property(cx: &FnCx, prop: &str, amoid: Oid, index_oid: Oid, attno: i32) -> Op
     if attno < 0 || attno > natts {
         return None;
     }
-    let am = cat.am(amoid)?;
+    let am = cat.am(cat.am_kind(amoid))?;
     let r = routine(&am.amname)?;
     let p = p?;
     if attno > 0 {

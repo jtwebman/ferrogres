@@ -131,7 +131,7 @@ fn check_index_is_clusterable(cat: &CatalogSnapshot, relid: Oid, index: Oid) -> 
             ));
         }
     };
-    if ixrel.relam != BTREE_AM_OID {
+    if cat.am_kind(ixrel.relam) != BTREE_AM_OID {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "cannot cluster on index \"%s\" because access method does not support clustering",
