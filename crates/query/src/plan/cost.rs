@@ -147,9 +147,14 @@ pub fn expr_width(cat: &CatalogSnapshot, e: &Expr) -> i32 {
 /// `table_block_relation_estimate_size`: pages and tuples of a table from
 /// its current length `curpages` and `pg_class` (relpages, reltuples).
 pub fn rel_size(cat: &CatalogSnapshot, relid: Oid, curpages: u32) -> (f64, f64) {
-    let (relpages, reltuples, hassub) = cat.rel(relid).map_or((0, -1.0, false), |r| {
-        (r.relpages, r.reltuples as f64, r.relhassubclass)
-    });
+    let (relpages, reltuples, hassub, fillfactor) =
+        cat.rel(relid).map_or((0, -1.0, false, 100), |r| {
+            // RelationGetFillFactor (HEAP_DEFAULT_FILLFACTOR)
+            let ff = (r.reloptions.iter().flatten())
+                .find_map(|o| o.strip_prefix("fillfactor=")?.parse().ok())
+                .unwrap_or(100);
+            (r.relpages, r.reltuples as f64, r.relhassubclass, ff)
+        });
     let mut cur = curpages as f64;
     if cur < 10.0 && reltuples < 0.0 && !hassub {
         cur = 10.0;
@@ -168,7 +173,9 @@ pub fn rel_size(cat: &CatalogSnapshot, relid: Oid, curpages: u32) -> (f64, f64) 
             .map(|a| typavgwidth(cat, a.atttypid, a.atttypmod))
             .sum::<i32>()
             + 28;
-        clamp_row_est(((storage::BLCKSZ as i32 - 24) / width) as f64)
+        // matches src/backend/access/table/tableam.c
+        // table_block_relation_estimate_size (integer division)
+        clamp_row_est(((storage::BLCKSZ as i32 - 24) * fillfactor / 100 / width) as f64)
     };
     (cur, (density * cur).round_ties_even())
 }

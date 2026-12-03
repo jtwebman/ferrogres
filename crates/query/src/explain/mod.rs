@@ -3126,19 +3126,31 @@ impl<'a> Estimator<'a> {
                 relid,
                 cols,
                 qual,
-                ..
+                sample,
             } => {
                 let cur = self
                     .cat
                     .locator(self.cluster, *relid)
                     .and_then(|l| self.cluster.nblocks(l))
                     .unwrap_or(0);
-                let (pages, tuples) = cost::rel_size(self.cat, *relid, cur);
+                let (mut pages, mut tuples) = cost::rel_size(self.cat, *relid, cur);
+                let mut page_cost = cp.seq_page_cost;
+                // set_tablesample_rel_size (SampleScanGetSampleSize of
+                // bernoulli.c / system.c) and cost_samplescan: system reads
+                // a sample of the pages, at random
+                if let Some(ts) = sample {
+                    let f = ts.fract.unwrap_or(0.1) as f64;
+                    if ts.tsmhandler == crate::exec::sample::SYSTEM {
+                        pages = clamp_row_est(pages * f).floor();
+                        page_cost = cp.random_page_cost;
+                    }
+                    tuples = clamp_row_est(tuples * f);
+                }
                 self.rels
                     .borrow_mut()
                     .insert((lvl, *scanrelid), (tuples, tuples, *relid));
                 let mut e = scan(qual, tuples, 0.0, 0.0);
-                e.total += cp.seq_page_cost * pages;
+                e.total += page_cost * pages;
                 self.rels
                     .borrow_mut()
                     .insert((lvl, *scanrelid), (tuples, e.rows, *relid));

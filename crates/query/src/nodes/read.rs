@@ -1265,6 +1265,7 @@ impl Reader<'_> {
                         tsmhandler,
                         args,
                         repeatable,
+                        fract: None,
                     }));
                 }
                 RteKind::Relation {

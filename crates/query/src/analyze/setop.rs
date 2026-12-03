@@ -52,7 +52,10 @@ pub(super) fn transform_set_operation_stmt(
     }
     // matches src/backend/parser/analyze.c transformSetOperationStmt
     if let Some(i) = crate::tablecmds::leftmost_into(stmt) {
-        let e = error!(sqlstate::SYNTAX_ERROR, "SELECT ... INTO is not allowed here");
+        let e = error!(
+            sqlstate::SYNTAX_ERROR,
+            "SELECT ... INTO is not allowed here"
+        );
         return Err(cx.pos(e, i.rel.location));
     }
     // The top node: ORDER BY, LIMIT and WITH belong to the whole query.

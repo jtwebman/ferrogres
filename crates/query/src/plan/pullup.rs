@@ -280,7 +280,8 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         // ponytail: an inheritance parent's TABLESAMPLE can't read other
         // relations yet; it stays a LATERAL subquery scan
         if (sub.rtable.iter()).any(|r| {
-            (r.tablesample.iter()).any(|t| t.exprs().any(|e| !level_varnos(e, 1).is_empty()))
+            !plain_table(cat, r)
+                && (r.tablesample.iter()).any(|t| t.exprs().any(|e| !level_varnos(e, 1).is_empty()))
         }) {
             return;
         }

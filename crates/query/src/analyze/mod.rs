@@ -1117,7 +1117,10 @@ fn transform_select_stmt(
     // matches src/backend/parser/analyze.c transformSelectStmt: the allowed
     // INTO was stripped by the caller (transformOptionalSelectInto).
     if let Some(i) = &s.into_clause {
-        let e = error!(sqlstate::SYNTAX_ERROR, "SELECT ... INTO is not allowed here");
+        let e = error!(
+            sqlstate::SYNTAX_ERROR,
+            "SELECT ... INTO is not allowed here"
+        );
         return Err(cx.pos(e, i.rel.location));
     }
     ps.transform_from_clause(&s.from_clause)?;
