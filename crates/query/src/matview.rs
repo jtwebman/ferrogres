@@ -136,6 +136,7 @@ pub(crate) fn create(
         columns,
         persistence,
         options: crate::utility::reloptions(&[], &into.options, false)?,
+        toast_options: crate::utility::toast_reloptions(&[], &into.options, false)?,
         tablespace: 0,
         parents: Vec::new(),
         inherited_not_nulls: Vec::new(),

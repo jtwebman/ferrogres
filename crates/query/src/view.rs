@@ -614,6 +614,7 @@ pub(crate) fn create_view(
         columns,
         persistence,
         options,
+        toast_options: Vec::new(),
         tablespace: 0,
         parents: Vec::new(),
         inherited_not_nulls: Vec::new(),
