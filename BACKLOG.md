@@ -939,7 +939,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each fixed file matches individually (or its remaining diff noted here); stock test 0 diffs; regress count ≥ 91.
 
 ### P1-146 FROM-clause gaps
-- status: doing (agent p1-146)
+- status: done (left: one-row VALUES pull-up into Result (tablesample); partitionwise join for LATERAL TABLESAMPLE (partition_join); ruleutils deparse of USING/NATURAL + USING alias in RTE (create_view); %TYPE in function signatures (misc); sample seed kept across rescans without REPEATABLE; sample scan costing; design question: LATERAL functions into the join search like VALUES)
 - deps: P1-123
 - owns: crates/parser (FROM grammar), crates/query (analyze FROM items, planner/executor for them; plan/joinpath.rs for LATERAL inside JOIN)
 - do: "this FROM item is not supported yet" (join, partition_join, rowsecurity, subselect, tablesample — find which items: TABLESAMPLE (tablesample.c bernoulli/system, REPEATABLE), XMLTABLE, ...), "LATERAL references to other FROM items inside a JOIN is not supported yet" (create_table_like, join, rangefuncs, stats_import), "missing FROM-clause entry for table X" (join, misc, rangefuncs, rowtypes, updatable_views — find the scoping cases we get wrong), JOIN USING aliases (create_view, join).
@@ -1321,6 +1321,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-146: TABLESAMPLE system/bernoulli + REPEATABLE with stock's TID-hash sampler (same rows), Sample Scan in EXPLAIN, views store/deparse it, LATERAL sample args as params; SQL function bodies resolve composite-parameter fields (`x.aa`, `fn.x.aa`, `fn.v.*` — the "missing FROM-clause entry" hunks); JOIN USING (..) AS alias; LATERAL function refs inside a JOIN as nested-loop params. Stock test from_items.
 - P1-143b: foreign keys on partitioned tables on both sides (addFkRecurseReferenced/Referencing, clone on ATTACH/PARTITION OF, DETACH finalize with RI_PartitionRemove_Check, per-partition RI triggers with tgparentid, conparentid rows), SET CONSTRAINTS/ALTER CONSTRAINT recursing to copies, cross-partition UPDATE RI, TRUNCATE via conparentid; NOT NULL name conflicts, DROP NOT NULL on PK/replica identity. foreign_key 1108→59, truncate 117→18 diff lines. Stock test fk_partitions (stock reads our folder).
 - P1-123 slice 3: LATERAL VALUES/subqueries in the join search (lateral relids, inner of a param nested loop), WHERE quals pushed into simple subqueries + join clauses into LATERAL subqueries as param index quals, Memoize (path + cost_memoize_rescan, executor LRU cache at hash_mem, EXPLAIN Cache Key/Mode/Estimates/Hits lines), no Limit for OFFSET 0/LIMIT ALL. Timeouts: join 3→0, memoize 2→0, groupingsets 1→0. Stock test memoize_lateral.
 - P1-143: table-level NOT NULL [NO INHERIT] (named, from LIKE/parents, stock's conflict errors); EXCLUDE USING btree checked on insert/update/ON CONFLICT/build (full-table scan, `ponytail:`); PRIMARY KEY on tables with inheritance children (children get NOT NULL, refuses NO INHERIT/NOT VALID ones); ALTER CONSTRAINT [NO] INHERIT with children. constraints 513→239, inherit 1127→912, alter_table 870→731 diff lines. Stock test constraint_gaps.
