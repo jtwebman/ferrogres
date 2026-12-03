@@ -33,6 +33,8 @@ const WIDTH_THRESHOLD: usize = 1024;
 pub(crate) struct Analyzed {
     pub pages: i32,
     pub totalrows: f64,
+    /// The dead rows seen (`deadrows`), for the statistics system.
+    pub deadrows: f64,
     /// The pg_statistic rows to write (`update_attstats`).
     pub stats: Vec<Tuple>,
 }
@@ -164,7 +166,7 @@ pub(crate) fn analyze_rel(
         }
     }
     let targrows = cols.iter().map(|c| 300 * c.target).fold(100, i32::max) as usize;
-    let (pages, rows, totalrows) = acquire_sample_rows(ctx, cat, relid, targrows)?;
+    let (pages, rows, totalrows, deadrows) = acquire_sample_rows(ctx, cat, relid, targrows)?;
     let mut stats = Vec::new();
     if !rows.is_empty() {
         for c in &cols {
@@ -192,6 +194,7 @@ pub(crate) fn analyze_rel(
     Ok(Analyzed {
         pages,
         totalrows,
+        deadrows,
         stats,
     })
 }
@@ -203,13 +206,13 @@ fn attopt_n_distinct(opts: &[String]) -> Option<f64> {
 }
 
 /// `acquire_sample_rows`: the relation's length, the sampled rows in
-/// physical order, and the live rows in all.
+/// physical order, the live rows in all, and the dead ones.
 fn acquire_sample_rows(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     relid: Oid,
     targrows: usize,
-) -> Result<(i32, Rows, f64)> {
+) -> Result<(i32, Rows, f64, f64)> {
     let c = ctx.xact.cluster();
     let loc = cat.locator(c, relid)?;
     let pages = c.nblocks(loc)?;
@@ -220,8 +223,20 @@ fn acquire_sample_rows(
     let mut seen = 0u64;
     // reservoir sampling (Algorithm R) once the sample is full
     let mut rng = (relid as u64) << 32 | (std::process::id() as u64) | 1;
-    for t in ctx.xact.scan(loc, &snap)? {
+    let mut dead = 0u64;
+    for t in storage::HeapScan::shared(c.clone(), loc)? {
         let t = t?;
+        if !storage::heap::satisfies_mvcc(&t, &snap, ctx.xact)? {
+            // heapam_scan_analyze_next_tuple: dead, recently dead, or
+            // deleted by us
+            use storage::heap::VacStatus as V;
+            match storage::heap::satisfies_vacuum(&t, c, snap.xmin)? {
+                V::Dead | V::RecentlyDead => dead += 1,
+                V::DeleteInProgress if ctx.xact.is_current(t.xmax) => dead += 1,
+                _ => {}
+            }
+            continue;
+        }
         seen += 1;
         if rows.len() < targrows {
             rows.push(t.deform(c, &desc)?);
@@ -236,7 +251,7 @@ fn acquire_sample_rows(
             rows[k] = t.deform(c, &desc)?;
         }
     }
-    Ok((pages as i32, rows, seen as f64))
+    Ok((pages as i32, rows, seen as f64, dead as f64))
 }
 
 /// The width a value takes in a heap tuple (`VARSIZE_ANY`).

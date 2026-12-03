@@ -1067,6 +1067,11 @@ impl Session {
 
     /// `RemoveTempRelationsCallback`: at session end, drop the session's
     /// temp tables in a transaction of their own.
+    /// The query text of portal `name`, for `pg_stat_activity`.
+    pub fn portal_query(&self, name: &[u8]) -> String {
+        (self.portals.get(name)).map_or(String::new(), |p| p.stmt.sql.to_string())
+    }
+
     pub fn end_session(&mut self) {
         if !self.query.may_have_temp() {
             return;

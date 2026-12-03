@@ -447,7 +447,13 @@ pub(crate) fn exec_vacuum(
                 }
                 for rel in todo {
                     let base = cur.as_ref().unwrap_or(cat);
-                    for (id, pages, tuples, vis) in lazy_vacuum_rel(ctx, base, rel, &o)? {
+                    let start = crate::pgstat::now();
+                    let (stats, live, dead) = lazy_vacuum_rel(ctx, base, rel, &o)?;
+                    // pgstat_report_vacuum
+                    if let Some(h) = &ctx.session.stats_hub {
+                        h.report_vacuum(cat.db.oid, rel, live, dead, start);
+                    }
+                    for (id, pages, tuples, vis) in stats {
                         set_stats(&mut cur, id, pages, tuples, Some(vis))?;
                     }
                 }
@@ -495,11 +501,27 @@ pub(crate) fn exec_vacuum(
                 // ponytail: relallvisible/relallfrozen as VACUUM (or a
                 // former one) left them: there is no visibility map to count.
                 let base = cur.as_ref().unwrap_or(cat);
+                let start = crate::pgstat::now();
                 let a = crate::analyzestats::analyze_rel(ctx, base, relid, va_cols)?;
+                // pgstat_report_analyze
+                if let Some(h) = &ctx.session.stats_hub {
+                    let (live, dead) = (ctx.session.stats.borrow()).analyze_counts(
+                        relid,
+                        a.totalrows as i64,
+                        a.deadrows as i64,
+                    );
+                    h.report_analyze(cat.db.oid, relid, live, dead, va_cols.is_empty(), start);
+                }
                 if !a.stats.is_empty() {
                     cur = Some(base.put_statistics(ctx.xact, a.stats)?);
                 }
                 set_stats(&mut cur, relid, a.pages, a.totalrows as f32, None)?;
+            } else if r.relkind == b'p'
+                && let Some(h) = &ctx.session.stats_hub
+            {
+                // do_analyze_rel's inh pass of a partitioned table
+                let start = crate::pgstat::now();
+                h.report_analyze(cat.db.oid, relid, 0, 0, va_cols.is_empty(), start);
             }
         }
     }
@@ -525,7 +547,7 @@ fn lazy_vacuum_rel(
     cat: &CatalogSnapshot,
     relid: Oid,
     o: &Opts,
-) -> Result<Vec<RelStats>> {
+) -> Result<(Vec<RelStats>, i64, i64)> {
     use storage::{gin::GIN_AM_OID, gist::GIST_AM_OID, hash::HASH_AM_OID, spgist::SPGIST_AM_OID};
     let c = ctx.xact.cluster();
     let r = cat.rel(relid).unwrap();
@@ -698,7 +720,10 @@ fn lazy_vacuum_rel(
             (vis as i32, frozen as i32),
         ),
     );
-    Ok(updates)
+    // new_live_tuples and recently_dead_tuples (+ missed_dead_tuples)
+    let live = out.new_live_tuples as i64;
+    let dead = (out.new_rel_tuples - out.new_live_tuples.max(0.0)) as i64;
+    Ok((updates, live, dead))
 }
 
 /// `validate_va_cols_list`.

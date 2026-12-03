@@ -2125,8 +2125,11 @@ pub(crate) fn build_index(
     let mut spgist_rows = Vec::new();
     let mut brin_rows = Vec::new();
     let mut live = Vec::new();
+    // heapam_index_build_range_scan's heap scan counts as a seq scan
+    ctx.session.stats.borrow_mut().count_scan(heap, 1);
     let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, |tid, t, alive| {
         ctx_check_cancel(ctx)?;
+        ctx.session.stats.borrow_mut().count_returned(heap, 1);
         let row = t.deform(c, &desc)?;
         let row: Row = (row.into_iter().enumerate())
             .map(|(i, v)| match v {

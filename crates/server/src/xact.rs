@@ -122,6 +122,12 @@ pub struct Xact {
     /// `stmtStartTimestamp` (a timestamptz): set by the caller before
     /// each command; an implicit transaction starts at it.
     pub stmt_start: i64,
+    /// The session's pending statistics, told of each (sub)transaction
+    /// end (`AtEOXact_PgStat`, `AtEOSubXact_PgStat`), and where they go.
+    pub stats: Option<(
+        std::rc::Rc<std::cell::RefCell<query::pgstat::Local>>,
+        Arc<query::pgstat::StatsHub>,
+    )>,
 }
 
 /// The transaction characteristics (`SavedTransactionCharacteristics`).
@@ -192,6 +198,7 @@ impl Xact {
             pipelining: false,
             aborted: false,
             generation: 0,
+            stats: None,
             notices: Vec::new(),
             storage,
             tx: None,
@@ -739,14 +746,34 @@ impl Xact {
         self.generation += 1;
         self.snapshot = None;
         let ddl = self.ddl.take();
+        let changed = ddl.clone();
         let shared = std::mem::take(&mut self.shared_ddl);
-        if let Some(tx) = self.tx.take() {
-            match &self.storage {
-                Some(s) if ddl.is_some() || shared => s.catalogs.commit(tx, s.db, ddl, shared)?,
-                _ => tx.commit()?,
-            }
+        let r = match self.tx.take() {
+            Some(tx) => match &self.storage {
+                Some(s) if ddl.is_some() || shared => s.catalogs.commit(tx, s.db, ddl, shared),
+                _ => tx.commit(),
+            },
+            None => Ok(()),
+        };
+        if let (Ok(()), Some((l, h)), Some((base, ours))) = (&r, &self.stats, changed) {
+            l.borrow_mut().objects_changed(h, true, &base, &ours);
         }
-        Ok(())
+        self.stats_end(r.is_ok());
+        r
+    }
+
+    /// `AtEOXact_PgStat`.
+    fn stats_end(&self, commit: bool) {
+        if let Some((l, _)) = &self.stats {
+            l.borrow_mut().at_eoxact(commit);
+        }
+    }
+
+    /// `AtEOSubXact_PgStat` of the current storage subtransaction.
+    fn stats_sub_end(&self, commit: bool) {
+        if let (Some((l, _)), Some(tx)) = (&self.stats, &self.tx) {
+            l.borrow_mut().at_eosubxact(commit, tx.nest_level() + 1);
+        }
     }
 
     /// `AbortTransaction`: undo, but keep the (failed) transaction until
@@ -756,8 +783,14 @@ impl Xact {
         guc.end_nest_level(false, 1);
         self.aborted = true;
         self.snapshot = None;
-        self.ddl = None;
+        let ddl = self.ddl.take();
         self.shared_ddl = false;
+        if self.tx.is_some() {
+            if let (Some((l, h)), Some((base, ours))) = (&self.stats, ddl) {
+                l.borrow_mut().objects_changed(h, false, &base, &ours);
+            }
+            self.stats_end(false);
+        }
         if let Some(tx) = self.tx.take()
             && let Err(e) = tx.abort()
         {
@@ -809,6 +842,7 @@ impl Xact {
     fn commit_subtransaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(true, self.cur().guc_level);
         if let (Some(tx), true) = (&self.tx, self.cur().started) {
+            self.stats_sub_end(true);
             tx.commit_sub();
         }
         let l = self.stack.pop().unwrap();
@@ -828,6 +862,9 @@ impl Xact {
     /// the level until cleanup.
     fn abort_subtransaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(false, self.cur().guc_level);
+        if self.cur().started {
+            self.stats_sub_end(false);
+        }
         let l = self.stack.last_mut().unwrap();
         if let (Some(tx), true) = (&self.tx, std::mem::take(&mut l.started))
             && let Err(e) = tx.abort_sub()

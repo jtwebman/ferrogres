@@ -70,6 +70,8 @@ pub struct Shared {
     pub checkpointing: Mutex<bool>,
     /// LISTEN/NOTIFY inboxes.
     pub hub: Arc<query::NotifyHub>,
+    /// The cumulative statistics and `pg_stat_activity`.
+    pub stats: Arc<query::pgstat::StatsHub>,
 }
 
 /// The latest committed catalog snapshot of each database, loaded on first
@@ -231,6 +233,7 @@ fn start() -> Result<(), PgError> {
         cluster,
         checkpointing: Mutex::new(false),
         hub: Arc::new(query::NotifyHub::default()),
+        stats: Arc::new(query::pgstat::StatsHub::default()),
     });
     {
         let shared = shared.clone();

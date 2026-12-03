@@ -382,6 +382,8 @@ impl<'a> Spi<'a> {
     /// `ReleaseCurrentSubTransaction`.
     pub fn release_subxact(&self, sub: SubXact) {
         self.env.guc.guc().end_nest_level(true, sub.guc_level);
+        let nest = self.xact.nest_level() + 1;
+        (self.session().stats.borrow_mut()).at_eosubxact(true, nest);
         self.xact.commit_sub();
     }
 
@@ -393,6 +395,8 @@ impl<'a> Spi<'a> {
         self.env.guc.guc().end_nest_level(false, sub.guc_level);
         *s.catalog.borrow_mut() = sub.catalog;
         s.catalog_changed.set(sub.catalog_changed);
+        let nest = self.xact.nest_level() + 1;
+        s.stats.borrow_mut().at_eosubxact(false, nest);
         let r = self.xact.abort_sub();
         self.refresh_settings();
         r
@@ -430,6 +434,8 @@ impl<'a> Spi<'a> {
             _ => None,
         };
         let latest = end.end(self.xact, commit, ddl, types::datetime::current_timestamp());
+        let ok = commit && latest.is_ok();
+        s.stats.borrow_mut().at_eoxact(ok);
         // The next transaction: AND CHAIN keeps the characteristics.
         {
             let mut g = gc.guc();
