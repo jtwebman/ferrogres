@@ -332,7 +332,13 @@ fn get_functiondef(io: &IoCx, p: &PgProc) -> Result<String> {
         print_function_rettype(io, &mut buf, p)?;
         buf.push('\n');
     }
-    // (transforms aren't supported)
+    // print_function_trftypes
+    if let Some(t) = p.protrftypes.as_ref().filter(|t| !t.is_empty()) {
+        let v: Vec<String> = (t.iter())
+            .map(|&t| format!("FOR TYPE {}", format_type_be(cat, io.sp, t)))
+            .collect();
+        let _ = writeln!(buf, " TRANSFORM {}", v.join(", "));
+    }
     let lang = cat
         .language(p.prolang)
         .map_or("???", |l| l.lanname.as_str());

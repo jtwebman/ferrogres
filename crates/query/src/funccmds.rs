@@ -1035,6 +1035,7 @@ fn create_function(
 
     // compute_function_attributes
     let (mut as_item, mut lang_item, mut window_item) = (None, None, None);
+    let mut transform_item: Option<&DefElem> = None;
     let mut common = Common::default();
     for d in &s.options {
         match d.defname.as_str() {
@@ -1059,7 +1060,10 @@ fn create_function(
                 *slot = Some(d);
             }
             "transform" => {
-                return Err(cx.pos(crate::analyze::not_supported("TRANSFORM"), d.location));
+                if transform_item.is_some() {
+                    return Err(conflicting(cx, d));
+                }
+                transform_item = Some(d);
             }
             _ => {
                 if !common.take(cx, s.is_procedure, d)? {
@@ -1093,6 +1097,34 @@ fn create_function(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied for language %s", &lang_name
         ));
+    }
+    // the TRANSFORM FOR TYPE list: base element types, and the transforms
+    // the function then depends on
+    let mut trftypes: Option<Vec<Oid>> = None;
+    let mut trfoids = Vec::new();
+    if let Some(Node::List(l)) = transform_item.and_then(|d| d.arg.as_ref()) {
+        let mut types = Vec::new();
+        for n in l {
+            let Node::TypeName(t) = n else { continue };
+            let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
+            let typeid = cat.typename_type_id(cx.sp, &names, !t.array_bounds.is_empty())?;
+            let elt = cat.element_type(cat.base_type(typeid));
+            let typeid = if elt != 0 { elt } else { typeid };
+            // get_transform_oid
+            let trf = cat
+                .transform_by_type_lang(typeid, lang_oid)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "transform for type %s language \"%s\" does not exist",
+                        crate::analyze::format_type_be(cat, cx.sp, typeid),
+                        &lang_name
+                    )
+                })?;
+            types.push(typeid);
+            trfoids.push(trf.oid);
+        }
+        trftypes = Some(types);
     }
     let is_window = window_item.is_some_and(bool_arg);
     let strict = common.strict.is_some_and(bool_arg);
@@ -1389,6 +1421,7 @@ fn create_function(
     for d in &params.defaults {
         expr_deps.extend(crate::utility::expr_references(cat, d)?);
     }
+    expr_deps.extend(trfoids.iter().map(|&t| (catalog::PG_TRANSFORM, t, 0)));
     if let Some((qs, _)) = &body_queries {
         query_deps(cat, qs, &mut expr_deps)?;
     }
@@ -1416,6 +1449,7 @@ fn create_function(
         ndefaults: params.defaults.len() as i16,
         argdefaults: (!params.defaults.is_empty())
             .then(|| crate::nodes::out::list_to_string(&params.defaults)),
+        trftypes,
         prosrc,
         probin,
         sqlbody,

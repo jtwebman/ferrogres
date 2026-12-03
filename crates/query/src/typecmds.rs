@@ -573,6 +573,17 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
                 ],
             }
         }
+        catalog::PG_TRANSFORM => {
+            let t = cat.transform(obj);
+            Msg {
+                id: "transform for %s language %s",
+                args: args![
+                    format_type_be(cat, cx.sp, t.map_or(0, |t| t.trftype)),
+                    t.and_then(|t| cat.language(t.trflang))
+                        .map_or(String::new(), |l| l.lanname.clone())
+                ],
+            }
+        }
         PG_ATTRDEF => {
             let d = cat.rows.attrdef.iter().find(|d| d.oid == obj);
             let col = d

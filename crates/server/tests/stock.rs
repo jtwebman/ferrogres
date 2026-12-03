@@ -7257,3 +7257,10 @@ fn agg_gaps_rows() {
     assert!(a.contains("log_agg") && a.contains("my_pdisc"), "{a}");
     assert!(a == b, "{}", first_diff(&a, &b));
 }
+
+/// `sql/transforms.sql` (P1-163: pg_transform, CREATE/DROP TRANSFORM,
+/// CREATE FUNCTION ... TRANSFORM FOR TYPE); both protocols.
+#[test]
+fn transforms() {
+    difftest_file("transforms.sql", include_str!("sql/transforms.sql"), 70);
+}

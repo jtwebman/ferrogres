@@ -480,6 +480,40 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
             }
             Ok((PG_CAST, cast.oid, 0))
         }
+        O::Transform => {
+            let Node::List(l) = &c.object else {
+                return Err(not_supported("this COMMENT target"));
+            };
+            let (Some(Node::TypeName(t)), Some(Node::String(lang))) = (l.first(), l.get(1)) else {
+                return Err(not_supported("this COMMENT target"));
+            };
+            let ty = type_oid(cx, t)?;
+            let lid = cat
+                .language_by_name(lang)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "language \"%s\" does not exist",
+                        lang.as_str()
+                    )
+                })?
+                .oid;
+            let trf = cat.transform_by_type_lang(ty, lid).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "transform for type %s language \"%s\" does not exist",
+                    format_type_be(cat, cx.sp, ty),
+                    lang.as_str()
+                )
+            })?;
+            if !crate::aclchk::owns(ctx, cat.typ(ty).map_or(0, |t| t.typowner)) {
+                return Err(crate::aclchk::not_owner_error(
+                    ObjectType::Type,
+                    &format_type_be(cat, cx.sp, ty),
+                ));
+            }
+            Ok((catalog::PG_TRANSFORM, trf.oid, 0))
+        }
         O::Tabconstraint => {
             let mut ns = names(&c.object);
             let con = ns.pop().unwrap_or("");

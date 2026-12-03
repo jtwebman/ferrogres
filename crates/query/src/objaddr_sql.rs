@@ -674,17 +674,18 @@ pub(crate) fn pg_get_object_address(
         }
         "transform" => {
             let t = type_oid(n0)?;
-            if cat.language_by_name(&args[0]).is_none() {
+            let Some(l) = cat.language_by_name(&args[0]) else {
                 return Err(missing("language", &args[0]));
-            }
-            // ponytail: there is no pg_transform catalog (CREATE TRANSFORM
-            // isn't supported), so no transform exists
-            Err(error!(
-                sqlstate::UNDEFINED_OBJECT,
-                "transform for type %s language \"%s\" does not exist",
-                format_type_be(cat, sp, t),
-                args[0].as_str()
-            ))
+            };
+            let trf = cat.transform_by_type_lang(t, l.oid).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "transform for type %s language \"%s\" does not exist",
+                    format_type_be(cat, sp, t),
+                    args[0].as_str()
+                )
+            })?;
+            addr(catalog::PG_TRANSFORM, trf.oid, 0)
         }
         "aggregate" | "function" | "procedure" => {
             let ot = match ty {

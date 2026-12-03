@@ -311,7 +311,8 @@ PgProc = 1255; {
     provolatile: u8, proparallel: u8, pronargs: i16, pronargdefaults: i16,
     prorettype: Oid, proargtypes: Vec<Oid>, proallargtypes: Option<Vec<Oid>>,
     proargmodes: Option<Vec<u8>>, proargnames: Option<Vec<String>>,
-    proargdefaults: Option<String>, prosrc: String, probin: Option<String>,
+    proargdefaults: Option<String>, protrftypes: Option<Vec<Oid>>, prosrc: String,
+    probin: Option<String>,
 });
 
 catalog_row!(/// `pg_language`.
@@ -343,6 +344,9 @@ PgCast = 2605; {
     oid: Oid, castsource: Oid, casttarget: Oid, castfunc: Oid, castcontext: u8,
     castmethod: u8,
 });
+
+catalog_row!(/// `pg_transform`.
+PgTransform = 3576; { oid: Oid, trftype: Oid, trflang: Oid, trffromsql: Oid, trftosql: Oid });
 
 catalog_row!(/// `pg_attrdef`. `adbin` is the `nodeToString` text of the default
 /// expression; parsing it (readfuncs.c) is the analyzer's job.

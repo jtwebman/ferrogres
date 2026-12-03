@@ -213,6 +213,7 @@ impl CatalogSnapshot {
             | 2616
             | 2753
             | 2605
+            | 3576
             | 3456
             | PG_CONVERSION
             | PG_AM

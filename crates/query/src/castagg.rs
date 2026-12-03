@@ -1,4 +1,5 @@
-//! `CREATE CAST` (functioncmds.c `CreateCast`) and `CREATE [OR REPLACE]
+//! `CREATE CAST` (functioncmds.c `CreateCast`), `CREATE TRANSFORM`
+//! (`CreateTransform`) and `CREATE [OR REPLACE]
 //! AGGREGATE` (aggregatecmds.c `DefineAggregate`, pg_aggregate.c
 //! `AggregateCreate`). The rows are written by `catalog::castagg`.
 //!
@@ -22,8 +23,8 @@ const ANY: Oid = 2276;
 
 pub fn handles(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::CreateCast(_) => true,
-        Stmt::Drop(d) => d.remove_type == ObjectType::Cast,
+        Stmt::CreateCast(_) | Stmt::CreateTransform(_) => true,
+        Stmt::Drop(d) => matches!(d.remove_type, ObjectType::Cast | ObjectType::Transform),
         Stmt::Define(d) => d.kind == ObjectType::Aggregate,
         _ => false,
     }
@@ -32,6 +33,8 @@ pub fn handles(stmt: &Stmt) -> bool {
 pub fn tag(stmt: &Stmt) -> &'static str {
     match stmt {
         Stmt::CreateCast(_) => "CREATE CAST",
+        Stmt::CreateTransform(_) => "CREATE TRANSFORM",
+        Stmt::Drop(d) if d.remove_type == ObjectType::Transform => "DROP TRANSFORM",
         Stmt::Drop(_) => "DROP CAST",
         _ => "CREATE AGGREGATE",
     }
@@ -57,6 +60,10 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let mut notices = Vec::new();
     let catalog = match stmt {
         Stmt::CreateCast(c) => Some(create_cast(&cx, ctx, c)?),
+        Stmt::CreateTransform(t) => Some(create_transform(&cx, ctx, t)?),
+        Stmt::Drop(d) if d.remove_type == ObjectType::Transform => {
+            drop_transforms(&cx, ctx, d, &mut notices)?
+        }
         Stmt::Drop(d) => drop_casts(&cx, ctx, d, &mut notices)?,
         Stmt::Define(d) => Some(define_aggregate(&cx, ctx, d)?),
         _ => unreachable!(),
@@ -353,6 +360,223 @@ fn create_cast(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateCastStmt) -> Result<Catal
     Ok(cat
         .cast_create(ctx.xact, src, tgt, funcid, incast, outcast, context, method)?
         .1)
+}
+
+/// `check_transform_function`.
+fn check_transform_function(p: &catalog::PgProc) -> Result<()> {
+    let bad = |msg: &'static str| {
+        PgError::new(
+            Severity::Error,
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            msg,
+            args![],
+        )
+    };
+    if p.provolatile == b'v' {
+        return Err(bad("transform function must not be volatile"));
+    }
+    if p.prokind != b'f' {
+        return Err(bad("transform function must be a normal function"));
+    }
+    if p.proretset {
+        return Err(bad("transform function must not return a set"));
+    }
+    if p.proargtypes.len() != 1 {
+        return Err(bad("transform function must take one argument"));
+    }
+    if p.proargtypes[0] != INTERNAL {
+        return Err(error!(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "first argument of transform function must be type %s", "internal"
+        ));
+    }
+    Ok(())
+}
+
+/// `CreateTransform`.
+fn create_transform(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    s: &ast::CreateTransformStmt,
+) -> Result<CatalogSnapshot> {
+    let cat = cx.cat;
+    // typenameTypeId(NULL, ...): no error position
+    let names: Vec<&str> = s.type_name.names.iter().map(String::as_str).collect();
+    let typeid = cat.typename_type_id(cx.sp, &names, !s.type_name.array_bounds.is_empty())?;
+    let t = cat.typ(typeid).unwrap();
+    if t.typtype == b'p' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "data type %s is a pseudo-type",
+            crate::funccmds::type_name_to_string(&s.type_name)
+        ));
+    }
+    if t.typtype == b'd' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "data type %s is a domain",
+            crate::funccmds::type_name_to_string(&s.type_name)
+        ));
+    }
+    if !crate::aclchk::owns(ctx, t.typowner) {
+        return Err(crate::aclchk::not_owner_error(
+            ObjectType::Type,
+            &format_type_be(cat, cx.sp, typeid),
+        ));
+    }
+    if !ctx.superuser && !cat.object_aclcheck(1247, typeid, ctx.role, catalog::ACL_USAGE) {
+        return Err(crate::aclchk::aclcheck_error(
+            ObjectType::Type,
+            &format_type_be(cat, cx.sp, typeid),
+        ));
+    }
+    let lang = cat.language_by_name(&s.lang).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "language \"%s\" does not exist",
+            s.lang.as_str()
+        )
+    })?;
+    let langid = lang.oid;
+    if !ctx.superuser && !cat.object_aclcheck(2612, langid, ctx.role, catalog::ACL_USAGE) {
+        return Err(crate::aclchk::aclcheck_error(ObjectType::Language, &s.lang));
+    }
+    // each function: ownership, EXECUTE, the return type, its shape
+    let func = |f: &Option<ast::ObjectWithArgs>, from: bool| -> Result<Oid> {
+        let Some(f) = f else { return Ok(0) };
+        let id =
+            crate::funccmds::lookup_func_with_args(cx, ObjectType::Function, f, false)?.unwrap();
+        let p = cat.proc(id).unwrap();
+        let name = f.objname.join(".");
+        if !crate::aclchk::owns(ctx, p.proowner) {
+            return Err(crate::aclchk::not_owner_error(ObjectType::Function, &name));
+        }
+        if !ctx.superuser && !cat.object_aclcheck(1255, id, ctx.role, catalog::ACL_EXECUTE) {
+            return Err(crate::aclchk::aclcheck_error(ObjectType::Function, &name));
+        }
+        if from && p.prorettype != INTERNAL {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "return data type of FROM SQL function must be %s", "internal"
+            ));
+        }
+        if !from && p.prorettype != typeid {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "return data type of TO SQL function must be the transform data type"
+            ));
+        }
+        check_transform_function(p)?;
+        Ok(id)
+    };
+    let fromsql = func(&s.fromsql, true)?;
+    let tosql = func(&s.tosql, false)?;
+    let old = cat.transform_by_type_lang(typeid, langid).map(|t| t.oid);
+    if old.is_some() && !s.replace {
+        return Err(error!(
+            sqlstate::DUPLICATE_OBJECT,
+            "transform for type %s language \"%s\" already exists",
+            format_type_be(cat, cx.sp, typeid),
+            s.lang.as_str()
+        ));
+    }
+    Ok(cat
+        .transform_create(ctx.xact, typeid, langid, fromsql, tosql, old)?
+        .1)
+}
+
+/// DROP TRANSFORM (`get_object_address` for a transform, ownership of its
+/// type, `performMultipleDeletions`).
+fn drop_transforms(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    s: &ast::DropStmt,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let mut roots = Vec::new();
+    for obj in &s.objects {
+        let Node::List(l) = obj else {
+            return Err(not_supported("this DROP target"));
+        };
+        let [Node::TypeName(tn), Node::String(lang)] = &l[..] else {
+            return Err(not_supported("this DROP target"));
+        };
+        let names: Vec<&str> = tn.names.iter().map(String::as_str).collect();
+        let array = !tn.array_bounds.is_empty();
+        let typ = if s.missing_ok {
+            cat.lookup_type_name(cx.sp, &names, array, true)
+        } else {
+            cat.typename_type_id(cx.sp, &names, array).map(Some)
+        }?;
+        let langid = match cat.language_by_name(lang) {
+            Some(l) => Some(l.oid),
+            None if s.missing_ok => None,
+            None => {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "language \"%s\" does not exist",
+                    lang.as_str()
+                ));
+            }
+        };
+        let found = typ
+            .zip(langid)
+            .and_then(|(t, l)| Some((t, cat.transform_by_type_lang(t, l)?.oid)));
+        let Some((typ, trf)) = found else {
+            if !s.missing_ok {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "transform for type %s language \"%s\" does not exist",
+                    format_type_be(cat, cx.sp, typ.unwrap_or(0)),
+                    lang.as_str()
+                ));
+            }
+            // does_not_exist_skipping
+            let skip = |id: &'static str, a: Vec<Arg>| {
+                PgError::new(Severity::Notice, sqlstate::SUCCESSFUL_COMPLETION, id, a)
+            };
+            let n = tn.names.len();
+            notices.push(if typ.is_some() {
+                skip(
+                    "transform for type %s language \"%s\" does not exist, skipping",
+                    args![crate::funccmds::type_name_to_string(tn), lang.as_str()],
+                )
+            } else if n >= 2 && cat.namespace_by_name(&tn.names[n - 2]).is_none() {
+                skip(
+                    "schema \"%s\" does not exist, skipping",
+                    args![tn.names[n - 2].clone()],
+                )
+            } else {
+                skip(
+                    "type \"%s\" does not exist, skipping",
+                    args![crate::funccmds::type_name_to_string(tn)],
+                )
+            });
+            continue;
+        };
+        if !crate::aclchk::owns(ctx, cat.typ(typ).unwrap().typowner) {
+            return Err(crate::aclchk::not_owner_error(
+                ObjectType::Type,
+                &format_type_be(cat, cx.sp, typ),
+            ));
+        }
+        let root = (catalog::PG_TRANSFORM, trf, 0);
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    crate::typecmds::perform_deletion(
+        cx,
+        ctx,
+        &roots,
+        s.behavior == ast::DropBehavior::Cascade,
+        notices,
+    )
+    .map(Some)
 }
 
 /// `lookup_agg_function`: the function `names` taking `argtypes` (VARIADIC
