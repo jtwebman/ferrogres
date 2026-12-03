@@ -220,6 +220,7 @@ impl ParseState<'_> {
             tsmhandler: handler,
             args,
             repeatable,
+            fract: None,
         })
     }
 

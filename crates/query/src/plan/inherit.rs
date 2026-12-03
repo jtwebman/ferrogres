@@ -426,7 +426,10 @@ impl Planner<'_, '_> {
             &self.q.rte(rti).security_quals,
             super::qual_level(&self.q.rtable),
         );
-        let sample = self.q.rte(rti).tablesample.clone();
+        let mut sample = self.q.rte(rti).tablesample.clone();
+        if let Some(ts) = &mut sample {
+            ts.fract = Some(self.sample_fract(ts));
+        }
         if sample
             .as_ref()
             .is_some_and(|ts| ts.exprs().any(|e| !e.vars().is_empty()))

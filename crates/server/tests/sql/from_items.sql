@@ -18,6 +18,16 @@ select * from (values (0), (100)) v(pct),
   lateral (select count(*) from ts tablesample bernoulli (pct)) ss;
 select * from (values (0), (100)) v(pct),
   lateral (select count(*) from ts tablesample system (pct)) ss;
+-- P1-171: sample size estimates (SampleScanGetSampleSize), LATERAL pulled up
+explain select id from ts tablesample system (50);
+explain select id from ts tablesample bernoulli (20) where id > 3;
+explain select id from ts tablesample bernoulli (null::float4);
+explain select * from (values (0), (100)) v(pct),
+  lateral (select id from ts tablesample bernoulli (pct)) ss;
+explain select pct, count(id) from
+  ((values (0)) v(pct) full join (values (100)) w(pct) using (pct)),
+  lateral (select * from ts tablesample bernoulli (pct)) ss
+  group by pct order by pct;
 create table ts_p (a int) partition by list (a);
 create table ts_p1 partition of ts_p for values in (1);
 create table ts_p2 partition of ts_p for values in (2);

@@ -1455,6 +1455,9 @@ pub struct TableSampleClause {
     pub tsmhandler: Oid,
     pub args: Vec<Expr>,
     pub repeatable: Option<Expr>,
+    /// The planner's sample fraction (`SampleScanGetSampleSize`'s
+    /// `samplefract`), set on a Sample Scan's copy only.
+    pub fract: Option<f32>,
 }
 
 impl TableSampleClause {

@@ -1750,6 +1750,17 @@ pub(crate) fn fold_consts(cat: &CatalogSnapshot, e: &mut Expr) {
             }
             return;
         }
+        // COALESCE whose first non-NULL-constant argument is a constant
+        Expr::Coalesce(c) => {
+            let first = c
+                .args
+                .iter()
+                .find(|a| !matches!(a, Expr::Const(k) if k.value.is_none()));
+            if let Some(k @ Expr::Const(_)) = first {
+                *e = k.clone();
+            }
+            return;
+        }
         Expr::Array(a) if !a.multidims && all_const(&a.elements) => {
             let Ok(elem) = crate::exec::typeio::elem_info(cat, a.element_typeid) else {
                 return;
@@ -3740,6 +3751,46 @@ impl Planner<'_, '_> {
     /// A scan of `rti` that also computes the VIRTUAL columns read above
     /// it (`self.virt`): an Append of one projection over the scan, which
     /// EXPLAIN shows as the scan with those expressions in its output.
+    /// `samplefract` of the built-in methods' `SampleScanGetSampleSize`
+    /// (matches src/backend/access/tablesample/bernoulli.c and system.c):
+    /// the percentage argument as `estimate_expression_value` sees it
+    /// (PlaceHolderVars stripped), else 10%.
+    fn sample_fract(&self, ts: &TableSampleClause) -> f32 {
+        let Some(mut e) = ts.args.first().cloned() else {
+            return 0.1;
+        };
+        // (a constant output of a subquery not pulled up is what a
+        // pulled-up one's PlaceHolderVar would hold)
+        crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+            if v.varlevelsup != d {
+                return None;
+            }
+            if let Some(p) =
+                (self.q.placeholders.iter()).find(|p| p.rti == v.varno && p.attno == v.varattno)
+            {
+                return Some(crate::nodes::read::level_copy(&p.expr, d));
+            }
+            let RteKind::Subquery(sub) = &self.q.rte(v.varno).kind else {
+                return None;
+            };
+            (sub.target_list.iter())
+                .find(|t| t.resno == v.varattno && matches!(t.expr, Expr::Const(_)))
+                .map(|t| t.expr.clone())
+        });
+        fold_consts(self.cat, &mut e);
+        match &e {
+            Expr::Const(Const { value: Some(d), .. }) => {
+                let f = d.as_f32();
+                if (0.0..=100.0).contains(&f) {
+                    f / 100.0
+                } else {
+                    0.1
+                }
+            }
+            _ => 0.1,
+        }
+    }
+
     fn virtual_scan(&self, rti: usize, scan: Plan) -> Plan {
         let Some((out, exprs)) = self.virt.get(&rti) else {
             return scan;
@@ -4038,7 +4089,10 @@ impl Planner<'_, '_> {
                             );
                             let mut sample = self.q.rte(rti).tablesample.clone();
                             let params = match &mut sample {
-                                Some(ts) => lateral_params(self.g, ts.exprs_mut(), 0),
+                                Some(ts) => {
+                                    ts.fract = Some(self.sample_fract(ts));
+                                    lateral_params(self.g, ts.exprs_mut(), 0)
+                                }
                                 None => Vec::new(),
                             };
                             let plan = Plan::SeqScan {

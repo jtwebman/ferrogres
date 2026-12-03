@@ -81,6 +81,14 @@ select * from c9 order by x;
 select x into temp c10 from base;
 select relpersistence from pg_class where relname = 'c10';
 select * into c9 from base;
+-- INTO where it isn't allowed: errors, and inserts nothing
+insert into c9 select 1 into cnope;
+select count(*) from c9;
+select * from (select 1 into cnope) s;
+select 1 union select 2 into cnope;
+select 1 into c9u union select 2 order by 1;
+select * from c9u order by 1;
+copy (select 1 into cnope union select 2) to stdout;
 create temp table c11 as select * from base;
 select count(*) from c11;
 create table c12 as select * from nosuch;

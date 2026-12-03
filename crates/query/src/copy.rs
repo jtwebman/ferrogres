@@ -2476,7 +2476,7 @@ fn copy_to(
             stmt_len: 0,
         };
         if matches!(&raw.stmt, Stmt::CreateTableAs(_))
-            || matches!(&raw.stmt, Stmt::Select(s) if s.into_clause.is_some())
+            || crate::tablecmds::select_into(&raw.stmt).is_some()
         {
             // matches src/backend/commands/copyto.c BeginCopy
             return Err(error!(

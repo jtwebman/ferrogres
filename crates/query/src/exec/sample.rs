@@ -12,7 +12,7 @@ use storage::{Oid, Tid};
 use types::hashfn::hash_bytes;
 
 const BERNOULLI: Oid = 3313;
-const SYSTEM: Oid = 3314;
+pub(crate) const SYSTEM: Oid = 3314;
 
 /// Whether `GetTsmRoutine` knows the handler.
 pub fn is_builtin_handler(h: Oid) -> bool {

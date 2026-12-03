@@ -3762,7 +3762,11 @@ pub(crate) fn truncate(
 /// a set operation holds it), if `stmt` is one.
 pub(crate) fn select_into(stmt: &Stmt) -> Option<&ast::IntoClause> {
     let Stmt::Select(s) = stmt else { return None };
-    let mut s: &ast::SelectStmt = s;
+    leftmost_into(s)
+}
+
+/// The INTO clause of `s`'s leftmost SELECT.
+pub(crate) fn leftmost_into(mut s: &ast::SelectStmt) -> Option<&ast::IntoClause> {
     while let Some(l) = s
         .larg
         .as_deref()
