@@ -917,6 +917,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-153 planner for aggregates and windows: MIN/MAX via index, WindowAgg run conditions, window pushdown
+- status: doing (agent p1-153)
+- deps: —
+- owns: crates/query (plan: new planagg.rs, window/agg planning, prosupport calls), crates/types (prosupport fns for window run conditions)
+- do: planagg.c MIN/MAX → InitPlan Limit over an index scan (aggregates, create_index, select_*; also P2-4f's item); WindowAgg Run Condition (prosupport SupportRequestWFuncMonotonic for row_number/rank/dense_rank/count, upstream find_window_run_conditions) and "Run Condition"/"Window:" EXPLAIN lines (window, create_aggregate); push quals on PARTITION BY columns into subqueries with window functions (check_output_expressions/qual_is_pushdown_safe) and window sort-key ordering like stock (select_active_windows ordering) — window; partial/partitionwise aggregation if time remains (aggregates).
+- done when: those plan hunks gone from window, aggregates, create_aggregate run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-152 near-pass sweep from the 109/243 run, part 2
 - status: doing (agent p1-152)
 - deps: —
