@@ -1,7 +1,6 @@
 //! File access functions (src/backend/utils/adt/genfile.c): `pg_read_file`,
 //! `pg_read_binary_file`, `pg_ls_dir`. Privileges come from the functions'
 //! ACLs (revoked from PUBLIC); the path check is `convert_and_check_filename`.
-// ponytail: no pg_stat_file / pg_ls_*dir yet (they need a record result).
 
 use super::funcs::{FnCx, Native, Rows};
 use errors::{Result, error, sqlstate};
@@ -177,6 +176,112 @@ fn ls_dir(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     })))
 }
 
+/// `pg_stat_file(filename [, missing_ok])`.
+fn stat_file(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+    use std::os::unix::fs::MetadataExt;
+    let missing_ok = a.get(1).and_then(|d| d.as_ref()).is_some_and(|d| d.as_bool());
+    let path = check_filename(cx, &s(&a[0]))?;
+    let m = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Box::new(std::iter::once(Ok(vec![None; 6]))));
+        }
+        Err(e) => {
+            return Err(error!(
+                crate::copy::file_code(&e),
+                "could not stat file \"%s\": %m",
+                path.display().to_string(),
+                crate::copy::strerror(&e)
+            ));
+        }
+    };
+    let ts = |secs: i64| Some(Datum::from_i64((secs - 946_684_800) * 1_000_000));
+    Ok(Box::new(std::iter::once(Ok(vec![
+        Some(Datum::from_i64(m.len() as i64)),
+        ts(m.atime()),
+        ts(m.mtime()),
+        ts(m.ctime()),
+        None,
+        Some(Datum::from_bool(m.is_dir())),
+    ]))))
+}
+
+/// `pg_ls_dir_files`: name, size and mtime of the regular files in a
+/// directory below the data directory (hidden files skipped).
+fn ls_files(cx: &FnCx, rel: &str, missing_ok: bool, keep: fn(&str) -> bool) -> Result<Rows> {
+    let root = cx.env()?.xact.cluster().smgr.root().to_path_buf();
+    let rd = match std::fs::read_dir(root.join(rel)) {
+        Ok(r) => r,
+        Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        Err(e) => {
+            return Err(error!(
+                crate::copy::file_code(&e),
+                "could not open directory \"%s\": %m",
+                rel,
+                crate::copy::strerror(&e)
+            ));
+        }
+    };
+    let mut rows: Vec<(String, u64, i64)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let m = e.metadata().ok()?;
+            (!name.starts_with('.') && m.is_file() && keep(&name)).then(|| {
+                let t = m.modified().map_or(0, super::walfuncs::to_timestamptz);
+                (name, m.len(), t)
+            })
+        })
+        .collect();
+    rows.sort();
+    Ok(Box::new(rows.into_iter().map(|(n, size, t)| {
+        Ok(vec![
+            Some(Datum::from_bytes(n.into_bytes())),
+            Some(Datum::from_i64(size as i64)),
+            Some(Datum::from_i64(t)),
+        ])
+    })))
+}
+
+/// `pg_tablespace_databases(tablespace)` (misc.c): the databases that have a
+/// directory in the tablespace.
+fn tablespace_databases(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+    let root = cx.env()?.xact.cluster().smgr.root().to_path_buf();
+    let ts = a[0].as_ref().unwrap().as_oid();
+    let dir = match ts {
+        1663 => root.join("base"),
+        1664 => return Ok(Box::new(std::iter::empty())),
+        _ => {
+            let base = root.join("pg_tblspc").join(ts.to_string());
+            let ver = std::fs::read_dir(&base).ok().and_then(|r| {
+                r.filter_map(|e| e.ok())
+                    .find(|e| e.file_name().to_string_lossy().starts_with("PG_"))
+            });
+            match ver {
+                Some(v) => v.path(),
+                None => return Ok(Box::new(std::iter::empty())),
+            }
+        }
+    };
+    let mut ids: Vec<u32> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    ids.sort();
+    Ok(Box::new(
+        ids.into_iter()
+            .map(|d| Ok(vec![Some(Datum::from_oid(d))])),
+    ))
+}
+
+/// `IsXLogFileName`.
+fn is_wal_name(n: &str) -> bool {
+    n.len() == 24 && n.bytes().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c))
+}
+
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
     Some(match prosrc {
@@ -191,6 +296,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_read_binary_file_all" => Scalar(|cx, a| read_file(cx, a, false, false, false)),
         "pg_read_binary_file_all_missing" => Scalar(|cx, a| read_file(cx, a, false, false, true)),
         "pg_ls_dir" | "pg_ls_dir_1arg" => Set(ls_dir),
+        "pg_tablespace_databases" => Set(tablespace_databases),
+        "pg_stat_file" | "pg_stat_file_1arg" => Set(stat_file),
+        "pg_ls_waldir" => Set(|cx, _| ls_files(cx, "pg_wal", false, is_wal_name)),
+        "pg_ls_archive_statusdir" => Set(|cx, _| ls_files(cx, "pg_wal/archive_status", true, |_| true)),
+        "pg_ls_summariesdir" => Set(|cx, _| ls_files(cx, "pg_wal/summaries", true, |_| true)),
+        "pg_ls_logicalsnapdir" => Set(|cx, _| ls_files(cx, "pg_logical/snapshots", true, |_| true)),
+        "pg_ls_logicalmapdir" => Set(|cx, _| ls_files(cx, "pg_logical/mappings", true, |_| true)),
         _ => return None,
     })
 }

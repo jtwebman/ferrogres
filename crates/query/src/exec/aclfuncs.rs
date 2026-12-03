@@ -155,19 +155,8 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
                 ));
             }
         },
-        Kind::Function => {
-            let mut it = cat.procs_named(&n);
-            match (it.next(), it.next()) {
-                (Some(p), None) => p.oid,
-                _ => {
-                    return Err(error!(
-                        sqlstate::UNDEFINED_FUNCTION,
-                        "function \"%s\" does not exist",
-                        n.as_str()
-                    ));
-                }
-            }
-        }
+        // convert_function_name: regprocedurein
+        Kind::Function => typeio::input(cx.io, oid::REGPROCEDURE, &n, -1)?.as_oid(),
         Kind::Language => match cat.rows.language.iter().find(|l| l.lanname == n) {
             Some(l) => l.oid,
             None => {

@@ -229,6 +229,9 @@ pub struct SetCall {
     pub form: Option<std::sync::Arc<RowForm>>,
     /// Called outside FROM (see [`FnCx::scalar`]).
     pub scalar: bool,
+    /// A strict function that isn't set-returning yields one row of this
+    /// many NULLs for a NULL argument (a NULL record), not no rows.
+    pub null_row: Option<usize>,
 }
 
 /// How a function's result row becomes one composite datum.
@@ -288,7 +291,10 @@ impl SetCall {
             .map(|a| a.eval(row, cx, None))
             .collect::<Result<Vec<_>>>()?;
         if self.strict && vals.iter().any(Option::is_none) {
-            return Ok(Box::new(std::iter::empty()));
+            return Ok(match self.null_row {
+                Some(n) => Box::new(std::iter::once(Ok(vec![None; n]))),
+                None => Box::new(std::iter::empty()),
+            });
         }
         let rows: super::funcs::Rows = match &self.f {
             SetImpl::Native(f) => {
@@ -649,6 +655,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
                 coldefs: Vec::new(),
                 form: None,
                 scalar: false,
+                null_row: None,
             });
         }
         _ => {
@@ -670,6 +677,13 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
         coldefs: Vec::new(),
         form: None,
         scalar: false,
+        null_row: cat.proc(f.funcid).filter(|p| !p.proretset).map(|p| {
+            p.proargmodes.as_ref().map_or(1, |m| {
+                m.iter()
+                    .filter(|&&c| matches!(c, b'o' | b'b' | b't'))
+                    .count()
+            })
+        }),
     })
 }
 

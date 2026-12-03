@@ -303,6 +303,28 @@ fn start() -> Result<(), PgError> {
         ));
     }
 
+    // postmaster.pid (miscinit.c CreateLockFile): pid, data dir, start time,
+    // port, socket dir, listen address, shared memory key, status.
+    let pid_file = data_dir.join("postmaster.pid");
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let pid_body = format!(
+        "{}\n{}\n{started}\n{port}\n{}\n{}\n{:>10}\t{:>10}\nready   \n",
+        std::process::id(),
+        data_dir.display(),
+        list(shared.guc.str("unix_socket_directories"))
+            .next()
+            .unwrap_or(""),
+        list(shared.guc.str("listen_addresses"))
+            .next()
+            .unwrap_or(""),
+        0,
+        0
+    );
+    if std::fs::write(&pid_file, pid_body).is_ok() {
+        socket_files.push(pid_file);
+    }
     log(&report!(
         Log,
         sqlstate::SUCCESSFUL_COMPLETION,

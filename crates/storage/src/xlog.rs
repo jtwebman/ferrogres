@@ -451,6 +451,16 @@ impl Wal {
         self.insert_pos()
     }
 
+    /// `wal_segment_size` in bytes.
+    pub fn seg_size(&self) -> u64 {
+        self.seg_size
+    }
+
+    /// `ThisTimeLineID`.
+    pub fn timeline(&self) -> u32 {
+        self.tli
+    }
+
     pub fn wal_level(&self) -> u32 {
         u32_at(&self.checkpoint, 20)
     }

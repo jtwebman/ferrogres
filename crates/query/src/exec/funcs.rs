@@ -456,6 +456,29 @@ pub fn native(prosrc: &str) -> Option<Native> {
         // pseudorandomfuncs.c
         "setseed" => Scalar(setseed),
         "pg_sleep" => Scalar(pg_sleep),
+        // misc.c
+        "pg_error_on_null" => Scalar(|_, a| match &a[0] {
+            Some(d) => Ok(Some(d.clone())),
+            None => Err(error!(
+                sqlstate::NULL_VALUE_NOT_ALLOWED,
+                "null value not allowed"
+            )),
+        }),
+        // mcxtfuncs.c: the contexts would go to the server log; ours has none
+        // to dump. ponytail: only checks that the PID is this session's.
+        "pg_log_backend_memory_contexts" => Scalar(|cx, a| {
+            let pid = a[0].as_ref().unwrap().as_i32();
+            if pid == cx.env()?.session.backend_pid {
+                return Ok(Some(Datum::from_bool(true)));
+            }
+            cx.env()?.session.notices.borrow_mut().push(errors::report!(
+                Warning,
+                sqlstate::WARNING,
+                "PID %d is not a PostgreSQL backend process",
+                pid
+            ));
+            Ok(Some(Datum::from_bool(false)))
+        }),
         // lockfuncs.c advisory locks
         "pg_advisory_lock_int8" | "pg_advisory_lock_int4" => adv!(Adv::Lock, false, false),
         "pg_advisory_lock_shared_int8" | "pg_advisory_lock_shared_int4" => {
@@ -631,6 +654,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         _ => {
             return super::aclfuncs::native(prosrc)
                 .or_else(|| super::amutils::native(prosrc))
+                .or_else(|| super::walfuncs::native(prosrc))
                 .or_else(|| super::arrayfuncs::native(prosrc))
                 .or_else(|| super::rangefuncs::native(prosrc))
                 .or_else(|| super::seqfuncs::native(prosrc))

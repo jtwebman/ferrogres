@@ -4,6 +4,7 @@
 pub mod aclfuncs;
 pub mod agg;
 pub mod amutils;
+pub mod walfuncs;
 mod sysfk;
 pub mod arrayfuncs;
 pub mod dbsizefuncs;
