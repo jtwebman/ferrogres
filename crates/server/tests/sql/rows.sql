@@ -94,7 +94,7 @@ alter table rec_ok add column r record;
 select '(1,2)'::record;
 select row(1, 'a')::text, (row(1, 2) = row(1, 2)), row(1, null) is null;
 select r from (select row(i, 'x' || i) r from generate_series(1, 3) i) s order by r desc;
-select array[row(1, 'a'::text), row(2, 'b')] = array[row(1, 'a'::text), row(2, 'b')];
+select array[row(1, 'a'::text), row(2, 'b'::text)] = array[row(1, 'a'::text), row(2, 'b'::text)];
 select row_to_json(row(1, 'a')), row_to_json(s) from (select 1 as a, 'b' as b) s;
 select distinct r from (select row(i % 2, 'x') r from generate_series(1, 6) i) s order by 1;
 select row(1, 'a'::text) is distinct from row(1, 'b'::text), nullif(row(1, 'a'::text), row(1, 'a'::text));
