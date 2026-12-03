@@ -79,7 +79,7 @@ fn mismatch(cx: &Cx, rettype: Oid) -> PgError {
 /// body). `None` for a VOID function. `cols`: see [`result_columns`].
 pub(crate) fn check_retval(
     cx: &Cx,
-    mut last: Option<&mut Query>,
+    last: Option<&mut Query>,
     rettype: Oid,
     cols: Option<&[Option<(Oid, i32)>]>,
     prokind: u8,
@@ -89,7 +89,7 @@ pub(crate) fn check_retval(
     }
     // coerce_fn_result_column's tlist_is_modifiable
     let modifiable = last.as_ref().is_some_and(|q| q.set_operations.is_none());
-    let tlist = match last.as_deref_mut() {
+    let tlist = match last {
         Some(q) if q.command_type == CmdType::Select => &mut q.target_list,
         Some(q) if !q.returning_list.is_empty() => &mut q.returning_list,
         _ => {
