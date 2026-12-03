@@ -134,6 +134,7 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
         Plan::Sort { child, .. }
         | Plan::Limit { child, .. }
         | Plan::LockRows { child, .. }
+        | Plan::Material { child, .. }
         | Plan::Unique { child, .. } => out_col(child, i, lvl),
         // hashed DISTINCT
         Plan::Agg { layout, child, .. } if layout.is_empty() => out_col(child, i, lvl),

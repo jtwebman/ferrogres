@@ -42,54 +42,9 @@ const BT_EQ: i16 = 3;
 const BT_GE: i16 = 4;
 const BT_GT: i16 = 5;
 
-/// `qual_is_pushdown_safe` for subquery `sub` (range table entry `rti`)
-/// with window functions (`unsafeVolatile`; `check_output_expressions`'
-/// points 1, 2 and 4; point 6's grouping conflict).
-pub(super) fn window_qual_safety(
-    cat: &CatalogSnapshot,
-    rti: usize,
-    sub: &Query,
-    c: &Expr,
-    barrier: bool,
-) -> Pushdown {
-    if has_subplan(c)
-        || has_sublink(c)
-        || cost::func_volatility(cat, c, b'v')
-        || (barrier && clauses::contain_leaked_vars(cat, c))
-    {
-        return Pushdown::Unsafe;
-    }
-    let mut safe = Pushdown::Safe;
-    for v in c.vars() {
-        if v.varlevelsup != 0 || v.varno != rti || v.varattno <= 0 {
-            return Pushdown::Unsafe;
-        }
-        let Some(t) = sub.target_list.get(v.varattno as usize - 1) else {
-            return Pushdown::Unsafe;
-        };
-        if t.resjunk || has_srf(&t.expr) || cost::func_volatility(cat, &t.expr, b'v') {
-            return Pushdown::Unsafe;
-        }
-        if partition_eqop(sub, t) == 0 {
-            // UNSAFE_NOTIN_PARTITIONBY_CLAUSE
-            safe = Pushdown::RunCond;
-        }
-    }
-    if safe == Pushdown::Safe
-        && grouping_conflict(cat, c, &|v: &Var| {
-            sub.target_list
-                .get(v.varattno as usize - 1)
-                .map_or(0, |t| partition_eqop(sub, t))
-        })
-    {
-        return Pushdown::Unsafe;
-    }
-    safe
-}
-
 /// `subquery_column_grouping_eqop` for windows (`targetIsInAllPartitionLists`):
 /// the equality operator of `t` in every window's PARTITION BY, or 0.
-fn partition_eqop(sub: &Query, t: &TargetEntry) -> Oid {
+pub(super) fn partition_eqop(sub: &Query, t: &TargetEntry) -> Oid {
     if t.ressortgroupref == 0 || sub.window_clause.is_empty() {
         return 0;
     }
@@ -124,37 +79,73 @@ pub(super) fn nondeterministic(cat: &CatalogSnapshot, coll: Oid) -> bool {
 
 /// `expression_has_grouping_conflict` (clauses.c): whether `e` could tell
 /// apart values the grouping (`eqop_of` of a Var, 0 if it isn't grouped)
-/// treats as equal. ponytail: a row comparison or a simple CASE over a
-/// grouped column of a nondeterministic collation counts as a conflict.
-fn grouping_conflict(cat: &CatalogSnapshot, e: &Expr, eqop_of: &dyn Fn(&Var) -> Oid) -> bool {
+/// treats as equal. A simple CASE over a Var compares it in each WHEN.
+pub(super) fn grouping_conflict(
+    cat: &CatalogSnapshot,
+    e: &Expr,
+    eqop_of: &dyn Fn(&Var) -> Oid,
+) -> bool {
+    walk(cat, e, eqop_of, None)
+}
+
+// matches src/backend/optimizer/util/clauses.c grouping_conflict_walker
+fn walk(
+    cat: &CatalogSnapshot,
+    e: &Expr,
+    eqop_of: &dyn Fn(&Var) -> Oid,
+    case_var: Option<&Var>,
+) -> bool {
+    // grouping_check_operand
     let operand = |arg: &Expr, opno: Oid, collid: Oid| -> bool {
-        match cost::strip(arg) {
-            Expr::Var(v) => {
+        let v = match cost::strip(arg) {
+            Expr::Var(v) => Some(v),
+            Expr::CaseTest(_) => case_var,
+            _ => None,
+        };
+        match v {
+            Some(v) => {
                 let eq = eqop_of(v);
                 eq != 0
                     && (!equality_compatible(cat, opno, eq)
                         || (nondeterministic(cat, v.varcollid) && collid != v.varcollid))
             }
-            other => grouping_conflict(cat, other, eqop_of),
+            None => walk(cat, arg, eqop_of, case_var),
         }
     };
     match e {
         Expr::Var(v) => eqop_of(v) != 0 && nondeterministic(cat, v.varcollid),
+        Expr::CaseTest(_) => {
+            case_var.is_some_and(|v| eqop_of(v) != 0 && nondeterministic(cat, v.varcollid))
+        }
         Expr::Op(o) if o.kind == OpKind::Op && safe_index_member(cat, o.opno) => {
             o.args.iter().any(|a| operand(a, o.opno, o.inputcollid))
         }
         Expr::ScalarArrayOp(o) if safe_index_member(cat, o.opno) => {
             o.args.iter().any(|a| operand(a, o.opno, o.inputcollid))
         }
-        Expr::RowCompare(r) => {
-            (r.largs.iter().chain(&r.rargs)).any(|a| grouping_conflict(cat, a, eqop_of))
-                || (r.largs.iter().zip(&r.rargs).zip(&r.opnos))
-                    .any(|((l, rr), &op)| operand(l, op, 0) || operand(rr, op, 0))
+        Expr::RowCompare(r) => (r.largs.iter().zip(&r.rargs))
+            .zip(r.opnos.iter().zip(&r.inputcollids))
+            .any(|((l, rr), (&op, &coll))| operand(l, op, coll) || operand(rr, op, coll)),
+        Expr::ArrayCoerce(a) => {
+            walk(cat, &a.arg, eqop_of, case_var) || walk(cat, &a.elemexpr, eqop_of, None)
+        }
+        Expr::Case(c) if c.arg.is_some() => {
+            let arg = cost::strip(c.arg.as_deref().expect("simple CASE"));
+            let cv = match arg {
+                Expr::Var(v) => Some(v),
+                _ if walk(cat, arg, eqop_of, case_var) => return true,
+                _ => None,
+            };
+            c.args.iter().any(|w| walk(cat, &w.expr, eqop_of, cv))
+                || c.args
+                    .iter()
+                    .any(|w| walk(cat, &w.result, eqop_of, case_var))
+                || walk(cat, &c.defresult, eqop_of, case_var)
         }
         _ => e
             .children()
             .into_iter()
-            .any(|c| grouping_conflict(cat, c, eqop_of)),
+            .any(|c| walk(cat, c, eqop_of, case_var)),
     }
 }
 
