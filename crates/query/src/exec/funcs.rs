@@ -360,6 +360,41 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_backend_pid" => {
             Scalar(|cx, _| Ok(Some(Datum::from_i32(cx.env()?.session.backend_pid))))
         }
+        // matches src/backend/storage/ipc/shmem.c without libnuma
+        "pg_numa_available" => Scalar(|_, _| Ok(Some(Datum::from_bool(false)))),
+        "pg_get_shmem_allocations_numa" => Set(|_, _| {
+            Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "libnuma initialization failed or NUMA is not supported on this platform"
+            ))
+        }),
+        // matches src/backend/access/gin/ginfast.c gin_clean_pending_list;
+        // inserts never go to a pending list here, so nothing is flushed
+        "gin_clean_pending_list" => Scalar(|cx, a| {
+            let Some(d) = &a[0] else { return Ok(None) };
+            let cat = cx.io.cat;
+            let relid = d.as_oid();
+            let Some(r) = cat.rel(relid) else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_TABLE,
+                    "could not open relation with OID %u", relid
+                ));
+            };
+            if !matches!(r.relkind, b'i' | b'I') || r.relam != storage::gin::GIN_AM_OID {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"%s\" is not a GIN index", &r.relname
+                ));
+            }
+            let env = cx.env()?;
+            if !env.superuser && !cat.has_privs_of_role(env.role, r.relowner) {
+                return Err(crate::aclchk::aclcheck_error(
+                    parser::ast::ObjectType::Index,
+                    &r.relname,
+                ));
+            }
+            Ok(Some(Datum::from_i64(0)))
+        }),
         "pg_trigger_depth" => Scalar(|cx, _| {
             Ok(Some(Datum::from_i32(
                 cx.env()?.session.trigger_depth.get() as i32

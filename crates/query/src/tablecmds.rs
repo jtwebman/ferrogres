@@ -2650,12 +2650,24 @@ fn exec_cmd<'a>(
             let have = tab.cur.reloptions(x, relid)?;
             let opts = match tab.cur.rel(relid).unwrap().relkind {
                 b'v' => crate::view::alter_view_options(cx, &tab.cur, relid, &have, &defs, reset)?,
-                b'i' | b'I' => crate::utility::reloptions_for(
-                    &have,
-                    &defs,
-                    reset,
-                    crate::indexcmds::btree_option,
-                )?,
+                b'i' | b'I' => {
+                    use storage::{brin, gin, gist, hash, spgist};
+                    let am = tab.cur.rel(relid).unwrap().relam;
+                    crate::utility::reloptions_for(
+                        &have,
+                        &defs,
+                        reset,
+                        match am {
+                            gin::GIN_AM_OID => crate::indexcmds::gin_option,
+                            gist::GIST_AM_OID => crate::indexcmds::gist_option,
+                            hash::HASH_AM_OID | spgist::SPGIST_AM_OID => {
+                                crate::indexcmds::hash_option
+                            }
+                            brin::BRIN_AM_OID => crate::indexcmds::brin_option,
+                            _ => crate::indexcmds::btree_option,
+                        },
+                    )?
+                }
                 b'p' => {
                     if !defs.is_empty() && !reset {
                         return Err(error!(

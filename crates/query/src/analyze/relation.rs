@@ -622,6 +622,21 @@ impl ParseState<'_> {
     fn whole_row_expr(&self, up: u32, n: usize, loc: i32) -> Result<Expr> {
         let p = self.up(up);
         let ns = &p.namespace[n];
+        // makeWholeRowVar: a function returning a base type is its value
+        if let RteKind::Function {
+            functions,
+            ordinality: false,
+        } = &p.rtable[ns.rtindex - 1].kind
+            && let [f] = &functions[..]
+            && f.colcount == 1
+            && f.funcexpr.typ() != catalog::pseudo::RECORD
+            && !self.cx.is_complex(f.funcexpr.typ())
+            && let Some(Some(e)) = ns.columns.first()
+        {
+            let mut e = e.clone();
+            increment_levels_up(&mut e, up);
+            return Ok(e);
+        }
         let mut args = Vec::new();
         let mut colnames = Vec::new();
         for (name, c) in ns.names.colnames.iter().zip(&ns.columns) {

@@ -144,6 +144,18 @@ impl SpiPlan {
         }
     }
 
+    /// Whether the last statement returns rows (`SPI_is_cursor_plan`'s
+    /// result descriptor): [`Self::columns`], or EXPLAIN / SHOW / FETCH.
+    pub fn returns_tuples(&self) -> bool {
+        match self.stmts.last() {
+            Some(SpiStmt::Utility(raw)) => matches!(
+                raw.stmt,
+                Stmt::Explain(_) | Stmt::VariableShow(_) | Stmt::Fetch(_)
+            ),
+            _ => self.columns().is_some(),
+        }
+    }
+
     /// `exec_simple_check_plan`: a single-row, single-column SELECT of
     /// one expression with no table, subquery, aggregate or set-returning
     /// function (PL/pgSQL evaluates these outside SPI).

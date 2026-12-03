@@ -1978,7 +1978,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 let (mode, text) = (e.mode, e.query.clone());
                 self.spi_call(mode, &text, true, |s| {
                     let p = s.plan(q)?;
-                    if p.plan.columns().is_none() {
+                    if !p.plan.returns_tuples() {
                         return Err(error!(
                             sqlstate::SYNTAX_ERROR,
                             "%s query does not return tuples",
@@ -2449,7 +2449,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                     ));
                 }
             }
-            if must_return_tuples && plan.columns().is_none() {
+            if must_return_tuples && !plan.returns_tuples() {
                 return Err(error!(
                     sqlstate::SYNTAX_ERROR,
                     "%s query does not return tuples",
