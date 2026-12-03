@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-175 near-pass sweep from the 138/243 run (non-planner)
+- status: doing (agent, branch p1-175)
+- deps: —
+- owns: whatever each hunk needs, except crates/query/src/plan and EXPLAIN costing (P1-169); keep each fix small
+- do: re-run each on current main first (some may pass already): enum (unsafe enum value error lacks LINE/caret position), strings + compression (pg_column_compression reports lz4/pglz for values stock stores uncompressed/inline: read the stored form), copydml (CREATE RULE ... DO INSTEAD NOTIFY "this statement is not supported yet", then "COPY query must not be a utility command"; COPY (DML RETURNING) emits rows after AFTER-trigger NOTICEs, stock emits each row before), create_table (whole-row partition key: deparse `(partitioned.*)::partitioned` and partition constraint `IS DISTINCT FROM NULL` like ruleutils/partbounds), multirangetypes + rangetypes (range_agg over user-defined range types "this operation on user-defined range types is not supported yet"; "could not identify a comparison function for type two_ints": btree record comparison for named composite types), alter_column_type (should pass after P1-172).
+- done when: as many of those files as possible pass run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-174 user-defined access methods on built-in handlers; table AMs
 - status: done (left: am_props only btree/hash/gist/gin, so opclasses for spgist/brin aliases refused; ruleutils and amutils progress-phase names still compare AM names)
 - deps: —
