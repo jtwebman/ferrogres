@@ -485,8 +485,8 @@ impl BrinDesc {
         self.cols.len()
     }
 
-    fn form(&self, blk: u32, mt: &MemTuple) -> Result<Vec<u8>> {
-        brin::form_tuple(&self.stored, blk, mt)
+    fn form(&self, cx: &ExecCx, blk: u32, mt: &MemTuple) -> Result<Vec<u8>> {
+        brin::form_tuple(&self.stored, blk, mt, cx.xact.default_toast_compression())
     }
 
     fn deform(&self, t: &[u8]) -> Result<MemTuple> {
@@ -561,14 +561,14 @@ impl BrinDesc {
         let mut n = 0.0;
         for (tid, values) in rows {
             while tid.0 > cur + (ppr - 1) {
-                brin::insert_tuple(x, &self.ix, cur, &self.form(cur, &mt)?)?;
+                brin::insert_tuple(x, &self.ix, cur, &self.form(cx, cur, &mt)?)?;
                 n += 1.0;
                 cur += ppr;
                 mt = MemTuple::new(self.natts());
             }
             self.add_values(cx, &mut mt, &values)?;
         }
-        brin::insert_tuple(x, &self.ix, cur, &self.form(cur, &mt)?)?;
+        brin::insert_tuple(x, &self.ix, cur, &self.form(cx, cur, &mt)?)?;
         n += 1.0;
         // brin_fill_empty_ranges
         let last = if nblocks > 0 {
@@ -576,7 +576,7 @@ impl BrinDesc {
         } else {
             0
         };
-        let empty = self.form(0, &MemTuple::new(self.natts()))?;
+        let empty = self.form(cx, 0, &MemTuple::new(self.natts()))?;
         let mut blk = cur as u64 + ppr as u64;
         while blk < last as u64 + ppr as u64 {
             let mut t = empty.clone();
@@ -601,7 +601,7 @@ impl BrinDesc {
             if !self.add_values(cx, &mut mt, values)? {
                 return Ok(());
             }
-            let new = self.form(heap_blk, &mt)?;
+            let new = self.form(cx, heap_blk, &mt)?;
             if brin::update_tuple(cx.xact, &self.ix, heap_blk, at, &t, &new)? {
                 return Ok(());
             }
@@ -659,7 +659,7 @@ impl BrinDesc {
             self.add_values(cx, &mut mt, v)?;
         }
         loop {
-            let new = self.form(blk, &mt)?;
+            let new = self.form(cx, blk, &mt)?;
             if brin::update_tuple(x, &self.ix, blk, at, &ph, &new)? {
                 return Ok(());
             }

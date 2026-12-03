@@ -113,8 +113,9 @@ fn bitmaplen(n: usize) -> usize {
 }
 
 /// `brin_form_tuple`: `stored[i]` are column i's stored value types
-/// (`oi_typcache`). Large varlenas are compressed (`TOAST_INDEX_HACK`).
-pub fn form_tuple(stored: &[Vec<Attr>], blkno: u32, mt: &MemTuple) -> Result<Vec<u8>> {
+/// (`oi_typcache`). Large varlenas are compressed (`TOAST_INDEX_HACK`)
+/// with `method` (`default_toast_compression`).
+pub fn form_tuple(stored: &[Vec<Attr>], blkno: u32, mt: &MemTuple, method: u8) -> Result<Vec<u8>> {
     let natts = stored.len();
     let mut atts = Vec::new();
     let mut values = Vec::new();
@@ -135,7 +136,7 @@ pub fn form_tuple(stored: &[Vec<Attr>], blkno: u32, mt: &MemTuple) -> Result<Vec
                 && v.as_bytes().len() + 4 > TOAST_INDEX_TARGET
                 && matches!(a.storage, b'x' | b'm')
             {
-                r = crate::toast::compress_datum(v.as_bytes(), b'p')?;
+                r = crate::toast::compress_datum(v.as_bytes(), method)?;
             }
             values.push(Some(v));
             raw.push(r);
@@ -796,7 +797,7 @@ pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork, ppr: u32) -> Re
 /// tuple of range 0 (`brin_fill_empty_ranges`).
 pub fn build_empty_table(x: &Transaction, ix: &BrinIndex, ppr: u32, natts: usize) -> Result<()> {
     create(x, ix, ppr)?;
-    let t = form_tuple(&vec![Vec::new(); natts], 0, &MemTuple::new(natts))?;
+    let t = form_tuple(&vec![Vec::new(); natts], 0, &MemTuple::new(natts), b'p')?;
     insert_tuple(x, ix, 0, &t).map(|_| ())
 }
 
@@ -906,7 +907,7 @@ mod tests {
             allnulls: false,
             values: vec![Datum::from_i32(1), Datum::from_i32(9)],
         };
-        let t = form_tuple(&stored, 7, &mt).unwrap();
+        let t = form_tuple(&stored, 7, &mt, b'p').unwrap();
         // 5-byte header + 1 bitmap byte, MAXALIGNed; two int4s
         assert_eq!(t.len(), 16);
         assert_eq!(t[4], 8 | NULLS_MASK);
