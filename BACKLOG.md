@@ -917,8 +917,15 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
-### P1-143 constraint gaps
+### P1-144 catalog snapshot reload under the global Catalogs mutex
 - status: todo
+- deps: P1-140
+- owns: crates/server/src/main.rs (Catalogs), crates/catalog (snapshot load/merge)
+- do: a commit that changes shared catalogs (CREATE/ALTER DATABASE, roles) clears every cached catalog snapshot, and the next `Catalogs::get` reloads the whole snapshot while holding the map mutex; DDL merges also run under it (100–300 ms waits for all sessions under the regress schedule, found by P1-140). Reread only the shared catalogs on such commits, and/or load outside the lock with a generation check.
+- done when: a test like P1-140's `createdb_no_stall` for CREATE ROLE / ALTER DATABASE loops shows probe queries < 50 ms; regress count not lower.
+
+### P1-143 constraint gaps
+- status: doing (agent p1-143)
 - deps: —
 - owns: crates/query (tablecmds constraints, ri_triggers), crates/catalog (pg_constraint)
 - do: "table constraints is not supported yet" (alter_table, constraints, generated_stored, generated_virtual, inherit — find which constraint forms); "exclusion constraints on btree indexes" (alter_table, constraints, index_including, inherit); "foreign keys on partitioned tables" (constraints, foreign_key, triggers, truncate); "PRIMARY KEY on a table with inheritance children" (alter_table, constraints, inherit); ALTER CONSTRAINT ... [NO] INHERIT with children (constraints, inherit).
