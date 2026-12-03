@@ -658,7 +658,7 @@ impl<'a> Solver<'_, 'a> {
     /// The Vars equal to `seed` in a relation of `rels` by `family`: the
     /// equivalence class members there, in class order.
     fn closure(&self, seed: &[VarKey], rels: Option<&BTreeSet<usize>>, family: Oid) -> Vec<VarKey> {
-        ec_closure(&self.mclause, &self.members, seed, rels, family)
+        ec_closure(&self.mclause, self.members, seed, rels, family)
     }
 
     /// The relations a merge clause reads.
