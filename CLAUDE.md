@@ -38,6 +38,8 @@ At most two agents work at once. An agent working a task must not start sub-agen
   behind `Arc`. Connections are threads (blocking I/O, no async runtime). This is what
   makes threads, the embedded library, and WASM possible later.
 - File I/O for relations goes through the storage crate's smgr module only (WASM swaps it).
+- New stock test? Register its fn next to a related test in `crates/server/tests/stock.rs`, not at the
+  end of the file (every task appending there makes every merge conflict).
 - `unsafe` is allowed, but a crate containing it must have a fuzz target under
   `fuzz/fuzz_targets/<crate>_*.rs`; `scripts/check.sh` checks this. Only exception: a
   tiny file of plain OS calls with no input data, marked `// unsafe-ffi-only: <reason>`
