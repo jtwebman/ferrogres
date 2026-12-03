@@ -79,7 +79,7 @@ fn mismatch(cx: &Cx, rettype: Oid) -> PgError {
 /// body). `None` for a VOID function. `cols`: see [`result_columns`].
 pub(crate) fn check_retval(
     cx: &Cx,
-    last: Option<&Query>,
+    last: Option<&mut Query>,
     rettype: Oid,
     cols: Option<&[Option<(Oid, i32)>]>,
     prokind: u8,
@@ -87,9 +87,11 @@ pub(crate) fn check_retval(
     if rettype == VOID {
         return Ok(None);
     }
+    // coerce_fn_result_column's tlist_is_modifiable
+    let modifiable = last.as_ref().is_some_and(|q| q.set_operations.is_none());
     let tlist = match last {
-        Some(q) if q.command_type == CmdType::Select => &q.target_list,
-        Some(q) if !q.returning_list.is_empty() => &q.returning_list,
+        Some(q) if q.command_type == CmdType::Select => &mut q.target_list,
+        Some(q) if !q.returning_list.is_empty() => &mut q.returning_list,
         _ => {
             return Err(mismatch(cx, rettype).detail(
                 "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.",
@@ -97,6 +99,46 @@ pub(crate) fn check_retval(
             ));
         }
     };
+    // A ROW(...) column becomes the composite in place (coerce_fn_result_column
+    // casts the TLE itself when it may): a record Var can't be cast.
+    let complex = |t: Oid| cx.cat.typ(t).is_some_and(|t| t.typtype == b'c');
+    let single = tlist.iter().filter(|t| !t.resjunk).count() == 1;
+    let targets: Vec<Option<(Oid, i32)>> = if single && prokind != b'p' {
+        vec![Some((rettype, -1))]
+    } else {
+        cols.into_iter()
+            .flatten()
+            .flatten()
+            .map(|c| Some(*c))
+            .collect()
+    };
+    if modifiable {
+        for (t, want) in tlist.iter_mut().filter(|t| !t.resjunk).zip(&targets) {
+            if let (Some((typ, typmod)), Expr::Row(_)) = (want, &t.expr)
+                && t.ressortgroupref == 0
+                && t.expr.typ() == RECORD
+                && complex(*typ)
+            {
+                let e = std::mem::replace(&mut t.expr, crate::analyze::null_const(RECORD));
+                match cx.coerce_to_target_type(
+                    e.clone(),
+                    RECORD,
+                    *typ,
+                    *typmod,
+                    CoercionContext::Assignment,
+                    CoercionForm::ImplicitCast,
+                    -1,
+                ) {
+                    Ok(Some(mut c)) => {
+                        crate::analyze::collate::assign_expr_collations(cx.cat, &mut c);
+                        t.expr = c;
+                    }
+                    _ => t.expr = e,
+                }
+            }
+        }
+    }
+    let tlist = &*tlist;
     let vars: Vec<Expr> = tlist
         .iter()
         .filter(|t| !t.resjunk)
@@ -358,7 +400,7 @@ impl Body {
             }
             let pr = check_retval(
                 &cx,
-                Some(&query),
+                Some(&mut query),
                 self.rettype,
                 cols.as_deref(),
                 self.proc.prokind,

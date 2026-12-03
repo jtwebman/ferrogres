@@ -3570,6 +3570,18 @@ pub(crate) fn truncate(
             }
         }
     }
+    // RESTART IDENTITY: the owned sequences, which we must own
+    let mut seqs = Vec::new();
+    if stmt.restart_seqs {
+        for &relid in &relids {
+            for (seq, _) in cat.owned_sequences(ctx.xact, relid, 0)? {
+                crate::seqcmds::own_sequence(cx, ctx, seq)?;
+                if !seqs.contains(&seq) {
+                    seqs.push(seq);
+                }
+            }
+        }
+    }
     // ExecBSTruncateTriggers, all before any truncation
     use crate::trigger::{AfterQueue, RelTriggers, TRUNCATE};
     let mut trigs = Vec::new();
@@ -3597,6 +3609,9 @@ pub(crate) fn truncate(
             note_new_files(ctx, relid)?;
         }
         ctx.xact.command_counter_increment()?;
+    }
+    for seq in seqs {
+        cur = crate::seqcmds::reset_sequence(&cur, ctx, seq)?;
     }
     // ExecASTruncateTriggers and AfterTriggerEndQuery, over the
     // truncated tables (procedural code reads the session's catalogs).

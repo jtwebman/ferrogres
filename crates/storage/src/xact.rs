@@ -822,6 +822,20 @@ impl Transaction {
         Ok(heap::satisfies_mvcc(&t, snapshot, self)?.then_some(t))
     }
 
+    /// `heap_hot_search_buffer`'s `all_dead` for an index entry pointing
+    /// at `tid`: the tuple there is dead to every transaction
+    /// (`HeapTupleIsSurelyDead`), so the entry can be killed.
+    pub fn surely_dead(&self, rel: RelFileLocator, tid: heap::Tid) -> Result<bool> {
+        let Some(t) = crate::heapam::read_tuple(&self.cluster, rel, tid)? else {
+            return Ok(false);
+        };
+        if t.infomask2 & heap::HEAP_HOT_UPDATED != 0 {
+            return Ok(false); // a later chain member may be live
+        }
+        let oldest = self.cluster.oldest_nonremovable(None);
+        Ok(heap::satisfies_vacuum(&t, &self.cluster, oldest)? == heap::VacStatus::Dead)
+    }
+
     /// Create a relation's main fork, removed again if we abort
     /// (`RelationCreateStorage`).
     pub fn create_storage(&self, rel: RelFileLocator) -> Result<()> {

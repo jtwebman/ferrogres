@@ -300,6 +300,16 @@ impl ParseState<'_> {
             Node::JsonSerializeExpr(j) => self.transform_json_serialize_expr(j),
             Node::JsonIsPredicate(p) => self.transform_json_is_predicate(p),
             Node::JsonFuncExpr(f) => self.transform_json_func_expr(f),
+            // transformXmlExpr, IS_DOCUMENT only so far
+            Node::XmlExpr(x) if x.op == ast::XmlExprOp::Document => {
+                let a = self.transform_expr(&x.args[0])?;
+                let a = self.cx.coerce_to_specific_type(a, 142, "IS DOCUMENT")?;
+                Ok(Expr::XmlExpr(Box::new(crate::nodes::XmlExpr {
+                    op: x.op,
+                    args: vec![a],
+                    location: Loc(x.location),
+                })))
+            }
             Node::SetToDefault(d) => Err(self.pos(
                 error!(
                     sqlstate::SYNTAX_ERROR,

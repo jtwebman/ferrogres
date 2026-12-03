@@ -656,6 +656,13 @@ fn item_is_dead(p: &[u8], off: u16) -> bool {
     page::item_id(p, off).flags == page::LP_DEAD
 }
 
+/// `ItemIdMarkDead` and friends: line pointer `n`'s flags.
+pub(crate) fn set_item_flags(p: &mut [u8], n: u16, flags: u8) {
+    let at = page::HEADER_SIZE + (n as usize - 1) * 4;
+    let w = u32_at(p, at) & !(3 << 15) | (flags as u32) << 15;
+    p[at..at + 4].copy_from_slice(&w.to_le_bytes());
+}
+
 fn set_item_id(p: &mut [u8], n: u16, off: usize, len: usize) {
     let w = off as u32 & 0x7FFF | (page::LP_NORMAL as u32) << 15 | (len as u32) << 17;
     let at = page::HEADER_SIZE + (n as usize - 1) * ITEMID;

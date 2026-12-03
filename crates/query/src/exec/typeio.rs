@@ -105,6 +105,15 @@ fn not_supported(cat: &CatalogSnapshot, what: &'static str, typ: Oid) -> errors:
     }
 }
 
+/// NO_XML_SUPPORT(): ferrogres is built like stock without libxml.
+// matches src/backend/utils/adt/xml.c NO_XML_SUPPORT
+pub(crate) fn no_xml_support() -> errors::PgError {
+    error!(sqlstate::FEATURE_NOT_SUPPORTED, "unsupported XML feature").detail(
+        "This functionality requires the server to be built with libxml support.",
+        vec![],
+    )
+}
+
 /// The input function (`typinput`) of `typ` applied to `s`.
 pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
     use oid::*;
@@ -146,6 +155,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
         PG_NODE_TREE => Ok(Datum::from_bytes(s.as_bytes())),
         ACLITEM => catalog::aclitem_in(cx.cat, s).map(|a| a.to_datum()),
         RECORD => super::record::record_in(cx, typ, s),
+        142 => Err(no_xml_support()), // xml_in
         _ => match cx.cat.typ(typ) {
             Some(t) if t.typtype == b'r' => super::rangefuncs::range_input(cx, typ, s),
             Some(t) if t.typtype == b'm' => super::rangefuncs::multirange_input(cx, typ, s),

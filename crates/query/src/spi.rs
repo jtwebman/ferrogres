@@ -552,7 +552,9 @@ impl<'a> Spi<'a> {
         let rls = crate::rowsecurity::RlsEnv::of(self.env.guc, self.env.role);
         crate::rewrite::rewrite(cat, self.sp(), self.dt, Some(rls), &mut query)?;
         let perms = crate::aclchk::perms_of(&query);
-        let planned = crate::plan::plan(cat, &query)?;
+        // pg_plan_queries: costed with the session's planner settings
+        let env = crate::plan::indxpath::Env::from_guc(self.xact.cluster(), &self.env.guc.guc());
+        let planned = crate::plan::plan_with(cat, &query, Some(&env))?;
         let tl = match query.command_type {
             CmdType::Select => Some(&query.target_list),
             _ if !query.returning_list.is_empty() => Some(&query.returning_list),

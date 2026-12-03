@@ -1532,7 +1532,7 @@ struct Excl {
 
 /// The layout of a heap row: the table's columns, in order, as range
 /// table entry 1.
-fn heap_layout(cat: &CatalogSnapshot, relid: Oid) -> Layout {
+pub(crate) fn heap_layout(cat: &CatalogSnapshot, relid: Oid) -> Layout {
     (cat.columns(relid).iter().enumerate())
         .map(|(i, a)| ((1, a.attnum), i))
         .collect()

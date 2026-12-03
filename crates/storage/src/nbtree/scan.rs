@@ -47,7 +47,12 @@ pub struct BtScan<'a> {
     ix: Cow<'a, BtIndex>,
     keys: Vec<Key>,
     backward: bool,
-    buf: VecDeque<(Tid, Arc<[u8]>)>,
+    /// Matches of the current page: heap TID, index tuple, its offset.
+    buf: VecDeque<(Tid, Arc<[u8]>, u16)>,
+    /// The item last returned, and those [`BtScan::kill_prior`] marked
+    /// (`kill_prior_tuple`, `killedItems`), on page `cur`.
+    last: Option<(u16, Tid)>,
+    killed: Vec<(u16, Tid)>,
     cur: u32,
     next: u32,
     started: bool,
@@ -133,6 +138,8 @@ impl<'a> BtScan<'a> {
             keys,
             backward,
             buf: VecDeque::new(),
+            last: None,
+            killed: Vec::new(),
             cur: P_NONE,
             next: P_NONE,
             started: false,
@@ -179,6 +186,7 @@ impl<'a> BtScan<'a> {
             let m = read_meta(&p[..], &self.ix.name)?;
             (p, m)
         };
+        eprintln!("DBG first {} root {}", self.ix.name, meta.root);
         if meta.root == P_NONE {
             self.done = true;
             return Ok(());
@@ -321,6 +329,10 @@ impl<'a> BtScan<'a> {
             Box::new(off.max(minoff)..=maxoff)
         };
         for o in offs {
+            // ignore_killed_tuples
+            if page::item_id(p, o).flags == page::LP_DEAD {
+                continue;
+            }
             let t = item(p, o);
             let (ok, c) = self.checkkeys(t)?;
             if ok {
@@ -330,7 +342,7 @@ impl<'a> BtScan<'a> {
                     tids.reverse();
                 }
                 for tid in tids {
-                    self.buf.push_back((tid, shared.clone()));
+                    self.buf.push_back((tid, shared.clone(), o));
                 }
             }
             if !c {
@@ -338,14 +350,65 @@ impl<'a> BtScan<'a> {
                 break;
             }
         }
+        eprintln!(
+            "DBG readpage blk {blk} buf {} maxoff {maxoff}",
+            self.buf.len()
+        );
         if !cont || self.next == P_NONE {
             self.done = true;
         }
         Ok(())
     }
 
+    /// The heap tuple last returned is dead to every transaction
+    /// (`kill_prior_tuple`): its index entry gets LP_DEAD once the scan
+    /// leaves the page.
+    pub fn kill_prior(&mut self) {
+        if let Some(l) = self.last {
+            self.killed.push(l);
+        }
+    }
+
+    /// `_bt_killitems`: mark the killed items of page `cur` LP_DEAD (and
+    /// the page BTP_HAS_GARBAGE), if they are still there: an item counts
+    /// when it still points at the TIDs we saw (a posting list only when
+    /// all of its TIDs were killed). The pool logs the page at unlock.
+    fn killitems(&mut self) -> Result<()> {
+        self.last = None;
+        if self.killed.is_empty() {
+            return Ok(());
+        }
+        let killed = std::mem::take(&mut self.killed);
+        let (c, ix) = (&self.c, &self.ix);
+        let mut pool = c.buffers.lock();
+        let p = read_page(&pool, c, ix, self.cur)?;
+        let maxoff = page::max_offset(&p[..]);
+        let mut dead = Vec::new();
+        for &(off, _) in &killed {
+            if off > maxoff || dead.contains(&off) || item_is_dead(&p[..], off) {
+                continue;
+            }
+            let tids = heap_tids(item(&p[..], off));
+            if tids.iter().all(|t| killed.contains(&(off, *t))) {
+                dead.push(off);
+            }
+        }
+        eprintln!("DBG killitems {} killed {} dead", killed.len(), dead.len());
+        if dead.is_empty() {
+            return Ok(());
+        }
+        let dst = pool.page(&c.smgr, c.checksums(), ix.loc, Fork::Main, self.cur)?;
+        for off in dead {
+            set_item_flags(dst, off, page::LP_DEAD);
+        }
+        let f = opaque_flags(dst);
+        set_flags(dst, f | BTP_HAS_GARBAGE);
+        Ok(())
+    }
+
     /// `_bt_steppage`: read the next page in scan order.
     fn steppage(&mut self) -> Result<()> {
+        self.killitems()?;
         if self.backward {
             // `_bt_lock_and_validate_left`: the left page may have split.
             let mut blk = self.next;
@@ -382,10 +445,12 @@ impl<'a> BtScan<'a> {
             self.first()?;
         }
         loop {
-            if let Some(v) = self.buf.pop_front() {
-                return Ok(Some(v));
+            if let Some((tid, t, off)) = self.buf.pop_front() {
+                self.last = Some((off, tid));
+                return Ok(Some((tid, t)));
             }
             if self.done {
+                self.killitems()?;
                 return Ok(None);
             }
             self.steppage()?;

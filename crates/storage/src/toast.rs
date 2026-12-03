@@ -45,7 +45,7 @@ struct ToastRel {
 pub(crate) type RelCache =
     std::sync::Mutex<std::collections::HashMap<(Oid, Oid), (RelFileLocator, Tid, Tid)>>;
 
-type ClassDesc = (Vec<Attr>, [usize; 8]);
+type ClassDesc = (Vec<Attr>, [usize; 9]);
 
 /// `pg_class`'s descriptor (up to the last column [`ClassRow`] uses) and
 /// the positions of those columns.
@@ -61,13 +61,15 @@ fn class_desc() -> ClassDesc {
         col("relisshared"),
         col("relpersistence"),
         col("reltoastrelid"),
+        col("reloptions"),
     ];
     let n = idx.into_iter().max().unwrap() + 1;
     (desc[..n].to_vec(), idx)
 }
 
 fn class_row(t: &HeapTuple, (desc, idx): &ClassDesc) -> Result<ClassRow> {
-    let v = t.deform_with(desc, &mut |_| Err(nested()))?;
+    // an out-of-line relacl/reloptions isn't needed here
+    let v = t.deform_with(desc, &mut |_| Ok(Vec::new()))?;
     let get = |i: usize| v[idx[i]].as_ref().ok_or_else(nested);
     Ok(ClassRow {
         oid: get(0)?.as_oid(),
@@ -78,6 +80,9 @@ fn class_row(t: &HeapTuple, (desc, idx): &ClassDesc) -> Result<ClassRow> {
         shared: get(5)?.as_bool(),
         temp: get(6)?.as_char() == b't',
         toastrelid: get(7)?.as_oid(),
+        tuple_target: v[idx[8]]
+            .as_ref()
+            .and_then(|d| toast_tuple_target(d.as_bytes())),
     })
 }
 
@@ -162,10 +167,8 @@ fn find_class(
 /// in relation `heap`: the TOAST table's and its index's `pg_class` rows,
 /// read from the heap's database (remembered in [`RelCache`]).
 ///
-/// ponytail: assumes the database's default tablespace is pg_default (the
-/// only one we support).
 fn open(c: &Cluster, heap: RelFileLocator, toastrelid: Oid) -> Result<ToastRel> {
-    let db = db_of(heap);
+    let db = db_of(c, heap);
     let class = c.locator(Some(db), bootstrap::PG_CLASS, "pg_class", 0, 0)?;
     let pending = c.pending_files_of(Some(db), bootstrap::PG_CLASS);
     let cd = class_desc();
@@ -502,6 +505,27 @@ struct ClassRow {
     shared: bool,
     temp: bool,
     toastrelid: Oid,
+    /// `toast_tuple_target` from `reloptions`.
+    tuple_target: Option<usize>,
+}
+
+/// The `toast_tuple_target=N` item of a `reloptions` array.
+fn toast_tuple_target(b: &[u8]) -> Option<usize> {
+    let e = types::array::Elem {
+        typ: types::typoid::TEXT,
+        len: -1,
+        byval: false,
+        align: b'i',
+        delim: b',',
+    };
+    let a = types::array::Array::decode(b, &e).ok()?;
+    a.items.iter().flatten().find_map(|d| {
+        std::str::from_utf8(d.as_bytes())
+            .ok()?
+            .strip_prefix("toast_tuple_target=")?
+            .parse()
+            .ok()
+    })
 }
 
 /// All of `pg_class` as `x` sees it, for the database `db`.
@@ -619,10 +643,24 @@ fn toast_index(
     })
 }
 
-fn db_of(rel: RelFileLocator) -> Db {
+/// `rel`'s database. Its default tablespace is `rel.spc` unless the
+/// relation was put elsewhere: only the default one holds the
+/// database's relation map.
+fn db_of(c: &Cluster, rel: RelFileLocator) -> Db {
+    if rel.db == 0 {
+        return Db {
+            oid: TEMPLATE1,
+            tablespace: DEFAULT_TABLESPACE,
+        };
+    }
+    let map = format!("{}/pg_filenode.map", crate::smgr::db_path(rel.spc, rel.db));
     Db {
-        oid: if rel.db == 0 { TEMPLATE1 } else { rel.db },
-        tablespace: DEFAULT_TABLESPACE,
+        oid: rel.db,
+        tablespace: if rel.spc != DEFAULT_TABLESPACE && c.smgr.file_exists(&map) {
+            rel.spc
+        } else {
+            DEFAULT_TABLESPACE
+        },
     }
 }
 
@@ -631,13 +669,15 @@ fn db_of(rel: RelFileLocator) -> Db {
 struct Target {
     t: ToastRelAndIndex,
     compression: Vec<u8>,
+    /// `RelationGetToastTupleTarget`.
+    tuple_target: usize,
 }
 
 /// `rel`'s TOAST target; `None` if it has no TOAST table (or no `pg_class`
 /// row, as while bootstrapping).
 fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<Target>> {
     let c = x.cluster();
-    let db = db_of(rel);
+    let db = db_of(c, rel);
     let rows = class_rows(x, db)?;
     // Mapped catalogs have relfilenode 0 in pg_class: find them through
     // the relation map (a new file of theirs through our pending change).
@@ -689,7 +729,12 @@ fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<T
             compression[num as usize - 1] = get(comp_i)?.as_char();
         }
     }
-    Ok(Some(Target { t, compression }))
+    let tuple_target = heap.tuple_target.unwrap_or(TOAST_TUPLE_THRESHOLD);
+    Ok(Some(Target {
+        t,
+        compression,
+        tuple_target,
+    }))
 }
 
 /// A column's value while the tuple is being squeezed.
@@ -950,7 +995,10 @@ pub(crate) fn toast_tuple(
     let has_toast = tgt.is_some();
     let size = |cols: &[Col]| data_size(desc, values, cols);
 
-    let mut max_data = TOAST_TUPLE_THRESHOLD - hoff;
+    let mut max_data = tgt
+        .as_ref()
+        .map_or(TOAST_TUPLE_THRESHOLD, |t| t.tuple_target)
+        - hoff;
     // First: compress inline and externalize, biggest first, EXTENDED and
     // EXTERNAL columns.
     while size(&cols) > max_data {
@@ -1016,7 +1064,7 @@ pub(crate) fn delete_values(x: &Transaction, rel: RelFileLocator, ptrs: &[Extern
         return Ok(());
     }
     let c = x.cluster();
-    let db = db_of(rel);
+    let db = db_of(c, rel);
     let rows = class_rows(x, db)?;
     for p in ptrs {
         let Some(toast) = rows.iter().find(|r| r.oid == p.toastrelid) else {

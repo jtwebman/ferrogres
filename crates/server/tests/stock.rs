@@ -6768,6 +6768,68 @@ fn near_pass_91() {
     }
 }
 
+/// `sql/near_pass_106.sql` (P1-149: xml without libxml, ALTER DATABASE SET
+/// TABLESPACE, btree kill_prior_tuple, plpgsql index scans, index expression
+/// statistics, toast_tuple_target, TRUNCATE RESTART IDENTITY, ON CONFLICT
+/// inference, ...) through `difftest`: zero differences on both protocols.
+#[test]
+fn near_pass_106() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/near_pass_106.sql"));
+    let (stock, mut ours) = both(&bin);
+    for extended in [false, true] {
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let mut out = Vec::new();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "near_pass_106.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+        assert!(sum.statements >= 80, "{sum:?}");
+    }
+    // stock reads a database we moved and our index expression statistics
+    let q = "select spcname, (select string_agg(attname || ':' || n_distinct, ',') \
+             from pg_stats where tablename = 'np106_ei') from pg_database d \
+             join pg_tablespace t on t.oid = d.dattablespace where datname = current_database()";
+    let o = ours.psql(&[
+        "-c",
+        "set allow_in_place_tablespaces = true",
+        "-c",
+        "create tablespace np106_ts location ''",
+        "-c",
+        "create database np106_m template template0",
+        "-c",
+        "alter database np106_m set tablespace np106_ts",
+    ]);
+    assert!(!o.contains("ERROR"), "{o}");
+    let o = ours.psql(&[
+        "-d",
+        "np106_m",
+        "-c",
+        "create table np106_e(a int); insert into np106_e select g % 7 from generate_series(1, 700) g; \
+         create index np106_ei on np106_e((a + 1)); analyze np106_e",
+    ]);
+    assert!(!o.contains("ERROR"), "{o}");
+    let want = ours.psql(&["-d", "np106_m", "-At", "-c", q]);
+    assert_eq!(want.trim(), "np106_ts|expr:7", "ours: {want}");
+    stock_on_our_folder(&bin, &mut ours);
+    let got = ours.psql(&["-d", "np106_m", "-At", "-c", q]);
+    assert_eq!(want, got);
+}
+
 /// `sql/analyze_stats.sql` (P2-9: ANALYZE's pg_statistic rows through
 /// pg_stats, column lists, SET STATISTICS, n_distinct, and the planner's
 /// estimates from the statistics).

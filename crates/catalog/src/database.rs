@@ -749,6 +749,91 @@ impl CatalogSnapshot {
         Ok(true)
     }
 
+    /// ALTER DATABASE name SET TABLESPACE spc (`movedb`): the directory is
+    /// copied now and the old one removed when `x` commits (the new one if
+    /// it aborts). `busy(oid, name)` fails if other sessions use it.
+    // matches src/backend/commands/dbcommands.c movedb
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_database(
+        &self,
+        x: &Transaction,
+        dbname: &str,
+        spcname: &str,
+        user: Oid,
+        superuser: bool,
+        busy: &dyn Fn(Oid, &str) -> Result<()>,
+    ) -> Result<()> {
+        let d = self.find_database(x, dbname)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_DATABASE,
+                "database \"%s\" does not exist", dbname
+            )
+        })?;
+        self.check_db_owner(&d, user, superuser)?;
+        if d.oid == self.db.oid {
+            return Err(error!(
+                sqlstate::OBJECT_IN_USE,
+                "cannot change the tablespace of the currently open database"
+            ));
+        }
+        let t = self.tablespace_by_name(x, spcname)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "tablespace \"%s\" does not exist", spcname
+            )
+        })?;
+        // pg_tablespace_aclcheck(ACL_CREATE): superusers and the owner.
+        if !superuser && t.spcowner != user {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied for tablespace %s", spcname
+            ));
+        }
+        if t.oid == storage::smgr::GLOBAL_TABLESPACE {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "pg_global cannot be used as default tablespace"
+            ));
+        }
+        if t.oid == d.dattablespace {
+            return Ok(());
+        }
+        busy(d.oid, dbname)?;
+        // ponytail: stock allows an empty leftover directory (rmdir's it).
+        let c = x.cluster();
+        if c.smgr.dir_exists(&storage::smgr::db_path(t.oid, d.oid)) {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "some relations of database \"%s\" are already in tablespace \"%s\"",
+                dbname,
+                spcname
+            )
+            .hint(
+                "You must move them back to the database's default tablespace before using this command.",
+                args![],
+            ));
+        }
+        self.update_cols(
+            x,
+            PG_DATABASE,
+            &[("oid", d.oid as i64)],
+            &[("dattablespace", oid(t.oid))],
+        )?;
+        let from = Db {
+            oid: d.oid,
+            tablespace: d.dattablespace,
+        };
+        x.create_database_dir(
+            from,
+            Db {
+                oid: d.oid,
+                tablespace: t.oid,
+            },
+        )?;
+        x.drop_database_dir(from);
+        x.command_counter_increment()
+    }
+
     /// ALTER DATABASE name [WITH] IS_TEMPLATE / ALLOW_CONNECTIONS /
     /// CONNECTION LIMIT (`AlterDatabase` after option parsing; the caller
     /// checked the limit).

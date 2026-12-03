@@ -686,12 +686,25 @@ impl Session {
                     d.location,
                 ));
             }
-            // ponytail: movedb (copying the database directory to another
-            // tablespace, with its WAL) isn't ported.
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "ALTER DATABASE SET TABLESPACE is not supported yet"
-            ));
+            let spcname = def_string(d)?;
+            let (user, _) = self.user();
+            let (shared, me) = (self.shared.clone(), self.pid);
+            let busy = |db: Oid, name: &str| -> Result<()> {
+                match other_sessions(&shared, me, db) {
+                    0 => Ok(()),
+                    n => Err(busy_detail(
+                        error!(
+                            sqlstate::OBJECT_IN_USE,
+                            "database \"%s\" is being accessed by other users", name
+                        ),
+                        n,
+                    )),
+                }
+            };
+            let x = self.xact.tx()?;
+            return self
+                .catalog
+                .move_database(x, &s.dbname, &spcname, user, self.superuser, &busy);
         }
         let template = template
             .filter(|d| d.arg.is_some())
