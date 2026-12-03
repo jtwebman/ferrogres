@@ -1521,6 +1521,7 @@ impl Parser<'_, '_> {
     /// as select_with_parens does), a parenthesized expression, or (if
     /// `list_ok`) a list `(a, b, ...)`.
     pub(crate) fn paren(&mut self, list_ok: bool) -> Result<Paren> {
+        errors::check_stack_depth()?;
         let lp = self.expect(T::Ch('('))?;
         if self.select_start()? {
             let s = self.select_stmt()?;

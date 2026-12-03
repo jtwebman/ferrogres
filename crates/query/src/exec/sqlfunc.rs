@@ -26,12 +26,6 @@ use types::Datum;
 
 const VOID: Oid = 2278;
 const RECORD: Oid = catalog::pseudo::RECORD;
-/// `check_stack_depth` for nested function calls: the stack used since
-/// the outermost call. Our frames are bigger than C's, so the limit is
-/// `max_stack_depth` (2 MB) times 10 (about stock's depth for PL/pgSQL
-/// recursion); connection threads have 64 MB.
-/// ponytail: fixed 2048kB, read the GUC when someone sets it.
-const MAX_STACK: usize = 2048 * 1024 * 10;
 
 /// The declared result columns of a function returning a row
 /// (`get_func_result_type`): `(type, typmod)` each, `None` for a dropped
@@ -312,7 +306,18 @@ impl Body {
         }
         let mut result = None;
         if i + 1 == self.len() && !self.proc_is_void() {
-            let cols = self.result_columns(cat);
+            let mut cols = self.result_columns(cat);
+            // get_call_result_type: polymorphic OUT columns resolved from
+            // the actual arguments, so the final statement is coerced to them.
+            for c in cols.iter_mut().flatten().flatten() {
+                if crate::analyze::is_polymorphic(c.0) {
+                    c.0 = cx.enforce_generic_type_consistency(
+                        &self.params.argtypes,
+                        &mut self.proc.proargtypes.clone(),
+                        c.0,
+                    )?;
+                }
+            }
             let pr = check_retval(
                 &cx,
                 Some(&query),
@@ -644,20 +649,10 @@ impl SqlFnCall {
     }
 
     fn run_as(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
+        errors::check_stack_depth()?;
         let session = cx.io.env.map(|e| e.session);
         let depth = session.map_or(0, |s| s.sql_depth.get());
-        let here = &depth as *const u32 as usize;
         if let Some(s) = session {
-            if depth == 0 {
-                s.stack_base.set(here);
-            }
-            if s.stack_base.get().abs_diff(here) > MAX_STACK {
-                return Err(error!(sqlstate::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded")
-                    .hint(
-                        "Increase the configuration parameter \"max_stack_depth\" (currently %dkB), after ensuring the platform's stack depth limit is adequate.",
-                        vec![Arg::from(2048)],
-                    ));
-            }
             s.sql_depth.set(depth + 1);
         }
         let prolang = cx.io.cat.proc(self.funcid).map_or(0, |p| p.prolang);

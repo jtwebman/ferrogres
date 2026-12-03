@@ -1,5 +1,5 @@
 //! The ACL SQL functions of acl.c: `has_*_privilege`, `pg_has_role`,
-//! `aclexplode`, `makeaclitem`, `acldefault`, `aclcontains`, `aclitem_eq`.
+//! `aclexplode`, `makeaclitem`, `acldefault`, `aclcontains` (`aclitem_eq` and its hashes are catalog-free builtins).
 //! Looked up by `pg_proc.prosrc` from [`super::funcs::native`].
 //!
 //! Not here: foreign data wrappers, servers, tablespaces, large objects
@@ -506,11 +506,6 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "makeaclitem" => Native::Scalar(makeaclitem),
         "acldefault_sql" => Native::Scalar(acldefault),
         "aclcontains" => Native::Scalar(aclcontains),
-        "aclitem_eq" => Native::Scalar(|_, a| {
-            Ok(Some(Datum::from_bool(
-                a[0].as_ref().unwrap().as_bytes() == a[1].as_ref().unwrap().as_bytes(),
-            )))
-        }),
         "has_table_privilege_name_name" => has!(Kind::Table, "name_name"),
         "has_table_privilege_name_id" => has!(Kind::Table, "name_id"),
         "has_table_privilege_id_name" => has!(Kind::Table, "id_name"),

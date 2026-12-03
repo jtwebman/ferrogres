@@ -382,9 +382,14 @@ fn bind_unix(path: &Path) -> io::Result<UnixListener> {
 
 /// A connection thread. Its stack is bigger than the 2 MB default:
 /// nested function calls (PL/pgSQL, SQL functions) recurse through the
-/// executor. Untouched stack pages cost nothing.
+/// executor. Untouched stack pages cost nothing. Deep recursion stops at
+/// `check_stack_depth` (`max_stack_depth`), well before the stack's end.
 fn spawn_session(f: impl FnOnce() + Send + 'static) {
-    let _ = thread::Builder::new().stack_size(64 << 20).spawn(f);
+    const STACK: usize = 64 << 20;
+    let _ = thread::Builder::new().stack_size(STACK).spawn(move || {
+        errors::stack::set_stack_base(STACK);
+        f()
+    });
 }
 
 fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {

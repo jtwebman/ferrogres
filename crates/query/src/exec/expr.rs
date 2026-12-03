@@ -787,6 +787,7 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
 }
 
 pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprState> {
+    errors::check_stack_depth()?;
     let c = |e: &Expr| compile(cat, e, layout);
     let all = |l: &[Expr]| l.iter().map(c).collect::<Result<Vec<_>>>();
     Ok(match e {
@@ -1134,11 +1135,17 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             } else {
                 super::record::named_desc(cat, r.row_typeid)?
             };
+            // execExpr.c T_RowExpr: columns added to the named type since
+            // the ROW() was parsed read as NULL
+            let mut args = all(&r.args)?;
+            if args.len() < desc.len() {
+                args.resize_with(desc.len(), || ExprState::Const(None));
+            }
             ExprState::Row {
                 typid: r.row_typeid,
                 stamp: super::record::stamp(cat, r.row_typeid, &desc)?,
                 desc,
-                args: all(&r.args)?,
+                args,
             }
         }
         Expr::FieldSelect(f) => ExprState::Field(Box::new(c(&f.arg)?), f.fieldnum as usize),
@@ -1256,6 +1263,7 @@ impl ExprState {
         cx: &ExecCx,
         case: Option<&Option<Datum>>,
     ) -> Result<Option<Datum>> {
+        errors::check_stack_depth()?;
         let io = &cx.io;
         let ev = |e: &ExprState| e.eval(row, cx, case);
         Ok(match self {

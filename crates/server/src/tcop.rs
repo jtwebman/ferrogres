@@ -737,6 +737,7 @@ impl Session {
             self.guc.str("TimeZone"),
         );
         dt.max_stack_depth_kb = self.guc.int("max_stack_depth");
+        errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
         dt.stmt_start = self.xact.stmt_start;
         dt.xact_start = self
             .xact

@@ -806,6 +806,11 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     }
 
     // hash support (hashfunc.c): hash_uint32 is hash_bytes of the LE word.
+    // matches src/backend/utils/adt/acl.c hash_aclitem: privs + grantee + grantor
+    fn aclitem_sum(a: &[u8]) -> u32 {
+        let w = |i: usize| u32::from_le_bytes(a[i..i + 4].try_into().unwrap());
+        w(8).wrapping_add(w(0)).wrapping_add(w(4))
+    }
     fn h32(v: u32) -> i32 {
         hashfn::hash_bytes(&v.to_le_bytes()) as i32
     }
@@ -832,6 +837,13 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "hashint4" => f1!(|v: i32| h32(v as u32)), "hashint4extended" => f2!(|v: i32, s| h32x(v as u32, s)),
         "hashint8" => f1!(|v: i64| h32(i8fold(v))), "hashint8extended" => f2!(|v: i64, s| h32x(i8fold(v), s)),
         "hashoid" => f1!(|v: u32| h32(v)), "hashoidextended" => f2!(|v: u32, s| h32x(v, s)),
+        // acl.c: aclitem is (grantee, grantor, privs), see catalog::AclItem
+        "aclitem_eq" => f2!(|a: &[u8], b: &[u8]| a == b),
+        "hash_aclitem" => f1!(|a: &[u8]| aclitem_sum(a) as i32),
+        "hash_aclitem_extended" => f2!(|a: &[u8], s: i64| {
+            let sum = aclitem_sum(a);
+            if s == 0 { sum as i64 } else { h32x(sum, s) }
+        }),
         "hashfloat8" => f1!(|v: f64| if v == 0.0 { 0 } else { hashfn::hash_bytes(&fbits(v)) as i32 }),
         "hashfloat8extended" => f2!(|v: f64, s: i64| if v == 0.0 { s } else { hashfn::hash_bytes_extended(&fbits(v), s as u64) as i64 }),
         "hashfloat4" => f1!(|v: f32| if v == 0.0 { 0 } else { hashfn::hash_bytes(&fbits(v as f64)) as i32 }),

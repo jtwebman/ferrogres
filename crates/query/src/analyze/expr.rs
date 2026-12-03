@@ -40,6 +40,7 @@ impl ParseState<'_> {
 
     /// `transformExpr`.
     pub fn transform_expr(&mut self, n: &Node) -> Result<Expr> {
+        errors::check_stack_depth()?;
         match n {
             Node::AConst(c) => self.make_const(c),
             Node::ColumnRef(c) => self.transform_column_ref_hooked(c),

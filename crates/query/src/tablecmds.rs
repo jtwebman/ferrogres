@@ -1422,6 +1422,9 @@ fn prep_alter_type(
             cx.format_type(typid)
         ));
     }
+    if let Some(r) = cat.rel(relid) {
+        cat.check_not_member_of_itself(r.reltype, typid)?;
+    }
     let ndims = def.type_name.array_bounds.len() as i16;
     // Only tables have rows to transform.
     if !matches!(cat.rel(relid).map(|r| r.relkind), Some(b'r' | b'p')) {

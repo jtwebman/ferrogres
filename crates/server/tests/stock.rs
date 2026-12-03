@@ -4395,6 +4395,15 @@ fn panic_repros() {
     );
 }
 
+/// `sql/stack_depth.sql` (P1-131: deep recursion in SQL and PL/pgSQL
+/// functions, triggers and nested expressions errors with
+/// `check_stack_depth`'s error and the server keeps serving; composite
+/// types can't contain themselves) through `difftest`, both protocols.
+#[test]
+fn stack_depth() {
+    difftest_file("stack_depth.sql", include_str!("sql/stack_depth.sql"), 30);
+}
+
 /// `sql/publication.sql` (P1-112: upstream's publication.sql without the
 /// psql commands) through `difftest`, both protocols.
 #[test]

@@ -14,15 +14,16 @@ case "${1:-}" in --check|--save) mode=$1; shift ;; esac
 port=${1:-54320}
 host=${2:-$build/sock}
 regress="$root/upstream/src/test/regress"
+schedule=${FERRO_SCHEDULE:-$regress/parallel_schedule}
 out="$build/regress/$port"
 rm -rf "$out" && mkdir -p "$out/expected"
 cp "$regress"/expected/*.out "$out/expected/"
 [ -d "$root/tests/overrides/expected" ] && cp "$root"/tests/overrides/expected/*.out "$out/expected/" 2>/dev/null
-total=$(grep -E '^test:' "$regress/parallel_schedule" | sed 's/^test://' | wc -w | tr -d ' ')
+total=$(grep -E '^test:' "$schedule" | sed 's/^test://' | wc -w | tr -d ' ')
 "$build/pg/src/test/regress/pg_regress" --host="$host" --port="$port" --user=postgres \
   --bindir="$build/pg-install/bin" --dlpath="$build/pg/src/test/regress" \
   --inputdir="$regress" --expecteddir="$out" --outputdir="$out" \
-  --schedule="$regress/parallel_schedule" --max-connections=20 > "$out/run.log" 2>&1
+  --schedule="$schedule" --max-connections=20 > "$out/run.log" 2>&1
 passed=$(grep -cE '^ok ' "$out/run.log")
 echo "regress: $passed/$total passed (log: $out/run.log, diffs: $out/regression.diffs)"
 # Names of passing files, so a drop names the files that stopped passing.

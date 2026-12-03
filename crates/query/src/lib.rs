@@ -217,8 +217,6 @@ pub struct Session {
     pub(crate) sql_depth: Cell<u32>,
     /// How many trigger functions are running (`pg_trigger_depth()`).
     pub(crate) trigger_depth: Cell<u32>,
-    /// A stack address of the outermost function call (`stack_base_ptr`).
-    pub(crate) stack_base: Cell<usize>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,

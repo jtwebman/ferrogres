@@ -471,6 +471,41 @@ impl CatalogSnapshot {
 
     // --- columns ---
 
+    /// `CheckAttributeType`'s self-containment check: a column of type
+    /// `typid` in row type `rowtype` must not contain `rowtype` (through
+    /// domains, composites, ranges, multiranges or arrays).
+    // matches src/backend/catalog/heap.c CheckAttributeType
+    pub fn check_not_member_of_itself(&self, rowtype: Oid, typid: Oid) -> Result<()> {
+        fn walk(cat: &CatalogSnapshot, t: Oid, containing: &mut Vec<Oid>) -> Result<()> {
+            errors::check_stack_depth()?;
+            let Some(ty) = cat.typ(t) else {
+                return Ok(());
+            };
+            match ty.typtype {
+                b'd' => walk(cat, ty.typbasetype, containing),
+                b'c' => {
+                    if containing.contains(&t) {
+                        return Err(error!(
+                            sqlstate::INVALID_TABLE_DEFINITION,
+                            "composite type %s cannot be made a member of itself", &ty.typname
+                        ));
+                    }
+                    containing.push(t);
+                    for a in cat.columns(ty.typrelid).iter().filter(|a| !a.attisdropped) {
+                        walk(cat, a.atttypid, containing)?;
+                    }
+                    containing.pop();
+                    Ok(())
+                }
+                b'r' => walk(cat, cat.get_range_subtype(t), containing),
+                b'm' => walk(cat, cat.get_multirange_range(t), containing),
+                _ if ty.typelem != 0 && ty.typlen == -1 => walk(cat, ty.typelem, containing),
+                _ => Ok(()),
+            }
+        }
+        walk(self, typid, &mut vec![rowtype])
+    }
+
     /// ADD COLUMN (`ATExecAddColumn`): the pg_attribute row (a new
     /// attribute version; `missing` = the fast default, `StoreAttrMissingVal`),
     /// relnatts, the default and the type/collation dependencies. A NOT
@@ -504,6 +539,7 @@ impl CatalogSnapshot {
                 "column \"%s\" has pseudo-type %s", &col.name, &t.typname
             ));
         }
+        self.check_not_member_of_itself(rel.reltype, col.typid)?;
         let collation = col.collation.unwrap_or(t.typcollation);
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
