@@ -3466,6 +3466,14 @@ fn viewdef_3() {
     psql_file("viewdef_3.sql", "pg_get_viewdef");
 }
 
+/// P1-157: `sql/regress_cfuncs.sql`, Rust stand-ins for regress.so's C
+/// functions (interpt_pp, pglz, encoding conversion, widget/int44, ...)
+/// through psql against the stock server's own regress library.
+#[test]
+fn regress_cfuncs() {
+    psql_file("regress_cfuncs.sql", "roundtrip_ok");
+}
+
 /// `sql/constfold.sql` (P1-25: constant folding and planner-time errors)
 /// through `difftest`, simple and extended protocol: zero differences.
 #[test]
