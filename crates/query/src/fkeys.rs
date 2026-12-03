@@ -155,15 +155,16 @@ fn opfamily_member(cat: &CatalogSnapshot, fam: Oid, l: Oid, r: Oid, strategy: i1
         .map_or(0, |a| a.amopopr)
 }
 
-/// ALTER TABLE ADD CONSTRAINT ... FOREIGN KEY on `relid` (in `cat`):
-/// the catalogs after it, and the constraint if the existing rows must
-/// be checked (phase 3).
+/// ALTER TABLE [ONLY] ADD CONSTRAINT ... FOREIGN KEY on `relid` (in
+/// `cat`): the catalogs after it, and the constraints whose rows must be
+/// checked (phase 3).
 pub(crate) fn add_foreign_key(
     cx: &Cx,
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     relid: Oid,
     c: &ast::Constraint,
+    recurse: bool,
 ) -> Result<(CatalogSnapshot, Vec<Oid>)> {
     let rel = cat.rel(relid).unwrap().clone();
     // ATExecAddConstraint: the name.
@@ -213,6 +214,14 @@ pub(crate) fn add_foreign_key(
             "cannot open relation \"%s\"", &pk.relname
         )
         .detail(crate::tablecmds::relkind_detail(pk.relkind), vec![]));
+    }
+    if !recurse && rel.relkind == b'p' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot use ONLY for foreign key on partitioned table \"%s\" referencing relation \"%s\"",
+            &rel.relname,
+            &pk.relname
+        ));
     }
     if !matches!(pk.relkind, b'r' | b'p') {
         return Err(error!(
@@ -437,10 +446,10 @@ pub(crate) fn add_foreign_key(
     let x = ctx.xact;
     let (con, snap) = cat.add_foreign_key(x, &fk)?;
     x.command_counter_increment()?;
-    let snap = recurse_referenced(ctx, snap, &fk, con, (0, 0))?;
+    let snap = recurse_referenced(ctx, snap, &fk, &fk.name, con, (0, 0))?;
     let mut verify = Vec::new();
     let check = !c.skip_validation && c.is_enforced;
-    let snap = recurse_referencing(ctx, snap, &fk, con, (0, 0), check, &mut verify)?;
+    let snap = recurse_referencing(ctx, snap, &fk, &fk.name, con, (0, 0), check, &mut verify)?;
     Ok((snap, verify))
 }
 
@@ -503,11 +512,12 @@ fn fk_triggers_of(cat: &CatalogSnapshot, con: Oid, on: Oid, other: Oid, check: b
 
 /// `addFkRecurseReferenced`: the action triggers on `fk.pkrel`, then a
 /// copy of constraint `con` for each of its partitions (on their unique
-/// index), recursively.
+/// index), recursively. `base`: the name the copies' names come from.
 fn recurse_referenced(
     ctx: &QueryCtx,
     mut cat: CatalogSnapshot,
     fk: &NewForeignKey,
+    base: &str,
     con: Oid,
     parents: (Oid, Oid),
 ) -> Result<CatalogSnapshot> {
@@ -532,7 +542,7 @@ fn recurse_referenced(
                 )
             })?;
         let child = NewForeignKey {
-            name: copy_name(&cat, fk.relid, &fk.name),
+            name: copy_name(&cat, fk.relid, base),
             pkrel: part,
             index,
             pkattnum: map_attnums(&cat, fk.pkrel, part, &fk.pkattnum),
@@ -542,7 +552,7 @@ fn recurse_referenced(
         };
         let (c, next) = cat.add_foreign_key(x, &child)?;
         x.command_counter_increment()?;
-        cat = recurse_referenced(ctx, next, &child, c, trigs)?;
+        cat = recurse_referenced(ctx, next, &child, base, c, trigs)?;
     }
     Ok(cat)
 }
@@ -551,10 +561,12 @@ fn recurse_referenced(
 /// rows to check go to `verify` (if `check`), a partitioned table's
 /// partitions get a copy of constraint `con` (or have an equal one of
 /// their own attached to it), recursively.
+#[allow(clippy::too_many_arguments)]
 fn recurse_referencing(
     ctx: &QueryCtx,
     mut cat: CatalogSnapshot,
     fk: &NewForeignKey,
+    base: &str,
     con: Oid,
     parents: (Oid, Oid),
     check: bool,
@@ -607,7 +619,7 @@ fn recurse_referencing(
             continue;
         }
         let child = NewForeignKey {
-            name: copy_name(&cat, part, &fk.name),
+            name: copy_name(&cat, part, base),
             relid: part,
             fkattnum,
             parent: con,
@@ -616,7 +628,7 @@ fn recurse_referencing(
         };
         let (c, next) = cat.add_foreign_key(x, &child)?;
         x.command_counter_increment()?;
-        cat = recurse_referencing(ctx, next, &child, c, trigs, check, verify)?;
+        cat = recurse_referencing(ctx, next, &child, base, c, trigs, check, verify)?;
     }
     Ok(cat)
 }
@@ -786,7 +798,7 @@ pub(crate) fn clone_fks(
         };
         let (c, next) = cat.add_foreign_key(x, &child)?;
         x.command_counter_increment()?;
-        cat = recurse_referencing(ctx, next, &child, c, trigs, true, verify)?;
+        cat = recurse_referencing(ctx, next, &child, &pc.conname, c, trigs, true, verify)?;
     }
     // CloneFkReferenced
     let refs: Vec<Oid> = (cat.rows.constraint.iter())
@@ -825,7 +837,7 @@ pub(crate) fn clone_fks(
         };
         let (c, next) = cat.add_foreign_key(x, &child)?;
         x.command_counter_increment()?;
-        cat = recurse_referenced(ctx, next, &child, c, trigs)?;
+        cat = recurse_referenced(ctx, next, &child, &rc.conname, c, trigs)?;
     }
     Ok(cat)
 }
@@ -863,7 +875,7 @@ pub(crate) fn detach_fks(
         }
         x.command_counter_increment()?;
         let base = NewForeignKey::from_row(cat.constraint(f.oid).unwrap());
-        cat = recurse_referenced(ctx, cat, &base, f.oid, (0, 0))?;
+        cat = recurse_referenced(ctx, cat, &base, &f.conname, f.oid, (0, 0))?;
     }
     for r in &refs {
         cat = cat.drop_constraint(x, r.oid)?;
@@ -898,7 +910,7 @@ pub(crate) fn add_create_table_fks(
         c.initially_valid = c.is_enforced;
         let mut inner = cx.with_cat(&cat);
         inner.sp = &sp;
-        cat = add_foreign_key(&inner, ctx, &cat, relid, &c)?.0;
+        cat = add_foreign_key(&inner, ctx, &cat, relid, &c, true)?.0;
     }
     Ok(cat)
 }
@@ -1006,4 +1018,31 @@ pub(crate) fn drop_dependent_fks(
         ctx.xact.command_counter_increment()?;
     }
     Ok(Some(cur))
+}
+
+/// VALIDATE CONSTRAINT of foreign key `con` (`QueueFKConstraintValidation`):
+/// the rows of each referencing leaf are checked, the copies not yet
+/// valid are validated too.
+pub(crate) fn validate_rec(
+    ctx: &QueryCtx,
+    mut cat: CatalogSnapshot,
+    con: &PgConstraint,
+    pkrel: Oid,
+) -> Result<CatalogSnapshot> {
+    let kind = |cat: &CatalogSnapshot, r: Oid| cat.rel(r).map_or(0, |r| r.relkind);
+    if kind(&cat, con.conrelid) == b'r' && con.confrelid == pkrel {
+        validate(ctx, &cat, con.oid)?;
+    }
+    if kind(&cat, con.conrelid) == b'p' || kind(&cat, con.confrelid) == b'p' {
+        let kids: Vec<PgConstraint> = (cat.rows.constraint.iter())
+            .filter(|k| k.conparentid == con.oid && !k.convalidated)
+            .cloned()
+            .collect();
+        for k in &kids {
+            cat = validate_rec(ctx, cat, k, pkrel)?;
+        }
+    }
+    let next = cat.validate_constraint(ctx.xact, con.oid)?;
+    ctx.xact.command_counter_increment()?;
+    Ok(next)
 }

@@ -529,8 +529,36 @@ fn fk_enforceability(
     con: &catalog::PgConstraint,
     enforced: bool,
 ) -> Result<()> {
+    fk_enforceability_rec(
+        ctx,
+        tab,
+        con,
+        enforced,
+        (con.conrelid, con.confrelid),
+        [0; 4],
+    )
+}
+
+/// `ATExecAlterFKConstrEnforceability` + `AlterFKConstrEnforceabilityRecurse`:
+/// `top` is the top constraint's (referencing, referenced) table,
+/// `parents` the triggers made for the parent copy (delete, update,
+/// insert, update).
+fn fk_enforceability_rec(
+    ctx: &QueryCtx,
+    tab: &mut Altered,
+    con: &catalog::PgConstraint,
+    enforced: bool,
+    top: (Oid, Oid),
+    parents: [Oid; 4],
+) -> Result<()> {
     let x = ctx.xact;
     let changed = con.conenforced != enforced;
+    let part = |r: Oid| tab.cur.rel(r).is_some_and(|r| r.relkind == b'p');
+    let recurse = part(con.conrelid) || part(con.confrelid);
+    let kids: Vec<catalog::PgConstraint> = (tab.cur.rows.constraint.iter())
+        .filter(|k| k.conparentid == con.oid)
+        .cloned()
+        .collect();
     if changed {
         tab.cur = tab.cur.alter_constraint_entry(
             x,
@@ -543,6 +571,11 @@ fn fk_enforceability(
         x.command_counter_increment()?;
     }
     if !enforced {
+        if recurse {
+            for k in &kids {
+                fk_enforceability_rec(ctx, tab, k, false, top, [0; 4])?;
+            }
+        }
         tab.cur = tab.cur.drop_constraint_triggers(x, con.oid)?;
         x.command_counter_increment()?;
     } else if changed {
@@ -551,9 +584,28 @@ fn fk_enforceability(
             validated: true,
             ..catalog::NewForeignKey::from_row(con)
         };
-        tab.cur = tab.cur.create_fk_triggers(x, &fk, con.oid)?;
+        let mut made = [0; 4];
+        if con.conrelid == top.0 {
+            let ((d, u), next) =
+                tab.cur
+                    .create_fk_action_triggers(x, &fk, con.oid, (parents[0], parents[1]))?;
+            (made[0], made[1], tab.cur) = (d, u, next);
+        }
+        if con.confrelid == top.1 {
+            let ((i, u), next) =
+                tab.cur
+                    .create_fk_check_triggers(x, &fk, con.oid, (parents[2], parents[3]))?;
+            (made[2], made[3], tab.cur) = (i, u, next);
+            if tab.cur.rel(con.conrelid).is_some_and(|r| r.relkind == b'r') {
+                tab.verify_fks.push(con.oid);
+            }
+        }
         x.command_counter_increment()?;
-        tab.verify_fks.push(con.oid);
+        if recurse {
+            for k in &kids {
+                fk_enforceability_rec(ctx, tab, k, true, top, made)?;
+            }
+        }
     }
     Ok(())
 }

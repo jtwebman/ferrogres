@@ -1137,10 +1137,8 @@ pub(crate) fn validate_constraint(
         return Ok(cat);
     }
     if con.contype == b'f' {
-        crate::fkeys::validate(ctx, &cat, con.oid)?;
-        let next = cat.validate_constraint(ctx.xact, con.oid)?;
-        ctx.xact.command_counter_increment()?;
-        return Ok(next);
+        let pk = con.confrelid;
+        return crate::fkeys::validate_rec(ctx, cat, &con, pk);
     }
     if con.contype != b'c' {
         return Err(not_supported(

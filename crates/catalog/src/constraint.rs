@@ -566,10 +566,10 @@ impl CatalogSnapshot {
     /// UNIQUE constraint: the row, its dependencies and comments, the
     /// index it owns, `relchecks`.
     pub fn drop_constraint(&self, x: &Transaction, con: Oid) -> Result<CatalogSnapshot> {
-        let c = self
-            .constraint(con)
-            .ok_or_else(|| crate::lookup_failed(con))?
-            .clone();
+        // a partition's copy of a foreign key dropped already
+        let Some(c) = self.constraint(con).cloned() else {
+            return Ok(CatalogSnapshot::new(self.db, self.rows.clone()));
+        };
         let mut rows = self.rows.clone();
         if c.contype == b'f' {
             // its partitions' copies (PARTITION and INTERNAL dependencies)

@@ -2654,7 +2654,8 @@ fn exec_cmd<'a>(
         Work::AddForeignKey(c) => {
             let cur = copy(&tab.cur);
             let ccx = cx.with_cat(&cur);
-            let (next, verify) = crate::fkeys::add_foreign_key(&ccx, ctx, &cur, relid, &c)?;
+            let (next, verify) =
+                crate::fkeys::add_foreign_key(&ccx, ctx, &cur, relid, &c, tab.recurse)?;
             tab.cur = next;
             tab.verify_fks.extend(verify);
         }
@@ -2738,7 +2739,8 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
     // partitions were altered and checked themselves, but the CHECK
     // constraints added through it are checked here).
     if tab.old.rel(relid).is_some_and(|r| r.relkind == b'p') {
-        return verify_new_checks(ctx, tab);
+        verify_new_checks(ctx, tab)?;
+        return verify_new_fks(ctx, tab);
     }
     // A foreign table has no rows to rewrite or check.
     if tab.old.rel(relid).is_some_and(|r| r.relkind == b'f') {
@@ -2842,9 +2844,13 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         altertable::set_tablespace(ctx, tab, spc)?;
     }
     verify_new_checks(ctx, tab)?;
-    // Foreign keys are checked in a final pass.
+    verify_new_fks(ctx, tab)
+}
+
+/// Foreign keys are checked in a final pass (of `tab` or its partitions).
+fn verify_new_fks(ctx: &QueryCtx, tab: &Altered) -> Result<()> {
     for &con in &tab.verify_fks {
-        x.command_counter_increment()?;
+        ctx.xact.command_counter_increment()?;
         crate::fkeys::validate(ctx, &tab.cur, con)?;
     }
     Ok(())

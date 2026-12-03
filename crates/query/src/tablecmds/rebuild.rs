@@ -478,7 +478,7 @@ pub(super) fn exec(
             // ponytail: no TryReuseForeignKey, so the rows are always checked
             // again (same outcome, a scan stock skips when neither side is
             // rewritten and the equality operators stay).
-            let (next, verify) = crate::fkeys::add_foreign_key(&pcx, ctx, &cur, fkrel, &con)?;
+            let (next, verify) = crate::fkeys::add_foreign_key(&pcx, ctx, &cur, fkrel, &con, true)?;
             tab.cur = next;
             tab.verify_fks.extend(verify);
             set_constraint_comment(ctx, tab, fkrel, &con, comment)?;
