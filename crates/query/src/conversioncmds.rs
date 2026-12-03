@@ -129,9 +129,7 @@ fn create(cx: &Cx, ctx: &QueryCtx, c: &ast::CreateConversionStmt) -> Result<Cata
             "integer"
         ));
     }
-    if !ctx.superuser
-        && !cat.object_aclcheck(PG_PROC_RELID, func, ctx.role, ACL_EXECUTE)
-    {
+    if !ctx.superuser && !cat.object_aclcheck(PG_PROC_RELID, func, ctx.role, ACL_EXECUTE) {
         return Err(crate::aclchk::aclcheck_error(
             ObjectType::Function,
             &name_list(&c.func_name),
@@ -149,7 +147,10 @@ fn create(cx: &Cx, ctx: &QueryCtx, c: &ast::CreateConversionStmt) -> Result<Cata
     }
     if c.def
         && cat.rows.conversion.iter().any(|x| {
-            x.connamespace == ns && x.conforencoding == from && x.contoencoding == to && x.condefault
+            x.connamespace == ns
+                && x.conforencoding == from
+                && x.contoencoding == to
+                && x.condefault
         })
     {
         return Err(error!(
@@ -221,9 +222,12 @@ fn drop_objects(
 pub(crate) fn describe(cx: &Cx, obj: Oid) -> errors::Msg {
     match cx.cat.conversion(obj) {
         Some(c) => {
-            let visible = cx.sp.path.iter().find_map(|&n| {
-                cx.cat.conversion_by_name(&c.conname, n).map(|v| v.oid)
-            }) == Some(obj);
+            let visible = cx
+                .sp
+                .path
+                .iter()
+                .find_map(|&n| cx.cat.conversion_by_name(&c.conname, n).map(|v| v.oid))
+                == Some(obj);
             let q = |s: &str| guc::quote_identifier(s, false);
             let name = if visible {
                 q(&c.conname)

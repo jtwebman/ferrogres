@@ -4,6 +4,7 @@
 pub mod aclfuncs;
 pub mod agg;
 pub mod arrayfuncs;
+pub mod dbsizefuncs;
 pub mod expr;
 pub mod fdwfuncs;
 pub mod funcs;
@@ -18,7 +19,6 @@ pub mod rangefuncs;
 pub mod record;
 pub(crate) mod regproc;
 pub mod seqfuncs;
-pub mod dbsizefuncs;
 mod sort;
 pub mod sqlfunc;
 pub mod sqljson;

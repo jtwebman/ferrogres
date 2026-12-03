@@ -36,6 +36,8 @@ pub struct Session {
     /// Prepared statements by name (the unnamed one under `b""`).
     pub prepared: HashMap<Vec<u8>, tcop::Prepared>,
     pub portals: HashMap<Vec<u8>, tcop::Portal>,
+    /// The protocol portal running a utility statement (DISCARD ALL keeps it).
+    pub active_portal: Option<Vec<u8>>,
     /// NOTICEs and WARNINGs not sent yet.
     pub notices: Vec<PgError>,
     /// Set by a cancel request; whoever runs a query checks it.
@@ -345,6 +347,7 @@ fn run<S: Read + Write>(
         xact_started: false,
         prepared: HashMap::new(),
         portals: HashMap::new(),
+        active_portal: None,
         notices: Vec::new(),
         flags: flags.clone(),
         query,

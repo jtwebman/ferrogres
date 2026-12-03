@@ -221,7 +221,11 @@ fn is_exit(stmt: &Stmt) -> bool {
 fn needs_executor(stmt: &Stmt) -> bool {
     !matches!(
         stmt,
-        Stmt::Transaction(_) | Stmt::VariableSet(_) | Stmt::VariableShow(_) | Stmt::Copy(_)
+        Stmt::Transaction(_)
+            | Stmt::VariableSet(_)
+            | Stmt::VariableShow(_)
+            | Stmt::Copy(_)
+            | Stmt::Load(_)
     ) && !query::utility::handles_utility(stmt)
         && !crate::dbcommands::handles(stmt)
 }
@@ -1031,7 +1035,9 @@ impl Session {
                 self.set_value("session_authorization", None, Action::Set)?;
                 self.guc.reset_all();
                 self.sync_role();
-                self.portals.clear();
+                // PortalHashTableDeleteAll keeps the portal that is running
+                let keep = self.active_portal.clone();
+                self.portals.retain(|n, _| Some(n) == keep.as_ref());
                 self.run_utility(sql, stmt)
             }
             // load_file (dfmgr.c); ponytail: no dlopen, only the libraries we build in.
@@ -1043,7 +1049,11 @@ impl Session {
                         l.filename.as_str()
                     ));
                 }
-                if l.filename.rsplit('/').next().is_some_and(|f| f.split('.').next() == Some("plpgsql")) {
+                if l.filename
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|f| f.split('.').next() == Some("plpgsql"))
+                {
                     self.guc.mark_prefix_reserved("plpgsql");
                 }
                 Ok(Done::tag("LOAD"))
@@ -1240,7 +1250,10 @@ impl Session {
                     })) => id.clone(),
                     _ => return Err(not_implemented()),
                 };
-                if !id.bytes().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c) || c == b'-') {
+                if !id
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c) || c == b'-')
+                {
                     return Err(error!(
                         sqlstate::INVALID_PARAMETER_VALUE,
                         "invalid snapshot identifier: \"%s\"",
@@ -1825,7 +1838,12 @@ impl Session {
                 Some(p) => self.run_plan(p, &ext)?,
                 None => match &raw.stmt {
                     Stmt::Copy(c) => self.copy_stmt(&sql, c, out, io)?,
-                    stmt => self.execute(&sql, stmt)?,
+                    stmt => {
+                        self.active_portal = Some(name.to_vec());
+                        let d = self.execute(&sql, stmt);
+                        self.active_portal = None;
+                        d?
+                    }
                 },
             };
             self.send_notices(out);

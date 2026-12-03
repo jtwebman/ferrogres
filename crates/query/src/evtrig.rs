@@ -843,7 +843,11 @@ fn all_objects(cat: &CatalogSnapshot) -> HashSet<ObjAddr> {
     s.extend(r.opfamily.iter().map(|t| (PG_OPFAMILY, t.oid, 0)));
     s.extend(r.operator.iter().map(|t| (PG_OPERATOR, t.oid, 0)));
     s.extend(r.collation.iter().map(|t| (PG_COLLATION, t.oid, 0)));
-    s.extend(r.conversion.iter().map(|t| (catalog::PG_CONVERSION, t.oid, 0)));
+    s.extend(
+        r.conversion
+            .iter()
+            .map(|t| (catalog::PG_CONVERSION, t.oid, 0)),
+    );
     s.extend(r.extension.iter().map(|t| (PG_EXTENSION, t.oid, 0)));
     s.extend(r.fdw.iter().map(|t| (PG_FOREIGN_DATA_WRAPPER, t.oid, 0)));
     s.extend(

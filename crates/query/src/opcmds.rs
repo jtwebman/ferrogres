@@ -116,9 +116,7 @@ fn tag(stmt: &Stmt) -> &'static str {
         Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::Collation => "ALTER COLLATION",
         Stmt::Rename(r) if r.rename_type == ObjectType::Conversion => "ALTER CONVERSION",
         Stmt::AlterOwner(a) if a.object_type == ObjectType::Conversion => "ALTER CONVERSION",
-        Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::Conversion => {
-            "ALTER CONVERSION"
-        }
+        Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::Conversion => "ALTER CONVERSION",
         Stmt::Rename(r) => pick(r.rename_type, alter),
         Stmt::AlterOwner(a) => pick(a.object_type, alter),
         Stmt::AlterObjectSchema(a) => pick(a.object_type, alter),

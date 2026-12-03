@@ -25,7 +25,12 @@ fn rel_size(io: &IoCx, relid: Oid, forks: &[Fork]) -> Result<i64> {
     };
     let c = io
         .env
-        .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none"))?
+        .ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })?
         .xact
         .cluster();
     let loc = cat.locator(c, r.oid)?;
@@ -96,14 +101,12 @@ fn fork_of(name: &str) -> Result<Fork> {
         "vm" => Fork::Vm,
         "init" => Fork::Init,
         _ => {
-            return Err(error!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "invalid fork name"
-            )
-            .hint(
-                "Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\".",
-                vec![],
-            ));
+            return Err(
+                error!(sqlstate::INVALID_PARAMETER_VALUE, "invalid fork name").hint(
+                    "Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\".",
+                    vec![],
+                ),
+            );
         }
     })
 }
@@ -118,7 +121,12 @@ fn filenode(io: &IoCx, relid: Oid) -> Result<Option<Oid>> {
     }
     let c = io
         .env
-        .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none"))?
+        .ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })?
         .xact
         .cluster();
     Ok(Some(io.cat.locator(c, relid)?.rel).filter(|&n| n != 0))
@@ -138,9 +146,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 Ok(table_size(io, id, toast)? + indexes_size(io, id)?)
             })
         }),
-        "pg_relation_filenode" => Scalar(|cx, a| {
-            Ok(filenode(cx.io, relid(a))?.map(Datum::from_oid))
-        }),
+        "pg_relation_filenode" => {
+            Scalar(|cx, a| Ok(filenode(cx.io, relid(a))?.map(Datum::from_oid)))
+        }
         "pg_relation_filepath" => Scalar(|cx, a| {
             let Some(n) = filenode(cx.io, relid(a))? else {
                 return Ok(None);
@@ -150,7 +158,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .io
                 .env
                 .ok_or_else(|| {
-                    error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none")
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "function needs a session but has none"
+                    )
                 })?
                 .xact
                 .cluster();
