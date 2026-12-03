@@ -60,6 +60,7 @@ pub struct Enable {
     pub presorted_aggregate: bool,
     pub incremental_sort: bool,
     pub distinct_reordering: bool,
+    pub group_by_reordering: bool,
     pub material: bool,
     pub memoize: bool,
     pub partition_pruning: bool,
@@ -91,6 +92,7 @@ impl Default for Enable {
             presorted_aggregate: true,
             incremental_sort: true,
             distinct_reordering: true,
+            group_by_reordering: true,
             material: true,
             memoize: true,
             partition_pruning: true,
@@ -125,6 +127,7 @@ impl<'a> Env<'a> {
                 presorted_aggregate: g.bool("enable_presorted_aggregate"),
                 incremental_sort: g.bool("enable_incremental_sort"),
                 distinct_reordering: g.bool("enable_distinct_reordering"),
+                group_by_reordering: g.bool("enable_group_by_reordering"),
                 material: g.bool("enable_material"),
                 memoize: g.bool("enable_memoize"),
                 partition_pruning: g.bool("enable_partition_pruning"),
@@ -181,6 +184,10 @@ pub(crate) struct Want {
     /// Ascending orders on these expressions (by these btree opfamilies)
     /// could feed a merge join (`pathkeys_useful_for_merging`).
     pub merge: Vec<(Expr, Oid)>,
+    /// GROUP BY's and DISTINCT's pathkeys: a path sorted on any of
+    /// them, in any order, can feed the grouping (`group_pathkeys`,
+    /// `distinct_pathkeys`).
+    pub unordered: Vec<Vec<PathKey>>,
     pub limit: Option<cost::LimitArgs>,
     pub width: i32,
 }
@@ -1560,7 +1567,11 @@ impl Rel<'_, '_> {
                 keys.iter().zip(want).take_while(|(a, b)| a == b).count()
             }
         };
-        let n = common(&self.want.pathkeys).max(common(&self.want.order));
+        let mut n = common(&self.want.pathkeys).max(common(&self.want.order));
+        // count_common_leading_pathkeys_unordered
+        for set in &self.want.unordered {
+            n = n.max(keys.iter().take_while(|k| set.contains(k)).count());
+        }
         // pathkeys_useful_for_merging (right_merge_direction: ascending)
         let merge = keys
             .iter()
@@ -1609,8 +1620,10 @@ impl Rel<'_, '_> {
         if ix.hash && clauses.is_empty() {
             return Vec::new();
         }
-        let useful_possible =
-            !bitmap && !(self.want.pathkeys.is_empty() && self.want.merge.is_empty());
+        let useful_possible = !bitmap
+            && !(self.want.pathkeys.is_empty()
+                && self.want.merge.is_empty()
+                && self.want.unordered.is_empty());
         let mut orderbys = Vec::new();
         let fwd_keys = if useful_possible && ix.gist {
             orderbys = self.match_pathkeys_to_index(ix);
