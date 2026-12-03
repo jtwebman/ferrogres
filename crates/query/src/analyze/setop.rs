@@ -50,6 +50,11 @@ pub(super) fn transform_set_operation_stmt(
     if let Some(w) = &stmt.with_clause {
         ps.transform_with_clause(w)?;
     }
+    // matches src/backend/parser/analyze.c transformSetOperationStmt
+    if let Some(i) = crate::tablecmds::leftmost_into(stmt) {
+        let e = error!(sqlstate::SYNTAX_ERROR, "SELECT ... INTO is not allowed here");
+        return Err(cx.pos(e, i.rel.location));
+    }
     // The top node: ORDER BY, LIMIT and WITH belong to the whole query.
     let top = ast::SelectStmt {
         sort_clause: Vec::new(),
@@ -176,6 +181,14 @@ impl ParseState<'_> {
         stmt: &ast::SelectStmt,
         top: bool,
     ) -> Result<(SetOpChild, Vec<Col>)> {
+        // matches src/backend/parser/analyze.c transformSetOperationTree
+        if let Some(i) = &stmt.into_clause {
+            let e = error!(
+                sqlstate::SYNTAX_ERROR,
+                "INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT"
+            );
+            return Err(self.cx.pos(e, i.rel.location));
+        }
         locking_not_allowed(&stmt.locking_clause)?;
         let leaf = stmt.op == SetOperation::None
             || !stmt.sort_clause.is_empty()
