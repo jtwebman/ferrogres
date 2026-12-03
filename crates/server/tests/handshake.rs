@@ -204,7 +204,7 @@ fn handshake_query_terminate() {
         ]
     );
 
-    // Extended protocol: Parse and Bind work, Execute fails (no CREATE TRANSFORM).
+    // Extended protocol: Parse and Bind work, Execute fails (function f(internal) does not exist).
     for m in [
         F::Parse {
             name: vec![],
@@ -229,7 +229,7 @@ fn handshake_query_terminate() {
     let msgs = until_ready(&mut r);
     assert_eq!(msgs.len(), 4);
     assert_eq!(msgs[..2], [B::ParseComplete, B::BindComplete]);
-    assert_eq!(error_code(&msgs[2]), Some(&b"0A000"[..]));
+    assert_eq!(error_code(&msgs[2]), Some(&b"42883"[..]));
 
     F::Terminate.write(&mut s).unwrap();
     assert!(matches!(wire::read_backend(&mut r), Err(wire::Error::Eof)));
