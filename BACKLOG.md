@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-179 sweep: alter_generic permission order, copy2, domain
+- status: doing (agent, branch p1-179)
+- deps: —
+- owns: crates/query (alter.c-style generic RENAME/OWNER/SET SCHEMA, copy, domain casts, constraint naming), not plan/
+- do: alter_generic: ALTER FUNCTION/AGGREGATE/... OWNER TO / RENAME / SET SCHEMA check order and msgids as alter.c AlterObjectOwner_internal / AlterObjectRename_internal / AlterObjectNamespace_internal ("must be able to SET ROLE \"%s\"" before ownership, "function %s already exists in schema \"%s\"", superuser bypasses), and the rest of the file's hunks. copy2: COPY FREEZE allowed when the table was created/truncated in the current (sub)transaction (copyfrom.c rd_createSubid/rd_newRelfilenodeSubid), CHECK constraint default name for whole-row expressions (`check_con_tbl_check`, ChooseConstraintName over pull_var_clause column names). domain: record → composite-domain cast in SQL functions (makedcomp: "cannot cast type record to dcomptype"), domain-check errors raised (not soft) where stock raises.
+- done when: alter_generic passes run individually; copy2/domain hunks for the above gone; stock test 0 diffs; regress count not lower.
+
 ### P1-178 EXPLAIN of CREATE TABLE AS / SELECT INTO; partition keys with user-defined opclasses
 - status: done (left: user btree opclasses with non-inlinable support procs on list/range keys; plan-time hash pruning and ATTACH validation with such opclasses (no executor context in planner); user hash fn compiled per call (ponytail); user btree index opclass int4_custom_ops)
 - deps: —
