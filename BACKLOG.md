@@ -910,6 +910,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: inet_ops (network_spgist.c), range_ops (rangetypes_spgist.c) — inet and rangetypes regress files need them; SP-GiST free space map; index-only scans returning index values; EXCLUDE with SP-GiST; redirect age by xmin horizon instead of "not in progress"; allTheSame random node choice (stock random too — test avoids it).
 - done when: inet and rangetypes SP-GiST parts match stock individually; regress count not lower.
 
+### P2-9 ANALYZE statistics + selectivity from pg_statistic
+- status: doing (agent p2-9)
+- deps: —
+- owns: crates/query (new analyze module, plan/ selectivity + cost uses of stats, vacuum.rs ANALYZE path), crates/catalog (pg_statistic writes), crates/types (typanalyze/compare helpers) — not crates/storage, not brin/gist/etc AM code beyond their costestimate correlation input
+- do: (1) ANALYZE collection like commands/analyze.c: acquire_sample_rows (block sampling + reservoir like stock; tables up to 300*stats_target rows sampled whole so results are deterministic), std_typanalyze compute_trivial/distinct/scalar_stats (null_frac, avg_width, n_distinct, MCV, histogram, correlation), per-column/default_statistics_target, ALTER TABLE SET STATISTICS, expression index stats, inheritance/partition (inh=true) stats, reltuples/relpages; pg_statistic rows identical to stock; pg_stats view reading them. (2) selfuncs.c using them: var_eq_const/var_eq_non_const with MCV + ndistinct, scalarineqsel/ineq_histogram_selectivity, eqjoinsel (inner/semi with MCV matching), nulltestsel, booltestsel, estimate_num_groups from n_distinct, get_variable_numdistinct, correlation into btcostestimate/brincostestimate (P4-5 left a ponytail there), patternsel for LIKE with histogram. Extended statistics collection (pg_statistic_ext_data) after that if time.
+- done when: oracle stock test: same data + ANALYZE in both → pg_statistic (via pg_stats) equal; EXPLAIN (costs on) row estimates equal to stock for a set of eq/range/join/group/LIKE/IS NULL queries; `brin` regress file's brin_test plan and json/jsonb histogram_bounds match; regress count not lower.
+
 ### P1-138 near-pass sweep from the 60/243 run
 - status: doing (agent p1-138)
 - deps: —
