@@ -179,7 +179,7 @@ pub(crate) fn transform(cx: &Cx, ctx: &QueryCtx, l: &TableLikeClause) -> Result<
             generated: 0,
             default: None,
             inhcount: 0,
-            is_local: true,
+            is_local: true, compression: 0,
         };
         if a.atthasdef && a.attgenerated != 0 {
             if opts & CREATE_TABLE_LIKE_GENERATED != 0

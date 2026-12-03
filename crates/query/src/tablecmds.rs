@@ -369,7 +369,7 @@ fn requires_rewrite(
 
 // --- ALTER TABLE ---
 
-mod altertable;
+pub(crate) mod altertable;
 pub(crate) use altertable::check_of_type;
 mod rebuild;
 
@@ -3757,7 +3757,7 @@ pub(crate) fn create_table_as(
             default_deps: Vec::new(),
             generated: 0,
             inhcount: 0,
-            is_local: true,
+            is_local: true, compression: 0,
         });
     }
     if names.next().is_some() {

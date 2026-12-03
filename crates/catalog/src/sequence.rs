@@ -229,6 +229,7 @@ impl CatalogSnapshot {
                     options: None,
                     islocal: true,
                     inhcount: 0,
+                    compression: 0,
                 },
             ))?);
         }

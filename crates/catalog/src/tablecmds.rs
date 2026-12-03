@@ -600,6 +600,7 @@ impl CatalogSnapshot {
                 options: with_version(None, version),
                 islocal: col.is_local,
                 inhcount: col.inhcount,
+                compression: col.compression,
             },
         );
         if let Some(m) = &missing {
