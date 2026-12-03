@@ -924,6 +924,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-166 %TYPE in CREATE FUNCTION; ALTER TABLE actions on partitioned tables
+- status: doing (agent, branch p1-166)
+- deps: —
+- owns: crates/query (funccmds type resolution, tablecmds ALTER TABLE dispatch for partitioned tables), crates/parser if needed
+- do: (1) `tab.col%TYPE` (and `%ROWTYPE` where upstream allows) in CREATE FUNCTION argument/return types (functioncmds.c / parse_type.c LookupTypeName with pct_type, NOTICE "type reference %s converted to %s") — misc (cascades into p.hobbies / name(equipment_r) functional-notation errors), plpgsql; (2) "ALTER action %s cannot be performed on relation \"%s\"" raised wrongly for partitioned tables: ADD CONSTRAINT (indexing idxpart, idx_excl_part; create_index cwi_test), ATTACH PARTITION (indexing), identity column ALTERs (identity pitest1-3) — match tablecmds.c ATSimplePermissions/ATPrepCmd recursion rules.
+- done when: those hunks gone from misc, plpgsql, indexing, identity, create_index run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-165 Datum type-confusion panics (134 run)
 - status: done (left: Var check runs at executor start, not first fetch (errors on empty results where stock does not); Vars inside sublinks unchecked (`ponytail:`); dependency ext-stats not used for estimates after ANALYZE (rows=1 vs 100))
 - deps: —
@@ -974,7 +981,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the ~6 aggregates hunks with a full Sort over presorted input gone, the select_distinct hunk gone (run individually); stock test 0 diffs; regress count not lower.
 
 ### P1-159 column statistics through subqueries
-- status: todo
+- status: doing (agent, branch p1-159)
 - deps: —
 - owns: crates/query (plan: selfuncs / examine_variable)
 - do: upstream selfuncs.c examine_simple_variable for a Var of a subquery RTE: look through to the subquery's target column (when it's a plain Var of a base rel and no grouping/DISTINCT/set-op blocks it) and use that relation's stats, so row and ndistinct estimates match stock (incremental_sort merge-join query: we say 2,500 rows, stock 12.5M). Re-add the `enable_incremental_sort = off` merge-join case to the incremental_sort stock test.
