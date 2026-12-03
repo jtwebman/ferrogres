@@ -162,10 +162,8 @@ fn find_class(
 /// in relation `heap`: the TOAST table's and its index's `pg_class` rows,
 /// read from the heap's database (remembered in [`RelCache`]).
 ///
-/// ponytail: assumes the database's default tablespace is pg_default (the
-/// only one we support).
 fn open(c: &Cluster, heap: RelFileLocator, toastrelid: Oid) -> Result<ToastRel> {
-    let db = db_of(heap);
+    let db = db_of(c, heap);
     let class = c.locator(Some(db), bootstrap::PG_CLASS, "pg_class", 0, 0)?;
     let pending = c.pending_files_of(Some(db), bootstrap::PG_CLASS);
     let cd = class_desc();
@@ -619,10 +617,24 @@ fn toast_index(
     })
 }
 
-fn db_of(rel: RelFileLocator) -> Db {
+/// `rel`'s database. Its default tablespace is `rel.spc` unless the
+/// relation was put elsewhere: only the default one holds the
+/// database's relation map.
+fn db_of(c: &Cluster, rel: RelFileLocator) -> Db {
+    if rel.db == 0 {
+        return Db {
+            oid: TEMPLATE1,
+            tablespace: DEFAULT_TABLESPACE,
+        };
+    }
+    let map = format!("{}/pg_filenode.map", crate::smgr::db_path(rel.spc, rel.db));
     Db {
-        oid: if rel.db == 0 { TEMPLATE1 } else { rel.db },
-        tablespace: DEFAULT_TABLESPACE,
+        oid: rel.db,
+        tablespace: if rel.spc != DEFAULT_TABLESPACE && c.smgr.file_exists(&map) {
+            rel.spc
+        } else {
+            DEFAULT_TABLESPACE
+        },
     }
 }
 
@@ -637,7 +649,7 @@ struct Target {
 /// row, as while bootstrapping).
 fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<Target>> {
     let c = x.cluster();
-    let db = db_of(rel);
+    let db = db_of(c, rel);
     let rows = class_rows(x, db)?;
     // Mapped catalogs have relfilenode 0 in pg_class: find them through
     // the relation map (a new file of theirs through our pending change).
@@ -1016,7 +1028,7 @@ pub(crate) fn delete_values(x: &Transaction, rel: RelFileLocator, ptrs: &[Extern
         return Ok(());
     }
     let c = x.cluster();
-    let db = db_of(rel);
+    let db = db_of(c, rel);
     let rows = class_rows(x, db)?;
     for p in ptrs {
         let Some(toast) = rows.iter().find(|r| r.oid == p.toastrelid) else {

@@ -576,6 +576,11 @@ impl Smgr {
         self.root.join(path).is_dir()
     }
 
+    /// Whether the file `path` (relative to the data folder) exists.
+    pub fn file_exists(&self, path: &str) -> bool {
+        self.root.join(path).is_file()
+    }
+
     /// Copy a database directory's files into a new directory (copydir.c
     /// `copydir` without recursion, as `CreateDatabaseUsingFileCopy` uses
     /// it); [`Smgr::sync_dir`] fsyncs them, which copydir does after the
