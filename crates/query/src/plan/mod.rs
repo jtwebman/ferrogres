@@ -66,6 +66,7 @@ mod likesupport;
 mod merge;
 mod outerjoin;
 pub(crate) mod partprune;
+pub(crate) mod planagg;
 mod pullup;
 pub(crate) mod selfuncs;
 mod sublinks;
@@ -1100,6 +1101,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if g.env.is_some() {
         outerjoin::reduce_outer_joins(g.cat, &mut q);
     }
+    let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
     let inh = expand_inherited_tables(g.cat, &mut q)?;
     let q = &q;
     let mut p = Planner {
@@ -1294,7 +1296,24 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 || q.having_qual.is_some()
                 || !q.grouping_sets.is_empty()
             {
-                p.agg(child, top_quals)?
+                let mut cands = p.agg(child, top_quals)?;
+                // create_minmaxagg_path: competes with the plain aggregate
+                if let Some(mm) = &minmax {
+                    let mut qual = Vec::new();
+                    if let Some(h) = &q.having_qual {
+                        conjuncts(planagg::replace_aggs(h, mm), &mut qual);
+                    }
+                    let tlist = (q.target_list.iter())
+                        .map(|t| planagg::replace_aggs(&t.expr, mm))
+                        .collect();
+                    let plan = Plan::Result {
+                        tlist,
+                        qual,
+                        child: None,
+                    };
+                    cands.push((plan, Some(Vec::new())));
+                }
+                cands
             } else {
                 vec![(
                     Plan::Result {
@@ -2778,21 +2797,36 @@ impl Planner<'_, '_> {
                 cands.insert(0, (unique, by));
             }
         }
+        // make_pathkeys_for_sortclauses: ORDER BY keys a WHERE clause
+        // equates to a constant are redundant.
+        // ponytail: only without grouping, windows, DISTINCT or set operations.
+        let mut order: Vec<&SortGroupClause> = q.sort_clause.iter().collect();
+        if q.set_operations.is_none()
+            && !q.has_aggs
+            && !q.has_window_funcs
+            && q.group_clause.is_empty()
+            && q.grouping_sets.is_empty()
+            && q.distinct_clause.is_empty()
+            && let Some(w) = &q.jointree.quals
+        {
+            let mut quals = Vec::new();
+            conjuncts(w.clone(), &mut quals);
+            order.retain(|sc| {
+                indxpath::sort_pathkeys(cat, &q.target_list, std::slice::from_ref(*sc), &quals)
+                    .is_none_or(|k| !k.is_empty())
+            });
+        }
         let mut out = Vec::new();
         for (mut plan, sorted) in cands {
             let satisfied = (self.presorted && !q.has_window_funcs)
-                || (q.sort_clause.len() <= sorted.len()
-                    && q.sort_clause.iter().zip(&sorted).all(|(a, b)| {
+                || (order.len() <= sorted.len()
+                    && order.iter().zip(&sorted).all(|(a, b)| {
                         a.tle_sort_group_ref == b.tle_sort_group_ref
                             && a.sortop == b.sortop
                             && a.nulls_first == b.nulls_first
                     }));
             if !satisfied {
-                let keys = sort_keys(
-                    cat,
-                    &q.target_list,
-                    &q.sort_clause.iter().collect::<Vec<_>>(),
-                )?;
+                let keys = sort_keys(cat, &q.target_list, &order)?;
                 plan = Plan::Sort {
                     keys,
                     exprs: Vec::new(),

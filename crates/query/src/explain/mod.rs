@@ -662,6 +662,9 @@ pub(crate) struct Ex<'a> {
     /// What a PARAM_EXEC Param prints as (`find_param_referent`).
     params: RefCell<HashMap<usize, String>>,
     printed: HashSet<usize>,
+    /// Levels with MIN/MAX InitPlans: their childless `Result` is the
+    /// one made for them (`RESULT_TYPE_MINMAX`).
+    minmax_levels: HashSet<usize>,
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
@@ -737,6 +740,7 @@ impl<'a> Ex<'a> {
                 - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
             params: RefCell::default(),
             printed: HashSet::new(),
+            minmax_levels: HashSet::new(),
             windows: HashMap::new(),
             ctx,
             stats: None,
@@ -1241,6 +1245,16 @@ impl<'a> Ex<'a> {
         let est = self.est(raw, lvl);
         let top = top || sh.lvl != lvl;
         let (p, lvl) = (sh.p, sh.lvl);
+        if top {
+            let mut inits = Vec::new();
+            self.init_plans(raw, lvl, &mut inits);
+            if inits
+                .iter()
+                .any(|s| s.plan_name.starts_with(crate::plan::planagg::PLAN_NAME))
+            {
+                self.minmax_levels.insert(lvl);
+            }
+        }
         let text = self.out.format == Format::Text;
         let (pname, sname, strategy, operation): (String, &str, Option<&str>, Option<&str>) =
             match p {
@@ -2347,6 +2361,11 @@ impl<'a> Ex<'a> {
                 }
             }
             Plan::Result { qual, .. } => {
+                if matches!(p, Plan::Result { child: None, .. })
+                    && self.minmax_levels.contains(&sh.lvl)
+                {
+                    self.out.text("Replaces", "MinMaxAggregate");
+                }
                 let (one, rest): (Vec<At<'a>>, Vec<At<'a>>) =
                     own(qual).into_iter().partition(|(e, _, _)| !has_vars(e));
                 self.show_qual("One-Time Filter", &one, upper);
