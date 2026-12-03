@@ -2939,9 +2939,8 @@ impl<'a> Estimator<'a> {
         tuples: f64,
         cte: bool,
     ) {
-        // ponytail: set operation inputs all scan as SETOP_VARNO, so they
-        // can't be told apart here; their group estimates (upstream: in
-        // each input's subroot) keep the defaults.
+        // set operation inputs all scan as SETOP_VARNO, so they can't be
+        // told apart here ([`Self::setop_groups`] looks into each input)
         if rti == SETOP_VARNO {
             return;
         }
