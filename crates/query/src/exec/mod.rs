@@ -9,6 +9,7 @@ pub mod expr;
 pub mod fdwfuncs;
 pub mod funcs;
 pub mod genfile;
+pub mod sysfuncs;
 pub(crate) mod hashjoin;
 mod indexscan;
 pub mod instr;
