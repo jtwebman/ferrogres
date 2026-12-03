@@ -769,11 +769,50 @@ pub fn expand_args(cat: &CatalogSnapshot, funcid: Oid, args: &[Expr]) -> Result<
         }
     }
     let missing: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_none()).collect();
+    let filled = !missing.is_empty();
     let mut defaults = function_defaults(cat, funcid, missing)?.into_iter();
-    Ok(slots
+    let mut out: Vec<Expr> = slots
         .into_iter()
         .map(|s| s.or_else(|| defaults.next()).expect("one default per hole"))
-        .collect())
+        .collect();
+    if filled && let Some(p) = cat.proc(funcid) {
+        recheck_cast_function_args(cat, &mut out, p)?;
+    }
+    Ok(out)
+}
+
+/// `recheck_cast_function_args` (parse_func.c): after defaults of a
+/// polymorphic function are added, resolve the polymorphic types again and
+/// coerce the arguments (an unknown-typed default, say) to them.
+fn recheck_cast_function_args(
+    cat: &CatalogSnapshot,
+    args: &mut [Expr],
+    p: &catalog::PgProc,
+) -> Result<()> {
+    let mut declared = p.proargtypes.clone();
+    if args.len() != declared.len() || !declared.iter().any(|&t| crate::analyze::is_polymorphic(t))
+    {
+        return Ok(());
+    }
+    let sp = catalog::SearchPath {
+        path: vec![],
+        creation: None,
+        temp_creation_pending: false,
+        temp: None,
+        role: 0,
+    };
+    let cx = crate::analyze::Cx {
+        cat,
+        sp: &sp,
+        sql: "",
+        dt: crate::exec::typeio::default_dt(),
+        params: None,
+        warnings: Default::default(),
+        opened: Default::default(),
+    };
+    let actual: Vec<Oid> = args.iter().map(Expr::typ).collect();
+    cx.enforce_generic_type_consistency(&actual, &mut declared, p.prorettype)?;
+    cx.make_fn_arguments(args, &actual, &declared)
 }
 
 /// `ExecInitExpr`.
