@@ -730,6 +730,7 @@ fn io_cx<'a>(ctx: &'a QueryCtx) -> IoCx<'a> {
             xact: ctx.xact,
             read_only: ctx.read_only,
             cancel: ctx.cancel,
+            snapshot: Some(ctx.snapshot),
         }),
     }
 }

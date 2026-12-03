@@ -1,0 +1,98 @@
+//! `pg_current_xact_id`, `pg_current_xact_id_if_assigned`,
+//! `pg_current_snapshot`, `pg_snapshot_xip`, `pg_xact_status` and the
+//! `txid_*` names for them (src/backend/utils/adt/xid8funcs.c). The
+//! snapshot's xmin/xmax/visibility functions are in `types::builtins`.
+
+use super::funcs::{FnCx, Native};
+use errors::{Result, error, sqlstate};
+use storage::TransactionId;
+use types::Datum;
+
+/// `FullTransactionIdFromAllowableAt`.
+fn full_xid(next: u64, xid: TransactionId) -> u64 {
+    if xid < 3 {
+        return xid as u64;
+    }
+    let mut epoch = (next >> 32) as i64;
+    if xid > next as u32 {
+        epoch -= 1;
+    }
+    ((epoch as u64) << 32) | xid as u64
+}
+
+fn xact<'a>(cx: &FnCx<'_, 'a>) -> Result<&'a storage::Transaction> {
+    cx.io.env.map(|e| e.xact).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "function needs a session but has none"
+        )
+    })
+}
+
+pub fn native(prosrc: &str) -> Option<Native> {
+    use Native::{Scalar, Set};
+    Some(match prosrc {
+        "pg_current_xact_id" => Scalar(|cx, _| {
+            let x = xact(cx)?;
+            let next = x.cluster().next_full_xid();
+            Ok(Some(Datum::from_i64(full_xid(next, x.top_xid()?) as i64)))
+        }),
+        "pg_current_xact_id_if_assigned" => Scalar(|cx, _| {
+            let x = xact(cx)?;
+            let next = x.cluster().next_full_xid();
+            Ok(x.top_xid_if_any()
+                .map(|xid| Datum::from_i64(full_xid(next, xid) as i64)))
+        }),
+        "pg_current_snapshot" => Scalar(|cx, _| {
+            let x = xact(cx)?;
+            let next = x.cluster().next_full_xid();
+            let s = cx.io.env.and_then(|e| e.snapshot.cloned()).unwrap_or_else(|| x.snapshot());
+            let mut xip: Vec<u64> = s.xip.iter().map(|&v| full_xid(next, v)).collect();
+            xip.sort_unstable();
+            xip.dedup();
+            let snap = types::xid::Snapshot {
+                xmin: full_xid(next, s.xmin),
+                xmax: full_xid(next, s.xmax),
+                xip,
+            };
+            Ok(Some(Datum::from_bytes(snap.to_bytes())))
+        }),
+        "pg_snapshot_xip" => Set(|_, a| {
+            let snap = a[0].as_ref().unwrap().as_bytes();
+            let rows: Vec<_> = types::xid::pg_snapshot_xip(snap)
+                .into_iter()
+                .map(|v| Ok(vec![Some(Datum::from_i64(v as i64))]))
+                .collect();
+            Ok(Box::new(rows.into_iter()))
+        }),
+        "pg_xact_status" => Scalar(|cx, a| {
+            let x = xact(cx)?;
+            let c = x.cluster();
+            let fxid = a[0].as_ref().unwrap().as_i64() as u64;
+            let xid = fxid as u32;
+            if xid == 0 {
+                return Ok(None);
+            }
+            if xid >= 3 && fxid >= c.next_full_xid() {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "transaction ID %llu is in the future", fxid as i64
+                ));
+            }
+            // older than oldestClogXid (the checkpoint's oldestXid; we never
+            // truncate pg_xact)
+            if xid >= 3 && (xid.wrapping_sub(c.control.oldest_xid) as i32) < 0 {
+                return Ok(None);
+            }
+            let s = if x.is_current(xid) || c.xid_in_progress(xid) {
+                "in progress"
+            } else if c.xid_did_commit(xid)? {
+                "committed"
+            } else {
+                "aborted"
+            };
+            Ok(Some(Datum::from_bytes(s.as_bytes())))
+        }),
+        _ => return None,
+    })
+}

@@ -290,6 +290,7 @@ impl<'a> Spi<'a> {
                 xact: ctx.xact,
                 read_only: ctx.read_only,
                 cancel: ctx.cancel,
+                snapshot: None,
             },
             cancel: ctx.cancel,
             snapshot: RefCell::new(ctx.snapshot.clone()),

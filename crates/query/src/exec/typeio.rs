@@ -75,6 +75,8 @@ pub struct Env<'a> {
     pub read_only: bool,
     /// The cancel flag (`CHECK_FOR_INTERRUPTS`).
     pub cancel: &'a std::sync::atomic::AtomicBool,
+    /// The statement's snapshot (`GetActiveSnapshot`), where known.
+    pub snapshot: Option<&'a storage::xact::Snapshot>,
 }
 
 fn not_supported(cat: &CatalogSnapshot, what: &'static str, typ: Oid) -> errors::PgError {
