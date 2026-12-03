@@ -333,6 +333,14 @@ fn refresh_concurrently(
     let c = x.cluster();
     let relname = cat.rel(relid).map_or(String::new(), |r| r.relname.clone());
     let new = run_query(ctx, cat, relid)?;
+    // the query may have dropped the index (refresh_by_match_merge looks again)
+    let after = ctx.session.catalog.borrow().clone();
+    if after.is_some_and(|a| unique_indexes(&a, relid).is_empty()) {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "could not find suitable unique index on materialized view \"%s\"", &relname
+        ));
+    }
     let ecx = crate::copy::bare_cx(ctx);
     // No two new rows may be equal without a NULL in them.
     let mut seen: HashMap<&Row, ()> = HashMap::new();

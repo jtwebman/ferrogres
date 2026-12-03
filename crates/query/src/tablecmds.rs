@@ -271,7 +271,18 @@ fn is_volatile(cat: &CatalogSnapshot, e: &Expr) -> bool {
         Expr::NextValue(_) => return true,
         _ => 0,
     };
+    // defaults are filled in at execution here, upstream's parser already has them
+    let defaults_volatile = match e {
+        Expr::Func(fe) => cat.proc(f).is_some_and(|p| {
+            let n = p.pronargs as usize;
+            n > fe.args.len()
+                && crate::exec::expr::function_defaults(cat, f, fe.args.len()..n)
+                    .is_ok_and(|d| d.iter().any(|d| is_volatile(cat, d)))
+        }),
+        _ => false,
+    };
     (f != 0 && cat.proc(f).is_some_and(|p| p.provolatile == b'v'))
+        || defaults_volatile
         || e.children().into_iter().any(|c| is_volatile(cat, c))
 }
 
@@ -2304,13 +2315,16 @@ fn exec_cmd<'a>(
                     "cannot alter type of column \"%s\" twice", col
                 ));
             }
-            if requires_rewrite(
-                &tab.cur,
-                &ctx.dt.timezone,
-                &transform,
-                attnum,
-                was.atttypmod,
-            ) {
+            // a virtual generated column stores nothing (ATPrepAlterColumnType)
+            if now.attgenerated != b'v'
+                && requires_rewrite(
+                    &tab.cur,
+                    &ctx.dt.timezone,
+                    &transform,
+                    attnum,
+                    was.atttypmod,
+                )
+            {
                 tab.rewrite = true;
                 tab.rewrite_reason |= 4;
             }
@@ -2487,18 +2501,18 @@ fn exec_cmd<'a>(
         Work::Owner(owner) => {
             let r = tab.cur.rel(relid).unwrap();
             if r.relowner != owner && !ctx.superuser {
-                if r.relowner != ctx.role {
+                // matches tablecmds.c ATExecChangeOwner
+                if !crate::aclchk::owns(ctx, r.relowner) {
                     return Err(not_owner(r.relkind, &relname));
                 }
-                if owner != ctx.role {
-                    let name = tab
-                        .cur
-                        .authid(owner)
-                        .map_or(String::new(), |a| a.rolname.clone());
-                    return Err(error!(
-                        sqlstate::INSUFFICIENT_PRIVILEGE,
-                        "must be able to SET ROLE \"%s\"", name
-                    ));
+                crate::foreigncmds::check_can_set_role(ctx, owner)?;
+                let ns = r.relnamespace;
+                if !tab
+                    .cur
+                    .object_aclcheck(2615, ns, owner, catalog::ACL_CREATE)
+                {
+                    let nsname = tab.cur.namespace(ns).map_or("", |n| n.nspname.as_str());
+                    return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, nsname));
                 }
             }
             tab.cur = tab.cur.change_owner(x, relid, owner)?;

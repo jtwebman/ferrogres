@@ -48,6 +48,9 @@ pub enum ExprState {
     /// A record-returning function outside FROM: its (single) row.
     RowCall(Box<SetCall>),
     Distinct(types::Support, Box<[ExprState; 2]>),
+    /// NULLIF / IS DISTINCT FROM whose operator function is SQL or PL
+    /// (`true` = NULLIF); the call's own args are never evaluated.
+    SqlCmp(bool, Box<[ExprState; 2]>, Box<super::sqlfunc::SqlFnCall>),
     NullIf(types::Support, Box<[ExprState; 2]>),
     ScalarArrayOp {
         f: types::Support,
@@ -914,6 +917,21 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                         args,
                     }
                 }
+                OpKind::Distinct | OpKind::NullIf
+                    if matches!(implementation(cat, o.opfuncid)?, (Impl::Sql, _)) =>
+                {
+                    let (_, strict) = implementation(cat, o.opfuncid)?;
+                    let [a, b]: [ExprState; 2] = args.try_into().ok().unwrap();
+                    let call = super::sqlfunc::SqlFnCall::new(
+                        o.opfuncid,
+                        o.opresulttype,
+                        o.inputcollid,
+                        strict,
+                        Vec::new(),
+                        o.args.iter().map(Expr::typ).collect(),
+                    );
+                    ExprState::SqlCmp(o.kind == OpKind::NullIf, Box::new([a, b]), Box::new(call))
+                }
                 OpKind::Distinct | OpKind::NullIf => {
                     let func = function_support(cat, o.opfuncid)?.0;
                     let [a, b]: [ExprState; 2] = args.try_into().ok().unwrap();
@@ -1300,7 +1318,9 @@ impl ExprState {
                     }
                     vals.push(v);
                 }
-                f(&vals, io.dt)?
+                let r = f(&vals, io.dt);
+                super::typeio::drain_dt_warnings(io);
+                r?
             }
             // the DEFAULT marker of a view column with no default
             ExprState::NextValue(0, _) => None,
@@ -1347,6 +1367,30 @@ impl ExprState {
                 (None, _) | (_, None) => Some(Datum::from_bool(true)),
                 (Some(a), Some(b)) => Some(Datum::from_bool(!f.call(&[a, b])?.as_bool())),
             },
+            ExprState::SqlCmp(nullif, ab, call) => {
+                let (a, b) = (ev(&ab[0])?, ev(&ab[1])?);
+                if *nullif {
+                    match (&a, b) {
+                        (Some(x), Some(y)) => {
+                            let r = call.eval_vals(vec![Some(x.clone()), Some(y)], cx)?;
+                            if r.is_some_and(|d| d.as_bool()) {
+                                None
+                            } else {
+                                a
+                            }
+                        }
+                        _ => a,
+                    }
+                } else {
+                    match (a, b) {
+                        (None, None) => Some(Datum::from_bool(false)),
+                        (None, _) | (_, None) => Some(Datum::from_bool(true)),
+                        (Some(a), Some(b)) => call
+                            .eval_vals(vec![Some(a), Some(b)], cx)?
+                            .map(|d| Datum::from_bool(!d.as_bool())),
+                    }
+                }
+            }
             ExprState::NullIf(f, ab) => {
                 let a = ev(&ab[0])?;
                 let b = ev(&ab[1])?;

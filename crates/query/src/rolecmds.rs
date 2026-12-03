@@ -390,7 +390,39 @@ impl St<'_, '_> {
                 ps,
             )?;
             self.cci()?;
-            // createrole_self_grant is empty by default.
+            // createrole_self_grant (assign_createrole_self_grant)
+            let setting = self
+                .ctx
+                .guc
+                .guc()
+                .get("createrole_self_grant")
+                .unwrap_or_default();
+            let (mut inherit, mut set) = (false, false);
+            for t in setting.split(',') {
+                match t.trim().to_ascii_lowercase().as_str() {
+                    "inherit" => inherit = true,
+                    "set" => set = true,
+                    _ => {}
+                }
+            }
+            if inherit || set {
+                let ps = Popt {
+                    specified: SPEC_ADMIN | SPEC_INHERIT | SPEC_SET,
+                    admin: false,
+                    inherit,
+                    set,
+                };
+                self.add_role_mems(
+                    me,
+                    &s.role,
+                    roleid,
+                    std::slice::from_ref(&cur),
+                    &[me],
+                    me,
+                    ps,
+                )?;
+                self.cci()?;
+            }
         }
         let ids = self.spec_ids(&members)?;
         self.add_role_mems(me, &s.role, roleid, &members, &ids, 0, popt)?;
@@ -1395,11 +1427,10 @@ impl St<'_, '_> {
             self.cur = Some(snap);
             self.cci()?;
         }
+        // shdepDropOwned: one performMultipleDeletions over everything owned
         for t in tables {
             if self.cat().rel(t).is_some() {
-                let snap = self.cat().drop_table(self.ctx.xact, t)?;
-                self.cur = Some(snap);
-                self.cci()?;
+                foreign.push((1259, t, 0));
             }
         }
         if !foreign.is_empty() {

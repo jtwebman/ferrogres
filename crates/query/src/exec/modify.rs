@@ -1087,7 +1087,8 @@ pub(crate) fn run_into(
         unreachable!("not a ModifyTable")
     };
     let cat = cx.io.cat;
-    if cx.read_only {
+    // ExecCheckXactReadOnly (execMain.c) lets temporary relations be modified
+    if cx.read_only && !cat.rel(*relid).is_some_and(|r| r.relpersistence == b't') {
         let what = match operation {
             CmdType::Insert => "INSERT",
             CmdType::Update => "UPDATE",

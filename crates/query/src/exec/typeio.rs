@@ -61,6 +61,18 @@ pub fn default_dt() -> &'static types::DateTimeConfig {
     &D
 }
 
+/// Move the WARNINGs functions left in the `DateTimeConfig` to the session.
+pub fn drain_dt_warnings(io: &IoCx) {
+    let mut w = io.dt.warnings.lock().unwrap();
+    if w.is_empty() {
+        return;
+    }
+    match &io.env {
+        Some(env) => env.session.notices.borrow_mut().extend(w.drain(..)),
+        None => w.clear(),
+    }
+}
+
 /// The session behind a running query.
 #[derive(Clone, Copy)]
 pub struct Env<'a> {
@@ -120,10 +132,15 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
             Ok(catalog::make_array(types::typoid::INT2, 0, &v, 2, b's'))
         }
         OIDVECTOR => {
-            let v = s
-                .split_ascii_whitespace()
-                .map(|t| types::oidin(t).map(Datum::from_oid))
-                .collect::<Result<Vec<_>>>()?;
+            // oidvectorin: each number ends where strtoul stops, so errors quote
+            // the rest of the string from the bad number on.
+            let mut v = Vec::new();
+            let mut rest = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            while !rest.is_empty() {
+                let (n, end) = types::uint32in_prefix(rest, "oid")?;
+                v.push(Datum::from_oid(n));
+                rest = rest[end..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+            }
             Ok(catalog::make_array(types::typoid::OID, 0, &v, 4, b'i'))
         }
         PG_NODE_TREE => Ok(Datum::from_bytes(s.as_bytes())),

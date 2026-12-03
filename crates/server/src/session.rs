@@ -390,6 +390,15 @@ fn run<S: Read + Write>(
         });
     }
     c.send(B::BackendKeyData { pid: sess.pid, key });
+    if let Err(mut e) = sess.login_event_triggers() {
+        // an error before the first command ends the connection
+        e.severity = Severity::Fatal;
+        sess.send_notices(&mut c.out);
+        c.send(B::from_error(&e));
+        sess.end_session();
+        return c.flush();
+    }
+    sess.send_notices(&mut c.out);
     let r = command_loop(c, &mut sess);
     sess.end_session();
     // Abort an open transaction before leaving the session list, so

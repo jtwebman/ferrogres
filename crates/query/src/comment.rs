@@ -598,6 +598,13 @@ fn lookup_operator(cx: &Cx, f: &ObjectWithArgs) -> Result<Oid> {
     let (l, r) = (side(0)?, side(1)?);
     let ns: Vec<&str> = f.objname.iter().map(String::as_str).collect();
     cx.cat.oper_get_oprid(cx.sp, &ns, l, r)?.ok_or_else(|| {
+        if r == 0 {
+            // matches src/backend/parser/parse_oper.c LookupOperName
+            return error!(
+                sqlstate::SYNTAX_ERROR,
+                "postfix operators are not supported"
+            );
+        }
         error!(
             sqlstate::UNDEFINED_FUNCTION,
             "operator does not exist: %s",

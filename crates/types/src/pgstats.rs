@@ -623,10 +623,16 @@ pub fn pg_dependencies_out(b: &[u8]) -> String {
         .map(|i| {
             let n = i.attrs.len();
             format!(
-                "{{\"attributes\": [{}], \"dependency\": {}, \"degree\": {:.6}}}",
+                "{{\"attributes\": [{}], \"dependency\": {}, \"degree\": {}}}",
                 attnum_list(&i.attrs[..n - 1]),
                 i.attrs[n - 1],
-                i.degree
+                // port/snprintf.c prints %f of non-finite values like float8out
+                match i.degree {
+                    d if d.is_nan() => "NaN".to_string(),
+                    d if d.is_infinite() =>
+                        (if d < 0.0 { "-Infinity" } else { "Infinity" }).to_string(),
+                    d => format!("{d:.6}"),
+                }
             )
         })
         .collect();

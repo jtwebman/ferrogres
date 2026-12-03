@@ -797,6 +797,21 @@ impl CatalogSnapshot {
         x.command_counter_increment()
     }
 
+    /// `SetDatabaseHasLoginEventTriggers` and the clearing in
+    /// `EventTriggerOnLogin`: `pg_database.dathasloginevt` of `db`.
+    pub fn set_database_has_login_evt(&self, x: &Transaction, db: Oid, on: bool) -> Result<()> {
+        if self.database(db).is_some_and(|d| d.dathasloginevt == on) {
+            return Ok(());
+        }
+        self.update_cols(
+            x,
+            PG_DATABASE,
+            &[("oid", db as i64)],
+            &[("dathasloginevt", boolean(on))],
+        )?;
+        x.command_counter_increment()
+    }
+
     /// ALTER DATABASE old RENAME TO new (`RenameDatabase`); `busy(oid,
     /// name)` fails if other sessions use it.
     pub fn rename_database(

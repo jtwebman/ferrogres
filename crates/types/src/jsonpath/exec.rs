@@ -178,6 +178,15 @@ struct Cx<'a> {
     max_depth: usize,
 }
 
+impl Cx<'_> {
+    /// Keep a WARNING (precision reduced) for the executor to report.
+    fn warn(&self, w: Option<errors::PgError>) {
+        if let Some(w) = w {
+            self.dt.warnings.lock().unwrap().push(w);
+        }
+    }
+}
+
 macro_rules! ret_err {
     ($cx:expr, $e:expr) => {{
         if $cx.throw_errors {
@@ -1615,7 +1624,8 @@ impl<'a> Cx<'a> {
                     }
                 };
                 if time_precision != -1 {
-                    let (p, _w) = anytime_typmod_check(false, time_precision)?;
+                    let (p, w) = anytime_typmod_check(false, time_precision)?;
+                    self.warn(w);
                     value = Datum::from_i64(adjust_time_for_typmod(value.as_i64(), p));
                     typmod = p;
                 }
@@ -1635,7 +1645,8 @@ impl<'a> Cx<'a> {
                     },
                 };
                 if time_precision != -1 {
-                    let (p, _w) = anytime_typmod_check(true, time_precision)?;
+                    let (p, w) = anytime_typmod_check(true, time_precision)?;
+                    self.warn(w);
                     let mut t = TimeTz::from_bytes(value.as_bytes());
                     t.time = adjust_time_for_typmod(t.time, p);
                     value = t.datum();
@@ -1654,7 +1665,8 @@ impl<'a> Cx<'a> {
                     }
                 };
                 if time_precision != -1 {
-                    let (p, _w) = anytimestamp_typmod_check(false, time_precision)?;
+                    let (p, w) = anytimestamp_typmod_check(false, time_precision)?;
+                    self.warn(w);
                     let mut t = value.as_i64();
                     if adjust_timestamp_for_typmod(&mut t, p).is_err() {
                         ret_err!(
@@ -1706,7 +1718,8 @@ impl<'a> Cx<'a> {
                     _ => value,
                 };
                 if time_precision != -1 {
-                    let (p, _w) = anytimestamp_typmod_check(true, time_precision)?;
+                    let (p, w) = anytimestamp_typmod_check(true, time_precision)?;
+                    self.warn(w);
                     let mut t = value.as_i64();
                     if adjust_timestamp_for_typmod(&mut t, p).is_err() {
                         ret_err!(

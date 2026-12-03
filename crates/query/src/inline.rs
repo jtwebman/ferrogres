@@ -141,6 +141,28 @@ pub(crate) fn volatility(cat: &CatalogSnapshot, e: &Expr) -> u8 {
     worst
 }
 
+/// `contain_context_dependent_node` (clauses.c): a CaseTestExpr outside the
+/// CASE (or ArrayCoerceExpr element expression) it belongs to.
+fn context_dependent(e: &Expr, ok: bool) -> bool {
+    match e {
+        Expr::CaseTest(_) => !ok,
+        Expr::Case(c) if c.arg.is_some() => {
+            e.children().into_iter().any(|c| context_dependent(c, true))
+        }
+        Expr::ArrayCoerce(a) => {
+            context_dependent(&a.arg, ok) || context_dependent(&a.elemexpr, true)
+        }
+        Expr::JsonConstructor(j) => {
+            j.args.iter().any(|a| context_dependent(a, ok))
+                || j.func.as_ref().is_some_and(|f| context_dependent(f, ok))
+                || j.coercion
+                    .as_ref()
+                    .is_some_and(|c| context_dependent(c, true))
+        }
+        _ => e.children().into_iter().any(|c| context_dependent(c, ok)),
+    }
+}
+
 /// `contain_nonstrict_functions`.
 pub(crate) fn has_nonstrict(cat: &CatalogSnapshot, e: &Expr) -> bool {
     let strict = |f: Oid| cat.proc(f).is_some_and(|p| p.proisstrict);
@@ -330,6 +352,10 @@ fn inline_function(
         return Ok(None);
     }
     if p.proisstrict && has_nonstrict(cat, &new) {
+        return Ok(None);
+    }
+    // a bare CaseTestExpr in an argument would end up in the wrong CASE
+    if args.iter().any(|a| context_dependent(a, false)) {
         return Ok(None);
     }
     // Each parameter's uses.

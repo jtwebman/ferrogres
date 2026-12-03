@@ -603,6 +603,12 @@ impl SqlFnCall {
         let Some(vals) = self.arg_values(row, cx, case)? else {
             return Ok(None);
         };
+        self.eval_vals(vals, cx)
+    }
+
+    /// [`Self::eval`] with the arguments already evaluated (NULLIF and
+    /// IS DISTINCT FROM evaluate theirs once). Strictness is the caller's.
+    pub fn eval_vals(&self, vals: Row, cx: &ExecCx) -> Result<Option<Datum>> {
         let (rows, tuple) = self.run(vals, cx, false)?;
         if tuple {
             // A row result as one composite value.

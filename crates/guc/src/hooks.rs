@@ -406,6 +406,14 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, _source: Source) -> Result
                 }
             }
         }
+        ("createrole_self_grant", Val::Str(Some(s))) => {
+            // user.c check_createrole_self_grant
+            for t in split_identifier_string(s, b',').ok_or_else(list_invalid)? {
+                if !["set", "inherit"].contains(&t.to_ascii_lowercase().as_str()) {
+                    return Err(detail(msg("Unrecognized key word: \"%s\".", args![t])));
+                }
+            }
+        }
         ("log_min_messages", Val::Str(Some(s))) => *s = log_min_messages(s)?,
         ("external_pid_file" | "log_directory", Val::Str(Some(s))) => *s = canonicalize_path(s),
         ("default_with_oids", Val::Bool(true)) => {

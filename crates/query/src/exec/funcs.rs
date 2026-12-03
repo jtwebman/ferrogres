@@ -476,6 +476,46 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 )),
             }
         }),
+        // matches src/backend/utils/mb/mbutils.c PG_encoding_to_char
+        "PG_encoding_to_char" => Scalar(|_, a| {
+            let e = a[0].as_ref().map_or(-1, |d| d.as_i32());
+            Ok(Some(name(catalog::encoding_name(e))))
+        }),
+        // matches src/backend/utils/mb/mbutils.c pg_convert
+        // ponytail: no conversion tables; names are validated, and identical
+        // encodings and ASCII-only input pass through.
+        "pg_convert" => Scalar(|_, a| {
+            let nm = |d: &Option<Datum>| {
+                String::from_utf8_lossy(bytes(d))
+                    .trim_end_matches('\0')
+                    .to_string()
+            };
+            let (src, dst) = (nm(&a[1]), nm(&a[2]));
+            let (se, de) = (
+                catalog::encoding_by_name(&src),
+                catalog::encoding_by_name(&dst),
+            );
+            if se < 0 {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid source encoding name \"%s\"", &src
+                ));
+            }
+            if de < 0 {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid destination encoding name \"%s\"", &dst
+                ));
+            }
+            let b = bytes(&a[0]);
+            if se == de || b.is_ascii() {
+                return Ok(Some(text(b.to_vec())));
+            }
+            Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "conversion between %s and %s is not supported", &src, &dst
+            ))
+        }),
         // matches src/backend/utils/mb/mbutils.c pg_convert_to
         "pg_convert_to" => Scalar(|_, a| {
             let (b, enc) = (
@@ -1178,6 +1218,14 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
         }),
         // The same bytes under the other type.
         "test_bytea_to_text" | "test_text_to_bytea" => Native::Scalar(|_, a| Ok(a[0].clone())),
+        // catalog.c IsCatalogTextUniqueIndexOid's hard-coded list
+        "is_catalog_text_unique_index_oid" => Native::Scalar(|_, a| {
+            let Some(d) = &a[0] else { return Ok(None) };
+            Ok(Some(Datum::from_bool(matches!(
+                d.as_oid(),
+                6246 | 6002 | 3597 | 3593
+            ))))
+        }),
         "test_canonicalize_path" => Native::Scalar(|_, a| {
             let Some(d) = &a[0] else { return Ok(None) };
             let p = String::from_utf8_lossy(d.as_bytes());

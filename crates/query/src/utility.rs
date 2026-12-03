@@ -228,10 +228,38 @@ fn command_name(stmt: &Stmt) -> &'static str {
 
 /// Run a utility statement in `ctx.xact`, with the event triggers around it.
 pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
-    if crate::evtrig::applies(stmt, ctx) {
-        return crate::evtrig::process(sql, stmt, ctx);
+    // The maintenance commands run user functions (index expressions,
+    // matview queries) with search_path = pg_catalog, pg_temp
+    // (RestrictSearchPath in vacuum.c, analyze.c, indexcmds.c, matview.c, repack.c).
+    let restricted = matches!(
+        stmt,
+        Stmt::Vacuum(_)
+            | Stmt::RefreshMatView(_)
+            | Stmt::Index(_)
+            | Stmt::Reindex(_)
+            | Stmt::Repack(_)
+    ) || matches!(stmt, Stmt::CreateTableAs(c) if c.objtype == ObjectType::Matview);
+    let level = restricted.then(|| {
+        let mut g = ctx.guc.guc();
+        let level = g.new_nest_level();
+        let _ = g.set(
+            "search_path",
+            Some("pg_catalog, pg_temp"),
+            guc::Context::Userset,
+            guc::Source::Session,
+            guc::Action::Save,
+        );
+        level
+    });
+    let r = if crate::evtrig::applies(stmt, ctx) {
+        crate::evtrig::process(sql, stmt, ctx)
+    } else {
+        utility_inner(sql, stmt, ctx)
+    };
+    if let Some(level) = level {
+        ctx.guc.guc().end_nest_level(false, level);
     }
-    utility_inner(sql, stmt, ctx)
+    r
 }
 
 /// Run a table utility statement in `ctx.xact`.
@@ -1391,6 +1419,9 @@ pub(crate) fn expr_references(cat: &CatalogSnapshot, e: &Expr) -> Result<Vec<(Oi
             Expr::CoerceViaIO(r) => typ_coll(r.resulttype, r.resultcollid),
             Expr::ArrayCoerce(r) => typ_coll(r.resulttype, r.resultcollid),
             Expr::CoerceToDomain(d) => add(PG_TYPE, d.resulttype),
+            // an implicit RowExpr of a row type is an expanded whole-row Var,
+            // which records no type dependency upstream
+            Expr::Row(r) if r.row_format == parser::ast::CoercionForm::ImplicitCast => {}
             Expr::Row(r) => add(PG_TYPE, r.row_typeid),
             Expr::Param(p) => typ_coll(p.paramtype, p.paramcollid),
             // the named column, else (no row type) the result type
