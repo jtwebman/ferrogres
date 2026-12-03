@@ -911,7 +911,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: inet and rangetypes SP-GiST parts match stock individually; regress count not lower.
 
 ### P1-142 record/composite gaps: subfield assignment, record expansion, composite-returning functions in FROM
-- status: doing (agent p1-142)
+- status: done (left: pg_get_viewdef "?dropped?column?" + run-time "attribute N of type record has been dropped/wrong type" errors (create_view tt14v, rangefuncs usersview); (expr).* of CTE columns, whole-row vars, RECORD FROM fns with coldef lists, run-time-typed records; domain makedcomp record→domain cast + '{0}' input; rowtypes row type coercion; insert partition-constraint DETAIL column names)
 - deps: P1-130
 - owns: crates/query (analyze/transform of targets and FROM functions, exec of FieldStore/record expansion), crates/parser if needed
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
@@ -1293,6 +1293,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-142: INSERT/UPDATE subfield + nested subscript assignment (FieldStore, merged per column before execution so rules keep them; pg_get_ruledef/EXPLAIN like stock); (expr).* / (expr).field on ROW(...) and OUT-param/RETURNS TABLE function records; composite FROM functions over row types with dropped columns (hidden slots, view deps on columns). Stock test record_gaps. Also: stock-test harness masks the port only as a whole token (the hash_index_files flake, P4-3b).
 - P4-5b BRIN bloom + minmax-multi: opclass options (support proc 5, attoptions, stock bounds errors), all bloom and minmax-multi opclasses + 17 distance fns, pg_brin_bloom_summary / pg_brin_minmax_multi_summary output; BRIN insert page choice like brin_getinsertbuffer (target block, FSM); brin_vacuum_scan before summarizing. bo_bloom/bo_multi pages byte-identical to stock in brin_index_files.
 - P1-140 stall: CREATE DATABASE copied ~300 files and fsynced each with F_FULLFSYNC (std sync_all) under the global buffer-pool lock, freezing every session's page reads; now copies under the lock and fsyncs after with plain fsync (Smgr::sync_dir), redo too. Fast shutdown and DROP DATABASE FORCE now also cancel a running statement (FATAL like stock). Stock test createdb_no_stall.
 - P1-123 slice 2: parameterized inner index/index-only/bitmap scans on nested loops (join clauses → index conds with outer params, EC members matching index columns, loop_count costing, rows capped at plain scan), for inner/LEFT/semi-unique joins; NestLoop carries planner rows for EXPLAIN; ScanCost.rel_rows fixes a cache-clobber bug. Timeouts: join 5→3, memoize 5→2, vacuum 1→0. Stock test param_index_scans.
