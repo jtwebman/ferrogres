@@ -1493,6 +1493,24 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
             let p = String::from_utf8_lossy(d.as_bytes());
             Ok(Some(text(canonicalize_path(&p).into_bytes())))
         }),
+        // regress.c interpt_pp: the first segment pair of two paths that intersect
+        "interpt_pp" => Native::Scalar(|_, a| {
+            use types::geo::{Lseg, Path, lseg_intersect, lseg_interpt};
+            let (Some(x), Some(y)) = (&a[0], &a[1]) else {
+                return Ok(None);
+            };
+            let (p1, p2) = (Path::from_bytes(x.as_bytes()), Path::from_bytes(y.as_bytes()));
+            for s1 in p1.p.windows(2) {
+                let l1 = Lseg { p: [s1[0], s1[1]] };
+                for s2 in p2.p.windows(2) {
+                    let l2 = Lseg { p: [s2[0], s2[1]] };
+                    if lseg_intersect(l1, l2)? {
+                        return Ok(lseg_interpt(l1, l2)?.map(|p| p.datum()));
+                    }
+                }
+            }
+            Ok(None)
+        }),
         _ => return None,
     })
 }
