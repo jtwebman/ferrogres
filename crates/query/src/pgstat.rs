@@ -164,6 +164,67 @@ pub struct Backend {
     pub state_change: i64,
     /// `client_addr`, `client_port` (None: Unix socket).
     pub client: Option<(String, i32)>,
+    /// `st_progress_command`, `st_progress_command_target` and
+    /// `st_progress_param` (backend_progress.c); None: no command reports.
+    pub progress: Option<(ProgressCommand, Oid, [i64; 20])>,
+}
+
+/// `ProgressCommandType`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProgressCommand {
+    Vacuum = 1,
+    Analyze,
+    Cluster,
+    CreateIndex,
+    Basebackup,
+    Copy,
+}
+
+/// A command reporting progress (`pgstat_progress_start_command` ..
+/// `pgstat_progress_end_command`, which dropping this does).
+pub struct Progress(Option<(std::sync::Arc<StatsHub>, i32)>);
+
+impl Progress {
+    pub fn start(
+        hub: &Option<std::sync::Arc<StatsHub>>,
+        pid: i32,
+        cmd: ProgressCommand,
+        relid: Oid,
+    ) -> Progress {
+        let Some(h) = hub else { return Progress(None) };
+        h.set_backend(pid, |b| b.progress = Some((cmd, relid, [0; 20])));
+        Progress(Some((h.clone(), pid)))
+    }
+
+    /// Adds to a parameter (`bytes_processed` of COPY TO).
+    pub fn add(&self, index: usize, delta: i64) {
+        if let Some((h, pid)) = &self.0 {
+            h.set_backend(*pid, |b| {
+                if let Some(p) = &mut b.progress {
+                    p.2[index] += delta;
+                }
+            });
+        }
+    }
+
+    /// `pgstat_progress_update_param`.
+    pub fn set(&self, index: usize, val: i64) {
+        if let Some((h, pid)) = &self.0 {
+            h.set_backend(*pid, |b| {
+                if let Some(p) = &mut b.progress {
+                    p.2[index] = val;
+                }
+            });
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if let Some((h, pid)) = &self.0 {
+            h.set_backend(*pid, |b| b.progress = None);
+        }
+    }
 }
 
 /// State shared by all sessions.

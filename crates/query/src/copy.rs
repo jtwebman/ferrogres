@@ -865,6 +865,8 @@ struct Input<'a> {
     /// converted (an incomplete character at the end of a chunk).
     conv: Option<&'static str>,
     pending: Vec<u8>,
+    /// Bytes read so far (`bytes_processed`).
+    bytes: u64,
 }
 
 impl Input<'_> {
@@ -882,6 +884,7 @@ impl Input<'_> {
             Src::File(f) => read_chunk(f, &mut self.buf, &mut self.eof)?,
             Src::Prog(c) => read_chunk(c.stdout.as_mut().unwrap(), &mut self.buf, &mut self.eof)?,
         }
+        self.bytes += (self.buf.len() - start) as u64;
         if let Some(enc) = self.conv {
             // CopyConvertBuf: to UTF8, holding back a split character
             let mut tail = std::mem::take(&mut self.pending);
@@ -1656,7 +1659,28 @@ fn copy_from(
         lineno: 0,
         conv: o.conv.filter(|_| !binary),
         pending: Vec::new(),
+        bytes: 0,
     };
+    let prog = crate::pgstat::Progress::start(
+        &ctx.session.stats_hub,
+        ctx.session.backend_pid,
+        crate::pgstat::ProgressCommand::Copy,
+        relid,
+    );
+    prog.set(4, 1);
+    prog.set(
+        5,
+        match (stmt.filename.as_deref(), stmt.is_program) {
+            (None, _) => 3,
+            (Some(_), true) => 2,
+            (Some(n), false) => {
+                prog.set(1, std::fs::metadata(n).map_or(0, |m| m.len() as i64));
+                1
+            }
+        },
+    );
+    let mut excluded = 0i64;
+    let mut last_bytes = 0u64;
     let mut wh = Where {
         rel: rel.relname.clone(),
         lineno: 0,
@@ -1693,6 +1717,10 @@ fn copy_from(
     let result = (|| -> Result<()> {
         loop {
             cancel_check(ctx)?;
+            if inp.bytes != last_bytes {
+                last_bytes = inp.bytes;
+                prog.set(0, last_bytes as i64);
+            }
             // Header lines.
             if inp.lineno == 0 && o.header.lines > 0 {
                 let mut done = false;
@@ -1874,6 +1902,9 @@ fn copy_from(
                         Err(_) => {
                             soft_error(o, &wh, &mut num_errors, &mut row_erroneous, notices);
                             if o.on_error == OnError::Ignore {
+                                prog.set(6, num_errors as i64);
+                            }
+                            if o.on_error == OnError::Ignore {
                                 skip = true;
                                 break;
                             }
@@ -1906,6 +1937,8 @@ fn copy_from(
             if let Some(w) = &where_expr
                 && !w.eval(&row, &ecx, None)?.is_some_and(|v| v.as_bool())
             {
+                excluded += 1;
+                prog.set(3, excluded);
                 continue;
             }
             // ExecConstraints and the writability of each value's type.
@@ -1937,6 +1970,7 @@ fn copy_from(
                     tag_notices(ctx.session, n0, &wh);
                     r?;
                     processed += 1;
+                    prog.set(2, processed as i64);
                     continue;
                 }
             }
@@ -1981,6 +2015,7 @@ fn copy_from(
                     after.capture(rt, INSERT, None, Some(&rr));
                 }
                 processed += 1;
+                prog.set(2, processed as i64);
                 continue;
             }
             let loc = loc.unwrap();
@@ -2016,6 +2051,7 @@ fn copy_from(
                 after.capture(rt, INSERT, None, Some(&row));
             }
             processed += 1;
+            prog.set(2, processed as i64);
         }
         Ok(())
     })();
@@ -2038,6 +2074,7 @@ fn copy_from(
     if let Some(rt) = &trigs {
         after.add(&ecx, rt, 0, INSERT, None, None, None, (None, None))?;
     }
+    prog.set(0, inp.bytes as i64);
     after.fire(&ecx)?;
     if num_errors > 0 && o.log_verbosity >= 1 {
         notices.push(match (o.on_error, num_errors) {
@@ -2183,7 +2220,8 @@ enum Sink<'a> {
 }
 
 impl Sink<'_> {
-    fn send(&mut self, data: &[u8]) -> Result<()> {
+    fn send(&mut self, prog: &crate::pgstat::Progress, data: &[u8]) -> Result<()> {
+        prog.add(0, data.len() as i64);
         match self {
             Sink::Fe(fe) => fe.copy_out_data(data),
             Sink::File(f) => f.write_all(data).map_err(|e| {
@@ -2327,12 +2365,14 @@ fn copy_to(
 ) -> Result<u64> {
     let cat = ctx.catalog;
     // The rows as text, from the relation or the query.
+    let mut progress_rel = 0;
     let (names, prep, no_cols, force_quote, types) = if let Some(rv) = &stmt.relation {
         let mut ps = ParseState::new(cx);
         let nsitem = ps.add_relation(rv)?;
         let RteKind::Relation { relid, .. } = ps.rtable[nsitem.rtindex - 1].kind else {
             unreachable!()
         };
+        progress_rel = relid;
         let rel = cat.rel(relid).unwrap();
         let name = &rel.relname;
         match rel.relkind {
@@ -2497,10 +2537,25 @@ fn copy_to(
             Sink::File(std::io::BufWriter::new(file))
         }
     };
+    let prog = crate::pgstat::Progress::start(
+        &ctx.session.stats_hub,
+        ctx.session.backend_pid,
+        crate::pgstat::ProgressCommand::Copy,
+        progress_rel,
+    );
+    prog.set(4, 2);
+    prog.set(
+        5,
+        match (stmt.filename.as_ref(), stmt.is_program) {
+            (None, _) => 3,
+            (Some(_), true) => 2,
+            (Some(_), false) => 1,
+        },
+    );
     let single = names.len() == 1;
     let mut line = Vec::new();
     if json && o.force_array {
-        sink.send(b"[\n")?;
+        sink.send(&prog, b"[\n")?;
     }
     if o.header.lines > 0 {
         for (i, n) in names.iter().enumerate() {
@@ -2517,7 +2572,7 @@ fn copy_to(
         if let Some(enc) = o.conv {
             line = types::mb::from_utf8(enc, &line)?;
         }
-        sink.send(&line)?;
+        sink.send(&prog, &line)?;
     }
     let mut count = 0u64;
     // The binary header goes out with the first row (or the trailer).
@@ -2549,8 +2604,9 @@ fn copy_to(
                     }
                 }
             }
-            sink.send(&line)?;
+            sink.send(&prog, &line)?;
             count += 1;
+            prog.set(2, count as i64);
             return Ok(());
         }
         if json {
@@ -2562,8 +2618,9 @@ fn copy_to(
             if let Some(enc) = o.conv {
                 line = types::mb::from_utf8(enc, &line)?;
             }
-            sink.send(&line)?;
+            sink.send(&prog, &line)?;
             count += 1;
+            prog.set(2, count as i64);
             return Ok(());
         }
         for (i, v) in r.iter().enumerate() {
@@ -2580,8 +2637,9 @@ fn copy_to(
         if let Some(enc) = o.conv {
             line = types::mb::from_utf8(enc, &line)?;
         }
-        sink.send(&line)?;
+        sink.send(&prog, &line)?;
         count += 1;
+        prog.set(2, count as i64);
         Ok(())
     };
     crate::execute_with(&prep, ctx, &mut |r, mine| {
@@ -2594,7 +2652,7 @@ fn copy_to(
         }
     })?;
     if json && o.force_array {
-        sink.send(b"]\n")?;
+        sink.send(&prog, b"]\n")?;
     }
     if binary {
         line.clear();
@@ -2603,7 +2661,7 @@ fn copy_to(
             line.extend_from_slice(&[0; 8]);
         }
         line.extend_from_slice(&(-1i16).to_be_bytes());
-        sink.send(&line)?;
+        sink.send(&prog, &line)?;
     }
     match sink {
         Sink::Fe(fe) => fe.copy_out_end()?,

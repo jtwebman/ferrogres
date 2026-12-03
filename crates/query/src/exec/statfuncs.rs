@@ -167,6 +167,52 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     Ok(Box::new(rows.into_iter()))
 }
 
+/// `pg_stat_get_progress_info`: the sessions running a command of the
+/// given type that reports progress.
+fn progress_info(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    use crate::pgstat::ProgressCommand as P;
+    let env = cx.env()?;
+    let name = text_arg(a, 0).unwrap_or_default();
+    let cmd = match name.to_ascii_lowercase().as_str() {
+        "vacuum" => P::Vacuum,
+        "analyze" => P::Analyze,
+        "cluster" => P::Cluster,
+        "create index" => P::CreateIndex,
+        "basebackup" => P::Basebackup,
+        "copy" => P::Copy,
+        _ => {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid command name: \"%s\"", name
+            ));
+        }
+    };
+    let Some(hub) = &env.session.stats_hub else {
+        return Ok(Box::new(std::iter::empty()));
+    };
+    let mut rows = Vec::new();
+    for (pid, b) in hub.backends() {
+        let Some((c, relid, params)) = b.progress else {
+            continue;
+        };
+        if c != cmd {
+            continue;
+        }
+        let mut r: Vec<Option<Datum>> = vec![None; 23];
+        r[0] = Some(Datum::from_i32(pid));
+        r[1] = Some(Datum::from_oid(b.db));
+        // HAS_PGSTAT_PERMISSIONS
+        if env.superuser || b.user == env.role {
+            r[2] = Some(Datum::from_oid(relid));
+            for (i, p) in params.iter().enumerate() {
+                r[3 + i] = Some(Datum::from_i64(*p));
+            }
+        }
+        rows.push(Ok(r));
+    }
+    Ok(Box::new(rows.into_iter()))
+}
+
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::{Scalar, Set};
     macro_rules! rel {
@@ -370,8 +416,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(Datum::from_bool(have)))
         }),
         "pg_stat_get_activity" => Set(activity),
-        // no command reports progress
-        "pg_stat_get_progress_info" => Set(|_, _| Ok(Box::new(std::iter::empty()))),
+        "pg_stat_get_progress_info" => Set(progress_info),
         // pg_notify (async.c): the same checks as NOTIFY
         "pg_notify" => Scalar(|cx, a| {
             let env = cx.io.env.ok_or_else(|| {
