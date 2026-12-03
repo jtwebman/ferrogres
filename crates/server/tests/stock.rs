@@ -5565,7 +5565,12 @@ fn brin_wal_recovery() {
     assert!(!want.contains("ERROR"), "{want}");
     for s in [&ours, &stock_crashed] {
         let got = check(s);
-        assert!(want == got, "{}", first_diff(&want, &got));
+        assert!(
+            want == got,
+            "{}: {}",
+            s.dir.display(),
+            first_diff(&want, &got)
+        );
     }
 }
 
