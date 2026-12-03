@@ -762,7 +762,12 @@ impl Cx<'_> {
             && !fc.func_variadic
             && !matches!(fargs[0], Expr::NamedArg(_))
             && (actual[0] == catalog::pseudo::RECORD || self.is_complex(actual[0]))
-            && let Ok(e) = super::ParseState::new(self).field_select(fargs[0].clone(), &funcname[0], location)
+            && let Ok(e) = super::ParseState::new(self).field_select_ext(
+                fargs[0].clone(),
+                &funcname[0],
+                location,
+                false,
+            )
         {
             return Ok(e);
         }

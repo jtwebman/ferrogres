@@ -758,7 +758,7 @@ pub(crate) fn check_using_index(
         )));
     };
     let ixoid = ix.oid;
-    if ix.relkind != b'i' {
+    if !matches!(ix.relkind, b'i' | b'I') {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
             "\"%s\" is not an index", index_name

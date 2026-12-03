@@ -392,7 +392,7 @@ fn lookup_type_oid(cx: &Cx, t: &TypeName, notices: &mut Vec<PgError>) -> Result<
                     n.join(".")
                 ),
                 t.location,
-            ))
+            ));
         }
         _ => {
             return Err(cx.pos(
@@ -402,7 +402,7 @@ fn lookup_type_oid(cx: &Cx, t: &TypeName, notices: &mut Vec<PgError>) -> Result<
                     n.join(".")
                 ),
                 t.location,
-            ))
+            ));
         }
     };
     let relid = cx

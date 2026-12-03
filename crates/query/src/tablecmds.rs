@@ -778,7 +778,10 @@ fn alter_table_rec(
                         | T::EnableReplicaRule
                         | T::DisableRule
                 )
-                || matches!(cmd.subtype, T::AddConstraint | T::AddIdentity | T::SetIdentity | T::DropIdentity));
+                || matches!(
+                    cmd.subtype,
+                    T::AddConstraint | T::AddIdentity | T::SetIdentity | T::DropIdentity
+                ));
         let kinds = altertable::relkinds(cmd.subtype);
         // ATSimplePermissions: what views take.
         let view_ok = rel.relkind == b'v' && matches!(cmd.subtype, T::ColumnDefault);
@@ -822,7 +825,8 @@ fn alter_table_rec(
             cmd.subtype,
             T::GenericOptions | T::AlterColumnGenericOptions
         );
-        if (part_cmd && rel.relkind != b'p'
+        if (part_cmd
+            && rel.relkind != b'p'
             && !(cmd.subtype == T::AttachPartition && rel.relkind == b'I'))
             || (foreign_only && rel.relkind != b'f')
             || match kinds {
@@ -1014,6 +1018,13 @@ fn alter_table_rec(
                         }
                         if let Some(ixname) = &c.indexname {
                             let ix = crate::constraints::check_using_index(cx, c, relid, ixname)?;
+                            // ATExecAddIndexConstraint
+                            if rel.relkind == b'p' {
+                                return Err(error!(
+                                    sqlstate::FEATURE_NOT_SUPPORTED,
+                                    "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables"
+                                ));
+                            }
                             if primary {
                                 let ind = cat.index(ix).unwrap();
                                 for &k in &ind.indkey[..ind.indnkeyatts as usize] {
