@@ -350,6 +350,68 @@ pub(crate) fn pg_get_object_address(
             })?;
             addr(c, o, 0)
         }
+        // objectaddress.c get_object_address_publication_*
+        "publication" => addr(
+            PG_PUBLICATION,
+            one("publication", cat.publication_by_name(n0).map(|p| p.oid))?,
+            0,
+        ),
+        "publication namespace" => {
+            let pubname = args.first().map(String::as_str).unwrap_or("");
+            let pubid = cat
+                .publication_by_name(pubname)
+                .map(|p| p.oid)
+                .ok_or_else(|| missing("publication", &[pubname.to_string()]))?;
+            let nsp = cat.get_namespace_oid(n0, false)?.unwrap();
+            let found = cat.publication_namespace(nsp, pubid).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "publication schema \"%s\" in publication \"%s\" does not exist",
+                    n0,
+                    pubname
+                )
+            })?;
+            addr(PG_PUBLICATION_NAMESPACE, found.oid, 0)
+        }
+        "publication relation" | "publication excluded relation" => {
+            let pubname = args.first().map(String::as_str).unwrap_or("");
+            let excluded = ty == "publication excluded relation";
+            let r = relation(&nr)?;
+            let relname = cat.rel(r).map_or("", |r| r.relname.as_str());
+            let pubid = cat
+                .publication_by_name(pubname)
+                .map(|p| p.oid)
+                .ok_or_else(|| missing("publication", &[pubname.to_string()]))?;
+            let Some(pr) = cat.publication_rel(r, pubid) else {
+                return Err(if excluded {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "publication excluded relation \"%s\" in publication \"%s\" does not exist",
+                        relname,
+                        pubname
+                    )
+                } else {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "publication relation \"%s\" in publication \"%s\" does not exist",
+                        relname,
+                        pubname
+                    )
+                });
+            };
+            if excluded && !pr.prexcept {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"%s\" is not an excluded relation of publication \"%s\"", relname, pubname
+                ));
+            } else if !excluded && pr.prexcept {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"%s\" is not a published relation of publication \"%s\"", relname, pubname
+                ));
+            }
+            addr(PG_PUBLICATION_REL, pr.oid, 0)
+        }
         "type" | "domain" => {
             let (t, _) = crate::analyze::parse_type_string(cat, sp, &names.join("."))?;
             addr(PG_TYPE_RELID, t, 0)

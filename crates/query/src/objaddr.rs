@@ -367,6 +367,40 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
             names.push(p.polname.clone());
             id.names = names;
         }
+        // objectaddress.c getObjectTypeDescription / getObjectIdentityParts
+        PG_PUBLICATION => {
+            let p = cat.publication_by_oid(obj)?;
+            id.type_desc = "publication".into();
+            id.identity = q(&p.pubname);
+            id.names = vec![p.pubname.clone()];
+            id.name = Some(p.pubname.clone());
+        }
+        PG_PUBLICATION_NAMESPACE => {
+            let p = cat.publication_namespace_by_oid(obj)?;
+            let pubname = cat.publication_by_oid(p.pnpubid)?.pubname.clone();
+            let n = cat.namespace(p.pnnspid)?.nspname.clone();
+            id.type_desc = "publication namespace".into();
+            id.identity = format!("{n} in publication {pubname}");
+            id.names = vec![n];
+            id.args = vec![pubname];
+        }
+        PG_PUBLICATION_REL => {
+            let p = cat.publication_rel_by_oid(obj)?;
+            let pubname = cat.publication_by_oid(p.prpubid)?.pubname.clone();
+            let (ri, names) = relation_identity(cat, temp, p.prrelid)?;
+            id.type_desc = if p.prexcept {
+                "publication excluded relation"
+            } else {
+                "publication relation"
+            }
+            .into();
+            id.identity = format!(
+                "{ri} {} publication {pubname}",
+                if p.prexcept { "excluded from" } else { "in" }
+            );
+            id.names = names;
+            id.args = vec![pubname];
+        }
         1260 => {
             let r = cat.authid(obj)?;
             id.type_desc = "role".into();
