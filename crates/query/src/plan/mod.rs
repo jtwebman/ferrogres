@@ -1809,8 +1809,7 @@ pub(super) fn subquery_pushdown_safe(sub: &Query) -> bool {
         || sub.limit_count.is_some()
         || sub.limit_offset.is_some()
         || !sub.distinct_clause.is_empty()
-        || sub.has_window_funcs
-        || !sub.locked.is_empty())
+        || sub.has_window_funcs)
 }
 
 /// `qual_is_pushdown_safe` of `c` for subquery `sub` (range table entry
@@ -1834,7 +1833,6 @@ pub(super) fn qual_pushdown_safe(
     };
     !has_subplan(c)
         && !has_sublink(c)
-        && !cost::func_volatility(cat, c, b'v')
         && !(barrier && clauses::contain_leaked_vars(cat, c))
         && c.vars().iter().all(|v| {
             v.varlevelsup == 0
