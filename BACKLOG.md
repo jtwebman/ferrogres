@@ -579,7 +579,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `inherit.sql` non-partition hunks left are other features; difftest `--extended` of EXPLAIN matches.
 
 ### P1-73 ruleutils — pg_get_viewdef and friends
-- status: todo (slices 1+2 done; left: INSERT/UPDATE/DELETE rule actions for pg_rules, USING/NATURAL/join aliases, grouping sets, FOR UPDATE, TABLESAMPLE, coldef lists, WITH TIES, RowExpr/whole-row deparse, pg_get_functiondef/triggerdef)
+- status: doing (agent p1-73s3: create_view) (slices 1+2 done; left: INSERT/UPDATE/DELETE rule actions for pg_rules, USING/NATURAL/join aliases, grouping sets, FOR UPDATE, TABLESAMPLE, coldef lists, WITH TIES, RowExpr/whole-row deparse, pg_get_functiondef/triggerdef)
 - deps: P1-31
 - owns: crates/query (new ruleutils module)
 - do: psql `\d`/`\d+` on tables/indexes/views/sequences must work (it calls these plus pg_get_statisticsobjdef etc. — check its queries in `upstream/src/bin/psql/describe.c`). query-tree deparser (`ruleutils.c` get_query_def and its expression printer — the EXPLAIN deparser is plan-based and can't be reused as is): pg_get_viewdef (all forms, pretty flags, wrap column), pg_get_ruledef, pg_get_expr, pg_get_constraintdef, pg_get_indexdef, pg_get_functiondef/arguments/result, pg_get_triggerdef later. Unblocks `pg_views`, `pg_indexes`, psql `\d+`.
