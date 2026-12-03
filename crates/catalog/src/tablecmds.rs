@@ -1337,7 +1337,9 @@ impl CatalogSnapshot {
     ) -> Result<CatalogSnapshot> {
         let new = self.locator(x.cluster(), index)?;
         let mut rows = self.rows.clone();
-        self.update_class(x, &mut rows, index, |_, e| e.set("relfilenode", oid(old.rel)))?;
+        self.update_class(x, &mut rows, index, |_, e| {
+            e.set("relfilenode", oid(old.rel))
+        })?;
         x.drop_storage(new);
         x.preserve_storage(old);
         Ok(CatalogSnapshot::new(self.db, rows))

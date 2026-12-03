@@ -212,12 +212,10 @@ fn index_tablespace(cat: &CatalogSnapshot, ctx: &QueryCtx, ix: Oid) -> Result<Op
 
 fn parse_one(def: &str) -> Result<Stmt> {
     let raws = parser::raw_parser(def, Default::default(), &mut Vec::new())?;
-    raws.into_iter().next().map(|r| r.stmt).ok_or_else(|| {
-        error!(
-            sqlstate::INTERNAL_ERROR,
-            "unexpected statement type"
-        )
-    })
+    raws.into_iter()
+        .next()
+        .map(|r| r.stmt)
+        .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "unexpected statement type"))
 }
 
 /// `ATPostAlterTypeCleanup`: re-parse the remembered definitions, drop the
@@ -344,7 +342,10 @@ fn compatible(cat: &CatalogSnapshot, new: Oid, old: &OldIndex) -> bool {
     };
     let o = &old.index;
     let nk = o.indnkeyatts as usize;
-    if o.indexprs.is_some() || o.indpred.is_some() || !o.indisvalid || n.indnkeyatts != o.indnkeyatts
+    if o.indexprs.is_some()
+        || o.indpred.is_some()
+        || !o.indisvalid
+        || n.indnkeyatts != o.indnkeyatts
     {
         return false;
     }
@@ -404,7 +405,9 @@ pub(super) fn exec(
             x.command_counter_increment()?;
             let heap = next.rel(relid).unwrap().clone();
             let name = stmt.idxname.as_deref().unwrap_or_default();
-            let ix = next.rel_by_name(name, heap.relnamespace).map_or(0, |r| r.oid);
+            let ix = next
+                .rel_by_name(name, heap.relnamespace)
+                .map_or(0, |r| r.oid);
             if heap.relkind != b'p' && !tab.rewrite {
                 next = match &old {
                     Some(o) if compatible(&next, ix, o) => {

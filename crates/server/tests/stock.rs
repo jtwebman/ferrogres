@@ -2640,8 +2640,15 @@ fn alter_rewrite() {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let sum = difftest::compare(&mut a, &mut b, &script, "alter_rewrite.sql", &opts, &mut out)
-            .unwrap();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "alter_rewrite.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
         assert!(sum.statements > 150, "{sum:?}");
         assert_eq!(
             sum.differ,
@@ -2680,7 +2687,10 @@ fn alter_rewrite_files() {
             .collect()
     };
     let (want, got) = (check(&stock), check(&ours));
-    assert!(!got.contains("ERROR") && got.contains("bt_index_check"), "{got}");
+    assert!(
+        !got.contains("ERROR") && got.contains("bt_index_check"),
+        "{got}"
+    );
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
