@@ -10,7 +10,8 @@ agent picks up from it, so keep it current.
    paths don't overlap a task that is `doing`.
 2. Claim it on `main`: set `status: doing (<agent/branch name>)` and commit
    `Backlog: claim <ID>`. (When a lead agent is coordinating, it claims for you.)
-3. Work on a branch / worktree named after the task ID (e.g. `p1-wire`). Only touch the
+3. Work on a branch / worktree named after the task ID (e.g. `p1-wire`). A fresh worktree has an empty `upstream/`
+   (submodule): run `git submodule update --init upstream` there, never symlink it (breaks worktree removal). Only touch the
    paths your task `owns`, plus `Cargo.lock`. Need a change elsewhere? Add a backlog
    task, or keep it tiny and say why in the commit.
 4. Done = the task's `done when` holds and `scripts/check.sh` passes. Merge to `main`
