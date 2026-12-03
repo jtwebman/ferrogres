@@ -11,8 +11,10 @@ use crate::{Arg, PgError, Result, Severity, sqlstate};
 use std::cell::Cell;
 
 /// Our frames are bigger than C's: `max_stack_depth` kB allow this many
-/// times as much Rust stack (about stock's recursion depth).
-const FRAME_FACTOR: usize = 10;
+/// times as much Rust stack (about stock's recursion depth in a release
+/// build; debug builds' frames are ~20 times bigger still, so they get
+/// all of the thread's stack).
+const FRAME_FACTOR: usize = if cfg!(debug_assertions) { 1000 } else { 10 };
 /// Stack left unchecked between two checks (the deepest frames between
 /// recursion points, and the error path itself).
 const MARGIN: usize = 4 << 20;

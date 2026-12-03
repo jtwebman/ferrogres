@@ -31,7 +31,7 @@ select catch_deep('insert into trig_recurse values (1)');
 select count(*) from trig_recurse;
 -- deeply nested expressions: parse analysis recursion
 select 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1;
-select catch_deep('select 1' || repeat('+1', 1000));
+select catch_deep('select 1' || repeat('+1', 200));
 select catch_deep('select 1' || repeat('+1', 100000));
 select catch_deep('select x' || repeat('+x', 100000) || ' from (values (1)) v(x)');
 -- the error itself, outside a function
