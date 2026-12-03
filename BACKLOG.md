@@ -473,11 +473,19 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P1-121 parallel-session throughput: smgr file handles, Catalogs mutex
-- status: doing (agent p1-121)
+- status: done (merge rereads whole changed catalogs; per-row invalidation would cut the remaining commit-lock time)
 - deps: P1-59
 - owns: crates/storage (smgr), crates/server (Catalogs), crates/catalog (snapshot load)
 - do: after P1-59 a 20-connection DDL-heavy group still takes ~95 s per test: `smgr::read_block` opens/closes the file per block (~7 opens per TOAST value) — keep a per-relation fd cache like md.c's `MdfdVec` (closed on unlink/truncate/drop, bounded like `max_files_per_process`); and every DDL commit makes the next session reload the whole `CatalogSnapshot` under the global `Catalogs` mutex while others wait — build the new snapshot outside the lock (or reload incrementally per catalog). Correctness work in the sense that the regress suite's parallel groups time out without it.
 - done when: P1-59's repro (test_setup + create_* group + 16-test group, 20 conns) runs in well under 108 s with 0 timeouts; regress count not lower.
+
+
+### P1-122 concurrent DDL vs VACUUM FULL/CLUSTER of pg_class loses tables
+- status: todo
+- deps: P1-119, P2-5 slice 1
+- owns: crates/query (cluster.rs, DDL lock acquisition), crates/storage (lmgr)
+- do: `CREATE TABLE` in one session while another runs `VACUUM FULL pg_class` loses committed tables (72 of 150 in P1-121's `vacrace.sh`; shows in regress `constraints`/`inherit` as random "relation does not exist"/"type already exists"). Stock holds AccessExclusiveLock on the catalog being rewritten and RowExclusiveLock for catalog writes. Smallest correct fix: a relation-level lock (lmgr.c `LockRelationOid` modes + conflict table, waits via `storage::lmgr`) taken at least for catalog rewrites vs catalog writers; that is the start of P2-5's table locks. Also: DROP FUNCTION leaves its entry in the snapshot's `acls` (harmless, OIDs not reused).
+- done when: the race script loses 0 tables over 10 runs; LOCK TABLE really waits (two-session stock test); regress count not lower.
 
 ### P1-60 VACUUM, ANALYZE, CREATE TABLESPACE (test_setup leftovers)
 - status: done (leftovers → P1-71)
@@ -1062,6 +1070,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-121 `CatalogSnapshot::merge`: a DDL commit after someone else's rereads only the catalogs that changed (inval.c idea) instead of a full reload under the `Catalogs` mutex (1,307 loads × 54 ms per repro before); `smgr` open-file LRU (fd.c VFD, 1000 files, EMFILE retry, handles dropped on unlink/truncate/replace/dropdb). Repro 85–97 s → 30 s, 0 timeouts. Found the VACUUM FULL pg_class vs CREATE TABLE race → P1-122.
 - P2-5 slice 1: `storage::lmgr::Wait` (XactLockTableWait: condvar per xid, subxacts, cancel/statement_timeout/lock_timeout with stock's CONTEXT) used by `heapam::update_wait`/`delete_wait` and `nbtree::insert_wait`; `heapam::lock_tuple` (heap_lock_tuple, 4 strengths, NOWAIT, SKIP LOCKED, XLOG_HEAP_LOCK); planner rowmarks + LockRows node (EXPLAIN matches); RR serialization errors; RC skips deleted rows, updated rows still error (no EPQ). Use `lmgr::Wait` / `*_wait` for anything else that waits on an xid. Tests `row_lock_waits`, `row_locks`.
 - P2-2b sequences write `XLOG_SEQ_LOG` like sequence.c (log 32 ahead, log on first fetch after a checkpoint, xid assigned so commit flushes; setval/CREATE/ALTER/RESTART log; unlogged init fork; temp none); nextval read-modify-write under one pool lock (fixed two sessions getting the same value). After SIGKILL no value is handed out twice (`we_recover_our_wal`); records match stock. Regress 47/243 after P1-59 (25 min run, 9 files still time out → P1-121).
 - P1-59 TOAST chunks fetched via the `(chunk_id, chunk_seq)` index (heaptoast.c `heap_fetch_toast_slice` keys), `Cluster::toast_rels` cache of toast rel/index pg_class positions (revalidated per use, bypassed during pg_class rewrite), aborted-inserter row versions skipped in pg_class lookups. Fetch 100 values from a 4000-value table 14.8 s → 53 ms; 20-conn DDL repro 543 s/4 timeouts → 108 s/0. Remaining throughput → P1-121.
