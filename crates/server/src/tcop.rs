@@ -1036,6 +1036,28 @@ impl Session {
         Ok(())
     }
 
+    /// `EventTriggerOnLogin`, in a transaction of its own before the first command.
+    pub fn login_event_triggers(&mut self) -> Result<(), PgError> {
+        if self.catalog.rows.event_trigger.is_empty()
+            && !self
+                .catalog
+                .database(self.catalog.db.oid)
+                .is_some_and(|d| d.dathasloginevt)
+        {
+            return Ok(());
+        }
+        self.start_xact_command();
+        let r = self
+            .with_query_ctx(query::on_login_event_triggers)
+            .and_then(|c| self.ddl_done(c))
+            .and_then(|_| self.finish_xact_command());
+        if r.is_err() {
+            self.xact.abort_current(&mut self.guc);
+            self.xact_started = false;
+        }
+        r
+    }
+
     /// `RemoveTempRelationsCallback`: at session end, drop the session's
     /// temp tables in a transaction of their own.
     pub fn end_session(&mut self) {

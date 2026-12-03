@@ -411,6 +411,9 @@ fn create(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateEventTrigStmt) -> Result<Catal
     }
     let tags = tags.unwrap_or_default();
     let (_, snap) = cat.evt_insert(ctx.xact, &s.trigname, event, ctx.role, func, &tags)?;
+    if event == "login" {
+        cat.set_database_has_login_evt(ctx.xact, cat.db.oid, true)?;
+    }
     Ok(snap)
 }
 
@@ -435,7 +438,30 @@ fn alter(ctx: &QueryCtx, s: &ast::AlterEventTrigStmt) -> Result<CatalogSnapshot>
             &s.trigname,
         ));
     }
-    cat.evt_set_enabled(ctx.xact, e.oid, s.tgenabled)
+    let snap = cat.evt_set_enabled(ctx.xact, e.oid, s.tgenabled)?;
+    if e.evtevent == "login" && s.tgenabled != b'D' {
+        cat.set_database_has_login_evt(ctx.xact, cat.db.oid, true)?;
+    }
+    Ok(snap)
+}
+
+/// `EventTriggerOnLogin`: run the login event triggers of the session's
+/// database, in the transaction the caller started. The catalogs after, if
+/// a trigger changed them.
+pub fn on_login(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
+    let cat = ctx.catalog;
+    if !enabled(ctx) {
+        return Ok(None);
+    }
+    let funcs = matching(ctx, cat, "login", "login");
+    if !funcs.is_empty() {
+        return invoke(ctx, cat, &funcs, "login", "login");
+    }
+    // no login trigger left (not even a disabled one): unset the flag
+    if !exists(cat, "login") && cat.database(cat.db.oid).is_some_and(|d| d.dathasloginevt) {
+        cat.set_database_has_login_evt(ctx.xact, cat.db.oid, false)?;
+    }
+    Ok(None)
 }
 
 fn node_name(n: &Option<Node>) -> &str {
