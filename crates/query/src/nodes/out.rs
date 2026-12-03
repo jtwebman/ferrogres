@@ -1380,12 +1380,29 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     list(s, functions, |s, f| {
                         s.push_str("{RANGETBLFUNCTION :funcexpr ");
                         node(s, &f.funcexpr);
-                        let _ = write!(
-                            s,
-                            " :funccolcount {} :funccolnames <> :funccoltypes <> \
-                             :funccoltypmods <> :funccolcollations <> :funcparams (b)}}",
-                            f.colcount
-                        );
+                        let _ = write!(s, " :funccolcount {} :funccolnames ", f.colcount);
+                        if f.coldefs.is_empty() {
+                            s.push_str("<>");
+                        } else {
+                            s.push('(');
+                            for (i, c) in f.coldefs.iter().enumerate() {
+                                if i > 0 {
+                                    s.push(' ');
+                                }
+                                string_node(s, &c.0);
+                            }
+                            s.push(')');
+                        }
+                        let types: Vec<Oid> = f.coldefs.iter().map(|c| c.1).collect();
+                        let mods: Vec<i32> = f.coldefs.iter().map(|c| c.2).collect();
+                        let colls = vec![0 as Oid; types.len()];
+                        s.push_str(" :funccoltypes ");
+                        oids(s, 'o', &types);
+                        s.push_str(" :funccoltypmods ");
+                        oids(s, 'i', &mods);
+                        s.push_str(" :funccolcollations ");
+                        oids(s, 'o', &colls);
+                        s.push_str(" :funcparams (b)}");
                     });
                     w!(" :funcordinality {}", b(*ordinality));
                 }

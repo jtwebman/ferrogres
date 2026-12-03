@@ -315,10 +315,17 @@ impl SetCall {
                 let rowtype = rettype == catalog::pseudo::RECORD
                     || io.cat.typ(rettype).is_some_and(|t| t.typrelid != 0);
                 if tuple && self.scalar && self.form.is_none() && rowtype {
-                    // a row of unknown columns as one value
-                    return Err(crate::analyze::not_supported(
-                        "SQL functions returning rows outside FROM",
-                    ));
+                    // a row of columns the final SELECT decides, as one value
+                    // (an anonymous record, ExecMakeFunctionResultSet)
+                    let desc: Vec<storage::heap::Attr> = (s.last_types.borrow().iter())
+                        .map(|&t| super::record::attr_of_type(io.cat, t))
+                        .collect();
+                    let stamp = super::record::stamp(io.cat, rettype, &desc)?;
+                    let out = rows
+                        .into_iter()
+                        .map(|r| Ok(vec![Some(super::record::form(&stamp, &desc, &r)?)]))
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok(Box::new(out.into_iter().map(Ok)));
                 } else if tuple && rettype != catalog::pseudo::RECORD {
                     // check_sql_fn_retval: the row type's dropped columns
                     // are NULLs

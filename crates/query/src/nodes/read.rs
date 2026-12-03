@@ -1422,20 +1422,20 @@ impl Reader<'_> {
         self.expect("RANGETBLFUNCTION")?;
         let funcexpr = *self.expr_field("funcexpr")?;
         let colcount = self.num("funccolcount")?;
-        for f in [
-            "funccolnames",
-            "funccoltypes",
-            "funccoltypmods",
-            "funccolcollations",
-            "funcparams",
-        ] {
+        self.expect(":funccolnames")?;
+        let names = self.strings()?;
+        let types: Vec<Oid> = self.num_list("funccoltypes")?;
+        let mods: Vec<i32> = self.num_list("funccoltypmods")?;
+        for f in ["funccolcollations", "funcparams"] {
             self.skip_field(f)?;
         }
         self.expect("}")?;
         Ok(RangeTblFunction {
             funcexpr,
             colcount,
-            coldefs: Vec::new(),
+            coldefs: (names.into_iter().zip(types).zip(mods))
+                .map(|((n, t), m)| (n, t, m))
+                .collect(),
         })
     }
 
