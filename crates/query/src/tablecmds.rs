@@ -381,6 +381,7 @@ fn requires_rewrite(
 // --- ALTER TABLE ---
 
 mod altertable;
+mod rebuild;
 
 /// One phase-2 work item (`AlterTableCmd` after phase 1).
 enum Work<'a> {
@@ -408,6 +409,8 @@ enum Work<'a> {
     },
     /// ALTER TYPE creates a statistics object again.
     ReAddStatistics(crate::statscmds::Rebuild),
+    /// ALTER TYPE makes an index or constraint again.
+    ReAdd(rebuild::ReAdd),
     /// ALTER TYPE re-adds a column's NOT NULL constraint by name.
     ReAddNotNull {
         attnum: i16,
@@ -524,6 +527,8 @@ struct Altered<'a> {
     new_tablespace: Option<Oid>,
     /// Statistics objects ALTER COLUMN TYPE drops and creates again.
     stats_rebuild: Vec<crate::statscmds::Rebuild>,
+    /// Indexes and constraints it drops and creates again.
+    rebuild: rebuild::Remembered,
 }
 
 /// `alter_table_type_to_string`.
@@ -710,6 +715,7 @@ fn alter_table_rec(
     const DROP: usize = 0;
     const ALTER_TYPE: usize = 1;
     const ADD_COL: usize = 2;
+    const OLD_INDEX: usize = 4;
     const OLD_CONSTR: usize = 5;
     const COL_ATTRS: usize = 7;
     const ADD_INDEX: usize = 8;
@@ -1294,6 +1300,7 @@ fn alter_table_rec(
         gen_attnums: Vec::new(),
         new_tablespace,
         stats_rebuild: Vec::new(),
+        rebuild: Default::default(),
     };
     // Phase 2 (ATRewriteCatalogs).
     for pass in 0..passes.len() {
@@ -1304,12 +1311,17 @@ fn alter_table_rec(
             ctx.xact.command_counter_increment()?;
         }
         if pass == ALTER_TYPE {
-            // ATPostAlterTypeCleanup: NOT NULL constraints of changed
-            // columns are dropped now and made again by name.
+            // ATPostAlterTypeCleanup: the indexes and constraints using
+            // changed columns are dropped and made again.
+            let (ixs, cons) = rebuild::cleanup(cx, ctx, &mut tab)?;
+            passes[OLD_INDEX].extend(ixs.into_iter().map(Work::ReAdd));
+            passes[OLD_CONSTR].extend(cons.into_iter().map(Work::ReAdd));
+            // NOT NULL constraints of changed columns are dropped now and
+            // made again by name, ahead of the others.
             for (attnum, name) in readd {
                 tab.cur = tab.cur.drop_not_null(ctx.xact, relid, attnum, true)?;
                 ctx.xact.command_counter_increment()?;
-                passes[OLD_CONSTR].push(Work::ReAddNotNull { attnum, name });
+                passes[OLD_CONSTR].insert(0, Work::ReAddNotNull { attnum, name });
             }
             // the statistics objects are dropped now and made again
             if !tab.stats_rebuild.is_empty() {
@@ -1902,6 +1914,7 @@ fn exec_cmd<'a>(
                 }
             }
         }
+        Work::ReAdd(r) => rebuild::exec(cx, ctx, tab, r, notices)?,
         Work::ReAddNotNull { attnum, name } => {
             tab.cur = tab.cur.add_not_null(x, relid, attnum, &name)?;
         }
@@ -2375,16 +2388,8 @@ fn exec_cmd<'a>(
                 }
                 None => None,
             };
-            // Stock rebuilds CHECK, PRIMARY KEY and UNIQUE constraints on the
-            // column (ATPostAlterTypeCleanup); we don't yet.
-            if tab.cur.constraints_of(relid).any(|k| {
-                k.contype != b'n' && k.conkey.as_ref().is_some_and(|ks| ks.contains(&attnum))
-            }) {
-                return Err(not_supported(
-                    "ALTER COLUMN TYPE of a column used by a constraint",
-                ));
-            }
             // RememberAllDependentForRebuilding
+            rebuild::remember(cx, ctx, tab, attnum, col)?;
             crate::statscmds::remember_for_rebuild(
                 ctx,
                 &tab.cur,
@@ -2578,6 +2583,14 @@ fn exec_cmd<'a>(
             }
         }
         Work::UsingIndex(c, ix) => {
+            // ALTER TYPE in the same command may have made the index again
+            let nsp = tab.cur.rel(relid).map_or(0, |r| r.relnamespace);
+            let ix = match &c.indexname {
+                Some(n) if tab.cur.index(ix).is_none() => {
+                    tab.cur.rel_by_name(n, nsp).map_or(ix, |r| r.oid)
+                }
+                _ => ix,
+            };
             tab.cur = crate::constraints::constraint_using_index(ctx, &tab.cur, relid, ix, &c)?;
         }
         Work::DropConstraint {
