@@ -926,7 +926,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
 ### P1-174 user-defined access methods on built-in handlers; table AMs
-- status: doing (agent, branch p1-174)
+- status: done (left: am_props only btree/hash/gist/gin, so opclasses for spgist/brin aliases refused; ruleutils and amutils progress-phase names still compare AM names)
 - deps: —
 - owns: crates/query (amcmds, index AM dispatch by pg_am.amhandler, opclass DDL for such AMs, tablecmds CREATE TABLE USING / SET ACCESS METHOD, GUC default_table_access_method), crates/catalog (pg_class.relam, deps on pg_am)
 - do: create_am: an index AM created with a built-in handler (`CREATE ACCESS METHOD gist2 TYPE INDEX HANDLER gisthandler`) works like that AM: CREATE OPERATOR CLASS/FAMILY for it, CREATE INDEX USING gist2, planner treats it as gist (dispatch by amhandler, not amname), dependencies (DROP ACCESS METHOD gist2 → "cannot drop access method %s because other objects depend on it" / CASCADE). Table AMs: CREATE TABLE/MATVIEW/partitioned ... USING (relam set, pg_depend on the AM), heap2 = heap_tableam_handler alias, default_table_access_method GUC with check hook msgids ("cannot be empty", "Table access method \"%s\" does not exist", "access method \"%s\" is not of type TABLE"), ALTER TABLE / MATVIEW SET ACCESS METHOD (rewrite, event_trigger table_rewrite reason 8), partitioned tables' relam inheritance.
@@ -1518,6 +1518,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-174: CatalogSnapshot::am_kind/rel_am map user AMs to the built-in AM by amhandler (index build, opclass DDL, scans, vacuum, cluster, planner relation_info); table AMs: CREATE ... USING / parent relam / default_table_access_method (check msgids), relam pg_depend, toast takes parent's relam, SET ACCESS METHOD rewrite (reason 8). create_am 348→0, event_trigger 12→0 individually. Stock test access_methods.
 - P1-173: toast. reloptions on the toast rel's pg_class (CREATE/CTAS/matview/ALTER SET/RESET, kept across rewrites), namespace/duplicate errors, toast-only option set, vacuum_index_cleanup boolean spellings, in_vacuum recursion error, parallel temp-table WARNING, VACUUM/ANALYZE expand partitions/children unless ONLY. reloptions individual 133→0. Stock test reloptions_toast.
 - P1-171: (1) not a concurrency bug: select_into's `INSERT INTO int4_tbl SELECT 1 INTO f` really inserted (misplaced INTO ignored); now "SELECT ... INTO is not allowed here" / "INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT" (analyze.c). (2) tablesample: pullup guard limited to inheritance parents, SampleScanGetSampleSize/cost_samplescan estimates, fillfactor in unanalyzed density, COALESCE of a leading constant folds. Cases in stock tests ddl, from_items.
 - P1-167: identity on partitioned tables — catalog identity_sequence resolves via topmost ancestor, PARTITION OF/ATTACH copy attidentity, DETACH clears it, ADD/SET/DROP IDENTITY + ADD COLUMN identity recurse with tablecmds msgids; owned sequences follow SET LOGGED/UNLOGGED. identity individual 141→0. Stock test identity_partitioned.
