@@ -933,7 +933,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: matching hunks gone in join, subselect, with, union (run individually); stock test 0 diffs; regress count not lower.
 
 ### P1-168 polymorphic range/multirange resolution and unknown literals
-- status: doing (agent, branch p1-168)
+- status: done (left: extended protocol reports SQL-function inlining errors after ParseComplete, stock before it (pr_a/pr_e cases left out of the stock test); cstring_in and friends not implemented)
 - deps: —
 - owns: crates/query (analyze: function resolution, parse_coerce polymorphic resolution; SQL function bodies), crates/types only if a range/multirange helper is missing
 - do: polymorphism regress: anyrange/anymultirange/anycompatiblerange/anycompatiblemultirange arguments and results ("range types is not supported yet", polyf(int4range…)/polyf(int4multirange…) not found, lower(anycompatiblemultirange)); "failed to find conversion function from unknown to integer/text" (unknown literals reaching polymorphic SQL functions / defaults, e.g. polyf(null), dfunc(a => 1)); "input of type cstring is not supported yet". Match parse_coerce.c enforce_generic_type_consistency / resolve_polymorphic_argtypes / check_generic_type_consistency and funcapi.c resolve_polymorphic_tupdesc.
@@ -1483,6 +1483,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-168: polymorphism — anycompatiblerange/multirange in check/enforce_generic_type_consistency, polymorphic args rechecked after defaults (recheck_cast_function_args), SQL inlining rejects pseudo-type results and reports internal position/QUERY, cstring datums (textin/array_in), array_larger/smaller over rows. polymorphism 749→0, multirangetypes 43→13, rangefuncs 227→197, rangetypes 133→113 (individual runs). Stock test poly_ranges.
 - P1-159: column stats through subquery/CTE scans (examine_simple_variable RTE_SUBQUERY/RTE_CTE; DISTINCT/GROUP BY → unique, set ops/grouping sets punt), one stats lookup shared by selectivity/join/group/hash-bucket estimation in explain/mod.rs, subquery column widths, set-op inputs' group estimates. incremental_sort merge-join estimate 7→4274 rows (= stock); subselect 1423→1365, join 4961→4928. Stock test subquery_stats; incremental_sort enable_incremental_sort=off case back.
 - P1-166: %TYPE in CREATE FUNCTION arg/return types (NOTICE "type reference %s converted to %s"), functional notation (rel.col → col(rel), name(composite) → column, (x).name → function), ALTER TABLE ADD CONSTRAINT/identity/ATTACH on partitioned relations pass ATSimplePermissions, EXCLUDE partition-key check, index partitions have no partition qual. misc 0 diffs, indexing 223→165, plpgsql 254→229 (individual runs). Stock test pcttype_partalter.
 - P1-165: Datum panics — Vars over composite-returning FROM functions checked against the current row type at executor start ("attribute %d of type record has wrong type"/"has been dropped"; exec/record.rs check_function_vars); ALTER COLUMN TYPE drops the column's pg_statistic from the snapshot and dependent pg_statistic_ext_data. Stock test datum_panics. Full server tests: run with `--test-threads=4` or so (shared memory runs out otherwise).
