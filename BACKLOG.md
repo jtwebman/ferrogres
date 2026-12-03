@@ -924,6 +924,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: a commit that changes shared catalogs (CREATE/ALTER DATABASE, roles) clears every cached catalog snapshot, and the next `Catalogs::get` reloads the whole snapshot while holding the map mutex; DDL merges also run under it (100–300 ms waits for all sessions under the regress schedule, found by P1-140). Reread only the shared catalogs on such commits, and/or load outside the lock with a generation check.
 - done when: a test like P1-140's `createdb_no_stall` for CREATE ROLE / ALTER DATABASE loops shows probe queries < 50 ms; regress count not lower.
 
+### P1-143b constraint gaps, slice 2: FKs on partitioned tables, NOT VALID NOT NULL, deferred unique
+- status: doing (agent p1-143b)
+- deps: P1-143
+- owns: crates/query (constraints, ri_triggers, tablecmds partition attach/detach), crates/catalog (pg_constraint/pg_trigger rows)
+- do: (1) foreign keys on partitioned tables, both referencing and referenced (tablecmds.c addFkRecurseReferenced / addFkRecurseReferencing, CloneForeignKeyConstraints on ATTACH/CREATE PARTITION OF, DETACH keeps a standalone FK, RI triggers per partition like stock, pg_constraint conparentid rows) — constraints, foreign_key, triggers, truncate; (2) NOT VALID NOT NULL (`ADD CONSTRAINT nn NOT NULL a NOT VALID` skips the scan, VALIDATE CONSTRAINT, convalidated, pg_attribute.attnotnull semantics in PG18+); (3) deferrable UNIQUE / exclusion constraints checked at commit or SET CONSTRAINTS (unique_tbl, deferred_excl; nbtree UNIQUE_CHECK_PARTIAL + the unique_key_recheck trigger); (4) small ones from P1-143: second NOT NULL with a different name on the same column errors, NOT NULL constraint name already taken → "already exists", DROP NOT NULL on a PK column → "column ... is in a primary key", ALTER TABLE ONLY DROP NOT NULL on partitioned tables, expression index key names in errors.
+- done when: those hunks gone from constraints, foreign_key, triggers, truncate run individually; stock test 0 diffs + stock reads our folder; regress count not lower.
+
 ### P1-143 constraint gaps
 - status: doing (agent p1-143)
 - deps: —
