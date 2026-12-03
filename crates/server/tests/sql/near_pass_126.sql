@@ -24,3 +24,11 @@ drop foreign data wrapper np_w;
 create temp table np_over (col1 varchar(5) default 'more than 5 chars', col2 varchar(5));
 copy np_over (col2) from stdin;
 copy np_over from stdin (default '');
+
+-- REINDEX CONCURRENTLY refuses a transaction block
+create table np_r (a int primary key);
+begin;
+reindex table concurrently np_r;
+rollback;
+reindex table concurrently np_r;
+drop table np_r;

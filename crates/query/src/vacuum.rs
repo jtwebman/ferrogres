@@ -41,6 +41,10 @@ pub(crate) fn top_level_only(stmt: &Stmt) -> Option<&'static str> {
         Stmt::Vacuum(v) if v.is_vacuumcmd => Some("VACUUM"),
         Stmt::CreateTableSpace(_) => Some("CREATE TABLESPACE"),
         Stmt::DropTableSpace(_) => Some("DROP TABLESPACE"),
+        // matches src/backend/commands/indexcmds.c ExecReindex
+        Stmt::Reindex(r) if r.params.iter().any(|p| p.defname == "concurrently") => {
+            Some("REINDEX CONCURRENTLY")
+        }
         _ => None,
     }
 }

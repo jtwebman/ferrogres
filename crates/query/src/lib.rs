@@ -639,7 +639,16 @@ pub fn prepare_for_bind_params(
         variable: true,
     };
     let p = prepare_full(sql, stmt, ctx, true, Some(&pp), None, None)?;
-    Ok((p, pp.types.into_inner()))
+    let types = pp.types.into_inner();
+    // matches src/backend/tcop/postgres.c exec_parse_message
+    if let Some(i) = types.iter().position(|&t| t == 0 || t == unknown) {
+        return Err(errors::error!(
+            errors::sqlstate::INDETERMINATE_DATATYPE,
+            "could not determine data type of parameter $%d",
+            i + 1
+        ));
+    }
+    Ok((p, types))
 }
 
 /// The input of a Bind parameter in text format.
