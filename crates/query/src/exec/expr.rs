@@ -1186,10 +1186,9 @@ fn hashed_keys(
     let mut keys = Vec::new();
     for e in ops {
         let Expr::Op(o) = e else { return Ok(None) };
-        let (Some((lf, rf)), [l, r]) = (
-            super::hashjoin::hash_procs(cat, o.opno),
-            o.args.as_slice(),
-        ) else {
+        let (Some((lf, rf)), [l, r]) =
+            (super::hashjoin::hash_procs(cat, o.opno), o.args.as_slice())
+        else {
             return Ok(None);
         };
         let mut r = r;
