@@ -931,6 +931,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: name parse_ident; float8 gamma/lgamma/erf/erfc; random(min,max) for int/bigint/numeric + random_normal + setseed determinism like stock (random); unicode normalize/is_normalized (port upstream's src/include/common/unicode_norm_table.h + unicode_normprops_table.h as a generated Rust table file; unicode_1, collate.icu); nameregexeq & friends (sequence); pg_timezone_abbrevs_zone, pg_get_backend_memory_contexts (sysviews); encoding conversions EUC_KR, GB18030, EUC_JP etc. from upstream's src/backend/utils/mb/Unicode/*.map (generated Rust tables, no new crate) + pg_read_binary_file (euc_kr, copyencoding, conversion); then other "function X is not implemented yet" in the 91 diffs by file count.
 - done when: those hunks gone from name, float8, random, unicode_1, sequence, sysviews, euc_kr, copyencoding run individually; stock test 0 diffs; regress count not lower.
 
+### P1-147b cumulative statistics, slice 2
+- status: doing (agent p1-147b)
+- deps: P1-147
+- owns: crates/query/src/pgstat.rs, crates/query/src/exec/statfuncs.rs, crates/storage/src/bufmgr.rs (hit/read counters only), copy.rs (progress reporting calls only)
+- do: COPY progress (pgstat_progress_start_command/update_param/end_command, pg_stat_progress_copy rows while COPY runs, pg_stat_get_progress_info) — copy; block counters from bufmgr (heap_blks_read/hit, idx_blks_*, toast, pg_stat_database blks_read/hit) + catalog writes counted; fixed-amount stats with stock's shape: pg_stat_get_io/backend_io, wal/backend_wal, slru, archiver, bgwriter, checkpointer, recovery_prefetch, lock, replication_slot, subscription_stats, backend_idset, wal_receiver/recovery rows, pg_stat_reset_shared targets — stats, sysviews; REINDEX CONCURRENTLY stats copy; 10 s idle flush (idle_stats_update_timeout); pg_read_all_stats check; stats file written at shutdown / read at start (pg_stat/pgstat.stat format if cheap, else our own).
+- done when: copy, stats, sysviews pg_stat hunks gone (run individually); pgstat stock test extended, 0 diffs; regress count not lower.
+
 ### P1-147 cumulative statistics (pgstat)
 - status: done (left: fixed-amount stats (pg_stat_get_io/backend_io, wal/backend_wal, slru, archiver, bgwriter, checkpointer, recovery_prefetch, lock, replication_slot, subscription_stats, backend_idset; wal_receiver/recovery rows), COPY progress (pg_stat_progress_copy), block counters from bufmgr + catalog writes, REINDEX CONCURRENTLY stats copy, HOT counts, 10 s idle flush, pg_read_all_stats check, pg_stat_activity client_addr/non-client backends, trigger fns under track_functions, stats file at shutdown)
 - deps: —
