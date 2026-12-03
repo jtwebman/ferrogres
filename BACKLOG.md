@@ -954,7 +954,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stats_ext hunks that show pg_stats_ext / pg_statistic_ext_data contents or the serialized types match stock run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-169 planner cost gaps exposed by real subquery estimates
-- status: todo
+- status: doing (agent, branch p1-169)
 - deps: —
 - owns: crates/query (plan: joins, cost, analyzejoins; explain estimator)
 - do: from P1-159 (GROUP BY over a sorted subquery done in P1-158): innerrel_is_unique / rel_is_distinct_for for DISTINCT/GROUP BY subqueries (hash join costs 3-6 high), mergejoinscansel (needs histograms, P2-9b), unused subquery output columns kept (as NULL) in widths/costs like stock, rescan cost of a subquery whose plan ends in Sort (stock charges full cost), CTE scan width without projection, GROUP BY/Agg using a sorted subquery's order, CTE pathkeys carried to merge joins.
