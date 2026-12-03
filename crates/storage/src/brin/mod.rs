@@ -599,9 +599,7 @@ impl<'a> Op<'a> {
             }
             newblk = crate::freespace::record_and_get(self.pool, self.c, loc, blk, free, size)?;
         }
-        let (blk, _) = self
-            .pool
-            .extend(&self.c.smgr, loc, Fork::Main, |_| {})?;
+        let (blk, _) = self.pool.extend(&self.c.smgr, loc, Fork::Main, |_| {})?;
         self.c.set_target_block(loc, blk);
         Ok((blk, true))
     }

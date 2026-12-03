@@ -67,11 +67,7 @@ fn sort_by<T>(v: &mut [T], mut cmp: impl FnMut(&T, &T) -> Result<i32>) -> Result
 
 /// `minmax_multi_init` for a new range of a column with `target` values.
 pub(crate) fn new_ranges(target: usize, pages_per_range: u32) -> Ranges {
-    let maxvalues = (target * BUFFER_FACTOR)
-        .min(types::brin::MAX_HEAP_TUPLES_PER_PAGE as usize * pages_per_range as usize)
-        .max(target)
-        .max(BUFFER_MIN)
-        .min(BUFFER_MAX);
+    let maxvalues = buffer_size(target, pages_per_range);
     Ranges {
         nranges: 0,
         nsorted: 0,
@@ -88,8 +84,7 @@ pub(crate) fn buffer_size(stored_max: usize, pages_per_range: u32) -> usize {
     (stored_max * BUFFER_FACTOR)
         .min(types::brin::MAX_HEAP_TUPLES_PER_PAGE as usize * pages_per_range as usize)
         .max(stored_max)
-        .max(BUFFER_MIN)
-        .min(BUFFER_MAX)
+        .clamp(BUFFER_MIN, BUFFER_MAX)
 }
 
 /// `range_deduplicate_values`.

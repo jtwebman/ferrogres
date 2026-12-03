@@ -41,8 +41,8 @@ pub use errors::{PgError, Result};
 use errors::{error, sqlstate};
 
 pub mod array;
-pub mod brin;
 mod boolean;
+pub mod brin;
 mod builtins;
 mod bytea;
 pub mod cash;

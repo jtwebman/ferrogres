@@ -14,7 +14,10 @@ pub type Builtin = fn(&[Datum]) -> Result<Datum>;
 /// The built-in for a `prosrc` name, e.g. `builtin("int4pl")`. I/O
 /// functions are not here; use [`type_io`].
 pub fn builtin(prosrc: &str) -> Option<Builtin> {
-    TABLE.get(prosrc).copied().or_else(|| crate::brin::distance_builtin(prosrc))
+    TABLE
+        .get(prosrc)
+        .copied()
+        .or_else(|| crate::brin::distance_builtin(prosrc))
 }
 
 /// A strict built-in that reads session date/time state (TimeZone,

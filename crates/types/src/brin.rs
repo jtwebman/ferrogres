@@ -45,7 +45,11 @@ pub fn bloom_init(ndistinct: i32, fpr: f64) -> Result<Vec<u8>> {
     let nbytes = (nbits + 7) / 8;
     nbits = nbytes * 8;
     let mut k = 2f64.ln() * nbits as f64 / ndistinct as f64;
-    k = if k - k.floor() >= 0.5 { k.ceil() } else { k.floor() };
+    k = if k - k.floor() >= 0.5 {
+        k.ceil()
+    } else {
+        k.floor()
+    };
     if nbytes as usize > BLOOM_MAX_FILTER {
         return Err(error!(
             sqlstate::INTERNAL_ERROR,
@@ -102,7 +106,10 @@ pub fn bloom_union(a: &mut [u8], b: &[u8]) {
     for i in 0..n {
         a[BLOOM_HDR + i] |= b[BLOOM_HDR + i];
     }
-    let set: u32 = a[BLOOM_HDR..BLOOM_HDR + n].iter().map(|x| x.count_ones()).sum();
+    let set: u32 = a[BLOOM_HDR..BLOOM_HDR + n]
+        .iter()
+        .map(|x| x.count_ones())
+        .sum();
     a[8..12].copy_from_slice(&set.to_le_bytes());
 }
 
@@ -146,7 +153,7 @@ pub fn range_serialize(r: &Ranges, typid: u32, typlen: i16, byval: bool) -> Vec<
         } else {
             // varlena as heap_fill_tuple stores it: short header if it fits
             let b = v.as_bytes();
-            if b.len() + 1 <= 0x7F {
+            if b.len() < 0x7F {
                 out.push(((b.len() + 1) << 1 | 1) as u8);
             } else {
                 out.extend_from_slice(&(((b.len() + 4) << 2) as u32).to_le_bytes());
@@ -159,12 +166,7 @@ pub fn range_serialize(r: &Ranges, typid: u32, typlen: i16, byval: bool) -> Vec<
 
 /// `brin_range_deserialize`: the buffer (with room for `maxvalues`) and
 /// the stored type.
-pub fn range_deserialize(
-    maxvalues: usize,
-    b: &[u8],
-    typlen: i16,
-    byval: bool,
-) -> (Ranges, u32) {
+pub fn range_deserialize(maxvalues: usize, b: &[u8], typlen: i16, byval: bool) -> (Ranges, u32) {
     let i32_at = |i: usize| i32::from_le_bytes(b[i..i + 4].try_into().unwrap());
     let typid = u32_at(b, 0);
     let (nranges, nvalues) = (i32_at(4) as usize, i32_at(8) as usize);
@@ -208,9 +210,9 @@ fn text_array(items: &[String]) -> String {
     let q = |s: &String| {
         let plain = !s.is_empty()
             && !s.eq_ignore_ascii_case("null")
-            && !s
-                .chars()
-                .any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_ascii_whitespace() || c == '\x0b');
+            && !s.chars().any(|c| {
+                matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_ascii_whitespace() || c == '\x0b'
+            });
         if plain {
             s.clone()
         } else {
@@ -357,12 +359,18 @@ pub fn distance_timestamp(a: &[Datum]) -> Result<Datum> {
 }
 pub fn distance_timetz(a: &[Datum]) -> Result<Datum> {
     use crate::datetime::TimeTz;
-    let (ta, tb) = (TimeTz::from_bytes(a[0].as_bytes()), TimeTz::from_bytes(a[1].as_bytes()));
+    let (ta, tb) = (
+        TimeTz::from_bytes(a[0].as_bytes()),
+        TimeTz::from_bytes(a[1].as_bytes()),
+    );
     f8(((tb.time - ta.time) + (tb.zone - ta.zone) as i64 * 1_000_000) as f64)
 }
 pub fn distance_interval(a: &[Datum]) -> Result<Datum> {
     use crate::datetime::{Interval, USECS_PER_DAY};
-    let (ia, ib) = (Interval::from_bytes(a[0].as_bytes()), Interval::from_bytes(a[1].as_bytes()));
+    let (ia, ib) = (
+        Interval::from_bytes(a[0].as_bytes()),
+        Interval::from_bytes(a[1].as_bytes()),
+    );
     let dayfraction = (ib.time % USECS_PER_DAY) - (ia.time % USECS_PER_DAY);
     let mut days = (ib.time / USECS_PER_DAY) - (ia.time / USECS_PER_DAY);
     days += ib.day as i64 - ia.day as i64;
@@ -389,11 +397,18 @@ pub fn distance_macaddr8(a: &[Datum]) -> Result<Datum> {
 }
 pub fn distance_inet(a: &[Datum]) -> Result<Datum> {
     use crate::network::Inet;
-    let (ia, ib) = (Inet::from_bytes(a[0].as_bytes()), Inet::from_bytes(a[1].as_bytes()));
+    let (ia, ib) = (
+        Inet::from_bytes(a[0].as_bytes()),
+        Inet::from_bytes(a[1].as_bytes()),
+    );
     if ia.family != ib.family {
         return f8(1.0);
     }
-    let len = if ia.family == crate::network::PGSQL_AF_INET { 4 } else { 16 };
+    let len = if ia.family == crate::network::PGSQL_AF_INET {
+        4
+    } else {
+        16
+    };
     let (mut addra, mut addrb) = (ia.addr, ib.addr);
     for i in 0..len {
         for (addr, bits) in [(&mut addra, ia.bits as i32), (&mut addrb, ib.bits as i32)] {

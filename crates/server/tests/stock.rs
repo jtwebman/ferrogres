@@ -5486,7 +5486,9 @@ fn brin_index_files() {
         let out = s.psql(&["-q", "-f", "brin_oracle.sql"]);
         assert!(!out.contains("ERROR") && !out.contains(" f\n"), "{out}");
     }
-    for name in ["bo_id", "bo_incl", "bo_long", "bw_a", "bo_bloom", "bo_multi"] {
+    for name in [
+        "bo_id", "bo_incl", "bo_long", "bw_a", "bo_bloom", "bo_multi",
+    ] {
         let (want, got) = (brin_pages(&stock, name), brin_pages(&ours, name));
         assert!(want.len() >= 3, "{name}: {} pages", want.len());
         assert_eq!(want.len(), got.len(), "{name}: page count");
