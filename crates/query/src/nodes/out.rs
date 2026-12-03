@@ -1285,12 +1285,23 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     perms.push((rti, *relid, *inh));
                     w!(
                         " :rtekind 0 :relid {relid} :inh {} :relkind {} :rellockmode {} \
-                         :perminfoindex {} :tablesample <>",
+                         :perminfoindex {} :tablesample ",
                         b(*inh),
                         *relkind as char,
                         if target { 3 } else { 1 },
                         perms.len()
                     );
+                    match &rte.tablesample {
+                        Some(ts) => {
+                            *s.levels.last_mut().unwrap() = Vec::new();
+                            w!("{{TABLESAMPLECLAUSE :tsmhandler {} :args ", ts.tsmhandler);
+                            list(s, &ts.args, node);
+                            s.push_str(" :repeatable ");
+                            opt(s, ts.repeatable.as_ref());
+                            s.push('}');
+                        }
+                        None => s.push_str("<>"),
+                    }
                 }
                 RteKind::Subquery(sq) => {
                     s.push_str(" :rtekind 1 :subquery ");

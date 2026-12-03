@@ -1194,6 +1194,23 @@ impl<'a, 'b> Dp<'a, 'b> {
                 }
                 self.rte_alias(rte, *varno);
                 self.column_alias_list(*varno);
+                // get_tablesample_def (after any alias)
+                if let Some(ts) = &rte.tablesample {
+                    let name = self.func_name(ts.tsmhandler);
+                    let _ = write!(self.buf, " TABLESAMPLE {name} (");
+                    for (i, a) in ts.args.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.push_str(", ");
+                        }
+                        self.expr(a, false);
+                    }
+                    self.buf.push(')');
+                    if let Some(r) = &ts.repeatable {
+                        self.buf.push_str(" REPEATABLE (");
+                        self.expr(r, false);
+                        self.buf.push(')');
+                    }
+                }
             }
             JoinNode::Join(j) => {
                 let need_paren_on_right = self.pretty.paren && !matches!(j.rarg, JoinNode::Rel(_));
