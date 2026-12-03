@@ -60,7 +60,21 @@ struct Cols {
     colnames: Vec<Option<String>>,
     /// The names to print in a column alias list.
     new_colnames: Vec<String>,
+    /// Parallel to `new_colnames`: not a column of the entry as written
+    /// (added since a view was made).
+    is_new_col: Vec<bool>,
     printaliases: bool,
+    is_join: bool,
+    /// Join entries: the input entries, and which input column (0: none)
+    /// each join column comes from.
+    leftrti: usize,
+    rightrti: usize,
+    leftattnos: Vec<usize>,
+    rightattnos: Vec<usize>,
+    /// The names chosen for USING columns of this join.
+    using_names: Vec<String>,
+    /// USING names assigned by the joins above this entry.
+    parent_using: Vec<String>,
 }
 
 /// `deparse_namespace` without the plan fields: one query level.
@@ -134,7 +148,7 @@ fn relation_ns(cat: &CatalogSnapshot, relid: Oid) -> Ns {
         cols: vec![Cols {
             new_colnames: colnames.iter().flatten().cloned().collect(),
             colnames,
-            printaliases: false,
+            ..Default::default()
         }],
         ctes: Vec::new(),
         subq: Vec::new(),
@@ -860,6 +874,13 @@ impl<'a, 'b> Dp<'a, 'b> {
                     if o.use_or { "ANY" } else { "ALL" }
                 );
                 self.expr_paren(&o.args[1], true, e);
+                // a bare sub-SELECT would read back as an ANY/ALL sublink
+                if let Expr::SubLink(sl) = &o.args[1]
+                    && sl.sub_link_type == SubLinkType::Expr
+                {
+                    let t = self.type_name(o.args[1].typ(), o.args[1].typmod());
+                    let _ = write!(self.buf, "::{t}");
+                }
                 self.buf.push(')');
                 self.close();
             }
@@ -978,6 +999,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                     let _ = write!(self.buf, "::{}", self.type_name(a.array_typeid, -1));
                 }
             }
+            Expr::Coalesce(c) if c.syn.0 > 0 && self.join_column(c.syn).is_some() => {}
             Expr::Coalesce(c) => {
                 self.buf.push_str("COALESCE(");
                 self.list(&c.args);
@@ -1199,7 +1221,10 @@ pub(crate) fn deparse_expression(io: &IoCx, e: &Expr, rel: Oid, pretty: Pretty) 
 /// `looks_like_function`.
 fn looks_like_function(e: &Expr) -> bool {
     match e {
-        Expr::Func(f) => f.funcformat == CoercionForm::ExplicitCall,
+        Expr::Func(f) => matches!(
+            f.funcformat,
+            CoercionForm::ExplicitCall | CoercionForm::SqlSyntax
+        ),
         Expr::Coalesce(_)
         | Expr::JsonConstructor(_)
         | Expr::MinMax(_)
@@ -1930,6 +1955,7 @@ fn reply(r: Result<Option<String>>) -> Result<Option<Datum>> {
 
 mod field;
 mod funcdef;
+mod names;
 mod query;
 
 pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {

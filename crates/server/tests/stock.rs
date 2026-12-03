@@ -3419,6 +3419,15 @@ fn viewdef() {
     assert!(a == b, "viewdef.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-73 slice 3: `sql/viewdef_3.sql` (JOIN USING / NATURAL / join aliases,
+/// merged FULL JOIN columns, alias collisions, functional dependency on a
+/// primary key, temporary views, assorted deparse forms) through psql:
+/// identical output.
+#[test]
+fn viewdef_3() {
+    psql_file("viewdef_3.sql", "pg_get_viewdef");
+}
+
 /// `sql/constfold.sql` (P1-25: constant folding and planner-time errors)
 /// through `difftest`, simple and extended protocol: zero differences.
 #[test]

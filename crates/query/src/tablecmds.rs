@@ -2763,6 +2763,70 @@ fn exec_cmd<'a>(
                     tab.cur = c;
                 }
             }
+            // Views and the like that rest on a key constraint
+            // (performDeletion of the constraint).
+            let keyed = (tab.cur.constraints_of(relid))
+                .find(|k| k.conname == name && k.contypid == 0 && matches!(k.contype, b'p' | b'u'))
+                .map(|k| (2606, k.oid, 0));
+            if let Some(root) = keyed {
+                let plan = tab.cur.find_dependent_objects(ctx.xact, &[root], true)?.0;
+                let direct: Vec<_> = (plan.objects.iter())
+                    .filter(|(_, from, k)| *k == b'n' && *from == Some(root))
+                    .map(|(o, _, _)| *o)
+                    .collect();
+                if !direct.is_empty() {
+                    let cur = copy(&tab.cur);
+                    let ccx = cx.with_cat(&cur);
+                    if !cascade {
+                        // the error (the constraint isn't a root the deleter can drop)
+                        crate::typecmds::perform_deletion(&ccx, ctx, &[root], false, notices)?;
+                    }
+                    // the NOTICE for everything that goes with the constraint
+                    let all: Vec<_> = (plan.objects.iter())
+                        .filter(|(_, _, k)| *k == b'n')
+                        .map(|(o, _, _)| crate::typecmds::describe(&ccx, *o))
+                        .collect();
+                    let mut lines = all.iter().map(|m| {
+                        errors::Arg::Msg(errors::Msg {
+                            id: "drop cascades to %s",
+                            args: vec![errors::Arg::Msg(m.clone())],
+                        })
+                    });
+                    if all.len() == 1 {
+                        notices.push(report!(
+                            Notice,
+                            sqlstate::SUCCESSFUL_COMPLETION,
+                            "drop cascades to %s",
+                            errors::Arg::Msg(all[0].clone())
+                        ));
+                    } else {
+                        let first = lines.next().unwrap();
+                        let detail = lines.fold(first, |d, l| {
+                            errors::Arg::Msg(errors::Msg {
+                                id: "%s\n%s",
+                                args: vec![d, l],
+                            })
+                        });
+                        notices.push(
+                            report!(
+                                Notice,
+                                sqlstate::SUCCESSFUL_COMPLETION,
+                                "drop cascades to %d other objects",
+                                all.len() as i32
+                            )
+                            .detail("%s", vec![detail]),
+                        );
+                    }
+                    // ponytail: no 100-line cap on the DETAIL here (perform_deletion has one)
+                    tab.cur = crate::typecmds::perform_deletion(
+                        &ccx,
+                        ctx,
+                        &direct,
+                        true,
+                        &mut Vec::new(),
+                    )?;
+                }
+            }
             tab.cur = crate::constraints::drop_constraint_rec(
                 ctx,
                 &tab.cur,

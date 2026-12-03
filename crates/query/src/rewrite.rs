@@ -1909,6 +1909,7 @@ fn row_templates(cat: &CatalogSnapshot, q: &Query) -> RowTemplates {
             varcollid,
             varlevelsup: 0,
             varreturningtype: Default::default(),
+            varsyn: Default::default(),
             location: Loc(-1),
         })
     };

@@ -247,6 +247,20 @@ pub enum ReturningType {
     New,
 }
 
+/// The syntactic referent of a [`Var`] (`varnosyn`/`varattnosyn`): a column
+/// of an aliased JOIN that the analyzer replaced by what it stands for, kept
+/// so ruleutils can print `alias.col`. `(0, 0, 0)` is none. Never compared.
+/// The third field is the query level, for a [`CoalesceExpr`] (a Var has
+/// its own).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Syn(pub usize, pub i16, pub u32);
+
+impl PartialEq for Syn {
+    fn eq(&self, _: &Syn) -> bool {
+        true
+    }
+}
+
 /// A column of a range table entry. `varattno` < 0 is a system column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Var {
@@ -259,6 +273,7 @@ pub struct Var {
     /// Query levels up (0 = this query), for outer references.
     pub varlevelsup: u32,
     pub varreturningtype: ReturningType,
+    pub varsyn: Syn,
     pub location: Loc,
 }
 
@@ -411,6 +426,8 @@ pub struct CoalesceExpr {
     pub coalescecollid: Oid,
     pub args: Vec<Expr>,
     pub location: Loc,
+    /// The merged FULL JOIN USING column this stands for.
+    pub syn: Syn,
 }
 
 /// `GREATEST(...)` / `LEAST(...)`: NULLs are ignored.
@@ -1466,6 +1483,22 @@ pub struct JoinTree {
     pub quals: Option<Expr>,
     /// Its own (join) range table entry.
     pub rtindex: usize,
+    pub info: JoinInfo,
+}
+
+/// What ruleutils needs of a join besides its quals: `JoinExpr`'s
+/// `usingClause`, `isNatural`, `join_using_alias` and the join RTE's
+/// `joinmergedcols`, `joinleftcols`, `joinrightcols`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct JoinInfo {
+    pub using: Vec<String>,
+    pub natural: bool,
+    pub using_alias: Option<Alias>,
+    pub mergedcols: usize,
+    /// Input column numbers: the merged columns, then the left-only (right)
+    /// ones.
+    pub leftcols: Vec<usize>,
+    pub rightcols: Vec<usize>,
 }
 
 /// `FromExpr`: the FROM list (implicitly cross-joined) and WHERE.
@@ -1558,6 +1591,9 @@ pub struct Query {
     /// 1-based indexes of the LATERAL range table entries (read from a
     /// stored tree, for the deparser; analysis doesn't track it yet).
     pub lateral: Vec<usize>,
+    /// Constraints the query's validity rests on (`constraintDeps`: the
+    /// primary keys that make ungrouped columns allowed).
+    pub constraint_deps: Vec<Oid>,
     /// The views' WITH CHECK OPTIONs an INSERT/UPDATE through them must
     /// keep, innermost first, after the row-level security checks
     /// (`withCheckOptions`; made by the rewriter).
@@ -1894,6 +1930,7 @@ pub fn adjust_levels(e: &mut Expr, delta: i32, min: u32) {
     };
     match e {
         Expr::Var(v) => bump(&mut v.varlevelsup),
+        Expr::Coalesce(c) if c.syn.0 > 0 => bump(&mut c.syn.2),
         Expr::Aggref(a) => bump(&mut a.agglevelsup),
         Expr::GroupingFunc(g) => bump(&mut g.agglevelsup),
         Expr::Returning(r) => bump(&mut r.retlevelsup),

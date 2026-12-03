@@ -448,6 +448,7 @@ pub(crate) fn create_statistics_as(
                         varcollid: a.attcollation,
                         varlevelsup: 0,
                         varreturningtype: Default::default(),
+                        varsyn: Default::default(),
                         location: crate::nodes::Loc(-1),
                     })));
                 } else {

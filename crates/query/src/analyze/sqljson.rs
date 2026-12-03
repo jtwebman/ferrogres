@@ -529,6 +529,7 @@ impl ParseState<'_> {
                 }),
             ],
             location: Loc(loc),
+            syn: Default::default(),
         });
         // The aggregate already produced the RETURNING type.
         let mut r = self.transform_json_output(ctor.output.as_ref(), true)?;

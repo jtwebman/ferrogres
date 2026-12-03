@@ -268,8 +268,12 @@ fn node(s: &mut Out, e: &Expr) {
                 ") :varlevelsup {} :varreturningtype {} :varnosyn {} :varattnosyn {} :location -1}}",
                 v.varlevelsup,
                 v.varreturningtype as u8,
-                v.varno,
-                v.varattno
+                if v.varsyn.0 > 0 { v.varsyn.0 } else { v.varno },
+                if v.varsyn.0 > 0 {
+                    v.varsyn.1
+                } else {
+                    v.varattno
+                }
             );
         }
         Expr::Const(c) => {
@@ -432,7 +436,11 @@ fn node(s: &mut Out, e: &Expr) {
                 c.coalescecollid
             );
             list(s, &c.args, node);
-            s.push_str(" :location -1}");
+            s.push_str(" :location -1");
+            if c.syn.0 > 0 {
+                let _ = write!(s, " :joinsyn {} {} {}", c.syn.0, c.syn.1, c.syn.2);
+            }
+            s.push('}');
         }
         Expr::MinMax(m) => {
             w!(
@@ -1144,11 +1152,22 @@ fn join_node(s: &mut Out, n: &JoinNode, q: &Query, at: &[Option<(Nulling, Nullin
                 JoinType::RightAnti => 7,
                 JoinType::UniqueOuter | JoinType::UniqueInner | JoinType::UniqueInnerPartial => 0,
             };
-            let _ = write!(s, "{{JOINEXPR :jointype {jt} :isNatural false :larg ");
+            let _ = write!(
+                s,
+                "{{JOINEXPR :jointype {jt} :isNatural {} :larg ",
+                b(j.info.natural)
+            );
             join_node(s, &j.larg, q, at);
             s.push_str(" :rarg ");
             join_node(s, &j.rarg, q, at);
-            s.push_str(" :usingClause <> :join_using_alias <> :quals ");
+            s.push_str(" :usingClause ");
+            strings(s, &j.info.using);
+            s.push_str(" :join_using_alias ");
+            match &j.info.using_alias {
+                Some(a) => alias(s, a),
+                None => s.push_str("<>"),
+            }
+            s.push_str(" :quals ");
             let inside = at
                 .get(j.rtindex)
                 .and_then(|a| a.as_ref())
@@ -1358,18 +1377,29 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     };
                     let j = q.jointree.fromlist.iter().find_map(|n| find(n, rti));
                     let (nl, nr) = j.map_or((0, 0), |j| (width(&j.larg), width(&j.rarg)));
-                    let merged = (nl + nr).saturating_sub(aliasvars.len());
+                    let merged = j.map_or_else(
+                        || (nl + nr).saturating_sub(aliasvars.len()),
+                        |j| j.info.mergedcols,
+                    );
                     w!(" :rtekind 2 :jointype {jt} :joinmergedcols {merged} :joinaliasvars ");
                     let out = at.get(rti).and_then(|a| a.as_ref()).map(|a| a.1.clone());
                     *s.levels.last_mut().unwrap() = out.unwrap_or_default();
                     list(s, aliasvars, node);
-                    let lc: Vec<usize> = (1..=nl).collect();
-                    let rc: Vec<usize> = (1..=nr).collect();
+                    let (lc, rc) = match j {
+                        Some(j) if !j.info.leftcols.is_empty() || !j.info.rightcols.is_empty() => {
+                            (j.info.leftcols.clone(), j.info.rightcols.clone())
+                        }
+                        _ => ((1..=nl).collect(), (1..=nr).collect()),
+                    };
                     s.push_str(" :joinleftcols ");
                     oids(s, 'i', &lc);
                     s.push_str(" :joinrightcols ");
                     oids(s, 'i', &rc);
-                    s.push_str(" :join_using_alias <>");
+                    s.push_str(" :join_using_alias ");
+                    match j.and_then(|j| j.info.using_alias.as_ref()) {
+                        Some(a) => alias(s, a),
+                        None => s.push_str("<>"),
+                    }
                 }
                 RteKind::Function {
                     functions,

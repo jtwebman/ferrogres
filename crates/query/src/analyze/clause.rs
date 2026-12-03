@@ -345,6 +345,28 @@ impl ParseState<'_> {
                 res_columns.push(ns.columns[i].clone());
             }
         }
+        // extractRemainingColumns' input column numbers, merged ones first.
+        let mut info = JoinInfo {
+            using: using.clone(),
+            natural: j.is_natural,
+            using_alias: j.join_using_alias.as_ref().map(|a| Alias {
+                aliasname: a.aliasname.clone(),
+                colnames: a.colnames.clone(),
+            }),
+            mergedcols: using.len(),
+            leftcols: l_used.iter().map(|i| i + 1).collect(),
+            rightcols: r_used.iter().map(|i| i + 1).collect(),
+        };
+        for (ns, used, cols) in [
+            (&l_ns, &l_used, &mut info.leftcols),
+            (&r_ns, &r_used, &mut info.rightcols),
+        ] {
+            for (i, c) in ns.names.colnames.iter().enumerate() {
+                if !c.is_empty() && !used.contains(&i) {
+                    cols.push(i + 1);
+                }
+            }
+        }
         let rtindex = self.add_rte(RangeTblEntry {
             kind: RteKind::Join {
                 jointype: j.jointype,
@@ -383,6 +405,17 @@ impl ParseState<'_> {
             names.aliasname = a.aliasname.clone();
             for (c, n) in names.colnames.iter_mut().zip(&a.colnames) {
                 *c = n.clone();
+            }
+        }
+        // The columns of an aliased join read as `alias.col` when printed;
+        // merged FULL JOIN columns as the join's name for them.
+        for (i, c) in res_columns.iter_mut().enumerate() {
+            match c {
+                Some(Expr::Var(v)) if j.alias.is_some() => {
+                    v.varsyn = Syn(rtindex, i as i16 + 1, 0);
+                }
+                Some(Expr::Coalesce(c)) => c.syn = Syn(rtindex, i as i16 + 1, 0),
+                _ => {}
             }
         }
         let ns = NsItem {
@@ -425,6 +458,7 @@ impl ParseState<'_> {
             rarg,
             quals,
             rtindex,
+            info,
         }));
         Ok((node, ns, my_namespace))
     }
@@ -467,6 +501,7 @@ impl ParseState<'_> {
                     coalescecollid: 0,
                     args: vec![l, r],
                     location: Loc(-1),
+                    syn: Default::default(),
                 });
                 super::collate::assign_expr_collations(self.cx.cat, &mut e);
                 e

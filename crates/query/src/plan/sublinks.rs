@@ -115,6 +115,7 @@ pub(super) fn from_node(list: Vec<JoinNode>) -> JoinNode {
             rarg: r,
             quals: None,
             rtindex: 0,
+            info: Default::default(),
         }))
     })
 }
@@ -276,6 +277,7 @@ fn convert_exists(
         rarg: from_node(std::mem::take(&mut sub.jointree.fromlist)),
         quals,
         rtindex,
+        info: Default::default(),
     })
 }
 
@@ -339,6 +341,7 @@ fn convert_any(
             rarg: JoinNode::Rel(rti),
             quals: Some(quals),
             rtindex: 0,
+            info: Default::default(),
         },
         rti,
     ))

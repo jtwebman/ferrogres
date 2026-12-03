@@ -570,6 +570,7 @@ fn validate_domain(
                     varcollid: 0,
                     varlevelsup: 0,
                     varreturningtype: Default::default(),
+                    varsyn: Default::default(),
                     location: Loc(-1),
                 };
                 match &expr {

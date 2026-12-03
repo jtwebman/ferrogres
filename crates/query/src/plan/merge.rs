@@ -151,6 +151,7 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
             rarg: source,
             quals: cond.clone(),
             rtindex: joinrti,
+            info: Default::default(),
         }))],
         quals: None,
     };

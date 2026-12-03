@@ -161,6 +161,7 @@ impl ParseState<'_> {
                     coalescecollid: 0,
                     args,
                     location: Loc(c.location),
+                    syn: Default::default(),
                 }))
             }
             Node::NullTest(t) => {
