@@ -917,6 +917,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-155 correctness bugs from the 126/243 run
+- status: doing (agent p1-155)
+- deps: —
+- owns: crates/query (vacuum, indexcmds, tablecmds, exec/modify, triggers, rewrite), crates/storage, crates/catalog — not plan/ (P1-154)
+- do: (1) `VACUUM (ONLY_DATABASE_STATS)` → "could not open file base/16384/N" (vacuum regress; stale relation/relfilenode list?); (2) DROP INDEX of an index in use by the running query must fail like CheckTableNotInUse ("cannot DROP INDEX \"%s\" because it is being used by active queries in this session"), and REINDEX CONCURRENTLY after it gives "could not open file" (create_index concur_reindex_ddl); (3) INSERT ... ON CONFLICT DO UPDATE in a CTE whose outer UPDATE touches the same rows → we raise "tuple to be updated was already modified by an operation triggered by the current command", stock returns 0 rows (with); (4) rule actions with ON CONFLICT (rules `hats`: duplicate key instead of DO NOTHING/DO UPDATE); (5) triggers: MERGE's "tuple to be updated or deleted was already modified..." msgid, self-ref delete message, ALTER TRIGGER RENAME cascade "trigger \"%s\" for relation \"%s\" already exists".
+- done when: those hunks gone from vacuum, create_index, with, rules, triggers run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-154 Incremental Sort
 - status: doing (agent p1-154)
 - deps: —
