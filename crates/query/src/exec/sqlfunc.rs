@@ -701,11 +701,26 @@ impl SqlFnCall {
             s.sql_depth.set(depth + 1);
         }
         let prolang = cx.io.cat.proc(self.funcid).map_or(0, |p| p.prolang);
+        // pgstat_init_function_usage: track_functions = pl counts the
+        // procedural languages, all SQL functions too
+        let track = cx.io.env.filter(|e| match e.guc.guc().str("track_functions") {
+            "all" => true,
+            "pl" => prolang != catalog::SQL_LANGUAGE_ID,
+            _ => false,
+        });
+        if let Some(e) = track {
+            e.session.stats.borrow_mut().function_enter();
+        }
+        let t0 = std::time::Instant::now();
         let r = if prolang != catalog::SQL_LANGUAGE_ID {
             self.run_pl(prolang, vals, cx, all)
         } else {
             self.run_inner(vals, cx, all)
         };
+        if let Some(e) = track {
+            let us = t0.elapsed().as_micros() as i64;
+            (e.session.stats.borrow_mut()).function_exit(self.funcid, us, r.is_ok());
+        }
         if let Some(s) = session {
             s.sql_depth.set(depth);
         }

@@ -1,0 +1,725 @@
+//! The cumulative statistics system (src/backend/utils/activity/pgstat.c,
+//! pgstat_relation.c, pgstat_function.c, pgstat_database.c,
+//! backend_status.c).
+//!
+//! Each session counts into its [`Local`] (`pgStatPending`): scans and
+//! returned/fetched tuples straight into the table's counts, inserts,
+//! updates and deletes into a stack of per-(sub)transaction levels
+//! (`PgStat_TableXactStatus`) that subtransaction and transaction end fold
+//! down. At the end of each top-level transaction the counts go to the
+//! shared [`StatsHub`] (`pgstat_report_stat`; stock waits up to a second
+//! between flushes unless forced, we always flush). VACUUM and ANALYZE
+//! write the shared entry directly. Reads go through the session's
+//! snapshot as `stats_fetch_consistency` says.
+//!
+//! ponytail: entries aren't created by CREATE nor removed by DROP
+//! (`pgstat_create_transactional`/`pgstat_drop_transactional`): an object
+//! has stats once something is counted for it; shared relations count
+//! under the session's database; nothing is written to `pg_stat/` at
+//! shutdown.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use storage::Oid;
+
+pub type Counter = i64;
+
+/// `PgStat_TableCounts`.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub struct TabCounts {
+    pub numscans: Counter,
+    pub tuples_returned: Counter,
+    pub tuples_fetched: Counter,
+    pub tuples_inserted: Counter,
+    pub tuples_updated: Counter,
+    pub tuples_deleted: Counter,
+    pub tuples_hot_updated: Counter,
+    pub tuples_newpage_updated: Counter,
+    pub truncdropped: bool,
+    pub delta_live_tuples: Counter,
+    pub delta_dead_tuples: Counter,
+    pub changed_tuples: Counter,
+    pub blocks_fetched: Counter,
+    pub blocks_hit: Counter,
+}
+
+/// `PgStat_TableXactStatus`.
+#[derive(Default, Clone, Copy, Debug)]
+struct XactLevel {
+    ins: Counter,
+    upd: Counter,
+    del: Counter,
+    truncdropped: bool,
+    ins_pre: Counter,
+    upd_pre: Counter,
+    del_pre: Counter,
+    nest: usize,
+}
+
+impl XactLevel {
+    /// `save_truncdrop_counters` (truncate: first one per level only).
+    fn save_truncdrop(&mut self) {
+        if !self.truncdropped {
+            (self.ins_pre, self.upd_pre, self.del_pre) = (self.ins, self.upd, self.del);
+            self.truncdropped = true;
+        }
+    }
+
+    /// `restore_truncdrop_counters`.
+    fn restore_truncdrop(&mut self) {
+        if self.truncdropped {
+            (self.ins, self.upd, self.del) = (self.ins_pre, self.upd_pre, self.del_pre);
+        }
+    }
+}
+
+/// `PgStat_TableStatus`: the session's pending counts of one relation.
+#[derive(Default, Debug)]
+struct TabStatus {
+    counts: TabCounts,
+    /// Innermost level last.
+    trans: Vec<XactLevel>,
+}
+
+/// `PgStat_StatTabEntry`. Times are timestamptz microseconds, 0 = never.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct TabEntry {
+    pub numscans: Counter,
+    pub lastscan: i64,
+    pub tuples_returned: Counter,
+    pub tuples_fetched: Counter,
+    pub tuples_inserted: Counter,
+    pub tuples_updated: Counter,
+    pub tuples_deleted: Counter,
+    pub tuples_hot_updated: Counter,
+    pub tuples_newpage_updated: Counter,
+    pub live_tuples: Counter,
+    pub dead_tuples: Counter,
+    pub mod_since_analyze: Counter,
+    pub ins_since_vacuum: Counter,
+    pub blocks_fetched: Counter,
+    pub blocks_hit: Counter,
+    pub last_vacuum_time: i64,
+    pub vacuum_count: Counter,
+    pub last_autovacuum_time: i64,
+    pub autovacuum_count: Counter,
+    pub last_analyze_time: i64,
+    pub analyze_count: Counter,
+    pub last_autoanalyze_time: i64,
+    pub autoanalyze_count: Counter,
+    /// Milliseconds.
+    pub total_vacuum_time: Counter,
+    pub total_autovacuum_time: Counter,
+    pub total_analyze_time: Counter,
+    pub total_autoanalyze_time: Counter,
+    pub stat_reset_time: i64,
+}
+
+/// `PgStat_FunctionCounts` / `PgStat_StatFuncEntry` (times in
+/// microseconds).
+#[derive(Default, Clone, Copy, Debug)]
+pub struct FuncEntry {
+    pub calls: Counter,
+    pub total_time: Counter,
+    pub self_time: Counter,
+    pub stat_reset_time: i64,
+}
+
+/// `PgStat_StatDBEntry` (the counters we keep).
+#[derive(Default, Clone, Copy, Debug)]
+pub struct DbEntry {
+    pub xact_commit: Counter,
+    pub xact_rollback: Counter,
+    pub blocks_fetched: Counter,
+    pub blocks_hit: Counter,
+    pub tuples_returned: Counter,
+    pub tuples_fetched: Counter,
+    pub tuples_inserted: Counter,
+    pub tuples_updated: Counter,
+    pub tuples_deleted: Counter,
+    pub sessions: Counter,
+    pub stat_reset_time: i64,
+}
+
+/// The shared statistics of all databases (`pgStatLocal.shared_hash`).
+#[derive(Default, Clone, Debug)]
+pub struct Store {
+    pub tabs: HashMap<(Oid, Oid), TabEntry>,
+    pub funcs: HashMap<(Oid, Oid), FuncEntry>,
+    pub dbs: HashMap<Oid, DbEntry>,
+}
+
+/// One session as `pg_stat_activity` shows it (`PgBackendStatus`).
+#[derive(Default, Clone, Debug)]
+pub struct Backend {
+    pub db: Oid,
+    pub user: Oid,
+    pub application_name: String,
+    /// `"active"`, `"idle"`, `"idle in transaction"`, ...
+    pub state: &'static str,
+    pub query: String,
+    pub backend_start: i64,
+    pub xact_start: i64,
+    pub query_start: i64,
+    pub state_change: i64,
+    /// `client_addr`, `client_port` (None: Unix socket).
+    pub client: Option<(String, i32)>,
+}
+
+/// State shared by all sessions.
+#[derive(Default)]
+pub struct StatsHub {
+    store: Mutex<Store>,
+    backends: Mutex<HashMap<i32, Backend>>,
+}
+
+impl StatsHub {
+    pub fn store(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.store.lock().unwrap()
+    }
+
+    /// `pgstat_bestart` / `pgstat_report_activity`.
+    pub fn set_backend(&self, pid: i32, f: impl FnOnce(&mut Backend)) {
+        f(self.backends.lock().unwrap().entry(pid).or_default());
+    }
+
+    /// The session ended (`pgstat_beshutdown_hook`).
+    pub fn remove_backend(&self, pid: i32) {
+        self.backends.lock().unwrap().remove(&pid);
+    }
+
+    /// The sessions, by pid.
+    pub fn backends(&self) -> Vec<(i32, Backend)> {
+        let mut v: Vec<_> = (self.backends.lock().unwrap().iter())
+            .map(|(p, b)| (*p, b.clone()))
+            .collect();
+        v.sort_by_key(|b| b.0);
+        v
+    }
+
+    /// `pgstat_report_vacuum`: `live` < 0 if unknown.
+    pub fn report_vacuum(&self, db: Oid, rel: Oid, live: Counter, dead: Counter, start: i64) {
+        let ts = now();
+        let mut s = self.store();
+        let e = s.tabs.entry((db, rel)).or_default();
+        if live >= 0 {
+            e.live_tuples = live;
+        }
+        e.dead_tuples = dead;
+        e.ins_since_vacuum = 0;
+        e.last_vacuum_time = ts;
+        e.vacuum_count += 1;
+        e.total_vacuum_time += (ts - start).max(0) / 1000;
+    }
+
+    /// `pgstat_report_analyze`, with `live`/`dead` already corrected for
+    /// the running transaction ([`Local::analyze_counts`]).
+    pub fn report_analyze(&self, db: Oid, rel: Oid, live: Counter, dead: Counter, reset: bool, start: i64) {
+        let ts = now();
+        let mut s = self.store();
+        let e = s.tabs.entry((db, rel)).or_default();
+        e.live_tuples = live;
+        e.dead_tuples = dead;
+        if reset {
+            e.mod_since_analyze = 0;
+        }
+        e.last_analyze_time = ts;
+        e.analyze_count += 1;
+        e.total_analyze_time += (ts - start).max(0) / 1000;
+    }
+
+    /// `pgstat_reset_counters`: every entry of database `db`.
+    pub fn reset_db(&self, db: Oid) {
+        let ts = now();
+        let mut s = self.store();
+        s.tabs.retain(|k, _| k.0 != db);
+        s.funcs.retain(|k, _| k.0 != db);
+        s.dbs.insert(
+            db,
+            DbEntry {
+                stat_reset_time: ts,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// `pgstat_reset` of one relation or function (and the database's
+    /// reset time).
+    pub fn reset_one(&self, db: Oid, oid: Oid, func: bool) {
+        let ts = now();
+        let mut s = self.store();
+        if func {
+            s.funcs.insert(
+                (db, oid),
+                FuncEntry {
+                    stat_reset_time: ts,
+                    ..Default::default()
+                },
+            );
+        } else {
+            s.tabs.insert(
+                (db, oid),
+                TabEntry {
+                    stat_reset_time: ts,
+                    ..Default::default()
+                },
+            );
+        }
+        s.dbs.entry(db).or_default().stat_reset_time = ts;
+    }
+}
+
+/// `GetCurrentTimestamp`.
+pub fn now() -> i64 {
+    types::datetime::current_timestamp()
+}
+
+/// `stats_fetch_consistency`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Consistency {
+    None,
+    Cache,
+    Snapshot,
+}
+
+impl Consistency {
+    pub fn from_guc(v: Option<String>) -> Consistency {
+        match v.as_deref() {
+            Some("none") => Consistency::None,
+            Some("snapshot") => Consistency::Snapshot,
+            _ => Consistency::Cache,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Key {
+    Tab(Oid),
+    Func(Oid),
+    Db(Oid),
+}
+
+/// `pgStatLocal.snapshot`.
+#[derive(Debug)]
+struct Snap {
+    mode: Consistency,
+    /// Snapshot mode: when the whole store was copied.
+    taken: Option<i64>,
+    store: Store,
+    /// Cache mode: keys looked up (found or not).
+    seen: HashSet<Key>,
+}
+
+/// A session's pending statistics and stats snapshot.
+#[derive(Default, Debug)]
+pub struct Local {
+    /// `MyDatabaseId`.
+    pub db: Oid,
+    tabs: HashMap<Oid, TabStatus>,
+    funcs: HashMap<Oid, FuncEntry>,
+    /// The time spent in tracked functions called by each running one.
+    fn_stack: Vec<Counter>,
+    snap: Option<Snap>,
+}
+
+impl Local {
+    fn tab(&mut self, rel: Oid) -> &mut TabStatus {
+        self.tabs.entry(rel).or_default()
+    }
+
+    /// `ensure_tabstat_xact_level`.
+    fn level(&mut self, rel: Oid, nest: usize) -> &mut XactLevel {
+        let t = self.tab(rel);
+        if t.trans.last().is_none_or(|l| l.nest != nest) {
+            t.trans.push(XactLevel {
+                nest,
+                ..Default::default()
+            });
+        }
+        t.trans.last_mut().unwrap()
+    }
+
+    /// `pgstat_count_heap_scan` / `pgstat_count_index_scan`.
+    pub fn count_scan(&mut self, rel: Oid, n: Counter) {
+        self.tab(rel).counts.numscans += n;
+    }
+
+    /// `pgstat_count_heap_getnext` / `pgstat_count_index_tuples`.
+    pub fn count_returned(&mut self, rel: Oid, n: Counter) {
+        self.tab(rel).counts.tuples_returned += n;
+    }
+
+    /// `pgstat_count_heap_fetch`.
+    pub fn count_fetched(&mut self, rel: Oid, n: Counter) {
+        self.tab(rel).counts.tuples_fetched += n;
+    }
+
+    /// `pgstat_count_heap_insert`; `nest` is
+    /// `GetCurrentTransactionNestLevel` (1 at top level).
+    pub fn count_insert(&mut self, rel: Oid, nest: usize, n: Counter) {
+        self.level(rel, nest).ins += n;
+    }
+
+    /// `pgstat_count_heap_update`.
+    pub fn count_update(&mut self, rel: Oid, nest: usize, hot: bool, newpage: bool) {
+        self.level(rel, nest).upd += 1;
+        let c = &mut self.tab(rel).counts;
+        if hot {
+            c.tuples_hot_updated += 1;
+        } else if newpage {
+            c.tuples_newpage_updated += 1;
+        }
+    }
+
+    /// `pgstat_count_heap_delete`.
+    pub fn count_delete(&mut self, rel: Oid, nest: usize) {
+        self.level(rel, nest).del += 1;
+    }
+
+    /// `pgstat_count_truncate`.
+    pub fn count_truncate(&mut self, rel: Oid, nest: usize) {
+        let l = self.level(rel, nest);
+        l.save_truncdrop();
+        (l.ins, l.upd, l.del) = (0, 0, 0);
+    }
+
+    /// `pgstat_report_analyze`'s correction: ANALYZE saw this
+    /// transaction's changes, which it reports itself at its end.
+    pub fn analyze_counts(&self, rel: Oid, mut live: Counter, mut dead: Counter) -> (Counter, Counter) {
+        if let Some(t) = self.tabs.get(&rel) {
+            for l in &t.trans {
+                live -= l.ins - l.del;
+                dead -= l.upd + l.del;
+            }
+            dead -= t.counts.delta_dead_tuples;
+        }
+        (live.max(0), dead.max(0))
+    }
+
+    /// `pgstat_init_function_usage`: a tracked function starts.
+    pub fn function_enter(&mut self) {
+        self.fn_stack.push(0);
+    }
+
+    /// `pgstat_end_function_usage`: it took `total` microseconds (counted
+    /// only if it returned: an error skips the end).
+    pub fn function_exit(&mut self, func: Oid, total: Counter, ok: bool) {
+        let inner = self.fn_stack.pop().unwrap_or(0);
+        if let Some(up) = self.fn_stack.last_mut() {
+            *up += total;
+        }
+        if ok {
+            let f = self.funcs.entry(func).or_default();
+            f.calls += 1;
+            f.total_time += total;
+            f.self_time += total - inner;
+        }
+    }
+
+    /// `AtEOSubXact_PgStat_Relations`: subtransaction level `nest` ended.
+    pub fn at_eosubxact(&mut self, commit: bool, nest: usize) {
+        for t in self.tabs.values_mut() {
+            let Some(top) = t.trans.last().copied() else {
+                continue;
+            };
+            if top.nest != nest {
+                continue;
+            }
+            if commit {
+                let n = t.trans.len();
+                if n >= 2 && t.trans[n - 2].nest == nest - 1 {
+                    t.trans.pop();
+                    let up = t.trans.last_mut().unwrap();
+                    if top.truncdropped {
+                        up.save_truncdrop();
+                        (up.ins, up.upd, up.del) = (top.ins, top.upd, top.del);
+                    } else {
+                        up.ins += top.ins;
+                        up.upd += top.upd;
+                        up.del += top.del;
+                    }
+                } else {
+                    t.trans.last_mut().unwrap().nest = nest - 1;
+                }
+            } else {
+                let mut top = t.trans.pop().unwrap();
+                top.restore_truncdrop();
+                let c = &mut t.counts;
+                c.tuples_inserted += top.ins;
+                c.tuples_updated += top.upd;
+                c.tuples_deleted += top.del;
+                c.delta_dead_tuples += top.ins + top.upd;
+            }
+        }
+    }
+
+    /// `AtEOXact_PgStat`: fold the transaction's levels into the counts,
+    /// count the commit or rollback, drop the snapshot, and flush to
+    /// `hub` (`pgstat_report_stat`).
+    pub fn at_eoxact(&mut self, commit: bool, hub: Option<&StatsHub>) {
+        // levels left by subtransactions nobody reported ending
+        let deepest = (self.tabs.values())
+            .filter_map(|t| t.trans.last().map(|l| l.nest))
+            .max()
+            .unwrap_or(0);
+        for nest in (2..=deepest).rev() {
+            self.at_eosubxact(commit, nest);
+        }
+        for t in self.tabs.values_mut() {
+            let Some(mut l) = t.trans.pop() else {
+                continue;
+            };
+            t.trans.clear();
+            if !commit {
+                l.restore_truncdrop();
+            }
+            let c = &mut t.counts;
+            c.tuples_inserted += l.ins;
+            c.tuples_updated += l.upd;
+            c.tuples_deleted += l.del;
+            if commit {
+                c.truncdropped = l.truncdropped;
+                if l.truncdropped {
+                    c.delta_live_tuples = 0;
+                    c.delta_dead_tuples = 0;
+                }
+                c.delta_live_tuples += l.ins - l.del;
+                c.delta_dead_tuples += l.upd + l.del;
+                c.changed_tuples += l.ins + l.upd + l.del;
+            } else {
+                c.delta_dead_tuples += l.ins + l.upd;
+            }
+        }
+        self.snap = None;
+        if let Some(hub) = hub {
+            self.flush(hub, commit);
+        }
+    }
+
+    /// `pgstat_report_stat`: add the pending counts to the shared entries.
+    fn flush(&mut self, hub: &StatsHub, commit: bool) {
+        let db = self.db;
+        let ts = now();
+        let mut s = hub.store();
+        let mut d = DbEntry::default();
+        for (rel, t) in self.tabs.drain() {
+            let l = t.counts;
+            if l == TabCounts::default() {
+                continue;
+            }
+            // pgstat_relation_flush_cb
+            let e = s.tabs.entry((db, rel)).or_default();
+            e.numscans += l.numscans;
+            if l.numscans > 0 && ts > e.lastscan {
+                e.lastscan = ts;
+            }
+            e.tuples_returned += l.tuples_returned;
+            e.tuples_fetched += l.tuples_fetched;
+            e.tuples_inserted += l.tuples_inserted;
+            e.tuples_updated += l.tuples_updated;
+            e.tuples_deleted += l.tuples_deleted;
+            e.tuples_hot_updated += l.tuples_hot_updated;
+            e.tuples_newpage_updated += l.tuples_newpage_updated;
+            if l.truncdropped {
+                e.live_tuples = 0;
+                e.dead_tuples = 0;
+                e.ins_since_vacuum = 0;
+            }
+            e.live_tuples = (e.live_tuples + l.delta_live_tuples).max(0);
+            e.dead_tuples = (e.dead_tuples + l.delta_dead_tuples).max(0);
+            e.mod_since_analyze += l.changed_tuples;
+            e.ins_since_vacuum += l.tuples_inserted;
+            e.blocks_fetched += l.blocks_fetched;
+            e.blocks_hit += l.blocks_hit;
+            d.tuples_returned += l.tuples_returned;
+            d.tuples_fetched += l.tuples_fetched;
+            d.tuples_inserted += l.tuples_inserted;
+            d.tuples_updated += l.tuples_updated;
+            d.tuples_deleted += l.tuples_deleted;
+            d.blocks_fetched += l.blocks_fetched;
+            d.blocks_hit += l.blocks_hit;
+        }
+        for (f, l) in self.funcs.drain() {
+            let e = s.funcs.entry((db, f)).or_default();
+            e.calls += l.calls;
+            e.total_time += l.total_time;
+            e.self_time += l.self_time;
+        }
+        // pgstat_database_flush_cb
+        let e = s.dbs.entry(db).or_default();
+        if commit {
+            e.xact_commit += 1;
+        } else {
+            e.xact_rollback += 1;
+        }
+        e.tuples_returned += d.tuples_returned;
+        e.tuples_fetched += d.tuples_fetched;
+        e.tuples_inserted += d.tuples_inserted;
+        e.tuples_updated += d.tuples_updated;
+        e.tuples_deleted += d.tuples_deleted;
+        e.blocks_fetched += d.blocks_fetched;
+        e.blocks_hit += d.blocks_hit;
+    }
+
+    /// `pg_stat_clear_snapshot`.
+    pub fn clear_snapshot(&mut self) {
+        self.snap = None;
+    }
+
+    /// `pgstat_get_stat_snapshot_timestamp`.
+    pub fn snapshot_timestamp(&mut self, mode: Consistency) -> Option<i64> {
+        if self.snap.as_ref().is_some_and(|s| s.mode != mode) {
+            self.snap = None;
+        }
+        self.snap.as_ref()?.taken
+    }
+
+    /// `pgstat_fetch_entry`.
+    fn fetch<T: Copy>(
+        &mut self,
+        hub: &StatsHub,
+        mode: Consistency,
+        key: Key,
+        get: impl Fn(&Store) -> Option<T>,
+        put: impl FnOnce(&mut Store, T),
+    ) -> Option<T> {
+        if mode == Consistency::None {
+            self.snap = None;
+            return get(&hub.store());
+        }
+        if self.snap.as_ref().is_some_and(|s| s.mode != mode) {
+            self.snap = None;
+        }
+        let snap = self.snap.get_or_insert_with(|| Snap {
+            mode,
+            taken: None,
+            store: Store::default(),
+            seen: HashSet::new(),
+        });
+        if mode == Consistency::Snapshot {
+            if snap.taken.is_none() {
+                snap.store = hub.store().clone();
+                snap.taken = Some(now());
+            }
+            return get(&snap.store);
+        }
+        if snap.seen.insert(key) {
+            let v = get(&hub.store());
+            if let Some(v) = v {
+                put(&mut snap.store, v);
+            }
+            return v;
+        }
+        get(&snap.store)
+    }
+
+    /// `pgstat_fetch_stat_tabentry`.
+    pub fn fetch_tab(&mut self, hub: &StatsHub, mode: Consistency, rel: Oid) -> Option<TabEntry> {
+        let k = (self.db, rel);
+        self.fetch(hub, mode, Key::Tab(rel), |s| s.tabs.get(&k).copied(), |s, v| {
+            s.tabs.insert(k, v);
+        })
+    }
+
+    /// `pgstat_fetch_stat_funcentry`.
+    pub fn fetch_func(&mut self, hub: &StatsHub, mode: Consistency, f: Oid) -> Option<FuncEntry> {
+        let k = (self.db, f);
+        self.fetch(hub, mode, Key::Func(f), |s| s.funcs.get(&k).copied(), |s, v| {
+            s.funcs.insert(k, v);
+        })
+    }
+
+    /// `pgstat_fetch_stat_dbentry`.
+    pub fn fetch_db(&mut self, hub: &StatsHub, mode: Consistency, db: Oid) -> Option<DbEntry> {
+        self.fetch(hub, mode, Key::Db(db), |s| s.dbs.get(&db).copied(), |s, v| {
+            s.dbs.insert(db, v);
+        })
+    }
+
+    /// `find_tabstat_entry`: the pending counts, with the live
+    /// transaction levels' inserts, updates and deletes added in.
+    pub fn pending_tab(&self, rel: Oid) -> Option<TabCounts> {
+        let t = self.tabs.get(&rel)?;
+        let mut c = t.counts;
+        for l in &t.trans {
+            c.tuples_inserted += l.ins;
+            c.tuples_updated += l.upd;
+            c.tuples_deleted += l.del;
+        }
+        Some(c)
+    }
+
+    /// `find_funcstat_entry`.
+    pub fn pending_func(&self, f: Oid) -> Option<FuncEntry> {
+        self.funcs.get(&f).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(hub: &StatsHub, rel: Oid) -> TabEntry {
+        hub.store().tabs[&(1, rel)]
+    }
+
+    /// stats.sql's TRUNCATE cases: n_tup_ins and n_live_tup/n_dead_tup.
+    #[test]
+    fn truncate_and_savepoints() {
+        let hub = StatsHub::default();
+        let mut l = Local {
+            db: 1,
+            ..Default::default()
+        };
+        // trunc_stats_test1: 3 ins, 2 upd, 1 del; then in one xact
+        // upd 2, truncate, ins 1
+        for _ in 0..3 {
+            l.count_insert(1, 1, 1);
+            l.at_eoxact(true, Some(&hub));
+        }
+        for _ in 0..2 {
+            l.count_update(1, 1, false, false);
+        }
+        l.at_eoxact(true, Some(&hub));
+        l.count_delete(1, 1);
+        l.at_eoxact(true, Some(&hub));
+        l.count_update(1, 1, false, false);
+        l.count_update(1, 1, false, false);
+        l.count_truncate(1, 1);
+        l.count_insert(1, 1, 1);
+        l.at_eoxact(true, Some(&hub));
+        let e = tab(&hub, 1);
+        assert_eq!(
+            (e.tuples_inserted, e.tuples_updated, e.tuples_deleted, e.live_tuples, e.dead_tuples),
+            (4, 2, 1, 1, 0)
+        );
+        // trunc_stats_test3: 2 ins, savepoint, 2 ins, truncate, 1 ins,
+        // rollback to savepoint
+        l.count_insert(3, 1, 1);
+        l.count_insert(3, 1, 1);
+        l.count_insert(3, 2, 1);
+        l.count_insert(3, 2, 1);
+        l.count_truncate(3, 2);
+        l.count_insert(3, 2, 1);
+        l.at_eosubxact(false, 2);
+        l.at_eoxact(true, Some(&hub));
+        let e = tab(&hub, 3);
+        assert_eq!((e.tuples_inserted, e.live_tuples, e.dead_tuples), (4, 2, 2));
+        // trunc_stats_test2: release of a savepoint that truncated
+        l.count_insert(2, 1, 2);
+        l.count_insert(2, 2, 1);
+        l.count_truncate(2, 2);
+        l.count_insert(2, 2, 1);
+        l.at_eosubxact(true, 2);
+        l.at_eoxact(true, Some(&hub));
+        let e = tab(&hub, 2);
+        assert_eq!((e.tuples_inserted, e.live_tuples, e.dead_tuples), (1, 1, 0));
+        // trunc_stats_test4: rolled back truncate
+        l.count_insert(4, 1, 2);
+        l.count_truncate(4, 1);
+        l.count_insert(4, 1, 1);
+        l.at_eoxact(false, Some(&hub));
+        let e = tab(&hub, 4);
+        assert_eq!((e.tuples_inserted, e.live_tuples, e.dead_tuples), (2, 0, 2));
+    }
+}

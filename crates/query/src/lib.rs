@@ -124,6 +124,7 @@ pub mod opcmds;
 pub(crate) mod partcmds;
 pub(crate) mod partition;
 mod partsupport;
+pub mod pgstat;
 pub mod plan;
 mod policycmds;
 pub mod portalcmds;
@@ -299,6 +300,11 @@ pub struct Session {
     /// kept for the session's life so statements can borrow them.
     // ponytail: one small leak per distinct path per session.
     pub(crate) sp_intern: RefCell<Vec<&'static SearchPath>>,
+    /// Pending statistics and the stats snapshot; shared with the
+    /// server's transaction state, which reports (sub)transaction ends.
+    pub stats: std::rc::Rc<RefCell<pgstat::Local>>,
+    /// The shared statistics; set by the server.
+    pub stats_hub: Option<Arc<pgstat::StatsHub>>,
 }
 
 /// What the server does to end a transaction from inside a statement

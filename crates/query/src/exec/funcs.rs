@@ -34,7 +34,7 @@ pub struct FnCx<'a, 'b> {
 }
 
 impl<'b> FnCx<'_, 'b> {
-    fn env(&self) -> Result<Env<'b>> {
+    pub(super) fn env(&self) -> Result<Env<'b>> {
         self.io.env.ok_or_else(|| {
             error!(
                 sqlstate::INTERNAL_ERROR,

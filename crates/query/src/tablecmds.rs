@@ -3492,6 +3492,8 @@ pub(crate) fn truncate(
         if cur.rel(relid).is_some_and(|r| r.relkind == b'p') {
             continue;
         }
+        // pgstat_count_truncate
+        (ctx.session.stats.borrow_mut()).count_truncate(relid, ctx.xact.nest_level() + 1);
         if files_are_new(ctx, relid) {
             cur.truncate_in_place(ctx.xact, relid)?;
         } else {

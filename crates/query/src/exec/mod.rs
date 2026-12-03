@@ -244,6 +244,14 @@ pub struct ExecState {
 }
 
 impl ExecCx<'_> {
+    /// Count into the session's pending statistics; `f` gets the
+    /// transaction nest level too (`GetCurrentTransactionNestLevel`).
+    pub(crate) fn stat(&self, f: impl FnOnce(&mut crate::pgstat::Local, usize)) {
+        if let Some(e) = self.io.env {
+            f(&mut e.session.stats.borrow_mut(), self.xact.nest_level() + 1);
+        }
+    }
+
     /// Trade this state's run-time parts for `s`'s: a portal moves its
     /// saved state into a fresh context to resume, then back out.
     pub fn swap_state(&mut self, s: &mut ExecState) {
@@ -349,6 +357,9 @@ pub enum Node {
         last: Option<storage::Tid>,
         /// A Sample Scan's sampler.
         sample: Option<Box<sample::SampleState>>,
+        /// `pgstat_count_heap_scan` done (at the first row, like
+        /// `table_beginscan`).
+        counted: bool,
     },
     IndexScan(Box<indexscan::IndexScanNode>),
     BitmapHeapScan(Box<indexscan::BitmapHeapNode>),
@@ -688,6 +699,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     .as_ref()
                     .map(|ts| sample::SampleState::new(cat, ts).map(Box::new))
                     .transpose()?,
+                counted: false,
             }
         }
         Plan::IndexScan { .. } => {
@@ -1230,8 +1242,13 @@ impl<'a> Node {
                 qual: q,
                 last,
                 sample,
+                counted,
             } => loop {
                 cx.check_cancel()?;
+                if !*counted {
+                    *counted = true;
+                    cx.stat(|s, _| s.count_scan(*relid, 1));
+                }
                 let t = scan.next().transpose();
                 cx.notices.borrow_mut().append(&mut scan.notices);
                 *last = None;
@@ -1252,6 +1269,7 @@ impl<'a> Node {
                 if !storage::heap::satisfies_mvcc(&t, cx.snapshot, cx.xact)? {
                     continue;
                 }
+                cx.stat(|s, _| s.count_returned(*relid, 1));
                 let vals = t.deform(cx.cluster, desc)?;
                 let natts = t.natts();
                 let row: Row = cols

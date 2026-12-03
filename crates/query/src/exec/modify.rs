@@ -989,6 +989,7 @@ fn on_conflict_update(
         Ok(n) => n,
         Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
     };
+    cx.stat(|s, n| s.count_update(t.rel.oid, n, false, newtid.0 != tid.0));
     crate::indexcmds::insert_entries(cx, t.loc, &t.indexes, &new, newtid)?;
     if let Some(rt) = &t.trigs {
         after.add(
@@ -1956,7 +1957,7 @@ impl<'c> Mt<'c, '_, '_> {
                 self.after.capture(m, UPDATE, Some(&in_main(t, o)), None);
             }
             match heapam::delete_wait(cx.xact, Some(&cx.wait(&t.rel.relname)), t.loc, otid)? {
-                Ok(_) => {}
+                Ok(_) => cx.stat(|s, n| s.count_delete(t.rel.oid, n)),
                 Err(TmFailure::SelfModified { .. }) if self.mine.contains(&(t.rel.oid, otid)) => {
                     if self.merge {
                         return Err(merge_twice());
@@ -2001,6 +2002,7 @@ impl<'c> Mt<'c, '_, '_> {
             check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)
                 .map_err(|e| in_root(cx, e, attrs, &rr))?;
             let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
+            cx.stat(|s, n| s.count_insert(dt.rel.oid, n, 1));
             self.mine.insert((dt.rel.oid, ntid));
             crate::indexcmds::insert_entries(cx, dt.loc, &dt.indexes, &lrow, ntid)?;
             if let Some(rt) = &dt.trigs {
@@ -2161,6 +2163,11 @@ impl<'c> Mt<'c, '_, '_> {
                 ));
             }
         };
+        cx.stat(|s, n| match (operation, old) {
+            (CmdType::Insert, _) => s.count_insert(t.rel.oid, n, 1),
+            (CmdType::Update, Some(o)) => s.count_update(t.rel.oid, n, false, o.0 != tid.0),
+            _ => s.count_delete(t.rel.oid, n),
+        });
         if let Some(o) = old {
             self.mine.insert((t.rel.oid, o));
         }

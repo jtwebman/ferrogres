@@ -1960,6 +1960,7 @@ fn copy_from(
                 modify::check_not_null(&ecx, l.rel, l.attrs, &lrow).map_err(shown)?;
                 modify::check_checks(&ecx, l.rel, l.attrs, &l.checks, &lrow).map_err(shown)?;
                 let tid = heapam::insert(ctx.xact, l.loc, &l.desc, &lrow)?;
+                ecx.stat(|s, n| s.count_insert(leaf, n, 1));
                 if !l.indexes.is_empty() {
                     wh.line = None;
                     crate::indexcmds::insert_entries(&ecx, l.loc, &l.indexes, &lrow, tid)?;
@@ -1992,6 +1993,7 @@ fn copy_from(
                 return Err(modify::partition_error(&ecx, rel, attrs, &row)?);
             }
             let tid = heapam::insert(ctx.xact, loc, &desc, &row)?;
+            ecx.stat(|s, n| s.count_insert(rel.oid, n, 1));
             if !indexes.is_empty() {
                 // Stock indexes the rows when it flushes its multi-insert
                 // buffer, where the line is no longer at hand.

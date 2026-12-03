@@ -211,6 +211,7 @@ struct Registered<'a>(&'a Shared, i32);
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
         self.0.sessions.lock().unwrap().remove(&self.1);
+        self.0.stats.remove_backend(self.1);
     }
 }
 
@@ -336,6 +337,8 @@ fn run<S: Read + Write>(
     let mut query = query::Session::new(pid);
     query.proc_number = proc;
     query.hub = Some(shared.hub.clone());
+    query.stats_hub = Some(shared.stats.clone());
+    query.stats.borrow_mut().db = db.oid;
     let _listener = Unlisten(shared, pid);
     query.xact_end = Some(Box::new(crate::EndHook {
         catalogs: shared.catalogs.clone(),
@@ -367,6 +370,7 @@ fn run<S: Read + Write>(
         abbrevs: None,
     };
     sess.query.pl = Some(&plpgsql::HANDLER);
+    sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
     let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;
     shared.sessions.lock().unwrap().insert(
@@ -381,6 +385,17 @@ fn run<S: Read + Write>(
         },
     );
     let _registered = Registered(shared, sess.pid);
+    // pgstat_bestart, pgstat_report_connect
+    let now = types::datetime::current_timestamp();
+    shared.stats.set_backend(sess.pid, |b| {
+        b.db = db.oid;
+        b.user = role.oid;
+        b.application_name = sess.guc.str("application_name").to_string();
+        b.backend_start = now;
+        b.state = "idle";
+        b.state_change = now;
+    });
+    shared.stats.store().dbs.entry(db.oid).or_default().sessions += 1;
 
     sess.send_notices(&mut c.out);
     for (name, value) in sess.guc.begin_reporting() {
@@ -586,6 +601,39 @@ fn deliver_notifies<S: Read + Write>(c: &mut Conn<S>, sess: &Session) {
 }
 
 /// `PostgresMain`'s loop.
+/// `pgstat_report_activity(STATE_RUNNING, query)`.
+fn report_active(sess: &Session, q: &str) {
+    let now = types::datetime::current_timestamp();
+    let idle = sess.xact.status() == wire::TransactionStatus::Idle;
+    let app = sess.guc.str("application_name").to_string();
+    sess.shared.stats.set_backend(sess.pid, |b| {
+        b.state = "active";
+        b.query = q.to_string();
+        b.query_start = now;
+        b.state_change = now;
+        b.application_name = app;
+        if idle || b.xact_start == 0 {
+            b.xact_start = now;
+        }
+    });
+}
+
+/// `pgstat_report_activity(STATE_IDLE...)` before ReadyForQuery.
+fn report_idle(sess: &Session, status: wire::TransactionStatus) {
+    let now = types::datetime::current_timestamp();
+    sess.shared.stats.set_backend(sess.pid, |b| {
+        b.state = match status {
+            wire::TransactionStatus::Idle => "idle",
+            wire::TransactionStatus::InBlock => "idle in transaction",
+            _ => "idle in transaction (aborted)",
+        };
+        b.state_change = now;
+        if status == wire::TransactionStatus::Idle {
+            b.xact_start = 0;
+        }
+    });
+}
+
 fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Result<()> {
     let mut send_ready = true;
     // After an error in an extended-protocol message, skip until Sync.
@@ -607,6 +655,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 sess.query.commit_notifies(sess.catalog.db.oid);
             }
             deliver_notifies(c, sess);
+            report_idle(sess, status);
             c.send(B::ReadyForQuery(status));
             c.flush()?;
             send_ready = false;
@@ -667,6 +716,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             // (XX000), not the end of the connection thread.
             msg => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
                 F::Query(q) => {
+                    report_active(sess, &String::from_utf8_lossy(&q));
                     sess.flags.cancel.store(false, Ordering::SeqCst);
                     sess.flags.timeout.store(false, Ordering::SeqCst);
                     send_ready = true;
@@ -702,6 +752,8 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 ),
                 F::Describe(t, name) => sess.describe_message(out, t, &name),
                 F::Execute { portal, max_rows } => {
+                    let q = sess.portal_query(&portal);
+                    report_active(sess, &q);
                     sess.execute_message(out, &mut c.r, &portal, max_rows)
                 }
                 // Closing something that doesn't exist is not an error.

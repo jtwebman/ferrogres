@@ -530,6 +530,7 @@ struct HashNode {
 /// `IndexScanState` (and `IndexOnlyScanState`).
 pub struct IndexScanNode {
     heap: HeapCols,
+    indexid: Oid,
     keys: Option<IndexKeys>,
     gist: Option<Box<GistNode>>,
     hash: Option<Box<HashNode>>,
@@ -574,6 +575,7 @@ impl<'a> IndexScanNode {
         };
         Ok(IndexScanNode {
             heap: HeapCols::new(cx, *relid, cols)?,
+            indexid: index.indexid,
             keys: if is_gist || hash.is_some() {
                 None
             } else {
@@ -603,12 +605,21 @@ impl<'a> IndexScanNode {
     }
 
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        let id = self.indexid;
         if let Some(g) = &mut self.gist {
             self.last = None;
+            if !self.started {
+                self.started = true;
+                cx.stat(|s, _| s.count_scan(id, 1));
+            }
             loop {
                 let Some((row, tid)) = g.next(cx, &self.heap)? else {
                     return Ok(None);
                 };
+                cx.stat(|s, _| {
+                    s.count_returned(id, 1);
+                    s.count_fetched(id, 1);
+                });
                 if qual(&self.filter, &row, cx)? {
                     self.last = Some(tid);
                     return Ok(Some(row));
@@ -620,6 +631,7 @@ impl<'a> IndexScanNode {
             if h.tids.is_none() {
                 let (mut t, n) = h.keys.tids(cx)?;
                 cx.instr(|i| i.searches += n as f64);
+                cx.stat(|s, _| s.count_scan(id, n as i64));
                 if self.backward {
                     t.reverse();
                 }
@@ -630,9 +642,11 @@ impl<'a> IndexScanNode {
                 let Some(tid) = h.tids.as_mut().unwrap().next() else {
                     return Ok(None);
                 };
+                cx.stat(|s, _| s.count_returned(id, 1));
                 let Some(row) = self.heap.fetch(cx, tid)? else {
                     continue;
                 };
+                cx.stat(|s, _| s.count_fetched(id, 1));
                 if super::expr::qual_n(&h.recheck, &row, cx, 2)? && qual(&self.filter, &row, cx)? {
                     self.last = Some(tid);
                     return Ok(Some(row));
@@ -645,6 +659,7 @@ impl<'a> IndexScanNode {
             let (sets, re) = keys.key_sets(cx, self.backward)?;
             let n = keys.searches(cx, sets.len());
             cx.instr(|i| i.searches += n as f64);
+            cx.stat(|s, _| s.count_scan(id, n as i64));
             self.recheck = re;
             self.sets = sets.into_iter();
         }
@@ -667,9 +682,11 @@ impl<'a> IndexScanNode {
                 continue;
             };
             let (tid, _) = r?;
+            cx.stat(|s, _| s.count_returned(id, 1));
             let Some(row) = self.heap.fetch(cx, tid)? else {
                 continue;
             };
+            cx.stat(|s, _| s.count_fetched(id, 1));
             let mut ok = true;
             for &i in &self.recheck {
                 if !self.keys.as_ref().unwrap().quals[i]
@@ -692,11 +709,11 @@ impl<'a> IndexScanNode {
 
 /// A bitmap tree (BitmapIndexScan / BitmapAnd / BitmapOr), compiled.
 enum BitmapTree {
-    Index(usize, IndexKeys),
-    Gin(usize, crate::ginutil::GinKeys),
-    Gist(usize, crate::gistutil::GistKeys),
-    Hash(usize, crate::hashutil::HashKeys),
-    Brin(usize, crate::brinutil::BrinKeys),
+    Index(usize, Oid, IndexKeys),
+    Gin(usize, Oid, crate::ginutil::GinKeys),
+    Gist(usize, Oid, crate::gistutil::GistKeys),
+    Hash(usize, Oid, crate::hashutil::HashKeys),
+    Brin(usize, Oid, crate::brinutil::BrinKeys),
     And(usize, Vec<BitmapTree>),
     Or(usize, Vec<BitmapTree>),
 }
@@ -715,6 +732,7 @@ impl BitmapTree {
                     cx.instr
                         .as_ref()
                         .map_or(super::instr::key(p), |i| i.resolve(p)),
+                index.indexid,
                     crate::ginutil::GinKeys::new(cx, index)?,
                 )
             }
@@ -729,6 +747,7 @@ impl BitmapTree {
                     cx.instr
                         .as_ref()
                         .map_or(super::instr::key(p), |i| i.resolve(p)),
+                index.indexid,
                     crate::gistutil::GistKeys::new(cx, index)?,
                 )
             }
@@ -743,6 +762,7 @@ impl BitmapTree {
                     cx.instr
                         .as_ref()
                         .map_or(super::instr::key(p), |i| i.resolve(p)),
+                index.indexid,
                     crate::hashutil::HashKeys::new(cx, index)?,
                 )
             }
@@ -757,6 +777,7 @@ impl BitmapTree {
                     cx.instr
                         .as_ref()
                         .map_or(super::instr::key(p), |i| i.resolve(p)),
+                index.indexid,
                     crate::brinutil::BrinKeys::new(cx, index)?,
                 )
             }
@@ -764,6 +785,7 @@ impl BitmapTree {
                 cx.instr
                     .as_ref()
                     .map_or(super::instr::key(p), |i| i.resolve(p)),
+                index.indexid,
                 IndexKeys::new(cx, index, heap)?,
             ),
             Plan::BitmapAnd { children, .. } => BitmapTree::And(
@@ -796,27 +818,32 @@ impl BitmapTree {
     /// `MultiExecProcNode`: the TID set (`tbm_intersect` / `tbm_union`).
     fn exec(&self, cx: &ExecCx) -> Result<BTreeSet<Tid>> {
         let (key, searches, set) = match self {
-            BitmapTree::Index(k, i) => {
+            BitmapTree::Index(k, id, i) => {
                 let mut s = BTreeSet::new();
                 let n = i.tids(cx, &mut s)?;
+                count_bitmap(cx, *id, n, s.len());
                 (*k, n, s)
             }
-            BitmapTree::Gin(k, g) => {
+            BitmapTree::Gin(k, id, g) => {
                 let mut s = BTreeSet::new();
                 let n = g.tids(cx, &mut s)?;
+                count_bitmap(cx, *id, 1, s.len());
                 (*k, n, s)
             }
-            BitmapTree::Gist(k, g) => {
+            BitmapTree::Gist(k, id, g) => {
                 let mut s = BTreeSet::new();
                 let n = g.tids(cx, &mut s)?;
+                count_bitmap(cx, *id, 1, s.len());
                 (*k, n, s)
             }
-            BitmapTree::Hash(k, h) => {
+            BitmapTree::Hash(k, id, h) => {
                 let (t, n) = h.tids(cx)?;
+                count_bitmap(cx, *id, n, t.len());
                 (*k, n, t.into_iter().collect())
             }
-            BitmapTree::Brin(k, b) => {
+            BitmapTree::Brin(k, id, b) => {
                 let pages = b.pages(cx)?;
+                count_bitmap(cx, *id, 1, pages.len() * 10);
                 // bringetbitmap's return: 10 per page
                 if let Some(i) = &cx.instr {
                     i.with(*k, |i| {
@@ -862,6 +889,15 @@ impl BitmapTree {
         }
         Ok(set)
     }
+}
+
+/// An index's part in a bitmap scan: `pgstat_count_index_scan` per
+/// search, `pgstat_count_index_tuples` of the TIDs it returned.
+fn count_bitmap(cx: &ExecCx, index: Oid, searches: usize, ntids: usize) {
+    cx.stat(|s, _| {
+        s.count_scan(index, searches as i64);
+        s.count_returned(index, ntids as i64);
+    });
 }
 
 /// `tbm_intersect`: a lossy page keeps the other side's TIDs on it.
@@ -964,6 +1000,8 @@ impl BitmapHeapNode {
             let Some(row) = self.heap.fetch(cx, tid)? else {
                 continue;
             };
+            let rel = self.heap.relid;
+            cx.stat(|s, _| s.count_fetched(rel, 1));
             // ponytail: always rechecked, as if every page were lossy
             if super::expr::qual_n(&self.recheck, &row, cx, 2)? && qual(&self.filter, &row, cx)? {
                 return Ok(Some(row));
