@@ -7348,3 +7348,16 @@ fn subquery_stats() {
 fn poly_ranges() {
     difftest_file("poly_ranges.sql", include_str!("sql/poly_ranges.sql"), 30);
 }
+
+/// `sql/group_presorted.sql` (P1-158: grouping and DISTINCT over presorted
+/// index scans, sorted subqueries and merge joins; GROUP BY keys reordered
+/// to the input's order; keys an equivalence class makes redundant);
+/// results and plans, both protocols.
+#[test]
+fn group_presorted() {
+    difftest_file(
+        "group_presorted.sql",
+        include_str!("sql/group_presorted.sql"),
+        40,
+    );
+}
