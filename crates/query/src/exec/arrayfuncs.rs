@@ -13,6 +13,102 @@ use types::Datum;
 use types::array::{self as arr, Array, Bound, Elem};
 use types::typoid::{INT4, TEXT};
 
+/// `array_eq`, `array_cmp` and their operators for element types the
+/// `types` crate doesn't know (any type with a btree opclass: records,
+/// enums, ranges, ...); `None` for other functions. Built-in element types
+/// keep `types::array`'s comparison.
+pub fn cmp_native(prosrc: &str) -> Option<Native> {
+    use std::cmp::Ordering;
+    // Which comparison: `Some(all)` is array_contain_compare.
+    fn run(
+        cx: &FnCx,
+        a: &[Option<Datum>],
+        eq: bool,
+        f: fn(Ordering) -> Datum,
+        contain: Option<(bool, bool)>,
+    ) -> Result<Option<Datum>> {
+        let (x, y) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
+        let t = arr::elemtype(x.as_bytes());
+        if arr::elem_ops(t).is_some() {
+            if let Some((swap, all)) = contain {
+                let (p, q) = if swap { (y, x) } else { (x, y) };
+                return Ok(Some(Datum::from_bool(arr::array_contain_compare(
+                    p, q, all,
+                )?)));
+            }
+            return Ok(Some(if eq {
+                Datum::from_bool(arr::array_eq(x, y)?)
+            } else {
+                f(arr::array_cmp(x, y)?)
+            }));
+        }
+        if t != arr::elemtype(y.as_bytes()) {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "cannot compare arrays of different element types"
+            ));
+        }
+        let cat = cx.io.cat;
+        let s = cat.type_cmp(t).map_err(|_| {
+            let name = crate::analyze::format_type_be(cat, cx.io.sp, t);
+            if eq {
+                error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not identify an equality operator for type %s", name
+                )
+            } else {
+                error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not identify an ordering operator for type %s", name
+                )
+            }
+        })?;
+        let e = cat.elem_of(t)?;
+        let (p, q) = (
+            Array::decode(x.as_bytes(), &e)?,
+            Array::decode(y.as_bytes(), &e)?,
+        );
+        let cmp = |u: &Datum, v: &Datum| s.compare(u, v);
+        if let Some((swap, all)) = contain {
+            let (p, q) = if swap { (&q, &p) } else { (&p, &q) };
+            return Ok(Some(Datum::from_bool(arr::contain_items(p, q, all, &cmp)?)));
+        }
+        Ok(Some(if eq {
+            Datum::from_bool(arr::eq_items(&p, &q, &cmp)?)
+        } else {
+            f(arr::cmp_items(&p, &q, &cmp)?)
+        }))
+    }
+    use Native::*;
+    Some(match prosrc {
+        "array_eq" => Scalar(|cx, a| run(cx, a, true, |_| unreachable!(), None)),
+        "arrayoverlap" => {
+            Scalar(|cx, a| run(cx, a, true, |_| unreachable!(), Some((false, false))))
+        }
+        "arraycontains" => Scalar(|cx, a| run(cx, a, true, |_| unreachable!(), Some((true, true)))),
+        "arraycontained" => {
+            Scalar(|cx, a| run(cx, a, true, |_| unreachable!(), Some((false, true))))
+        }
+        "array_ne" => Scalar(|cx, a| {
+            Ok(run(cx, a, true, |_| unreachable!(), None)?.map(|d| Datum::from_bool(!d.as_bool())))
+        }),
+        "array_lt" => Scalar(|cx, a| run(cx, a, false, |o| Datum::from_bool(o.is_lt()), None)),
+        "array_le" => Scalar(|cx, a| run(cx, a, false, |o| Datum::from_bool(o.is_le()), None)),
+        "array_gt" => Scalar(|cx, a| run(cx, a, false, |o| Datum::from_bool(o.is_gt()), None)),
+        "array_ge" => Scalar(|cx, a| run(cx, a, false, |o| Datum::from_bool(o.is_ge()), None)),
+        "btarraycmp" => Scalar(|cx, a| run(cx, a, false, |o| Datum::from_i32(o as i32), None)),
+        // extended hashing of any element type with a hash opclass
+        "hash_array_extended" | "hashenumextended" => Scalar(|cx, a| {
+            let t = cx.argtypes[0];
+            let h = cx.io.cat.type_hash_extended(t)?;
+            Ok(Some(
+                h.call(&[a[0].clone().unwrap(), a[1].clone().unwrap()])?,
+            ))
+        }),
+        _ => return None,
+    })
+}
+
 /// The implementation of `prosrc`, if it's an array function here.
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
@@ -40,19 +136,25 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "array_positions" => Scalar(|cx, a| {
             let Some(d) = &a[0] else { return Ok(None) };
             let (x, _) = decode(cx, d)?;
-            let p = arr::array_positions(&x, &a[1])?;
+            let p = arr::array_positions(&x, &a[1], &lazy_cmp(cx, x.elemtype))?;
             let items = p.into_iter().map(|p| Some(Datum::from_i32(p))).collect();
             out(Array::from_items(INT4, items), &elem_info(cx.io.cat, INT4)?)
         }),
         "array_remove" => Scalar(|cx, a| {
             let Some(d) = &a[0] else { return Ok(None) };
             let (x, e) = decode(cx, d)?;
-            out(arr::array_replace(x, &a[1], None)?, &e)
+            out(
+                arr::array_replace(x.clone(), &a[1], None, &lazy_cmp(cx, x.elemtype))?,
+                &e,
+            )
         }),
         "array_replace" => Scalar(|cx, a| {
             let Some(d) = &a[0] else { return Ok(None) };
             let (x, e) = decode(cx, d)?;
-            out(arr::array_replace(x, &a[1], Some(&a[2]))?, &e)
+            out(
+                arr::array_replace(x.clone(), &a[1], Some(&a[2]), &lazy_cmp(cx, x.elemtype))?,
+                &e,
+            )
         }),
         "array_to_text" | "array_to_text_null" => Scalar(array_to_text),
         "text_to_array" | "text_to_array_null" => Scalar(|cx, a| {
@@ -206,7 +308,7 @@ fn array_position(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (x, _) = decode(cx, d)?;
     if x.ndim() > 1 {
         // array_position_common checks this first.
-        arr::array_position(&x, &a[1], None)?;
+        arr::array_position(&x, &a[1], None, &lazy_cmp(cx, x.elemtype))?;
     }
     if x.ndim() == 0 || (a[1].is_none() && !x.items.iter().any(Option::is_none)) {
         return Ok(None);
@@ -221,32 +323,23 @@ fn array_position(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         }
         Some(Some(s)) => Some(s.as_i32()),
     };
-    check_eq(cx, x.elemtype)?;
-    Ok(arr::array_position(&x, &a[1], start)?.map(Datum::from_i32))
+    let cmp = lazy_cmp(cx, x.elemtype);
+    Ok(arr::array_position(&x, &a[1], start, &cmp)?.map(Datum::from_i32))
 }
 
-/// The error stock raises for an element type without a btree opclass;
-/// `types::array` covers the built-in ones that have one.
-fn check_eq(cx: &FnCx, t: Oid) -> Result<()> {
-    if arr::elem_ops(t).is_some() {
-        return Ok(());
+/// The comparison of array elements of type `t`: its btree opclass's
+/// (`TYPECACHE_CMP_PROC`); using it fails like a failed typcache lookup when
+/// the type has none.
+fn lazy_cmp<'a>(cx: &'a FnCx, t: Oid) -> impl Fn(&Datum, &Datum) -> Result<i32> + 'a {
+    let found = cx.io.cat.type_cmp(t);
+    move |x, y| match &found {
+        Ok(s) => s.compare(x, y),
+        Err(_) => Err(error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "could not identify an equality operator for type %s",
+            crate::analyze::format_type_be(cx.io.cat, cx.io.sp, t)
+        )),
     }
-    let has = cx
-        .io
-        .cat
-        .default_opclass(t, crate::analyze::BTREE_AM_OID)?
-        .is_some();
-    let name = crate::analyze::format_type_be(cx.io.cat, cx.io.sp, t);
-    if has {
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "comparison of arrays of type %s is not supported yet", name
-        ));
-    }
-    Err(error!(
-        sqlstate::UNDEFINED_FUNCTION,
-        "could not identify an equality operator for type %s", name
-    ))
 }
 
 /// `array_to_string(a, sep [, null_str])`: NULL if `a` or `sep` is.
@@ -283,29 +376,17 @@ fn array_sort(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let (x, e) = decode(cx, a[0].as_ref().unwrap())?;
     let desc = a.get(1).is_some_and(|d| d.as_ref().unwrap().as_bool());
     let nulls_first = a.get(2).map_or(desc, |d| d.as_ref().unwrap().as_bool());
-    if x.items.len() > 1 {
-        let t = x.elemtype;
-        if arr::elem_ops(t).is_none() {
-            let name = crate::analyze::format_type_be(cx.io.cat, cx.io.sp, t);
-            let has = cx
-                .io
-                .cat
-                .default_opclass(t, crate::analyze::BTREE_AM_OID)?
-                .is_some();
-            return Err(if has {
-                error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "sorting arrays of type %s is not supported yet", name
-                )
-            } else {
-                error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "could not identify a comparison function for type %s", name
-                )
-            });
-        }
-    }
-    out(arr::array_sort(&x, desc, nulls_first, &e)?, &e)
+    let t = x.elemtype;
+    let found = cx.io.cat.type_cmp(t);
+    let cmp = |a: &Datum, b: &Datum| match &found {
+        Ok(s) => s.compare(a, b),
+        Err(_) => Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "could not identify a comparison function for type %s",
+            crate::analyze::format_type_be(cx.io.cat, cx.io.sp, t)
+        )),
+    };
+    out(arr::array_sort(&x, desc, nulls_first, &e, &cmp)?, &e)
 }
 
 /// `array_shuffle_n`: `n` random sub-arrays of the first dimension (all

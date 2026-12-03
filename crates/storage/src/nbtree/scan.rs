@@ -28,7 +28,7 @@ pub struct ScanKey {
     pub attno: usize,
     pub strategy: u16,
     pub arg: Option<Datum>,
-    pub cmp: Builtin,
+    pub cmp: types::Support,
 }
 
 #[derive(Clone, Debug)]
@@ -192,7 +192,7 @@ impl<'a> BtScan<'a> {
         // can't position the scan; start from the end instead.
         if start
             .iter()
-            .any(|k| !std::ptr::fn_addr_eq(k.k.cmp, self.ix.keys[k.k.attno - 1].cmp))
+            .any(|k| !k.k.cmp.same(&self.ix.keys[k.k.attno - 1].cmp))
         {
             return self.endpoint(meta);
         }
@@ -281,8 +281,8 @@ impl<'a> BtScan<'a> {
                 (Some(arg), Some(v)) => {
                     let c = call_cmp(
                         &KeyCol {
-                            cmp: k.k.cmp,
-                            ..*col
+                            cmp: k.k.cmp.clone(),
+                            ..col.clone()
                         },
                         v,
                         arg,

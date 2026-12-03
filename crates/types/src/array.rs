@@ -923,13 +923,18 @@ fn elem_cmp(ops: &ElemOps, x: &Datum, y: &Datum) -> Result<i32> {
 /// `array_eq`: same shape and pairwise equal (two NULLs are equal).
 pub fn array_eq(a: &Datum, b: &Datum) -> Result<bool> {
     let (x, y, ops) = pair(a, b)?;
+    eq_items(&x, &y, &|p, q| elem_cmp(&ops, p, q))
+}
+
+/// `array_eq` of two decoded arrays with the element comparison `cmp`.
+pub fn eq_items(x: &Array, y: &Array, cmp: ElemCmp) -> Result<bool> {
     if x.dims != y.dims || x.lbounds != y.lbounds {
         return Ok(false);
     }
     for (p, q) in x.items.iter().zip(&y.items) {
         match (p, q) {
             (None, None) => {}
-            (Some(p), Some(q)) if elem_cmp(&ops, p, q)? == 0 => {}
+            (Some(p), Some(q)) if cmp(p, q)? == 0 => {}
             _ => return Ok(false),
         }
     }
@@ -940,12 +945,27 @@ pub fn array_eq(a: &Datum, b: &Datum) -> Result<bool> {
 /// item count, dimensionality, dims and lower bounds.
 pub fn array_cmp(a: &Datum, b: &Datum) -> Result<Ordering> {
     let (x, y, ops) = pair(a, b)?;
+    cmp_items(&x, &y, &|p, q| elem_cmp(&ops, p, q))
+}
+
+/// An element comparison (a btree support function for the element type).
+pub type ElemCmp<'a> = &'a dyn Fn(&Datum, &Datum) -> Result<i32>;
+
+/// The built-in comparison of element type `typ`, failing when used for a
+/// type [`elem_ops`] doesn't know.
+pub fn builtin_elem_cmp(typ: Oid) -> impl Fn(&Datum, &Datum) -> Result<i32> {
+    let ops = elem_ops(typ);
+    move |x, y| elem_cmp(ops.as_ref().ok_or_else(|| no_ops("comparison", typ))?, x, y)
+}
+
+/// `array_cmp` of two decoded arrays with the element comparison `cmp`.
+pub fn cmp_items(x: &Array, y: &Array, cmp: ElemCmp) -> Result<Ordering> {
     for (p, q) in x.items.iter().zip(&y.items) {
         let c = match (p, q) {
             (None, None) => Ordering::Equal,
             (None, _) => Ordering::Greater,
             (_, None) => Ordering::Less,
-            (Some(p), Some(q)) => elem_cmp(&ops, p, q)?.cmp(&0),
+            (Some(p), Some(q)) => cmp(p, q)?.cmp(&0),
         };
         if c != Ordering::Equal {
             return Ok(c);
@@ -982,6 +1002,11 @@ pub fn hash_array(a: &Datum) -> Result<u32> {
 /// an element of `b`; NULLs match nothing.
 pub fn array_contain_compare(a: &Datum, b: &Datum, all: bool) -> Result<bool> {
     let (x, y, ops) = pair(a, b)?;
+    contain_items(&x, &y, all, &|p, q| elem_cmp(&ops, p, q))
+}
+
+/// [`array_contain_compare`] of decoded arrays with the element comparison `cmp`.
+pub fn contain_items(x: &Array, y: &Array, all: bool, cmp: ElemCmp) -> Result<bool> {
     for p in &x.items {
         let Some(p) = p else {
             if all {
@@ -991,7 +1016,7 @@ pub fn array_contain_compare(a: &Datum, b: &Datum, all: bool) -> Result<bool> {
         };
         let mut found = false;
         for q in y.items.iter().flatten() {
-            if elem_cmp(&ops, p, q)? == 0 {
+            if cmp(p, q)? == 0 {
                 found = true;
                 break;
             }
@@ -1583,29 +1608,30 @@ fn search_1d(a: &Array) -> Result<()> {
 }
 
 /// `IS NOT DISTINCT FROM` with the element's comparison.
-fn same(ops: Option<&ElemOps>, x: &Option<Datum>, y: &Option<Datum>, typ: Oid) -> Result<bool> {
+fn same(cmp: ElemCmp, x: &Option<Datum>, y: &Option<Datum>) -> Result<bool> {
     Ok(match (x, y) {
         (None, None) => true,
-        (Some(x), Some(y)) => {
-            let ops = ops.ok_or_else(|| no_ops("comparison", typ))?;
-            elem_cmp(ops, x, y)? == 0
-        }
+        (Some(x), Some(y)) => cmp(x, y)? == 0,
         _ => false,
     })
 }
 
 /// `array_position(a, v [, start])`: the subscript of the first element
 /// not distinct from `v`, from `start` on.
-pub fn array_position(a: &Array, v: &Option<Datum>, start: Option<i32>) -> Result<Option<i32>> {
+pub fn array_position(
+    a: &Array,
+    v: &Option<Datum>,
+    start: Option<i32>,
+    cmp: ElemCmp,
+) -> Result<Option<i32>> {
     search_1d(a)?;
     if a.ndim() == 0 {
         return Ok(None);
     }
-    let ops = elem_ops(a.elemtype);
     let lb = a.lbounds[0];
     let from = start.map_or(0, |s| (s as i64 - lb as i64).max(0) as usize);
     for (i, it) in a.items.iter().enumerate().skip(from) {
-        if same(ops.as_ref(), it, v, a.elemtype)? {
+        if same(cmp, it, v)? {
             return Ok(Some(lb + i as i32));
         }
     }
@@ -1613,13 +1639,12 @@ pub fn array_position(a: &Array, v: &Option<Datum>, start: Option<i32>) -> Resul
 }
 
 /// `array_positions`: every such subscript.
-pub fn array_positions(a: &Array, v: &Option<Datum>) -> Result<Vec<i32>> {
+pub fn array_positions(a: &Array, v: &Option<Datum>, cmp: ElemCmp) -> Result<Vec<i32>> {
     search_1d(a)?;
-    let ops = elem_ops(a.elemtype);
     let lb = a.lbounds.first().copied().unwrap_or(1);
     let mut out = Vec::new();
     for (i, it) in a.items.iter().enumerate() {
-        if same(ops.as_ref(), it, v, a.elemtype)? {
+        if same(cmp, it, v)? {
             out.push(lb + i as i32);
         }
     }
@@ -1632,6 +1657,7 @@ pub fn array_replace(
     mut a: Array,
     search: &Option<Datum>,
     replace: Option<&Option<Datum>>,
+    cmp: ElemCmp,
 ) -> Result<Array> {
     if a.ndim() == 0 {
         return Ok(a);
@@ -1642,10 +1668,9 @@ pub fn array_replace(
             "removing elements from multidimensional arrays is not supported"
         ));
     }
-    let ops = elem_ops(a.elemtype);
     let mut out = Vec::with_capacity(a.items.len());
     for it in std::mem::take(&mut a.items) {
-        if same(ops.as_ref(), &it, search, a.elemtype)? {
+        if same(cmp, &it, search)? {
             if let Some(r) = replace {
                 out.push(r.clone());
             }
@@ -1692,12 +1717,17 @@ pub fn array_reverse(a: &Array) -> Array {
 
 /// `array_sort(a [, descending [, nulls_first]])`: the first dimension's
 /// sub-arrays sorted (by `btarraycmp` for more dimensions).
-pub fn array_sort(a: &Array, descending: bool, nulls_first: bool, e: &Elem) -> Result<Array> {
+pub fn array_sort(
+    a: &Array,
+    descending: bool,
+    nulls_first: bool,
+    e: &Elem,
+    cmp: ElemCmp,
+) -> Result<Array> {
     if a.items.len() < 2 {
         return Ok(a.clone());
     }
     let per = a.items.len() / a.dims[0] as usize;
-    let ops = elem_ops(a.elemtype).ok_or_else(|| no_ops("sorting", a.elemtype))?;
     let sub = |c: &[Option<Datum>]| -> Option<Datum> {
         if a.ndim() == 1 {
             return c[0].clone();
@@ -1734,9 +1764,10 @@ pub fn array_sort(a: &Array, descending: bool, nulls_first: bool, e: &Elem) -> R
         }
         (Some(x), Some(y)) => {
             let r = if multi {
-                array_cmp(x, y)
+                Array::decode(x.as_bytes(), e)
+                    .and_then(|x| cmp_items(&x, &Array::decode(y.as_bytes(), e)?, cmp))
             } else {
-                elem_cmp(&ops, x, y).map(|c| c.cmp(&0))
+                cmp(x, y).map(|c| c.cmp(&0))
             };
             let c = r.unwrap_or_else(|e| {
                 err.get_or_insert(e);

@@ -16,27 +16,15 @@
 //! composite columns) after the column data; stock's readers ignore it.
 
 use super::typeio::{self, IoCx};
+pub use catalog::record::{
+    COMPOSITE, NAMES, Record, attr_of_type, builtin_attr, corrupt, deform, deform_builtin,
+    deform_with, named_desc, type_of,
+};
 use catalog::{CatalogSnapshot, pseudo::RECORD};
-use errors::{PgError, Result, error, sqlstate};
+use errors::{Result, error, sqlstate};
 use storage::Oid;
-use storage::heap::{Attr, HEADER_LEN, HeapTuple, form_tuple};
+use storage::heap::{Attr, form_tuple};
 use types::Datum;
-
-/// Set in the trailer's column type for a composite (or `record`) column.
-const COMPOSITE: u32 = 0x8000_0000;
-/// Set in the first column's trailer entry of an anonymous `record` that
-/// carries its column names (stock keeps them in the typmod registry):
-/// `\0name1\0name2...` sits between the column data and the trailer.
-const NAMES: u32 = 0x4000_0000;
-
-/// A deformed composite datum.
-pub struct Record {
-    pub typid: Oid,
-    /// One entry per column, dropped ones included (`typid` 0).
-    pub desc: Vec<Attr>,
-    pub comp: Vec<bool>,
-    pub vals: Vec<Option<Datum>>,
-}
 
 fn is_composite(cat: &CatalogSnapshot, t: Oid) -> bool {
     t == RECORD || cat.typ(t).is_some_and(|t| t.typtype == b'c')
@@ -73,79 +61,6 @@ pub fn trailer_named(cat: &CatalogSnapshot, desc: &[Attr], names: &[String]) -> 
     v
 }
 
-/// The storage properties of a built-in column type (no catalog).
-fn builtin_attr(typid: u32) -> Result<Attr> {
-    let typid = typid & !NAMES;
-    let mk = |len, byval, align| Attr {
-        name: String::new(),
-        typid: typid & !(COMPOSITE | NAMES),
-        len,
-        byval,
-        align,
-        storage: b'x',
-    };
-    if typid == 0 {
-        // dropped: always NULL
-        Ok(mk(-1, false, b'i'))
-    } else if typid == 705 {
-        Ok(mk(-2, false, b'c'))
-    } else if typid & COMPOSITE != 0 {
-        Ok(mk(-1, false, b'd'))
-    } else if let Some(o) = types::array::elem_ops(typid) {
-        Ok(mk(o.elem.len, o.elem.byval, o.elem.align))
-    } else {
-        Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "comparing record columns of type %u is not supported yet", typid
-        ))
-    }
-}
-
-/// The storage properties of a column of type `typid`.
-pub fn attr_of_type(cat: &CatalogSnapshot, typid: Oid) -> Attr {
-    match cat.typ(typid) {
-        Some(t) => Attr {
-            name: String::new(),
-            typid,
-            len: t.typlen,
-            byval: t.typbyval,
-            align: t.typalign,
-            storage: t.typstorage,
-        },
-        None => Attr {
-            name: String::new(),
-            typid,
-            len: -1,
-            byval: false,
-            align: b'i',
-            storage: b'x',
-        },
-    }
-}
-
-/// The columns of composite type `typid`, dropped ones as `typid` 0.
-pub fn named_desc(cat: &CatalogSnapshot, typid: Oid) -> Result<Vec<Attr>> {
-    let relid = cat.typ(typid).map_or(0, |t| t.typrelid);
-    if relid == 0 {
-        return Err(error!(
-            sqlstate::WRONG_OBJECT_TYPE,
-            "type %s is not composite",
-            cat.typ(typid).map_or("???", |t| t.typname.as_str())
-        ));
-    }
-    Ok(cat
-        .columns(relid)
-        .iter()
-        .map(|a| {
-            let mut at = a.attr();
-            if a.attisdropped {
-                at.typid = 0;
-            }
-            at
-        })
-        .collect())
-}
-
 fn typmods(cat: &CatalogSnapshot, typid: Oid) -> Vec<i32> {
     let relid = cat.typ(typid).map_or(0, |t| t.typrelid);
     cat.columns(relid).iter().map(|a| a.atttypmod).collect()
@@ -160,80 +75,6 @@ pub fn form(typid: Oid, desc: &[Attr], trailer: &[u8], vals: &[Option<Datum>]) -
     t[8..12].copy_from_slice(&typid.to_le_bytes());
     t.extend_from_slice(trailer);
     Ok(Datum::from_bytes(&t[4..]))
-}
-
-fn corrupt() -> PgError {
-    error!(sqlstate::DATA_CORRUPTED, "invalid record value")
-}
-
-/// The type OID in a composite datum's header.
-pub fn type_of(d: &Datum) -> Option<Oid> {
-    let b = d.as_bytes();
-    (b.len() >= HEADER_LEN - 4).then(|| u32::from_le_bytes([b[4], b[5], b[6], b[7]]))
-}
-
-/// `heap_deform_tuple` of a composite datum; `desc_of` makes the column
-/// descriptors from the type and the trailer's column types.
-type DescOf<'a> = &'a dyn Fn(Oid, &[u32]) -> Result<Vec<Attr>>;
-
-fn deform_with(d: &Datum, desc_of: DescOf) -> Result<Record> {
-    let b = d.as_bytes();
-    let typid = type_of(d).ok_or_else(corrupt)?;
-    let mut tup = vec![0u8; 4];
-    tup.extend_from_slice(b);
-    let natts = (u16::from_le_bytes([tup[18], tup[19]]) & storage::heap::HEAP_NATTS_MASK) as usize;
-    let tail = b.len().checked_sub(natts * 4).ok_or_else(corrupt)?;
-    let ids: Vec<u32> = b[tail..]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let mut desc = desc_of(typid, &ids)?;
-    if typid == RECORD && ids.first().is_some_and(|i| i & NAMES != 0) {
-        let (mut end, mut names) = (tail, Vec::new());
-        for _ in 0..natts {
-            let start = b[..end].iter().rposition(|&c| c == 0).ok_or_else(corrupt)?;
-            names.push(String::from_utf8_lossy(&b[start + 1..end]).into_owned());
-            end = start;
-        }
-        for (a, n) in desc.iter_mut().zip(names.into_iter().rev()) {
-            a.name = n;
-        }
-    }
-    let t = HeapTuple::parse(tup, (0, 0), 0)?;
-    let vals = t.deform_with(&desc, &mut |_| {
-        Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "out-of-line TOAST values are not supported here"
-        ))
-    })?;
-    let comp = ids.iter().map(|i| i & COMPOSITE != 0).collect();
-    Ok(Record {
-        typid,
-        desc,
-        comp,
-        vals,
-    })
-}
-
-/// `lookup_rowtype_tupdesc` + `heap_deform_tuple`.
-pub fn deform(cat: &CatalogSnapshot, d: &Datum) -> Result<Record> {
-    deform_with(d, &|typid, ids| {
-        if typid == RECORD {
-            Ok(ids
-                .iter()
-                .map(|&t| attr_of_type(cat, t & !(COMPOSITE | NAMES)))
-                .collect())
-        } else {
-            named_desc(cat, typid)
-        }
-    })
-}
-
-/// [`deform`] without a catalog, for built-in column types.
-fn deform_builtin(d: &Datum) -> Result<Record> {
-    deform_with(d, &|_, ids| ids.iter().map(|&t| builtin_attr(t)).collect())
 }
 
 /// execSRF.c `tupledesc_match`: the columns `got` of a row a FROM function
@@ -487,6 +328,102 @@ pub fn compare(a: &Datum, b: &Datum, eq: bool) -> Result<i32> {
         ));
     }
     Ok(result)
+}
+
+/// `record_cmp` and friends over the catalog: each column compared with its
+/// type's btree comparison (any type with a btree opclass), the shared path
+/// of `CatalogSnapshot::type_cmp`.
+pub fn compare_cat(
+    cat: &CatalogSnapshot,
+    a: &Datum,
+    b: &Datum,
+    mode: catalog::typecmp::RecordMode,
+) -> Result<i32> {
+    let (r1, r2) = (deform(cat, a)?, deform(cat, b)?);
+    catalog::typecmp::record_compare(&r1, &r2, mode, &|t| cat.type_cmp(t))
+}
+
+/// `record_eq`, `record_lt`, `btrecordcmp`, `record_image_*` and the like,
+/// comparing columns of any type; `None` for other functions.
+pub fn cmp_native(prosrc: &str) -> Option<super::funcs::Native> {
+    use super::funcs::Native::Scalar;
+    use catalog::typecmp::RecordMode::{Cmp, Eq, Image};
+    macro_rules! op {
+        ($mode:expr, |$c:ident| $e:expr) => {
+            Scalar(|cx, a| {
+                let $c = compare_cat(
+                    cx.io.cat,
+                    a[0].as_ref().unwrap(),
+                    a[1].as_ref().unwrap(),
+                    $mode,
+                )?;
+                Ok(Some($e))
+            })
+        };
+    }
+    Some(match prosrc {
+        "record_eq" => op!(Eq, |c| Datum::from_bool(c == 0)),
+        "record_ne" => op!(Eq, |c| Datum::from_bool(c != 0)),
+        "record_lt" => op!(Cmp, |c| Datum::from_bool(c < 0)),
+        "record_le" => op!(Cmp, |c| Datum::from_bool(c <= 0)),
+        "record_gt" => op!(Cmp, |c| Datum::from_bool(c > 0)),
+        "record_ge" => op!(Cmp, |c| Datum::from_bool(c >= 0)),
+        "btrecordcmp" => op!(Cmp, |c| Datum::from_i32(c)),
+        // image comparison has no separate equality: by-value words/bytes
+        "record_image_eq" => op!(Image, |c| Datum::from_bool(c == 0)),
+        "record_image_ne" => op!(Image, |c| Datum::from_bool(c != 0)),
+        "record_image_lt" => op!(Image, |c| Datum::from_bool(c < 0)),
+        "record_image_le" => op!(Image, |c| Datum::from_bool(c <= 0)),
+        "record_image_gt" => op!(Image, |c| Datum::from_bool(c > 0)),
+        "record_image_ge" => op!(Image, |c| Datum::from_bool(c >= 0)),
+        "btrecordimagecmp" => op!(Image, |c| Datum::from_i32(c)),
+        // matches src/backend/utils/adt/rowtypes.c hash_record
+        "hash_record" => Scalar(|cx, a| {
+            let cat = cx.io.cat;
+            let r = deform(cat, a[0].as_ref().unwrap())?;
+            let mut result: u32 = 1;
+            for (at, v) in r.desc.iter().zip(&r.vals).filter(|(at, _)| at.typid != 0) {
+                let eh = match v {
+                    None => 0,
+                    // a composite column hashes like a record
+                    Some(v)
+                        if cat.typ(at.typid).is_some_and(|t| t.typtype == b'c')
+                            || at.typid == RECORD =>
+                    {
+                        hash_record(v)?
+                    }
+                    Some(v) => match cat.type_hash(at.typid) {
+                        Some(h) => h.call(std::slice::from_ref(v))?.as_i32() as u32,
+                        None => {
+                            return Err(error!(
+                                sqlstate::UNDEFINED_FUNCTION,
+                                "could not identify a hash function for type %s",
+                                crate::analyze::format_type_be(cat, cx.io.sp, at.typid)
+                            ));
+                        }
+                    },
+                };
+                result = (result << 5).wrapping_sub(result).wrapping_add(eh);
+            }
+            Ok(Some(Datum::from_i32(result as i32)))
+        }),
+        // matches src/backend/utils/adt/rowtypes.c hash_record_extended
+        "hash_record_extended" => Scalar(|cx, a| {
+            let cat = cx.io.cat;
+            let (r, seed) = (deform(cat, a[0].as_ref().unwrap())?, a[1].as_ref().unwrap());
+            let mut result: u64 = 0;
+            for (at, v) in r.desc.iter().zip(&r.vals).filter(|(at, _)| at.typid != 0) {
+                let h = cat.type_hash_extended(at.typid)?;
+                let eh = match v {
+                    None => 0,
+                    Some(v) => h.call(&[v.clone(), seed.clone()])?.as_i64() as u64,
+                };
+                result = (result << 5).wrapping_sub(result).wrapping_add(eh);
+            }
+            Ok(Some(Datum::from_i64(result as i64)))
+        }),
+        _ => return None,
+    })
 }
 
 /// `format_type_be` for the built-in types the comparison errors name.

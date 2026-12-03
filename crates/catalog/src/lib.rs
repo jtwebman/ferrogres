@@ -49,6 +49,7 @@ mod policy;
 mod proc_ddl;
 mod publication;
 mod rawtuple;
+pub mod record;
 mod roles;
 mod rows;
 mod schema;
@@ -59,6 +60,7 @@ mod tablespace;
 mod trigger;
 mod tsearch;
 mod typecmds;
+pub mod typecmp;
 mod view;
 
 pub use acl::*;

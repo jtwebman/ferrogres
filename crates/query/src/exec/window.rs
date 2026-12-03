@@ -30,7 +30,7 @@ use parser::ast::{
     FRAMEOPTION_START_UNBOUNDED_PRECEDING, NO_NULLTREATMENT, PARSER_IGNORE_NULLS,
 };
 use std::cmp::Ordering;
-use types::{Builtin, Datum};
+use types::{Builtin, Datum, Support};
 
 const EXCLUSION: i32 =
     FRAMEOPTION_EXCLUDE_CURRENT_ROW | FRAMEOPTION_EXCLUDE_GROUP | FRAMEOPTION_EXCLUDE_TIES;
@@ -80,8 +80,8 @@ struct AggCache {
 /// The `WindowAgg` node's run-time state.
 pub struct WindowNode {
     child: Node,
-    part: Vec<(SortKey, Builtin)>,
-    order: Vec<(SortKey, Builtin)>,
+    part: Vec<(SortKey, Support)>,
+    order: Vec<(SortKey, Support)>,
     opts: i32,
     start: Option<ExprState>,
     end: Option<ExprState>,
@@ -97,9 +97,9 @@ pub struct WindowNode {
     done: bool,
 }
 
-fn keys(cat: &catalog::CatalogSnapshot, k: &[SortKey]) -> Result<Vec<(SortKey, Builtin)>> {
+fn keys(cat: &catalog::CatalogSnapshot, k: &[SortKey]) -> Result<Vec<(SortKey, Support)>> {
     k.iter()
-        .map(|k| Ok((k.clone(), function(cat, k.cmp_proc)?.0)))
+        .map(|k| Ok((k.clone(), super::expr::sort_function(cat, k.cmp_proc)?)))
         .collect()
 }
 

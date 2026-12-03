@@ -27,7 +27,7 @@ use crate::nodes::SortKey;
 use errors::Result;
 use std::cmp::Ordering;
 use std::mem::take;
-use types::Builtin;
+use types::Support;
 
 /// `QSORT_THRESHOLD`: below this, quicksort instead of radix sort.
 const QSORT_THRESHOLD: usize = 40;
@@ -283,7 +283,7 @@ impl Abbrev {
 /// The comparator: `comparetup_heap`, reversed while the bounded heap is
 /// built (`reversedirection` negates every key).
 struct Cmp {
-    keys: Vec<(SortKey, Builtin)>,
+    keys: Vec<(SortKey, Support)>,
     /// Leading key's `datum1` is exact (int-like), so compare it directly.
     exact1: bool,
     reversed: bool,
@@ -471,7 +471,7 @@ pub struct Tuplesort {
 }
 
 impl Tuplesort {
-    pub(crate) fn new(keys: &[(SortKey, Builtin)]) -> Tuplesort {
+    pub(crate) fn new(keys: &[(SortKey, Support)]) -> Tuplesort {
         let lead = keys.first().map_or(Lead::Full, |k| lead_of(k.0.cmp_proc));
         Tuplesort {
             cmp: Cmp {
@@ -729,7 +729,7 @@ impl Tuplesort {
 }
 
 /// Sort `rows` on `keys` the way stock's tuplesort does.
-pub(crate) fn sort_rows(rows: Vec<Row>, keys: &[(SortKey, Builtin)]) -> Result<Vec<Row>> {
+pub(crate) fn sort_rows(rows: Vec<Row>, keys: &[(SortKey, Support)]) -> Result<Vec<Row>> {
     let mut s = Tuplesort::new(keys);
     for r in rows {
         s.put(r)?;
@@ -774,7 +774,7 @@ mod tests {
                     reverse,
                     nulls_first,
                 };
-                (k, f)
+                (k, Support::from(f))
             };
             for (reverse, nulls_first) in [(false, false), (true, true), (true, false)] {
                 for keys in [

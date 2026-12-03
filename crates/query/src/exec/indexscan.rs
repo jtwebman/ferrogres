@@ -101,13 +101,13 @@ struct KeyQual {
 enum KeyKind {
     Op {
         strategy: u16,
-        cmp: types::Builtin,
+        cmp: types::Support,
     },
     /// `= ANY`, compared with `cmp`; elements sorted by `elem_cmp`.
     Array {
         strategy: u16,
-        cmp: types::Builtin,
-        elem_cmp: types::Builtin,
+        cmp: types::Support,
+        elem_cmp: types::Support,
         elem: types::array::Elem,
     },
     IsNull,
@@ -151,15 +151,21 @@ impl IndexKeys {
                     .map(|a| (a.amopstrategy as u16, a.amoplefttype, a.amoprighttype))
                     .ok_or_else(|| not_btree(cat, opno, fam))
             };
-            let cmp_of = |l: Oid, r: Oid| {
-                cat.amproc(fam, l, r, 1)
-                    .and_then(|p| cat.builtin(p.amproc))
-                    .ok_or_else(|| {
-                        error!(
-                            sqlstate::INTERNAL_ERROR,
-                            "missing support function %d(%u,%u) in opfamily %u", 1, l, r, fam
-                        )
-                    })
+            let colopc = cat.opclass(ind.indclass[col - 1]);
+            let coltype = bt.atts[col - 1].typid;
+            let cmp_of = |l: Oid, r: Oid| -> Result<types::Support> {
+                let missing = || {
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "missing support function %d(%u,%u) in opfamily %u", 1, l, r, fam
+                    )
+                };
+                let p = cat.amproc(fam, l, r, 1).ok_or_else(missing)?;
+                let own = colopc.and_then(|o| cat.amproc(fam, o.opcintype, o.opcintype, 1));
+                if own.is_some_and(|o| o.amproc == p.amproc) {
+                    return Ok(bt.keys[col - 1].cmp.clone());
+                }
+                cat.cmp_support(p.amproc, coltype)?.ok_or_else(missing)
             };
             let empty = Layout::new();
             let (kind, arg) = match e {
@@ -202,8 +208,8 @@ impl IndexKeys {
     }
 
     /// Whether `cmp` is column `col`'s own comparison (not cross-type).
-    fn own_cmp(&self, col: usize, cmp: types::Builtin) -> bool {
-        std::ptr::fn_addr_eq(cmp, self.bt.keys[col - 1].cmp)
+    fn own_cmp(&self, col: usize, cmp: &types::Support) -> bool {
+        cmp.same(&self.bt.keys[col - 1].cmp)
     }
 
     /// `ExecIndexEvalRuntimeKeys` + array key setup: the key sets to scan
@@ -214,7 +220,7 @@ impl IndexKeys {
         let mut keys: Vec<ScanKey> = Vec::new();
         let mut recheck: Vec<usize> = Vec::new();
         // (column, sorted elements, cmp, strategy, qual) of array keys
-        let mut arrays: Vec<(usize, Vec<Datum>, types::Builtin, u16, usize)> = Vec::new();
+        let mut arrays: Vec<(usize, Vec<Datum>, types::Support, u16, usize)> = Vec::new();
         let has = |keys: &[ScanKey], col: usize, s: u16| {
             keys.iter().any(|k| k.attno == col && k.strategy == s)
         };
@@ -227,7 +233,7 @@ impl IndexKeys {
                     };
                     // ponytail: BtScan can't position on a cross-type key
                     // (and then stops early on it), so those are rechecked.
-                    if has(&keys, q.col, *strategy) || !self.own_cmp(q.col, *cmp) {
+                    if has(&keys, q.col, *strategy) || !self.own_cmp(q.col, cmp) {
                         recheck.push(qi);
                         continue;
                     }
@@ -235,7 +241,7 @@ impl IndexKeys {
                         attno: q.col,
                         strategy: *strategy,
                         arg: Some(v),
-                        cmp: *cmp,
+                        cmp: cmp.clone(),
                     });
                 }
                 KeyKind::IsNull => {
@@ -250,7 +256,7 @@ impl IndexKeys {
                         attno: q.col,
                         strategy: BT_EQUAL,
                         arg: None,
-                        cmp: self.bt.keys[q.col - 1].cmp,
+                        cmp: self.bt.keys[q.col - 1].cmp.clone(),
                     });
                 }
                 KeyKind::Array {
@@ -269,13 +275,13 @@ impl IndexKeys {
                     }
                     if *strategy != BT_EQUAL
                         || arrays.iter().any(|x| x.0 == q.col)
-                        || !self.own_cmp(q.col, *cmp)
+                        || !self.own_cmp(q.col, cmp)
                     {
                         recheck.push(qi);
                         continue;
                     }
                     let mut err = None;
-                    vals.sort_by(|x, y| match elem_cmp(&[x.clone(), y.clone()]) {
+                    vals.sort_by(|x, y| match elem_cmp.call(&[x.clone(), y.clone()]) {
                         Ok(d) => d.as_i32().cmp(&0),
                         Err(e) => {
                             err.get_or_insert(e);
@@ -283,7 +289,9 @@ impl IndexKeys {
                         }
                     });
                     vals.dedup_by(|x, y| {
-                        elem_cmp(&[x.clone(), y.clone()]).is_ok_and(|d| d.as_i32() == 0)
+                        elem_cmp
+                            .call(&[x.clone(), y.clone()])
+                            .is_ok_and(|d| d.as_i32() == 0)
                     });
                     if let Some(e) = err {
                         return Err(e);
@@ -291,7 +299,7 @@ impl IndexKeys {
                     if self.bt.keys[q.col - 1].desc {
                         vals.reverse();
                     }
-                    arrays.push((q.col, vals, *cmp, *strategy, qi));
+                    arrays.push((q.col, vals, cmp.clone(), *strategy, qi));
                 }
                 KeyKind::Other => recheck.push(qi),
             }
@@ -301,7 +309,7 @@ impl IndexKeys {
         let eq_col =
             |c: usize,
              keys: &[ScanKey],
-             arrays: &[(usize, Vec<Datum>, types::Builtin, u16, usize)]| {
+             arrays: &[(usize, Vec<Datum>, types::Support, u16, usize)]| {
                 keys.iter().any(|k| k.attno == c && k.strategy == BT_EQUAL)
                     || arrays.iter().any(|a| a.0 == c)
             };
@@ -332,7 +340,7 @@ impl IndexKeys {
                         attno: *col,
                         strategy: *strategy,
                         arg: Some(v.clone()),
-                        cmp: *cmp,
+                        cmp: cmp.clone(),
                     });
                     next.push(s);
                 }

@@ -1,0 +1,13 @@
+create extension if not exists amcheck;
+select bt_index_check('oc_g', true);
+select bt_index_check('oc_c', true);
+select bt_index_check('oc_ia', true);
+select bt_index_check('oc_ca', true);
+select bt_index_check('oc_ma', true);
+select bt_index_check('oc_u', true);
+select bt_index_parent_check('oc_g', true, true);
+select bt_index_parent_check('oc_c', true, true);
+select bt_index_parent_check('oc_ia', true, true);
+select bt_index_parent_check('oc_ca', true, true);
+select bt_index_parent_check('oc_ma', true, true);
+select bt_index_parent_check('oc_u', true, true);
