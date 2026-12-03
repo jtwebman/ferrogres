@@ -917,6 +917,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-154 Incremental Sort
+- status: doing (agent p1-154)
+- deps: —
+- owns: crates/query (plan: pathkeys/sort planning, new exec node incremental_sort), EXPLAIN output for it
+- do: nodeIncrementalSort.c executor (full-sort and prefix-sort modes, group detection on presorted keys, rescans, bounded sort with LIMIT); planner: create_incremental_sort_path / pathkeys_count_contained_in, used for ORDER BY, window sorts, GROUP BY/DISTINCT, merge join inputs as in upstream; cost_incremental_sort so the choices match stock; `enable_incremental_sort` GUC; EXPLAIN `Incremental Sort` with `Sort Key` / `Presorted Key` (and the ANALYZE group-info lines if cheap). Also from P1-153: keep scan pathkeys for the final ORDER BY beyond the first window (truncate_useless_pathkeys).
+- done when: incremental_sort regress file's EXPLAIN hunks gone (run individually), window hunks needing it gone; stock test 0 diffs; regress count not lower.
+
 ### P1-153 planner for aggregates and windows: MIN/MAX via index, WindowAgg run conditions, window pushdown
 - status: doing (agent p1-153)
 - deps: —
