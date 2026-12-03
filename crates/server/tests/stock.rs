@@ -2548,6 +2548,38 @@ fn hash_index() {
     }
 }
 
+/// `sql/spgist.sql` (P4-4: SP-GiST point, text, box and polygon
+/// opclasses: builds, inserts, index/bitmap/ordered scans, VACUUM,
+/// REINDEX, TRUNCATE, plans with and without costs, errors) through
+/// `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn spgist() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/spgist.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "spgist.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 150, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// P4-3: hash index files are stock's. `sql/hash_oracle.sql` (builds,
 /// splits, overflow pages, VACUUM) on stock and on ferrogres; stock opens
 /// our folder and sees the same index pages (`pageinspect`: all bytes but
@@ -2618,6 +2650,89 @@ fn hash_index_files() {
     stop(&bin, &mut stock);
     start_stock_on(&bin, &stock);
     let (want, got) = (check(&ours), check(&stock));
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// The pages of index `name` in `s`'s folder (after a checkpoint), with
+/// what may differ between two servers blanked: `pd_lsn`, `pd_checksum`,
+/// the free space between `pd_lower` and `pd_upper` (old bytes), and the
+/// xid of SP-GiST redirect and placeholder tuples (the servers' xids
+/// differ).
+fn spgist_pages(s: &Server, name: &str) -> Vec<Vec<u8>> {
+    let q = format!(
+        "select (select oid from pg_database where datname = 'postgres') || '/' || relfilenode \
+         from pg_class where relname = '{name}'"
+    );
+    let out = s.psql(&["-q", "-c", "checkpoint", "-A", "-t", "-c", &q]);
+    let path = s.dir.join("data/base").join(out.trim());
+    let file = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]) as usize;
+    file.chunks(8192)
+        .map(|p| {
+            let mut p = p.to_vec();
+            p[..10].fill(0);
+            let (lower, upper) = (u16_at(&p, 12), u16_at(&p, 14));
+            if lower >= 24 && lower <= upper && upper <= 8192 {
+                for lp in (24..lower).step_by(4) {
+                    let w = u32::from_le_bytes(p[lp..lp + 4].try_into().unwrap());
+                    let (off, len) = ((w & 0x7FFF) as usize, (w >> 17) as usize);
+                    if len == 16 && off + 16 <= 8192 && matches!(p[off] & 3, 1 | 3) {
+                        p[off + 12..off + 16].fill(0);
+                    }
+                }
+                p[lower..upper].fill(0);
+            }
+            p
+        })
+        .collect()
+}
+
+/// P4-4: SP-GiST index files are stock's. `sql/spgist_oracle.sql` (builds
+/// and inserts of all four opclass kinds, NULLs, long values, VACUUM of an
+/// aborted insert) on stock and on ferrogres gives the same index pages
+/// (all bytes but LSN, checksum, free space and dead tuples' xids). Stock
+/// opens our folder and scans as in its own (`sql/spgist_oracle_check.sql`);
+/// then ferrogres opens stock's folder, both add rows to the other's
+/// indexes (`sql/spgist_oracle_more.sql`), and each scans the same.
+#[test]
+fn spgist_index_files() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "spgist_oracle.sql"]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    for name in ["sq_quad", "sq_kd", "sq_t", "sq_b"] {
+        let (want, got) = (spgist_pages(&stock, name), spgist_pages(&ours, name));
+        assert!(want.len() > 30, "{name}: {} pages", want.len());
+        assert_eq!(want.len(), got.len(), "{name}: page count");
+        for (blk, (w, g)) in want.iter().zip(&got).enumerate() {
+            let at = w.iter().zip(g).position(|(a, b)| a != b);
+            assert!(at.is_none(), "{name} block {blk} differs at byte {at:?}");
+        }
+    }
+    let check = |s: &Server| s.psql(&["-f", "spgist_oracle_check.sql"]);
+    let want = check(&stock);
+    assert!(!want.contains("ERROR"), "{want}");
+    stock_on_our_folder(&bin, &mut ours);
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // ferrogres on stock's folder, stock on ours
+    stop(&bin, &mut stock);
+    restart(&bin, &mut stock, false);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "spgist_oracle_more.sql"]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    let (want, got) = (check(&ours), check(&stock));
+    assert!(!want.contains("ERROR"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    stop(&bin, &mut stock);
+    start_stock_on(&bin, &stock);
+    let got = check(&stock);
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
@@ -4846,6 +4961,155 @@ fn hash_wal_records_match_stock() {
     std::fs::write("/Users/jturner/projects/ferrogres/.claude/worktrees/agent-a394013456eaedaa7/build/scratch/hw_stock.txt", &dumps[0]).ok();
     std::fs::write("/Users/jturner/projects/ferrogres/.claude/worktrees/agent-a394013456eaedaa7/build/scratch/hw_ours.txt", &dumps[1]).ok();
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
+}
+
+/// P4-4: the SP-GiST records (and the build's `FPI`s) of builds, inserts
+/// (leaf chains moved, picksplits, added nodes, split prefixes), VACUUM of
+/// aborted inserts (leaf pages, a leaf root, redirects) and an unlogged
+/// index's init fork, as `pg_waldump` shows them (rmgr, lengths, record
+/// type), are stock's. Keys don't repeat: stock picks allTheSame nodes at
+/// random.
+#[test]
+fn spgist_wal_records_match_stock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let setup = [
+        "-c",
+        "create table s (id int4, p point, t text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into s select i, point(i % 97, (i * 31) % 89), 'w' || i from generate_series(1, 1500) i",
+        "-c",
+        "create table s2 (t text) with (autovacuum_enabled = off)",
+        "-c",
+        "create unlogged table su (p point)",
+    ];
+    let work = [
+        "-c",
+        "create index s_p on s using spgist (p)",
+        "-c",
+        "create index s_t on s using spgist (t)",
+        "-c",
+        "insert into s select i, point(i % 97 + 0.5, (i * 31) % 89 + 0.25), 'v' || i || repeat('y', (i - 1501) / 10) \
+         from generate_series(1501, 3000) i",
+        "-c",
+        "begin; insert into s select i, point(i % 97 + 0.75, (i * 31) % 89 + 0.75), 'r' || i || repeat('z', 200) \
+         from generate_series(3001, 3500) i; rollback",
+        "-c",
+        "create index s2_t on s2 using spgist (t)",
+        "-c",
+        "insert into s2 values ('abc'), ('abd')",
+        "-c",
+        "begin; insert into s2 values ('abcdef'), ('x'); rollback",
+        "-c",
+        "vacuum s, s2",
+        "-c",
+        "insert into s select i, point(i % 97 + 0.125, (i * 31) % 89 + 0.5), 'u' || i || repeat('q', 300) \
+         from generate_series(4001, 4300) i",
+        "-c",
+        "create index su_p on su using spgist (p)",
+        "-c",
+        "insert into su select point(i, i) from generate_series(1, 10) i",
+    ];
+    let mut dumps = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let out = s.psql(&setup);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        restart(&bin, s, is_stock);
+        let data = s.dir.join("data");
+        let start = controldata(&bin, &data, "Latest checkpoint location");
+        let out = s.psql(&work);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        let wd = waldump(&bin, &data, &start);
+        let records: String = (wd.lines())
+            .filter_map(|l| {
+                let rmgr = l.split_whitespace().nth(1).unwrap_or("");
+                let lens = (l.split("(rec/tot):").nth(1))
+                    .and_then(|r| r.split(',').next())
+                    .unwrap_or("")
+                    .replace(' ', "");
+                let desc = l.split("desc: ").nth(1).unwrap_or("");
+                let kind = desc.split_whitespace().next().unwrap_or("");
+                let fsm_vm = l.contains(" fork fsm ") || l.contains(" fork vm ");
+                (rmgr == "SPGist" || (kind == "FPI" && !fsm_vm))
+                    .then(|| format!("{rmgr} {lens} {kind}\n"))
+            })
+            .collect();
+        dumps.push(records);
+    }
+    for kind in [
+        "ADD_LEAF",
+        "MOVE_LEAFS",
+        "ADD_NODE",
+        "SPLIT_TUPLE",
+        "PICKSPLIT",
+        "VACUUM_LEAF",
+        "VACUUM_ROOT",
+        "VACUUM_REDIRECT",
+    ] {
+        assert!(
+            dumps[0].contains(&format!(" {kind}\n")),
+            "stock has no {kind}:\n{}",
+            dumps[0]
+        );
+    }
+    assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
+}
+
+/// P4-4: SP-GiST builds, inserts and VACUUM (`sql/spgist_oracle.sql`, then
+/// `sql/spgist_oracle_more.sql`) after a checkpoint, then a crash: stock
+/// recovers ferrogres's WAL and ferrogres stock's (`-m immediate`), and
+/// both scan (`sql/spgist_oracle_check.sql`) as a stock that ran cleanly.
+#[test]
+fn spgist_wal_recovery() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut ours, stock_crashed, clean) = std::thread::scope(|s| {
+        let a = s.spawn(|| Server::start(&bin, false, next_tag()));
+        let b = s.spawn(|| Server::start(&bin, true, next_tag()));
+        let c = s.spawn(|| Server::start(&bin, true, next_tag()));
+        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
+    });
+    let mut stock_crashed = stock_crashed;
+    for s in [&ours, &stock_crashed, &clean] {
+        let out = s.psql(&[
+            "-q",
+            "-c",
+            "checkpoint",
+            "-f",
+            "spgist_oracle.sql",
+            "-f",
+            "spgist_oracle_more.sql",
+        ]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    start_stock_on(&bin, &ours);
+    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
+    assert!(log.contains("redo starts at"), "{log}");
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock_crashed.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    restart(&bin, &mut stock_crashed, false);
+    let check = |s: &Server| s.psql(&["-f", "spgist_oracle_check.sql"]);
+    let want = check(&clean);
+    assert!(!want.contains("ERROR"), "{want}");
+    for s in [&ours, &stock_crashed] {
+        let got = check(s);
+        assert!(want == got, "{}", first_diff(&want, &got));
+    }
 }
 
 /// `sql/wal_check.sql` without its amcheck part (stock only).

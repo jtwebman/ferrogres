@@ -478,9 +478,10 @@ pub(crate) fn define_index_with(
     let gin = am_oid == crate::ginutil::GIN_AM_OID;
     let gist = am_oid == crate::gistutil::GIST_AM_OID;
     let hash = am_oid == storage::hash::HASH_AM_OID;
-    if am != "btree" && !gin && !gist && !hash {
+    let spgist = am_oid == storage::spgist::SPGIST_AM_OID;
+    if am != "btree" && !gin && !gist && !hash && !spgist {
         return Err(not_supported(
-            "index access methods other than btree, gin, gist and hash",
+            "index access methods other than btree, gin, gist, hash and spgist",
         ));
     }
     let no_support = |m: &'static str| {
@@ -512,7 +513,7 @@ pub(crate) fn define_index_with(
             errors::args![am],
         ));
     }
-    if gin || hash {
+    if gin || hash || spgist {
         // DefineIndex: what the AM can't do (amcanunique, amcaninclude,
         // amcanmulticol)
         let no = |m: &'static str| {
@@ -526,10 +527,10 @@ pub(crate) fn define_index_with(
         if stmt.unique {
             return Err(no("access method \"%s\" does not support unique indexes"));
         }
-        if !stmt.index_including_params.is_empty() {
+        if !spgist && !stmt.index_including_params.is_empty() {
             return Err(no("access method \"%s\" does not support included columns"));
         }
-        if hash && nkey > 1 {
+        if (hash || spgist) && nkey > 1 {
             return Err(no(
                 "access method \"%s\" does not support multicolumn indexes",
             ));
@@ -574,7 +575,7 @@ pub(crate) fn define_index_with(
             gin_option
         } else if gist {
             gist_option
-        } else if hash {
+        } else if hash || spgist {
             hash_option
         } else {
             btree_option
@@ -760,7 +761,7 @@ pub(crate) fn define_index_with(
                 ));
             }
             opclass = resolve_opclass_am(cx, &elem.opclass, typid, am_oid, am)?;
-            if gin || gist || hash {
+            if gin || gist || hash || spgist {
                 let no = |m: &'static str| {
                     let e = PgError::new(
                         errors::Severity::Error,
@@ -1463,6 +1464,8 @@ pub(crate) struct IndexInfo {
     pub gist: Option<storage::gist::GistIndex>,
     /// A hash index's state (`bt` then only names the index).
     pub hash: Option<crate::hashutil::HashInfo>,
+    /// An SP-GiST index's state (`bt` then only names the index).
+    pub spgist: Option<storage::spgist::SpgIndex>,
     /// An exclusion constraint's operators (`ii_ExclusionOps`).
     excl: Option<Excl>,
     /// The index's pg_class OID.
@@ -1544,10 +1547,19 @@ fn index_info(
     } else {
         None
     };
+    let spgist = if cat
+        .rel(index)
+        .is_some_and(|r| r.relam == storage::spgist::SPGIST_AM_OID)
+    {
+        Some(crate::spgistutil::spgist_index(cat, c, index)?)
+    } else {
+        None
+    };
     let named = gist
         .as_ref()
         .map(|g| (g.loc, g.name.clone()))
-        .or_else(|| hash.as_ref().map(|h| (h.ix.loc, h.ix.name.clone())));
+        .or_else(|| hash.as_ref().map(|h| (h.ix.loc, h.ix.name.clone())))
+        .or_else(|| spgist.as_ref().map(|s| (s.loc, s.name.clone())));
     let (bt, gin) = if let Some((loc, name)) = named {
         let bt = BtIndex {
             loc,
@@ -1686,6 +1698,7 @@ fn index_info(
         gin,
         gist,
         hash,
+        spgist,
         schema,
     })
 }
@@ -1769,6 +1782,10 @@ pub(crate) fn insert_entries(
         if let Some(g) = &ix.gin {
             let e = crate::ginutil::entries(g, &values)?;
             storage::gin::build::insert(cx.cluster, &g.ix, &e, tid)?;
+            continue;
+        }
+        if let Some(s) = &ix.spgist {
+            storage::spgist::insert::insert(cx.xact, s, &values, tid)?;
             continue;
         }
         if let Some(h) = &ix.hash {
@@ -2034,6 +2051,7 @@ pub(crate) fn build_index(
     let mut gin_rows = Vec::new();
     let mut gist_rows = Vec::new();
     let mut hash_rows = Vec::new();
+    let mut spgist_rows = Vec::new();
     let mut live = Vec::new();
     let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, |tid, t, alive| {
         ctx_check_cancel(ctx)?;
@@ -2050,6 +2068,7 @@ pub(crate) fn build_index(
                     tid,
                     entries: crate::ginutil::entries(g, &values)?,
                 }),
+                None if info.spgist.is_some() => spgist_rows.push((tid, values)),
                 None if info.hash.is_some() => {
                     if let Some(Some(v)) = values.first() {
                         let h = &info.hash.as_ref().unwrap().hash;
@@ -2081,6 +2100,9 @@ pub(crate) fn build_index(
         info.constraint_error(e)
     };
     let ntuples = match (&info.gin, &info.gist) {
+        _ if info.spgist.is_some() => {
+            storage::spgist::insert::build(x, info.spgist.as_ref().unwrap(), spgist_rows)?
+        }
         _ if info.hash.is_some() => {
             // hashbuild: buckets for estimate_rel_size's tuple count; sorted
             // when there are more than fit in memory or the buffers

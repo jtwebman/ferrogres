@@ -555,7 +555,7 @@ impl<'a> IndexScanNode {
         let cat = cx.io.cat;
         let is_gist = cat
             .rel(index.indexid)
-            .is_some_and(|r| r.relam == crate::gistutil::GIST_AM_OID);
+            .is_some_and(|r| crate::gistutil::gist_like(r.relam));
         let hash = match cat.rel(index.indexid) {
             Some(r) if r.relam == storage::hash::HASH_AM_OID => Some(Box::new(HashNode {
                 keys: crate::hashutil::HashKeys::new(cx, index)?,
@@ -714,7 +714,7 @@ impl BitmapTree {
                     .io
                     .cat
                     .rel(index.indexid)
-                    .is_some_and(|r| r.relam == crate::gistutil::GIST_AM_OID) =>
+                    .is_some_and(|r| crate::gistutil::gist_like(r.relam)) =>
             {
                 BitmapTree::Gist(
                     super::instr::key(p),

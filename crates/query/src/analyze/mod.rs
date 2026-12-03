@@ -1355,14 +1355,22 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                     let mut sub = ParseState::child(&ps);
                     sub.rtable = rtable;
                     sub.namespace = namespace;
+                    sub.resolve_unknowns = false;
                     transform_select(sub, sel)?
                 }
-                None => parse_sub_analyze(&ps, sel, None, true)?,
+                // unknown-type outputs are coerced to the target columns
+                None => parse_sub_analyze(&ps, sel, None, false)?,
             };
             let mut colnames = Vec::new();
             let mut vars = Vec::new();
             for (i, te) in sub.target_list.iter().filter(|t| !t.resjunk).enumerate() {
                 colnames.push(te.resname.clone().unwrap_or_default());
+                // an unknown-type literal or Param is used as is, to be
+                // coerced to its column
+                if matches!(te.expr, Expr::Const(_) | Expr::Param(_)) && te.expr.typ() == UNKNOWN {
+                    vars.push(te.expr.clone());
+                    continue;
+                }
                 let mut v = var(
                     0,
                     i as i16 + 1,

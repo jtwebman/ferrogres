@@ -220,6 +220,8 @@ struct IndexOpt {
     gin: Option<GinPlan>,
     /// A GiST index (unordered, `amcanorderbyop`, NULL tests).
     gist: bool,
+    /// An SP-GiST index (`gist` is set too).
+    spgist: bool,
     /// A hash index (`=` only, unordered, no `amoptionalkey`).
     hash: bool,
     /// Per column: `amcanreturn`.
@@ -715,9 +717,15 @@ impl Rel<'_, '_> {
             let is_gin = cat
                 .rel(id)
                 .is_some_and(|c| c.relam == crate::ginutil::GIN_AM_OID);
-            let is_gist = cat
+            let is_spgist = cat
                 .rel(id)
-                .is_some_and(|c| c.relam == crate::gistutil::GIST_AM_OID);
+                .is_some_and(|c| c.relam == storage::spgist::SPGIST_AM_OID);
+            // SP-GiST takes GiST's paths (unordered, amcanorderbyop, NULL
+            // tests); only its cost estimate differs
+            let is_gist = is_spgist
+                || cat
+                    .rel(id)
+                    .is_some_and(|c| c.relam == crate::gistutil::GIST_AM_OID);
             let is_hash = cat
                 .rel(id)
                 .is_some_and(|c| c.relam == storage::hash::HASH_AM_OID);
@@ -729,7 +737,11 @@ impl Rel<'_, '_> {
                 continue;
             }
             // Opclasses the storage layer can't handle yet.
-            if is_gist && crate::gistutil::gist_index(cat, env.cluster, id).is_err() {
+            if is_spgist {
+                if crate::spgistutil::spgist_index(cat, env.cluster, id).is_err() {
+                    continue;
+                }
+            } else if is_gist && crate::gistutil::gist_index(cat, env.cluster, id).is_err() {
                 continue;
             }
             let bt = if is_gin || is_gist || is_hash {
@@ -848,9 +860,16 @@ impl Rel<'_, '_> {
                 restrict,
                 gin,
                 gist: is_gist,
+                spgist: is_spgist,
                 hash: is_hash,
                 canreturn: (0..ind.indnatts as usize)
-                    .map(|i| !is_hash && (!is_gist || crate::gistutil::can_return(cat, id, i)))
+                    .map(|i| {
+                        if is_spgist {
+                            crate::spgistutil::can_return(cat, env.cluster, id, i)
+                        } else {
+                            !is_hash && (!is_gist || crate::gistutil::can_return(cat, id, i))
+                        }
+                    })
                     .collect(),
             });
         }
@@ -1908,8 +1927,10 @@ impl Rel<'_, '_> {
             .round_ties_even()
             .min(ix.tuples)
             .max(1.0);
-        let num_pages = if ix.pages > 0.0 && ix.tuples > 1.0 {
-            (nit * ix.pages / ix.tuples).ceil()
+        // spgcostestimate: the root as the one non-leaf page
+        let nonleaf = if ix.spgist { 1.0 } else { 0.0 };
+        let num_pages = if ix.pages > nonleaf && ix.tuples > 1.0 {
+            (nit * (ix.pages - nonleaf) / ix.tuples).ceil()
         } else {
             1.0
         };
@@ -2896,6 +2917,11 @@ fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
     };
     if !same_expr(cx, px) || cop.1 != pop.1 {
         return false;
+    }
+    // the same operator and arguments, one side commuted
+    // (predtest.c operator_predicate_proof)
+    if cop.0 == pop.0 && cc == pc {
+        return true;
     }
     // a shared btree opfamily where both are members
     let fams = |op: Oid| -> Vec<(Oid, i16, Oid, Oid)> {

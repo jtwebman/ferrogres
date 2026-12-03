@@ -1,0 +1,22 @@
+-- P4-4 spgist_files: scans of the sq indexes (index, then bitmap scans).
+set enable_seqscan = off;
+set enable_bitmapscan = off;
+select count(*) from sq where p <@ box '(10,10),(30,30)';
+select count(*) from sq where p ~= '(1000,1000)';
+select count(*) from sq where p is null;
+select p, p <-> '(5,5)' from sq order by p <-> '(5,5)' limit 5;
+select count(*) from sq where t ^@ 'v2';
+select count(*) from sq where t = 'n' || repeat('n', 400);
+select count(*) from sq where t < 'w1';
+select count(*) from sq where t = '';
+select count(*) from sq where b && box '(10,10),(12,12)';
+select count(*) from sq where b is null;
+select b <-> point '(40,40)' from sq order by b <-> point '(40,40)' limit 3;
+set enable_indexscan = off;
+set enable_bitmapscan = on;
+select count(*) from sq where p <@ box '(10,10),(30,30)';
+select count(*) from sq where p << '(20, 0)';
+select count(*) from sq where t ^@ 'w1';
+select count(*) from sq where t > 'v4';
+select count(*) from sq where b << box '(50,0),(51,1)';
+select count(*) from sq where b @> box '(10,10),(10.1,10.1)';

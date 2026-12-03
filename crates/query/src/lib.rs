@@ -131,6 +131,7 @@ mod schemacmds;
 mod searchcycle;
 mod seqcmds;
 mod sessioncmds;
+mod spgistutil;
 pub mod spi;
 mod statscmds;
 mod statsext;

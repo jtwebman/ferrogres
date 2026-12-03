@@ -482,15 +482,16 @@ pub(crate) fn exec_vacuum(
 }
 
 /// `validate_va_cols_list`.
-/// `lazy_vacuum_all_indexes` for the table's hash indexes
-/// (`hashbulkdelete`); other AMs' entries stay.
+/// `lazy_vacuum_all_indexes` for the table's hash and SP-GiST indexes
+/// (`hashbulkdelete`, `spgbulkdelete`); other AMs' entries stay.
 fn hash_bulk_delete(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<()> {
     let c = ctx.xact.cluster();
     let hash: Vec<Oid> = (cat.indexes_of(relid))
         .map(|i| i.indexrelid)
         .filter(|&i| {
-            cat.rel(i)
-                .is_some_and(|r| r.relam == storage::hash::HASH_AM_OID)
+            cat.rel(i).is_some_and(|r| {
+                r.relam == storage::hash::HASH_AM_OID || r.relam == storage::spgist::SPGIST_AM_OID
+            })
         })
         .collect();
     if hash.is_empty() {
@@ -498,6 +499,14 @@ fn hash_bulk_delete(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result
     }
     let dead = storage::hash::vacuum::dead_heap_tids(c, cat.locator(c, relid)?)?;
     for i in hash {
+        if cat
+            .rel(i)
+            .is_some_and(|r| r.relam == storage::spgist::SPGIST_AM_OID)
+        {
+            let s = crate::spgistutil::spgist_index(cat, c, i)?;
+            storage::spgist::vacuum::bulk_delete(ctx.xact, &s, &dead)?;
+            continue;
+        }
         let h = crate::hashutil::hash_index(cat, c, i)?;
         storage::hash::vacuum::bulk_delete(ctx.xact, &h.ix, &dead)?;
     }

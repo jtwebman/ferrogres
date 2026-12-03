@@ -17,7 +17,7 @@
 use crate::xlog::{self, Lsn, Record, Wal};
 use crate::{BLCKSZ, Fork, RelFileLocator, Result, Smgr, page};
 use errors::{error, sqlstate};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 pub type Page = Box<[u8; BLCKSZ]>;
@@ -51,6 +51,9 @@ pub struct Pool {
     touched: HashMap<Tag, Option<Page>>,
     /// `RelationNeedsWAL` by relation: not temp, no init fork (unlogged).
     logged: HashMap<RelFileLocator, bool>,
+    /// Relations whose touched pages are logged as standard pages, holes
+    /// left out whatever they hold (`log_newpage_range`'s `page_std`).
+    std_pages: HashSet<RelFileLocator>,
 }
 
 /// The locked pool. Dropping it logs the pages changed under it that no
@@ -142,6 +145,12 @@ impl Pool {
             (Some(None), Some(p)) => !page::is_new(&p[..]),
             _ => false,
         }
+    }
+
+    /// Log `rel`'s pages touched under this guard as standard pages, their
+    /// holes left out (`log_newpage_range(..., page_std = true)`).
+    pub fn standard_pages(&mut self, rel: RelFileLocator) {
+        self.std_pages.insert(rel);
     }
 
     /// `RelationNeedsWAL` for a relation's files: not temporary, and not
@@ -389,8 +398,9 @@ impl Buffers {
                     let p = &pool.pages[t];
                     // log_newpage's page_std: safe to leave out the hole
                     // only if it holds nothing.
-                    let std = xlog::page_hole(&p[..])
-                        .is_some_and(|(lo, up)| p[lo..up].iter().all(|&b| b == 0));
+                    let std = xlog::page_hole(&p[..]).is_some_and(|(lo, up)| {
+                        pool.std_pages.contains(&t.0) || p[lo..up].iter().all(|&b| b == 0)
+                    });
                     let flags =
                         xlog::REGBUF_FORCE_IMAGE | if std { xlog::REGBUF_STANDARD } else { 0 };
                     rec.block(i as u8, t.0, t.1, t.2, flags);
@@ -399,6 +409,7 @@ impl Buffers {
             }
         }
         pool.touched.clear();
+        pool.std_pages.clear();
         Ok(())
     }
 
