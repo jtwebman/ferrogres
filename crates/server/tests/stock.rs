@@ -4283,6 +4283,7 @@ fn stock_recovers_our_wal() {
         "desc: TRUNCATE ",
         "desc: FPI ",
         "desc: LOG rel ",
+        "desc: CREATE_ID ",
     ] {
         assert!(dump.contains(rec), "no {rec} record in our WAL");
     }
@@ -4345,6 +4346,8 @@ fn wal_records_match_stock() {
         "-c",
         "begin; select * from h where a = 2 for update; select * from h where a = 3 for key share; select * from h where a = 3 for share; update h set b = 'drei' where a = 3; commit",
         "-c",
+        "begin; select * from h where a = 2 for share; savepoint s; select * from h where a = 2 for update; release s; select * from h where a = 3 for key share; savepoint s2; update h set b = 'three' where a = 3; commit",
+        "-c",
         "insert into t select g, 'y' from generate_series(12, 800) g",
         "-c",
         "delete from t where a < 5",
@@ -4387,6 +4390,7 @@ fn wal_records_match_stock() {
     assert!(dumps[1].contains("SPLIT_R"), "{}", dumps[1]);
     assert!(dumps[1].contains("Sequence"), "{}", dumps[1]);
     assert!(dumps[1].contains(" LOCK\n"), "{}", dumps[1]);
+    assert!(dumps[1].contains("CREATE_ID"), "{}", dumps[1]);
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
 }
 

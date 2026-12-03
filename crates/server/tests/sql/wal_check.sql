@@ -8,6 +8,8 @@ select * from tr;
 select * from tr2;
 select relname from pg_class where relname in ('t', 'gone', 'ab', 'ul') order by 1;
 select datname from pg_database order by 1;
+select * from mx order by id;
+select * from mx where id = 2 for update;
 create extension amcheck;
 select bt_index_check('t_pkey', true), bt_index_check('t_b', true),
   bt_index_check('big_pkey', true), bt_index_check('pop_b', true);
