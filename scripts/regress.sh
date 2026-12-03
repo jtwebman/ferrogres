@@ -25,9 +25,13 @@ total=$(grep -E '^test:' "$regress/parallel_schedule" | sed 's/^test://' | wc -w
   --schedule="$regress/parallel_schedule" --max-connections=20 > "$out/run.log" 2>&1
 passed=$(grep -cE '^ok ' "$out/run.log")
 echo "regress: $passed/$total passed (log: $out/run.log, diffs: $out/regression.diffs)"
+# Names of passing files, so a drop names the files that stopped passing.
+sed -nE 's/^ok +[0-9]+ +[-+] +([^ ]+).*/\1/p' "$out/run.log" | sort > "$out/passed.txt"
 if [ "$mode" = --check ]; then
   want=$(cut -d/ -f1 "$root/tests/passcount.txt" 2>/dev/null || echo 0)
+  [ -f "$root/tests/passlist.txt" ] && comm -23 "$root/tests/passlist.txt" "$out/passed.txt" | sed 's/^/regress: no longer passes: /'
   [ "$passed" -ge "$want" ] || { echo "regress: pass count dropped: $passed < $want"; exit 1; }
 elif [ "$mode" = --save ]; then
   mkdir -p "$root/tests" && echo "$passed/$total" > "$root/tests/passcount.txt"
+  cp "$out/passed.txt" "$root/tests/passlist.txt"
 fi
