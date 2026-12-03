@@ -391,6 +391,10 @@ fn rel_paths<T>(
     rel_paths_ex(cat, env, want, r, None, f)
 }
 
+/// A parameterized scan's number of join clauses (at the end of its
+/// quals), loop count and class-made join clauses.
+type PpiInfo<'e> = (usize, f64, &'e [(Expr, usize)]);
+
 /// `rel_paths`; `param`: the number of join clauses at the end of
 /// `r.quals` and the loop count of a parameterized scan.
 fn rel_paths_ex<T>(
@@ -398,7 +402,7 @@ fn rel_paths_ex<T>(
     env: &Env,
     want: &Want,
     r: &ScanRel,
-    param: Option<(usize, f64, &[(Expr, usize)])>,
+    param: Option<PpiInfo>,
     f: impl FnOnce(&Rel, Vec<Path>) -> T,
 ) -> Result<T> {
     let cur = cat
@@ -456,8 +460,8 @@ fn rel_paths_ex<T>(
 /// clauses moved into the scan, their other relations' Vars already
 /// Params; only index paths with one of them (or of `ecs`, the
 /// equivalence-class join clauses with their classes) as an index
-/// condition count, costed for `loop_count` scans. The plan, (startup,
-/// total, rows) and disabled nodes.
+/// condition count, costed for `loop_count` scans. The plan (with its
+/// costs) and its disabled nodes.
 /// ponytail: btree and hash indexes only (bitmap scans over any).
 pub(crate) fn param_path(
     cat: &CatalogSnapshot,
@@ -466,7 +470,7 @@ pub(crate) fn param_path(
     ppi: &[Expr],
     ecs: &[(Expr, usize)],
     loop_count: f64,
-) -> Result<Option<(Plan, (f64, f64, f64), u32)>> {
+) -> Result<Option<(Plan, u32)>> {
     let pr = ScanRel {
         rti: r.rti,
         relid: r.relid,
@@ -490,11 +494,7 @@ pub(crate) fn param_path(
                 return None;
             }
             let best = &paths[cheapest(&paths)];
-            Some((
-                rel.create_plan(best),
-                (best.startup, best.total, best.rows),
-                best.disabled,
-            ))
+            Some((rel.create_plan(best), best.disabled))
         },
     )
 }

@@ -538,6 +538,9 @@ struct ParamPath {
     ecs: Vec<usize>,
 }
 
+/// Parameterized paths by (relation, required outer relations).
+type ParamPaths = HashMap<(usize, BTreeSet<usize>), Option<Rc<ParamPath>>>;
+
 #[derive(Clone)]
 struct Path {
     disabled: u32,
@@ -719,7 +722,7 @@ struct Solver<'s, 'a> {
     /// The tables whose parameterized index scans a nested loop can use.
     scanrels: HashMap<usize, ScanRel<'a>>,
     /// Their parameterized paths by (relation, required outer relations).
-    ppaths: RefCell<HashMap<(usize, BTreeSet<usize>), Option<Rc<ParamPath>>>>,
+    ppaths: RefCell<ParamPaths>,
     /// The parameter of each outer Var such a scan reads, and the next
     /// free parameter number.
     pvars: RefCell<Vec<(Var, usize)>>,
@@ -1053,7 +1056,6 @@ impl<'a> Solver<'_, 'a> {
 
     // --- join paths (joinpath.c) ---
 
-    #[allow(clippy::too_many_arguments)]
     /// `cheapest_parameterized_paths` of the inner side when it is a
     /// table: one per set of outer relations a join clause needs
     /// (`consider_index_join_outer_rels`), within the outer side.
@@ -1166,7 +1168,7 @@ impl<'a> Solver<'_, 'a> {
         )
         .ok()
         .flatten();
-        let pp = found.map(|(plan, _, disabled)| {
+        let pp = found.map(|(plan, disabled)| {
             Rc::new(ParamPath {
                 est: self.est.est(&plan, LVL),
                 plan,
@@ -1218,6 +1220,7 @@ impl<'a> Solver<'_, 'a> {
         e
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn join_path(
         &self,
         s: &JoinSides,
