@@ -1,4 +1,5 @@
 advisory_lock
+alter_column_type
 alter_operator
 amutils
 async
@@ -22,6 +23,7 @@ copy
 copyencoding
 copyselect
 create_aggregate
+create_am
 create_cast
 create_function_c
 create_index_spgist
@@ -39,6 +41,7 @@ drop_if_exists
 drop_operator
 errors
 euc_kr
+event_trigger
 event_trigger_login
 fast_default
 float4
@@ -51,6 +54,7 @@ hash_func
 hash_index
 hash_part
 horology
+identity
 index_including_gist
 indirect_toast
 infinite_recurse
@@ -98,6 +102,7 @@ pg_ndistinct
 plancache
 point
 polygon
+polymorphism
 portals_p2
 prepare
 prepared_xacts
@@ -105,6 +110,7 @@ psql_crosstab
 publication
 random
 regproc
+reloptions
 replica_identity
 roleattributes
 sanity_check
