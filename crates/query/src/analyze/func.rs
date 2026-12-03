@@ -749,6 +749,23 @@ impl Cx<'_> {
         let funcname = &fc.funcname;
         let pos = |e: PgError| self.pos(e, location);
         let actual: Vec<Oid> = fargs.iter().map(Expr::typ).collect();
+        // ParseFuncOrColumn: name(composite) is column notation when the
+        // composite has that column.
+        if fargs.len() == 1
+            && !proc_call
+            && funcname.len() == 1
+            && fc.agg_order.is_empty()
+            && fc.agg_filter.is_none()
+            && !fc.agg_star
+            && !fc.agg_distinct
+            && fc.over.is_none()
+            && !fc.func_variadic
+            && !matches!(fargs[0], Expr::NamedArg(_))
+            && (actual[0] == catalog::pseudo::RECORD || self.is_complex(actual[0]))
+            && let Ok(e) = super::ParseState::new(self).field_select(fargs[0].clone(), &funcname[0], location)
+        {
+            return Ok(e);
+        }
         // Named arguments must come last and be distinct.
         let mut argnames: Vec<&str> = Vec::new();
         for a in &fargs {
