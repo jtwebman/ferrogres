@@ -575,6 +575,23 @@ pub(crate) fn exec_vacuum(
                 if !a.stats.is_empty() {
                     cur = Some(base.put_statistics(ctx.xact, a.stats)?);
                 }
+                for w in a.warnings {
+                    warning(w, notices);
+                }
+                // statext_store: replaces the object's row
+                for t in a.ext {
+                    let oid = t[0].as_ref().map(|d| d.as_oid());
+                    cur.as_ref().unwrap_or(cat).catalog_upsert(
+                        ctx.xact,
+                        catalog::PG_STATISTIC_EXT_DATA,
+                        |v| {
+                            v[0].as_ref().map(|d| d.as_oid()) == oid
+                                && v[1].as_ref().map(|d| d.as_bool()) == Some(false)
+                        },
+                        &t,
+                    )?;
+                    ctx.xact.command_counter_increment()?;
+                }
                 set_stats(&mut cur, relid, a.pages, a.totalrows as f32, None)?;
             } else if r.relkind == b'p'
                 && let Some(h) = &ctx.session.stats_hub

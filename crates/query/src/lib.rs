@@ -88,6 +88,7 @@ mod collationcmds;
 mod comment;
 mod constraints;
 mod conversioncmds;
+mod extstats_build;
 mod locmds;
 mod notify;
 pub use notify::NotifyHub;
