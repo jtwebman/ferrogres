@@ -1154,6 +1154,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         virt: HashMap::new(),
         run_conds,
         scan_order: Vec::new(),
+        join_inputs: Vec::new(),
+        group_ecs: Vec::new(),
     };
     let cat = p.cat;
 
@@ -1706,6 +1708,12 @@ struct Planner<'a, 'g> {
     /// sorted on (its path's pathkeys, `convert_subquery_pathkeys` for a
     /// subquery).
     scan_order: Vec<SortGroupClause>,
+    /// A join search's final paths for a grouped or DISTINCT query,
+    /// cheapest total first, with their pathkeys as the upper query's.
+    join_inputs: Vec<(Plan, Vec<indxpath::PathKey>)>,
+    /// The top join domain's equivalence classes: their members and
+    /// btree opfamilies.
+    group_ecs: Vec<(Vec<Expr>, Vec<Oid>)>,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their
@@ -2694,7 +2702,7 @@ impl Planner<'_, '_> {
         k: usize,
         keys: &[indxpath::PathKey],
     ) -> Vec<Vec<SortGroupClause>> {
-        let gc = &self.q.group_clause;
+        let gc = &self.group_clause();
         let mut out = vec![gc.clone()];
         let en = self.g.env.map(|e| e.enable);
         if !en.is_some_and(|e| e.group_by_reordering)
@@ -3518,9 +3526,14 @@ impl Planner<'_, '_> {
         searched: bool,
     ) -> Vec<(Option<Plan>, Vec<indxpath::PathKey>)> {
         let q = self.q;
-        if let [JoinNode::Rel(r)] = q.jointree.fromlist.as_slice()
-            && !searched
-        {
+        let joined = std::mem::take(&mut self.join_inputs);
+        if searched {
+            if !joined.is_empty() && child.as_ref() == Some(&joined[0].0) {
+                return (joined.into_iter())
+                    .map(|(plan, keys)| (Some(plan), keys))
+                    .collect();
+            }
+        } else if let [JoinNode::Rel(r)] = q.jointree.fromlist.as_slice() {
             if let Some(paths) = self.scan_paths.remove(r)
                 && child.as_ref() == Some(&paths[0].0)
             {
@@ -3534,6 +3547,53 @@ impl Planner<'_, '_> {
             }
         }
         vec![(child, Vec::new())]
+    }
+
+    /// `processed_groupClause`: GROUP BY without the keys an equivalence
+    /// class makes equal to an earlier one (`pathkey_is_redundant`).
+    fn group_clause(&self) -> Vec<SortGroupClause> {
+        let (q, cat) = (self.q, self.cat);
+        let mut out: Vec<SortGroupClause> = Vec::new();
+        let mut seen: Vec<indxpath::PathKey> = Vec::new();
+        for sc in &q.group_clause {
+            let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
+            if let Some((pk, _, _)) = keyed(cat, &q.target_list, sc, e) {
+                let class = |x: &Expr| {
+                    (self.group_ecs.iter()).position(|(ms, fams)| {
+                        fams.contains(&pk.opfamily)
+                            && ms.iter().any(|m| cost::strip(m) == cost::strip(x))
+                    })
+                };
+                let c = class(&pk.expr);
+                if c.is_some()
+                    && seen
+                        .iter()
+                        .any(|s| s.opfamily == pk.opfamily && class(&s.expr) == c)
+                {
+                    continue;
+                }
+                seen.push(pk);
+            }
+            out.push(sc.clone());
+        }
+        out
+    }
+
+    /// The pathkeys a grouped or DISTINCT query's grouping could use
+    /// presorted (`group_pathkeys`, `distinct_pathkeys`); empty for other
+    /// queries.
+    fn upper_sets(&self) -> Vec<Vec<indxpath::PathKey>> {
+        let q = self.q;
+        let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
+        if q.command_type != CmdType::Select
+            || !q.grouping_sets.is_empty()
+            || q.has_window_funcs
+            || !(grouped || !q.distinct_clause.is_empty())
+            || q.target_list.iter().any(|t| has_srf(&t.expr))
+        {
+            return Vec::new();
+        }
+        self.upper_want(&[]).unordered
     }
 
     /// `standard_qp_callback` for a grouped or DISTINCT query: the
@@ -3567,10 +3627,11 @@ impl Planner<'_, '_> {
     /// key has no pathkey.
     fn group_pathkeys(&self) -> (Vec<indxpath::PathKey>, usize) {
         let (q, cat) = (self.q, self.cat);
-        let groups: Vec<&Expr> = (q.group_clause.iter())
+        let gc = self.group_clause();
+        let groups: Vec<&Expr> = (gc.iter())
             .map(|g| &q.target_list[sort_group_col(&q.target_list, g)].expr)
             .collect();
-        let gk: Vec<_> = (q.group_clause.iter().zip(&groups))
+        let gk: Vec<_> = (gc.iter().zip(&groups))
             .filter_map(|(sc, e)| keyed(cat, &q.target_list, sc, e))
             .collect();
         if gk.len() != groups.len() {
