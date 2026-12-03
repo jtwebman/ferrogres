@@ -70,7 +70,7 @@ mod view;
 pub use acl::*;
 pub use aclcheck::*;
 pub use altertable::ConstraintChange;
-pub use castagg::AggDef;
+pub use castagg::{AggDef, PG_TRANSFORM};
 pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{FkSide, IndexConstraint, NewCheck, NewForeignKey};
 pub use conversion::PG_CONVERSION;
@@ -141,6 +141,7 @@ pub struct Rows {
     pub aggregate: Vec<PgAggregate>,
     pub operator: Vec<PgOperator>,
     pub cast: Vec<PgCast>,
+    pub transform: Vec<PgTransform>,
     pub attrdef: Vec<PgAttrdef>,
     pub constraint: Vec<PgConstraint>,
     pub collation: Vec<PgCollation>,
@@ -345,6 +346,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         aggregate: _,
         operator: _,
         cast: _,
+        transform: _,
         attrdef: _,
         constraint: _,
         collation: _,
@@ -443,6 +445,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         aggregate,
         operator,
         cast,
+        transform,
         attrdef,
         constraint,
         collation,
@@ -606,6 +609,7 @@ impl CatalogSnapshot {
             aggregate,
             operator,
             cast,
+        transform,
             attrdef,
             constraint,
             collation,
@@ -1001,6 +1005,14 @@ impl CatalogSnapshot {
     /// OPERNAMENSP list by name only, in index order.
     pub fn opers_named(&self, name: &str) -> impl Iterator<Item = &PgOperator> {
         list(&self.rows.operator, &self.oper_name, name)
+    }
+    /// TRFOID
+    pub fn transform(&self, oid: Oid) -> Option<&PgTransform> {
+        self.rows.transform.iter().find(|t| t.oid == oid)
+    }
+    /// TRFTYPELANG
+    pub fn transform_by_type_lang(&self, typ: Oid, lang: Oid) -> Option<&PgTransform> {
+        (self.rows.transform.iter()).find(|t| t.trftype == typ && t.trflang == lang)
     }
     /// CASTSOURCETARGET
     pub fn cast(&self, source: Oid, target: Oid) -> Option<&PgCast> {

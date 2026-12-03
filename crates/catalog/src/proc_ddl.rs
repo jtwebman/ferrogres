@@ -55,6 +55,8 @@ pub struct ProcDef {
     pub argnames: Option<Vec<String>>,
     pub ndefaults: i16,
     pub argdefaults: Option<String>,
+    /// `protrftypes`: the types whose transforms the function uses.
+    pub trftypes: Option<Vec<Oid>>,
     pub prosrc: String,
     pub probin: Option<String>,
     pub sqlbody: Option<String>,
@@ -126,7 +128,7 @@ fn proc_vals(d: &ProcDef) -> Vals {
         ("proargmodes", d.argmodes.as_deref().map(chara)),
         ("proargnames", d.argnames.as_deref().map(text_array)),
         ("proargdefaults", d.argdefaults.as_deref().and_then(text)),
-        ("protrftypes", None),
+        ("protrftypes", d.trftypes.as_deref().map(oida)),
         ("prosrc", text(&d.prosrc)),
         ("probin", d.probin.as_deref().and_then(text)),
         ("prosqlbody", d.sqlbody.as_deref().and_then(text)),

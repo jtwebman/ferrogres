@@ -1,15 +1,17 @@
 //! `CREATE CAST` and `CREATE AGGREGATE` rows: catalog/pg_cast.c
 //! `CastCreate` and catalog/pg_aggregate.c `AggregateCreate`.
 
-use crate::ddl::{Writer, boolean, ch, int2, int4, oid, text};
-use crate::opcmds::record_deps;
-use crate::{CatalogSnapshot, PgAggregate, PgCast, ProcDef};
+use crate::ddl::{PG_DEPEND, Writer, boolean, ch, int2, int4, oid, text};
+use crate::opcmds::{o_, record_deps};
+use crate::{CatalogSnapshot, DropPlan, PgAggregate, PgCast, PgTransform, ProcDef};
 use errors::Result;
 use storage::{Oid, Transaction};
 
 const PG_TYPE: Oid = 1247;
 const PG_PROC: Oid = 1255;
 const PG_CAST: Oid = 2605;
+pub const PG_TRANSFORM: Oid = 3576;
+const PG_LANGUAGE: Oid = 2612;
 const PG_OPERATOR: Oid = 2617;
 const PG_AGGREGATE: Oid = 2600;
 
@@ -94,6 +96,74 @@ impl CatalogSnapshot {
         Ok((id, CatalogSnapshot::new(self.db, rows)))
     }
 
+    /// `CreateTransform`'s row and dependencies; `replace`: the OID of the
+    /// transform being replaced (its functions change, its dependencies
+    /// are rebuilt).
+    pub fn transform_create(
+        &self,
+        x: &Transaction,
+        typ: Oid,
+        lang: Oid,
+        fromsql: Oid,
+        tosql: Oid,
+        replace: Option<Oid>,
+    ) -> Result<(Oid, CatalogSnapshot)> {
+        let mut rows = self.rows.clone();
+        let id = match replace {
+            Some(id) => {
+                let vals = vec![("trffromsql", oid(fromsql)), ("trftosql", oid(tosql))];
+                let new: PgTransform = self.update_catalog_row(x, PG_TRANSFORM, id, &vals)?;
+                rows.transform.retain(|t| t.oid != id);
+                rows.transform.push(new);
+                // deleteDependencyRecordsFor(..., skipExtensionDeps = true)
+                self.delete_where(x, PG_DEPEND, 7, |v| {
+                    o_(v, 0) == PG_TRANSFORM
+                        && o_(v, 1) == id
+                        && v[6].as_ref().map(|d| d.as_char()) != Some(b'e')
+                })?;
+                id
+            }
+            None => {
+                let id = self.new_oid(x, |o| self.transform(o).is_some())?;
+                let row: PgTransform = (Writer { snap: self, x }).insert_row(vec![
+                    ("oid", oid(id)),
+                    ("trftype", oid(typ)),
+                    ("trflang", oid(lang)),
+                    ("trffromsql", oid(fromsql)),
+                    ("trftosql", oid(tosql)),
+                ])?;
+                rows.transform.push(row);
+                id
+            }
+        };
+        let mut refs = vec![(PG_LANGUAGE, lang), (PG_TYPE, typ)];
+        for f in [fromsql, tosql] {
+            if f != 0 {
+                refs.push((PG_PROC, f));
+            }
+        }
+        record_deps(&Writer { snap: self, x }, PG_TRANSFORM, id, refs, b'n')?;
+        Ok((id, CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// The pg_transform part of `performDeletion`.
+    pub(crate) fn drop_transform_objects(
+        &self,
+        x: &Transaction,
+        plan: &DropPlan,
+    ) -> Result<CatalogSnapshot> {
+        let ids: Vec<Oid> = (plan.objects.iter())
+            .filter(|p| p.0.0 == PG_TRANSFORM && p.0.2 == 0)
+            .map(|p| p.0.1)
+            .collect();
+        let mut rows = self.rows.clone();
+        if !ids.is_empty() {
+            self.delete_where(x, PG_TRANSFORM, 1, |v| ids.contains(&o_(v, 0)))?;
+            rows.transform.retain(|t| !ids.contains(&t.oid));
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
     /// `AggregateCreate`: the pg_proc row and the pg_aggregate row, with
     /// their dependencies; `replace`: CREATE OR REPLACE of that aggregate
     /// (checked by the caller).
@@ -126,6 +196,7 @@ impl CatalogSnapshot {
             argnames: a.argnames.clone(),
             ndefaults: 0,
             argdefaults: None,
+            trftypes: None,
             prosrc: "aggregate_dummy".into(),
             probin: None,
             sqlbody: None,

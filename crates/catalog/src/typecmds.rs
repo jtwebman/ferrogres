@@ -774,6 +774,7 @@ impl CatalogSnapshot {
                 argnames: None,
                 ndefaults: 0,
                 argdefaults: None,
+                trftypes: None,
                 prosrc: src.into(),
                 probin: None,
                 sqlbody: None,
@@ -1093,6 +1094,7 @@ impl CatalogSnapshot {
             .drop_statext_objects(x, plan)?)
         .drop_collation_objects(x, plan)?
         .drop_conversion_objects(x, plan)?
+        .drop_transform_objects(x, plan)?
         .drop_foreign_objects(x, plan)?
         .drop_event_trigger_objects(x, plan)?
         .drop_misc_objects(x, plan)?
@@ -1158,6 +1160,7 @@ impl CatalogSnapshot {
                     | crate::PG_TS_TEMPLATE
                     | crate::PG_COLLATION
                     | crate::PG_CONVERSION
+                    | crate::PG_TRANSFORM
                     | 2618 // pg_rewrite
                     | crate::PG_TRIGGER
                     | crate::PG_POLICY

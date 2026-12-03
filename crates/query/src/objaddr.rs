@@ -160,6 +160,14 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
             id.names = vec![s];
             id.args = vec![t];
         }
+        PG_TRANSFORM => {
+            let t = cat.transform(obj)?;
+            id.type_desc = "transform".into();
+            let (ty, lang) = (type_q(cat, t.trftype), cat.language(t.trflang)?.lanname.clone());
+            id.identity = format!("for {ty} language {lang}");
+            id.names = vec![ty];
+            id.args = vec![lang];
+        }
         PG_COLLATION => {
             let c = cat.collation(obj)?;
             id.type_desc = "collation".into();
@@ -485,7 +493,6 @@ pub(crate) const PG_CONSTRAINT: Oid = 2606;
 pub(crate) const PG_ATTRDEF: Oid = 2604;
 const PG_AUTH_MEMBERS: Oid = 1261;
 const PG_PARAMETER_ACL: Oid = 6243;
-const PG_TRANSFORM: Oid = 3576;
 
 /// `getObjectTypeDescription` with `missing_ok`: the type of an object that
 /// may not exist (a missing relation is "relation", a missing procedure a
