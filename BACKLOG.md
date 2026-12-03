@@ -875,11 +875,19 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P4-3 hash index access method
-- status: doing (agent p4-3)
+- status: done (left → P4-3b)
 - deps: P2-4a, P2-2
 - owns: crates/storage (new hash module, its WAL records + redo), crates/catalog/crates/query (AM dispatch for hash only)
 - do: `hash` AM with stock's on-disk format (hash.h: metapage, bucket/overflow/bitmap pages, `HashPageOpaqueData`, split points, hash codes from the opclass support fn 1 / extended fn 2), insert with bucket splits (`_hash_expandtable`) and overflow pages, `hashgettuple`/`hashgetbitmap` scans for `=`, unique not supported (stock's error), VACUUM (`hashbulkdelete`), WAL records like stock's hash rmgr (pg_waldump) + our redo, planner/costing (`hashcostestimate`) for Index Scan / Bitmap Index Scan on `=`, CLUSTER refusing hash (stock's error), EXPLAIN like stock.
 - done when: regress files where hash is the only gap pass (macaddr, macaddr8, uuid, oid8, xid, hash_index core cases); stock opens an index we built and returns the same rows, we read stock-built hash indexes; regress count not lower.
+
+
+### P4-3b hash index leftovers
+- status: todo
+- deps: P4-3
+- owns: crates/storage (hash, heap vacuum WAL), crates/catalog (tablecmds TRUNCATE sizing)
+- do: mark dead index entries during scans (`_hash_kill_items`); finish interrupted splits (`_hash_finish_split`, needed after a crash mid-split); VACUUM removing entries beyond dead line pointers/aborted inserts; TRUNCATE sizes the new hash index from an estimate like stock (ponytail in tablecmds.rs); heap VACUUM truncation's FSM/VM page images (excluded in `hash_wal_records_match_stock`); **flaky**: `hash_index_files` raw-page-bytes assert (stock.rs ~2587) failed once under `--test-threads=2`, passed on 3 reruns — find the timing-dependent byte (LSN/hint bits/checkpoint) and make the comparison deterministic.
+- done when: crash mid-split recovered by us and by stock; the flaky assert passes 20/20 under parallel runs.
 
 ### P1-114 tid + reg* types, TID scans, pg_get_function_*
 - status: done (parameterized TID scans in joins, parallel plans, fillfactor, TID range scan reads whole heap (`ponytail:`), proconfig not in catalog snapshot, currtid2 left)
@@ -948,7 +956,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: none of those statements hit the fallback in a regress run; a stock test covering each statement 0 diffs; regress count not lower.
 
 ### P1-126 panics and "variable not found in subplan target list"
-- status: doing (agent p1-126)
+- status: done (left: SQL fns returning rows outside FROM (`select array_to_set(...)`), inlining fns returning composite (`mki8`), join_hash scan tlist column order, SubPlan print placement, view subquery pull-up under LEFT JOIN, RLS ON CONFLICT existing-row checks reading system columns, MERGE tableoid on childless inheritance target)
 - deps: —
 - owns: crates/query
 - do: (1) "index out of bounds" panics (5 regress files): SQL functions with OUT params / composite results in FROM (`select * from mki8(1,2)`, `testrngfunc()`, `rngfuncbar()` returning `(1, 2.1)` — rangefuncs, rowtypes, window, join) and `insert … on conflict (a) do select returning *, tableoid::regclass` on a partitioned table (insert_conflict). Each panic → correct behaviour like stock (or stock's error); also make sure no panic can escape as an ERROR with a Rust message (grep for the catch_unwind site and keep it, but fix causes). (2) planner error "variable not found in subplan target list" in constraints, create_index, insert_conflict, join, join_hash, rowsecurity, triggers: find the queries, fix setrefs-style target-list building.
@@ -1110,6 +1118,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-126 composite results in FROM split into columns + `tupledesc_match` errors, named-composite exprs allowed in FROM, setof record coerced to coldef list, polymorphic OUT params outside FROM, window fn default/named args, ON CONFLICT on reordered partitions (WHERE/SET mapped, RETURNING from parent), hash clause orientation only for EC-built clauses (fixed "variable not found in subplan target list" in join/join_hash), RLS write checks get ctid/tableoid, tableoid in CHECK, system cols in index exprs → stock error, INSTEAD OF trigger RETURNING sees FROM cols. Test `panic_repros`; 67 EXPLAIN stock tests pass.
+- P4-3 hash AM `storage::hash` (stock on-disk format, sorted build, splits, overflow, squeeze, bulk delete, all 14 hash WAL records + redo), opclass support fn 1 hashing, `=` Index/Bitmap scans, `hashcostestimate`, stock's hash restriction errors, int4 key columns in catalog rows like stock (stock crashed on our text hash index before). uuid, macaddr, macaddr8, cluster match fully. Tests `hash_index`, `hash_index_files`, `hash_wal_records_match_stock`. Left → P4-3b.
 - P1-124 (part) ALTER TYPE (RENAME [VALUE|ATTRIBUTE], OWNER, SET SCHEMA, ADD/DROP/ALTER ATTRIBUTE, SET (…), typed-table recursion), DROP CAST, DROP/ALTER AGGREGATE, ALTER INDEX RENAME/SET/RESET, SECURITY LABEL (stock's no-provider errors), CREATE/DROP ACCESS METHOD, CREATE/ALTER/DROP LANGUAGE (`catalog::misccmds`, `query::misccmds`). Test `utility_more`. Regress 47/243 after P1-122 (foreign_data back); `tests/passlist.txt` seeded.
 - P1-122 relation lock manager in `storage::lmgr` (8 modes, lock.c conflict table, per-xact ownership released after commit record, subxact release/handoff, FIFO waits, cancel/statement_timeout/lock_timeout + stock CONTEXT, NOWAIT); RowExclusive at the single catalog-write choke point `CatalogSnapshot::write_locator`; statements retried on fresh catalogs/snapshot after a lock wait (AcceptInvalidationMessages); stock lock modes for DML/SELECT/FOR UPDATE, VACUUM [FULL]/CLUSTER, DROP, TRUNCATE, ALTER TABLE (AccessExclusive), CREATE INDEX, LOCK TABLE waits. VACUUM FULL pg_class race 0/150 lost ×10. Tests `table_locks`, `catalog_rewrite_race`. regress.sh now writes `tests/passlist.txt` and names files that stop passing.
 - P1-123 `plan/equivclass.rs` (equivclass.c: classes from WHERE/inner ON/semi quals, outer-join-nullable sides separate, constant propagation, same-rel `Filter: (a = c)`, contradictions → One-Time Filter false, one derived clause per class per join, join search pairs EC-connected rels; `Builder::joined`/pathkeys read ECs); merge/hash join rows `sel*outer*inner` order; `plan/outerjoin.rs` reduce_outer_joins incl. LEFT JOIN … IS NULL → anti; Material over uncorrelated unhashed ANY/ALL SubPlans. Test `join_planning` (~100 stmts), 44 EXPLAIN stock tests 0 diffs.
