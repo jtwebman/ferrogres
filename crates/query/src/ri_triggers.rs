@@ -6,8 +6,7 @@
 //! triggers) join the queue being fired instead of firing inside them
 //! (`SPI_execute_snapshot(..., fire_triggers = false)`).
 //!
-//! Not here: row locks (`FOR KEY SHARE` is dropped from the statement we
-//! run: no lock manager yet), running the statements as the table owner
+//! Not here: running the statements as the table owner
 //! (we don't check permissions on them at all), nondeterministic
 //! collations, temporal (PERIOD) keys, partitioned tables, the fast path
 //! that probes the index directly.
@@ -274,9 +273,7 @@ pub(crate) fn run(
         )
     };
     let cat = cx.io.cat;
-    // ponytail: no row locks yet (P2-5), so no FOR KEY SHARE either.
-    let text = sql.replace(KEY_SHARE, "");
-    let (q, stmt) = analyze(cx, &text, types).map_err(wrap)?;
+    let (q, stmt) = analyze(cx, sql, types).map_err(wrap)?;
     if who != Who::Scan {
         let mut perms = crate::aclchk::collect(cat, &q, Some(&stmt));
         // FOR KEY SHARE needs UPDATE on some column (ACL_SELECT_FOR_UPDATE).

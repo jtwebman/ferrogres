@@ -887,6 +887,7 @@ fn on_conflict_update(
     }
     check_not_null(cx, t.rel, t.attrs, &new)?;
     check_checks(cx, t.rel, t.attrs, &t.checks, &new)?;
+    let keys = crate::indexcmds::keys_updated(&t.indexes, &old, &new);
     let newtid = match heapam::update_wait(
         cx.xact,
         Some(&cx.wait(&t.rel.relname)),
@@ -894,6 +895,7 @@ fn on_conflict_update(
         tid,
         &t.desc,
         &new,
+        keys,
     )? {
         Ok(n) => n,
         Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
@@ -1980,7 +1982,13 @@ impl<'c> Mt<'c, '_, '_> {
             (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, &wrow)?),
             (CmdType::Update, Some(tid)) => {
                 let w = cx.wait(&t.rel.relname);
-                heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &wrow)?
+                let keys = t.indexes.iter().any(|i| i.is_fk_key())
+                    && match &oldrow {
+                        Some(o) => crate::indexcmds::keys_updated(&t.indexes, o, &wrow),
+                        None => fetch_row(cx, t, tid)?
+                            .is_some_and(|o| crate::indexcmds::keys_updated(&t.indexes, &o, &wrow)),
+                    };
+                heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &wrow, keys)?
             }
             (_, Some(tid)) => {
                 let w = cx.wait(&t.rel.relname);
