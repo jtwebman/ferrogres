@@ -132,9 +132,96 @@ fn filenode(io: &IoCx, relid: Oid) -> Result<Option<Oid>> {
     Ok(Some(io.cat.locator(c, relid)?.rel).filter(|&n| n != 0))
 }
 
+/// matches src/backend/utils/adt/tid.c currtid_internal.
+// ponytail: the tid is returned as is once it's in range; update chains
+// (`table_tuple_get_latest_tid`) aren't followed.
+fn currtid_internal(io: &IoCx, relid: Oid, tid: &[u8]) -> Result<Vec<u8>> {
+    let cat = io.cat;
+    let r = cat.rel(relid).unwrap();
+    let role = io.env.map_or(10, |e| e.role);
+    if !io.env.is_some_and(|e| e.superuser)
+        && cat.pg_class_aclmask(relid, role, catalog::ACL_SELECT, catalog::MaskHow::Any) == 0
+    {
+        return Err(crate::aclchk::aclcheck_error(
+            parser::ast::ObjectType::Table,
+            &r.relname,
+        ));
+    }
+    if r.relkind == b'v' {
+        let ctid = cat
+            .columns(relid)
+            .iter()
+            .position(|a| a.attname == "ctid")
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "currtid cannot handle views with no CTID"
+                )
+            })?;
+        if cat.columns(relid)[ctid].atttypid != types::typoid::TID {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "ctid isn't of type TID"
+            ));
+        }
+        let q = crate::rewrite::view_query(cat, io.sp, relid)?;
+        if let Some(crate::nodes::Expr::Var(v)) = q.target_list.get(ctid).map(|t| &t.expr)
+            && v.varattno == -1
+            && let Some(crate::nodes::RteKind::Relation { relid: base, .. }) =
+                q.rtable.get(v.varno - 1).map(|e| &e.kind)
+        {
+            return currtid_internal(io, *base, tid);
+        }
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "currtid cannot handle this view"
+        ));
+    }
+    if !has_storage(r.relkind) || r.relkind == b'i' {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot look at latest visible tid for relation \"%s.%s\"",
+            cat.namespace(r.relnamespace).map_or("", |n| &n.nspname),
+            &r.relname
+        ));
+    }
+    let c = io
+        .env
+        .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none"))?
+        .xact
+        .cluster();
+    let blk = (u16::from_le_bytes([tid[0], tid[1]]) as u32) << 16 | u16::from_le_bytes([tid[2], tid[3]]) as u32;
+    let off = u16::from_le_bytes([tid[4], tid[5]]);
+    if blk >= c.nblocks(cat.locator(c, relid)?)? {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "tid (%u, %u) is not valid for relation \"%s\"", blk, off as u32, &r.relname
+        ));
+    }
+    Ok(tid.to_vec())
+}
+
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::Scalar;
     Some(match prosrc {
+        // matches src/backend/utils/adt/tid.c currtid_byrelname
+        "currtid_byrelname" => Scalar(|cx, a| {
+            let name = String::from_utf8_lossy(a[0].as_ref().unwrap().as_bytes()).into_owned();
+            let relid = super::regproc::input(cx.io, 2205, &name)?;
+            let r = cx.io.cat.rel(relid).unwrap();
+            if r.relkind == b'i' || r.relkind == b'I' {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot open relation \"%s\"", &r.relname
+                )
+                .detail(
+                    "This operation is not supported for indexes.",
+                    errors::args![],
+                ));
+            }
+            let tid = currtid_internal(cx.io, relid, a[1].as_ref().unwrap().as_bytes())?;
+            Ok(Some(Datum::from_bytes(tid)))
+        }),
         "pg_relation_size" => Scalar(|cx, a| {
             let fork = fork_of(&String::from_utf8_lossy(a[1].as_ref().unwrap().as_bytes()))?;
             size_fn(cx, a, |io, id, _| rel_size(io, id, &[fork]))
