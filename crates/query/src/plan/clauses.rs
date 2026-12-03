@@ -385,8 +385,19 @@ impl Ece<'_, '_> {
             if let Some(w) = &mut q.jointree.quals {
                 self.fold_mut(w)?;
             }
-            // grouping sets null the grouped columns above them
-            if !q.grouping_sets.is_empty() {
+            // grouping sets null the grouped columns above them; else a
+            // grouped column is its expression
+            if q.grouping_sets.is_empty() {
+                for (g, rte) in q.rtable.iter().enumerate() {
+                    if let RteKind::Group { exprs } = &rte.kind {
+                        for (k, e) in exprs.iter().enumerate() {
+                            if self.nonnullable(e) {
+                                self.notnull.insert((g + 1, k as i16 + 1));
+                            }
+                        }
+                    }
+                }
+            } else {
                 self.notnull.clear();
             }
         }
