@@ -99,7 +99,12 @@ impl CatalogSnapshot {
                 "tablespace \"%s\" already exists", new
             ));
         }
-        self.update_cols(x, PG_TABLESPACE, &[("oid", spc.oid as i64)], &[("spcname", name(new))])?;
+        self.update_cols(
+            x,
+            PG_TABLESPACE,
+            &[("oid", spc.oid as i64)],
+            &[("spcname", name(new))],
+        )?;
         x.command_counter_increment()
     }
 
@@ -115,7 +120,12 @@ impl CatalogSnapshot {
             .scan_raw(x, PG_TABLESPACE, 4)?
             .into_iter()
             .find(|v| v[0].as_ref().map(|d| d.as_oid()) == Some(spc.oid))
-            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "cache lookup failed for tablespace %u", spc.oid))?;
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for tablespace %u", spc.oid
+                )
+            })?;
         let old_acl = row[3].as_ref().and_then(crate::acl_from_datum);
         let new_acl = old_acl
             .as_ref()
@@ -178,7 +188,12 @@ impl CatalogSnapshot {
 
     /// Replace a tablespace's `spcoptions` (ALTER TABLESPACE SET/RESET,
     /// after the caller's checks); no items store NULL.
-    pub fn set_tablespace_options(&self, x: &Transaction, spc: Oid, items: &[String]) -> Result<()> {
+    pub fn set_tablespace_options(
+        &self,
+        x: &Transaction,
+        spc: Oid,
+        items: &[String],
+    ) -> Result<()> {
         self.update_cols(
             x,
             PG_TABLESPACE,

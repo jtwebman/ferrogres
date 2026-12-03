@@ -35,7 +35,6 @@ mod castagg;
 mod collation;
 mod constraint;
 mod conversion;
-mod largeobject;
 mod database;
 mod ddl;
 mod defacl;
@@ -43,6 +42,7 @@ mod evtrig;
 mod extension;
 mod foreign;
 mod index;
+mod largeobject;
 mod misccmds;
 mod namespace;
 mod opcmds;
@@ -72,9 +72,6 @@ pub use castagg::AggDef;
 pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use conversion::PG_CONVERSION;
-pub use largeobject::{
-    LOBLKSIZE, LoMeta, MAX_LARGE_OBJECT_SIZE, PG_LARGEOBJECT, PG_LARGEOBJECT_METADATA,
-};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use defacl::{PG_DEFAULT_ACL, aclitemsort};
@@ -84,6 +81,9 @@ pub use foreign::{
     FdwAlter, PG_FOREIGN_DATA_WRAPPER, PG_FOREIGN_SERVER, PG_FOREIGN_TABLE, PG_USER_MAPPING,
 };
 pub use index::{CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
+pub use largeobject::{
+    LOBLKSIZE, LoMeta, MAX_LARGE_OBJECT_SIZE, PG_LARGEOBJECT, PG_LARGEOBJECT_METADATA,
+};
 pub use misccmds::PG_LANGUAGE;
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use opcmds::{

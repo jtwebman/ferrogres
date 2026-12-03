@@ -748,7 +748,10 @@ impl Session {
         let quote = |s: &str| format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''"));
         let mut lits = Vec::new();
         for (i, (a, &t)) in args.iter().zip(&p.proargtypes).enumerate() {
-            let tn = self.catalog.typ(t).map_or("text".to_string(), |t| t.typname.clone());
+            let tn = self
+                .catalog
+                .typ(t)
+                .map_or("text".to_string(), |t| t.typname.clone());
             let fmt = match arg_formats.len() {
                 0 => 0,
                 1 => arg_formats[0],

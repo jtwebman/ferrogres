@@ -4523,7 +4523,11 @@ fn small_gaps() {
 /// protocols.
 #[test]
 fn largeobjects() {
-    difftest_file("largeobjects.sql", include_str!("sql/largeobjects.sql"), 100);
+    difftest_file(
+        "largeobjects.sql",
+        include_str!("sql/largeobjects.sql"),
+        100,
+    );
 }
 
 /// `sql/alter_database.sql` (P1-134: ALTER DATABASE options / RENAME /
@@ -5999,4 +6003,61 @@ fn rowtype_deps() {
             String::from_utf8_lossy(&out)
         );
     }
+}
+
+/// LISTEN/NOTIFY across two sessions (P1-134): delivery at commit, nothing
+/// for a rolled-back NOTIFY, dedupe, `pg_notify`, `pg_listening_channels`.
+/// Same messages as stock (the sender's pid masked).
+#[test]
+fn notify_two_sessions() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let run = |srv: &Server| {
+        let (mut a, mut ra) = srv.connect();
+        until_ready(&mut ra);
+        let (mut b, mut rb) = srv.connect();
+        until_ready(&mut rb);
+        let mut out = Vec::new();
+        let mut step = |w: &mut UnixStream, r: &mut BufReader<UnixStream>, q: &str| {
+            F::Query(q.into()).write(w).unwrap();
+            for m in until_ready(r) {
+                out.push(match m {
+                    B::NotificationResponse {
+                        channel, payload, ..
+                    } => B::NotificationResponse {
+                        pid: 0,
+                        channel,
+                        payload,
+                    },
+                    m => comparable(m),
+                });
+            }
+        };
+        step(&mut b, &mut rb, "listen c1; listen c2");
+        step(&mut a, &mut ra, "notify c1, 'hello'");
+        step(&mut b, &mut rb, "select 1");
+        step(&mut a, &mut ra, "begin; notify c1, 'rolled back'; rollback");
+        step(
+            &mut a,
+            &mut ra,
+            "begin; notify c2, 'x'; notify c2, 'x'; notify c3",
+        );
+        step(&mut b, &mut rb, "select 2");
+        step(&mut a, &mut ra, "commit; select pg_notify('c2', 'viafn')");
+        step(
+            &mut b,
+            &mut rb,
+            "select * from pg_listening_channels() order by 1",
+        );
+        step(&mut b, &mut rb, "unlisten c1; select 3");
+        step(&mut a, &mut ra, "notify c1; notify c2, 'last'");
+        step(&mut b, &mut rb, "select 4");
+        step(&mut a, &mut ra, "select pg_notify('', 'x')");
+        out
+    };
+    let (sa, oa) = (run(&stock), run(&ours));
+    assert!(sa == oa, "{sa:?}\nvs\n{oa:?}");
 }

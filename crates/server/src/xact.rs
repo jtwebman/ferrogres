@@ -99,6 +99,9 @@ pub struct Xact {
     chain: bool,
     /// `XACT_FLAGS_PIPELINING`: an Execute completed in this transaction.
     pub pipelining: bool,
+    /// A transaction aborted since the flag was last cleared (its NOTIFYs
+    /// are dropped).
+    pub aborted: bool,
     /// Counts ended top-level transactions; a portal from an earlier one is
     /// gone (AtCommit_Portals / AtCleanup_Portals).
     pub generation: u64,
@@ -187,6 +190,7 @@ impl Xact {
             }],
             chain: false,
             pipelining: false,
+            aborted: false,
             generation: 0,
             notices: Vec::new(),
             storage,
@@ -750,6 +754,7 @@ impl Xact {
     /// committed catalogs.
     fn abort_transaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(false, 1);
+        self.aborted = true;
         self.snapshot = None;
         self.ddl = None;
         self.shared_ddl = false;

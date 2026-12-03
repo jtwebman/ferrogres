@@ -88,6 +88,8 @@ mod comment;
 mod constraints;
 mod conversioncmds;
 mod locmds;
+mod notify;
+pub use notify::NotifyHub;
 pub mod copy;
 pub mod domaincmds;
 mod evtrig;
@@ -222,6 +224,10 @@ pub struct Session {
     pub(crate) lo: RefCell<exec::lofuncs::LoState>,
     /// The channels LISTEN names (async.c `listenChannels`).
     pub(crate) listen: RefCell<std::collections::BTreeSet<String>>,
+    /// The other sessions' listeners; set by the server.
+    pub hub: Option<std::sync::Arc<NotifyHub>>,
+    /// NOTIFYs of the running transaction (`pendingNotifies`).
+    pub pending_notify: RefCell<Vec<(String, String)>>,
     /// How deeply SQL-language function calls are nested right now.
     pub(crate) sql_depth: Cell<u32>,
     /// How many trigger functions are running (`pg_trigger_depth()`).

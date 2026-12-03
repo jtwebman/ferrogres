@@ -83,7 +83,8 @@ fn tablespace(stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             if r.newname.starts_with("pg_") && !ctx.guc.guc().bool("allow_system_table_mods") {
                 return Err(error!(
                     sqlstate::RESERVED_NAME,
-                    "unacceptable tablespace name \"%s\"", r.newname.as_str()
+                    "unacceptable tablespace name \"%s\"",
+                    r.newname.as_str()
                 )
                 .detail(
                     "The prefix \"pg_\" is reserved for system tablespaces.",

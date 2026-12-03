@@ -752,6 +752,7 @@ impl CatalogSnapshot {
     /// ALTER DATABASE name [WITH] IS_TEMPLATE / ALLOW_CONNECTIONS /
     /// CONNECTION LIMIT (`AlterDatabase` after option parsing; the caller
     /// checked the limit).
+    #[allow(clippy::too_many_arguments)]
     pub fn alter_database_options(
         &self,
         x: &Transaction,
@@ -839,7 +840,12 @@ impl CatalogSnapshot {
             ));
         }
         busy(d.oid, old)?;
-        self.update_cols(x, PG_DATABASE, &[("oid", d.oid as i64)], &[("datname", name(new))])?;
+        self.update_cols(
+            x,
+            PG_DATABASE,
+            &[("oid", d.oid as i64)],
+            &[("datname", name(new))],
+        )?;
         x.command_counter_increment()
     }
 

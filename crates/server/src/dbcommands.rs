@@ -344,7 +344,8 @@ impl Session {
         if let Stmt::AlterDatabase(s) = stmt
             && s.options.iter().any(|o| o.defname == "tablespace")
         {
-            self.xact.prevent_in_block("ALTER DATABASE SET TABLESPACE")?;
+            self.xact
+                .prevent_in_block("ALTER DATABASE SET TABLESPACE")?;
         }
         if let Some(c) = self.xact.catalog()? {
             self.catalog = c;
@@ -691,10 +692,24 @@ impl Session {
                 "ALTER DATABASE SET TABLESPACE is not supported yet"
             ));
         }
-        let template = template.filter(|d| d.arg.is_some()).map(def_bool).transpose()?;
-        let template = template.or(s.options.iter().any(|d| d.defname == "is_template").then_some(false));
-        let allow = allow.filter(|d| d.arg.is_some()).map(def_bool).transpose()?;
-        let allow = allow.or(s.options.iter().any(|d| d.defname == "allow_connections").then_some(true));
+        let template = template
+            .filter(|d| d.arg.is_some())
+            .map(def_bool)
+            .transpose()?;
+        let template = template.or(s
+            .options
+            .iter()
+            .any(|d| d.defname == "is_template")
+            .then_some(false));
+        let allow = allow
+            .filter(|d| d.arg.is_some())
+            .map(def_bool)
+            .transpose()?;
+        let allow = allow.or(s
+            .options
+            .iter()
+            .any(|d| d.defname == "allow_connections")
+            .then_some(true));
         let limit = match limit {
             Some(d) if d.arg.is_some() => {
                 let l = def_int32(d)?;
@@ -711,8 +726,15 @@ impl Session {
         };
         let (user, _) = self.user();
         let x = self.xact.tx()?;
-        self.catalog
-            .alter_database_options(x, &s.dbname, user, self.superuser, template, allow, limit)
+        self.catalog.alter_database_options(
+            x,
+            &s.dbname,
+            user,
+            self.superuser,
+            template,
+            allow,
+            limit,
+        )
     }
 
     /// `RenameDatabase`.
@@ -755,7 +777,8 @@ impl Session {
         let Some(new_owner) = self.catalog.authid_by_name(&name).map(|a| a.oid) else {
             return Err(error!(
                 sqlstate::UNDEFINED_OBJECT,
-                "role \"%s\" does not exist", name.as_str()
+                "role \"%s\" does not exist",
+                name.as_str()
             ));
         };
         let dbname = match &a.object {

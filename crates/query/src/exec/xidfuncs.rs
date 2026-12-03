@@ -46,7 +46,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_current_snapshot" => Scalar(|cx, _| {
             let x = xact(cx)?;
             let next = x.cluster().next_full_xid();
-            let s = cx.io.env.and_then(|e| e.snapshot.cloned()).unwrap_or_else(|| x.snapshot());
+            let s = cx
+                .io
+                .env
+                .and_then(|e| e.snapshot.cloned())
+                .unwrap_or_else(|| x.snapshot());
             let mut xip: Vec<u64> = s.xip.iter().map(|&v| full_xid(next, v)).collect();
             xip.sort_unstable();
             xip.dedup();

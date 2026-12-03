@@ -68,6 +68,8 @@ pub struct Shared {
     pub procs: Mutex<std::collections::VecDeque<u32>>,
     /// Held by a checkpoint; `true` once shut down (no more checkpoints).
     pub checkpointing: Mutex<bool>,
+    /// LISTEN/NOTIFY inboxes.
+    pub hub: Arc<query::NotifyHub>,
 }
 
 /// The latest committed catalog snapshot of each database, loaded on first
@@ -228,6 +230,7 @@ fn start() -> Result<(), PgError> {
         }),
         cluster,
         checkpointing: Mutex::new(false),
+        hub: Arc::new(query::NotifyHub::default()),
     });
     {
         let shared = shared.clone();

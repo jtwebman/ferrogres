@@ -114,7 +114,14 @@ fn permission_denied(id: Oid) -> errors::PgError {
 }
 
 /// What `inv_open` checks: existence and the privileges `read`/`write` need.
-fn check_open(cx: &FnCx, env: &Env, id: Oid, read: bool, write: bool, snap: &Snapshot) -> Result<()> {
+fn check_open(
+    cx: &FnCx,
+    env: &Env,
+    id: Oid,
+    read: bool,
+    write: bool,
+    snap: &Snapshot,
+) -> Result<()> {
     let cat = cx.io.cat;
     let Some(m) = cat.lo_meta(env.xact, snap, id)? else {
         return Err(error!(
@@ -260,9 +267,7 @@ fn get_fragment(cx: &FnCx, id: Oid, offset: i64, nbytes: i32) -> Result<Vec<u8>>
         ));
     }
     check_seek(offset)?;
-    cx.io
-        .cat
-        .lo_read(env.xact, &snap, id, offset, len as usize)
+    cx.io.cat.lo_read(env.xact, &snap, id, offset, len as usize)
 }
 
 /// `lo_import_internal`.
@@ -453,7 +458,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Scalar(|cx, a| import(cx, bytes(a, 0), a[1].as_ref().unwrap().as_oid()))
         }
         "be_lo_export" => Scalar(|cx, a| export(cx, a[0].as_ref().unwrap().as_oid(), bytes(a, 1))),
-        "be_lo_truncate" => Scalar(|cx, a| truncate(cx, int(a, 0), int(a, 1) as i64, "lo_truncate()")),
+        "be_lo_truncate" => {
+            Scalar(|cx, a| truncate(cx, int(a, 0), int(a, 1) as i64, "lo_truncate()"))
+        }
         "be_lo_truncate64" => Scalar(|cx, a| {
             truncate(
                 cx,
@@ -462,7 +469,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 "lo_truncate64()",
             )
         }),
-        "be_lo_get" => Scalar(|cx, a| bytea(get_fragment(cx, a[0].as_ref().unwrap().as_oid(), 0, -1)?)),
+        "be_lo_get" => {
+            Scalar(|cx, a| bytea(get_fragment(cx, a[0].as_ref().unwrap().as_oid(), 0, -1)?))
+        }
         "be_lo_get_fragment" => Scalar(|cx, a| {
             let n = int(a, 2);
             if n < 0 {
