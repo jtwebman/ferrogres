@@ -2145,6 +2145,21 @@ fn exec_cmd<'a>(
                 raw,
             )
             .map_err(no_position)?;
+            // RememberAllDependentForRebuilding(AT_SetExpression)
+            for (class, objid, _) in tab.cur.column_dependents(x, relid, a.attnum)? {
+                if class == 1259
+                    && !matches!(
+                        tab.cur.rel(objid).map(|r| r.relkind),
+                        Some(b'i' | b'I' | b'S')
+                    )
+                {
+                    return Err(error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "unexpected object depending on column: %s",
+                        errors::Arg::Msg(crate::typecmds::describe(cx, (class, objid, 0)))
+                    ));
+                }
+            }
             tab.cur = tab.cur.set_default_gen(
                 x,
                 relid,
@@ -2490,6 +2505,12 @@ fn exec_cmd<'a>(
                 }
                 None => None,
             };
+            // ATPrepAlterColumnType: no stored value of the row type
+            if matches!(tab.cur.rel(relid).map(|r| r.relkind), Some(b'r' | b'p')) {
+                let reltype = tab.cur.rel(relid).map_or(0, |r| r.reltype);
+                let ccx = cx.with_cat(&tab.cur);
+                crate::typealter::find_composite_type_dependencies(&ccx, ctx, reltype, relid)?;
+            }
             // RememberAllDependentForRebuilding
             rebuild::remember(cx, ctx, tab, attnum, col)?;
             crate::statscmds::remember_for_rebuild(

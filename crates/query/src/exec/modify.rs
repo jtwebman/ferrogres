@@ -650,6 +650,9 @@ pub(crate) fn stored_generated(
                 crate::nodes::read::string_to_node(&d.adbin)?,
                 a.attcollation,
             );
+            if let Some(env) = cx.io.env {
+                crate::aclchk::check_expr_funcs(cat, env.role, env.superuser, &e)?;
+            }
             out.push((i, compile(cat, &e, &layout)?));
         }
     }
