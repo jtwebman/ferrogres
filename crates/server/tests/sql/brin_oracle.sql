@@ -15,10 +15,14 @@ insert into bo (id, pad) values (null, repeat('p', 440));
 create index bo_id on bo using brin (id, t) with (pages_per_range = 2);
 create index bo_incl on bo using brin (b, ip, r) with (pages_per_range = 8);
 create index bo_long on bo using brin (pad) with (pages_per_range = 16);
+create index bo_bloom on bo using brin (id int4_bloom_ops(n_distinct_per_range = 100, false_positive_rate = 0.05),
+  t text_bloom_ops) with (pages_per_range = 4);
+create index bo_multi on bo using brin (id int4_minmax_multi_ops(values_per_range = 16),
+  ip inet_minmax_multi_ops) with (pages_per_range = 4);
 -- past the summarized ranges, then summarized
 insert into bo select i, 'v' || i, null, null, null, repeat('p', 400)
   from generate_series(3001, 3400) i;
-select brin_summarize_new_values('bo_id') > 0;
+select brin_summarize_new_values('bo_id') > 0, brin_summarize_new_values('bo_bloom') > 0;
 select brin_desummarize_range('bo_id', 0), brin_desummarize_range('bo_incl', 8);
 -- widen ranges in place and onto other pages (longer rows last: stock's
 -- free space map would put shorter ones in the pages they leave)

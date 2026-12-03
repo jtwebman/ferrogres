@@ -690,7 +690,12 @@ pub(crate) fn reloptions_for(
                 ));
             }
             b'i' => {
-                let Ok(v) = value.trim().parse::<i64>() else {
+                // parse_int: a fraction rounds (rint)
+                let v = value.trim().parse::<i64>().ok().or_else(|| {
+                    let f = value.trim().parse::<f64>().ok()?;
+                    (f.abs() < 2147483648.0).then(|| f.round_ties_even() as i64)
+                });
+                let Some(v) = v else {
                     return Err(error!(
                         sqlstate::INVALID_PARAMETER_VALUE,
                         "invalid value for integer option \"%s\": %s", name, value

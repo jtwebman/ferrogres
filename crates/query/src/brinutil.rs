@@ -770,6 +770,7 @@ impl BrinDesc {
             brin::insert_tuple(x, &self.ix, blk as u32, &t)?;
             blk += ppr as u64;
         }
+        brin::finish_build(cx.cluster, &self.ix)?;
         Ok(n)
     }
 
@@ -988,7 +989,10 @@ pub(crate) fn vacuum_cleanup(
     {
         if cat.rel(i).is_some_and(|r| r.relam == BRIN_AM_OID) {
             let d = brin_index(cat, ecx.cluster, i)?;
+            brin::vacuum_scan(ecx.cluster, &d.ix)?;
             d.summarize(&ecx, brin::ALL_BLOCKRANGES, false)?;
+            // the index's pg_class update invalidates its relcache entry
+            ecx.cluster.forget_target_block(d.ix.loc);
         }
     }
     Ok(())

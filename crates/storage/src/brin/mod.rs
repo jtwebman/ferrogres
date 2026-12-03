@@ -578,20 +578,41 @@ impl<'a> Op<'a> {
         self.log(&r)
     }
 
-    /// `brin_getinsertbuffer`: a page with room for `size` bytes other
-    /// than `old` (extended: returns true).
-    fn insert_buffer(&mut self, old: Option<u32>, size: usize) -> Result<(u32, bool)> {
+    /// `brin_getinsertbuffer`: a page with room for `size` bytes (the
+    /// cached target block, else the FSM's choice, else a new page:
+    /// returns true).
+    fn insert_buffer(&mut self, _old: Option<u32>, size: usize) -> Result<(u32, bool)> {
+        let loc = self.ix.loc;
         let n = self.nblocks()?;
-        if n > 0 && Some(n - 1) != old {
-            let p = self.read(n - 1)?;
-            if free_space(&p[..]) >= size {
-                return Ok((n - 1, false));
+        let mut newblk = self.c.target_block(loc).filter(|&b| b < n);
+        if newblk.is_none() {
+            newblk = crate::freespace::get_page_with_free_space(self.pool, self.c, loc, size)?;
+        }
+        while let Some(blk) = newblk {
+            if blk >= n {
+                break;
             }
+            let free = free_space(&self.read(blk)?[..]);
+            if free >= size {
+                self.c.set_target_block(loc, blk);
+                return Ok((blk, false));
+            }
+            newblk = crate::freespace::record_and_get(self.pool, self.c, loc, blk, free, size)?;
         }
         let (blk, _) = self
             .pool
-            .extend(&self.c.smgr, self.ix.loc, Fork::Main, |_| {})?;
+            .extend(&self.c.smgr, loc, Fork::Main, |_| {})?;
+        self.c.set_target_block(loc, blk);
         Ok((blk, true))
+    }
+
+    /// After using an extended page: `RecordPageWithFreeSpace` of what is
+    /// left + `FreeSpaceMapVacuumRange`.
+    fn record_extended(&mut self, blk: u32) -> Result<()> {
+        let free = free_space(&self.read(blk)?[..]);
+        let loc = self.ix.loc;
+        crate::freespace::record(self.pool, self.c, loc, blk, free)?;
+        crate::freespace::vacuum_range(self.pool, self.c, loc, blk, blk + 1)
     }
 
     fn too_big(&self, size: usize) -> Result<()> {
@@ -641,6 +662,9 @@ impl<'a> Op<'a> {
             .extend_from_slice(t);
         r.block(1, self.ix.loc, Fork::Main, map, 0);
         self.log(&r)?;
+        if extended {
+            self.record_extended(blk)?;
+        }
         Ok((blk, off))
     }
 
@@ -717,6 +741,9 @@ impl<'a> Op<'a> {
             crate::xlog::REGBUF_STANDARD,
         );
         self.log(&r)?;
+        if extended {
+            self.record_extended(blk)?;
+        }
         Ok(true)
     }
 
@@ -871,6 +898,36 @@ pub fn update_tuple(
     let c = x.cluster();
     let mut pool = c.buffers.lock();
     Op::new(&mut pool, c, ix, xid(x))?.doupdate(heap_blk, old, orig, new)
+}
+
+/// `terminate_brin_buildstate`: what is left of the build's last page goes
+/// to the FSM; the index's relcache invalidation (its `pg_class` update)
+/// forgets the insert target block.
+pub fn finish_build(c: &Cluster, ix: &BrinIndex) -> Result<()> {
+    let mut pool = c.buffers.lock();
+    if let Some(blk) = c.target_block(ix.loc) {
+        let mut op = Op::new(&mut pool, c, ix, 0)?;
+        let free = nbtree::free_space(&op.read(blk)?[..]);
+        crate::freespace::record(op.pool, c, ix.loc, blk, free)?;
+        crate::freespace::vacuum_range(op.pool, c, ix.loc, blk, blk + 1)?;
+    }
+    c.forget_target_block(ix.loc);
+    Ok(())
+}
+
+/// `brin_vacuum_scan`: every regular page's free space into the FSM, then
+/// its upper levels. (ponytail: an uninitialized page, left by a crash
+/// after extension, isn't initialized here.)
+pub fn vacuum_scan(c: &Cluster, ix: &BrinIndex) -> Result<()> {
+    let mut pool = c.buffers.lock();
+    let mut op = Op::new(&mut pool, c, ix, 0)?;
+    for blk in 0..op.nblocks()? {
+        let p = op.read(blk)?;
+        if is_regular(&p[..]) {
+            crate::freespace::record(op.pool, c, ix.loc, blk, free_space(&p[..]))?;
+        }
+    }
+    crate::freespace::vacuum_range(op.pool, c, ix.loc, 0, u32::MAX)
 }
 
 /// `brinRevmapDesummarizeRange` (true: done).
