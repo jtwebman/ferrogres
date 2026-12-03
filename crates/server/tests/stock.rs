@@ -1241,6 +1241,32 @@ fn vacuum() {
     assert!(sum.statements > 100, "{sum:?}");
 }
 
+/// `sql/reloptions_toast.sql` (P1-173: `toast.` reloptions, VACUUM leftovers)
+/// through `difftest`: zero differences.
+#[test]
+fn reloptions_toast() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/reloptions_toast.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "reloptions_toast.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 40, "{sum:?}");
+}
+
 /// `sql/aggregates.sql` through `difftest`, simple and extended protocol,
 /// each on fresh folders: zero differences.
 #[test]

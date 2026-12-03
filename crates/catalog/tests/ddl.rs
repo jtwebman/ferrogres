@@ -266,6 +266,7 @@ fn create_and_drop_like_stock() {
         columns: columns(&cat, name, &adbin),
         persistence: b'p',
         options: Vec::new(),
+        toast_options: Vec::new(),
         tablespace: 0,
         parents: Vec::new(),
         reserved_constraint_names: Vec::new(),

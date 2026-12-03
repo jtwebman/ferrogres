@@ -2704,6 +2704,13 @@ fn exec_cmd<'a>(
                 _ => reloptions(&have, &defs, reset)?,
             };
             tab.cur = tab.cur.set_reloptions(x, relid, &opts)?;
+            // ATExecSetRelOptions: the toast. options go to the TOAST table
+            let toast = tab.cur.rel(relid).unwrap().reltoastrelid;
+            if toast != 0 && defs.iter().any(|d| d.defnamespace.is_some()) {
+                let have = tab.cur.reloptions(x, toast)?;
+                let opts = crate::utility::toast_reloptions(&have, &defs, reset)?;
+                tab.cur = tab.cur.set_reloptions(x, toast, &opts)?;
+            }
         }
         Work::AddCheck(c) => {
             let mut verify = Vec::new();
@@ -3906,6 +3913,7 @@ pub(crate) fn create_table_as(
         columns,
         persistence,
         options: crate::utility::reloptions_create(&into.options)?,
+        toast_options: crate::utility::toast_reloptions(&[], &into.options, false)?,
         tablespace: 0,
         parents: Vec::new(),
         inherited_not_nulls: Vec::new(),

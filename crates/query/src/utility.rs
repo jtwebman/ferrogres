@@ -645,7 +645,60 @@ pub(crate) fn reloptions(
     defs: &[ast::DefElem],
     reset: bool,
 ) -> Result<Vec<String>> {
-    reloptions_for(old, defs, reset, heap_option)
+    check_namespaces(defs)?;
+    let main: Vec<_> = (defs.iter())
+        .filter(|d| d.defnamespace.is_none())
+        .cloned()
+        .collect();
+    reloptions_for(old, &main, reset, heap_option)
+}
+
+/// transformRelOptions' `validnsps` check for a table: only `toast`.
+fn check_namespaces(defs: &[ast::DefElem]) -> Result<()> {
+    match defs
+        .iter()
+        .filter_map(|d| d.defnamespace.as_deref())
+        .find(|n| *n != "toast")
+    {
+        Some(n) => Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "unrecognized parameter namespace \"%s\"", n
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The `toast.` options of a table's `defs` merged into the TOAST table's
+/// `old` reloptions (`transformRelOptions` with namespace `toast`, then
+/// `heap_reloptions` for `RELKIND_TOASTVALUE`).
+pub(crate) fn toast_reloptions(
+    old: &[String],
+    defs: &[ast::DefElem],
+    reset: bool,
+) -> Result<Vec<String>> {
+    check_namespaces(defs)?;
+    let toast: Vec<_> = (defs.iter())
+        .filter(|d| d.defnamespace.is_some())
+        .map(|d| ast::DefElem {
+            defnamespace: None,
+            ..d.clone()
+        })
+        .collect();
+    reloptions_for(old, &toast, reset, |n| {
+        heap_option(n).filter(|_| {
+            !matches!(
+                n,
+                "fillfactor"
+                    | "user_catalog_table"
+                    | "toast_tuple_target"
+                    | "parallel_workers"
+                    | "autovacuum_parallel_workers"
+                    | "autovacuum_analyze_threshold"
+                    | "autovacuum_analyze_scale_factor"
+                    | "log_autoanalyze_min_duration"
+            )
+        })
+    })
 }
 
 /// [`reloptions`] for CREATE TABLE and CREATE TABLE AS (`acceptOidsOff`):
@@ -684,8 +737,11 @@ pub(crate) fn reloptions_for(
         .cloned()
         .collect();
     for d in defs {
-        if d.defnamespace.is_some() {
-            return Err(not_supported("toast. reloptions"));
+        if let Some(ns) = &d.defnamespace {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "unrecognized parameter namespace \"%s\"", ns
+            ));
         }
         if reset {
             if d.arg.is_some() {
@@ -705,7 +761,7 @@ pub(crate) fn reloptions_for(
         let value = option_value(d);
         out.push(format!("{}={value}", d.defname));
     }
-    for o in &out {
+    for (k, o) in out.iter().enumerate() {
         let (name, value) = o.split_once('=').unwrap_or((o, ""));
         let Some((kind, lo, hi)) = kind(name) else {
             return Err(error!(
@@ -713,6 +769,13 @@ pub(crate) fn reloptions_for(
                 "unrecognized parameter \"%s\"", name
             ));
         };
+        // parseRelOptionsInternal
+        if out[..k].iter().any(|p| p.split('=').next() == Some(name)) {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "parameter \"%s\" specified more than once", name
+            ));
+        }
         match kind {
             b'b' if guc_bool(value).is_none() => {
                 return Err(error!(
@@ -762,8 +825,14 @@ pub(crate) fn reloptions_for(
                 }
             }
             // ponytail: the only enum option so far is GiST's buffering
+            // StdRdOptIndexCleanupValues also has the boolean spellings
             b'e' if !["on", "off", "auto"]
                 .iter()
+                .chain(if name == "vacuum_index_cleanup" {
+                    &["true", "false", "yes", "no", "1", "0"][..]
+                } else {
+                    &[]
+                })
                 .any(|v| v.eq_ignore_ascii_case(value)) =>
             {
                 return Err(error!(
@@ -1319,6 +1388,7 @@ pub(crate) fn create_relation_ext(
         columns: m.columns,
         persistence,
         options,
+        toast_options: toast_reloptions(&[], &stmt.options, false)?,
         tablespace,
         parents: m.parents,
         inherited_not_nulls: m.not_nulls,

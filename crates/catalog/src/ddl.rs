@@ -98,6 +98,8 @@ pub struct CreateTable {
     pub persistence: u8,
     /// `reloptions` (`name=value` items, already validated), if any.
     pub options: Vec<String>,
+    /// The TOAST table's `reloptions` (`toast.` options).
+    pub toast_options: Vec<String>,
     /// `reltablespace`: 0 for the database's default tablespace.
     pub tablespace: Oid,
     /// `INHERITS`: the parents, in order (pg_inherits `inhseqno`).
@@ -319,6 +321,7 @@ pub(crate) struct NewToast {
     pub persistence: u8,
     pub frozenxid: u32,
     pub minmxid: u32,
+    pub options: Vec<String>,
     /// The parent's `reltablespace`.
     pub tablespace: Oid,
 }
@@ -680,7 +683,7 @@ impl CatalogSnapshot {
             frozenxid: t.frozenxid,
             minmxid: t.minmxid,
             persistence: t.persistence,
-            options: None,
+            options: text_array(&t.options),
             tablespace: t.tablespace,
         }))?);
         let toast_cols: [(&str, Oid, i16, bool); 3] = [
@@ -1219,6 +1222,7 @@ impl CatalogSnapshot {
                 persistence,
                 frozenxid: recent_xmin,
                 minmxid,
+                options: def.toast_options.clone(),
                 tablespace: def.tablespace,
             };
             self.create_toast(&w, &mut rows, relid, &t, backend)?;

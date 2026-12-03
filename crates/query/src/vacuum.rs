@@ -173,6 +173,8 @@ struct Opts {
     truncate: Option<bool>,
     /// ONLY_DATABASE_STATS: no relation is processed.
     only_database_stats: bool,
+    /// PARALLEL: -1 when not given.
+    nworkers: i32,
 }
 
 /// `ExecVacuum`'s option parsing and sanity checks.
@@ -181,7 +183,7 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
         (false, false, false, false, false);
     let (mut disable_page_skipping, mut process_main, mut process_toast) = (false, true, true);
     let (mut skip_database_stats, mut only_database_stats) = (false, false);
-    let mut nworkers = 0;
+    let mut nworkers = -1;
     let mut ring_size = -1;
     let (mut index_cleanup, mut truncate) = (None, None);
     for opt in &stmt.options {
@@ -269,6 +271,7 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
         index_cleanup,
         truncate,
         only_database_stats,
+        nworkers,
     };
     if full && nworkers > 0 {
         return Err(error!(
@@ -366,9 +369,35 @@ fn warning(msg: PgError, notices: &mut Vec<PgError>) {
     notices.push(msg);
 }
 
+/// `vacuum`: refuses recursive calls, then [`exec_vacuum_inner`].
+pub(crate) fn exec_vacuum(
+    cx: &Cx,
+    stmt: &ast::VacuumStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    parse_options(cx, stmt)?;
+    // A hostile index expression could call ANALYZE while we run one.
+    if ctx.session.in_vacuum.get() {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "%s cannot be executed from VACUUM or ANALYZE",
+            if stmt.is_vacuumcmd {
+                "VACUUM"
+            } else {
+                "ANALYZE"
+            }
+        ));
+    }
+    ctx.session.in_vacuum.set(true);
+    let r = exec_vacuum_inner(cx, stmt, ctx, notices);
+    ctx.session.in_vacuum.set(false);
+    r
+}
+
 /// `vacuum` with the work of `vacuum_rel`/`analyze_rel` that ends in
 /// `pg_class`.
-pub(crate) fn exec_vacuum(
+fn exec_vacuum_inner(
     cx: &Cx,
     stmt: &ast::VacuumStmt,
     ctx: &QueryCtx,
@@ -378,8 +407,8 @@ pub(crate) fn exec_vacuum(
     let cat = cx.cat;
     let stmttype = if o.vacuum { "VACUUM" } else { "ANALYZE" };
     let _ = stmttype;
-    // (relid, column list)
-    let mut rels: Vec<(Oid, &[String])> = Vec::new();
+    // (relid, column list, is a partition or child found by expansion)
+    let mut rels: Vec<(Oid, &[String], bool)> = Vec::new();
     if o.only_database_stats {
         // vacuum(): only vac_update_datfrozenxid
     } else if stmt.rels.is_empty() {
@@ -395,7 +424,7 @@ pub(crate) fn exec_vacuum(
                 warning(w, notices);
                 continue;
             }
-            rels.push((r.oid, &[]));
+            rels.push((r.oid, &[], false));
         }
     } else {
         for vr in &stmt.rels {
@@ -409,10 +438,13 @@ pub(crate) fn exec_vacuum(
                     false,
                 )?
                 .unwrap();
-            if let Some(w) = permitted(cat, ctx, relid, o.vacuum) {
-                warning(w, notices);
-                continue;
-            }
+            let allowed = match permitted(cat, ctx, relid, o.vacuum) {
+                Some(w) => {
+                    warning(w, notices);
+                    false
+                }
+                None => true,
+            };
             let r = cat.rel(relid).unwrap();
             if o.vacuum && r.relkind == b'p' && !rv.inh {
                 warning(
@@ -425,7 +457,14 @@ pub(crate) fn exec_vacuum(
                     notices,
                 );
             }
-            rels.push((relid, &vr.va_cols));
+            if allowed {
+                rels.push((relid, &vr.va_cols, false));
+            }
+            // expand_vacuum_rel: partitions and children, unless ONLY
+            if rv.inh {
+                let all = cat.find_all_inheritors(relid);
+                rels.extend(all[1..].iter().map(|&c| (c, &vr.va_cols[..], true)));
+            }
         }
     }
     if o.skip_locked {
@@ -447,8 +486,13 @@ pub(crate) fn exec_vacuum(
         }
         Ok(())
     };
-    for (relid, va_cols) in rels {
+    for (relid, va_cols, child) in rels {
         let r = cat.rel(relid).unwrap();
+        // vacuum_rel / analyze_rel check the privileges of what expansion found
+        if child && let Some(w) = permitted(cat, ctx, relid, o.vacuum) {
+            warning(w, notices);
+            continue;
+        }
         // vacuum_rel / analyze_rel
         let mode = if o.vacuum && o.full && r.relkind != b'p' {
             storage::lmgr::ACCESS_EXCLUSIVE
@@ -507,6 +551,23 @@ pub(crate) fn exec_vacuum(
                 }
                 for rel in todo {
                     let base = cur.as_ref().unwrap_or(cat);
+                    // dead_items_alloc: only one worker per index
+                    if rel == relid
+                        && o.nworkers > 0
+                        && r.relpersistence == b't'
+                        && o.index_cleanup != Some(Some(false))
+                        && cat.indexes_of(relid).count() > 1
+                    {
+                        warning(
+                            report!(
+                                Warning,
+                                sqlstate::WARNING,
+                                "disabling parallel option of vacuum on \"%s\" --- cannot vacuum temporary tables in parallel",
+                                &r.relname
+                            ),
+                            notices,
+                        );
+                    }
                     let start = crate::pgstat::now();
                     let (stats, live, dead) = lazy_vacuum_rel(ctx, base, rel, &o)?;
                     // pgstat_report_vacuum
@@ -599,6 +660,16 @@ pub(crate) fn exec_vacuum(
                 // do_analyze_rel's inh pass of a partitioned table
                 let start = crate::pgstat::now();
                 h.report_analyze(cat.db.oid, relid, 0, 0, va_cols.is_empty(), start);
+                // vac_update_relstats(-1, totalrows, 0, 0): the live rows of
+                // the partitions (no inherited statistics yet)
+                let base = cur.as_ref().unwrap_or(cat);
+                let mut total = 0.0;
+                for l in cat.find_all_inheritors(relid) {
+                    if matches!(cat.rel(l).map(|l| l.relkind), Some(b'r' | b'm')) {
+                        total += crate::analyzestats::count_live_rows(ctx, base, l)?;
+                    }
+                }
+                set_stats(&mut cur, relid, -1, total as f32, Some((0, 0)))?;
             }
         }
     }

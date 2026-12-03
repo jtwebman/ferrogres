@@ -1564,6 +1564,9 @@ impl CatalogSnapshot {
         } else {
             None
         };
+        let toast_opts = (self.rel(rel.reltoastrelid))
+            .and_then(|r| r.reloptions.clone())
+            .unwrap_or_default();
         // Drop the old TOAST table and index.
         let mut cur = CatalogSnapshot::new(self.db, self.rows.clone());
         if rel.reltoastrelid != 0 {
@@ -1580,6 +1583,7 @@ impl CatalogSnapshot {
                 persistence: rel.relpersistence,
                 frozenxid: xmin,
                 minmxid: mxid,
+                options: toast_opts,
                 tablespace: rel.reltablespace,
             };
             cur.create_toast(&Writer { snap: &cur, x }, &mut rows, relid, &nt, backend)?;
@@ -1682,6 +1686,7 @@ impl CatalogSnapshot {
             persistence: rel.relpersistence,
             frozenxid: x.snapshot().xmin,
             minmxid: x.cluster().control.next_multi,
+            options: Vec::new(),
             tablespace: rel.reltablespace,
         };
         self.create_toast(&Writer { snap: self, x }, &mut rows, relid, &nt, backend)?;
