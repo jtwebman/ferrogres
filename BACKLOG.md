@@ -925,7 +925,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
 ### P1-163 transforms: pg_transform, CREATE/DROP TRANSFORM, TRANSFORM FOR TYPE
-- status: todo
+- status: doing (agent, branch p1-163)
 - deps: —
 - owns: crates/catalog (pg_transform), crates/query (transform DDL, funccmds protrftypes, dependencies, objaddr kinds)
 - do: pg_transform catalog + CREATE [OR REPLACE] TRANSFORM / DROP TRANSFORM (transformcmds in functioncmds.c, msgids, deps on type/language/functions), CREATE FUNCTION ... TRANSFORM FOR TYPE (pg_proc.protrftypes, pg_get_functiondef), object address/identify/describe for transforms.
