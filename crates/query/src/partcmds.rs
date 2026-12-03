@@ -399,6 +399,13 @@ pub(crate) fn alter_index_attach(
     let cat = cx.cat;
     let pidx = named_rel(cx, cat, &stmt.relation)?;
     let prel = cat.rel(pidx).unwrap();
+    // RangeVarCallbackForAlterRelation
+    if !matches!(prel.relkind, b'i' | b'I') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is not an index", &prel.relname
+        ));
+    }
     if prel.relkind != b'I' {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,

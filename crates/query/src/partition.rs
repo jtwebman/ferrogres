@@ -1489,6 +1489,13 @@ pub(crate) fn map_vars(cat: &CatalogSnapshot, e: &mut Expr, from: Oid, to: Oid) 
 /// `generate_partition_qual`: a partition's whole constraint (its
 /// ancestors' too), over its own columns; empty if not a partition.
 pub(crate) fn partition_qual(cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Expr>> {
+    // partitioned-index partitions have no relpartbound, so no qual
+    if cat
+        .rel(relid)
+        .is_some_and(|r| matches!(r.relkind, b'i' | b'I'))
+    {
+        return Ok(Vec::new());
+    }
     let Some(parent) = cat.partition_parent(relid) else {
         return Ok(Vec::new());
     };

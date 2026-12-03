@@ -734,6 +734,16 @@ fn alter_table_rec(
             cmd.subtype,
             T::AttachPartition | T::DetachPartition | T::DetachPartitionFinalize
         );
+        // transformPartitionCmd: the parent has to be partitioned (this runs
+        // before ATSimplePermissions).
+        if rel.relkind == b'I'
+            && matches!(&cmd.def, Some(Node::PartitionCmd(pc)) if pc.bound.is_some())
+        {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "\"%s\" is not a partitioned table", &rel.relname
+            ));
+        }
         // ATSimplePermissions: what partitioned tables take.
         let partitioned_ok = rel.relkind == b'p'
             && (part_cmd
@@ -764,10 +774,10 @@ fn alter_table_rec(
                         | T::EnableReplicaRule
                         | T::DisableRule
                 )
-                || (cmd.subtype == T::AddConstraint
-                    && matches!(&cmd.def, Some(Node::Constraint(c))
-                        if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary | ConstrType::NotNull | ConstrType::Foreign)
-                            && c.indexname.is_none())));
+                || matches!(
+                    cmd.subtype,
+                    T::AddConstraint | T::AddIdentity | T::SetIdentity | T::DropIdentity
+                ));
         let kinds = altertable::relkinds(cmd.subtype);
         // ATSimplePermissions: what views take.
         let view_ok = rel.relkind == b'v' && matches!(cmd.subtype, T::ColumnDefault);
@@ -811,7 +821,9 @@ fn alter_table_rec(
             cmd.subtype,
             T::GenericOptions | T::AlterColumnGenericOptions
         );
-        if (part_cmd && rel.relkind != b'p')
+        if (part_cmd
+            && rel.relkind != b'p'
+            && !(cmd.subtype == T::AttachPartition && rel.relkind == b'I'))
             || (foreign_only && rel.relkind != b'f')
             || match kinds {
                 Some(k) => !k.contains(&rel.relkind),
@@ -1002,6 +1014,13 @@ fn alter_table_rec(
                         }
                         if let Some(ixname) = &c.indexname {
                             let ix = crate::constraints::check_using_index(cx, c, relid, ixname)?;
+                            // ATExecAddIndexConstraint
+                            if rel.relkind == b'p' {
+                                return Err(error!(
+                                    sqlstate::FEATURE_NOT_SUPPORTED,
+                                    "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables"
+                                ));
+                            }
                             if primary {
                                 let ind = cat.index(ix).unwrap();
                                 for &k in &ind.indkey[..ind.indnkeyatts as usize] {

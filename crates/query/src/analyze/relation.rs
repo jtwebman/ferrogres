@@ -724,7 +724,27 @@ impl ParseState<'_> {
                     increment_levels_up(&mut e, up);
                     Ok(e)
                 }
-                None => Err(self.error_missing_column(Some(rel), col, loc)),
+                // transformColumnRef: `rel.col` also reads as col(rel).
+                None => {
+                    let fc = ast::FuncCall {
+                        funcname: vec![col.to_string()],
+                        args: Vec::new(),
+                        agg_order: Vec::new(),
+                        agg_filter: None,
+                        over: None,
+                        ignore_nulls: 0,
+                        agg_within_group: false,
+                        agg_star: false,
+                        agg_distinct: false,
+                        func_variadic: false,
+                        funcformat: ast::CoercionForm::ExplicitCall,
+                        location: loc,
+                    };
+                    match self.cx.parse_func(&fc, vec![whole_row(up, n)?]) {
+                        Ok(e) if !matches!(e, Expr::Aggref(_) | Expr::WindowFunc(_)) => Ok(e),
+                        _ => Err(self.error_missing_column(Some(rel), col, loc)),
+                    }
+                }
             }
         };
         match strs.as_slice() {

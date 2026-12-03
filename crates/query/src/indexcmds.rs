@@ -1155,7 +1155,13 @@ fn check_unique_partition_key(
     def: &CreateIndex,
     primary: bool,
 ) -> Result<()> {
-    let ctype = if primary { "PRIMARY KEY" } else { "UNIQUE" };
+    let ctype = if primary {
+        "PRIMARY KEY"
+    } else if def.constraint.as_ref().is_some_and(|c| c.exclop.is_some()) {
+        "EXCLUDE"
+    } else {
+        "UNIQUE"
+    };
     let key = crate::partition::part_key(cat, relid)?;
     for k in &key.cols {
         if k.attnum == 0 {
@@ -1234,7 +1240,9 @@ pub(crate) fn create_index_tree(
     build: bool,
 ) -> Result<(CatalogSnapshot, Oid)> {
     let x = ctx.xact;
-    if def.partitioned && def.unique {
+    if def.partitioned
+        && (def.unique || def.constraint.as_ref().is_some_and(|c| c.exclop.is_some()))
+    {
         let primary = def.constraint.as_ref().is_some_and(|c| c.primary);
         check_unique_partition_key(cat, def.heap, &def, primary)?;
     }

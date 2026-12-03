@@ -987,6 +987,18 @@ impl ParseState<'_> {
     /// `ParseComplexProjection` plus the errors of `ParseFuncOrColumn`:
     /// `(base).name`.
     pub(super) fn field_select(&self, base: Expr, name: &str, location: i32) -> Result<Expr> {
+        self.field_select_ext(base, name, location, true)
+    }
+
+    /// [`field_select`](Self::field_select); `func_fallback`: an unknown
+    /// field of a composite may be a function call name(x).
+    pub(super) fn field_select_ext(
+        &self,
+        base: Expr,
+        name: &str,
+        location: i32,
+        func_fallback: bool,
+    ) -> Result<Expr> {
         let t = base.typ();
         let cat = self.cx.cat;
         let found: Option<(usize, Oid, i32, Oid)> = if t == catalog::pseudo::RECORD {
@@ -1035,6 +1047,28 @@ impl ParseState<'_> {
             ));
         };
         let Some((i, resulttype, resulttypmod, resultcollid)) = found else {
+            // `(x).name` also reads as the function call name(x).
+            if func_fallback && t != catalog::pseudo::RECORD {
+                let fc = ast::FuncCall {
+                    funcname: vec![name.to_string()],
+                    args: Vec::new(),
+                    agg_order: Vec::new(),
+                    agg_filter: None,
+                    over: None,
+                    ignore_nulls: 0,
+                    agg_within_group: false,
+                    agg_star: false,
+                    agg_distinct: false,
+                    func_variadic: false,
+                    funcformat: CoercionForm::ExplicitCall,
+                    location,
+                };
+                if let Ok(e) = self.cx.parse_func(&fc, vec![base.clone()])
+                    && !matches!(e, Expr::Aggref(_) | Expr::WindowFunc(_))
+                {
+                    return Ok(e);
+                }
+            }
             return Err(self.pos(
                 if t == catalog::pseudo::RECORD {
                     error!(

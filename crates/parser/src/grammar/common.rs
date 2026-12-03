@@ -587,7 +587,8 @@ impl Parser<'_, '_> {
             while self.tok_n(i)? == T::Ch('.') && is_col_label(self.tok_n(i + 1)?) {
                 i += 2;
             }
-            if self.tok_n(i)? == T::Ch('%') {
+            // attrs needs at least one `.attr`
+            if i > off + 1 && self.tok_n(i)? == T::Ch('%') {
                 if setof {
                     self.skip()?;
                 }
