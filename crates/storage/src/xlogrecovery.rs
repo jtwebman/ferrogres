@@ -529,6 +529,7 @@ impl<'a> Redo<'a> {
                 self.forget_dir(u32_at(m, 4), u32_at(m, 0));
                 self.smgr.remove_dir(&dst).map_err(|e| io_error(&dst, &e))?;
                 self.smgr.copy_dir(&src, &dst)?;
+                self.smgr.sync_dir(&dst)?;
             }
             0x20 => {
                 // xl_dbase_drop_rec {db, ntablespaces, tablespace_ids[]}
