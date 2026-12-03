@@ -7092,6 +7092,18 @@ fn agg_gaps() {
     difftest_file("agg_gaps.sql", include_str!("sql/agg_gaps.sql"), 70);
 }
 
+/// `sql/agg_window_plans.sql` (P1-153: MIN/MAX InitPlans over an index,
+/// WindowAgg run conditions, quals pushed into window subqueries, window
+/// sort keys); results and plans, both protocols.
+#[test]
+fn agg_window_plans() {
+    difftest_file(
+        "agg_window_plans.sql",
+        include_str!("sql/agg_window_plans.sql"),
+        60,
+    );
+}
+
 /// The pg_aggregate, pg_proc and pg_depend rows of `sql/agg_gaps.sql`'s
 /// CREATE AGGREGATEs, read back by stock from our folder, equal stock's own.
 #[test]

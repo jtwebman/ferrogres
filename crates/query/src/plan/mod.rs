@@ -4165,6 +4165,8 @@ impl Planner<'_, '_> {
                 }
             }
         }
+        // make_window_input_target: in the final target list's order
+        keys.sort_unstable();
         let mut input_tlist: Vec<Expr> = keys.iter().map(|&i| tlist[i].clone()).collect();
         let mut layout: Vec<(usize, i16)> =
             (1..=keys.len()).map(|a| (WINKEY_VARNO, a as i16)).collect();

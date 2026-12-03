@@ -2379,13 +2379,15 @@ impl<'a> Ex<'a> {
                 }
             }
             Plan::Result { qual, .. } => {
-                if matches!(p, Plan::Result { child: None, .. })
-                    && self.minmax_levels.contains(&sh.lvl)
-                {
+                let minmax = matches!(p, Plan::Result { child: None, .. })
+                    && self.minmax_levels.contains(&sh.lvl);
+                if minmax {
                     self.out.text("Replaces", "MinMaxAggregate");
                 }
-                let (one, rest): (Vec<At<'a>>, Vec<At<'a>>) =
-                    own(qual).into_iter().partition(|(e, _, _)| !has_vars(e));
+                // create_minmaxagg_plan: HAVING is the resconstantqual
+                let (one, rest): (Vec<At<'a>>, Vec<At<'a>>) = own(qual)
+                    .into_iter()
+                    .partition(|(e, _, _)| minmax || !has_vars(e));
                 self.show_qual("One-Time Filter", &one, upper);
                 let mut f = rest;
                 f.extend(merged);
@@ -2588,7 +2590,12 @@ impl<'a> Estimator<'a> {
             } => {
                 // the window functions' arguments (over the input)
                 for f in funcs {
-                    v.extend(f.args.iter().chain(&f.aggfilter).map(|e| (e, &**child, lvl)));
+                    v.extend(
+                        f.args
+                            .iter()
+                            .chain(&f.aggfilter)
+                            .map(|e| (e, &**child, lvl)),
+                    );
                 }
                 own(run_condition, &mut v);
                 own(qual, &mut v);

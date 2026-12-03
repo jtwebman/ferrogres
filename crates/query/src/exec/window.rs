@@ -369,7 +369,7 @@ impl<'a> WindowNode {
         let pass_through = !self.top || !self.part.is_empty();
         let mut run = true;
         let mut out = Vec::with_capacity(n);
-        for cur in 0..n {
+        for (cur, row) in rows.iter().enumerate() {
             cx.check_cancel()?;
             let mut v = vec![None; nf];
             if run {
@@ -387,7 +387,7 @@ impl<'a> WindowNode {
             // Frame bounds are kept up to date for every row (their
             // in_range calls can fail even when nothing reads them).
             p.frame(cur)?;
-            let mut r = rows[cur].clone();
+            let mut r = row.clone();
             r.extend(v);
             if run {
                 if !super::expr::qual(&self.run_condition, &r, cx)? {
