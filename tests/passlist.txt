@@ -4,6 +4,9 @@ bit
 bitmapops
 boolean
 box
+brin
+brin_bloom
+brin_multi
 case
 char
 circle
@@ -80,6 +83,7 @@ timetz
 transactions
 tsdicts
 txid
+type_sanity
 typed_table
 uuid
 vacuum_parallel
