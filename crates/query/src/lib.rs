@@ -136,6 +136,7 @@ mod subscriptioncmds;
 mod tablecmds;
 pub(crate) mod trigger;
 pub mod tsearchcmds;
+mod typealter;
 pub mod typecmds;
 pub mod utility;
 mod vacuum;

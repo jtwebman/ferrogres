@@ -93,12 +93,14 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
                     | ObjectType::Index
                     | ObjectType::View
                     | ObjectType::ForeignTable
+                    | ObjectType::Type
             )
         }
         Stmt::Rename(r) => {
             matches!(
                 r.rename_type,
-                ObjectType::Table
+                ObjectType::Attribute
+                    | ObjectType::Table
                     | ObjectType::View
                     | ObjectType::Matview
                     | ObjectType::ForeignTable
@@ -212,6 +214,8 @@ fn command_name(stmt: &Stmt) -> &'static str {
         Stmt::Select(_) => "SELECT INTO",
         Stmt::Truncate(_) => "TRUNCATE TABLE",
         Stmt::AlterTable(a) if a.objtype == ObjectType::Index => "ALTER INDEX",
+        Stmt::AlterTable(a) if a.objtype == ObjectType::Type => "ALTER TYPE",
+        Stmt::Rename(r) if r.rename_type == ObjectType::Attribute => "ALTER TYPE",
         _ => "ALTER TABLE",
     }
 }

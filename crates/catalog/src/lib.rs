@@ -96,7 +96,7 @@ pub use statext::{NewStatExt, PG_STATISTIC_EXT, PG_STATISTIC_EXT_DATA};
 pub use tablecmds::{ColumnType, NewStorage};
 pub use trigger::{NewTrigger, PG_TRIGGER};
 pub use tsearch::{PG_TS_CONFIG, PG_TS_CONFIG_MAP, PG_TS_DICT, PG_TS_PARSER, PG_TS_TEMPLATE};
-pub use typecmds::basetype::BaseTypeDef;
+pub use typecmds::basetype::{BaseTypeDef, TypeParams};
 pub use typecmds::domain::DomainDef;
 pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 pub use view::NewRule;

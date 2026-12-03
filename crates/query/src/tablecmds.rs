@@ -133,6 +133,17 @@ fn alter_target(
     rv: &ast::RangeVar,
     missing_ok: bool,
 ) -> Result<Option<Oid>> {
+    alter_target_of(cx, ctx, rv, missing_ok, ObjectType::Table)
+}
+
+/// [`alter_target`] for `reltype` (`OBJECT_TYPE`: only composite types).
+fn alter_target_of(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    rv: &ast::RangeVar,
+    missing_ok: bool,
+    reltype: ObjectType,
+) -> Result<Option<Oid>> {
     let cat = cx.cat;
     let Some(relid) = cat.range_var_get_relid(
         cx.sp,
@@ -154,7 +165,13 @@ fn alter_target(
             "permission denied: \"%s\" is a system catalog", &rv.relname
         ));
     }
-    if rel.relkind == b'c' {
+    if reltype == ObjectType::Type && rel.relkind != b'c' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is not a composite type", &rv.relname
+        ));
+    }
+    if reltype != ObjectType::Type && rel.relkind == b'c' {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
             "\"%s\" is a composite type", &rv.relname
@@ -594,7 +611,7 @@ pub(crate) fn alter_table(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
-    alter_table_rec(cx, stmt, ctx, notices, false)
+    alter_table_rec(cx, stmt, ctx, notices, false, false)
 }
 
 /// `cmd` on inheritance child `child` of the table being altered
@@ -607,6 +624,20 @@ fn recurse_child(
     child: Oid,
     cmd: ast::AlterTableCmd,
     notices: &mut Vec<PgError>,
+) -> Result<CatalogSnapshot> {
+    recurse_child_as(cx, ctx, cat, child, cmd, notices, false)
+}
+
+/// [`recurse_child`]; `typed`: `child` is a typed table of the composite
+/// type being altered.
+fn recurse_child_as(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    child: Oid,
+    cmd: ast::AlterTableCmd,
+    notices: &mut Vec<PgError>,
+    typed: bool,
 ) -> Result<CatalogSnapshot> {
     let r = cat.rel(child).unwrap();
     let stmt = ast::AlterTableStmt {
@@ -632,18 +663,23 @@ fn recurse_child(
         opened: Default::default(),
         dt: cx.dt,
     };
-    Ok(alter_table_rec(&ccx, &stmt, ctx, notices, true)?.unwrap_or_else(|| copy(cat)))
+    Ok(alter_table_rec(&ccx, &stmt, ctx, notices, !typed, typed)?.unwrap_or_else(|| copy(cat)))
 }
 
-/// [`alter_table`]; `recursing`: on an inheritance child, for its parent.
+/// [`alter_table`]; `recursing`: on an inheritance child, for its parent;
+/// `typed`: on a typed table, for its composite type (ATPrepCmd's
+/// `recursing`, but not ATExecAddColumn's).
 fn alter_table_rec(
     cx: &Cx,
     stmt: &ast::AlterTableStmt,
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
     recursing: bool,
+    typed: bool,
 ) -> Result<Option<CatalogSnapshot>> {
-    let Some(relid) = alter_target(cx, ctx, &stmt.relation, stmt.missing_ok)? else {
+    let prep_recursing = recursing || typed;
+    let Some(relid) = alter_target_of(cx, ctx, &stmt.relation, stmt.missing_ok, stmt.objtype)?
+    else {
         skip_notice(notices, &stmt.relation.relname);
         return Ok(None);
     };
@@ -686,6 +722,8 @@ fn alter_table_rec(
     let mut ps = ParseState::new(cx);
     let mut chg_persistence = false;
     let mut new_tablespace: Option<Oid> = None;
+    // ATTypedTableRecursion: what ALTER TYPE does to the typed tables
+    let mut typed: Vec<(Oid, ast::AlterTableCmd)> = Vec::new();
     for cmd in &stmt.cmds {
         let part_cmd = matches!(
             cmd.subtype,
@@ -756,6 +794,12 @@ fn alter_table_rec(
                     | T::SetOptions
                     | T::ResetOptions
             );
+        // ATSimplePermissions: what composite types take.
+        let composite_ok = rel.relkind == b'c'
+            && matches!(
+                cmd.subtype,
+                T::AddColumn | T::DropColumn | T::AlterColumnType
+            );
         let foreign_only = matches!(
             cmd.subtype,
             T::GenericOptions | T::AlterColumnGenericOptions
@@ -769,6 +813,7 @@ fn alter_table_rec(
                         && !partitioned_ok
                         && !view_ok
                         && !foreign_ok
+                        && !composite_ok
                         && cmd.subtype != T::ChangeOwner
                 }
             }
@@ -786,7 +831,7 @@ fn alter_table_rec(
         // the children too.
         if cmd.subtype == T::AlterColumnType
             && !stmt.relation.inh
-            && !recursing
+            && !prep_recursing
             && !cat.inheritance_children(relid).is_empty()
         {
             return Err(error!(
@@ -794,18 +839,23 @@ fn alter_table_rec(
                 "type of inherited column \"%s\" must be changed in child tables too", col
             ));
         }
+        if rel.relkind == b'c' && matches!(cmd.subtype, T::AddColumn | T::DropColumn) {
+            for t in typed_tables(cat, relid, cmd.behavior)? {
+                typed.push((t, cmd.clone()));
+            }
+        }
         let (pass, w) = match cmd.subtype {
             T::AddColumn => {
                 let Some(Node::ColumnDef(def)) = &cmd.def else {
                     return Err(not_supported("this ADD COLUMN"));
                 };
-                if rel.reloftype != 0 && !recursing {
+                if rel.reloftype != 0 && !prep_recursing {
                     return Err(error!(
                         sqlstate::WRONG_OBJECT_TYPE,
                         "cannot add column to typed table"
                     ));
                 }
-                if rel.relispartition && !recursing {
+                if rel.relispartition && !prep_recursing {
                     return Err(error!(
                         sqlstate::WRONG_OBJECT_TYPE,
                         "cannot add column to a partition"
@@ -847,13 +897,13 @@ fn alter_table_rec(
             }
             T::DropExpression => {
                 // ATPrepDropExpression
-                if !stmt.relation.inh && !recursing && !cat.inheritance_children(relid).is_empty() {
+                if !stmt.relation.inh && !prep_recursing && !cat.inheritance_children(relid).is_empty() {
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
                         "ALTER TABLE / DROP EXPRESSION must be applied to child tables too"
                     ));
                 }
-                if !recursing {
+                if !prep_recursing {
                     let Some(a) = cat.attribute_by_name(relid, col) else {
                         return Err(error!(
                             sqlstate::UNDEFINED_COLUMN,
@@ -997,7 +1047,7 @@ fn alter_table_rec(
                 },
             ),
             T::ValidateConstraint => (MISC, Work::ValidateConstraint(col)),
-            T::DropColumn if rel.reloftype != 0 && !recursing => {
+            T::DropColumn if rel.reloftype != 0 && !prep_recursing => {
                 return Err(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
                     "cannot drop column from typed table"
@@ -1015,7 +1065,7 @@ fn alter_table_rec(
                 let Some(Node::ColumnDef(def)) = &cmd.def else {
                     return Err(not_supported("this ALTER COLUMN TYPE"));
                 };
-                if rel.reloftype != 0 && !recursing {
+                if rel.reloftype != 0 && !prep_recursing {
                     let e = error!(
                         sqlstate::WRONG_OBJECT_TYPE,
                         "cannot alter column type of typed table"
@@ -1023,10 +1073,21 @@ fn alter_table_rec(
                     return Err(ps.pos(e, def.location));
                 }
                 let (attnum, t, transform) = prep_alter_type(&mut ps, relid, col, def)?;
+                if rel.relkind == b'c' {
+                    crate::typealter::find_composite_type_dependencies(
+                        cx,
+                        ctx,
+                        rel.reltype,
+                        relid,
+                    )?;
+                    for t in typed_tables(cat, relid, cmd.behavior)? {
+                        typed.push((t, cmd.clone()));
+                    }
+                }
                 if rel.relkind == b'f' {
                     check_row_type_unused(cat, relid)?;
                 }
-                if !recursing
+                if !prep_recursing
                     && cat
                         .attribute(relid, attnum)
                         .is_some_and(|a| a.attinhcount > 0)
@@ -1272,6 +1333,10 @@ fn alter_table_rec(
                 }
             }
         }
+    }
+    for (child, cmd) in typed {
+        tab.cur = recurse_child_as(cx, ctx, &tab.cur, child, cmd, notices, true)?;
+        ctx.xact.command_counter_increment()?;
     }
     // Check to see if a toast table must be added.
     if rel.relkind == b'r'
@@ -2989,7 +3054,7 @@ pub(crate) fn rename(
             let parents = cat.inheritance_parents(child);
             let n = parents.iter().filter(|p| members.contains(p)).count() as i16;
             let c = cur.as_ref().unwrap_or(cat);
-            let next = rename_att(c, ctx, child, old, &stmt.newname, n)?;
+            let next = rename_att(c, ctx, child, old, &stmt.newname, n, false)?;
             ctx.xact.command_counter_increment()?;
             cur = Some(next);
         }
@@ -2999,6 +3064,15 @@ pub(crate) fn rename(
             "inherited column \"%s\" must be renamed in child tables too", old
         ));
     }
+    // the attributes of a composite type's typed tables
+    if rel.relkind == b'c' {
+        for child in typed_tables(cat, relid, stmt.behavior)? {
+            let c = cur.as_ref().unwrap_or(cat);
+            let next = rename_att(c, ctx, child, old, &stmt.newname, 0, true)?;
+            ctx.xact.command_counter_increment()?;
+            cur = Some(next);
+        }
+    }
     Ok(Some(rename_att(
         cur.as_ref().unwrap_or(cat),
         ctx,
@@ -3006,7 +3080,31 @@ pub(crate) fn rename(
         old,
         &stmt.newname,
         0,
+        false,
     )?))
+}
+
+/// `find_typed_table_dependencies`: the tables made `OF` composite type
+/// `relid`; with RESTRICT, any is an error.
+fn typed_tables(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    behavior: ast::DropBehavior,
+) -> Result<Vec<Oid>> {
+    let rel = cat.rel(relid).unwrap();
+    let out: Vec<Oid> = (cat.rows.class.iter())
+        .filter(|c| c.reloftype == rel.reltype)
+        .map(|c| c.oid)
+        .collect();
+    if !out.is_empty() && behavior == ast::DropBehavior::Restrict {
+        return Err(error!(
+            sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot alter type \"%s\" because it is the type of a typed table",
+            &rel.relname
+        )
+        .hint("Use ALTER ... CASCADE to alter the typed tables too.", vec![]));
+    }
+    Ok(out)
 }
 
 /// One table's part of `renameatt_internal`.
@@ -3017,9 +3115,10 @@ fn rename_att(
     old: &str,
     new: &str,
     expected_parents: i16,
+    recursing: bool,
 ) -> Result<CatalogSnapshot> {
     let rel = cat.rel(relid).unwrap();
-    if rel.reloftype != 0 && expected_parents == 0 {
+    if rel.reloftype != 0 && expected_parents == 0 && !recursing {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
             "cannot rename column of typed table"

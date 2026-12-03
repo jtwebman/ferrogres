@@ -1564,3 +1564,131 @@ impl CatalogSnapshot {
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }
+
+// --- ALTER TYPE: owner and schema (typecmds.c) --------------------------------
+
+impl CatalogSnapshot {
+    /// `AlterTypeOwner_oid`: `typ` (a composite type's relation too, with
+    /// its array type, or a range's multirange) and its owner dependency.
+    pub fn set_type_owner(
+        &self,
+        x: &Transaction,
+        typ: Oid,
+        owner: Oid,
+    ) -> Result<CatalogSnapshot> {
+        let t = self.typ(typ).ok_or_else(|| crate::lookup_failed(typ))?;
+        let (typtype, typrelid) = (t.typtype, t.typrelid);
+        let cur = if typtype == b'c' {
+            self.change_owner(x, typrelid, owner)?
+        } else {
+            let mut ids = vec![typ];
+            ids.extend(Some(t.typarray).filter(|&a| a != 0));
+            if typtype == b'r'
+                && let Some(r) = self.rows.range.iter().find(|r| r.rngtypid == typ)
+            {
+                ids.push(r.rngmultitypid);
+                ids.extend((self.typ(r.rngmultitypid).map(|m| m.typarray)).filter(|&a| a != 0));
+            }
+            let mut rows = self.rows.clone();
+            for id in ids {
+                let old = self
+                    .typ(id)
+                    .ok_or_else(|| crate::lookup_failed(id))?
+                    .typowner;
+                let old_acl = self.acl(PG_TYPE, id, 0).cloned();
+                let new_acl = old_acl
+                    .as_ref()
+                    .map(|a| CatalogSnapshot::aclnewowner(a, old, owner));
+                self.update_types(x, &mut rows, &[id], |_, e| {
+                    e.set("typowner", oid(owner));
+                    if let Some(a) = &new_acl {
+                        e.set("typacl", Some(crate::acl_to_datum(a)));
+                    }
+                })?;
+                if let (Some(o), Some(n)) = (&old_acl, &new_acl) {
+                    let strip = |a: &[crate::AclItem], who: Oid| -> Vec<Oid> {
+                        let mut m = CatalogSnapshot::aclmembers(a);
+                        m.retain(|&r| r != who);
+                        m
+                    };
+                    self.update_acl_dependencies(
+                        x,
+                        PG_TYPE,
+                        id,
+                        0,
+                        0,
+                        &strip(o, old),
+                        &strip(n, owner),
+                    )?;
+                    rows.acls.insert((PG_TYPE, id, 0), n.clone());
+                }
+            }
+            CatalogSnapshot::new(self.db, rows)
+        };
+        // changeDependencyOnOwner
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_SHDEPEND, 7, |v| {
+            o(v, 0) == self.db.oid
+                && (o(v, 1), o(v, 2)) == (PG_TYPE, typ)
+                && v[6].as_ref().map_or(0, |d| d.as_char()) == b'o'
+        })?;
+        if !is_pinned(PG_AUTHID, owner) {
+            Writer { snap: self, x }.insert(
+                PG_SHDEPEND,
+                vec![
+                    ("dbid", oid(self.db.oid)),
+                    ("classid", oid(PG_TYPE)),
+                    ("objid", oid(typ)),
+                    ("objsubid", int4(0)),
+                    ("refclassid", oid(PG_AUTHID)),
+                    ("refobjid", oid(owner)),
+                    ("deptype", ch(b'o')),
+                ],
+            )?;
+        }
+        Ok(cur)
+    }
+
+    /// `AlterTypeNamespaceInternal` (after the caller's checks): `typ` and
+    /// its array type in `nsp`; a composite type's relation and constraints
+    /// go along, a domain's constraints too.
+    pub fn set_type_namespace(
+        &self,
+        x: &Transaction,
+        typ: Oid,
+        nsp: Oid,
+    ) -> Result<CatalogSnapshot> {
+        let t = self.typ(typ).ok_or_else(|| crate::lookup_failed(typ))?;
+        let (old, typtype, typrelid, arr) = (t.typnamespace, t.typtype, t.typrelid, t.typarray);
+        if old == nsp {
+            return Ok(CatalogSnapshot::new(self.db, self.rows.clone()));
+        }
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        let w = Writer { snap: self, x };
+        if typtype == b'c' {
+            let cur = self.set_namespace(x, typrelid, nsp)?;
+            self.delete_where(x, PG_DEPEND, 5, |v| {
+                (o(v, 0), o(v, 1)) == (PG_TYPE, typ)
+                    && (o(v, 3), o(v, 4)) == (PG_NAMESPACE, old)
+            })?;
+            w.depend((PG_TYPE, typ, 0), (PG_NAMESPACE, nsp, 0), b'n')?;
+            return Ok(cur);
+        }
+        let mut rows = self.rows.clone();
+        let ids: Vec<Oid> = [typ, arr].into_iter().filter(|&i| i != 0).collect();
+        self.update_types(x, &mut rows, &ids, |_, e| e.set("typnamespace", oid(nsp)))?;
+        if typtype == b'd' {
+            let new = self.update::<PgConstraint>(
+                x,
+                |c| c.contypid == typ && c.connamespace == old,
+                |_, e| e.set("connamespace", oid(nsp)),
+            )?;
+            swap_in(&mut rows.constraint, new, |c| c.oid);
+        }
+        self.delete_where(x, PG_DEPEND, 5, |v| {
+            (o(v, 0), o(v, 1)) == (PG_TYPE, typ) && (o(v, 3), o(v, 4)) == (PG_NAMESPACE, old)
+        })?;
+        w.depend((PG_TYPE, typ, 0), (PG_NAMESPACE, nsp, 0), b'n')?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+}

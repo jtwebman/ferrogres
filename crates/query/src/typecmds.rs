@@ -36,7 +36,12 @@ pub fn handles(stmt: &Stmt) -> bool {
         | Stmt::CompositeType(_)
         | Stmt::CreateDomain(_)
         | Stmt::AlterDomain(_)
-        | Stmt::AlterEnum(_) => true,
+        | Stmt::AlterEnum(_)
+        | Stmt::AlterType(_) => true,
+        Stmt::AlterOwner(a) => matches!(a.object_type, ObjectType::Type | ObjectType::Domain),
+        Stmt::AlterObjectSchema(a) => {
+            matches!(a.object_type, ObjectType::Type | ObjectType::Domain)
+        }
         Stmt::Define(d) => d.kind == ObjectType::Type,
         Stmt::Rename(r) => matches!(
             r.rename_type,
@@ -49,7 +54,10 @@ pub fn handles(stmt: &Stmt) -> bool {
 
 fn tag(stmt: &Stmt) -> &'static str {
     match stmt {
-        Stmt::AlterEnum(_) => "ALTER TYPE",
+        Stmt::AlterEnum(_) | Stmt::AlterType(_) => "ALTER TYPE",
+        Stmt::AlterOwner(a) if a.object_type == ObjectType::Domain => "ALTER DOMAIN",
+        Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::Domain => "ALTER DOMAIN",
+        Stmt::AlterOwner(_) | Stmt::AlterObjectSchema(_) => "ALTER TYPE",
         Stmt::CreateDomain(_) => "CREATE DOMAIN",
         Stmt::Rename(r) if r.rename_type == ObjectType::Type => "ALTER TYPE",
         Stmt::Rename(_) => "ALTER DOMAIN",
@@ -84,6 +92,9 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Stmt::CreateRange(r) => Some(create_range(&cx, ctx, r)?),
         Stmt::CompositeType(c) => crate::utility::create_composite(&cx, ctx, c, &mut notices)?,
         Stmt::AlterEnum(a) => alter_enum(&cx, ctx, a, &mut notices)?,
+        Stmt::AlterType(a) => Some(crate::basetype::alter_type(&cx, ctx, a)?),
+        Stmt::AlterOwner(a) => Some(crate::typealter::alter_owner(&cx, ctx, a)?),
+        Stmt::AlterObjectSchema(a) => crate::typealter::alter_schema(&cx, ctx, a)?,
         Stmt::CreateDomain(d) => Some(crate::domaincmds::create_domain(&cx, ctx, d)?),
         Stmt::Rename(r) => Some(crate::domaincmds::rename(&cx, ctx, r)?),
         Stmt::AlterDomain(a) => crate::domaincmds::alter_domain(&cx, ctx, a, &mut notices)?,

@@ -153,3 +153,105 @@ impl CatalogSnapshot {
         Ok((shell, CatalogSnapshot::new(self.db, rows)))
     }
 }
+
+/// What `ALTER TYPE ... SET (...)` changes (`AlterTypeRecurseParams`).
+#[derive(Clone, Debug, Default)]
+pub struct TypeParams {
+    pub storage: Option<u8>,
+    pub receive: Option<Oid>,
+    pub send: Option<Oid>,
+    pub typmodin: Option<Oid>,
+    pub typmodout: Option<Oid>,
+    pub analyze: Option<Oid>,
+    pub subscript: Option<Oid>,
+}
+
+impl CatalogSnapshot {
+    /// `AlterTypeRecurse`: `typ`, its array type (typmod functions only)
+    /// and the domains over it (storage, send and analyze only).
+    pub fn alter_base_type(
+        &self,
+        x: &Transaction,
+        typ: Oid,
+        p: &TypeParams,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.alter_type_rec(x, &mut rows, typ, false, p.clone())?;
+        x.command_counter_increment()?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    fn alter_type_rec(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        typ: Oid,
+        implicit_array: bool,
+        mut p: TypeParams,
+    ) -> Result<()> {
+        let mut vals: Vals = Vec::new();
+        if let Some(s) = p.storage {
+            vals.push(("typstorage", ch(s)));
+        }
+        for (col, v) in [
+            ("typreceive", p.receive),
+            ("typsend", p.send),
+            ("typmodin", p.typmodin),
+            ("typmodout", p.typmodout),
+            ("typanalyze", p.analyze),
+            ("typsubscript", p.subscript),
+        ] {
+            if let Some(v) = v {
+                vals.push((col, oid(v)));
+            }
+        }
+        let row: PgType = self.update_catalog_row(x, PG_TYPE, typ, &vals)?;
+        // GenerateTypeDependencies (rebuild): the function dependencies again
+        self.delete_where(x, PG_DEPEND, 6, |v| {
+            let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+            g(0) == PG_TYPE && g(1) == typ && g(3) == PG_PROC
+        })?;
+        let w = Writer { snap: self, x };
+        let procs = if implicit_array {
+            vec![row.typmodin, row.typmodout]
+        } else {
+            vec![
+                row.typinput,
+                row.typoutput,
+                row.typreceive,
+                row.typsend,
+                row.typmodin,
+                row.typmodout,
+                row.typanalyze,
+                row.typsubscript,
+            ]
+        };
+        for f in procs.into_iter().filter(|&f| f != 0) {
+            w.depend((PG_TYPE, typ, 0), (PG_PROC, f, 0), b'n')?;
+        }
+        let arr = row.typarray;
+        replace(&mut rows.typ, |t| t.oid == typ, row);
+        if !implicit_array && (p.typmodin.is_some() || p.typmodout.is_some()) && arr != 0 {
+            let ap = TypeParams {
+                typmodin: p.typmodin,
+                typmodout: p.typmodout,
+                ..Default::default()
+            };
+            self.alter_type_rec(x, rows, arr, true, ap)?;
+        }
+        p.receive = None;
+        p.typmodin = None;
+        p.typmodout = None;
+        p.subscript = None;
+        if p.storage.is_some() || p.send.is_some() || p.analyze.is_some() {
+            let domains: Vec<Oid> = (self.rows.typ.iter())
+                .filter(|t| t.typtype == b'd' && t.typbasetype == typ)
+                .map(|t| t.oid)
+                .collect();
+            for d in domains {
+                self.alter_type_rec(x, rows, d, false, p.clone())?;
+            }
+        }
+        Ok(())
+    }
+}
