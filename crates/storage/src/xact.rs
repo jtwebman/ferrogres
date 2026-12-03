@@ -409,6 +409,9 @@ pub struct Transaction {
     /// `default_toast_compression`: `p` (pglz) or `l` (lz4, the default as in
     /// a stock build with lz4).
     toast_compression: Cell<u8>,
+    /// Heap reloption `fillfactor` (percent) of the relations written,
+    /// where not 100 (the relcache's `rd_options`).
+    fillfactors: RefCell<Vec<(RelFileLocator, u8)>>,
     /// `xactStartTimestamp`: microseconds since 2000-01-01 (a timestamptz).
     start_time: Cell<i64>,
     /// Who holds this transaction's relation locks in the shared table.
@@ -471,6 +474,7 @@ impl Transaction {
             unlogged_check: Cell::new(None),
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
+            fillfactors: RefCell::default(),
             start_time: Cell::new(start_time),
             lock_owner: cluster.locks.new_owner(),
             rel_locks: RefCell::default(),
@@ -488,6 +492,23 @@ impl Transaction {
 
     pub fn default_toast_compression(&self) -> u8 {
         self.toast_compression.get()
+    }
+
+    /// Heap `rel`'s fillfactor reloption for this transaction's inserts
+    /// (the executor passes it in when it opens the relation).
+    pub fn set_fillfactor(&self, rel: RelFileLocator, fillfactor: u8) {
+        let mut f = self.fillfactors.borrow_mut();
+        f.retain(|(r, _)| *r != rel);
+        if fillfactor < 100 {
+            f.push((rel, fillfactor));
+        }
+    }
+
+    /// `RelationGetTargetPageFreeSpace(rel, HEAP_DEFAULT_FILLFACTOR)`.
+    pub fn target_page_free_space(&self, rel: RelFileLocator) -> usize {
+        let f = self.fillfactors.borrow();
+        let ff = f.iter().find(|(r, _)| *r == rel).map_or(100, |(_, ff)| *ff);
+        crate::BLCKSZ * (100 - ff as usize) / 100
     }
 
     /// `GetCurrentTransactionStartTimestamp`: a timestamptz.

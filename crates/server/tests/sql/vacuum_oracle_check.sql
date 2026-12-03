@@ -20,3 +20,28 @@ set enable_bitmapscan = on;
 set enable_indexscan = off;
 select count(*), sum(id) from v where arr @> array[3];
 select count(*), sum(id) from v where arr @> array[1200];
+-- P1-137: deleted and recycled btree pages, compressed index keys
+reset all;
+select relname, relpages, reltuples from pg_class
+  where relname in ('d', 'd_id', 'd2_id', 'lk_t', 'lk_t2') order by 1;
+select root, level, fastroot, fastlevel, last_cleanup_num_delpages from bt_metap('d_id');
+select root, level, fastroot, fastlevel, last_cleanup_num_delpages from bt_metap('d2_id');
+select blkno, type, live_items, btpo_prev, btpo_next, btpo_level, btpo_flags
+  from bt_multi_page_stats('d_id', 1, -1);
+select blkno, type, live_items, btpo_prev, btpo_next, btpo_level, btpo_flags
+  from bt_multi_page_stats('d2_id', 1, -1) where type <> 'l' or live_items = 0;
+select 'd_id' as rel, blkno, avail from pg_freespace('d_id') where avail > 0;
+select 'd2_id' as rel, blkno, avail from pg_freespace('d2_id') where avail > 0;
+select bt_index_check('d_id', true), bt_index_check('d2_id', true),
+  bt_index_check('lk_t', true), bt_index_check('lk_t2', true);
+select pg_relation_size('lk_t'), pg_relation_size('lk_t2');
+set enable_seqscan = off;
+set enable_bitmapscan = off;
+select count(*), sum(id) from d where id between 1000 and 12000;
+select count(*), sum(id) from d2 where id < 8000;
+select id, length(t) from lk where t = repeat(md5('77'), 127);
+reset all;
+select relpages, reltuples, pg_relation_size('ff') / 8192 as blocks from pg_class where relname = 'ff';
+select 'ff' as rel, blkno, avail from pg_freespace('ff') where avail > 0;
+select md5(string_agg(ctid::text || ':' || id, ',' order by ctid)) from ff;
+select (ctid::text::point)[0] as blk, count(*) from ff group by 1 order by 1 limit 5;

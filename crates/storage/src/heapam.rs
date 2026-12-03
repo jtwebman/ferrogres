@@ -191,22 +191,24 @@ fn put(
 
 /// `RelationGetBufferForTuple`: the target block if it has room, else
 /// the page the FSM offers (each one too full recorded as such on the
-/// way), else the last page, else a new page.
-// ponytail: no fillfactor (saveFreeSpace 0) and no bulk-insert state.
+/// way), else the last page, else a new page. A page takes the tuple if
+/// `save` bytes (`saveFreeSpace`, from fillfactor) stay free after it.
+// ponytail: no bulk-insert state.
 fn put_anywhere(
     pool: &mut Pool,
     c: &Cluster,
     rel: RelFileLocator,
     t: &[u8],
     xid: TransactionId,
+    save: usize,
 ) -> Result<Placed> {
     let len = t.len().next_multiple_of(8);
     // nearlyEmptyFreeSpace
     let nearly_empty = MAX_HEAP_TUPLE_SIZE - (page::MAX_HEAP_TUPLES_PER_PAGE as usize / 8 * 4);
-    let need = if len > nearly_empty {
+    let need = if len + save > nearly_empty {
         len.max(nearly_empty)
     } else {
-        len
+        len + save
     };
     let n = pool.nblocks(&c.smgr, rel, Fork::Main)?;
     let mut target = c.target_block(rel).filter(|&b| b < n);
@@ -304,7 +306,7 @@ pub fn insert(
     let t = prepare(x, rel, desc, values, xid, x.command_id(true), 0)?;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
-    let at = put_anywhere(&mut pool, c, rel, &t, xid)?;
+    let at = put_anywhere(&mut pool, c, rel, &t, xid, x.target_page_free_space(rel))?;
     log_insert(&mut pool, c, rel, at, &t, xid)?;
     Ok(at.tid)
 }
@@ -900,7 +902,14 @@ pub fn update_wait(
         };
         let new_at = match put(&mut pool, c, rel, tid.0, &newtup, xid)? {
             Some(t) => t,
-            None => put_anywhere(&mut pool, c, rel, &newtup, xid)?,
+            None => put_anywhere(
+                &mut pool,
+                c,
+                rel,
+                &newtup,
+                xid,
+                x.target_page_free_space(rel),
+            )?,
         };
         let new_tid = new_at.tid;
         set_xmax(x, &mut old, xid, cid, mode, new_tid)?;
