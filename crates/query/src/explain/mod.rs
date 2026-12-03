@@ -3282,7 +3282,24 @@ impl<'a> Estimator<'a> {
             e.total += tc.startup + tc.per_tuple * e.rows;
             // a dummy scan has an empty reltarget
             if !matches!(p, Plan::Dummy { relids, .. } if relids.len() == 1) {
-                e.width = self.width(tl, lvl);
+                // an Agg's grouping columns are its input's
+                let tl: Vec<Expr> = match p {
+                    Plan::Agg { group, child, .. } => (tl.iter())
+                        .map(|t| match t {
+                            Expr::Var(v)
+                                if v.varno == AGG_VARNO
+                                    && v.varattno > 0
+                                    && v.varattno as usize <= group.len() =>
+                            {
+                                out_col(child, v.varattno as usize - 1, lvl)
+                                    .map_or_else(|| t.clone(), |c| c.expr.into_owned())
+                            }
+                            _ => t.clone(),
+                        })
+                        .collect(),
+                    _ => tl.to_vec(),
+                };
+                e.width = self.width(&tl, lvl);
             }
         }
         for (r, l) in [(Some(raw), lvl0), (sh.top, lvl)] {
