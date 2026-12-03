@@ -783,6 +783,15 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
             width_bucket_float8(a[0].as_f64(), a[1].as_f64(), a[2].as_f64(), a[3].as_i32()).map(Datum::from_i32)
         }) as Builtin,
         "int4inc" => f1!(int4inc), "int8inc" => f1!(int8inc), "int8dec" => f1!(int8dec),
+        // int8.c: regr_count's transition (the inputs only matter as non-NULLs)
+        "int8inc_float8_float8" => f3!(|n: i64, _: f64, _: f64| int8inc(n)),
+        "int8dec_any" => f2!(|n: i64, _: u64| int8dec(n)),
+        // float.c aggregate support over float8[] states
+        "float8_accum" => f2!(float8_accum),
+        "float4_accum" => f2!(|t, x: f32| float8_accum(t, x as f64)),
+        "float8_combine" => f2!(float8_combine),
+        "float8_regr_accum" => f3!(float8_regr_accum),
+        "float8_regr_combine" => f2!(float8_regr_combine),
         "pg_size_pretty" => f1!(pg_size_pretty), "pg_size_pretty_numeric" => f1!(pg_size_pretty_numeric),
         "pg_size_bytes" => f1!(pg_size_bytes),
         "int4range_subdiff" => f2!(|x: i32, y: i32| x as f64 - y as f64),
@@ -1210,6 +1219,21 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
         "numeric_to_number",
         s2!(|v, f, _: C| formatting::numeric_to_number(v, f)),
     );
+    // float.c aggregate finals over float8[] states: NULL for too few rows
+    macro_rules! moment {
+        ($($n:literal)*) => {$(
+            m.insert($n, s1!(|t, _: C| float8_moment(t, $n)));
+        )*};
+    }
+    moment!("float8_avg" "float8_var_pop" "float8_var_samp" "float8_stddev_pop" "float8_stddev_samp");
+    macro_rules! regr {
+        ($($n:literal)*) => {$(
+            m.insert($n, s1!(|t, _: C| float8_regr_final(t, $n)));
+        )*};
+    }
+    regr!("float8_regr_sxx" "float8_regr_syy" "float8_regr_sxy" "float8_regr_avgx"
+        "float8_regr_avgy" "float8_covar_pop" "float8_covar_samp" "float8_corr"
+        "float8_regr_r2" "float8_regr_slope" "float8_regr_intercept");
     m.insert("timestamptz_time", s1!(timestamptz_time));
     m.insert("timestamptz_timetz", s1!(timestamptz_timetz));
     // geo_ops.c: NULL for no intersection / closest point, open paths

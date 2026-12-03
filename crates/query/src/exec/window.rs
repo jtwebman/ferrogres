@@ -563,10 +563,10 @@ impl Part<'_, '_> {
                 .iter()
                 .map(|e| e.eval(row, self.cx, None))
                 .collect::<Result<_>>()?;
-            a.advance(&self.cx.io, &mut c.state, &vals)?;
+            a.advance(self.cx, &mut c.state, &vals)?;
         }
         c.upto = c.upto.max(tail);
-        a.finish(c.state.clone())
+        a.finish(self.cx, c.state.clone())
     }
 
     /// One real window function's value for row `cur` (windowfuncs.c).

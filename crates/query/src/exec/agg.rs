@@ -18,8 +18,13 @@ use types::{Builtin, Datum, NumericAggState, Support, typoid};
 
 /// How a transition function runs.
 enum Trans {
-    /// A built-in over a plain state value.
-    Generic { f: Support, strict: bool },
+    /// A function over a plain state value: the built-in `f` when there
+    /// is one, else (and for NULL arguments of a non-strict one) `call`.
+    Generic {
+        f: Option<Support>,
+        call: Option<Call>,
+        strict: bool,
+    },
     /// `int2_sum` / `int4_sum`: non-strict, int8 state.
     IntSum,
     /// `int2_avg_accum` / `int4_avg_accum`: (count, sum).
@@ -53,9 +58,13 @@ enum Trans {
 enum Final {
     /// The state is the result.
     None,
+    /// `f` as for [`Trans::Generic`]; `nextra`: finalfunc_extra's NULL
+    /// arguments.
     Generic {
-        f: Builtin,
+        f: Option<Builtin>,
+        call: Option<Call>,
         strict: bool,
+        nextra: usize,
     },
     NumSum,
     NumAvg,
@@ -220,6 +229,70 @@ pub struct AggRun {
 /// The `internal` pseudo-type.
 const INTERNAL: Oid = 2281;
 
+/// A support function called the fmgr way (nodeAgg.c
+/// `build_aggregate_transfn_expr` + `FunctionCallInvoke`): any language,
+/// NULL arguments, a NULL result. A call over slots 0.. of a scratch row.
+pub(super) struct Call(ExprState);
+
+impl Call {
+    pub(super) fn new(
+        cat: &CatalogSnapshot,
+        funcid: Oid,
+        argtypes: &[Oid],
+        rettype: Oid,
+        inputcollid: Oid,
+    ) -> Result<Call> {
+        use crate::nodes::{Expr, FuncExpr, Loc};
+        let args = (argtypes.iter().enumerate())
+            .map(|(i, &t)| crate::analyze::var(1, i as i16 + 1, t, -1, inputcollid))
+            .collect();
+        let e = Expr::Func(FuncExpr {
+            funcid,
+            funcresulttype: rettype,
+            funcretset: false,
+            // a VARIADIC argument arrives as its array
+            funcvariadic: cat.proc(funcid).is_some_and(|p| p.provariadic != 0),
+            funcformat: parser::ast::CoercionForm::ExplicitCall,
+            funccollid: 0,
+            inputcollid,
+            args,
+            location: Loc(-1),
+        });
+        let layout = (0..argtypes.len()).map(|i| ((1, i as i16 + 1), i)).collect();
+        Ok(Call(compile(cat, &e, &layout)?))
+    }
+
+    pub(super) fn call(&self, cx: &ExecCx, args: &[Option<Datum>]) -> Result<Option<Datum>> {
+        self.0.eval(args, cx, None)
+    }
+}
+
+/// `resolve_aggregate_transtype`: a polymorphic transition type from the
+/// actual input types.
+fn resolve_transtype(io: &IoCx, a: &Aggref, transtype: Oid) -> Result<Oid> {
+    if !crate::analyze::is_polymorphic(transtype) {
+        return Ok(transtype);
+    }
+    let Some(p) = io.cat.proc(a.aggfnoid) else {
+        return Ok(transtype);
+    };
+    let acx = crate::analyze::Cx {
+        cat: io.cat,
+        sp: io.sp,
+        dt: io.dt,
+        sql: "",
+        params: None,
+        warnings: Default::default(),
+        opened: Default::default(),
+    };
+    let n = p.proargtypes.len().min(a.aggargtypes.len());
+    acx.enforce_generic_type_consistency(
+        &a.aggargtypes[..n],
+        &mut p.proargtypes[..n].to_vec(),
+        transtype,
+    )
+}
+
 fn proc_src(cat: &CatalogSnapshot, oid: Oid) -> &str {
     cat.proc(oid).map_or("", |p| p.prosrc.as_str())
 }
@@ -241,6 +314,7 @@ impl AggRun {
                 "cache lookup failed for aggregate %u", a.aggfnoid
             )
         })?;
+        let transtype = resolve_transtype(io, a, agg.aggtranstype)?;
         let ordered_set = if agg.aggkind == b'n' {
             None
         } else {
@@ -319,18 +393,32 @@ impl AggRun {
                 types: a.aggargtypes.clone(),
             },
             _ => {
-                let (f, strict) = function(cat, agg.aggtransfn)?;
                 if agg.aggtranstype == INTERNAL {
                     // An internal state only works natively.
                     return Err(not_implemented(cat, agg.aggtransfn));
                 }
+                let builtin = function(cat, agg.aggtransfn).ok();
+                let strict = cat.proc(agg.aggtransfn).is_some_and(|p| p.proisstrict);
                 // max/min of an enum order by pg_enum.enumsortorder
                 let f = match proc_src(cat, agg.aggtransfn) {
-                    "enum_larger" => cat.enum_minmax_support(true),
-                    "enum_smaller" => cat.enum_minmax_support(false),
-                    _ => Support::from(f),
+                    "enum_larger" => Some(cat.enum_minmax_support(true)),
+                    "enum_smaller" => Some(cat.enum_minmax_support(false)),
+                    _ => builtin.map(|(f, _)| Support::from(f)),
                 };
-                Trans::Generic { f, strict }
+                let call = if f.is_none() || !strict {
+                    let mut types = vec![transtype];
+                    types.extend(&a.aggargtypes);
+                    Some(Call::new(
+                        cat,
+                        agg.aggtransfn,
+                        &types,
+                        transtype,
+                        a.inputcollid,
+                    )?)
+                } else {
+                    None
+                };
+                Trans::Generic { f, call, strict }
             }
         };
         let fin = match (agg.aggfinalfn, proc_src(cat, agg.aggfinalfn)) {
@@ -378,9 +466,33 @@ impl AggRun {
                 samp: true,
                 sqrt: true,
             },
-            (f, _) => {
-                let (f, strict) = function(cat, f)?;
-                Final::Generic { f, strict }
+            (fid, _) => {
+                let p = cat.proc(fid);
+                let strict = p.is_some_and(|p| p.proisstrict);
+                let nextra = if agg.aggfinalextra {
+                    p.map_or(0, |p| p.proargtypes.len().saturating_sub(1))
+                } else {
+                    0
+                };
+                let f = function(cat, fid).ok().map(|(f, _)| f);
+                let call = if f.is_none() || !strict {
+                    // build_aggregate_finalfn_expr: the extra arguments
+                    // have the input types
+                    let mut types = vec![transtype];
+                    for i in 0..nextra {
+                        let declared = p.map_or(0, |p| p.proargtypes[i + 1]);
+                        types.push(a.aggargtypes.get(i).copied().unwrap_or(declared));
+                    }
+                    Some(Call::new(cat, fid, &types, a.aggtype, a.inputcollid)?)
+                } else {
+                    None
+                };
+                Final::Generic {
+                    f,
+                    call,
+                    strict,
+                    nextra,
+                }
             }
         };
         // A native transition needs its matching native final.
@@ -404,7 +516,7 @@ impl AggRun {
         }
         let init = match (&trans, &agg.agginitval) {
             (Trans::Generic { .. } | Trans::IntSum, Some(s)) => {
-                Some(super::typeio::input(io, agg.aggtranstype, s, -1)?)
+                Some(super::typeio::input(io, transtype, s, -1)?)
             }
             _ => None,
         };
@@ -482,9 +594,10 @@ impl AggRun {
     }
 
     /// `advance_transition_function` for one input row's arguments.
-    pub(super) fn advance(&self, io: &IoCx, st: &mut State, a: &[Option<Datum>]) -> Result<()> {
+    pub(super) fn advance(&self, cx: &ExecCx, st: &mut State, a: &[Option<Datum>]) -> Result<()> {
+        let io = &cx.io;
         match (&self.trans, st) {
-            (Trans::Generic { f, strict }, State::Value { v, no_value }) => {
+            (Trans::Generic { f, call, strict }, State::Value { v, no_value }) => {
                 if *strict {
                     if a.iter().any(Option::is_none) {
                         return Ok(());
@@ -499,16 +612,22 @@ impl AggRun {
                         return Ok(());
                     }
                 }
-                let mut vals = Vec::with_capacity(a.len() + 1);
-                for x in std::iter::once(&*v).chain(a) {
-                    match x {
-                        Some(x) => vals.push(x.clone()),
-                        None => {
-                            return Err(crate::analyze::not_supported("non-strict functions"));
-                        }
+                let nulls = v.is_none() || a.iter().any(Option::is_none);
+                match (f, call) {
+                    (Some(f), _) if !nulls => {
+                        let mut vals = Vec::with_capacity(a.len() + 1);
+                        vals.push(v.clone().unwrap());
+                        vals.extend(a.iter().map(|x| x.clone().unwrap()));
+                        *v = Some(f.call(&vals)?);
                     }
+                    (_, Some(c)) => {
+                        let mut row = Vec::with_capacity(a.len() + 1);
+                        row.push(v.take());
+                        row.extend_from_slice(a);
+                        *v = c.call(cx, &row)?;
+                    }
+                    _ => unreachable!("a strict built-in has no NULL arguments"),
                 }
-                *v = Some(f.call(&vals)?);
             }
             (Trans::IntSum, State::Value { v, .. }) => {
                 if let Some(x) = &a[0] {
@@ -778,14 +897,29 @@ impl AggRun {
     }
 
     /// `finalize_aggregate`.
-    pub(super) fn finish(&self, st: State) -> Result<Option<Datum>> {
+    pub(super) fn finish(&self, cx: &ExecCx, st: State) -> Result<Option<Datum>> {
         let bytes = |r: Option<Vec<u8>>| r.map(Datum::from_bytes);
         Ok(match (&self.fin, st) {
             (Final::None, State::Value { v, .. }) => v,
-            (Final::Generic { f, strict }, State::Value { v, .. }) => match v {
-                Some(v) => Some(f(&[v])?),
-                None if *strict => None,
-                None => return Err(crate::analyze::not_supported("non-strict functions")),
+            (
+                Final::Generic {
+                    f,
+                    call,
+                    strict,
+                    nextra,
+                },
+                State::Value { v, .. },
+            ) => match (f, call, v) {
+                // a strict final function of NULL arguments
+                (_, _, None) if *strict => None,
+                _ if *strict && *nextra > 0 => None,
+                (Some(f), _, Some(v)) => Some(f(&[v])?),
+                (_, Some(c), v) => {
+                    let mut row = vec![v];
+                    row.resize(nextra + 1, None);
+                    c.call(cx, &row)?
+                }
+                _ => unreachable!("a strict built-in has no NULL arguments"),
             },
             (Final::NumSum, State::Numeric(s)) => bytes(s.sum()?),
             (Final::NumAvg, State::Numeric(s)) => bytes(s.avg()?),
@@ -959,7 +1093,7 @@ impl<'a> AggNode {
                 .map(|e| e.eval(r, cx, None))
                 .collect::<Result<_>>()?;
             if a.order.is_empty() {
-                a.advance(&cx.io, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
+                a.advance(cx, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
             } else if a.presorted {
                 // Presorted DISTINCT only skips repeats of the last input.
                 if a.distinct {
@@ -968,10 +1102,10 @@ impl<'a> AggNode {
                     {
                         continue;
                     }
-                    a.advance(&cx.io, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
+                    a.advance(cx, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
                     g.rows = vec![vals];
                 } else {
-                    a.advance(&cx.io, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
+                    a.advance(cx, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
                 }
             } else {
                 g.rows.push(vals);
@@ -1112,11 +1246,11 @@ impl<'a> AggNode {
                     {
                         continue;
                     }
-                    a.advance(&cx.io, &mut state, &r[..a.nargs])?;
+                    a.advance(cx, &mut state, &r[..a.nargs])?;
                     prev = Some(r);
                 }
             }
-            out.push(a.finish(state)?);
+            out.push(a.finish(cx, state)?);
         }
         Ok(out)
     }
