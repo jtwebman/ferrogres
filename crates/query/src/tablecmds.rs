@@ -2763,6 +2763,39 @@ fn exec_cmd<'a>(
                     tab.cur = c;
                 }
             }
+            // Views and the like that rest on a key constraint
+            // (performDeletion of the constraint).
+            let keyed = (tab.cur.constraints_of(relid))
+                .find(|k| k.conname == name && k.contypid == 0 && matches!(k.contype, b'p' | b'u'))
+                .map(|k| (2606, k.oid, 0));
+            if let Some(root) = keyed {
+                let direct: Vec<_> = (tab.cur.find_dependent_objects(ctx.xact, &[root], true)?.0)
+                    .objects
+                    .into_iter()
+                    .filter(|(_, from, k)| *k == b'n' && *from == Some(root))
+                    .map(|(o, _, _)| o)
+                    .collect();
+                if !direct.is_empty() {
+                    let cur = copy(&tab.cur);
+                    let ccx = cx.with_cat(&cur);
+                    if !cascade {
+                        // the error (the constraint isn't a root the deleter can drop)
+                        crate::typecmds::perform_deletion(&ccx, ctx, &[root], false, notices)?;
+                    }
+                    // ponytail: one NOTICE per directly dependent object, not the
+                    // aggregated "N other objects" form; the constraint itself is
+                    // dropped below as before
+                    for d in &direct {
+                        notices.push(report!(
+                            Notice,
+                            sqlstate::SUCCESSFUL_COMPLETION,
+                            "drop cascades to %s",
+                            errors::Arg::Msg(crate::typecmds::describe(&ccx, *d))
+                        ));
+                    }
+                    tab.cur = crate::typecmds::perform_deletion(&ccx, ctx, &direct, true, notices)?;
+                }
+            }
             tab.cur = crate::constraints::drop_constraint_rec(
                 ctx,
                 &tab.cur,

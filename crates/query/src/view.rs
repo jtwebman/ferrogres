@@ -524,7 +524,7 @@ pub(crate) fn create_view(
     let mut made = None;
     let (namespace, persistence) = crate::utility::creation_namespace(cx, ctx, &rv, &mut made)
         .map_err(|e| match e.code {
-            sqlstate::INSUFFICIENT_PRIVILEGE => e,
+            sqlstate::INSUFFICIENT_PRIVILEGE | sqlstate::INVALID_TABLE_DEFINITION => e,
             _ => cx.pos(e, rv.location),
         })?;
     let cat = made.as_ref().unwrap_or(cx.cat);
