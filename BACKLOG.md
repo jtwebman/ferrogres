@@ -939,10 +939,10 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each fixed file matches expected run individually through psql (or its remaining diff is noted here); stock test covering the fixes 0 diffs; regress count ≥ 60.
 
 ### P1-137 VACUUM follow-ups from P1-135 (correctness/compat)
-- status: todo
+- status: doing (agent p1-137)
 - deps: P1-135
 - owns: crates/storage (nbtree page deletion, heap on-access pruning, vacuumlazy), crates/query/src/vacuum.rs
-- do: btree page deletion + recycling via FSM (nbtree.c btvacuumpage / nbtpage.c _bt_pagedel, XLOG_BTREE_MARK_PAGE_HALFDEAD/UNLINK_PAGE, reuse); heap_page_prune_opt on reads (pruneheap.c) with stock's WAL; advance relfrozenxid/relminmxid + datfrozenxid; freeze multixact xmax; vacuum_freeze_min_age/table_age GUCs; heap fillfactor on insert; per-session insert target block; GIN/GiST VACUUM with stock's record types instead of page images.
+- do: btree page deletion + recycling via FSM (nbtree.c btvacuumpage / nbtpage.c _bt_pagedel, XLOG_BTREE_MARK_PAGE_HALFDEAD/UNLINK_PAGE, reuse); heap_page_prune_opt on reads (pruneheap.c) with stock's WAL; advance relfrozenxid/relminmxid + datfrozenxid; freeze multixact xmax; vacuum_freeze_min_age/table_age GUCs; heap fillfactor on insert; per-session insert target block; GIN/GiST VACUUM with stock's record types instead of page images. Also (found by P2-4c): index tuples over ~2.7 kB fail with "index row size ... exceeds btree maximum" where stock compresses them (index_form_tuple, indextuple.c) — fix for all AMs.
 - done when: vacuum_files/vacuum_wal_records_match_stock extended to empty a btree leaf and to read-then-prune, still match stock; regress count not lower.
 
 ### P1-135 planner/heap gaps found by P4-4
