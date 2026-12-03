@@ -925,8 +925,15 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-178 EXPLAIN of CREATE TABLE AS / SELECT INTO; partition keys with user-defined opclasses
+- status: doing (agent, branch p1-178)
+- deps: —
+- owns: crates/query (explain utility dispatch for CTAS/SELECT INTO/CREATE MATVIEW, partition.rs key opclasses and partition routing/pruning support-proc calls)
+- do: (1) "EXPLAIN of this statement is not supported yet" for EXPLAIN [ANALYZE] CREATE TABLE AS / SELECT INTO / CREATE MATERIALIZED VIEW (explain.c ExplainOneUtility → ExplainOneQuery with the CTAS into clause; WITH NO DATA → "never executed"; select_into, matview). (2) "partitioning with operator class \"%s\" is not supported yet" (partition.rs:123): partition keys with user-defined btree/hash opclasses whose support procs are SQL/plpgsql functions (update, create_function_sql, hash_part: part_hashint4_*; partbounds.c / partitioning hash via FunctionCall2Coll(partsupfunc) with seed, errors raised inside them carry their CONTEXT).
+- done when: those hunks gone from select_into, update, create_function_sql run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-176 join removal and semijoin reduction
-- status: todo
+- status: doing (agent, branch p1-176)
 - deps: —
 - owns: crates/query (plan: analyzejoins.rs, joins)
 - do: upstream analyzejoins.c remove_useless_joins / join_is_removable (left joins to a provably unique inner rel whose columns aren't used above; ~20 join hunks, reuse rel_is_distinct_for in analyzejoins.rs), reduce_unique_semijoins, self-join elimination (remove_useless_self_joins, enable_self_join_elimination); EXPLAIN shows the removed rels as stock does.
