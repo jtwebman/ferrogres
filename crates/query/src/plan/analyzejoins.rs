@@ -7,6 +7,8 @@
 use super::wincond::{equality_compatible, nondeterministic};
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
+use parser::ast::JoinType;
+use std::collections::BTreeSet;
 use storage::Oid;
 
 const BTREE_AM_OID: Oid = 403;
@@ -216,4 +218,198 @@ pub(crate) fn query_is_distinct_for(
         }
     }
     false
+}
+
+/// The `Distinct` of base relation `rti` with restriction quals `quals`,
+/// if distinctness could be proven for it (`rel_supports_distinctness`;
+/// plancat.c: no indexes of a traditional inheritance parent).
+fn distinct_of<'q>(
+    cat: &CatalogSnapshot,
+    q: &'q Query,
+    rti: usize,
+    quals: Vec<Expr>,
+) -> Option<Distinct<'q>> {
+    let d = match &q.rte(rti).kind {
+        RteKind::Relation {
+            relid,
+            relkind,
+            inh,
+        } if !(*inh && *relkind != b'p' && cat.rel(*relid).is_some_and(|r| r.relhassubclass)) => {
+            Distinct::Table {
+                relid: *relid,
+                quals,
+            }
+        }
+        RteKind::Subquery(sq) => Distinct::Subquery(sq),
+        _ => return None,
+    };
+    supports_distinctness(cat, &d).then_some(d)
+}
+
+fn level0_varnos(e: &Expr) -> BTreeSet<usize> {
+    (e.vars().iter())
+        .filter(|v| v.varlevelsup == 0)
+        .map(|v| v.varno)
+        .collect()
+}
+
+/// Whether relation `rti` is distinct for the conjuncts `quals` of the join
+/// it is the righthand side of: those reading only it restrict it, the
+/// mergejoinable `outer op inner` ones are its join columns
+/// (`join_is_removable`'s clause search, `clause_sides_match_join`).
+fn unique_for_join(cat: &CatalogSnapshot, q: &Query, rti: usize, quals: &Option<Expr>) -> bool {
+    let mut cs = Vec::new();
+    if let Some(e) = quals.clone() {
+        super::conjuncts(e, &mut cs);
+    }
+    let only_inner = BTreeSet::from([rti]);
+    let (restrict, join): (Vec<Expr>, Vec<Expr>) =
+        cs.into_iter().partition(|c| level0_varnos(c) == only_inner);
+    let Some(d) = distinct_of(cat, q, rti, restrict) else {
+        return false;
+    };
+    let mut cols = Vec::new();
+    for c in &join {
+        let Expr::Op(op) = c else { continue };
+        if op.kind != OpKind::Op
+            || op.args.len() != 2
+            || !cat.oper(op.opno).is_some_and(|o| o.oprcanmerge)
+            || super::cost::func_volatility(cat, c, b'v')
+        {
+            continue;
+        }
+        let (l, r) = (level0_varnos(&op.args[0]), level0_varnos(&op.args[1]));
+        let inner = if l == only_inner && !r.contains(&rti) {
+            &op.args[0]
+        } else if r == only_inner && !l.contains(&rti) {
+            &op.args[1]
+        } else {
+            continue;
+        };
+        cols.push(JoinCol { op, inner });
+    }
+    is_distinct_for(cat, rti, &d, &cols)
+}
+
+/// How many times `q` reads relation `rti` outside the quals `own` of the
+/// join that is its only use (`attr_needed`, `ph_needed`; lateral
+/// references included).
+fn uses_outside(q: &Query, rti: usize, own: &Option<Expr>) -> bool {
+    let count = |e: &Expr, base: u32| {
+        let mut n = 0usize;
+        walk_expr(e, base, &mut |e, depth| {
+            if let Expr::Var(v) = e
+                && v.varno == rti
+                && v.varlevelsup == depth
+            {
+                n += 1;
+            }
+            true
+        });
+        n
+    };
+    let mut total = 0;
+    for e in q.exprs() {
+        total += count(e, 0);
+    }
+    for (i, rte) in q.rtable.iter().enumerate() {
+        if i + 1 != rti
+            && let RteKind::Subquery(sq) = &rte.kind
+        {
+            walk_query(sq, 1, &mut |e, depth| {
+                if let Expr::Var(v) = e
+                    && v.varno == rti
+                    && v.varlevelsup == depth
+                {
+                    total += 1;
+                }
+                true
+            });
+        }
+    }
+    // its own quals, and the placeholders computed at its scan
+    let rte = q.rte(rti);
+    let own_n: usize = (own.iter())
+        .chain(&rte.security_quals)
+        .chain(rte.tablesample.iter().flat_map(|t| t.exprs()))
+        .chain(q.placeholders.iter().filter(|p| p.rti == rti).map(|p| &p.expr))
+        .map(|e| count(e, 0))
+        .sum();
+    total > own_n
+}
+
+/// The relation of a left join `join_is_removable` proves removable: its
+/// righthand side is one relation, distinct for the join quals, read
+/// nowhere else.
+fn removable_left_join(cat: &CatalogSnapshot, q: &Query, n: &JoinNode) -> Option<usize> {
+    let JoinNode::Join(j) = n else { return None };
+    if j.jointype == JoinType::Left
+        && let JoinNode::Rel(inner) = j.rarg
+        && inner != q.result_relation
+        && !uses_outside(q, inner, &j.quals)
+        && unique_for_join(cat, q, inner, &j.quals)
+    {
+        return Some(inner);
+    }
+    removable_left_join(cat, q, &j.larg).or_else(|| removable_left_join(cat, q, &j.rarg))
+}
+
+/// `remove_join_from_jointree`: the left join with righthand side `inner`
+/// becomes its lefthand input (its ON quals can only have chosen which
+/// righthand rows join).
+fn remove_join(n: &mut JoinNode, inner: usize) -> bool {
+    let JoinNode::Join(j) = n else { return false };
+    if j.jointype == JoinType::Left && j.rarg == JoinNode::Rel(inner) {
+        let larg = std::mem::replace(&mut j.larg, JoinNode::Rel(0));
+        *n = larg;
+        return true;
+    }
+    remove_join(&mut j.larg, inner) || remove_join(&mut j.rarg, inner)
+}
+
+/// A semi join whose righthand side is one relation distinct for the join
+/// quals (`reduce_unique_semijoins`).
+fn unique_semijoin(cat: &CatalogSnapshot, q: &Query, n: &JoinNode) -> Option<usize> {
+    let JoinNode::Join(j) = n else { return None };
+    if j.jointype == JoinType::Semi
+        && let JoinNode::Rel(inner) = j.rarg
+        && unique_for_join(cat, q, inner, &j.quals)
+    {
+        return Some(inner);
+    }
+    unique_semijoin(cat, q, &j.larg).or_else(|| unique_semijoin(cat, q, &j.rarg))
+}
+
+/// `reduce_semijoin_in_jointree`.
+fn reduce_semijoin(n: &mut JoinNode, inner: usize) -> bool {
+    let JoinNode::Join(j) = n else { return false };
+    if j.jointype == JoinType::Semi && j.rarg == JoinNode::Rel(inner) {
+        j.jointype = JoinType::Inner;
+        return true;
+    }
+    reduce_semijoin(&mut j.larg, inner) || reduce_semijoin(&mut j.rarg, inner)
+}
+
+/// `remove_useless_outer_joins` (until nothing more goes) and
+/// `reduce_unique_semijoins`, on the join tree. A removed relation stays
+/// in the range table, unscanned (`remove_rels_from_query_tree`).
+pub(super) fn remove_useless_joins(cat: &CatalogSnapshot, q: &mut Query) {
+    while let Some(inner) = (q.jointree.fromlist.iter()).find_map(|n| removable_left_join(cat, q, n))
+    {
+        if !(q.jointree.fromlist.iter_mut()).any(|n| remove_join(n, inner)) {
+            break;
+        }
+        q.placeholders.retain(|p| p.rti != inner);
+        let rte = &mut q.rtable[inner - 1];
+        rte.security_quals.clear();
+        rte.tablesample = None;
+        if let RteKind::Relation { inh, .. } = &mut rte.kind {
+            *inh = false;
+        }
+    }
+    while let Some(inner) = (q.jointree.fromlist.iter()).find_map(|n| unique_semijoin(cat, q, n)) {
+        if !(q.jointree.fromlist.iter_mut()).any(|n| reduce_semijoin(n, inner)) {
+            break;
+        }
+    }
 }

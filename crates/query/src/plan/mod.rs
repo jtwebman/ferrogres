@@ -1134,6 +1134,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     if g.env.is_some() {
         outerjoin::reduce_outer_joins(g.cat, &mut q);
+        analyzejoins::remove_useless_joins(g.cat, &mut q);
     }
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
     let inh = expand_inherited_tables(g.cat, &mut q)?;
