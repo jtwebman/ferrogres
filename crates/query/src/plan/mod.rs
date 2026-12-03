@@ -2924,6 +2924,9 @@ impl Planner<'_, '_> {
         // reltarget: every Var use except inside the pushed quals
         let mut count: HashMap<(usize, i16), i64> = HashMap::new();
         for e in q.exprs() {
+            if self.placeholder_expr(e) {
+                continue;
+            }
             let ret = self.target_returning(e);
             for v in e.vars() {
                 if !(ret && v.varno == q.result_relation) {
@@ -2980,6 +2983,15 @@ impl Planner<'_, '_> {
                     .and_then(|l| env.cluster.nblocks(l))
                     .unwrap_or(0);
                 self.total_table_pages += cost::rel_size(cat, relid, cur).0;
+            }
+        }
+        // a scan's quals compute its PlaceHolderVars themselves (setrefs.c
+        // fix_scan_expr)
+        if !q.placeholders.is_empty() {
+            for (&rti, qs) in self.pushed.iter_mut() {
+                for e in qs.iter_mut() {
+                    pullup::expand_placeholders(q, rti, e);
+                }
             }
         }
         let [JoinNode::Rel(rti)] = q.jointree.fromlist.as_slice() else {
@@ -3048,9 +3060,18 @@ impl Planner<'_, '_> {
                 .any(|t| std::ptr::eq(&t.expr, e))
     }
 
+    /// `e` is a PlaceHolderVar's expression (read only where it is
+    /// evaluated).
+    fn placeholder_expr(&self, e: &Expr) -> bool {
+        self.q.placeholders.iter().any(|p| std::ptr::eq(&p.expr, e))
+    }
+
     fn collect_needed(&mut self) {
         let mut needed: Vec<(usize, i16)> = Vec::new();
         for e in self.q.exprs() {
+            if self.placeholder_expr(e) {
+                continue;
+            }
             let ret = self.target_returning(e);
             needed.extend(
                 (e.vars().iter())
@@ -3077,18 +3098,22 @@ impl Planner<'_, '_> {
         // VIRTUAL columns the rewriter left as Vars (read above an outer
         // join that nulls them): computed at the scan from the columns
         // they use, like stock's PlaceHolderVars.
+        // So are the PlaceHolderVars evaluated at the scan.
         for (&rti, set) in &mut self.needed {
             let RteKind::Relation { relid, .. } = self.q.rte(rti).kind else {
                 continue;
             };
-            let Some(cols) = crate::generated::virtual_columns(self.cat, relid) else {
-                continue;
-            };
+            let mut cols = crate::generated::virtual_columns(self.cat, relid).unwrap_or_default();
+            for p in self.q.placeholders.iter().filter(|p| p.rti == rti) {
+                cols.push((p.attno, p.expr.clone()));
+            }
             let out: Vec<i16> = set.iter().copied().collect();
             let mut exprs = Vec::new();
             for (a, mut e) in cols {
                 if set.remove(&a) {
-                    crate::generated::retarget(&mut e, rti, 0);
+                    if a < PHV_ATTNO {
+                        crate::generated::retarget(&mut e, rti, 0);
+                    }
                     set.extend(e.vars().iter().map(|v| v.varattno));
                     exprs.push((a, e));
                 }

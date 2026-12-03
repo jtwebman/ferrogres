@@ -200,6 +200,10 @@ pub(super) fn merge_level(q: &mut Query, sub: &mut Query) -> usize {
     }
     adjust_query_levels(sub, -1, 1);
     q.rtable.append(&mut sub.rtable);
+    for p in &mut sub.placeholders {
+        p.rti += off;
+    }
+    q.placeholders.append(&mut sub.placeholders);
     off
 }
 
