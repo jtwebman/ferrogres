@@ -547,23 +547,9 @@ fn fk_enforceability(
         x.command_counter_increment()?;
     } else if changed {
         let fk = catalog::NewForeignKey {
-            name: con.conname.clone(),
-            relid: con.conrelid,
-            fkattnum: con.conkey.clone().unwrap_or_default(),
-            pkrel: con.confrelid,
-            index: con.conindid,
-            pkattnum: con.confkey.clone().unwrap_or_default(),
-            pfeqop: con.conpfeqop.clone().unwrap_or_default(),
-            ppeqop: con.conppeqop.clone().unwrap_or_default(),
-            ffeqop: con.conffeqop.clone().unwrap_or_default(),
-            upd_action: con.confupdtype,
-            del_action: con.confdeltype,
-            match_type: con.confmatchtype,
-            del_set_cols: con.confdelsetcols.clone().unwrap_or_default(),
-            deferrable: con.condeferrable,
-            initdeferred: con.condeferred,
             enforced: true,
             validated: true,
+            ..catalog::NewForeignKey::from_row(con)
         };
         tab.cur = tab.cur.create_fk_triggers(x, &fk, con.oid)?;
         x.command_counter_increment()?;

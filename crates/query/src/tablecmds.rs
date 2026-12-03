@@ -755,7 +755,7 @@ fn alter_table_rec(
                 )
                 || (cmd.subtype == T::AddConstraint
                     && matches!(&cmd.def, Some(Node::Constraint(c))
-                        if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary | ConstrType::NotNull)
+                        if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary | ConstrType::NotNull | ConstrType::Foreign)
                             && c.indexname.is_none())));
         let kinds = altertable::relkinds(cmd.subtype);
         // ATSimplePermissions: what views take.

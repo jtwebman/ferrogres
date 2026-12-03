@@ -8,8 +8,9 @@
 //!
 //! Not here: running the statements as the table owner
 //! (we don't check permissions on them at all), nondeterministic
-//! collations, temporal (PERIOD) keys, partitioned tables, the fast path
-//! that probes the index directly.
+//! collations, temporal (PERIOD) keys, the fast path that probes the
+//! index directly, moving a referenced row to another partition (stock
+//! fires the root's triggers instead).
 
 use crate::analyze::{Cx, FnParams};
 use crate::exec::expr::Row;
@@ -178,6 +179,14 @@ fn qname(s: &str) -> String {
 
 fn qident(s: &str) -> String {
     String::from_utf8_lossy(&types::quote_identifier(s.as_bytes())).into_owned()
+}
+
+/// `ONLY ` unless `relid` is partitioned (`pk_only` / `fk_only`).
+fn only(cat: &CatalogSnapshot, relid: Oid) -> &'static str {
+    match cat.rel(relid).is_some_and(|r| r.relkind == b'p') {
+        true => "",
+        false => "ONLY ",
+    }
 }
 
 /// `quoteRelationName`.
@@ -532,7 +541,7 @@ pub(crate) fn fire(
         RiFn::NoActionDel | RiFn::NoActionUpd => restrict(cx, &i, old.unwrap(), true, spill),
         RiFn::RestrictDel | RiFn::RestrictUpd => restrict(cx, &i, old.unwrap(), false, spill),
         RiFn::CascadeDel => {
-            let (sql, types) = fk_where(cat, &i, format!("DELETE FROM ONLY {}", fkrel(cat, &i)), 1);
+            let (sql, types) = fk_where(cat, &i, format!("DELETE FROM {}", fkrel(cat, &i)), 1);
             let vals = key_vals(old.unwrap(), &i.pk);
             run(
                 cx,
@@ -547,7 +556,7 @@ pub(crate) fn fire(
         RiFn::CascadeUpd => {
             let (old, new) = (old.unwrap(), new.unwrap());
             let n = i.fk.len();
-            let mut sql = format!("UPDATE ONLY {} SET", fkrel(cat, &i));
+            let mut sql = format!("UPDATE {} SET", fkrel(cat, &i));
             for (k, &a) in i.fk.iter().enumerate() {
                 let sep = if k == 0 { "" } else { "," };
                 sql.push_str(&format!(
@@ -578,7 +587,7 @@ pub(crate) fn fire(
                 Some(c) if del && !c.is_empty() => c.clone(),
                 _ => i.fk.clone(),
             };
-            let mut sql = format!("UPDATE ONLY {} SET", fkrel(cat, &i));
+            let mut sql = format!("UPDATE {} SET", fkrel(cat, &i));
             for (k, &a) in set_cols.iter().enumerate() {
                 let sep = if k == 0 { "" } else { "," };
                 sql.push_str(&format!(
@@ -601,7 +610,8 @@ pub(crate) fn fire(
 }
 
 fn fkrel(cat: &CatalogSnapshot, i: &Info) -> String {
-    qrel(cat, i.con.conrelid)
+    let r = i.con.conrelid;
+    format!("{}{}", only(cat, r), qrel(cat, r))
 }
 
 fn key_vals(row: &Row, attnums: &[i16]) -> Row {
@@ -659,7 +669,7 @@ fn check(
         Nulls::None => {}
     }
     let pk_rel = i.con.confrelid;
-    let mut sql = format!("SELECT 1 FROM ONLY {} x", qrel(cat, pk_rel));
+    let mut sql = format!("SELECT 1 FROM {}{} x", only(cat, pk_rel), qrel(cat, pk_rel));
     let mut types = Vec::new();
     for k in 0..i.fk.len() {
         let (pname, pt) = att(cat, pk_rel, i.pk[k]);
@@ -704,7 +714,7 @@ fn restrict(
     let vals = key_vals(old, &i.pk);
     if no_action {
         // ri_Check_Pk_Match
-        let mut sql = format!("SELECT 1 FROM ONLY {} x", qrel(cat, pk_rel));
+        let mut sql = format!("SELECT 1 FROM {}{} x", only(cat, pk_rel), qrel(cat, pk_rel));
         let mut types = Vec::new();
         for k in 0..i.pk.len() {
             let (pname, pt) = att(cat, pk_rel, i.pk[k]);
@@ -733,12 +743,7 @@ fn restrict(
             return Ok(());
         }
     }
-    let (mut sql, types) = fk_where(
-        cat,
-        i,
-        format!("SELECT 1 FROM ONLY {} x", qrel(cat, fk_rel)),
-        1,
-    );
+    let (mut sql, types) = fk_where(cat, i, format!("SELECT 1 FROM {} x", fkrel(cat, i)), 1);
     sql.push_str(" FOR KEY SHARE OF x");
     if run(
         cx,
@@ -774,8 +779,10 @@ pub(crate) fn initial_check(cx: &ExecCx, con: Oid) -> Result<()> {
         sql.push_str(&format!("{sep}fk.{}", qname(n)));
     }
     sql.push_str(&format!(
-        " FROM ONLY {} fk LEFT OUTER JOIN ONLY {} pk ON",
+        " FROM {}{} fk LEFT OUTER JOIN {}{} pk ON",
+        only(cat, fk_rel),
         qrel(cat, fk_rel),
+        only(cat, pk_rel),
         qrel(cat, pk_rel)
     ));
     for (k, (fname, ftype)) in fk_names.iter().enumerate() {
@@ -860,4 +867,77 @@ fn check_each(cx: &ExecCx, i: &Info, fk_names: &[(String, Oid)]) -> Result<()> {
         check(cx, i, &full, None, &mut spill)?;
     }
     Ok(())
+}
+
+/// `RI_PartitionRemove_Check`: no row of the referencing table may
+/// reference a row of the partition being detached (the referenced side
+/// of copy `con`).
+// ponytail: no `pg_get_partconstrdef_string` filter (the partition's rows
+// satisfy it anyway; stock adds it for the planner).
+pub(crate) fn partition_remove_check(cx: &ExecCx, con: Oid) -> Result<()> {
+    let cat = cx.io.cat;
+    let i = info(cat, con)?;
+    let (fk_rel, pk_rel) = (i.con.conrelid, i.con.confrelid);
+    let fk_names: Vec<(String, Oid)> = i.fk.iter().map(|&a| att(cat, fk_rel, a)).collect();
+    let cols: Vec<String> = fk_names
+        .iter()
+        .map(|(n, _)| format!("fk.{}", qname(n)))
+        .collect();
+    let mut sql = format!(
+        "SELECT {} FROM {}{} fk JOIN {} pk ON",
+        cols.join(", "),
+        only(cat, fk_rel),
+        qrel(cat, fk_rel),
+        qrel(cat, pk_rel)
+    );
+    for (k, (fname, ftype)) in fk_names.iter().enumerate() {
+        let (pname, pt) = att(cat, pk_rel, i.pk[k]);
+        let sep = if k == 0 { "(" } else { "AND" };
+        qual(
+            cat,
+            &mut sql,
+            sep,
+            (&format!("pk.{}", qname(&pname)), pt),
+            i.pf[k],
+            (&format!("fk.{}", qname(fname)), *ftype),
+        );
+    }
+    sql.push_str(") WHERE (");
+    let sep = if i.con.confmatchtype == b'f' {
+        " OR "
+    } else {
+        " AND "
+    };
+    sql.push_str(
+        &cols
+            .iter()
+            .map(|c| format!("{c} IS NOT NULL"))
+            .collect::<Vec<_>>()
+            .join(sep),
+    );
+    sql.push(')');
+    let mut spill = AfterQueue::default();
+    let (_, rows) = run(cx, &sql, (&[], Vec::new()), true, Who::Scan, &mut spill)?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(());
+    };
+    let (mut names, mut vals) = (Vec::new(), Vec::new());
+    for ((n, t), v) in fk_names.into_iter().zip(row) {
+        names.push(n);
+        vals.push(match v {
+            Some(d) => typeio::output(&cx.io, t, &d)?,
+            None => "null".into(),
+        });
+    }
+    let e = error!(
+        sqlstate::FOREIGN_KEY_VIOLATION,
+        "removing partition \"%s\" violates foreign key constraint \"%s\"",
+        relname(cat, pk_rel),
+        i.con.conname.as_str()
+    )
+    .detail(
+        "Key (%s)=(%s) is still referenced from table \"%s\".",
+        errors::args![names.join(", "), vals.join(", "), relname(cat, fk_rel)],
+    );
+    Err(on_table(cat, e, fk_rel, &i.con.conname))
 }
