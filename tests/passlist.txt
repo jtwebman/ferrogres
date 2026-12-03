@@ -13,6 +13,7 @@ circle
 cluster
 collate.windows.win1252
 comments
+constraints
 copyencoding
 copyselect
 create_cast
@@ -79,6 +80,7 @@ prepared_xacts
 psql_crosstab
 random
 regproc
+replica_identity
 roleattributes
 sanity_check
 security_label
