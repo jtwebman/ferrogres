@@ -319,6 +319,14 @@ pub struct Local {
     funcs: HashMap<Oid, FuncEntry>,
     /// The time spent in tracked functions called by each running one.
     fn_stack: Vec<Counter>,
+    /// `pgStatXactCommit`, `pgStatXactRollback`.
+    xact_commit: Counter,
+    xact_rollback: Counter,
+    /// `pgStatForceNextFlush`, and `pgstat_report_stat`'s `last_flush`
+    /// and `pending_since`.
+    force_next: bool,
+    last_flush: i64,
+    pending_since: i64,
     snap: Option<Snap>,
 }
 
@@ -454,9 +462,8 @@ impl Local {
     }
 
     /// `AtEOXact_PgStat`: fold the transaction's levels into the counts,
-    /// count the commit or rollback, drop the snapshot, and flush to
-    /// `hub` (`pgstat_report_stat`).
-    pub fn at_eoxact(&mut self, commit: bool, hub: Option<&StatsHub>) {
+    /// count the commit or rollback, drop the snapshot.
+    pub fn at_eoxact(&mut self, commit: bool) {
         // levels left by subtransactions nobody reported ending
         let deepest = (self.tabs.values())
             .filter_map(|t| t.trans.last().map(|l| l.nest))
@@ -491,9 +498,42 @@ impl Local {
             }
         }
         self.snap = None;
-        if let Some(hub) = hub {
-            self.flush(hub, commit);
+        if commit {
+            self.xact_commit += 1;
+        } else {
+            self.xact_rollback += 1;
         }
+    }
+
+    /// `pgstat_force_next_flush`.
+    pub fn force_next_flush(&mut self) {
+        self.force_next = true;
+    }
+
+    /// `pgstat_report_stat`, when the session goes idle outside a
+    /// transaction: flush the pending counts to `hub` unless the last
+    /// flush was less than a second ago (`PGSTAT_MIN_INTERVAL`) and they
+    /// have waited less than a minute (`PGSTAT_MAX_INTERVAL`), or `force`
+    /// or `pg_stat_force_next_flush()`.
+    // ponytail: no idle timeout flush (stock's after 10 s idle): counts
+    // held back wait for the session's next transaction or its end.
+    pub fn report(&mut self, hub: &StatsHub, force: bool) {
+        let force = std::mem::take(&mut self.force_next) || force;
+        if self.tabs.is_empty() && self.funcs.is_empty() && self.xact_commit == 0 && self.xact_rollback == 0 {
+            return;
+        }
+        let now = now();
+        if !force && !(self.pending_since > 0 && now - self.pending_since > 60_000_000) {
+            if self.last_flush > 0 && now - self.last_flush < 1_000_000 {
+                if self.pending_since == 0 {
+                    self.pending_since = now;
+                }
+                return;
+            }
+        }
+        self.flush(hub);
+        self.last_flush = now;
+        self.pending_since = 0;
     }
 
     /// An ending transaction changed the catalogs from `base` to `ours`
@@ -545,7 +585,7 @@ impl Local {
     }
 
     /// `pgstat_report_stat`: add the pending counts to the shared entries.
-    fn flush(&mut self, hub: &StatsHub, commit: bool) {
+    fn flush(&mut self, hub: &StatsHub) {
         let db = self.db;
         let ts = now();
         let mut s = hub.store();
@@ -595,11 +635,8 @@ impl Local {
         }
         // pgstat_database_flush_cb
         let e = s.dbs.entry(db).or_default();
-        if commit {
-            e.xact_commit += 1;
-        } else {
-            e.xact_rollback += 1;
-        }
+        e.xact_commit += std::mem::take(&mut self.xact_commit);
+        e.xact_rollback += std::mem::take(&mut self.xact_rollback);
         e.tuples_returned += d.tuples_returned;
         e.tuples_fetched += d.tuples_fetched;
         e.tuples_inserted += d.tuples_inserted;
@@ -737,19 +774,23 @@ mod tests {
         // upd 2, truncate, ins 1
         for _ in 0..3 {
             l.count_insert(1, 1, 1);
-            l.at_eoxact(true, Some(&hub));
+            l.at_eoxact(true);
+            l.report(&hub, true);
         }
         for _ in 0..2 {
             l.count_update(1, 1, false, false);
         }
-        l.at_eoxact(true, Some(&hub));
+        l.at_eoxact(true);
+        l.report(&hub, true);
         l.count_delete(1, 1);
-        l.at_eoxact(true, Some(&hub));
+        l.at_eoxact(true);
+        l.report(&hub, true);
         l.count_update(1, 1, false, false);
         l.count_update(1, 1, false, false);
         l.count_truncate(1, 1);
         l.count_insert(1, 1, 1);
-        l.at_eoxact(true, Some(&hub));
+        l.at_eoxact(true);
+        l.report(&hub, true);
         let e = tab(&hub, 1);
         assert_eq!(
             (e.tuples_inserted, e.tuples_updated, e.tuples_deleted, e.live_tuples, e.dead_tuples),
@@ -764,7 +805,8 @@ mod tests {
         l.count_truncate(3, 2);
         l.count_insert(3, 2, 1);
         l.at_eosubxact(false, 2);
-        l.at_eoxact(true, Some(&hub));
+        l.at_eoxact(true);
+        l.report(&hub, true);
         let e = tab(&hub, 3);
         assert_eq!((e.tuples_inserted, e.live_tuples, e.dead_tuples), (4, 2, 2));
         // trunc_stats_test2: release of a savepoint that truncated
@@ -773,14 +815,16 @@ mod tests {
         l.count_truncate(2, 2);
         l.count_insert(2, 2, 1);
         l.at_eosubxact(true, 2);
-        l.at_eoxact(true, Some(&hub));
+        l.at_eoxact(true);
+        l.report(&hub, true);
         let e = tab(&hub, 2);
         assert_eq!((e.tuples_inserted, e.live_tuples, e.dead_tuples), (1, 1, 0));
         // trunc_stats_test4: rolled back truncate
         l.count_insert(4, 1, 2);
         l.count_truncate(4, 1);
         l.count_insert(4, 1, 1);
-        l.at_eoxact(false, Some(&hub));
+        l.at_eoxact(false);
+        l.report(&hub, true);
         let e = tab(&hub, 4);
         assert_eq!((e.tuples_inserted, e.live_tuples, e.dead_tuples), (2, 0, 2));
     }

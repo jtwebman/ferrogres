@@ -6957,3 +6957,11 @@ fn fk_partitions() {
 fn from_items() {
     difftest_file("from_items.sql", include_str!("sql/from_items.sql"), 50);
 }
+
+/// P1-147: cumulative statistics (`sql/pgstat.sql`): table, index and
+/// function counters after a scripted workload with savepoints, TRUNCATE,
+/// VACUUM and ANALYZE, resets, `pg_stat_activity`; both protocols.
+#[test]
+fn pgstat() {
+    difftest_file("pgstat.sql", include_str!("sql/pgstat.sql"), 60);
+}

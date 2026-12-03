@@ -503,11 +503,13 @@ pub(crate) fn exec_vacuum(
                 let base = cur.as_ref().unwrap_or(cat);
                 let start = crate::pgstat::now();
                 let a = crate::analyzestats::analyze_rel(ctx, base, relid, va_cols)?;
-                // pgstat_report_analyze (no dead rows counted: the sample
-                // scan sees only visible ones)
+                // pgstat_report_analyze
                 if let Some(h) = &ctx.session.stats_hub {
-                    let (live, dead) =
-                        (ctx.session.stats.borrow()).analyze_counts(relid, a.totalrows as i64, 0);
+                    let (live, dead) = (ctx.session.stats.borrow()).analyze_counts(
+                        relid,
+                        a.totalrows as i64,
+                        a.deadrows as i64,
+                    );
                     h.report_analyze(cat.db.oid, relid, live, dead, va_cols.is_empty(), start);
                 }
                 if !a.stats.is_empty() {

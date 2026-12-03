@@ -435,7 +435,7 @@ impl<'a> Spi<'a> {
         };
         let latest = end.end(self.xact, commit, ddl, types::datetime::current_timestamp());
         let ok = commit && latest.is_ok();
-        (s.stats.borrow_mut()).at_eoxact(ok, s.stats_hub.as_deref());
+        s.stats.borrow_mut().at_eoxact(ok);
         // The next transaction: AND CHAIN keeps the characteristics.
         {
             let mut g = gc.guc();

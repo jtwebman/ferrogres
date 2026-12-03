@@ -416,6 +416,8 @@ fn run<S: Read + Write>(
     sess.send_notices(&mut c.out);
     let r = command_loop(c, &mut sess);
     sess.end_session();
+    // pgstat_shutdown_hook
+    sess.query.stats.borrow_mut().report(&shared.stats, true);
     // Abort an open transaction before leaving the session list, so
     // shutdown finds none running.
     drop(sess);
@@ -653,6 +655,8 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             let status = sess.xact.status();
             if status == wire::TransactionStatus::Idle {
                 sess.query.commit_notifies(sess.catalog.db.oid);
+                // pgstat_report_stat(false)
+                (sess.query.stats.borrow_mut()).report(&sess.shared.stats, false);
             }
             deliver_notifies(c, sess);
             report_idle(sess, status);

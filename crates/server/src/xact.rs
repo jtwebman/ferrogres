@@ -764,8 +764,8 @@ impl Xact {
 
     /// `AtEOXact_PgStat`.
     fn stats_end(&self, commit: bool) {
-        if let Some((l, h)) = &self.stats {
-            l.borrow_mut().at_eoxact(commit, Some(h));
+        if let Some((l, _)) = &self.stats {
+            l.borrow_mut().at_eoxact(commit);
         }
     }
 

@@ -296,8 +296,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
             cx.env()?.session.stats.borrow_mut().clear_snapshot();
             void()
         }),
-        // we flush at every transaction end
-        "pg_stat_force_next_flush" => Scalar(|_, _| void()),
+        "pg_stat_force_next_flush" => Scalar(|cx, _| {
+            cx.env()?.session.stats.borrow_mut().force_next_flush();
+            void()
+        }),
         "pg_stat_reset" => Scalar(|cx, _| {
             let env = cx.env()?;
             if let Some(h) = &env.session.stats_hub {
