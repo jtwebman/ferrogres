@@ -2506,11 +2506,6 @@ impl Planner<'_, '_> {
                 vars.push(v.clone());
             }
         }
-        if groups.iter().any(|g| has_srf(g)) {
-            return Err(crate::analyze::not_supported(
-                "set-returning functions in GROUP BY",
-            ));
-        }
         let mut input_tlist: Vec<Expr> = groups.iter().map(|&g| g.clone()).collect();
         input_tlist.extend(vars.iter().map(|v| Expr::Var(v.clone())));
         let mut aggs = Vec::new();
@@ -2558,11 +2553,15 @@ impl Planner<'_, '_> {
             .iter()
             .any(|a| a.aggkind != b'n' || !a.aggorder.is_empty() || !a.aggdistinct.is_empty());
         if !q.grouping_sets.is_empty() {
-            let input = Plan::Result {
-                tlist: input_tlist,
-                qual: top_quals,
-                child: child.map(Box::new),
-            };
+            // SRFs in GROUP BY run under the aggregation (ProjectSet)
+            let input = project_set(
+                self.cat,
+                Plan::Result {
+                    tlist: input_tlist,
+                    qual: top_quals,
+                    child: child.map(Box::new),
+                },
+            )?;
             return self.agg_sets(input, aggs, grouping, layout, tlist, qual, ordered);
         }
         let procs: Option<Vec<(Oid, Oid)>> = if k == 0 || ordered {
@@ -2623,11 +2622,14 @@ impl Planner<'_, '_> {
             agg_sort.push(sort_key(self.cat, sc, col)?);
         }
         layout.splice(k + vars.len()..k + vars.len(), extras);
-        let mut input = Plan::Result {
-            tlist: input_tlist,
-            qual: top_quals,
-            child: child.map(Box::new),
-        };
+        let mut input = project_set(
+            self.cat,
+            Plan::Result {
+                tlist: input_tlist,
+                qual: top_quals,
+                child: child.map(Box::new),
+            },
+        )?;
         let mut group = Vec::new();
         for (i, g) in q.group_clause.iter().enumerate() {
             group.push(if can_sort {
