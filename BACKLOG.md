@@ -917,6 +917,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-147 cumulative statistics (pgstat)
+- status: doing (agent p1-147)
+- deps: —
+- owns: new crates/query (or storage) pgstat module, crates/server (shared stats state behind Arc), catalog views pg_stat_*/pg_statio_* rows already in the catalog
+- do: per-table/index/function counters (seq_scan, idx_scan, tuples inserted/updated/deleted/hot/live/dead, n_mod_since_analyze, last_*vacuum/analyze times + counts, blocks read/hit), per-database and per-backend I/O-free counters, pending per-session stats flushed at transaction end like pgstat_report_stat (and immediately by `pg_stat_force_next_flush()`), `stats_fetch_consistency` (none/cache/snapshot) and `pg_stat_clear_snapshot()`, `pg_stat_reset*`, the pg_stat_get_* functions the views use (pg_stat_get_tuples_inserted, pg_stat_get_last_vacuum_time, pg_stat_get_numscans, pg_stat_get_live_tuples, ...), `pg_stat_get_activity` (pg_stat_activity), `pg_stat_get_progress_info` (empty unless a command reports), pg_stat_have_stats; no stats file persistence needed at first (stock writes pg_stat/pgstat.stat at shutdown — do it if cheap). Shared state behind Arc, no global mutable state.
+- done when: stats, stats_rewrite, vacuum, guc, copy, sysviews hunks about pg_stat_* gone (run individually); stock test 0 diffs (counters after a scripted workload equal stock's); regress count not lower.
+
 ### P1-145 near-pass sweep from the 91/243 run
 - status: doing (agent p1-145)
 - deps: —
