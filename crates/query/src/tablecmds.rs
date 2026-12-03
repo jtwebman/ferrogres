@@ -2618,6 +2618,12 @@ fn exec_cmd<'a>(
             missing_ok,
             cascade,
         } => {
+            // ATCheckPartitionsNotInUse
+            if tab.cur.rel(relid).is_some_and(|r| r.relkind == b'p') {
+                for p in tab.cur.find_all_inheritors(relid).into_iter().skip(1) {
+                    crate::trigger::check_not_in_use(ctx, p, "ALTER TABLE")?;
+                }
+            }
             // Foreign keys using a PRIMARY KEY or UNIQUE constraint's index.
             // The referenced table of a foreign key (CheckAlterTableIsSafe).
             if let Some(f) = (tab.cur.constraints_of(relid))

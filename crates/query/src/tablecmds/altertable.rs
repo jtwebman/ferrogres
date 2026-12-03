@@ -498,23 +498,26 @@ pub(super) fn alter_constraint(
         && (con.condeferrable != c.deferrable || con.condeferred != c.initdeferred)
     {
         let x = ctx.xact;
-        tab.cur = tab.cur.alter_constraint_entry(
-            x,
-            con.oid,
-            ConstraintChange {
-                deferrable: Some((c.deferrable, c.initdeferred)),
-                ..Default::default()
-            },
-        )?;
-        x.command_counter_increment()?;
-        tab.cur = tab.cur.set_fk_triggers_deferrable(
-            x,
-            con.oid,
-            &DEFERRABLE_TRIGGERS,
-            c.deferrable,
-            c.initdeferred,
-        )?;
-        x.command_counter_increment()?;
+        // AlterConstrDeferrabilityRecurse: the partitions' copies too
+        for k in tab.cur.fk_and_copies(con.oid) {
+            tab.cur = tab.cur.alter_constraint_entry(
+                x,
+                k,
+                ConstraintChange {
+                    deferrable: Some((c.deferrable, c.initdeferred)),
+                    ..Default::default()
+                },
+            )?;
+            x.command_counter_increment()?;
+            tab.cur = tab.cur.set_fk_triggers_deferrable(
+                x,
+                k,
+                &DEFERRABLE_TRIGGERS,
+                c.deferrable,
+                c.initdeferred,
+            )?;
+            x.command_counter_increment()?;
+        }
     }
     if c.alter_inheritability {
         constraint_inheritability(cx, ctx, tab, &con, c.noinherit, notices)?;

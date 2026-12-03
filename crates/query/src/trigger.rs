@@ -1517,12 +1517,43 @@ impl AfterQueue {
         updated: Option<&[bool]>,
         tids: (Option<storage::Tid>, Option<storage::Tid>),
     ) -> Result<()> {
+        self.add_crosspart(cx, rt, level, event, (old, new), updated, tids, None)
+    }
+
+    /// [`Self::add`] for a row moved to another partition by an UPDATE
+    /// (`is_crosspart_update`): `Some(false)`, the source partition's
+    /// DELETE, skips the referenced-side RI triggers copied from a parent;
+    /// `Some(true)`, the root's UPDATE, queues only referenced-side RI
+    /// triggers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_crosspart(
+        &mut self,
+        cx: &ExecCx,
+        rt: &Rc<RelTriggers>,
+        level: i16,
+        event: i16,
+        (old, new): (Option<&Row>, Option<&Row>),
+        updated: Option<&[bool]>,
+        tids: (Option<storage::Tid>, Option<storage::Tid>),
+        crosspart: Option<bool>,
+    ) -> Result<()> {
         let mut fresh = Vec::new();
         for (i, t) in rt.trigs.iter().enumerate() {
             if !matches(t.row.tgtype, level, AFTER, event)
                 || !rt.enabled(cx, t, event, updated, old, new)?
             {
                 continue;
+            }
+            let pk_side = t.ri.is_some_and(|f| {
+                !matches!(
+                    f,
+                    crate::ri_triggers::RiFn::CheckIns | crate::ri_triggers::RiFn::CheckUpd
+                )
+            });
+            match crosspart {
+                Some(false) if pk_side && t.row.tgparentid != 0 => continue,
+                Some(true) if !pk_side => continue,
+                _ => {}
             }
             if let Some(f) = t.ri
                 && event & (UPDATE | DELETE) != 0
@@ -1561,6 +1592,35 @@ impl AfterQueue {
         }
         self.push_events(fresh);
         Ok(())
+    }
+
+    /// `ExecCrossPartitionUpdateForeignKey`'s check: whether a partition
+    /// between `leaf` and the root `root` is referenced by a foreign key of
+    /// its own (the first such one).
+    pub(crate) fn referenced_ancestor(
+        cat: &catalog::CatalogSnapshot,
+        leaf: Oid,
+        root: Oid,
+    ) -> Option<Oid> {
+        let mut cur = cat.inheritance_parents(leaf).first().copied();
+        while let Some(a) = cur.filter(|&a| a != root) {
+            let own = cat.triggers(a).into_iter().any(|t| {
+                t.tgparentid == 0
+                    && t.tgtype & (ROW | UPDATE) == ROW | UPDATE
+                    && t.tgtype & BEFORE == 0
+                    && crate::ri_triggers::RiFn::of(cat, t.tgfoid).is_some_and(|f| {
+                        !matches!(
+                            f,
+                            crate::ri_triggers::RiFn::CheckIns | crate::ri_triggers::RiFn::CheckUpd
+                        )
+                    })
+            });
+            if own {
+                return Some(a);
+            }
+            cur = cat.inheritance_parents(a).first().copied();
+        }
+        None
     }
 
     /// `AfterTriggerEndQuery`: fire the queued events, then those the RI
@@ -1661,7 +1721,8 @@ pub(crate) fn set_constraints(ctx: &QueryCtx, s: &ast::ConstraintsSetStmt) -> Re
                 .filter(|c| c.connamespace == nsp && c.conname == rv.relname)
             {
                 if c.condeferrable {
-                    cons.push(c.oid);
+                    // and its partitions' copies
+                    cons.extend(cat.fk_and_copies(c.oid));
                 } else if s.deferred {
                     return Err(error!(
                         sqlstate::WRONG_OBJECT_TYPE,
