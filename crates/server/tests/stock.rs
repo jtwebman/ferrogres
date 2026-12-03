@@ -590,7 +590,7 @@ fn executor_statements() {
     assert_eq!(q("BEGIN"), (None, InBlock));
     assert_eq!(
         q("CREATE TRANSFORM FOR int LANGUAGE sql (FROM SQL WITH FUNCTION f(internal))"),
-        (Some("0A000".into()), Failed)
+        (Some("42883".into()), Failed)
     );
     assert_eq!(q("SHOW work_mem"), (Some("25P02".into()), Failed));
     assert_eq!(q("ROLLBACK"), (None, Idle));
@@ -598,7 +598,7 @@ fn executor_statements() {
         q(
             "SET work_mem = '1MB'; CREATE TRANSFORM FOR int LANGUAGE sql (FROM SQL WITH FUNCTION f(internal))"
         ),
-        (Some("0A000".into()), Idle)
+        (Some("42883".into()), Idle)
     );
     // The failed implicit block took the SET with it.
     F::Query("SHOW work_mem".into()).write(&mut s).unwrap();
