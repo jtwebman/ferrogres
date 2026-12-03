@@ -519,3 +519,177 @@ pub(crate) fn define(
     };
     Ok(cat.create_base_type(ctx.xact, shell, &def)?.1)
 }
+
+/// `AlterType` (typecmds.c): `ALTER TYPE name SET (storage = ..., send =
+/// ..., ...)` on a base type.
+pub(crate) fn alter_type(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    s: &parser::ast::AlterTypeStmt,
+) -> Result<CatalogSnapshot> {
+    let cat = cx.cat;
+    let names: Vec<&str> = s.type_name.iter().map(String::as_str).collect();
+    let typ = cat.typename_type_id(cx.sp, &names, false)?;
+    let t = cat.typ(typ).unwrap();
+    let mut p = catalog::TypeParams::default();
+    let mut require_super = false;
+    for d in &s.options {
+        match d.defname.as_str() {
+            "storage" => {
+                let a = def_get_string(d)?;
+                let a = a.to_ascii_lowercase();
+                let stor = match a.as_str() {
+                    "plain" => b'p',
+                    "external" => b'e',
+                    "extended" => b'x',
+                    "main" => b'm',
+                    _ => {
+                        return Err(error!(
+                            sqlstate::INVALID_PARAMETER_VALUE,
+                            "storage \"%s\" not recognized", &a
+                        ));
+                    }
+                };
+                if stor != b'p' && t.typlen != -1 {
+                    return Err(error!(
+                        sqlstate::INVALID_OBJECT_DEFINITION,
+                        "fixed-size types must have storage PLAIN"
+                    ));
+                }
+                if stor != b'p' && t.typstorage == b'p' {
+                    require_super = true;
+                } else if stor == b'p' && t.typstorage != b'p' {
+                    return Err(error!(
+                        sqlstate::INVALID_OBJECT_DEFINITION,
+                        "cannot change type's storage to PLAIN"
+                    ));
+                }
+                p.storage = Some(stor);
+            }
+            "receive" => {
+                p.receive = Some(match d.arg {
+                    Some(_) => find_in_function(
+                        cx,
+                        &qualified_name(d)?,
+                        typ,
+                        INTERNAL,
+                        "type receive function %s has multiple matches",
+                        "type receive function %s must return type %s",
+                        "type receive function %s should not be volatile",
+                    )?,
+                    None => 0,
+                });
+                require_super = true;
+            }
+            "send" => {
+                p.send = Some(match d.arg {
+                    Some(_) => find_function1(
+                        cx,
+                        &qualified_name(d)?,
+                        typ,
+                        BYTEA,
+                        Some(("type send function %s must return type %s", "bytea")),
+                        Some("type send function %s should not be volatile"),
+                    )?,
+                    None => 0,
+                });
+                require_super = true;
+            }
+            "typmod_in" => {
+                p.typmodin = Some(match d.arg {
+                    Some(_) => find_function1(
+                        cx,
+                        &qualified_name(d)?,
+                        CSTRING_ARRAY,
+                        INT4,
+                        Some(("typmod_in function %s must return type %s", "integer")),
+                        Some("type modifier input function %s should not be volatile"),
+                    )?,
+                    None => 0,
+                });
+                require_super = true;
+            }
+            "typmod_out" => {
+                p.typmodout = Some(match d.arg {
+                    Some(_) => find_function1(
+                        cx,
+                        &qualified_name(d)?,
+                        INT4,
+                        CSTRING,
+                        Some(("typmod_out function %s must return type %s", "cstring")),
+                        Some("type modifier output function %s should not be volatile"),
+                    )?,
+                    None => 0,
+                });
+                require_super = true;
+            }
+            "analyze" => {
+                p.analyze = Some(match d.arg {
+                    Some(_) => find_function1(
+                        cx,
+                        &qualified_name(d)?,
+                        INTERNAL,
+                        BOOL,
+                        Some(("type analyze function %s must return type %s", "boolean")),
+                        None,
+                    )?,
+                    None => 0,
+                });
+                require_super = true;
+            }
+            "subscript" => {
+                p.subscript = Some(match d.arg {
+                    Some(_) => find_function1(
+                        cx,
+                        &qualified_name(d)?,
+                        INTERNAL,
+                        INTERNAL,
+                        Some((
+                            "type subscripting function %s must return type %s",
+                            "internal",
+                        )),
+                        None,
+                    )?,
+                    None => 0,
+                });
+                require_super = true;
+            }
+            "input" | "output" | "internallength" | "passedbyvalue" | "alignment" | "like"
+            | "category" | "preferred" | "default" | "element" | "delimiter" | "collatable" => {
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "type attribute \"%s\" cannot be changed",
+                    d.defname.as_str()
+                ));
+            }
+            other => {
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "type attribute \"%s\" not recognized", other
+                ));
+            }
+        }
+    }
+    if require_super {
+        if !ctx.superuser {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "must be superuser to alter a type"
+            ));
+        }
+    } else if !crate::aclchk::owns(ctx, t.typowner) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be owner of type %s",
+            cx.format_type(typ)
+        ));
+    }
+    if t.typtype != b'b' || cat.element_type(typ) != 0 {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "%s is not a base type",
+            cx.format_type(typ)
+        ));
+    }
+    cat.alter_base_type(ctx.xact, typ, &p)
+}

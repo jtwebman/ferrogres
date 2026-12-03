@@ -1394,6 +1394,38 @@ fn typecmds() {
     }
 }
 
+/// `sql/utility_more.sql` (P1-124: ALTER TYPE, DROP CAST, DROP/ALTER
+/// AGGREGATE, ALTER INDEX RENAME, CREATE/ALTER/DROP LANGUAGE, CREATE/DROP
+/// ACCESS METHOD, SECURITY LABEL) through `difftest`, simple and extended
+/// protocol, each on fresh folders: zero differences.
+#[test]
+fn utility_more() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/utility_more.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "utility_more.sql", &opts, &mut out)
+            .unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 150, "{sum:?}");
+    }
+}
+
 /// `sql/domain.sql` (P1-91: CREATE/ALTER/DROP DOMAIN and domain constraint
 /// enforcement, COPY into domains) through `difftest`, simple and extended protocol: zero differences.
 #[test]

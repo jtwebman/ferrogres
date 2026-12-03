@@ -94,7 +94,7 @@ pub(crate) fn library_stem(lib: &str) -> &str {
 fn routine_type(t: ObjectType) -> bool {
     matches!(
         t,
-        ObjectType::Function | ObjectType::Procedure | ObjectType::Routine
+        ObjectType::Function | ObjectType::Procedure | ObjectType::Routine | ObjectType::Aggregate
     )
 }
 
@@ -115,9 +115,10 @@ pub fn tag(stmt: &Stmt) -> &'static str {
     let kind = |t: ObjectType| match t {
         ObjectType::Procedure => 1,
         ObjectType::Routine => 2,
+        ObjectType::Aggregate => 3,
         _ => 0,
     };
-    let pick = |t, v: [&'static str; 3]| v[kind(t)];
+    let pick = |t, v: [&'static str; 4]| v[kind(t)];
     match stmt {
         Stmt::CreateFunction(c) if c.is_procedure => "CREATE PROCEDURE",
         Stmt::CreateFunction(_) => "CREATE FUNCTION",
@@ -125,23 +126,48 @@ pub fn tag(stmt: &Stmt) -> &'static str {
         Stmt::Do(_) => "DO",
         Stmt::Drop(d) => pick(
             d.remove_type,
-            ["DROP FUNCTION", "DROP PROCEDURE", "DROP ROUTINE"],
+            [
+                "DROP FUNCTION",
+                "DROP PROCEDURE",
+                "DROP ROUTINE",
+                "DROP AGGREGATE",
+            ],
         ),
         Stmt::AlterFunction(a) => pick(
             a.objtype,
-            ["ALTER FUNCTION", "ALTER PROCEDURE", "ALTER ROUTINE"],
+            [
+                "ALTER FUNCTION",
+                "ALTER PROCEDURE",
+                "ALTER ROUTINE",
+                "ALTER AGGREGATE",
+            ],
         ),
         Stmt::Rename(r) => pick(
             r.rename_type,
-            ["ALTER FUNCTION", "ALTER PROCEDURE", "ALTER ROUTINE"],
+            [
+                "ALTER FUNCTION",
+                "ALTER PROCEDURE",
+                "ALTER ROUTINE",
+                "ALTER AGGREGATE",
+            ],
         ),
         Stmt::AlterOwner(a) => pick(
             a.object_type,
-            ["ALTER FUNCTION", "ALTER PROCEDURE", "ALTER ROUTINE"],
+            [
+                "ALTER FUNCTION",
+                "ALTER PROCEDURE",
+                "ALTER ROUTINE",
+                "ALTER AGGREGATE",
+            ],
         ),
         Stmt::AlterObjectSchema(a) => pick(
             a.object_type,
-            ["ALTER FUNCTION", "ALTER PROCEDURE", "ALTER ROUTINE"],
+            [
+                "ALTER FUNCTION",
+                "ALTER PROCEDURE",
+                "ALTER ROUTINE",
+                "ALTER AGGREGATE",
+            ],
         ),
         _ => "???",
     }
@@ -293,6 +319,8 @@ fn check_owner(ctx: &QueryCtx, p: &PgProc) -> Result<()> {
     }
     let what = if p.prokind == b'p' {
         "must be owner of procedure %s"
+    } else if p.prokind == b'a' {
+        "must be owner of aggregate %s"
     } else {
         "must be owner of function %s"
     };
@@ -1735,6 +1763,7 @@ pub(crate) fn lookup_func_with_args(
     let what = match objtype {
         ObjectType::Procedure => "procedure",
         ObjectType::Routine => "routine",
+        ObjectType::Aggregate => "aggregate",
         _ => "function",
     };
     if f.objargs.len() > FUNC_MAX_ARGS {
@@ -1847,6 +1876,13 @@ pub(crate) fn lookup_func_with_args(
                         sig()
                     ));
                 }
+                ObjectType::Aggregate if pk != b'a' => {
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "function %s is not an aggregate",
+                        sig()
+                    ));
+                }
                 _ => {}
             }
             Ok(Some(oid))
@@ -1862,6 +1898,19 @@ pub(crate) fn lookup_func_with_args(
                 (ObjectType::Procedure, false) => error!(
                     sqlstate::UNDEFINED_FUNCTION,
                     "procedure %s does not exist",
+                    sig()
+                ),
+                (ObjectType::Aggregate, true) => error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not find an aggregate named \"%s\"", nl
+                ),
+                (ObjectType::Aggregate, false) if argoids.is_empty() => error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "aggregate %s(*) does not exist", nl
+                ),
+                (ObjectType::Aggregate, false) => error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "aggregate %s does not exist",
                     sig()
                 ),
                 (_, true) => error!(
@@ -1885,6 +1934,10 @@ pub(crate) fn lookup_func_with_args(
                 "routine" => (
                     "routine name \"%s\" is not unique",
                     "Specify the argument list to select the routine unambiguously.",
+                ),
+                "aggregate" => (
+                    "aggregate name \"%s\" is not unique",
+                    "Specify the argument list to select the aggregate unambiguously.",
                 ),
                 _ => (
                     "function name \"%s\" is not unique",
@@ -1991,6 +2044,7 @@ fn does_not_exist_skipping(cx: &Cx, t: ObjectType, owa: &ObjectWithArgs) -> PgEr
     let id = match t {
         ObjectType::Procedure => "procedure %s(%s) does not exist, skipping",
         ObjectType::Routine => "routine %s(%s) does not exist, skipping",
+        ObjectType::Aggregate => "aggregate %s(%s) does not exist, skipping",
         _ => "function %s(%s) does not exist, skipping",
     };
     let argl: Vec<String> = owa

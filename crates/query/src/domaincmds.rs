@@ -844,8 +844,13 @@ pub(crate) fn rename(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Cat
             cx.format_type(id)
         ));
     }
-    if t.typtype == b'c' {
-        return Err(not_supported("renaming a composite type"));
+    if t.typtype == b'c' && cat.rel(t.typrelid).is_some_and(|r| r.relkind != b'c') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "%s is a table's row type",
+            cx.format_type(id)
+        )
+        .hint("Use %s instead.", vec![errors::Arg::from("ALTER TABLE")]));
     }
     if cat.element_type(id) != 0 {
         return Err(error!(
@@ -858,7 +863,11 @@ pub(crate) fn rename(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Cat
             vec![errors::Arg::from(cx.format_type(cat.element_type(id)))],
         ));
     }
-    let snap = cat.rename_type(ctx.xact, id, &r.newname)?;
+    let snap = if t.typtype == b'c' {
+        cat.rename_relation(ctx.xact, t.typrelid, &r.newname)?
+    } else {
+        cat.rename_type(ctx.xact, id, &r.newname)?
+    };
     ctx.xact.command_counter_increment()?;
     Ok(snap)
 }

@@ -23,6 +23,7 @@ const ANY: Oid = 2276;
 pub fn handles(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::CreateCast(_) => true,
+        Stmt::Drop(d) => d.remove_type == ObjectType::Cast,
         Stmt::Define(d) => d.kind == ObjectType::Aggregate,
         _ => false,
     }
@@ -31,6 +32,7 @@ pub fn handles(stmt: &Stmt) -> bool {
 pub fn tag(stmt: &Stmt) -> &'static str {
     match stmt {
         Stmt::CreateCast(_) => "CREATE CAST",
+        Stmt::Drop(_) => "DROP CAST",
         _ => "CREATE AGGREGATE",
     }
 }
@@ -52,15 +54,18 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         warnings: Default::default(),
         opened: Default::default(),
     };
+    let mut notices = Vec::new();
     let catalog = match stmt {
-        Stmt::CreateCast(c) => create_cast(&cx, ctx, c)?,
-        Stmt::Define(d) => define_aggregate(&cx, ctx, d)?,
+        Stmt::CreateCast(c) => Some(create_cast(&cx, ctx, c)?),
+        Stmt::Drop(d) => drop_casts(&cx, ctx, d, &mut notices)?,
+        Stmt::Define(d) => Some(define_aggregate(&cx, ctx, d)?),
         _ => unreachable!(),
     };
+    notices.extend(cx.take_warnings());
     Ok(UtilityResult {
         tag: tag(stmt).into(),
-        catalog: Some(catalog),
-        notices: cx.take_warnings(),
+        catalog,
+        notices,
         rows: None,
     })
 }
@@ -89,6 +94,115 @@ fn binary_coercible(cat: &CatalogSnapshot, from: Oid, to: Oid) -> Option<Oid> {
             .filter(|c| c.castmethod == b'b')
             .map_or(0, |c| c.oid),
     )
+}
+
+/// DROP CAST (`RemoveObjects`: `get_object_address` for a cast,
+/// `check_object_ownership`, `performMultipleDeletions`).
+fn drop_casts(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    s: &ast::DropStmt,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let mut roots = Vec::new();
+    for obj in &s.objects {
+        let Node::List(l) = obj else {
+            return Err(not_supported("this DROP target"));
+        };
+        let [Node::TypeName(src), Node::TypeName(tgt)] = &l[..] else {
+            return Err(not_supported("this DROP target"));
+        };
+        let lookup = |t: &TypeName| {
+            let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
+            cat.lookup_type_name(cx.sp, &names, !t.array_bounds.is_empty(), s.missing_ok)
+                .map_err(|e| cx.pos(e, t.location))
+        };
+        let (a, b) = (lookup(src)?, lookup(tgt)?);
+        let cast = match (a, b) {
+            (Some(a), Some(b)) => match cat.cast(a, b) {
+                Some(c) => Some(c.oid),
+                None if s.missing_ok => None,
+                None => {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "cast from type %s to type %s does not exist",
+                        format_type_be(cat, cx.sp, a),
+                        format_type_be(cat, cx.sp, b)
+                    ));
+                }
+            },
+            _ => None,
+        };
+        let Some(cast) = cast else {
+            // does_not_exist_skipping
+            let skip = |id: &'static str, a: Vec<errors::Arg>| {
+                PgError::new(
+                    errors::Severity::Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    id,
+                    a,
+                )
+            };
+            let missing = |t: &TypeName| -> Option<PgError> {
+                let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
+                let found = cat
+                    .lookup_type_name(cx.sp, &names, !t.array_bounds.is_empty(), true)
+                    .ok()
+                    .flatten();
+                if found.is_some() {
+                    return None;
+                }
+                let n = t.names.len();
+                if n >= 2 && cat.namespace_by_name(&t.names[n - 2]).is_none() {
+                    return Some(skip(
+                        "schema \"%s\" does not exist, skipping",
+                        args![t.names[n - 2].clone()],
+                    ));
+                }
+                Some(skip(
+                    "type \"%s\" does not exist, skipping",
+                    args![crate::funccmds::type_name_to_string(t)],
+                ))
+            };
+            notices.push(missing(src).or_else(|| missing(tgt)).unwrap_or_else(|| {
+                skip(
+                    "cast from type %s to type %s does not exist, skipping",
+                    args![
+                        crate::funccmds::type_name_to_string(src),
+                        crate::funccmds::type_name_to_string(tgt)
+                    ],
+                )
+            }));
+            continue;
+        };
+        let (a, b) = (a.unwrap(), b.unwrap());
+        if !crate::aclchk::owns(ctx, cat.typ(a).unwrap().typowner)
+            && !crate::aclchk::owns(ctx, cat.typ(b).unwrap().typowner)
+        {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "must be owner of type %s or type %s",
+                format_type_be(cat, cx.sp, a),
+                format_type_be(cat, cx.sp, b)
+            ));
+        }
+        let root = (2605, cast, 0);
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    crate::typecmds::perform_deletion(
+        cx,
+        ctx,
+        &roots,
+        s.behavior == ast::DropBehavior::Cascade,
+        notices,
+    )
+    .map(Some)
 }
 
 /// `CreateCast`.

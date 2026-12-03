@@ -1091,6 +1091,7 @@ impl CatalogSnapshot {
         .drop_collation_objects(x, plan)?
         .drop_foreign_objects(x, plan)?
         .drop_event_trigger_objects(x, plan)?
+        .drop_misc_objects(x, plan)?
         .drop_default_acl_objects(x, plan)?
         .drop_publication_objects(x, plan)?;
         x.command_counter_increment()?;
@@ -1167,6 +1168,8 @@ impl CatalogSnapshot {
                     | crate::PG_PUBLICATION_REL
                     | crate::PG_PUBLICATION_NAMESPACE
                     | crate::PG_SUBSCRIPTION
+                    | crate::PG_AM
+                    | crate::PG_LANGUAGE
             ) {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,

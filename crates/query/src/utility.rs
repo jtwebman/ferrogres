@@ -72,6 +72,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::evtrig::handles(stmt)
         || crate::publicationcmds::handles(stmt)
         || crate::subscriptioncmds::handles(stmt)
+        || crate::misccmds::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -93,12 +94,15 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
                     | ObjectType::Index
                     | ObjectType::View
                     | ObjectType::ForeignTable
+                    | ObjectType::Type
             )
         }
         Stmt::Rename(r) => {
             matches!(
                 r.rename_type,
-                ObjectType::Table
+                ObjectType::Attribute
+                    | ObjectType::Index
+                    | ObjectType::Table
                     | ObjectType::View
                     | ObjectType::Matview
                     | ObjectType::ForeignTable
@@ -212,6 +216,9 @@ fn command_name(stmt: &Stmt) -> &'static str {
         Stmt::Select(_) => "SELECT INTO",
         Stmt::Truncate(_) => "TRUNCATE TABLE",
         Stmt::AlterTable(a) if a.objtype == ObjectType::Index => "ALTER INDEX",
+        Stmt::AlterTable(a) if a.objtype == ObjectType::Type => "ALTER TYPE",
+        Stmt::Rename(r) if r.rename_type == ObjectType::Attribute => "ALTER TYPE",
+        Stmt::Rename(r) if r.rename_type == ObjectType::Index => "ALTER INDEX",
         _ => "ALTER TABLE",
     }
 }
@@ -303,6 +310,9 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
     }
     if crate::subscriptioncmds::handles(stmt) {
         return crate::subscriptioncmds::run(sql, stmt, ctx);
+    }
+    if crate::misccmds::handles(stmt) {
+        return crate::misccmds::run(sql, stmt, ctx);
     }
     if let Stmt::ConstraintsSet(s) = stmt {
         crate::trigger::set_constraints(ctx, s)?;
