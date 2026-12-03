@@ -169,6 +169,16 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
     use ObjectType as O;
     let cat = cx.cat;
     match c.objtype {
+        O::Largeobject => {
+            let (id, m) = crate::locmds::lookup(ctx, &c.object)?;
+            if !crate::locmds::compat(ctx) && !cat.has_privs_of_role(ctx.role, m.owner) {
+                return Err(crate::aclchk::not_owner_error(
+                    O::Largeobject,
+                    &id.to_string(),
+                ));
+            }
+            Ok((catalog::PG_LARGEOBJECT, id, 0))
+        }
         O::Table | O::View | O::Matview | O::Index | O::Sequence | O::ForeignTable => {
             let relid = relation(cx, &names(&c.object))?;
             let r = cat.rel(relid).unwrap();

@@ -25,10 +25,18 @@ use storage::Oid;
 
 /// The statements this module runs.
 pub fn handles(stmt: &Stmt) -> bool {
-    matches!(
-        stmt,
-        Stmt::Createdb(_) | Stmt::Dropdb(_) | Stmt::AlterDatabaseSet(_) | Stmt::AlterRoleSet(_)
-    )
+    match stmt {
+        Stmt::Rename(r) => r.rename_type == parser::ast::ObjectType::Database,
+        Stmt::AlterOwner(a) => a.object_type == parser::ast::ObjectType::Database,
+        _ => matches!(
+            stmt,
+            Stmt::Createdb(_)
+                | Stmt::Dropdb(_)
+                | Stmt::AlterDatabase(_)
+                | Stmt::AlterDatabaseSet(_)
+                | Stmt::AlterRoleSet(_)
+        ),
+    }
 }
 
 /// define.c `defGetString`.
@@ -317,7 +325,10 @@ impl Session {
         let tag = match stmt {
             Stmt::Createdb(_) => "CREATE DATABASE",
             Stmt::Dropdb(_) => "DROP DATABASE",
-            Stmt::AlterDatabaseSet(_) => "ALTER DATABASE",
+            Stmt::AlterDatabase(_)
+            | Stmt::AlterDatabaseSet(_)
+            | Stmt::Rename(_)
+            | Stmt::AlterOwner(_) => "ALTER DATABASE",
             _ => "ALTER ROLE",
         };
         // PreventCommandIfReadOnly, then PreventInTransactionBlock.
@@ -330,12 +341,21 @@ impl Session {
         if matches!(stmt, Stmt::Createdb(_) | Stmt::Dropdb(_)) {
             self.xact.prevent_in_block(tag)?;
         }
+        if let Stmt::AlterDatabase(s) = stmt
+            && s.options.iter().any(|o| o.defname == "tablespace")
+        {
+            self.xact
+                .prevent_in_block("ALTER DATABASE SET TABLESPACE")?;
+        }
         if let Some(c) = self.xact.catalog()? {
             self.catalog = c;
         }
         match stmt {
             Stmt::Createdb(s) => self.createdb(sql, s)?,
             Stmt::Dropdb(s) => self.dropdb(sql, s)?,
+            Stmt::AlterDatabase(s) => self.alter_database(sql, s)?,
+            Stmt::Rename(r) => self.rename_database(r)?,
+            Stmt::AlterOwner(a) => self.alter_database_owner(a)?,
             Stmt::AlterDatabaseSet(s) => self.alter_database_set(s)?,
             Stmt::AlterRoleSet(s) => self.alter_role_set(s)?,
             _ => unreachable!(),
@@ -622,6 +642,152 @@ impl Session {
         };
         let x = self.xact.tx()?;
         self.catalog.alter_setting(x, db, role, edit)
+    }
+
+    /// `AlterDatabase`.
+    fn alter_database(&mut self, sql: &str, s: &parser::ast::AlterDatabaseStmt) -> Result<()> {
+        let pos = |e: PgError, loc: i32| {
+            if loc >= 0 {
+                e.position(parser::char_position(sql, loc as usize))
+            } else {
+                e
+            }
+        };
+        let (mut template, mut allow, mut limit, mut spc) = (None, None, None, None);
+        for d in &s.options {
+            let slot = match d.defname.as_str() {
+                "is_template" => &mut template,
+                "allow_connections" => &mut allow,
+                "connection_limit" => &mut limit,
+                "tablespace" => &mut spc,
+                n => {
+                    return Err(pos(
+                        error!(sqlstate::SYNTAX_ERROR, "option \"%s\" not recognized", n),
+                        d.location,
+                    ));
+                }
+            };
+            if slot.is_some() {
+                return Err(pos(
+                    error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options"),
+                    d.location,
+                ));
+            }
+            *slot = Some(d);
+        }
+        if let Some(d) = spc {
+            if s.options.len() != 1 {
+                return Err(pos(
+                    error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "option \"%s\" cannot be specified with other options", &d.defname
+                    ),
+                    d.location,
+                ));
+            }
+            // ponytail: movedb (copying the database directory to another
+            // tablespace, with its WAL) isn't ported.
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "ALTER DATABASE SET TABLESPACE is not supported yet"
+            ));
+        }
+        let template = template
+            .filter(|d| d.arg.is_some())
+            .map(def_bool)
+            .transpose()?;
+        let template = template.or(s
+            .options
+            .iter()
+            .any(|d| d.defname == "is_template")
+            .then_some(false));
+        let allow = allow
+            .filter(|d| d.arg.is_some())
+            .map(def_bool)
+            .transpose()?;
+        let allow = allow.or(s
+            .options
+            .iter()
+            .any(|d| d.defname == "allow_connections")
+            .then_some(true));
+        let limit = match limit {
+            Some(d) if d.arg.is_some() => {
+                let l = def_int32(d)?;
+                if l < -1 {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "invalid connection limit: %d", l
+                    ));
+                }
+                Some(l)
+            }
+            Some(_) => Some(-1),
+            None => None,
+        };
+        let (user, _) = self.user();
+        let x = self.xact.tx()?;
+        self.catalog.alter_database_options(
+            x,
+            &s.dbname,
+            user,
+            self.superuser,
+            template,
+            allow,
+            limit,
+        )
+    }
+
+    /// `RenameDatabase`.
+    fn rename_database(&mut self, r: &parser::ast::RenameStmt) -> Result<()> {
+        let (user, _) = self.user();
+        let (shared, me, superuser) = (self.shared.clone(), self.pid, self.superuser);
+        let busy = |db: Oid, name: &str| -> Result<()> {
+            match other_sessions(&shared, me, db) {
+                0 => Ok(()),
+                n => Err(busy_detail(
+                    error!(
+                        sqlstate::OBJECT_IN_USE,
+                        "database \"%s\" is being accessed by other users", name
+                    ),
+                    n,
+                )),
+            }
+        };
+        let x = self.xact.tx()?;
+        self.catalog.rename_database(
+            x,
+            r.subname.as_deref().unwrap_or_default(),
+            &r.newname,
+            user,
+            superuser,
+            &busy,
+        )
+    }
+
+    /// `AlterDatabaseOwner`.
+    fn alter_database_owner(&mut self, a: &parser::ast::AlterOwnerStmt) -> Result<()> {
+        let (user, _) = self.user();
+        let r = &a.newowner;
+        let name = match r.roletype {
+            RoleSpecType::CString => r.rolename.clone().unwrap_or_default(),
+            RoleSpecType::SessionUser => self.guc.str("session_authorization").to_string(),
+            RoleSpecType::CurrentRole | RoleSpecType::CurrentUser => self.user().1,
+            RoleSpecType::Public => "public".to_string(),
+        };
+        let Some(new_owner) = self.catalog.authid_by_name(&name).map(|a| a.oid) else {
+            return Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "role \"%s\" does not exist",
+                name.as_str()
+            ));
+        };
+        let dbname = match &a.object {
+            Some(Node::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let x = self.xact.tx()?;
+        self.catalog
+            .change_database_owner(x, &dbname, new_owner, user, self.superuser)
     }
 
     /// `AlterDatabaseSet`.

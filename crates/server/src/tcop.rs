@@ -77,6 +77,23 @@ impl<S: std::io::Read + std::io::Write> ClientIo for std::io::BufReader<S> {
     }
 }
 
+/// A [`ClientIo`] that keeps what would be sent (fastpath calls run SQL and
+/// pick the value out).
+struct Capture(Vec<u8>);
+
+impl ClientIo for Capture {
+    fn flush_out(&mut self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        self.0.append(out);
+        Ok(())
+    }
+    fn read_msg(&mut self) -> Result<wire::FrontendMessage, wire::Error> {
+        Err(wire::Error::Report(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY is not supported in a function call"
+        )))
+    }
+}
+
 /// `CopyInResponse`/`CopyOutResponse` and the data messages, for
 /// `query::copy` (copyfromparse.c `CopyGetData`, copyto.c `SendCopyBegin`).
 struct CopyFe<'a> {
@@ -695,14 +712,128 @@ impl Session {
         Ok(())
     }
 
-    /// FunctionCall (fastpath.c `HandleFunctionRequest`).
-    pub fn function_call(&mut self) -> Result<(), PgError> {
+    /// FunctionCall (fastpath.c `HandleFunctionRequest`): libpq's large
+    /// object calls (`lo_open`, `lowrite`, ...) come this way.
+    // ponytail: runs `SELECT f(args)` as a simple query and picks the value
+    // out of the DataRow, instead of fmgr-calling the function; no
+    // `fastpath` GUC/permission special cases.
+    pub fn function_call(
+        &mut self,
+        out: &mut Vec<u8>,
+        io: &mut dyn ClientIo,
+        oid: u32,
+        arg_formats: &[i16],
+        args: &[Option<Vec<u8>>],
+        result_format: i16,
+    ) -> Result<(), PgError> {
         self.start_xact_command();
         if self.xact.is_aborted() {
             return Err(aborted());
         }
-        // ponytail: needs pg_proc (P1-8).
-        Err(not_implemented())
+        let Some(p) = self.catalog.proc(oid).cloned() else {
+            return Err(error!(
+                sqlstate::UNDEFINED_FUNCTION,
+                "function with OID %u does not exist", oid
+            ));
+        };
+        if p.proargtypes.len() != args.len() {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "function call message contains %d arguments but function requires %d",
+                args.len() as i32,
+                p.proargtypes.len() as i32
+            ));
+        }
+        const BYTEA: u32 = 17;
+        let quote = |s: &str| format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''"));
+        let mut lits = Vec::new();
+        for (i, (a, &t)) in args.iter().zip(&p.proargtypes).enumerate() {
+            let tn = self
+                .catalog
+                .typ(t)
+                .map_or("text".to_string(), |t| t.typname.clone());
+            let fmt = match arg_formats.len() {
+                0 => 0,
+                1 => arg_formats[0],
+                _ => arg_formats.get(i).copied().unwrap_or(0),
+            };
+            let lit = match a {
+                None => "NULL".to_string(),
+                Some(b) if fmt == 1 => match (t, b.len()) {
+                    (23, 4) => i32::from_be_bytes(b[..4].try_into().unwrap()).to_string(),
+                    (26, 4) => u32::from_be_bytes(b[..4].try_into().unwrap()).to_string(),
+                    (20, 8) => i64::from_be_bytes(b[..8].try_into().unwrap()).to_string(),
+                    (BYTEA, _) => {
+                        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                        format!("'\\x{hex}'")
+                    }
+                    _ => quote(&String::from_utf8_lossy(b)),
+                },
+                Some(b) => quote(&String::from_utf8_lossy(b)),
+            };
+            lits.push(format!("{lit}::pg_catalog.{tn}"));
+        }
+        let nsp = self
+            .catalog
+            .namespace(p.pronamespace)
+            .map_or("pg_catalog".to_string(), |n| n.nspname.clone());
+        let call = format!(
+            "\"{}\".\"{}\"({})",
+            nsp.replace('"', "\"\""),
+            p.proname.replace('"', "\"\""),
+            lits.join(", ")
+        );
+        let sql = match p.prorettype {
+            BYTEA => format!("SELECT pg_catalog.encode({call}, 'hex')"),
+            _ => format!("SELECT {call}"),
+        };
+        let _ = io;
+        let mut cap = Capture(Vec::new());
+        let mut buf = Vec::new();
+        self.simple_query(&mut buf, &mut cap, sql.as_bytes())?;
+        cap.0.append(&mut buf);
+        let buf = cap.0;
+        // Pass notices on; the DataRow holds the value.
+        let mut value: Option<Vec<u8>> = None;
+        let mut i = 0;
+        while i + 5 <= buf.len() {
+            let len = u32::from_be_bytes(buf[i + 1..i + 5].try_into().unwrap()) as usize;
+            let body = &buf[i + 5..i + 1 + len];
+            match buf[i] {
+                b'D' => {
+                    let l = i32::from_be_bytes(body[2..6].try_into().unwrap());
+                    if l >= 0 {
+                        value = Some(body[6..6 + l as usize].to_vec());
+                    }
+                }
+                b'N' => out.extend_from_slice(&buf[i..i + 1 + len]),
+                _ => {}
+            }
+            i += 1 + len;
+        }
+        let value = value.map(|v| {
+            let text = String::from_utf8_lossy(&v).into_owned();
+            match (p.prorettype, result_format) {
+                (BYTEA, f) => {
+                    let raw: Vec<u8> = (0..text.len() / 2)
+                        .map(|k| u8::from_str_radix(&text[2 * k..2 * k + 2], 16).unwrap_or(0))
+                        .collect();
+                    if f == 1 {
+                        raw
+                    } else {
+                        let hex: String = raw.iter().map(|x| format!("{x:02x}")).collect();
+                        format!("\\x{hex}").into_bytes()
+                    }
+                }
+                (23, 1) => text.parse::<i32>().unwrap_or(0).to_be_bytes().to_vec(),
+                (26, 1) => text.parse::<u32>().unwrap_or(0).to_be_bytes().to_vec(),
+                (20, 1) => text.parse::<i64>().unwrap_or(0).to_be_bytes().to_vec(),
+                _ => v,
+            }
+        });
+        let value = if p.prorettype == 2278 { None } else { value };
+        B::FunctionCallResponse(value).encode(out);
+        Ok(())
     }
 
     /// The current user's name (`role`, else `session_authorization`).
@@ -1058,8 +1189,8 @@ impl Session {
                 }
                 Ok(Done::tag("LOAD"))
             }
-            s if query::utility::handles_utility(s) => self.run_utility(sql, s),
             s if crate::dbcommands::handles(s) => Ok(Done::tag(self.database_stmt(sql, s)?)),
+            s if query::utility::handles_utility(s) => self.run_utility(sql, s),
             _ => Err(not_implemented()),
         }
     }

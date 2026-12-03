@@ -730,7 +730,7 @@ fn force_flags(
 }
 
 /// `%m` text of an I/O error, without Rust's " (os error N)".
-fn strerror(e: &std::io::Error) -> String {
+pub(crate) fn strerror(e: &std::io::Error) -> String {
     let s = e.to_string();
     match s.find(" (os error") {
         Some(i) => s[..i].to_string(),
@@ -739,7 +739,7 @@ fn strerror(e: &std::io::Error) -> String {
 }
 
 /// `errcode_for_file_access`.
-fn file_code(e: &std::io::Error) -> errors::SqlState {
+pub(crate) fn file_code(e: &std::io::Error) -> errors::SqlState {
     use std::io::ErrorKind as K;
     if matches!(e.raw_os_error(), Some(20 | 21)) {
         return sqlstate::WRONG_OBJECT_TYPE;
@@ -1402,6 +1402,7 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
             xact: ctx.xact,
             read_only: ctx.read_only,
             cancel: ctx.cancel,
+            snapshot: None,
         }),
     };
     ExecCx {

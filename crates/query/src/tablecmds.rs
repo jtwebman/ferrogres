@@ -188,6 +188,7 @@ pub(crate) fn ddl_io<'a>(cat: &'a CatalogSnapshot, ctx: &'a QueryCtx) -> IoCx<'a
             xact: ctx.xact,
             read_only: ctx.read_only,
             cancel: ctx.cancel,
+            snapshot: None,
         }),
     }
 }

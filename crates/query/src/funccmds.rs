@@ -2442,6 +2442,7 @@ pub(crate) fn run_call(
             xact: ctx.xact,
             read_only: ctx.read_only,
             cancel: ctx.cancel,
+            snapshot: None,
         }),
     };
     let mut ecx = ExecCx::new(

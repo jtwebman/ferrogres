@@ -196,6 +196,15 @@ impl Drop for ProcSlot<'_> {
     }
 }
 
+/// Drops the session's LISTENs however its thread ends.
+struct Unlisten<'a>(&'a Shared, i32);
+
+impl Drop for Unlisten<'_> {
+    fn drop(&mut self) {
+        self.0.hub.unlisten(self.1, None);
+    }
+}
+
 /// Removes the session from the shared map however its thread ends.
 struct Registered<'a>(&'a Shared, i32);
 
@@ -326,6 +335,8 @@ fn run<S: Read + Write>(
     let _proc = ProcSlot(shared, proc);
     let mut query = query::Session::new(pid);
     query.proc_number = proc;
+    query.hub = Some(shared.hub.clone());
+    let _listener = Unlisten(shared, pid);
     query.xact_end = Some(Box::new(crate::EndHook {
         catalogs: shared.catalogs.clone(),
         db: db.oid,
@@ -551,6 +562,20 @@ fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
+/// Sends the NotificationResponses waiting for an idle session.
+fn deliver_notifies<S: Read + Write>(c: &mut Conn<S>, sess: &Session) {
+    if sess.xact.status() != wire::TransactionStatus::Idle {
+        return;
+    }
+    for (pid, channel, payload) in sess.query.take_notifies() {
+        c.send(B::NotificationResponse {
+            pid,
+            channel: channel.into_bytes(),
+            payload: payload.into_bytes(),
+        });
+    }
+}
+
 /// `PostgresMain`'s loop.
 fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Result<()> {
     let mut send_ready = true;
@@ -564,7 +589,16 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     value: value.into(),
                 });
             }
-            c.send(B::ReadyForQuery(sess.xact.status()));
+            // ProcessCompletedNotifies / ProcessNotifyInterrupt
+            if std::mem::take(&mut sess.xact.aborted) {
+                sess.query.abort_notifies();
+            }
+            let status = sess.xact.status();
+            if status == wire::TransactionStatus::Idle {
+                sess.query.commit_notifies(sess.catalog.db.oid);
+            }
+            deliver_notifies(c, sess);
+            c.send(B::ReadyForQuery(status));
             c.flush()?;
             send_ready = false;
         }
@@ -603,6 +637,8 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
         if ignore_till_sync && !matches!(msg, F::Sync | F::Terminate) {
             continue;
         }
+        // ProcessNotifyInterrupt: what arrived while idle comes first.
+        deliver_notifies(c, sess);
         let out = &mut c.out;
         let r = match msg {
             F::Flush => {
@@ -627,9 +663,14 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     send_ready = true;
                     sess.simple_query(out, &mut c.r, &q)
                 }
-                F::FunctionCall { .. } => {
+                F::FunctionCall {
+                    oid,
+                    arg_formats,
+                    args,
+                    result_format,
+                } => {
                     send_ready = true;
-                    sess.function_call()
+                    sess.function_call(out, &mut c.r, oid, &arg_formats, &args, result_format)
                 }
                 F::Parse {
                     name,

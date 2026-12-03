@@ -181,6 +181,11 @@ impl Cluster {
         }
     }
 
+    /// `ReadNextFullTransactionId` (for xid8funcs.c, added by P1-134).
+    pub fn next_full_xid(&self) -> u64 {
+        self.transam.lock().next_xid
+    }
+
     /// `TransactionIdDidCommit` (bootstrap and frozen xids always did).
     pub fn xid_did_commit(&self, xid: TransactionId) -> Result<bool> {
         if xid < FIRST_NORMAL_XID {

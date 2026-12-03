@@ -749,6 +749,189 @@ impl CatalogSnapshot {
         Ok(true)
     }
 
+    /// ALTER DATABASE name [WITH] IS_TEMPLATE / ALLOW_CONNECTIONS /
+    /// CONNECTION LIMIT (`AlterDatabase` after option parsing; the caller
+    /// checked the limit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn alter_database_options(
+        &self,
+        x: &Transaction,
+        dbname: &str,
+        user: Oid,
+        superuser: bool,
+        template: Option<bool>,
+        allow_conn: Option<bool>,
+        conn_limit: Option<i32>,
+    ) -> Result<()> {
+        let d = self.find_database(x, dbname)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_DATABASE,
+                "database \"%s\" does not exist", dbname
+            )
+        })?;
+        if d.datconnlimit == DATCONNLIMIT_INVALID_DB {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot alter invalid database \"%s\"", dbname
+            )
+            .hint("Use DROP DATABASE to drop invalid databases.", args![]));
+        }
+        self.check_db_owner(&d, user, superuser)?;
+        if allow_conn == Some(false) && d.oid == self.db.oid {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot disallow connections for current database"
+            ));
+        }
+        let mut sets = Vec::new();
+        if let Some(t) = template {
+            sets.push(("datistemplate", boolean(t)));
+        }
+        if let Some(a) = allow_conn {
+            sets.push(("datallowconn", boolean(a)));
+        }
+        if let Some(l) = conn_limit {
+            sets.push(("datconnlimit", int4(l)));
+        }
+        self.update_cols(x, PG_DATABASE, &[("oid", d.oid as i64)], &sets)?;
+        x.command_counter_increment()
+    }
+
+    /// ALTER DATABASE old RENAME TO new (`RenameDatabase`); `busy(oid,
+    /// name)` fails if other sessions use it.
+    pub fn rename_database(
+        &self,
+        x: &Transaction,
+        old: &str,
+        new: &str,
+        user: Oid,
+        superuser: bool,
+        busy: &dyn Fn(Oid, &str) -> Result<()>,
+    ) -> Result<()> {
+        if new.contains(['\n', '\r']) {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "database name \"%s\" contains a newline or carriage return character", new
+            ));
+        }
+        let d = self.find_database(x, old)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_DATABASE,
+                "database \"%s\" does not exist", old
+            )
+        })?;
+        self.check_db_owner(&d, user, superuser)?;
+        if !(superuser || self.authid(user).is_some_and(|a| a.rolcreatedb)) {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied to rename database"
+            ));
+        }
+        if self.find_database(x, new)?.is_some() {
+            return Err(error!(
+                sqlstate::DUPLICATE_DATABASE,
+                "database \"%s\" already exists", new
+            ));
+        }
+        if d.oid == self.db.oid {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "current database cannot be renamed"
+            ));
+        }
+        busy(d.oid, old)?;
+        self.update_cols(
+            x,
+            PG_DATABASE,
+            &[("oid", d.oid as i64)],
+            &[("datname", name(new))],
+        )?;
+        x.command_counter_increment()
+    }
+
+    /// ALTER DATABASE name OWNER TO (`AlterDatabaseOwner`): the owner, the
+    /// ACL (`aclnewowner`) and the dependencies on both.
+    pub fn change_database_owner(
+        &self,
+        x: &Transaction,
+        dbname: &str,
+        new_owner: Oid,
+        user: Oid,
+        superuser: bool,
+    ) -> Result<()> {
+        let d = self.find_database(x, dbname)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_DATABASE,
+                "database \"%s\" does not exist", dbname
+            )
+        })?;
+        if d.datdba == new_owner {
+            return Ok(());
+        }
+        self.check_db_owner(&d, user, superuser)?;
+        if !(superuser || self.member_can_set_role(user, new_owner)) {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "must be able to SET ROLE \"%s\"",
+                self.role_name(new_owner)
+            ));
+        }
+        if !(superuser || self.authid(user).is_some_and(|a| a.rolcreatedb)) {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied to change owner of database"
+            ));
+        }
+        let old_acl = self.acl(PG_DATABASE, d.oid, 0).cloned();
+        let new_acl = old_acl
+            .as_ref()
+            .map(|a| CatalogSnapshot::aclnewowner(a, d.datdba, new_owner));
+        let mut sets = vec![("datdba", oid(new_owner))];
+        if let Some(a) = &new_acl {
+            sets.push(("datacl", Some(crate::acl_to_datum(a))));
+        }
+        self.update_cols(x, PG_DATABASE, &[("oid", d.oid as i64)], &sets)?;
+        // changeDependencyOnOwner
+        self.delete_where(x, PG_SHDEPEND, 7, |v| {
+            let o = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+            o(0) == 0
+                && o(1) == PG_DATABASE
+                && o(2) == d.oid
+                && v[6].as_ref().map(|d| d.as_char()) == Some(b'o')
+        })?;
+        if new_owner != BOOTSTRAP_SUPERUSERID {
+            Writer { snap: self, x }.insert(
+                PG_SHDEPEND,
+                vec![
+                    ("dbid", oid(0)),
+                    ("classid", oid(PG_DATABASE)),
+                    ("objid", oid(d.oid)),
+                    ("objsubid", int4(0)),
+                    ("refclassid", oid(PG_AUTHID)),
+                    ("refobjid", oid(new_owner)),
+                    ("deptype", ch(b'o')),
+                ],
+            )?;
+        }
+        if let (Some(old), Some(new)) = (&old_acl, &new_acl) {
+            let strip = |a: &[crate::AclItem], who: Oid| -> Vec<Oid> {
+                let mut m = CatalogSnapshot::aclmembers(a);
+                m.retain(|&r| r != who);
+                m
+            };
+            self.update_acl_dependencies(
+                x,
+                PG_DATABASE,
+                d.oid,
+                0,
+                0,
+                &strip(old, d.datdba),
+                &strip(new, new_owner),
+            )?;
+        }
+        x.command_counter_increment()
+    }
+
     /// The database for ALTER DATABASE name SET (`get_database_oid` plus
     /// the ownership check).
     pub fn alter_database_target(

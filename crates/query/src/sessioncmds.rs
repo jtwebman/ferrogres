@@ -40,6 +40,9 @@ pub fn run(_sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 // DiscardAll: the rest of it (GUCs, portals) ran in the server.
                 ctx.session.prepared.borrow_mut().clear();
                 ctx.session.listen.borrow_mut().clear();
+                if let Some(h) = &ctx.session.hub {
+                    h.unlisten(ctx.session.backend_pid, None);
+                }
                 ctx.session.seqs.take();
                 crate::portalcmds::close(&parser::ast::ClosePortalStmt { portalname: None }, ctx)?;
                 done("DISCARD ALL", crate::tablecmds::remove_temp_relations(ctx)?)
@@ -50,6 +53,13 @@ pub fn run(_sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 .listen
                 .borrow_mut()
                 .insert(l.conditionname.clone());
+            if let Some(h) = &ctx.session.hub {
+                h.listen(
+                    ctx.session.backend_pid,
+                    ctx.catalog.db.oid,
+                    &l.conditionname,
+                );
+            }
             done("LISTEN", None)
         }
         Stmt::Unlisten(u) => {
@@ -58,6 +68,9 @@ pub fn run(_sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                     ctx.session.listen.borrow_mut().remove(c);
                 }
                 None => ctx.session.listen.borrow_mut().clear(),
+            }
+            if let Some(h) = &ctx.session.hub {
+                h.unlisten(ctx.session.backend_pid, u.conditionname.as_deref());
             }
             done("UNLISTEN", None)
         }
@@ -83,6 +96,11 @@ pub fn run(_sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                     "payload string too long"
                 ));
             }
+            crate::notify::queue(
+                ctx.session,
+                &n.conditionname,
+                n.payload.as_deref().unwrap_or(""),
+            );
             done("NOTIFY", None)
         }
         _ => unreachable!(),
