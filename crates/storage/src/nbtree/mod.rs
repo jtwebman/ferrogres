@@ -374,9 +374,14 @@ fn set_natts(t: &mut [u8], n: usize, heaptid: bool) {
     set_tid_off(t, v);
 }
 
-/// `index_form_tuple` (without `TOAST_INDEX_HACK` compression): header,
-/// null bitmap if any value is NULL, the values as `heap_fill_tuple`
-/// lays them out; the size is MAXALIGNed.
+/// `TOAST_INDEX_TARGET` (heaptoast.h): `MaxHeapTupleSize / 16`.
+const TOAST_INDEX_TARGET: usize = (BLCKSZ - 32) / 16;
+
+/// `index_form_tuple`: header, null bitmap if any value is NULL, the
+/// values as `heap_fill_tuple` lays them out; the size is MAXALIGNed.
+/// Varlena values over `TOAST_INDEX_TARGET` with EXTENDED/MAIN storage
+/// are compressed inline (`TOAST_INDEX_HACK`; matches
+/// access/common/indextuple.c index_form_tuple_context).
 pub fn form_tuple(atts: &[Attr], values: &[Option<Datum>], tid: Tid) -> Result<Vec<u8>> {
     if atts.len() > INDEX_MAX_KEYS {
         return Err(error!(
@@ -388,8 +393,22 @@ pub fn form_tuple(atts: &[Attr], values: &[Option<Datum>], tid: Tid) -> Result<V
     }
     let hasnull = values.iter().any(Option::is_none);
     let hoff = if hasnull { 16 } else { 8 };
+    let mut raw = Vec::new();
+    for (a, v) in atts.iter().zip(values) {
+        let big = v.as_ref().filter(|v| {
+            a.len == -1
+                && matches!(a.storage, b'x' | b'm')
+                && v.as_bytes().len() + 4 > TOAST_INDEX_TARGET
+        });
+        // ponytail: always pglz; stock uses the column's attcompression or
+        // default_toast_compression (stock reads either back).
+        raw.push(match big {
+            Some(v) => crate::toast::compress_datum(v.as_bytes(), b'p')?,
+            None => None,
+        });
+    }
     let mut t = vec![0u8; hoff];
-    let mask = crate::heap::fill_data(atts, values, &[], &mut t, hasnull.then_some(ITUP_HDR))?;
+    let mask = crate::heap::fill_data(atts, values, &raw, &mut t, hasnull.then_some(ITUP_HDR))?;
     let size = maxalign(t.len());
     t.resize(size, 0);
     if size > INDEX_SIZE_MASK as usize {
