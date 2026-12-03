@@ -57,6 +57,7 @@ mod rows;
 mod schema;
 mod sequence;
 mod statext;
+mod statistic;
 mod tablecmds;
 mod tablespace;
 mod trigger;
@@ -103,6 +104,7 @@ pub use schema::object_is_pinned;
 pub use sequence::{NewSequence, PG_SEQUENCE, SeqForm};
 pub const PG_STATISTIC_RELID: Oid = 2619;
 pub use statext::{NewStatExt, PG_STATISTIC_EXT, PG_STATISTIC_EXT_DATA};
+pub use statistic::Statistics;
 pub use tablecmds::{ColumnType, NewStorage};
 pub use trigger::{NewTrigger, PG_TRIGGER};
 pub use tsearch::{PG_TS_CONFIG, PG_TS_CONFIG_MAP, PG_TS_DICT, PG_TS_PARSER, PG_TS_TEMPLATE};
@@ -162,6 +164,8 @@ pub struct Rows {
     pub rewrite: Vec<PgRewrite>,
     pub policy: Vec<PgPolicy>,
     pub statistic_ext: Vec<PgStatisticExt>,
+    /// pg_statistic, by column.
+    pub statistic: Statistics,
     pub event_trigger: Vec<PgEventTrigger>,
     pub default_acl: Vec<PgDefaultAcl>,
     pub publication: Vec<PgPublication>,
@@ -360,6 +364,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         rewrite: _,
         policy: _,
         statistic_ext: _,
+        statistic: _,
         event_trigger: _,
         default_acl: _,
         publication: _,
@@ -481,6 +486,9 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
     }
     if changed!(identity_seqs) {
         rows.identity_seqs = sequence::read_identity_seqs(c, &s)?;
+    }
+    if changed!(statistic) {
+        rows.statistic = statistic::read_statistics(c, &s)?;
     }
     Ok(())
 }
