@@ -1,8 +1,8 @@
 //! CREATE/DROP TABLE through our catalog writes, checked against stock:
 //! stock creates `s1.<name>`, we create the same `s2.<name>`; with OIDs
-//! mapped, every catalog row must match. Stock then reads our table with
-//! `ignore_system_indexes = on` (we don't write catalog index entries; see
-//! the `ddl` module). Skips when the stock binaries aren't built.
+//! mapped, every catalog row must match. Stock then reads our table
+//! through its catalog indexes, which our catalog writes maintain (see
+//! the `indexing` module). Skips when the stock binaries aren't built.
 
 use catalog::{CatalogSnapshot, ColumnDef, CreateTable};
 use std::collections::HashMap;
@@ -360,7 +360,7 @@ fn create_and_drop_like_stock() {
     drop(c);
 
     // Stock, looking at catalogs by heap scan only.
-    s.start("-c ignore_system_indexes=on");
+    s.start("");
     // (table, owned objects, catalog rows): t has rel, 2 types, a default,
     // 2 NOT NULLs, TOAST table + index.
     for (name, nobj, nrows) in [("t", 8, 40), ("small", 3, 14), ("o", 3, 14)] {

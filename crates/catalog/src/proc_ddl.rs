@@ -11,7 +11,7 @@ use crate::rows::make_array;
 use crate::{CatalogSnapshot, PgLanguage, PgProc, Row};
 use errors::{Result, error, sqlstate};
 use std::collections::HashMap;
-use storage::{Cluster, Oid, Transaction, heapam};
+use storage::{Cluster, Oid, Transaction};
 use types::Datum;
 
 pub const C_LANGUAGE_ID: Oid = 13;
@@ -315,7 +315,10 @@ impl CatalogSnapshot {
             values[i] = v.clone();
         }
         let loc = self.write_locator(x, PG_PROC)?;
-        if heapam::update(x, loc, tid, &desc, &values)?.is_err() {
+        if self
+            .tuple_update(x, PG_PROC, loc, tid, &desc, &values)?
+            .is_err()
+        {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
                 "tuple concurrently updated"

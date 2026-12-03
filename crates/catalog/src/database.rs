@@ -678,7 +678,7 @@ impl CatalogSnapshot {
             }
         }
         for v in copies {
-            heapam::insert(x, sd_loc, &sd_desc, &v)?;
+            self.tuple_insert(x, PG_SHDEPEND, sd_loc, &sd_desc, &v)?;
         }
 
         let from = Db {
@@ -994,13 +994,14 @@ impl CatalogSnapshot {
         match (found, new) {
             (Some((tid, _, mut vals)), Some(items)) => {
                 vals[2] = array(items);
-                heapam::update(x, loc, tid, &desc, &vals)?.map_err(tuple_failed)?;
+                self.tuple_update(x, relid, loc, tid, &desc, &vals)?
+                    .map_err(tuple_failed)?;
             }
             (Some((tid, _, _)), None) => {
                 heapam::delete(x, loc, tid)?.map_err(tuple_failed)?;
             }
             (None, Some(items)) => {
-                heapam::insert(x, loc, &desc, &[oid(db), oid(role), array(items)])?;
+                self.tuple_insert(x, relid, loc, &desc, &[oid(db), oid(role), array(items)])?;
             }
             (None, None) => {}
         }

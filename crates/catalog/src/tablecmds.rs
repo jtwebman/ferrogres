@@ -129,7 +129,8 @@ impl CatalogSnapshot {
                     vals: &mut vals,
                 },
             );
-            heapam::update(x, loc, tid, &desc, &vals)?.map_err(tuple_failed)?;
+            self.tuple_update(x, R::RELID, loc, tid, &desc, &vals)?
+                .map_err(tuple_failed)?;
             out.push(typed(&desc, &vals));
         }
         Ok(out)

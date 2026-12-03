@@ -321,7 +321,10 @@ impl CatalogSnapshot {
         let vals = vec![oid(loid), int4(pageno), Some(Datum::from_bytes(data))];
         match old {
             Some(p) => {
-                if heapam::update(x, loc, p.tid, &desc, &vals)?.is_err() {
+                if self
+                    .tuple_update(x, PG_LARGEOBJECT, loc, p.tid, &desc, &vals)?
+                    .is_err()
+                {
                     return Err(error!(
                         sqlstate::INTERNAL_ERROR,
                         "tuple concurrently updated"
@@ -329,7 +332,7 @@ impl CatalogSnapshot {
                 }
             }
             None => {
-                heapam::insert(x, loc, &desc, &vals)?;
+                self.tuple_insert(x, PG_LARGEOBJECT, loc, &desc, &vals)?;
             }
         }
         Ok(())
