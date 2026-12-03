@@ -245,7 +245,7 @@ impl RecordDir {
     // matches src/backend/utils/adt/rowtypes.c hash_record
     pub fn hash_record(&self, d: &Datum) -> Result<u32> {
         let r = self.deform(d)?;
-        let mut result: u32 = 1;
+        let mut result: u32 = 0;
         for (at, v) in r.desc.iter().zip(&r.vals).filter(|(at, _)| at.typid != 0) {
             let eh = match v {
                 None => 0,

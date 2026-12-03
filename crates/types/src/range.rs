@@ -1053,6 +1053,23 @@ pub fn hash_range(info: &RangeInfo, r: &Range) -> Result<u32> {
     Ok(result)
 }
 
+/// `hash_range_extended`, given the subtype's extended hash `h`.
+pub fn hash_range_extended(
+    r: &Range,
+    seed: i64,
+    h: &dyn Fn(&Datum) -> Result<u64>,
+) -> Result<u64> {
+    let flags = r.flags();
+    let lh = if has_lbound(flags) { h(&r.lower.val)? } else { 0 };
+    let uh = if has_ubound(flags) { h(&r.upper.val)? } else { 0 };
+    let mut result = hashfn::hash_bytes_extended(&(flags as u32).to_le_bytes(), seed as u64);
+    result ^= lh;
+    // ROTATE_HIGH_AND_LOW_32BITS
+    result = ((result << 1) & 0xfffffffe_fffffffe) | ((result >> 31) & 0x00000001_00000001);
+    result ^= uh;
+    Ok(result)
+}
+
 // --- catalog-free support for the built-in range types ------------------------
 
 /// The built-in range types: range OID, subtype, multirange OID.

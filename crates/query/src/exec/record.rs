@@ -249,7 +249,7 @@ pub fn cmp_native(prosrc: &str) -> Option<super::funcs::Native> {
         "hash_record" => Scalar(|cx, a| {
             let cat = cx.io.cat;
             let r = deform(cat, a[0].as_ref().unwrap())?;
-            let mut result: u32 = 1;
+            let mut result: u32 = 0;
             for (at, v) in r.desc.iter().zip(&r.vals).filter(|(at, _)| at.typid != 0) {
                 let eh = match v {
                     None => 0,
@@ -281,7 +281,13 @@ pub fn cmp_native(prosrc: &str) -> Option<super::funcs::Native> {
             let (r, seed) = (deform(cat, a[0].as_ref().unwrap())?, a[1].as_ref().unwrap());
             let mut result: u64 = 0;
             for (at, v) in r.desc.iter().zip(&r.vals).filter(|(at, _)| at.typid != 0) {
-                let h = cat.type_hash_extended(at.typid)?;
+                let h = cat.type_hash_extended(at.typid).map_err(|_| {
+                    error!(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        "could not identify an extended hash function for type %s",
+                        crate::analyze::format_type_be(cat, cx.io.sp, at.typid)
+                    )
+                })?;
                 let eh = match v {
                     None => 0,
                     Some(v) => h.call(&[v.clone(), seed.clone()])?.as_i64() as u64,

@@ -81,6 +81,33 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
     }
     use Native::*;
     Some(match prosrc {
+        // matches src/backend/utils/adt/arrayfuncs.c hash_array, over any element type
+        // with a built-in hash function
+        "hash_array" => Scalar(|cx, a| {
+            let x = a[0].as_ref().unwrap();
+            let t = arr::elemtype(x.as_bytes());
+            if arr::elem_ops(t).is_some_and(|o| o.hash.is_some()) {
+                return Ok(Some(Datum::from_i32(arr::hash_array(x)? as i32)));
+            }
+            let cat = cx.io.cat;
+            let Some(s) = cat.type_hash(t) else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not identify a hash function for type %s",
+                    crate::analyze::format_type_be(cat, cx.io.sp, t)
+                ));
+            };
+            let e = cat.elem_of(t)?;
+            let mut r: u32 = 1;
+            for it in Array::decode(x.as_bytes(), &e)?.items {
+                let eh = match it {
+                    None => 0,
+                    Some(v) => s.call(&[v])?.as_i32() as u32,
+                };
+                r = (r << 5).wrapping_sub(r).wrapping_add(eh);
+            }
+            Ok(Some(Datum::from_i32(r as i32)))
+        }),
         "array_eq" => Scalar(|cx, a| run(cx, a, true, |_| unreachable!(), None)),
         "arrayoverlap" => {
             Scalar(|cx, a| run(cx, a, true, |_| unreachable!(), Some((false, false))))
@@ -100,7 +127,17 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
         // extended hashing of any element type with a hash opclass
         "hash_array_extended" | "hashenumextended" => Scalar(|cx, a| {
             let t = cx.argtypes[0];
-            let h = cx.io.cat.type_hash_extended(t)?;
+            let h = cx.io.cat.type_hash_extended(t).map_err(|_| {
+                let et = match cx.io.cat.element_type(t) {
+                    0 => t,
+                    e => e,
+                };
+                error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not identify an extended hash function for type %s",
+                    crate::analyze::format_type_be(cx.io.cat, cx.io.sp, et)
+                )
+            })?;
             Ok(Some(
                 h.call(&[a[0].clone().unwrap(), a[1].clone().unwrap()])?,
             ))

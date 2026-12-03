@@ -609,6 +609,20 @@ pub fn hash_multirange(info: &RangeInfo, m: &[Range]) -> Result<u32> {
     Ok(result)
 }
 
+/// `hash_multirange_extended`, given the subtype's extended hash `h`.
+pub fn hash_multirange_extended(
+    m: &[Range],
+    seed: i64,
+    h: &dyn Fn(&Datum) -> Result<u64>,
+) -> Result<u64> {
+    let mut result: u64 = 1;
+    for r in m {
+        let rh = crate::range::hash_range_extended(r, seed, h)?;
+        result = (result << 5).wrapping_sub(result).wrapping_add(rh);
+    }
+    Ok(result)
+}
+
 #[allow(dead_code)]
 fn _unused() {
     let _ = hashfn::hash_bytes;
