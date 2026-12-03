@@ -72,6 +72,7 @@ pub mod pgstats;
 pub mod range;
 pub mod regexp;
 pub mod spgist;
+pub mod spgist_box;
 pub mod spgist_text;
 mod strfuncs;
 mod text;
