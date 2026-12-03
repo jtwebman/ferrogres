@@ -315,6 +315,12 @@ impl Params {
             Plan::FunctionScan { .. } | Plan::TableFuncScan { .. } => Rescan::Function,
             Plan::CteScan { .. } | Plan::WorkTableScan { .. } => Rescan::Tuplestore,
             Plan::Sort { .. } | Plan::Material { .. } => Rescan::Materialized,
+            Plan::Memoize {
+                ndistinct,
+                entries,
+                hit_ratio,
+                ..
+            } => return self.memoize_rescan(e, *ndistinct, *entries, *hit_ratio),
             Plan::HashJoin { .. } => Rescan::HashJoin { one_batch: true },
             // ponytail: a merge join over a Material or Sort rescans
             // cheaply in stock (ExecReScanMergeJoin); costed as plain here,
@@ -344,6 +350,50 @@ impl Params {
     }
 
     /// `cost_material` over `input`.
+    /// `cost_memoize_rescan`'s estimates for a Memoize over `e` (its own
+    /// estimate: the input's plus `cpu_tuple_cost`), `calls` lookups of
+    /// `ndistinct` keys `key_width` wide: `est_entries` and `est_hit_ratio`.
+    pub fn memoize_estimates(
+        &self,
+        e: Est,
+        calls: f64,
+        ndistinct: f64,
+        key_width: i32,
+    ) -> (u32, f64) {
+        let tuples = e.rows;
+        // ExecEstimateCacheEntryOverheadBytes: MemoizeEntry + MemoizeKey
+        // + a MemoizeTuple per tuple
+        let entry_bytes =
+            relation_byte_size(tuples, e.width) + 48.0 + 16.0 * tuples + key_width as f64;
+        let cache_entries = (self.hash_mem() / entry_bytes).floor();
+        let entries = ndistinct.min(cache_entries).min(u32::MAX as f64) as u32;
+        let hit_ratio =
+            ((calls - ndistinct) / calls) * (cache_entries / ndistinct.max(cache_entries));
+        (entries, hit_ratio)
+    }
+
+    /// `cost_memoize_rescan` from those estimates.
+    pub fn memoize_rescan(
+        &self,
+        e: Est,
+        ndistinct: f64,
+        entries: u32,
+        hit_ratio: f64,
+    ) -> (f64, f64) {
+        let (input_startup, input_total) = (
+            e.startup - self.cpu_tuple_cost,
+            e.total - self.cpu_tuple_cost,
+        );
+        let tuples = e.rows;
+        let evict_ratio = 1.0 - (entries as f64).min(ndistinct) / ndistinct;
+        let mut total = input_total * (1.0 - hit_ratio) + self.cpu_operator_cost;
+        total += self.cpu_tuple_cost * evict_ratio;
+        total += self.cpu_operator_cost / 10.0 * evict_ratio * tuples;
+        total += self.cpu_tuple_cost + self.cpu_operator_cost * tuples;
+        let startup = input_startup * (1.0 - hit_ratio) + self.cpu_tuple_cost;
+        (startup, total)
+    }
+
     pub fn material(&self, input: Est) -> Est {
         let mut run = input.total - input.startup + 2.0 * self.cpu_operator_cost * input.rows;
         let nbytes = relation_byte_size(input.rows, input.width);

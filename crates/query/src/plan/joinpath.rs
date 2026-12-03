@@ -112,6 +112,9 @@ pub(super) struct JoinSearch {
     rels: Vec<usize>,
     /// Equivalence classes over several relations, without constants.
     ecs: Vec<Ec>,
+    /// The relations reading other relations of the level (LATERAL), and
+    /// those they read (`lateral_relids`).
+    lateral: HashMap<usize, BTreeSet<usize>>,
 }
 
 fn varnos(e: &Expr) -> BTreeSet<usize> {
@@ -145,6 +148,9 @@ struct Build<'c> {
     /// The join domain being built, and the last one made.
     domain: usize,
     ndomains: usize,
+    /// LATERAL subqueries quals can be pushed into, with the relations
+    /// they read.
+    lat: HashMap<usize, (BTreeSet<usize>, &'c Query)>,
 }
 
 /// The relations on the nullable side of an outer join (or an anti
@@ -181,6 +187,21 @@ fn level0(e: &Expr) -> BTreeSet<usize> {
 }
 
 impl Build<'_> {
+    /// The LATERAL subquery a join conjunct can filter: one it reads
+    /// whose other relations the subquery reads already, so it runs per
+    /// row of them anyway (a restriction with parameters, which stock gets
+    /// by pulling the subquery up).
+    fn lat_push(&self, c: &Expr) -> Option<usize> {
+        let r = varnos(c);
+        (r.len() > 1).then_some(())?;
+        r.iter().copied().find(|l| {
+            self.lat.get(l).is_some_and(|(refs, sub)| {
+                r.iter().all(|x| x == l || refs.contains(x))
+                    && super::qual_pushdown_safe(self.cat, *l, sub, c, false)
+            })
+        })
+    }
+
     fn add(&mut self, e: Expr) -> usize {
         self.clauses.push(e);
         self.clauses.len() - 1
@@ -321,6 +342,9 @@ impl Build<'_> {
                     let r = varnos(&c);
                     match j.jointype {
                         JoinType::Left if !r.is_empty() && r.is_subset(&rrels) => rpool.push(c),
+                        JoinType::Left if self.lat_push(&c).is_some_and(|l| rrels.contains(&l)) => {
+                            rpool.push(c)
+                        }
                         JoinType::Right if !r.is_empty() && r.is_subset(&lrels) => lpool.push(c),
                         _ => on.push(self.add(c)),
                     }
@@ -341,6 +365,14 @@ impl Build<'_> {
     /// `distribute_qual_to_rels` of a conjunct with variables: into an
     /// equivalence class if it can, else [`Build::place`].
     fn distribute(&mut self, p: &mut Problem, c: Expr) {
+        if let Some(l) = self.lat_push(&c) {
+            let mut nulls = BTreeSet::new();
+            nullable_rels(p, &mut nulls);
+            if !nulls.contains(&l) {
+                self.pushed.entry(l).or_default().push(c);
+                return;
+            }
+        }
         let c = if Self::ec_ok(&level0(&c), p) {
             match self.ecs.process(self.cat, c, self.domain) {
                 Ok(()) => return,
@@ -500,6 +532,8 @@ enum Shape {
     Rel(usize, usize),
     /// A parameterized scan of a relation.
     Param(usize, Rc<ParamPath>),
+    /// A Memoize over a parameterized inner side.
+    Memo(Rc<Shape>, Rc<Memo>),
     Join {
         method: Method,
         jointype: JoinType,
@@ -524,6 +558,16 @@ enum Shape {
     },
 }
 
+impl Shape {
+    /// The shape under a Memoize.
+    fn unmemo(&self) -> &Shape {
+        match self {
+            Shape::Memo(c, _) => c,
+            s => s,
+        }
+    }
+}
+
 /// A parameterized index scan of a base relation (an `IndexPath` with
 /// `param_info`).
 struct ParamPath {
@@ -536,6 +580,17 @@ struct ParamPath {
     /// classes of those that are class-made.
     clauses: Vec<usize>,
     ecs: Vec<usize>,
+}
+
+/// A `MemoizePath`'s cache keys and estimates.
+struct Memo {
+    keys: Vec<Expr>,
+    binary: bool,
+    calls: f64,
+    ndistinct: f64,
+    entries: u32,
+    hit_ratio: f64,
+    mem_limit: u64,
 }
 
 /// Parameterized paths by (relation, required outer relations).
@@ -730,9 +785,24 @@ struct Solver<'s, 'a> {
     /// Semi join RHSs made unique, with their rows
     /// (`adjust_rowcount_for_semijoins`).
     semi_unique: RefCell<Vec<(BTreeSet<usize>, f64)>>,
+    /// `lateral_relids` of the LATERAL relations.
+    lateral: &'s HashMap<usize, BTreeSet<usize>>,
+    /// Their scans' parameters.
+    lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
 }
 
 impl<'a> Solver<'_, 'a> {
+    /// The relations outside `rels` that LATERAL references in them read
+    /// (a path's `required_outer`).
+    fn req(&self, rels: &BTreeSet<usize>) -> BTreeSet<usize> {
+        (rels.iter())
+            .filter_map(|r| self.lateral.get(r))
+            .flatten()
+            .filter(|r| !rels.contains(r))
+            .copied()
+            .collect()
+    }
+
     fn exprs(&self, ids: &[usize]) -> Vec<&'a Expr> {
         ids.iter().map(|&i| &self.clauses[i]).collect()
     }
@@ -746,6 +816,9 @@ impl<'a> Solver<'_, 'a> {
         match &*p.shape {
             Shape::Rel(r, k) => self.est.rescan(self.plan_of(*r, *k), p.est, LVL),
             Shape::Param(_, pp) => self.est.rescan(&pp.plan, p.est, LVL),
+            Shape::Memo(_, m) => {
+                (self.est.cp).memoize_rescan(p.est, m.ndistinct, m.entries, m.hit_ratio)
+            }
             Shape::Join {
                 method: Method::Hash { batches },
                 ..
@@ -1095,6 +1168,117 @@ impl<'a> Solver<'_, 'a> {
             .collect()
     }
 
+    /// `paraminfo_get_equal_hashops` over a parameterized path's join
+    /// clauses: their outer-side expressions, and whether to compare them
+    /// bytewise (a clause that isn't a hashable equality).
+    fn clause_keys(&self, clauses: &[usize], orels: &BTreeSet<usize>) -> Option<(Vec<Expr>, bool)> {
+        let mut keys: Vec<Expr> = Vec::new();
+        let mut binary = false;
+        for &c in clauses {
+            let Expr::Op(op) = &self.clauses[c] else {
+                return None;
+            };
+            if op.args.len() != 2 {
+                return None;
+            }
+            binary |= !self.hashop[c];
+            let k = op.args.iter().find(|a| {
+                let v = varnos(a);
+                !v.is_empty() && v.is_subset(orels)
+            })?;
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        (!keys.is_empty()).then_some((keys, binary))
+    }
+
+    /// `innerrel_is_unique`, roughly: one of the clauses equates a column
+    /// of `r` with a unique index of its own to an outer expression.
+    fn unique_param_inner(&self, r: usize, clauses: &[usize], orels: &BTreeSet<usize>) -> bool {
+        let relid = self.scanrels[&r].relid;
+        clauses.iter().any(|&c| {
+            let (Some(_), Expr::Op(op)) = (self.mclause[c], &self.clauses[c]) else {
+                return false;
+            };
+            op.args.len() == 2
+                && op.args.iter().any(|a| {
+                    matches!(cost::strip(a), Expr::Var(v) if v.varno == r
+                        && cost::has_unique_index(self.est.cat, relid, v.varattno))
+                })
+                && op.args.iter().any(|a| {
+                    let v = varnos(a);
+                    !v.is_empty() && v.is_subset(orels)
+                })
+        })
+    }
+
+    /// `get_memoize_path`: a Memoize over inner path `ip` for outer path
+    /// `o`, caching by `keys` (`binary`: compared bytewise). ponytail: no
+    /// `inner_unique` (single-row mode), so never for semi or anti joins.
+    fn memoize_path(
+        &self,
+        s: &JoinSides,
+        o: &Path,
+        ip: &Path,
+        keys: Vec<Expr>,
+        binary: bool,
+    ) -> Option<Path> {
+        if !self.en.memoize || o.est.rows < 2.0 || keys.is_empty() {
+            return None;
+        }
+        if !matches!(
+            s.jointype,
+            JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
+        ) {
+            return None;
+        }
+        let cat = self.est.cat;
+        if keys.iter().any(|k| func_volatility(cat, k, b'v')) {
+            return None;
+        }
+        // memoize_add_cache_key: the key types need a hash function
+        if !keys.iter().all(|k| {
+            cat.default_opclass(k.typ(), HASH_AM_OID)
+                .ok()
+                .flatten()
+                .is_some()
+        }) {
+            return None;
+        }
+        let calls = clamp_row_est(o.est.rows);
+        let refs: Vec<&Expr> = keys.iter().collect();
+        let (nd, default) = self.est.num_groups(&refs, calls, LVL);
+        let ndistinct = if default { calls } else { nd };
+        let est = Est {
+            startup: ip.est.startup + self.est.cp.cpu_tuple_cost,
+            total: ip.est.total + self.est.cp.cpu_tuple_cost,
+            ..ip.est
+        };
+        let key_width = keys.iter().map(|k| cost::expr_width(cat, k)).sum();
+        let (entries, hit_ratio) = self
+            .est
+            .cp
+            .memoize_estimates(est, calls, ndistinct, key_width);
+        Some(Path {
+            disabled: ip.disabled,
+            est,
+            shape: Rc::new(Shape::Memo(
+                ip.shape.clone(),
+                Rc::new(Memo {
+                    keys,
+                    binary,
+                    calls,
+                    ndistinct,
+                    entries,
+                    hit_ratio,
+                    mem_limit: self.est.cp.hash_mem() as u64,
+                }),
+            )),
+            pathkeys: ip.pathkeys.clone(),
+        })
+    }
+
     /// The cheapest parameterized index scan of `r` given `req`'s rows
     /// (`get_baserel_parampathinfo`: the join clauses movable into it,
     /// one per equivalence class; `get_loop_count`).
@@ -1442,6 +1626,53 @@ impl<'a> Solver<'_, 'a> {
     /// The paths of one join direction (`add_paths_to_joinrel`).
     fn add_paths(&self, list: &mut Vec<Path>, s: &JoinSides) {
         let cp = self.est.cp;
+        // LATERAL: an inner side reading the outer one is a plain nested
+        // loop's inner side, rescanned per outer row with the parameters
+        if !self.req(s.orels).is_disjoint(s.irels) {
+            return;
+        }
+        if !self.req(s.irels).is_disjoint(s.orels) {
+            if matches!(s.jointype, JoinType::Right | JoinType::Full) {
+                return;
+            }
+            let ci = cheapest(s.inner);
+            let qc = self
+                .est
+                .qual_cost(self.exprs(s.quals).into_iter().chain(self.exprs(s.filter)));
+            // innerrel->lateral_vars as cache keys
+            let mut keys: Vec<Expr> = Vec::new();
+            for (_, e) in (s.irels.iter())
+                .filter_map(|r| self.lparams.get(r))
+                .flatten()
+                .filter(|(_, e)| varnos(e).is_subset(s.orels))
+            {
+                if !keys.contains(e) {
+                    keys.push(e.clone());
+                }
+            }
+            for o in s.outer {
+                let e = cp.nestloop_ex(o.est, ci.est, self.rescan(&ci), s.rows, qc, s.factors);
+                let pathkeys = self.join_pathkeys(s, &o.pathkeys);
+                let off = !self.en.nestloop as u32;
+                let p = self.join_path(
+                    s,
+                    Method::Nest,
+                    o,
+                    &ci,
+                    Vec::new(),
+                    e,
+                    off,
+                    pathkeys.clone(),
+                );
+                add_path(list, p);
+                if let Some(mp) = self.memoize_path(s, o, &ci, keys.clone(), true) {
+                    let e = cp.nestloop_ex(o.est, mp.est, self.rescan(&mp), s.rows, qc, s.factors);
+                    let p = self.join_path(s, Method::Nest, o, &mp, Vec::new(), e, off, pathkeys);
+                    add_path(list, p);
+                }
+            }
+            return;
+        }
         // (no merge join or nested loop does RIGHT SEMI)
         let (mcs, merge_allowed) = if s.jointype == JoinType::RightSemi {
             (Vec::new(), false)
@@ -1543,6 +1774,34 @@ impl<'a> Solver<'_, 'a> {
                             pathkeys.clone(),
                         );
                         add_path(list, p);
+                        // get_memoize_path: with a unique inner side, every
+                        // qual of the join must be the scan's
+                        let blocked = (!rest.is_empty() || !s.filter.is_empty())
+                            && self.unique_param_inner(*r, &pp.clauses, s.orels);
+                        if !blocked
+                            && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s.orels)
+                            && let Some(mp) = self.memoize_path(s, o, &ip, keys, binary)
+                        {
+                            let e = cp.nestloop_ex(
+                                o.est,
+                                mp.est,
+                                self.rescan(&mp),
+                                s.rows,
+                                qc,
+                                s.factors,
+                            );
+                            let p = self.join_path(
+                                &s2,
+                                Method::NestParam { rows: s.rows },
+                                o,
+                                &mp,
+                                Vec::new(),
+                                e,
+                                !self.en.nestloop as u32,
+                                pathkeys.clone(),
+                            );
+                            add_path(list, p);
+                        }
                     }
                 }
                 let useall = !nest_ok;
@@ -1817,6 +2076,19 @@ impl<'a> Solver<'_, 'a> {
             let m = (keys.iter()).fold(0, |m, &k| m | item_mask(self.member_rels(k)));
             pairing.push((NO_CLAUSE, m));
         }
+        // LATERAL references restrict the join order like join clauses
+        // (have_join_order_restriction)
+        for (r, refs) in self.lateral {
+            let mut all = refs.clone();
+            all.insert(*r);
+            let m = item_mask(&all);
+            if m.count_ones() > 1 {
+                pairing.push((NO_CLAUSE, m));
+            }
+        }
+        let mut prels = BTreeSet::new();
+        problem_rels(p, &mut prels);
+        let ext = self.req(&prels);
         let n = rels.len();
         let has_joininfo = |m: u32| pairing.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0);
         let relevant = |a: u32, b: u32| {
@@ -1877,6 +2149,7 @@ impl<'a> Solver<'_, 'a> {
                     &mut levels[level],
                     &pairing,
                     &semis,
+                    &ext,
                     r1,
                     r2,
                 );
@@ -1896,6 +2169,7 @@ impl<'a> Solver<'_, 'a> {
                                 &mut levels[level],
                                 &pairing,
                                 &semis,
+                                &ext,
                                 old,
                                 o,
                             );
@@ -1965,11 +2239,20 @@ impl<'a> Solver<'_, 'a> {
         level: &mut Vec<usize>,
         masks: &[(usize, u32)],
         semis: &[(usize, &SemiJoin, u32)],
+        ext: &BTreeSet<usize>,
         r1: usize,
         r2: usize,
     ) {
         let (m1, m2) = (rels[r1].mask, rels[r2].mask);
         let m = m1 | m2;
+        // join_is_legal's LATERAL checks.
+        // ponytail: no parameterized join relations: a join is made only
+        // once it has what its LATERAL references read from the problem
+        // (stock may join a LATERAL rel's other partners first).
+        let jrels: BTreeSet<usize> = &rels[r1].relids | &rels[r2].relids;
+        if !self.req(&jrels).is_subset(ext) {
+            return;
+        }
         // the semi join this pair does: (LHS, RHS, join, LHS complete)
         let mut special = None;
         for &(k, sj, lhs) in semis {
@@ -2304,26 +2587,41 @@ impl Planner<'_, '_> {
         }
         let mut all = BTreeSet::new();
         from.iter().for_each(|n| rels_of(n, &mut all));
+        // lateral_relids (initsplan.c create_lateral_join_info): VALUES and
+        // subqueries reading other FROM items run as the inner side of
+        // nested loops supplying them.
+        // ponytail: LATERAL functions keep the FROM-order plan.
+        let mut lateral = HashMap::new();
         for &r in &all {
-            let lateral = match &q.rte(r).kind {
-                RteKind::Function { functions, .. } => functions
-                    .iter()
-                    .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != r)),
-                RteKind::TableFunc(tf) => tf.is_lateral(),
-                RteKind::Values { lists, .. } => (lists.iter().flatten())
-                    .any(|e| e.vars().iter().any(|v| v.varlevelsup == 0 && v.varno != r)),
-                RteKind::Subquery(sq) => {
-                    let mut found = false;
-                    walk_query(sq, 1, &mut |e, depth| {
-                        found |= matches!(e, Expr::Var(v) if v.varlevelsup == depth);
-                        !found
-                    });
-                    found
+            let refs: BTreeSet<usize> = match &q.rte(r).kind {
+                RteKind::Function { functions, .. }
+                    if (functions.iter())
+                        .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != r)) =>
+                {
+                    return None;
                 }
-                _ => false,
+                RteKind::TableFunc(tf) if tf.is_lateral() => return None,
+                RteKind::Values { lists, .. } => (lists.iter().flatten())
+                    .flat_map(|e| e.vars())
+                    .filter(|v| v.varlevelsup == 0 && v.varno != r)
+                    .map(|v| v.varno)
+                    .collect(),
+                RteKind::Subquery(sq) => {
+                    let mut refs = BTreeSet::new();
+                    walk_query(sq, 1, &mut |e, depth| {
+                        if let Expr::Var(v) = e
+                            && v.varlevelsup == depth
+                        {
+                            refs.insert(v.varno);
+                        }
+                        true
+                    });
+                    refs
+                }
+                _ => BTreeSet::new(),
             };
-            if lateral {
-                return None;
+            if !refs.is_empty() {
+                lateral.insert(r, refs);
             }
         }
         let mut pool = Vec::new();
@@ -2347,6 +2645,16 @@ impl Planner<'_, '_> {
             ecs: Ecs::default(),
             domain: 0,
             ndomains: 0,
+            lat: (lateral.iter())
+                .filter_map(|(&r, refs)| match &q.rte(r).kind {
+                    RteKind::Subquery(sq)
+                        if super::subquery_pushdown_safe(sq) && !q.rte(r).security_barrier =>
+                    {
+                        Some((r, (refs.clone(), &**sq)))
+                    }
+                    _ => None,
+                })
+                .collect(),
         };
         let nodes: Vec<&JoinNode> = from.iter().collect();
         let top = b.problem(&nodes, pool, true);
@@ -2364,6 +2672,7 @@ impl Planner<'_, '_> {
             clauses: b.clauses,
             rels,
             ecs: b.ecs.0,
+            lateral,
         })
     }
 
@@ -2375,6 +2684,7 @@ impl Planner<'_, '_> {
             mut clauses,
             rels: srels,
             ecs,
+            lateral,
         } = s;
         // the merge-joinable join clauses
         let mut members = Members::default();
@@ -2464,13 +2774,11 @@ impl Planner<'_, '_> {
             }
         }
         let mut plans = HashMap::new();
+        let mut lparams = HashMap::new();
         for &r in &srels {
             let (plan, params) = self.scan(r)?;
             if !params.is_empty() {
-                return Err(error!(
-                    sqlstate::INTERNAL_ERROR,
-                    "unexpected LATERAL reference in a join search"
-                ));
+                lparams.insert(r, params);
             }
             let paths = self
                 .scan_paths
@@ -2529,6 +2837,8 @@ impl Planner<'_, '_> {
                 pvars: RefCell::default(),
                 next_param: Cell::new(g.nparams),
                 semi_unique: RefCell::default(),
+                lateral: &lateral,
+                lparams: &lparams,
             };
             solver.query = (order.iter())
                 .map(|pk| {
@@ -2554,6 +2864,7 @@ impl Planner<'_, '_> {
             clauses: &clauses,
             members: &members,
             ec: &info,
+            lparams: &lparams,
         };
         Ok(b.build(&best.shape))
     }
@@ -2739,7 +3050,7 @@ impl EcInfo {
 fn shape_rels(s: &Shape) -> BTreeSet<usize> {
     match s {
         Shape::Rel(r, _) | Shape::Param(r, _) => BTreeSet::from([*r]),
-        Shape::Dummy(c, _) | Shape::Unique { child: c, .. } => shape_rels(c),
+        Shape::Dummy(c, _) | Shape::Unique { child: c, .. } | Shape::Memo(c, _) => shape_rels(c),
         Shape::Join { outer, inner, .. } => &shape_rels(outer) | &shape_rels(inner),
     }
 }
@@ -2751,6 +3062,8 @@ struct Builder<'b> {
     clauses: &'b [Expr],
     members: &'b Members,
     ec: &'b EcInfo,
+    /// The parameters of the LATERAL relations' scans.
+    lparams: &'b HashMap<usize, Vec<(usize, Expr)>>,
 }
 
 impl Builder<'_> {
@@ -2842,6 +3155,16 @@ impl Builder<'_> {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
             Shape::Param(_, pp) => pp.plan.clone(),
+            Shape::Memo(c, m) => Plan::Memoize {
+                child: Box::new(self.build(c)),
+                keys: m.keys.clone(),
+                binary: m.binary,
+                calls: m.calls,
+                ndistinct: m.ndistinct,
+                entries: m.entries,
+                hit_ratio: m.hit_ratio,
+                mem_limit: m.mem_limit,
+            },
             Shape::Dummy(inner, relids) => dummy(&self.build(inner), relids.clone()),
             Shape::Unique {
                 child,
@@ -2990,9 +3313,18 @@ impl Builder<'_> {
                         }),
                         joinqual,
                         qual,
-                        params: match &**si {
+                        params: match si.unmemo() {
                             Shape::Param(_, pp) => pp.params.clone(),
-                            _ => Vec::new(),
+                            _ => {
+                                // the LATERAL references the outer side supplies
+                                let o = shape_rels(so);
+                                (shape_rels(si).iter())
+                                    .filter_map(|r| self.lparams.get(r))
+                                    .flatten()
+                                    .filter(|(_, e)| varnos(e).is_subset(&o))
+                                    .cloned()
+                                    .collect()
+                            }
                         },
                         rows: match method {
                             Method::NestParam { rows } => Some(*rows),

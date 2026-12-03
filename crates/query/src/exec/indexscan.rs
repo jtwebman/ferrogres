@@ -712,7 +712,9 @@ impl BitmapTree {
                     .is_some_and(|r| r.relam == crate::ginutil::GIN_AM_OID) =>
             {
                 BitmapTree::Gin(
-                    super::instr::key(p),
+                    cx.instr
+                        .as_ref()
+                        .map_or(super::instr::key(p), |i| i.resolve(p)),
                     crate::ginutil::GinKeys::new(cx, index)?,
                 )
             }
@@ -724,7 +726,9 @@ impl BitmapTree {
                     .is_some_and(|r| crate::gistutil::gist_like(r.relam)) =>
             {
                 BitmapTree::Gist(
-                    super::instr::key(p),
+                    cx.instr
+                        .as_ref()
+                        .map_or(super::instr::key(p), |i| i.resolve(p)),
                     crate::gistutil::GistKeys::new(cx, index)?,
                 )
             }
@@ -736,7 +740,9 @@ impl BitmapTree {
                     .is_some_and(|r| r.relam == storage::hash::HASH_AM_OID) =>
             {
                 BitmapTree::Hash(
-                    super::instr::key(p),
+                    cx.instr
+                        .as_ref()
+                        .map_or(super::instr::key(p), |i| i.resolve(p)),
                     crate::hashutil::HashKeys::new(cx, index)?,
                 )
             }
@@ -748,22 +754,31 @@ impl BitmapTree {
                     .is_some_and(|r| r.relam == crate::brinutil::BRIN_AM_OID) =>
             {
                 BitmapTree::Brin(
-                    super::instr::key(p),
+                    cx.instr
+                        .as_ref()
+                        .map_or(super::instr::key(p), |i| i.resolve(p)),
                     crate::brinutil::BrinKeys::new(cx, index)?,
                 )
             }
-            Plan::BitmapIndexScan { index, .. } => {
-                BitmapTree::Index(super::instr::key(p), IndexKeys::new(cx, index, heap)?)
-            }
+            Plan::BitmapIndexScan { index, .. } => BitmapTree::Index(
+                cx.instr
+                    .as_ref()
+                    .map_or(super::instr::key(p), |i| i.resolve(p)),
+                IndexKeys::new(cx, index, heap)?,
+            ),
             Plan::BitmapAnd { children, .. } => BitmapTree::And(
-                super::instr::key(p),
+                cx.instr
+                    .as_ref()
+                    .map_or(super::instr::key(p), |i| i.resolve(p)),
                 children
                     .iter()
                     .map(|c| BitmapTree::new(cx, c, heap))
                     .collect::<Result<_>>()?,
             ),
             Plan::BitmapOr { children, .. } => BitmapTree::Or(
-                super::instr::key(p),
+                cx.instr
+                    .as_ref()
+                    .map_or(super::instr::key(p), |i| i.resolve(p)),
                 children
                     .iter()
                     .map(|c| BitmapTree::new(cx, c, heap))

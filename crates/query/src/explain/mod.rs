@@ -1279,6 +1279,7 @@ impl<'a> Ex<'a> {
                 Plan::MergeJoin { .. } => ("Merge".into(), "Merge Join", None, None),
                 Plan::Hash { .. } => ("Hash".into(), "Hash", None, None),
                 Plan::Material { .. } => ("Materialize".into(), "Materialize", None, None),
+                Plan::Memoize { .. } => ("Memoize".into(), "Memoize", None, None),
                 Plan::Sort { .. } => ("Sort".into(), "Sort", None, None),
                 Plan::Limit { .. } => ("Limit".into(), "Limit", None, None),
                 Plan::LockRows { .. } => ("LockRows".into(), "LockRows", None, None),
@@ -1457,6 +1458,7 @@ impl<'a> Ex<'a> {
             Plan::HashJoin { .. } => !en.hashjoin,
             Plan::MergeJoin { .. } => !en.mergejoin,
             Plan::Material { .. } => !en.material,
+            Plan::Memoize { .. } => !en.memoize,
             _ => false,
         };
         if text {
@@ -1783,6 +1785,75 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// `show_memoize_info`.
+    fn show_memoize_info(&mut self, p: &'a Plan, sh: &Shown<'a>, lvl: usize) {
+        let Plan::Memoize {
+            keys,
+            binary,
+            calls,
+            ndistinct,
+            entries,
+            hit_ratio,
+            ..
+        } = p
+        else {
+            return;
+        };
+        let prefix = self.rtable_size > 1 || self.opts.verbose;
+        let k: Vec<String> = (keys.iter())
+            .map(|e| self.deparse(e, p, lvl, prefix, false))
+            .collect();
+        self.out.text("Cache Key", &k.join(", "));
+        self.out
+            .text("Cache Mode", if *binary { "binary" } else { "logical" });
+        if self.opts.costs {
+            if self.out.format == Format::Text {
+                self.out.indent_text();
+                self.out.buf.push_str(&format!(
+                    "Estimates: capacity={entries} distinct keys={ndistinct:.0} lookups={calls:.0} hit percent={:.2}%\n",
+                    hit_ratio * 100.0
+                ));
+            } else {
+                self.out
+                    .integer("Estimated Capacity", None, *entries as i64);
+                self.out
+                    .float("Estimated Distinct Lookup Keys", None, *ndistinct, 0);
+                self.out.float("Estimated Lookups", None, *calls, 0);
+                self.out
+                    .float("Estimated Hit Percent", None, hit_ratio * 100.0, 2);
+            }
+        }
+        if !self.opts.analyze {
+            return;
+        }
+        let Some(Extra::Memoize {
+            hits,
+            misses,
+            evictions,
+            overflows,
+            peak_bytes,
+        }) = self.own_stats(sh).map(|i| i.extra)
+        else {
+            return;
+        };
+        if misses == 0 {
+            return;
+        }
+        let kb = peak_bytes.div_ceil(1024);
+        if self.out.format == Format::Text {
+            self.out.indent_text();
+            self.out.buf.push_str(&format!(
+                "Hits: {hits}  Misses: {misses}  Evictions: {evictions}  Overflows: {overflows}  Memory Usage: {kb}kB\n"
+            ));
+        } else {
+            self.out.integer("Cache Hits", None, hits as i64);
+            self.out.integer("Cache Misses", None, misses as i64);
+            self.out.integer("Cache Evictions", None, evictions as i64);
+            self.out.integer("Cache Overflows", None, overflows as i64);
+            self.out.integer("Peak Memory Usage", Some("kB"), kb as i64);
+        }
+    }
+
     /// `show_hash_info`.
     fn show_hash_info(&mut self, sh: &Shown<'a>) {
         let Some(Extra::Hash {
@@ -2069,6 +2140,7 @@ impl<'a> Ex<'a> {
             }
             Plan::Hash { .. } => self.show_hash_info(sh),
             Plan::Material { .. } | Plan::RecursiveUnion { .. } => self.show_storage(sh),
+            Plan::Memoize { .. } => self.show_memoize_info(p, sh, lvl),
             Plan::Sort { keys, .. } => {
                 let k = self.keys(p, lvl, keys.iter().map(|k| (k.col, Some(k))));
                 self.out.list("Sort Key", &k);
@@ -2901,6 +2973,15 @@ impl<'a> Estimator<'a> {
                 e
             }
             Plan::Material { child, .. } => cp.material(self.est(child, lvl)),
+            // create_memoize_path
+            Plan::Memoize { child, .. } => {
+                let e = self.est(child, lvl);
+                Est {
+                    startup: e.startup + cp.cpu_tuple_cost,
+                    total: e.total + cp.cpu_tuple_cost,
+                    ..e
+                }
+            }
             // create_lockrows_path
             Plan::LockRows { child, .. } => {
                 let e = self.est(child, lvl);
@@ -3415,6 +3496,7 @@ impl<'a> Estimator<'a> {
                     match shown(p, lvl).p {
                         Plan::Hash { child }
                         | Plan::Material { child, .. }
+                        | Plan::Memoize { child, .. }
                         | Plan::Sort { child, .. } => p = child,
                         Plan::Agg { child, .. } | Plan::Unique { child, .. } => {
                             break self.est(child, lvl).rows;
@@ -3715,6 +3797,23 @@ impl<'a> Estimator<'a> {
             rows: ng,
             width: input.width,
         }
+    }
+
+    /// `estimate_num_groups` of `exprs` over `input_rows`, and whether a
+    /// default guess went into it (`SELFLAG_USED_DEFAULT`).
+    pub(crate) fn num_groups(&self, exprs: &[&Expr], input_rows: f64, lvl: usize) -> (f64, bool) {
+        let rels = self.rels.borrow();
+        let info = |v: &Var| {
+            rels.get(&(lvl, v.varno)).map(|r| {
+                let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
+                let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique);
+                (v.varno, r.0, r.1, st)
+            })
+        };
+        let default = (exprs.iter())
+            .flat_map(|e| e.vars())
+            .any(|v| cost::numdistinct_ex(v, info(v).map(|i| i.3)).1);
+        (cost::num_groups(exprs, input_rows, &info), default)
     }
 
     /// `estimate_num_groups` over output columns `cols` of `child`.

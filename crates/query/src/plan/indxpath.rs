@@ -59,6 +59,7 @@ pub struct Enable {
     pub hashagg: bool,
     pub presorted_aggregate: bool,
     pub material: bool,
+    pub memoize: bool,
     pub partition_pruning: bool,
     pub constraint_exclusion: ConstraintExclusion,
 }
@@ -87,6 +88,7 @@ impl Default for Enable {
             hashagg: true,
             presorted_aggregate: true,
             material: true,
+            memoize: true,
             partition_pruning: true,
             constraint_exclusion: ConstraintExclusion::Partition,
         }
@@ -118,6 +120,7 @@ impl<'a> Env<'a> {
                 hashagg: g.bool("enable_hashagg"),
                 presorted_aggregate: g.bool("enable_presorted_aggregate"),
                 material: g.bool("enable_material"),
+                memoize: g.bool("enable_memoize"),
                 partition_pruning: g.bool("enable_partition_pruning"),
                 constraint_exclusion: match g.get("constraint_exclusion").as_deref() {
                     Some("on") => ConstraintExclusion::On,

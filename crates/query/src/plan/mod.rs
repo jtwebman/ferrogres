@@ -1798,23 +1798,10 @@ pub(crate) fn securely_promotable(
     security_level(sec, user, e) == 0 || !clauses::contain_leaked_vars(cat, e)
 }
 
-/// `set_subquery_pathlist`'s qual pushdown for a security barrier
-/// subquery `sub` (range table entry `rti`): the quals of `qual` that are
-/// safe to run inside it (`qual_is_pushdown_safe` with `unsafeLeaky`: no
-/// leaky function sees its columns) become its WHERE quals; the others
-/// stay on the Subquery Scan.
-///
-/// ponytail: only barrier subqueries without grouping, set operations,
-/// LIMIT, DISTINCT or window functions; other subqueries keep every qual
-/// above (P1-67).
-fn push_into_barrier(
-    cat: &CatalogSnapshot,
-    rti: usize,
-    sub: &Query,
-    qual: Vec<Expr>,
-) -> (Query, Vec<Expr>) {
-    let mut sub = sub.clone();
-    if sub.set_operations.is_some()
+/// `subquery_is_pushdown_safe`, conservatively: no grouping, set
+/// operations, LIMIT, DISTINCT or window functions.
+pub(super) fn subquery_pushdown_safe(sub: &Query) -> bool {
+    !(sub.set_operations.is_some()
         || sub.has_aggs
         || !sub.group_clause.is_empty()
         || !sub.grouping_sets.is_empty()
@@ -1822,36 +1809,72 @@ fn push_into_barrier(
         || sub.limit_count.is_some()
         || sub.limit_offset.is_some()
         || !sub.distinct_clause.is_empty()
-        || sub.has_window_funcs
-    {
-        return (sub, qual);
-    }
-    let col = |a: i16| {
+        || sub.has_window_funcs)
+}
+
+/// `qual_is_pushdown_safe` of `c` for subquery `sub` (range table entry
+/// `rti`, `barrier`: a security barrier, so `unsafeLeaky`): Vars of other
+/// relations (LATERAL references the subquery reads anyway) become outer
+/// references inside it.
+pub(super) fn qual_pushdown_safe(
+    cat: &CatalogSnapshot,
+    rti: usize,
+    sub: &Query,
+    c: &Expr,
+    barrier: bool,
+) -> bool {
+    let col_ok = |a: i16| {
         (a > 0)
             .then(|| sub.target_list.get(a as usize - 1))
             .flatten()
-            .filter(|t| {
+            .is_some_and(|t| {
                 !t.resjunk && !has_srf(&t.expr) && !cost::func_volatility(cat, &t.expr, b'v')
             })
     };
+    !has_subplan(c)
+        && !has_sublink(c)
+        && !(barrier && clauses::contain_leaked_vars(cat, c))
+        && c.vars().iter().all(|v| {
+            v.varlevelsup == 0
+                && (v.varno != rti || col_ok(v.varattno))
+                && (v.varattno > 0 || v.varno != rti)
+        })
+}
+
+/// `set_subquery_pathlist`'s qual pushdown: the quals of `qual` safe to
+/// run inside subquery `sub` (range table entry `rti`) become its WHERE
+/// quals; the others stay on the Subquery Scan.
+///
+/// ponytail: only subqueries without grouping, set operations, LIMIT,
+/// DISTINCT or window functions (stock also pushes into some of those).
+fn push_into_subquery(
+    cat: &CatalogSnapshot,
+    rti: usize,
+    sub: &Query,
+    qual: Vec<Expr>,
+    barrier: bool,
+) -> (Query, Vec<Expr>) {
+    let mut sub = sub.clone();
+    if !subquery_pushdown_safe(&sub) {
+        return (sub, qual);
+    }
     let mut above = Vec::new();
     for c in qual {
-        let vars = c.vars();
-        let safe = !has_subplan(&c)
-            && !matches!(&c, Expr::SubLink(_))
-            && !has_sublink(&c)
-            && !clauses::contain_leaked_vars(cat, &c)
-            && vars
-                .iter()
-                .all(|v| v.varno == rti && v.varlevelsup == 0 && col(v.varattno).is_some());
-        if !safe {
+        if !qual_pushdown_safe(cat, rti, &sub, &c, barrier) {
             above.push(c);
             continue;
         }
         let mut c = c;
         crate::nodes::read::map_vars(&mut c, 0, &mut |v, d| {
-            (d == 0 && v.varno == rti && v.varlevelsup == 0)
-                .then(|| sub.target_list[v.varattno as usize - 1].expr.clone())
+            if d != 0 || v.varlevelsup != 0 {
+                return None;
+            }
+            if v.varno == rti {
+                return Some(sub.target_list[v.varattno as usize - 1].expr.clone());
+            }
+            let mut o = v.clone();
+            o.varlevelsup = 1;
+            Some(Expr::Var(o))
         });
         sub.jointree.quals = Some(match sub.jointree.quals.take() {
             None => c,
@@ -2728,7 +2751,15 @@ impl Planner<'_, '_> {
                     child: Box::new(plan),
                 };
             }
-            if q.limit_offset.is_some() || q.limit_count.is_some() {
+            // limit_needed: no node for OFFSET 0 or LIMIT ALL / NULL
+            let needed = |e: &Option<Expr>, offset: bool| match e {
+                None => false,
+                Some(Expr::Const(c)) => {
+                    c.value.as_ref().is_some_and(|d| !offset || d.as_i64() != 0)
+                }
+                Some(_) => true,
+            };
+            if needed(&q.limit_offset, true) || needed(&q.limit_count, false) {
                 plan = Plan::Limit {
                     offset: q.limit_offset.clone(),
                     count: q.limit_count.clone(),
@@ -3332,11 +3363,13 @@ impl Planner<'_, '_> {
                 RteKind::Subquery(sub) => {
                     self.g
                         .choose_plan_name(&self.q.rte(rti).eref.aliasname, false);
-                    let (sub, qual) = if self.q.rte(rti).security_barrier {
-                        push_into_barrier(self.cat, rti, sub, qual)
-                    } else {
-                        ((**sub).clone(), qual)
-                    };
+                    let (sub, qual) = push_into_subquery(
+                        self.cat,
+                        rti,
+                        sub,
+                        qual,
+                        self.q.rte(rti).security_barrier,
+                    );
                     let (child, pp, level) = plan_child(self.g, &sub)?;
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,

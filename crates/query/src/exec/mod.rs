@@ -13,6 +13,7 @@ mod indexscan;
 pub mod instr;
 pub mod jsonfuncs;
 pub mod lofuncs;
+mod memoize;
 mod mergejoin;
 pub mod modify;
 pub mod pubfuncs;
@@ -591,6 +592,9 @@ pub struct NestLoop {
     inner_plan: Option<Plan>,
     inner_key: usize,
     params: Vec<(usize, ExprState)>,
+    /// A Memoize inner side: its cache keys (on the outer row) and cache.
+    /// (`floats`: logical mode's float keys, see [`memoize::normalize`].)
+    memo: Option<(Vec<ExprState>, Vec<u8>, memoize::Cache)>,
     /// The inner side, read once.
     inner: Vec<Row>,
     /// The inner side before it is read.
@@ -730,6 +734,26 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     .iter()
                     .map(|(id, e)| Ok((*id, compile(cat, e, &ol)?)))
                     .collect::<Result<_>>()?,
+                memo: match &**inner {
+                    Plan::Memoize {
+                        keys,
+                        binary,
+                        mem_limit,
+                        ..
+                    } if !params.is_empty() => Some((
+                        quals(keys, &ol)?,
+                        (keys.iter())
+                            .map(|k| match k.typ() {
+                                _ if *binary => 0,
+                                types::typoid::FLOAT4 => 4,
+                                types::typoid::FLOAT8 => 8,
+                                _ => 0,
+                            })
+                            .collect(),
+                        memoize::Cache::new(*mem_limit),
+                    )),
+                    _ => None,
+                },
                 inner_matched: Vec::new(),
                 inner: Vec::new(),
                 lazy,
@@ -747,7 +771,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::MergeJoin { .. } => Node::MergeJoin(Box::new(mergejoin::MergeJoin::new(cx, plan)?)),
         // A nested loop keeps its inner rows anyway, a merge join those
         // back to its mark.
-        Plan::Hash { child } | Plan::Material { child, .. } => init(cx, child)?,
+        Plan::Hash { child } | Plan::Material { child, .. } | Plan::Memoize { child, .. } => {
+            init(cx, child)?
+        }
         Plan::Sort { keys, exprs, child } => Node::Sort {
             child: Box::new(init(cx, child)?),
             sort: sort::Tuplesort::new(&sort_fns(cat, keys)?),
@@ -1677,13 +1703,49 @@ impl<'a> NestLoop {
                                 let v = e.eval(&r, cx, None)?;
                                 cx.params.borrow_mut()[*id] = v;
                             }
-                            if let Some(i) = &cx.instr {
-                                i.alias_root(p, self.inner_key);
-                            }
-                            let mut n = init(cx, p)?;
-                            self.inner.clear();
-                            while let Some(ir) = n.next(cx)? {
-                                self.inner.push(ir);
+                            if let (Some((keys, floats, cache)), Plan::Memoize { child, .. }) =
+                                (&mut self.memo, p)
+                            {
+                                // ExecMemoize: the cached rows, else the child's
+                                let mut key = (keys.iter())
+                                    .map(|k| k.eval(&r, cx, None))
+                                    .collect::<Result<Vec<_>>>()?;
+                                memoize::normalize(&mut key, floats);
+                                self.inner = match cache.lookup(&key) {
+                                    Some(rows) => rows,
+                                    None => {
+                                        let mut n = init(cx, child)?;
+                                        let mut rows = Vec::new();
+                                        while let Some(ir) = n.next(cx)? {
+                                            rows.push(ir);
+                                        }
+                                        cache.insert(key, rows.clone());
+                                        rows
+                                    }
+                                };
+                                if let Some(i) = &cx.instr {
+                                    let st = &cache.stats;
+                                    i.with(self.inner_key, |i| {
+                                        i.nloops += 1.0;
+                                        i.ntuples += self.inner.len() as f64;
+                                        i.extra = instr::Extra::Memoize {
+                                            hits: st.hits,
+                                            misses: st.misses,
+                                            evictions: st.evictions,
+                                            overflows: st.overflows,
+                                            peak_bytes: st.mem_peak,
+                                        };
+                                    });
+                                }
+                            } else {
+                                if let Some(i) = &cx.instr {
+                                    i.alias_root(p, self.inner_key);
+                                }
+                                let mut n = init(cx, p)?;
+                                self.inner.clear();
+                                while let Some(ir) = n.next(cx)? {
+                                    self.inner.push(ir);
+                                }
                             }
                             self.inner_matched = vec![false; self.inner.len()];
                         }

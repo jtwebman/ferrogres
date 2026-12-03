@@ -59,7 +59,9 @@ pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
         Plan::NestLoop { outer, inner, .. }
         | Plan::HashJoin { outer, inner, .. }
         | Plan::MergeJoin { outer, inner, .. } => vec![outer, inner],
-        Plan::Hash { child } | Plan::Material { child, .. } => vec![child],
+        Plan::Hash { child } | Plan::Material { child, .. } | Plan::Memoize { child, .. } => {
+            vec![child]
+        }
         Plan::Unique { child, .. }
         | Plan::Sort { child, .. }
         | Plan::Limit { child, .. }

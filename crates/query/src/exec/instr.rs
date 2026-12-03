@@ -28,6 +28,14 @@ pub enum Extra {
         batches: u64,
         kb: u64,
     },
+    /// `MemoizeInstrumentation`.
+    Memoize {
+        hits: u64,
+        misses: u64,
+        evictions: u64,
+        overflows: u64,
+        peak_bytes: u64,
+    },
 }
 
 /// `Instrumentation`.
