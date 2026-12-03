@@ -311,6 +311,26 @@ impl SetCall {
                     return Err(crate::analyze::not_supported(
                         "SQL functions returning rows outside FROM",
                     ));
+                } else if tuple && rettype != catalog::pseudo::RECORD {
+                    // check_sql_fn_retval: the row type's dropped columns
+                    // are NULLs
+                    let desc = super::record::named_desc(io.cat, rettype)?;
+                    if desc.iter().all(|a| a.typid != 0) {
+                        Box::new(rows.into_iter().map(Ok))
+                    } else {
+                        Box::new(rows.into_iter().map(move |r| {
+                            let mut it = r.into_iter();
+                            Ok((desc.iter())
+                                .map(|a| {
+                                    if a.typid == 0 {
+                                        None
+                                    } else {
+                                        it.next().flatten()
+                                    }
+                                })
+                                .collect())
+                        }))
+                    }
                 } else if tuple || !rowtype {
                     Box::new(rows.into_iter().map(Ok))
                 } else if self.scalar {

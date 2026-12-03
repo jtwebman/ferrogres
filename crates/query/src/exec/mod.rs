@@ -519,7 +519,11 @@ impl SetRun {
             match it.next() {
                 Some(r) => {
                     any = true;
-                    row.extend(r?);
+                    // nodeFunctionscan.c: columns the row type gained
+                    // since parsing are ignored
+                    let mut r = r?;
+                    r.resize(w, None);
+                    row.extend(r);
                 }
                 None => row.extend(std::iter::repeat_n(None, w)),
             }

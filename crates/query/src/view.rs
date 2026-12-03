@@ -340,10 +340,28 @@ fn refs_expr<'a>(
                 .len()
                 .checked_sub(1 + v.varlevelsup as usize)
                 .map(|i| stack[i]);
-            if let Some(RteKind::Relation { relid, .. }) =
-                q.and_then(|q| q.rtable.get(v.varno.wrapping_sub(1)).map(|r| &r.kind))
-            {
-                out.push((PG_CLASS, *relid, v.varattno.max(0) as i32));
+            match q.and_then(|q| q.rtable.get(v.varno.wrapping_sub(1)).map(|r| &r.kind)) {
+                Some(RteKind::Relation { relid, .. }) => {
+                    out.push((PG_CLASS, *relid, v.varattno.max(0) as i32));
+                }
+                // process_function_rte_ref: a column of a function's
+                // composite result depends on that column of the type
+                Some(RteKind::Function { functions, .. }) if v.varattno > 0 => {
+                    let mut done = 0;
+                    for f in functions {
+                        let n = v.varattno as usize - done;
+                        if n <= f.colcount {
+                            let t = cat.base_type(f.funcexpr.typ());
+                            let rel = cat.typ(t).map_or(0, |t| t.typrelid);
+                            if f.coldefs.is_empty() && rel != 0 {
+                                out.push((PG_CLASS, rel, n as i32));
+                            }
+                            break;
+                        }
+                        done += f.colcount;
+                    }
+                }
+                _ => {}
             }
         }
         Expr::SubLink(s) => refs_query(cat, &s.subselect, stack, out)?,
