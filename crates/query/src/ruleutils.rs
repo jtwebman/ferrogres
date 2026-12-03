@@ -1045,12 +1045,20 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::Param(p) => {
                 // get_parameter: only external parameters are named.
                 if p.paramkind == ParamKind::Extern {
-                    let named = self.funcargs.as_ref().and_then(|(_, a)| {
+                    let named = self.funcargs.as_ref().and_then(|(f, a)| {
                         a.get(p.paramid.wrapping_sub(1))
                             .and_then(|n| n.as_deref())
+                            .map(|n| (f.clone(), n))
                     });
                     match named {
-                        Some(n) => self.buf.push_str(&quote(n)),
+                        Some((f, n)) => {
+                            // qualified if any query level has range tables
+                            if self.ns.iter().any(|n| !n.names.is_empty()) {
+                                self.buf.push_str(&quote(&f));
+                                self.buf.push('.');
+                            }
+                            self.buf.push_str(&quote(n));
+                        }
                         None => {
                             let _ = write!(self.buf, "${}", p.paramid);
                         }
