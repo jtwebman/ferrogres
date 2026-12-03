@@ -173,7 +173,10 @@ pub(crate) fn analyze_rel(
                 .iter()
                 .map(|r| r.get(i).and_then(|v| v.as_ref()))
                 .collect();
-            let mut s = compute(c, &vals, totalrows)?;
+            // ponytail: a type whose comparison isn't implemented yet (an
+            // array of aclitem) gets the trivial statistics, not an error
+            let mut s =
+                compute(c, &vals, totalrows).unwrap_or_else(|_| compute_trivial_stats(c, &vals));
             // (the cached attoptions miss ALTER COLUMN SET's change)
             let opts = cat.attribute_options(ctx.xact, relid, c.att.attnum, "attoptions")?;
             if let Some(nd) = attopt_n_distinct(&opts)
