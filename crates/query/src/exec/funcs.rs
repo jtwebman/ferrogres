@@ -708,6 +708,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             return super::aclfuncs::native(prosrc)
                 .or_else(|| super::amutils::native(prosrc))
                 .or_else(|| super::walfuncs::native(prosrc))
+                .or_else(|| super::sysviewfuncs::native(prosrc))
                 .or_else(|| super::arrayfuncs::native(prosrc))
                 .or_else(|| super::rangefuncs::native(prosrc))
                 .or_else(|| super::seqfuncs::native(prosrc))

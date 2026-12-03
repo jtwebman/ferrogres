@@ -311,6 +311,19 @@ impl ParseState<'_> {
                     location: Loc(x.location),
                 })))
             }
+            // XMLFOREST: analyzed so execution reports NO_XML_SUPPORT as stock
+            // without libxml does (xmlmap_1.out); no deparse.
+            Node::XmlExpr(x) if x.op == ast::XmlExprOp::Forest => {
+                let args = (x.named_args.iter())
+                    .filter_map(|t| t.val.as_ref())
+                    .map(|v| self.transform_expr(v))
+                    .collect::<Result<_>>()?;
+                Ok(Expr::XmlExpr(Box::new(crate::nodes::XmlExpr {
+                    op: x.op,
+                    args,
+                    location: Loc(x.location),
+                })))
+            }
             Node::SetToDefault(d) => Err(self.pos(
                 error!(
                     sqlstate::SYNTAX_ERROR,

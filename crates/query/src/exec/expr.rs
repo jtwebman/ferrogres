@@ -54,6 +54,9 @@ pub enum ExprState {
     NullIf(types::Support, Box<[ExprState; 2]>),
     ScalarArrayOp {
         f: types::Support,
+        /// Set instead of `f` for a function that reads DateStyle/TimeZone
+        /// (`timestamp = ANY(timestamptz[])`).
+        fcx: Option<BuiltinCx>,
         strict: bool,
         use_or: bool,
         scalar: Box<ExprState>,
@@ -1135,10 +1138,21 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             }
         }
         Expr::ScalarArrayOp(o) => {
-            let (func, strict) = function_support(cat, o.opfuncid)?;
+            let (func, strict, fcx) = match implementation(cat, o.opfuncid) {
+                Ok((Impl::Cx(f), strict)) => (
+                    types::Support::from(types::builtin("int4eq").unwrap()),
+                    strict,
+                    Some(f),
+                ),
+                _ => {
+                    let (f, s) = function_support(cat, o.opfuncid)?;
+                    (f, s, None)
+                }
+            };
             let et = cat.element_type(cat.base_type(o.args[1].typ()));
             ExprState::ScalarArrayOp {
                 f: func,
+                fcx,
                 strict,
                 use_or: o.use_or,
                 scalar: Box::new(c(&o.args[0])?),
@@ -1626,6 +1640,7 @@ impl ExprState {
             }
             ExprState::ScalarArrayOp {
                 f,
+                fcx,
                 strict,
                 use_or,
                 scalar,
@@ -1650,7 +1665,11 @@ impl ExprState {
                         have_null = true;
                         continue;
                     };
-                    let r = f.call(&[sv.clone(), x])?.as_bool();
+                    let r = match fcx {
+                        Some(g) => g(&[sv.clone(), x], io.dt)?,
+                        None => f.call(&[sv.clone(), x])?,
+                    }
+                    .as_bool();
                     if r == *use_or {
                         return Ok(Some(Datum::from_bool(r)));
                     }

@@ -768,11 +768,11 @@ impl Expr {
             Expr::Func(f) => f.funcresulttype,
             Expr::NamedArg(n) => n.arg.typ(),
             Expr::Op(o) => o.opresulttype,
-            Expr::ScalarArrayOp(_)
-            | Expr::Bool(_)
-            | Expr::NullTest(_)
-            | Expr::BooleanTest(_)
-            | Expr::XmlExpr(_) => types::typoid::BOOL,
+            Expr::ScalarArrayOp(_) | Expr::Bool(_) | Expr::NullTest(_) | Expr::BooleanTest(_) => {
+                types::typoid::BOOL
+            }
+            Expr::XmlExpr(x) if x.op == parser::ast::XmlExprOp::Forest => 142,
+            Expr::XmlExpr(_) => types::typoid::BOOL,
             Expr::Relabel(r) => r.resulttype,
             Expr::Collate(c) => c.arg.typ(),
             Expr::Returning(r) => r.retexpr.typ(),
