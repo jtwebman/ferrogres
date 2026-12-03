@@ -243,6 +243,7 @@ const XLOG_HEAP_INSERT: u8 = 0x00;
 const XLOG_HEAP_DELETE: u8 = 0x10;
 const XLOG_HEAP_UPDATE: u8 = 0x20;
 const XLOG_HEAP_LOCK: u8 = 0x60;
+const XLOG_HEAP_INPLACE: u8 = 0x70;
 const XLOG_HEAP_INIT_PAGE: u8 = 0x80;
 
 /// `compute_infobits`.
@@ -1013,6 +1014,50 @@ fn log_update(
         r.block(3, rel, Fork::Vm, o, 0);
     }
     c.buffers.log(pool, &r).map(drop)
+}
+
+/// `heap_inplace_update_and_unlock` (heapam.c): overwrite the data of the
+/// tuple at `tid` with `values` (no new version, not undone by an abort),
+/// as VACUUM and index builds write pg_class counts. `Ok(false)` if the
+/// new data's length differs (the caller updates instead).
+pub fn inplace_update(
+    x: &Transaction,
+    rel: RelFileLocator,
+    tid: Tid,
+    desc: &[Attr],
+    values: &[Option<Datum>],
+) -> Result<bool> {
+    let new = heap::form_tuple(desc, values)?;
+    let hoff = new[22] as usize;
+    let c = x.cluster();
+    let mut pool = c.buffers.lock();
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    let old = tuple_on(&p[..], tid)?;
+    if old.hoff as usize != hoff || old.data.len() != new.len() {
+        return Ok(false);
+    }
+    let at = page::item_id(&p[..], tid.1).off as usize;
+    p[at + hoff..at + new.len()].copy_from_slice(&new[hoff..]);
+    // xl_heap_inplace: offnum, dbId, tsId, relcacheInitFileInval, nmsgs.
+    // ponytail: no invalidation messages (only a hot standby's backends
+    // would read them).
+    let mut r = Record::new(
+        xlog::RM_HEAP_ID,
+        XLOG_HEAP_INPLACE,
+        x.xid_if_any().unwrap_or(0),
+    );
+    (r.main)
+        .u16(tid.1)
+        .u16(0)
+        .u32(rel.db)
+        .u32(rel.spc)
+        .u8(0)
+        .u8(0)
+        .u16(0)
+        .u32(0);
+    let d = r.block(0, rel, Fork::Main, tid.0, xlog::REGBUF_STANDARD);
+    d.extend_from_slice(&new[hoff..]);
+    c.buffers.log(&mut pool, &r).map(|_| true)
 }
 
 /// [`delete`] for a table that may have TOASTed columns (`heap_delete`'s

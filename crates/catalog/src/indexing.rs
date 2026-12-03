@@ -54,7 +54,7 @@ impl CatalogSnapshot {
         tid: Tid,
     ) -> Result<()> {
         for ind in self.indexes_of(relid) {
-            if !ind.indisready {
+            if !ind.indisready || self.rows.pending_reindex.contains(&ind.indexrelid) {
                 continue;
             }
             let bt = self.btree(x.cluster(), ind.indexrelid)?;

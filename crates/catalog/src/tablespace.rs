@@ -9,7 +9,6 @@
 //!
 
 use crate::ddl::{Writer, ch, int4, name, oid};
-use crate::tablecmds::swap_in;
 use crate::{CatalogSnapshot, PgTablespace};
 use errors::{Result, error, sqlstate};
 use storage::{Oid, Transaction};
@@ -246,6 +245,8 @@ impl CatalogSnapshot {
     /// `relallfrozen`, written only if one changed. Returns the new
     /// snapshot, or `None` if nothing changed. The caller increments the
     /// command counter before the next call for the same relation.
+    /// `inplace`: VACUUM/ANALYZE's in-place update, else a new row version
+    /// (CLUSTER's `copy_table_data`).
     pub fn set_rel_stats(
         &self,
         x: &Transaction,
@@ -253,6 +254,7 @@ impl CatalogSnapshot {
         pages: i32,
         tuples: f32,
         visible: Option<(i32, i32)>,
+        inplace: bool,
     ) -> Result<Option<CatalogSnapshot>> {
         let r = self.rel_row(relid)?;
         let (av, af) = visible.unwrap_or((r.relallvisible, r.relallfrozen));
@@ -260,17 +262,17 @@ impl CatalogSnapshot {
             return Ok(None);
         }
         let mut rows = self.rows.clone();
-        let new = self.update::<crate::PgClass>(
-            x,
-            |r| r.oid == relid,
-            |_, e| {
-                e.set("relpages", int4(pages));
-                e.set("reltuples", Some(Datum::from_f32(tuples)));
-                e.set("relallvisible", int4(av));
-                e.set("relallfrozen", int4(af));
-            },
-        )?;
-        swap_in(&mut rows.class, new, |r| r.oid);
+        let edit = |_: &crate::PgClass, e: &mut crate::tablecmds::Ed| {
+            e.set("relpages", int4(pages));
+            e.set("reltuples", Some(Datum::from_f32(tuples)));
+            e.set("relallvisible", int4(av));
+            e.set("relallfrozen", int4(af));
+        };
+        if inplace {
+            self.update_class_inplace(x, &mut rows, relid, edit)?;
+        } else {
+            self.update_class(x, &mut rows, relid, edit)?;
+        }
         Ok(Some(CatalogSnapshot::new(self.db, rows)))
     }
 }

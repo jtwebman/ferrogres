@@ -397,7 +397,7 @@ pub(crate) fn exec_vacuum(
                      visible: Option<(i32, i32)>|
      -> Result<()> {
         let base = cur.as_ref().unwrap_or(cat);
-        if let Some(n) = base.set_rel_stats(ctx.xact, relid, pages, tuples, visible)? {
+        if let Some(n) = base.set_rel_stats(ctx.xact, relid, pages, tuples, visible, true)? {
             *cur = Some(n);
             ctx.xact.command_counter_increment()?;
         }

@@ -194,6 +194,10 @@ pub struct Rows {
     pub relmap_xid: storage::TransactionId,
     /// The blessed anonymous row types (`Cluster::record_types`).
     pub record_types: std::sync::Arc<storage::heap::RecordTypes>,
+    /// Indexes of a relation just rewritten (VACUUM FULL, CLUSTER) that
+    /// aren't rebuilt yet: catalog writes skip them (index.c
+    /// `SetReindexPending`, `ReindexIsProcessingIndex`).
+    pub pending_reindex: Vec<Oid>,
 }
 
 type Ix<K> = HashMap<K, usize>;
@@ -383,6 +387,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         identity_seqs: _,
         relmap_xid: _,
         record_types: _,
+        pending_reindex: _,
     } = rows;
     macro_rules! changed {
         ($f:ident) => {
