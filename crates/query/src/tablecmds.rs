@@ -381,6 +381,7 @@ fn requires_rewrite(
 // --- ALTER TABLE ---
 
 mod altertable;
+mod rebuild;
 
 /// One phase-2 work item (`AlterTableCmd` after phase 1).
 enum Work<'a> {
@@ -408,6 +409,8 @@ enum Work<'a> {
     },
     /// ALTER TYPE creates a statistics object again.
     ReAddStatistics(crate::statscmds::Rebuild),
+    /// ALTER TYPE makes an index or constraint again.
+    ReAdd(rebuild::ReAdd),
     /// ALTER TYPE re-adds a column's NOT NULL constraint by name.
     ReAddNotNull {
         attnum: i16,
@@ -517,11 +520,6 @@ struct Altered<'a> {
     verify: Vec<(Oid, String, Expr)>,
     /// New FOREIGN KEY constraints the rows must satisfy.
     verify_fks: Vec<Oid>,
-    /// SET LOGGED / UNLOGGED: the rewrite also rebuilds the indexes.
-    chg_persistence: bool,
-    /// A stored generated column's new values: the rewrite keeps every
-    /// column's type, so the indexes are just rebuilt.
-    gen_rewrite: bool,
     /// The stored generated columns among `newvals`: their expressions read
     /// the new row, so other changed columns are substituted in.
     gen_attnums: Vec<i16>,
@@ -529,6 +527,8 @@ struct Altered<'a> {
     new_tablespace: Option<Oid>,
     /// Statistics objects ALTER COLUMN TYPE drops and creates again.
     stats_rebuild: Vec<crate::statscmds::Rebuild>,
+    /// Indexes and constraints it drops and creates again.
+    rebuild: rebuild::Remembered,
 }
 
 /// `alter_table_type_to_string`.
@@ -715,6 +715,7 @@ fn alter_table_rec(
     const DROP: usize = 0;
     const ALTER_TYPE: usize = 1;
     const ADD_COL: usize = 2;
+    const OLD_INDEX: usize = 4;
     const OLD_CONSTR: usize = 5;
     const COL_ATTRS: usize = 7;
     const ADD_INDEX: usize = 8;
@@ -739,6 +740,7 @@ fn alter_table_rec(
                     T::AddColumn
                         | T::ColumnDefault
                         | T::SetNotNull
+                        | T::AlterColumnType
                         | T::SetExpression
                         | T::DropExpression
                         | T::DropColumn
@@ -1296,11 +1298,10 @@ fn alter_table_rec(
         recursing,
         verify: Vec::new(),
         verify_fks: Vec::new(),
-        chg_persistence: false,
-        gen_rewrite: false,
         gen_attnums: Vec::new(),
         new_tablespace,
         stats_rebuild: Vec::new(),
+        rebuild: Default::default(),
     };
     // Phase 2 (ATRewriteCatalogs).
     for pass in 0..passes.len() {
@@ -1311,12 +1312,17 @@ fn alter_table_rec(
             ctx.xact.command_counter_increment()?;
         }
         if pass == ALTER_TYPE {
-            // ATPostAlterTypeCleanup: NOT NULL constraints of changed
-            // columns are dropped now and made again by name.
+            // ATPostAlterTypeCleanup: the indexes and constraints using
+            // changed columns are dropped and made again.
+            let (ixs, cons) = rebuild::cleanup(cx, ctx, &mut tab)?;
+            passes[OLD_INDEX].extend(ixs.into_iter().map(Work::ReAdd));
+            passes[OLD_CONSTR].extend(cons.into_iter().map(Work::ReAdd));
+            // NOT NULL constraints of changed columns are dropped now and
+            // made again by name, ahead of the others.
             for (attnum, name) in readd {
                 tab.cur = tab.cur.drop_not_null(ctx.xact, relid, attnum, true)?;
                 ctx.xact.command_counter_increment()?;
-                passes[OLD_CONSTR].push(Work::ReAddNotNull { attnum, name });
+                passes[OLD_CONSTR].insert(0, Work::ReAddNotNull { attnum, name });
             }
             // the statistics objects are dropped now and made again
             if !tab.stats_rebuild.is_empty() {
@@ -1664,7 +1670,6 @@ fn exec_cmd<'a>(
                 if is_volatile(&tab.cur, e) {
                     tab.rewrite = true;
                     tab.rewrite_reason |= 2;
-                    tab.gen_rewrite = true;
                 } else {
                     let r = run_plan(
                         &tab.cur,
@@ -1742,7 +1747,6 @@ fn exec_cmd<'a>(
                 if col.generated == b's' {
                     tab.rewrite = true;
                     tab.rewrite_reason |= 2;
-                    tab.gen_rewrite = true;
                     tab.gen_attnums.push(attnum);
                     tab.newvals.push((attnum, c.expr));
                 }
@@ -1911,6 +1915,7 @@ fn exec_cmd<'a>(
                 }
             }
         }
+        Work::ReAdd(r) => rebuild::exec(cx, ctx, tab, r, notices)?,
         Work::ReAddNotNull { attnum, name } => {
             tab.cur = tab.cur.add_not_null(x, relid, attnum, &name)?;
         }
@@ -2052,7 +2057,6 @@ fn exec_cmd<'a>(
             if a.attgenerated == b's' {
                 tab.rewrite = true;
                 tab.rewrite_reason |= 2;
-                tab.gen_rewrite = true;
                 tab.gen_attnums.push(a.attnum);
                 tab.newvals.push((a.attnum, c.expr));
             } else if a.attnotnull {
@@ -2385,16 +2389,8 @@ fn exec_cmd<'a>(
                 }
                 None => None,
             };
-            // Stock rebuilds CHECK, PRIMARY KEY and UNIQUE constraints on the
-            // column (ATPostAlterTypeCleanup); we don't yet.
-            if tab.cur.constraints_of(relid).any(|k| {
-                k.contype != b'n' && k.conkey.as_ref().is_some_and(|ks| ks.contains(&attnum))
-            }) {
-                return Err(not_supported(
-                    "ALTER COLUMN TYPE of a column used by a constraint",
-                ));
-            }
             // RememberAllDependentForRebuilding
+            rebuild::remember(cx, ctx, tab, attnum, col)?;
             crate::statscmds::remember_for_rebuild(
                 ctx,
                 &tab.cur,
@@ -2569,11 +2565,8 @@ fn exec_cmd<'a>(
             tab.verify.extend(verify);
         }
         Work::AddIndex(stmt) => {
-            if tab.rewrite || !tab.newvals.is_empty() {
-                return Err(not_supported(
-                    "adding an index in the same command as a table rewrite",
-                ));
-            }
+            // ATExecAddIndex: skip_build when the table is rewritten (phase 3
+            // builds every index).
             let pcx = Cx {
                 cat: &tab.cur,
                 sp: cx.sp,
@@ -2583,11 +2576,22 @@ fn exec_cmd<'a>(
                 opened: Default::default(),
                 dt: cx.dt,
             };
-            if let Some(next) = crate::indexcmds::define_index(&pcx, &stmt, ctx, notices, true)? {
+            let build = !tab.rewrite;
+            if let Some(next) =
+                crate::indexcmds::define_index_with(&pcx, &stmt, ctx, notices, true, None, build)?
+            {
                 tab.cur = next;
             }
         }
         Work::UsingIndex(c, ix) => {
+            // ALTER TYPE in the same command may have made the index again
+            let nsp = tab.cur.rel(relid).map_or(0, |r| r.relnamespace);
+            let ix = match &c.indexname {
+                Some(n) if tab.cur.index(ix).is_none() => {
+                    tab.cur.rel_by_name(n, nsp).map_or(ix, |r| r.oid)
+                }
+                _ => ix,
+            };
             tab.cur = crate::constraints::constraint_using_index(ctx, &tab.cur, relid, ix, &c)?;
         }
         Work::DropConstraint {
@@ -2731,12 +2735,6 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                 "cannot rewrite temporary tables of other sessions"
             ));
         }
-        if !tab.chg_persistence
-            && !tab.gen_rewrite
-            && tab.old.rel(relid).is_some_and(|r| r.relhasindex)
-        {
-            return Err(not_supported("rewriting a table with indexes"));
-        }
         // The new row: kept columns read from the old row, changed and
         // added ones computed.
         let natts = tab.cur.columns(relid).len();
@@ -2782,16 +2780,15 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             heapam::insert(x, st.new, &desc, &vals)?;
         }
         note_new_files(ctx, relid)?;
-        if tab.chg_persistence || tab.gen_rewrite {
-            // finish_heap_swap's reindex_relation
+        // finish_heap_swap's reindex_relation: every index, the ones made
+        // by this command included (they were left unbuilt).
+        x.command_counter_increment()?;
+        let mut ixs: Vec<Oid> = (tab.cur.indexes_of(relid)).map(|i| i.indexrelid).collect();
+        ixs.sort_unstable();
+        for ix in ixs {
+            let next = tab.cur.reindex_new_file(x, ix)?;
             x.command_counter_increment()?;
-            let mut ixs: Vec<Oid> = (tab.cur.indexes_of(relid)).map(|i| i.indexrelid).collect();
-            ixs.sort_unstable();
-            for ix in ixs {
-                let next = tab.cur.reindex_new_file(x, ix)?;
-                x.command_counter_increment()?;
-                tab.cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
-            }
+            tab.cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
         }
     } else if tab.verify_not_null {
         let cols: Vec<_> = (tab.cur.columns(relid).iter())

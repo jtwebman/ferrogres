@@ -860,6 +860,15 @@ impl Transaction {
             .push((Pending::Rel(rel), true, self.nest_level()));
     }
 
+    /// `RelationPreserveStorage`: keep a file a drop of this transaction
+    /// would remove at commit (ALTER TYPE gives a dropped index's file to
+    /// its re-made index).
+    pub fn preserve_storage(&self, rel: RelFileLocator) {
+        self.pending_deletes
+            .borrow_mut()
+            .retain(|(p, at_commit, _)| !(*at_commit && matches!(p, Pending::Rel(r) if *r == rel)));
+    }
+
     /// `RelationMapUpdateMap`: mapped relation `relid` of `db` (`None`:
     /// shared) gets file `node`, for us right away
     /// ([`Cluster::pending_relmap`]), for everyone when we commit.

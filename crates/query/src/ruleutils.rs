@@ -1363,7 +1363,18 @@ pub(crate) fn get_indexdef(
     attrs_only: bool,
     pretty: Pretty,
 ) -> Result<Option<String>> {
-    get_indexdef_worker(io, indexrelid, colno, attrs_only, pretty, None)
+    get_indexdef_worker(io, indexrelid, colno, attrs_only, pretty, None, false)
+}
+
+/// `pg_get_indexdef_string`: the CREATE INDEX command ALTER TYPE runs
+/// again (a partitioned index without ONLY: it recurses).
+pub(crate) fn get_indexdef_string(io: &IoCx, indexrelid: Oid) -> Result<Option<String>> {
+    let p = Pretty {
+        paren: false,
+        indent: false,
+        schema: false,
+    };
+    get_indexdef_worker(io, indexrelid, 0, false, p, None, true)
 }
 
 /// `generate_operator_name` for an operator on `typ` both sides.
@@ -1391,6 +1402,7 @@ fn get_indexdef_worker(
     attrs_only: bool,
     pretty: Pretty,
     exclude: Option<&[Oid]>,
+    inherits: bool,
 ) -> Result<Option<String>> {
     let cat = io.cat;
     let (Some(idx), Some(idxrel)) = (cat.index(indexrelid), cat.rel(indexrelid)) else {
@@ -1425,7 +1437,11 @@ fn get_indexdef_worker(
             "CREATE {}INDEX {} ON {}{} USING {} (",
             if idx.indisunique { "UNIQUE " } else { "" },
             quote(&idxrel.relname),
-            if idxrel.relkind == b'I' { "ONLY " } else { "" },
+            if idxrel.relkind == b'I' && !inherits {
+                "ONLY "
+            } else {
+                ""
+            },
             table,
             quote(&am.amname)
         );
@@ -1817,7 +1833,7 @@ pub(crate) fn get_constraintdef(
         }
         b'x' => {
             let ops = con.conexclop.clone().unwrap_or_default();
-            match get_indexdef_worker(io, con.conindid, 0, false, pretty, Some(&ops))? {
+            match get_indexdef_worker(io, con.conindid, 0, false, pretty, Some(&ops), false)? {
                 Some(s) => buf.push_str(&s),
                 None => return Ok(None),
             }

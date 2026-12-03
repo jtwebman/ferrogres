@@ -1326,6 +1326,25 @@ impl CatalogSnapshot {
         Ok(NewStorage { old, new })
     }
 
+    /// `index_create` with `oldNumber` (ALTER TYPE's `TryReuseIndex`):
+    /// the re-made, unbuilt `index` takes over the dropped index's file
+    /// `old`, which then stays; the file made for `index` goes at commit.
+    pub fn adopt_index_file(
+        &self,
+        x: &Transaction,
+        index: Oid,
+        old: RelFileLocator,
+    ) -> Result<CatalogSnapshot> {
+        let new = self.locator(x.cluster(), index)?;
+        let mut rows = self.rows.clone();
+        self.update_class(x, &mut rows, index, |_, e| {
+            e.set("relfilenode", oid(old.rel))
+        })?;
+        x.drop_storage(new);
+        x.preserve_storage(old);
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
     /// `RelationMapUpdateMap`: mapped relation `rel` gets file `node`,
     /// seen by snapshots built from `rows` until we commit and by everyone
     /// after.

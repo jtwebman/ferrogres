@@ -30,6 +30,13 @@ impl CatalogSnapshot {
             .find(|t| t.spcname == spc))
     }
 
+    /// `get_tablespace_name`.
+    pub fn tablespace_name(&self, x: &Transaction, spc: Oid) -> Result<Option<String>> {
+        Ok((self.scan_rows::<PgTablespace>(x)?.into_iter())
+            .find(|t| t.1.oid == spc)
+            .map(|t| t.1.spcname))
+    }
+
     /// CREATE TABLESPACE after the caller's checks: the `pg_tablespace`
     /// row, the owner dependency and the directories. `options` makes the
     /// validated `name=value` items, once the OID is taken (as stock).
