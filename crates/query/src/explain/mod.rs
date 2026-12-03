@@ -2506,7 +2506,12 @@ impl<'a> Estimator<'a> {
             }
             _ => c.per_tuple += run,
         }
-        c.per_tuple += e.startup;
+        // an uncorrelated subplan that materializes pays its startup once
+        if sp.par_params.is_empty() && crate::plan::materializes_output(&sp.plan) {
+            c.startup += e.startup;
+        } else {
+            c.per_tuple += e.startup;
+        }
         c
     }
 

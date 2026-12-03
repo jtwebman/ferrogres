@@ -136,3 +136,11 @@ explain select sj1.a from sj1 join sj3 on sj1.a = sj3.c where sj1.b like 'x%' an
 explain select * from sj1 join sj3 on sj1.a = sj3.c where sj1.b like 'x%';
 explain select * from sj1, sj2 where sj2.a = sj1.a and sj2.c > 3;
 explain (costs off) select * from sj1 join sj3 on sj1.a = sj3.c join sj2 on sj2.a = sj3.c;
+
+-- P1-123: equivalence classes: a correlated IN's equality filters the
+-- subquery's table, a 3-way join by derived clauses
+explain select * from sj1 where a in (select c from sj2 where sj2.a = sj1.a);
+select count(*) from sj1 where a in (select c from sj2 where sj2.a = sj1.a);
+explain select * from sj1 where a in (select a from sj2 where sj2.c = sj1.a);
+explain select * from sj1 join sj3 on sj1.a = sj3.c join sj2 on sj2.a = sj3.c;
+select count(*) from sj1 join sj3 on sj1.a = sj3.c join sj2 on sj2.a = sj3.c;

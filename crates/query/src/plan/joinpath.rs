@@ -22,20 +22,19 @@
 //! by an inner join.
 //!
 //! A relation keeps the paths `add_path` keeps (cheapest, and the ones
-//! whose sort order a merge join or ORDER BY can use). Pathkeys stand on
-//! equivalence classes the way stock's do, but a class here is only used
-//! for orders: the members of a path's pathkey are the ones its relation
-//! has made equal (by inner join clauses it has applied).
+//! whose sort order a merge join or ORDER BY can use). Mergejoinable
+//! equalities of WHERE, inner ON and semi join quals go into equivalence
+//! classes ([`super::equivclass`]) while the problem is built; each join
+//! gets one clause per class between its sides
+//! (`generate_join_implied_equalities`), and a path's pathkey has the class
+//! members of its relation.
 //!
-//! ponytail: outer joins are never reordered with other joins, there are
-//! no equivalence classes for clauses (no implied `a = c` from `a = b and
-//! b = c`, no constants propagated through `=`), no parameterized (inner
-//! index scan) or memoized nested loops, no `innerrel_is_unique`, no
-//! `have_join_order_restriction` (a clauseless join a semi or anti join
-//! needs is tried only when a level has no other join), nested loop join
-//! filters keep a clause's written order (stock rebuilds equivalence
-//! class clauses outer = inner), no incremental sort, ORDER BY's order is used only
-//! without LIMIT, and problems of more than eight items (or with LATERAL
+//! ponytail: outer joins are never reordered with other joins, no
+//! parameterized (inner index scan) or memoized nested loops, no
+//! `innerrel_is_unique`, no `have_join_order_restriction` (a clauseless
+//! join a semi or anti join needs is tried only when a level has no other
+//! join), no incremental sort, ORDER BY's order is used only without
+//! LIMIT, and problems of more than eight items (or with LATERAL
 //! references) keep the FROM order of nested loops.
 
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};

@@ -4139,6 +4139,17 @@ fn sublink_join() {
     difftest_file("sublink_join.sql", include_str!("sql/sublink_join.sql"), 50);
 }
 
+/// `sql/join_planning.sql` (P1-123: equivalence classes, outer joins
+/// reduced to inner and anti joins, Material over uncorrelated SubPlans).
+#[test]
+fn join_planning() {
+    difftest_file(
+        "join_planning.sql",
+        include_str!("sql/join_planning.sql"),
+        80,
+    );
+}
+
 /// `sql/cluster.sql` (P1-113: CLUSTER and REPACK of tables, partitions and
 /// toast tables, indisclustered, permissions, expression indexes, errors).
 #[test]
