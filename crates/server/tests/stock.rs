@@ -2580,6 +2580,65 @@ fn spgist() {
     }
 }
 
+/// P1-135: `sql/like_index.sql` (index conditions from LIKE, regex,
+/// `starts_with` and `^@`: btree range quals, `=` for exact patterns,
+/// SP-GiST `^@`) through `difftest`: zero differences.
+#[test]
+fn like_index_conditions() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/like_index.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "like_index.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements >= 40, "{sum:?}");
+}
+
+/// P1-135: VACUUM's heap and index files are stock's. `sql/vacuum_oracle.sql`
+/// (deletes, VACUUM, inserts that reuse the freed space, on a table with
+/// btree, hash and GIN indexes, and one without indexes) on stock and on
+/// ferrogres; stock opens our folder and sees the same `pg_class` stats,
+/// file sizes, free space map (`pg_freespacemap`), row placement, index
+/// scans and `bt_index_check(heapallindexed)` as in its own.
+#[test]
+fn vacuum_files() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "vacuum_oracle.sql"]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    let check = |s: &Server| -> String {
+        (s.psql(&["-f", "vacuum_oracle_check.sql"]).lines())
+            .filter(|l| !l.contains("despite IgnoreSystemIndexes"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    stock_on_our_folder(&bin, &mut ours);
+    let (want, got) = (check(&stock), check(&ours));
+    assert!(
+        want.contains("1733 | 2765633") && !want.contains("ERROR"),
+        "{want}"
+    );
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P4-3: hash index files are stock's. `sql/hash_oracle.sql` (builds,
 /// splits, overflow pages, VACUUM) on stock and on ferrogres; stock opens
 /// our folder and sees the same index pages (`pageinspect`: all bytes but
@@ -4973,6 +5032,107 @@ fn hash_wal_records_match_stock() {
         "SPLIT_CLEANUP",
         "DELETE",
         "UPDATE_META_PAGE",
+    ] {
+        assert!(
+            dumps[0].contains(&format!(" {kind}\n")),
+            "stock has no {kind}:\n{}",
+            dumps[0]
+        );
+    }
+    assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
+}
+
+/// P1-135: VACUUM's heap, btree, hash and truncation records (rmgr,
+/// length without page images, record type), as `pg_waldump` shows them,
+/// are stock's: prune
+/// records of the first pass (with the visibility map bits), the btree and
+/// hash bulk deletes, the second pass's cleanup records, and the tail
+/// truncation (the FSM and VM page images, then `TRUNCATE`). Hint-bit
+/// images (`FPI_FOR_HINT`) are left out.
+#[test]
+fn vacuum_wal_records_match_stock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let setup = [
+        "-c",
+        "create table vw (id int4, k int4, t text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into vw select g, g % 50, md5(g::text) from generate_series(1, 6000) g",
+        "-c",
+        "create index vw_id on vw (id)",
+        "-c",
+        "create index vw_k on vw using hash (k)",
+        "-c",
+        "create table vn (a int4) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into vn select generate_series(1, 3000)",
+        "-c",
+        "create table vf (a int4, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into vf select g, md5(g::text) from generate_series(1, 2000) g",
+        "-c",
+        "delete from vf where a % 5 = 0",
+    ];
+    // vf's first hints after the checkpoint log its pages (FPI_FOR_HINT),
+    // so VACUUM freezes them too. vw's and vn's deletes come after the
+    // checkpoint: their hints log nothing and nothing is frozen until
+    // FREEZE; and no scan finds dead tuples to prune on access (not done
+    // here).
+    let work = [
+        "-c",
+        "vacuum vf",
+        "-c",
+        // every btree leaf keeps a row (no page deletion here)
+        "delete from vw where id % 4 = 0 or id > 5000 and id % 10 <> 0",
+        "-c",
+        "delete from vn where a % 3 = 0 or a > 2000",
+        "-c",
+        "vacuum vw",
+        "-c",
+        "vacuum vn",
+        "-c",
+        "vacuum vw",
+        "-c",
+        "vacuum (freeze) vw",
+    ];
+    let mut dumps = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let out = s.psql(&setup);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        restart(&bin, s, is_stock);
+        let data = s.dir.join("data");
+        let start = controldata(&bin, &data, "Latest checkpoint location");
+        let out = s.psql(&work);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        let wd = waldump(&bin, &data, &start);
+        let records: String = (wd.lines())
+            .filter_map(|l| {
+                let rmgr = l.split_whitespace().nth(1).unwrap_or("");
+                let lens = (l.split("(rec/tot):").nth(1))
+                    .and_then(|r| r.split(',').next())
+                    .unwrap_or("")
+                    .replace(' ', "");
+                let desc = l.split("desc: ").nth(1).unwrap_or("");
+                let kind = desc.split_whitespace().next().unwrap_or("");
+                let fsm_vm = l.contains(" fork fsm ") || l.contains(" fork vm ");
+                let keep = matches!(rmgr, "Heap2" | "Btree" | "Hash" | "Storage")
+                    || (kind == "FPI" && fsm_vm);
+                keep.then(|| format!("{rmgr} {lens} {kind}\n"))
+            })
+            .collect();
+        dumps.push(records);
+    }
+    for kind in [
+        "PRUNE_VACUUM_SCAN",
+        "PRUNE_VACUUM_CLEANUP",
+        "VACUUM",
+        "DELETE",
+        "TRUNCATE",
     ] {
         assert!(
             dumps[0].contains(&format!(" {kind}\n")),

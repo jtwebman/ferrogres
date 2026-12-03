@@ -963,3 +963,46 @@ fn repack(leaf: &mut Vec<Seg>) -> Packed {
     }
     out
 }
+
+/// `ginVacuumPostingTreeLeaf`: data leaf page `p` without the TIDs `gone`
+/// says are gone (`dataPlaceToPageLeafRecompress`), `None` if none were
+/// there; and how many stayed.
+pub(crate) fn vacuum_data_leaf(p: &[u8], gone: &dyn Fn(Tid) -> bool) -> (Option<Page>, usize) {
+    let mut leaf = disassemble(p);
+    let mut removed = false;
+    let mut live = 0;
+    for s in &mut leaf {
+        let oldsize = s.seg.as_ref().map_or(DATA_MAX, |b| b.len());
+        let items = s.items().to_vec();
+        let kept: Vec<Tid> = items.iter().copied().filter(|&t| !gone(t)).collect();
+        live += kept.len();
+        s.items = None;
+        if kept.len() != items.len() {
+            removed = true;
+            if kept.is_empty() {
+                s.seg = None;
+                s.action = Action::Delete;
+            } else {
+                s.seg = Some(compress(&kept, oldsize).0);
+                s.action = Action::Replace;
+            }
+        }
+    }
+    if !removed {
+        return (None, live);
+    }
+    let mut np: Page = new_page();
+    np.copy_from_slice(p);
+    if flags(p) & GIN_COMPRESSED == 0 {
+        set_flags(&mut np[..], flags(p) | GIN_COMPRESSED);
+        set_opaque_maxoff(&mut np[..], 0);
+    }
+    let mut at = DATA_START;
+    for s in leaf.iter().filter(|s| s.action != Action::Delete) {
+        let b = s.seg.as_ref().unwrap();
+        np[at..at + b.len()].copy_from_slice(b);
+        at += b.len();
+    }
+    set_data_size(&mut np[..], at - DATA_START);
+    (Some(np), live)
+}

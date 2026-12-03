@@ -693,6 +693,36 @@ pub fn satisfies_vacuum(
     })
 }
 
+/// The hint bits `HeapTupleSatisfiesVacuumHorizon` sets on `t` (its
+/// `SetHintBits` calls; the result is the `t_infomask` bits to add).
+/// ponytail: no hints for multixact xmax (stock's `MultiXactIdIsRunning`
+/// checks), they stay unset.
+pub fn vacuum_hints(t: &HeapTuple, c: &Cluster) -> Result<u16> {
+    let m = t.infomask;
+    let mut bits = 0;
+    if !xmin_committed(m) {
+        if xmin_invalid(m) || c.xid_in_progress(t.xmin) {
+            return Ok(0);
+        }
+        if !c.xid_did_commit(t.xmin)? {
+            return Ok(HEAP_XMIN_INVALID);
+        }
+        bits |= HEAP_XMIN_COMMITTED;
+    }
+    if m & (HEAP_XMAX_INVALID | HEAP_XMAX_COMMITTED | HEAP_XMAX_IS_MULTI) != 0
+        || t.xmax == INVALID_XID
+    {
+        return Ok(bits);
+    }
+    if c.xid_in_progress(t.xmax) {
+        return Ok(bits);
+    }
+    if xmax_locked_only(m) || !c.xid_did_commit(t.xmax)? {
+        return Ok(bits | HEAP_XMAX_INVALID);
+    }
+    Ok(bits | HEAP_XMAX_COMMITTED)
+}
+
 /// `HeapTupleSatisfiesDirty`: `None` if invisible, else the xids of a
 /// still-running inserter and deleter (`SnapshotDirty.xmin`/`.xmax`).
 pub fn satisfies_dirty(

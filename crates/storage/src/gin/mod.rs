@@ -27,6 +27,7 @@ pub mod btree;
 pub mod build;
 pub mod postinglist;
 pub mod scan;
+pub mod vacuum;
 
 use crate::bufmgr::Pool;
 use crate::nbtree::{self, maxalign, read_tid, write_tid};

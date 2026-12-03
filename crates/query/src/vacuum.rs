@@ -3,15 +3,16 @@
 //! `analyze_rel`, `do_analyze_rel`'s `pg_class` update) and CREATE/DROP
 //! TABLESPACE (tablespace.c `CreateTableSpace`, `DropTableSpace`).
 //!
-//! What VACUUM/ANALYZE leave behind is `pg_class.relpages`, `reltuples`,
-//! `relallvisible` and `relallfrozen`, computed by counting the live
-//! tuples; the catalog write is `catalog::set_rel_stats`.
+//! VACUUM is `heap_vacuum_rel` (`storage::vacuumlazy`: pruning, freezing,
+//! the visibility map, the free space map, truncation) with each index's
+//! bulk delete and cleanup between the heap passes; ANALYZE counts the live
+//! tuples. Both leave `pg_class.relpages`, `reltuples`, `relallvisible` and
+//! `relallfrozen` behind (`catalog::set_rel_stats`), VACUUM its indexes'
+//! too.
 //!
-//! ponytail: no dead-tuple removal, page pruning, freezing, relation
-//! truncation or visibility map (P2-9): every page counts as all-visible
-//! after VACUUM, and all-frozen with FREEZE. No `pg_statistic` rows (P2-9),
-//! so column lists are only validated. VACUUM FULL, index stats, the
-//! inheritance children of `VACUUM parent` and `VERBOSE` output are left out.
+//! ponytail: no `pg_statistic` rows (P2-9), so column lists are only
+//! validated; relfrozenxid isn't advanced. VACUUM FULL, the inheritance
+//! children of `VACUUM parent` and `VERBOSE` output are left out.
 //! The whole command runs in the statement's transaction, not one per table.
 
 use crate::QueryCtx;
@@ -127,6 +128,10 @@ struct Opts {
     skip_locked: bool,
     process_main: bool,
     process_toast: bool,
+    disable_page_skipping: bool,
+    /// INDEX_CLEANUP: unset, AUTO (`Some(None)`), ON or OFF.
+    index_cleanup: Option<Option<bool>>,
+    truncate: Option<bool>,
 }
 
 /// `ExecVacuum`'s option parsing and sanity checks.
@@ -137,6 +142,7 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
     let (mut skip_database_stats, mut only_database_stats) = (false, false);
     let mut nworkers = 0;
     let mut ring_size = -1;
+    let (mut index_cleanup, mut truncate) = (None, None);
     for opt in &stmt.options {
         let pos = |e: PgError| cx.pos(e, opt.location);
         let name = opt.defname.as_str();
@@ -181,15 +187,16 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
         } else if name == "disable_page_skipping" {
             disable_page_skipping = def_bool(opt)?;
         } else if name == "index_cleanup" {
+            index_cleanup = Some(None);
             if opt.arg.is_some() && !def_string(opt)?.eq_ignore_ascii_case("auto") {
-                vacopt_bool(opt)?;
+                index_cleanup = Some(Some(vacopt_bool(opt)?));
             }
         } else if name == "process_main" {
             process_main = def_bool(opt)?;
         } else if name == "process_toast" {
             process_toast = def_bool(opt)?;
         } else if name == "truncate" {
-            vacopt_bool(opt)?;
+            truncate = Some(vacopt_bool(opt)?);
         } else if name == "parallel" {
             nworkers = def_int32(opt)?;
             if !(0..=MAX_PARALLEL_WORKER_LIMIT).contains(&nworkers) {
@@ -217,6 +224,9 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
         skip_locked,
         process_main,
         process_toast,
+        disable_page_skipping,
+        index_cleanup,
+        truncate,
     };
     if full && nworkers > 0 {
         return Err(error!(
@@ -428,17 +438,18 @@ pub(crate) fn exec_vacuum(
                 }
                 // The numbers VACUUM would write (a combined VACUUM ANALYZE
                 // writes ANALYZE's, which are the same ones here).
+                let mut todo = Vec::new();
                 if o.process_main {
-                    let (pages, live) = count(ctx, cat, relid, true)?;
-                    let frozen = if o.freeze { pages } else { 0 };
-                    set_stats(&mut cur, relid, pages, live, Some((pages, frozen)))?;
-                    hash_bulk_delete(ctx, cat, relid)?;
+                    todo.push(relid);
                 }
                 if o.process_toast && r.reltoastrelid != 0 {
-                    let t = r.reltoastrelid;
-                    let (pages, live) = count(ctx, cat, t, true)?;
-                    let frozen = if o.freeze { pages } else { 0 };
-                    set_stats(&mut cur, t, pages, live, Some((pages, frozen)))?;
+                    todo.push(r.reltoastrelid);
+                }
+                for rel in todo {
+                    let base = cur.as_ref().unwrap_or(cat);
+                    for (id, pages, tuples, vis) in lazy_vacuum_rel(ctx, base, rel, &o)? {
+                        set_stats(&mut cur, id, pages, tuples, Some(vis))?;
+                    }
                 }
             }
         }
@@ -481,38 +492,189 @@ pub(crate) fn exec_vacuum(
     Ok(cur)
 }
 
-/// `validate_va_cols_list`.
-/// `lazy_vacuum_all_indexes` for the table's hash and SP-GiST indexes
-/// (`hashbulkdelete`, `spgbulkdelete`); other AMs' entries stay.
-fn hash_bulk_delete(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<()> {
+/// `pg_am` OIDs of btree and brin (the others come from storage).
+const BTREE_AM_OID: Oid = 403;
+const BRIN_AM_OID: Oid = 3580;
+
+/// One relation's `vac_update_relstats` values: relpages, reltuples,
+/// (relallvisible, relallfrozen).
+type RelStats = (Oid, i32, f32, (i32, i32));
+
+/// `vacuum_rel` → `heap_vacuum_rel` for one table (or TOAST table): both
+/// heap passes with every index's bulk delete between them
+/// (`lazy_vacuum_all_indexes`), the cleanup pass
+/// (`lazy_cleanup_all_indexes`), truncation of empty tail pages, and the
+/// `pg_class` values to write, the table's first, then its indexes'
+/// (`update_relstats_all_indexes`).
+fn lazy_vacuum_rel(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    o: &Opts,
+) -> Result<Vec<RelStats>> {
+    use storage::{gin::GIN_AM_OID, gist::GIST_AM_OID, hash::HASH_AM_OID, spgist::SPGIST_AM_OID};
     let c = ctx.xact.cluster();
-    let hash: Vec<Oid> = (cat.indexes_of(relid))
-        .map(|i| i.indexrelid)
-        .filter(|&i| {
-            cat.rel(i).is_some_and(|r| {
-                r.relam == storage::hash::HASH_AM_OID || r.relam == storage::spgist::SPGIST_AM_OID
-            })
+    let r = cat.rel(relid).unwrap();
+    let loc = cat.locator(c, relid)?;
+    let reloption = |name: &str| -> Option<String> {
+        (r.reloptions.iter().flatten()).find_map(|x| {
+            x.split_once('=')
+                .filter(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
         })
+    };
+    let mut index_cleanup = match o.index_cleanup {
+        Some(v) => v,
+        None => reloption("vacuum_index_cleanup")
+            .filter(|v| !v.eq_ignore_ascii_case("auto"))
+            .and_then(|v| crate::utility::guc_bool(&v)),
+    };
+    let truncate = o.truncate.unwrap_or_else(|| {
+        reloption("vacuum_truncate")
+            .and_then(|v| crate::utility::guc_bool(&v))
+            .unwrap_or(true)
+    });
+    let indexes: Vec<(Oid, Oid)> = (cat.indexes_of(relid))
+        .filter_map(|i| cat.rel(i.indexrelid).map(|ir| (i.indexrelid, ir.relam)))
         .collect();
-    if hash.is_empty() {
-        return Ok(());
+    // An index whose entries we can't remove: dead line pointers stay dead
+    // (never reused), as with INDEX_CLEANUP OFF.
+    let known = [
+        BTREE_AM_OID,
+        HASH_AM_OID,
+        GIST_AM_OID,
+        GIN_AM_OID,
+        SPGIST_AM_OID,
+        BRIN_AM_OID,
+    ];
+    if indexes.iter().any(|(_, am)| !known.contains(am)) {
+        index_cleanup = Some(false);
     }
-    let dead = storage::hash::vacuum::dead_heap_tids(c, cat.locator(c, relid)?)?;
-    for i in hash {
-        if cat
-            .rel(i)
-            .is_some_and(|r| r.relam == storage::spgist::SPGIST_AM_OID)
-        {
-            let s = crate::spgistutil::spgist_index(cat, c, i)?;
-            storage::spgist::vacuum::bulk_delete(ctx.xact, &s, &dead)?;
-            continue;
+    let params = storage::vacuumlazy::Params {
+        index_cleanup,
+        aggressive: o.freeze || o.disable_page_skipping,
+        freeze: o.freeze,
+        nindexes: indexes.len(),
+        old_rel_pages: r.relpages.max(0) as u32,
+        old_rel_tuples: r.reltuples as f64,
+    };
+    let trgm = crate::ginutil::trgm_limits(None);
+    // (index pages, index tuples) of each bulk delete
+    let mut istats: Vec<Option<(u32, f64)>> = vec![None; indexes.len()];
+    let out = {
+        let mut bulk = |gone: &std::collections::HashSet<storage::Tid>| -> Result<()> {
+            for (k, &(i, am)) in indexes.iter().enumerate() {
+                let iloc = cat.locator(c, i)?;
+                istats[k] = match am {
+                    BTREE_AM_OID => {
+                        let bt = cat.btree(c, i)?;
+                        let s = storage::nbtree::vacuum::bulk_delete(ctx.xact, &bt, gone)?;
+                        Some((s.num_pages, s.num_index_tuples))
+                    }
+                    HASH_AM_OID => {
+                        let h = crate::hashutil::hash_index(cat, c, i)?;
+                        let s = storage::hash::vacuum::bulk_delete(ctx.xact, &h.ix, gone)?;
+                        Some((c.nblocks(iloc)?, s.num_index_tuples))
+                    }
+                    SPGIST_AM_OID => {
+                        let s = crate::spgistutil::spgist_index(cat, c, i)?;
+                        let kept = storage::spgist::vacuum::bulk_delete(ctx.xact, &s, gone)?;
+                        Some((c.nblocks(iloc)?, kept))
+                    }
+                    GIN_AM_OID => {
+                        let g = crate::ginutil::gin_info(cat, c, i, trgm)?;
+                        let s = storage::gin::vacuum::bulk_delete(c, &g.ix, gone)?;
+                        Some((s.num_pages, s.num_index_tuples))
+                    }
+                    GIST_AM_OID => {
+                        let g = crate::gistutil::gist_index(cat, c, i)?;
+                        let s = storage::gist::vacuum::vacuum_scan(c, &g, Some(gone))?;
+                        Some((s.num_pages, s.num_index_tuples))
+                    }
+                    _ => None,
+                };
+            }
+            Ok(())
+        };
+        storage::vacuumlazy::vacuum_heap(ctx.xact, loc, &params, &mut bulk)?
+    };
+    let mut updates = Vec::new();
+    if out.do_index_cleanup {
+        let estimated = out.scanned_pages < out.rel_pages;
+        let heap_tuples = out.new_rel_tuples;
+        let clamp = |n: f64| {
+            if !estimated && n > heap_tuples {
+                heap_tuples
+            } else {
+                n
+            }
+        };
+        for (k, &(i, am)) in indexes.iter().enumerate() {
+            let iloc = cat.locator(c, i)?;
+            let s = match am {
+                // btvacuumcleanup without a bulk delete: no stats
+                // (ponytail: `_bt_vacuum_needs_cleanup` taken as false)
+                BTREE_AM_OID => istats[k].map(|(p, n)| (p, clamp(n))),
+                HASH_AM_OID => istats[k],
+                SPGIST_AM_OID => match istats[k] {
+                    Some((p, n)) => Some((p, clamp(n))),
+                    None => {
+                        let s = crate::spgistutil::spgist_index(cat, c, i)?;
+                        let none = std::collections::HashSet::new();
+                        let kept = storage::spgist::vacuum::bulk_delete(ctx.xact, &s, &none)?;
+                        Some((c.nblocks(iloc)?, clamp(kept)))
+                    }
+                },
+                GIN_AM_OID => {
+                    let g = crate::ginutil::gin_info(cat, c, i, trgm)?;
+                    let s = storage::gin::vacuum::cleanup(c, &g.ix, heap_tuples)?;
+                    // estimated_count is the heap's
+                    (!estimated).then_some((s.num_pages, s.num_index_tuples))
+                }
+                GIST_AM_OID => {
+                    let g = crate::gistutil::gist_index(cat, c, i)?;
+                    let prior = istats[k].map(|(p, n)| storage::gist::vacuum::Stats {
+                        num_pages: p,
+                        num_index_tuples: n,
+                        tuples_removed: 0.0,
+                    });
+                    let s = storage::gist::vacuum::cleanup(c, &g, prior, heap_tuples, estimated)?;
+                    Some((s.num_pages, s.num_index_tuples))
+                }
+                _ => None,
+            };
+            if let Some((p, n)) = s {
+                updates.push((i, p as i32, n as f32, (0, 0)));
+            }
         }
-        let h = crate::hashutil::hash_index(cat, c, i)?;
-        storage::hash::vacuum::bulk_delete(ctx.xact, &h.ix, &dead)?;
     }
-    Ok(())
+    // lazy_truncate_heap: only if AccessExclusiveLock is free right now
+    let mut pages = out.rel_pages;
+    if truncate && storage::vacuumlazy::should_truncate(&out) {
+        let db = if r.relisshared { 0 } else { cat.db.oid };
+        let got = ctx
+            .xact
+            .try_lock_relation(db, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
+        if got != storage::lmgr::Got::No {
+            pages = storage::vacuumlazy::truncate(ctx.xact, loc, &out)?;
+        }
+    }
+    let (vis, frozen) = storage::heapam::visibilitymap_count(c, loc)?;
+    let vis = vis.min(pages);
+    let frozen = frozen.min(vis);
+    updates.insert(
+        0,
+        (
+            relid,
+            pages as i32,
+            out.new_live_tuples as f32,
+            (vis as i32, frozen as i32),
+        ),
+    );
+    Ok(updates)
 }
 
+/// `validate_va_cols_list`.
 fn validate_va_cols(
     cat: &CatalogSnapshot,
     relid: Oid,
@@ -549,6 +711,7 @@ fn count(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, vacuum: bool) -> Res
     let c = ctx.xact.cluster();
     let loc = cat.locator(c, relid)?;
     let pages = c.nblocks(loc)?;
+    c.forget_target_block(loc); // the pg_class update's relcache invalidation
     let mut live = 0u64;
     if vacuum {
         for t in c.scan(loc)? {

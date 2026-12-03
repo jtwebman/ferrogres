@@ -189,7 +189,10 @@ fn put(
     }))
 }
 
-/// Insert on the last page if it has room, else on a new page.
+/// `RelationGetBufferForTuple`: the target block if it has room, else
+/// the page the FSM offers (each one too full recorded as such on the
+/// way), else the last page, else a new page.
+// ponytail: no fillfactor (saveFreeSpace 0) and no bulk-insert state.
 fn put_anywhere(
     pool: &mut Pool,
     c: &Cluster,
@@ -197,13 +200,41 @@ fn put_anywhere(
     t: &[u8],
     xid: TransactionId,
 ) -> Result<Placed> {
+    let len = t.len().next_multiple_of(8);
+    // nearlyEmptyFreeSpace
+    let nearly_empty = MAX_HEAP_TUPLE_SIZE - (page::MAX_HEAP_TUPLES_PER_PAGE as usize / 8 * 4);
+    let need = if len > nearly_empty {
+        len.max(nearly_empty)
+    } else {
+        len
+    };
     let n = pool.nblocks(&c.smgr, rel, Fork::Main)?;
-    if n > 0
-        && let Some(placed) = put(pool, c, rel, n - 1, t, xid)?
-    {
-        return Ok(placed);
+    let mut target = c.target_block(rel).filter(|&b| b < n);
+    if target.is_none() {
+        target = crate::freespace::get_page_with_free_space(pool, c, rel, need)?;
+    }
+    if target.is_none() && n > 0 {
+        target = Some(n - 1);
+    }
+    while let Some(blk) = target {
+        if blk >= n {
+            break;
+        }
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+        if page::is_new(&p[..]) {
+            page::init(&mut p[..], 0);
+        }
+        let free = page::heap_free_space(&p[..]);
+        if need <= free
+            && let Some(placed) = put(pool, c, rel, blk, t, xid)?
+        {
+            c.set_target_block(rel, blk);
+            return Ok(placed);
+        }
+        target = crate::freespace::record_and_get(pool, c, rel, blk, free, need)?;
     }
     let (blk, _) = pool.extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))?;
+    c.set_target_block(rel, blk);
     Ok(put(pool, c, rel, blk, t, xid)?.expect("a tuple fits an empty page"))
 }
 

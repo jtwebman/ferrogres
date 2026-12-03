@@ -262,6 +262,8 @@ struct IClause {
     id: *const Expr,
     quals: Vec<Expr>,
     col: usize,
+    /// The quals find more rows than the clause: it stays a filter.
+    lossy: bool,
 }
 
 /// `IndexPath`.
@@ -1134,18 +1136,19 @@ impl Rel<'_, '_> {
     /// `match_clause_to_indexcol`.
     fn match_clause_to_col(&self, ix: &IndexOpt, col: usize, clause: &Expr) -> Option<IClause> {
         let fam = ix.opfamily[col];
+        // (function calls: their support functions' index conditions)
         // GIN: operator clauses only (no amsearcharray, amsearchnulls)
         let gin = ix.gin.is_some();
-        if gin && !matches!(clause, Expr::Op(_)) {
+        if gin && !matches!(clause, Expr::Op(_) | Expr::Func(_)) {
             return None;
         }
         // GiST: operators and NULL tests (no amsearcharray)
-        if ix.gist && !matches!(clause, Expr::Op(_) | Expr::NullTest(_)) {
+        if ix.gist && !matches!(clause, Expr::Op(_) | Expr::NullTest(_) | Expr::Func(_)) {
             return None;
         }
         // hash: operators, and = ANY for bitmap scans only (no
         // amsearcharray, amsearchnulls)
-        if ix.hash && !matches!(clause, Expr::Op(_) | Expr::ScalarArrayOp(_)) {
+        if ix.hash && !matches!(clause, Expr::Op(_) | Expr::ScalarArrayOp(_) | Expr::Func(_)) {
             return None;
         }
         if (BOOL_FAMILIES.contains(&fam) || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
@@ -1159,6 +1162,25 @@ impl Rel<'_, '_> {
                 id: clause,
                 quals: vec![q],
                 col,
+                lossy: false,
+            })
+        };
+        // get_index_clause_from_support
+        let support = |funcid: Oid, indexarg: usize| {
+            let quals = super::likesupport::index_condition(
+                self.cat,
+                clause,
+                funcid,
+                indexarg,
+                fam,
+                ix.collation[col],
+            )?;
+            Some(IClause {
+                rinfo: clause.clone(),
+                id: clause,
+                quals,
+                col,
+                lossy: true,
             })
         };
         match clause {
@@ -1168,22 +1190,28 @@ impl Rel<'_, '_> {
                     if Self::coll_ok(ix, col, o.inputcollid) && self.op_in_family(o.opno, fam) {
                         return one(clause.clone());
                     }
-                    return None;
+                    return support(o.opfuncid, 0);
                 }
                 if self.matches_col(ix, col, r) && self.other_ok(l) {
-                    if !Self::coll_ok(ix, col, o.inputcollid) {
-                        return None;
-                    }
                     let com = self.cat.oper(o.opno).map_or(0, |op| op.oprcom);
-                    if com != 0 && self.op_in_family(com, fam) {
+                    if Self::coll_ok(ix, col, o.inputcollid)
+                        && com != 0
+                        && self.op_in_family(com, fam)
+                    {
                         let mut c = o.clone();
                         c.opno = com;
                         c.opfuncid = self.cat.oper(com).map_or(0, |op| op.oprcode);
                         c.args = vec![r.clone(), l.clone()];
                         return one(Expr::Op(c));
                     }
+                    return support(o.opfuncid, 1);
                 }
                 None
+            }
+            // match_funcclause_to_indexcol
+            Expr::Func(f) => {
+                let i = f.args.iter().position(|a| self.matches_col(ix, col, a))?;
+                support(f.funcid, i)
             }
             Expr::ScalarArrayOp(s) => {
                 if s.use_or
@@ -1305,6 +1333,7 @@ impl Rel<'_, '_> {
             id: clause,
             quals: vec![eq],
             col,
+            lossy: false,
         })
     }
 
@@ -1731,7 +1760,7 @@ impl Rel<'_, '_> {
         let qpquals: Vec<&Expr> = ix
             .restrict
             .iter()
-            .filter(|q| !clauses.iter().any(|c| c.rinfo == **q))
+            .filter(|q| !clauses.iter().any(|c| !c.lossy && c.rinfo == **q))
             .collect();
         let qc = self.qual_cost(qpquals);
         let startup = istartup + qc.startup;
@@ -2529,7 +2558,7 @@ impl Rel<'_, '_> {
                     .restrict
                     .iter()
                     .filter(|q| {
-                        !ip.clauses.iter().any(|c| c.rinfo == **q)
+                        !ip.clauses.iter().any(|c| !c.lossy && c.rinfo == **q)
                             && (cost::func_volatility(self.cat, q, b's')
                                 || !implied_by(self.cat, q, &stripped))
                     })

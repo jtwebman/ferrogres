@@ -75,6 +75,11 @@ pub(crate) struct TransamState {
     latest_completed: TransactionId,
     /// Running transactions (the proc array).
     running: Vec<Proc>,
+    /// `PGPROC.xmin` by transaction (lock owner): the xmin of the first
+    /// snapshot it took, until it ends.
+    // ponytail: never advances within a transaction (stock's does as
+    // snapshots are released); READ COMMITTED blocks keep more dead rows.
+    xmins: Vec<(u64, TransactionId)>,
 }
 
 /// A running transaction's proc array entry: its top xid and cached subxids
@@ -95,6 +100,7 @@ impl Transam {
                 oid_count: 0,
                 latest_completed: (next_xid as u32).wrapping_sub(1),
                 running: Vec::new(),
+                xmins: Vec::new(),
             }),
             ended: Condvar::new(),
         }
@@ -184,6 +190,29 @@ impl Cluster {
     /// `ReadNextFullTransactionId` (for xid8funcs.c, added by P1-134).
     pub fn next_full_xid(&self) -> u64 {
         self.transam.lock().next_xid
+    }
+
+    /// `GetOldestNonRemovableTransactionId` (procarray.c
+    /// `ComputeXidHorizons`): the oldest xid any running transaction or
+    /// snapshot still sees as running, `latestCompletedXid + 1` at most.
+    /// `vacuum`'s own snapshot doesn't count (`PROC_IN_VACUUM`).
+    pub fn oldest_nonremovable(&self, vacuum: Option<&Transaction>) -> TransactionId {
+        let st = self.transam.lock();
+        let older = |a: TransactionId, b: TransactionId| if xid_precedes(b, a) { b } else { a };
+        let mut h = st.latest_completed.wrapping_add(1);
+        if h < FIRST_NORMAL_XID {
+            h = FIRST_NORMAL_XID;
+        }
+        for p in &st.running {
+            h = older(h, p.xid);
+        }
+        let own = vacuum.map(|x| x.lock_owner);
+        for &(o, x) in &st.xmins {
+            if Some(o) != own {
+                h = older(h, x);
+            }
+        }
+        h
     }
 
     /// `TransactionIdDidCommit` (bootstrap and frozen xids always did).
@@ -690,7 +719,7 @@ impl Transaction {
     /// the caller decides when to take a new one.
     pub fn snapshot(&self) -> Snapshot {
         let own = self.top_xid_if_any();
-        let st = self.cluster.transam.lock();
+        let mut st = self.cluster.transam.lock();
         let xmax = st.next_xid as u32;
         let (mut xip, mut subxip, mut suboverflowed) = (Vec::new(), Vec::new(), false);
         for p in st.running.iter().filter(|p| Some(p.xid) != own) {
@@ -707,6 +736,10 @@ impl Transaction {
             .iter()
             .map(|p| p.xid)
             .fold(xmax, |m, x| if xid_precedes(x, m) { x } else { m });
+        if !st.xmins.iter().any(|&(o, _)| o == self.lock_owner) {
+            st.xmins.push((self.lock_owner, xmin));
+        }
+        drop(st);
         Snapshot {
             xmin,
             xmax,
@@ -1014,6 +1047,10 @@ impl Transaction {
     fn finish_xact(&self, commit: bool) -> Result<()> {
         self.done.set(true);
         let c = &self.cluster;
+        c.transam
+            .lock()
+            .xmins
+            .retain(|&(o, _)| o != self.lock_owner);
         let mut pending = self.log_pending_create();
         if let Some(top) = self.top_xid_if_any() {
             if commit && pending.is_ok() {

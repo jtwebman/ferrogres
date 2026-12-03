@@ -1,0 +1,1145 @@
+//! Lazy VACUUM of a heap (src/backend/access/heap/vacuumlazy.c
+//! `heap_vacuum_rel`, `lazy_scan_heap`, `lazy_scan_prune`,
+//! `lazy_vacuum_heap_page`, `lazy_truncate_heap`; pruneheap.c
+//! `heap_page_prune_and_freeze`, `heap_prune_chain`,
+//! `log_heap_prune_and_freeze`): the first pass prunes each page (dead
+//! tuples become `LP_DEAD`, or `LP_UNUSED` without indexes; HOT chains
+//! are shortened to a redirect), sets the visibility map and records the
+//! free space; the caller's bulk delete removes index entries of the dead
+//! TIDs; the second pass makes them `LP_UNUSED`. Empty pages at the end
+//! can then go ([`truncate`]). Records: `PRUNE_VACUUM_SCAN` /
+//! `PRUNE_VACUUM_CLEANUP` as stock.
+//!
+//! Not done (ponytail): freezing (no `heap_prepare_freeze_tuple`; pages
+//! with unfrozen tuples are never all-frozen, relfrozenxid is not
+//! advanced), the eager scan of all-visible pages, `lazy_scan_noprune`
+//! (we always get the cleanup lock), and btree page deletion (emptied
+//! leaf pages stay).
+
+use crate::heap::{
+    self, HEAP_HOT_UPDATED, HEAP_KEYS_UPDATED, HEAP_ONLY_TUPLE, HEAP_XMAX_BITS, HEAP_XMAX_INVALID,
+    HEAP_XMAX_IS_MULTI, HEAP_XMIN_FROZEN, HeapTuple, VacStatus,
+};
+use crate::page::{self, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, PD_ALL_VISIBLE, PD_PAGE_FULL};
+use crate::xact::xid_precedes;
+use crate::xlog::{self, Put, Record};
+use crate::{BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, Transaction, TransactionId};
+use std::collections::BTreeMap;
+
+const XLOG_HEAP2_PRUNE_VACUUM_SCAN: u8 = 0x20;
+const XLOG_HEAP2_PRUNE_VACUUM_CLEANUP: u8 = 0x30;
+// xl_heap_prune flags
+const XLHP_CLEANUP_LOCK: u16 = 1 << 2;
+const XLHP_HAS_CONFLICT_HORIZON: u16 = 1 << 3;
+const XLHP_HAS_FREEZE_PLANS: u16 = 1 << 4;
+const XLHP_HAS_REDIRECTIONS: u16 = 1 << 5;
+const XLHP_HAS_DEAD_ITEMS: u16 = 1 << 6;
+const XLHP_HAS_NOW_UNUSED_ITEMS: u16 = 1 << 7;
+const XLHP_VM_ALL_VISIBLE: u16 = 1 << 8;
+const XLHP_VM_ALL_FROZEN: u16 = 1 << 9;
+
+/// `VISIBILITYMAP_ALL_VISIBLE`, `VISIBILITYMAP_ALL_FROZEN`.
+pub const VM_ALL_VISIBLE: u8 = 1;
+pub const VM_ALL_FROZEN: u8 = 2;
+const VM_PER_PAGE: u32 = (BLCKSZ as u32 - page::HEADER_SIZE as u32) * 4;
+
+/// `SKIP_PAGES_THRESHOLD`, `BYPASS_THRESHOLD_PAGES`,
+/// `REL_TRUNCATE_MINIMUM`, `REL_TRUNCATE_FRACTION`.
+const SKIP_PAGES_THRESHOLD: u32 = 32;
+const BYPASS_THRESHOLD_PAGES: f64 = 0.02;
+const REL_TRUNCATE_MINIMUM: u32 = 1000;
+const REL_TRUNCATE_FRACTION: u32 = 16;
+
+/// What VACUUM was asked to do (`VacuumParams`).
+#[derive(Clone, Copy, Debug)]
+pub struct Params {
+    /// INDEX_CLEANUP: `None` is AUTO (the bypass optimization applies).
+    pub index_cleanup: Option<bool>,
+    /// DISABLE_PAGE_SKIPPING (or FREEZE: aggressive).
+    pub aggressive: bool,
+    /// FREEZE: `FreezeLimit` is the horizon (else it is
+    /// `vacuum_freeze_min_age`, 50 million, before it).
+    pub freeze: bool,
+    pub nindexes: usize,
+    /// `pg_class.relpages`/`reltuples` before (`vac_estimate_reltuples`).
+    pub old_rel_pages: u32,
+    pub old_rel_tuples: f64,
+}
+
+/// `LVRelState`'s results.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Outcome {
+    pub rel_pages: u32,
+    pub scanned_pages: u32,
+    pub nonempty_pages: u32,
+    /// `new_live_tuples` (-1: unknown), `new_rel_tuples`.
+    pub new_live_tuples: f64,
+    pub new_rel_tuples: f64,
+    pub tuples_deleted: u64,
+    pub lpdead_items: u64,
+    /// Whether the indexes were bulk-deleted (`num_index_scans > 0`).
+    pub index_scans: u32,
+    /// INDEX_CLEANUP not off: the caller runs the cleanup pass.
+    pub do_index_cleanup: bool,
+}
+
+/// `visibilitymap_get_status`.
+pub fn vm_status(pool: &crate::bufmgr::Pool, c: &Cluster, rel: RelFileLocator, blk: u32) -> u8 {
+    let (map_blk, rest) = (blk / VM_PER_PAGE, blk % VM_PER_PAGE);
+    let mut p = Box::new([0u8; BLCKSZ]);
+    if pool
+        .get(&c.smgr, c.checksums(), rel, Fork::Vm, map_blk, &mut p)
+        .is_err()
+    {
+        return 0;
+    }
+    (p[page::HEADER_SIZE + rest as usize / 4] >> ((rest % 4) * 2)) & 3
+}
+
+/// `visibilitymap_pin` + `visibilitymap_set`: the map block, extended
+/// (zero pages, initialized when used) as needed.
+fn vm_set(
+    pool: &mut crate::bufmgr::Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+    bits: u8,
+) -> Result<u32> {
+    let (map_blk, rest) = (blk / VM_PER_PAGE, blk % VM_PER_PAGE);
+    let n = pool.nblocks(&c.smgr, rel, Fork::Vm)?;
+    for _ in n..=map_blk {
+        pool.extend(&c.smgr, rel, Fork::Vm, |_| {})?;
+    }
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Vm, map_blk)?;
+    if page::is_new(&p[..]) {
+        page::init(&mut p[..], 0);
+    }
+    p[page::HEADER_SIZE + rest as usize / 4] |= bits << ((rest % 4) * 2);
+    Ok(map_blk)
+}
+
+fn pool_vm_status(
+    pool: &mut crate::bufmgr::Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+) -> Result<u8> {
+    let map_blk = blk / VM_PER_PAGE;
+    if map_blk >= pool.nblocks(&c.smgr, rel, Fork::Vm)? {
+        return Ok(0);
+    }
+    Ok(vm_status(pool, c, rel, blk))
+}
+
+/// `PageIsEmpty`.
+fn page_is_empty(p: &[u8]) -> bool {
+    page::header(p).lower as usize <= page::HEADER_SIZE
+}
+
+/// `HeapTupleHeaderGetXmin` (frozen reads as `FrozenTransactionId`).
+fn xmin_of(t: &HeapTuple) -> TransactionId {
+    if t.infomask & HEAP_XMIN_FROZEN == HEAP_XMIN_FROZEN {
+        crate::clog::FROZEN_XID
+    } else {
+        t.xmin
+    }
+}
+
+fn is_normal(x: TransactionId) -> bool {
+    x >= crate::clog::FIRST_NORMAL_XID
+}
+
+/// `TransactionIdFollows` (special xids compare as numbers).
+fn follows(a: TransactionId, b: TransactionId) -> bool {
+    if !is_normal(a) || !is_normal(b) {
+        a > b
+    } else {
+        xid_precedes(b, a)
+    }
+}
+
+/// The page-level outcome of `prune_freeze_plan` (`PruneState`).
+#[derive(Default)]
+struct Plan {
+    redirected: Vec<(u16, u16)>,
+    nowdead: Vec<u16>,
+    nowunused: Vec<u16>,
+    /// `deadoffsets`: LP_DEAD after pruning (new and old).
+    deadoffsets: Vec<u16>,
+    ndeleted: u64,
+    live_tuples: u64,
+    recently_dead: u64,
+    hastup: bool,
+    set_all_visible: bool,
+    set_all_frozen: bool,
+    newest_live_xid: TransactionId,
+    new_prune_xid: TransactionId,
+    latest_xid_removed: TransactionId,
+    /// `OldestXmin`, `FreezeLimit`.
+    cutoffs: (TransactionId, TransactionId),
+    /// `frozen`: the freeze plans of tuples that stay.
+    frozen: Vec<Freeze>,
+    /// `pagefrz.freeze_required`, `pagefrz.FreezePageConflictXid`.
+    freeze_required: bool,
+    freeze_conflict: TransactionId,
+}
+
+/// One tuple's `HeapTupleFreeze`: offset, xmax, `t_infomask2`,
+/// `t_infomask` (no `frzflags`: there are no xvac tuples).
+type Freeze = (u16, TransactionId, u16, u16);
+
+/// `heap_prepare_freeze_tuple` (and `heap_tuple_should_freeze`): adds
+/// `t`'s freeze plan to `st` if an xid of it is before `OldestXmin`;
+/// whether it's then totally frozen. ponytail: a multixact xmax stays
+/// (no `FreezeMultiXactId`): the tuple isn't totally frozen.
+fn prepare_freeze(t: &HeapTuple, st: &mut Plan) -> bool {
+    let (oldest, limit) = st.cutoffs;
+    let (mut xmax, mut im2, mut im) = (t.xmax, t.infomask2, t.infomask);
+    let xmin = xmin_of(t);
+    let multi = t.infomask & HEAP_XMAX_IS_MULTI != 0;
+    let xmin_done = !is_normal(xmin);
+    let xmax_done = !multi && t.xmax == 0;
+    let freeze_xmin = !xmin_done && xid_precedes(xmin, oldest);
+    if freeze_xmin {
+        im |= HEAP_XMIN_FROZEN;
+        if follows(xmin, st.freeze_conflict) {
+            st.freeze_conflict = xmin;
+        }
+    }
+    let freeze_xmax = !multi && is_normal(t.xmax) && xid_precedes(t.xmax, oldest);
+    if freeze_xmax {
+        xmax = 0;
+        im = im & !HEAP_XMAX_BITS | HEAP_XMAX_INVALID;
+        im2 &= !(HEAP_HOT_UPDATED | HEAP_KEYS_UPDATED);
+    }
+    if !(xmin_done && xmax_done)
+        && (!xmin_done && xid_precedes(xmin, limit)
+            || !multi && is_normal(t.xmax) && xid_precedes(t.xmax, limit))
+    {
+        st.freeze_required = true;
+    }
+    if freeze_xmin || freeze_xmax {
+        st.frozen.push((t.tid.1, xmax, im2, im));
+    }
+    (freeze_xmin || xmin_done) && (freeze_xmax || xmax_done)
+}
+
+/// `heap_page_prune_and_freeze`'s planning: what to do with each line
+/// pointer of page `p` (block `blk`) given the horizon `oldest`.
+fn plan(
+    c: &Cluster,
+    p: &[u8],
+    blk: u32,
+    cutoffs: (TransactionId, TransactionId),
+    mark_unused_now: bool,
+) -> Result<Plan> {
+    let oldest = cutoffs.0;
+    let maxoff = page::max_offset(p);
+    let mut st = Plan {
+        set_all_visible: true,
+        set_all_frozen: true,
+        cutoffs,
+        ..Plan::default()
+    };
+    let n = maxoff as usize + 1;
+    let mut processed = vec![false; n];
+    let mut htsv: Vec<Option<VacStatus>> = vec![None; n];
+    let mut tuples: Vec<Option<HeapTuple>> = vec![None; n];
+    let mut roots = Vec::new();
+    let mut heaponly = Vec::new();
+    for off in (1..=maxoff).rev() {
+        let lp = page::item_id(p, off);
+        match lp.flags {
+            LP_UNUSED => processed[off as usize] = true,
+            LP_DEAD => {
+                processed[off as usize] = true;
+                if mark_unused_now {
+                    st.nowunused.push(off);
+                } else {
+                    st.deadoffsets.push(off);
+                }
+            }
+            LP_REDIRECT => roots.push(off),
+            _ => {
+                let (s, l) = (lp.off as usize, lp.len as usize);
+                if s + l > BLCKSZ || l < heap::HEADER_LEN {
+                    processed[off as usize] = true;
+                    st.hastup = true;
+                    continue;
+                }
+                let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
+                // heap_prune_satisfies_vacuum: RECENTLY_DEAD before the
+                // horizon is DEAD (satisfies_vacuum checks it already).
+                htsv[off as usize] = Some(heap::satisfies_vacuum(&t, c, oldest)?);
+                if t.infomask2 & HEAP_ONLY_TUPLE == 0 {
+                    roots.push(off);
+                } else {
+                    heaponly.push(off);
+                }
+                tuples[off as usize] = Some(t);
+            }
+        }
+    }
+    // Stock collects in reverse and processes root items in reverse of
+    // that: ascending offsets.
+    for &root in roots.iter().rev() {
+        if processed[root as usize] {
+            continue;
+        }
+        prune_chain(
+            c,
+            p,
+            maxoff,
+            root,
+            &mut st,
+            &mut processed,
+            &htsv,
+            &tuples,
+            mark_unused_now,
+        )?;
+    }
+    for &off in heaponly.iter().rev() {
+        if processed[off as usize] {
+            continue;
+        }
+        let t = tuples[off as usize].as_ref().unwrap();
+        if htsv[off as usize] == Some(VacStatus::Dead) && t.infomask2 & HEAP_HOT_UPDATED == 0 {
+            advance_horizon(c, t, &mut st.latest_xid_removed)?;
+            processed[off as usize] = true;
+            st.nowunused.push(off);
+            st.ndeleted += 1;
+        } else {
+            unchanged_normal(c, &mut st, t, htsv[off as usize].unwrap(), oldest)?;
+            processed[off as usize] = true;
+        }
+    }
+    Ok(st)
+}
+
+/// `HeapTupleHeaderAdvanceConflictHorizon`.
+fn advance_horizon(c: &Cluster, t: &HeapTuple, h: &mut TransactionId) -> Result<()> {
+    let xmin = xmin_of(t);
+    let xmax = heap::update_xid(t, c)?;
+    let committed = t.infomask & crate::heap::HEAP_XMIN_COMMITTED != 0
+        || (t.infomask & HEAP_XMIN_FROZEN != crate::heap::HEAP_XMIN_INVALID
+            && c.xid_did_commit(xmin)?);
+    if committed && xmax != xmin && follows(xmax, *h) {
+        *h = xmax;
+    }
+    Ok(())
+}
+
+/// `heap_prune_record_unchanged_lp_normal` (without freezing: a tuple
+/// that isn't frozen already keeps the page from being all-frozen).
+fn unchanged_normal(
+    c: &Cluster,
+    st: &mut Plan,
+    t: &HeapTuple,
+    status: VacStatus,
+    _oldest: TransactionId,
+) -> Result<()> {
+    st.hastup = true;
+    let prunable = |st: &mut Plan, xid: TransactionId| {
+        if is_normal(xid) && (st.new_prune_xid == 0 || xid_precedes(xid, st.new_prune_xid)) {
+            st.new_prune_xid = xid;
+        }
+    };
+    match status {
+        VacStatus::Live => {
+            st.live_tuples += 1;
+            let xmin = xmin_of(t);
+            if is_normal(xmin) && follows(xmin, st.newest_live_xid) {
+                st.newest_live_xid = xmin;
+            }
+        }
+        VacStatus::RecentlyDead => {
+            st.recently_dead += 1;
+            st.set_all_visible = false;
+            st.set_all_frozen = false;
+            prunable(st, heap::update_xid(t, c)?);
+        }
+        VacStatus::InsertInProgress => {
+            st.set_all_visible = false;
+            st.set_all_frozen = false;
+            prunable(st, xmin_of(t));
+        }
+        VacStatus::DeleteInProgress => {
+            st.live_tuples += 1;
+            st.set_all_visible = false;
+            st.set_all_frozen = false;
+            prunable(st, heap::update_xid(t, c)?);
+        }
+        VacStatus::Dead => unreachable!("dead tuples are pruned"),
+    }
+    if !prepare_freeze(t, st) {
+        st.set_all_frozen = false;
+    }
+    Ok(())
+}
+
+/// `heap_prune_chain`.
+#[allow(clippy::too_many_arguments)]
+fn prune_chain(
+    c: &Cluster,
+    p: &[u8],
+    maxoff: u16,
+    root: u16,
+    st: &mut Plan,
+    processed: &mut [bool],
+    htsv: &[Option<VacStatus>],
+    tuples: &[Option<HeapTuple>],
+    mark_unused_now: bool,
+) -> Result<()> {
+    let rootlp = page::item_id(p, root);
+    let mut off = root;
+    let mut prior_xmax: TransactionId = 0;
+    let mut chain: Vec<u16> = Vec::new();
+    let mut ndeadchain = 0;
+    let mut complete = true; // fell out of the loop, not `goto process_chain`
+    loop {
+        if off < 1 || off > maxoff || processed[off as usize] {
+            break;
+        }
+        let lp = page::item_id(p, off);
+        if lp.flags == LP_REDIRECT {
+            if !chain.is_empty() {
+                break;
+            }
+            chain.push(off);
+            off = rootlp.off;
+            continue;
+        }
+        if lp.flags != LP_NORMAL {
+            break;
+        }
+        let Some(t) = tuples[off as usize].as_ref() else {
+            break;
+        };
+        if prior_xmax != 0 && xmin_of(t) != prior_xmax {
+            break;
+        }
+        chain.push(off);
+        match htsv[off as usize].unwrap() {
+            VacStatus::Dead => {
+                ndeadchain = chain.len();
+                advance_horizon(c, t, &mut st.latest_xid_removed)?;
+            }
+            VacStatus::RecentlyDead => {}
+            _ => {
+                complete = false;
+                break;
+            }
+        }
+        if t.infomask2 & HEAP_HOT_UPDATED == 0 {
+            complete = false;
+            break;
+        }
+        off = t.ctid.1;
+        prior_xmax = heap::update_xid(t, c)?;
+    }
+    let record_dead_or_unused =
+        |st: &mut Plan, processed: &mut [bool], o: u16, was_normal: bool| {
+            processed[o as usize] = true;
+            if mark_unused_now {
+                st.nowunused.push(o);
+            } else {
+                st.nowdead.push(o);
+                st.deadoffsets.push(o);
+            }
+            if was_normal {
+                st.ndeleted += 1;
+            }
+        };
+    if complete && rootlp.flags == LP_REDIRECT && chain.len() < 2 {
+        record_dead_or_unused(st, processed, root, false);
+        return Ok(());
+    }
+    let unused = |st: &mut Plan, processed: &mut [bool], o: u16| {
+        processed[o as usize] = true;
+        st.nowunused.push(o);
+        st.ndeleted += 1;
+    };
+    if ndeadchain == 0 {
+        let mut i = 0;
+        if rootlp.flags == LP_REDIRECT {
+            processed[root as usize] = true;
+            i = 1;
+        }
+        for &o in &chain[i..] {
+            processed[o as usize] = true;
+            let t = tuples[o as usize].as_ref().unwrap();
+            unchanged_normal(c, st, t, htsv[o as usize].unwrap(), 0)?;
+        }
+    } else if ndeadchain == chain.len() {
+        record_dead_or_unused(st, processed, root, rootlp.flags == LP_NORMAL);
+        for &o in &chain[1..] {
+            unused(st, processed, o);
+        }
+    } else {
+        processed[root as usize] = true;
+        st.redirected.push((root, chain[ndeadchain]));
+        if rootlp.flags == LP_NORMAL {
+            st.ndeleted += 1;
+        }
+        st.hastup = true;
+        for &o in &chain[1..ndeadchain] {
+            unused(st, processed, o);
+        }
+        for &o in &chain[ndeadchain..] {
+            processed[o as usize] = true;
+            let t = tuples[o as usize].as_ref().unwrap();
+            unchanged_normal(c, st, t, htsv[o as usize].unwrap(), 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// `heap_page_prune_execute` on the primary.
+fn execute(p: &mut [u8], st: &Plan, lp_truncate_only: bool) {
+    for &(from, to) in &st.redirected {
+        page::set_line_pointer(p, from, LP_REDIRECT, to);
+    }
+    for &o in &st.nowdead {
+        page::set_line_pointer(p, o, LP_DEAD, 0);
+    }
+    for &o in &st.nowunused {
+        page::set_line_pointer(p, o, LP_UNUSED, 0);
+    }
+    if lp_truncate_only {
+        page::truncate_line_pointers(p);
+    } else {
+        page::repair_fragmentation(p);
+    }
+}
+
+/// The hint bits checking each tuple sets (`HeapTupleSatisfiesVacuum`'s
+/// `SetHintBits`), and `MarkBufferDirtyHint`'s WAL: with checksums, the
+/// first hint after a checkpoint logs the page (`XLogSaveBufferForHint`,
+/// `FPI_FOR_HINT`); otherwise hints aren't logged. Whether it logged.
+fn set_hints(
+    pool: &mut crate::bufmgr::Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+) -> Result<bool> {
+    const XLOG_FPI_FOR_HINT: u8 = 0xA0;
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+    let mut changed = false;
+    for off in 1..=page::max_offset(&p[..]) {
+        let lp = page::item_id(&p[..], off);
+        let (s, l) = (lp.off as usize, lp.len as usize);
+        if lp.flags != LP_NORMAL || s + l > BLCKSZ || l < heap::HEADER_LEN {
+            continue;
+        }
+        let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
+        let bits = heap::vacuum_hints(&t, c)?;
+        if bits & !t.infomask != 0 {
+            p[s + 20..s + 22].copy_from_slice(&(t.infomask | bits).to_le_bytes());
+            changed = true;
+        }
+    }
+    if changed
+        && c.checksums()
+        && xlog::page_lsn(&p[..]) <= c.buffers.with_wal(true, |w, _| Ok(w.redo))?
+    {
+        let mut r = Record::new(xlog::RM_XLOG_ID, XLOG_FPI_FOR_HINT, 0);
+        r.block(
+            0,
+            rel,
+            Fork::Main,
+            blk,
+            xlog::REGBUF_FORCE_IMAGE | xlog::REGBUF_STANDARD,
+        );
+        // (0: a relation without WAL)
+        return Ok(c.buffers.log(pool, &r)? != 0);
+    }
+    pool.skip_wal(rel, Fork::Main, blk);
+    Ok(false)
+}
+
+/// `log_heap_prune_and_freeze` (no freeze plans).
+#[allow(clippy::too_many_arguments)]
+fn log_prune(
+    pool: &mut crate::bufmgr::Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+    vm_blk: Option<u32>,
+    vmflags: u8,
+    conflict_xid: TransactionId,
+    cleanup_lock: bool,
+    info: u8,
+    frozen: &[Freeze],
+    redirected: &[(u16, u16)],
+    dead: &[u16],
+    unused: &[u16],
+    xid: TransactionId,
+) -> Result<()> {
+    let do_prune = !redirected.is_empty() || !dead.is_empty() || !unused.is_empty();
+    let do_set_vm = vmflags != 0;
+    let lsn = page::header(&pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?[..]).lsn;
+    let mut regflags = xlog::REGBUF_STANDARD;
+    if lsn == 0 {
+        regflags |= xlog::REGBUF_FORCE_IMAGE;
+    } else if !do_prune && frozen.is_empty() && (!do_set_vm || !c.checksums()) {
+        regflags |= xlog::REGBUF_NO_IMAGE;
+    }
+    let mut r = Record::new(xlog::RM_HEAP2_ID, info, xid);
+    let mut flags = 0u16;
+    {
+        let d = r.block(0, rel, Fork::Main, blk, regflags);
+        // heap_log_freeze_plan: tuples with the same changes share a plan
+        let mut frz = frozen.to_vec();
+        frz.sort_unstable_by_key(|&(off, xmax, im2, im)| (xmax, im2, im, off));
+        let plans: Vec<&[Freeze]> = frz
+            .chunk_by(|a, b| (a.1, a.2, a.3) == (b.1, b.2, b.3))
+            .collect();
+        if !plans.is_empty() {
+            flags |= XLHP_HAS_FREEZE_PLANS;
+            d.u16(plans.len() as u16).u16(0);
+            for pl in &plans {
+                let (_, xmax, im2, im) = pl[0];
+                d.u32(xmax)
+                    .u16(im2)
+                    .u16(im)
+                    .u8(0)
+                    .u8(0)
+                    .u16(pl.len() as u16);
+            }
+        }
+        if !redirected.is_empty() {
+            flags |= XLHP_HAS_REDIRECTIONS;
+            d.u16(redirected.len() as u16);
+            for &(a, b) in redirected {
+                d.u16(a).u16(b);
+            }
+        }
+        if !dead.is_empty() {
+            flags |= XLHP_HAS_DEAD_ITEMS;
+            d.u16(dead.len() as u16);
+            for &o in dead {
+                d.u16(o);
+            }
+        }
+        if !unused.is_empty() {
+            flags |= XLHP_HAS_NOW_UNUSED_ITEMS;
+            d.u16(unused.len() as u16);
+            for &o in unused {
+                d.u16(o);
+            }
+        }
+        for &(off, ..) in &frz {
+            d.u16(off);
+        }
+    }
+    if let Some(v) = vm_blk {
+        r.block(1, rel, Fork::Vm, v, 0);
+    }
+    if vmflags & VM_ALL_VISIBLE != 0 {
+        flags |= XLHP_VM_ALL_VISIBLE;
+        if vmflags & VM_ALL_FROZEN != 0 {
+            flags |= XLHP_VM_ALL_FROZEN;
+        }
+    }
+    if conflict_xid != 0 {
+        flags |= XLHP_HAS_CONFLICT_HORIZON;
+    }
+    if cleanup_lock {
+        flags |= XLHP_CLEANUP_LOCK;
+    }
+    r.main.u16(flags);
+    if conflict_xid != 0 {
+        r.main.u32(conflict_xid);
+    }
+    c.buffers.log(pool, &r).map(drop)
+}
+
+/// `heap_vacuum_rel` up to the index cleanup: both heap passes, with
+/// `bulk_delete` called on the dead TIDs (if any, and not bypassed)
+/// before the second. Runs in `x`, whose own snapshot doesn't hold back
+/// the horizon.
+pub fn vacuum_heap(
+    x: &Transaction,
+    rel: RelFileLocator,
+    params: &Params,
+    bulk_delete: &mut dyn FnMut(&std::collections::HashSet<Tid>) -> Result<()>,
+) -> Result<Outcome> {
+    let c = x.cluster();
+    let oldest = c.oldest_nonremovable(Some(x));
+    // vacuum_get_cutoffs
+    let freeze_limit = if params.freeze {
+        oldest
+    } else {
+        oldest.wrapping_sub(50_000_000)
+    };
+    let freeze_limit = if is_normal(freeze_limit) {
+        freeze_limit
+    } else {
+        crate::clog::FIRST_NORMAL_XID
+    };
+    let needs_wal = c.buffers.lock().needs_wal(&c.smgr, rel, Fork::Main);
+    let xid = x.xid_if_any().unwrap_or(0);
+    let rel_pages = c.buffers.lock().nblocks(&c.smgr, rel, Fork::Main)?;
+    let mut out = Outcome {
+        rel_pages,
+        ..Outcome::default()
+    };
+    let (mut do_index_vacuuming, mut do_index_cleanup) = (true, true);
+    let consider_bypass = params.index_cleanup.is_none();
+    if params.index_cleanup == Some(false) {
+        do_index_vacuuming = false;
+        do_index_cleanup = false;
+    }
+    let skipwithvm = !params.aggressive;
+    let mark_unused_now = params.nindexes == 0;
+    let mut dead: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
+    let (mut scanned_new, mut live, mut recently_dead) = (0u32, 0f64, 0f64);
+    let mut lpdead_item_pages = 0u32;
+    let mut next_unskippable: Option<u32> = None;
+    let mut blk = 0u32;
+    while blk < rel_pages {
+        // heap_vac_scan_next_block / find_next_unskippable_block
+        if next_unskippable.is_none_or(|n| blk > n) {
+            let mut n = next_unskippable.map_or(0, |n| n + 1).max(blk);
+            {
+                let pool = c.buffers.lock();
+                loop {
+                    let bits = vm_status(&pool, c, rel, n);
+                    if bits & VM_ALL_VISIBLE == 0 || n == rel_pages - 1 || !skipwithvm {
+                        break;
+                    }
+                    if bits & VM_ALL_FROZEN != 0 {
+                        n += 1;
+                        continue;
+                    }
+                    if params.aggressive {
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            if n - blk >= SKIP_PAGES_THRESHOLD {
+                blk = n;
+            }
+            next_unskippable = Some(n);
+        }
+        out.scanned_pages += 1;
+        let mut pool = c.buffers.lock();
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+        // lazy_scan_new_or_empty
+        if page::is_new(&p[..]) {
+            pool.skip_wal(rel, Fork::Main, blk);
+            scanned_new += 1;
+            if crate::freespace::recorded(&mut pool, c, rel, blk)? == 0 {
+                crate::freespace::record(&mut pool, c, rel, blk, BLCKSZ - page::HEADER_SIZE)?;
+            }
+            blk += 1;
+            continue;
+        }
+        if page_is_empty(&p[..]) {
+            if page::header(&p[..]).flags & PD_ALL_VISIBLE == 0 {
+                let f = page::header(&p[..]).flags;
+                page::set_flags(&mut p[..], f | PD_ALL_VISIBLE);
+                p[20..24].fill(0);
+                let bits = VM_ALL_VISIBLE | VM_ALL_FROZEN;
+                let vm = vm_set(&mut pool, c, rel, blk, bits)?;
+                log_prune(
+                    &mut pool,
+                    c,
+                    rel,
+                    blk,
+                    Some(vm),
+                    bits,
+                    0,
+                    false,
+                    XLOG_HEAP2_PRUNE_VACUUM_SCAN,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    xid,
+                )?;
+            }
+            let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+            let free = page::heap_free_space(&p[..]);
+            crate::freespace::record(&mut pool, c, rel, blk, free)?;
+            blk += 1;
+            continue;
+        }
+        // lazy_scan_prune
+        let old_vmbits = pool_vm_status(&mut pool, c, rel, blk)?;
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+        let mut has_lpdead = false;
+        if skipwithvm && old_vmbits & VM_ALL_FROZEN != 0 {
+            // prune_freeze_fast_path
+            if page::header(&p[..]).prune_xid != 0 {
+                p[20..24].fill(0);
+            }
+            pool.skip_wal(rel, Fork::Main, blk);
+            let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+            for off in 1..=page::max_offset(&p[..]) {
+                let lp = page::item_id(&p[..], off);
+                if lp.flags != LP_UNUSED {
+                    out.nonempty_pages = blk + 1;
+                }
+                if lp.flags == LP_NORMAL {
+                    live += 1.0;
+                }
+            }
+            pool.skip_wal(rel, Fork::Main, blk);
+        } else {
+            let hint_fpi = set_hints(&mut pool, c, rel, blk)?;
+            let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+            let mut st = plan(c, &p[..], blk, (oldest, freeze_limit), mark_unused_now)?;
+            if st.set_all_visible
+                && is_normal(st.newest_live_xid)
+                && !xid_precedes(st.newest_live_xid, oldest)
+            {
+                st.set_all_visible = false;
+                st.set_all_frozen = false;
+            }
+            let do_prune =
+                !st.redirected.is_empty() || !st.nowdead.is_empty() || !st.nowunused.is_empty();
+            let h = page::header(&p[..]);
+            let do_hint_prune = h.prune_xid != st.new_prune_xid || h.flags & PD_PAGE_FULL != 0;
+            // heap_page_will_freeze: required, or opportunistic if the page
+            // would be all-frozen and gets an image anyway
+            let mut do_freeze = st.freeze_required;
+            if !do_freeze && st.set_all_frozen && !st.frozen.is_empty() && needs_wal {
+                let backup = h.lsn <= c.buffers.with_wal(true, |w, _| Ok(w.redo))?;
+                do_freeze = hint_fpi
+                    || do_prune && backup
+                    || !do_prune && do_hint_prune && c.checksums() && backup;
+            }
+            if !do_freeze {
+                if !st.frozen.is_empty() {
+                    st.set_all_frozen = false;
+                }
+                st.frozen.clear();
+            }
+            if !st.deadoffsets.is_empty() {
+                st.set_all_visible = false;
+                st.set_all_frozen = false;
+            }
+            // heap_page_will_set_vm
+            let mut new_vmbits = 0;
+            if st.set_all_visible {
+                new_vmbits = VM_ALL_VISIBLE | if st.set_all_frozen { VM_ALL_FROZEN } else { 0 };
+                if new_vmbits == old_vmbits {
+                    new_vmbits = 0;
+                }
+            }
+            let do_set_vm = new_vmbits != 0;
+            let mut conflict_xid = if do_set_vm { st.newest_live_xid } else { 0 };
+            if do_freeze && follows(st.freeze_conflict, conflict_xid) {
+                conflict_xid = st.freeze_conflict;
+            }
+            if do_prune && follows(st.latest_xid_removed, conflict_xid) {
+                conflict_xid = st.latest_xid_removed;
+            }
+            if do_hint_prune {
+                p[20..24].copy_from_slice(&st.new_prune_xid.to_le_bytes());
+                let f = page::header(&p[..]).flags;
+                page::set_flags(&mut p[..], f & !PD_PAGE_FULL);
+            }
+            if do_prune || do_freeze || do_set_vm {
+                if do_prune {
+                    execute(&mut p[..], &st, false);
+                }
+                // heap_freeze_prepared_tuples
+                for &(off, xmax, im2, im) in &st.frozen {
+                    let s = page::item_id(&p[..], off).off as usize;
+                    p[s + 4..s + 8].copy_from_slice(&xmax.to_le_bytes());
+                    p[s + 18..s + 20].copy_from_slice(&im2.to_le_bytes());
+                    p[s + 20..s + 22].copy_from_slice(&im.to_le_bytes());
+                }
+                let mut vm = None;
+                if do_set_vm {
+                    let f = page::header(&p[..]).flags;
+                    page::set_flags(&mut p[..], f | PD_ALL_VISIBLE);
+                    p[20..24].fill(0);
+                    vm = Some(vm_set(&mut pool, c, rel, blk, new_vmbits)?);
+                }
+                log_prune(
+                    &mut pool,
+                    c,
+                    rel,
+                    blk,
+                    vm,
+                    new_vmbits,
+                    conflict_xid,
+                    do_prune,
+                    XLOG_HEAP2_PRUNE_VACUUM_SCAN,
+                    &st.frozen,
+                    &st.redirected,
+                    &st.nowdead,
+                    &st.nowunused,
+                    xid,
+                )?;
+            } else {
+                // MarkBufferDirtyHint, or nothing changed
+                pool.skip_wal(rel, Fork::Main, blk);
+            }
+            out.tuples_deleted += st.ndeleted;
+            out.lpdead_items += st.deadoffsets.len() as u64;
+            live += st.live_tuples as f64;
+            recently_dead += st.recently_dead as f64;
+            if st.hastup {
+                out.nonempty_pages = blk + 1;
+            }
+            if !st.deadoffsets.is_empty() {
+                lpdead_item_pages += 1;
+                has_lpdead = true;
+                let mut d = st.deadoffsets.clone();
+                d.sort_unstable();
+                dead.insert(blk, d);
+            }
+        }
+        if params.nindexes == 0 || !do_index_vacuuming || !has_lpdead {
+            let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+            let free = page::heap_free_space(&p[..]);
+            crate::freespace::record(&mut pool, c, rel, blk, free)?;
+        }
+        blk += 1;
+    }
+    // vac_estimate_reltuples
+    out.new_live_tuples =
+        estimate_reltuples(params, rel_pages, out.scanned_pages, scanned_new, live);
+    out.new_rel_tuples = out.new_live_tuples.max(0.0) + recently_dead;
+    // lazy_vacuum
+    if !dead.is_empty() && params.nindexes > 0 {
+        let bypass = consider_bypass
+            && rel_pages > 0
+            && (lpdead_item_pages as f64) < rel_pages as f64 * BYPASS_THRESHOLD_PAGES;
+        // (bypassed: the LP_DEAD items stay for the next VACUUM)
+        if !bypass && do_index_vacuuming {
+            let tids: std::collections::HashSet<Tid> = (dead.iter())
+                .flat_map(|(&b, offs)| offs.iter().map(move |&o| (b, o)))
+                .collect();
+            bulk_delete(&tids)?;
+            out.index_scans += 1;
+            vacuum_heap_pass2(c, rel, &dead, oldest, xid)?;
+        }
+    }
+    {
+        let mut pool = c.buffers.lock();
+        crate::freespace::vacuum_range(&mut pool, c, rel, 0, rel_pages)?;
+    }
+    out.do_index_cleanup = params.nindexes > 0 && do_index_cleanup;
+    c.forget_target_block(rel);
+    Ok(out)
+}
+
+/// `vac_estimate_reltuples`.
+fn estimate_reltuples(p: &Params, total: u32, scanned: u32, scanned_new: u32, tuples: f64) -> f64 {
+    if scanned >= total {
+        return tuples;
+    }
+    let sampled = (scanned - scanned_new) as f64;
+    let sampleable = (total - scanned_new) as f64;
+    if p.old_rel_tuples < 0.0 || p.old_rel_pages == 0 {
+        if sampled <= 1.0 || sampled < sampleable * 0.02 {
+            return -1.0;
+        }
+        return ((tuples / sampled) * sampleable + 0.5).floor();
+    }
+    if p.old_rel_pages == total && (sampled <= 1.0 || sampled < sampleable * 0.02) {
+        return p.old_rel_tuples;
+    }
+    let density = p.old_rel_tuples / p.old_rel_pages as f64;
+    (density * (sampleable - sampled) + tuples + 0.5).floor()
+}
+
+/// `lazy_vacuum_heap_rel` / `lazy_vacuum_heap_page`: the dead items
+/// become unused, the page maybe all-visible, its free space recorded.
+fn vacuum_heap_pass2(
+    c: &Cluster,
+    rel: RelFileLocator,
+    dead: &BTreeMap<u32, Vec<u16>>,
+    oldest: TransactionId,
+    xid: TransactionId,
+) -> Result<()> {
+    for (&blk, offs) in dead {
+        let mut pool = c.buffers.lock();
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+        let (all_visible, all_frozen, newest) = would_be_all_visible(c, &p[..], blk, offs, oldest)?;
+        for &o in offs {
+            page::set_line_pointer(&mut p[..], o, LP_UNUSED, 0);
+        }
+        page::truncate_line_pointers(&mut p[..]);
+        let mut vmflags = 0;
+        let mut vm = None;
+        let mut conflict = 0;
+        if all_visible {
+            vmflags = VM_ALL_VISIBLE | if all_frozen { VM_ALL_FROZEN } else { 0 };
+            let f = page::header(&p[..]).flags;
+            page::set_flags(&mut p[..], f | PD_ALL_VISIBLE);
+            p[20..24].fill(0);
+            vm = Some(vm_set(&mut pool, c, rel, blk, vmflags)?);
+            conflict = newest;
+        }
+        log_prune(
+            &mut pool,
+            c,
+            rel,
+            blk,
+            vm,
+            vmflags,
+            conflict,
+            false,
+            XLOG_HEAP2_PRUNE_VACUUM_CLEANUP,
+            &[],
+            &[],
+            &[],
+            offs,
+            xid,
+        )?;
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+        let free = page::heap_free_space(&p[..]);
+        crate::freespace::record(&mut pool, c, rel, blk, free)?;
+    }
+    Ok(())
+}
+
+/// `heap_page_would_be_all_visible`: all-visible (and all-frozen) once
+/// `deadoffsets` are gone, and the newest live xmin.
+fn would_be_all_visible(
+    c: &Cluster,
+    p: &[u8],
+    blk: u32,
+    deadoffsets: &[u16],
+    oldest: TransactionId,
+) -> Result<(bool, bool, TransactionId)> {
+    let (mut all_frozen, mut newest) = (true, 0);
+    for off in 1..=page::max_offset(p) {
+        let lp = page::item_id(p, off);
+        if lp.flags == LP_UNUSED || lp.flags == LP_REDIRECT || deadoffsets.contains(&off) {
+            continue;
+        }
+        if lp.flags == LP_DEAD {
+            return Ok((false, false, 0));
+        }
+        let (s, l) = (lp.off as usize, lp.len as usize);
+        let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
+        if heap::satisfies_vacuum(&t, c, oldest)? != VacStatus::Live {
+            return Ok((false, false, 0));
+        }
+        let xmin = xmin_of(&t);
+        if is_normal(xmin) && !xid_precedes(xmin, oldest) {
+            return Ok((false, false, 0));
+        }
+        if is_normal(xmin) && follows(xmin, newest) {
+            newest = xmin;
+        }
+        let frozen = !is_normal(xmin) && (t.infomask & HEAP_XMAX_INVALID != 0 || t.xmax == 0);
+        if !frozen {
+            all_frozen = false;
+        }
+    }
+    Ok((true, all_frozen, newest))
+}
+
+/// `should_attempt_truncation`.
+pub fn should_truncate(out: &Outcome) -> bool {
+    let freeable = out.rel_pages - out.nonempty_pages.min(out.rel_pages);
+    freeable > 0
+        && (freeable >= REL_TRUNCATE_MINIMUM || freeable >= out.rel_pages / REL_TRUNCATE_FRACTION)
+}
+
+/// `lazy_truncate_heap` (the caller holds AccessExclusiveLock):
+/// `count_nondeletable_pages`, then `RelationTruncate`. The new length.
+pub fn truncate(x: &Transaction, rel: RelFileLocator, out: &Outcome) -> Result<u32> {
+    let c = x.cluster();
+    let mut pool = c.buffers.lock();
+    let orig = out.rel_pages;
+    if pool.nblocks(&c.smgr, rel, Fork::Main)? != orig {
+        return Ok(orig);
+    }
+    // count_nondeletable_pages
+    let mut new = out.nonempty_pages;
+    let mut buf = Box::new([0u8; BLCKSZ]);
+    for blk in (out.nonempty_pages..orig).rev() {
+        pool.get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut buf)?;
+        if page::is_new(&buf[..]) || page_is_empty(&buf[..]) {
+            continue;
+        }
+        if (1..=page::max_offset(&buf[..])).any(|o| page::item_id(&buf[..], o).flags != LP_UNUSED) {
+            new = blk + 1;
+            break;
+        }
+    }
+    if new >= orig {
+        return Ok(orig);
+    }
+    relation_truncate(x, &mut pool, rel, new)?;
+    c.forget_target_block(rel);
+    Ok(new)
+}
+
+/// `RelationTruncate` to `nblocks`: FSM and VM tails cleared (their last
+/// kept pages logged as images with checksums on), `XLOG_SMGR_TRUNCATE`
+/// flushed, the forks cut, the FSM's upper levels fixed.
+fn relation_truncate(
+    x: &Transaction,
+    pool: &mut crate::bufmgr::PoolGuard,
+    rel: RelFileLocator,
+    nblocks: u32,
+) -> Result<()> {
+    let c = x.cluster();
+    let fsm_blocks = crate::freespace::prepare_truncate(pool, c, rel, nblocks)?;
+    let vm_blocks = vm_prepare_truncate(pool, c, rel, nblocks)?;
+    // The images go first, as stock's critical sections log them before
+    // the truncation record.
+    pool.log_touched()?;
+    if pool.needs_wal(&c.smgr, rel, Fork::Main) {
+        let mut r = Record::new(
+            xlog::RM_SMGR_ID,
+            0x20 | xlog::XLR_SPECIAL_REL_UPDATE,
+            x.xid_if_any().unwrap_or(0),
+        );
+        r.main.u32(nblocks).locator(&rel).u32(7); // SMGR_TRUNCATE_ALL
+        c.log(&r, true)?;
+    }
+    pool.truncate_to(&c.smgr, rel, Fork::Main, nblocks)?;
+    if let Some(n) = fsm_blocks {
+        pool.truncate_to(&c.smgr, rel, Fork::Fsm, n)?;
+    }
+    if let Some(n) = vm_blocks {
+        pool.truncate_to(&c.smgr, rel, Fork::Vm, n)?;
+    }
+    if fsm_blocks.is_some() {
+        crate::freespace::vacuum_range(pool, c, rel, nblocks, u32::MAX)?;
+    }
+    Ok(())
+}
+
+/// `visibilitymap_prepare_truncate`.
+fn vm_prepare_truncate(
+    pool: &mut crate::bufmgr::Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    nheap: u32,
+) -> Result<Option<u32>> {
+    let n = pool.nblocks(&c.smgr, rel, Fork::Vm)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let (blk, rest) = (nheap / VM_PER_PAGE, nheap % VM_PER_PAGE);
+    if rest != 0 {
+        if blk >= n {
+            return Ok(None);
+        }
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Vm, blk)?;
+        let byte = page::HEADER_SIZE + rest as usize / 4;
+        p[byte + 1..].fill(0);
+        p[byte] &= ((1u16 << ((rest % 4) * 2)) - 1) as u8;
+        if !c.checksums() {
+            pool.skip_wal(rel, Fork::Vm, blk);
+        }
+        Ok(Some(blk + 1))
+    } else if n <= blk {
+        Ok(None)
+    } else {
+        Ok(Some(blk))
+    }
+}
