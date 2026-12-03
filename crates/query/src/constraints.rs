@@ -362,11 +362,25 @@ pub(crate) fn add_new_checks(
             }
             None => {
                 let mut vars: Vec<i16> = Vec::new();
-                for v in cooked.expr.vars() {
-                    if !vars.contains(&v.varattno) {
-                        vars.push(v.varattno);
+                // a whole-row reference (stock: Var 0) is a RowExpr here and
+                // contributes no column name
+                let reltype = rel.reltype;
+                crate::nodes::walk_expr(&cooked.expr, 0, &mut |e, d| {
+                    let a = match e {
+                        Expr::Var(v) if d == 0 => v.varattno,
+                        Expr::Row(r)
+                            if r.row_typeid == reltype
+                                && r.row_format == ast::CoercionForm::ImplicitCast =>
+                        {
+                            0
+                        }
+                        _ => return true,
+                    };
+                    if !vars.contains(&a) {
+                        vars.push(a);
                     }
-                }
+                    false
+                });
                 let col = match vars[..] {
                     [a] => cat.attribute(relid, a).map_or("", |a| a.attname.as_str()),
                     _ => "",
