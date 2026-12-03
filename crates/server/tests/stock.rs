@@ -183,8 +183,7 @@ impl Server {
         s += &String::from_utf8_lossy(&out.stderr);
         let dir = self.dir.display().to_string();
         let masked = format!("{}X", &dir[..dir.len() - 1]);
-        s.replace(&dir, &masked)
-            .replace(&self.port.to_string(), "PORT_")
+        mask_port(&s.replace(&dir, &masked), self.port)
             .lines()
             .map(|l| {
                 let name = l.split('|').next().unwrap_or("").trim();
@@ -259,6 +258,35 @@ fn comparable(m: B) -> B {
         ),
         m => m,
     }
+}
+
+/// Masks the server's port as `PORT_` where it stands alone, not inside
+/// a longer token such as an md5 (that made `hash_index_files` flaky).
+fn mask_port(s: &str, port: u16) -> String {
+    let p = port.to_string();
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for (i, _) in s.match_indices(&p) {
+        let j = i + p.len();
+        let alone = (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && (j == b.len() || !b[j].is_ascii_alphanumeric());
+        if alone && i >= last {
+            out.push_str(&s[last..i]);
+            out.push_str("PORT_");
+            last = j;
+        }
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+#[test]
+fn mask_port_skips_hashes() {
+    assert_eq!(
+        mask_port("port 51277, bc0451277240", 51277),
+        "port PORT_, bc0451277240"
+    );
 }
 
 fn first_diff(a: &str, b: &str) -> String {
