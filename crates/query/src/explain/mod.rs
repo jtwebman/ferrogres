@@ -533,7 +533,11 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 p = c;
             }
             Plan::SubqueryScan {
-                qual, child, level, ..
+                qual,
+                child,
+                level,
+                projects: false,
+                ..
             } if qual.is_empty() => {
                 p = child;
                 if let Some(l) = level {
@@ -662,6 +666,13 @@ pub(crate) struct Ex<'a> {
     /// What a PARAM_EXEC Param prints as (`find_param_referent`).
     params: RefCell<HashMap<usize, String>>,
     printed: HashSet<usize>,
+    /// Levels with MIN/MAX InitPlans: their childless `Result` is the
+    /// one made for them (`RESULT_TYPE_MINMAX`).
+    minmax_levels: HashSet<usize>,
+    /// The input of the WindowAgg being shown (else null): a window
+    /// function it computes prints bare, one from below parenthesized
+    /// (get_variable).
+    cur_window: std::cell::Cell<*const Plan>,
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
@@ -737,6 +748,8 @@ impl<'a> Ex<'a> {
                 - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
             params: RefCell::default(),
             printed: HashSet::new(),
+            minmax_levels: HashSet::new(),
+            cur_window: std::cell::Cell::new(std::ptr::null()),
             windows: HashMap::new(),
             ctx,
             stats: None,
@@ -1241,6 +1254,20 @@ impl<'a> Ex<'a> {
         let est = self.est(raw, lvl);
         let top = top || sh.lvl != lvl;
         let (p, lvl) = (sh.p, sh.lvl);
+        self.cur_window.set(match p {
+            Plan::WindowAgg { child, .. } => &**child,
+            _ => std::ptr::null(),
+        });
+        if top {
+            let mut inits = Vec::new();
+            self.init_plans(raw, lvl, &mut inits);
+            if inits
+                .iter()
+                .any(|s| s.plan_name.starts_with(crate::plan::planagg::PLAN_NAME))
+            {
+                self.minmax_levels.insert(lvl);
+            }
+        }
         let text = self.out.format == Format::Text;
         let (pname, sname, strategy, operation): (String, &str, Option<&str>, Option<&str>) =
             match p {
@@ -2251,6 +2278,8 @@ impl<'a> Ex<'a> {
                 partition,
                 order,
                 child,
+                run_condition,
+                qual,
                 ..
             } => {
                 let mut w = format!(
@@ -2277,6 +2306,9 @@ impl<'a> Ex<'a> {
                 }
                 w.push(')');
                 self.out.text("Window", &w);
+                self.show_qual("Run Condition", &own(run_condition), upper);
+                let mut merged = merged;
+                merged.extend(own(qual));
                 let has_qual = !merged.is_empty();
                 self.show_qual("Filter", &merged, upper);
                 if has_qual {
@@ -2347,8 +2379,15 @@ impl<'a> Ex<'a> {
                 }
             }
             Plan::Result { qual, .. } => {
-                let (one, rest): (Vec<At<'a>>, Vec<At<'a>>) =
-                    own(qual).into_iter().partition(|(e, _, _)| !has_vars(e));
+                let minmax = matches!(p, Plan::Result { child: None, .. })
+                    && self.minmax_levels.contains(&sh.lvl);
+                if minmax {
+                    self.out.text("Replaces", "MinMaxAggregate");
+                }
+                // create_minmaxagg_plan: HAVING is the resconstantqual
+                let (one, rest): (Vec<At<'a>>, Vec<At<'a>>) = own(qual)
+                    .into_iter()
+                    .partition(|(e, _, _)| minmax || !has_vars(e));
                 self.show_qual("One-Time Filter", &one, upper);
                 let mut f = rest;
                 f.extend(merged);
@@ -2541,6 +2580,25 @@ impl<'a> Estimator<'a> {
             }
             Plan::Limit { offset, count, .. } => {
                 v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
+            }
+            Plan::WindowAgg {
+                funcs,
+                child,
+                run_condition,
+                qual,
+                ..
+            } => {
+                // the window functions' arguments (over the input)
+                for f in funcs {
+                    v.extend(
+                        f.args
+                            .iter()
+                            .chain(&f.aggfilter)
+                            .map(|e| (e, &**child, lvl)),
+                    );
+                }
+                own(run_condition, &mut v);
+                own(qual, &mut v);
             }
             Plan::ModifyTable {
                 returning,

@@ -98,6 +98,10 @@ pub struct WindowNode {
     pending: Option<Row>,
     out: std::vec::IntoIter<Row>,
     done: bool,
+    /// `runcondition`, the top window's `qual`, `top_window`.
+    run_condition: Vec<ExprState>,
+    qual: Vec<ExprState>,
+    top: bool,
 }
 
 fn keys(cat: &catalog::CatalogSnapshot, k: &[SortKey]) -> Result<Vec<(SortKey, Support)>> {
@@ -230,7 +234,21 @@ impl<'a> WindowNode {
             pending: None,
             out: Vec::new().into_iter(),
             done: false,
+            run_condition: Vec::new(),
+            qual: Vec::new(),
+            top: true,
         })
+    }
+
+    pub(super) fn set_run_condition(
+        &mut self,
+        rc: Vec<ExprState>,
+        qual: Vec<ExprState>,
+        top: bool,
+    ) {
+        self.run_condition = rc;
+        self.qual = qual;
+        self.top = top;
     }
 
     /// `calculate_frame_offsets`.
@@ -303,12 +321,22 @@ impl<'a> WindowNode {
                     }
                 }
             }
-            self.out = self.partition(rows, cx)?.into_iter();
+            let (out, stop) = self.partition(rows, cx)?;
+            self.out = out.into_iter();
+            if stop {
+                // nothing after this can match the run condition
+                self.done = true;
+                self.pending = None;
+            }
         }
     }
 
-    /// Every row of one partition, with the window functions' values.
-    fn partition(&self, rows: Vec<Row>, cx: &ExecCx) -> Result<Vec<Row>> {
+    /// Every row of one partition, with the window functions' values,
+    /// and whether the run condition ended the whole scan. Once the run
+    /// condition fails, the functions aren't evaluated for the rest of the
+    /// partition: the top window drops those rows, a lower one returns
+    /// them with NULLs for the window functions (pass-through modes).
+    fn partition(&self, rows: Vec<Row>, cx: &ExecCx) -> Result<(Vec<Row>, bool)> {
         let n = rows.len();
         let mut group = vec![0; n];
         let mut gstart = vec![0];
@@ -337,32 +365,50 @@ impl<'a> WindowNode {
         let nf = p.w.funcs.len();
         let mut ntile: Vec<Ntile> = (0..nf).map(|_| Ntile::default()).collect();
         let mut caches: Vec<Option<AggCache>> = (0..nf).map(|_| None).collect();
-        let mut vals: Vec<Vec<Option<Datum>>> = vec![vec![None; nf]; n];
-        for (cur, v) in vals.iter_mut().enumerate() {
+        // use_pass_through
+        let pass_through = !self.top || !self.part.is_empty();
+        let mut run = true;
+        let mut out = Vec::with_capacity(n);
+        for (cur, row) in rows.iter().enumerate() {
             cx.check_cancel()?;
-            for i in 0..nf {
-                if !matches!(p.w.funcs[i].kind, Kind::Agg(_)) {
-                    v[i] = p.func(i, cur, &mut ntile[i])?;
+            let mut v = vec![None; nf];
+            if run {
+                for i in 0..nf {
+                    if !matches!(p.w.funcs[i].kind, Kind::Agg(_)) {
+                        v[i] = p.func(i, cur, &mut ntile[i])?;
+                    }
                 }
-            }
-            for i in 0..nf {
-                if matches!(p.w.funcs[i].kind, Kind::Agg(_)) {
-                    v[i] = p.agg(i, cur, &mut caches[i])?;
+                for i in 0..nf {
+                    if matches!(p.w.funcs[i].kind, Kind::Agg(_)) {
+                        v[i] = p.agg(i, cur, &mut caches[i])?;
+                    }
                 }
             }
             // Frame bounds are kept up to date for every row (their
             // in_range calls can fail even when nothing reads them).
             p.frame(cur)?;
+            let mut r = row.clone();
+            r.extend(v);
+            if run {
+                if !super::expr::qual(&self.run_condition, &r, cx)? {
+                    if !pass_through {
+                        return Ok((out, true));
+                    }
+                    if self.top {
+                        // WINDOWAGG_PASSTHROUGH_STRICT
+                        break;
+                    }
+                    // WINDOWAGG_PASSTHROUGH: stale values become NULL
+                    run = false;
+                    let w = r.len() - nf;
+                    r[w..].iter_mut().for_each(|d| *d = None);
+                } else if !super::expr::qual_n(&self.qual, &r, cx, 1)? {
+                    continue;
+                }
+            }
+            out.push(r);
         }
-        Ok(rows
-            .iter()
-            .zip(vals)
-            .map(|(r, v)| {
-                let mut r = r.clone();
-                r.extend(v);
-                r
-            })
-            .collect())
+        Ok((out, false))
     }
 }
 

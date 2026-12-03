@@ -66,9 +66,11 @@ mod likesupport;
 mod merge;
 mod outerjoin;
 pub(crate) mod partprune;
+pub(crate) mod planagg;
 mod pullup;
 pub(crate) mod selfuncs;
 mod sublinks;
+mod wincond;
 
 use inherit::expand_inherited_tables;
 use joinpath::LVL;
@@ -205,6 +207,9 @@ struct Glob<'a> {
     multiexpr: HashMap<(usize, usize, i32), SubPlan>,
     /// The finished level's `Planner::upper_needed`, for `plan_query`.
     last_reltarget: HashMap<usize, BTreeSet<i16>>,
+    /// For the next query planned: run conditions on its window
+    /// functions, by output column.
+    run_conds: Vec<(usize, wincond::RunCond)>,
 }
 
 impl Glob<'_> {
@@ -290,6 +295,7 @@ pub fn plan_with<'a>(
         merge_level: None,
         multiexpr: HashMap::new(),
         last_reltarget: HashMap::new(),
+        run_conds: Vec::new(),
     };
     let (plan, _) = plan_query(&mut g, q)?;
     Ok(Planned {
@@ -898,6 +904,7 @@ fn inline_ctes(g: &Glob, q: &mut Query) -> Result<()> {
 /// the set operation or the join tree, then the upper steps.
 fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let recursive = g.recursive.take();
+    let run_conds = std::mem::take(&mut g.run_conds);
     let mut q = q.clone();
     plan_ctes(g, &q)?;
     if g.env.is_some() {
@@ -1100,6 +1107,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if g.env.is_some() {
         outerjoin::reduce_outer_joins(g.cat, &mut q);
     }
+    let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
     let inh = expand_inherited_tables(g.cat, &mut q)?;
     let q = &q;
     let mut p = Planner {
@@ -1117,6 +1125,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         scan_paths: HashMap::new(),
         param_scans: HashMap::new(),
         virt: HashMap::new(),
+        run_conds,
     };
     let cat = p.cat;
 
@@ -1135,6 +1144,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     child: Box::new(body),
                     qual: Vec::new(),
                     level: None,
+                    projects: false,
                 })),
             },
             Some(Vec::new()),
@@ -1294,7 +1304,24 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 || q.having_qual.is_some()
                 || !q.grouping_sets.is_empty()
             {
-                p.agg(child, top_quals)?
+                let mut cands = p.agg(child, top_quals)?;
+                // create_minmaxagg_path: competes with the plain aggregate
+                if let Some(mm) = &minmax {
+                    let mut qual = Vec::new();
+                    if let Some(h) = &q.having_qual {
+                        conjuncts(planagg::replace_aggs(h, mm), &mut qual);
+                    }
+                    let tlist = (q.target_list.iter())
+                        .map(|t| planagg::replace_aggs(&t.expr, mm))
+                        .collect();
+                    let plan = Plan::Result {
+                        tlist,
+                        qual,
+                        child: None,
+                    };
+                    cands.push((plan, Some(Vec::new())));
+                }
+                cands
             } else {
                 vec![(
                     Plan::Result {
@@ -1306,9 +1333,14 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 )]
             };
         let mut out = Vec::new();
-        for (mut plan, hashed) in cands {
+        for (mut plan, mut hashed) in cands {
             if q.has_window_funcs {
-                plan = p.windows(plan)?;
+                let (w, order) = p.windows(plan)?;
+                plan = w;
+                hashed = Some(order);
+            }
+            if q.command_type == CmdType::Select {
+                mark_projecting_scan(&mut plan);
             }
             out.push((p.push_target(project_set(cat, plan)?), hashed));
         }
@@ -1618,6 +1650,8 @@ struct Planner<'a, 'g> {
     /// Per relation: its output columns and the VIRTUAL ones among them
     /// that its scan computes ([`Planner::virtual_scan`]).
     virt: HashMap<usize, VirtScan>,
+    /// Run conditions on the window functions of output columns.
+    run_conds: Vec<(usize, wincond::RunCond)>,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their
@@ -1874,16 +1908,38 @@ fn push_into_subquery(
     sub: &Query,
     qual: Vec<Expr>,
     barrier: bool,
-) -> (Query, Vec<Expr>) {
+) -> (Query, Vec<Expr>, Vec<(usize, wincond::RunCond)>) {
     let mut sub = sub.clone();
-    if !subquery_pushdown_safe(&sub) {
-        return (sub, qual);
+    let mut run_conds = Vec::new();
+    // a subquery whose only obstacle is its window functions
+    let windows = sub.has_window_funcs && {
+        let mut s = sub.clone();
+        s.has_window_funcs = false;
+        subquery_pushdown_safe(&s)
+    };
+    if !windows && !subquery_pushdown_safe(&sub) {
+        return (sub, qual, run_conds);
     }
     let mut above = Vec::new();
     for c in qual {
-        if !qual_pushdown_safe(cat, rti, &sub, &c, barrier) {
-            above.push(c);
-            continue;
+        let safe = if windows {
+            wincond::window_qual_safety(cat, rti, &sub, &c, barrier)
+        } else if qual_pushdown_safe(cat, rti, &sub, &c, barrier) {
+            wincond::Pushdown::Safe
+        } else {
+            wincond::Pushdown::Unsafe
+        };
+        match safe {
+            wincond::Pushdown::Safe => {}
+            wincond::Pushdown::RunCond
+                if !wincond::check_and_push_window_quals(cat, &sub, &c, &mut run_conds) =>
+            {
+                continue;
+            }
+            _ => {
+                above.push(c);
+                continue;
+            }
         }
         let mut c = c;
         crate::nodes::read::map_vars(&mut c, 0, &mut |v, d| {
@@ -1906,7 +1962,37 @@ fn push_into_subquery(
             }),
         });
     }
-    (sub, above)
+    (sub, above, run_conds)
+}
+
+/// A projection `Result` right over a Subquery Scan that returns other
+/// columns than the subquery's (in order) makes the scan non-trivial
+/// (`trivial_subqueryscan`: stock's scan would do the projection).
+fn mark_projecting_scan(p: &mut Plan) {
+    if let Plan::Result {
+        tlist,
+        child: Some(c),
+        ..
+    } = p
+        && let Plan::SubqueryScan {
+            scanrelid,
+            ncols,
+            projects,
+            child,
+            level: Some(_),
+            ..
+        } = &mut **c
+    {
+        // (stock flattens a UNION ALL subquery: no scan)
+        let union = matches!(&**child, Plan::Result { child: Some(c), .. }
+            if matches!(**c, Plan::SubqueryScan { level: None, .. }));
+        let exact = union
+            || tlist.len() == *ncols
+            && (tlist.iter().enumerate()).all(|(i, e)| {
+                matches!(e, Expr::Var(v) if v.varno == *scanrelid && v.varattno as usize == i + 1)
+            });
+        *projects |= !exact;
+    }
 }
 
 fn has_sublink(e: &Expr) -> bool {
@@ -2723,7 +2809,7 @@ impl Planner<'_, '_> {
         let (q, cat) = (self.q, self.cat);
         // The order the rows are in so far (sort clauses), for ORDER BY.
         let mut sorted: Vec<&SortGroupClause> = Vec::new();
-        if q.set_operations.is_none() && !q.has_window_funcs {
+        if q.set_operations.is_none() {
             sorted = by.iter().flatten().collect();
         }
         let mut cands = Vec::new();
@@ -2778,21 +2864,36 @@ impl Planner<'_, '_> {
                 cands.insert(0, (unique, by));
             }
         }
+        // make_pathkeys_for_sortclauses: ORDER BY keys a WHERE clause
+        // equates to a constant are redundant.
+        // ponytail: only without grouping, windows, DISTINCT or set operations.
+        let mut order: Vec<&SortGroupClause> = q.sort_clause.iter().collect();
+        if q.set_operations.is_none()
+            && !q.has_aggs
+            && !q.has_window_funcs
+            && q.group_clause.is_empty()
+            && q.grouping_sets.is_empty()
+            && q.distinct_clause.is_empty()
+            && let Some(w) = &q.jointree.quals
+        {
+            let mut quals = Vec::new();
+            conjuncts(w.clone(), &mut quals);
+            order.retain(|sc| {
+                indxpath::sort_pathkeys(cat, &q.target_list, std::slice::from_ref(*sc), &quals)
+                    .is_none_or(|k| !k.is_empty())
+            });
+        }
         let mut out = Vec::new();
         for (mut plan, sorted) in cands {
             let satisfied = (self.presorted && !q.has_window_funcs)
-                || (q.sort_clause.len() <= sorted.len()
-                    && q.sort_clause.iter().zip(&sorted).all(|(a, b)| {
+                || (order.len() <= sorted.len()
+                    && order.iter().zip(&sorted).all(|(a, b)| {
                         a.tle_sort_group_ref == b.tle_sort_group_ref
                             && a.sortop == b.sortop
                             && a.nulls_first == b.nulls_first
                     }));
             if !satisfied {
-                let keys = sort_keys(
-                    cat,
-                    &q.target_list,
-                    &q.sort_clause.iter().collect::<Vec<_>>(),
-                )?;
+                let keys = sort_keys(cat, &q.target_list, &order)?;
                 plan = Plan::Sort {
                     keys,
                     exprs: Vec::new(),
@@ -3456,13 +3557,14 @@ impl Planner<'_, '_> {
                 RteKind::Subquery(sub) => {
                     self.g
                         .choose_plan_name(&self.q.rte(rti).eref.aliasname, false);
-                    let (sub, qual) = push_into_subquery(
+                    let (sub, qual, run_conds) = push_into_subquery(
                         self.cat,
                         rti,
                         sub,
                         qual,
                         self.q.rte(rti).security_barrier,
                     );
+                    self.g.run_conds = run_conds;
                     let (child, pp, level) = plan_child(self.g, &sub)?;
                     let mut pp: Vec<(usize, Expr)> =
                         pp.into_iter().map(|(e, id)| (id, e)).collect();
@@ -3486,6 +3588,7 @@ impl Planner<'_, '_> {
                         child: Box::new(child),
                         qual,
                         level: Some(level),
+                        projects: sub.target_list.iter().any(|t| t.resjunk),
                     };
                     return Ok((plan, pp));
                 }
@@ -3621,6 +3724,7 @@ impl Planner<'_, '_> {
                 child: Box::new(child),
                 qual: Vec::new(),
                 level,
+                projects: false,
             })),
         })
     }
@@ -3961,6 +4065,21 @@ fn active_windows(
     (funcs, wfuncs, active)
 }
 
+/// Whether a WHERE conjunct `a = b` (or `b = a`) by an equality of the
+/// btree family of `sortop` puts `a` and `b` in one equivalence class.
+fn equated(cat: &CatalogSnapshot, quals: &[Expr], a: &Expr, b: &Expr, sortop: Oid) -> bool {
+    let Some((fam, _, _)) = crate::analyze::ordering_op_properties(cat, sortop) else {
+        return false;
+    };
+    let (a, b) = (cost::strip(a), cost::strip(b));
+    quals.iter().any(|q| {
+        matches!(q, Expr::Op(o) if o.kind == OpKind::Op && o.args.len() == 2
+            && ((cost::strip(&o.args[0]) == a && cost::strip(&o.args[1]) == b)
+                || (cost::strip(&o.args[0]) == b && cost::strip(&o.args[1]) == a))
+            && cat.amops_of(o.opno).any(|m| m.amopfamily == fam && m.amopstrategy == 3))
+    })
+}
+
 fn common_prefix_cmp(a: &[SortGroupClause], b: &[SortGroupClause]) -> std::cmp::Ordering {
     for (x, y) in a.iter().zip(b) {
         let o = y
@@ -3982,7 +4101,7 @@ impl Planner<'_, '_> {
     /// needs, then per active window in `select_active_windows` order a
     /// `Sort` and a `WindowAgg`. The projection reads their results; its
     /// qual (WHERE or HAVING) moves down to that first `Result`.
-    fn windows(&self, plan: Plan) -> Result<Plan> {
+    fn windows(&self, plan: Plan) -> Result<(Plan, Vec<SortGroupClause>)> {
         let Plan::Result {
             mut tlist,
             qual,
@@ -4046,6 +4165,8 @@ impl Planner<'_, '_> {
                 }
             }
         }
+        // make_window_input_target: in the final target list's order
+        keys.sort_unstable();
         let mut input_tlist: Vec<Expr> = keys.iter().map(|&i| tlist[i].clone()).collect();
         let mut layout: Vec<(usize, i16)> =
             (1..=keys.len()).map(|a| (WINKEY_VARNO, a as i16)).collect();
@@ -4072,7 +4193,33 @@ impl Planner<'_, '_> {
             qual,
             child,
         };
-        for (k, ((w, order), name)) in active.into_iter().zip(names).enumerate() {
+        mark_projecting_scan(&mut plan);
+        let nactive = active.len();
+        let mut top_qual = Vec::new();
+        // make_pathkeys_for_window: keys a WHERE clause equates to a
+        // constant or to an earlier key are redundant (PARTITION BY drops
+        // them; ORDER BY keeps them for peers and RANGE offsets, the sort
+        // doesn't need them).
+        let mut where_quals = Vec::new();
+        // (grouping sets null columns WHERE compared: not equivalent above)
+        if let Some(w) = &q.jointree.quals
+            && q.grouping_sets.is_empty()
+        {
+            conjuncts(w.clone(), &mut where_quals);
+        }
+        let redundant = |sc: &SortGroupClause, before: &[SortGroupClause]| {
+            let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
+            indxpath::sort_pathkeys(cat, &q.target_list, std::slice::from_ref(sc), &where_quals)
+                .is_some_and(|k| k.is_empty())
+                || before.iter().any(|b| {
+                    let be = &q.target_list[sort_group_col(&q.target_list, b)].expr;
+                    b.tle_sort_group_ref == sc.tle_sort_group_ref
+                        || equated(cat, &where_quals, e, be, sc.sortop)
+                })
+        };
+        // The order the rows come in (`path->pathkeys`).
+        let mut cur: Vec<SortGroupClause> = Vec::new();
+        for (k, ((mut w, _), name)) in active.into_iter().zip(names).enumerate() {
             let col = |sc: &SortGroupClause| {
                 let i = sort_group_col(&q.target_list, sc);
                 keys.iter().position(|&k| k == i).expect("window key")
@@ -4081,14 +4228,37 @@ impl Planner<'_, '_> {
                 l.map(|sc| sort_key(cat, sc, col(sc)))
                     .collect::<Result<Vec<_>>>()
             };
-            let sort = sk(&mut order.iter())?;
+            let mut part: Vec<SortGroupClause> = Vec::new();
+            for sc in &w.partition_clause {
+                if !redundant(sc, &part) {
+                    part.push(sc.clone());
+                }
+            }
+            w.partition_clause = part.clone();
+            let mut pathkeys = part;
+            for sc in &w.order_clause {
+                if !redundant(sc, &pathkeys) {
+                    pathkeys.push(sc.clone());
+                }
+            }
             // the first window's input may come sorted (the scan's order)
-            if !sort.is_empty() && !(self.presorted && k == 0) {
+            if k == 0 && self.presorted {
+                cur = pathkeys.clone();
+            }
+            // pathkeys_count_contained_in
+            let sorted = pathkeys.len() <= cur.len()
+                && pathkeys.iter().zip(&cur).all(|(a, b)| {
+                    a.tle_sort_group_ref == b.tle_sort_group_ref
+                        && a.sortop == b.sortop
+                        && a.nulls_first == b.nulls_first
+                });
+            if !sorted {
                 plan = Plan::Sort {
-                    keys: sort,
+                    keys: sk(&mut pathkeys.iter())?,
                     exprs: Vec::new(),
                     child: Box::new(plan),
                 };
+                cur = pathkeys;
             }
             let (ids, mine): (Vec<i16>, Vec<WindowFunc>) = wfuncs
                 .iter()
@@ -4096,6 +4266,40 @@ impl Planner<'_, '_> {
                 .filter(|(_, f)| f.winref == w.winref)
                 .map(|(i, f)| (i as i16 + 1, f.clone()))
                 .unzip();
+            // The WindowFuncRunConditions of its functions as OpExprs
+            // (create_one_window_path).
+            let top = k == nactive - 1;
+            let mut run_condition = Vec::new();
+            for &id in &ids {
+                let f = &funcs[id as usize - 1];
+                for (resno, rc) in &self.run_conds {
+                    let tle = crate::plan::cost::strip(&q.target_list[*resno - 1].expr);
+                    if !matches!(tle, Expr::WindowFunc(x) if **x == *f) {
+                        continue;
+                    }
+                    let wf = crate::analyze::var(WINDOW_VARNO, id, f.wintype, -1, f.wincollid);
+                    let args = if rc.wfunc_left {
+                        vec![wf, rc.arg.clone()]
+                    } else {
+                        vec![rc.arg.clone(), wf]
+                    };
+                    let e = Expr::Op(OpExpr {
+                        kind: OpKind::Op,
+                        opno: rc.opno,
+                        opfuncid: cat.oper(rc.opno).map_or(0, |o| o.oprcode),
+                        opresulttype: types::typoid::BOOL,
+                        opretset: false,
+                        opcollid: 0,
+                        inputcollid: rc.inputcollid,
+                        args,
+                        location: Loc(-1),
+                    });
+                    if !top {
+                        top_qual.push(e.clone());
+                    }
+                    run_condition.push(e);
+                }
+            }
             plan = Plan::WindowAgg {
                 funcs: mine,
                 ids: ids.clone(),
@@ -4106,6 +4310,13 @@ impl Planner<'_, '_> {
                     ..w.clone()
                 }),
                 layout: layout.clone(),
+                run_condition,
+                qual: if top {
+                    std::mem::take(&mut top_qual)
+                } else {
+                    Vec::new()
+                },
+                top,
                 child: Box::new(plan),
             };
             layout.extend(ids.iter().map(|&i| (WINDOW_VARNO, i)));
@@ -4113,10 +4324,11 @@ impl Planner<'_, '_> {
         for e in &mut tlist {
             replace_window_funcs(e, &funcs);
         }
-        Ok(Plan::Result {
+        let plan = Plan::Result {
             tlist,
             qual: Vec::new(),
             child: Some(Box::new(plan)),
-        })
+        };
+        Ok((plan, cur))
     }
 }
