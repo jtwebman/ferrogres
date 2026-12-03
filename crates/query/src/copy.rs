@@ -1498,6 +1498,11 @@ fn copy_from(
     let view = rel.relkind == b'v';
     let instead = (cat.triggers(relid).iter()).any(|t| t.tgtype & ins == ins);
     if rel.relkind == b'f' {
+        // CopyFrom's errors come after the CopyInResponse
+        let attnums = get_attnums(cat.columns(relid), &rel.relname, &stmt.attlist)?;
+        if stmt.filename.is_none() {
+            fe.copy_in_start(o.format == Fmt::Binary, attnums.len())?;
+        }
         if o.freeze {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -2407,7 +2412,10 @@ fn copy_to(
                         sqlstate::FEATURE_NOT_SUPPORTED,
                         "cannot copy from unpopulated materialized view \"%s\"", name
                     )
-                    .hint("Use the REFRESH MATERIALIZED VIEW command.", errors::args![]));
+                    .hint(
+                        "Use the REFRESH MATERIALIZED VIEW command.",
+                        errors::args![],
+                    ));
                 }
             }
             b'f' => {

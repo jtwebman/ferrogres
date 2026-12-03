@@ -7269,5 +7269,9 @@ fn transforms() {
 /// both protocols.
 #[test]
 fn near_pass_126() {
-    difftest_file("near_pass_126.sql", include_str!("sql/near_pass_126.sql"), 5);
+    difftest_file(
+        "near_pass_126.sql",
+        include_str!("sql/near_pass_126.sql"),
+        5,
+    );
 }
