@@ -910,6 +910,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: inet_ops (network_spgist.c), range_ops (rangetypes_spgist.c) — inet and rangetypes regress files need them; SP-GiST free space map; index-only scans returning index values; EXCLUDE with SP-GiST; redirect age by xmin horizon instead of "not in progress"; allTheSame random node choice (stock random too — test avoids it).
 - done when: inet and rangetypes SP-GiST parts match stock individually; regress count not lower.
 
+### P1-142 record/composite gaps: subfield assignment, record expansion, composite-returning functions in FROM
+- status: doing (agent p1-142)
+- deps: P1-130
+- owns: crates/query (analyze/transform of targets and FROM functions, exec of FieldStore/record expansion), crates/parser if needed
+- do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
+- done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
+
+### P1-143 constraint gaps
+- status: todo
+- deps: —
+- owns: crates/query (tablecmds constraints, ri_triggers), crates/catalog (pg_constraint)
+- do: "table constraints is not supported yet" (alter_table, constraints, generated_stored, generated_virtual, inherit — find which constraint forms); "exclusion constraints on btree indexes" (alter_table, constraints, index_including, inherit); "foreign keys on partitioned tables" (constraints, foreign_key, triggers, truncate); "PRIMARY KEY on a table with inheritance children" (alter_table, constraints, inherit); ALTER CONSTRAINT ... [NO] INHERIT with children (constraints, inherit).
+- done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-140 whole parallel group stalls ~5 s under the regress schedule (correctness)
 - status: doing (agent p1-140)
 - deps: —
