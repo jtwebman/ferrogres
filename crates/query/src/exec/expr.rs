@@ -155,8 +155,11 @@ pub struct SubPlanState {
     /// A hashed ANY (`useHashTable`): per test operator, the outer
     /// expression with its hash function and the subquery output column
     /// with its.
-    hash: Option<Vec<(ExprState, Builtin, usize, Builtin)>>,
+    hash: Option<Vec<HashKey>>,
 }
+
+/// A hashed ANY key: outer expression, its hash function, subquery column, its hash function.
+type HashKey = (ExprState, Builtin, usize, Builtin);
 
 enum Cached {
     Value(Option<Datum>),
@@ -1172,7 +1175,7 @@ fn hashed_keys(
     cat: &CatalogSnapshot,
     sp: &SubPlan,
     c: &dyn Fn(&Expr) -> Result<ExprState>,
-) -> Result<Option<Vec<(ExprState, Builtin, usize, Builtin)>>> {
+) -> Result<Option<Vec<HashKey>>> {
     let Some(t) = &sp.testexpr else {
         return Ok(None);
     };
