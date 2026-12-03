@@ -917,6 +917,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-145 near-pass sweep from the 91/243 run
+- status: doing (agent p1-145)
+- deps: —
+- owns: crates/parser, crates/query, crates/catalog, crates/types (not planner join search / plan/joinpath.rs, not FROM-clause analysis — P1-146)
+- do: smallest diffs first (91-run diffs saved in main checkout `build/scratch/diffs91.txt`): mvcc, select, insert, namespace, opr_sanity (oidvectoreq), euc_kr (EUC_KR conversion), tstypes (tsvectorin), database (ALTER DATABASE SET TABLESPACE), publication, strings, tsearch, oid8, pg_lsn, portals_inflight (cursor already in use), replica_identity, create_procedure (record → composite cast for INOUT), index_including, create_cast (I/O of types made by CREATE TYPE with SQL I/O fns), alter_column_type, copyencoding (GB18030, pg_read_binary_file), create_table, insert_conflict (arbiter matching), event_trigger + create_index + privileges (REINDEX SCHEMA/SYSTEM/DATABASE), hash_func (varbit/oidvector/range extended hashes), compression, generated_stored, hash_part, create_schema, combocid, enum, tid (currtid2), point/box subscripting (arrays, geometry, point, create_am, create_index, gist), portals, copydml (COPY (INSERT/UPDATE/DELETE ... RETURNING)), gin (gin_clean_pending_list), select_into (EXPLAIN CREATE TABLE AS). Skip C-language regress.so functions, numa.
+- done when: each fixed file matches individually (or its remaining diff noted here); stock test 0 diffs; regress count ≥ 91.
+
+### P1-146 FROM-clause gaps
+- status: doing (agent p1-146)
+- deps: P1-123
+- owns: crates/parser (FROM grammar), crates/query (analyze FROM items, planner/executor for them; plan/joinpath.rs for LATERAL inside JOIN)
+- do: "this FROM item is not supported yet" (join, partition_join, rowsecurity, subselect, tablesample — find which items: TABLESAMPLE (tablesample.c bernoulli/system, REPEATABLE), XMLTABLE, ...), "LATERAL references to other FROM items inside a JOIN is not supported yet" (create_table_like, join, rangefuncs, stats_import), "missing FROM-clause entry for table X" (join, misc, rangefuncs, rowtypes, updatable_views — find the scoping cases we get wrong), JOIN USING aliases (create_view, join).
+- done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-144 catalog snapshot reload under the global Catalogs mutex
 - status: todo
 - deps: P1-140
@@ -925,7 +939,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a test like P1-140's `createdb_no_stall` for CREATE ROLE / ALTER DATABASE loops shows probe queries < 50 ms; regress count not lower.
 
 ### P1-143b constraint gaps, slice 2: FKs on partitioned tables, NOT VALID NOT NULL, deferred unique
-- status: doing (agent p1-143b)
+- status: doing (p1-143b finished, merging; left: (2) NOT VALID NOT NULL + VALIDATE, (3) deferrable UNIQUE/exclusion, expression key names in details, parted_ch CHECK hunks, partition_remove_check partconstrdef filter)
 - deps: P1-143
 - owns: crates/query (constraints, ri_triggers, tablecmds partition attach/detach), crates/catalog (pg_constraint/pg_trigger rows)
 - do: (1) foreign keys on partitioned tables, both referencing and referenced (tablecmds.c addFkRecurseReferenced / addFkRecurseReferencing, CloneForeignKeyConstraints on ATTACH/CREATE PARTITION OF, DETACH keeps a standalone FK, RI triggers per partition like stock, pg_constraint conparentid rows) — constraints, foreign_key, triggers, truncate; (2) NOT VALID NOT NULL (`ADD CONSTRAINT nn NOT NULL a NOT VALID` skips the scan, VALIDATE CONSTRAINT, convalidated, pg_attribute.attnotnull semantics in PG18+); (3) deferrable UNIQUE / exclusion constraints checked at commit or SET CONSTRAINTS (unique_tbl, deferred_excl; nbtree UNIQUE_CHECK_PARTIAL + the unique_key_recheck trigger); (4) small ones from P1-143: second NOT NULL with a different name on the same column errors, NOT NULL constraint name already taken → "already exists", DROP NOT NULL on a PK column → "column ... is in a primary key", ALTER TABLE ONLY DROP NOT NULL on partitioned tables, expression index key names in errors.
