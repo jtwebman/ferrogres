@@ -917,6 +917,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-152 near-pass sweep from the 109/243 run, part 2
+- status: doing (agent p1-152)
+- deps: —
+- owns: whatever each hunk needs, except aggregates/window (P1-150) and plan/pullup (P1-123); keep each fix small
+- do: small-diff files (109-run diffs in main checkout `build/scratch/diffs109.txt`; re-measure first, P1-149/P1-151 may have fixed some): combocid (cmin/cmax shown wrong — correctness first), mvcc (relation not truncated by VACUUM), portals ("there is no parameter $1" in a cursor), publication ("this expression is not supported yet"), database (ALTER DATABASE SET TABLESPACE), select (missing Filter line), hash_part (satisfies_hash_partition arg-count check), compression (pglz column shown, "does not support compression"), enum (unsafe use of new enum value), generated_stored (permission on generation function), create_schema (CREATE SCHEMA ... elements referencing each other), gin (gin_clean_pending_list), event_trigger (REINDEX SCHEMA/SYSTEM/DATABASE, table_rewrite reasons), numa (pg_numa_available), xml (xml type input without libxml: stock's "unsupported XML feature" errors), lock (skip C test functions only if stock's expected allows), nls.
+- done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-151 small-feature sweep from the 109/243 run
 - status: doing (agent p1-151)
 - deps: —
