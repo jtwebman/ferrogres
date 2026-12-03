@@ -42,6 +42,7 @@ use errors::{error, sqlstate};
 
 pub mod array;
 mod boolean;
+pub mod brin;
 mod builtins;
 mod bytea;
 pub mod cash;
@@ -146,6 +147,8 @@ pub mod typoid {
     pub const PG_NDISTINCT: Oid = 3361;
     pub const PG_DEPENDENCIES: Oid = 3402;
     pub const PG_MCV_LIST: Oid = 5017;
+    pub const PG_BRIN_BLOOM_SUMMARY: Oid = 4600;
+    pub const PG_BRIN_MINMAX_MULTI_SUMMARY: Oid = 4601;
     pub const TXID_SNAPSHOT: Oid = 2970;
     pub const PG_SNAPSHOT: Oid = 5038;
     pub const OID8: Oid = 6437;
@@ -455,6 +458,18 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |d, _| pgstats::pg_dependencies_out(d.as_bytes()),
             |_, _| Err(pgstats::no_input("pg_dependencies")),
             |d| d.as_bytes().to_vec()
+        ),
+        PG_BRIN_BLOOM_SUMMARY => io!(
+            |_, _| Err(pgstats::no_input("pg_brin_bloom_summary")),
+            |d, _| brin::bloom_summary_out(d.as_bytes()),
+            |_, _| Err(pgstats::no_input("pg_brin_bloom_summary")),
+            |d| byteasend(d.as_bytes())
+        ),
+        PG_BRIN_MINMAX_MULTI_SUMMARY => io!(
+            |_, _| Err(pgstats::no_input("brin_minmax_multi_summary")),
+            |d, _| brin::minmax_multi_summary_out(d.as_bytes()),
+            |_, _| Err(pgstats::no_input("brin_minmax_multi_summary")),
+            |d| byteasend(d.as_bytes())
         ),
         PG_MCV_LIST => io!(
             |_, _| Err(pgstats::no_input("pg_mcv_list")),

@@ -14,6 +14,15 @@ select count(*) from bo where r @> 1500;
 select count(*) from bo where r is null;
 select count(*) from bo where pad = repeat('q', 400);
 select count(*) from bo where pad > repeat('p', 420);
+select count(*) from bo where t = 'w000421' and id = 421;
+select count(*) from bo where t = 'v3300';
+select count(*) from bo where ip = inet '10.0.4.4';
+select count(*) from bo where id between 100 and 130 and ip > inet '10.0.0.100';
+select count(*) from bo where ip = inet '192.168.0.0/16';
+explain (analyze, costs off, timing off, summary off, buffers off)
+  select count(*) from bo where t = 'w000421';
+explain (analyze, costs off, timing off, summary off, buffers off)
+  select count(*) from bo where id between 100 and 130 and ip > inet '10.0.0.100';
 select count(*) from bw where a = 9999;
 select count(*) from bw where a between 1300 and 1400;
 explain (analyze, costs off, timing off, summary off, buffers off)

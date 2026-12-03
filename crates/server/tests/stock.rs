@@ -5486,13 +5486,20 @@ fn brin_index_files() {
         let out = s.psql(&["-q", "-f", "brin_oracle.sql"]);
         assert!(!out.contains("ERROR") && !out.contains(" f\n"), "{out}");
     }
-    for name in ["bo_id", "bo_incl", "bo_long", "bw_a"] {
+    for name in [
+        "bo_id", "bo_incl", "bo_long", "bw_a", "bo_bloom", "bo_multi",
+    ] {
         let (want, got) = (brin_pages(&stock, name), brin_pages(&ours, name));
         assert!(want.len() >= 3, "{name}: {} pages", want.len());
         assert_eq!(want.len(), got.len(), "{name}: page count");
         for (blk, (w, g)) in want.iter().zip(&got).enumerate() {
             let at = w.iter().zip(g).position(|(a, b)| a != b);
-            assert!(at.is_none(), "{name} block {blk} differs at byte {at:?}");
+            assert!(
+                at.is_none(),
+                "{name} block {blk} differs at byte {at:?}\nstock {:02x?}\nours  {:02x?}",
+                at.map(|a| &w[a.saturating_sub(40)..a + 40]),
+                at.map(|a| &g[a.saturating_sub(40)..a + 40])
+            );
         }
     }
     let check = |s: &Server| s.psql(&["-f", "brin_oracle_check.sql"]);
@@ -5545,6 +5552,12 @@ fn brin_wal_records_match_stock() {
         "create index b_id on b using brin (id, t) with (pages_per_range = 2)",
         "-c",
         "create index b_r on b using brin (r)",
+        "-c",
+        "create index b_bloom on b using brin (id int4_bloom_ops(n_distinct_per_range = 50), t text_bloom_ops) \
+         with (pages_per_range = 4)",
+        "-c",
+        "create index b_multi on b using brin (id int4_minmax_multi_ops(values_per_range = 8)) \
+         with (pages_per_range = 4)",
         "-c",
         "insert into b select i, 'v' || i, null, repeat('p', 400) from generate_series(2001, 2300) i",
         "-c",

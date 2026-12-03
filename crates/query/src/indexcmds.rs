@@ -809,7 +809,7 @@ pub(crate) fn define_index_with(
                 _ => {}
             }
             if !elem.opclassopts.is_empty() {
-                attoptions = opclass_options(cx, opclass, &elem.opclassopts)?;
+                attoptions = opclass_options(cx, opclass, &elem.opclassopts, brin)?;
             }
         }
         // ConstructTupleDescriptor
@@ -972,12 +972,18 @@ pub(crate) fn define_index_with(
 
 /// `index_opclass_options`: operator class options checked against the
 /// opclass's options proc (support 10), as `attoptions`.
-fn opclass_options(cx: &Cx, opclass: Oid, defs: &[ast::DefElem]) -> Result<Vec<String>> {
+fn opclass_options(
+    cx: &Cx,
+    opclass: Oid,
+    defs: &[ast::DefElem],
+    brin: bool,
+) -> Result<Vec<String>> {
     let cat = cx.cat;
     let o = cat.opclass(opclass).unwrap();
     let (f, t) = (o.opcfamily, o.opcintype);
     let proc = cat
-        .amproc(f, t, t, 10)
+        // GIST_OPTIONS_PROC 10, BRIN_PROCNUM_OPTIONS 5
+        .amproc(f, t, t, if brin { 5 } else { 10 })
         .and_then(|p| cat.proc(p.amproc))
         .map(|p| p.prosrc.clone());
     let Some(proc) = proc else {
@@ -1005,6 +1011,15 @@ fn opclass_options(cx: &Cx, opclass: Oid, defs: &[ast::DefElem]) -> Result<Vec<S
     let kind = match proc.as_str() {
         "gtsvector_options" | "gtrgm_options" => {
             |n: &str| (n == "siglen").then_some((b'i', 1.0, 2024.0))
+        }
+        // brin_bloom_options, brin_minmax_multi_options
+        "brin_bloom_options" => |n: &str| match n {
+            "n_distinct_per_range" => Some((b'r', -1.0, i32::MAX as f64)),
+            "false_positive_rate" => Some((b'r', 0.0001, 0.25)),
+            _ => None,
+        },
+        "brin_minmax_multi_options" => {
+            |n: &str| (n == "values_per_range").then_some((b'i', 8.0, 256.0))
         }
         _ => |_: &str| None,
     };

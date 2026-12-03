@@ -91,6 +91,7 @@ mod conversioncmds;
 mod locmds;
 mod notify;
 pub use notify::NotifyHub;
+mod brinmulti;
 mod brinutil;
 pub mod copy;
 pub mod domaincmds;

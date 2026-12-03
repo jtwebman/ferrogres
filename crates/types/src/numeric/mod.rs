@@ -1621,6 +1621,11 @@ pub fn numeric_float8(n: &[u8]) -> Result<f64> {
     crate::float8in(&numeric_out(n))
 }
 
+/// `numeric_is_nan`.
+pub fn numeric_is_nan(n: &[u8]) -> bool {
+    num(n).is_nan()
+}
+
 /// `numeric_float8_no_overflow`: out of range gives +-Inf, no error.
 pub fn numeric_float8_no_overflow(n: &[u8]) -> f64 {
     let nm = num(n);
