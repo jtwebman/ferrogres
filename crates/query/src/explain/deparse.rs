@@ -702,6 +702,112 @@ impl<'a> Ex<'a> {
         let _ = write!(buf, " OVER {}", quote(&self.window_name(w.winref)));
     }
 
+    /// `get_func_sql_syntax` (the same forms as ruleutils/query.rs; no pretty parens).
+    fn func_sql_syntax(
+        &self,
+        buf: &mut String,
+        f: &FuncExpr,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+    ) -> bool {
+        let Some(p) = self.cat.proc(f.funcid) else {
+            return false;
+        };
+        let a = &f.args;
+        let n = a.len();
+        let const_text = |x: &Expr| match x {
+            Expr::Const(Const { value: Some(d), .. }) => {
+                Some(String::from_utf8_lossy(d.as_bytes()).into_owned())
+            }
+            _ => None,
+        };
+        let sub = |buf: &mut String, i: usize| self.expr(buf, &a[i], ctx, lvl, prefix, false);
+        match (p.proname.as_str(), n) {
+            ("timezone", 2) => {
+                buf.push('(');
+                sub(buf, 1);
+                buf.push_str(" AT TIME ZONE ");
+                sub(buf, 0);
+                buf.push(')');
+            }
+            ("timezone", 1) => {
+                buf.push('(');
+                sub(buf, 0);
+                buf.push_str(" AT LOCAL)");
+            }
+            ("overlaps", 4) => {
+                buf.push_str("((");
+                sub(buf, 0);
+                buf.push_str(", ");
+                sub(buf, 1);
+                buf.push_str(") OVERLAPS (");
+                sub(buf, 2);
+                buf.push_str(", ");
+                sub(buf, 3);
+                buf.push_str("))");
+            }
+            ("extract", 2) if const_text(&a[0]).is_some() => {
+                let _ = write!(buf, "EXTRACT({} FROM ", quote(&const_text(&a[0]).unwrap()));
+                sub(buf, 1);
+                buf.push(')');
+            }
+            ("system_user", 0) => buf.push_str("SYSTEM_USER"),
+            ("pg_collation_for", 1) => {
+                buf.push_str("COLLATION FOR (");
+                sub(buf, 0);
+                buf.push(')');
+            }
+            ("overlay", 3 | 4) => {
+                buf.push_str("OVERLAY(");
+                sub(buf, 0);
+                buf.push_str(" PLACING ");
+                sub(buf, 1);
+                buf.push_str(" FROM ");
+                sub(buf, 2);
+                if n == 4 {
+                    buf.push_str(" FOR ");
+                    sub(buf, 3);
+                }
+                buf.push(')');
+            }
+            ("position", 2) => {
+                buf.push_str("POSITION((");
+                sub(buf, 1);
+                buf.push_str(") IN (");
+                sub(buf, 0);
+                buf.push_str("))");
+            }
+            ("substring", 2 | 3) if !(n == 3 && a[1].typ() == types::typoid::TEXT) => {
+                buf.push_str("SUBSTRING(");
+                sub(buf, 0);
+                buf.push_str(" FROM ");
+                sub(buf, 1);
+                if n == 3 {
+                    buf.push_str(" FOR ");
+                    sub(buf, 2);
+                }
+                buf.push(')');
+            }
+            (k @ ("btrim" | "ltrim" | "rtrim"), 1 | 2) => {
+                buf.push_str(match k {
+                    "btrim" => "TRIM(BOTH",
+                    "ltrim" => "TRIM(LEADING",
+                    _ => "TRIM(TRAILING",
+                });
+                if n == 2 {
+                    buf.push(' ');
+                    sub(buf, 1);
+                }
+                buf.push_str(" FROM ");
+                sub(buf, 0);
+                buf.push(')');
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn opname(&self, opno: storage::Oid) -> String {
         self.cat
             .oper(opno)
@@ -745,6 +851,7 @@ impl<'a> Ex<'a> {
                     let typmod = e.typmod();
                     self.coercion(buf, &f.args[0], f.funcresulttype, typmod, ctx, lvl, prefix)
                 }
+                CoercionForm::SqlSyntax if self.func_sql_syntax(buf, f, ctx, lvl, prefix) => {}
                 _ => {
                     let _ = write!(buf, "{}(", self.func_name(f.funcid));
                     if f.funcvariadic {

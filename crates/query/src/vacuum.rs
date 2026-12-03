@@ -484,6 +484,13 @@ pub(crate) fn exec_vacuum(
                 // analyze_rel: the wrapper's AnalyzeForeignTable hook
                 return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
             }
+            if r.relhassubclass && cat.inheritance_children(relid).is_empty() {
+                let base = cur.as_ref().unwrap_or(cat);
+                if let Some(n) = base.clear_has_subclass(ctx.xact, relid)? {
+                    cur = Some(n);
+                    ctx.xact.command_counter_increment()?;
+                }
+            }
             if matches!(r.relkind, b'r' | b'm') {
                 // ponytail: relallvisible/relallfrozen as VACUUM (or a
                 // former one) left them: there is no visibility map to count.

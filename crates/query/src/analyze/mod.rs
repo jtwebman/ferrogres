@@ -472,6 +472,9 @@ pub fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
         (typoid::BPCHAR, m) if m < 0 => "bpchar".into(),
         // and so is an array of it (the typmod applies to the element)
         (1014, m) if m < 0 => "bpchar[]".into(),
+        // bit with typmod -1 is not BIT (= bit(1)): quoted so the parser keeps it
+        (1560, m) if m < 0 => "\"bit\"".into(),
+        (1561, m) if m < 0 => "\"bit\"[]".into(),
         (_, m) if m < 0 => cx.format_type(t),
         (typoid::BPCHAR | typoid::VARCHAR, m) => format!("{}({})", cx.format_type(t), m - 4),
         (1700, m) => {

@@ -222,6 +222,25 @@ impl CatalogSnapshot {
         Ok(())
     }
 
+    /// `SetRelationHasSubclass(relid, false)`, for ANALYZE of an inheritance
+    /// tree that has no children left (analyze.c acquire_inherited_sample_rows).
+    pub fn clear_has_subclass(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+    ) -> Result<Option<CatalogSnapshot>> {
+        if !self.rel(relid).is_some_and(|r| r.relhassubclass) {
+            return Ok(None);
+        }
+        let mut rows = self.rows.clone();
+        let new = self.update::<crate::PgClass>(
+            x,
+            |r| r.oid == relid,
+            |_, e| e.set("relhassubclass", crate::ddl::boolean(false)),
+        )?;
+        swap_in(&mut rows.class, new, |r| r.oid);
+        Ok(Some(CatalogSnapshot::new(self.db, rows)))
+    }
     /// `vac_update_relstats` for the numbers VACUUM/ANALYZE know:
     /// `pg_class.relpages`, `reltuples` and, if given, `relallvisible` and
     /// `relallfrozen`, written only if one changed. Returns the new
