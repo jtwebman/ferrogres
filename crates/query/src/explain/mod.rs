@@ -3480,7 +3480,9 @@ impl<'a> Estimator<'a> {
         let bucket = |nb: f64| {
             keys.iter()
                 .map(|k| self.bucketsize(k, nb, lvl))
-                .fold(1.0, f64::min)
+                .fold((1.0, 1.0), |(b, m): (f64, f64), (tb, tm)| {
+                    (b.min(tb), if tm > 0.0 { m.min(tm) } else { m })
+                })
         };
         self.cp
             .hashjoin_ex(o, i, hashclauses.len(), &bucket, hqc, oqc, tuples, rows, sc)
@@ -3520,29 +3522,50 @@ impl<'a> Estimator<'a> {
 
     /// `estimate_hash_bucket_stats` without statistics: the fraction of
     /// the inner rows in the bucket of a value of `key`.
-    fn bucketsize(&self, key: &Expr, nbuckets: f64, lvl: usize) -> f64 {
+    fn bucketsize(&self, key: &Expr, nbuckets: f64, lvl: usize) -> (f64, f64) {
         let vs = key.vars();
         let rels = self.rels.borrow();
         let rel = vs
             .first()
             .filter(|v| vs.iter().all(|x| x.varno == v.varno))
             .and_then(|v| rels.get(&(lvl, v.varno)));
+        let relid = rel.map_or(0, |r| r.2);
         let stat = |unique: bool| {
             rel.map(|r| cost::ColStat {
                 tuples: r.0,
                 unique,
+                relid,
                 ..Default::default()
             })
         };
+        let mut mcv_freq = 0.0;
         let (mut nd, isdefault) = match (cost::strip(key), vs.first()) {
-            (Expr::Var(v), _) => cost::numdistinct_ex(
-                v,
-                stat(cost::has_unique_index(
-                    self.cat,
-                    rel.map_or(0, |r| r.2),
-                    v.varattno,
-                )),
-            ),
+            (Expr::Var(v), _) => {
+                let unique = cost::has_unique_index(self.cat, relid, v.varattno);
+                let st = rel.map(|r| cost::ColStat::of(self.cat, relid, v.varattno, r.0, unique));
+                if st.is_some_and(|s| s.stats.is_some()) {
+                    use crate::plan::selfuncs::slot;
+                    if let Some(m) = slot(
+                        self.cat,
+                        relid,
+                        v.varattno,
+                        crate::analyzestats::STATISTIC_KIND_MCV,
+                    ) {
+                        mcv_freq = m.numbers.first().copied().unwrap_or(0.0);
+                    } else if slot(
+                        self.cat,
+                        relid,
+                        v.varattno,
+                        crate::analyzestats::STATISTIC_KIND_HISTOGRAM,
+                    )
+                    .is_some()
+                        && let Some(r) = rel.filter(|r| r.0 > 0.0)
+                    {
+                        mcv_freq = 1.0 / r.0;
+                    }
+                }
+                cost::numdistinct_ex(v, st)
+            }
             (_, Some(v)) => {
                 let fake = Var {
                     varattno: 1,
@@ -3554,18 +3577,19 @@ impl<'a> Estimator<'a> {
             _ => (cost::DEFAULT_NUM_DISTINCT, true),
         };
         if isdefault {
-            return 0.1;
+            return (f64::max(0.1, mcv_freq), mcv_freq);
         }
         if let Some(r) = rel
             && r.0 > 0.0
         {
             nd = clamp_row_est(nd * r.1 / r.0);
         }
-        if nd > nbuckets {
+        let estfract = if nd > nbuckets {
             1.0 / nbuckets
         } else {
             1.0 / nd
-        }
+        };
+        (estfract.max(mcv_freq), mcv_freq)
     }
 
     /// `SS_charge_for_initplans`: the cost of the level's InitPlans.

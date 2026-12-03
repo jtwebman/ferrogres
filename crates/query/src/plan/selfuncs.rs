@@ -638,9 +638,128 @@ fn find_matches(f: Builtin, m1: &Slot, m2: &Slot) -> (Vec<bool>, Vec<bool>, usiz
 }
 
 /// The correlation of an analyzed column (`btcost_correlation`'s
-/// STATISTIC_KIND_CORRELATION slot).
-/// (operator, correlation)
+/// STATISTIC_KIND_CORRELATION slot): (operator, correlation).
 pub(crate) fn correlation(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> Option<(Oid, f64)> {
     let s = slot(cat, relid, attno, STATISTIC_KIND_CORRELATION)?;
     Some((s.op, *s.numbers.first()?))
+}
+
+/// like_support.c `patternsel_common` for LIKE/ILIKE on an analyzed
+/// column (`opno` the matching operator, the negator for NOT LIKE):
+/// `None` without statistics or for other types.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patternsel(
+    cat: &CatalogSnapshot,
+    opno: Oid,
+    v: &Var,
+    st: Option<ColStat>,
+    pattern: &Datum,
+    (prefix, exact): (&[u8], bool),
+    rest_selec: f64,
+    negate: bool,
+) -> Option<f64> {
+    let s = st.filter(|s| s.stats.is_some())?;
+    // (=, <, >=) and the prefix's type
+    let (eqopr, ltopr, geopr, rtype) = match cat.base_type(v.vartype) {
+        typoid::TEXT => (98, 664, 667, typoid::TEXT),
+        typoid::NAME => (254, 255, 257, typoid::TEXT),
+        typoid::BPCHAR => (1054, 1058, 1061, typoid::BPCHAR),
+        typoid::BYTEA => (1955, 1957, 1960, typoid::BYTEA),
+        _ => return None,
+    };
+    let nf = nullfrac(st);
+    let konst = |b: &[u8]| Const {
+        consttype: rtype,
+        consttypmod: -1,
+        constcollid: 0,
+        constlen: -1,
+        value: Some(Datum::from_bytes(b)),
+        location: Loc(-1),
+    };
+    let eq_sel = |b: &[u8]| var_eq_const(cat, v, st, eqopr, &Datum::from_bytes(b), true, false);
+    let result = if exact {
+        eq_sel(prefix)?
+    } else {
+        let f = op_fn(cat, opno)?;
+        // histogram_selectivity(min_hist_size 10, n_skip 1)
+        let hist = slot(cat, s.relid, v.varattno, STATISTIC_KIND_HISTOGRAM);
+        let hist_size = hist.as_ref().map_or(0, |h| h.values.len());
+        let mut selec = match &hist {
+            Some(h) if h.values.len() >= 10 => {
+                let n = h.values.len();
+                let m = h.values[1..n - 1]
+                    .iter()
+                    .filter(|x| call(f, x, pattern))
+                    .count();
+                m as f64 / (n - 2) as f64
+            }
+            _ => -1.0,
+        };
+        if hist_size < 100 {
+            let prefixsel = if prefix.is_empty() {
+                1.0
+            } else {
+                // prefix_selectivity
+                let ge = op_fn(cat, geopr)?;
+                let p =
+                    ineq_histogram_selectivity(cat, v, &s, geopr, ge, true, true, &konst(prefix));
+                if p < 0.0 {
+                    super::cost::DEFAULT_MATCH_SEL
+                } else {
+                    let mut p = p;
+                    if let Some(g) = make_greater_string(prefix) {
+                        let lt = op_fn(cat, ltopr)?;
+                        let top = ineq_histogram_selectivity(
+                            cat,
+                            v,
+                            &s,
+                            ltopr,
+                            lt,
+                            false,
+                            false,
+                            &konst(&g),
+                        );
+                        p = top + p - 1.0;
+                    }
+                    p.max(eq_sel(prefix)?)
+                }
+            };
+            let heursel = prefixsel * rest_selec;
+            selec = if selec < 0.0 {
+                heursel
+            } else {
+                let w = hist_size as f64 / 100.0;
+                selec * w + heursel * (1.0 - w)
+            };
+        }
+        selec = selec.clamp(0.0001, 0.9999);
+        let (mut mcv_selec, mut sumcommon) = (0.0, 0.0);
+        if let Some(m) = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV) {
+            for (val, n) in m.values.iter().zip(&m.numbers) {
+                if call(f, val, pattern) {
+                    mcv_selec += n;
+                }
+                sumcommon += n;
+            }
+        }
+        selec * (1.0 - nf - sumcommon) + mcv_selec
+    };
+    let result = if negate { 1.0 - result - nf } else { result };
+    Some(result.clamp(0.0, 1.0))
+}
+
+/// `make_greater_string` in the C collation: the prefix with its last
+/// byte incremented (dropping bytes that can't be).
+/// ponytail: ASCII only; a multibyte last character is dropped instead
+/// of incremented.
+fn make_greater_string(p: &[u8]) -> Option<Vec<u8>> {
+    let mut v = p.to_vec();
+    while let Some(&last) = v.last() {
+        if last < 0x7f {
+            *v.last_mut().unwrap() = last + 1;
+            return Some(v);
+        }
+        v.pop();
+    }
+    None
 }

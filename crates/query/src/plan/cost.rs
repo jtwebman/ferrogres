@@ -517,7 +517,7 @@ impl Params {
         outer: Est,
         inner: Est,
         nclauses: usize,
-        bucketsize: &dyn Fn(f64) -> f64,
+        bucketsize: &dyn Fn(f64) -> (f64, f64),
         hash_qc: QualCost,
         other_qc: QualCost,
         tuples: f64,
@@ -544,7 +544,7 @@ impl Params {
         outer: Est,
         inner: Est,
         nclauses: usize,
-        bucketsize: &dyn Fn(f64) -> f64,
+        bucketsize: &dyn Fn(f64) -> (f64, f64),
         hash_qc: QualCost,
         other_qc: QualCost,
         tuples: f64,
@@ -572,8 +572,8 @@ impl Params {
         let (bucket, mcvfreq) = if sc.unique_inner_rel {
             (1.0 / virtualbuckets, 1.0 / inner.rows)
         } else {
-            // no statistics: the most common value's frequency is unknown (1.0)
-            (bucketsize(virtualbuckets), 1.0)
+            // (the most common value's frequency is 1.0 if unknown)
+            bucketsize(virtualbuckets)
         };
         if relation_byte_size(clamp_row_est(inner.rows * mcvfreq), inner.width) > self.hash_mem() {
             startup += DISABLE_COST;
@@ -1291,21 +1291,32 @@ fn restriction_const(args: &[Expr]) -> std::result::Result<(&Expr, &Const), ()> 
     }
 }
 
-/// like_support.c `patternsel` for LIKE / ILIKE without statistics:
-/// `like_fixed_prefix` then `like_selectivity` of the rest.
-fn pattern_sel(args: &[Expr], ci: bool, eq: &dyn Fn() -> f64) -> f64 {
+/// like_support.c `patternsel` for LIKE / ILIKE (`negate`: NOT LIKE):
+/// `like_fixed_prefix`, `like_selectivity` of the rest, and with
+/// statistics the histogram, MCVs and `prefix_selectivity`.
+#[allow(clippy::too_many_arguments)]
+fn pattern_sel(
+    cat: &CatalogSnapshot,
+    opno: Oid,
+    args: &[Expr],
+    ci: bool,
+    negate: bool,
+    col: ColInfo,
+    eq: &dyn Fn() -> f64,
+) -> f64 {
     const FIXED_CHAR_SEL: f64 = 0.20;
     const ANY_CHAR_SEL: f64 = 0.9;
     const FULL_WILDCARD_SEL: f64 = 5.0;
-    let Ok((_, c)) = restriction_const(args) else {
-        return DEFAULT_MATCH_SEL;
+    let flip = |s: f64| if negate { 1.0 - s } else { s };
+    let Ok((var, c)) = restriction_const(args) else {
+        return flip(DEFAULT_MATCH_SEL);
     };
     let Some(v) = &c.value else { return 0.0 };
     if !matches!(
         c.consttype,
         types::typoid::TEXT | types::typoid::BPCHAR | types::typoid::VARCHAR | types::typoid::NAME
     ) {
-        return DEFAULT_MATCH_SEL;
+        return flip(DEFAULT_MATCH_SEL);
     }
     let p = v.as_bytes();
     let p = if c.consttype == types::typoid::NAME {
@@ -1315,7 +1326,7 @@ fn pattern_sel(args: &[Expr], ci: bool, eq: &dyn Fn() -> f64) -> f64 {
     };
     // like_fixed_prefix
     let mut pos = 0;
-    let mut prefix = 0;
+    let mut prefix = Vec::new();
     while pos < p.len() {
         if p[pos] == b'%' || p[pos] == b'_' {
             break;
@@ -1329,12 +1340,10 @@ fn pattern_sel(args: &[Expr], ci: bool, eq: &dyn Fn() -> f64) -> f64 {
         if ci && p[pos].is_ascii_alphabetic() {
             break;
         }
-        prefix += 1;
+        prefix.push(p[pos]);
         pos += 1;
     }
-    if pos == p.len() {
-        return eq();
-    }
+    let exact = pos == p.len();
     // like_selectivity
     let rest = &p[pos..];
     let mut i = rest.iter().take_while(|&&b| b == b'%' || b == b'_').count();
@@ -1354,10 +1363,32 @@ fn pattern_sel(args: &[Expr], ci: bool, eq: &dyn Fn() -> f64) -> f64 {
         }
         i += 1;
     }
-    let sel = f64::min(sel, 1.0);
+    let rest_selec = f64::min(sel, 1.0);
+    if let Expr::Var(var) = strip(var)
+        && !args[0].vars().is_empty()
+        && let Some(s) = super::selfuncs::patternsel(
+            cat,
+            opno,
+            var,
+            col(var),
+            v,
+            (&prefix, exact),
+            rest_selec,
+            negate,
+        )
+    {
+        return s;
+    }
+    if exact {
+        return flip(eq());
+    }
     // prefix_selectivity without a histogram
-    let prefixsel = if prefix > 0 { DEFAULT_MATCH_SEL } else { 1.0 };
-    (prefixsel * sel).clamp(0.0, 1.0)
+    let prefixsel = if !prefix.is_empty() {
+        DEFAULT_MATCH_SEL
+    } else {
+        1.0
+    };
+    flip((prefixsel * rest_selec).clamp(0.0, 1.0))
 }
 
 /// array_selfuncs.c `arraycontsel` without statistics.
@@ -1639,8 +1670,13 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
                 .or_else(|| tid_ineq_sel(rest, args, col))
                 .unwrap_or(DEFAULT_INEQ_SEL)
         }
-        "likesel" | "iclikesel" => pattern_sel(args, rest == "iclikesel", &eq),
-        "nlikesel" | "icnlikesel" => 1.0 - pattern_sel(args, rest == "icnlikesel", &eq),
+        "likesel" | "iclikesel" => {
+            pattern_sel(cat, opno, args, rest == "iclikesel", false, col, &eq)
+        }
+        "nlikesel" | "icnlikesel" => {
+            let neg = cat.oper(opno).map_or(0, |o| o.oprnegate);
+            pattern_sel(cat, neg, args, rest == "icnlikesel", true, col, &eq)
+        }
         "regexeqsel" | "icregexeqsel" | "prefixsel" => DEFAULT_MATCH_SEL,
         "regexnesel" | "icregexnesel" => 1.0 - DEFAULT_MATCH_SEL,
         "arraycontsel" => arraycontsel(cat, opno, args),
@@ -1890,7 +1926,7 @@ mod tests {
             outer,
             inner,
             1,
-            &|_| 0.1,
+            &|_| (0.1, 1.0),
             hqc,
             QualCost::default(),
             14351.0,
