@@ -874,6 +874,13 @@ impl<'a, 'b> Dp<'a, 'b> {
                     if o.use_or { "ANY" } else { "ALL" }
                 );
                 self.expr_paren(&o.args[1], true, e);
+                // a bare sub-SELECT would read back as an ANY/ALL sublink
+                if let Expr::SubLink(sl) = &o.args[1]
+                    && sl.sub_link_type == SubLinkType::Expr
+                {
+                    let t = self.type_name(o.args[1].typ(), o.args[1].typmod());
+                    let _ = write!(self.buf, "::{t}");
+                }
                 self.buf.push(')');
                 self.close();
             }
@@ -1214,7 +1221,10 @@ pub(crate) fn deparse_expression(io: &IoCx, e: &Expr, rel: Oid, pretty: Pretty) 
 /// `looks_like_function`.
 fn looks_like_function(e: &Expr) -> bool {
     match e {
-        Expr::Func(f) => f.funcformat == CoercionForm::ExplicitCall,
+        Expr::Func(f) => matches!(
+            f.funcformat,
+            CoercionForm::ExplicitCall | CoercionForm::SqlSyntax
+        ),
         Expr::Coalesce(_)
         | Expr::JsonConstructor(_)
         | Expr::MinMax(_)

@@ -69,7 +69,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 Some(mut cnt) => {
                     let m = loop {
                         cnt += 1;
-                        let m = format!("{r}_{cnt}");
+                        let m = super::names::suffixed(&r, cnt);
                         if !used.contains_key(&m) {
                             break m;
                         }
@@ -1444,6 +1444,17 @@ impl<'a, 'b> Dp<'a, 'b> {
                     }
                     self.buf.push(')');
                 }
+                Expr::RowCompare(rc) => {
+                    self.buf.push('(');
+                    for (i, a) in rc.largs.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.push_str(", ");
+                        }
+                        self.expr(a, true);
+                    }
+                    self.buf.push(')');
+                    opname = rc.opnos.first().map(|o| self.op_name(*o));
+                }
                 _ => self.buf.push_str("???"),
             }
         }
@@ -1567,7 +1578,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.expr(&a[2], false);
                 self.buf.push(')');
             }
-            ("substring", 2 | 3) => {
+            ("substring", 2 | 3) if a[1].typ() == types::typoid::INT4 => {
                 self.buf.push_str("SUBSTRING(");
                 self.expr(&a[0], false);
                 self.buf.push_str(" FROM ");

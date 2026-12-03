@@ -14,6 +14,17 @@ fn is_unique(name: &str, c: &Cols, using_names: &[String]) -> bool {
         || using_names.iter().any(|n| n == name))
 }
 
+/// `name` with `_i` added, the name cut (by whole characters) to fit
+/// NAMEDATALEN.
+pub(super) fn suffixed(name: &str, i: u32) -> String {
+    let suffix = format!("_{i}");
+    let mut n = name.len();
+    while n + suffix.len() >= 64 || !name.is_char_boundary(n) {
+        n -= 1;
+    }
+    format!("{}{suffix}", &name[..n])
+}
+
 /// `make_colname_unique`.
 fn make_unique(name: String, c: &Cols, using_names: &[String]) -> String {
     if is_unique(&name, c, using_names) {
@@ -22,7 +33,7 @@ fn make_unique(name: String, c: &Cols, using_names: &[String]) -> String {
     let mut i = 0;
     loop {
         i += 1;
-        let m = format!("{name}_{i}");
+        let m = suffixed(&name, i);
         if is_unique(&m, c, using_names) {
             return m;
         }
@@ -314,6 +325,33 @@ impl<'a, 'b> Dp<'a, 'b> {
                     .iter()
                     .map(|a| (!a.attisdropped).then(|| a.attname.clone()))
                     .collect(),
+                // expandRTE with dropped columns of a composite result
+                RteKind::Function { functions, ordinality } if !functions.is_empty() => {
+                    let mut real = Vec::new();
+                    let mut at = 0;
+                    for f in functions {
+                        let typ = f.funcexpr.typ();
+                        let relid = cat
+                            .typ(typ)
+                            .filter(|t| t.typtype == b'c' && t.typrelid != 0)
+                            .map(|t| t.typrelid);
+                        match relid {
+                            Some(r) if f.coldefs.is_empty() => real.extend(
+                                cat.columns(r)
+                                    .iter()
+                                    .map(|a| (!a.attisdropped).then(|| a.attname.clone())),
+                            ),
+                            _ => real.extend((at..at + f.colcount).map(|k| {
+                                rte.eref.colnames.get(k).filter(|c| !c.is_empty()).cloned()
+                            })),
+                        }
+                        at += f.colcount;
+                    }
+                    if *ordinality {
+                        real.push(rte.eref.colnames.get(at).cloned());
+                    }
+                    real
+                }
                 _ => rte
                     .eref
                     .colnames
