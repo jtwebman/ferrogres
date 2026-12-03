@@ -252,6 +252,11 @@ impl Cluster {
 
     /// Sequential scan of a heap's latest committed tuples (no snapshot;
     /// see `heap::visible`). For MVCC use `Transaction::scan`.
+    /// Whether a main-fork block is in the pool (a buffer hit).
+    pub fn block_cached(&self, rel: RelFileLocator, blk: u32) -> bool {
+        self.buffers.lock().is_cached(rel, Fork::Main, blk)
+    }
+
     pub fn scan(&self, rel: RelFileLocator) -> Result<HeapScan<'_>> {
         HeapScan::new(self, rel, heap::Vis::Latest)
     }

@@ -1254,6 +1254,10 @@ impl<'a> Node {
                 }
                 let t = scan.next().transpose();
                 cx.notices.borrow_mut().append(&mut scan.notices);
+                let (h, r) = scan.take_blocks();
+                if h + r > 0 {
+                    cx.stat(|s, _| s.count_blocks(*relid, h, r));
+                }
                 *last = None;
                 let t = t?;
                 if let Some(s) = sample

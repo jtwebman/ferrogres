@@ -56,6 +56,8 @@ impl HeapCols {
 
     /// The row at `tid`, if visible to the statement's snapshot.
     pub(super) fn fetch(&self, cx: &ExecCx, tid: Tid) -> Result<Option<Row>> {
+        let hit = cx.cluster.block_cached(self.loc, tid.0);
+        cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
         let Some(t) = cx.xact.fetch(self.loc, tid, cx.snapshot)? else {
             return Ok(None);
         };
@@ -610,7 +612,7 @@ impl<'a> IndexScanNode {
             self.last = None;
             if !self.started {
                 self.started = true;
-                cx.stat(|s, _| s.count_scan(id, 1));
+                cx.stat(|s, _| s.count_index_scan(id, 1));
             }
             loop {
                 let Some((row, tid)) = g.next(cx, &self.heap)? else {
@@ -631,7 +633,7 @@ impl<'a> IndexScanNode {
             if h.tids.is_none() {
                 let (mut t, n) = h.keys.tids(cx)?;
                 cx.instr(|i| i.searches += n as f64);
-                cx.stat(|s, _| s.count_scan(id, n as i64));
+                cx.stat(|s, _| s.count_index_scan(id, n as i64));
                 if self.backward {
                     t.reverse();
                 }
@@ -659,7 +661,7 @@ impl<'a> IndexScanNode {
             let (sets, re) = keys.key_sets(cx, self.backward)?;
             let n = keys.searches(cx, sets.len());
             cx.instr(|i| i.searches += n as f64);
-            cx.stat(|s, _| s.count_scan(id, n as i64));
+            cx.stat(|s, _| s.count_index_scan(id, n as i64));
             self.recheck = re;
             self.sets = sets.into_iter();
         }
@@ -895,7 +897,7 @@ impl BitmapTree {
 /// search, `pgstat_count_index_tuples` of the TIDs it returned.
 fn count_bitmap(cx: &ExecCx, index: Oid, searches: usize, ntids: usize) {
     cx.stat(|s, _| {
-        s.count_scan(index, searches as i64);
+        s.count_index_scan(index, searches as i64);
         s.count_returned(index, ntids as i64);
     });
 }

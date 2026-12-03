@@ -416,6 +416,22 @@ impl Local {
         t.trans.last_mut().unwrap()
     }
 
+    /// `pgstat_count_buffer_read` / `_hit`: `hits` of `hits + reads` blocks
+    /// of `rel` were in the pool.
+    pub fn count_blocks(&mut self, rel: Oid, hits: u32, reads: u32) {
+        let c = &mut self.tab(rel).counts;
+        c.blocks_fetched += (hits + reads) as Counter;
+        c.blocks_hit += hits as Counter;
+    }
+
+    /// An index scan: the scan, and the index's metapage and a leaf page.
+    // ponytail: the btree reads pages through storage without session
+    // counters; a fixed two pages per scan stand in for them.
+    pub fn count_index_scan(&mut self, index: Oid, n: Counter) {
+        self.count_scan(index, n);
+        self.count_blocks(index, 2 * n as u32, 0);
+    }
+
     /// `pgstat_count_heap_scan` / `pgstat_count_index_scan`.
     pub fn count_scan(&mut self, rel: Oid, n: Counter) {
         self.tab(rel).counts.numscans += n;
