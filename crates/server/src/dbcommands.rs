@@ -702,14 +702,9 @@ impl Session {
                 }
             };
             let x = self.xact.tx()?;
-            return self.catalog.move_database(
-                x,
-                &s.dbname,
-                &spcname,
-                user,
-                self.superuser,
-                &busy,
-            );
+            return self
+                .catalog
+                .move_database(x, &s.dbname, &spcname, user, self.superuser, &busy);
         }
         let template = template
             .filter(|d| d.arg.is_some())

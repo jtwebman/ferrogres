@@ -110,9 +110,9 @@ fn inline_expr(
     // with its CONTEXT line) when constants are folded.
     if !args.is_empty()
         && args.iter().all(|a| matches!(a, Expr::Const(_)))
-        && cat.proc(funcid).is_some_and(|p| {
-            p.provolatile == b'i' && p.prorettype != catalog::pseudo::RECORD
-        })
+        && cat
+            .proc(funcid)
+            .is_some_and(|p| p.provolatile == b'i' && p.prorettype != catalog::pseudo::RECORD)
     {
         return Ok(());
     }

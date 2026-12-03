@@ -995,7 +995,10 @@ pub(crate) fn toast_tuple(
     let has_toast = tgt.is_some();
     let size = |cols: &[Col]| data_size(desc, values, cols);
 
-    let mut max_data = tgt.as_ref().map_or(TOAST_TUPLE_THRESHOLD, |t| t.tuple_target) - hoff;
+    let mut max_data = tgt
+        .as_ref()
+        .map_or(TOAST_TUPLE_THRESHOLD, |t| t.tuple_target)
+        - hoff;
     // First: compress inline and externalize, biggest first, EXTENDED and
     // EXTERNAL columns.
     while size(&cols) > max_data {

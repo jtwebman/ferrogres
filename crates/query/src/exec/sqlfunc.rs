@@ -106,7 +106,11 @@ pub(crate) fn check_retval(
     let targets: Vec<Option<(Oid, i32)>> = if single && prokind != b'p' {
         vec![Some((rettype, -1))]
     } else {
-        cols.into_iter().flatten().flatten().map(|c| Some(*c)).collect()
+        cols.into_iter()
+            .flatten()
+            .flatten()
+            .map(|c| Some(*c))
+            .collect()
     };
     if modifiable {
         for (t, want) in tlist.iter_mut().filter(|t| !t.resjunk).zip(&targets) {

@@ -350,7 +350,10 @@ impl<'a> BtScan<'a> {
                 break;
             }
         }
-        eprintln!("DBG readpage blk {blk} buf {} maxoff {maxoff}", self.buf.len());
+        eprintln!(
+            "DBG readpage blk {blk} buf {} maxoff {maxoff}",
+            self.buf.len()
+        );
         if !cont || self.next == P_NONE {
             self.done = true;
         }

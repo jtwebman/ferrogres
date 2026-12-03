@@ -755,9 +755,7 @@ impl Expr {
             | Expr::Bool(_)
             | Expr::NullTest(_)
             | Expr::BooleanTest(_)
-            | Expr::XmlExpr(_) => {
-                types::typoid::BOOL
-            }
+            | Expr::XmlExpr(_) => types::typoid::BOOL,
             Expr::Relabel(r) => r.resulttype,
             Expr::Collate(c) => c.arg.typ(),
             Expr::Returning(r) => r.retexpr.typ(),

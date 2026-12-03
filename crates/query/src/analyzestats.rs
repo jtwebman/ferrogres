@@ -186,9 +186,11 @@ pub(crate) fn analyze_rel(
         }
         indexes.push((ind, icols));
     }
-    let targrows = (cols.iter().chain(indexes.iter().flat_map(|i| i.1.iter().map(|c| &c.1))))
-        .map(|c| 300 * c.target)
-        .fold(100, i32::max) as usize;
+    let targrows = (cols
+        .iter()
+        .chain(indexes.iter().flat_map(|i| i.1.iter().map(|c| &c.1))))
+    .map(|c| 300 * c.target)
+    .fold(100, i32::max) as usize;
     let (pages, rows, totalrows, deadrows) = acquire_sample_rows(ctx, cat, relid, targrows)?;
     let mut stats = Vec::new();
     if !rows.is_empty() {
@@ -214,7 +216,9 @@ pub(crate) fn analyze_rel(
             }
         }
         for (ind, icols) in &indexes {
-            stats.extend(compute_index_stats(ctx, cat, relid, ind, icols, &rows, totalrows)?);
+            stats.extend(compute_index_stats(
+                ctx, cat, relid, ind, icols, &rows, totalrows,
+            )?);
         }
     }
     Ok(Analyzed {
@@ -240,7 +244,11 @@ fn compute_index_stats(
     use crate::exec::expr::compile;
     let layout = crate::indexcmds::heap_layout(cat, relid);
     let pred = match &ind.indpred {
-        Some(s) => Some(compile(cat, &crate::nodes::read::string_to_node(s)?, &layout)?),
+        Some(s) => Some(compile(
+            cat,
+            &crate::nodes::read::string_to_node(s)?,
+            &layout,
+        )?),
         None => None,
     };
     let exprs = match &ind.indexprs {
