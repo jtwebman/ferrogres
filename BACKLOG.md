@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-157 regress.so stand-ins (C-language test functions)
+- status: doing (agent, branch p1-157)
+- deps: —
+- owns: crates/query/src/exec/funcs.rs (`c_function` table and helpers), crates/types if a helper belongs there
+- do: Rust stand-ins in `exec::funcs::c_function` for the regress.c symbols the 126 run still hits, by impact: interpt_pp (select_views ~900 lines), test_enc_setup/test_enc_conversion (conversion), test_pglz_decompress (compression_pglz), test_mblen_func/test_valid_server_encoding (encoding), make_tuple_indirect (indirect_toast), reverse_name/overpaid (misc), widget_in/widget_out/int44in/int44out (create_type), test_pg_locale_apis/test_relpath/test_instr_time (misc_functions), test_atomic_ops (lock), test_translation (nls), make_tuple_unversioned (attribute_version). Later: expanded_record_* (rowtypes), C trigger functions (triggers).
+- done when: those "C-language function %s is not implemented" errors gone from the listed files run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-156 trigger leftovers from P1-155
 - status: todo
 - deps: —
