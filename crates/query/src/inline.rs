@@ -152,6 +152,13 @@ fn context_dependent(e: &Expr, ok: bool) -> bool {
         Expr::ArrayCoerce(a) => {
             context_dependent(&a.arg, ok) || context_dependent(&a.elemexpr, true)
         }
+        Expr::JsonConstructor(j) => {
+            j.args.iter().any(|a| context_dependent(a, ok))
+                || j.func.as_ref().is_some_and(|f| context_dependent(f, ok))
+                || j.coercion
+                    .as_ref()
+                    .is_some_and(|c| context_dependent(c, true))
+        }
         _ => e.children().into_iter().any(|c| context_dependent(c, ok)),
     }
 }

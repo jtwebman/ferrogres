@@ -1419,6 +1419,9 @@ pub(crate) fn expr_references(cat: &CatalogSnapshot, e: &Expr) -> Result<Vec<(Oi
             Expr::CoerceViaIO(r) => typ_coll(r.resulttype, r.resultcollid),
             Expr::ArrayCoerce(r) => typ_coll(r.resulttype, r.resultcollid),
             Expr::CoerceToDomain(d) => add(PG_TYPE, d.resulttype),
+            // an implicit RowExpr of a row type is an expanded whole-row Var,
+            // which records no type dependency upstream
+            Expr::Row(r) if r.row_format == parser::ast::CoercionForm::ImplicitCast => {}
             Expr::Row(r) => add(PG_TYPE, r.row_typeid),
             Expr::Param(p) => typ_coll(p.paramtype, p.paramcollid),
             // the named column, else (no row type) the result type
