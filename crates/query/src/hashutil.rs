@@ -79,28 +79,42 @@ pub(crate) struct HashKeys {
     ix: HashIndex,
     arg: ExprState,
     hash: Builtin,
+    /// `col = ANY (array)` (bitmap scans: one scan per element,
+    /// `ExecIndexEvalArrayKeys`): the elements' type.
+    array: Option<types::array::Elem>,
 }
 
 impl HashKeys {
     pub fn new(cx: &ExecCx, spec: &IndexScanSpec) -> Result<HashKeys> {
         let cat = cx.io.cat;
         let info = hash_index(cat, cx.cluster, spec.indexid)?;
-        let Some((_, Expr::Op(o))) = spec.quals.first() else {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "hash indexes do not support whole-index scans"
-            ));
+        let (opno, arg, array) = match spec.quals.first() {
+            Some((_, Expr::Op(o))) => (o.opno, &o.args[1], None),
+            Some((_, Expr::ScalarArrayOp(s))) => {
+                let et = cat.element_type(cat.base_type(s.args[1].typ()));
+                (
+                    s.opno,
+                    &s.args[1],
+                    Some(crate::exec::typeio::elem_info(cat, et)?),
+                )
+            }
+            _ => {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "hash indexes do not support whole-index scans"
+                ));
+            }
         };
         let ind = cat.index(spec.indexid).unwrap();
         let o_class = cat.opclass(ind.indclass[0]).unwrap();
         let fam = o_class.opcfamily;
         let amop = cat
-            .amops_of(o.opno)
+            .amops_of(opno)
             .find(|a| a.amopfamily == fam && a.amoppurpose == b's')
             .ok_or_else(|| {
                 error!(
                     sqlstate::INTERNAL_ERROR,
-                    "operator %u is not a member of opfamily %u", o.opno, fam
+                    "operator %u is not a member of opfamily %u", opno, fam
                 )
             })?;
         if amop.amopstrategy != 1 {
@@ -117,16 +131,33 @@ impl HashKeys {
         };
         Ok(HashKeys {
             ix: info.ix,
-            arg: compile(cat, &o.args[1], &Layout::new())?,
+            arg: compile(cat, arg, &Layout::new())?,
             hash,
+            array,
         })
     }
 
-    /// The candidate heap TIDs in bucket order (none for a NULL value).
-    pub fn tids(&self, cx: &ExecCx) -> Result<Vec<Tid>> {
-        let Some(v) = self.arg.eval(&[], cx, None)? else {
-            return Ok(Vec::new());
+    /// The candidate heap TIDs in bucket order (none for a NULL value),
+    /// and the index searches made.
+    pub fn tids(&self, cx: &ExecCx) -> Result<(Vec<Tid>, usize)> {
+        let v = self.arg.eval(&[], cx, None)?;
+        let Some(elem) = &self.array else {
+            let Some(v) = v else {
+                return Ok((Vec::new(), 1));
+            };
+            let t = storage::hash::search(cx.cluster, &self.ix, hashkey(self.hash, &v)?)?;
+            return Ok((t, 1));
         };
-        storage::hash::search(cx.cluster, &self.ix, hashkey(self.hash, &v)?)
+        let Some(a) = v else {
+            return Ok((Vec::new(), 0));
+        };
+        let arr = types::array::Array::decode(a.as_bytes(), elem)?;
+        let n = arr.items.len();
+        let mut out = Vec::new();
+        for v in arr.items.into_iter().flatten() {
+            let key = hashkey(self.hash, &v)?;
+            out.extend(storage::hash::search(cx.cluster, &self.ix, key)?);
+        }
+        Ok((out, n))
     }
 }

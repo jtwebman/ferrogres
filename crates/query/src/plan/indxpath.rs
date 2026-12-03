@@ -1124,8 +1124,9 @@ impl Rel<'_, '_> {
         if ix.gist && !matches!(clause, Expr::Op(_) | Expr::NullTest(_)) {
             return None;
         }
-        // hash: operator clauses only
-        if ix.hash && !matches!(clause, Expr::Op(_)) {
+        // hash: operators, and = ANY for bitmap scans only (no
+        // amsearcharray, amsearchnulls)
+        if ix.hash && !matches!(clause, Expr::Op(_) | Expr::ScalarArrayOp(_)) {
             return None;
         }
         if (BOOL_FAMILIES.contains(&fam) || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
@@ -1430,7 +1431,21 @@ impl Rel<'_, '_> {
             let mut set = vec![Vec::new(); ix.nkeycolumns];
             let restrict: Vec<&Expr> = ix.restrict.iter().filter(|q| self.promotable(q)).collect();
             self.match_clauses(ix, &restrict, &mut set);
-            for ip in self.build_index_paths(i, &set, ix.pred_ok, false) {
+            // skip_nonnative_saop: `= ANY` only in bitmap scans of a hash index
+            let mut nonnative = Vec::new();
+            let plain = if ix.hash {
+                let saop = |c: &IClause| matches!(c.rinfo, Expr::ScalarArrayOp(_));
+                let s: Vec<Vec<IClause>> = (set.iter())
+                    .map(|cs| cs.iter().filter(|c| !saop(c)).cloned().collect())
+                    .collect();
+                if set.iter().flatten().any(saop) {
+                    nonnative = self.build_index_paths(i, &set, false, true);
+                }
+                s
+            } else {
+                set.clone()
+            };
+            for ip in self.build_index_paths(i, &plain, ix.pred_ok, false) {
                 let ip = Rc::new(ip);
                 if ip.pathkeys.is_empty() || ip.indexselectivity < 1.0 {
                     bitindexpaths.push(Bitmap::Index(ip.clone()));
@@ -1452,6 +1467,7 @@ impl Rel<'_, '_> {
                     },
                 );
             }
+            bitindexpaths.extend(nonnative.into_iter().map(|p| Bitmap::Index(Rc::new(p))));
         }
         let quals: Vec<&Expr> = self.r.quals.iter().filter(|q| self.promotable(q)).collect();
         bitindexpaths.extend(self.bitmap_or_paths(&quals, &[]));
@@ -1616,6 +1632,10 @@ impl Rel<'_, '_> {
                 };
                 if let Some((nonconst, opno)) = side {
                     'ix: for (n, ix) in self.indexes.iter().enumerate() {
+                        // !amsearcharray
+                        if ix.hash {
+                            continue;
+                        }
                         for col in 0..ix.nkeycolumns {
                             if self.matches_col(ix, col, nonconst) {
                                 e = (n as i64, col as i64, opno, o.inputcollid, i, i);
@@ -1924,7 +1944,16 @@ impl Rel<'_, '_> {
         let mut sel_quals = self.pred_extra(ix, &quals);
         sel_quals.extend(quals.iter().copied());
         let isel = self.selectivity(&sel_quals);
-        let nit = (isel * self.tuples)
+        let mut num_sa_scans = 1.0;
+        for q in &quals {
+            if let Expr::ScalarArrayOp(s) = q {
+                let n = cost::estimate_array_length(&s.args[1]);
+                if n > 1.0 {
+                    num_sa_scans *= n;
+                }
+            }
+        }
+        let nit = (isel * self.tuples / num_sa_scans)
             .round_ties_even()
             .min(ix.tuples)
             .max(1.0);
@@ -1933,17 +1962,31 @@ impl Rel<'_, '_> {
         } else {
             1.0
         };
+        let io = if num_sa_scans > 1.0 {
+            let fetched = index_pages_fetched(
+                num_pages * num_sa_scans,
+                ix.pages,
+                ix.pages,
+                self.r.total_table_pages,
+                cp.effective_cache_size,
+            );
+            fetched * cp.random_page_cost
+        } else {
+            num_pages * cp.random_page_cost
+        };
         // index_other_operands_eval_cost
         let mut arg_cost = 0.0;
         for q in &quals {
-            if let Expr::Op(o) = q {
-                let c = self.qual_cost([&o.args[1]]);
-                arg_cost += c.startup + c.per_tuple;
-            }
+            let other = match q {
+                Expr::Op(o) => &o.args[1],
+                Expr::ScalarArrayOp(s) => &s.args[1],
+                _ => continue,
+            };
+            let c = self.qual_cost([other]);
+            arg_cost += c.startup + c.per_tuple;
         }
         let op_cost = cp.cpu_operator_cost * quals.len() as f64;
-        let total =
-            num_pages * cp.random_page_cost + arg_cost + nit * (cp.cpu_index_tuple_cost + op_cost);
+        let total = io + arg_cost + nit * num_sa_scans * (cp.cpu_index_tuple_cost + op_cost);
         (arg_cost, total, isel)
     }
 

@@ -604,8 +604,8 @@ impl<'a> IndexScanNode {
         if let Some(h) = &mut self.hash {
             self.last = None;
             if h.tids.is_none() {
-                let mut t = h.keys.tids(cx)?;
-                cx.instr(|i| i.searches += 1.0);
+                let (mut t, n) = h.keys.tids(cx)?;
+                cx.instr(|i| i.searches += n as f64);
                 if self.backward {
                     t.reverse();
                 }
@@ -769,7 +769,10 @@ impl BitmapTree {
                 let n = g.tids(cx, &mut s)?;
                 (*k, n, s)
             }
-            BitmapTree::Hash(k, h) => (*k, 1, h.tids(cx)?.into_iter().collect()),
+            BitmapTree::Hash(k, h) => {
+                let (t, n) = h.tids(cx)?;
+                (*k, n, t.into_iter().collect())
+            }
 
             BitmapTree::And(k, cs) => {
                 let mut acc: Option<BTreeSet<Tid>> = None;

@@ -2516,6 +2516,38 @@ fn gist() {
     assert!(sum.statements > 100, "{sum:?}");
 }
 
+/// `sql/hash_index.sql` (P4-3: hash indexes: builds, splits, overflow
+/// pages, index/bitmap scans, VACUUM, REINDEX, TRUNCATE, plans with and
+/// without costs, errors) through `difftest`, simple and extended
+/// protocol: zero differences.
+#[test]
+fn hash_index() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/hash_index.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "hash_index.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 150, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/exclude.sql` (P4-2: EXCLUDE USING gist and WITHOUT OVERLAPS
 /// constraints: catalog rows, deparsing, checks, errors) through
 /// `difftest`: zero differences.
