@@ -7,7 +7,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 ## Resume here (paused 2026-12-03)
 
 - main = regress **126/243** (tests/passcount.txt). Last regress diffs: `build/scratch/diffs126.txt` (main checkout).
-- Merged since 126: P1-153, P1-73 slice 3, P1-155, P1-154. Merged later: P1-157, P1-160, P1-162. Run the full regress after P1-161 merges (CPU: not while agents run).
+- Merged since 126: P1-153, P1-73 slice 3, P1-155, P1-154. Merged later: P1-157, P1-160, P1-162, P1-163. Run the full regress after P1-161 merges (CPU: not while agents run).
 - Next candidates by regress impact (from diffs126): whole-row Vars (create_view, P1-123/P1-132 leftovers), toast. reloptions (alter_table, reloptions, vacuum), privileges (pg_get_acl, pg_temp), P1-123 PHV leftovers (join, subselect).
 - Stale stock `postgres` servers from old test runs are still up (PIDs 2967, 14862, 14877, 14907, 46319, 73705, 83440, 89701, 89854, 99590); the human hasn't OK'd killing them. All ferrogres servers were stopped at pause.
 
@@ -925,7 +925,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
 ### P1-163 transforms: pg_transform, CREATE/DROP TRANSFORM, TRANSFORM FOR TYPE
-- status: doing (agent, branch p1-163)
+- status: done (left: transforms never applied at call time — no PL/Python-style languages)
 - deps: —
 - owns: crates/catalog (pg_transform), crates/query (transform DDL, funccmds protrftypes, dependencies, objaddr kinds)
 - do: pg_transform catalog + CREATE [OR REPLACE] TRANSFORM / DROP TRANSFORM (transformcmds in functioncmds.c, msgids, deps on type/language/functions), CREATE FUNCTION ... TRANSFORM FOR TYPE (pg_proc.protrftypes, pg_get_functiondef), object address/identify/describe for transforms.
@@ -1440,6 +1440,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-163: transforms — pg_transform + protrftypes in the snapshot, CREATE [OR REPLACE]/DROP TRANSFORM (check_transform_function msgids, deps on language/type/functions, generic drop path, extension membership), CREATE FUNCTION … TRANSFORM FOR TYPE, pg_get_functiondef line, describe/identify/object address, COMMENT ON TRANSFORM. object_address 75→0 (individual run). Stock test transforms.
 - P1-162: pg_get_object_address rewritten after upstream get_object_address for every kind (casts, conversions, default ACLs/values, domain constraints, operators/opclasses/opfamilies + AM members, TS objects, user mappings, LOs, AMs, subscriptions, tablespaces, …), pg_get_acl from the snapshot ACL map, missing objects identify/describe as NULL like stock. object_address 556→75 (rest = transforms, P1-163), privileges 654→576 (all pg_get_acl hunks). Stock test objaddr_kinds. Stock tests need `--test-threads=2`-ish when many run at once (shared memory).
 - P1-160: temporal FKs (PERIOD) — tablecmds validation + msgids, FindFKPeriodOpers, pg_constraint.conperiod, RI range_agg/<@ check and NO ACTION replacement-row queries, pg_get_constraintdef PERIOD; WITHOUT OVERLAPS PK/UNIQUE on partitioned tables (partition key matched by equality op); domain CHECKs folded inside range/array literals; USING INDEX default opclass for ranges. without_overlaps 1265→0 (individual run). Stock test temporal_fk.
 - P1-157: regress.so stand-ins in exec::funcs::c_function — interpt_pp, test_enc_setup/conversion, test_mblen_func, test_valid_server_encoding, test_pglz_(de)compress, reverse_name, overpaid, widget_in/out, pt_in_widget, int44in/out, test_instr_time, test_translation, make_tuple_unversioned; make_tuple_indirect is identity (no indirect TOAST pointers); test_pg_locale_apis/test_relpath/test_atomic_ops are no-ops (they test C internals we don't have). compression_pglz, indirect_toast, lock, nls at 0; select_views ~900→12, conversion 432→100. Stock test regress_cfuncs (stock side loads regress.dylib).
