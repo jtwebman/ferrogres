@@ -332,7 +332,12 @@ fn uses_outside(q: &Query, rti: usize, own: &Option<Expr>) -> bool {
     let own_n: usize = (own.iter())
         .chain(&rte.security_quals)
         .chain(rte.tablesample.iter().flat_map(|t| t.exprs()))
-        .chain(q.placeholders.iter().filter(|p| p.rti == rti).map(|p| &p.expr))
+        .chain(
+            q.placeholders
+                .iter()
+                .filter(|p| p.rti == rti)
+                .map(|p| &p.expr),
+        )
         .map(|e| count(e, 0))
         .sum();
     total > own_n
@@ -394,7 +399,8 @@ fn reduce_semijoin(n: &mut JoinNode, inner: usize) -> bool {
 /// `reduce_unique_semijoins`, on the join tree. A removed relation stays
 /// in the range table, unscanned (`remove_rels_from_query_tree`).
 pub(super) fn remove_useless_joins(cat: &CatalogSnapshot, q: &mut Query) {
-    while let Some(inner) = (q.jointree.fromlist.iter()).find_map(|n| removable_left_join(cat, q, n))
+    while let Some(inner) =
+        (q.jointree.fromlist.iter()).find_map(|n| removable_left_join(cat, q, n))
     {
         if !(q.jointree.fromlist.iter_mut()).any(|n| remove_join(n, inner)) {
             break;
