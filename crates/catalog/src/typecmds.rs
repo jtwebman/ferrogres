@@ -1236,7 +1236,21 @@ impl CatalogSnapshot {
                 // a function with a dropped relation's row type (SETOF view)
                 // goes first (stock deletes dependents before what they use)
                 let mut any = false;
+                // views that use each other: drop one, the rest follow
+                if let Some(&r) = pending
+                    .iter()
+                    .find(|&&r| cur.rel(r).is_some_and(|c| c.relkind == b'v'))
+                    && let Ok(c) = cur.drop_table_with(x, r, &pending)
+                {
+                    cur = c;
+                    x.command_counter_increment()?;
+                    any = true;
+                    left.retain(|&l| l != r);
+                }
                 for &p in &procs {
+                    if any {
+                        break;
+                    }
                     if cur.proc(p).is_some() {
                         cur = cur.drop_proc(x, p)?;
                         x.command_counter_increment()?;
