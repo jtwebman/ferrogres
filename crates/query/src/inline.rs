@@ -50,6 +50,19 @@ pub(crate) fn inline_one(
     inline_expr(cat, sp, dt, e, &mut Vec::new())
 }
 
+/// The body of SQL function `funcid` over `args`, for calls that never pass
+/// NULL (so a strict function's body needn't be strict).
+pub(crate) fn inline_call_lax(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    dt: &types::DateTimeConfig,
+    funcid: Oid,
+    rettype: Oid,
+    args: &[Expr],
+) -> Result<Option<Expr>> {
+    inline_function(cat, sp, dt, funcid, rettype, (0, 0), args, true)
+}
+
 fn inline_expr(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
@@ -93,7 +106,7 @@ fn inline_expr(
         return Ok(());
     }
     if let Some(mut new) =
-        inline_function(cat, sp, dt, funcid, rettype, (collid, inputcollid), &args)?
+        inline_function(cat, sp, dt, funcid, rettype, (collid, inputcollid), &args, false)?
     {
         active.push(funcid);
         let r = inline_expr(cat, sp, dt, &mut new, active);
@@ -203,6 +216,7 @@ fn inline_function(
     rettype: Oid,
     (collid, inputcollid): (Oid, Oid),
     args: &[Expr],
+    lax: bool,
 ) -> Result<Option<Expr>> {
     let Some(p) = cat.proc(funcid) else {
         return Ok(None);
@@ -351,7 +365,7 @@ fn inline_function(
     if (p.provolatile == b'i' && v != b'i') || (p.provolatile == b's' && v == b'v') {
         return Ok(None);
     }
-    if p.proisstrict && has_nonstrict(cat, &new) {
+    if p.proisstrict && !lax && has_nonstrict(cat, &new) {
         return Ok(None);
     }
     // a bare CaseTestExpr in an argument would end up in the wrong CASE
@@ -370,7 +384,7 @@ fn inline_function(
         true
     });
     for (i, &n) in uses.iter().enumerate() {
-        if n == 0 && p.proisstrict {
+        if n == 0 && p.proisstrict && !lax {
             return Ok(None);
         }
         if n > 1 {

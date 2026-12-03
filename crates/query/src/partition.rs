@@ -1535,8 +1535,17 @@ pub(crate) fn satisfies_hash(
         ));
     }
     let relid = p.as_oid();
-    if cat.rel(relid).is_none_or(|c| c.relkind != b'p') {
-        return Ok(None);
+    let Some(rel) = cat.rel(relid) else {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "could not open relation with OID %u", relid
+        ));
+    };
+    if rel.relkind != b'p' || cat.partitioned_table(relid).is_none_or(|p| p.partstrat != b'h') {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "\"%s\" is not a hash partitioned table", &rel.relname
+        ));
     }
     let key = part_key(cat, relid)?;
     let vals = &args[3..];
