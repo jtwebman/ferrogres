@@ -742,6 +742,33 @@ fn sublink_type_name(t: SubLinkType) -> &'static str {
 }
 
 /// The leftmost leaf of a set operation tree.
+/// The leaves of a set operation.
+fn setop_leaves(op: &SetOperationStmt, out: &mut Vec<usize>) {
+    for c in [&op.larg, &op.rarg] {
+        match c {
+            SetOpChild::Leaf(rti) => out.push(*rti),
+            SetOpChild::Op(o) => setop_leaves(o, out),
+        }
+    }
+}
+
+/// A set operation proven empty (`mark_dummy_rel` of its
+/// `UPPERREL_SETOP` relation).
+fn setop_dummy(op: &SetOperationStmt) -> Plan {
+    let mut relids = Vec::new();
+    setop_leaves(op, &mut relids);
+    relids.sort();
+    // (its output columns are named for the leftmost leaf's)
+    let first = leftmost(op);
+    Plan::Dummy {
+        layout: (1..=op.col_types.len() as i16)
+            .map(|a| (first, a))
+            .collect(),
+        relids,
+        upper: true,
+    }
+}
+
 fn leftmost(op: &SetOperationStmt) -> usize {
     let mut node = &op.larg;
     loop {
@@ -2107,6 +2134,7 @@ fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
     Plan::Dummy {
         layout: p.layout(),
         relids: relids.into_iter().collect(),
+        upper: false,
     }
 }
 
@@ -3988,11 +4016,21 @@ impl Planner<'_, '_> {
         if op.op == SetOpKind::Union {
             let mut children = Vec::new();
             self.union_children(op, &mut children)?;
-            let plan = Plan::Append {
-                children,
-                apprelid: 0,
-                cols: Vec::new(),
-                prune: None,
+            // generate_union_paths: empty children add nothing
+            children.retain(|c| !is_dummy_plan(c));
+            if children.is_empty() {
+                return Ok(setop_dummy(op));
+            }
+            // (a single-child Append goes in setrefs.c)
+            let plan = if children.len() == 1 {
+                children.pop().unwrap()
+            } else {
+                Plan::Append {
+                    children,
+                    apprelid: 0,
+                    cols: Vec::new(),
+                    prune: None,
+                }
             };
             if op.all {
                 return Ok(plan);
@@ -4060,6 +4098,16 @@ impl Planner<'_, '_> {
         };
         let mut left = self.set_op_child(&op.larg, &op.larg_tlist)?;
         let mut right = self.set_op_child(&op.rarg, &op.rarg_tlist)?;
+        // generate_nonunion_paths: an empty left input (or either input
+        // of an INTERSECT) empties it; EXCEPT ALL of an empty right input
+        // is the left one
+        let (ldummy, rdummy) = (is_dummy_plan(&left), is_dummy_plan(&right));
+        if ldummy || (rdummy && op.op == SetOpKind::Intersect) {
+            return Ok(setop_dummy(op));
+        }
+        if rdummy && op.all {
+            return Ok(left);
+        }
         let mut cands = Vec::new();
         if let Some(est) = self.estimator() {
             let n = keys.len();
