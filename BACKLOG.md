@@ -941,11 +941,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P1-124 leftover utility statements ("query execution is not implemented yet", ~10 files)
-- status: doing (agent p1-124)
+- status: todo (done: ALTER TYPE all forms, DROP CAST, DROP/ALTER AGGREGATE, ALTER INDEX RENAME/SET/RESET, SECURITY LABEL errors, CREATE/DROP ACCESS METHOD, CREATE/ALTER/DROP LANGUAGE; left: pg_conversion catalog + CREATE/ALTER/DROP CONVERSION, ALTER DATABASE (crates/server/src/dbcommands), CREATE TABLE … OF type (of_typename ignored → no columns/reloftype; blocks alter_table typed-table cases), CREATE TABLE … USING am (always heap, no dep), ALTER INDEX ALL IN TABLESPACE)
 - deps: —
 - owns: crates/query (utility dispatch + new DDL), crates/catalog (rows for these objects)
 - do: statements that still hit the "query execution is not implemented yet" fallback in regress, by count: ALTER TYPE (RENAME [VALUE|ATTRIBUTE], OWNER, SET SCHEMA, ADD/DROP/ALTER ATTRIBUTE, SET (…)) — rangetypes, multirangetypes, create_type, privileges, alter_column_type, domain, alter_table, rowtypes_alter, attribute_version, event_trigger; DROP/ALTER AGGREGATE; DROP CAST; CREATE/ALTER/DROP CONVERSION; ALTER INDEX (RENAME, SET TABLESPACE, ATTACH PARTITION, ALTER COLUMN SET STATISTICS, SET/RESET); ALTER LANGUAGE; SECURITY LABEL (no providers → stock's error); CREATE ACCESS METHOD; ALTER DATABASE (SET, RENAME, OWNER, CONNECTION LIMIT…). Catalog rows identical to stock; stock's error texts.
 - done when: none of those statements hit the fallback in a regress run; a stock test covering each statement 0 diffs; regress count not lower.
+
+### P1-126 panics and "variable not found in subplan target list"
+- status: doing (agent p1-126)
+- deps: —
+- owns: crates/query
+- do: (1) "index out of bounds" panics (5 regress files): SQL functions with OUT params / composite results in FROM (`select * from mki8(1,2)`, `testrngfunc()`, `rngfuncbar()` returning `(1, 2.1)` — rangefuncs, rowtypes, window, join) and `insert … on conflict (a) do select returning *, tableoid::regclass` on a partitioned table (insert_conflict). Each panic → correct behaviour like stock (or stock's error); also make sure no panic can escape as an ERROR with a Rust message (grep for the catch_unwind site and keep it, but fix causes). (2) planner error "variable not found in subplan target list" in constraints, create_index, insert_conflict, join, join_hash, rowsecurity, triggers: find the queries, fix setrefs-style target-list building.
+- done when: no "index out of bounds" / "variable not found in subplan target list" in a regress run; stock test with the minimal repros 0 diffs; regress count not lower.
 
 ### P1-125 regress-impact queue (2026-12-02, 46/243)
 - status: note
@@ -1103,6 +1110,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-124 (part) ALTER TYPE (RENAME [VALUE|ATTRIBUTE], OWNER, SET SCHEMA, ADD/DROP/ALTER ATTRIBUTE, SET (…), typed-table recursion), DROP CAST, DROP/ALTER AGGREGATE, ALTER INDEX RENAME/SET/RESET, SECURITY LABEL (stock's no-provider errors), CREATE/DROP ACCESS METHOD, CREATE/ALTER/DROP LANGUAGE (`catalog::misccmds`, `query::misccmds`). Test `utility_more`. Regress 47/243 after P1-122 (foreign_data back); `tests/passlist.txt` seeded.
 - P1-122 relation lock manager in `storage::lmgr` (8 modes, lock.c conflict table, per-xact ownership released after commit record, subxact release/handoff, FIFO waits, cancel/statement_timeout/lock_timeout + stock CONTEXT, NOWAIT); RowExclusive at the single catalog-write choke point `CatalogSnapshot::write_locator`; statements retried on fresh catalogs/snapshot after a lock wait (AcceptInvalidationMessages); stock lock modes for DML/SELECT/FOR UPDATE, VACUUM [FULL]/CLUSTER, DROP, TRUNCATE, ALTER TABLE (AccessExclusive), CREATE INDEX, LOCK TABLE waits. VACUUM FULL pg_class race 0/150 lost ×10. Tests `table_locks`, `catalog_rewrite_race`. regress.sh now writes `tests/passlist.txt` and names files that stop passing.
 - P1-123 `plan/equivclass.rs` (equivclass.c: classes from WHERE/inner ON/semi quals, outer-join-nullable sides separate, constant propagation, same-rel `Filter: (a = c)`, contradictions → One-Time Filter false, one derived clause per class per join, join search pairs EC-connected rels; `Builder::joined`/pathkeys read ECs); merge/hash join rows `sel*outer*inner` order; `plan/outerjoin.rs` reduce_outer_joins incl. LEFT JOIN … IS NULL → anti; Material over uncorrelated unhashed ANY/ALL SubPlans. Test `join_planning` (~100 stmts), 44 EXPLAIN stock tests 0 diffs.
 - P2-5 slice 2 multixacts: `MultiXactIdCreate/Expand`, pg_multixact pages + CREATE_ID/ZERO_* WAL like stock, counters in checkpoints/pg_control, members read back (stock folders too); full `compute_new_xmax_infomask` (subxact takeover ponytail gone); updater-in-multixact visibility; waits only on conflicting members (NOWAIT/SKIP LOCKED too); non-key UPDATE carries key-share locks; key-changing UPDATE takes the stronger lock (`update_wait(.., keys_updated)`); RI checks take FOR KEY SHARE again (row marks were never set). Test `multixact_locks`.
