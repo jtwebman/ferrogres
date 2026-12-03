@@ -5,12 +5,12 @@
 //!
 //! Aggregates over a frame: when the frame keeps its head and grows (the
 //! default frame, and any frame starting UNBOUNDED PRECEDING without
-//! exclusion) the transition state carries over; otherwise the frame is
-//! aggregated again. Upstream removes rows with inverse transition
-//! functions where an aggregate has them; those are exact (integers,
-//! numeric with its scale tracking, count), so the results are the same.
-//! ponytail: O(rows × frame) for moving frames; add inverse transitions
-//! (`aggmtransfn`/`aggminvtransfn`) if that shows up in profiles.
+//! exclusion) the transition state carries over. When the head moves, an
+//! aggregate in moving-aggregate mode removes the rows that left with its
+//! inverse transition function (as eval_windowaggregates); otherwise the
+//! frame is aggregated again. ponytail: built-ins whose inverse needs a
+//! native state (int4_avg_accum_inv, numeric_accum_inv, ...) aggregate
+//! again, O(rows × frame); their inverses are exact, so results agree.
 //!
 //! Peers (rows equal on the window's ORDER BY) come in the order our
 //! stable `Sort` leaves them; stock's tuplesort isn't stable, so answers
@@ -75,6 +75,8 @@ struct AggCache {
     state: State,
     head: usize,
     upto: usize,
+    /// `transValueCount`: rows in the state (moving-aggregate mode).
+    count: usize,
 }
 
 /// The `WindowAgg` node's run-time state.
@@ -155,7 +157,13 @@ impl<'a> WindowNode {
                     agglevelsup: 0,
                     location: Loc(-1),
                 };
-                Kind::Agg(Box::new(AggRun::new(&cx.io, &a, layout)?))
+                // initialize_peragg's use_ma_code: a frame head that can
+                // move, no volatile arguments or FILTER
+                let volatile = (w.args.iter().chain(&w.aggfilter))
+                    .any(|e| crate::plan::cost::func_volatility(cat, e, b'v'));
+                let moving = wc.frame_options & FRAMEOPTION_START_UNBOUNDED_PRECEDING == 0
+                    && !volatile;
+                Kind::Agg(Box::new(AggRun::new_window(&cx.io, &a, layout, moving)?))
             } else {
                 match p.prosrc.as_str() {
                     "window_row_number" => Kind::RowNumber,
@@ -534,6 +542,21 @@ impl Part<'_, '_> {
         Ok(if excluded { 0 } else { 1 })
     }
 
+    /// An aggregate's arguments at row `pos`; `None` if FILTERed out.
+    fn agg_args(&self, a: &AggRun, pos: usize) -> Result<Option<Row>> {
+        let row = &self.rows[pos];
+        if let Some(f) = &a.filter
+            && !f.eval(row, self.cx, None)?.is_some_and(|v| v.as_bool())
+        {
+            return Ok(None);
+        }
+        a.args[..a.nargs]
+            .iter()
+            .map(|e| e.eval(row, self.cx, None))
+            .collect::<Result<_>>()
+            .map(Some)
+    }
+
     /// One aggregate's value for row `cur`.
     fn agg(&mut self, i: usize, cur: usize, cache: &mut Option<AggCache>) -> Result<Option<Datum>> {
         let (head, tail) = self.frame(cur)?;
@@ -541,15 +564,41 @@ impl Part<'_, '_> {
             unreachable!()
         };
         let exclusion = self.w.opts & EXCLUSION != 0;
-        let reuse = !exclusion
-            && cache
-                .as_ref()
-                .is_some_and(|c| c.head == head && c.upto <= tail);
+        // eval_windowaggregates' restart rules
+        let mut reuse = !exclusion
+            && cache.as_ref().is_some_and(|c| {
+                c.upto <= tail && (c.head == head || (a.inv.is_some() && c.upto > head))
+            });
+        if reuse {
+            // advance_windowaggregate_base for the rows that left the frame
+            let c = cache.as_mut().unwrap();
+            while c.head < head {
+                let Some(vals) = self.agg_args(a, c.head)? else {
+                    c.head += 1;
+                    continue;
+                };
+                c.head += 1;
+                if a.inv.as_ref().is_some_and(|i| i.1) && vals.iter().any(Option::is_none) {
+                    continue;
+                }
+                if c.count == 1 {
+                    // the last input: back to the initial state
+                    c.state = a.new_state();
+                    c.count = 0;
+                } else if a.retreat(self.cx, &mut c.state, &vals)? {
+                    c.count -= 1;
+                } else {
+                    reuse = false;
+                    break;
+                }
+            }
+        }
         if !reuse {
             *cache = Some(AggCache {
                 state: a.new_state(),
                 head,
                 upto: head,
+                count: 0,
             });
         }
         let c = cache.as_mut().unwrap();
@@ -557,16 +606,10 @@ impl Part<'_, '_> {
             if exclusion && self.in_frame(pos, cur)? != 1 {
                 continue;
             }
-            let row = &self.rows[pos];
-            if let Some(f) = &a.filter
-                && !f.eval(row, self.cx, None)?.is_some_and(|v| v.as_bool())
-            {
+            let Some(vals) = self.agg_args(a, pos)? else {
                 continue;
-            }
-            let vals: Row = a.args[..a.nargs]
-                .iter()
-                .map(|e| e.eval(row, self.cx, None))
-                .collect::<Result<_>>()?;
+            };
+            c.count += a.counts(&vals) as usize;
             a.advance(self.cx, &mut c.state, &vals)?;
         }
         c.upto = c.upto.max(tail);

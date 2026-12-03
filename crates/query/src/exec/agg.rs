@@ -224,6 +224,9 @@ pub struct AggRun {
     trans: Trans,
     init: Option<Datum>,
     fin: Final,
+    /// Moving-aggregate mode (windows): the inverse transition function
+    /// and whether it's strict.
+    pub(super) inv: Option<(Call, bool)>,
 }
 
 /// The `internal` pseudo-type.
@@ -318,6 +321,28 @@ fn float_overflow() -> errors::PgError {
 impl AggRun {
     /// `ExecInitAgg`'s per-aggregate setup; `layout` is the input row's.
     pub fn new(io: &IoCx, a: &Aggref, layout: &Layout) -> Result<AggRun> {
+        Self::build(io, a, layout, false)
+    }
+
+    /// For a window aggregate: with `moving`, the moving-aggregate
+    /// implementation (`aggm*`, nodeWindowAgg.c `initialize_peragg`'s
+    /// `use_ma_code`) when it has an inverse we can run; else the plain one.
+    pub(super) fn new_window(
+        io: &IoCx,
+        a: &Aggref,
+        layout: &Layout,
+        moving: bool,
+    ) -> Result<AggRun> {
+        if moving
+            && let Ok(r) = Self::build(io, a, layout, true)
+            && r.inv.is_some()
+        {
+            return Ok(r);
+        }
+        Self::build(io, a, layout, false)
+    }
+
+    fn build(io: &IoCx, a: &Aggref, layout: &Layout, moving: bool) -> Result<AggRun> {
         let cat = io.cat;
         let agg = cat.aggregate(a.aggfnoid).ok_or_else(|| {
             error!(
@@ -325,11 +350,31 @@ impl AggRun {
                 "cache lookup failed for aggregate %u", a.aggfnoid
             )
         })?;
-        let transtype = resolve_transtype(io, a, agg.aggtranstype)?;
+        if moving && agg.aggminvtransfn == 0 {
+            return Err(not_implemented(cat, agg.aggminvtransfn));
+        }
+        let (transfn, finalfn, decl_transtype, initval, finalextra) = if moving {
+            (
+                agg.aggmtransfn,
+                agg.aggmfinalfn,
+                agg.aggmtranstype,
+                &agg.aggminitval,
+                agg.aggmfinalextra,
+            )
+        } else {
+            (
+                agg.aggtransfn,
+                agg.aggfinalfn,
+                agg.aggtranstype,
+                &agg.agginitval,
+                agg.aggfinalextra,
+            )
+        };
+        let transtype = resolve_transtype(io, a, decl_transtype)?;
         let ordered_set = if agg.aggkind == b'n' {
             None
         } else {
-            let kind = match proc_src(cat, agg.aggfinalfn) {
+            let kind = match proc_src(cat, finalfn) {
                 "percentile_disc_final" => OrderedSet::PercentileDisc { multi: false },
                 "percentile_disc_multi_final" => OrderedSet::PercentileDisc { multi: true },
                 "percentile_cont_float8_final" => OrderedSet::PercentileCont {
@@ -353,14 +398,14 @@ impl AggRun {
                 "hypothetical_dense_rank_final" => OrderedSet::DenseRank,
                 "hypothetical_percent_rank_final" => OrderedSet::PercentRank,
                 "hypothetical_cume_dist_final" => OrderedSet::CumeDist,
-                _ => return Err(not_implemented(cat, agg.aggfinalfn)),
+                _ => return Err(not_implemented(cat, finalfn)),
             };
             let direct = (a.aggdirectargs.iter())
                 .map(|e| compile(cat, e, layout))
                 .collect::<Result<_>>()?;
             Some((kind, direct))
         };
-        let trans = match proc_src(cat, agg.aggtransfn) {
+        let trans = match proc_src(cat, transfn) {
             // The rows are kept and sorted (ordered_set_transition[_multi]).
             _ if ordered_set.is_some() => Trans::IntSum,
             "int2_sum" | "int4_sum" => Trans::IntSum,
@@ -404,14 +449,14 @@ impl AggRun {
                 types: a.aggargtypes.clone(),
             },
             _ => {
-                if agg.aggtranstype == INTERNAL {
+                if decl_transtype == INTERNAL {
                     // An internal state only works natively.
-                    return Err(not_implemented(cat, agg.aggtransfn));
+                    return Err(not_implemented(cat, transfn));
                 }
-                let builtin = plain_builtin(cat, agg.aggtransfn);
-                let strict = cat.proc(agg.aggtransfn).is_some_and(|p| p.proisstrict);
+                let builtin = plain_builtin(cat, transfn);
+                let strict = cat.proc(transfn).is_some_and(|p| p.proisstrict);
                 // max/min of an enum order by pg_enum.enumsortorder
-                let f = match proc_src(cat, agg.aggtransfn) {
+                let f = match proc_src(cat, transfn) {
                     "enum_larger" => Some(cat.enum_minmax_support(true)),
                     "enum_smaller" => Some(cat.enum_minmax_support(false)),
                     _ => builtin.map(Support::from),
@@ -421,7 +466,7 @@ impl AggRun {
                     types.extend(&a.aggargtypes);
                     Some(Call::new(
                         cat,
-                        agg.aggtransfn,
+                        transfn,
                         &types,
                         transtype,
                         a.inputcollid,
@@ -432,7 +477,7 @@ impl AggRun {
                 Trans::Generic { f, call, strict }
             }
         };
-        let fin = match (agg.aggfinalfn, proc_src(cat, agg.aggfinalfn)) {
+        let fin = match (finalfn, proc_src(cat, finalfn)) {
             _ if ordered_set.is_some() => Final::None,
             (0, _) => Final::None,
             (_, "numeric_sum" | "numeric_poly_sum") => Final::NumSum,
@@ -480,7 +525,7 @@ impl AggRun {
             (fid, _) => {
                 let p = cat.proc(fid);
                 let strict = p.is_some_and(|p| p.proisstrict);
-                let nextra = if agg.aggfinalextra {
+                let nextra = if finalextra {
                     p.map_or(0, |p| p.proargtypes.len().saturating_sub(1))
                 } else {
                     0
@@ -523,9 +568,9 @@ impl AggRun {
             Trans::Json { .. } => matches!(fin, Final::Json),
         };
         if !ok {
-            return Err(not_implemented(cat, agg.aggfinalfn));
+            return Err(not_implemented(cat, finalfn));
         }
-        let init = match (&trans, &agg.agginitval) {
+        let init = match (&trans, initval) {
             (Trans::Generic { .. } | Trans::IntSum, Some(s)) => {
                 Some(super::typeio::input(io, transtype, s, -1)?)
             }
@@ -556,6 +601,16 @@ impl AggRun {
             )?),
             _ => None,
         };
+        let inv = match &trans {
+            Trans::Generic { .. } if moving => {
+                let f = agg.aggminvtransfn;
+                let mut types = vec![transtype];
+                types.extend(&a.aggargtypes);
+                let strict = cat.proc(f).is_some_and(|p| p.proisstrict);
+                Some((Call::new(cat, f, &types, transtype, a.inputcollid)?, strict))
+            }
+            _ => None,
+        };
         Ok(AggRun {
             ordered_set,
             elem,
@@ -577,7 +632,42 @@ impl AggRun {
             trans,
             init,
             fin,
+            inv,
         })
+    }
+
+    /// Whether a row with arguments `a` enters the transition state
+    /// (a strict transition function skips NULL inputs).
+    pub(super) fn counts(&self, a: &[Option<Datum>]) -> bool {
+        match &self.trans {
+            Trans::Generic { strict, .. } => !(*strict && a.iter().any(Option::is_none)),
+            _ => true,
+        }
+    }
+
+    /// nodeWindowAgg.c `advance_windowaggregate_base`: remove a row's
+    /// arguments `a` with the inverse transition function. `Ok(false)`:
+    /// it couldn't (returned NULL), so the aggregate must restart.
+    pub(super) fn retreat(&self, cx: &ExecCx, st: &mut State, a: &[Option<Datum>]) -> Result<bool> {
+        let (Some((inv, _)), State::Value { v, .. }) = (&self.inv, st) else {
+            return Ok(false);
+        };
+        if v.is_none() {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "aggregate transition value is NULL before inverse transition"
+            ));
+        }
+        let mut row = Vec::with_capacity(a.len() + 1);
+        row.push(v.clone());
+        row.extend_from_slice(a);
+        match inv.call(cx, &row)? {
+            None => Ok(false),
+            n => {
+                *v = n;
+                Ok(true)
+            }
+        }
     }
 
     pub(super) fn new_state(&self) -> State {
@@ -636,6 +726,12 @@ impl AggRun {
                         row.push(v.take());
                         row.extend_from_slice(a);
                         *v = c.call(cx, &row)?;
+                        if v.is_none() && self.inv.is_some() {
+                            return Err(error!(
+                                sqlstate::NULL_VALUE_NOT_ALLOWED,
+                                "moving-aggregate transition function must not return null"
+                            ));
+                        }
                     }
                     _ => unreachable!("a strict built-in has no NULL arguments"),
                 }
