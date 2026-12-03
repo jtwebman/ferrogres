@@ -6892,3 +6892,10 @@ fn fk_partitions() {
         );
     }
 }
+
+/// `sql/from_items.sql` (P1-146: TABLESAMPLE, JOIN USING aliases, fields
+/// of composite SQL-function parameters, LATERAL functions inside a JOIN).
+#[test]
+fn from_items() {
+    difftest_file("from_items.sql", include_str!("sql/from_items.sql"), 50);
+}
