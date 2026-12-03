@@ -924,6 +924,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-162 pg_get_object_address for all object kinds, pg_get_acl
+- status: doing (agent, branch p1-162)
+- deps: —
+- owns: crates/query/src/objaddr_sql.rs (+ the object-address helpers it uses), crates/catalog read-side lookups if needed
+- do: get_object_address/pg_identify_object(_as_address)/pg_describe_object for the kinds object_address still rejects ("unsupported object type"): cast, conversion, default acl, default value, domain constraint, operator, operator class/family, operator/function of access method, access method, text search parser/dictionary/template/configuration, transform, user mapping, large object, materialized view column, subscription, tablespace (objectaddress.c, with its exact msgids for missing objects); pg_get_acl (privileges) on top of the same lookups.
+- done when: object_address hunks gone, privileges pg_get_acl hunks gone (run individually); stock test 0 diffs; regress count not lower.
+
 ### P1-161 dummy relations: provably-empty scans and joins
 - status: doing (agent, branch p1-161)
 - deps: —
