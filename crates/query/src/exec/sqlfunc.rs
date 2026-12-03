@@ -223,6 +223,9 @@ struct Prepared {
     command: CmdType,
     /// For the final statement: the result columns, compiled over its row.
     result: Option<(Vec<ExprState>, bool)>,
+    /// A utility statement or CALL, run through SPI (`ProcessUtility` in
+    /// `postquel_getnext`); `planned` is then empty.
+    special: Option<crate::spi::SpiStmt>,
 }
 
 /// A function's body for one set of argument types (`SQLFunctionCache`).
@@ -274,11 +277,45 @@ impl Body {
         let mut query = match &self.src {
             Source::Text(_, raws) => {
                 let raw = &raws[i];
-                if !crate::handles(&raw.stmt) {
-                    return Err(error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "utility statements in SQL functions are not supported yet"
-                    ));
+                let special = if let parser::ast::Stmt::Call(c) = &raw.stmt {
+                    let (func, p, outargs) = crate::funccmds::analyze_call_out(&cx, &c.funccall)?;
+                    let columns = crate::funccmds::out_columns(cat, &p, &func)?.map(|cols| {
+                        cols.into_iter()
+                            .map(|c| crate::spi::SpiColumn {
+                                name: c.name,
+                                typ: c.type_oid,
+                                typmod: c.type_modifier,
+                            })
+                            .collect()
+                    });
+                    Some(crate::spi::SpiStmt::Call {
+                        func: Box::new(func),
+                        columns,
+                        outargs,
+                    })
+                } else if !crate::handles(&raw.stmt) {
+                    Some(crate::spi::SpiStmt::Utility(raw.clone()))
+                } else {
+                    None
+                };
+                if let Some(special) = special {
+                    // check_sql_fn_retval: no final SELECT
+                    if i + 1 == self.len() {
+                        let cols = self.result_columns(cat);
+                        check_retval(&cx, None, self.rettype, cols.as_deref(), self.proc.prokind)?;
+                    }
+                    let p = Rc::new(Prepared {
+                        planned: crate::plan::plan(
+                            cat,
+                            &crate::analyze::empty_query(CmdType::Select),
+                        )?,
+                        perms: Default::default(),
+                        command: CmdType::Select,
+                        result: None,
+                        special: Some(special),
+                    });
+                    self.stmts.borrow_mut().push(p.clone());
+                    return Ok(p);
                 }
                 crate::analyze::analyze(&cx, &raw.stmt).map_err(|mut e| {
                     e.position = None; // internalerrposition: no field for it
@@ -361,6 +398,7 @@ impl Body {
             planned,
             command: query.command_type,
             result,
+            special: None,
         });
         self.stmts.borrow_mut().push(p.clone());
         Ok(p)
@@ -694,9 +732,38 @@ impl SqlFnCall {
         let mut snap = cx.snapshot.clone();
         let mut fresh = false;
         let mut out = (Vec::new(), false);
+        // The catalogs after a utility statement (later statements see them).
+        let mut newcat: Option<std::sync::Arc<CatalogSnapshot>> = None;
         for i in 0..n {
             let ctx = |e| add_context(e, body.statement_context(i));
-            let p = body.prepare(i, &cx.io).map_err(ctx)?;
+            let io = IoCx {
+                cat: newcat.as_deref().unwrap_or(cx.io.cat),
+                sp: cx.io.sp,
+                cfg: cx.io.cfg,
+                dt: cx.io.dt,
+                env: cx.io.env,
+            };
+            let p = body.prepare(i, &io).map_err(ctx)?;
+            if let Some(special) = &p.special {
+                let sql = match &body.src {
+                    Source::Text(t, _) => t.as_str(),
+                    Source::Stored(_) => "",
+                };
+                let spi = crate::spi::Spi::from_exec(cx, body.readonly).ok_or_else(|| {
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "function needs a session but has none"
+                    )
+                });
+                let spi = spi.map_err(ctx)?;
+                // CommandCounterIncrement happens in SPI's next_snapshot
+                let cat = spi.catalog().map_err(ctx)?;
+                let r = spi.execute_one(&cat, sql, special, &vals, 0).map_err(ctx)?;
+                let _ = r;
+                newcat = spi.catalog().ok();
+                fresh = false;
+                continue;
+            }
             if !body.readonly {
                 // CommandCounterIncrement, then a new snapshot (READ
                 // COMMITTED) or the old one with the new command id.
@@ -709,18 +776,11 @@ impl SqlFnCall {
             }
             let last = i + 1 == n;
             let rows = self
-                .run_statement(&p, cx, &snap, &vals, last && !all)
+                .run_statement(&p, cx, &io, &snap, &vals, last && !all)
                 .map_err(ctx)?;
             if last && let Some((exprs, tuple)) = &p.result {
                 let mut res = Vec::with_capacity(rows.len());
                 // The projection evaluates over the statement's row only.
-                let io = IoCx {
-                    cat: cx.io.cat,
-                    sp: cx.io.sp,
-                    cfg: cx.io.cfg,
-                    dt: cx.io.dt,
-                    env: cx.io.env,
-                };
                 let pcx = ExecCx::new(cx.cluster, cx.xact, &snap, io, cx.cancel, &p.planned);
                 for r in rows {
                     let v = exprs
@@ -742,19 +802,20 @@ impl SqlFnCall {
         &self,
         p: &Prepared,
         cx: &ExecCx,
+        io: &IoCx,
         snap: &storage::Snapshot,
         vals: &Row,
         first_only: bool,
     ) -> Result<Vec<Row>> {
         let io = IoCx {
-            cat: cx.io.cat,
-            sp: cx.io.sp,
-            cfg: cx.io.cfg,
-            dt: cx.io.dt,
-            env: cx.io.env,
+            cat: io.cat,
+            sp: io.sp,
+            cfg: io.cfg,
+            dt: io.dt,
+            env: io.env,
         };
         if let Some(env) = &cx.io.env {
-            crate::aclchk::check_as(cx.io.cat, env.role, env.superuser, &p.perms)?;
+            crate::aclchk::check_as(io.cat, env.role, env.superuser, &p.perms)?;
         }
         let mut ecx = ExecCx::new(cx.cluster, cx.xact, snap, io, cx.cancel, &p.planned);
         ecx.xact_snapshot = cx.xact_snapshot;

@@ -142,7 +142,7 @@ fn supports_type(t: ObjectType) -> bool {
 }
 
 /// `CreateCommandTag`, for the statements event triggers see.
-fn create_command_tag(stmt: &Stmt) -> Option<String> {
+pub(crate) fn create_command_tag(stmt: &Stmt) -> Option<String> {
     use ObjectType as O;
     let with = |verb: &str, t: ObjectType| type_name(t).map(|n| format!("{verb} {n}"));
     Some(match stmt {
