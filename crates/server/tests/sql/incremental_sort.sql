@@ -120,5 +120,11 @@ EXPLAIN (COSTS OFF)
 SELECT * FROM (SELECT * FROM inc ORDER BY a) s JOIN inc t ON s.a = t.a AND s.b = t.b;
 SELECT s.a, s.b, t.c FROM (SELECT * FROM inc ORDER BY a) s JOIN inc t ON s.a = t.a AND s.b = t.b
 ORDER BY 1, 2, 3 LIMIT 20;
+-- the same with full sorts (the subquery's columns have inc's statistics)
+SET enable_incremental_sort = off;
+EXPLAIN (COSTS OFF)
+SELECT * FROM (SELECT * FROM inc ORDER BY a) s JOIN inc t ON s.a = t.a AND s.b = t.b;
+EXPLAIN SELECT * FROM (SELECT * FROM inc ORDER BY a) s JOIN inc t ON s.a = t.a AND s.b = t.b;
+RESET enable_incremental_sort;
 RESET enable_hashjoin;
 RESET enable_nestloop;

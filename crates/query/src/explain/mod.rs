@@ -616,6 +616,21 @@ struct SubCol {
     width_var: Option<Var>,
 }
 
+/// Whether query plan `p` groups, aggregates or is DISTINCT (an Agg or
+/// Unique under its projections, sorts and limits).
+fn groups_or_aggs(p: &Plan) -> bool {
+    match p {
+        Plan::Result { child: Some(c), .. }
+        | Plan::Sort { child: c, .. }
+        | Plan::Limit { child: c, .. }
+        | Plan::LockRows { child: c, .. }
+        | Plan::Material { child: c, .. }
+        | Plan::WindowAgg { child: c, .. } => groups_or_aggs(c),
+        Plan::Agg { .. } | Plan::Unique { .. } => true,
+        _ => false,
+    }
+}
+
 fn same_var(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
         (Expr::Var(x), Expr::Var(y)) => (x.varno, x.varattno) == (y.varno, y.varattno),
@@ -3667,7 +3682,7 @@ impl<'a> Estimator<'a> {
                 // generate_nonunion_paths + create_setop_path
                 let l = self.est(left, lvl);
                 let r = self.est(right, lvl);
-                let groups = self.groups(left, lvl, 0..keys.len(), l.rows);
+                let groups = self.setop_groups(left, l.rows);
                 let rows = match (op, all) {
                     (SetOpKind::Except, true) => l.rows,
                     (SetOpKind::Intersect, true) => l.rows.min(r.rows),
@@ -4236,6 +4251,25 @@ impl<'a> Estimator<'a> {
             let r = rels.get(&(lvl, v.varno))?;
             Some((v.varno, r.0, r.1, self.col_stat(&rels, lvl, v)?))
         })
+    }
+
+    /// `build_setop_child_paths`' group estimate of a set operation input
+    /// of `rows` rows (`set_op_child`'s Result over a Subquery Scan): a
+    /// leaf query's `estimate_num_groups` over its own target list, at its
+    /// level, unless it groups or aggregates; else its rows.
+    pub(crate) fn setop_groups(&self, input: &'a Plan, rows: f64) -> f64 {
+        if let Plan::Result { child: Some(c), .. } = input
+            && let Plan::SubqueryScan {
+                child,
+                ncols,
+                level: Some(l),
+                ..
+            } = &**c
+            && !groups_or_aggs(child)
+        {
+            return self.groups(child, *l, 0..*ncols, rows);
+        }
+        rows
     }
 
     /// The rows a set-returning function call returns (`prorows`, or

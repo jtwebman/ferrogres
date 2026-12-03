@@ -7290,3 +7290,16 @@ fn near_pass_126() {
 fn datum_panics() {
     difftest_file("datum_panics.sql", include_str!("sql/datum_panics.sql"), 30);
 }
+
+/// `sql/subquery_stats.sql` (P1-159: column statistics and widths through
+/// subqueries and CTEs; DISTINCT / GROUP BY keys unique; set operations
+/// and grouping sets punt; set operation inputs' group estimates);
+/// plans with costs, both protocols.
+#[test]
+fn subquery_stats() {
+    difftest_file(
+        "subquery_stats.sql",
+        include_str!("sql/subquery_stats.sql"),
+        40,
+    );
+}
