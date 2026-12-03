@@ -4395,6 +4395,14 @@ fn panic_repros() {
     );
 }
 
+/// `sql/small_gaps.sql` (P1-133: CONVERSION DDL, DISCARD, LOAD, LISTEN,
+/// SET TRANSACTION SNAPSHOT errors, relation size functions, utility
+/// statements in SQL function bodies) through `difftest`, both protocols.
+#[test]
+fn small_gaps() {
+    difftest_file("small_gaps.sql", include_str!("sql/small_gaps.sql"), 90);
+}
+
 /// `sql/stack_depth.sql` (P1-131: deep recursion in SQL and PL/pgSQL
 /// functions, triggers and nested expressions errors with
 /// `check_stack_depth`'s error and the server keeps serving; composite

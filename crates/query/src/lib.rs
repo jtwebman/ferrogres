@@ -86,6 +86,7 @@ mod cluster;
 mod collationcmds;
 mod comment;
 mod constraints;
+mod conversioncmds;
 pub mod copy;
 pub mod domaincmds;
 mod evtrig;
@@ -129,6 +130,7 @@ pub mod ruleutils;
 mod schemacmds;
 mod searchcycle;
 mod seqcmds;
+mod sessioncmds;
 pub mod spi;
 mod statscmds;
 mod statsext;
@@ -213,6 +215,8 @@ pub struct Session {
     pub(crate) regex: RefCell<types::regexp::RegexCache>,
     /// `currval`/`lastval` state (sequence.c `seqhashtab`, `last_used_seq`).
     pub(crate) seqs: RefCell<exec::seqfuncs::SeqState>,
+    /// The channels LISTEN names (async.c `listenChannels`).
+    pub(crate) listen: RefCell<std::collections::BTreeSet<String>>,
     /// How deeply SQL-language function calls are nested right now.
     pub(crate) sql_depth: Cell<u32>,
     /// How many trigger functions are running (`pg_trigger_depth()`).

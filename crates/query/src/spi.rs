@@ -608,7 +608,7 @@ impl<'a> Spi<'a> {
         }))
     }
 
-    fn execute_one(
+    pub(crate) fn execute_one(
         &self,
         cat: &CatalogSnapshot,
         sql: &str,
@@ -820,7 +820,8 @@ impl<'a> Spi<'a> {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "%s is not allowed in a non-volatile function",
-                crate::funccmds::tag(&raw.stmt)
+                crate::evtrig::create_command_tag(&raw.stmt)
+                    .unwrap_or_else(|| crate::funccmds::tag(&raw.stmt).to_string())
             ));
         }
         let nonatomic = self.session().nonatomic.replace(self.nonatomic.get());

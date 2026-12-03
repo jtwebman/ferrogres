@@ -57,6 +57,8 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::opcmds::handles(stmt)
         || crate::tsearchcmds::handles(stmt)
         || crate::collationcmds::handles(stmt)
+        || crate::conversioncmds::handles(stmt)
+        || crate::sessioncmds::handles(stmt)
         || crate::grantcmds::handles(stmt)
         || crate::lockcmds::handles(stmt)
         || crate::cluster::handles(stmt)
@@ -253,6 +255,12 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
     }
     if crate::collationcmds::handles(stmt) {
         return crate::collationcmds::run(sql, stmt, ctx);
+    }
+    if crate::sessioncmds::handles(stmt) {
+        return crate::sessioncmds::run(sql, stmt, ctx);
+    }
+    if crate::conversioncmds::handles(stmt) {
+        return crate::conversioncmds::run(sql, stmt, ctx);
     }
     if crate::indexcmds::handles(stmt) {
         return crate::indexcmds::run(sql, stmt, ctx);

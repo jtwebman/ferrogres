@@ -683,6 +683,7 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
         | catalog::PG_AMOP
         | catalog::PG_AMPROC => crate::opcmds::describe(cx, class, obj),
         catalog::PG_COLLATION => crate::collationcmds::describe(cx, obj),
+        catalog::PG_CONVERSION => crate::conversioncmds::describe(cx, obj),
         catalog::PG_LANGUAGE => Msg {
             id: "language %s",
             args: args![

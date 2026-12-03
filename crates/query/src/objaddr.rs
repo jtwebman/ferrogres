@@ -169,6 +169,15 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
             id.name = Some(c.collname.clone());
             id.names = vec![s, c.collname.clone()];
         }
+        PG_CONVERSION => {
+            let c = cat.conversion(obj)?;
+            id.type_desc = "conversion".into();
+            let s = nsp(c.connamespace)?;
+            id.identity = qq(&s, &c.conname);
+            id.schema = Some(s.clone());
+            id.name = Some(c.conname.clone());
+            id.names = vec![s, c.conname.clone()];
+        }
         PG_CONSTRAINT => {
             let c = cat.constraint(obj)?;
             if c.conrelid != 0 {
@@ -392,6 +401,7 @@ pub(crate) fn object_namespace(cat: &CatalogSnapshot, a: ObjAddr) -> Option<Oid>
         PG_PROC_RELID => cat.proc(a.1).map(|p| p.pronamespace),
         PG_TYPE_RELID => cat.typ(a.1).map(|t| t.typnamespace),
         PG_COLLATION => cat.collation(a.1).map(|c| c.collnamespace),
+        PG_CONVERSION => cat.conversion(a.1).map(|c| c.connamespace),
         PG_CONSTRAINT => cat.constraint(a.1).map(|c| c.connamespace),
         PG_OPERATOR => cat.oper(a.1).map(|o| o.oprnamespace),
         PG_OPCLASS => cat.opclass(a.1).map(|o| o.opcnamespace),
