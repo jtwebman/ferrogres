@@ -1379,6 +1379,22 @@ pub(crate) fn expr_references(cat: &CatalogSnapshot, e: &Expr) -> Result<Vec<(Oi
             Expr::CoerceViaIO(r) => typ_coll(r.resulttype, r.resultcollid),
             Expr::ArrayCoerce(r) => typ_coll(r.resulttype, r.resultcollid),
             Expr::CoerceToDomain(d) => add(PG_TYPE, d.resulttype),
+            Expr::Row(r) => add(PG_TYPE, r.row_typeid),
+            Expr::Param(p) => typ_coll(p.paramtype, p.paramcollid),
+            // the named column, else (no row type) the result type
+            Expr::FieldSelect(f) => {
+                let rel = cat
+                    .typ(cat.base_type(f.arg.typ()))
+                    .map_or(0, |t| t.typrelid);
+                if rel != 0 {
+                    out.push((PG_CLASS, rel, f.fieldnum as i32));
+                } else {
+                    out.push((PG_TYPE, f.resulttype, 0));
+                }
+                if f.resultcollid != 0 && f.resultcollid != DEFAULT_COLLATION_OID {
+                    out.push((PG_COLLATION, f.resultcollid, 0));
+                }
+            }
             Expr::NextValue(n) => add(PG_CLASS, n.seqid),
             _ => {}
         }

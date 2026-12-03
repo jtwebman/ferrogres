@@ -233,11 +233,34 @@ fn recurse(
             continue;
         }
         match dep.0 {
-            // operators, casts and functions using the type are fine
-            // ponytail: DEFAULT expressions and SQL-function bodies using
-            // the type should be rejected too
-            PG_OPERATOR | PG_CAST | PG_PROC => {}
-            PG_TYPE => recurse(cx, deps, dep.1, orig, visited)?,
+            // operators and casts using the type are fine
+            PG_OPERATOR | PG_CAST => {}
+            // so are functions, unless argument defaults or a SQL body (stored
+            // parse-analyzed) mention it
+            PG_PROC => {
+                let Some(p) = cat.proc(dep.1) else { continue };
+                let mut uses = match &p.proargdefaults {
+                    Some(s) => (crate::nodes::read::string_to_list(s)?.iter())
+                        .any(|e| expr_uses_type(e, typ)),
+                    None => false,
+                };
+                if let Some(Some(b)) = cat.rows.sqlbody.get(&dep.1) {
+                    uses |= (crate::nodes::read::string_to_body(b)?.iter())
+                        .any(|q| q.exprs().into_iter().any(|e| expr_uses_type(e, typ)));
+                }
+                if uses {
+                    return Err(report_expr(cx, dep, orig_rel));
+                }
+            }
+            PG_TYPE => {
+                recurse(cx, deps, dep.1, orig, visited)?;
+                // a domain's default expression
+                if let Some(s) = cat.typ(dep.1).and_then(|t| t.typdefaultbin.as_ref())
+                    && expr_uses_type(&crate::nodes::read::string_to_node(s)?, typ)
+                {
+                    return Err(report_expr(cx, dep, orig_rel));
+                }
+            }
             PG_CLASS => {
                 let Some(rel) = cat.rel(dep.1) else { continue };
                 let att = if dep.2 > 0 {
@@ -245,6 +268,26 @@ fn recurse(
                 } else {
                     (cat.attributes(dep.1).iter()).find(|a| a.atttypid == typ && !a.attisdropped)
                 };
+                // A use as a whole (not a column): an index or partition key
+                // expression of the type needs a closer look.
+                if dep.2 == 0 {
+                    let mut exprs = Vec::new();
+                    if let Some(i) = cat.index(dep.1) {
+                        exprs.extend(i.indexprs.iter().chain(i.indpred.iter()));
+                    }
+                    if let Some(p) = cat.partitioned_table(dep.1) {
+                        exprs.extend(p.partexprs.iter());
+                    }
+                    for s in exprs {
+                        let l = match crate::nodes::read::string_to_list(s) {
+                            Ok(l) => l,
+                            Err(_) => vec![crate::nodes::read::string_to_node(s)?],
+                        };
+                        if l.iter().any(|e| expr_uses_type(e, typ)) {
+                            return Err(report_expr(cx, dep, orig_rel));
+                        }
+                    }
+                }
                 let Some(att) = att else { continue };
                 // RELKIND_HAS_STORAGE, RELKIND_HAS_PARTITIONS, foreign tables
                 if matches!(
@@ -268,29 +311,7 @@ fn recurse(
                     recurse(cx, deps, rel.reltype, orig, visited)?;
                 }
             }
-            _ => {
-                let what = crate::typecmds::describe(cx, dep);
-                return Err(match orig_rel.relkind {
-                    b'c' => error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "cannot alter type \"%s\" because %s uses it",
-                        orig_rel.relname.as_str(),
-                        Arg::Msg(what)
-                    ),
-                    b'f' => error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "cannot alter foreign table \"%s\" because %s uses its row type",
-                        orig_rel.relname.as_str(),
-                        Arg::Msg(what)
-                    ),
-                    _ => error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "cannot alter table \"%s\" because %s uses its row type",
-                        orig_rel.relname.as_str(),
-                        Arg::Msg(what)
-                    ),
-                });
-            }
+            _ => return Err(report_expr(cx, dep, orig_rel)),
         }
     }
     Ok(())
@@ -315,4 +336,35 @@ fn report_column(what: &str, _tail: &str, orig: &str, rel: &str, att: &str) -> e
             "cannot alter table \"%s\" because column \"%s.%s\" uses its row type", orig, rel, att
         ),
     }
+}
+
+/// `report_type_used_in_expr`.
+fn report_expr(cx: &Cx, dep: ObjAddr, orig_rel: &catalog::PgClass) -> errors::PgError {
+    let what = crate::typecmds::describe(cx, dep);
+    let name = orig_rel.relname.as_str();
+    match orig_rel.relkind {
+        b'c' => error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot alter type \"%s\" because %s uses it",
+            name,
+            Arg::Msg(what)
+        ),
+        b'f' => error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot alter foreign table \"%s\" because %s uses its row type",
+            name,
+            Arg::Msg(what)
+        ),
+        _ => error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot alter table \"%s\" because %s uses its row type",
+            name,
+            Arg::Msg(what)
+        ),
+    }
+}
+
+/// `CheckTypeDependencyInExpr`: some subexpression has the type `typ`.
+fn expr_uses_type(e: &crate::nodes::Expr, typ: Oid) -> bool {
+    e.typ() == typ || e.children().into_iter().any(|c| expr_uses_type(c, typ))
 }
