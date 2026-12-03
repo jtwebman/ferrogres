@@ -855,6 +855,15 @@ fn rename_trigger(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Catalo
                 .into_iter()
                 .find(|c| c.tgparentid == trig)
             {
+                // renametrig's own check, per partition
+                if cat.triggers(part).iter().any(|t| t.tgname == r.newname) {
+                    return Err(error!(
+                        sqlstate::DUPLICATE_OBJECT,
+                        "trigger \"%s\" for relation \"%s\" already exists",
+                        r.newname.as_str(),
+                        cat.rel(part).map_or("", |r| r.relname.as_str())
+                    ));
+                }
                 snap = snap.rename_trigger(ctx.xact, c.oid, &r.newname)?;
                 todo.push((part, c.oid));
             }
