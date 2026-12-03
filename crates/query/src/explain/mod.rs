@@ -1246,7 +1246,9 @@ impl<'a> Ex<'a> {
             match p {
                 Plan::Result { .. } | Plan::Dummy { .. } => ("Result".into(), "Result", None, None),
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
-                Plan::SeqScan { sample: Some(_), .. } => ("Sample Scan".into(), "Sample Scan", None, None),
+                Plan::SeqScan {
+                    sample: Some(_), ..
+                } => ("Sample Scan".into(), "Sample Scan", None, None),
                 Plan::SeqScan { .. } => ("Seq Scan".into(), "Seq Scan", None, None),
                 Plan::IndexScan {
                     index_only: false, ..
@@ -2318,7 +2320,8 @@ impl<'a> Ex<'a> {
                         scanrelid: c.rti,
                         relid: c.relid,
                         cols: Vec::new(),
-                        qual: Vec::new(), sample: None,
+                        qual: Vec::new(),
+                        sample: None,
                     };
                     self.target_rel(&target, lvl);
                     if text {

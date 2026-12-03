@@ -250,7 +250,8 @@ pub(crate) fn scan_table(
         scanrelid: 1,
         relid,
         cols,
-        qual: Vec::new(), sample: None,
+        qual: Vec::new(),
+        sample: None,
     };
     run_plan(
         cat,

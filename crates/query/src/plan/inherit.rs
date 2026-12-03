@@ -384,6 +384,16 @@ impl Planner<'_, '_> {
             &self.q.rte(rti).security_quals,
             super::qual_level(&self.q.rtable),
         );
+        let sample = self.q.rte(rti).tablesample.clone();
+        if sample
+            .as_ref()
+            .is_some_and(|ts| ts.exprs().any(|e| !e.vars().is_empty()))
+        {
+            // ponytail: needs the Append's parameters; partition_join has one.
+            return Err(crate::analyze::not_supported(
+                "LATERAL references in TABLESAMPLE of an inheritance parent",
+            ));
+        }
         let children = self.inh[&rti]
             .iter()
             .map(|c| {
@@ -399,6 +409,7 @@ impl Planner<'_, '_> {
                             q
                         })
                         .collect(),
+                    sample: sample.clone(),
                 };
                 if read.len() == cols.len() {
                     return scan;

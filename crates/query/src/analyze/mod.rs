@@ -363,9 +363,14 @@ impl FnParams {
         let loc = cref.location;
         match names.as_slice() {
             [a] => Some((self.by_name(cat, a, loc)?, None)),
-            [f, b, c] if *f == self.fname => Some((self.by_name(cat, b, loc)?, Some(c.to_string()))),
+            [f, b, c] if *f == self.fname => {
+                Some((self.by_name(cat, b, loc)?, Some(c.to_string())))
+            }
             [_, _, _] => None,
-            [f, b] if *f == self.fname && let Some(p) = self.by_name(cat, b, loc) => {
+            [f, b]
+                if *f == self.fname
+                    && let Some(p) = self.by_name(cat, b, loc) =>
+            {
                 Some((p, None))
             }
             [a, b] => Some((self.by_name(cat, a, loc)?, Some(b.to_string()))),

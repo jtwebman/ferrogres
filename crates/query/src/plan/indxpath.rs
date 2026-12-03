@@ -2881,6 +2881,7 @@ impl Rel<'_, '_> {
                     r.security,
                     r.qual_level,
                 ),
+                sample: None,
             },
             Kind::Index(ip) => {
                 let ix = &self.indexes[ip.index];

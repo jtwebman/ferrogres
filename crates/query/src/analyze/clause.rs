@@ -208,7 +208,9 @@ impl ParseState<'_> {
         let repeatable = match &rts.repeatable {
             Some(r) => {
                 let e = self.with_kind(ExprKind::FromFunction, |ps| ps.transform_expr(r))?;
-                let mut e = self.cx.coerce_to_specific_type(e, types::typoid::FLOAT8, "REPEATABLE")?;
+                let mut e =
+                    self.cx
+                        .coerce_to_specific_type(e, types::typoid::FLOAT8, "REPEATABLE")?;
                 super::collate::assign_expr_collations(self.cx.cat, &mut e);
                 Some(e)
             }

@@ -1729,6 +1729,7 @@ impl Query {
         }
         for rte in &self.rtable {
             out.extend(&rte.security_quals);
+            out.extend(rte.tablesample.iter().flat_map(|t| t.exprs()));
             match &rte.kind {
                 RteKind::Function { functions, .. } => {
                     out.extend(functions.iter().map(|f| &f.funcexpr))
@@ -1782,6 +1783,7 @@ impl Query {
         }
         for rte in &mut self.rtable {
             out.extend(&mut rte.security_quals);
+            out.extend(rte.tablesample.iter_mut().flat_map(|t| t.exprs_mut()));
             match &mut rte.kind {
                 RteKind::Function { functions, .. } => {
                     out.extend(functions.iter_mut().map(|f| &mut f.funcexpr))
