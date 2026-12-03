@@ -29,6 +29,7 @@ pub mod build;
 pub mod insert;
 pub mod scan;
 mod splitloc;
+pub mod vacuum;
 pub(crate) mod xlog;
 
 use crate::bufmgr::Pool;

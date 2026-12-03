@@ -76,6 +76,14 @@ impl std::ops::DerefMut for PoolGuard<'_> {
     }
 }
 
+impl PoolGuard<'_> {
+    /// Log the pages changed so far under this guard that no record
+    /// covered (what dropping it does), so later records follow them.
+    pub fn log_touched(&mut self) -> Result<()> {
+        self.b.log_touched(&mut self.pool)
+    }
+}
+
 impl Drop for PoolGuard<'_> {
     fn drop(&mut self) {
         // A failed WAL write sticks in `Wal` and fails the next flush
@@ -234,6 +242,36 @@ impl Pool {
                 self.get(smgr, checksums, src, fork, blk, &mut buf)?;
                 self.extend(smgr, dst, fork, |p| p.copy_from_slice(&buf[..]))?;
             }
+        }
+        Ok(())
+    }
+
+    /// Whether block `blk` is in the pool (modified since the last
+    /// checkpoint): a "dirty buffer" for hints that don't dirty one.
+    pub fn is_cached(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
+        self.pages.contains_key(&(rel, fork, blk))
+    }
+
+    /// Cut one fork to `n` blocks now (`smgrtruncate` after
+    /// `DropRelationBuffers` of the blocks from `n` on).
+    pub fn truncate_to(
+        &mut self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        n: u32,
+    ) -> Result<()> {
+        let old = self.nblocks(smgr, rel, fork)?;
+        if n >= old {
+            return Ok(());
+        }
+        self.pages
+            .retain(|t, _| !(t.0 == rel && t.1 == fork && t.2 >= n));
+        self.touched
+            .retain(|t, _| !(t.0 == rel && t.1 == fork && t.2 >= n));
+        self.nblocks.insert((rel, fork), n);
+        if smgr.exists(&rel, fork) && smgr.nblocks(&rel, fork)? > n {
+            smgr.truncate(&rel, fork, n)?;
         }
         Ok(())
     }

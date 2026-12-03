@@ -27,6 +27,7 @@ pub mod build;
 pub mod insert;
 pub mod scan;
 mod split;
+pub mod vacuum;
 
 use crate::bufmgr::Pool;
 use crate::nbtree::{self, read_tid, write_tid};

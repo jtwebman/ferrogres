@@ -55,6 +55,7 @@ pub mod bootstrap;
 pub mod bufmgr;
 pub mod clog;
 pub mod control;
+pub mod freespace;
 mod fsync;
 pub mod gin;
 pub mod gist;
@@ -72,6 +73,7 @@ pub mod smgr;
 pub mod spgist;
 pub mod subtrans;
 pub mod toast;
+pub mod vacuumlazy;
 pub mod xact;
 pub mod xlog;
 pub mod xlogreader;
@@ -131,6 +133,10 @@ pub struct Cluster {
     pub(crate) locks: lmgr::LockTable,
     /// The blessed anonymous row types ([`heap::RecordTypes`]).
     pub record_types: std::sync::Arc<heap::RecordTypes>,
+    /// `smgr_targblock` by relation: where the last insert went
+    /// (`RelationGetTargetBlock`). ponytail: one per cluster, not per
+    /// backend; forgotten where stock's relcache invalidation would.
+    pub(crate) target_blocks: std::sync::Mutex<std::collections::HashMap<RelFileLocator, u32>>,
 }
 
 impl Cluster {
@@ -155,6 +161,7 @@ impl Cluster {
             toast_rels: Default::default(),
             locks: Default::default(),
             record_types: Default::default(),
+            target_blocks: Default::default(),
         })
     }
 
@@ -167,6 +174,25 @@ impl Cluster {
     }
 
     /// Whether pages carry checksums to verify.
+    /// Forget `rel`'s insert target block (`RelationCloseSmgr` on a
+    /// relcache invalidation): the next insert asks the FSM.
+    pub fn forget_target_block(&self, rel: RelFileLocator) {
+        self.target_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rel);
+    }
+
+    pub(crate) fn target_block(&self, rel: RelFileLocator) -> Option<u32> {
+        let m = self.target_blocks.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(&rel).copied()
+    }
+
+    pub(crate) fn set_target_block(&self, rel: RelFileLocator, blk: u32) {
+        let mut m = self.target_blocks.lock().unwrap_or_else(|e| e.into_inner());
+        m.insert(rel, blk);
+    }
+
     pub fn checksums(&self) -> bool {
         self.control.data_checksum_version > 0
     }
