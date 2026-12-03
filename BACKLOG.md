@@ -897,7 +897,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: brin, brin_bloom, brin_multi regress files match stock individually (plus brin parts of indexing/stats/privileges/vacuum); stock opens our BRIN index and returns the same rows, we read stock's; pg_waldump types match; regress count not lower.
 
 ### P4-5b BRIN bloom + minmax-multi opclasses
-- status: todo
+- status: doing (agent p4-5b)
 - deps: P4-5
 - owns: crates/storage/src/brin, crates/query/src/brinutil.rs, crates/types (brin opclass support, pg_brin_*_summary types), crates/catalog (opclass options)
 - do: opclass options (`amoptions`/`opclass_options` support fn 4: CREATE INDEX ... (col opc(n_distinct_per_range=.., false_positive_rate=..)), stored in pg_index/indoption like stock, shown by pg_get_indexdef); brin_bloom.c (all bloom opclasses, `pg_brin_bloom_summary` type + output), brin_minmax_multi.c (`values_per_range`, distance fns, `pg_brin_minmax_multi_summary`); ponytail leftovers from P4-5: autosummarize work items, summarize-function owner checks, `brin_vacuum_scan`; index relpages after TRUNCATE (stock counts real pages, all AMs).
