@@ -917,7 +917,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P1-120 planner/EXPLAIN details seen in joins
-- status: todo
+- status: doing (agent p1-120)
 - deps: P1-67
 - owns: crates/query (plan, explain)
 - do: (1) scan widths in joins count columns used only in the scan's own filter (stock: only columns needed above the scan, e.g. width=4 not 8) — affects many EXPLAINs; (2) nested-loop Join Filter / hash/merge conds keep the clause as written, stock rebuilds equality join clauses outer = inner (`sj1.a = sj3.c`); (3) hashed SubPlans (`hashed SubPlan N`) for IN under OR/NOT.
