@@ -740,6 +740,7 @@ fn alter_table_rec(
                     T::AddColumn
                         | T::ColumnDefault
                         | T::SetNotNull
+                        | T::AlterColumnType
                         | T::SetExpression
                         | T::DropExpression
                         | T::DropColumn

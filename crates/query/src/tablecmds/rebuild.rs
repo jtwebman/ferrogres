@@ -247,7 +247,11 @@ pub(super) fn cleanup(
         };
         match c.contype {
             ConstrType::Primary | ConstrType::Unique | ConstrType::Exclusion => {
-                let rv = crate::constraints::rangevar_of(&cat, con.conrelid);
+                // ALTER TABLE without ONLY: the partitions get it too
+                let rv = ast::RangeVar {
+                    inh: true,
+                    ..crate::constraints::rangevar_of(&cat, con.conrelid)
+                };
                 let mut stmt = crate::constraints::index_stmt(&pcx, &c, &rv, None)?;
                 stmt.reset_default_tblspc = true;
                 old_index_pass.push(ReAdd::Index {
