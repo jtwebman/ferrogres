@@ -8,7 +8,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 - main = regress **126/243** (tests/passcount.txt). Last regress diffs: `build/scratch/diffs126.txt` (main checkout).
 - Merged since 126 (not yet in a regress count): P1-153 (agg/window planner), P1-73 slice 3 (view deparse). Run `scripts/ferro-regress.sh --check` after the next merges.
-- Paused, unmerged, both with commits on their branches: **P1-154** Incremental Sort (`p1-154`) and **P1-155** correctness bugs (`p1-155`); see their status lines. Resume each in its existing worktree rather than restarting. Branch `p1-153` is kept only because `p1-154` sits on it (delete after P1-154 merges).
+- Paused, unmerged, both with commits on their branches: **P1-154** Incremental Sort (`p1-154`) and **P1-155** correctness bugs (`p1-155`); see their status lines. Resume each in its existing worktree rather than restarting. 
 - Next candidates by regress impact (from diffs126): whole-row Vars (create_view, P1-123/P1-132 leftovers), toast. reloptions (alter_table, reloptions, vacuum), temporal FKs `PERIOD` (without_overlaps, 453 lines), object_address unsupported object types, privileges (pg_get_acl, pg_temp), P1-123 PHV leftovers (join, subselect).
 - Stale stock `postgres` servers from old test runs are still up (PIDs 2967, 14862, 14877, 14907, 46319, 73705, 83440, 89701, 89854, 99590); the human hasn't OK'd killing them. All ferrogres servers were stopped at pause.
 
@@ -925,6 +925,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-158 GROUP BY key reordering and presorted grouping input
+- status: todo
+- deps: —
+- owns: crates/query (plan: grouping paths, pathkeys)
+- do: upstream get_useful_group_keys_orderings (pathkeys.c) + planner.c add_paths_to_grouping_rel using presorted/incremental-sorted input instead of a full Sort on top; also DISTINCT over a single table picking the index ordering (select_distinct `DISTINCT hundred, two FROM tenk1`).
+- done when: the ~6 aggregates hunks with a full Sort over presorted input gone, the select_distinct hunk gone (run individually); stock test 0 diffs; regress count not lower.
+
+### P1-159 column statistics through subqueries
+- status: todo
+- deps: —
+- owns: crates/query (plan: selfuncs / examine_variable)
+- do: upstream selfuncs.c examine_simple_variable for a Var of a subquery RTE: look through to the subquery's target column (when it's a plain Var of a base rel and no grouping/DISTINCT/set-op blocks it) and use that relation's stats, so row and ndistinct estimates match stock (incremental_sort merge-join query: we say 2,500 rows, stock 12.5M). Re-add the `enable_incremental_sort = off` merge-join case to the incremental_sort stock test.
+- done when: estimates for joined subqueries match stock in incremental_sort/join/subselect EXPLAINs; stock test 0 diffs; regress count not lower.
+
 ### P1-157 regress.so stand-ins (C-language test functions)
 - status: doing (agent, branch p1-157)
 - deps: —
@@ -947,7 +961,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from vacuum, create_index, with, rules, triggers run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-154 Incremental Sort
-- status: doing (resumed 2026-12-03; branch `p1-154` in worktree `.claude/worktrees/agent-a7a9098c48c0e6891`, all committed, based on `p1-153` which is merged; not yet rebased onto main or merged. Landed on branch: Incremental Sort executor/EXPLAIN/cost, window/ORDER BY/DISTINCT over presorted input, index pathkeys kept for ORDER BY after windows, get_useful_pathkeys_for_distinct, stock test incremental_sort. Next: re-measure incremental_sort/window/join vs main (agent was comparing join plans for regressions when paused), finish leftovers, then lead rebases + full stock run + merge)
+- status: done (left: GROUP BY key reordering → P1-158; subquery column stats → P1-159; DISTINCT on one table not steering index choice; parallel Gather Merge and ordered Append/Merge Append hunks)
 - deps: —
 - owns: crates/query (plan: pathkeys/sort planning, new exec node incremental_sort), EXPLAIN output for it
 - do: nodeIncrementalSort.c executor (full-sort and prefix-sort modes, group detection on presorted keys, rescans, bounded sort with LIMIT); planner: create_incremental_sort_path / pathkeys_count_contained_in, used for ORDER BY, window sorts, GROUP BY/DISTINCT, merge join inputs as in upstream; cost_incremental_sort so the choices match stock; `enable_incremental_sort` GUC; EXPLAIN `Incremental Sort` with `Sort Key` / `Presorted Key` (and the ANALYZE group-info lines if cheap). Also from P1-153: keep scan pathkeys for the final ORDER BY beyond the first window (truncate_useless_pathkeys).
@@ -1399,6 +1413,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-154: Incremental Sort — nodeIncrementalSort executor (full/prefix modes, rescans, bounded), EXPLAIN Presorted Key, cost_incremental_sort; used for ORDER BY, windows, DISTINCT (get_useful_pathkeys_for_distinct), merge join outer side, query_pathkeys under LIMIT; joined subqueries export their ORDER BY pathkeys. incremental_sort 499→259, window 111→68, select_distinct 121→114 (individual runs). Stock test incremental_sort.
 - P1-155: correctness bugs — VACUUM (ONLY_DATABASE_STATS) touches no relation, database-wide VACUUM skips dropped tables; CheckTableNotInUse for DROP/REINDEX/CREATE INDEX/PARTITION OF; ON CONFLICT DO UPDATE skips rows the same command updated; rule actions with ON CONFLICT (rewrite + deparse), whole-row ROW() deparses as t.*; BEFORE-trigger self-modification + MERGE msgids, ALTER TRIGGER RENAME per-partition duplicate check. triggers 137→129. Stock test correctness_126.
 - P1-73 slice 3: view deparse of joins — USING/NATURAL/join aliases/unique alias names (ruleutils/names.rs, Var.varsyn, JoinTree join info stored in ev_action), FULL JOIN merged columns (CoalesceExpr syn), GROUP BY pk functional dependency (Query.constraint_deps → view depends on the constraint), temp-view NOTICE for temp sequences/regclass consts, row-compare ANY sublinks and SQL_SYNTAX fns deparse. create_view 1202→197 on a partial run. Stock test viewdef_3.
 - P1-153: aggregate/window planner — MIN/MAX via index InitPlans (plan/planagg.rs), WindowAgg run conditions + pass-through modes (plan/wincond.rs), quals on PARTITION BY columns pushed into window subqueries, window sort keys/redundant keys like stock, grouping-sets sort-skip wrong-order bug fixed. create_aggregate 15→0, window 507→115, aggregates 755→510. Stock test agg_window_plans.
