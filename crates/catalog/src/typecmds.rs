@@ -1221,6 +1221,9 @@ impl CatalogSnapshot {
             for &r in &pending {
                 if cur.rel(r).is_some_and(|c| c.relkind == b'c') {
                     cur = cur.drop_composite_class(x, r)?;
+                } else if cur.rel(r).is_some_and(|c| matches!(c.relkind, b'i' | b'I')) {
+                    // an index that depended on a dropped object (a collation)
+                    cur = cur.drop_index(x, r)?;
                 } else if cur
                     .rel(r)
                     .is_some_and(|c| matches!(c.relkind, b'r' | b'v' | b'm' | b'S' | b'f' | b'p'))
