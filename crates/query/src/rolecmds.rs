@@ -1414,11 +1414,10 @@ impl St<'_, '_> {
             self.cur = Some(snap);
             self.cci()?;
         }
+        // shdepDropOwned: one performMultipleDeletions over everything owned
         for t in tables {
             if self.cat().rel(t).is_some() {
-                let snap = self.cat().drop_table(self.ctx.xact, t)?;
-                self.cur = Some(snap);
-                self.cci()?;
+                foreign.push((1259, t, 0));
             }
         }
         if !foreign.is_empty() {

@@ -1034,6 +1034,22 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // inheritance children, views or subqueries in FROM).
     if q.command_type == CmdType::Select && !q.row_marks.is_empty() {
         let cat = g.cat;
+        // CheckValidRowMarkRel (execMain.c)
+        for m in &q.row_marks {
+            if let RteKind::Relation { relkind, relid, .. } = q.rtable[m.rti - 1].kind {
+                let what = match relkind {
+                    b'S' => "sequence",
+                    b't' => "TOAST relation",
+                    b'm' => "materialized view",
+                    _ => continue,
+                };
+                let name = cat.rel(relid).map_or("", |r| r.relname.as_str());
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot lock rows in %s \"%s\"", what, name
+                ));
+            }
+        }
         q.row_marks.retain(|m| {
             matches!(q.rtable[m.rti - 1].kind, RteKind::Relation { relkind: b'r', relid, inh, .. }
                 if !(inh && cat.rel(relid).is_some_and(|c| c.relhassubclass)))
