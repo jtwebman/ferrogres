@@ -304,6 +304,24 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .collect();
             Ok(Box::new(rows.into_iter()))
         }),
+        // misc.c pg_get_catalog_foreign_keys
+        "pg_get_catalog_foreign_keys" => Set(|cx, _| {
+            let mut rows = Vec::new();
+            for &(fk, pk, fkcols, pkcols, is_array, is_opt) in super::sysfk::SYS_FK {
+                let arr = |c: &str| {
+                    typeio::array_input(cx.io, types::typoid::TEXT, &format!("{{{c}}}"), -1)
+                };
+                rows.push(Ok(vec![
+                    Some(Datum::from_oid(fk)),
+                    Some(arr(fkcols)?),
+                    Some(Datum::from_oid(pk)),
+                    Some(arr(pkcols)?),
+                    Some(Datum::from_bool(is_array)),
+                    Some(Datum::from_bool(is_opt)),
+                ]));
+            }
+            Ok(Box::new(rows.into_iter()))
+        }),
         "pg_cursor" => Set(|cx, _| {
             let e = cx.env()?;
             Ok(crate::portalcmds::cursors(e.session, e.xact))
