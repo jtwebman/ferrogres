@@ -6,8 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (paused 2026-12-03)
 
-- main = regress **126/243** (tests/passcount.txt). Last regress diffs: `build/scratch/diffs126.txt` (main checkout).
-- Merged since 126: P1-153, P1-73 slice 3, P1-155, P1-154. Merged later: P1-157, P1-160, P1-162, P1-163, P1-161 — full regress pending (CPU: not while agents run).
+- main = regress **134/243** (tests/passcount.txt; was 126: +compression_pglz, create_aggregate, functional_deps, indirect_toast, lock, nls, object_address, without_overlaps, nothing lost). Last regress diffs: `build/scratch/diffs134.txt` (main checkout).
 - Next candidates by regress impact (from diffs126): whole-row Vars (create_view, P1-123/P1-132 leftovers), toast. reloptions (alter_table, reloptions, vacuum), privileges (pg_get_acl, pg_temp), P1-123 PHV leftovers (join, subselect).
 - Stale stock `postgres` servers from old test runs are still up (PIDs 2967, 14862, 14877, 14907, 46319, 73705, 83440, 89701, 89854, 99590); the human hasn't OK'd killing them. All ferrogres servers were stopped at pause.
 

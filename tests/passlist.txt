@@ -16,9 +16,11 @@ cluster
 collate.windows.win1252
 combocid
 comments
+compression_pglz
 constraints
 copyencoding
 copyselect
+create_aggregate
 create_cast
 create_function_c
 create_index_spgist
@@ -41,6 +43,7 @@ fast_default
 float4
 float8
 foreign_data
+functional_deps
 generated_stored
 geometry
 hash_func
@@ -48,6 +51,7 @@ hash_index
 hash_part
 horology
 index_including_gist
+indirect_toast
 infinite_recurse
 init_privs
 insert
@@ -63,6 +67,7 @@ jsonpath
 jsonpath_encoding
 largeobject
 line
+lock
 lseg
 macaddr
 macaddr8
@@ -73,8 +78,10 @@ misc_sanity
 money
 mvcc
 name
+nls
 numa
 numerology
+object_address
 oid
 oid8
 opr_sanity
@@ -122,5 +129,6 @@ unicode
 uuid
 vacuum_parallel
 varchar
+without_overlaps
 xid
 xml
