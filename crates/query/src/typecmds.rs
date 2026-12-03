@@ -166,7 +166,9 @@ fn create_enum(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateEnumStmt) -> Result<Catal
     if cat.typ_by_name(&name, ns).is_some_and(|t| t.typisdefined) {
         return Err(already_exists(&name));
     }
-    Ok(cat.create_enum(ctx.xact, &name, ns, ctx.role, &s.vals)?.1)
+    let (typ, snap) = cat.create_enum(ctx.xact, &name, ns, ctx.role, &s.vals)?;
+    ctx.session.enum_type_created(typ);
+    Ok(snap)
 }
 
 /// `DefineType` for `CREATE TYPE name;`.
@@ -515,6 +517,11 @@ fn alter_enum(
                 a.new_val_is_after,
                 a.skip_if_new_val_exists,
             )?;
+            if let Some(snap) = &r
+                && let Some(e) = snap.enums_of(typ).find(|e| e.enumlabel == a.new_val)
+            {
+                ctx.session.enum_value_added(typ, e.oid);
+            }
             if r.is_none() {
                 notices.push(report!(
                     Notice,

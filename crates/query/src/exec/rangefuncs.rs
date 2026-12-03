@@ -164,7 +164,10 @@ pub fn multirange_output(cx: &IoCx, mrtypid: Oid, d: &Datum) -> Result<String> {
 /// `enum_in`.
 pub fn enum_input(cx: &IoCx, enumtyp: Oid, s: &str) -> Result<Datum> {
     match cx.cat.enums_of(enumtyp).find(|e| e.enumlabel == s) {
-        Some(e) => Ok(Datum::from_oid(e.oid)),
+        Some(e) => {
+            safe(cx, e.oid)?;
+            Ok(Datum::from_oid(e.oid))
+        }
         None => Err(error!(
             sqlstate::INVALID_TEXT_REPRESENTATION,
             "invalid input value for enum %s: \"%s\"",
@@ -174,10 +177,21 @@ pub fn enum_input(cx: &IoCx, enumtyp: Oid, s: &str) -> Result<Datum> {
     }
 }
 
+/// `check_safe_enum_use`.
+fn safe(cx: &IoCx, value: Oid) -> Result<()> {
+    match cx.env {
+        Some(env) => env.session.check_safe_enum_use(cx.cat, cx.sp, value),
+        None => Ok(()),
+    }
+}
+
 /// `enum_out`.
 pub fn enum_output(cx: &IoCx, d: &Datum) -> Result<String> {
     match cx.cat.enum_by_oid(d.as_oid()) {
-        Some(e) => Ok(e.enumlabel.clone()),
+        Some(e) => {
+            safe(cx, e.oid)?;
+            Ok(e.enumlabel.clone())
+        }
         None => Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
             "invalid internal value for enum: %u",
@@ -612,6 +626,9 @@ fn enum_call(cx: &FnCx, a: &[Option<Datum>], name: &str) -> Result<Option<Datum>
         } else {
             cat.enums_of(t).next()
         };
+        if let Some(e) = e {
+            safe(&cx.io, e.oid)?;
+        }
         e.map(|e| Datum::from_oid(e.oid)).ok_or_else(|| {
             error!(
                 sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -659,6 +676,7 @@ fn enum_call(cx: &FnCx, a: &[Option<Datum>], name: &str) -> Result<Option<Datum>
                     left_found = true;
                 }
                 if left_found {
+                    safe(&cx.io, e.oid)?;
                     items.push(Some(Datum::from_oid(e.oid)));
                 }
                 if upper != 0 && upper == e.oid {
