@@ -155,6 +155,49 @@ pub mod typoid {
     pub const REGDICTIONARY: Oid = 3769;
 }
 
+/// A support function that carries context (a type's columns, an enum's
+/// sort order, ...) a plain [`Builtin`] fn pointer can't: what a btree
+/// opclass's comparison (`BTORDER_PROC`) or a hash opclass's function
+/// resolves to once its type is known.
+#[derive(Clone)]
+pub struct Support(SupportFn, Option<Builtin>);
+
+type SupportFn = Arc<dyn Fn(&[Datum]) -> Result<Datum> + Send + Sync>;
+
+impl Support {
+    pub fn new(f: impl Fn(&[Datum]) -> Result<Datum> + Send + Sync + 'static) -> Support {
+        Support(Arc::new(f), None)
+    }
+    /// A two-argument comparison returning int4.
+    pub fn cmp(f: impl Fn(&Datum, &Datum) -> Result<i32> + Send + Sync + 'static) -> Support {
+        Support::new(move |a| f(&a[0], &a[1]).map(Datum::from_i32))
+    }
+    /// Whether both are the same function (a clone of one another).
+    pub fn same(&self, other: &Support) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || matches!((self.1, other.1), (Some(a), Some(b)) if std::ptr::fn_addr_eq(a, b))
+    }
+    pub fn call(&self, args: &[Datum]) -> Result<Datum> {
+        (self.0)(args)
+    }
+    /// Call as a comparison of `a` and `b`.
+    pub fn compare(&self, a: &Datum, b: &Datum) -> Result<i32> {
+        Ok((self.0)(&[a.clone(), b.clone()])?.as_i32())
+    }
+}
+
+impl From<Builtin> for Support {
+    fn from(f: Builtin) -> Support {
+        Support(Arc::new(f), Some(f))
+    }
+}
+
+impl std::fmt::Debug for Support {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Support")
+    }
+}
+
 /// A value; see the crate docs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Datum {

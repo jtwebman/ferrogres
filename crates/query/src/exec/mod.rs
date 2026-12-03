@@ -38,7 +38,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
 use storage::{Attr, Cluster, HeapScan, Oid, Snapshot, Transaction};
 use typeio::IoCx;
-use types::{Builtin, Datum};
+use types::{Builtin, Datum, Support};
 
 /// What a running plan reads.
 pub struct ExecCx<'a> {
@@ -378,7 +378,7 @@ pub enum Node {
     TableFuncScan(Box<TableFuncScan>),
     Unique {
         child: Box<Node>,
-        keys: Vec<(SortKey, Builtin)>,
+        keys: Vec<(SortKey, Support)>,
         prev: Option<Row>,
     },
     Append {
@@ -405,7 +405,7 @@ pub enum Node {
 pub struct SetOp {
     op: SetOpKind,
     all: bool,
-    keys: Vec<(SortKey, Builtin)>,
+    keys: Vec<(SortKey, Support)>,
     /// Hashed: the keys and the initial table size.
     hash: Option<(tuplehash::Keys, u32)>,
     left: Node,
@@ -831,7 +831,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     (Some(_), _) | (_, Some(_)) => Vec::new(),
                     _ => group
                         .iter()
-                        .map(|k| Ok((k.clone(), f(k.cmp_proc)?)))
+                        .map(|k| Ok((k.clone(), expr::sort_function(cat, k.cmp_proc)?)))
                         .collect::<Result<_>>()?,
                 },
                 hash,
@@ -1059,9 +1059,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
 }
 
 /// Sort keys with their comparison functions.
-fn sort_fns(cat: &catalog::CatalogSnapshot, keys: &[SortKey]) -> Result<Vec<(SortKey, Builtin)>> {
+fn sort_fns(cat: &catalog::CatalogSnapshot, keys: &[SortKey]) -> Result<Vec<(SortKey, Support)>> {
     keys.iter()
-        .map(|k| Ok((k.clone(), expr::function(cat, k.cmp_proc)?.0)))
+        .map(|k| Ok((k.clone(), expr::sort_function(cat, k.cmp_proc)?)))
         .collect()
 }
 
@@ -1075,7 +1075,7 @@ fn input<'a>(cx: &ExecCx<'a>, child: &Option<Box<Plan>>) -> Result<Input> {
 /// Compare two rows on sort keys (NULLs as `nulls_first` says; equal to
 /// each other).
 pub(crate) fn compare(
-    keys: &[(SortKey, Builtin)],
+    keys: &[(SortKey, Support)],
     a: &[Option<Datum>],
     b: &[Option<Datum>],
 ) -> Result<Ordering> {
@@ -1087,7 +1087,7 @@ pub(crate) fn compare(
             (_, None) if k.nulls_first => Ordering::Greater,
             (_, None) => Ordering::Less,
             (Some(x), Some(y)) => {
-                let o = f(&[x.clone(), y.clone()])?.as_i32().cmp(&0);
+                let o = f.call(&[x.clone(), y.clone()])?.as_i32().cmp(&0);
                 if k.reverse { o.reverse() } else { o }
             }
         };

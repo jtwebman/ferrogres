@@ -34,7 +34,7 @@ pub(crate) mod xlog;
 use crate::bufmgr::Pool;
 use crate::{Attr, BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, page, u16_at, u32_at};
 use errors::{error, sqlstate};
-use types::{Builtin, Datum};
+use types::Datum;
 
 // btpo_flags
 pub const BTP_LEAF: u16 = 1 << 0;
@@ -107,9 +107,9 @@ pub(crate) fn new_page() -> Page {
 
 /// One key column: the opclass's comparison proc (`BTORDER_PROC`, two
 /// arguments, returns int4) and the `indoption` bits.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct KeyCol {
-    pub cmp: Builtin,
+    pub cmp: types::Support,
     pub desc: bool,
     pub nulls_first: bool,
 }
@@ -518,7 +518,7 @@ fn keep_natts(ix: &BtIndex, a: &[u8], b: &[u8]) -> Result<usize> {
 }
 
 pub(crate) fn call_cmp(k: &KeyCol, a: &Datum, b: &Datum) -> Result<i32> {
-    Ok((k.cmp)(&[a.clone(), b.clone()])?.as_i32())
+    k.cmp.compare(a, b)
 }
 
 /// `ApplySortComparator` for one key column.

@@ -609,9 +609,12 @@ impl CatalogSnapshot {
                     "cache lookup failed for opclass %u", opc
                 )
             })?;
+            let typid = self.columns(index).get(i).map_or(0, |a| a.atttypid);
             let cmp = self
                 .amproc(o.opcfamily, o.opcintype, o.opcintype, 1)
-                .and_then(|p| self.builtin(p.amproc))
+                .map(|p| self.cmp_support(p.amproc, typid))
+                .transpose()?
+                .flatten()
                 .ok_or_else(|| {
                     error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,

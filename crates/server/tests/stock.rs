@@ -2694,6 +2694,66 @@ fn alter_rewrite_files() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// `sql/opclass_types.sql` (P1-128: btree and hash opclasses of record,
+/// range, enum and array types: indexes, ORDER BY, comparisons,
+/// partitioning) through `difftest`, both protocols.
+#[test]
+fn opclass_types() {
+    difftest_file(
+        "opclass_types.sql",
+        include_str!("sql/opclass_types.sql"),
+        100,
+    );
+}
+
+/// P1-128: btree indexes on record, range, enum and array columns are
+/// stock's. `sql/opclass_oracle.sql` on stock and on ferrogres; stock opens
+/// our folder: amcheck (`bt_index_check`, `bt_index_parent_check` with
+/// `heapallindexed`) passes and its index scans return what ours did; then
+/// ferrogres opens stock's folder and scans stock's indexes the same way.
+#[test]
+fn opclass_index_files() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "opclass_oracle.sql"]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    let check = |s: &Server| s.psql(&["-q", "-f", "opclass_oracle_check.sql"]);
+    let want = check(&stock);
+    assert!(
+        want.contains("(5 rows)") && !want.contains("ERROR"),
+        "{want}"
+    );
+    let before = check(&ours);
+    assert!(want == before, "{}", first_diff(&want, &before));
+    // stock on our folder
+    stock_on_our_folder(&bin, &mut ours);
+    let amcheck = ours.psql(&["-q", "-f", "opclass_oracle_amcheck.sql"]);
+    assert!(
+        amcheck.contains("oc_ri") && !amcheck.contains("ERROR"),
+        "{amcheck}"
+    );
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // ferrogres on stock's folder
+    stop(&bin, &mut stock);
+    restart(&bin, &mut stock, false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !stock.psql(&["-c", "select 1"]).contains("(1 row)") {
+        assert!(
+            Instant::now() < deadline,
+            "ferrogres did not finish starting"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let got = check(&stock);
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// `sql/exclude.sql` (P4-2: EXCLUDE USING gist and WITHOUT OVERLAPS
 /// constraints: catalog rows, deparsing, checks, errors) through
 /// `difftest`: zero differences.

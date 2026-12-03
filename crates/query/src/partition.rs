@@ -17,7 +17,7 @@ use catalog::CatalogSnapshot;
 use errors::{PgError, Result, error, sqlstate};
 use parser::ast::{self, BoolExprType, CoercionForm, NullTestType};
 use storage::Oid;
-use types::{Builtin, Datum};
+use types::Datum;
 
 pub(crate) const BTREE_AM: Oid = 403;
 pub(crate) const HASH_AM: Oid = 405;
@@ -43,7 +43,7 @@ pub(crate) struct KeyCol {
     pub opfamily: Oid,
     pub opcintype: Oid,
     /// BTORDER_PROC (list, range) or HASHEXTENDED_PROC (hash).
-    pub sup: Builtin,
+    pub sup: types::Support,
 }
 
 /// `PartitionKeyData`.
@@ -106,7 +106,12 @@ pub(crate) fn part_key(cat: &CatalogSnapshot, relid: Oid) -> Result<PartKey> {
         let procnum = if p.partstrat == b'h' { 2 } else { 1 };
         let sup = cat
             .amproc(opc.opcfamily, opc.opcintype, opc.opcintype, procnum)
-            .and_then(|f| cat.builtin(f.amproc))
+            .map(|f| match procnum {
+                2 => cat.hash_support(f.amproc, typid),
+                _ => cat.cmp_support(f.amproc, typid),
+            })
+            .transpose()?
+            .flatten()
             .ok_or_else(|| {
                 error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -134,7 +139,7 @@ pub(crate) fn part_key(cat: &CatalogSnapshot, relid: Oid) -> Result<PartKey> {
 }
 
 fn cmp(k: &KeyCol, a: &Datum, b: &Datum) -> Result<i32> {
-    Ok((k.sup)(&[a.clone(), b.clone()])?.as_i32())
+    k.sup.compare(a, b)
 }
 
 /// `PartitionBoundInfoData`.
@@ -539,8 +544,10 @@ pub(crate) fn hash_value(key: &PartKey, vals: &[Option<Datum>]) -> Result<u64> {
     let mut row: u64 = 0;
     for (k, v) in key.cols.iter().zip(vals) {
         if let Some(v) = v {
-            let h =
-                (k.sup)(&[v.clone(), Datum::from_i64(HASH_PARTITION_SEED as i64)])?.as_i64() as u64;
+            let h = k
+                .sup
+                .call(&[v.clone(), Datum::from_i64(HASH_PARTITION_SEED as i64)])?
+                .as_i64() as u64;
             // hash_combine64
             row ^= h
                 .wrapping_add(0x49a0f4dd15e5a8e3)

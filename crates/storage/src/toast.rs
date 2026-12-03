@@ -285,7 +285,7 @@ fn fetch_slice(
                 attno: 2,
                 strategy,
                 arg: Some(Datum::from_i32(n)),
-                cmp: types::builtin("btint4cmp").expect("btint4cmp"),
+                cmp: types::builtin("btint4cmp").expect("btint4cmp").into(),
             };
             let mut keys = vec![chunk_id_key(valueid)];
             if startchunk == endchunk && !all {
@@ -596,7 +596,9 @@ fn toast_index(
         storage: b'p',
     };
     let key = |cmp: &str| KeyCol {
-        cmp: types::builtin(cmp).expect("btree comparison builtin"),
+        cmp: types::builtin(cmp)
+            .expect("btree comparison builtin")
+            .into(),
         desc: false,
         nulls_first: false,
     };
@@ -780,7 +782,7 @@ fn chunk_id_key(id: Oid) -> ScanKey {
         attno: 1,
         strategy: BT_EQUAL,
         arg: Some(Datum::from_oid(id)),
-        cmp: types::builtin("btoidcmp").expect("btoidcmp"),
+        cmp: types::builtin("btoidcmp").expect("btoidcmp").into(),
     }
 }
 

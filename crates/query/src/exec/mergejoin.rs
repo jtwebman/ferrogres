@@ -15,7 +15,7 @@ use crate::nodes::Plan;
 use errors::{Result, error, sqlstate};
 use parser::ast::JoinType;
 use std::cmp::Ordering;
-use types::{Builtin, Datum};
+use types::Datum;
 
 const BTREE_AM_OID: storage::Oid = 403;
 /// `BTORDER_PROC`.
@@ -26,7 +26,7 @@ const BTORDER_PROC: i16 = 1;
 struct Clause {
     outer: ExprState,
     inner: ExprState,
-    cmp: Builtin,
+    cmp: types::Support,
     reverse: bool,
     nulls_first: bool,
 }
@@ -134,7 +134,7 @@ impl<'a> MergeJoin {
             clauses.push(Clause {
                 outer: compile(cat, &op.args[0], &ol)?,
                 inner: compile(cat, &op.args[1], &il)?,
-                cmp: super::expr::function(cat, proc)?.0,
+                cmp: super::expr::sort_function(cat, proc)?,
                 reverse,
                 nulls_first,
             });
@@ -257,7 +257,7 @@ impl<'a> MergeJoin {
                 (_, None) if c.nulls_first => Ordering::Greater,
                 (_, None) => Ordering::Less,
                 (Some(x), Some(y)) => {
-                    let o = (c.cmp)(&[x.clone(), y.clone()])?.as_i32().cmp(&0);
+                    let o = c.cmp.call(&[x.clone(), y.clone()])?.as_i32().cmp(&0);
                     if c.reverse { o.reverse() } else { o }
                 }
             };

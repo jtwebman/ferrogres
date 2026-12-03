@@ -14,12 +14,12 @@ use errors::{Result, error, sqlstate};
 use std::cmp::Ordering;
 use storage::Oid;
 use types::array::{Array, Elem};
-use types::{Builtin, Datum, NumericAggState, typoid};
+use types::{Builtin, Datum, NumericAggState, Support, typoid};
 
 /// How a transition function runs.
 enum Trans {
     /// A built-in over a plain state value.
-    Generic { f: Builtin, strict: bool },
+    Generic { f: Support, strict: bool },
     /// `int2_sum` / `int4_sum`: non-strict, int8 state.
     IntSum,
     /// `int2_avg_accum` / `int4_avg_accum`: (count, sum).
@@ -208,7 +208,7 @@ pub struct AggRun {
     pub(super) filter: Option<ExprState>,
     argtype: Oid,
     /// Sort the group's inputs by these (ORDER BY, or DISTINCT's keys).
-    order: Vec<(SortKey, Builtin)>,
+    order: Vec<(SortKey, Support)>,
     distinct: bool,
     /// The input arrives sorted by `order` (`aggpresorted`).
     presorted: bool,
@@ -324,6 +324,12 @@ impl AggRun {
                     // An internal state only works natively.
                     return Err(not_implemented(cat, agg.aggtransfn));
                 }
+                // max/min of an enum order by pg_enum.enumsortorder
+                let f = match proc_src(cat, agg.aggtransfn) {
+                    "enum_larger" => cat.enum_minmax_support(true),
+                    "enum_smaller" => cat.enum_minmax_support(false),
+                    _ => Support::from(f),
+                };
                 Trans::Generic { f, strict }
             }
         };
@@ -412,7 +418,7 @@ impl AggRun {
             .map(|sc| {
                 let col = crate::plan::sort_group_col(&a.args, sc);
                 let k = crate::plan::sort_key(cat, sc, col)?;
-                let f = function(cat, k.cmp_proc)?.0;
+                let f = super::expr::sort_function(cat, k.cmp_proc)?;
                 Ok((k, f))
             })
             .collect::<Result<_>>()?;
@@ -502,7 +508,7 @@ impl AggRun {
                         }
                     }
                 }
-                *v = Some(f(&vals)?);
+                *v = Some(f.call(&vals)?);
             }
             (Trans::IntSum, State::Value { v, .. }) => {
                 if let Some(x) = &a[0] {
@@ -862,7 +868,7 @@ struct Group {
     rows: Vec<Row>,
 }
 
-type SortKeys = Vec<(SortKey, Builtin)>;
+type SortKeys = Vec<(SortKey, Support)>;
 
 /// Grouping sets at run time (nodeAgg.c phases): the sorted rollups in
 /// order (each after the first sorts the input again), then the hashed
@@ -897,7 +903,7 @@ impl SetsRun {
                 )),
                 None => run.sorted.push((
                     (r.keys.iter())
-                        .map(|k| Ok((k.clone(), f(k.cmp_proc)?)))
+                        .map(|k| Ok((k.clone(), super::expr::sort_function(cat, k.cmp_proc)?)))
                         .collect::<Result<_>>()?,
                     r.lens.clone(),
                 )),
@@ -912,7 +918,7 @@ pub struct AggNode {
     pub(super) child: Node,
     /// Group keys (the first input columns); empty for plain or hashed
     /// aggregation.
-    pub(super) group: Vec<(SortKey, Builtin)>,
+    pub(super) group: Vec<(SortKey, Support)>,
     /// Hashed aggregation: the keys and the initial table size.
     pub(super) hash: Option<(Keys, u32)>,
     /// GROUPING() calls: their arguments' group key columns.

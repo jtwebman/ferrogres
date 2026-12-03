@@ -139,7 +139,7 @@ fn describe(s: &Stock, db: u32, name: &str) -> Ix {
     let atts = attrs(s, name);
     let keys = (0..nkey)
         .map(|i| KeyCol {
-            cmp: cmp_for(atts[i].typid),
+            cmp: cmp_for(atts[i].typid).into(),
             desc: opts[i] & 1 != 0,
             nulls_first: opts[i] & 2 != 0,
         })
@@ -338,7 +338,7 @@ fn builds_and_inserts_match_stock() {
         attno,
         strategy,
         arg: Some(Datum::from_i32(v)),
-        cmp: types::builtin("btint4cmp").unwrap(),
+        cmp: types::builtin("btint4cmp").unwrap().into(),
     };
     for backward in [false, true] {
         let keys = vec![key(1, BT_GREATER_EQUAL, 100), key(1, BT_LESS_EQUAL, 200)];

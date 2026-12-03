@@ -464,6 +464,12 @@ fn local_builtin(prosrc: &str) -> Option<Builtin> {
 
 /// The Rust implementation of function `funcid` and whether it's strict.
 pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)> {
+    implementation_in(cat, funcid, true)
+}
+
+/// [`implementation`]; `ctx` false: only plain [`Builtin`]s for the
+/// comparisons that otherwise need the catalog (see [`function`]).
+fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(Impl, bool)> {
     let p = cat.proc(funcid).ok_or_else(|| {
         error!(
             sqlstate::INTERNAL_ERROR,
@@ -504,6 +510,14 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
     if let Some(n) = super::funcs::regex_native(&p.prosrc) {
         return Ok((Impl::Native(n), p.proisstrict));
     }
+    // comparisons of types whose ordering needs the catalog
+    if ctx {
+        let n = (super::record::cmp_native(&p.prosrc))
+            .or_else(|| super::arrayfuncs::cmp_native(&p.prosrc));
+        if let Some(n) = n {
+            return Ok((Impl::Native(n), p.proisstrict));
+        }
+    }
     let f = match (super::record::array_override(&p.prosrc).map(Impl::Builtin))
         .or_else(|| types::builtin_full(&p.prosrc).map(Impl::Full))
         .or_else(|| cat.builtin(funcid).map(Impl::Builtin))
@@ -524,10 +538,21 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
     Ok((f, p.proisstrict))
 }
 
+/// The comparison function `funcid` (a btree support function 1) for
+/// sorting and merging: for types whose ordering needs the catalog (enum
+/// sort order, records, arrays and ranges of any type) the catalog-aware
+/// one, else the plain built-in.
+pub fn sort_function(cat: &CatalogSnapshot, funcid: Oid) -> Result<types::Support> {
+    if let Some(s) = cat.cmp_support_any(funcid)? {
+        return Ok(s);
+    }
+    Ok(types::Support::from(function(cat, funcid)?.0))
+}
+
 /// A strict [`types::Builtin`] function `funcid` (operators, sort and
 /// aggregate support functions) and whether it's strict.
 pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
-    match implementation(cat, funcid)? {
+    match implementation_in(cat, funcid, false)? {
         (Impl::Builtin(f), strict) => Ok((f, strict)),
         // json/jsonb comparison and hashing: registered in the full form too
         (Impl::Full(_), strict) if cat.builtin(funcid).is_some() => {

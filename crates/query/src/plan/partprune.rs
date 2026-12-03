@@ -16,7 +16,7 @@ use errors::Result;
 use parser::ast::{BoolExprType, BoolTestType, NullTestType};
 use std::collections::BTreeSet;
 use storage::Oid;
-use types::{Builtin, Datum};
+use types::{Datum, Support};
 
 const BOOLEAN_EQUAL_OPERATOR: Oid = 91;
 const BOOL_FAMILIES: [Oid; 2] = [424, 2222];
@@ -46,7 +46,7 @@ struct PartClause {
     opno: Oid,
     op_is_ne: bool,
     expr: Expr,
-    cmpfn: Builtin,
+    cmpfn: Support,
     op_strategy: i16,
 }
 
@@ -55,7 +55,7 @@ enum Step {
     Op {
         strategy: i16,
         exprs: Vec<Expr>,
-        cmpfns: Vec<Builtin>,
+        cmpfns: Vec<Support>,
         nullkeys: BTreeSet<usize>,
     },
     Combine {
@@ -530,9 +530,9 @@ impl Gen<'_> {
         let mut out = Vec::new();
         for c in combos {
             let mut exprs: Vec<Expr> = c.iter().map(|p| p.expr.clone()).collect();
-            let mut cmpfns: Vec<Builtin> = c.iter().map(|p| p.cmpfn).collect();
+            let mut cmpfns: Vec<Support> = c.iter().map(|p| p.cmpfn.clone()).collect();
             exprs.push(last.expr.clone());
-            cmpfns.push(last.cmpfn);
+            cmpfns.push(last.cmpfn.clone());
             out.push(self.add(Step::Op {
                 strategy,
                 exprs,
@@ -648,7 +648,7 @@ impl Gen<'_> {
                     opno: BOOLEAN_EQUAL_OPERATOR,
                     op_is_ne: false,
                     expr: bool_const(val),
-                    cmpfn: k.sup,
+                    cmpfn: k.sup.clone(),
                     op_strategy: INVALID,
                 });
             }
@@ -706,14 +706,21 @@ impl Gen<'_> {
                     return Match::Unsupported;
                 }
                 let cmpfn = if op_righttype == opcintype {
-                    Some(k.sup)
+                    Some(k.sup.clone())
                 } else {
                     let p = if strategy == b'h' {
                         self.cat.amproc(fam, op_righttype, op_righttype, 2)
                     } else {
                         self.cat.amproc(fam, opcintype, op_righttype, 1)
                     };
-                    p.and_then(|p| self.cat.builtin(p.amproc))
+                    p.and_then(|p| {
+                        let f = if strategy == b'h' {
+                            self.cat.hash_support(p.amproc, op_righttype)
+                        } else {
+                            self.cat.cmp_support(p.amproc, op_righttype)
+                        };
+                        f.ok().flatten()
+                    })
                 };
                 let Some(cmpfn) = cmpfn else {
                     return Match::NotThisKey;
@@ -1224,7 +1231,7 @@ fn base_step(
     b: &Bounds,
     strategy: i16,
     exprs: &[Expr],
-    cmpfns: &[Builtin],
+    cmpfns: &[Support],
     nullkeys: &BTreeSet<usize>,
     eval: &mut dyn FnMut(&Expr) -> Result<Option<Datum>>,
 ) -> Result<StepResult> {
@@ -1240,7 +1247,7 @@ fn base_step(
         if keyno > nvalues && key.strategy == b'r' {
             break;
         }
-        if let Some((e, &f)) = next.next() {
+        if let Some((e, f)) = next.next() {
             let v = match e {
                 Expr::Const(c) => c.value.clone(),
                 e => eval(e)?,
@@ -1248,7 +1255,7 @@ fn base_step(
             let Some(v) = v else {
                 return Ok(StepResult::default());
             };
-            k.cols[keyno].sup = f;
+            k.cols[keyno].sup = f.clone();
             values[keyno] = Some(v);
             nvalues += 1;
         }
