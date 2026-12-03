@@ -700,14 +700,20 @@ pub(crate) fn prepare_full(
                 && let Some(d) = &c.value
                 && bad.is_none()
                 && cx.cat.typ(c.consttype).is_some_and(|t| t.typtype == b'e')
-                && ctx.session.check_safe_enum_use(cx.cat, cx.sp, d.as_oid()).is_err()
+                && ctx
+                    .session
+                    .check_safe_enum_use(cx.cat, cx.sp, d.as_oid())
+                    .is_err()
             {
                 bad = Some((d.as_oid(), c.location.0));
             }
             true
         });
         if let Some((v, loc)) = bad {
-            let e = ctx.session.check_safe_enum_use(cx.cat, cx.sp, v).unwrap_err();
+            let e = ctx
+                .session
+                .check_safe_enum_use(cx.cat, cx.sp, v)
+                .unwrap_err();
             return Err(cx.pos(e, loc));
         }
     }

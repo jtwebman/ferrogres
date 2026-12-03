@@ -334,7 +334,14 @@ pub fn range_agg(
     if inputs.is_empty() {
         return Ok(None);
     }
-    let rc = range_cx(cat, if from_multi { cat.get_multirange_range(typ) } else { typ })?;
+    let rc = range_cx(
+        cat,
+        if from_multi {
+            cat.get_multirange_range(typ)
+        } else {
+            typ
+        },
+    )?;
     let i = rc.info();
     let mut all = Vec::new();
     for d in inputs {
