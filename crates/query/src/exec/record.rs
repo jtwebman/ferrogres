@@ -387,3 +387,66 @@ pub fn record_support(cat: &CatalogSnapshot, prosrc: &str) -> Option<types::Supp
         Ok(test(dir.compare(&a[0], &a[1], mode)?))
     }))
 }
+
+/// `CheckVarSlotCompatibility` for the Vars over FROM functions that return
+/// a named composite type: the column types the query was parsed with
+/// against the type's columns now (ALTER TABLE since may have changed
+/// them). Stock checks as a row's Var is first evaluated, on the scan's
+/// slot (whose type is `record`); this checks at executor start, for
+/// the Vars the query references (so also for an empty result).
+// ponytail: Vars inside sublinks are not checked.
+pub fn check_function_vars(io: &IoCx, q: &crate::nodes::Query) -> Result<()> {
+    use crate::nodes::RteKind;
+    let name = |t| crate::analyze::format_type_be(io.cat, io.sp, t);
+    for e in q.exprs() {
+        for v in e.vars() {
+            if v.varlevelsup != 0 || v.varattno <= 0 {
+                continue;
+            }
+            let RteKind::Function { functions, .. } = &q.rte(v.varno).kind else {
+                continue;
+            };
+            let (mut first, attno) = (0usize, v.varattno as usize);
+            for f in functions {
+                if attno > first + f.colcount {
+                    first += f.colcount;
+                    continue;
+                }
+                let t = io.cat.base_type(f.funcexpr.typ());
+                if f.coldefs.is_empty() && io.cat.typ(t).is_some_and(|t| t.typrelid != 0) {
+                    let a = named_desc(io.cat, t)?.get(attno - first - 1).map(|a| a.typid);
+                    if a == Some(0) {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "attribute %d of type %s has been dropped",
+                            attno as i32,
+                            name(RECORD)
+                        ));
+                    }
+                    if let Some(a) = a.filter(|&a| a != v.vartype) {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "attribute %d of type %s has wrong type",
+                            attno as i32,
+                            name(RECORD)
+                        )
+                        .detail(
+                            "Table has type %s, but query expects %s.",
+                            errors::args![name(a), name(v.vartype)],
+                        ));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    for rte in &q.rtable {
+        if let RteKind::Subquery(sq) = &rte.kind {
+            check_function_vars(io, sq)?;
+        }
+    }
+    for c in &q.cte_list {
+        check_function_vars(io, &c.query)?;
+    }
+    Ok(())
+}
