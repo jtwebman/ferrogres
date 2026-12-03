@@ -1591,6 +1591,9 @@ pub struct Query {
     /// 1-based indexes of the LATERAL range table entries (read from a
     /// stored tree, for the deparser; analysis doesn't track it yet).
     pub lateral: Vec<usize>,
+    /// Constraints the query's validity rests on (`constraintDeps`: the
+    /// primary keys that make ungrouped columns allowed).
+    pub constraint_deps: Vec<Oid>,
     /// The views' WITH CHECK OPTIONs an INSERT/UPDATE through them must
     /// keep, innermost first, after the row-level security checks
     /// (`withCheckOptions`; made by the rewriter).

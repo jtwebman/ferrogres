@@ -100,19 +100,15 @@ impl<'a, 'b> Dp<'a, 'b> {
 
     /// A merged FULL JOIN USING column (a COALESCE flattened from the join's
     /// alias var): the join's name for it. `false`: not resolvable here.
-    pub(super) fn join_column(&mut self, syn: Syn) -> bool {
+    pub(super) fn join_column(&mut self, syn: Syn) -> Option<String> {
         let n = self.ns.len();
-        let Some(lev) = n.checked_sub(1 + syn.2 as usize) else {
-            return false;
-        };
+        let lev = n.checked_sub(1 + syn.2 as usize)?;
         let ns = &self.ns[lev];
         let (j, a) = (syn.0, syn.1 as usize);
         if j == 0 || j > ns.names.len() || !ns.cols[j - 1].is_join || a == 0 {
-            return false;
+            return None;
         }
-        let Some(Some(col)) = ns.cols[j - 1].colnames.get(a - 1).cloned() else {
-            return false;
-        };
+        let col = ns.cols[j - 1].colnames.get(a - 1).cloned().flatten()?;
         if let Some(r) = &ns.names[j - 1]
             && self.varprefix
         {
@@ -120,7 +116,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.buf.push('.');
         }
         self.buf.push_str(&quote(&col));
-        true
+        Some(col)
     }
 
     /// `get_variable`; returns the column name (`None`: whole-row).
@@ -735,6 +731,11 @@ impl<'a, 'b> Dp<'a, 'b> {
             let outer = std::mem::take(&mut self.buf);
             let attname = if let Expr::Var(v) = &tle.expr {
                 self.variable(v, true)
+            } else if let Expr::Coalesce(c) = &tle.expr
+                && c.syn.0 > 0
+                && let Some(n) = self.join_column(c.syn)
+            {
+                Some(n)
             } else {
                 self.expr(&tle.expr, true);
                 (!self.col_names_visible).then(|| "?column?".to_string())

@@ -20,6 +20,7 @@ const PG_PROC: Oid = 1255;
 const PG_CLASS: Oid = 1259;
 const PG_OPERATOR: Oid = 2617;
 const PG_COLLATION: Oid = 3456;
+const PG_CONSTRAINT: Oid = 2606;
 
 /// `view_reloptions` (reloptions.c): validate `name=value` items.
 fn view_options(defs: &[ast::DefElem]) -> Result<Vec<String>> {
@@ -278,6 +279,9 @@ fn refs_query<'a>(
     out: &mut Vec<(Oid, Oid, i32)>,
 ) -> Result<()> {
     stack.push(q);
+    for c in &q.constraint_deps {
+        out.push((PG_CONSTRAINT, *c, 0));
+    }
     for rte in &q.rtable {
         match &rte.kind {
             RteKind::Relation { relid, .. } => out.push((PG_CLASS, *relid, 0)),
@@ -387,7 +391,7 @@ pub(crate) fn create_view(
     cx: &Cx,
     stmt: &ast::ViewStmt,
     ctx: &QueryCtx,
-    notices: &mut Vec<PgError>,
+    _notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     if let Some(into) = crate::tablecmds::select_into(&stmt.query) {
         let _ = into;
@@ -454,8 +458,12 @@ pub(crate) fn create_view(
             "views cannot be unlogged because they do not have storage"
         ));
     }
+    // find_temp_object over what the query depends on
+    let temp = query_references(cx.cat, &q)?.into_iter().find_map(|(c, o, _)| {
+        (c == PG_CLASS && cx.cat.rel(o).is_some_and(|r| r.relpersistence == b't')).then_some(o)
+    });
     if rv.relpersistence == b'p'
-        && let Some(t) = temp_relation(cx.cat, &q)
+        && let Some(t) = temp
     {
         rv.relpersistence = b't';
         let kind = match cx.cat.rel(t).map(|r| r.relkind) {
@@ -463,7 +471,8 @@ pub(crate) fn create_view(
             Some(b'S') => "sequence %s",
             _ => "table %s",
         };
-        notices.push(
+        // queued on the session: the statement may still fail below
+        ctx.session.notices.borrow_mut().push(
             report!(
                 Notice,
                 sqlstate::SUCCESSFUL_COMPLETION,

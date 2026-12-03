@@ -735,6 +735,7 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &mut Query) -> Result<()> {
     // Outside aggregate arguments, grouped expressions become Vars of the
     // GROUP range table entry, added last.
     let grti = q.rtable.len() + 1;
+    let deps;
     {
         let mut c = Check {
             cx,
@@ -749,6 +750,7 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &mut Query) -> Result<()> {
                 .collect(),
             func_grouped: Vec::new(),
             in_direct: false,
+            deps: Vec::new(),
         };
         for t in &mut tlist {
             c.check(&mut t.expr, 0)?;
@@ -757,7 +759,9 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &mut Query) -> Result<()> {
             finalize_grouping(cx, h, 0, &group_tles, non_var)?;
             c.check(h, 0)?;
         }
+        deps = std::mem::take(&mut c.deps);
     }
+    q.constraint_deps.extend(deps);
     q.target_list = tlist;
     q.having_qual = having;
     if !group_tles.is_empty() {
@@ -993,6 +997,8 @@ struct Check<'a> {
     func_grouped: Vec<usize>,
     /// Inside an ordered-set aggregate's direct arguments.
     in_direct: bool,
+    /// Primary keys relied on (`constraintDeps`).
+    deps: Vec<storage::Oid>,
 }
 
 impl Check<'_> {
@@ -1089,8 +1095,9 @@ impl Check<'_> {
         }
         let rte = self.q.rte(v.varno);
         if let RteKind::Relation { relid, .. } = rte.kind
-            && self.functional_grouping(relid, v.varno)
+            && let Some(pk) = self.functional_grouping(relid, v.varno)
         {
+            self.deps.push(pk);
             self.func_grouped.push(v.varno);
             return Ok(None);
         }
@@ -1131,7 +1138,7 @@ impl Check<'_> {
 
     /// `check_functional_grouping` (pg_constraint.c): the relation's
     /// primary key columns are all plain GROUP BY columns.
-    fn functional_grouping(&self, relid: storage::Oid, varno: usize) -> bool {
+    fn functional_grouping(&self, relid: storage::Oid, varno: usize) -> Option<storage::Oid> {
         // get_primary_key_attnos(deferrableOk = false)
         let Some(pk) = self
             .cx
@@ -1139,17 +1146,18 @@ impl Check<'_> {
             .constraints_of(relid)
             .find(|c| c.contype == b'p')
         else {
-            return false;
+            return None;
         };
         if pk.condeferrable {
-            return false;
+            return None;
         }
         let keys = pk.conkey.as_deref().unwrap_or_default();
-        !keys.is_empty()
+        (!keys.is_empty()
             && keys.iter().all(|k| {
                 self.common
                     .iter()
                     .any(|g| matches!(g, Expr::Var(g) if g.varno == varno && g.varattno == *k))
-            })
+            }))
+        .then_some(pk.oid)
     }
 }
