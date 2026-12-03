@@ -1097,24 +1097,29 @@ pub fn is_pseudo_constant(cat: &CatalogSnapshot, e: &Expr) -> bool {
 
 /// Whether `e` calls a function that is `v` (`b'v'`: volatile,
 /// `contain_volatile_functions`) or at most that stable (`b's'`:
-/// `contain_mutable_functions`).
+/// `contain_mutable_functions`), sublinks' queries included.
 pub fn func_volatility(cat: &CatalogSnapshot, e: &Expr, v: u8) -> bool {
     let rank = |c: u8| match c {
         b'i' => 0,
         b's' => 1,
         _ => 2,
     };
-    let f = match e {
-        Expr::Func(f) => f.funcid,
-        Expr::Op(o) => o.opfuncid,
-        Expr::ScalarArrayOp(o) => o.opfuncid,
-        Expr::NextValue(_) => return true,
-        _ => 0,
-    };
-    if f != 0 && cat.proc(f).is_some_and(|p| rank(p.provolatile) >= rank(v)) {
-        return true;
-    }
-    e.children().into_iter().any(|c| func_volatility(cat, c, v))
+    let mut found = false;
+    walk_expr(e, 0, &mut |e, _| {
+        let f = match e {
+            Expr::Func(f) => f.funcid,
+            Expr::Op(o) => o.opfuncid,
+            Expr::ScalarArrayOp(o) => o.opfuncid,
+            Expr::NextValue(_) => {
+                found = true;
+                0
+            }
+            _ => 0,
+        };
+        found |= f != 0 && cat.proc(f).is_some_and(|p| rank(p.provolatile) >= rank(v));
+        !found
+    });
+    found
 }
 
 /// `clause_selectivity` with no statistics.
