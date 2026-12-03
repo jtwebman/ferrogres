@@ -211,12 +211,16 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     // plan of the query; ANALYZE then also creates the relation.
     // ponytail: the query runs twice with ANALYZE (instrumented, then
     // for the relation's rows); fine unless it has side effects.
+    // (the INTO clause, IF NOT EXISTS); SELECT INTO is the same with the
+    // INTO stripped from the query.
     let ctas = match &*stmt.query {
-        parser::ast::Stmt::CreateTableAs(c) => Some(&**c),
-        _ => None,
+        parser::ast::Stmt::CreateTableAs(c) => Some((&c.into, c.if_not_exists)),
+        q => crate::tablecmds::select_into(q).map(|i| (i, false)),
     };
+    let stripped = crate::tablecmds::select_into(&stmt.query)
+        .map(|_| crate::tablecmds::strip_into(&stmt.query));
     let mut notices = Vec::new();
-    if let Some(c) = ctas {
+    if let Some((into, if_not_exists)) = ctas {
         let cx = crate::analyze::Cx {
             cat: ctx.catalog,
             sp: ctx.search_path,
@@ -227,18 +231,18 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             opened: Default::default(),
         };
         // CreateTableAsRelExists
-        if crate::tablecmds::ctas_exists(&cx, ctx, &c.into.rel)? {
-            if !c.if_not_exists {
+        if crate::tablecmds::ctas_exists(&cx, ctx, &into.rel)? {
+            if !if_not_exists {
                 return Err(error!(
                     sqlstate::DUPLICATE_TABLE,
-                    "relation \"%s\" already exists", &c.into.rel.relname
+                    "relation \"%s\" already exists", &into.rel.relname
                 ));
             }
             notices.push(errors::report!(
                 Notice,
                 sqlstate::DUPLICATE_TABLE,
                 "relation \"%s\" already exists, skipping",
-                &c.into.rel.relname
+                &into.rel.relname
             ));
             return Ok(UtilityResult {
                 tag: "EXPLAIN".into(),
@@ -248,7 +252,11 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             });
         }
     }
-    let (prepared, ext) = if let parser::ast::Stmt::Execute(e) = &*stmt.query {
+    let inner = match &*stmt.query {
+        parser::ast::Stmt::CreateTableAs(c) => &*c.query,
+        q => q,
+    };
+    let (prepared, ext) = if let parser::ast::Stmt::Execute(e) = inner {
         crate::preparecmds::plan_execute(sql, e, ctx)?
     } else {
         // EXPLAIN DECLARE: the cursor's plan, with a Materialize on top
@@ -257,8 +265,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             parser::ast::Stmt::DeclareCursor(d) => {
                 (&*d.query, d.options & parser::ast::CURSOR_OPT_SCROLL != 0)
             }
-            parser::ast::Stmt::CreateTableAs(c) => (&*c.query, false),
-            q => (q, false),
+            q => (stripped.as_ref().unwrap_or(q), false),
         };
         if !crate::handles(query) {
             return Err(crate::analyze::not_supported("EXPLAIN of this statement"));
@@ -297,7 +304,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         let t = std::time::Instant::now();
         let mut cx = crate::exec_cx(&prepared, ctx);
         cx.instr = Some(Instrumentation::new(opts.timing));
-        if ctas.is_some_and(|c| c.into.skip_data) {
+        if ctas.is_some_and(|(i, _)| i.skip_data) {
             // WITH NO DATA: the plan is never run.
         } else if let Plan::ModifyTable { .. } = prepared.plan.plan {
             let (_, rows) = crate::exec::modify::run(&cx, &prepared.plan.plan)?;

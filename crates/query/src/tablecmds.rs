@@ -3797,7 +3797,7 @@ pub(crate) fn leftmost_into(mut s: &ast::SelectStmt) -> Option<&ast::IntoClause>
 }
 
 /// `stmt` without its INTO clause.
-fn strip_into(stmt: &Stmt) -> Stmt {
+pub(crate) fn strip_into(stmt: &Stmt) -> Stmt {
     let Stmt::Select(s) = stmt else {
         unreachable!()
     };
