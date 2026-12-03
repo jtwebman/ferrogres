@@ -62,6 +62,7 @@ mod gsets;
 pub mod indxpath;
 pub(crate) mod inherit;
 mod joinpath;
+mod likesupport;
 mod merge;
 mod outerjoin;
 pub(crate) mod partprune;

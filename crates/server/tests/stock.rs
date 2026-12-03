@@ -2580,6 +2580,33 @@ fn spgist() {
     }
 }
 
+/// P1-135: `sql/like_index.sql` (index conditions from LIKE, regex,
+/// `starts_with` and `^@`: btree range quals, `=` for exact patterns,
+/// SP-GiST `^@`) through `difftest`: zero differences.
+#[test]
+fn like_index_conditions() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/like_index.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "like_index.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements >= 40, "{sum:?}");
+}
+
 /// P1-135: VACUUM's heap and index files are stock's. `sql/vacuum_oracle.sql`
 /// (deletes, VACUUM, inserts that reuse the freed space, on a table with
 /// btree, hash and GIN indexes, and one without indexes) on stock and on
