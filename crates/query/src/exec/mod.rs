@@ -700,6 +700,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             joinqual,
             qual,
             params,
+            ..
         } => {
             let l = layout_of(&plan.layout());
             // The inner side is read when the first outer row arrives

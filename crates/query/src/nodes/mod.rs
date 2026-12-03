@@ -2069,6 +2069,9 @@ pub enum Plan {
         joinqual: Vec<Expr>,
         qual: Vec<Expr>,
         params: Vec<(usize, Expr)>,
+        /// The planner's rows (a join with a parameterized inner scan:
+        /// EXPLAIN can't recompute them from the clauses left at the join).
+        rows: Option<f64>,
     },
     /// A hash join (nodeHashjoin.c): `inner` is a [`Plan::Hash`] of the
     /// rows to hash on the inner sides of `hashclauses` (each
@@ -2324,6 +2327,9 @@ pub struct ScanCost {
     pub startup: f64,
     pub total: f64,
     pub rows: f64,
+    /// The table's rows (`baserel->rows`: fewer `rows` for a
+    /// parameterized scan; 0: `rows`).
+    pub rel_rows: f64,
     /// The table's tuple count (`baserel->tuples`).
     pub tuples: f64,
 }

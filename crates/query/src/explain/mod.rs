@@ -2683,9 +2683,10 @@ impl<'a> Estimator<'a> {
                 cost: c,
                 ..
             } => {
+                let rows = if c.rel_rows > 0.0 { c.rel_rows } else { c.rows };
                 self.rels
                     .borrow_mut()
-                    .insert((lvl, *scanrelid), (c.tuples, c.rows, *relid));
+                    .insert((lvl, *scanrelid), (c.tuples, rows, *relid));
                 Est {
                     startup: c.startup,
                     total: c.total,
@@ -2791,6 +2792,7 @@ impl<'a> Estimator<'a> {
                 inner,
                 joinqual,
                 qual,
+                rows: planned,
                 ..
             } => {
                 let o = self.est(outer, lvl);
@@ -2803,8 +2805,9 @@ impl<'a> Estimator<'a> {
                     fq.extend(merged.iter().copied());
                 }
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner, o, i, lvl);
-                let rows =
-                    self.join_rows(*jointype, o.rows, i.rows, &all_jq, &fq, &rhs, rhs_rows, lvl);
+                let rows = planned.unwrap_or_else(|| {
+                    self.join_rows(*jointype, o.rows, i.rows, &all_jq, &fq, &rhs, rhs_rows, lvl)
+                });
                 let qc = self.qual_cost(all_jq.iter().chain(&fq).copied());
                 let f = self.join_factors(*jointype, &all_jq, &fq, &rhs, rhs_rows, i.rows, lvl);
                 cp.nestloop_ex(o, i, self.rescan(inner, i, lvl), rows, qc, f)
