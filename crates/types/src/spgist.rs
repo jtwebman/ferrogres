@@ -246,40 +246,45 @@ fn inf_box() -> GeoBox {
 pub struct QuadPoint;
 
 /// `getAxisSide`.
-fn axis_side(tst: f64, centroid: f64) -> i32 {
-    if fp_eq(tst, centroid) {
+fn axis_side(tst: f64, centroid: f64) -> Result<i32> {
+    Ok(if fp_eq(tst, centroid) {
         0
     } else if fp_gt(tst, centroid) || tst > centroid {
         1
-    } else {
+    } else if fp_lt(tst, centroid) || tst < centroid {
         -1
-    }
+    } else {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "getQuadrant: impossible case"
+        ));
+    })
 }
 
 /// `getQuadrant` (1-based).
-fn quadrant(c: Point, t: Point) -> usize {
+fn quadrant(c: Point, t: Point) -> Result<usize> {
     use crate::geo::{point_above, point_below, point_horiz, point_left, point_right, point_vert};
     if (point_above(t, c) || point_horiz(t, c)) && (point_right(t, c) || point_vert(t, c)) {
-        return 1;
+        return Ok(1);
     }
     if point_below(t, c) && (point_right(t, c) || point_vert(t, c)) {
-        return 2;
+        return Ok(2);
     }
     if (point_below(t, c) || point_horiz(t, c)) && point_left(t, c) {
-        return 3;
+        return Ok(3);
     }
     if point_above(t, c) && point_left(t, c) {
-        return 4;
+        return Ok(4);
     }
-    let xside = axis_side(t.x, c.x);
-    let yside = axis_side(t.y, c.y);
-    if xside >= 0 {
+    let xside = axis_side(t.x, c.x)?;
+    let yside = axis_side(t.y, c.y)?;
+    Ok(if xside >= 0 {
         if yside >= 0 { 1 } else { 2 }
     } else if yside <= 0 {
         3
     } else {
         4
-    }
+    })
 }
 
 /// `getQuadrantArea`.
@@ -332,7 +337,7 @@ impl SpgOpclass for QuadPoint {
         let node = if i.all_the_same {
             0
         } else {
-            quadrant(point(i.prefix.unwrap()), point(i.datum)) - 1
+            quadrant(point(i.prefix.unwrap()), point(i.datum))? - 1
         };
         Ok(Choose::Match {
             node,
@@ -354,7 +359,9 @@ impl SpgOpclass for QuadPoint {
             prefix: Some(c.datum()),
             n_nodes: 4,
             labels: None,
-            map: datums.iter().map(|d| quadrant(c, point(d)) - 1).collect(),
+            map: (datums.iter())
+                .map(|d| Ok(quadrant(c, point(d))? - 1))
+                .collect::<Result<_>>()?,
             leaf_datums: datums.to_vec(),
         })
     }
@@ -400,7 +407,7 @@ impl SpgOpclass for QuadPoint {
                         which &= (1 << 1) | (1 << 2);
                     }
                 }
-                RT_SAME => which &= 1 << quadrant(c, point(q)),
+                RT_SAME => which &= 1 << quadrant(c, point(q))?,
                 RT_BELOW | RT_OLD_BELOW => {
                     if point_above(c, point(q)) {
                         which &= (1 << 2) | (1 << 3);
@@ -416,13 +423,13 @@ impl SpgOpclass for QuadPoint {
                     if !box_contain_pt(b, c) {
                         let mut r = 0;
                         let mut p = b.low;
-                        r |= 1 << quadrant(c, p);
+                        r |= 1 << quadrant(c, p)?;
                         p.y = b.high.y;
-                        r |= 1 << quadrant(c, p);
+                        r |= 1 << quadrant(c, p)?;
                         p = b.high;
-                        r |= 1 << quadrant(c, p);
+                        r |= 1 << quadrant(c, p)?;
                         p.y = b.low.y;
-                        r |= 1 << quadrant(c, p);
+                        r |= 1 << quadrant(c, p)?;
                         which &= r;
                     }
                 }
