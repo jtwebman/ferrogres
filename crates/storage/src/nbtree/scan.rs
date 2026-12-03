@@ -186,7 +186,6 @@ impl<'a> BtScan<'a> {
             let m = read_meta(&p[..], &self.ix.name)?;
             (p, m)
         };
-        eprintln!("DBG first {} root {}", self.ix.name, meta.root);
         if meta.root == P_NONE {
             self.done = true;
             return Ok(());
@@ -350,10 +349,6 @@ impl<'a> BtScan<'a> {
                 break;
             }
         }
-        eprintln!(
-            "DBG readpage blk {blk} buf {} maxoff {maxoff}",
-            self.buf.len()
-        );
         if !cont || self.next == P_NONE {
             self.done = true;
         }
@@ -393,7 +388,6 @@ impl<'a> BtScan<'a> {
                 dead.push(off);
             }
         }
-        eprintln!("DBG killitems {} killed {} dead", killed.len(), dead.len());
         if dead.is_empty() {
             return Ok(());
         }

@@ -113,6 +113,9 @@ pub(crate) fn merge_attributes(
     for &parent in &parents {
         let rel = cat.rel(parent).unwrap();
         let name = rel.relname.as_str();
+        if is_partition {
+            crate::trigger::check_not_in_use(ctx, parent, "CREATE TABLE .. PARTITION OF")?;
+        }
         if rel.relkind == b'p' && !is_partition {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,

@@ -855,6 +855,15 @@ fn rename_trigger(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Catalo
                 .into_iter()
                 .find(|c| c.tgparentid == trig)
             {
+                // renametrig's own check, per partition
+                if cat.triggers(part).iter().any(|t| t.tgname == r.newname) {
+                    return Err(error!(
+                        sqlstate::DUPLICATE_OBJECT,
+                        "trigger \"%s\" for relation \"%s\" already exists",
+                        r.newname.as_str(),
+                        cat.rel(part).map_or("", |r| r.relname.as_str())
+                    ));
+                }
                 snap = snap.rename_trigger(ctx.xact, c.oid, &r.newname)?;
                 todo.push((part, c.oid));
             }
@@ -1397,7 +1406,7 @@ fn deferred_state<'s>(
 /// `CheckTableNotInUse`'s check of deferred events
 /// (`AfterTriggerPendingOnRel`), for statement `stmt`.
 pub(crate) fn check_not_in_use(ctx: &QueryCtx, relid: Oid, stmt: &str) -> Result<()> {
-    if ctx.session.rels_open.borrow().contains(&relid) {
+    if ctx.session.rels_open.borrow().contains(&relid) || crate::portalcmds::holds(ctx, relid) {
         return Err(error!(
             sqlstate::OBJECT_IN_USE,
             "cannot %s \"%s\" because it is being used by active queries in this session",

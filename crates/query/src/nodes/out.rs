@@ -1584,13 +1584,14 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     }
     list(s, &q.target_list, target_entry);
     if q.returning_list.is_empty() {
-        s.push_str(" :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> :returningList <>");
+        s.push_str(" :override 0 :onConflict ");
+        on_conflict(s, q);
+        s.push_str(" :returningOldAlias <> :returningNewAlias <> :returningList <>");
     } else {
+        s.push_str(" :override 0 :onConflict ");
+        on_conflict(s, q);
         for (f, a) in [
-            (
-                " :override 0 :onConflict <> :returningOldAlias ",
-                &q.returning_old_alias,
-            ),
+            (" :returningOldAlias ", &q.returning_old_alias),
             (" :returningNewAlias ", &q.returning_new_alias),
         ] {
             s.push_str(f);
@@ -1635,6 +1636,56 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
 }
 
 /// `outGroupingSet`.
+/// `_outOnConflictExpr`. SET's entries are named after the target's
+/// columns.
+// ponytail: exclRelTlist is written empty (nothing reads it back).
+fn on_conflict(s: &mut Out, q: &Query) {
+    let Some(oc) = &q.on_conflict else {
+        s.push_str("<>");
+        return;
+    };
+    let action = match oc.action {
+        OnConflictKind::Nothing => 1,
+        OnConflictKind::Update => 2,
+        OnConflictKind::Select => 3,
+    };
+    let _ = write!(s, "{{ONCONFLICTEXPR :action {action} :arbiterElems ");
+    list(s, &oc.arbiter_elems, |s, e| {
+        s.push_str("{INFERENCEELEM :expr ");
+        node(s, &e.expr);
+        let _ = write!(
+            s,
+            " :infercollid {} :inferopclass {}}}",
+            e.infercollid, e.inferopclass
+        );
+    });
+    s.push_str(" :arbiterWhere ");
+    opt(s, oc.arbiter_where.as_ref());
+    let _ = write!(
+        s,
+        " :constraint {} :lockStrength {} :onConflictSet ",
+        oc.constraint, oc.lock_strength
+    );
+    let names = &q.rte(q.result_relation).eref.colnames;
+    list(s, &oc.set, |s, (attnum, e)| {
+        target_entry(
+            s,
+            &TargetEntry {
+                expr: e.clone(),
+                resno: *attnum,
+                resname: names.get(*attnum as usize - 1).cloned(),
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: false,
+            },
+        )
+    });
+    s.push_str(" :onConflictWhere ");
+    opt(s, oc.where_clause.as_ref());
+    let _ = write!(s, " :exclRelIndex {} :exclRelTlist <>}}", oc.excl_rel_index);
+}
+
 fn grouping_set(s: &mut Out, g: &GroupingSet) {
     use parser::ast::GroupingSetKind as K;
     let kind = match g.kind {

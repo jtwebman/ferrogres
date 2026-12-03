@@ -74,7 +74,7 @@ pub(crate) fn extended_update(c: &Ctx, a: &Args) -> Result<bool> {
         &text_of(a[0].as_ref().unwrap()),
         &text_of(a[1].as_ref().unwrap()),
     )?;
-    let _held = Held::new(c, relid);
+    let _held = c.env.session.hold_rels(vec![relid]); // held for the import
     let cat = c.cat();
     let Some(st) = find_statext(c, &cat, relid, a, true) else {
         return Ok(false);

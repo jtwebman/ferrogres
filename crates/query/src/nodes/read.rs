@@ -1510,6 +1510,56 @@ impl Reader<'_> {
         Ok(n)
     }
 
+    /// `:onConflict`: `<>` or an `ONCONFLICTEXPR` (see out.rs `on_conflict`).
+    fn on_conflict(&mut self) -> Result<Option<Box<OnConflictExpr>>> {
+        if self.peek_field_value("onConflict")? == Some("<>") {
+            self.field("onConflict")?;
+            return Ok(None);
+        }
+        self.expect(":onConflict")?;
+        self.expect("{")?;
+        self.expect("ONCONFLICTEXPR")?;
+        let action = match self.int("action")? {
+            1 => OnConflictKind::Nothing,
+            2 => OnConflictKind::Update,
+            3 => OnConflictKind::Select,
+            _ => return Err(self.bad()),
+        };
+        let arbiter_elems = self.list_field("arbiterElems", |r| {
+            r.expect("{")?;
+            r.expect("INFERENCEELEM")?;
+            let e = InferenceElem {
+                expr: *r.expr_field("expr")?,
+                infercollid: r.oid("infercollid")?,
+                inferopclass: r.oid("inferopclass")?,
+            };
+            r.expect("}")?;
+            Ok(e)
+        })?;
+        let arbiter_where = self.node_field("arbiterWhere")?;
+        let constraint = self.oid("constraint")?;
+        let lock_strength = self.num("lockStrength")?;
+        let set = (self
+            .list_field("onConflictSet", Reader::target_entry)?
+            .into_iter())
+        .map(|t| (t.resno, t.expr))
+        .collect();
+        let where_clause = self.node_field("onConflictWhere")?;
+        let excl_rel_index = self.num("exclRelIndex")?;
+        self.skip_field("exclRelTlist")?;
+        self.expect("}")?;
+        Ok(Some(Box::new(OnConflictExpr {
+            action,
+            arbiter_elems,
+            arbiter_where,
+            constraint,
+            set,
+            where_clause,
+            excl_rel_index,
+            lock_strength,
+        })))
+    }
+
     fn target_entry(&mut self) -> Result<TargetEntry> {
         self.expect("{")?;
         self.expect("TARGETENTRY")?;
@@ -1795,7 +1845,7 @@ impl Reader<'_> {
         self.fixed("mergeJoinCondition", "<>")?;
         q.target_list = self.list_field("targetList", Reader::target_entry)?;
         self.fixed("override", "0")?;
-        self.fixed("onConflict", "<>")?;
+        q.on_conflict = self.on_conflict()?;
         q.returning_old_alias = self.opt_string("returningOldAlias")?;
         q.returning_new_alias = self.opt_string("returningNewAlias")?;
         q.returning_list = self.list_field("returningList", Reader::target_entry)?;

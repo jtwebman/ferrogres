@@ -251,6 +251,7 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         );
         level
     });
+    let before = ctx.session.catalog.borrow().clone();
     let r = if crate::evtrig::applies(stmt, ctx) {
         crate::evtrig::process(sql, stmt, ctx)
     } else {
@@ -259,7 +260,18 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     if let Some(level) = level {
         ctx.guc.guc().end_nest_level(false, level);
     }
-    r
+    let mut r = r?;
+    // Procedural code the statement ran (an index expression's function)
+    // did DDL: the statement built its catalogs on the older ones, so its
+    // changes go on top of the session's.
+    let now = ctx.session.catalog.borrow().clone();
+    if let (Some(ours), Some(now)) = (&r.catalog, now)
+        && ctx.session.xact_restarts.get() == 0
+        && !before.is_some_and(|b| std::sync::Arc::ptr_eq(&b, &now))
+    {
+        r.catalog = Some(now.reread_changed(ctx.xact, ctx.catalog, ours)?);
+    }
+    Ok(r)
 }
 
 /// Run a table utility statement in `ctx.xact`.

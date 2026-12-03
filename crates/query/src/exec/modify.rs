@@ -572,6 +572,13 @@ fn target<'c>(
             "could not open relation with OID %u", relid
         )
     })?;
+    // ExecInitResultRelation, ExecOpenIndices (not for DELETE)
+    cx.hold(relid);
+    if operation != CmdType::Delete {
+        for i in cat.indexes_of(relid) {
+            cx.hold(i.indexrelid);
+        }
+    }
     let attrs = cat.columns(relid);
     let part_check = match operation {
         CmdType::Delete => None,
@@ -990,6 +997,13 @@ fn on_conflict_update(
         keys,
     )? {
         Ok(n) => n,
+        // ExecUpdate's TM_SelfModified: already updated by this command
+        // (a data-modifying WITH query the SET read), nothing to do.
+        Err(TmFailure::SelfModified { cmax })
+            if t.trigs.is_none() && cmax == cx.xact.command_id(false) =>
+        {
+            return Ok(None);
+        }
         Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
     };
     cx.stat(|s, n| s.count_update(t.rel.oid, n, false, newtid.0 != tid.0));
@@ -1898,6 +1912,26 @@ impl<'c> Mt<'c, '_, '_> {
                 }
             }
         }
+        // GetTupleForTrigger's TM_SelfModified: the row was changed by an
+        // earlier statement of this command (a trigger's), not by this node.
+        if let (Some(rt), Some(tid)) = (trig, old)
+            && rt.has_row(event)
+            && operation != CmdType::Insert
+            && !self.mine.contains(&(t.rel.oid, tid))
+            && let Some(raw) = heapam::read_tuple(cx.cluster, t.loc, tid)?
+            && raw.infomask
+                & (storage::heap::HEAP_XMAX_INVALID | storage::heap::HEAP_XMAX_LOCK_ONLY)
+                == 0
+            && raw.xmax != 0
+            && cx.xact.is_current(raw.xmax)
+        {
+            let cmax = raw.cmax(cx.xact);
+            return Err(concurrent(
+                cx.xact_snapshot,
+                true,
+                TmFailure::SelfModified { cmax },
+            ));
+        }
         if let Some(rt) = trig {
             let new = (operation != CmdType::Delete).then_some(&mut wrow);
             if !rt.before_row(cx, BEFORE, event, oldrow.as_ref(), new, upd)? {
@@ -2122,6 +2156,17 @@ impl<'c> Mt<'c, '_, '_> {
             && cx.xact.is_current(raw.xmax)
         {
             let cmax = raw.cmax(cx.xact);
+            if self.merge {
+                // ExecMergeMatched
+                return Err(error!(
+                    sqlstate::TRIGGERED_DATA_CHANGE_VIOLATION,
+                    "tuple to be updated or deleted was already modified by an operation triggered by the current command"
+                )
+                .hint(
+                    "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
+                    vec![],
+                ));
+            }
             return Err(concurrent(
                 cx.xact_snapshot,
                 operation == CmdType::Update,
