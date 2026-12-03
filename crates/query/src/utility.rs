@@ -802,6 +802,7 @@ pub(crate) fn column_def(
     let (mut not_null, mut nullable, mut saw_default) = (false, false, false);
     let mut generated = 0u8;
     let mut not_null_name: Option<String> = None;
+    let mut nn_no_inherit = false;
     let folded = crate::constraints::constraint_attrs(ps.cx, &col.constraints)?;
     for c in &folded {
         let conflict = || {
@@ -822,12 +823,41 @@ pub(crate) fn column_def(
                 }
                 nullable = true;
             }
+            // matches parser/parse_utilcmd.c transformColumnDefinition
             ConstrType::NotNull => {
                 if nullable {
                     return Err(conflict());
                 }
-                not_null = true;
-                not_null_name = c.conname.clone();
+                let no_inh = || {
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "conflicting NO INHERIT declarations for not-null constraints on column \"%s\"",
+                        &col.colname
+                    )
+                };
+                if c.is_no_inherit && folded.iter().any(|k| k.contype == ConstrType::Primary) {
+                    return Err(no_inh());
+                }
+                if not_null {
+                    if let (Some(a), Some(b)) = (&not_null_name, &c.conname)
+                        && a != b
+                    {
+                        return Err(error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "conflicting not-null constraint names \"%s\" and \"%s\"", a, b
+                        ));
+                    }
+                    if nn_no_inherit != c.is_no_inherit {
+                        return Err(no_inh());
+                    }
+                    if not_null_name.is_none() {
+                        not_null_name = c.conname.clone();
+                    }
+                } else {
+                    not_null = true;
+                    not_null_name = c.conname.clone();
+                    nn_no_inherit = c.is_no_inherit;
+                }
             }
             ConstrType::Default => {
                 if saw_default {
@@ -1213,6 +1243,7 @@ pub(crate) fn create_relation_ext(
             }
         }
     }
+    let noinh = not_null_constraints(stmt, &mut m, &tcons.not_nulls, kind)?;
     // transformIndexConstraints: PRIMARY KEY columns are NOT NULL.
     let table_rv = ast::RangeVar {
         catalogname: None,
@@ -1227,6 +1258,13 @@ pub(crate) fn create_relation_ext(
     let (ix_stmts, pk_cols) =
         crate::constraints::create_index_stmts(cx, &tcons.index_cons, &table_rv, &colnames)?;
     for c in m.columns.iter_mut().filter(|c| pk_cols.contains(&c.name)) {
+        if noinh.contains(&c.name) {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "conflicting NO INHERIT declaration for not-null constraint on column \"%s\"",
+                &c.name
+            ));
+        }
         c.not_null = true;
     }
     // BuildDescForRelation: USAGE on every column's type
@@ -1251,6 +1289,13 @@ pub(crate) fn create_relation_ext(
     if of_type != 0 {
         ctx.xact.command_counter_increment()?;
         snap = snap.set_reloftype(ctx.xact, relid, of_type)?;
+    }
+    for col in &noinh {
+        let attnum = snap.attribute_by_name(relid, col).map_or(0, |a| a.attnum);
+        if let Some(con) = snap.not_null_constraint(relid, attnum).map(|c| c.oid) {
+            ctx.xact.command_counter_increment()?;
+            snap = snap.set_constraint_state(ctx.xact, con, (true, 0, true), None)?;
+        }
     }
     // The generation expressions need the table to exist.
     let mut own_gen: Vec<(String, &ast::Node)> = stmt
@@ -1326,6 +1371,101 @@ pub(crate) fn create_relation_ext(
         tablecmds::note_created(ctx, relid)?;
     }
     Ok(Some(snap))
+}
+
+/// The table-level NOT NULL constraints of CREATE TABLE onto `m`'s columns,
+/// with the checks of `AddRelationNotNullConstraints` (catalog/heap.c) and
+/// `transformTableConstraint`; returns the columns whose NOT NULL is NO
+/// INHERIT.
+fn not_null_constraints(
+    stmt: &ast::CreateStmt,
+    m: &mut crate::inherit::Merged,
+    table: &[ast::Constraint],
+    kind: u8,
+) -> Result<Vec<String>> {
+    let part_err = || {
+        error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "not-null constraints on partitioned tables cannot be NO INHERIT"
+        )
+    };
+    let mut noinh: Vec<String> = Vec::new();
+    for e in &stmt.table_elts {
+        if let TableElt::ColumnDef(c) = e
+            && c.constraints
+                .iter()
+                .any(|k| k.contype == ConstrType::NotNull && k.is_no_inherit)
+        {
+            if kind == b'p' {
+                return Err(part_err());
+            }
+            noinh.push(c.colname.clone());
+        }
+    }
+    for nn in table {
+        if kind == b'p' && nn.is_no_inherit {
+            return Err(part_err());
+        }
+    }
+    for nn in table {
+        let name = nn.keys.first().cloned().unwrap_or_default();
+        let Some(c) = m.columns.iter_mut().find(|c| c.name == name) else {
+            return Err(error!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column \"%s\" of relation \"%s\" does not exist", &name, &stmt.relation.relname
+            ));
+        };
+        if c.not_null {
+            if noinh.contains(&name) != nn.is_no_inherit {
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "conflicting NO INHERIT declaration for not-null constraint on column \"%s\"",
+                    &name
+                ));
+            }
+            match (&c.not_null_name, &nn.conname) {
+                (None, Some(n)) => c.not_null_name = Some(n.clone()),
+                (Some(a), Some(b)) if a != b => {
+                    return Err(error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "conflicting not-null constraint names \"%s\" and \"%s\"", a, b
+                    ));
+                }
+                _ => {}
+            }
+        } else {
+            c.not_null = true;
+            c.not_null_name = nn.conname.clone();
+            if nn.is_no_inherit {
+                noinh.push(name);
+            }
+        }
+    }
+    let mut given: Vec<&str> = Vec::new();
+    for (i, c) in m.columns.iter().enumerate() {
+        if !c.not_null {
+            continue;
+        }
+        if noinh.contains(&c.name) && m.not_nulls.iter().any(|n| n.0 == i as i16 + 1) {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "cannot define not-null constraint with NO INHERIT on column \"%s\"", &c.name
+            )
+            .detail("The column has an inherited not-null constraint.", vec![]));
+        }
+        if let Some(n) = &c.not_null_name {
+            if given.contains(&n.as_str()) {
+                return Err(error!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "constraint \"%s\" for relation \"%s\" already exists",
+                    n,
+                    &stmt.relation.relname
+                ));
+            }
+            given.push(n);
+        }
+    }
+    Ok(noinh)
 }
 
 /// The tablespace for a new table (tablecmds.c `DefineRelation`,
