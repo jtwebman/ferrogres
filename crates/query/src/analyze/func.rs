@@ -602,6 +602,33 @@ impl Cx<'_> {
         (t.typisdefined && t.typrelid == 0).then_some(t.oid)
     }
 
+    /// `func_get_detail` as pg_aggregate.c's `lookup_agg_function` calls
+    /// it (positional, VARIADIC not expanded): a normal function's
+    /// (oid, result type, returns a set, variadic type, declared types).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn agg_func_detail(
+        &self,
+        names: &[String],
+        argtypes: &[Oid],
+    ) -> Result<Option<(Oid, Oid, bool, Oid, Vec<Oid>)>> {
+        let fargs: Vec<Expr> = argtypes.iter().map(|&t| super::null_const(t)).collect();
+        let mut flags = 0;
+        Ok(
+            match self.func_get_detail(names, &fargs, &[], argtypes, false, false, &mut flags)? {
+                FuncDetail::Found {
+                    kind: b'f',
+                    funcid,
+                    rettype,
+                    retset,
+                    vatype,
+                    true_typeids,
+                    ..
+                } => Some((funcid, rettype, retset, vatype, true_typeids)),
+                _ => None,
+            },
+        )
+    }
+
     /// `func_get_detail`.
     #[allow(clippy::too_many_arguments)]
     fn func_get_detail(
@@ -1102,20 +1129,22 @@ impl Cx<'_> {
         let mut func_variadic = fc.func_variadic && vatype != 0;
         if nvargs > 0 && vatype != ANY {
             func_variadic = true;
-            let a = self.array_type(vatype);
+            let elements = fargs.split_off(fargs.len() - nvargs);
+            let loc = elements[0].location();
+            // all were coerced to the same type (a polymorphic one resolved)
+            let elem = elements[0].typ();
+            let a = self.array_type(elem);
             if a == 0 {
                 return Err(pos(error!(
                     sqlstate::UNDEFINED_OBJECT,
                     "could not find array type for data type %s",
-                    self.format_type(vatype)
+                    self.format_type(elem)
                 )));
             }
-            let elements = fargs.split_off(fargs.len() - nvargs);
-            let loc = elements[0].location();
             fargs.push(Expr::Array(ArrayExpr {
                 array_typeid: a,
                 array_collid: 0,
-                element_typeid: vatype,
+                element_typeid: elem,
                 elements,
                 multidims: false,
                 location: Loc(loc),

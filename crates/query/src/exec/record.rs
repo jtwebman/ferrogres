@@ -245,6 +245,17 @@ pub fn cmp_native(prosrc: &str) -> Option<super::funcs::Native> {
         "record_image_gt" => op!(Image, |c| Datum::from_bool(c > 0)),
         "record_image_ge" => op!(Image, |c| Datum::from_bool(c >= 0)),
         "btrecordimagecmp" => op!(Image, |c| Datum::from_i32(c)),
+        // rowtypes.c record_larger / record_smaller
+        "record_larger" => Scalar(|cx, a| {
+            let (x, y) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
+            let c = compare_cat(cx.io.cat, x, y, Cmp)?;
+            Ok(Some(if c > 0 { x.clone() } else { y.clone() }))
+        }),
+        "record_smaller" => Scalar(|cx, a| {
+            let (x, y) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
+            let c = compare_cat(cx.io.cat, x, y, Cmp)?;
+            Ok(Some(if c < 0 { x.clone() } else { y.clone() }))
+        }),
         // matches src/backend/utils/adt/rowtypes.c hash_record
         "hash_record" => Scalar(|cx, a| {
             let cat = cx.io.cat;

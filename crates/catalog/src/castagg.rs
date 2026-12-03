@@ -11,6 +11,7 @@ const PG_TYPE: Oid = 1247;
 const PG_PROC: Oid = 1255;
 const PG_CAST: Oid = 2605;
 const PG_OPERATOR: Oid = 2617;
+const PG_AGGREGATE: Oid = 2600;
 
 /// A resolved `CREATE AGGREGATE` (normal aggregates only).
 #[derive(Clone, Debug)]
@@ -32,6 +33,24 @@ pub struct AggDef {
     pub transtype: Oid,
     pub transspace: i32,
     pub initval: Option<String>,
+    /// `n` normal, `o` ordered-set, `h` hypothetical-set.
+    pub kind: u8,
+    pub numdirectargs: i16,
+    /// The VARIADIC parameter's type (0: none), the parameter modes and
+    /// names (`None` when all IN / unnamed), as `ProcedureCreate` takes them.
+    pub variadic: Oid,
+    pub argmodes: Option<Vec<u8>>,
+    pub argnames: Option<Vec<String>>,
+    pub support: Oid,
+    /// The moving-aggregate implementation (0 / `None`: none).
+    pub mtransfn: Oid,
+    pub minvtransfn: Oid,
+    pub mfinalfn: Oid,
+    pub mfinalextra: bool,
+    pub mfinalmodify: u8,
+    pub mtranstype: Oid,
+    pub mtransspace: i32,
+    pub minitval: Option<String>,
 }
 
 impl CatalogSnapshot {
@@ -75,9 +94,15 @@ impl CatalogSnapshot {
         Ok((id, CatalogSnapshot::new(self.db, rows)))
     }
 
-    /// `AggregateCreate` for a normal aggregate: the pg_proc row and the
-    /// pg_aggregate row, with their dependencies.
-    pub fn aggregate_create(&self, x: &Transaction, a: &AggDef) -> Result<(Oid, CatalogSnapshot)> {
+    /// `AggregateCreate`: the pg_proc row and the pg_aggregate row, with
+    /// their dependencies; `replace`: CREATE OR REPLACE of that aggregate
+    /// (checked by the caller).
+    pub fn aggregate_create(
+        &self,
+        x: &Transaction,
+        a: &AggDef,
+        replace: Option<Oid>,
+    ) -> Result<(Oid, CatalogSnapshot)> {
         let d = ProcDef {
             name: a.name.clone(),
             namespace: a.namespace,
@@ -85,8 +110,8 @@ impl CatalogSnapshot {
             lang: 12,
             cost: 1.0,
             rows: 0.0,
-            variadic: 0,
-            support: 0,
+            variadic: a.variadic,
+            support: a.support,
             kind: b'a',
             secdef: false,
             leakproof: false,
@@ -96,9 +121,9 @@ impl CatalogSnapshot {
             parallel: a.parallel,
             rettype: a.rettype,
             argtypes: a.argtypes.clone(),
-            allargtypes: None,
-            argmodes: None,
-            argnames: None,
+            allargtypes: a.argmodes.as_ref().map(|_| a.argtypes.clone()),
+            argmodes: a.argmodes.clone(),
+            argnames: a.argnames.clone(),
             ndefaults: 0,
             argdefaults: None,
             prosrc: "aggregate_dummy".into(),
@@ -107,34 +132,50 @@ impl CatalogSnapshot {
             config: None,
             expr_deps: Vec::new(),
         };
-        let (procoid, snap) = self.create_proc(x, &d)?;
+        let (procoid, snap) = match replace {
+            Some(p) => {
+                let snap = self.replace_proc(x, p, &d)?;
+                snap.delete_where(x, PG_AGGREGATE, 1, |v| crate::opcmds::o_(v, 0) == p)?;
+                (p, snap)
+            }
+            None => self.create_proc(x, &d)?,
+        };
         let w = Writer { snap: &snap, x };
         let row: PgAggregate = w.insert_row(vec![
             ("aggfnoid", oid(procoid)),
-            ("aggkind", ch(b'n')),
-            ("aggnumdirectargs", int2(0)),
+            ("aggkind", ch(a.kind)),
+            ("aggnumdirectargs", int2(a.numdirectargs)),
             ("aggtransfn", oid(a.transfn)),
             ("aggfinalfn", oid(a.finalfn)),
             ("aggcombinefn", oid(a.combinefn)),
             ("aggserialfn", oid(a.serialfn)),
             ("aggdeserialfn", oid(a.deserialfn)),
-            ("aggmtransfn", oid(0)),
-            ("aggminvtransfn", oid(0)),
-            ("aggmfinalfn", oid(0)),
+            ("aggmtransfn", oid(a.mtransfn)),
+            ("aggminvtransfn", oid(a.minvtransfn)),
+            ("aggmfinalfn", oid(a.mfinalfn)),
             ("aggfinalextra", boolean(a.finalextra)),
-            ("aggmfinalextra", boolean(false)),
+            ("aggmfinalextra", boolean(a.mfinalextra)),
             ("aggfinalmodify", ch(a.finalmodify)),
-            ("aggmfinalmodify", ch(b'r')),
+            ("aggmfinalmodify", ch(a.mfinalmodify)),
             ("aggsortop", oid(a.sortop)),
             ("aggtranstype", oid(a.transtype)),
             ("aggtransspace", int4(a.transspace)),
-            ("aggmtranstype", oid(0)),
-            ("aggmtransspace", int4(0)),
+            ("aggmtranstype", oid(a.mtranstype)),
+            ("aggmtransspace", int4(a.mtransspace)),
             ("agginitval", a.initval.as_deref().and_then(text)),
-            ("aggminitval", None),
+            ("aggminitval", a.minitval.as_deref().and_then(text)),
         ])?;
         let mut refs = Vec::new();
-        for f in [a.transfn, a.finalfn, a.combinefn, a.serialfn, a.deserialfn] {
+        for f in [
+            a.transfn,
+            a.finalfn,
+            a.combinefn,
+            a.serialfn,
+            a.deserialfn,
+            a.mtransfn,
+            a.minvtransfn,
+            a.mfinalfn,
+        ] {
             if f != 0 {
                 refs.push((PG_PROC, f));
             }
@@ -144,6 +185,7 @@ impl CatalogSnapshot {
         }
         record_deps(&w, PG_PROC, procoid, refs, b'n')?;
         let mut rows = snap.rows.clone();
+        rows.aggregate.retain(|r| r.aggfnoid != procoid);
         rows.aggregate.push(row);
         Ok((procoid, CatalogSnapshot::new(self.db, rows)))
     }

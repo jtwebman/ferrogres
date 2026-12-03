@@ -827,6 +827,295 @@ pub fn dlgamma(v: f64) -> Result<f64> {
     Ok(r)
 }
 
+// Aggregate support over float8[] transition states (float.c
+// float8_accum .. float8_regr_intercept): N, Sx, Sxx (and Sy, Syy, Sxy,
+// commonX, commonY for the two-variable aggregates).
+
+const F8: crate::array::Elem = crate::array::Elem {
+    typ: crate::typoid::FLOAT8,
+    len: 8,
+    byval: true,
+    align: b'd',
+    delim: b',',
+};
+
+/// `check_float8_array`
+fn check_float8_array<const N: usize>(b: &[u8], caller: &str) -> Result<[f64; N]> {
+    let bad = || {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "%s: expected %d-element float8 array", caller, N as i32
+        )
+    };
+    let a = crate::array::Array::decode(b, &F8)?;
+    if a.ndim() != 1 || a.dims[0] != N as i32 || a.elemtype != crate::typoid::FLOAT8 {
+        return Err(bad());
+    }
+    let mut out = [0.0; N];
+    for (o, v) in out.iter_mut().zip(&a.items) {
+        *o = v.as_ref().ok_or_else(bad)?.as_f64();
+    }
+    Ok(out)
+}
+
+fn float8_array<const N: usize>(v: [f64; N]) -> Result<Vec<u8>> {
+    let items = v.iter().map(|&x| Some(crate::Datum::from_f64(x))).collect();
+    let d = crate::array::Array::from_items(crate::typoid::FLOAT8, items).build(&F8)?;
+    Ok(d.as_bytes().to_vec())
+}
+
+/// `float8_accum` / `float4_accum` (Youngs-Cramer).
+pub fn float8_accum(t: &[u8], x: f64) -> Result<Vec<u8>> {
+    let [n0, sx0, mut sxx] = check_float8_array::<3>(t, "float8_accum")?;
+    let n = n0 + 1.0;
+    let sx = sx0 + x;
+    if n0 > 0.0 {
+        // `x * N - Sx` is one fused multiply-subtract in stock's build
+        // (clang contracts it on arm64), hence mul_add; also below.
+        let tmp = x.mul_add(n, -sx);
+        sxx += tmp * tmp / (n * n0);
+        if sx.is_infinite() || sxx.is_infinite() {
+            if !sx0.is_infinite() && !x.is_infinite() {
+                return Err(overflow());
+            }
+            sxx = f64::NAN;
+        }
+    } else if x.is_nan() || x.is_infinite() {
+        sxx = f64::NAN;
+    }
+    float8_array([n, sx, sxx])
+}
+
+/// `float8_combine`
+pub fn float8_combine(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+    let [n1, sx1, sxx1] = check_float8_array::<3>(a, "float8_combine")?;
+    let [n2, sx2, sxx2] = check_float8_array::<3>(b, "float8_combine")?;
+    if n1 == 0.0 {
+        return float8_array([n2, sx2, sxx2]);
+    }
+    if n2 == 0.0 {
+        return float8_array([n1, sx1, sxx1]);
+    }
+    let n = n1 + n2;
+    let sx = float8pl(sx1, sx2)?;
+    let tmp = sx1 / n1 - sx2 / n2;
+    let sxx = sxx1 + sxx2 + n1 * n2 * tmp * tmp / n;
+    if sxx.is_infinite() && !sxx1.is_infinite() && !sxx2.is_infinite() {
+        return Err(overflow());
+    }
+    float8_array([n, sx, sxx])
+}
+
+/// The one-variable finals over a 3-element state, by `prosrc`:
+/// `float8_avg`, `float8_var_pop/samp`, `float8_stddev_pop/samp`.
+pub fn float8_moment(t: &[u8], which: &str) -> Result<Option<f64>> {
+    let [n, sx, sxx] = check_float8_array::<3>(t, which)?;
+    Ok(match which {
+        "float8_avg" => (n != 0.0).then(|| sx / n),
+        "float8_var_pop" => (n != 0.0).then(|| sxx / n),
+        "float8_var_samp" => (n > 1.0).then(|| sxx / (n - 1.0)),
+        "float8_stddev_pop" => (n != 0.0).then(|| (sxx / n).sqrt()),
+        _ => (n > 1.0).then(|| (sxx / (n - 1.0)).sqrt()),
+    })
+}
+
+/// `float8_regr_accum`
+pub fn float8_regr_accum(t: &[u8], y: f64, x: f64) -> Result<Vec<u8>> {
+    let v = check_float8_array::<8>(t, "float8_regr_accum")?;
+    let [n0, sx0, mut sxx, sy0, mut syy, mut sxy, mut cx, mut cy] = v;
+    let n = n0 + 1.0;
+    let sx = sx0 + x;
+    let sy = sy0 + y;
+    if n0 > 0.0 {
+        if x != cx || x.is_nan() {
+            cx = f64::NAN;
+        }
+        if y != cy || y.is_nan() {
+            cy = f64::NAN;
+        }
+        let tmpx = x.mul_add(n, -sx);
+        let tmpy = y.mul_add(n, -sy);
+        let scale = 1.0 / (n * n0);
+        if cx.is_nan() {
+            sxx = (tmpx * tmpx).mul_add(scale, sxx);
+        }
+        if cy.is_nan() {
+            syy = (tmpy * tmpy).mul_add(scale, syy);
+        }
+        if cx.is_nan() && cy.is_nan() {
+            sxy = (tmpx * tmpy).mul_add(scale, sxy);
+        } else if x.is_nan() || x.is_infinite() || y.is_nan() || y.is_infinite() {
+            sxy = f64::NAN;
+        }
+        if [sx, sxx, sy, syy, sxy].iter().any(|v| v.is_infinite()) {
+            if ((sx.is_infinite() || sxx.is_infinite()) && !sx0.is_infinite() && !x.is_infinite())
+                || ((sy.is_infinite() || syy.is_infinite())
+                    && !sy0.is_infinite()
+                    && !y.is_infinite())
+                || (sxy.is_infinite()
+                    && !sx0.is_infinite()
+                    && !x.is_infinite()
+                    && !sy0.is_infinite()
+                    && !y.is_infinite())
+            {
+                return Err(overflow());
+            }
+            for v in [&mut sxx, &mut syy, &mut sxy] {
+                if v.is_infinite() {
+                    *v = f64::NAN;
+                }
+            }
+        }
+    } else {
+        if x.is_nan() || x.is_infinite() {
+            sxx = f64::NAN;
+            sxy = f64::NAN;
+        }
+        if y.is_nan() || y.is_infinite() {
+            syy = f64::NAN;
+            sxy = f64::NAN;
+        }
+        cx = x;
+        cy = y;
+    }
+    float8_array([n, sx, sxx, sy, syy, sxy, cx, cy])
+}
+
+/// `float8_regr_combine`
+pub fn float8_regr_combine(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+    let s1 = check_float8_array::<8>(a, "float8_regr_combine")?;
+    let s2 = check_float8_array::<8>(b, "float8_regr_combine")?;
+    if s1[0] == 0.0 {
+        return float8_array(s2);
+    }
+    if s2[0] == 0.0 {
+        return float8_array(s1);
+    }
+    let [n1, sx1, sxx1, sy1, syy1, sxy1, cx1, cy1] = s1;
+    let [n2, sx2, sxx2, sy2, syy2, sxy2, cx2, cy2] = s2;
+    let n = n1 + n2;
+    let sx = sx1 + sx2;
+    let sy = sy1 + sy2;
+    let eq = |a: f64, b: f64| float8_cmp(a, b) == Ordering::Equal;
+    let cx = if eq(cx1, cx2) { cx1 } else { f64::NAN };
+    let cy = if eq(cy1, cy2) { cy1 } else { f64::NAN };
+    let tmp1 = sx1 / n1 - sx2 / n2;
+    let tmp2 = sy1 / n1 - sy2 / n2;
+    let mut sxx = sxx1 + sxx2;
+    if cx.is_nan() {
+        sxx += n1 * n2 * tmp1 * tmp1 / n;
+    }
+    let mut syy = syy1 + syy2;
+    if cy.is_nan() {
+        syy += n1 * n2 * tmp2 * tmp2 / n;
+    }
+    let mut sxy = sxy1 + sxy2;
+    if cx.is_nan() && cy.is_nan() {
+        sxy += n1 * n2 * tmp1 * tmp2 / n;
+    } else if sx.is_nan() || sx.is_infinite() || sy.is_nan() || sy.is_infinite() {
+        sxy = f64::NAN;
+    }
+    if [sx, sxx, sy, syy, sxy].iter().any(|v| v.is_infinite()) {
+        if ((sx.is_infinite() || sxx.is_infinite()) && !sx1.is_infinite() && !sx2.is_infinite())
+            || ((sy.is_infinite() || syy.is_infinite()) && !sy1.is_infinite() && !sy2.is_infinite())
+            || (sxy.is_infinite()
+                && !sx1.is_infinite()
+                && !sx2.is_infinite()
+                && !sy1.is_infinite()
+                && !sy2.is_infinite())
+        {
+            return Err(overflow());
+        }
+        for v in [&mut sxx, &mut syy, &mut sxy] {
+            if v.is_infinite() {
+                *v = f64::NAN;
+            }
+        }
+    }
+    float8_array([n, sx, sxx, sy, syy, sxy, cx, cy])
+}
+
+/// The two-variable finals (`float8_regr_sxx` .. `float8_corr`), by
+/// `prosrc`.
+pub fn float8_regr_final(t: &[u8], which: &str) -> Result<Option<f64>> {
+    let [n, sx, sxx, sy, syy, sxy, cx, cy] = check_float8_array::<8>(t, which)?;
+    if n < 1.0 {
+        return Ok(None);
+    }
+    Ok(match which {
+        "float8_regr_sxx" => Some(sxx),
+        "float8_regr_syy" => Some(syy),
+        "float8_regr_sxy" => Some(sxy),
+        "float8_regr_avgx" => Some(if cx.is_nan() { sx / n } else { cx }),
+        "float8_regr_avgy" => Some(if cy.is_nan() { sy / n } else { cy }),
+        "float8_covar_pop" => Some(sxy / n),
+        "float8_covar_samp" => (n >= 2.0).then(|| sxy / (n - 1.0)),
+        "float8_corr" => {
+            if sxx == 0.0 || syy == 0.0 {
+                return Ok(None);
+            }
+            let p = sxx * syy;
+            let sq = if p == 0.0 || p.is_infinite() {
+                sxx.sqrt() * syy.sqrt()
+            } else {
+                p.sqrt()
+            };
+            Some((sxy / sq).clamp(-1.0, 1.0))
+        }
+        "float8_regr_r2" => {
+            if sxx == 0.0 {
+                return Ok(None);
+            }
+            if syy == 0.0 {
+                return Ok(Some(1.0));
+            }
+            let num = sxy * sxy;
+            let den = sxx * syy;
+            let r = if num == 0.0 || num.is_infinite() || den == 0.0 || den.is_infinite() {
+                let s = sxy / (sxx.sqrt() * syy.sqrt());
+                s * s
+            } else {
+                num / den
+            };
+            Some(if r > 1.0 { 1.0 } else { r })
+        }
+        "float8_regr_slope" => (sxx != 0.0).then(|| sxy / sxx),
+        _ => {
+            // float8_regr_intercept
+            if sxx == 0.0 {
+                return Ok(None);
+            }
+            let mut dy = sx * sxy / sxx;
+            if (dy == 0.0 || dy.is_infinite())
+                && ![sx, sxy, sxx].iter().any(|v| v.is_infinite() || v.is_nan())
+            {
+                // rescaled, against spurious underflow/overflow
+                let (m_sx, e_sx) = frexp(sx);
+                let (m_sxy, e_sxy) = frexp(sxy);
+                let (m_sxx, e_sxx) = frexp(sxx);
+                dy = ldexp(m_sx * m_sxy / m_sxx, (e_sx + e_sxy - e_sxx).into());
+            }
+            Some((sy - dy) / n)
+        }
+    })
+}
+
+/// C `frexp`: `x = m * 2^e`, `0.5 <= |m| < 1`.
+fn frexp(x: f64) -> (f64, i32) {
+    if x == 0.0 || !x.is_finite() {
+        return (x, 0);
+    }
+    let (x, adj) = if x.abs() < f64::MIN_POSITIVE {
+        (x * 2f64.powi(54), -54)
+    } else {
+        (x, 0)
+    };
+    let bits = x.to_bits();
+    let e = ((bits >> 52) & 0x7ff) as i32 - 1022;
+    let m = f64::from_bits((bits & !(0x7ff << 52)) | (1022 << 52));
+    (m, e + adj)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

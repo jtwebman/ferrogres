@@ -984,6 +984,19 @@ impl Cx<'_> {
         declared: &mut [Oid],
         rettype: Oid,
     ) -> Result<Oid> {
+        self.enforce_generic_type_consistency_poly(actual, declared, rettype, false)
+    }
+
+    /// `enforce_generic_type_consistency`; `allow_poly`: the actual types
+    /// may be polymorphic too (CREATE AGGREGATE's support functions), and
+    /// the result may stay polymorphic.
+    pub fn enforce_generic_type_consistency_poly(
+        &self,
+        actual: &[Oid],
+        declared: &mut [Oid],
+        rettype: Oid,
+        allow_poly: bool,
+    ) -> Result<Oid> {
         let fmt = |t| self.format_type(t);
         let mut have_poly_anycompatible = false;
         let mut have_poly_unknowns = false;
@@ -1017,6 +1030,9 @@ impl Cx<'_> {
                         have_poly_unknowns = true;
                         continue;
                     }
+                    if allow_poly && decl == act {
+                        continue;
+                    }
                     if elem != 0 && act != elem {
                         return mismatch(
                             error!(
@@ -1032,6 +1048,9 @@ impl Cx<'_> {
                     n_poly += 1;
                     if act == UNKNOWN {
                         have_poly_unknowns = true;
+                        continue;
+                    }
+                    if allow_poly && decl == act {
                         continue;
                     }
                     let act = self.cat.base_type(act);
@@ -1051,6 +1070,9 @@ impl Cx<'_> {
                     have_anymultirange |= decl == ANYMULTIRANGE;
                     if act == UNKNOWN {
                         have_poly_unknowns = true;
+                        continue;
+                    }
+                    if allow_poly && decl == act {
                         continue;
                     }
                     let act = self.cat.base_type(act);
@@ -1076,12 +1098,18 @@ impl Cx<'_> {
                     if act == UNKNOWN {
                         continue;
                     }
+                    if allow_poly && decl == act {
+                        continue;
+                    }
                     anycompatible.push(act);
                 }
                 ANYCOMPATIBLEARRAY => {
                     have_poly_anycompatible = true;
                     have_anycompatible_array = true;
                     if act == UNKNOWN {
+                        continue;
+                    }
+                    if allow_poly && decl == act {
                         continue;
                     }
                     let act = self.cat.base_type(act);
@@ -1099,6 +1127,9 @@ impl Cx<'_> {
                 ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE => {
                     have_poly_anycompatible = true;
                     if act == UNKNOWN {
+                        continue;
+                    }
+                    if allow_poly && decl == act {
                         continue;
                     }
                     return Err(range_err("anycompatiblerange", act));
@@ -1189,6 +1220,12 @@ impl Cx<'_> {
                     .detail("%s versus %s", errors::args![fmt(range), fmt(elem)]));
                 }
             }
+            if elem == 0 && allow_poly {
+                elem = ANYELEMENT;
+                array = ANYARRAY;
+                range = ANYRANGE;
+                multirange = ANYMULTIRANGE;
+            }
             if elem == 0 {
                 return Err(error!(
                     sqlstate::DATATYPE_MISMATCH,
@@ -1239,6 +1276,9 @@ impl Cx<'_> {
                         fmt(anycompatible_t)
                     ));
                 }
+            } else if allow_poly {
+                anycompatible_t = ANYCOMPATIBLE;
+                anycompatible_array = ANYCOMPATIBLEARRAY;
             } else {
                 anycompatible_t = TEXT;
                 anycompatible_array = TEXTARRAY;

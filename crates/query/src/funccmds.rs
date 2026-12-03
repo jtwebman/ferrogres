@@ -832,8 +832,9 @@ fn is_polymorphic(t: Oid) -> bool {
     crate::analyze::is_polymorphic(t)
 }
 
-/// `check_valid_polymorphic_signature` / `check_valid_internal_signature`.
-fn check_signature(cx: &Cx, ret: Oid, args: &[Oid]) -> Result<()> {
+/// `check_valid_polymorphic_signature`: the detail message when a
+/// polymorphic `ret` can't be deduced from `args`.
+pub(crate) fn polymorphic_signature_detail(cx: &Cx, ret: Oid, args: &[Oid]) -> Option<Msg> {
     use catalog::pseudo::*;
     let fam1 = |t: Oid| {
         matches!(
@@ -870,18 +871,20 @@ fn check_signature(cx: &Cx, ret: Oid, args: &[Oid]) -> Result<()> {
     } else {
         None
     };
-    if let Some(d) = detail {
+    detail.map(|d| Msg {
+        id: d,
+        args: args![cx.format_type(ret)],
+    })
+}
+
+/// `check_valid_polymorphic_signature` / `check_valid_internal_signature`.
+fn check_signature(cx: &Cx, ret: Oid, args: &[Oid]) -> Result<()> {
+    if let Some(d) = polymorphic_signature_detail(cx, ret, args) {
         return Err(error!(
             sqlstate::INVALID_FUNCTION_DEFINITION,
             "cannot determine result data type"
         )
-        .detail(
-            "%s",
-            vec![Arg::Msg(Msg {
-                id: d,
-                args: args![cx.format_type(ret)],
-            })],
-        ));
+        .detail("%s", vec![Arg::Msg(d)]));
     }
     if ret == INTERNAL && !args.contains(&INTERNAL) {
         return Err(error!(

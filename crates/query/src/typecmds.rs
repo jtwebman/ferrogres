@@ -226,7 +226,7 @@ pub(crate) fn lookup_func(cx: &Cx, names: &[String], argtypes: &[Oid]) -> Option
         .map(|p| p.oid)
 }
 
-fn func_signature(cx: &Cx, names: &[String], argtypes: &[Oid]) -> Msg {
+pub(crate) fn func_signature(cx: &Cx, names: &[String], argtypes: &[Oid]) -> Msg {
     let args: Vec<String> = argtypes
         .iter()
         .map(|&t| format_type_be(cx.cat, cx.sp, t))
