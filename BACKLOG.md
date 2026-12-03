@@ -984,11 +984,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the full regress run completes with no abort and no panic lines in the server log; `max_stack_depth` exceeded gives stock's error (stock test); regress count ≥ 52.
 
 ### P1-133 small-gap sweep from the 53/243 run
-- status: doing (agent p1-133)
+- status: done (left → P1-134)
 - deps: —
 - owns: crates/parser, crates/query, crates/catalog (not index AM code)
 - do: in order of files affected (regress results in main checkout `build/regress/55072/`): "syntax error at or near" in 11 files (grammar gaps — find each statement, e.g. `COMMENT ON LARGE OBJECT :var`), "query execution is not implemented yet" in 13 files (remaining utility statements — count them first, take the most frequent), `pg_relation_size` not implemented (8 files; also pg_table_size/pg_indexes_size/pg_total_relation_size/pg_relation_filenode/pg_relation_filepath if missing), "utility statements in SQL functions are not supported yet" (8 files; functions.c runs utility statements in SQL function bodies), then "cannot write to table X: indexes are not supported yet" (6) if it's not P2-4c-sized.
 - done when: each fixed group gone from the affected files run individually through psql; stock test covering each 0 diffs; regress count ≥ 53.
+
+### P1-134 functions behind the \gset syntax errors, large objects, ALTER DATABASE/TABLESPACE
+- status: todo
+- deps: P1-133
+- owns: crates/query, crates/catalog, crates/types, crates/server (dbcommands only)
+- do: the 11 "syntax error" files are psql `\gset` variables left unset because a query failed earlier: large objects (`lo_from_bytea`, `lo_create`/`lo_import`/`lo_export`/`lo_open`/`loread`/`lowrite`/`lo_unlink`/`lo_get`/`lo_put`/…, pg_largeobject + pg_largeobject_metadata rows, ALTER/COMMENT/GRANT on LARGE OBJECT, psql `\lo_*`), `pg_stat_force_next_flush` (+ the pg_stat_* functions `stats` uses), `txid_current`/`pg_current_xact_id` family. Also the fallback leftovers: ALTER DATABASE (RENAME, OWNER, SET TABLESPACE, CONNECTION LIMIT, SET/RESET), ALTER TABLESPACE, CREATE TRANSFORM; `pg_listening_channels`/`pg_notify`/`pg_notification_queue_usage` (LISTEN/NOTIFY delivery across sessions: async.c queue, NotificationResponse at transaction end/idle); parameterized `DECLARE … CURSOR` inside SQL functions (`QueryCtx` param slot).
+- done when: largeobject, stats, txid, async, portals no longer show these errors run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-132 P1-131 leftovers: exponential nested-subquery planning, per-sort catalog-wide comparison setup, whole-row refs in views
 - status: todo
@@ -1174,6 +1181,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-133 pg_conversion catalog + CREATE/DROP/ALTER CONVERSION; DISCARD ALL/TEMP/PLANS, LISTEN/UNLISTEN/NOTIFY (session-local, no delivery yet), LOAD (built-in libraries only), SET TRANSACTION SNAPSHOT errors; `exec/dbsizefuncs.rs` pg_relation_size & friends + filenode/filepath/filenode_relation via smgr; utility statements (DDL, CTAS, ANALYZE, CALL with $n) inside SQL function bodies. Finding: the 11 "syntax error" files are unset `\gset` vars from failed function calls (→ P1-134). Test `small_gaps`.
 - P1-131 **server-killing stack overflow**: composite types could contain themselves (missing heap.c `CheckAttributeType`), so `recur1`/`two_ints` from alter_table/rangetypes made P1-128's comparison setup recurse forever in other sessions — now "composite type %s cannot be made a member of itself"; `errors::stack::check_stack_depth` (stock msg/hint/54001, live max_stack_depth; 64 MB session threads) in parser, analysis, expr compile/eval, function calls, type_cmp. Panics fixed: INSERT through views never inherits, polymorphic OUT coercion, aclitem hash builtins + "could not implement DISTINCT", stored ROW() of a grown type padded. Test `stack_depth`; regress run clean at 53/243. `scripts/regress.sh` honours `FERRO_SCHEDULE`.
 - P1-130 composite datums like `heap_form_tuple`+`heap_tuple_set_datum` (HEAP_IS_DATUM; named types tagged with pg_attver — REL_19 attribute versioning: low half in datum_typmod, high in t_ctid; anonymous records carry blessed typmod), stock's version checks/`DATUM_VERSION_MISMATCH` errors on read, trailer gone; cluster-wide anonymous record registry `storage::heap::RecordTypes` (assign_record_type_typmod); catalog-free comparison/hash callers via `function_support()` (per-snapshot composite cache). Stock reads our composites and we read stock's (`composite_files`, amcheck on composite-column btrees).
 - P1-129 `find_composite_type_dependencies` before rewrites/new column values (ADD COLUMN default, ALTER TYPE rewrite, stored/virtual generated, partitioned, foreign, typed tables via ALTER TYPE CASCADE); index expr/predicate and partition-key uses; SQL fn arg defaults/BEGIN ATOMIC bodies and domain defaults count as uses; dependency walker now records row-expression/field-select/param types (views/CHECK/index predicates holding a row type weren't found); other tables' `(col).field` indexes rebuilt. Test `rowtype_deps`.
