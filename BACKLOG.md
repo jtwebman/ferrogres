@@ -970,7 +970,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: none of those errors in a regress run; a stock test (`tests/sql/alter_rewrite.sql`) covering rewrites with btree/hash/gin/gist indexes, PK/UNIQUE/CHECK/FK on the altered column, partitioned tables, 0 diffs; stock opens the folder and indexes pass amcheck; regress count not lower.
 
 ### P1-129 refuse altering a table whose row type is used elsewhere (correctness)
-- status: todo
+- status: doing (agent p1-129)
 - deps: P1-127
 - owns: crates/query (tablecmds), crates/catalog (dependency lookups)
 - do: stock raises `cannot alter table "%s" because column "%s.%s" uses its row type` (tablecmds.c `find_composite_type_dependencies`) for ALTER COLUMN TYPE / ADD COLUMN with rewrite / DROP COLUMN on tables, composite types and domains whose row type is stored in another table's column, used in an index expression, a constraint or a view; we don't, so those statements now succeed and leave stored composite values in the old layout (silent corruption). Also `cannot alter type "%s" because column "%s.%s" uses it`.
