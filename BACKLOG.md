@@ -926,7 +926,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
 ### P1-170 extended statistics, slice 1: ANALYZE builds pg_statistic_ext_data
-- status: doing (agent, branch p1-170)
+- status: done (left: sorts use the type's default btree order, not column collation; virtual generated columns in stats expressions not expanded; slice 2 = use the stats in selectivity/estimate_num_groups, needs a task)
 - deps: —
 - owns: crates/query (ANALYZE: extended stats build), crates/catalog (statext data rows), crates/types if serialization helpers belong there — not plan/ or the explain estimator (P1-158)
 - do: ANALYZE computes and stores ndistinct (mvdistinct.c), functional dependencies (dependencies.c), MCV lists (mcv.c) and expression stats (extended_stats.c BuildRelationExtStatistics, statext_compute_stattarget, sample rows) for CREATE STATISTICS objects; serialized forms byte-identical to stock (pg_ndistinct/pg_dependencies/pg_mcv_list output functions, pg_stats_ext / pg_stats_ext_exprs views, pg_mcv_list_items). Slice 2 (separate task): use them in clause selectivity and estimate_num_groups.
@@ -1490,6 +1490,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-170: ANALYZE builds pg_statistic_ext_data (extstats_build.rs: ndistinct, functional dependencies, MCV lists, expression stats, stattarget, warnings with schema/table). Stock test ext_stats_build.
 - P1-168: polymorphism — anycompatiblerange/multirange in check/enforce_generic_type_consistency, polymorphic args rechecked after defaults (recheck_cast_function_args), SQL inlining rejects pseudo-type results and reports internal position/QUERY, cstring datums (textin/array_in), array_larger/smaller over rows. polymorphism 749→0, multirangetypes 43→13, rangefuncs 227→197, rangetypes 133→113 (individual runs). Stock test poly_ranges.
 - P1-159: column stats through subquery/CTE scans (examine_simple_variable RTE_SUBQUERY/RTE_CTE; DISTINCT/GROUP BY → unique, set ops/grouping sets punt), one stats lookup shared by selectivity/join/group/hash-bucket estimation in explain/mod.rs, subquery column widths, set-op inputs' group estimates. incremental_sort merge-join estimate 7→4274 rows (= stock); subselect 1423→1365, join 4961→4928. Stock test subquery_stats; incremental_sort enable_incremental_sort=off case back.
 - P1-166: %TYPE in CREATE FUNCTION arg/return types (NOTICE "type reference %s converted to %s"), functional notation (rel.col → col(rel), name(composite) → column, (x).name → function), ALTER TABLE ADD CONSTRAINT/identity/ATTACH on partitioned relations pass ATSimplePermissions, EXCLUDE partition-key check, index partitions have no partition qual. misc 0 diffs, indexing 223→165, plpgsql 254→229 (individual runs). Stock test pcttype_partalter.
