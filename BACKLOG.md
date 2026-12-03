@@ -940,7 +940,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join's self-join section hunks gone run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-179 sweep: alter_generic permission order, copy2, domain
-- status: doing (agent, branch p1-179)
+- status: done (left: copy2 ON_ERROR SET_NULL into NOT NULL domain should error; domain ALTER TYPE ALTER/DROP ATTRIBUTE on composite used by a domain CHECK wrong errors; whole-row column of FROM f() over composite domain reports record, not the domain OID)
 - deps: —
 - owns: crates/query (alter.c-style generic RENAME/OWNER/SET SCHEMA, copy, domain casts, constraint naming), not plan/
 - do: alter_generic: ALTER FUNCTION/AGGREGATE/... OWNER TO / RENAME / SET SCHEMA check order and msgids as alter.c AlterObjectOwner_internal / AlterObjectRename_internal / AlterObjectNamespace_internal ("must be able to SET ROLE \"%s\"" before ownership, "function %s already exists in schema \"%s\"", superuser bypasses), and the rest of the file's hunks. copy2: COPY FREEZE allowed when the table was created/truncated in the current (sub)transaction (copyfrom.c rd_createSubid/rd_newRelfilenodeSubid), CHECK constraint default name for whole-row expressions (`check_con_tbl_check`, ChooseConstraintName over pull_var_clause column names). domain: record → composite-domain cast in SQL functions (makedcomp: "cannot cast type record to dcomptype"), domain-check errors raised (not soft) where stock raises.
@@ -1567,6 +1567,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-179: ALTER FUNCTION/AGGREGATE OWNER/RENAME/SET SCHEMA in alter.c check order (SET ROLE, schema CREATE, then conflicts); TRUNCATE in a subtransaction gets new files at the current level (xact is_current_level), so COPY FREEZE works; whole-row CHECK name; composite domains as SQL function results/FROM; domain CHECK evaluation errors hard in pg_input_error_info. alter_generic passes individually. Stock test sweep_145.
 - P1-176: plan/analyzejoins.rs remove_useless_outer_joins (join-tree based, iterates; uniqueness via rel_is_distinct_for/query_is_distinct_for; attr use incl. PHVs, lateral refs, sublinks, rowmarks) + reduce_unique_semijoins. join individual 7719→6992; subselect unchanged (tenk1 indexes aren't unique in stock either). Stock test join_removal.
 - P1-178: EXPLAIN [ANALYZE] SELECT INTO / CTAS EXECUTE (incl. WITH NO DATA never executed); DECLARE CURSOR ... INTO analyzed before the transaction-block check; hash partition keys with user SQL/plpgsql support fns (routing + satisfies_hash_partition, CONTEXT lines). select_into 38→0, update 80→53, create_function_sql 98→86. Stock test explain_ctas_partopclass.
 - P1-175: enum unsafe-value error at analysis with position; range_agg/multirange_agg over user-defined ranges, composite range subtypes compare via record/array cmp; COPY (DML RETURNING) emits each row before AFTER triggers (execute_copy); composite NullTest deparses IS [NOT] DISTINCT FROM NULL. enum, multirangetypes pass individually; copydml 33→13. Stock test near_pass_138.
