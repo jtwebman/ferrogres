@@ -170,6 +170,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Scalar(|_, a| Ok(Some(Datum::from_i32(arr::cardinality(bytes(&a[0]))?))))
         }
         "array_position" | "array_position_start" => Scalar(array_position),
+        "width_bucket_array" => Scalar(width_bucket_array),
         "array_positions" => Scalar(|cx, a| {
             let Some(d) = &a[0] else { return Ok(None) };
             let (x, _) = decode(cx, d)?;
@@ -337,6 +338,38 @@ fn array_cat(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         return Ok(a[0].clone());
     }
     out(arr::array_cat(x, y)?, &e)
+}
+
+/// `width_bucket(operand, thresholds)` (arrayfuncs.c `width_bucket_array`):
+/// the number of thresholds that are <= the operand.
+fn width_bucket_array(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let (Some(op), Some(d)) = (&a[0], &a[1]) else {
+        return Ok(None);
+    };
+    let (t, _) = decode(cx, d)?;
+    if t.ndim() > 1 {
+        return Err(error!(
+            sqlstate::ARRAY_SUBSCRIPT_ERROR,
+            "thresholds must be one-dimensional array"
+        ));
+    }
+    if t.items.iter().any(Option::is_none) {
+        return Err(error!(
+            sqlstate::NULL_VALUE_NOT_ALLOWED,
+            "thresholds array must not contain NULLs"
+        ));
+    }
+    let cmp = lazy_cmp(cx, t.elemtype);
+    let (mut left, mut right) = (0, t.items.len());
+    while left < right {
+        let mid = (left + right) / 2;
+        if cmp(t.items[mid].as_ref().unwrap(), op)? <= 0 {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    Ok(Some(Datum::from_i32(left as i32)))
 }
 
 /// `array_position(a, v [, start])`.

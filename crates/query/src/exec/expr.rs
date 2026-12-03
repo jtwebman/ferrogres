@@ -1967,11 +1967,9 @@ impl SubscriptState {
         } else {
             assign.eval(row, cx, case)?
         };
+        // ExecEvalSubscriptingRefAssign: a NULL value keeps the original.
         let Some(v) = v else {
-            return Err(error!(
-                sqlstate::NULL_VALUE_NOT_ALLOWED,
-                "cannot assign null value to an element of a fixed-length array"
-            ));
+            return Ok(Some(c));
         };
         let mut out = c.as_bytes().to_vec();
         let at = *i as usize * elen;
