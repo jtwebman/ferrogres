@@ -6897,7 +6897,7 @@ fn memoize_lateral() {
     );
 }
 
-/// `sql/pullup.sql` (P1-123 slice 4: FROM subqueries pulled up, one-row
+/// `sql/pullup.sql` (P1-123 slices 4-5: FROM subqueries pulled up, PlaceHolderVars, one-row
 /// VALUES, LATERAL join clauses as Subquery Scan filters, nested IN).
 #[test]
 fn pullup() {

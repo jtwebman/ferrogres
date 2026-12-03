@@ -119,8 +119,6 @@ pub(super) fn pull_up_subqueries(cat: &CatalogSnapshot, q: &mut Query) {
         || q.set_operations.is_some()
         || !q.row_marks.is_empty()
         || !q.locked.is_empty()
-        // (stock wraps every output in a PlaceHolderVar then)
-        || !q.grouping_sets.is_empty()
     {
         return;
     }
@@ -312,9 +310,25 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             }
         }
     }
-    let Some(_) = reads_outside(q, s.rti, None) else {
+    let Some(read) = reads_outside(q, s.rti, None) else {
         return;
     };
+    // ponytail: stock wraps every output in a PlaceHolderVar under
+    // grouping sets (`REPLACE_WRAP_ALL`); only distinct plain columns here
+    if !q.grouping_sets.is_empty() {
+        let mut cols = BTreeSet::new();
+        for a in &read {
+            match sub
+                .target_list
+                .iter()
+                .find(|t| t.resno == *a)
+                .map(|t| &t.expr)
+            {
+                Some(Expr::Var(v)) if v.varlevelsup == 0 && cols.insert((v.varno, v.varattno)) => {}
+                _ => return,
+            }
+        }
+    }
     // the outputs read above the outer join nulling it that need
     // PlaceHolderVars
     let mut phv_cols = Vec::new();
