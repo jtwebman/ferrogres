@@ -201,6 +201,15 @@ fn old_index(cat: &CatalogSnapshot, ctx: &QueryCtx, indoid: Oid) -> Result<Optio
     }))
 }
 
+/// The TABLESPACE clause `pg_get_indexdef_string` and
+/// `pg_get_constraintdef_command` print (none for the database default).
+fn index_tablespace(cat: &CatalogSnapshot, ctx: &QueryCtx, ix: Oid) -> Result<Option<String>> {
+    match cat.rel(ix).map_or(0, |r| r.reltablespace) {
+        0 => Ok(None),
+        spc => cat.tablespace_name(ctx.xact, spc),
+    }
+}
+
 fn parse_one(def: &str) -> Result<Stmt> {
     let raws = parser::raw_parser(def, Default::default(), &mut Vec::new())?;
     raws.into_iter().next().map(|r| r.stmt).ok_or_else(|| {
@@ -254,6 +263,7 @@ pub(super) fn cleanup(
                 };
                 let mut stmt = crate::constraints::index_stmt(&pcx, &c, &rv, None)?;
                 stmt.reset_default_tblspc = true;
+                stmt.table_space = index_tablespace(&cat, ctx, con.conindid)?;
                 old_index_pass.push(ReAdd::Index {
                     stmt,
                     old: if tab.rewrite {
@@ -286,6 +296,7 @@ pub(super) fn cleanup(
             ));
         };
         stmt.reset_default_tblspc = true;
+        stmt.table_space = index_tablespace(&cat, ctx, *oid)?;
         old_index_pass.push(ReAdd::Index {
             stmt: *stmt,
             old: if tab.rewrite {
