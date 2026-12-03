@@ -2683,9 +2683,10 @@ impl<'a> Estimator<'a> {
                 cost: c,
                 ..
             } => {
+                let rows = if c.rel_rows > 0.0 { c.rel_rows } else { c.rows };
                 self.rels
                     .borrow_mut()
-                    .insert((lvl, *scanrelid), (c.tuples, c.rows, *relid));
+                    .insert((lvl, *scanrelid), (c.tuples, rows, *relid));
                 Est {
                     startup: c.startup,
                     total: c.total,

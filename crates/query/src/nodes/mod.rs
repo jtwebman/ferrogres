@@ -2327,6 +2327,9 @@ pub struct ScanCost {
     pub startup: f64,
     pub total: f64,
     pub rows: f64,
+    /// The table's rows (`baserel->rows`: fewer `rows` for a
+    /// parameterized scan; 0: `rows`).
+    pub rel_rows: f64,
     /// The table's tuple count (`baserel->tuples`).
     pub tuples: f64,
 }

@@ -2854,12 +2854,13 @@ impl Rel<'_, '_> {
 
     // --- plans ---
 
-    fn cost_of(p: &Path, tuples: f64) -> ScanCost {
+    fn cost_of(&self, p: &Path) -> ScanCost {
         ScanCost {
             startup: p.startup,
             total: p.total,
             rows: p.rows,
-            tuples,
+            tuples: self.tuples,
+            rel_rows: self.base_rows,
         }
     }
 
@@ -2901,7 +2902,7 @@ impl Rel<'_, '_> {
                     index: Box::new(self.spec(ip)),
                     backward: ip.backward,
                     index_only: ip.only,
-                    cost: Self::cost_of(p, self.tuples),
+                    cost: self.cost_of(p),
                 }
             }
             Kind::Tid(tq, range) => {
@@ -2941,7 +2942,7 @@ impl Rel<'_, '_> {
                     qual: super::order_qual_clauses(self.cat, qual, r.security, r.qual_level),
                     tidcond: cond,
                     range: *range,
-                    cost: Self::cost_of(p, self.tuples),
+                    cost: self.cost_of(p),
                 }
             }
             Kind::Bitmap(bq) => {
@@ -2967,7 +2968,7 @@ impl Rel<'_, '_> {
                     qual,
                     recheck,
                     bitmap: Box::new(bitmap),
-                    cost: Self::cost_of(p, self.tuples),
+                    cost: self.cost_of(p),
                 }
             }
         }
@@ -3019,6 +3020,7 @@ impl Rel<'_, '_> {
                         total: *cost,
                         rows: clamp_row_est(sel * tuples),
                         tuples,
+                        ..Default::default()
                     },
                 };
                 (plan, quals, iquals)
@@ -3051,6 +3053,7 @@ impl Rel<'_, '_> {
                             total: *cost,
                             rows: clamp_row_est(sel * tuples),
                             tuples,
+                            ..Default::default()
                         },
                     }
                 };
@@ -3072,6 +3075,7 @@ impl Rel<'_, '_> {
                         total: ip.indextotalcost,
                         rows: clamp_row_est(ip.indexselectivity * tuples),
                         tuples,
+                        ..Default::default()
                     },
                 };
                 let mut quals: Vec<Expr> = ip.clauses.iter().map(|c| c.rinfo.clone()).collect();

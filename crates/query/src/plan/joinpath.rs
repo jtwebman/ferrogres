@@ -1168,9 +1168,20 @@ impl<'a> Solver<'_, 'a> {
         )
         .ok()
         .flatten();
+        // (not `self.est.est`: that memoizes by address)
+        let width = self.est.est(self.plan_of(r, 0), LVL).width;
         let pp = found.map(|(plan, disabled)| {
+            let c = match &plan {
+                Plan::IndexScan { cost, .. } | Plan::BitmapHeapScan { cost, .. } => *cost,
+                _ => ScanCost::default(),
+            };
             Rc::new(ParamPath {
-                est: self.est.est(&plan, LVL),
+                est: Est {
+                    startup: c.startup,
+                    total: c.total,
+                    rows: c.rows,
+                    width,
+                },
                 plan,
                 disabled,
                 params,
