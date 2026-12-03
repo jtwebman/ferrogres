@@ -607,7 +607,14 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
     for a in &mut args {
         convert_sublinks(g, a)?;
     }
+    let use_hash_table = s.sub_link_type == SubLinkType::Any
+        && par_params.is_empty()
+        && subplan_is_hashable(g, &plan, level)
+        && testexpr
+            .as_ref()
+            .is_some_and(|t| testexpr_is_hashable(g.cat, t, &param_ids));
     let sp = SubPlan {
+        use_hash_table,
         sub_link_type: s.sub_link_type,
         testexpr,
         param_ids,
@@ -637,6 +644,58 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         ..sp
     }));
     Ok(())
+}
+
+/// `subplan_is_hashable`: the subquery's rows fit in `hash_mem`
+/// (`EstimateSubplanHashTableSpace`).
+// ponytail: always sized with the second (NULL-keys) table, as for
+// unknownEqFalse = false; only matters right at the memory limit.
+fn subplan_is_hashable(g: &Glob, plan: &Plan, level: usize) -> bool {
+    let Some(env) = g.env else { return false };
+    let mut est = crate::explain::Estimator::new(g.cat, env.cluster, env.cp);
+    est.ctes = (g.ctes.iter().enumerate())
+        .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
+        .collect();
+    est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+    let e = est.est(plan, level);
+    let space = |n: f64| {
+        let buckets = (n / 0.9).max(2.0).ceil().log2().ceil().exp2();
+        buckets * 16.0 + n * (16.0 + ((e.width.max(0) as f64) / 8.0).ceil() * 8.0)
+    };
+    let n = e.rows;
+    let total = space(n) + space((n / 16.0).max(1.0));
+    total < env.cp.work_mem * 1024.0 * env.cp.hash_mem_multiplier
+}
+
+/// `testexpr_is_hashable`: one operator or an AND of them, each hashable
+/// and strict, with the outer value on the left and the subquery's
+/// output on the right.
+fn testexpr_is_hashable(cat: &CatalogSnapshot, t: &Expr, param_ids: &[usize]) -> bool {
+    let ops: Vec<&Expr> = match t {
+        Expr::Bool(b) if b.boolop == BoolExprType::And => b.args.iter().collect(),
+        e => vec![e],
+    };
+    ops.iter().all(|e| {
+        let Expr::Op(o) = e else { return false };
+        let [l, r] = o.args.as_slice() else {
+            return false;
+        };
+        let strict = cat
+            .oper(o.opno)
+            .and_then(|op| cat.proc(op.oprcode))
+            .is_some_and(|p| p.proisstrict);
+        let mut lhs_params = false;
+        walk_expr(l, 0, &mut |e, _| {
+            lhs_params |= matches!(e, Expr::Param(p) if param_ids.contains(&p.paramid));
+            true
+        });
+        o.kind == OpKind::Op
+            && strict
+            && !joinpath::POLYMORPHIC_EQ.contains(&o.opno)
+            && crate::exec::hashjoin::hash_procs(cat, o.opno).is_some()
+            && !lhs_params
+            && r.vars().is_empty()
+    })
 }
 
 /// `sublinktype_to_string` (subselect.c).

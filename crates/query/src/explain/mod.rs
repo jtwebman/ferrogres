@@ -856,6 +856,8 @@ impl<'a> Ex<'a> {
         for sp in sps {
             let kind = if is_init_plan(sp) {
                 "InitPlan"
+            } else if sp.use_hash_table {
+                "hashed SubPlan"
             } else {
                 "SubPlan"
             };
@@ -2490,6 +2492,11 @@ impl<'a> Estimator<'a> {
         let run = e.total - e.startup;
         if is_init_plan(sp) {
             // charged to the level's root (SS_charge_for_initplans)
+            return c;
+        }
+        if sp.use_hash_table {
+            // a one-time cost: the subquery and loading the hash table
+            c.startup += e.total + self.cp.cpu_operator_cost * e.rows;
             return c;
         }
         match sp.sub_link_type {

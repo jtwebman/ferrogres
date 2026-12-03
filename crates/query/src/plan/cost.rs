@@ -968,6 +968,8 @@ pub fn clause_selectivity(cat: &CatalogSnapshot, e: &Expr, col: ColInfo) -> f64 
         }
         Expr::ScalarArrayOp(s) => scalararraysel(cat, s, col),
         Expr::BooleanTest(_) => DEFAULT_UNK_SEL.max(0.5),
+        // clause_selectivity_ext: the default for unhandled clause types
+        Expr::SubPlan(_) => 0.5,
         _ => 0.3333333333333333,
     }
 }

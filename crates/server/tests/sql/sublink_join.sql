@@ -102,3 +102,37 @@ set enable_hashagg = off;
 explain select * from sj1 where a in (select a from sj2 where a < 10);
 select * from sj1 where a in (select a from sj2 where a < 10) order by a, b;
 reset enable_hashagg;
+-- P1-120: hashed SubPlans (IN under OR / NOT IN), three-valued results
+explain select * from sj1 where a in (select a from sj2) or b = 'x1';
+select count(*) from sj1 where a in (select a from sj2) or b = 'x1';
+explain select * from sj1 where a not in (select a from sj2);
+select count(*) from sj1 where a not in (select a from sj2);
+select count(*) from sj1 where a not in (select a from sj2 where a is not null);
+select count(*) from sj1 where a not in (select a from sj2 where a < 10);
+explain select * from sj1 where a not in (select a from sj2 where a < 10);
+select a, a in (select a from sj2 where a < 5 or a is null) from sj1 order by a limit 8;
+select a, a in (select a from sj2 where a < 5) as x from sj1 where a < 8 or a is null order by a;
+select a, a not in (select a from sj2 where a < 5) as x from sj1 where a < 8 or a is null order by a;
+select count(*) from sj1 where (a, b) not in (select c, d from sj3);
+explain select * from sj1 where (a, b) not in (select c, d from sj3);
+explain select * from sj1 where a not in (select a from sj4);
+select count(*) from sj1 where a not in (select a from sj4);
+select count(*) from sj1 where a in (select a from sj4 where false) or b is null;
+explain (verbose, costs off) select * from sj1 where a not in (select a from sj2);
+explain select * from sj1 where a in (select a from sj2 where sj2.c > sj1.a) or b = 'x1';
+
+-- P1-120: join clauses of an equivalence class: orientation, one per class
+set enable_hashjoin = off;
+set enable_mergejoin = off;
+explain (costs off) select * from sj1, sj3 where sj3.c = sj1.a and sj3.d = 'y1';
+explain (costs off) select * from sj1, sj3 where sj3.c = sj1.a and sj1.b = 'x1';
+explain (costs off) select * from sj1, sj3 where sj3.c = sj1.a and sj1.a = sj3.c;
+explain (costs off) select * from sj1, sj3 where sj3.c + 1 = sj1.a + 2;
+explain (costs off) select * from sj3 join sj1 on sj1.a = sj3.c;
+explain (costs off) select * from sj1 join sj3 on sj3.c > sj1.a and sj1.a = sj3.c and sj1.b = sj3.d;
+reset enable_hashjoin;
+reset enable_mergejoin;
+explain select sj1.a from sj1 join sj3 on sj1.a = sj3.c where sj1.b like 'x%' and sj3.d <> 'y1';
+explain select * from sj1 join sj3 on sj1.a = sj3.c where sj1.b like 'x%';
+explain select * from sj1, sj2 where sj2.a = sj1.a and sj2.c > 3;
+explain (costs off) select * from sj1 join sj3 on sj1.a = sj3.c join sj2 on sj2.a = sj3.c;
