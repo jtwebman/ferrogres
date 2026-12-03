@@ -2070,8 +2070,10 @@ fn createdb_no_stall() {
         (create, probe.join().unwrap())
     });
     eprintln!("createdb {create:?}, worst probe {worst:?}");
+    // the stall this guards (fsync under the buffer-pool lock) lasted seconds;
+    // 500 ms flaked under parallel test load
     assert!(
-        worst < Duration::from_millis(500),
+        worst < Duration::from_secs(2),
         "a trivial query took {worst:?} while CREATE DATABASE ran ({create:?} each)"
     );
 }
