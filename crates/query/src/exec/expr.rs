@@ -198,6 +198,8 @@ pub struct SubscriptState {
     elem: Elem,
     /// jsonb subscripting (jsonbsubs.c): which subscripts are integers.
     jsonb: Option<Vec<bool>>,
+    /// raw_array_subscript_handler: the container's fixed `typlen`.
+    fixed: Option<i32>,
 }
 
 /// A call of a [`super::funcs`] function.
@@ -227,6 +229,9 @@ pub struct SetCall {
     pub form: Option<std::sync::Arc<RowForm>>,
     /// Called outside FROM (see [`FnCx::scalar`]).
     pub scalar: bool,
+    /// A strict function that isn't set-returning yields one row of this
+    /// many NULLs for a NULL argument (a NULL record), not no rows.
+    pub null_row: Option<usize>,
 }
 
 /// How a function's result row becomes one composite datum.
@@ -286,7 +291,10 @@ impl SetCall {
             .map(|a| a.eval(row, cx, None))
             .collect::<Result<Vec<_>>>()?;
         if self.strict && vals.iter().any(Option::is_none) {
-            return Ok(Box::new(std::iter::empty()));
+            return Ok(match self.null_row {
+                Some(n) => Box::new(std::iter::once(Ok(vec![None; n]))),
+                None => Box::new(std::iter::empty()),
+            });
         }
         let rows: super::funcs::Rows = match &self.f {
             SetImpl::Native(f) => {
@@ -307,10 +315,17 @@ impl SetCall {
                 let rowtype = rettype == catalog::pseudo::RECORD
                     || io.cat.typ(rettype).is_some_and(|t| t.typrelid != 0);
                 if tuple && self.scalar && self.form.is_none() && rowtype {
-                    // a row of unknown columns as one value
-                    return Err(crate::analyze::not_supported(
-                        "SQL functions returning rows outside FROM",
-                    ));
+                    // a row of columns the final SELECT decides, as one value
+                    // (an anonymous record, ExecMakeFunctionResultSet)
+                    let desc: Vec<storage::heap::Attr> = (s.last_types.borrow().iter())
+                        .map(|&t| super::record::attr_of_type(io.cat, t))
+                        .collect();
+                    let stamp = super::record::stamp(io.cat, rettype, &desc)?;
+                    let out = rows
+                        .into_iter()
+                        .map(|r| Ok(vec![Some(super::record::form(&stamp, &desc, &r)?)]))
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok(Box::new(out.into_iter().map(Ok)));
                 } else if tuple && rettype != catalog::pseudo::RECORD {
                     // check_sql_fn_retval: the row type's dropped columns
                     // are NULLs
@@ -647,6 +662,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
                 coldefs: Vec::new(),
                 form: None,
                 scalar: false,
+                null_row: None,
             });
         }
         _ => {
@@ -668,6 +684,13 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
         coldefs: Vec::new(),
         form: None,
         scalar: false,
+        null_row: cat.proc(f.funcid).filter(|p| !p.proretset).map(|p| {
+            p.proargmodes.as_ref().map_or(1, |m| {
+                m.iter()
+                    .filter(|&&c| matches!(c, b'o' | b'b' | b't'))
+                    .count()
+            })
+        }),
     })
 }
 
@@ -1114,6 +1137,10 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     .as_ref()
                     .is_some_and(is_assignment_indirection),
                 elem: elem_info(cat, r.refelemtype)?,
+                fixed: cat
+                    .typ(r.refcontainertype)
+                    .filter(|t| t.typsubscript == RAW_ARRAY_SUBSCRIPT_HANDLER)
+                    .map(|t| t.typlen as i32),
                 jsonb: (cat.typ(r.refcontainertype).map(|t| t.typsubscript)
                     == Some(JSONB_SUBSCRIPT_HANDLER))
                 .then(|| {
@@ -1835,6 +1862,8 @@ fn array_of_arrays(io: &IoCx, elem: &Elem, vals: Vec<Option<Datum>>) -> Result<D
 
 /// `jsonb_subscript_handler`.
 pub const JSONB_SUBSCRIPT_HANDLER: Oid = 6098;
+/// `raw_array_subscript_handler`.
+pub const RAW_ARRAY_SUBSCRIPT_HANDLER: Oid = 6180;
 
 impl SubscriptState {
     /// `ExecEvalSubscriptingRef` with the jsonb handlers (jsonbsubs.c).
@@ -1892,6 +1921,86 @@ impl SubscriptState {
         Ok(Some(jsonb::to_datum(&jf::set_element(&src, &path, &new)?)?))
     }
 
+    /// Fixed-length arrays (arrayfuncs.c `array_get_element`/`array_set_element`
+    /// with `arraytyplen > 0`): 1-d, 0-based, no slices, no extending.
+    fn eval_fixed(
+        &self,
+        tl: usize,
+        container: Option<Datum>,
+        upper: &[Option<i32>],
+        row: &[Option<Datum>],
+        cx: &ExecCx,
+        case: Option<&Option<Datum>>,
+    ) -> Result<Option<Datum>> {
+        let e = &self.elem;
+        if self.slice {
+            return Err(if self.assign.is_some() {
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "updates on slices of fixed-length arrays not implemented"
+                )
+            } else {
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "slices of fixed-length arrays not implemented"
+                )
+            });
+        }
+        let elen = e.len.max(1) as usize;
+        let get = |c: &Datum, i: usize| -> Datum {
+            let b = &c.as_bytes()[i * elen..(i + 1) * elen];
+            if e.byval {
+                let mut w = [0u8; 8];
+                w[..elen].copy_from_slice(b);
+                Datum::ByVal(u64::from_le_bytes(w))
+            } else {
+                Datum::from_bytes(b)
+            }
+        };
+        let Some(assign) = &self.assign else {
+            let (Some(c), [Some(i)]) = (&container, upper) else {
+                return Ok(None);
+            };
+            if *i < 0 || (*i as usize) >= tl / elen || c.as_bytes().len() < tl {
+                return Ok(None);
+            }
+            return Ok(Some(get(c, *i as usize)));
+        };
+        let Some(c) = container else {
+            return Ok(None);
+        };
+        let [Some(i)] = upper else {
+            return Err(error!(
+                sqlstate::ARRAY_SUBSCRIPT_ERROR,
+                "wrong number of array subscripts"
+            ));
+        };
+        let isname = elen == 1 && tl == 64;
+        let numelems = if isname { 63 } else { tl / elen };
+        if *i < 0 || (*i as usize) >= numelems {
+            return Err(error!(
+                sqlstate::ARRAY_SUBSCRIPT_ERROR,
+                "array subscript out of range"
+            ));
+        }
+        let v = if self.nested {
+            assign.eval(row, cx, Some(&Some(get(&c, *i as usize))))?
+        } else {
+            assign.eval(row, cx, case)?
+        };
+        // ExecEvalSubscriptingRefAssign: a NULL value keeps the original.
+        let Some(v) = v else {
+            return Ok(Some(c));
+        };
+        let mut out = c.as_bytes().to_vec();
+        let at = *i as usize * elen;
+        match &v {
+            Datum::ByVal(w) => out[at..at + elen].copy_from_slice(&w.to_le_bytes()[..elen]),
+            Datum::ByRef(b) => out[at..at + elen].copy_from_slice(&b[..elen]),
+        }
+        Ok(Some(Datum::from_bytes(out)))
+    }
+
     /// `ExecEvalSubscriptingRef` with the array handlers (arraysubs.c).
     fn eval(
         &self,
@@ -1935,6 +2044,9 @@ impl SubscriptState {
             return Ok(None);
         };
         let e = &self.elem;
+        if let Some(tl) = self.fixed {
+            return self.eval_fixed(tl as usize, container, &upper, row, cx, case);
+        }
         let arr = match &container {
             Some(c) => Array::decode(c.as_bytes(), e)?,
             None => Array::empty(e.typ),

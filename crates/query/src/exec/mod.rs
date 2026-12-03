@@ -3,6 +3,7 @@
 
 pub mod aclfuncs;
 pub mod agg;
+pub mod amutils;
 pub mod arrayfuncs;
 pub mod dbsizefuncs;
 pub mod expr;
@@ -27,12 +28,14 @@ mod sort;
 pub mod sqlfunc;
 pub mod sqljson;
 pub mod statfuncs;
+mod sysfk;
 pub mod sysfuncs;
 mod tablefunc;
 pub(crate) mod tidscan;
 pub mod tsfuncs;
 mod tuplehash;
 pub mod typeio;
+pub mod walfuncs;
 pub mod window;
 pub mod xidfuncs;
 
@@ -398,6 +401,11 @@ pub enum Node {
         count: Option<ExprState>,
         /// Rows still to return; `None` = not started.
         left: Option<Option<i64>>,
+        /// WITH TIES: the sort columns, the last row within the count, and
+        /// whether the tied rows ran out.
+        ties: Vec<(SortKey, Support)>,
+        last: Option<Row>,
+        done: bool,
     },
     Agg(Box<agg::AggNode>),
     Window(Box<window::WindowNode>),
@@ -835,8 +843,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::Limit {
             offset,
             count,
+            ties,
             child,
         } => Node::Limit {
+            ties: sort_fns(cat, ties)?,
+            last: None,
+            done: false,
             child: Box::new(init(cx, child)?),
             offset: offset
                 .as_ref()
@@ -1524,6 +1536,9 @@ impl<'a> Node {
                 offset,
                 count,
                 left,
+                ties,
+                last,
+                done,
             } => {
                 if left.is_none() {
                     let eval = |e: &Option<ExprState>| -> Result<Option<i64>> {
@@ -1548,7 +1563,10 @@ impl<'a> Node {
                     }
                     *left = Some(cnt);
                     // compute_tuples_needed
-                    child.set_bound(cnt.and_then(|c| c.checked_add(off)));
+                    // (WITH TIES can't say how many rows it needs)
+                    if ties.is_empty() {
+                        child.set_bound(cnt.and_then(|c| c.checked_add(off)));
+                    }
                     if cnt != Some(0) {
                         for _ in 0..off {
                             if child.next(cx)?.is_none() {
@@ -1559,12 +1577,26 @@ impl<'a> Node {
                 }
                 let l = left.as_mut().unwrap();
                 if *l == Some(0) {
+                    // nodeLimit.c LIMIT_WINDOWEND_TIES: rows equal to the last
+                    if ties.is_empty() || *done || last.is_none() {
+                        return Ok(None);
+                    }
+                    if let Some(r) = child.next(cx)?
+                        && compare(ties, last.as_ref().unwrap(), &r)? == Ordering::Equal
+                    {
+                        return Ok(Some(r));
+                    }
+                    *done = true;
                     return Ok(None);
                 }
                 if let Some(n) = l {
                     *n -= 1;
                 }
-                child.next(cx)
+                let r = child.next(cx)?;
+                if !ties.is_empty() && *l == Some(0) {
+                    *last = r.clone();
+                }
+                Ok(r)
             }
         }
     }

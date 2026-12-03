@@ -68,7 +68,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     })
 }
 
-fn encoding(cat: &CatalogSnapshot) -> i32 {
+pub(crate) fn encoding(cat: &CatalogSnapshot) -> i32 {
     cat.database(cat.db.oid).map_or(UTF8, |d| d.encoding)
 }
 

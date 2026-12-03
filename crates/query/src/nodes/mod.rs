@@ -1522,6 +1522,8 @@ pub struct Query {
     pub has_aggs: bool,
     pub limit_offset: Option<Expr>,
     pub limit_count: Option<Expr>,
+    /// FETCH FIRST ... WITH TIES (`limitOption` is `LIMIT_OPTION_WITH_TIES`).
+    pub limit_with_ties: bool,
     /// rtindex of the INSERT/UPDATE/DELETE target, else 0.
     pub result_relation: usize,
     /// RETURNING: expressions over the target relation's columns (Vars
@@ -2296,6 +2298,9 @@ pub enum Plan {
     Limit {
         offset: Option<Expr>,
         count: Option<Expr>,
+        /// WITH TIES: the ORDER BY columns whose equal values keep rows
+        /// coming after the count is reached (`uniqColIdx`); empty if not.
+        ties: Vec<SortKey>,
         child: Box<Plan>,
     },
     /// `LockRows` (nodeLockRows.c): lock each row's `marks`, dropping rows

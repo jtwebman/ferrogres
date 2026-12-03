@@ -174,9 +174,10 @@ pub fn mode_name(mode: i32) -> &'static str {
     }
 }
 
-/// A relation lock's tag (`SET_LOCKTAG_RELATION`): database (0 for a
-/// shared relation), relation.
-pub type RelTag = (Oid, Oid);
+/// A lock tag: `(database, relation, 0, 0)` (`SET_LOCKTAG_RELATION`; database
+/// 0 for a shared relation) or an advisory lock `(database, key1, key2,
+/// key4)` with `key4` 1 or 2 (`SET_LOCKTAG_ADVISORY`).
+pub type RelTag = (Oid, Oid, Oid, u8);
 
 /// The shared lock table (`LockMethodLockHash` for relation tags).
 #[derive(Default, Debug)]
@@ -207,13 +208,17 @@ impl Entry {
     /// `ahead` waiters wants one. An owner already holding a lock here
     /// goes ahead of the queue (ProcSleep puts it before the waiters its
     /// locks block).
-    fn blocked(&self, owner: u64, mode: i32, ahead: usize) -> bool {
+    /// `peer` is another owner of the same backend (a session's advisory
+    /// locks and its transaction's), which never conflicts with `owner`.
+    fn blocked(&self, owner: u64, peer: u64, mode: i32, ahead: usize) -> bool {
         let c = CONFLICTS[mode as usize];
-        self.granted.iter().any(|&(o, m)| o != owner && m & c != 0)
+        self.granted
+            .iter()
+            .any(|&(o, m)| o != owner && o != peer && m & c != 0)
             || (self.held_by(owner) == 0
                 && self.waiting[..ahead]
                     .iter()
-                    .any(|&(o, m)| o != owner && bit(m) & c != 0))
+                    .any(|&(o, m)| o != owner && o != peer && bit(m) & c != 0))
     }
 
     fn grant(&mut self, owner: u64, mode: i32) {
@@ -290,7 +295,7 @@ impl Transaction {
     /// caller redoes the statement on the catalogs the holder committed
     /// (stock's `AcceptInvalidationMessages` after the lock).
     pub fn lock_relation(&self, db: Oid, relid: Oid, mode: i32) -> Result<Got> {
-        let got = self.acquire((db, relid), mode, true)?;
+        let got = self.acquire((db, relid, 0, 0), mode, true, 0)?;
         if got == Got::Waited && self.retry_mark.get() == Some(self.write_mark()) {
             self.retry_wanted.set(true);
             // never reaches the client: the server runs the statement again
@@ -301,7 +306,22 @@ impl Transaction {
 
     /// `ConditionalLockRelationOid`: [`Got::No`] instead of waiting.
     pub fn try_lock_relation(&self, db: Oid, relid: Oid, mode: i32) -> Result<Got> {
-        self.acquire((db, relid), mode, false)
+        self.acquire((db, relid, 0, 0), mode, false, 0)
+    }
+
+    /// An advisory lock (lock.c on `USER_LOCKMETHOD`) until the transaction
+    /// ends: false if `wait` is off and it's not available. `peer` is the
+    /// session's [`SessionLocks`] owner.
+    pub fn lock_advisory(&self, tag: RelTag, mode: i32, wait: bool, peer: u64) -> Result<bool> {
+        Ok(self.acquire(tag, mode, wait, peer)? != Got::No)
+    }
+
+    /// The advisory locks this transaction holds.
+    pub fn advisory_locks(&self) -> Vec<(RelTag, i32)> {
+        (self.rel_locks.borrow().iter())
+            .filter(|l| l.0.3 != 0)
+            .map(|l| (l.0, l.1))
+            .collect()
     }
 
     /// Until [`Transaction::take_lock_retry`], a lock wait before the
@@ -321,16 +341,26 @@ impl Transaction {
         self.retry_wanted.replace(false) && mark == Some(self.write_mark())
     }
 
-    fn acquire(&self, tag: RelTag, mode: i32, wait: bool) -> Result<Got> {
-        assert!((ACCESS_SHARE..=ACCESS_EXCLUSIVE).contains(&mode));
+    fn acquire(&self, tag: RelTag, mode: i32, wait: bool, peer: u64) -> Result<Got> {
         if (self.rel_locks.borrow().iter()).any(|l| l.0 == tag && l.1 == mode) {
             return Ok(Got::Now);
         }
+        let got = self.acquire_as(self.lock_owner, peer, tag, mode, wait)?;
+        if got != Got::No {
+            let depth = self.nest_level();
+            self.rel_locks.borrow_mut().push((tag, mode, depth));
+        }
+        Ok(got)
+    }
+
+    /// Take `tag` in `mode` for lock owner `owner` (waiting if `wait`),
+    /// without recording it as this transaction's.
+    fn acquire_as(&self, owner: u64, peer: u64, tag: RelTag, mode: i32, wait: bool) -> Result<Got> {
+        assert!((ACCESS_SHARE..=ACCESS_EXCLUSIVE).contains(&mode));
         let lt = &self.cluster().locks;
-        let owner = self.lock_owner;
         let mut m = lt.lock();
         let e = m.entry(tag).or_default();
-        let got = if !e.blocked(owner, mode, e.waiting.len()) {
+        let got = if !e.blocked(owner, peer, mode, e.waiting.len()) {
             e.grant(owner, mode);
             Got::Now
         } else if !wait {
@@ -346,7 +376,7 @@ impl Transaction {
             loop {
                 let e = m.get_mut(&tag).unwrap();
                 let pos = e.waiting.iter().position(|q| q.0 == owner).unwrap();
-                if !e.blocked(owner, mode, pos) {
+                if !e.blocked(owner, peer, mode, pos) {
                     e.waiting.remove(pos);
                     e.grant(owner, mode);
                     break;
@@ -377,9 +407,16 @@ impl Transaction {
                         id: "waiting for %s on %s",
                         args: errors::args![
                             mode_name(mode),
-                            Msg {
-                                id: "relation %u of database %u",
-                                args: errors::args![tag.1, tag.0],
+                            if tag.3 == 0 {
+                                Msg {
+                                    id: "relation %u of database %u",
+                                    args: errors::args![tag.1, tag.0],
+                                }
+                            } else {
+                                Msg {
+                                    id: "advisory lock [%u,%u,%u,%u]",
+                                    args: errors::args![tag.0, tag.1, tag.2, tag.3 as u32],
+                                }
                             }
                         ],
                     });
@@ -394,8 +431,6 @@ impl Transaction {
             Got::Waited
         };
         drop(m);
-        let depth = self.nest_level();
-        self.rel_locks.borrow_mut().push((tag, mode, depth));
         Ok(got)
     }
 
@@ -427,6 +462,76 @@ impl Transaction {
 
     /// Whether this transaction holds relation `relid` of `db` in `mode`.
     pub fn holds_relation_lock(&self, db: Oid, relid: Oid, mode: i32) -> bool {
-        (self.rel_locks.borrow().iter()).any(|l| l.0 == (db, relid) && l.1 == mode)
+        (self.rel_locks.borrow().iter()).any(|l| l.0 == (db, relid, 0, 0) && l.1 == mode)
+    }
+}
+
+/// A session's advisory locks (`pg_advisory_lock`): held, counted per
+/// request, across transactions until unlocked or the session ends.
+pub struct SessionLocks {
+    cluster: std::sync::Arc<Cluster>,
+    owner: u64,
+    held: std::cell::RefCell<Vec<(RelTag, i32, u32)>>,
+}
+
+impl SessionLocks {
+    pub fn new(cluster: &std::sync::Arc<Cluster>) -> SessionLocks {
+        SessionLocks {
+            cluster: cluster.clone(),
+            owner: cluster.locks.new_owner(),
+            held: Default::default(),
+        }
+    }
+
+    /// The lock owner id (the `peer` of [`Transaction::lock_advisory`]).
+    pub fn owner(&self) -> u64 {
+        self.owner
+    }
+
+    /// Take (or count another request for) `tag`; false if `wait` is off
+    /// and it's not available. Waits honour `x`'s cancel and `lock_timeout`.
+    pub fn lock(&self, x: &Transaction, tag: RelTag, mode: i32, wait: bool) -> Result<bool> {
+        let mut held = self.held.borrow_mut();
+        if let Some(h) = held.iter_mut().find(|h| h.0 == tag && h.1 == mode) {
+            h.2 += 1;
+            return Ok(true);
+        }
+        if x.acquire_as(self.owner, x.lock_owner, tag, mode, wait)? == Got::No {
+            return Ok(false);
+        }
+        held.push((tag, mode, 1));
+        Ok(true)
+    }
+
+    /// `pg_advisory_unlock`: false if not held.
+    pub fn unlock(&self, tag: RelTag, mode: i32) -> bool {
+        let mut held = self.held.borrow_mut();
+        let Some(i) = held.iter().position(|h| h.0 == tag && h.1 == mode) else {
+            return false;
+        };
+        held[i].2 -= 1;
+        if held[i].2 == 0 {
+            held.remove(i);
+            self.cluster.locks.release(self.owner, &[(tag, mode)]);
+        }
+        true
+    }
+
+    /// `pg_advisory_unlock_all` (and the session's end).
+    pub fn unlock_all(&self) {
+        let all: Vec<_> = self.held.take().into_iter().map(|h| (h.0, h.1)).collect();
+        if !all.is_empty() {
+            self.cluster.locks.release(self.owner, &all);
+        }
+    }
+
+    pub fn held(&self) -> Vec<(RelTag, i32)> {
+        (self.held.borrow().iter()).map(|h| (h.0, h.1)).collect()
+    }
+}
+
+impl Drop for SessionLocks {
+    fn drop(&mut self) {
+        self.unlock_all();
     }
 }

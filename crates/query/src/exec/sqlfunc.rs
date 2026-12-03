@@ -264,7 +264,7 @@ struct Prepared {
     perms: crate::aclchk::Perms,
     command: CmdType,
     /// For the final statement: the result columns, compiled over its row.
-    result: Option<(Vec<ExprState>, bool)>,
+    result: Option<(Vec<ExprState>, bool, Vec<Oid>)>,
     /// A utility statement or CALL, run through SPI (`ProcessUtility` in
     /// `postquel_getnext`); `planned` is then empty.
     special: Option<crate::spi::SpiStmt>,
@@ -429,7 +429,8 @@ impl Body {
                     .iter()
                     .map(|e| compile(cat, e, &layout))
                     .collect::<Result<Vec<_>>>()?;
-                result = Some((exprs, pr.tuple));
+                let types = pr.exprs.iter().map(|e| e.typ()).collect();
+                result = Some((exprs, pr.tuple, types));
             }
         }
         crate::analyze::collate::assign_query_collations(cat, &mut query);
@@ -506,6 +507,8 @@ pub struct SqlFnCall {
     /// A `record` function's column definition list in FROM: the result
     /// columns the final statement is coerced to (`get_call_result_type`).
     pub coldefs: Vec<(Oid, i32)>,
+    /// The final statement's result column types, as of the last run.
+    pub last_types: RefCell<Vec<Oid>>,
     body: OnceCell<Rc<Body>>,
 }
 
@@ -527,6 +530,7 @@ impl SqlFnCall {
             argtypes,
             nonatomic: false,
             coldefs: Vec::new(),
+            last_types: RefCell::default(),
             body: OnceCell::new(),
         }
     }
@@ -678,9 +682,13 @@ impl SqlFnCall {
             let p = cat.proc(self.funcid);
             let cols = p.and_then(|p| result_columns(cat, p, self.rettype));
             let Some(cols) = cols else {
-                return Err(crate::analyze::not_supported(
-                    "SQL functions returning rows outside FROM",
-                ));
+                // `returns record` with no OUT parameters: the columns of
+                // the final statement (an anonymous record)
+                let desc: Vec<_> = (self.last_types.borrow().iter())
+                    .map(|&t| super::record::attr_of_type(cat, t))
+                    .collect();
+                let vals: Row = it.collect();
+                return super::record::form_as(cat, self.rettype, &desc, &vals).map(Some);
             };
             let mut types: Vec<Oid> = cols.iter().map(|c| c.map_or(0, |c| c.0)).collect();
             if let Some(p) = p
@@ -844,7 +852,8 @@ impl SqlFnCall {
             let rows = self
                 .run_statement(&p, cx, &io, &snap, &vals, last && !all)
                 .map_err(ctx)?;
-            if last && let Some((exprs, tuple)) = &p.result {
+            if last && let Some((exprs, tuple, types)) = &p.result {
+                self.last_types.replace(types.clone());
                 let mut res = Vec::with_capacity(rows.len());
                 // The projection evaluates over the statement's row only.
                 let pcx = ExecCx::new(cx.cluster, cx.xact, &snap, io, cx.cancel, &p.planned);

@@ -275,6 +275,51 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     ])
                 })
                 .collect();
+            // advisory locks: the transaction's and the session's, once each
+            let mut adv = env_advisory(s, cx.env()?.xact);
+            adv.sort();
+            adv.dedup();
+            let rows: Vec<_> = rows
+                .into_iter()
+                .chain(adv.into_iter().map(|(tag, mode)| {
+                    Ok(vec![
+                        Some(text(b"advisory".to_vec())),
+                        Some(Datum::from_oid(tag.0)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(Datum::from_oid(tag.1)),
+                        Some(Datum::from_oid(tag.2)),
+                        Some(Datum::from_i16(tag.3 as i16)),
+                        Some(text(b"1/1".to_vec())),
+                        Some(Datum::from_i32(s.backend_pid)),
+                        Some(text(crate::lockcmds::mode_name(mode).as_bytes().to_vec())),
+                        Some(Datum::from_bool(true)),
+                        Some(Datum::from_bool(false)),
+                        None,
+                    ])
+                }))
+                .collect();
+            Ok(Box::new(rows.into_iter()))
+        }),
+        // misc.c pg_get_catalog_foreign_keys
+        "pg_get_catalog_foreign_keys" => Set(|cx, _| {
+            let mut rows = Vec::new();
+            for &(fk, pk, fkcols, pkcols, is_array, is_opt) in super::sysfk::SYS_FK {
+                let arr = |c: &str| {
+                    typeio::array_input(cx.io, types::typoid::TEXT, &format!("{{{c}}}"), -1)
+                };
+                rows.push(Ok(vec![
+                    Some(Datum::from_oid(fk)),
+                    Some(arr(fkcols)?),
+                    Some(Datum::from_oid(pk)),
+                    Some(arr(pkcols)?),
+                    Some(Datum::from_bool(is_array)),
+                    Some(Datum::from_bool(is_opt)),
+                ]));
+            }
             Ok(Box::new(rows.into_iter()))
         }),
         "pg_cursor" => Set(|cx, _| {
@@ -411,6 +456,63 @@ pub fn native(prosrc: &str) -> Option<Native> {
         // pseudorandomfuncs.c
         "setseed" => Scalar(setseed),
         "pg_sleep" => Scalar(pg_sleep),
+        // misc.c
+        "pg_error_on_null" => Scalar(|_, a| match &a[0] {
+            Some(d) => Ok(Some(d.clone())),
+            None => Err(error!(
+                sqlstate::NULL_VALUE_NOT_ALLOWED,
+                "null value not allowed"
+            )),
+        }),
+        // mcxtfuncs.c: the contexts would go to the server log; ours has none
+        // to dump. ponytail: only checks that the PID is this session's.
+        "pg_log_backend_memory_contexts" => Scalar(|cx, a| {
+            let pid = a[0].as_ref().unwrap().as_i32();
+            if pid == cx.env()?.session.backend_pid {
+                return Ok(Some(Datum::from_bool(true)));
+            }
+            cx.env()?.session.notices.borrow_mut().push(errors::report!(
+                Warning,
+                sqlstate::WARNING,
+                "PID %d is not a PostgreSQL backend process",
+                pid
+            ));
+            Ok(Some(Datum::from_bool(false)))
+        }),
+        // lockfuncs.c advisory locks
+        "pg_advisory_lock_int8" | "pg_advisory_lock_int4" => adv!(Adv::Lock, false, false),
+        "pg_advisory_lock_shared_int8" | "pg_advisory_lock_shared_int4" => {
+            adv!(Adv::Lock, false, true)
+        }
+        "pg_advisory_xact_lock_int8" | "pg_advisory_xact_lock_int4" => {
+            adv!(Adv::Lock, true, false)
+        }
+        "pg_advisory_xact_lock_shared_int8" | "pg_advisory_xact_lock_shared_int4" => {
+            adv!(Adv::Lock, true, true)
+        }
+        "pg_try_advisory_lock_int8" | "pg_try_advisory_lock_int4" => {
+            adv!(Adv::Try, false, false)
+        }
+        "pg_try_advisory_lock_shared_int8" | "pg_try_advisory_lock_shared_int4" => {
+            adv!(Adv::Try, false, true)
+        }
+        "pg_try_advisory_xact_lock_int8" | "pg_try_advisory_xact_lock_int4" => {
+            adv!(Adv::Try, true, false)
+        }
+        "pg_try_advisory_xact_lock_shared_int8" | "pg_try_advisory_xact_lock_shared_int4" => {
+            adv!(Adv::Try, true, true)
+        }
+        "pg_advisory_unlock_int8" | "pg_advisory_unlock_int4" => adv!(Adv::Unlock, false, false),
+        "pg_advisory_unlock_shared_int8" | "pg_advisory_unlock_shared_int4" => {
+            adv!(Adv::Unlock, false, true)
+        }
+        "pg_advisory_unlock_all" => Scalar(|cx, _| {
+            let e = cx.env()?;
+            if let Some(s) = e.session.advisory.get() {
+                s.unlock_all();
+            }
+            Ok(Some(Datum::ByVal(0)))
+        }),
         // commands/extension.c
         "pg_available_extensions" => Set(|cx, _| {
             let dir = crate::extension::dir_of(&cx.env()?.guc.guc());
@@ -551,6 +653,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         _ => {
             return super::aclfuncs::native(prosrc)
+                .or_else(|| super::amutils::native(prosrc))
+                .or_else(|| super::walfuncs::native(prosrc))
                 .or_else(|| super::arrayfuncs::native(prosrc))
                 .or_else(|| super::rangefuncs::native(prosrc))
                 .or_else(|| super::seqfuncs::native(prosrc))
@@ -1218,6 +1322,80 @@ fn setseed(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 
 /// matches src/backend/utils/adt/misc.c pg_sleep: NaN and non-positive
 /// mean no wait; a query cancel (or `statement_timeout`) interrupts.
+fn env_advisory(s: &crate::Session, x: &storage::Transaction) -> Vec<(storage::lmgr::RelTag, i32)> {
+    let mut v = x.advisory_locks();
+    if let Some(sl) = s.advisory.get() {
+        v.extend(sl.held());
+    }
+    v
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Adv {
+    Lock,
+    Try,
+    Unlock,
+}
+
+macro_rules! adv {
+    ($op:expr, $xact:expr, $shared:expr) => {
+        Native::Scalar(|cx, a| advisory(cx, a, $op, $xact, $shared))
+    };
+}
+use adv;
+
+/// matches src/backend/utils/adt/lockfuncs.c pg_advisory_lock_int8 & co:
+/// one bigint key (`SET_LOCKTAG_INT64`) or two int4 keys (`SET_LOCKTAG_INT32`).
+fn advisory(
+    cx: &FnCx,
+    a: &[Option<Datum>],
+    op: Adv,
+    xact: bool,
+    shared: bool,
+) -> Result<Option<Datum>> {
+    let env = cx.env()?;
+    let db = cx.io.cat.db.oid;
+    let tag = if a.len() == 1 {
+        let k = a[0].as_ref().unwrap().as_i64();
+        (db, (k >> 32) as u32, k as u32, 1)
+    } else {
+        let k = |i: usize| a[i].as_ref().unwrap().as_i32() as u32;
+        (db, k(0), k(1), 2)
+    };
+    let mode = if shared {
+        storage::lmgr::SHARE
+    } else {
+        storage::lmgr::EXCLUSIVE
+    };
+    let sl = env
+        .session
+        .advisory
+        .get_or_init(|| storage::lmgr::SessionLocks::new(env.xact.cluster()));
+    let got = match (op, xact) {
+        (Adv::Unlock, _) => {
+            let ok = sl.unlock(tag, mode);
+            if !ok {
+                env.session.notices.borrow_mut().push(errors::report!(
+                    Warning,
+                    sqlstate::WARNING,
+                    "you don't own a lock of type %s",
+                    storage::lmgr::mode_name(mode)
+                ));
+            }
+            return Ok(Some(Datum::from_bool(ok)));
+        }
+        (op, true) => env
+            .xact
+            .lock_advisory(tag, mode, op == Adv::Lock, sl.owner())?,
+        (op, false) => sl.lock(env.xact, tag, mode, op == Adv::Lock)?,
+    };
+    Ok(Some(if op == Adv::Try {
+        Datum::from_bool(got)
+    } else {
+        Datum::ByVal(0)
+    }))
+}
+
 fn pg_sleep(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let secs = a[0].as_ref().unwrap().as_f64();
     if secs.is_nan() || secs <= 0.0 {

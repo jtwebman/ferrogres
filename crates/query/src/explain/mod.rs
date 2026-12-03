@@ -3049,6 +3049,7 @@ impl<'a> Estimator<'a> {
                 offset,
                 count,
                 child,
+                ..
             } => {
                 // preprocess_limit: NULL means none; a non-constant is
                 // estimated (Some(None)).

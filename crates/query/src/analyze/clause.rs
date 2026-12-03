@@ -501,9 +501,7 @@ impl ParseState<'_> {
 
     /// LIMIT and OFFSET (`transformLimitClause`).
     pub fn transform_limits(&mut self, s: &ast::SelectStmt, q: &mut Query) -> Result<()> {
-        if s.limit_option == ast::LimitOption::WithTies {
-            return Err(not_supported("WITH TIES"));
-        }
+        q.limit_with_ties = s.limit_option == ast::LimitOption::WithTies;
         for (clause, name, kind, dst) in [
             (
                 &s.limit_offset,
@@ -523,6 +521,16 @@ impl ParseState<'_> {
                         "argument of %s must not contain variables", name
                     ),
                     loc,
+                ));
+            }
+            // NULL is not accepted back by the grammar (ruleutils)
+            if q.limit_with_ties
+                && kind == ExprKind::Limit
+                && matches!(c, ast::Node::AConst(k) if k.val.is_none())
+            {
+                return Err(error!(
+                    sqlstate::INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
+                    "row count cannot be null in FETCH FIRST ... WITH TIES clause"
                 ));
             }
             *dst = Some(e);

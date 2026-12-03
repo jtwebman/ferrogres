@@ -2148,6 +2148,83 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
             let Some(r) = &a[0] else { return Ok(None) };
             get_statisticsobjdef_expressions(cx.io, r.as_oid())
         }),
+        // namespace.c pg_opclass_is_visible & co: found first by unqualified name.
+        "pg_opclass_is_visible" => Scalar(|cx, a| {
+            let cat = cx.io.cat;
+            let Some(o) = a[0].as_ref().and_then(|d| cat.opclass(d.as_oid())) else {
+                return Ok(None);
+            };
+            Ok(Some(Datum::from_bool(first_visible(cx, o.oid, |ns| {
+                cat.opclass_by_name(o.opcmethod, &o.opcname, ns)
+                    .map(|f| f.oid)
+            }))))
+        }),
+        "pg_opfamily_is_visible" => Scalar(|cx, a| {
+            let cat = cx.io.cat;
+            let Some(o) = a[0].as_ref().and_then(|d| cat.opfamily(d.as_oid())) else {
+                return Ok(None);
+            };
+            Ok(Some(Datum::from_bool(first_visible(cx, o.oid, |ns| {
+                cat.opfamily_by_name(o.opfmethod, &o.opfname, ns)
+                    .map(|f| f.oid)
+            }))))
+        }),
+        "pg_conversion_is_visible" => Scalar(|cx, a| {
+            let cat = cx.io.cat;
+            let Some(o) = a[0].as_ref().and_then(|d| cat.conversion(d.as_oid())) else {
+                return Ok(None);
+            };
+            Ok(Some(Datum::from_bool(first_visible(cx, o.oid, |ns| {
+                cat.conversion_by_name(&o.conname, ns).map(|f| f.oid)
+            }))))
+        }),
+        "pg_collation_is_visible" => Scalar(|cx, a| {
+            let cat = cx.io.cat;
+            let Some(o) = a[0].as_ref().and_then(|d| cat.collation(d.as_oid())) else {
+                return Ok(None);
+            };
+            let enc = crate::collationcmds::encoding(cat);
+            Ok(Some(Datum::from_bool(first_visible(cx, o.oid, |ns| {
+                [enc, -1]
+                    .iter()
+                    .find_map(|&e| cat.collation_by_name(&o.collname, e, ns))
+                    .map(|f| f.oid)
+            }))))
+        }),
+        "pg_ts_parser_is_visible" => Scalar(|cx, a| {
+            let cat = cx.io.cat;
+            let Some((_, n)) = a[0].as_ref().and_then(|d| cat.ts_parser_name(d.as_oid())) else {
+                return Ok(None);
+            };
+            let id = a[0].as_ref().unwrap().as_oid();
+            Ok(Some(Datum::from_bool(
+                cat.ts_parser_oid_by_names(cx.io.sp, &[n]).ok().flatten() == Some(id),
+            )))
+        }),
+        "pg_ts_template_is_visible" => Scalar(|cx, a| {
+            let cat = cx.io.cat;
+            let Some((_, n)) = a[0].as_ref().and_then(|d| cat.ts_template_name(d.as_oid())) else {
+                return Ok(None);
+            };
+            let id = a[0].as_ref().unwrap().as_oid();
+            Ok(Some(Datum::from_bool(
+                cat.ts_template_oid_by_names(cx.io.sp, &[n]).ok().flatten() == Some(id),
+            )))
+        }),
+        "pg_ts_dict_is_visible" => Scalar(|cx, a| {
+            let Some(d) = &a[0] else { return Ok(None) };
+            let cat = cx.io.cat;
+            Ok(cat
+                .ts_dict_name(d.as_oid())
+                .map(|_| Datum::from_bool(cat.ts_dict_is_visible(cx.io.sp, d.as_oid()))))
+        }),
+        "pg_ts_config_is_visible" => Scalar(|cx, a| {
+            let Some(d) = &a[0] else { return Ok(None) };
+            let cat = cx.io.cat;
+            Ok(cat
+                .ts_config_name(d.as_oid())
+                .map(|_| Datum::from_bool(cat.ts_config_is_visible(cx.io.sp, d.as_oid()))))
+        }),
         // namespace.c pg_statistics_obj_is_visible.
         "pg_statistics_obj_is_visible" => Scalar(|cx, a| {
             let Some(r) = &a[0] else { return Ok(None) };
@@ -2180,4 +2257,17 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
         }),
         _ => return None,
     })
+}
+
+/// The `*IsVisible` loop of namespace.c: the first search-path schema (not
+/// the temp one) that has an object of that name must have `oid`.
+fn first_visible(
+    cx: &crate::exec::funcs::FnCx,
+    oid: Oid,
+    find: impl Fn(Oid) -> Option<Oid>,
+) -> bool {
+    (cx.io.sp.path.iter())
+        .filter(|&&ns| Some(ns) != cx.io.sp.temp)
+        .find_map(|&ns| find(ns))
+        == Some(oid)
 }

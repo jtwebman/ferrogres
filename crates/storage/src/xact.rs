@@ -159,6 +159,12 @@ impl Cluster {
         self.buffers.with_wal(true, |w, _| Ok(w.insert_lsn()))
     }
 
+    /// `(wal_segment_size, ThisTimeLineID)`.
+    pub fn wal_geometry(&self) -> Result<(u64, u32)> {
+        self.buffers
+            .with_wal(true, |w, _| Ok((w.seg_size(), w.timeline())))
+    }
+
     /// Block I/O and WAL counts since startup, for the statistics.
     pub fn io_counters(&self) -> (crate::bufmgr::IoCounters, crate::xlog::WalStats) {
         self.buffers.io_counters()

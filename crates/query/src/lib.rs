@@ -285,6 +285,8 @@ pub struct Session {
     /// Which top-level transaction this is (the server bumps it at each
     /// transaction end): cursors from an ended one are gone.
     pub xact_gen: Cell<u64>,
+    /// The session's advisory locks (`pg_advisory_lock`), made on first use.
+    pub(crate) advisory: std::cell::OnceCell<storage::lmgr::SessionLocks>,
     /// The running CALL/DO may end transactions (`!atomic`): set by the
     /// server for a top-level CALL or DO outside a transaction block, and
     /// by procedural code for the CALL/DO it runs when it is not atomic.

@@ -155,19 +155,8 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
                 ));
             }
         },
-        Kind::Function => {
-            let mut it = cat.procs_named(&n);
-            match (it.next(), it.next()) {
-                (Some(p), None) => p.oid,
-                _ => {
-                    return Err(error!(
-                        sqlstate::UNDEFINED_FUNCTION,
-                        "function \"%s\" does not exist",
-                        n.as_str()
-                    ));
-                }
-            }
-        }
+        // convert_function_name: regprocedurein
+        Kind::Function => typeio::input(cx.io, oid::REGPROCEDURE, &n, -1)?.as_oid(),
         Kind::Language => match cat.rows.language.iter().find(|l| l.lanname == n) {
             Some(l) => l.oid,
             None => {
@@ -469,6 +458,27 @@ fn aclcontains(_cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     }))))
 }
 
+/// `has_largeobject_privilege_*` (acl.c `has_lo_priv_byid`).
+fn has_largeobject(cx: &FnCx, variant: &str, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let env = cx.env()?;
+    let (user, lo) = match variant {
+        "name_id" => (role_oid(cx, a[0].as_ref().unwrap(), true)?, 1),
+        "id_id" => (a[0].as_ref().unwrap().as_oid(), 1),
+        _ => (env.role, 0),
+    };
+    let mode = parse(
+        &text_of(a[lo + 1].as_ref().unwrap()),
+        &[("SELECT", ACL_SELECT), ("UPDATE", ACL_UPDATE)],
+    )?;
+    let id = a[lo].as_ref().unwrap().as_oid();
+    let Some(m) = cx.io.cat.lo_meta(env.xact, &env.xact.snapshot(), id)? else {
+        return Ok(None);
+    };
+    Ok(Some(Datum::from_bool(
+        super::lofuncs::compat(&env) || super::lofuncs::has_priv(cx.io.cat, user, &m, mode),
+    )))
+}
+
 macro_rules! has {
     ($kind:expr, $v:literal) => {
         Native::Scalar(|cx, a| call(cx, $kind, $v, a))
@@ -503,6 +513,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
             ))))
         }),
         "aclexplode" => Native::Set(aclexplode),
+        "has_largeobject_privilege_name_id" => {
+            Native::Scalar(|cx, a| has_largeobject(cx, "name_id", a))
+        }
+        "has_largeobject_privilege_id_id" => {
+            Native::Scalar(|cx, a| has_largeobject(cx, "id_id", a))
+        }
+        "has_largeobject_privilege_id" => Native::Scalar(|cx, a| has_largeobject(cx, "id", a)),
         "makeaclitem" => Native::Scalar(makeaclitem),
         "acldefault_sql" => Native::Scalar(acldefault),
         "aclcontains" => Native::Scalar(aclcontains),
