@@ -1,4 +1,5 @@
 alter_operator
+async
 bitmapops
 boolean
 char
@@ -26,6 +27,7 @@ interval
 json_encoding
 jsonpath
 jsonpath_encoding
+largeobject
 line
 lseg
 macaddr
@@ -45,12 +47,15 @@ roleattributes
 sanity_check
 security_label
 select_implicit
+spgist
 test_setup
 text
 time
 timestamp
 timetz
 tsdicts
+txid
 uuid
 vacuum_parallel
 varchar
+xid
