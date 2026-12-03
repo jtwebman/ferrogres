@@ -41,3 +41,16 @@ INSERT INTO esb3 SELECT NULL, i % 2 FROM generate_series(1, 40) i;
 CREATE STATISTICS esb3_s (ndistinct, dependencies, mcv) ON a, b FROM esb3;
 ANALYZE esb3;
 SELECT n_distinct, dependencies, most_common_vals, most_common_val_nulls, most_common_freqs, most_common_base_freqs FROM pg_stats_ext WHERE tablename = 'esb3';
+-- zero-column table, zero-width rows
+CREATE TEMP TABLE esb_onerow ();
+INSERT INTO esb_onerow DEFAULT VALUES;
+ANALYZE esb_onerow;
+-- a statistics expression returning a composite type pins the type
+CREATE TYPE esb_comp AS (a int);
+CREATE TABLE esb_ref (c int, d int);
+CREATE FUNCTION esb_func(int) RETURNS esb_comp IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN ROW($1); END$$;
+CREATE STATISTICS esb_ref_st (mcv) ON esb_func(c), d FROM esb_ref;
+INSERT INTO esb_ref SELECT 100+i, 100+i FROM generate_series(1, 1000) i;
+ANALYZE esb_ref;
+ALTER TYPE esb_comp ALTER ATTRIBUTE a TYPE text CASCADE;
+SELECT length(stxdexpr::text) > 0 FROM pg_statistic_ext pse JOIN pg_statistic_ext_data psed ON (pse.oid = psed.stxoid) WHERE stxrelid = 'esb_ref'::regclass;
