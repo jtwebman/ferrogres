@@ -2000,15 +2000,15 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
                 return Ok(None);
             };
             let (class, obj) = (c.as_oid(), o.as_oid());
-            let exists = match class {
-                1259 => cx.io.cat.rel(obj).is_some(),
-                1247 => cx.io.cat.typ(obj).is_some(),
-                1255 => cx.io.cat.proc(obj).is_some(),
-                2615 => cx.io.cat.namespace(obj).is_some(),
-                _ => true,
-            };
+            let env = cx.io.env;
+            let temp = env.and_then(|e| e.session.temp.get().map(|t| t.nsp));
+            let addr = (class, obj, sub.as_i32());
+            let exists = crate::objaddr_sql::exists(cx.io.cat, temp, env.map(|e| e.xact), addr);
             if !exists {
                 return Ok(None);
+            }
+            if let Some(d) = crate::objaddr_sql::describe_x(cx.io.cat, env.map(|e| e.xact), addr) {
+                return Ok(Some(Datum::from_bytes(d.as_bytes())));
             }
             let acx = crate::analyze::Cx {
                 cat: cx.io.cat,

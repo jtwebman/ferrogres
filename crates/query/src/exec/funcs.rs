@@ -438,18 +438,30 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(Datum::from_bool(e & 20 == 20)))
         }),
         // catalog/objectaddress.c
+        "pg_get_acl" => Scalar(|cx, a| {
+            let x = cx.env().ok().map(|e| e.xact);
+            Ok(crate::objaddr_sql::pg_get_acl(cx.io.cat, x, a))
+        }),
         "pg_identify_object" => Set(|cx, a| {
-            let temp = cx.env()?.session.temp.get().map(|t| t.nsp);
-            let row = crate::objaddr_sql::pg_identify_object(cx.io.cat, temp, a);
+            let env = cx.env()?;
+            let temp = env.session.temp.get().map(|t| t.nsp);
+            let row = crate::objaddr_sql::pg_identify_object(cx.io.cat, temp, Some(env.xact), a);
             Ok(Box::new(std::iter::once(Ok(row))))
         }),
         "pg_identify_object_as_address" => Set(|cx, a| {
-            let temp = cx.env()?.session.temp.get().map(|t| t.nsp);
-            let row = crate::objaddr_sql::pg_identify_object_as_address(cx.io.cat, temp, a);
+            let env = cx.env()?;
+            let temp = env.session.temp.get().map(|t| t.nsp);
+            let row = crate::objaddr_sql::pg_identify_object_as_address(
+                cx.io.cat,
+                temp,
+                Some(env.xact),
+                a,
+            );
             Ok(Box::new(std::iter::once(Ok(row))))
         }),
         "pg_get_object_address" => Set(|cx, a| {
-            let row = crate::objaddr_sql::pg_get_object_address(cx.io.cat, cx.io.sp, a)?;
+            let x = cx.env().ok().map(|e| e.xact);
+            let row = crate::objaddr_sql::pg_get_object_address(cx.io.cat, cx.io.sp, x, a)?;
             Ok(Box::new(std::iter::once(Ok(row))))
         }),
         // commands/event_trigger.c

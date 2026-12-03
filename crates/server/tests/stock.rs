@@ -7169,6 +7169,17 @@ fn small_features_109() {
     );
 }
 
+/// `sql/objaddr_kinds.sql` (P1-162: pg_get_object_address for every object
+/// kind, identify/describe of missing objects, pg_get_acl); both protocols.
+#[test]
+fn objaddr_kinds() {
+    difftest_file(
+        "objaddr_kinds.sql",
+        include_str!("sql/objaddr_kinds.sql"),
+        70,
+    );
+}
+
 /// `sql/agg_gaps.sql` (P1-150: regr/corr aggregates, transition and final
 /// functions in any language, polymorphic and variadic aggregates, CREATE
 /// [OR REPLACE] AGGREGATE checks, moving aggregates, RANGE offsets of

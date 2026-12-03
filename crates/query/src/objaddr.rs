@@ -401,6 +401,65 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
             id.names = names;
             id.args = vec![pubname];
         }
+        PG_AMOP | PG_AMPROC => {
+            // amop: "operator %d (%s, %s) of %s"; amproc: "function ..."
+            let (fam, l, r, num, what) = if class == PG_AMOP {
+                let a = cat.amop_by_id(obj)?;
+                (
+                    a.amopfamily,
+                    a.amoplefttype,
+                    a.amoprighttype,
+                    a.amopstrategy,
+                    "operator",
+                )
+            } else {
+                let a = cat.amproc_by_id(obj)?;
+                (
+                    a.amprocfamily,
+                    a.amproclefttype,
+                    a.amprocrighttype,
+                    a.amprocnum,
+                    "function",
+                )
+            };
+            id.type_desc = format!("{what} of access method");
+            let (fi, mut names) = opfamily_identity(cat, temp, fam)?;
+            let (lt, rt) = (type_q(cat, l), type_q(cat, r));
+            id.identity = format!("{what} {num} ({lt}, {rt}) of {fi}");
+            names.push(num.to_string());
+            id.names = names;
+            id.args = vec![lt, rt];
+        }
+        PG_DEFAULT_ACL => {
+            let d = cat.rows.default_acl.iter().find(|d| d.oid == obj)?;
+            id.type_desc = "default acl".into();
+            let user = cat.authid(d.defaclrole)?.rolname.clone();
+            let mut ident = format!("for role {}", q(&user));
+            id.names = vec![user];
+            if d.defaclnamespace != 0 {
+                let s = nsp(d.defaclnamespace)?;
+                ident = format!("{ident} in schema {}", q(&s));
+                id.names.push(s);
+            }
+            ident.push_str(match d.defaclobjtype {
+                b'r' => " on tables",
+                b'S' => " on sequences",
+                b'f' => " on functions",
+                b'T' => " on types",
+                b'n' => " on schemas",
+                b'L' => " on large objects",
+                _ => "",
+            });
+            id.identity = ident;
+            id.args = vec![(d.defaclobjtype as char).to_string()];
+        }
+        PG_SUBSCRIPTION => {
+            let s = cat.subscription_by_oid(obj)?;
+            id.type_desc = "subscription".into();
+            id.identity = q(&s.subname);
+            id.names = vec![s.subname.clone()];
+            id.name = Some(s.subname.clone());
+        }
         1260 => {
             let r = cat.authid(obj)?;
             id.type_desc = "role".into();
@@ -420,10 +479,81 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
     Some(id)
 }
 
-const PG_REWRITE_RELID: Oid = 2618;
-const PG_CAST: Oid = 2605;
-const PG_CONSTRAINT: Oid = 2606;
-const PG_ATTRDEF: Oid = 2604;
+pub(crate) const PG_REWRITE_RELID: Oid = 2618;
+pub(crate) const PG_CAST: Oid = 2605;
+pub(crate) const PG_CONSTRAINT: Oid = 2606;
+pub(crate) const PG_ATTRDEF: Oid = 2604;
+const PG_AUTH_MEMBERS: Oid = 1261;
+const PG_PARAMETER_ACL: Oid = 6243;
+const PG_TRANSFORM: Oid = 3576;
+
+/// `getObjectTypeDescription` with `missing_ok`: the type of an object that
+/// may not exist (a missing relation is "relation", a missing procedure a
+/// "routine"); `None` for a class we don't know.
+pub(crate) fn type_description(
+    cat: &CatalogSnapshot,
+    temp: Option<Oid>,
+    a: ObjAddr,
+) -> Option<String> {
+    use catalog::*;
+    let (class, obj, sub) = a;
+    if let Some(i) = identify(cat, temp, a) {
+        return Some(i.type_desc);
+    }
+    if class == PG_CLASS_RELID {
+        return Some(match identify(cat, temp, (class, obj, 0)) {
+            Some(i) if sub != 0 => format!("{} column", i.type_desc),
+            Some(i) => i.type_desc,
+            None => "relation".into(),
+        });
+    }
+    Some(
+        match class {
+            PG_PROC_RELID => "routine",
+            PG_TYPE_RELID => "type",
+            PG_CAST => "cast",
+            PG_COLLATION => "collation",
+            PG_CONSTRAINT => "constraint",
+            PG_CONVERSION => "conversion",
+            PG_ATTRDEF => "default value",
+            PG_LANGUAGE_RELID => "language",
+            PG_LARGEOBJECT => "large object",
+            PG_OPERATOR => "operator",
+            PG_OPCLASS => "operator class",
+            PG_OPFAMILY => "operator family",
+            PG_AM => "access method",
+            PG_AMOP => "operator of access method",
+            PG_AMPROC => "function of access method",
+            PG_REWRITE_RELID => "rule",
+            PG_TRIGGER => "trigger",
+            PG_NAMESPACE_RELID => "schema",
+            PG_STATISTIC_EXT => "statistics object",
+            PG_TS_PARSER => "text search parser",
+            PG_TS_DICT => "text search dictionary",
+            PG_TS_TEMPLATE => "text search template",
+            PG_TS_CONFIG => "text search configuration",
+            1260 => "role",
+            PG_AUTH_MEMBERS => "role membership",
+            PG_DATABASE_RELID => "database",
+            PG_TABLESPACE_RELID => "tablespace",
+            PG_FOREIGN_DATA_WRAPPER => "foreign-data wrapper",
+            PG_FOREIGN_SERVER => "server",
+            PG_USER_MAPPING => "user mapping",
+            PG_DEFAULT_ACL => "default acl",
+            PG_EXTENSION => "extension",
+            PG_EVENT_TRIGGER => "event trigger",
+            PG_PARAMETER_ACL => "parameter ACL",
+            PG_POLICY => "policy",
+            PG_PUBLICATION => "publication",
+            PG_PUBLICATION_NAMESPACE => "publication namespace",
+            PG_PUBLICATION_REL => "publication relation",
+            PG_SUBSCRIPTION => "subscription",
+            PG_TRANSFORM => "transform",
+            _ => return None,
+        }
+        .into(),
+    )
+}
 
 /// The namespace of an object (`get_object_attnum_namespace`, and for the
 /// defaults, triggers and policies of a table, the table's).

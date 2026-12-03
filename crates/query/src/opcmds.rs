@@ -1160,7 +1160,7 @@ struct AmProps {
 }
 
 /// `get_index_am_oid`.
-fn index_am_oid(cx: &Cx, amname: &str) -> Result<Oid> {
+pub(crate) fn index_am_oid(cx: &Cx, amname: &str) -> Result<Oid> {
     let Some(am) = cx.cat.am_by_name(amname) else {
         return Err(error!(
             sqlstate::UNDEFINED_OBJECT,
@@ -1218,7 +1218,7 @@ fn ns_name(cat: &CatalogSnapshot, ns: Oid) -> String {
 /// `OpfamilynameGetOpfid` / `OpclassnameGetOpcid` and the explicit-schema
 /// lookups of `OpFamilyCacheLookup` / `OpClassCacheLookup`: `names` is the
 /// possibly-qualified name; `Ok(None)` if missing and `missing_ok`.
-fn lookup_opcf(
+pub(crate) fn lookup_opcf(
     cx: &Cx,
     class: Oid,
     am: Oid,
@@ -2555,10 +2555,7 @@ pub(crate) fn describe(cx: &Cx, class: Oid, obj: Oid) -> Msg {
                     Arg::from(cx.format_type(a.amoplefttype)),
                     Arg::from(cx.format_type(a.amoprighttype)),
                     Arg::Msg(family_msg(a.amopfamily)),
-                    Arg::Msg(Msg {
-                        id: "operator %s",
-                        args: args![format_operator(cx, a.amopopr)],
-                    }),
+                    Arg::from(format_operator(cx, a.amopopr)),
                 ],
             },
             None => Msg {
@@ -2574,10 +2571,7 @@ pub(crate) fn describe(cx: &Cx, class: Oid, obj: Oid) -> Msg {
                     Arg::from(cx.format_type(a.amproclefttype)),
                     Arg::from(cx.format_type(a.amprocrighttype)),
                     Arg::Msg(family_msg(a.amprocfamily)),
-                    Arg::Msg(Msg {
-                        id: "function %s",
-                        args: args![format_procedure(cx, a.amproc)],
-                    }),
+                    Arg::from(format_procedure(cx, a.amproc)),
                 ],
             },
             None => Msg {
