@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-182 built-in functions still "not implemented" (145 run)
+- status: doing (agent, branch p1-182)
+- deps: —
+- owns: crates/query (builtin function table / exec funcs), crates/types for type-level ones
+- do: sysviews: pg_config, pg_show_all_file_settings, pg_hba_file_rules, pg_ident_file_mappings, pg_prepared_xact, pg_get_wait_events; psql/tablespace: pg_tablespace_location; psql/collate.linux.utf8: pg_char_to_encoding (and pg_encoding_to_char if missing); guc: pg_settings_get_flags; misc_functions: pg_get_multixact_stats, pg_replication_origin_create; privileges: pg_get_aios, pg_get_shmem_allocations; partition_prune: timestamp_eq_timestamptz and the rest of the date/timestamp/timestamptz cross-type comparison family; rowtypes_alter: record_send; xmlmap_1: table_to_xml/query_to_xml/cursor_to_xml/schema_to_xml (+ xmlschema variants) as in the stock build (see which xml expected file stock matches). Outputs as stock where the test shows them.
+- done when: those "is not implemented yet" errors gone from the listed files run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-181 wrong result: DISTINCT ON subquery with a set-returning function flattened
 - status: doing (agent, branch p1-181)
 - deps: —
