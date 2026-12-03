@@ -933,7 +933,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: reloptions passes run individually; vacuum hunks for the above gone; stock test 0 diffs; regress count not lower.
 
 ### P1-171 138 run: stray int4_tbl row (polymorphism) and tablesample plan regression
-- status: doing (agent, branch p1-171)
+- status: done (left: DECLARE CURSOR ... SELECT INTO outside a transaction reports the transaction-block error first (tcop checks before analysis; stock analyzes first); (values (0)) subqueries not pulled up; HashAggregate over 2-row VALUES estimates 200 groups, stock 2)
 - deps: —
 - owns: whatever the root cause needs (likely crates/storage or crates/query exec for (1); crates/query plan grouping paths for (2))
 - do: (1) correctness: in the full parallel regress run, polymorphism's `select f1, sql_if(..) from int4_tbl` returns an extra row f1=1 (passes run alone). Something in its parallel group (plancache limit plpgsql copy2 temp domain rangefuncs prepare conversion truncate alter_table sequence polymorphism rowtypes returning largeobject with xml) makes a row visible in int4_tbl that stock never has: suspect temp-table relfilenode/buffer collision, rolled-back/aborted-subxact insert visible, or a DML targeting the wrong relation. Reproduce, root-cause, fix. (2) tablesample `group by pct order by pct` over a full join + LATERAL TABLESAMPLE: since P1-158 we pick Sort over HashAggregate, stock GroupAggregate over Sort (`Group Key: (COALESCE((0), (100)))`); passed before P1-158.
@@ -1511,6 +1511,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-171: (1) not a concurrency bug: select_into's `INSERT INTO int4_tbl SELECT 1 INTO f` really inserted (misplaced INTO ignored); now "SELECT ... INTO is not allowed here" / "INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT" (analyze.c). (2) tablesample: pullup guard limited to inheritance parents, SampleScanGetSampleSize/cost_samplescan estimates, fillfactor in unanalyzed density, COALESCE of a leading constant folds. Cases in stock tests ddl, from_items.
 - P1-167: identity on partitioned tables — catalog identity_sequence resolves via topmost ancestor, PARTITION OF/ATTACH copy attidentity, DETACH clears it, ADD/SET/DROP IDENTITY + ADD COLUMN identity recurse with tablecmds msgids; owned sequences follow SET LOGGED/UNLOGGED. identity individual 141→0. Stock test identity_partitioned.
 - P1-172: extstats_build returns early on zero-column tables (was cat.columns()[0] panic); CREATE STATISTICS records a dependency on each expression's result type, so ALTER TYPE refuses (statscmds.rs expr_refs). Cases added to stock test ext_stats_build.
 - P1-158: grouping and DISTINCT over presorted index/subquery/merge-join input, GROUP BY keys reordered to the input order, EC-redundant GROUP BY keys dropped, EXPLAIN Presorted Key without direction. Stock test group_presorted.
