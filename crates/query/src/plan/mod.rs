@@ -3525,8 +3525,23 @@ impl Planner<'_, '_> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
         // a constant FALSE restriction (a row-level security default deny)
         // makes it a dummy rel (relation_excluded_by_constraints)
+        // constraint_exclusion = on: also a qual refuting the others or
+        // the table's constraints
+        let refuted = |p: &Self| -> Result<bool> {
+            let RteKind::Relation { relid, relkind, .. } = p.q.rte(rti).kind else {
+                return Ok(false);
+            };
+            let on =
+                p.g.env
+                    .is_some_and(|e| e.enable.constraint_exclusion == ConstraintExclusion::On);
+            Ok(on
+                && relkind != b'p'
+                && !p.inh.contains_key(&rti)
+                && !qual.is_empty()
+                && partprune::excluded_by_constraints(p.cat, relid, relid, rti, &qual)?)
+        };
         if let RteKind::Relation { relid, .. } = self.q.rte(rti).kind
-            && qual.iter().any(is_const_false)
+            && (qual.iter().any(is_const_false) || refuted(self)?)
         {
             let scan = if self.inh.contains_key(&rti) {
                 self.inherited_scan(rti, Vec::new())?
@@ -3563,7 +3578,14 @@ impl Planner<'_, '_> {
                     .unwrap()
                     .retain(|c| p.leaves.contains(&c.relid));
             }
-            // relation_excluded_by_constraints for each member
+            // relation_excluded_by_constraints for each member: a qual
+            // its NOT NULL columns make FALSE, then its constraints
+            let cat = self.cat;
+            self.inh.get_mut(&rti).unwrap().retain(|c| {
+                !qual
+                    .iter()
+                    .any(|q| inherit::member_qual_const(cat, rti, c, q) == Some(false))
+            });
             if enable.constraint_exclusion != ConstraintExclusion::Off {
                 let mut keep = Vec::new();
                 for c in &self.inh[&rti] {

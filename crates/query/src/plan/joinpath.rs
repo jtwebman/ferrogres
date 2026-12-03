@@ -2445,7 +2445,11 @@ impl<'a> Solver<'_, 'a> {
         };
         // a semi or anti join's variable-free quals are its join's
         if let Some((_, _, sj, _)) = special {
-            restrict.extend(sj.on.iter().filter(|&&c| level0(&self.clauses[c]).is_empty()));
+            restrict.extend(
+                sj.on
+                    .iter()
+                    .filter(|&&c| level0(&self.clauses[c]).is_empty()),
+            );
         }
         // populate_joinrel_with_paths: a join proven empty (by any of its
         // constructions) stays so

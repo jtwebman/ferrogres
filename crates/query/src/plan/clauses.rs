@@ -7,8 +7,12 @@
 //! propagate, so `select 1/0` fails while planning, before the row
 //! description, as in stock.
 //!
-//! ponytail: no `expr_is_nonnullable` (NOT NULL columns), no prosupport
-//! simplification, no simplify_aggref; SQL functions are inlined before
+//! NOT NULL columns of tables no outer join nulls where the expression
+//! is make their NullTests and BooleanTests constant
+//! (`expr_is_nonnullable`, `NOTNULL_SOURCE_HASHTABLE`).
+//!
+//! ponytail: that only in SELECTs, and only for Vars of tables (not of
+//! subqueries pulled up later); no prosupport simplification, no simplify_aggref; SQL functions are inlined before
 //! this by the `inline` module, so their bodies fold here too.
 
 use crate::exec::ExecCx;
@@ -17,6 +21,7 @@ use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::Result;
 use parser::ast::{BoolExprType, BoolTestType, CoercionForm, NullTestType};
+use std::collections::{BTreeSet, HashSet};
 use storage::Oid;
 use types::{Datum, typoid};
 
@@ -30,6 +35,7 @@ pub(crate) fn fold_query(cx: &ExecCx, q: &mut Query) -> Result<()> {
         cx,
         case_val: None,
         bound: None,
+        notnull: HashSet::new(),
     }
     .query(q)
 }
@@ -41,6 +47,7 @@ pub(crate) fn fold_query_bound(cx: &ExecCx, q: &mut Query, bound: &[Option<Datum
         cx,
         case_val: None,
         bound: Some(bound),
+        notnull: HashSet::new(),
     }
     .query(q)
 }
@@ -51,6 +58,9 @@ struct Ece<'a, 'b> {
     case_val: Option<Expr>,
     /// Values of the external Params, for a custom plan.
     bound: Option<&'a [Option<Datum>]>,
+    /// The NOT NULL columns (range table index, attnum) of this query
+    /// level no outer join nulls where the expression being folded is.
+    notnull: HashSet<(usize, i16)>,
 }
 
 fn is_const(e: &Expr) -> bool {
@@ -125,7 +135,7 @@ fn pull(op: BoolExprType, list: Vec<Expr>) -> Vec<Expr> {
 /// `canonicalize_qual` (`find_duplicate_ors`, prepqual.c) of a WHERE-like
 /// qual: constants in its top AND/OR structure go (NULL counts as FALSE
 /// there), and ORs lose the terms common to all their arms.
-fn canonicalize(e: Expr) -> Expr {
+pub(crate) fn canonicalize(e: Expr) -> Expr {
     let Expr::Bool(b) = e else { return e };
     let or = match b.boolop {
         BoolExprType::Or => true,
@@ -318,9 +328,72 @@ impl Ece<'_, '_> {
         for c in &mut q.cte_list {
             self.query(&mut c.query)?;
         }
+        let saved_nn = std::mem::take(&mut self.notnull);
+        if q.command_type == CmdType::Select {
+            let cat = self.cx.io.cat;
+            // preprocess_relation_rtes: the NOT NULL columns of tables
+            // without inheritance children
+            let mut base = HashSet::new();
+            for (i, rte) in q.rtable.iter().enumerate() {
+                if let RteKind::Relation {
+                    relid,
+                    relkind,
+                    inh,
+                    ..
+                } = rte.kind
+                    && (!inh
+                        || relkind == b'p'
+                        || !cat.rel(relid).is_some_and(|r| r.relhassubclass))
+                {
+                    for a in cat.columns(relid) {
+                        if cat.att_not_null_valid(a) && !a.attisdropped {
+                            base.insert((i + 1, a.attnum));
+                        }
+                    }
+                }
+            }
+            // each ON clause first, with the relations nulled below it
+            fn on_quals(
+                ece: &mut Ece,
+                n: &mut JoinNode,
+                base: &HashSet<(usize, i16)>,
+            ) -> Result<()> {
+                let JoinNode::Join(j) = n else { return Ok(()) };
+                on_quals(ece, &mut j.larg, base)?;
+                on_quals(ece, &mut j.rarg, base)?;
+                let mut nulled = BTreeSet::new();
+                super::nullable(&j.larg, &mut nulled);
+                super::nullable(&j.rarg, &mut nulled);
+                ece.notnull = (base.iter())
+                    .filter(|(r, _)| !nulled.contains(r))
+                    .copied()
+                    .collect();
+                if let Some(e) = &mut j.quals {
+                    ece.fold_mut(e)?;
+                }
+                Ok(())
+            }
+            for n in &mut q.jointree.fromlist {
+                on_quals(self, n, &base)?;
+            }
+            let mut nulled = BTreeSet::new();
+            (q.jointree.fromlist.iter()).for_each(|n| super::nullable(n, &mut nulled));
+            self.notnull = (base.iter())
+                .filter(|(r, _)| !nulled.contains(r))
+                .copied()
+                .collect();
+            if let Some(w) = &mut q.jointree.quals {
+                self.fold_mut(w)?;
+            }
+            // grouping sets null the grouped columns above them
+            if !q.grouping_sets.is_empty() {
+                self.notnull.clear();
+            }
+        }
         for e in q.exprs_mut() {
             self.fold_mut(e)?;
         }
+        self.notnull = saved_nn;
         if let Some(oc) = &mut q.on_conflict {
             for (_, e) in &mut oc.set {
                 self.fold_mut(e)?;
@@ -347,6 +420,27 @@ impl Ece<'_, '_> {
         }
         self.case_val = saved;
         Ok(())
+    }
+
+    /// `expr_is_nonnullable` (`NOTNULL_SOURCE_HASHTABLE`).
+    fn nonnullable(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(v) => {
+                v.varlevelsup == 0
+                    && v.varreturningtype == ReturningType::Default
+                    && v.varattno != 0
+                    && self.notnull.contains(&(v.varno, v.varattno))
+            }
+            Expr::Const(k) => k.value.is_some(),
+            Expr::Coalesce(c) => c.args.iter().any(|a| self.nonnullable(a)),
+            Expr::MinMax(m) => m.args.iter().any(|a| self.nonnullable(a)),
+            Expr::Case(c) => {
+                self.nonnullable(&c.defresult) && c.args.iter().all(|w| self.nonnullable(&w.result))
+            }
+            Expr::Array(_) | Expr::NullTest(_) | Expr::BooleanTest(_) => true,
+            Expr::Relabel(r) => self.nonnullable(&r.arg),
+            _ => false,
+        }
     }
 
     fn fold_mut(&mut self, e: &mut Expr) -> Result<()> {
@@ -590,6 +684,11 @@ impl Ece<'_, '_> {
                             args.push(a);
                             break;
                         }
+                        // later arguments are never reached
+                        _ if self.nonnullable(&a) => {
+                            args.push(a);
+                            break;
+                        }
                         _ => args.push(a),
                     }
                 }
@@ -628,11 +727,23 @@ impl Ece<'_, '_> {
                         NullTestType::IsNull => k.value.is_none(),
                         NullTestType::IsNotNull => k.value.is_some(),
                     })),
+                    a if !n.argisrow && self.nonnullable(a) => {
+                        bool_const(Some(n.nulltesttype == NullTestType::IsNotNull))
+                    }
                     _ => Expr::NullTest(n),
                 }
             }
             Expr::BooleanTest(mut b) => {
                 *b.arg = self.fold(*b.arg)?;
+                if self.nonnullable(&b.arg) {
+                    use BoolTestType::*;
+                    return Ok(match b.booltesttype {
+                        IsTrue | IsNotFalse => *b.arg,
+                        IsFalse | IsNotTrue => negate(self.cat(), *b.arg),
+                        IsUnknown => bool_const(Some(false)),
+                        IsNotUnknown => bool_const(Some(true)),
+                    });
+                }
                 match &*b.arg {
                     Expr::Const(k) => {
                         let v = k.value.as_ref().map(|d| d.as_bool());
@@ -770,6 +881,18 @@ impl Ece<'_, '_> {
                 Expr::Const(c) => bool_const(c.value.map(|d| !d.as_bool())),
                 _ => Expr::Op(o),
             });
+        }
+        // all non-constant inputs non-nullable: TRUE against a NULL, else
+        // the inequality
+        if (o.args.iter()).all(|a| is_const(a) || self.nonnullable(a)) {
+            if nulls > 0 {
+                return Ok(bool_const(Some(true)));
+            }
+            let eq = Expr::Op(OpExpr {
+                kind: OpKind::Op,
+                ..o
+            });
+            return self.fold(negate(self.cat(), eq));
         }
         if nulls > 0 {
             let loc = o.location;
