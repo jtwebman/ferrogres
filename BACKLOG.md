@@ -983,6 +983,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: the regress run after P1-127/P1-128 aborted the whole server: `thread '<unknown>' has overflowed its stack / fatal runtime error: stack overflow, aborting` while this parallel group ran: memoize, attribute_version, predicate, partition_aggregate, eager_aggregate, stats, partition_join, partition_prune, indexing (+ numa, planner_est, hash_part, reloptions, explain, tuplesort, partition_info). Running those files serially does NOT reproduce it. Last good regress run: commit 902e0b0 (52/243, `cluster` passing; nothing crashed). Find the statement (run the suite's last groups in parallel repeatedly; or run the server under lldb / with a SIGSEGV-on-guard-page backtrace; `RUST_MIN_STACK` changes session thread stacks if they use std::thread defaults — check `crates/server` spawn), fix the root cause, and make deep recursion fail with stock's `stack depth limit exceeded` (`check_stack_depth`, max_stack_depth GUC) instead of killing the process. Also fix the caught panics in that run's server log: `types/src/lib.rs:273` "by-value Datum used as by-reference", a `swap_remove` index panic, `query/src/plan/inherit.rs:130` unwrap on None (×7), `storage/src/heap.rs:112` "form_tuple: one value per column 3 vs 2" — find their statements in the results (the ERROR line with the panic text) and fix each.
 - done when: the full regress run completes with no abort and no panic lines in the server log; `max_stack_depth` exceeded gives stock's error (stock test); regress count ≥ 52.
 
+### P1-133 small-gap sweep from the 53/243 run
+- status: doing (agent p1-133)
+- deps: —
+- owns: crates/parser, crates/query, crates/catalog (not index AM code)
+- do: in order of files affected (regress results in main checkout `build/regress/55072/`): "syntax error at or near" in 11 files (grammar gaps — find each statement, e.g. `COMMENT ON LARGE OBJECT :var`), "query execution is not implemented yet" in 13 files (remaining utility statements — count them first, take the most frequent), `pg_relation_size` not implemented (8 files; also pg_table_size/pg_indexes_size/pg_total_relation_size/pg_relation_filenode/pg_relation_filepath if missing), "utility statements in SQL functions are not supported yet" (8 files; functions.c runs utility statements in SQL function bodies), then "cannot write to table X: indexes are not supported yet" (6) if it's not P2-4c-sized.
+- done when: each fixed group gone from the affected files run individually through psql; stock test covering each 0 diffs; regress count ≥ 53.
+
 ### P1-132 P1-131 leftovers: exponential nested-subquery planning, per-sort catalog-wide comparison setup, whole-row refs in views
 - status: todo
 - deps: P1-131
