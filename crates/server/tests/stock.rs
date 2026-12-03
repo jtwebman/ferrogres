@@ -4733,6 +4733,8 @@ fn catalog_rewrite() {
 enum Lk {
     Run(&'static str),
     Blocks(&'static str),
+    /// Check the session's `Blocks` statement is still waiting.
+    Pending,
     Await,
 }
 
@@ -4766,7 +4768,7 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
     let reply = |i: usize| {
         rx[i]
             .recv_timeout(Duration::from_secs(20))
-            .expect("no reply")
+            .unwrap_or_else(|_| panic!("no reply from session {i}"))
     };
     for &(i, step) in steps {
         match step {
@@ -4780,6 +4782,12 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
                 std::thread::sleep(Duration::from_millis(300));
                 let early = rx[i].try_recv().ok();
                 out.push(format!("{i}: {sql} (blocks: {})", early.is_none()));
+                out.extend(early.unwrap_or_default());
+            }
+            Lk::Pending => {
+                std::thread::sleep(Duration::from_millis(300));
+                let early = rx[i].try_recv().ok();
+                out.push(format!("{i}: (pending: {})", early.is_none()));
                 out.extend(early.unwrap_or_default());
             }
             Lk::Await => {
@@ -4946,6 +4954,120 @@ fn row_locks() {
     }
     assert!(
         a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
+/// P2-5: row locks several transactions share (multixacts): two and three
+/// FOR SHARE / FOR KEY SHARE lockers on one row, an UPDATE waiting until
+/// every conflicting locker ends, FOR KEY SHARE and a non-key UPDATE at
+/// once (a multixact with an updater), a lock upgraded in a
+/// subtransaction, concurrent foreign key inserts referencing one parent
+/// row while a DELETE of it waits. Same replies as stock.
+#[test]
+fn multixact_locks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table ml (id int primary key, v text)")),
+        (0, Run("insert into ml values (1, 'a'), (2, 'b'), (3, 'c')")),
+        // three lockers; the update waits for the two share lockers only
+        (0, Run("begin")),
+        (0, Run("select * from ml where id = 1 for share")),
+        (1, Run("begin")),
+        (1, Run("select * from ml where id = 1 for share")),
+        (2, Run("begin")),
+        (2, Run("select * from ml where id = 1 for key share")),
+        (1, Run("select * from ml where id = 1 for key share nowait")),
+        (
+            2,
+            Run("select * from ml order by id for update skip locked"),
+        ),
+        (
+            3,
+            Run("select * from ml where id = 1 for no key update nowait"),
+        ),
+        (3, Blocks("update ml set v = 'a1' where id = 1 returning *")),
+        (0, Run("commit")),
+        (3, Pending),
+        (1, Run("commit")),
+        (3, Await),
+        // a key update conflicts with the key share lock carried over
+        (0, Blocks("update ml set id = 10 where id = 1")),
+        (2, Run("commit")),
+        (0, Await),
+        (0, Run("select * from ml order by id")),
+        // key share and a non-key update at once; FOR UPDATE waits for both
+        (0, Run("begin")),
+        (0, Run("select * from ml where id = 2 for key share")),
+        (1, Run("begin")),
+        (1, Run("update ml set v = 'b1' where id = 2")),
+        (0, Run("select * from ml where id = 2 for key share")),
+        (2, Blocks("select * from ml where id = 2 for update")),
+        (1, Run("rollback")),
+        (2, Pending),
+        (0, Run("commit")),
+        (2, Await),
+        // a third member joins a multixact with an updater
+        (1, Run("begin")),
+        (1, Run("select * from ml where id = 2 for key share")),
+        (0, Run("begin")),
+        (0, Run("update ml set v = 'b2' where id = 2")),
+        (2, Run("select * from ml where id = 2 for key share")),
+        (3, Blocks("delete from ml where id = 2")),
+        (1, Run("commit")),
+        (3, Pending),
+        (0, Run("rollback")),
+        (3, Await),
+        (0, Run("select * from ml order by id")),
+        // our own lock upgraded in a subtransaction, then other lockers
+        (0, Run("begin")),
+        (0, Run("select * from ml where id = 3 for share")),
+        (0, Run("savepoint s")),
+        (0, Run("select * from ml where id = 3 for update")),
+        (1, Run("select * from ml where id = 3 for key share nowait")),
+        (1, Run("select * from ml where id = 3 for share nowait")),
+        (0, Run("release s")),
+        (1, Blocks("delete from ml where id = 3")),
+        (0, Run("commit")),
+        (1, Await),
+        // foreign keys: the inserts all lock the parent row
+        (0, Run("create table mp (id int primary key, n text)")),
+        (0, Run("create table mc (r int references mp)")),
+        (0, Run("insert into mp values (1, 'one'), (2, 'two')")),
+        (0, Run("begin")),
+        (0, Run("insert into mc values (1)")),
+        (1, Run("begin")),
+        (1, Run("insert into mc values (1)")),
+        (2, Run("begin")),
+        (2, Run("insert into mc values (1)")),
+        (3, Run("update mp set n = 'uno' where id = 1")),
+        (3, Blocks("delete from mp where id = 1")),
+        (0, Run("commit")),
+        (3, Pending),
+        (1, Run("rollback")),
+        (2, Run("commit")),
+        (3, Await),
+        (0, Run("begin")),
+        (0, Run("insert into mc values (2)")),
+        (1, Blocks("update mp set id = 3 where id = 2")),
+        (0, Run("rollback")),
+        (1, Await),
+        (0, Run("select * from mp order by id")),
+        (0, Run("select r, count(*) from mc group by r order by r")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 4, steps), lock_steps(&ours, 4, steps));
+    if std::env::var("LK_DUMP").is_ok() {
+        eprintln!("{}", b.join("\n"));
+    }
+    assert!(
+        a.iter().any(|l| l.contains("pending: true")),
         "{}",
         a.join("\n")
     );

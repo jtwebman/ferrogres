@@ -325,6 +325,11 @@ fn analyze(cx: &ExecCx, text: &str, types: &[Oid]) -> Result<(crate::nodes::Quer
     };
     let mut q = crate::analyze::analyze(&acx, &raw.stmt)?;
     crate::analyze::collate::assign_query_collations(cat, &mut q);
+    // FOR KEY SHARE OF x (aclchk::mark's part for a SELECT)
+    if let Stmt::Select(s) = &raw.stmt {
+        q.locked = crate::rowsecurity::locked_rels(&q, &s.locking_clause);
+        q.row_marks = crate::rowsecurity::row_marks(&q, &s.locking_clause);
+    }
     Ok((q, raw.stmt))
 }
 
