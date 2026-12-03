@@ -25,8 +25,8 @@
 //!
 //! `Cluster::scan` is "committed as of now" (`heap::visible`);
 //! `Transaction::scan` is MVCC (`heap::satisfies_mvcc`). Neither has
-//! multixacts (a non-lock-only multi xmax is an error), subtransactions
-//! (`SUB_COMMITTED` counts as not committed), or pre-9.0 `HEAP_MOVED`.
+//! subtransactions (`SUB_COMMITTED` counts as not committed) or pre-9.0
+//! `HEAP_MOVED`.
 //! Missing trailing attributes deform as NULL (`atthasmissing` defaults are
 //! the catalog's job). `HeapTuple::deform` returns plain values: compressed
 //! (pglz/lz4) ones are decompressed and external ones read from the TOAST

@@ -372,11 +372,7 @@ impl Cluster {
         // xl_multixact_create {mid, moff (8-aligned), nmembers,
         // members[] {xid, status}}
         let mut r = Record::new(xlog::RM_MULTIXACT_ID, CREATE_ID, xid);
-        (r.main)
-            .u32(multi)
-            .u32(0)
-            .u64(offset)
-            .u32(raw.len() as u32);
+        (r.main).u32(multi).u32(0).u64(offset).u32(raw.len() as u32);
         for &(x, s) in &raw {
             r.main.u32(x).u32(s);
         }

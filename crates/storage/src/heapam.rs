@@ -15,7 +15,6 @@
 //! Lock order: the page pool, then the transaction state, then `pg_xact`.
 
 use crate::bufmgr::{Pool, PoolGuard};
-use crate::multixact::{MultiXactId, Status};
 use crate::heap::{
     self, HEAP_COMBOCID, HEAP_HASEXTERNAL, HEAP_HOT_UPDATED, HEAP_KEYS_UPDATED, HEAP_MOVED,
     HEAP_UPDATED,
@@ -26,6 +25,7 @@ use crate::heap::{
     HEAP_XMIN_COMMITTED, HeapTuple, Tid, TmFailure,
 };
 use crate::lmgr::{Oper, Wait, WaitPolicy};
+use crate::multixact::{MultiXactId, Status};
 use crate::page::{self, LP_NORMAL, MAX_HEAP_TUPLE_SIZE, PD_ALL_VISIBLE};
 use crate::xact::{CommandId, Transaction};
 use crate::xlog::{self, Put, Record};
@@ -408,9 +408,7 @@ fn compute_new_xmax(
                 match infomask & HEAP_LOCK_MASK {
                     HEAP_XMAX_KEYSHR_LOCK => Status::ForKeyShare,
                     HEAP_XMAX_SHR_LOCK => Status::ForShare,
-                    HEAP_XMAX_EXCL_LOCK if infomask2 & HEAP_KEYS_UPDATED != 0 => {
-                        Status::ForUpdate
-                    }
+                    HEAP_XMAX_EXCL_LOCK if infomask2 & HEAP_KEYS_UPDATED != 0 => Status::ForUpdate,
                     HEAP_XMAX_EXCL_LOCK => Status::ForNoKeyUpdate,
                     _ => {
                         // "LOCK_ONLY found for Xid in progress"
@@ -516,7 +514,11 @@ fn gone(c: &Cluster, t: &HeapTuple) -> Result<TmFailure> {
 }
 
 /// The tuple at `tid`, with the pool locked.
-fn locked_tuple<'c>(c: &'c Cluster, rel: RelFileLocator, tid: Tid) -> Result<(PoolGuard<'c>, HeapTuple)> {
+fn locked_tuple<'c>(
+    c: &'c Cluster,
+    rel: RelFileLocator,
+    tid: Tid,
+) -> Result<(PoolGuard<'c>, HeapTuple)> {
     let mut pool = c.buffers.lock();
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     let t = tuple_on(&p[..], tid)?;
@@ -712,7 +714,9 @@ pub fn lock_tuple(
                 } else if x.is_current(xwait) {
                     let held = match mode {
                         LockMode::KeyShare => true,
-                        LockMode::Share => lock == HEAP_XMAX_SHR_LOCK || lock == HEAP_XMAX_EXCL_LOCK,
+                        LockMode::Share => {
+                            lock == HEAP_XMAX_SHR_LOCK || lock == HEAP_XMAX_EXCL_LOCK
+                        }
                         LockMode::NoKeyExclusive => lock == HEAP_XMAX_EXCL_LOCK,
                         LockMode::Exclusive => {
                             lock == HEAP_XMAX_EXCL_LOCK && m2 & HEAP_KEYS_UPDATED != 0
@@ -839,11 +843,11 @@ pub fn update_wait(
         LockMode::NoKeyExclusive
     };
     let (new_tid, old_ptrs) = {
-        let (mut pool, mut old, carry) =
-            match lock_for_change(x, w, rel, tid, Oper::Update, mode)? {
-                Ok(v) => v,
-                Err(f) => return Ok(Err(f)),
-            };
+        let (mut pool, mut old, carry) = match lock_for_change(x, w, rel, tid, Oper::Update, mode)?
+        {
+            Ok(v) => v,
+            Err(f) => return Ok(Err(f)),
+        };
         // The new version keeps the old one's surviving (key-share)
         // lockers. ponytail: a finished locker whose xmax stock would
         // have hinted invalid while checking isn't carried on.
@@ -873,7 +877,16 @@ pub fn update_wait(
         page::set_prunable(&mut p[..], xid);
         let (old_cleared, old_vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
         let cleared = (old_cleared, old_vm);
-        log_update(&mut pool, c, rel, &old, new_at, cleared, (&newtup, new_xmax), xid)?;
+        log_update(
+            &mut pool,
+            c,
+            rel,
+            &old,
+            new_at,
+            cleared,
+            (&newtup, new_xmax),
+            xid,
+        )?;
         // The new version holds fresh copies of every big value, so the
         // old version's out-of-line values are dead with it
         // (toast_tuple_cleanup's toast_delete_datum).
