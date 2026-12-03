@@ -210,6 +210,57 @@ impl GucCell for RefCell<&mut guc::Guc> {
     }
 }
 
+impl Session {
+    fn enum_state(&self) -> std::cell::RefMut<'_, (u64, Vec<Oid>, Vec<Oid>)> {
+        let mut st = self.enum_new.borrow_mut();
+        if st.0 != self.xact_gen.get() {
+            *st = (self.xact_gen.get(), Vec::new(), Vec::new());
+        }
+        st
+    }
+
+    /// CREATE TYPE ... AS ENUM: its values are safe to use right away.
+    pub(crate) fn enum_type_created(&self, typ: Oid) {
+        self.enum_state().1.push(typ);
+    }
+
+    /// ALTER TYPE ... ADD VALUE: the new value can't be used until commit,
+    /// unless the type is itself new (`EnumValuesCreate`, `AddEnumLabel`).
+    pub(crate) fn enum_value_added(&self, typ: Oid, value: Oid) {
+        let mut st = self.enum_state();
+        if !st.1.contains(&typ) {
+            st.2.push(value);
+        }
+    }
+
+    /// `check_safe_enum_use`.
+    pub(crate) fn check_safe_enum_use(
+        &self,
+        cat: &CatalogSnapshot,
+        sp: &catalog::SearchPath,
+        value: Oid,
+    ) -> errors::Result<()> {
+        if !self.enum_state().2.contains(&value) {
+            return Ok(());
+        }
+        let e = cat.enum_by_oid(value);
+        Err(errors::error!(
+            errors::sqlstate::UNSAFE_NEW_ENUM_VALUE_USAGE,
+            "unsafe use of new value \"%s\" of enum type %s",
+            e.map_or("", |e| e.enumlabel.as_str()),
+            e.map_or(String::new(), |e| analyze::format_type_be(
+                cat,
+                sp,
+                e.enumtypid
+            ))
+        )
+        .hint(
+            "New enum values must be committed before they can be used.",
+            vec![],
+        ))
+    }
+}
+
 /// What this crate keeps per session between statements; the session
 /// owns one and lends it to every [`QueryCtx`].
 #[derive(Default)]
@@ -287,6 +338,10 @@ pub struct Session {
     pub xact_gen: Cell<u64>,
     /// The session's advisory locks (`pg_advisory_lock`), made on first use.
     pub(crate) advisory: std::cell::OnceCell<storage::lmgr::SessionLocks>,
+    /// Enum types created, and enum values added to older types, in the
+    /// current transaction (`xact_gen` of the transaction they belong to;
+    /// pg_enum.c `uncommitted_enum_types` / `uncommitted_enum_values`).
+    pub(crate) enum_new: RefCell<(u64, Vec<Oid>, Vec<Oid>)>,
     /// The running CALL/DO may end transactions (`!atomic`): set by the
     /// server for a top-level CALL or DO outside a transaction block, and
     /// by procedural code for the CALL/DO it runs when it is not atomic.
@@ -562,7 +617,7 @@ pub fn prepare_for_bind_params(
         ),
         variable: true,
     };
-    let p = prepare_full(sql, stmt, ctx, true, Some(&pp), None)?;
+    let p = prepare_full(sql, stmt, ctx, true, Some(&pp), None, None)?;
     Ok((p, pp.types.into_inner()))
 }
 
@@ -579,7 +634,7 @@ pub fn prepare_for_bind(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Pre
 }
 
 fn prepare_with(sql: &str, stmt: &RawStmt, ctx: &QueryCtx, defer: bool) -> Result<Prepared> {
-    prepare_full(sql, stmt, ctx, defer, None, None)
+    prepare_full(sql, stmt, ctx, defer, None, None, None)
 }
 
 /// [`prepare_with`] for a statement with `$n` parameters (`pp`) and, for a
@@ -591,13 +646,14 @@ pub(crate) fn prepare_full(
     defer: bool,
     pp: Option<&analyze::ParseParams>,
     bound: Option<&[Option<types::Datum>]>,
+    hooks: Option<&dyn analyze::ParamHooks>,
 ) -> Result<Prepared> {
     let cx = analyze::Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
         dt: ctx.dt,
         sql,
-        params: pp.map(|p| p as &dyn analyze::ParamHooks),
+        params: pp.map(|p| p as &dyn analyze::ParamHooks).or(hooks),
         warnings: Default::default(),
         opened: Default::default(),
     };

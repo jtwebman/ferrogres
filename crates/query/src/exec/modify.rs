@@ -650,6 +650,9 @@ pub(crate) fn stored_generated(
                 crate::nodes::read::string_to_node(&d.adbin)?,
                 a.attcollation,
             );
+            if let Some(env) = cx.io.env {
+                crate::aclchk::check_expr_funcs(cat, env.role, env.superuser, &e)?;
+            }
             out.push((i, compile(cat, &e, &layout)?));
         }
     }
@@ -1012,6 +1015,9 @@ fn on_conflict_update(
 /// Run a `Plan::ModifyTable`: the number of rows written and the
 /// RETURNING rows.
 pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
+    // matches execMain.c standard_ExecutorStart: a data-modifying command
+    // claims its command id even when it writes no rows
+    cx.xact.command_id(true);
     let mut after = AfterQueue::default();
     let saved = cx.cte_after.replace(Some(after.clone()));
     let out = run_into(cx, plan, &mut after).and_then(|out| {

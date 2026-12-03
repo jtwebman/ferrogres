@@ -237,6 +237,7 @@ pub(crate) fn merge_attributes(
                         generated: a.attgenerated,
                         inhcount: 1,
                         is_local: false,
+                        compression: 0,
                     });
                     defaults.push(None);
                     inh.len() - 1

@@ -1508,10 +1508,12 @@ pub(crate) fn partition_qual(cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Ex
 }
 
 /// `satisfies_hash_partition(parent, modulus, remainder, values...)`.
+// matches src/backend/partitioning/partbounds.c satisfies_hash_partition
 pub(crate) fn satisfies_hash(
-    cat: &CatalogSnapshot,
+    fx: &crate::exec::funcs::FnCx,
     args: &[Option<Datum>],
 ) -> Result<Option<Datum>> {
+    let cat = fx.io.cat;
     let (Some(p), Some(m), Some(r)) = (&args[0], &args[1], &args[2]) else {
         return Ok(Some(Datum::from_bool(false)));
     };
@@ -1552,16 +1554,65 @@ pub(crate) fn satisfies_hash(
         ));
     }
     let key = part_key(cat, relid)?;
-    let vals = &args[3..];
-    if vals.len() != key.cols.len() {
-        return Err(error!(
+    let mismatch = |j: usize, want: Oid, got: Oid, quote: bool| {
+        let (w, g) = (
+            crate::analyze::format_type_be(cat, fx.io.sp, want),
+            crate::analyze::format_type_be(cat, fx.io.sp, got),
+        );
+        if quote {
+            error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "column %d of the partition key has type \"%s\", but supplied value is of type \"%s\"",
+                j as i32 + 1,
+                w,
+                g
+            )
+        } else {
+            error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "column %d of the partition key has type %s, but supplied value is of type %s",
+                j as i32 + 1,
+                w,
+                g
+            )
+        }
+    };
+    let count = |n: usize| {
+        error!(
             sqlstate::INVALID_PARAMETER_VALUE,
             "number of partitioning columns (%d) does not match number of partition keys provided (%d)",
             key.cols.len() as i32,
-            vals.len() as i32
-        ));
-    }
-    let h = hash_value(&key, vals)?;
+            n as i32
+        )
+    };
+    let (key, vals) = if fx.variadic {
+        let Some(arr) = &args[3] else {
+            return Ok(Some(Datum::from_bool(false)));
+        };
+        let et = types::array::elemtype(arr.as_bytes());
+        if let Some(j) = key.cols.iter().position(|c| c.typid != et) {
+            return Err(mismatch(j, key.cols[j].typid, et, true));
+        }
+        let e = crate::exec::typeio::elem_info(cat, et)?;
+        let items = types::array::Array::decode(arr.as_bytes(), &e)?.items;
+        if items.len() != key.cols.len() {
+            return Err(count(items.len()));
+        }
+        (key, items)
+    } else {
+        let vals = args[3..].to_vec();
+        if vals.len() != key.cols.len() {
+            return Err(count(vals.len()));
+        }
+        for (j, c) in key.cols.iter().enumerate() {
+            let t = fx.argtypes[j + 3];
+            if t != c.typid && !cat.is_binary_coercible(t, c.typid) {
+                return Err(mismatch(j, c.typid, t, false));
+            }
+        }
+        (key, vals)
+    };
+    let h = hash_value(&key, &vals)?;
     Ok(Some(Datum::from_bool(h % m as u64 == r as u64)))
 }
 

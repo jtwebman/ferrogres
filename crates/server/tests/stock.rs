@@ -6832,6 +6832,41 @@ fn near_pass_106() {
     assert_eq!(want, got);
 }
 
+/// `sql/near_pass_109b.sql` (P1-152: INSERT's command id, DECLARE CURSOR in SQL
+/// functions, satisfies_hash_partition, column COMPRESSION, generated column
+/// function privileges and NEW.col in rules, unsafe new enum values, CREATE
+/// SCHEMA foreign keys, GIN pending list function, REINDEX SCHEMA, ...)
+/// through `difftest`: zero differences on both protocols.
+#[test]
+fn near_pass_109b() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/near_pass_109b.sql"));
+    let (stock, ours) = both(&bin);
+    for extended in [false, true] {
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let mut out = Vec::new();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "near_pass_109b.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+        assert!(sum.statements >= 80, "{sum:?}");
+    }
+}
+
 /// `sql/analyze_stats.sql` (P2-9: ANALYZE's pg_statistic rows through
 /// pg_stats, column lists, SET STATISTICS, n_distinct, and the planner's
 /// estimates from the statistics).

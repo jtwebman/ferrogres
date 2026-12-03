@@ -832,8 +832,14 @@ impl SqlFnCall {
                 let spi = spi.map_err(ctx)?;
                 // CommandCounterIncrement happens in SPI's next_snapshot
                 let cat = spi.catalog().map_err(ctx)?;
-                let r = spi.execute_one(&cat, sql, special, &vals, 0).map_err(ctx)?;
-                let _ = r;
+                if let crate::spi::SpiStmt::Utility(raw) = special
+                    && let parser::ast::Stmt::DeclareCursor(d) = &raw.stmt
+                {
+                    spi.declare_cursor(sql, d, &body.params, &vals)
+                        .map_err(ctx)?;
+                } else {
+                    spi.execute_one(&cat, sql, special, &vals, 0).map_err(ctx)?;
+                }
                 newcat = spi.catalog().ok();
                 fresh = false;
                 continue;

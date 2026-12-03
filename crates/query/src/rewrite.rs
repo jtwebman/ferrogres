@@ -373,7 +373,7 @@ fn fire_rules(
         };
         if src == Source::QualInstead && !*instead {
             let qp = qual_product.get_or_insert_with(|| q.clone());
-            add_inverted_qual(qp, rule.qual.as_ref().unwrap(), rti);
+            add_inverted_qual(cat, qp, rule.qual.as_ref().unwrap(), rti);
         }
         for a in rule.actions.iter().flatten() {
             let a = rewrite_rule_action(cat, sp, q, a, rule.qual.as_ref(), rti, returning)?;
@@ -447,6 +447,58 @@ fn replace_vars_from_tlist(
     }
 }
 
+/// `get_generated_columns` for a rule: an entry per generated column of
+/// `q`'s target `rti`, its expression over the NEW row (`new_varno`)
+/// rewritten with `q`'s target list, so `NEW.gen_col` sees the value the
+/// column will get (rewriteHandler.c rewriteRuleAction).
+fn generated_entries(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    rti: usize,
+    new_varno: usize,
+    nomatch: Option<usize>,
+) -> Vec<TargetEntry> {
+    let Some(RteKind::Relation { relid, .. }) = q.rtable.get(rti.wrapping_sub(1)).map(|r| &r.kind)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for a in cat.attributes(*relid) {
+        if a.attgenerated == 0 || a.attisdropped || a.attnum <= 0 {
+            continue;
+        }
+        let Some(d) = cat.attrdef(*relid, a.attnum) else {
+            continue;
+        };
+        let Ok(mut e) = crate::nodes::read::string_to_node(&d.adbin) else {
+            continue;
+        };
+        map_vars(&mut e, 0, &mut |v, d| {
+            (v.varno == 1 && v.varlevelsup == d).then(|| {
+                Expr::Var(Var {
+                    varno: new_varno,
+                    ..v.clone()
+                })
+            })
+        });
+        map_vars(
+            &mut e,
+            0,
+            &mut replace_vars_from_tlist(new_varno, &q.target_list, nomatch),
+        );
+        out.push(TargetEntry {
+            expr: e,
+            resno: a.attnum,
+            resname: None,
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: false,
+        });
+    }
+    out
+}
+
 /// What a RETURNING OLD/NEW Var `v` (`d` levels up) becomes when replaced
 /// by `e` (`ReplaceVarFromTargetList`): `e`'s references to `result_rel`
 /// read the same OLD/NEW row, and anything but a plain column of it is NULL
@@ -475,7 +527,7 @@ fn with_returning(mut e: Expr, v: &Var, result_rel: usize, d: u32) -> Expr {
 
 /// `CopyAndAddInvertedQual`: `qual IS NOT TRUE` over `q`'s own target
 /// list (NEW) and target (OLD), ANDed into its WHERE.
-fn add_inverted_qual(q: &mut Query, qual: &Expr, rti: usize) {
+fn add_inverted_qual(cat: &CatalogSnapshot, q: &mut Query, qual: &Expr, rti: usize) {
     let mut qual = qual.clone();
     map_vars(&mut qual, 0, &mut |v, d| {
         (v.varno == OLD_VARNO && v.varlevelsup == d).then(|| {
@@ -487,7 +539,8 @@ fn add_inverted_qual(q: &mut Query, qual: &Expr, rti: usize) {
     });
     if matches!(q.command_type, CmdType::Insert | CmdType::Update) {
         let nomatch = (q.command_type == CmdType::Update).then_some(rti);
-        let tl = q.target_list.clone();
+        let mut tl = generated_entries(cat, q, rti, NEW_VARNO, nomatch);
+        tl.extend(q.target_list.iter().cloned());
         map_vars(
             &mut qual,
             0,
@@ -681,7 +734,9 @@ fn rewrite_rule_action(
         }
         if matches!(event, CmdType::Insert | CmdType::Update) {
             let nomatch = (event == CmdType::Update).then_some(rti);
-            let mut f = replace_vars_from_tlist(new_varno, &q.target_list, nomatch);
+            let mut tl = generated_entries(cat, q, rti, new_varno, nomatch);
+            tl.extend(q.target_list.iter().cloned());
+            let mut f = replace_vars_from_tlist(new_varno, &tl, nomatch);
             map_query_vars(sub, 0, &mut f);
         }
     }

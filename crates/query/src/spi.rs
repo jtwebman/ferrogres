@@ -144,6 +144,18 @@ impl SpiPlan {
         }
     }
 
+    /// Whether the last statement returns rows (`SPI_is_cursor_plan`'s
+    /// result descriptor): [`Self::columns`], or EXPLAIN / SHOW / FETCH.
+    pub fn returns_tuples(&self) -> bool {
+        match self.stmts.last() {
+            Some(SpiStmt::Utility(raw)) => matches!(
+                raw.stmt,
+                Stmt::Explain(_) | Stmt::VariableShow(_) | Stmt::Fetch(_)
+            ),
+            _ => self.columns().is_some(),
+        }
+    }
+
     /// `exec_simple_check_plan`: a single-row, single-column SELECT of
     /// one expression with no table, subquery, aggregate or set-returning
     /// function (PL/pgSQL evaluates these outside SPI).
@@ -764,6 +776,21 @@ impl<'a> Spi<'a> {
             dt: self.dt,
         };
         f(&ctx)
+    }
+
+    /// DECLARE CURSOR in a SQL function: `$n` come from `hooks` and `params`.
+    pub(crate) fn declare_cursor(
+        &self,
+        sql: &str,
+        d: &parser::ast::DeclareCursorStmt,
+        hooks: &dyn ParamHooks,
+        params: &[Option<Datum>],
+    ) -> Result<()> {
+        let r = self.with_ctx(|ctx| {
+            crate::portalcmds::declare_with(sql, d, ctx, Some(hooks), params.to_vec())
+        })?;
+        self.session().notices.borrow_mut().extend(r.notices);
+        Ok(())
     }
 
     fn utility(&self, cat: &CatalogSnapshot, sql: &str, raw: &RawStmt) -> Result<SpiResult> {

@@ -42,6 +42,33 @@ fn toastable(cat: &CatalogSnapshot, typ: Oid) -> bool {
         .is_some_and(|t| t.typlen == -1 && t.typstorage != b'p')
 }
 
+/// `GetAttributeCompression`: `attcompression` for `COMPRESSION method`.
+pub(crate) fn attribute_compression(
+    cat: &CatalogSnapshot,
+    sp: &catalog::SearchPath,
+    typ: Oid,
+    method: &str,
+) -> Result<u8> {
+    if method == "default" {
+        return Ok(0);
+    }
+    if !toastable(cat, typ) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "column data type %s does not support compression",
+            crate::analyze::format_type_be(cat, sp, typ)
+        ));
+    }
+    match method {
+        "pglz" => Ok(b'p'),
+        "lz4" => Ok(b'l'),
+        _ => Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "invalid compression method \"%s\"", method
+        )),
+    }
+}
+
 /// ALTER COLUMN SET STATISTICS / SET STORAGE / SET COMPRESSION on
 /// `relid` and (without ONLY) its inheritors.
 pub(super) fn column_options(
@@ -166,28 +193,7 @@ pub(super) fn column_options(
                 compression = None;
             }
             ColOpt::Compression(_, m) => {
-                // GetAttributeCompression
-                let c = if *m == "default" {
-                    0
-                } else {
-                    if !toastable(&tab.cur, att.atttypid) {
-                        return Err(error!(
-                            sqlstate::FEATURE_NOT_SUPPORTED,
-                            "column data type %s does not support compression",
-                            crate::analyze::format_type_be(&tab.cur, cx.sp, att.atttypid)
-                        ));
-                    }
-                    match *m {
-                        "pglz" => b'p',
-                        "lz4" => b'l',
-                        _ => {
-                            return Err(error!(
-                                sqlstate::INVALID_PARAMETER_VALUE,
-                                "invalid compression method \"%s\"", *m
-                            ));
-                        }
-                    }
-                };
+                let c = attribute_compression(&tab.cur, cx.sp, att.atttypid, m)?;
                 compression = Some(c);
                 storage = None;
             }

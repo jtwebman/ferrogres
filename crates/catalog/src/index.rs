@@ -197,6 +197,7 @@ impl CatalogSnapshot {
                     },
                     islocal: true,
                     inhcount: 0,
+                    compression: 0,
                 },
             ))?);
         }

@@ -2562,7 +2562,32 @@ fn reindex(
     }
     let rv = match (&stmt.kind, &stmt.relation) {
         (ReindexObjectType::Index | ReindexObjectType::Table, Some(rv)) => rv,
-        _ => return Err(not_supported("REINDEX SCHEMA, SYSTEM and DATABASE")),
+        (ReindexObjectType::Schema, _) => {
+            // ReindexMultipleTables
+            let name = stmt.name.as_deref().unwrap_or_default();
+            let Some(nsp) = cat.namespace_by_name(name) else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_SCHEMA,
+                    "schema \"%s\" does not exist", name
+                ));
+            };
+            if !crate::aclchk::owns(ctx, nsp.nspowner) {
+                return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, name));
+            }
+            let mut idxs = Vec::new();
+            for t in schema_tables(cat, nsp.oid) {
+                let r = cat.rel(t).unwrap();
+                if !crate::aclchk::owns(ctx, r.relowner) {
+                    continue;
+                }
+                idxs.extend(cat.indexes_of(t).map(|i| i.indexrelid));
+                if r.reltoastrelid != 0 {
+                    idxs.extend(cat.indexes_of(r.reltoastrelid).map(|i| i.indexrelid));
+                }
+            }
+            return reindex_all(ctx, cat, idxs);
+        }
+        _ => return Err(not_supported("REINDEX SYSTEM and DATABASE")),
     };
     let relid = cat
         .range_var_get_relid(
@@ -2575,6 +2600,37 @@ fn reindex(
         .unwrap();
     let rel = cat.rel(relid).unwrap().clone();
     let indexes: Vec<Oid> = match stmt.kind {
+        // ReindexPartitions: the indexes of the leaf partitions
+        ReindexObjectType::Index if rel.relkind == b'I' => {
+            if !crate::aclchk::owns(ctx, rel.relowner) {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied for index %s", &rel.relname
+                ));
+            }
+            (cat.find_all_inheritors(relid).into_iter())
+                .filter(|&i| cat.rel(i).is_some_and(|r| r.relkind == b'i'))
+                .collect()
+        }
+        ReindexObjectType::Table if rel.relkind == b'p' => {
+            if !crate::aclchk::owns(ctx, rel.relowner) {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied for table %s", &rel.relname
+                ));
+            }
+            let mut v = Vec::new();
+            for t in cat.find_all_inheritors(relid) {
+                let Some(r) = cat.rel(t) else { continue };
+                if matches!(r.relkind, b'r' | b'm') {
+                    v.extend(cat.indexes_of(t).map(|i| i.indexrelid));
+                    if r.reltoastrelid != 0 {
+                        v.extend(cat.indexes_of(r.reltoastrelid).map(|i| i.indexrelid));
+                    }
+                }
+            }
+            v
+        }
         ReindexObjectType::Index => {
             if rel.relkind != b'i' {
                 return Err(error!(
@@ -2630,6 +2686,26 @@ fn reindex(
             v
         }
     };
+    reindex_all(ctx, cat, indexes)
+}
+
+/// The ordinary tables and materialized views of schema `nsp`, other
+/// sessions' temporary ones left out (`ReindexMultipleTables`).
+pub(crate) fn schema_tables(cat: &CatalogSnapshot, nsp: Oid) -> Vec<Oid> {
+    let mut v: Vec<Oid> = (cat.rows.class.iter())
+        .filter(|c| c.relnamespace == nsp && matches!(c.relkind, b'r' | b'm'))
+        .map(|c| c.oid)
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// Rebuild each of `indexes` in turn.
+fn reindex_all(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    indexes: Vec<Oid>,
+) -> Result<Option<CatalogSnapshot>> {
     let x = ctx.xact;
     let mut snap: Option<CatalogSnapshot> = None;
     for index in indexes {

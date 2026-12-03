@@ -82,6 +82,8 @@ pub struct ColumnDef {
     pub inhcount: i16,
     /// `attislocal`: also defined by the table itself.
     pub is_local: bool,
+    /// `attcompression`: `p` (pglz), `l` (lz4) or 0 for the default.
+    pub compression: u8,
 }
 
 /// CREATE TABLE (heap).
@@ -362,6 +364,7 @@ pub(crate) fn system_columns(w: &Writer, rows: &mut crate::Rows, rel: Oid) -> Re
                 options: None,
                 islocal: true,
                 inhcount: 0,
+                compression: 0,
             },
         ))?);
     }
@@ -386,6 +389,7 @@ pub(crate) struct AttRow<'a> {
     pub(crate) options: Option<Datum>,
     pub(crate) islocal: bool,
     pub(crate) inhcount: i16,
+    pub(crate) compression: u8,
 }
 
 pub(crate) fn attribute_vals(relid: Oid, a: &AttRow) -> Vals {
@@ -400,7 +404,7 @@ pub(crate) fn attribute_vals(relid: Oid, a: &AttRow) -> Vals {
         ("attbyval", boolean(a.byval)),
         ("attalign", ch(a.align)),
         ("attstorage", ch(a.storage)),
-        ("attcompression", ch(0)),
+        ("attcompression", ch(a.compression)),
         ("attnotnull", boolean(a.notnull)),
         ("atthasdef", boolean(a.hasdef)),
         ("atthasmissing", boolean(false)),
@@ -730,6 +734,7 @@ impl CatalogSnapshot {
                         options: None,
                         islocal: true,
                         inhcount: 0,
+                        compression: 0,
                     },
                 ))?);
             }
@@ -1106,6 +1111,7 @@ impl CatalogSnapshot {
                     generated: col.generated,
                     islocal: col.is_local,
                     inhcount: col.inhcount,
+                    compression: col.compression,
                     collation,
                     options: Some(attver.clone()),
                 },

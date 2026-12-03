@@ -940,6 +940,12 @@ pub(crate) fn column_def(
             })?;
         }
     }
+    let compression = match &col.compression {
+        Some(m) => {
+            crate::tablecmds::altertable::attribute_compression(ps.cx.cat, ps.cx.sp, typid, m)?
+        }
+        None => 0,
+    };
     Ok((
         ColumnDef {
             name: col.colname.clone(),
@@ -954,6 +960,7 @@ pub(crate) fn column_def(
             default: None,
             inhcount: 0,
             is_local: true,
+            compression,
         },
         default,
     ))
@@ -1112,6 +1119,7 @@ pub(crate) fn create_relation_ext(
                     default: None,
                     inhcount: 0,
                     is_local: true,
+                    compression: 0,
                 });
             }
         }

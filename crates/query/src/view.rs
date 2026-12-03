@@ -509,6 +509,7 @@ pub(crate) fn create_view(
             generated: 0,
             inhcount: 0,
             is_local: true,
+            compression: 0,
         });
     }
     let mut made = None;

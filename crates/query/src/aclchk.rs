@@ -281,6 +281,34 @@ pub fn collect_funcs(q: &Query, p: &mut Perms) {
     });
 }
 
+/// EXECUTE on the functions `e` calls (`ExecInitFunc`), for expressions
+/// the executor builds on its own (generation expressions).
+pub fn check_expr_funcs(cat: &CatalogSnapshot, role: Oid, superuser: bool, e: &Expr) -> Result<()> {
+    if superuser {
+        return Ok(());
+    }
+    let mut p = Perms::default();
+    crate::nodes::walk_expr(e, 0, &mut |e, _| {
+        let f = match e {
+            Expr::Func(f) => (f.funcid, false),
+            Expr::Op(o) => (o.opfuncid, false),
+            Expr::ScalarArrayOp(o) => (o.opfuncid, false),
+            _ => return true,
+        };
+        if !p.funcs.contains(&f) {
+            p.funcs.push(f);
+        }
+        true
+    });
+    for (f, _) in p.funcs {
+        if !cat.object_aclcheck(PG_PROC_RELID, f, role, ACL_EXECUTE) {
+            let name = cat.proc(f).map_or("", |p| p.proname.as_str());
+            return Err(aclcheck_error(ObjectType::Function, name));
+        }
+    }
+    Ok(())
+}
+
 /// `transformMergeStmt`'s `targetPerms`: what each action needs.
 fn merge_perms(q: &Query) -> u64 {
     use parser::ast::CmdType as C;
