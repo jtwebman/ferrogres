@@ -138,3 +138,18 @@ create rule np91_r as on update to np91_cp do instead (delete from np91_cp; dele
 copy (update np91_cp set t = 'f') to stdout;
 drop rule np91_r on np91_cp;
 drop table np91_cp;
+
+-- a generic plan is replanned when search_path changes (plancache.c
+-- SearchPathMatchesCurrentEnvironment); no other DDL in between
+create schema pc_s1 create table pc_abc (f1 int);
+create schema pc_s2 create table pc_abc (f1 int);
+insert into pc_s1.pc_abc values (123);
+insert into pc_s2.pc_abc values (456);
+set search_path = pc_s1;
+prepare pc_p1 as select f1 from pc_abc;
+execute pc_p1;
+set search_path = pc_s2;
+execute pc_p1;
+reset search_path;
+deallocate pc_p1;
+drop schema pc_s1, pc_s2 cascade;

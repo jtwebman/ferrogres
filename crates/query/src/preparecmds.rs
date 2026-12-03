@@ -29,12 +29,18 @@ use std::sync::Arc;
 use storage::Oid;
 use types::Datum;
 
+/// A generic plan and the catalogs and search path it was made under.
+type GenericPlan = (Arc<CatalogSnapshot>, catalog::SearchPath, Rc<Prepared>);
+
 /// Plans kept for a statement and how often each kind was used.
 #[derive(Default)]
 pub struct PlanCache {
     pub generic_plans: Cell<i64>,
     pub custom_plans: Cell<i64>,
-    generic: RefCell<Option<(Arc<CatalogSnapshot>, Rc<Prepared>)>>,
+    /// The generic plan with the catalogs and search path it was made
+    /// under (plancache.c replans when either changed:
+    /// `SearchPathMatchesCurrentEnvironment`).
+    generic: RefCell<Option<GenericPlan>>,
 }
 
 /// A named prepared statement (`CachedPlanSource` in `prepared_queries`).
@@ -156,7 +162,7 @@ pub fn prepare_stmt(sql: &str, s: &PrepareStmt, ctx: &QueryCtx) -> Result<Utilit
     e.from_sql = true;
     e.prepare_time = ctx.dt.stmt_start;
     if let Some(cat) = catalog_arc(ctx) {
-        *e.cache.generic.borrow_mut() = Some((cat, p));
+        *e.cache.generic.borrow_mut() = Some((cat, ctx.search_path.clone(), p));
     }
     let mut map = ctx.session.prepared.borrow_mut();
     if map.contains_key(&s.name) {
@@ -288,7 +294,11 @@ pub fn plan_execute(
         let cat = catalog_arc(ctx);
         let kept = ent.cache.generic.borrow().clone();
         let p = match (kept, &cat) {
-            (Some((c, p)), Some(now)) if Arc::ptr_eq(&c, now) && p.rls_valid(ctx) => p,
+            (Some((c, sp, p)), Some(now))
+                if Arc::ptr_eq(&c, now) && sp == *ctx.search_path && p.rls_valid(ctx) =>
+            {
+                p
+            }
             _ => {
                 let p = Rc::new(crate::prepare_full(
                     &ent.sql,
@@ -299,7 +309,8 @@ pub fn plan_execute(
                     None,
                 )?);
                 if let Some(now) = cat {
-                    *ent.cache.generic.borrow_mut() = Some((now, p.clone()));
+                    *ent.cache.generic.borrow_mut() =
+                        Some((now, ctx.search_path.clone(), p.clone()));
                 }
                 p
             }
