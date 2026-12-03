@@ -83,7 +83,7 @@ impl CatalogSnapshot {
         sets: &[(&str, Option<Datum>)],
     ) -> Result<usize> {
         let desc = self.tuple_desc(relid);
-        let loc = self.locator(x.cluster(), relid)?;
+        let loc = self.write_locator(x, relid)?;
         let snap = x.snapshot();
         let pos = |n: &str| desc.iter().position(|a| a.name == n).expect("column");
         let mut hits = Vec::new();

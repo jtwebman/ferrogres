@@ -377,6 +377,15 @@ pub struct Transaction {
     toast_compression: Cell<u8>,
     /// `xactStartTimestamp`: microseconds since 2000-01-01 (a timestamptz).
     start_time: Cell<i64>,
+    /// Who holds this transaction's relation locks in the shared table.
+    pub(crate) lock_owner: u64,
+    /// The relation locks held (`LOCALLOCK`s): tag, mode, the nest level
+    /// that took it.
+    pub(crate) rel_locks: RefCell<Vec<(crate::lmgr::RelTag, i32, usize)>>,
+    pub(crate) lock_wait: RefCell<crate::lmgr::LockWait>,
+    /// [`Transaction::arm_lock_retry`]'s mark, and whether a wait asked.
+    pub(crate) retry_mark: Cell<Option<crate::lmgr::WriteMark>>,
+    pub(crate) retry_wanted: Cell<bool>,
 }
 
 /// One level of a transaction (`TransactionStateData`'s xid parts).
@@ -429,6 +438,11 @@ impl Transaction {
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
             start_time: Cell::new(start_time),
+            lock_owner: cluster.locks.new_owner(),
+            rel_locks: RefCell::default(),
+            lock_wait: RefCell::default(),
+            retry_mark: Cell::new(None),
+            retry_wanted: Cell::new(false),
         }
     }
 
@@ -584,6 +598,7 @@ impl Transaction {
                 p.2 = depth - 1;
             }
         }
+        self.locks_to_parent(depth);
     }
 
     /// `AbortSubTransaction` + `CleanupSubTransaction` (ROLLBACK TO, an
@@ -621,12 +636,23 @@ impl Transaction {
             }
             p.2 != depth
         });
+        self.release_locks(depth);
         for (p, at_commit, _) in mine {
             if !at_commit {
                 self.do_pending(p)?;
             }
         }
         r
+    }
+
+    /// How far the transaction has written ([`crate::lmgr::WriteMark`]).
+    pub(crate) fn write_mark(&self) -> crate::lmgr::WriteMark {
+        (
+            self.cid.get(),
+            self.cid_used.get(),
+            self.nest_level(),
+            self.pending_deletes.borrow().len(),
+        )
     }
 
     /// `GetCurrentCommandId(used)`: `used` = this command writes.
@@ -963,8 +989,15 @@ impl Transaction {
     }
 
     /// The end of the top transaction; subtransactions still open end
-    /// with it.
+    /// with it. Its relation locks go last (`ProcReleaseLocks` after
+    /// `ProcArrayEndTransaction`), so a waiter sees what it waited for.
     fn finish(&self, commit: bool) -> Result<()> {
+        let r = self.finish_xact(commit);
+        self.release_locks(0);
+        r
+    }
+
+    fn finish_xact(&self, commit: bool) -> Result<()> {
         self.done.set(true);
         let c = &self.cluster;
         let mut pending = self.log_pending_create();

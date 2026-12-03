@@ -1555,6 +1555,7 @@ fn drop_table(
                 )
             });
         }
+        crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
         crate::trigger::check_not_in_use(ctx, relid, "DROP TABLE")?;
         relids.push(relid);
     }

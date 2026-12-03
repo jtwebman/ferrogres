@@ -314,7 +314,7 @@ impl CatalogSnapshot {
                 .expect("pg_proc column");
             values[i] = v.clone();
         }
-        let loc = self.locator(x.cluster(), PG_PROC)?;
+        let loc = self.write_locator(x, PG_PROC)?;
         if heapam::update(x, loc, tid, &desc, &values)?.is_err() {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,

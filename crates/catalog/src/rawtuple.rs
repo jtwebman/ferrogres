@@ -38,7 +38,7 @@ impl CatalogSnapshot {
         key: impl Fn(&[Option<Datum>]) -> bool,
         vals: &Tuple,
     ) -> Result<()> {
-        let loc = self.locator(x.cluster(), relid)?;
+        let loc = self.write_locator(x, relid)?;
         let desc = self.tuple_desc(relid);
         let snap = x.snapshot();
         for t in x.scan(loc, &snap)? {

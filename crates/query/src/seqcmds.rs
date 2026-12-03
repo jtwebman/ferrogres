@@ -722,6 +722,7 @@ fn drop_sequences(
                 "must be owner of sequence %s", relname
             ));
         }
+        crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
         if !roots.contains(&(PG_CLASS, relid, 0)) {
             roots.push((PG_CLASS, relid, 0));
         }

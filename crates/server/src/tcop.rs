@@ -640,7 +640,7 @@ impl Session {
             // (PortalStart, then PortalRun), so an error comes after that.
             let mut described = false;
             let done = if query::handles(&raw.stmt) {
-                let p = self.with_query_ctx(|ctx| query::prepare(sql, raw, ctx))?;
+                let p = self.with_query_ctx_retry(|ctx| query::prepare(sql, raw, ctx))?;
                 self.notices.extend(p.take_notices());
                 self.with_query_ctx(|ctx| query::check_permissions(&p, ctx))?;
                 self.send_notices(out);
@@ -773,6 +773,13 @@ impl Session {
             Some("repeatable read" | "serializable")
         );
         let snapshot = self.xact.statement_snapshot(xact_snapshot)?;
+        let flags = self.flags.clone();
+        self.xact.tx()?.set_lock_wait(storage::lmgr::LockWait {
+            cancel: Some(Rc::new(move || {
+                flags.cancel.load(Ordering::Relaxed) || flags.terminate.load(Ordering::Relaxed)
+            })),
+            lock_timeout: self.guc.int("lock_timeout").max(0) as u32,
+        });
         let read_only = self.guc.bool("transaction_read_only");
         let output = query::output_config(&self.guc);
         let dt = self.datetime_config();
@@ -821,6 +828,31 @@ impl Session {
         r
     }
 
+    /// [`Self::with_query_ctx`] run again while a relation lock wait asks
+    /// for it: the statement waited before writing anything, and the
+    /// holder's commit may have changed the catalogs it looked at
+    /// (namespace.c `RangeVarGetRelidExtended`'s retry after
+    /// `AcceptInvalidationMessages`).
+    fn with_query_ctx_retry<R>(
+        &mut self,
+        f: impl Fn(&query::QueryCtx) -> Result<R, PgError>,
+    ) -> Result<R, PgError> {
+        loop {
+            let notices = self.notices.len();
+            let arm = !self.xact.did_ddl();
+            let r = self.with_query_ctx(|ctx| {
+                if arm {
+                    ctx.xact.arm_lock_retry();
+                }
+                f(ctx)
+            });
+            if !self.xact.tx().is_ok_and(|t| t.take_lock_retry()) {
+                return r;
+            }
+            self.notices.truncate(notices);
+        }
+    }
+
     /// CREATE TABLE, DROP TABLE: the session uses the new catalogs right
     /// away; others see them after commit.
     fn run_utility(&mut self, sql: &str, stmt: &Stmt) -> Result<Done, PgError> {
@@ -833,7 +865,7 @@ impl Session {
         self.query
             .nonatomic
             .set(matches!(stmt, Stmt::Call(_) | Stmt::Do(_)) && self.xact.not_in_block());
-        let r = self.with_query_ctx(|ctx| query::utility::utility(sql, stmt, ctx));
+        let r = self.with_query_ctx_retry(|ctx| query::utility::utility(sql, stmt, ctx));
         self.query.nonatomic.set(false);
         let r = r?;
         if query::utility::changes_shared_catalogs(stmt) {
@@ -1462,7 +1494,7 @@ impl Session {
                 result = Some(query::explain::result_columns(sql, e)?);
             } else if query::handles(&raw.stmt) {
                 // Analysis errors come from Parse, planning's from Bind.
-                let (p, types) = self.with_query_ctx(|ctx| {
+                let (p, types) = self.with_query_ctx_retry(|ctx| {
                     query::prepare_for_bind_params(sql, raw, ctx, &param_types)
                 })?;
                 param_types = types;

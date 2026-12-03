@@ -646,6 +646,10 @@ fn alter_table_rec(
         skip_notice(notices, &stmt.relation.relname);
         return Ok(None);
     };
+    // AlterTableGetLockLevel
+    // ponytail: AccessExclusiveLock for every subcommand; stock takes less
+    // for some (SET STATISTICS, VALIDATE CONSTRAINT, ADD FOREIGN KEY, ...).
+    crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
     let cat = cx.cat;
     let rel = cat.rel(relid).unwrap().clone();
     if stmt.objtype == ObjectType::ForeignTable && rel.relkind != b'f' {
@@ -3184,6 +3188,7 @@ pub(crate) fn truncate(
                 continue;
             }
             check(relid)?;
+            crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
             crate::trigger::check_not_in_use(ctx, relid, "TRUNCATE")?;
             relids.push(relid);
         }

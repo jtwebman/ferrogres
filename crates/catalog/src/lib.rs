@@ -695,6 +695,17 @@ impl CatalogSnapshot {
         Ok(loc)
     }
 
+    /// [`CatalogSnapshot::locator`] of a catalog about to be written:
+    /// RowExclusiveLock on it first (`table_open(..., RowExclusiveLock)`),
+    /// so a rewrite of the catalog (VACUUM FULL, CLUSTER) can't run
+    /// meanwhile. Every catalog row write goes through here.
+    pub fn write_locator(&self, x: &storage::Transaction, relid: Oid) -> Result<RelFileLocator> {
+        let r = self.rel(relid).ok_or_else(|| lookup_failed(relid))?;
+        let db = if r.relisshared { 0 } else { self.db.oid };
+        x.lock_relation(db, relid, storage::lmgr::ROW_EXCLUSIVE)?;
+        self.locator(x.cluster(), relid)
+    }
+
     /// The proc number whose temporary namespace `nsp` is (`pg_temp_N` or
     /// `pg_toast_temp_N`; `GetTempNamespaceProcNumber`).
     pub fn temp_backend(&self, nsp: Oid) -> Option<u32> {
