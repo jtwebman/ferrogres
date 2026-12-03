@@ -4,6 +4,14 @@ The source of truth for what's done and what's next. How to claim and finish a
 task: see `CLAUDE.md`. Status is one of `todo`, `doing (<who>)`, `done`, `blocked (<why>)`.
 Later phases are coarse on purpose; split them into tasks when we get there.
 
+## Resume here (paused 2026-12-03)
+
+- main = regress **126/243** (tests/passcount.txt). Last regress diffs: `build/scratch/diffs126.txt` (main checkout).
+- Merged since 126 (not yet in a regress count): P1-153 (agg/window planner), P1-73 slice 3 (view deparse). Run `scripts/ferro-regress.sh --check` after the next merges.
+- Paused, unmerged, both with commits on their branches: **P1-154** Incremental Sort (`p1-154`) and **P1-155** correctness bugs (`p1-155`); see their status lines. Resume each in its existing worktree rather than restarting. Branch `p1-153` is kept only because `p1-154` sits on it (delete after P1-154 merges).
+- Next candidates by regress impact (from diffs126): whole-row Vars (create_view, P1-123/P1-132 leftovers), toast. reloptions (alter_table, reloptions, vacuum), temporal FKs `PERIOD` (without_overlaps, 453 lines), object_address unsupported object types, privileges (pg_get_acl, pg_temp), P1-123 PHV leftovers (join, subselect).
+- Stale stock `postgres` servers from old test runs are still up (PIDs 2967, 14862, 14877, 14907, 46319, 73705, 83440, 89701, 89854, 99590); the human hasn't OK'd killing them. All ferrogres servers were stopped at pause.
+
 ## Questions
 
 Decisions that need a human. Agents: add here, then work on something else.
@@ -918,14 +926,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
 ### P1-155 correctness bugs from the 126/243 run
-- status: doing (agent p1-155)
+- status: paused (branch `p1-155` in worktree `.claude/worktrees/agent-a9d7345ca40e9ba78`, not merged. Done on branch: items 1-3 — VACUUM (ONLY_DATABASE_STATS) processes no relation and database-wide VACUUM skips tables dropped since its snapshot; CheckTableNotInUse (scans, ModifyTable targets, cursors hold relations; DROP/REINDEX/CREATE INDEX, PARTITION OF check); ON CONFLICT DO UPDATE skips a row the same command already updated. Last commit is WIP for item 4 (rule actions with ON CONFLICT: rewrite, read/out, ruleutils) — compiles, untested. Left: finish item 4, item 5 (trigger msgids, ALTER TRIGGER RENAME cascade), stock test correctness_126, then lead rebases + full stock run + merge)
 - deps: —
 - owns: crates/query (vacuum, indexcmds, tablecmds, exec/modify, triggers, rewrite), crates/storage, crates/catalog — not plan/ (P1-154)
 - do: (1) `VACUUM (ONLY_DATABASE_STATS)` → "could not open file base/16384/N" (vacuum regress; stale relation/relfilenode list?); (2) DROP INDEX of an index in use by the running query must fail like CheckTableNotInUse ("cannot DROP INDEX \"%s\" because it is being used by active queries in this session"), and REINDEX CONCURRENTLY after it gives "could not open file" (create_index concur_reindex_ddl); (3) INSERT ... ON CONFLICT DO UPDATE in a CTE whose outer UPDATE touches the same rows → we raise "tuple to be updated was already modified by an operation triggered by the current command", stock returns 0 rows (with); (4) rule actions with ON CONFLICT (rules `hats`: duplicate key instead of DO NOTHING/DO UPDATE); (5) triggers: MERGE's "tuple to be updated or deleted was already modified..." msgid, self-ref delete message, ALTER TRIGGER RENAME cascade "trigger \"%s\" for relation \"%s\" already exists".
 - done when: those hunks gone from vacuum, create_index, with, rules, triggers run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-154 Incremental Sort
-- status: doing (agent p1-154)
+- status: paused (branch `p1-154` in worktree `.claude/worktrees/agent-a7a9098c48c0e6891`, all committed, based on `p1-153` which is merged; not yet rebased onto main or merged. Landed on branch: Incremental Sort executor/EXPLAIN/cost, window/ORDER BY/DISTINCT over presorted input, index pathkeys kept for ORDER BY after windows, get_useful_pathkeys_for_distinct, stock test incremental_sort. Next: re-measure incremental_sort/window/join vs main (agent was comparing join plans for regressions when paused), finish leftovers, then lead rebases + full stock run + merge)
 - deps: —
 - owns: crates/query (plan: pathkeys/sort planning, new exec node incremental_sort), EXPLAIN output for it
 - do: nodeIncrementalSort.c executor (full-sort and prefix-sort modes, group detection on presorted keys, rescans, bounded sort with LIMIT); planner: create_incremental_sort_path / pathkeys_count_contained_in, used for ORDER BY, window sorts, GROUP BY/DISTINCT, merge join inputs as in upstream; cost_incremental_sort so the choices match stock; `enable_incremental_sort` GUC; EXPLAIN `Incremental Sort` with `Sort Key` / `Presorted Key` (and the ANALYZE group-info lines if cheap). Also from P1-153: keep scan pathkeys for the final ORDER BY beyond the first window (truncate_useless_pathkeys).
