@@ -1674,6 +1674,33 @@ fn stats_ddl() {
     }
 }
 
+/// `sql/ext_stats_build.sql` (P1-170: ANALYZE's pg_statistic_ext_data rows through
+/// pg_stats_ext, pg_stats_ext_exprs and pg_mcv_list_items) through `difftest`:
+/// zero differences.
+#[test]
+fn ext_stats_build() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/ext_stats_build.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "ext_stats_build.sql",
+        &Default::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements > 30, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/stats_import.sql` (P1-115: upstream's stats_import.sql, the
 /// statements that don't need a real ANALYZE) through `difftest`, simple
 /// and extended protocol, each on fresh folders: zero differences.

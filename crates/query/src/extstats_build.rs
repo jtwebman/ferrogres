@@ -9,7 +9,9 @@
 //! columns in the expressions are not expanded.
 
 use crate::QueryCtx;
-use crate::analyzestats::{Col, Rows, compute, compute_trivial_stats, examine_target, statistic_tuple};
+use crate::analyzestats::{
+    Col, Rows, compute, compute_trivial_stats, examine_target, statistic_tuple,
+};
 use crate::exec::record;
 use catalog::{CatalogSnapshot, PgAttribute, PgStatisticExt, Tuple};
 use errors::{PgError, Result, Severity, args, error, sqlstate};
@@ -35,7 +37,11 @@ pub(crate) struct Entry {
 }
 
 /// A placeholder column for an expression (`examine_expression`).
-fn expr_att(cat: &CatalogSnapshot, base: &PgAttribute, e: &crate::nodes::Expr) -> Option<PgAttribute> {
+fn expr_att(
+    cat: &CatalogSnapshot,
+    base: &PgAttribute,
+    e: &crate::nodes::Expr,
+) -> Option<PgAttribute> {
     let t = cat.typ(e.typ())?;
     let mut a = base.clone();
     a.attnum = 0;
@@ -389,10 +395,10 @@ fn mcv_build(d: &Data, totalrows: f64, stattarget: usize) -> Result<Option<Vec<u
     };
     for g in groups.iter().take(nitems) {
         let mut base = 1.0;
-        for j in 0..n {
-            let f = freqs[j]
+        for (j, fj) in freqs.iter().enumerate() {
+            let f = fj
                 .binary_search_by(|e| mss.dim(j, e.0, g.0[j]).cmp(&0))
-                .map(|i| freqs[j][i].1)
+                .map(|i| fj[i].1)
                 .unwrap_or(0);
             base *= f as f64 / numrows as f64;
         }
@@ -415,9 +421,11 @@ fn mcv_build(d: &Data, totalrows: f64, stattarget: usize) -> Result<Option<Vec<u
         })
         .collect();
     let cmps = &mss.cmps;
-    Ok(Some(pgmcv::mcv_serialize(&list, &info, &mut |dim, x, y| {
-        Ok(cmps[dim].compare(x, y)?.cmp(&0))
-    })?))
+    Ok(Some(pgmcv::mcv_serialize(
+        &list,
+        &info,
+        &mut |dim, x, y| Ok(cmps[dim].compare(x, y)?.cmp(&0)),
+    )?))
 }
 
 /// `BuildRelationExtStatistics`: the pg_statistic_ext_data rows (not
@@ -427,7 +435,6 @@ pub(crate) fn build(
     cat: &CatalogSnapshot,
     relid: Oid,
     entries: &[Entry],
-    cols: &[Col],
     rows: &Rows,
     totalrows: f64,
     warnings: &mut Vec<PgError>,
@@ -435,20 +442,27 @@ pub(crate) fn build(
     use crate::exec::expr::compile;
     let mut out = Vec::new();
     let rel = cat.rel(relid).unwrap();
+    let relns = cat.namespace(rel.relnamespace).map(|n| n.nspname.clone());
     let not_computed = |st: &PgStatisticExt| {
-        PgError::new(
+        let mut e = PgError::new(
             Severity::Warning,
             sqlstate::INVALID_OBJECT_DEFINITION,
             "statistics object \"%s.%s\" could not be computed for relation \"%s.%s\"",
             args![
-                cat.namespace(st.stxnamespace).map_or(String::new(), |n| n.nspname.clone()),
+                cat.namespace(st.stxnamespace)
+                    .map_or(String::new(), |n| n.nspname.clone()),
                 st.stxname.clone(),
-                cat.namespace(rel.relnamespace).map_or(String::new(), |n| n.nspname.clone()),
+                cat.namespace(rel.relnamespace)
+                    .map_or(String::new(), |n| n.nspname.clone()),
                 rel.relname.clone()
             ],
-        )
+        );
+        // errtable(onerel)
+        e.schema = relns.clone();
+        e.table = Some(rel.relname.clone());
+        e
     };
-    if cols.is_empty() || rows.is_empty() {
+    if rows.is_empty() {
         return Ok(out);
     }
     let layout = crate::indexcmds::heap_layout(cat, relid);
@@ -542,9 +556,8 @@ fn expr_stats(
     let stamp = record::stamp(cat, typid, &desc)?;
     let mut out = Vec::new();
     for (i, a) in atts.iter().enumerate() {
-        let col = examine_target(cat, a, target)?.ok_or_else(|| {
-            error!(sqlstate::INTERNAL_ERROR, "expression is not analyzable")
-        })?;
+        let col = examine_target(cat, a, target)?
+            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "expression is not analyzable"))?;
         let vals: Vec<Option<&Datum>> = d.values[nkeys + i].iter().map(Option::as_ref).collect();
         // the sample is its own population here (tcnt, tcnt)
         let s = compute(&col, &vals, d.numrows as f64)

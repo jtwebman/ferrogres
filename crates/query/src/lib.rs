@@ -81,7 +81,6 @@
 pub mod aclchk;
 pub mod analyze;
 mod analyzestats;
-mod extstats_build;
 mod basetype;
 mod castagg;
 mod cluster;
@@ -89,6 +88,7 @@ mod collationcmds;
 mod comment;
 mod constraints;
 mod conversioncmds;
+mod extstats_build;
 mod locmds;
 mod notify;
 pub use notify::NotifyHub;

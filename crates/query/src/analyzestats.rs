@@ -204,7 +204,8 @@ pub(crate) fn analyze_rel(
         .chain(indexes.iter().flat_map(|i| i.1.iter().map(|c| &c.1))))
     .map(|c| 300 * c.target)
     .fold(100, i32::max) as usize;
-    let (ext_entries, ext_rows) = crate::extstats_build::entries(cat, relid, &cols, default_target)?;
+    let (ext_entries, ext_rows) =
+        crate::extstats_build::entries(cat, relid, &cols, default_target)?;
     let targrows = targrows.max(ext_rows);
     let (pages, rows, totalrows, deadrows) = acquire_sample_rows(ctx, cat, relid, targrows)?;
     let mut stats = Vec::new();
@@ -238,7 +239,13 @@ pub(crate) fn analyze_rel(
             )?);
         }
         ext = crate::extstats_build::build(
-            ctx, cat, relid, &ext_entries, &cols, &rows, totalrows, &mut warnings,
+            ctx,
+            cat,
+            relid,
+            &ext_entries,
+            &rows,
+            totalrows,
+            &mut warnings,
         )?;
     }
     Ok(Analyzed {
