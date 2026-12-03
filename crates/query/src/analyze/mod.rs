@@ -1612,7 +1612,7 @@ impl ParseState<'_> {
                     out.extend(v.into_iter().map(|x| x.1));
                     continue;
                 }
-                ast::Node::SetToDefault(_) => {
+                ast::Node::SetToDefault(sd) => {
                     if let Some(first) = cols.get(i).and_then(|c| c.indirection.first()) {
                         let msg = if matches!(first, ast::IndirectionEl::AIndices(_)) {
                             "cannot set an array element to DEFAULT"
@@ -1630,11 +1630,18 @@ impl ParseState<'_> {
                     let a = icolumns
                         .get(i)
                         .and_then(|c| attrs.iter().find(|a| a.attnum == c.1));
-                    match a {
+                    let mut e = match a {
                         Some(a) => self.cx.default_keyword(a)?,
                         None => None,
                     }
-                    .unwrap_or_else(|| null_const(UNKNOWN))
+                    .unwrap_or_else(|| null_const(UNKNOWN));
+                    // the DEFAULT keyword's position, for errors about it
+                    if let Expr::Const(c) = &mut e
+                        && c.location.0 < 0
+                    {
+                        c.location = crate::nodes::Loc(sd.location);
+                    }
+                    e
                 }
                 n => self.with_kind(
                     if single {
