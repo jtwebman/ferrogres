@@ -1302,10 +1302,17 @@ impl ParseState<'_> {
         {
             return self.jsonb_subscript_transform(base, container, ind);
         }
-        let elem = self.cx.cat.element_type(container);
+        let mut elem = self.cx.cat.element_type(container);
+        // raw_array_subscript_handler: fixed-length "arrays" (point, box, ...)
         if elem == 0 {
-            // ponytail: no raw_array_subscript_handler (fixed-length
-            // "arrays" like point and name).
+            elem = match self.cx.cat.typ(container) {
+                Some(t) if t.typsubscript == crate::exec::expr::RAW_ARRAY_SUBSCRIPT_HANDLER => {
+                    t.typelem
+                }
+                _ => 0,
+            };
+        }
+        if elem == 0 {
             return Err(self.pos(
                 error!(
                     sqlstate::DATATYPE_MISMATCH,
