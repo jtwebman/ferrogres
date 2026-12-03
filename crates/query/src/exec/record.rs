@@ -245,9 +245,35 @@ pub fn cmp_native(prosrc: &str) -> Option<super::funcs::Native> {
         "record_image_gt" => op!(Image, |c| Datum::from_bool(c > 0)),
         "record_image_ge" => op!(Image, |c| Datum::from_bool(c >= 0)),
         "btrecordimagecmp" => op!(Image, |c| Datum::from_i32(c)),
+        // matches src/backend/utils/adt/rowtypes.c hash_record
         "hash_record" => Scalar(|cx, a| {
-            let h = cx.io.cat.record_dir().hash_record(a[0].as_ref().unwrap())?;
-            Ok(Some(Datum::from_i32(h as i32)))
+            let cat = cx.io.cat;
+            let r = deform(cat, a[0].as_ref().unwrap())?;
+            let mut result: u32 = 1;
+            for (at, v) in r.desc.iter().zip(&r.vals).filter(|(at, _)| at.typid != 0) {
+                let eh = match v {
+                    None => 0,
+                    // a row (or array of rows) column
+                    Some(v) if cat.record_dir().is_row(at.typid) => {
+                        cat.record_dir().hash_record(v)?
+                    }
+                    Some(v) if cat.record_dir().is_row_array(at.typid) => {
+                        cat.record_dir().hash_row_array(v)?
+                    }
+                    Some(v) => match cat.type_hash(at.typid) {
+                        Some(h) => h.call(std::slice::from_ref(v))?.as_i32() as u32,
+                        None => {
+                            return Err(error!(
+                                sqlstate::UNDEFINED_FUNCTION,
+                                "could not identify a hash function for type %s",
+                                crate::analyze::format_type_be(cat, cx.io.sp, at.typid)
+                            ));
+                        }
+                    },
+                };
+                result = (result << 5).wrapping_sub(result).wrapping_add(eh);
+            }
+            Ok(Some(Datum::from_i32(result as i32)))
         }),
         // matches src/backend/utils/adt/rowtypes.c hash_record_extended
         "hash_record_extended" => Scalar(|cx, a| {

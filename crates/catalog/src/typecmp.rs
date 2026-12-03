@@ -195,6 +195,11 @@ impl RecordDir {
         t == RECORD || self.composites.contains_key(&t) || self.row_domains.contains(&t)
     }
 
+    /// Whether `t` is an array type of rows.
+    pub fn is_row_array(&self, t: Oid) -> bool {
+        self.row_arrays.contains_key(&t)
+    }
+
     /// The element of an array of rows (by the element type in its
     /// header), `None` for other arrays.
     pub fn row_elem(&self, a: &Datum) -> Option<Elem> {
