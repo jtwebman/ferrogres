@@ -561,7 +561,7 @@ fn create_sequence_owned(
 }
 
 /// `RangeVarCallbackOwnsRelation` and `sequence_open`'s kind check.
-fn own_sequence(cx: &Cx, ctx: &QueryCtx, relid: Oid) -> Result<()> {
+pub(crate) fn own_sequence(cx: &Cx, ctx: &QueryCtx, relid: Oid) -> Result<()> {
     let r = cx.cat.rel(relid).unwrap();
     if relid < storage::xact::FIRST_NORMAL_OBJECT_ID {
         return Err(error!(
@@ -635,6 +635,26 @@ pub(crate) fn alter_sequence_rel(
         ctx.xact.command_counter_increment()?;
     }
     Ok(Some(snap))
+}
+
+/// `ResetSequence` (TRUNCATE ... RESTART IDENTITY): a new file holding
+/// the start value, not yet called; rolled back with the transaction.
+// matches src/backend/commands/sequence.c ResetSequence
+pub(crate) fn reset_sequence(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    relid: Oid,
+) -> Result<CatalogSnapshot> {
+    let form = catalog_form(cat, ctx, relid)?;
+    let data = SeqData {
+        last_value: form.seqstart,
+        log_cnt: 0,
+        is_called: false,
+    };
+    let snap = cat.alter_sequence(ctx.xact, relid, &form, Some(data))?;
+    ctx.xact.command_counter_increment()?;
+    ctx.session.seqs.borrow_mut().forget_cached(relid);
+    Ok(snap)
 }
 
 pub(crate) fn catalog_form(cat: &CatalogSnapshot, ctx: &QueryCtx, relid: Oid) -> Result<SeqForm> {
