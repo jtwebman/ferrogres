@@ -1923,8 +1923,11 @@ mod tests {
 
     #[test]
     fn errors() {
-        let e = string_to_node("{XMLEXPR :args <>}").unwrap_err();
-        assert_eq!(e.message.render(), "node type XMLEXPR is not supported yet");
+        let e = string_to_node("{MERGESUPPORTFUNC :args <>}").unwrap_err();
+        assert_eq!(
+            e.message.render(),
+            "node type MERGESUPPORTFUNC is not supported yet"
+        );
         let e = string_to_node("{CONST :consttype}").unwrap_err();
         assert!(
             e.message
