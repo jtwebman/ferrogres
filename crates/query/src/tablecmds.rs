@@ -3053,6 +3053,17 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         x.command_counter_increment()?;
         altertable::set_tablespace(ctx, tab, spc)?;
     }
+    // SET LOGGED / UNLOGGED: the owned sequences follow (SequenceChangePersistence)
+    if tab.rewrite_reason & 1 != 0
+        && let Some(to) = tab.cur.rel(relid).map(|r| r.relpersistence)
+    {
+        for (seq, _) in tab.cur.owned_sequences(x, relid, 0)? {
+            if tab.cur.rel(seq).is_some_and(|r| r.relpersistence != to) {
+                x.command_counter_increment()?;
+                tab.cur = tab.cur.set_sequence_persistence(x, seq, to)?;
+            }
+        }
+    }
     verify_new_checks(ctx, tab)?;
     verify_new_fks(ctx, tab)
 }
