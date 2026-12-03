@@ -197,7 +197,9 @@ impl Build<'_> {
         r.iter().copied().find(|l| {
             self.lat.get(l).is_some_and(|(refs, sub)| {
                 r.iter().all(|x| x == l || refs.contains(x))
-                    && super::qual_pushdown_safe(self.cat, *l, sub, c, false)
+                    // (else a Filter on its scan, with parameters)
+                    && (!super::subquery_pushdown_safe(sub)
+                        || super::qual_pushdown_safe(self.cat, *l, sub, c, false))
             })
         })
     }
@@ -2652,9 +2654,7 @@ impl Planner<'_, '_> {
             ndomains: 0,
             lat: (lateral.iter())
                 .filter_map(|(&r, refs)| match &q.rte(r).kind {
-                    RteKind::Subquery(sq)
-                        if super::subquery_pushdown_safe(sq) && !q.rte(r).security_barrier =>
-                    {
+                    RteKind::Subquery(sq) if !q.rte(r).security_barrier => {
                         Some((r, (refs.clone(), &**sq)))
                     }
                     _ => None,

@@ -66,6 +66,7 @@ mod likesupport;
 mod merge;
 mod outerjoin;
 pub(crate) mod partprune;
+mod pullup;
 pub(crate) mod selfuncs;
 mod sublinks;
 
@@ -875,16 +876,8 @@ pub(crate) fn prune_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
     }
 }
 
-/// Plan one level: preprocessing (WITH, outer references, sublinks), then
-/// the set operation or the join tree, then the upper steps.
-fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
-    let recursive = g.recursive.take();
-    let mut q = q.clone();
-    plan_ctes(g, &q)?;
-    if g.env.is_some() {
-        sublinks::pull_up_sublinks(g.cat, &mut q);
-    }
-    // Inline the WITH items that are copied in.
+/// Inline the WITH items that are copied in.
+fn inline_ctes(g: &Glob, q: &mut Query) -> Result<()> {
     for rte in &mut q.rtable {
         if let RteKind::Cte {
             ctename,
@@ -897,6 +890,24 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             adjust_query_levels(&mut cq, *levelsup as i32, 1);
             rte.kind = RteKind::Subquery(Box::new(cq));
         }
+    }
+    Ok(())
+}
+
+/// Plan one level: preprocessing (WITH, outer references, sublinks), then
+/// the set operation or the join tree, then the upper steps.
+fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
+    let recursive = g.recursive.take();
+    let mut q = q.clone();
+    plan_ctes(g, &q)?;
+    if g.env.is_some() {
+        sublinks::pull_up_sublinks(g.cat, &mut q);
+    }
+    inline_ctes(g, &mut q)?;
+    if g.env.is_some() {
+        pullup::pull_up_subqueries(g.cat, &mut q);
+        // (the WITH references of the subqueries pulled up)
+        inline_ctes(g, &mut q)?;
     }
     if q.set_operations.is_none() {
         for i in 0..q.rtable.len() {
@@ -1910,11 +1921,12 @@ fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
 fn lateral_params<'e>(
     g: &mut Glob,
     exprs: impl Iterator<Item = &'e mut Expr>,
+    own: usize,
 ) -> Vec<(usize, Expr)> {
     let mut params: Vec<(usize, Expr)> = Vec::new();
     for e in exprs {
         crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
-            if v.varlevelsup != 0 || depth != 0 {
+            if v.varlevelsup != 0 || depth != 0 || v.varno == own {
                 return None;
             }
             let var = Expr::Var(v.clone());
@@ -1937,6 +1949,19 @@ fn lateral_params<'e>(
         });
     }
     params
+}
+
+/// Exec parameter `from` in `e` becomes `to`.
+fn renumber_param(e: &mut Expr, from: usize, to: usize) {
+    if let Expr::Param(p) = e
+        && p.paramkind == ParamKind::Exec
+        && p.paramid == from
+    {
+        p.paramid = to;
+    }
+    for c in e.children_mut() {
+        renumber_param(c, from, to);
+    }
 }
 
 /// A constant FALSE or NULL qual.
@@ -3345,7 +3370,7 @@ impl Planner<'_, '_> {
                             );
                             let mut sample = self.q.rte(rti).tablesample.clone();
                             let params = match &mut sample {
-                                Some(ts) => lateral_params(self.g, ts.exprs_mut()),
+                                Some(ts) => lateral_params(self.g, ts.exprs_mut(), 0),
                                 None => Vec::new(),
                             };
                             let plan = Plan::SeqScan {
@@ -3369,7 +3394,7 @@ impl Planner<'_, '_> {
                     // A rule action's VALUES reading OLD/NEW (LATERAL): the
                     // columns it reads become parameters of the nested loop.
                     let mut lists = lists.clone();
-                    let params = lateral_params(self.g, lists.iter_mut().flatten());
+                    let params = lateral_params(self.g, lists.iter_mut().flatten(), 0);
                     let plan = Plan::ValuesScan {
                         scanrelid: rti,
                         lists,
@@ -3393,6 +3418,22 @@ impl Planner<'_, '_> {
                         self.q.rte(rti).security_barrier,
                     );
                     let (child, pp, level) = plan_child(self.g, &sub)?;
+                    let mut pp: Vec<(usize, Expr)> =
+                        pp.into_iter().map(|(e, id)| (id, e)).collect();
+                    // join clauses kept above it read the other relations
+                    // as parameters of the nested loop
+                    let mut qual = qual;
+                    for (id, e) in lateral_params(self.g, qual.iter_mut(), rti) {
+                        match pp.iter().find(|(_, x)| *x == e) {
+                            // the subquery's parameter for the same Var
+                            Some(&(same, _)) => {
+                                for c in &mut qual {
+                                    renumber_param(c, id, same);
+                                }
+                            }
+                            None => pp.push((id, e)),
+                        }
+                    }
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,
                         ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
@@ -3400,7 +3441,7 @@ impl Planner<'_, '_> {
                         qual,
                         level: Some(level),
                     };
-                    return Ok((plan, pp.into_iter().map(|(e, id)| (id, e)).collect()));
+                    return Ok((plan, pp));
                 }
                 RteKind::Cte {
                     ctename,
@@ -3425,7 +3466,7 @@ impl Planner<'_, '_> {
                     // The columns it reads become parameters of the nested
                     // loop above (as for a LATERAL subquery).
                     let mut tf = tf.clone();
-                    let params = lateral_params(self.g, tf.exprs_mut());
+                    let params = lateral_params(self.g, tf.exprs_mut(), 0);
                     let plan = Plan::TableFuncScan {
                         scanrelid: rti,
                         tf,
@@ -3449,7 +3490,7 @@ impl Planner<'_, '_> {
                     // of the nested loop above.
                     let mut functions = functions.clone();
                     let params =
-                        lateral_params(self.g, functions.iter_mut().map(|f| &mut f.funcexpr));
+                        lateral_params(self.g, functions.iter_mut().map(|f| &mut f.funcexpr), 0);
                     let RteKind::Function { ordinality, .. } = self.q.rte(rti).kind else {
                         unreachable!()
                     };

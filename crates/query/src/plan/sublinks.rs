@@ -93,7 +93,7 @@ fn join_rtis(n: &JoinNode, out: &mut BTreeSet<usize>) {
     }
 }
 
-fn and_of(mut v: Vec<Expr>) -> Expr {
+pub(super) fn and_of(mut v: Vec<Expr>) -> Expr {
     if v.len() == 1 {
         return v.pop().unwrap();
     }
@@ -105,7 +105,7 @@ fn and_of(mut v: Vec<Expr>) -> Expr {
 }
 
 /// A FROM list as one join tree node (inner joins of its items).
-fn from_node(list: Vec<JoinNode>) -> JoinNode {
+pub(super) fn from_node(list: Vec<JoinNode>) -> JoinNode {
     let mut it = list.into_iter();
     let first = it.next().expect("a nonempty FROM list");
     it.fold(first, |l, r| {
@@ -121,7 +121,7 @@ fn from_node(list: Vec<JoinNode>) -> JoinNode {
 
 /// The rtindexes of `q`'s level the Vars of level `level` (relative to
 /// `e`) in `e` read.
-fn level_varnos(e: &Expr, level: u32) -> BTreeSet<usize> {
+pub(super) fn level_varnos(e: &Expr, level: u32) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     walk_expr(e, 0, &mut |e, d| {
         if let Expr::Var(v) = e
@@ -135,7 +135,7 @@ fn level_varnos(e: &Expr, level: u32) -> BTreeSet<usize> {
 }
 
 /// [`level_varnos`] over a query.
-fn query_level_varnos(q: &Query, level: u32) -> BTreeSet<usize> {
+pub(super) fn query_level_varnos(q: &Query, level: u32) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     walk_query(q, 0, &mut |e, d| {
         if let Expr::Var(v) = e
@@ -185,7 +185,7 @@ fn simplify_exists(q: &mut Query) -> bool {
 /// Moves `sub`'s range table to the end of `q`'s: its Vars renumbered
 /// (`OffsetVarNodes`) and its outer references one level closer
 /// (`IncrementVarSublevelsUp(-1, 1)`). The offset.
-fn merge_level(q: &mut Query, sub: &mut Query) -> usize {
+pub(super) fn merge_level(q: &mut Query, sub: &mut Query) -> usize {
     let off = q.rtable.len();
     map_query_vars(sub, 0, &mut |v, d| {
         (v.varlevelsup == d).then(|| {
@@ -300,7 +300,9 @@ fn convert_any(
     let rti = q.rtable.len() + 1;
     // ponytail: a correlated subquery that won't be flattened stays a
     // subplan (no LATERAL subquery scans in the join search)
-    if !query_level_varnos(sub, 1).is_empty() && !is_simple(cat, sub) {
+    if !query_level_varnos(sub, 1).is_empty()
+        && (!is_simple(cat, sub) || sub.jointree.fromlist.is_empty())
+    {
         return None;
     }
     let mut quals = test.clone();
@@ -354,7 +356,7 @@ fn sublink_params_to_vars(e: &mut Expr, f: &dyn Fn(usize) -> Option<Expr>) {
 
 /// `is_simple_subquery` (no security barrier or LATERAL restrictions to
 /// check here: not under an outer join).
-fn is_simple(cat: &CatalogSnapshot, sub: &Query) -> bool {
+pub(super) fn is_simple(cat: &CatalogSnapshot, sub: &Query) -> bool {
     sub.command_type == CmdType::Select
         && sub.set_operations.is_none()
         && !sub.has_aggs
@@ -369,8 +371,6 @@ fn is_simple(cat: &CatalogSnapshot, sub: &Query) -> bool {
         && sub.limit_count.is_none()
         && sub.locked.is_empty()
         && sub.cte_list.is_empty()
-        // ponytail: no RESULT entry for an empty FROM
-        && !sub.jointree.fromlist.is_empty()
         && !sub
             .target_list
             .iter()
@@ -386,7 +386,8 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
     let RteKind::Subquery(sub) = &q.rtable[rti - 1].kind else {
         return;
     };
-    if !is_simple(cat, sub) {
+    // ponytail: no RESULT entry for an empty FROM
+    if !is_simple(cat, sub) || sub.jointree.fromlist.is_empty() {
         return;
     }
     let mut sub = (**sub).clone();
