@@ -303,6 +303,15 @@ fn set_tid_block(t: &mut [u8], b: u32) {
 fn set_tid_off(t: &mut [u8], o: u16) {
     t[4..6].copy_from_slice(&o.to_le_bytes());
 }
+/// A half-dead leaf's high key: an empty pivot whose t_tid names the
+/// subtree's top parent (`BTreeTupleSetTopParent`; `u32::MAX` = none).
+pub(crate) fn top_parent_tuple(topparent: u32) -> [u8; 8] {
+    let mut t = [0u8; 8];
+    t[6..8].copy_from_slice(&(ITUP_HDR as u16).to_le_bytes());
+    set_tid_block(&mut t, topparent);
+    set_natts(&mut t, 0, false);
+    t
+}
 /// `BTreeTupleIsPivot`.
 pub fn is_pivot(t: &[u8]) -> bool {
     t_info(t) & INDEX_ALT_TID_MASK != 0 && tid_off(t) & BT_IS_POSTING == 0
@@ -400,10 +409,11 @@ pub fn form_tuple(atts: &[Attr], values: &[Option<Datum>], tid: Tid) -> Result<V
                 && matches!(a.storage, b'x' | b'm')
                 && v.as_bytes().len() + 4 > TOAST_INDEX_TARGET
         });
-        // ponytail: always pglz; stock uses the column's attcompression or
-        // default_toast_compression (stock reads either back).
+        // ponytail: always lz4 (default_toast_compression's default); stock
+        // uses the column's attcompression or the session's
+        // default_toast_compression (it reads either back).
         raw.push(match big {
-            Some(v) => crate::toast::compress_datum(v.as_bytes(), b'p')?,
+            Some(v) => crate::toast::compress_datum(v.as_bytes(), b'l')?,
             None => None,
         });
     }
@@ -908,8 +918,38 @@ impl Rel<'_> {
         dst.copy_from_slice(p);
         Ok(())
     }
-    /// `_bt_allocbuf`: a new, initialized page at the end of the file.
+    /// `_bt_allocbuf`: an initialized page, a recyclable one from the
+    /// index's FSM (`GetFreeIndexPage`) if there is one, else a new one
+    /// at the end of the file.
     pub fn alloc(&mut self) -> Result<(u32, Page)> {
+        let (c, loc) = (self.c, self.ix.loc);
+        while let Some(blk) =
+            crate::freespace::get_page_with_free_space(self.pool, c, loc, BLCKSZ / 2)?
+        {
+            // RecordUsedIndexPage
+            crate::freespace::record(self.pool, c, loc, blk, 0)?;
+            let mut p = new_page();
+            self.pool
+                .get(&c.smgr, c.checksums(), loc, Fork::Main, blk, &mut p)?;
+            if !page::is_new(&p[..]) {
+                if !vacuum::recyclable(c, &p[..], c.oldest_nonremovable(None)) {
+                    continue;
+                }
+                // XLOG_BTREE_REUSE_PAGE (wal_level replica):
+                // xl_btree_reuse_page {locator, block, snapshotConflictHorizon, isCatalogRel}
+                if self.pool.needs_wal(&c.smgr, loc, Fork::Main) {
+                    use crate::xlog::Put;
+                    let mut r = crate::xlog::Record::new(crate::xlog::RM_BTREE_ID, 0xD0, self.xid);
+                    r.main.u32(loc.spc).u32(loc.db).u32(loc.rel).u32(blk);
+                    r.main
+                        .extend_from_slice(&p[page::HEADER_SIZE..page::HEADER_SIZE + 8]);
+                    r.main.u8(0); // ponytail: isCatalogRel always false
+                    self.c.buffers.log(self.pool, &r)?;
+                }
+            }
+            pageinit(&mut p[..]);
+            return Ok((blk, p));
+        }
         let (blk, p) = self
             .pool
             .extend(&self.c.smgr, self.ix.loc, Fork::Main, pageinit)?;

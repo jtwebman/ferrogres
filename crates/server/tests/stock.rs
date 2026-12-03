@@ -2654,6 +2654,8 @@ fn vacuum_files() {
         assert!(out.trim().is_empty(), "{out}");
     }
     let check = |s: &Server| -> String {
+        // (stock warns, with context, about catalog indexes it uses)
+        s.psql(&["-c", "create extension if not exists pageinspect"]);
         (s.psql(&["-f", "vacuum_oracle_check.sql"]).lines())
             .filter(|l| !l.contains("despite IgnoreSystemIndexes"))
             .map(|l| format!("{l}\n"))
@@ -2661,8 +2663,15 @@ fn vacuum_files() {
     };
     stock_on_our_folder(&bin, &mut ours);
     let (want, got) = (check(&stock), check(&ours));
+    // btree pages deleted (d2_id) and recycled (d_id's FSM)
+    let deleted = want
+        .lines()
+        .any(|l| l.split('|').nth(1).map(str::trim) == Some("d"));
     assert!(
-        want.contains("1733 | 2765633") && !want.contains("ERROR"),
+        want.contains("1733 | 2765633")
+            && deleted
+            && want.contains(" d_id |")
+            && !want.contains("ERROR"),
         "{want}"
     );
     assert!(want == got, "{}", first_diff(&want, &got));
@@ -5104,6 +5113,12 @@ fn vacuum_wal_records_match_stock() {
         "insert into vf select g, md5(g::text) from generate_series(1, 2000) g",
         "-c",
         "delete from vf where a % 5 = 0",
+        "-c",
+        "create table vd (a int4) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into vd select generate_series(1, 10000)",
+        "-c",
+        "create index vd_a on vd (a)",
     ];
     // vf's first hints after the checkpoint log its pages (FPI_FOR_HINT),
     // so VACUUM freezes them too. vw's and vn's deletes come after the
@@ -5126,6 +5141,23 @@ fn vacuum_wal_records_match_stock() {
         "vacuum vw",
         "-c",
         "vacuum (freeze) vw",
+        // P1-137: vd_a's emptied leaves are deleted (MARK_PAGE_HALFDEAD,
+        // UNLINK_PAGE, META_CLEANUP); two xids later a cleanup-only scan
+        // recycles them (META_CLEANUP) and inserts reuse them (REUSE_PAGE).
+        // (Every heap page has a delete: no page is only read, which
+        // stock's on-access pruning would mark all-visible.)
+        "-c",
+        "delete from vd where a between 1000 and 6000 or a % 100 = 0",
+        "-c",
+        "vacuum vd",
+        "-c",
+        "insert into vn values (0)",
+        "-c",
+        "insert into vn values (0)",
+        "-c",
+        "vacuum vd",
+        "-c",
+        "insert into vd select generate_series(1000, 1800)",
     ];
     let mut dumps = Vec::new();
     for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
@@ -5162,6 +5194,10 @@ fn vacuum_wal_records_match_stock() {
         "VACUUM",
         "DELETE",
         "TRUNCATE",
+        "MARK_PAGE_HALFDEAD",
+        "UNLINK_PAGE",
+        "META_CLEANUP",
+        "REUSE_PAGE",
     ] {
         assert!(
             dumps[0].contains(&format!(" {kind}\n")),

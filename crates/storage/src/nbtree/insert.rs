@@ -18,7 +18,7 @@ const XLOG_BTREE_INSERT_POST: u8 = 0x50;
 const XLOG_BTREE_NEWROOT: u8 = 0xA0;
 
 /// `xl_btree_metadata` from a metapage (padded to its 28 bytes).
-fn xlmeta(mp: &[u8]) -> Vec<u8> {
+pub(crate) fn xlmeta(mp: &[u8]) -> Vec<u8> {
     const M: usize = page::HEADER_SIZE;
     let mut d = Vec::new();
     for at in [4, 8, 12, 16, 20, 24] {

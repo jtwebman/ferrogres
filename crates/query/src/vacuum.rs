@@ -575,6 +575,8 @@ fn lazy_vacuum_rel(
     let trgm = crate::ginutil::trgm_limits(None);
     // (index pages, index tuples) of each bulk delete
     let mut istats: Vec<Option<(u32, f64)>> = vec![None; indexes.len()];
+    // btree: all of btbulkdelete's stats, for btvacuumcleanup
+    let mut btstats: Vec<Option<storage::nbtree::vacuum::Stats>> = vec![None; indexes.len()];
     let out = {
         let mut bulk = |gone: &std::collections::HashSet<storage::Tid>| -> Result<()> {
             for (k, &(i, am)) in indexes.iter().enumerate() {
@@ -582,7 +584,9 @@ fn lazy_vacuum_rel(
                 istats[k] = match am {
                     BTREE_AM_OID => {
                         let bt = cat.btree(c, i)?;
-                        let s = storage::nbtree::vacuum::bulk_delete(ctx.xact, &bt, gone)?;
+                        let s =
+                            storage::nbtree::vacuum::bulk_delete(ctx.xact, &bt, gone, btstats[k])?;
+                        btstats[k] = Some(s);
                         Some((s.num_pages, s.num_index_tuples))
                     }
                     HASH_AM_OID => {
@@ -626,9 +630,18 @@ fn lazy_vacuum_rel(
         for (k, &(i, am)) in indexes.iter().enumerate() {
             let iloc = cat.locator(c, i)?;
             let s = match am {
-                // btvacuumcleanup without a bulk delete: no stats
-                // (ponytail: `_bt_vacuum_needs_cleanup` taken as false)
-                BTREE_AM_OID => istats[k].map(|(p, n)| (p, clamp(n))),
+                BTREE_AM_OID => {
+                    let bt = cat.btree(c, i)?;
+                    let s = storage::nbtree::vacuum::cleanup(
+                        ctx.xact,
+                        &bt,
+                        btstats[k],
+                        heap_tuples,
+                        estimated,
+                    )?;
+                    s.filter(|s| !s.estimated)
+                        .map(|s| (s.num_pages, s.num_index_tuples))
+                }
                 HASH_AM_OID => istats[k],
                 SPGIST_AM_OID => match istats[k] {
                     Some((p, n)) => Some((p, clamp(n))),

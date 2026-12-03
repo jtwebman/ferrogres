@@ -320,10 +320,7 @@ fn halfdead_leaf(p: &mut [u8], prev: u32, next: u32, topparent: u32) -> Result<(
     set_level(p, 0);
     set_flags(p, BTP_HALF_DEAD | BTP_LEAF);
     set_cycleid(p, 0);
-    let mut t = [0u8; 8];
-    t[6..8].copy_from_slice(&8u16.to_le_bytes());
-    set_tid_block(&mut t, topparent);
-    set_natts(&mut t, 0, false);
+    let t = top_parent_tuple(topparent);
     if !add_item(p, &t, t.len(), P_HIKEY) {
         return Err(fail("could not add dummy high key to half-dead page"));
     }

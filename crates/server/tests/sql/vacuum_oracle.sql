@@ -24,3 +24,27 @@ insert into w select g, repeat('y', g % 50) from generate_series(1, 3000) g;
 delete from w where a % 2 = 0 or a > 2500;
 vacuum w;
 insert into w select g, 'z' from generate_series(3001, 4000) g;
+-- P1-137: btree page deletion: emptied leaves are unlinked (half-dead,
+-- then deleted); once more xids have gone by, the next VACUUM (a
+-- cleanup-only scan: no dead rows) puts them in the index's FSM and
+-- inserts reuse them. d2's deleted pages are not recyclable yet.
+create table d (id int4, t text) with (autovacuum_enabled = off);
+insert into d select g, md5(g::text) from generate_series(1, 20000) g;
+create index d_id on d (id);
+delete from d where id between 2000 and 9000 or id > 15000;
+vacuum d;
+create table burn (a int4);
+insert into burn values (1);
+insert into burn values (2);
+vacuum d;
+insert into d select g, md5(g::text) from generate_series(2000, 5000) g;
+create table d2 (id int4) with (autovacuum_enabled = off);
+insert into d2 select generate_series(1, 10000);
+create index d2_id on d2 (id);
+delete from d2 where id between 1000 and 6000;
+vacuum d2;
+-- P1-137: index keys over TOAST_INDEX_TARGET are compressed
+create table lk (id int4, t text) with (autovacuum_enabled = off);
+create index lk_t on lk (t);
+insert into lk select g, repeat(md5(g::text), 100 + g % 50) from generate_series(1, 300) g;
+create index lk_t2 on lk (t);
