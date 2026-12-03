@@ -1540,7 +1540,7 @@ pub(crate) struct IndexInfo {
     pub oid: Oid,
     /// Per index column: the heap column, or 0 for the next expression.
     attnums: Vec<i16>,
-    exprs: Vec<ExprState>,
+    pub(crate) exprs: Vec<ExprState>,
     pred: Option<ExprState>,
     /// `(a, b)` of the error detail.
     key_cols: String,
@@ -1787,7 +1787,7 @@ fn index_info(
 
 impl IndexInfo {
     /// `FormIndexDatum`; `None` if the row is outside a partial index.
-    fn values(&self, cx: &ExecCx, row: &Row) -> Result<Option<Vec<Option<Datum>>>> {
+    pub(crate) fn values(&self, cx: &ExecCx, row: &Row) -> Result<Option<Vec<Option<Datum>>>> {
         if let Some(p) = &self.pred
             && !p.eval(row, cx, None)?.is_some_and(|v| v.as_bool())
         {

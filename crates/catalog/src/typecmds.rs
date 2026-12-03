@@ -1221,6 +1221,18 @@ impl CatalogSnapshot {
             for &r in &pending {
                 if cur.rel(r).is_some_and(|c| c.relkind == b'c') {
                     cur = cur.drop_composite_class(x, r)?;
+                } else if cur.rel(r).is_some_and(|c| matches!(c.relkind, b'i' | b'I')) {
+                    // an index that depended on a dropped object (a
+                    // collation); one whose table or column also goes is
+                    // dropped with it
+                    let table = cur.index(r).map(|i| i.indrelid);
+                    if !plan
+                        .objects
+                        .iter()
+                        .any(|p| Some(p.0.1) == table && p.0.0 == PG_CLASS)
+                    {
+                        cur = cur.drop_index(x, r)?;
+                    }
                 } else if cur
                     .rel(r)
                     .is_some_and(|c| matches!(c.relkind, b'r' | b'v' | b'm' | b'S' | b'f' | b'p'))

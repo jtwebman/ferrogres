@@ -337,6 +337,40 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
     // A catalog's rows are sorted on the index's key columns (the same
     // order; also right for folders whose catalog indexes predate P2-4c).
     let catalog = relid < storage::xact::FIRST_NORMAL_OBJECT_ID;
+    // An expression index: a heap scan sorted on the key values, which the
+    // sort computes once per row (copytup_cluster); a plain index is walked.
+    let infos = if index == 0 || catalog {
+        Vec::new()
+    } else {
+        crate::indexcmds::open_indexes(cat, c, relid)?
+    };
+    if let Some(ii) = infos.iter().find(|i| i.oid == index && !i.exprs.is_empty()) {
+        let ecx = crate::copy::bare_cx(ctx);
+        let mut keyed: Vec<(Vec<Option<types::Datum>>, Row)> = Vec::new();
+        for t in x.scan(loc, &snap)? {
+            crate::indexcmds::ctx_check_cancel(ctx)?;
+            let r = row(&t?)?;
+            let k = ii.values(&ecx, &r)?.unwrap_or_default();
+            keyed.push((k, r));
+        }
+        let mut err = None;
+        keyed.sort_by(|a, b| {
+            for (i, k) in ii.bt.keys.iter().enumerate() {
+                match storage::nbtree::sort_cmp(k, a.0[i].as_ref(), b.0[i].as_ref()) {
+                    Ok(0) => {}
+                    Ok(r) => return r.cmp(&0),
+                    Err(e) => {
+                        err.get_or_insert(e);
+                    }
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        return Ok(keyed.into_iter().map(|(_, r)| r).collect());
+    }
     if index == 0 || catalog {
         for t in x.scan(loc, &snap)? {
             crate::indexcmds::ctx_check_cancel(ctx)?;

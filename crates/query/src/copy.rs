@@ -1498,6 +1498,17 @@ fn copy_from(
     let view = rel.relkind == b'v';
     let instead = (cat.triggers(relid).iter()).any(|t| t.tgtype & ins == ins);
     if rel.relkind == b'f' {
+        // CopyFrom's errors come after the CopyInResponse
+        let attnums = get_attnums(cat.columns(relid), &rel.relname, &stmt.attlist)?;
+        if stmt.filename.is_none() {
+            fe.copy_in_start(o.format == Fmt::Binary, attnums.len())?;
+        }
+        if o.freeze {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot perform COPY FREEZE on a foreign table"
+            ));
+        }
         // CheckValidResultRel: the wrapper's routine
         return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
     }
@@ -1616,7 +1627,16 @@ fn copy_from(
                 Err(_) if listed => None,
                 Err(e) => return Err(e),
             };
+            // expression_planner folds a coercion of a constant (an
+            // overlong varchar default fails here, even with no rows).
+            // ponytail: only a one-level cast of constants.
+            let folds = matches!(&e, Some(Expr::Func(f))
+                if f.args.iter().all(|x| matches!(x, Expr::Const(_)))
+                    && cat.proc(f.funcid).is_some_and(|p| p.provolatile == b'i'));
             d = e.map(|e| compile(cat, &e, &empty)).transpose()?;
+            if let (true, Some(st)) = (folds, &d) {
+                st.eval(&[], &bare_cx(ctx), None)?;
+            }
         }
         defexprs.push(d);
     }
@@ -2386,11 +2406,17 @@ fn copy_to(
                 .hint("Try the COPY (SELECT ...) TO variant.", errors::args![]));
             }
             b'm' => {
-                return Err(error!(
-                    sqlstate::WRONG_OBJECT_TYPE,
-                    "cannot copy from materialized view \"%s\"", name
-                )
-                .hint("Try the COPY (SELECT ...) TO variant.", errors::args![]));
+                // matches src/backend/commands/copyto.c BeginCopyTo
+                if !rel.relispopulated {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot copy from unpopulated materialized view \"%s\"", name
+                    )
+                    .hint(
+                        "Use the REFRESH MATERIALIZED VIEW command.",
+                        errors::args![],
+                    ));
+                }
             }
             b'f' => {
                 return Err(error!(

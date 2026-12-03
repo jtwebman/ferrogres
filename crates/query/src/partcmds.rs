@@ -263,6 +263,8 @@ fn compute_partition_attrs(
                         }
                         k.expr_deps
                             .extend(crate::indexcmds::deps_of(cat, relid, &e)?);
+                        // recordDependencyOnSingleRelExpr: the result type too
+                        k.expr_deps.push((1247, e.typ(), 0));
                         exprs.push(e);
                     }
                 }

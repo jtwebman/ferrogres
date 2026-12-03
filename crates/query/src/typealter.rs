@@ -268,6 +268,29 @@ fn recurse(
                 } else {
                     (cat.attributes(dep.1).iter()).find(|a| a.atttypid == typ && !a.attisdropped)
                 };
+                if let Some(att) = att {
+                    // RELKIND_HAS_STORAGE, RELKIND_HAS_PARTITIONS, foreign tables
+                    if matches!(
+                        rel.relkind,
+                        b'r' | b'i' | b'S' | b't' | b'm' | b'p' | b'I' | b'f'
+                    ) {
+                        let (what, tail) = match orig_rel.relkind {
+                            b'c' => ("type", "uses it"),
+                            b'f' => ("foreign table", "uses its row type"),
+                            _ => ("table", "uses its row type"),
+                        };
+                        return Err(report_column(
+                            what,
+                            tail,
+                            &orig_rel.relname,
+                            &rel.relname,
+                            &att.attname,
+                        ));
+                    }
+                    if rel.reltype != 0 && rel.reltype != typ {
+                        recurse(cx, deps, rel.reltype, orig, visited)?;
+                    }
+                }
                 // A use as a whole (not a column): an index or partition key
                 // expression of the type needs a closer look.
                 if dep.2 == 0 {
@@ -287,28 +310,6 @@ fn recurse(
                             return Err(report_expr(cx, dep, orig_rel));
                         }
                     }
-                }
-                let Some(att) = att else { continue };
-                // RELKIND_HAS_STORAGE, RELKIND_HAS_PARTITIONS, foreign tables
-                if matches!(
-                    rel.relkind,
-                    b'r' | b'i' | b'S' | b't' | b'm' | b'p' | b'I' | b'f'
-                ) {
-                    let (what, tail) = match orig_rel.relkind {
-                        b'c' => ("type", "uses it"),
-                        b'f' => ("foreign table", "uses its row type"),
-                        _ => ("table", "uses its row type"),
-                    };
-                    return Err(report_column(
-                        what,
-                        tail,
-                        &orig_rel.relname,
-                        &rel.relname,
-                        &att.attname,
-                    ));
-                }
-                if rel.reltype != 0 && rel.reltype != typ {
-                    recurse(cx, deps, rel.reltype, orig, visited)?;
                 }
             }
             _ => return Err(report_expr(cx, dep, orig_rel)),
