@@ -1227,6 +1227,10 @@ pub(crate) fn create_relation_ext(
     for c in m.columns.iter_mut().filter(|c| pk_cols.contains(&c.name)) {
         c.not_null = true;
     }
+    // BuildDescForRelation: USAGE on every column's type
+    for c in &m.columns {
+        crate::opcmds::check_type_usage(cx, ctx, c.typid)?;
+    }
     let inh_checks = std::mem::take(&mut m.checks);
     let inh_gens = std::mem::take(&mut m.gen_exprs);
     let def = CreateTable {

@@ -110,6 +110,12 @@ impl CatalogSnapshot {
                 if t.typelem != 0 && t.typlen == -1 && t.typsubscript == ARRAY_SUBSCRIPT_HANDLER {
                     return self.object_aclmask(classid, t.typelem, role, mask, how);
                 }
+                // multiranges consult their range type
+                if t.typtype == b'm'
+                    && let Some(r) = self.rows.range.iter().find(|r| r.rngmultitypid == objid)
+                {
+                    return self.object_aclmask(classid, r.rngtypid, role, mask, how);
+                }
                 if self.is_superuser(role) {
                     return Some(mask);
                 }

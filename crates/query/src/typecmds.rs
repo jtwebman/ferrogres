@@ -117,7 +117,9 @@ pub(crate) fn creation_namespace(cx: &Cx, names: &[String]) -> Result<(Oid, Stri
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let (schema, name) = cx.cat.deconstruct_qualified_name(&names)?;
     let ns = match schema {
-        Some(s) => cx.cat.lookup_explicit_namespace(cx.sp, s, false)?.unwrap(),
+        // (no USAGE check: only CREATE matters)
+        Some("pg_temp") if cx.sp.temp.is_some() => cx.sp.temp.unwrap(),
+        Some(s) => cx.cat.get_namespace_oid(s, false)?.unwrap(),
         None => cx.sp.creation.ok_or_else(|| {
             error!(
                 sqlstate::UNDEFINED_SCHEMA,
@@ -297,6 +299,7 @@ fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<Cat
             "multirange_type_name" => {
                 dup(mr.is_some())?;
                 let (mns, mname) = creation_namespace(cx, &qualified_name(d)?)?;
+                crate::opcmds::check_schema_create(cat, ctx, mns)?;
                 mr = Some((mname, mns));
             }
             other => {

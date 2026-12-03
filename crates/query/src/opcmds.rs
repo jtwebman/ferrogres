@@ -210,7 +210,7 @@ pub(crate) fn check_schema_create(cat: &CatalogSnapshot, ctx: &QueryCtx, ns: Oid
     Err(crate::aclchk::aclcheck_error(ObjectType::Schema, n))
 }
 
-fn check_type_usage(cx: &Cx, ctx: &QueryCtx, typ: Oid) -> Result<()> {
+pub(crate) fn check_type_usage(cx: &Cx, ctx: &QueryCtx, typ: Oid) -> Result<()> {
     if ctx.superuser
         || cx
             .cat
