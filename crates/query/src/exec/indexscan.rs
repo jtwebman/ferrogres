@@ -12,7 +12,8 @@
 //! on the heap row, so results are exact whatever keys were used.
 //!
 //! ponytail: an index-only scan reads the heap like an index scan (no
-//! visibility map yet); bitmaps are exact TID sets, never lossy.
+//! visibility map yet). Bitmaps are TID sets; `(page, 0)` stands for a
+//! lossy page (all its tuples, rechecked), as BRIN gives them.
 
 use super::expr::{ExprState, Layout, Row, compile, layout_of, qual};
 use super::{ExecCx, modify};
@@ -59,6 +60,11 @@ impl HeapCols {
             return Ok(None);
         };
         self.row(cx, &t).map(Some)
+    }
+
+    /// The number of line pointers on heap page `blk` (0 past the end).
+    pub(super) fn max_offset(&self, cx: &ExecCx, blk: u32) -> Result<u16> {
+        storage::brin::heap_max_offset(cx.cluster, self.loc, blk)
     }
 
     /// The scan's columns of tuple `t`.
@@ -690,6 +696,7 @@ enum BitmapTree {
     Gin(usize, crate::ginutil::GinKeys),
     Gist(usize, crate::gistutil::GistKeys),
     Hash(usize, crate::hashutil::HashKeys),
+    Brin(usize, crate::brinutil::BrinKeys),
     And(usize, Vec<BitmapTree>),
     Or(usize, Vec<BitmapTree>),
 }
@@ -731,6 +738,18 @@ impl BitmapTree {
                 BitmapTree::Hash(
                     super::instr::key(p),
                     crate::hashutil::HashKeys::new(cx, index)?,
+                )
+            }
+            Plan::BitmapIndexScan { index, .. }
+                if cx
+                    .io
+                    .cat
+                    .rel(index.indexid)
+                    .is_some_and(|r| r.relam == crate::brinutil::BRIN_AM_OID) =>
+            {
+                BitmapTree::Brin(
+                    super::instr::key(p),
+                    crate::brinutil::BrinKeys::new(cx, index)?,
                 )
             }
             Plan::BitmapIndexScan { index, .. } => {
@@ -781,6 +800,18 @@ impl BitmapTree {
                 let (t, n) = h.tids(cx)?;
                 (*k, n, t.into_iter().collect())
             }
+            BitmapTree::Brin(k, b) => {
+                let pages = b.pages(cx)?;
+                // bringetbitmap's return: 10 per page
+                if let Some(i) = &cx.instr {
+                    i.with(*k, |i| {
+                        i.nloops += 1.0;
+                        i.ntuples += pages.len() as f64 * 10.0;
+                        i.searches += 1.0;
+                    });
+                }
+                return Ok(pages.into_iter().map(|p| (p, 0)).collect());
+            }
 
             BitmapTree::And(k, cs) => {
                 let mut acc: Option<BTreeSet<Tid>> = None;
@@ -788,7 +819,7 @@ impl BitmapTree {
                     let s = c.exec(cx)?;
                     acc = Some(match acc {
                         None => s,
-                        Some(a) => a.intersection(&s).copied().collect(),
+                        Some(a) => intersect(&a, &s),
                     });
                     if acc.as_ref().is_some_and(|a| a.is_empty()) {
                         break;
@@ -801,6 +832,9 @@ impl BitmapTree {
                 for c in cs {
                     acc.extend(c.exec(cx)?);
                 }
+                // a lossy page covers its exact TIDs
+                let lossy: BTreeSet<u32> = acc.iter().filter(|t| t.1 == 0).map(|t| t.0).collect();
+                acc.retain(|t| t.1 == 0 || !lossy.contains(&t.0));
                 (*k, 0, acc)
             }
         };
@@ -815,6 +849,23 @@ impl BitmapTree {
     }
 }
 
+/// `tbm_intersect`: a lossy page keeps the other side's TIDs on it.
+fn intersect(a: &BTreeSet<Tid>, b: &BTreeSet<Tid>) -> BTreeSet<Tid> {
+    let mut out = BTreeSet::new();
+    for &t in a {
+        if t.1 == 0 {
+            if b.contains(&t) {
+                out.insert(t);
+            } else {
+                out.extend(b.range((t.0, 1)..=(t.0, u16::MAX)));
+            }
+        } else if b.contains(&t) || b.contains(&(t.0, 0)) {
+            out.insert(t);
+        }
+    }
+    out
+}
+
 /// `BitmapHeapScanState`: the bitmap's TIDs in order, rechecked.
 pub struct BitmapHeapNode {
     heap: HeapCols,
@@ -822,6 +873,8 @@ pub struct BitmapHeapNode {
     recheck: Vec<ExprState>,
     filter: Vec<ExprState>,
     tids: Option<std::collections::btree_set::IntoIter<Tid>>,
+    /// The TIDs left on the lossy page being read.
+    page: Option<std::vec::IntoIter<Tid>>,
 }
 
 impl BitmapHeapNode {
@@ -851,25 +904,47 @@ impl BitmapHeapNode {
                 .map(|e| compile(cat, e, &l))
                 .collect::<Result<_>>()?,
             tids: None,
+            page: None,
         })
     }
 
     pub fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
         if self.tids.is_none() {
             let set = self.tree.exec(cx)?;
+            let lossy: BTreeSet<u32> = set.iter().filter(|t| t.1 == 0).map(|t| t.0).collect();
             let pages = set
                 .iter()
                 .map(|t| t.0)
                 .collect::<std::collections::BTreeSet<_>>()
                 .len();
-            cx.instr(|i| i.exact_pages += pages as f64);
+            cx.instr(|i| {
+                i.exact_pages += (pages - lossy.len()) as f64;
+                i.lossy_pages += lossy.len() as f64;
+            });
             self.tids = Some(set.into_iter());
         }
-        let tids = self.tids.as_mut().unwrap();
         loop {
             cx.check_cancel()?;
-            let Some(tid) = tids.next() else {
-                return Ok(None);
+            let tid = match self.page.as_mut().and_then(Iterator::next) {
+                Some(t) => t,
+                None => {
+                    let Some(tid) = self.tids.as_mut().unwrap().next() else {
+                        return Ok(None);
+                    };
+                    if tid.1 != 0 {
+                        tid
+                    } else {
+                        // a lossy page: every line pointer on it
+                        let n = self.heap.max_offset(cx, tid.0)?;
+                        self.page = Some(
+                            (1..=n)
+                                .map(move |o| (tid.0, o))
+                                .collect::<Vec<_>>()
+                                .into_iter(),
+                        );
+                        continue;
+                    }
+                }
             };
             let Some(row) = self.heap.fetch(cx, tid)? else {
                 continue;

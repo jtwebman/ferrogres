@@ -28,9 +28,7 @@ fn insert_update(redo: &mut Redo, r: &Rec, d: &[u8]) -> Result<()> {
             page_init(&mut p[..], PAGETYPE_REGULAR);
         }
         if page::max_offset(&p[..]) + 1 < off {
-            return Err(failed(
-                "brin_xlog_insert_update: invalid max offset number",
-            ));
+            return Err(failed("brin_xlog_insert_update: invalid max offset number"));
         }
         if add_item(&mut p[..], &tuple, off, true).is_none() {
             return Err(failed("brin_xlog_insert_update: failed to add tuple"));
@@ -62,9 +60,7 @@ pub(crate) fn brin_redo(redo: &mut Redo, r: &Rec) -> Result<bool> {
             if let Some(p) = redo.page(r, 0)?
                 && !overwrite_item(&mut p[..], u16_at(d, 0), &t)
             {
-                return Err(failed(
-                    "brin_xlog_samepage_update: failed to replace tuple",
-                ));
+                return Err(failed("brin_xlog_samepage_update: failed to replace tuple"));
             }
         }
         REVMAP_EXTEND => {

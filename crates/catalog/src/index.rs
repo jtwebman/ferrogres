@@ -345,6 +345,9 @@ impl CatalogSnapshot {
             storage::hash::insert::build_empty(x, &ix, storage::Fork::Init)?;
         } else if heap.relpersistence == b'u' && def.am == storage::spgist::SPGIST_AM_OID {
             storage::spgist::insert::build_empty(x.cluster(), loc, storage::Fork::Init)?;
+        } else if heap.relpersistence == b'u' && def.am == storage::brin::BRIN_AM_OID {
+            let ppr = snap.brin_pages_per_range(ioid);
+            storage::brin::build_empty(x.cluster(), loc, storage::Fork::Init, ppr)?;
         } else if heap.relpersistence == b'u' && def.am == storage::gin::GIN_AM_OID {
             storage::gin::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
         } else if heap.relpersistence == b'u' {
@@ -545,6 +548,16 @@ impl CatalogSnapshot {
         let mut rows = self.rows.clone();
         crate::tablecmds::swap_in(&mut rows.index, new, |r| r.indexrelid);
         Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// A BRIN index's `pages_per_range` reloption.
+    pub fn brin_pages_per_range(&self, index: Oid) -> u32 {
+        (self
+            .rel(index)
+            .iter()
+            .flat_map(|r| r.reloptions.iter().flatten()))
+        .find_map(|o| o.strip_prefix("pages_per_range=")?.parse().ok())
+        .unwrap_or(storage::brin::DEFAULT_PAGES_PER_RANGE)
     }
 
     /// Hash index `index` stored at `loc` (its hash function's OID and

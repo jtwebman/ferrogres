@@ -46,6 +46,8 @@ pub struct Instr {
     pub searches: f64,
     /// Bitmap Heap Scan's exact heap blocks.
     pub exact_pages: f64,
+    /// ... and lossy ones.
+    pub lossy_pages: f64,
     /// MERGE's rows inserted, updated and deleted.
     pub merged: [f64; 3],
     pub extra: Extra,

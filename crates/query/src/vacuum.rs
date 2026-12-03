@@ -451,6 +451,9 @@ pub(crate) fn exec_vacuum(
                         set_stats(&mut cur, id, pages, tuples, Some(vis))?;
                     }
                 }
+                if o.process_main {
+                    crate::brinutil::vacuum_cleanup(ctx, cur.as_ref().unwrap_or(cat), relid)?;
+                }
             }
         }
         if o.analyze {

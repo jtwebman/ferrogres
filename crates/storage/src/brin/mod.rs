@@ -219,9 +219,11 @@ pub fn deform_tuple(stored: &[Vec<Attr>], t: &[u8]) -> Result<MemTuple> {
         col.allnulls = false;
         col.hasnulls = nulls && bit(natts + k);
         for _ in st {
-            col.values.push(vals.next().flatten().ok_or_else(|| {
-                error!(sqlstate::INDEX_CORRUPTED, "corrupted BRIN index tuple")
-            })?);
+            col.values.push(
+                vals.next().flatten().ok_or_else(|| {
+                    error!(sqlstate::INDEX_CORRUPTED, "corrupted BRIN index tuple")
+                })?,
+            );
         }
     }
     Ok(mt)
@@ -389,7 +391,10 @@ pub(crate) fn overwrite_item(p: &mut [u8], off: u16, t: &[u8]) -> bool {
 /// `HEAPBLK_TO_REVMAP_BLK` + 1 and `HEAPBLK_TO_REVMAP_INDEX`.
 fn revmap_pos(ppr: u32, heap_blk: u32) -> (u32, usize) {
     let r = heap_blk / ppr;
-    (r / REVMAP_PAGE_MAXITEMS + 1, (r % REVMAP_PAGE_MAXITEMS) as usize)
+    (
+        r / REVMAP_PAGE_MAXITEMS + 1,
+        (r % REVMAP_PAGE_MAXITEMS) as usize,
+    )
 }
 
 fn revmap_ptr(p: &[u8], idx: usize) -> Option<Tid> {
@@ -529,8 +534,7 @@ impl<'a> Op<'a> {
                 ));
             }
             // brin_start_evacuating_page / brin_evacuate_page
-            if !page::is_new(&p[..])
-                && (1..=page::max_offset(&p[..])).any(|o| item_used(&p[..], o))
+            if !page::is_new(&p[..]) && (1..=page::max_offset(&p[..])).any(|o| item_used(&p[..], o))
             {
                 let f = page_flags(&p[..]) | EVACUATE_PAGE;
                 put16(&mut self.page(map)?[..], SPECIAL + 4, f);
@@ -559,7 +563,13 @@ impl<'a> Op<'a> {
             METAPAGE_BLKNO,
             crate::xlog::REGBUF_STANDARD,
         );
-        r.block(1, self.ix.loc, Fork::Main, map, crate::xlog::REGBUF_WILL_INIT);
+        r.block(
+            1,
+            self.ix.loc,
+            Fork::Main,
+            map,
+            crate::xlog::REGBUF_WILL_INIT,
+        );
         self.log(&r)
     }
 
@@ -790,10 +800,29 @@ pub fn build_empty_table(x: &Transaction, ix: &BrinIndex, ppr: u32, natts: usize
     insert_tuple(x, ix, 0, &t).map(|_| ())
 }
 
+/// The line pointer count of heap page `blk` (0 past the end): the
+/// tuples a lossy bitmap page stands for.
+pub fn heap_max_offset(c: &Cluster, loc: RelFileLocator, blk: u32) -> Result<u16> {
+    let mut pool = c.buffers.lock();
+    if blk >= pool.nblocks(&c.smgr, loc, Fork::Main)? {
+        return Ok(0);
+    }
+    let mut p: Page = Box::new([0; BLCKSZ]);
+    pool.get(&c.smgr, c.checksums(), loc, Fork::Main, blk, &mut p)?;
+    Ok(page::max_offset(&p[..]))
+}
+
 /// `pagesPerRange` from the metapage.
 pub fn pages_per_range(c: &Cluster, ix: &BrinIndex) -> Result<u32> {
     let mut pool = c.buffers.lock();
     Ok(Op::new(&mut pool, c, ix, 0)?.ppr)
+}
+
+/// `brinGetStats`: (pagesPerRange, lastRevmapPage).
+pub fn stats(c: &Cluster, ix: &BrinIndex) -> Result<(u32, u32)> {
+    let mut pool = c.buffers.lock();
+    let op = Op::new(&mut pool, c, ix, 0)?;
+    Ok((op.ppr, op.last_revmap))
 }
 
 /// `brinGetTupleForHeapBlock`: the summary tuple of the range holding
