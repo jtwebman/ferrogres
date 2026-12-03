@@ -1569,6 +1569,12 @@ fn alter_table_identity(
                         "column \"%s\" of relation \"%s\" must be declared NOT NULL before identity can be added",
                     ));
                 }
+                // matches commands/tablecmds.c ATExecAddIdentity
+                if let Some(k) = c.not_null_constraint(att.attrelid, att.attnum)
+                    && !k.convalidated
+                {
+                    return Err(crate::tablecmds::incompatible_not_valid(&k.conname, rn));
+                }
                 if att.attidentity != 0 {
                     return Err(prereq(
                         "column \"%s\" of relation \"%s\" is already an identity column",

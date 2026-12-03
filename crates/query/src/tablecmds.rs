@@ -399,11 +399,19 @@ enum Work<'a> {
         /// For a PRIMARY KEY (`ATPrepAddPrimaryKey`): the children get it
         /// even with ONLY.
         pk: bool,
+        /// ADD CONSTRAINT ... NOT VALID: no scan, `convalidated` false.
+        not_valid: bool,
     },
     /// ALTER TYPE creates a statistics object again.
     ReAddStatistics(crate::statscmds::Rebuild),
     /// ALTER TYPE makes an index or constraint again.
     ReAdd(rebuild::ReAdd),
+    /// ADD PRIMARY KEY's column `col`: queue its NOT NULL constraint if it
+    /// has none by now (`ATPrepAddPrimaryKey`; `inh`: not ONLY).
+    PkNotNull {
+        col: String,
+        inh: bool,
+    },
     /// ALTER TYPE re-adds a column's NOT NULL constraint by name.
     ReAddNotNull {
         attnum: i16,
@@ -710,6 +718,7 @@ fn alter_table_rec(
     const ADD_COL: usize = 2;
     const OLD_INDEX: usize = 4;
     const OLD_CONSTR: usize = 5;
+    const PK_NOT_NULL: usize = 6;
     const COL_ATTRS: usize = 7;
     const ADD_INDEX: usize = 8;
     const ADD_CONSTR: usize = 9;
@@ -938,6 +947,7 @@ fn alter_table_rec(
                     propagate: true,
                     set: true,
                     pk: false,
+                    not_valid: false,
                 },
             ),
             T::AddConstraint => match &cmd.def {
@@ -973,13 +983,17 @@ fn alter_table_rec(
                         propagate: !c.is_no_inherit,
                         set: false,
                         pk: false,
+                        not_valid: c.skip_validation,
                     },
                 ),
                 Some(Node::Constraint(c)) => match c.contype {
                     ConstrType::Check => (ADD_CONSTR, Work::AddCheck((**c).clone())),
                     ConstrType::Unique | ConstrType::Primary => {
                         let primary = c.contype == ConstrType::Primary;
-                        let rv = crate::constraints::rangevar_of(cat, relid);
+                        let rv = ast::RangeVar {
+                            inh: stmt.relation.inh,
+                            ..crate::constraints::rangevar_of(cat, relid)
+                        };
                         if rel.relkind == b'p'
                             && let Some(e) =
                                 crate::indexcmds::unique_foreign_partition_error(cat, relid, true)
@@ -998,6 +1012,7 @@ fn alter_table_rec(
                                         propagate: true,
                                         set: false,
                                         pk: false,
+                                        not_valid: false,
                                     });
                                 }
                             }
@@ -1005,17 +1020,14 @@ fn alter_table_rec(
                         } else {
                             let inh = stmt.relation.inh;
                             let stmt = crate::constraints::index_stmt(cx, c, &rv, None)?;
+                            // ATPrepAddPrimaryKey runs after the drops and
+                            // explicit constraints (before COL_ATTRS)
                             if primary {
                                 for col in &c.keys {
-                                    if pk_needs_not_null(cat, relid, col, inh)? {
-                                        passes[COL_ATTRS].push(Work::AddNotNull {
-                                            col: col.clone(),
-                                            name: None,
-                                            propagate: true,
-                                            set: false,
-                                            pk: true,
-                                        });
-                                    }
+                                    passes[PK_NOT_NULL].push(Work::PkNotNull {
+                                        col: col.clone(),
+                                        inh,
+                                    });
                                 }
                             }
                             (ADD_INDEX, Work::AddIndex(stmt))
@@ -1027,7 +1039,10 @@ fn alter_table_rec(
                         Work::AddIndex(crate::constraints::index_stmt(
                             cx,
                             c,
-                            &crate::constraints::rangevar_of(cat, relid),
+                            &ast::RangeVar {
+                                inh: stmt.relation.inh,
+                                ..crate::constraints::rangevar_of(cat, relid)
+                            },
                             None,
                         )?),
                     ),
@@ -1787,6 +1802,7 @@ fn exec_cmd<'a>(
                     propagate: true,
                     set: false,
                     pk: false,
+                    not_valid: false,
                 });
             }
             // CHECK, PRIMARY KEY and UNIQUE of the column definition (the
@@ -1795,7 +1811,10 @@ fn exec_cmd<'a>(
                 let mut tc = crate::constraints::TableConstraints::default();
                 let folded = crate::constraints::constraint_attrs(cx, &def.constraints)?;
                 crate::constraints::collect_column(cx, &def.colname, &folded, &mut tc)?;
-                let rv = crate::constraints::rangevar_of(&tab.cur, relid);
+                let rv = ast::RangeVar {
+                    inh: tab.recurse,
+                    ..crate::constraints::rangevar_of(&tab.cur, relid)
+                };
                 for c in tc.checks {
                     passes[9].push(Work::AddCheck(c));
                 }
@@ -1807,6 +1826,7 @@ fn exec_cmd<'a>(
                             propagate: true,
                             set: false,
                             pk: true,
+                            not_valid: false,
                         });
                     }
                     let stmt = crate::constraints::index_stmt(cx, c, &rv, None)?;
@@ -1832,6 +1852,7 @@ fn exec_cmd<'a>(
             propagate,
             set,
             pk,
+            not_valid,
         } => {
             let attnum = find(&tab.cur, &col)?;
             let recurse = tab.recurse || pk;
@@ -1862,6 +1883,9 @@ fn exec_cmd<'a>(
                         )
                     });
                 }
+                if !set && !not_valid && !con.convalidated {
+                    return Err(incompatible_not_valid(&con.conname, &relname));
+                }
                 if !tab.recursing
                     && let Some(n) = &name
                     && *n != con.conname
@@ -1879,6 +1903,18 @@ fn exec_cmd<'a>(
                     ));
                 }
                 if !propagate {
+                    return Ok(());
+                }
+                // SET NOT NULL validates an invalid local constraint.
+                if set && !tab.recursing && con.conislocal && !con.convalidated {
+                    let flags = (tab.recurse, false);
+                    tab.cur = crate::constraints::validate_constraint(
+                        ctx,
+                        &tab.cur,
+                        relid,
+                        &con.conname,
+                        flags,
+                    )?;
                     return Ok(());
                 }
                 let state = if tab.recursing {
@@ -1928,7 +1964,11 @@ fn exec_cmd<'a>(
             };
             let had = tab.cur.attribute(relid, attnum).unwrap().attnotnull;
             tab.cur = tab.cur.add_not_null(x, relid, attnum, &name)?;
-            if !had {
+            if not_valid {
+                let con = tab.cur.not_null_constraint(relid, attnum).unwrap().oid;
+                x.command_counter_increment()?;
+                tab.cur = tab.cur.set_convalidated(x, con, false)?;
+            } else if !had {
                 tab.verify_not_null = true;
             }
             // ADD CONSTRAINT ... NOT NULL NO INHERIT
@@ -1952,12 +1992,28 @@ fn exec_cmd<'a>(
             if propagate && recurse {
                 for child in children {
                     x.command_counter_increment()?;
-                    let cmd = not_null_cmd(&name, &col, set);
+                    let mut cmd = not_null_cmd(&name, &col, set);
+                    if not_valid && let Some(Node::Constraint(c)) = &mut cmd.def {
+                        c.skip_validation = true;
+                        c.initially_valid = false;
+                    }
                     tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
                 }
             }
         }
         Work::ReAdd(r) => rebuild::exec(cx, ctx, tab, r, notices)?,
+        Work::PkNotNull { col, inh } => {
+            if pk_needs_not_null(&tab.cur, relid, &col, inh)? {
+                passes[7].push(Work::AddNotNull {
+                    col,
+                    name: None,
+                    propagate: true,
+                    set: false,
+                    pk: true,
+                    not_valid: false,
+                });
+            }
+        }
         Work::ReAddNotNull { attnum, name } => {
             tab.cur = tab.cur.add_not_null(x, relid, attnum, &name)?;
         }
@@ -2831,11 +2887,16 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         tab.cur = next;
         let desc = tab.cur.tuple_desc(relid);
         let atts = tab.cur.columns(relid).to_vec();
+        // a rewrite doesn't check NOT VALID not-null constraints
+        let valid_nn: Vec<i16> = (atts.iter())
+            .filter(|a| tab.cur.att_not_null_valid(a) && !a.attisdropped && a.attgenerated != b'v')
+            .map(|a| a.attnum)
+            .collect();
         for r in rows {
             let vals: Vec<Option<Datum>> =
                 slots.iter().map(|s| s.and_then(|i| r[i].clone())).collect();
             for (a, v) in atts.iter().zip(&vals) {
-                if a.attnotnull && !a.attisdropped && a.attgenerated != b'v' && v.is_none() {
+                if valid_nn.contains(&a.attnum) && v.is_none() {
                     return Err(null_values(&tab.cur, relid, &a.attname, &tab.relname));
                 }
             }
@@ -2854,7 +2915,7 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         }
     } else if tab.verify_not_null {
         let cols: Vec<_> = (tab.cur.columns(relid).iter())
-            .filter(|a| a.attnotnull && !a.attisdropped)
+            .filter(|a| tab.cur.att_not_null_valid(a) && !a.attisdropped)
             .cloned()
             .collect();
         let tlist = cols
@@ -2926,6 +2987,41 @@ fn null_values(cat: &CatalogSnapshot, relid: Oid, col: &str, rel: &str) -> PgErr
     e.table = Some(rel.to_string());
     e.column = Some(col.to_string());
     e
+}
+
+/// No row of `relid` has a null `attnum` (a partitioned or foreign table
+/// has no rows of its own).
+pub(crate) fn verify_column_not_null(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    relid: Oid,
+    attnum: i16,
+) -> Result<()> {
+    let Some(rel) = cat.rel(relid).filter(|r| !matches!(r.relkind, b'p' | b'f')) else {
+        return Ok(());
+    };
+    let a = cat.attribute(relid, attnum).unwrap();
+    let mut e = var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation);
+    crate::generated::expand_in_expr(cat, relid, &mut e);
+    if scan_table(cat, ctx, relid, vec![e])?
+        .iter()
+        .any(|r| r[0].is_none())
+    {
+        return Err(null_values(cat, relid, &a.attname, &rel.relname));
+    }
+    Ok(())
+}
+
+// matches catalog/pg_constraint.c AdjustNotNullInheritance
+pub(crate) fn incompatible_not_valid(con: &str, rel: &str) -> PgError {
+    error!(
+        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "incompatible NOT VALID constraint \"%s\" on relation \"%s\"", con, rel
+    )
+    .hint(
+        "You might need to validate it using %s.",
+        errors::args!["ALTER TABLE ... VALIDATE CONSTRAINT"],
+    )
 }
 
 /// Defaults are cooked without the query text upstream

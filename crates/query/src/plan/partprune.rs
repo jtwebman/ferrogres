@@ -1161,7 +1161,7 @@ pub(crate) fn excluded_by_constraints(
         }
     }
     for a in cat.columns(child) {
-        if a.attnotnull && !a.attisdropped {
+        if cat.att_not_null_valid(a) && !a.attisdropped {
             let mut e = Expr::NullTest(NullTest {
                 arg: Box::new(var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation)),
                 nulltesttype: NullTestType::IsNotNull,

@@ -97,6 +97,51 @@ impl CatalogSnapshot {
         x: &Transaction,
         def: &CreateIndex,
     ) -> Result<(Oid, CatalogSnapshot)> {
+        let (ioid, snap) = self.create_index_rows(x, def)?;
+        let Some(c) = def.constraint.as_ref().filter(|c| c.deferrable) else {
+            return Ok((ioid, snap));
+        };
+        x.command_counter_increment()?;
+        Ok((ioid, snap.unique_recheck_trigger(x, ioid, c)?))
+    }
+
+    /// index.c `index_constraint_create`'s deferred uniqueness checking
+    /// trigger of a DEFERRABLE constraint on index `index`.
+    pub(crate) fn unique_recheck_trigger(
+        &self,
+        x: &Transaction,
+        index: Oid,
+        c: &crate::IndexConstraint,
+    ) -> Result<CatalogSnapshot> {
+        let relid = self.index(index).map_or(0, |i| i.indrelid);
+        let con = (self.constraints_of(relid))
+            .find(|k| k.conindid == index && matches!(k.contype, b'p' | b'u' | b'x'))
+            .map_or(0, |k| k.oid);
+        let t = crate::NewTrigger {
+            relid,
+            name: if c.primary {
+                "PK_ConstraintTrigger"
+            } else {
+                "Unique_ConstraintTrigger"
+            }
+            .into(),
+            funcoid: self.proc_named("unique_key_recheck"),
+            // TRIGGER_TYPE_ROW | INSERT | UPDATE
+            tgtype: 1 | 4 | 16,
+            deferrable: true,
+            initdeferred: c.initdeferred,
+            internal_for: con,
+            constrindid: index,
+            ..Default::default()
+        };
+        Ok(self.create_trigger(x, &t)?.1)
+    }
+
+    fn create_index_rows(
+        &self,
+        x: &Transaction,
+        def: &CreateIndex,
+    ) -> Result<(Oid, CatalogSnapshot)> {
         let heap = self.rel_row(def.heap)?.clone();
         let backend = if def.partitioned {
             (heap.relpersistence == b't')
@@ -697,6 +742,13 @@ impl CatalogSnapshot {
             o(v, 0) == index && o(v, 1) == PG_CLASS
         })?;
         let mut rows = self.rows.clone();
+        // a DEFERRABLE constraint's unique_key_recheck trigger
+        let recheck = self.proc_named("unique_key_recheck");
+        let trigs: Vec<Oid> = (self.rows.trigger.iter())
+            .filter(|t| t.tgconstrindid == index && t.tgfoid == recheck)
+            .map(|t| t.oid)
+            .collect();
+        self.delete_triggers(x, &mut rows, &trigs, &[])?;
         rows.inherits.retain(|i| i.inhrelid != index);
         rows.class.retain(|c| c.oid != index);
         rows.attribute.retain(|a| a.attrelid != index);

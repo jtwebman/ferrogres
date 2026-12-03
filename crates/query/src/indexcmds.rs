@@ -1514,6 +1514,9 @@ pub(crate) struct IndexInfo {
     /// Output types of the key columns (`rd_opcintype`).
     key_types: Vec<Oid>,
     schema: Option<String>,
+    /// A DEFERRABLE constraint's index (`!indimmediate`): conflicts are
+    /// checked by its `unique_key_recheck` trigger.
+    deferred: bool,
 }
 
 /// `ii_ExclusionOps` / `ii_ExclusionStrats` / `ii_WithoutOverlaps`.
@@ -1745,6 +1748,7 @@ fn index_info(
         spgist,
         brin,
         schema,
+        deferred: !ind.indimmediate,
     })
 }
 
@@ -1776,7 +1780,45 @@ impl IndexInfo {
                 Some(d) => typeio::output(&cx.io, t, d)?,
             });
         }
-        Ok(format!("({})=({})", self.key_cols, vals.join(", ")))
+        // pg_get_indexdef_columns for an expression key (`(c2::circle)`)
+        let mut cols = self.key_cols.clone();
+        if self.attnums[..self.key_types.len()].contains(&0) {
+            let mut v = Vec::new();
+            for i in 0..self.key_types.len() {
+                let p = crate::ruleutils::Pretty::flags(true);
+                v.extend(crate::ruleutils::get_indexdef(
+                    &cx.io,
+                    self.oid,
+                    i as i32 + 1,
+                    true,
+                    p,
+                )?);
+            }
+            // (an index being built isn't in the executor's catalog)
+            if v.len() == self.key_types.len() {
+                cols = v.join(", ");
+            }
+        }
+        Ok(format!("({})=({})", cols, vals.join(", ")))
+    }
+
+    /// The unique violation error of `values` (`_bt_check_unique`'s).
+    fn dup_error(&self, cx: &ExecCx, values: &[Option<Datum>]) -> PgError {
+        let detail = self.describe(cx, &values[..self.bt.keys.len()]);
+        let mut e = error!(
+            sqlstate::UNIQUE_VIOLATION,
+            "duplicate key value violates unique constraint \"%s\"", &self.bt.name
+        );
+        // BuildIndexValueDescription: nothing when row-level security
+        // hides the table's rows
+        let rls = (cx.io.cat.index(self.oid))
+            .is_some_and(|i| crate::rowsecurity::hides(&cx.io, i.indrelid));
+        if let Ok(d) = detail
+            && !rls
+        {
+            e = e.detail("Key %s already exists.", errors::args![d]);
+        }
+        self.constraint_error(e)
     }
 
     /// `errtableconstraint`.
@@ -1796,6 +1838,12 @@ pub(crate) fn find_conflict(
     ix: &IndexInfo,
     row: &Row,
 ) -> Result<Option<Tid>> {
+    if ix.deferred && ix.checks_conflicts() {
+        return Err(ix.constraint_error(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters"
+        )));
+    }
     if ix.excl.is_some() {
         let Some(values) = ix.values(cx, row)? else {
             return Ok(None);
@@ -1809,6 +1857,56 @@ pub(crate) fn find_conflict(
         return Ok(None);
     };
     nbtree::insert::find_conflict(cx.xact, &ix.bt, heap, &values)
+}
+
+/// The deferred uniqueness check of DEFERRABLE constraint index `index`
+/// for row `row` of table `relid`, stored at `tid`. `check` false: the
+/// `UNIQUE_CHECK_PARTIAL` verdict when the row is written (could another
+/// row conflict? then its `unique_key_recheck` event is queued); true: the
+/// check itself (commands/constraint.c `unique_key_recheck`), a conflict
+/// is the error.
+// ponytail: builds the index's IndexInfo per row; cache it per statement
+// if bulk loads into deferrable-constraint tables get slow.
+pub(crate) fn unique_recheck(
+    cx: &ExecCx,
+    relid: Oid,
+    index: Oid,
+    row: &Row,
+    tid: Tid,
+    check: bool,
+) -> Result<bool> {
+    let cat = cx.io.cat;
+    let heap = cat.locator(cx.cluster, relid)?;
+    let ix = index_info(cat, cx.cluster, index, &heap_layout(cat, relid))?;
+    if check {
+        // deleted (or updated) since: nothing to check
+        let live = match storage::heapam::read_tuple(cx.cluster, heap, tid)? {
+            Some(t) => storage::heap::satisfies_dirty(&t, cx.xact)?.is_some(),
+            None => false,
+        };
+        if !live {
+            return Ok(false);
+        }
+    }
+    let Some(values) = ix.values(cx, row)? else {
+        return Ok(false);
+    };
+    if ix.excl.is_some() {
+        let mode = if check {
+            Conflict::Error
+        } else {
+            Conflict::Report
+        };
+        return Ok(exclusion_conflict(cx, heap, &ix, &values, Some(tid), mode)?.is_some());
+    }
+    match nbtree::insert::find_other(cx.xact, &ix.bt, heap, &values, Some(tid)) {
+        Ok(None) => Ok(false),
+        Ok(Some(_)) if check => Err(ix.dup_error(cx, &values)),
+        Ok(Some(_)) => Ok(true),
+        // a concurrent transaction's equal key: check again later
+        Err(_) if !check => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
 /// `ExecInsertIndexTuples`: index the new heap tuple at `tid` in every
@@ -1847,27 +1945,15 @@ pub(crate) fn insert_entries(
         }
         if let Some(g) = &ix.gist {
             storage::gist::insert::insert(cx.cluster, g, &values, tid)?;
-            exclusion_conflict(cx, heap, ix, &values, Some(tid), Conflict::Error)?;
+            if !ix.deferred {
+                exclusion_conflict(cx, heap, ix, &values, Some(tid), Conflict::Error)?;
+            }
             continue;
         }
-        let dup = || {
-            let detail = ix.describe(cx, &values[..ix.bt.keys.len()]);
-            let mut e = error!(
-                sqlstate::UNIQUE_VIOLATION,
-                "duplicate key value violates unique constraint \"%s\"", &ix.bt.name
-            );
-            // BuildIndexValueDescription: nothing when row-level security
-            // hides the table's rows
-            let rls = (cx.io.cat.index(ix.oid))
-                .is_some_and(|i| crate::rowsecurity::hides(&cx.io, i.indrelid));
-            if let Ok(d) = detail
-                && !rls
-            {
-                e = e.detail("Key %s already exists.", errors::args![d]);
-            }
-            ix.constraint_error(e)
-        };
+        let dup = || ix.dup_error(cx, &values);
         let w = cx.wait("");
+        // UNIQUE_CHECK_PARTIAL: a DEFERRABLE constraint is checked by its
+        // unique_key_recheck trigger
         nbtree::insert::insert_wait(
             cx.xact,
             Some(&w),
@@ -1875,10 +1961,10 @@ pub(crate) fn insert_entries(
             heap,
             &values,
             tid,
-            ix.bt.unique,
+            ix.bt.unique && !ix.deferred,
             &dup,
         )?;
-        if ix.excl.is_some() {
+        if ix.excl.is_some() && !ix.deferred {
             exclusion_conflict(cx, heap, ix, &values, Some(tid), Conflict::Error)?;
         }
     }
@@ -2114,7 +2200,9 @@ pub(crate) fn build_index(
     let heap = ind.indrelid;
     let layout = heap_layout(cat, heap);
     let info = index_info(cat, c, index, &layout)?;
-    let ecx = crate::copy::bare_cx(ctx);
+    let mut ecx = crate::copy::bare_cx(ctx);
+    // the new index is in `cat` (error details name its columns)
+    ecx.io.cat = cat;
     let desc = cat.tuple_desc(heap);
     let heap_loc = cat.locator(c, heap)?;
     let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());

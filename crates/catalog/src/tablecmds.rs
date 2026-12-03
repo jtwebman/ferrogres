@@ -763,6 +763,16 @@ impl CatalogSnapshot {
             .find(|c| c.contype == b'n' && c.conkey.as_deref() == Some(&[attnum][..]))
     }
 
+    /// The column has a valid not-null constraint (upstream's
+    /// `attnullability == ATTNULLABLE_VALID`): its rows are known not null.
+    /// A NOT VALID one keeps `attnotnull`, but old rows may hold nulls.
+    pub fn att_not_null_valid(&self, a: &PgAttribute) -> bool {
+        a.attnotnull
+            && self
+                .not_null_constraint(a.attrelid, a.attnum)
+                .is_none_or(|c| c.convalidated)
+    }
+
     /// SET NOT NULL (`ATExecSetNotNull`): a pg_constraint `n` row named
     /// `conname` and `attnotnull`. Checking the rows is the caller's.
     pub fn add_not_null(

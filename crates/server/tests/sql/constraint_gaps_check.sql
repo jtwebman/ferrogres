@@ -11,7 +11,15 @@ insert into pk1c values (null);
 insert into nn5c values (null);
 create extension if not exists amcheck;
 select count(*) as checked from pg_index
-  where indrelid::regclass::text ~ '^(pk|ex)' and bt_index_check(indexrelid, true)::text = '';
+  where indrelid::regclass::text ~ '^(pk[0-9]|ex[0-9])' and bt_index_check(indexrelid, true)::text = '';
 \d+ ex1
 \d+ pk1c
 \d+ nn5c
+insert into nnv5 values (null);
+\d+ nnv5
+begin;
+insert into exd2 values (1, 'q');
+update exd2 set t = 'qq' where t = 'q';
+commit;
+insert into exd3 values (1, 5);
+select count(*) as recheck_triggers from pg_trigger where tgfoid = 'unique_key_recheck'::regproc and tgrelid::regclass::text like 'exd%';

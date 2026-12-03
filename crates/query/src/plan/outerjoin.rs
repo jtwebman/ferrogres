@@ -194,7 +194,7 @@ fn pass2(
                     || matches!(&q.rte(v.0).kind, RteKind::Relation { relid, inh, relkind }
                         if !(*inh && *relkind != b'p'
                             && cat.rel(*relid).is_some_and(|c| c.relhassubclass))
-                            && cat.attribute(*relid, v.1).is_some_and(|a| a.attnotnull)))
+                            && cat.attribute(*relid, v.1).is_some_and(|a| cat.att_not_null_valid(a))))
         };
         if forced
             .iter()
