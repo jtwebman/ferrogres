@@ -961,7 +961,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from polymorphism run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-167 identity columns on partitioned tables
-- status: todo
+- status: doing (agent, branch p1-167)
 - deps: —
 - owns: crates/query (seqcmds identity, tablecmds partition create/attach)
 - do: identity ALTERs (ADD/SET/DROP IDENTITY) recurse to partitions; new/attached partitions inherit the parent's identity (shared sequence); "cannot add identity to a column of only the partitioned table", "cannot add identity to a column of a partition" and related tablecmds.c msgids; seqcmds.rs handles identity only for relkinds r/f today.
