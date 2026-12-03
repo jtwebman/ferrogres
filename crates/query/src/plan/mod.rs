@@ -1333,9 +1333,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 )]
             };
         let mut out = Vec::new();
-        for (mut plan, hashed) in cands {
+        for (mut plan, mut hashed) in cands {
             if q.has_window_funcs {
-                plan = p.windows(plan)?;
+                let (w, order) = p.windows(plan)?;
+                plan = w;
+                hashed = Some(order);
             }
             if q.command_type == CmdType::Select {
                 mark_projecting_scan(&mut plan);
@@ -2807,7 +2809,7 @@ impl Planner<'_, '_> {
         let (q, cat) = (self.q, self.cat);
         // The order the rows are in so far (sort clauses), for ORDER BY.
         let mut sorted: Vec<&SortGroupClause> = Vec::new();
-        if q.set_operations.is_none() && !q.has_window_funcs {
+        if q.set_operations.is_none() {
             sorted = by.iter().flatten().collect();
         }
         let mut cands = Vec::new();
@@ -4063,6 +4065,21 @@ fn active_windows(
     (funcs, wfuncs, active)
 }
 
+/// Whether a WHERE conjunct `a = b` (or `b = a`) by an equality of the
+/// btree family of `sortop` puts `a` and `b` in one equivalence class.
+fn equated(cat: &CatalogSnapshot, quals: &[Expr], a: &Expr, b: &Expr, sortop: Oid) -> bool {
+    let Some((fam, _, _)) = crate::analyze::ordering_op_properties(cat, sortop) else {
+        return false;
+    };
+    let (a, b) = (cost::strip(a), cost::strip(b));
+    quals.iter().any(|q| {
+        matches!(q, Expr::Op(o) if o.kind == OpKind::Op && o.args.len() == 2
+            && ((cost::strip(&o.args[0]) == a && cost::strip(&o.args[1]) == b)
+                || (cost::strip(&o.args[0]) == b && cost::strip(&o.args[1]) == a))
+            && cat.amops_of(o.opno).any(|m| m.amopfamily == fam && m.amopstrategy == 3))
+    })
+}
+
 fn common_prefix_cmp(a: &[SortGroupClause], b: &[SortGroupClause]) -> std::cmp::Ordering {
     for (x, y) in a.iter().zip(b) {
         let o = y
@@ -4084,7 +4101,7 @@ impl Planner<'_, '_> {
     /// needs, then per active window in `select_active_windows` order a
     /// `Sort` and a `WindowAgg`. The projection reads their results; its
     /// qual (WHERE or HAVING) moves down to that first `Result`.
-    fn windows(&self, plan: Plan) -> Result<Plan> {
+    fn windows(&self, plan: Plan) -> Result<(Plan, Vec<SortGroupClause>)> {
         let Plan::Result {
             mut tlist,
             qual,
@@ -4177,7 +4194,30 @@ impl Planner<'_, '_> {
         mark_projecting_scan(&mut plan);
         let nactive = active.len();
         let mut top_qual = Vec::new();
-        for (k, ((w, order), name)) in active.into_iter().zip(names).enumerate() {
+        // make_pathkeys_for_window: keys a WHERE clause equates to a
+        // constant or to an earlier key are redundant (PARTITION BY drops
+        // them; ORDER BY keeps them for peers and RANGE offsets, the sort
+        // doesn't need them).
+        let mut where_quals = Vec::new();
+        // (grouping sets null columns WHERE compared: not equivalent above)
+        if let Some(w) = &q.jointree.quals
+            && q.grouping_sets.is_empty()
+        {
+            conjuncts(w.clone(), &mut where_quals);
+        }
+        let redundant = |sc: &SortGroupClause, before: &[SortGroupClause]| {
+            let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
+            indxpath::sort_pathkeys(cat, &q.target_list, std::slice::from_ref(sc), &where_quals)
+                .is_some_and(|k| k.is_empty())
+                || before.iter().any(|b| {
+                    let be = &q.target_list[sort_group_col(&q.target_list, b)].expr;
+                    b.tle_sort_group_ref == sc.tle_sort_group_ref
+                        || equated(cat, &where_quals, e, be, sc.sortop)
+                })
+        };
+        // The order the rows come in (`path->pathkeys`).
+        let mut cur: Vec<SortGroupClause> = Vec::new();
+        for (k, ((mut w, _), name)) in active.into_iter().zip(names).enumerate() {
             let col = |sc: &SortGroupClause| {
                 let i = sort_group_col(&q.target_list, sc);
                 keys.iter().position(|&k| k == i).expect("window key")
@@ -4186,14 +4226,37 @@ impl Planner<'_, '_> {
                 l.map(|sc| sort_key(cat, sc, col(sc)))
                     .collect::<Result<Vec<_>>>()
             };
-            let sort = sk(&mut order.iter())?;
+            let mut part: Vec<SortGroupClause> = Vec::new();
+            for sc in &w.partition_clause {
+                if !redundant(sc, &part) {
+                    part.push(sc.clone());
+                }
+            }
+            w.partition_clause = part.clone();
+            let mut pathkeys = part;
+            for sc in &w.order_clause {
+                if !redundant(sc, &pathkeys) {
+                    pathkeys.push(sc.clone());
+                }
+            }
             // the first window's input may come sorted (the scan's order)
-            if !sort.is_empty() && !(self.presorted && k == 0) {
+            if k == 0 && self.presorted {
+                cur = pathkeys.clone();
+            }
+            // pathkeys_count_contained_in
+            let sorted = pathkeys.len() <= cur.len()
+                && pathkeys.iter().zip(&cur).all(|(a, b)| {
+                    a.tle_sort_group_ref == b.tle_sort_group_ref
+                        && a.sortop == b.sortop
+                        && a.nulls_first == b.nulls_first
+                });
+            if !sorted {
                 plan = Plan::Sort {
-                    keys: sort,
+                    keys: sk(&mut pathkeys.iter())?,
                     exprs: Vec::new(),
                     child: Box::new(plan),
                 };
+                cur = pathkeys;
             }
             let (ids, mine): (Vec<i16>, Vec<WindowFunc>) = wfuncs
                 .iter()
@@ -4259,10 +4322,11 @@ impl Planner<'_, '_> {
         for e in &mut tlist {
             replace_window_funcs(e, &funcs);
         }
-        Ok(Plan::Result {
+        let plan = Plan::Result {
             tlist,
             qual: Vec::new(),
             child: Some(Box::new(plan)),
-        })
+        };
+        Ok((plan, cur))
     }
 }
