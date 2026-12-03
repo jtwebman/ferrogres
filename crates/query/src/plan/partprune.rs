@@ -1125,6 +1125,7 @@ pub(crate) fn excluded_by_constraints(
     child: Oid,
     rti: usize,
     quals: &[Expr],
+    partition: bool,
 ) -> Result<bool> {
     let immutable = |e: &Expr| {
         let mut ok = true;
@@ -1151,6 +1152,39 @@ pub(crate) fn excluded_by_constraints(
             continue;
         }
         let mut e = crate::nodes::read::string_to_node(con.conbin.as_deref().unwrap_or_default())?;
+        // get_relation_constraints: eval_const_expressions knows the NOT
+        // NULL columns (expr_is_nonnullable)
+        fn notnull_tests(cat: &CatalogSnapshot, child: Oid, e: &mut Expr) {
+            if let Expr::NullTest(n) = e
+                && !n.argisrow
+                && let Expr::Var(v) = &*n.arg
+                && v.varattno > 0
+                && cat
+                    .attribute(child, v.varattno)
+                    .is_some_and(|a| cat.att_not_null_valid(a))
+            {
+                *e = super::clauses::bool_const(Some(n.nulltesttype == NullTestType::IsNotNull));
+                return;
+            }
+            e.children_mut()
+                .into_iter()
+                .for_each(|c| notnull_tests(cat, child, c));
+        }
+        // (after expanding its VIRTUAL columns)
+        if let Some(virt) = crate::generated::virtual_columns(cat, child) {
+            fn expand(e: &mut Expr, virt: &[(i16, Expr)]) {
+                if let Expr::Var(v) = e
+                    && let Some((_, g)) = virt.iter().find(|(a, _)| *a == v.varattno)
+                {
+                    *e = g.clone();
+                    return;
+                }
+                e.children_mut().into_iter().for_each(|c| expand(c, virt));
+            }
+            expand(&mut e, &virt);
+        }
+        notnull_tests(cat, child, &mut e);
+        let mut e = super::clauses::canonicalize(e);
         map_to_root(&mut e, &tmap, rti);
         if !immutable(&e) {
             continue;
@@ -1160,10 +1194,22 @@ pub(crate) fn excluded_by_constraints(
             e => preds.push(e),
         }
     }
+    // include_partition: a partition scanned directly
+    if partition {
+        for mut e in crate::partition::partition_qual(cat, child)? {
+            map_to_root(&mut e, &tmap, rti);
+            preds.push(e);
+        }
+    }
+    let virt = crate::generated::virtual_columns(cat, child).unwrap_or_default();
     for a in cat.columns(child) {
         if cat.att_not_null_valid(a) && !a.attisdropped {
+            let arg = match virt.iter().find(|(n, _)| *n == a.attnum) {
+                Some((_, g)) => g.clone(),
+                None => var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation),
+            };
             let mut e = Expr::NullTest(NullTest {
-                arg: Box::new(var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation)),
+                arg: Box::new(arg),
                 nulltesttype: NullTestType::IsNotNull,
                 argisrow: false,
                 location: Loc(-1),

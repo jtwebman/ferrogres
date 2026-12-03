@@ -225,6 +225,48 @@ pub(crate) fn child_attno(c: &InhChild, attno: i16) -> i16 {
 
 /// `adjust_appendrel_attrs`: `e` over parent `rti`'s columns, over child
 /// `c`'s instead.
+/// `restriction_is_always_true` / `restriction_is_always_false` of a
+/// member's copy of a qual (`Some(true)` / `Some(false)`): NullTests of
+/// its valid NOT NULL columns, and ORs of them.
+pub(super) fn member_qual_const(
+    cat: &CatalogSnapshot,
+    rti: usize,
+    c: &InhChild,
+    q: &Expr,
+) -> Option<bool> {
+    let mut q = q.clone();
+    translate(&mut q, rti, c);
+    fn walk(cat: &CatalogSnapshot, c: &InhChild, q: &Expr) -> Option<bool> {
+        match q {
+            Expr::NullTest(n) if !n.argisrow => match &*n.arg {
+                Expr::Var(v)
+                    if v.varno == c.rti
+                        && v.varlevelsup == 0
+                        && v.varattno > 0
+                        && cat
+                            .attribute(c.relid, v.varattno)
+                            .is_some_and(|a| cat.att_not_null_valid(a)) =>
+                {
+                    Some(n.nulltesttype == parser::ast::NullTestType::IsNotNull)
+                }
+                _ => None,
+            },
+            Expr::Bool(b) if b.boolop == parser::ast::BoolExprType::Or => {
+                let arms: Vec<Option<bool>> = b.args.iter().map(|a| walk(cat, c, a)).collect();
+                if arms.contains(&Some(true)) {
+                    Some(true)
+                } else if arms.iter().all(|a| *a == Some(false)) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+    walk(cat, c, &q)
+}
+
 fn translate(e: &mut Expr, rti: usize, c: &InhChild) {
     if let Expr::Var(v) = e
         && v.varno == rti
@@ -403,6 +445,7 @@ impl Planner<'_, '_> {
                     cols: read.iter().map(|&a| child_attno(c, a)).collect(),
                     qual: qual
                         .iter()
+                        .filter(|q| member_qual_const(self.cat, rti, c, q) != Some(true))
                         .map(|q| {
                             let mut q = q.clone();
                             translate(&mut q, rti, c);

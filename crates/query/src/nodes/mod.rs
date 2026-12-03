@@ -2290,6 +2290,8 @@ pub enum Plan {
     Dummy {
         layout: Vec<(usize, i16)>,
         relids: Vec<usize>,
+        /// A set operation's (`RESULT_TYPE_UPPER`: "Replaces: Aggregate").
+        upper: bool,
     },
     /// INTERSECT / EXCEPT [ALL] of two inputs over all their columns
     /// (nodeSetOp.c): sorted inputs, or with `hashed` (`partitions`

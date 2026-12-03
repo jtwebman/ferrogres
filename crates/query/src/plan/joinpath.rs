@@ -724,6 +724,47 @@ fn cheapest(list: &[Path]) -> Path {
     list[cheapest_of(list, false)].clone()
 }
 
+/// [`dummy_paths`] of the join of `a` and `b` (its columns are both
+/// sides').
+fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &BTreeSet<usize>) -> Vec<Path> {
+    let (ca, cb) = (cheapest(a), cheapest(b));
+    let join = Path {
+        shape: Rc::new(Shape::Join {
+            method: Method::Nest,
+            jointype,
+            outer: ca.shape.clone(),
+            inner: cb.shape.clone(),
+            conds: Vec::new(),
+            joinqual: Vec::new(),
+            qual: Vec::new(),
+        }),
+        est: Est {
+            width: ca.est.width + cb.est.width,
+            ..ca.est
+        },
+        ..ca
+    };
+    dummy_paths(&[join], relids)
+}
+
+/// `mark_dummy_rel`: the one path of a relation proven empty.
+fn dummy_paths(list: &[Path], relids: &BTreeSet<usize>) -> Vec<Path> {
+    let best = cheapest(list);
+    let shape = match &*best.shape {
+        Shape::Dummy(_, r) if r == relids => best.shape.clone(),
+        _ => Rc::new(Shape::Dummy(best.shape.clone(), relids.clone())),
+    };
+    vec![Path {
+        disabled: 0,
+        est: Est {
+            width: best.est.width,
+            ..Est::default()
+        },
+        pathkeys: Vec::new(),
+        shape,
+    }]
+}
+
 /// `get_cheapest_path_for_pathkeys`.
 fn cheapest_for_pathkeys<'p>(list: &'p [Path], keys: &[Pk], startup: bool) -> Option<&'p Path> {
     let mut best: Option<&Path> = None;
@@ -817,6 +858,20 @@ impl<'a> Solver<'_, 'a> {
 
     fn plan_of(&self, r: usize, k: usize) -> &'a Plan {
         &self.plans[&r][k].0
+    }
+
+    /// `is_dummy_rel`.
+    fn is_dummy(&self, list: &[Path]) -> bool {
+        list.iter().any(|p| match &*p.shape {
+            Shape::Dummy(..) => true,
+            Shape::Rel(r, k) => super::is_dummy_plan(self.plan_of(*r, *k)),
+            _ => false,
+        })
+    }
+
+    /// `restriction_is_constant_false`.
+    fn const_false(&self, ids: &[usize]) -> bool {
+        ids.iter().any(|&c| is_const_false(&self.clauses[c]))
     }
 
     /// `cost_rescan` of a path.
@@ -1938,10 +1993,24 @@ impl<'a> Solver<'_, 'a> {
         let (l, lrels) = self.side(&oj.left)?;
         let (r, rrels) = self.side(&oj.right)?;
         // a RIGHT join is a LEFT join the other way around
-        let ((a, arels), (b, brels), jt) = match oj.jointype {
+        let ((a, arels), (mut b, brels), jt) = match oj.jointype {
             JoinType::Right => ((r, rrels), (l, lrels), JoinType::Left),
             jt => ((l, lrels), (r, rrels), jt),
         };
+        // populate_joinrel_with_paths: an empty outer side, or both sides
+        // of a FULL join, empty the join; a constant FALSE join clause
+        // empties a LEFT join's nullable side
+        let jrels: BTreeSet<usize> = arels.union(&brels).copied().collect();
+        if jt == JoinType::Left {
+            if self.is_dummy(&a) || self.const_false(&oj.filter) {
+                return Ok(dummy_join(&a, &b, jt, &jrels));
+            }
+            if self.const_false(&oj.on) && !self.is_dummy(&b) {
+                b = dummy_paths(&b, &brels);
+            }
+        } else if self.is_dummy(&a) && self.is_dummy(&b) || self.const_false(&oj.filter) {
+            return Ok(dummy_join(&a, &b, jt, &jrels));
+        }
         let (ca, cb) = (cheapest(&a), cheapest(&b));
         let rows = self.est.join_rows(
             jt,
@@ -1953,7 +2022,6 @@ impl<'a> Solver<'_, 'a> {
             0.0,
             LVL,
         );
-        let jrels: BTreeSet<usize> = arels.union(&brels).copied().collect();
         let mut list = Vec::new();
         let swapped = if jt == JoinType::Left {
             JoinType::Right
@@ -2375,6 +2443,45 @@ impl<'a> Solver<'_, 'a> {
                 rels.len() - 1
             }
         };
+        // a semi or anti join's variable-free quals are its join's
+        if let Some((_, _, sj, _)) = special {
+            restrict.extend(
+                sj.on
+                    .iter()
+                    .filter(|&&c| level0(&self.clauses[c]).is_empty()),
+            );
+        }
+        // populate_joinrel_with_paths: a join proven empty (by any of its
+        // constructions) stays so
+        if self.is_dummy(&rels[j].paths) {
+            return;
+        }
+        let empty = match special {
+            None => self.is_dummy(&rels[r1].paths) || self.is_dummy(&rels[r2].paths),
+            Some((a, b, sj, _)) if sj.jointype == JoinType::Semi => {
+                self.is_dummy(&rels[a].paths)
+                    || self.is_dummy(&rels[b].paths)
+                    || self.const_false(&sj.on)
+            }
+            Some((a, ..)) => self.is_dummy(&rels[a].paths),
+        };
+        if empty || self.const_false(&restrict) {
+            let (a, b, jt) = match special {
+                Some((a, b, sj, _)) => (a, b, sj.jointype),
+                None => (r1, r2, JoinType::Inner),
+            };
+            rels[j].paths = dummy_join(&rels[a].paths, &rels[b].paths, jt, &rels[j].relids);
+            rels[j].rows = 0.0;
+            return;
+        }
+        // an anti join's constant FALSE qual empties its RHS
+        if let Some((_, b, sj, _)) = special
+            && sj.jointype == JoinType::Anti
+            && self.const_false(&sj.on)
+            && !self.is_dummy(&rels[b].paths)
+        {
+            rels[b].paths = dummy_paths(&rels[b].paths, &rels[b].relids);
+        }
         let rows = rels[j].rows;
         let mut list = std::mem::take(&mut rels[j].paths);
         let Some((a, b, sj, full)) = special else {

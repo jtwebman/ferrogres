@@ -7213,6 +7213,14 @@ fn incremental_sort() {
     );
 }
 
+/// `sql/dummy_rels.sql` (P1-161: provably empty scans, joins and set
+/// operations, NOT NULL columns in constant folding, constraint
+/// exclusion); results and plans, both protocols.
+#[test]
+fn dummy_rels() {
+    difftest_file("dummy_rels.sql", include_str!("sql/dummy_rels.sql"), 75);
+}
+
 /// The pg_aggregate, pg_proc and pg_depend rows of `sql/agg_gaps.sql`'s
 /// CREATE AGGREGATEs, read back by stock from our folder, equal stock's own.
 #[test]

@@ -275,6 +275,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                 Plan::Dummy {
                     layout: Vec::new(),
                     relids: Vec::new(),
+                    upper: false,
                 },
             );
             p.plan.plan = Plan::Material {
@@ -2422,12 +2423,20 @@ impl<'a> Ex<'a> {
                 }
                 self.out.close_group("Target Tables", false);
             }
-            Plan::Dummy { relids, .. } => {
+            Plan::Dummy {
+                relids,
+                upper: setop,
+                ..
+            } => {
                 // show_result_replacement_info
                 let names: Vec<&str> = (relids.iter())
                     .filter_map(|&r| self.names.get(&(lvl, r)).map(String::as_str))
                     .collect();
-                let kind = if names.len() > 1 { "Join" } else { "Scan" };
+                let kind = match (setop, names.len() > 1) {
+                    (true, _) => "Aggregate",
+                    (false, true) => "Join",
+                    (false, false) => "Scan",
+                };
                 self.out
                     .text("Replaces", &format!("{kind} on {}", names.join(", ")));
                 self.out.text("One-Time Filter", "false");

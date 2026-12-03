@@ -742,6 +742,33 @@ fn sublink_type_name(t: SubLinkType) -> &'static str {
 }
 
 /// The leftmost leaf of a set operation tree.
+/// The leaves of a set operation.
+fn setop_leaves(op: &SetOperationStmt, out: &mut Vec<usize>) {
+    for c in [&op.larg, &op.rarg] {
+        match c {
+            SetOpChild::Leaf(rti) => out.push(*rti),
+            SetOpChild::Op(o) => setop_leaves(o, out),
+        }
+    }
+}
+
+/// A set operation proven empty (`mark_dummy_rel` of its
+/// `UPPERREL_SETOP` relation).
+fn setop_dummy(op: &SetOperationStmt) -> Plan {
+    let mut relids = Vec::new();
+    setop_leaves(op, &mut relids);
+    relids.sort();
+    // (its output columns are named for the leftmost leaf's)
+    let first = leftmost(op);
+    Plan::Dummy {
+        layout: (1..=op.col_types.len() as i16)
+            .map(|a| (first, a))
+            .collect(),
+        relids,
+        upper: true,
+    }
+}
+
 fn leftmost(op: &SetOperationStmt) -> usize {
     let mut node = &op.larg;
     loop {
@@ -2083,11 +2110,31 @@ pub(crate) fn materializes_output(p: &Plan) -> bool {
     )
 }
 
+/// A plan proven to return no rows: a dummy rel, or a subquery whose
+/// final relation is one (`set_subquery_pathlist`), projected, sorted or
+/// limited.
+fn is_dummy_plan(p: &Plan) -> bool {
+    match p {
+        Plan::Dummy { .. } => true,
+        Plan::SubqueryScan { child, .. }
+        | Plan::Result {
+            child: Some(child), ..
+        }
+        | Plan::ProjectSet {
+            child: Some(child), ..
+        }
+        | Plan::Sort { child, .. }
+        | Plan::Limit { child, .. } => is_dummy_plan(child),
+        _ => false,
+    }
+}
+
 /// The empty stand-in for `p`, which reads `relids`.
 fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
     Plan::Dummy {
         layout: p.layout(),
         relids: relids.into_iter().collect(),
+        upper: false,
     }
 }
 
@@ -3506,8 +3553,23 @@ impl Planner<'_, '_> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
         // a constant FALSE restriction (a row-level security default deny)
         // makes it a dummy rel (relation_excluded_by_constraints)
+        // constraint_exclusion = on: also a qual refuting the others or
+        // the table's constraints
+        let refuted = |p: &Self| -> Result<bool> {
+            let RteKind::Relation { relid, relkind, .. } = p.q.rte(rti).kind else {
+                return Ok(false);
+            };
+            let on =
+                p.g.env
+                    .is_some_and(|e| e.enable.constraint_exclusion == ConstraintExclusion::On);
+            Ok(on
+                && relkind != b'p'
+                && !p.inh.contains_key(&rti)
+                && !qual.is_empty()
+                && partprune::excluded_by_constraints(p.cat, relid, relid, rti, &qual, true)?)
+        };
         if let RteKind::Relation { relid, .. } = self.q.rte(rti).kind
-            && qual.iter().any(is_const_false)
+            && (qual.iter().any(is_const_false) || refuted(self)?)
         {
             let scan = if self.inh.contains_key(&rti) {
                 self.inherited_scan(rti, Vec::new())?
@@ -3544,11 +3606,20 @@ impl Planner<'_, '_> {
                     .unwrap()
                     .retain(|c| p.leaves.contains(&c.relid));
             }
-            // relation_excluded_by_constraints for each member
+            // relation_excluded_by_constraints for each member: a qual
+            // its NOT NULL columns make FALSE, then its constraints
+            let cat = self.cat;
+            self.inh.get_mut(&rti).unwrap().retain(|c| {
+                !qual
+                    .iter()
+                    .any(|q| inherit::member_qual_const(cat, rti, c, q) == Some(false))
+            });
             if enable.constraint_exclusion != ConstraintExclusion::Off {
                 let mut keep = Vec::new();
                 for c in &self.inh[&rti] {
-                    if !partprune::excluded_by_constraints(self.cat, relid, c.relid, rti, &qual)? {
+                    if !partprune::excluded_by_constraints(
+                        self.cat, relid, c.relid, rti, &qual, false,
+                    )? {
                         keep.push(c.clone());
                     }
                 }
@@ -3947,11 +4018,21 @@ impl Planner<'_, '_> {
         if op.op == SetOpKind::Union {
             let mut children = Vec::new();
             self.union_children(op, &mut children)?;
-            let plan = Plan::Append {
-                children,
-                apprelid: 0,
-                cols: Vec::new(),
-                prune: None,
+            // generate_union_paths: empty children add nothing
+            children.retain(|c| !is_dummy_plan(c));
+            if children.is_empty() {
+                return Ok(setop_dummy(op));
+            }
+            // (a single-child Append goes in setrefs.c)
+            let plan = if children.len() == 1 {
+                children.pop().unwrap()
+            } else {
+                Plan::Append {
+                    children,
+                    apprelid: 0,
+                    cols: Vec::new(),
+                    prune: None,
+                }
             };
             if op.all {
                 return Ok(plan);
@@ -4019,6 +4100,16 @@ impl Planner<'_, '_> {
         };
         let mut left = self.set_op_child(&op.larg, &op.larg_tlist)?;
         let mut right = self.set_op_child(&op.rarg, &op.rarg_tlist)?;
+        // generate_nonunion_paths: an empty left input (or either input
+        // of an INTERSECT) empties it; EXCEPT ALL of an empty right input
+        // is the left one
+        let (ldummy, rdummy) = (is_dummy_plan(&left), is_dummy_plan(&right));
+        if ldummy || (rdummy && op.op == SetOpKind::Intersect) {
+            return Ok(setop_dummy(op));
+        }
+        if rdummy && op.all {
+            return Ok(left);
+        }
         let mut cands = Vec::new();
         if let Some(est) = self.estimator() {
             let n = keys.len();

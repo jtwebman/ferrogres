@@ -75,6 +75,9 @@ pub struct MergeJoin {
     ikeys: Vec<Option<Datum>>,
     matched_outer: bool,
     matched_inner: bool,
+    /// A constant FALSE join qual of a RIGHT or FULL join
+    /// (`mj_ConstFalseJoin`): no pair compares equal.
+    const_false: bool,
     /// The inner rows from the marked one on (`buf[0]`, once marked) and
     /// the next one to read again; rows are kept once something is marked.
     buf: Vec<Row>,
@@ -167,6 +170,12 @@ impl<'a> MergeJoin {
             ikeys: vec![None; n],
             matched_outer: false,
             matched_inner: false,
+            // check_constant_qual
+            const_false: matches!(jointype, JoinType::Right | JoinType::Full)
+                && joinqual.iter().any(|e| {
+                    matches!(e, crate::nodes::Expr::Const(k)
+                        if !k.value.as_ref().is_some_and(|d| d.as_bool()))
+                }),
             buf: Vec::new(),
             pos: 0,
         })
@@ -265,7 +274,7 @@ impl<'a> MergeJoin {
                 break;
             }
         }
-        if result == Ordering::Equal && nulleqnull {
+        if result == Ordering::Equal && (nulleqnull || self.const_false) {
             result = Ordering::Greater;
         }
         Ok(result)
