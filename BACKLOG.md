@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-170 extended statistics, slice 1: ANALYZE builds pg_statistic_ext_data
+- status: doing (agent, branch p1-170)
+- deps: —
+- owns: crates/query (ANALYZE: extended stats build), crates/catalog (statext data rows), crates/types if serialization helpers belong there — not plan/ or the explain estimator (P1-158)
+- do: ANALYZE computes and stores ndistinct (mvdistinct.c), functional dependencies (dependencies.c), MCV lists (mcv.c) and expression stats (extended_stats.c BuildRelationExtStatistics, statext_compute_stattarget, sample rows) for CREATE STATISTICS objects; serialized forms byte-identical to stock (pg_ndistinct/pg_dependencies/pg_mcv_list output functions, pg_stats_ext / pg_stats_ext_exprs views, pg_mcv_list_items). Slice 2 (separate task): use them in clause selectivity and estimate_num_groups.
+- done when: stats_ext hunks that show pg_stats_ext / pg_statistic_ext_data contents or the serialized types match stock run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-169 planner cost gaps exposed by real subquery estimates
 - status: todo
 - deps: —
