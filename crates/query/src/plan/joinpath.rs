@@ -658,47 +658,7 @@ impl<'a> Solver<'_, 'a> {
     /// The Vars equal to `seed` in a relation of `rels` by `family`: the
     /// equivalence class members there, in class order.
     fn closure(&self, seed: &[VarKey], rels: Option<&BTreeSet<usize>>, family: Oid) -> Vec<VarKey> {
-        let mut set: Vec<VarKey> = seed.to_vec();
-        loop {
-            let mut grew = false;
-            for m in self.mclause.iter().flatten() {
-                if !m.ec || m.family != family {
-                    continue;
-                }
-                if rels.is_some_and(|r| !self.rels(m).is_subset(r)) {
-                    continue;
-                }
-                for (a, b) in [(m.l, m.r), (m.r, m.l)] {
-                    if set.contains(&a) && !set.contains(&b) {
-                        set.push(b);
-                        grew = true;
-                    }
-                }
-            }
-            if !grew {
-                break;
-            }
-        }
-        set.sort_by_key(|v| self.ec_order(v, family));
-        set
-    }
-
-    /// A Var's position in its equivalence class (the order members join it).
-    fn ec_order(&self, v: &VarKey, family: Oid) -> usize {
-        let mut n = 0;
-        for m in self.mclause.iter().flatten() {
-            if m.family != family {
-                continue;
-            }
-            if m.l == *v {
-                return n;
-            }
-            if m.r == *v {
-                return n + 1;
-            }
-            n += 2;
-        }
-        n
+        ec_closure(&self.mclause, &self.members, seed, rels, family)
     }
 
     /// The relations a merge clause reads.
@@ -2017,6 +1977,7 @@ impl Planner<'_, '_> {
                 m.ec = true;
             }
         }
+        let mclause_b = mclause.clone();
         let joinclauses: Vec<usize> = inner.into_iter().chain(on).collect();
         // query_pathkeys: a plain SELECT's ORDER BY (no LIMIT: no
         // fractional costs here)
@@ -2122,6 +2083,7 @@ impl Planner<'_, '_> {
             plans: &plans,
             clauses: &s.clauses,
             members: &members,
+            mclause: &mclause_b,
         };
         Ok(b.build(&best.shape))
     }
@@ -2230,12 +2192,80 @@ fn commute(cat: &catalog::CatalogSnapshot, c: &Expr) -> Expr {
     e
 }
 
+/// The relations a merge clause reads.
+fn clause_rels(members: &Members, m: &MClause) -> BTreeSet<usize> {
+    let ms = &members.0;
+    ms[m.l].relids.union(&ms[m.r].relids).copied().collect()
+}
+
+/// The Vars equal to `seed` in a relation of `rels` by `family`: the
+/// equivalence class members there, in class order.
+fn ec_closure(
+    mclause: &[Option<MClause>],
+    members: &Members,
+    seed: &[VarKey],
+    rels: Option<&BTreeSet<usize>>,
+    family: Oid,
+) -> Vec<VarKey> {
+    let mut set: Vec<VarKey> = seed.to_vec();
+    loop {
+        let mut grew = false;
+        for m in mclause.iter().flatten() {
+            if !m.ec || m.family != family {
+                continue;
+            }
+            if rels.is_some_and(|r| !clause_rels(members, m).is_subset(r)) {
+                continue;
+            }
+            for (a, b) in [(m.l, m.r), (m.r, m.l)] {
+                if set.contains(&a) && !set.contains(&b) {
+                    set.push(b);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    set.sort_by_key(|v| ec_order(mclause, v, family));
+    set
+}
+
+/// A Var's position in its equivalence class (the order members join it).
+fn ec_order(mclause: &[Option<MClause>], v: &VarKey, family: Oid) -> usize {
+    let mut n = 0;
+    for m in mclause.iter().flatten() {
+        if m.family != family {
+            continue;
+        }
+        if m.l == *v {
+            return n;
+        }
+        if m.r == *v {
+            return n + 1;
+        }
+        n += 2;
+    }
+    n
+}
+
+/// The relations a plan shape reads.
+fn shape_rels(s: &Shape) -> BTreeSet<usize> {
+    match s {
+        Shape::Rel(r, _) => BTreeSet::from([*r]),
+        Shape::Dummy(c, _) | Shape::Unique { child: c, .. } => shape_rels(c),
+        Shape::Join { outer, inner, .. } => &shape_rels(outer) | &shape_rels(inner),
+    }
+}
+
 /// Plans of join paths (`create_join_plan`).
 struct Builder<'b> {
     cat: &'b catalog::CatalogSnapshot,
     plans: &'b HashMap<usize, ScanPaths>,
     clauses: &'b [Expr],
     members: &'b Members,
+    mclause: &'b [Option<MClause>],
 }
 
 impl Builder<'_> {
@@ -2243,9 +2273,97 @@ impl Builder<'_> {
         ids.iter().map(|&i| self.clauses[i].clone()).collect()
     }
 
-    /// `make_sort_from_pathkeys`: each key on the first of its members
-    /// `child` returns, else on the first it can compute (sorted on
-    /// as an extra column, like a resjunk tlist entry).
+    /// The clauses `ids` of an inner join of `o` and `i`, an equivalence
+    /// class's equalities rebuilt the way stock does
+    /// (`generate_join_implied_equalities_normal`): one clause per class
+    /// between the first member of each side (in class order), the side
+    /// with the first relation in the range table first (stock builds it
+    /// when the first of the two joins its relations). `ordered`: hash and
+    /// merge clauses, outer side first.
+    fn joined(
+        &self,
+        ids: &[usize],
+        o: &BTreeSet<usize>,
+        i: &BTreeSet<usize>,
+        ordered: bool,
+    ) -> Vec<Expr> {
+        let mut seen: Vec<(Oid, VarKey)> = Vec::new();
+        let mut out = Vec::new();
+        let outer_first = o.first() < i.first();
+        let (a, b) = if outer_first { (o, i) } else { (i, o) };
+        for &c in ids {
+            let Some(m) = self.mclause[c].filter(|m| m.ec) else {
+                out.push(self.clauses[c].clone());
+                continue;
+            };
+            let class = ec_closure(self.mclause, self.members, &[m.l], None, m.family);
+            let key = (m.family, class.iter().copied().min().unwrap_or(m.l));
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let side = |s: &BTreeSet<usize>| -> Vec<VarKey> {
+                (class.iter().copied())
+                    .filter(|&k| {
+                        let r = &self.members.0[k].relids;
+                        !r.is_empty() && r.is_subset(s)
+                    })
+                    .collect()
+            };
+            let isvar = |k: VarKey| matches!(self.members.0[k].expr, Expr::Var(_));
+            let (mut best, mut score) = (None, -1);
+            'search: for x in side(a) {
+                for y in side(b) {
+                    let sc = isvar(x) as i32 + isvar(y) as i32 + 1;
+                    if sc > score {
+                        (best, score) = (Some((x, y)), sc);
+                        if sc == 3 {
+                            break 'search;
+                        }
+                    }
+                }
+            }
+            let written = &self.clauses[c];
+            let clause = match best {
+                Some((x, y)) if (x, y) == (m.l, m.r) => Some(written.clone()),
+                Some((x, y)) if (x, y) == (m.r, m.l) => Some(commute(self.cat, written)),
+                // another pair of members of the same types
+                Some((x, y))
+                    if self.members.0[x].typ == self.members.0[m.l].typ
+                        && self.members.0[y].typ == self.members.0[m.r].typ =>
+                {
+                    let mut e = written.clone();
+                    if let Expr::Op(op) = &mut e {
+                        op.args[0] = self.members.0[x].expr.clone();
+                        op.args[1] = self.members.0[y].expr.clone();
+                    }
+                    Some(e)
+                }
+                _ => None,
+            };
+            // `clause` has the `a` side first
+            let clause = match clause {
+                Some(e) => e,
+                None => {
+                    // (no operator for the picked members: as written)
+                    let target = if ordered { o } else { a };
+                    out.push(if self.members.0[m.l].relids.is_subset(target) {
+                        written.clone()
+                    } else {
+                        commute(self.cat, written)
+                    });
+                    continue;
+                }
+            };
+            out.push(if ordered && !outer_first {
+                commute(self.cat, &clause)
+            } else {
+                clause
+            });
+        }
+        out
+    }
+
     fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {
         let layout = child.layout();
         let mut exprs: Vec<Expr> = Vec::new();
@@ -2357,15 +2475,17 @@ impl Builder<'_> {
             Shape::Join {
                 method,
                 jointype,
-                outer,
-                inner,
-                conds,
-                joinqual,
-                qual,
+                outer: so,
+                inner: si,
+                conds: cond_ids,
+                joinqual: joinqual_ids,
+                qual: qual_ids,
             } => {
-                let outer = self.build(outer);
-                let inner = self.build(inner);
-                let conds: Vec<Expr> = conds
+                let outer = self.build(so);
+                let inner = self.build(si);
+                let conds = cond_ids;
+                let (joinqual, qual) = (joinqual_ids, qual_ids);
+                let mut conds: Vec<Expr> = conds
                     .iter()
                     .map(|&(c, swap)| {
                         if swap {
@@ -2375,6 +2495,17 @@ impl Builder<'_> {
                         }
                     })
                     .collect();
+                let (mut joinqual, mut qual) = (self.exprs(joinqual), self.exprs(qual));
+                if *jointype == JoinType::Inner {
+                    let (o, i) = (shape_rels(so), shape_rels(si));
+                    let ids: Vec<usize> = cond_ids.iter().map(|c| c.0).collect();
+                    let derived = self.joined(&ids, &o, &i, true);
+                    if derived.len() == conds.len() {
+                        conds = derived;
+                    }
+                    joinqual = self.joined(joinqual_ids, &o, &i, false);
+                    qual = self.joined(qual_ids, &o, &i, false);
+                }
                 match method {
                     Method::Hash { .. } => Plan::HashJoin {
                         jointype: *jointype,
@@ -2383,8 +2514,8 @@ impl Builder<'_> {
                             child: Box::new(inner),
                         }),
                         hashclauses: conds,
-                        joinqual: self.exprs(joinqual),
-                        qual: self.exprs(qual),
+                        joinqual,
+                        qual,
                     },
                     Method::Merge {
                         outer_sort,
@@ -2412,8 +2543,8 @@ impl Builder<'_> {
                             inner: Box::new(inner),
                             mergeclauses: conds,
                             strategies: strategies.clone(),
-                            joinqual: self.exprs(joinqual),
-                            qual: self.exprs(qual),
+                            joinqual,
+                            qual,
                         }
                     }
                     Method::Nest | Method::NestMat => Plan::NestLoop {
@@ -2427,8 +2558,8 @@ impl Builder<'_> {
                         } else {
                             inner
                         }),
-                        joinqual: self.exprs(joinqual),
-                        qual: self.exprs(qual),
+                        joinqual,
+                        qual,
                         params: Vec::new(),
                     },
                 }
