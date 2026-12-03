@@ -157,7 +157,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
             // CREATE TYPE ... (INPUT = fn): call the function
             Some(t) if user_base_type(t) => {
                 let ioparam = if t.typelem != 0 { t.typelem } else { typ };
-                let args = vec![
+                let args = [
                     Some(Datum::from_bytes(s.as_bytes())),
                     Some(Datum::from_oid(ioparam)),
                     Some(Datum::from_i32(typmod)),
