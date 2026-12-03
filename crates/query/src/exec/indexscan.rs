@@ -732,7 +732,7 @@ impl BitmapTree {
                     cx.instr
                         .as_ref()
                         .map_or(super::instr::key(p), |i| i.resolve(p)),
-                index.indexid,
+                    index.indexid,
                     crate::ginutil::GinKeys::new(cx, index)?,
                 )
             }
@@ -747,7 +747,7 @@ impl BitmapTree {
                     cx.instr
                         .as_ref()
                         .map_or(super::instr::key(p), |i| i.resolve(p)),
-                index.indexid,
+                    index.indexid,
                     crate::gistutil::GistKeys::new(cx, index)?,
                 )
             }
@@ -762,7 +762,7 @@ impl BitmapTree {
                     cx.instr
                         .as_ref()
                         .map_or(super::instr::key(p), |i| i.resolve(p)),
-                index.indexid,
+                    index.indexid,
                     crate::hashutil::HashKeys::new(cx, index)?,
                 )
             }
@@ -777,7 +777,7 @@ impl BitmapTree {
                     cx.instr
                         .as_ref()
                         .map_or(super::instr::key(p), |i| i.resolve(p)),
-                index.indexid,
+                    index.indexid,
                     crate::brinutil::BrinKeys::new(cx, index)?,
                 )
             }

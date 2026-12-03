@@ -751,7 +751,7 @@ impl Xact {
         let r = match self.tx.take() {
             Some(tx) => match &self.storage {
                 Some(s) if ddl.is_some() || shared => s.catalogs.commit(tx, s.db, ddl, shared),
-                _ => tx.commit().map_err(PgError::from),
+                _ => tx.commit(),
             },
             None => Ok(()),
         };

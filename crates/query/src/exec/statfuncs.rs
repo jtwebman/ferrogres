@@ -8,7 +8,10 @@ use storage::Oid;
 use types::Datum;
 
 /// `f` over the session's statistics; None without a server.
-fn stats<T>(cx: &FnCx, f: impl FnOnce(&mut Local, &StatsHub, Consistency) -> T) -> Result<Option<T>> {
+fn stats<T>(
+    cx: &FnCx,
+    f: impl FnOnce(&mut Local, &StatsHub, Consistency) -> T,
+) -> Result<Option<T>> {
     let env = cx.env()?;
     let Some(hub) = &env.session.stats_hub else {
         return Ok(None);
@@ -38,7 +41,9 @@ fn rel_i64(cx: &FnCx, a: &[Option<Datum>], f: fn(&TabEntry) -> i64) -> Result<Op
 
 /// `PG_STAT_GET_RELENTRY_FLOAT8`.
 fn rel_f64(cx: &FnCx, a: &[Option<Datum>], f: fn(&TabEntry) -> i64) -> Result<Option<Datum>> {
-    Ok(Some(Datum::from_f64(tab(cx, a)?.map_or(0, |e| f(&e)) as f64)))
+    Ok(Some(Datum::from_f64(
+        tab(cx, a)?.map_or(0, |e| f(&e)) as f64
+    )))
 }
 
 /// `PG_STAT_GET_RELENTRY_TIMESTAMPTZ`: NULL without one, or if never.
@@ -101,7 +106,11 @@ fn reset_one(cx: &FnCx, a: &[Option<Datum>], func: bool) -> Result<Option<Datum>
     if let Some(h) = &env.session.stats_hub {
         // IsSharedRelation: a shared catalog's stats are under database 0
         let shared = !func && cx.io.cat.rel(oid0(a)).is_some_and(|r| r.relisshared);
-        let db = if shared { 0 } else { env.session.stats.borrow().db };
+        let db = if shared {
+            0
+        } else {
+            env.session.stats.borrow().db
+        };
         h.reset_one(db, oid0(a), func);
     }
     void()
@@ -203,7 +212,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_total_autovacuum_time" => {
             Scalar(|cx, a| rel_f64(cx, a, |e| e.total_autovacuum_time))
         }
-        "pg_stat_get_total_analyze_time" => Scalar(|cx, a| rel_f64(cx, a, |e| e.total_analyze_time)),
+        "pg_stat_get_total_analyze_time" => {
+            Scalar(|cx, a| rel_f64(cx, a, |e| e.total_analyze_time))
+        }
         "pg_stat_get_total_autoanalyze_time" => {
             Scalar(|cx, a| rel_f64(cx, a, |e| e.total_autoanalyze_time))
         }
@@ -227,12 +238,12 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_function_calls" => {
             Scalar(|cx, a| Ok(func(cx, a)?.map(|e| Datum::from_i64(e.calls))))
         }
-        "pg_stat_get_function_total_time" => Scalar(|cx, a| {
-            Ok(func(cx, a)?.map(|e| Datum::from_f64(e.total_time as f64 / 1000.0)))
-        }),
-        "pg_stat_get_function_self_time" => Scalar(|cx, a| {
-            Ok(func(cx, a)?.map(|e| Datum::from_f64(e.self_time as f64 / 1000.0)))
-        }),
+        "pg_stat_get_function_total_time" => {
+            Scalar(|cx, a| Ok(func(cx, a)?.map(|e| Datum::from_f64(e.total_time as f64 / 1000.0))))
+        }
+        "pg_stat_get_function_self_time" => {
+            Scalar(|cx, a| Ok(func(cx, a)?.map(|e| Datum::from_f64(e.self_time as f64 / 1000.0))))
+        }
         "pg_stat_get_function_stat_reset_time" => {
             Scalar(|cx, a| Ok(func(cx, a)?.and_then(|e| ts(e.stat_reset_time))))
         }
@@ -289,9 +300,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .map_or(0, |h| h.backends().iter().filter(|b| b.1.db == db).count());
             Ok(Some(Datum::from_i32(n as i32)))
         }),
-        "pg_stat_get_snapshot_timestamp" => {
-            Scalar(|cx, _| Ok(stats(cx, |l, _, m| l.snapshot_timestamp(m))?.flatten().map(Datum::from_i64)))
-        }
+        "pg_stat_get_snapshot_timestamp" => Scalar(|cx, _| {
+            Ok(stats(cx, |l, _, m| l.snapshot_timestamp(m))?
+                .flatten()
+                .map(Datum::from_i64))
+        }),
         "pg_stat_clear_snapshot" => Scalar(|cx, _| {
             cx.env()?.session.stats.borrow_mut().clear_snapshot();
             void()
@@ -313,8 +326,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
             match text_arg(a, 0).as_deref() {
                 None
                 | Some(
-                    "archiver" | "bgwriter" | "checkpointer" | "io" | "lock"
-                    | "recovery_prefetch" | "slru" | "wal",
+                    "archiver" | "bgwriter" | "checkpointer" | "io" | "lock" | "recovery_prefetch"
+                    | "slru" | "wal",
                 ) => {}
                 Some(t) => {
                     return Err(error!(
@@ -336,18 +349,16 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let obj = a.get(2).and_then(|d| d.as_ref()).map_or(0, |d| d.as_i64()) as Oid;
             let have = match kind.to_ascii_lowercase().as_str() {
                 "archiver" | "bgwriter" | "checkpointer" | "io" | "lock" | "slru" | "wal" => true,
-                k @ ("database" | "relation" | "function") => {
-                    stats(cx, |l, h, _| {
-                        let s = h.store();
-                        let mine = db == l.db && l.has_pending(obj, k == "function");
-                        match k {
-                            "database" => obj == 0 && s.dbs.contains_key(&db),
-                            "relation" => mine || s.tabs.contains_key(&(db, obj)),
-                            _ => mine || s.funcs.contains_key(&(db, obj)),
-                        }
-                    })?
-                    .unwrap_or(false)
-                }
+                k @ ("database" | "relation" | "function") => stats(cx, |l, h, _| {
+                    let s = h.store();
+                    let mine = db == l.db && l.has_pending(obj, k == "function");
+                    match k {
+                        "database" => obj == 0 && s.dbs.contains_key(&db),
+                        "relation" => mine || s.tabs.contains_key(&(db, obj)),
+                        _ => mine || s.funcs.contains_key(&(db, obj)),
+                    }
+                })?
+                .unwrap_or(false),
                 "replslot" | "subscription" | "backend" => false,
                 _ => {
                     return Err(error!(

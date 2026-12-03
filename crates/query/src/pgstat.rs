@@ -214,7 +214,15 @@ impl StatsHub {
 
     /// `pgstat_report_analyze`, with `live`/`dead` already corrected for
     /// the running transaction ([`Local::analyze_counts`]).
-    pub fn report_analyze(&self, db: Oid, rel: Oid, live: Counter, dead: Counter, reset: bool, start: i64) {
+    pub fn report_analyze(
+        &self,
+        db: Oid,
+        rel: Oid,
+        live: Counter,
+        dead: Counter,
+        reset: bool,
+        start: i64,
+    ) {
         let ts = now();
         let mut s = self.store();
         let e = s.tabs.entry((db, rel)).or_default();
@@ -393,7 +401,12 @@ impl Local {
 
     /// `pgstat_report_analyze`'s correction: ANALYZE saw this
     /// transaction's changes, which it reports itself at its end.
-    pub fn analyze_counts(&self, rel: Oid, mut live: Counter, mut dead: Counter) -> (Counter, Counter) {
+    pub fn analyze_counts(
+        &self,
+        rel: Oid,
+        mut live: Counter,
+        mut dead: Counter,
+    ) -> (Counter, Counter) {
         if let Some(t) = self.tabs.get(&rel) {
             for l in &t.trans {
                 live -= l.ins - l.del;
@@ -519,17 +532,21 @@ impl Local {
     // held back wait for the session's next transaction or its end.
     pub fn report(&mut self, hub: &StatsHub, force: bool) {
         let force = std::mem::take(&mut self.force_next) || force;
-        if self.tabs.is_empty() && self.funcs.is_empty() && self.xact_commit == 0 && self.xact_rollback == 0 {
+        if self.tabs.is_empty()
+            && self.funcs.is_empty()
+            && self.xact_commit == 0
+            && self.xact_rollback == 0
+        {
             return;
         }
         let now = now();
-        if !force && !(self.pending_since > 0 && now - self.pending_since > 60_000_000) {
-            if self.last_flush > 0 && now - self.last_flush < 1_000_000 {
-                if self.pending_since == 0 {
-                    self.pending_since = now;
-                }
-                return;
+        let overdue = self.pending_since > 0 && now - self.pending_since > 60_000_000;
+        let recent = self.last_flush > 0 && now - self.last_flush < 1_000_000;
+        if !force && !overdue && recent {
+            if self.pending_since == 0 {
+                self.pending_since = now;
             }
+            return;
         }
         self.flush(hub);
         self.last_flush = now;
@@ -701,28 +718,52 @@ impl Local {
     /// `pgstat_fetch_stat_tabentry`.
     /// `db` is 0 for a shared relation. Counts pending make an (empty)
     /// entry, as stock's shared entry is made at the first count.
-    pub fn fetch_tab(&mut self, hub: &StatsHub, mode: Consistency, db: Oid, rel: Oid) -> Option<TabEntry> {
+    pub fn fetch_tab(
+        &mut self,
+        hub: &StatsHub,
+        mode: Consistency,
+        db: Oid,
+        rel: Oid,
+    ) -> Option<TabEntry> {
         let k = (db, rel);
-        let e = self.fetch(hub, mode, Key::Tab(rel), |s| s.tabs.get(&k).copied(), |s, v| {
-            s.tabs.insert(k, v);
-        });
+        let e = self.fetch(
+            hub,
+            mode,
+            Key::Tab(rel),
+            |s| s.tabs.get(&k).copied(),
+            |s, v| {
+                s.tabs.insert(k, v);
+            },
+        );
         e.or_else(|| self.has_pending(rel, false).then(TabEntry::default))
     }
 
     /// `pgstat_fetch_stat_funcentry`.
     pub fn fetch_func(&mut self, hub: &StatsHub, mode: Consistency, f: Oid) -> Option<FuncEntry> {
         let k = (self.db, f);
-        let e = self.fetch(hub, mode, Key::Func(f), |s| s.funcs.get(&k).copied(), |s, v| {
-            s.funcs.insert(k, v);
-        });
+        let e = self.fetch(
+            hub,
+            mode,
+            Key::Func(f),
+            |s| s.funcs.get(&k).copied(),
+            |s, v| {
+                s.funcs.insert(k, v);
+            },
+        );
         e.or_else(|| self.has_pending(f, true).then(FuncEntry::default))
     }
 
     /// `pgstat_fetch_stat_dbentry`.
     pub fn fetch_db(&mut self, hub: &StatsHub, mode: Consistency, db: Oid) -> Option<DbEntry> {
-        self.fetch(hub, mode, Key::Db(db), |s| s.dbs.get(&db).copied(), |s, v| {
-            s.dbs.insert(db, v);
-        })
+        self.fetch(
+            hub,
+            mode,
+            Key::Db(db),
+            |s| s.dbs.get(&db).copied(),
+            |s, v| {
+                s.dbs.insert(db, v);
+            },
+        )
     }
 
     /// `find_tabstat_entry`: the pending counts, with the live
@@ -793,7 +834,13 @@ mod tests {
         l.report(&hub, true);
         let e = tab(&hub, 1);
         assert_eq!(
-            (e.tuples_inserted, e.tuples_updated, e.tuples_deleted, e.live_tuples, e.dead_tuples),
+            (
+                e.tuples_inserted,
+                e.tuples_updated,
+                e.tuples_deleted,
+                e.live_tuples,
+                e.dead_tuples
+            ),
             (4, 2, 1, 1, 0)
         );
         // trunc_stats_test3: 2 ins, savepoint, 2 ins, truncate, 1 ins,

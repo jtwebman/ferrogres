@@ -248,7 +248,10 @@ impl ExecCx<'_> {
     /// transaction nest level too (`GetCurrentTransactionNestLevel`).
     pub(crate) fn stat(&self, f: impl FnOnce(&mut crate::pgstat::Local, usize)) {
         if let Some(e) = self.io.env {
-            f(&mut e.session.stats.borrow_mut(), self.xact.nest_level() + 1);
+            f(
+                &mut e.session.stats.borrow_mut(),
+                self.xact.nest_level() + 1,
+            );
         }
     }
 

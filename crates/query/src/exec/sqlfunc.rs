@@ -703,10 +703,12 @@ impl SqlFnCall {
         let prolang = cx.io.cat.proc(self.funcid).map_or(0, |p| p.prolang);
         // pgstat_init_function_usage: track_functions = pl counts the
         // procedural languages, all SQL functions too
-        let track = cx.io.env.filter(|e| match e.guc.guc().get("track_functions").as_deref().unwrap_or("") {
-            "all" => true,
-            "pl" => prolang != catalog::SQL_LANGUAGE_ID,
-            _ => false,
+        let track = cx.io.env.filter(|e| {
+            match e.guc.guc().get("track_functions").as_deref().unwrap_or("") {
+                "all" => true,
+                "pl" => prolang != catalog::SQL_LANGUAGE_ID,
+                _ => false,
+            }
         });
         if let Some(e) = track {
             e.session.stats.borrow_mut().function_enter();
