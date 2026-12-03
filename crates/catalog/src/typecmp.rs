@@ -174,6 +174,8 @@ pub struct RecordDir {
     /// Array types whose elements are rows (composites or domains over
     /// them), by array type: the element.
     row_arrays: HashMap<Oid, Elem>,
+    /// Type names, for errors.
+    names: HashMap<Oid, String>,
 }
 
 impl RecordDir {
@@ -223,7 +225,15 @@ impl RecordDir {
                 dir.compare_row_arrays(a, b, mode).map(|o| o as i32)
             }));
         }
-        builtin_cmp(t)
+        Err(error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "could not identify a comparison function for type %s",
+            self.name(t)
+        ))
+    }
+
+    fn name(&self, t: Oid) -> String {
+        self.names.get(&t).cloned().unwrap_or_else(|| t.to_string())
     }
 
     /// rowtypes.c `hash_record` of `d`.
@@ -242,7 +252,7 @@ impl RecordDir {
                         return Err(error!(
                             sqlstate::UNDEFINED_FUNCTION,
                             "could not identify a hash function for type %s",
-                            type_name(at.typid)
+                            self.name(at.typid)
                         ));
                     }
                 },
@@ -289,19 +299,6 @@ impl RecordDir {
 /// header (a composite type's, or a blessed record's).
 fn dir_record_support(dir: Arc<RecordDir>, mode: RecordMode) -> Support {
     Support::cmp(move |a, b| dir.compare(a, b, mode))
-}
-
-/// The comparison of a column type known without a catalog: the built-in
-/// scalar types.
-fn builtin_cmp(t: Oid) -> Result<Support> {
-    match array::elem_ops(t) {
-        Some(o) => Ok(Support::from(o.cmp)),
-        None => Err(error!(
-            sqlstate::UNDEFINED_FUNCTION,
-            "could not identify a comparison function for type %s",
-            type_name(t)
-        )),
-    }
 }
 
 /// `array_cmp` with the element type's comparison.
@@ -479,6 +476,7 @@ impl CatalogSnapshot {
                     ..RecordDir::default()
                 };
                 for t in self.rows.typ.iter() {
+                    d.names.insert(t.oid, t.typname.clone());
                     if t.typtype == b'c' {
                         if let Ok(desc) = row_desc(self, t.oid) {
                             d.composites.insert(t.oid, desc);
