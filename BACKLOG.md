@@ -481,7 +481,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P1-122 concurrent DDL vs VACUUM FULL/CLUSTER of pg_class loses tables
-- status: doing (agent p1-122)
+- status: done (left: deadlock detection, DROP CASCADE walk locks, AlterTableGetLockLevel weaker levels, re-lock on cached plan execution, COPY/CREATE TRIGGER/RULE/REFRESH MATVIEW/FK referenced table locks, VACUUM SKIP_LOCKED, pg_locks for all locks, catalog locks held to commit (raw-tuple catalog rewrite would fix this + P1-119's xid gap))
 - deps: P1-119, P2-5 slice 1
 - owns: crates/query (cluster.rs, DDL lock acquisition), crates/storage (lmgr)
 - do: `CREATE TABLE` in one session while another runs `VACUUM FULL pg_class` loses committed tables (72 of 150 in P1-121's `vacrace.sh`; shows in regress `constraints`/`inherit` as random "relation does not exist"/"type already exists"). Stock holds AccessExclusiveLock on the catalog being rewritten and RowExclusiveLock for catalog writes. Smallest correct fix: a relation-level lock (lmgr.c `LockRelationOid` modes + conflict table, waits via `storage::lmgr`) taken at least for catalog rewrites vs catalog writers; that is the start of P2-5's table locks. Also: DROP FUNCTION leaves its entry in the snapshot's `acls` (harmless, OIDs not reused).
@@ -873,6 +873,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: GiST with stock's on-disk format (page layout, split via picksplit, NSN/F_FOLLOW_RIGHT, buffering build or sorted build per stock's choice), insert, index/bitmap scans and ORDER BY distance (KNN) scans with consistent/distance support fns; opclasses for range types, multiranges, geometric types (point/box/polygon/circle), inet, tsvector/tsquery, pg_trgm gist_trgm_ops (siglen); EXCLUDE constraints (`ExclusionConstraint` checking via the index, `conflicting key value violates exclusion constraint "%s"`), and temporal `WITHOUT OVERLAPS` PRIMARY KEY/UNIQUE (needs btree_gist-style equality for scalar columns — check stock 19's built-in support) (~77 regress errors); planner gistcostestimate; EXPLAIN like stock; oracle test vs stock (amcheck gist checks if available).
 - done when: GiST cases of create_index.sql / rangetypes / geometric / tsearch / pg_trgm index sections and core without_overlaps.sql cases match stock.
 
+
+### P4-3 hash index access method
+- status: doing (agent p4-3)
+- deps: P2-4a, P2-2
+- owns: crates/storage (new hash module, its WAL records + redo), crates/catalog/crates/query (AM dispatch for hash only)
+- do: `hash` AM with stock's on-disk format (hash.h: metapage, bucket/overflow/bitmap pages, `HashPageOpaqueData`, split points, hash codes from the opclass support fn 1 / extended fn 2), insert with bucket splits (`_hash_expandtable`) and overflow pages, `hashgettuple`/`hashgetbitmap` scans for `=`, unique not supported (stock's error), VACUUM (`hashbulkdelete`), WAL records like stock's hash rmgr (pg_waldump) + our redo, planner/costing (`hashcostestimate`) for Index Scan / Bitmap Index Scan on `=`, CLUSTER refusing hash (stock's error), EXPLAIN like stock.
+- done when: regress files where hash is the only gap pass (macaddr, macaddr8, uuid, oid8, xid, hash_index core cases); stock opens an index we built and returns the same rows, we read stock-built hash indexes; regress count not lower.
+
 ### P1-114 tid + reg* types, TID scans, pg_get_function_*
 - status: done (parameterized TID scans in joins, parallel plans, fillfactor, TID range scan reads whole heap (`ponytail:`), proconfig not in catalog snapshot, currtid2 left)
 - deps: P1-6, P1-73
@@ -930,6 +938,23 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (plan)
 - do: real EquivalenceClass generation (equivclass.c: derived join clauses like `sj1.a = sj2.a` from `a = b AND b = c`, `generate_base_implied_equalities` filters such as `Filter: (c = a)`), LEFT JOIN → inner reduction when a WHERE qual is strict on the nullable side (prepjointree.c `reduce_outer_joins`), parameterized inner index scans on nested loops, Material over unhashed uncorrelated SubPlans.
 - done when: the 3-way join / correlated-IN explain cases noted in P1-67 and P1-120 match stock in `sublink_join.sql`, plus join.sql examples for outer-join reduction and parameterized index scans.
+
+
+### P1-124 leftover utility statements ("query execution is not implemented yet", ~10 files)
+- status: doing (agent p1-124)
+- deps: —
+- owns: crates/query (utility dispatch + new DDL), crates/catalog (rows for these objects)
+- do: statements that still hit the "query execution is not implemented yet" fallback in regress, by count: ALTER TYPE (RENAME [VALUE|ATTRIBUTE], OWNER, SET SCHEMA, ADD/DROP/ALTER ATTRIBUTE, SET (…)) — rangetypes, multirangetypes, create_type, privileges, alter_column_type, domain, alter_table, rowtypes_alter, attribute_version, event_trigger; DROP/ALTER AGGREGATE; DROP CAST; CREATE/ALTER/DROP CONVERSION; ALTER INDEX (RENAME, SET TABLESPACE, ATTACH PARTITION, ALTER COLUMN SET STATISTICS, SET/RESET); ALTER LANGUAGE; SECURITY LABEL (no providers → stock's error); CREATE ACCESS METHOD; ALTER DATABASE (SET, RENAME, OWNER, CONNECTION LIMIT…). Catalog rows identical to stock; stock's error texts.
+- done when: none of those statements hit the fallback in a regress run; a stock test covering each statement 0 diffs; regress count not lower.
+
+### P1-125 regress-impact queue (2026-12-02, 46/243)
+- status: note
+- Groups of failing files by new error, for picking next tasks (root causes only; "does not exist"/"transaction is aborted" are cascades):
+  hash index AM 15 files (several 1–3-line diffs: macaddr, macaddr8, uuid, cluster, oid8, xid) → P4-3; brin 8, spgist 9 (P4-4/P4-5 later);
+  "query execution is not implemented yet" ~30 files → P1-124; "rewriting a table with indexes is not supported yet" 11; "partitioning with operator class X" 11;
+  "btree operator class record_ops/range_ops/enum_ops" 12; "utility statements in SQL functions" 8; `pg_relation_size` not implemented 8;
+  ALTER COLUMN SET DATA TYPE on relation X 8 + "used by a constraint" 6; "variable not found in subplan target list" 7 (planner bug);
+  **"index out of bounds" panics 5 (correctness: do first next batch)**; composite/record gaps (~5 each).
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -1078,6 +1103,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-122 relation lock manager in `storage::lmgr` (8 modes, lock.c conflict table, per-xact ownership released after commit record, subxact release/handoff, FIFO waits, cancel/statement_timeout/lock_timeout + stock CONTEXT, NOWAIT); RowExclusive at the single catalog-write choke point `CatalogSnapshot::write_locator`; statements retried on fresh catalogs/snapshot after a lock wait (AcceptInvalidationMessages); stock lock modes for DML/SELECT/FOR UPDATE, VACUUM [FULL]/CLUSTER, DROP, TRUNCATE, ALTER TABLE (AccessExclusive), CREATE INDEX, LOCK TABLE waits. VACUUM FULL pg_class race 0/150 lost ×10. Tests `table_locks`, `catalog_rewrite_race`. regress.sh now writes `tests/passlist.txt` and names files that stop passing.
 - P1-123 `plan/equivclass.rs` (equivclass.c: classes from WHERE/inner ON/semi quals, outer-join-nullable sides separate, constant propagation, same-rel `Filter: (a = c)`, contradictions → One-Time Filter false, one derived clause per class per join, join search pairs EC-connected rels; `Builder::joined`/pathkeys read ECs); merge/hash join rows `sel*outer*inner` order; `plan/outerjoin.rs` reduce_outer_joins incl. LEFT JOIN … IS NULL → anti; Material over uncorrelated unhashed ANY/ALL SubPlans. Test `join_planning` (~100 stmts), 44 EXPLAIN stock tests 0 diffs.
 - P2-5 slice 2 multixacts: `MultiXactIdCreate/Expand`, pg_multixact pages + CREATE_ID/ZERO_* WAL like stock, counters in checkpoints/pg_control, members read back (stock folders too); full `compute_new_xmax_infomask` (subxact takeover ponytail gone); updater-in-multixact visibility; waits only on conflicting members (NOWAIT/SKIP LOCKED too); non-key UPDATE carries key-share locks; key-changing UPDATE takes the stronger lock (`update_wait(.., keys_updated)`); RI checks take FOR KEY SHARE again (row marks were never set). Test `multixact_locks`.
 - P1-120 scan `width=` from the rel's reltarget only; inner-join equalities rebuilt per equivalence class like `generate_join_implied_equalities` (range-table order, first member, one per class; hash/merge conds outer = inner); hashed SubPlans (`subplan_is_hashable`, hash-table probe with 3-valued NULL semantics, stock cost/EXPLAIN); SubPlan default selectivity 0.5. 42 EXPLAIN-containing stock tests 0 diffs. Left → P1-123.
