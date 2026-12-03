@@ -7264,3 +7264,10 @@ fn agg_gaps_rows() {
 fn transforms() {
     difftest_file("transforms.sql", include_str!("sql/transforms.sql"), 70);
 }
+
+/// `sql/near_pass_126.sql` (P1-164: small fixes from the near-pass sweep);
+/// both protocols.
+#[test]
+fn near_pass_126() {
+    difftest_file("near_pass_126.sql", include_str!("sql/near_pass_126.sql"), 5);
+}
