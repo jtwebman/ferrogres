@@ -2,12 +2,14 @@ alter_operator
 async
 bitmapops
 boolean
+box
 char
 circle
 cluster
 collate.windows.win1252
 comments
 create_function_c
+create_index_spgist
 create_misc
 date
 dbsize
@@ -39,6 +41,7 @@ numerology
 partition_info
 path
 pg_ndistinct
+polygon
 portals_p2
 prepare
 prepared_xacts
