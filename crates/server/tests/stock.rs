@@ -6765,3 +6765,12 @@ fn param_index_scans() {
         60,
     );
 }
+
+/// P1-142: `sql/record_gaps.sql` (INSERT/UPDATE subfield and nested
+/// subscript assignment, merged per column; `(expr).*` of records;
+/// composite FROM functions over row types with dropped columns) through
+/// `difftest`, both protocols.
+#[test]
+fn record_gaps() {
+    difftest_file("record_gaps.sql", include_str!("sql/record_gaps.sql"), 70);
+}

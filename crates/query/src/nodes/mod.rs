@@ -62,6 +62,10 @@ pub enum Expr {
     SubscriptingRef(Box<SubscriptingRef>),
     /// `(composite).field`; read from stored trees (deparse only so far).
     FieldSelect(Box<FieldSelect>),
+    /// `FieldStore`: `arg` with fields `fieldnums` replaced by `newvals`
+    /// (an INSERT/UPDATE `col.field` target). Inner levels read the old
+    /// field value through a `CaseTest`.
+    FieldStore(Box<FieldStore>),
     NullTest(NullTest),
     BooleanTest(BooleanTest),
     CoerceToDomain(CoerceToDomain),
@@ -205,6 +209,14 @@ pub struct PartitionRangeDatum {
     pub kind: i32,
     pub value: Option<Const>,
     pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldStore {
+    pub arg: Expr,
+    pub newvals: Vec<Expr>,
+    pub fieldnums: Vec<i16>,
+    pub resulttype: Oid,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -744,6 +756,7 @@ impl Expr {
             Expr::Array(a) => a.array_typeid,
             Expr::Row(r) => r.row_typeid,
             Expr::FieldSelect(f) => f.resulttype,
+            Expr::FieldStore(f) => f.resulttype,
             Expr::RowCompare(_) => types::typoid::BOOL,
             Expr::SubscriptingRef(r) => r.refrestype,
             Expr::CoerceToDomain(c) => c.resulttype,
@@ -850,6 +863,7 @@ impl Expr {
             | Expr::NextValue(_)
             | Expr::GroupingFunc(_)
             | Expr::Row(_)
+            | Expr::FieldStore(_)
             | Expr::RowCompare(_) => 0,
             Expr::FieldSelect(f) => f.resultcollid,
             Expr::Relabel(r) => r.resultcollid,
@@ -918,6 +932,7 @@ impl Expr {
             Expr::Array(a) => a.location.0,
             Expr::Row(r) => r.location.0,
             Expr::FieldSelect(f) => f.arg.location(),
+            Expr::FieldStore(f) => f.arg.location(),
             Expr::RowCompare(r) => list(&r.largs),
             Expr::SubscriptingRef(r) => r.refexpr.location(),
             Expr::NullTest(n) => leftmost(n.location.0, n.arg.location()),
@@ -981,6 +996,7 @@ impl Expr {
             Expr::Array(a) => a.elements.iter().collect(),
             Expr::Row(r) => r.args.iter().collect(),
             Expr::FieldSelect(f) => vec![&f.arg],
+            Expr::FieldStore(f) => std::iter::once(&f.arg).chain(&f.newvals).collect(),
             Expr::RowCompare(r) => r.largs.iter().chain(&r.rargs).collect(),
             Expr::SubscriptingRef(r) => r
                 .refupperindexpr
@@ -1054,6 +1070,7 @@ impl Expr {
             Expr::Array(a) => a.elements.iter_mut().collect(),
             Expr::Row(r) => r.args.iter_mut().collect(),
             Expr::FieldSelect(f) => vec![&mut f.arg],
+            Expr::FieldStore(f) => std::iter::once(&mut f.arg).chain(&mut f.newvals).collect(),
             Expr::RowCompare(r) => {
                 let r = &mut **r;
                 r.largs.iter_mut().chain(&mut r.rargs).collect()

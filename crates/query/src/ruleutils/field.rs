@@ -26,7 +26,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 };
             }
         }
-        if let Some(t) = cat.typ(e.typ())
+        if let Some(t) = cat.typ(cat.base_type(e.typ()))
             && t.typrelid != 0
             && let Some(a) = cat.attribute(t.typrelid, fieldno as i16)
         {

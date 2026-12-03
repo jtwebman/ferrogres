@@ -118,6 +118,15 @@ pub enum ExprState {
     },
     /// `(composite).field` (1-based).
     Field(Box<ExprState>, usize),
+    /// `FieldStore` (`ExecEvalFieldStoreDeForm` / `ExecEvalFieldStoreForm`):
+    /// `arg` (NULL: all fields NULL) with fields (1-based) replaced in
+    /// order; each new value sees the field's old value as its CaseTest.
+    FieldStore {
+        desc: Vec<storage::heap::Attr>,
+        stamp: super::record::Stamp,
+        arg: Box<ExprState>,
+        fields: Vec<(usize, ExprState)>,
+    },
     /// `ExecEvalRowCompare`: a btree comparison per column pair, then the
     /// strategy (1 `<`, 2 `<=`, 4 `>=`, 5 `>`) applied to the first nonzero.
     RowCompare {
@@ -183,6 +192,9 @@ pub struct SubscriptState {
     lower: Vec<Option<ExprState>>,
     slice: bool,
     assign: Option<ExprState>,
+    /// `assign` is a nested FieldStore/SubscriptingRef over the old
+    /// element (`isAssignmentIndirectionExpr`): it gets that as CaseTest.
+    nested: bool,
     elem: Elem,
     /// jsonb subscripting (jsonbsubs.c): which subscripts are integers.
     jsonb: Option<Vec<bool>>,
@@ -299,6 +311,26 @@ impl SetCall {
                     return Err(crate::analyze::not_supported(
                         "SQL functions returning rows outside FROM",
                     ));
+                } else if tuple && rettype != catalog::pseudo::RECORD {
+                    // check_sql_fn_retval: the row type's dropped columns
+                    // are NULLs
+                    let desc = super::record::named_desc(io.cat, rettype)?;
+                    if desc.iter().all(|a| a.typid != 0) {
+                        Box::new(rows.into_iter().map(Ok))
+                    } else {
+                        Box::new(rows.into_iter().map(move |r| {
+                            let mut it = r.into_iter();
+                            Ok((desc.iter())
+                                .map(|a| {
+                                    if a.typid == 0 {
+                                        None
+                                    } else {
+                                        it.next().flatten()
+                                    }
+                                })
+                                .collect())
+                        }))
+                    }
                 } else if tuple || !rowtype {
                     Box::new(rows.into_iter().map(Ok))
                 } else if self.scalar {
@@ -1051,6 +1083,10 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 lower: opt(&r.reflowerindexpr)?,
                 slice: !r.reflowerindexpr.is_empty(),
                 assign: r.refassgnexpr.as_ref().map(c).transpose()?,
+                nested: r
+                    .refassgnexpr
+                    .as_ref()
+                    .is_some_and(is_assignment_indirection),
                 elem: elem_info(cat, r.refelemtype)?,
                 jsonb: (cat.typ(r.refcontainertype).map(|t| t.typsubscript)
                     == Some(JSONB_SUBSCRIPT_HANDLER))
@@ -1167,6 +1203,17 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             }
         }
         Expr::FieldSelect(f) => ExprState::Field(Box::new(c(&f.arg)?), f.fieldnum as usize),
+        Expr::FieldStore(f) => {
+            let desc = super::record::named_desc(cat, f.resulttype)?;
+            ExprState::FieldStore {
+                stamp: super::record::stamp(cat, f.resulttype, &desc)?,
+                desc,
+                arg: Box::new(c(&f.arg)?),
+                fields: (f.fieldnums.iter().zip(&f.newvals))
+                    .map(|(n, e)| Ok((*n as usize, c(e)?)))
+                    .collect::<Result<_>>()?,
+            }
+        }
         Expr::RowCompare(r) => {
             let mut cmps = Vec::new();
             for (op, fam) in r.opnos.iter().zip(&r.opfamilies) {
@@ -1611,6 +1658,23 @@ impl ExprState {
                     r.vals.swap_remove(*n - 1)
                 }
             },
+            ExprState::FieldStore {
+                desc,
+                stamp,
+                arg,
+                fields,
+            } => {
+                let mut vals = match ev(arg)? {
+                    Some(d) => super::record::deform(io.cat, &d)?.vals,
+                    None => Vec::new(),
+                };
+                vals.resize(desc.len(), None);
+                for (n, e) in fields {
+                    let old = vals[*n - 1].take();
+                    vals[*n - 1] = e.eval(row, cx, Some(&old))?;
+                }
+                Some(super::record::form(stamp, desc, &vals)?)
+            }
             ExprState::RowCompare {
                 strategy,
                 cmps,
@@ -1842,7 +1906,22 @@ impl SubscriptState {
                 types::array::get_element(&arr, &ix)
             });
         };
-        let v = ev(assign)?;
+        // ExecEvalSubscriptingRefOld (array_subscript_fetch_old)
+        let v = if !self.nested {
+            ev(assign)?
+        } else {
+            let old = match &container {
+                None => None,
+                Some(_) if self.slice => {
+                    Some(types::array::get_slice(&arr, &upper, &lower).encode(e))
+                }
+                Some(_) => {
+                    let ix: Vec<i32> = upper.iter().map(|u| u.unwrap()).collect();
+                    types::array::get_element(&arr, &ix)
+                }
+            };
+            assign.eval(row, cx, Some(&old))?
+        };
         let r = if self.slice {
             match v {
                 None => arr,
@@ -1856,6 +1935,17 @@ impl SubscriptState {
             types::array::set_element(arr, &ix, v)?
         };
         Ok(Some(r.encode(e)))
+    }
+}
+
+/// execExpr.c `isAssignmentIndirectionExpr`.
+fn is_assignment_indirection(e: &Expr) -> bool {
+    match e {
+        Expr::FieldStore(f) => matches!(f.arg, Expr::CaseTest(_)),
+        Expr::SubscriptingRef(r) => matches!(r.refexpr, Expr::CaseTest(_)),
+        Expr::CoerceToDomain(d) => is_assignment_indirection(&d.arg),
+        Expr::Relabel(r) => is_assignment_indirection(&r.arg),
+        _ => false,
     }
 }
 

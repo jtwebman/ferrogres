@@ -136,6 +136,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         | Expr::SqlValueFunction(_)
         | Expr::NextValue(_)
         | Expr::Row(_)
+        | Expr::FieldStore(_)
         | Expr::RowCompare(_)
         | Expr::Param(_)
         | Expr::SubLink(_)

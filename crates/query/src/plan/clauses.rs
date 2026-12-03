@@ -686,6 +686,11 @@ impl Ece<'_, '_> {
                 self.fold_mut(&mut f.arg)?;
                 Expr::FieldSelect(f)
             }
+            Expr::FieldStore(mut f) => {
+                self.fold_mut(&mut f.arg)?;
+                f.newvals = self.fold_all(std::mem::take(&mut f.newvals))?;
+                Expr::FieldStore(f)
+            }
             Expr::WindowFunc(mut w) => {
                 // clauses.c: defaults and named arguments, like a FuncExpr's
                 let nargs = self
@@ -881,6 +886,7 @@ pub(crate) fn contain_leaked_vars(cat: &CatalogSnapshot, e: &Expr) -> bool {
         | Expr::Param(_)
         | Expr::Array(_)
         | Expr::FieldSelect(_)
+        | Expr::FieldStore(_)
         | Expr::NamedArg(_)
         | Expr::Bool(_)
         | Expr::Relabel(_)

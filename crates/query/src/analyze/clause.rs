@@ -1224,19 +1224,23 @@ impl ParseState<'_> {
             .as_ref()
             .map_or(first_name.unwrap_or_default(), |a| a.aliasname.clone());
         let aliases = alias.as_ref().map_or(&[][..], |a| &a.colnames[..]);
-        if aliases.len() > cols.len() {
+        // buildRelationAliases: dropped columns (type 0) take no alias
+        let live = cols.iter().filter(|c| c.1 != 0).count();
+        if aliases.len() > live {
             return Err(error!(
                 sqlstate::INVALID_COLUMN_REFERENCE,
                 "table \"%s\" has %d columns available but %d columns specified",
                 &aliasname,
-                cols.len(),
+                live,
                 aliases.len()
             ));
         }
-        let colnames: Vec<String> = cols
-            .iter()
-            .enumerate()
-            .map(|(i, c)| aliases.get(i).unwrap_or(&c.0).clone())
+        let mut next_alias = aliases.iter();
+        let colnames: Vec<String> = (cols.iter())
+            .map(|c| match c.1 {
+                0 => String::new(),
+                _ => next_alias.next().unwrap_or(&c.0).clone(),
+            })
             .collect();
         let eref = Alias {
             aliasname,
@@ -1246,7 +1250,7 @@ impl ParseState<'_> {
         let columns = cols
             .iter()
             .enumerate()
-            .map(|(i, c)| Some(super::var(rtindex, i as i16 + 1, c.1, c.2, c.3)))
+            .map(|(i, c)| (c.1 != 0).then(|| super::var(rtindex, i as i16 + 1, c.1, c.2, c.3)))
             .collect();
         self.add_rte(RangeTblEntry {
             kind: RteKind::Function {
@@ -1373,17 +1377,15 @@ impl ParseState<'_> {
                 .collect());
         }
         if self.cx.is_complex(rettype) {
+            // a dropped column stays as ("", 0): attnos keep their places
             let relid = cat.typ(rettype).map_or(0, |t| t.typrelid);
-            if cat.columns(relid).iter().any(|a| a.attisdropped) {
-                return Err(self.pos(
-                    not_supported("functions returning composite types in FROM"),
-                    e.location(),
-                ));
-            }
             return Ok(cat
                 .columns(relid)
                 .iter()
-                .map(|a| (a.attname.clone(), a.atttypid, a.atttypmod, a.attcollation))
+                .map(|a| match a.attisdropped {
+                    true => (String::new(), 0, -1, 0),
+                    false => (a.attname.clone(), a.atttypid, a.atttypmod, a.attcollation),
+                })
                 .collect());
         }
         let pseudo = cat.typ(rettype).is_some_and(|t| t.typtype == b'p');

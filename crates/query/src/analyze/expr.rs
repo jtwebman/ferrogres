@@ -971,52 +971,10 @@ impl ParseState<'_> {
         let t = base.typ();
         let cat = self.cx.cat;
         let found: Option<(usize, Oid, i32, Oid)> = if t == catalog::pseudo::RECORD {
-            match &base {
-                Expr::Row(r) => r.colnames.iter().position(|c| c == name).map(|i| {
-                    (
-                        i,
-                        r.args[i].typ(),
-                        r.args[i].typmod(),
-                        r.args[i].collation(),
-                    )
-                }),
-                // a function with OUT parameters (build_function_result_tupdesc_t)
-                Expr::Func(f) => cat.proc(f.funcid).and_then(|p| {
-                    let (modes, types) = (p.proargmodes.as_ref()?, p.proallargtypes.as_ref()?);
-                    let outs: Vec<usize> = (0..modes.len())
-                        .filter(|&i| matches!(modes[i], b'o' | b'b' | b't'))
-                        .collect();
-                    let k = outs.iter().position(|&i| {
-                        p.proargnames
-                            .as_ref()
-                            .and_then(|n| n.get(i))
-                            .is_some_and(|n| n == name)
-                    })?;
-                    let t = types[outs[k]];
-                    Some((k, t, -1, cat.typ(t).map_or(0, |t| t.typcollation)))
-                }),
-                // expandRecordVariable: a column of a subquery that is a ROW
-                Expr::Var(v) => {
-                    let p = self.up(v.varlevelsup);
-                    match &p.rtable[v.varno - 1].kind {
-                        RteKind::Subquery(q) => match q.target_list.get(v.varattno as usize - 1) {
-                            Some(TargetEntry {
-                                expr: Expr::Row(r), ..
-                            }) => r.colnames.iter().position(|c| c == name).map(|i| {
-                                (
-                                    i,
-                                    r.args[i].typ(),
-                                    r.args[i].typmod(),
-                                    r.args[i].collation(),
-                                )
-                            }),
-                            _ => None,
-                        },
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
+            self.record_columns(&base).and_then(|cols| {
+                let i = cols.iter().position(|c| c.0 == name)?;
+                Some((i, cols[i].1, cols[i].2, cols[i].3))
+            })
         } else if self.cx.is_complex(t) {
             let relid = cat.typ(cat.base_type(t)).map_or(0, |t| t.typrelid);
             cat.columns(relid)
@@ -1095,6 +1053,53 @@ impl ParseState<'_> {
         })))
     }
 
+    /// `get_expr_result_tupdesc` / `expandRecordVariable` for a `record`
+    /// expression: its columns as (name, type, typmod, collation), when
+    /// known (a ROW(), a function with OUT parameters, a subquery's column
+    /// that is one of those).
+    fn record_columns(&self, e: &Expr) -> Option<Vec<(String, Oid, i32, Oid)>> {
+        let cat = self.cx.cat;
+        match e {
+            Expr::Row(r) => Some(
+                (r.colnames.iter().zip(&r.args))
+                    .map(|(n, a)| (n.clone(), a.typ(), a.typmod(), a.collation()))
+                    .collect(),
+            ),
+            // build_function_result_tupdesc_t
+            Expr::Func(f) => {
+                let p = cat.proc(f.funcid)?;
+                let (modes, types) = (p.proargmodes.as_ref()?, p.proallargtypes.as_ref()?);
+                let outs = (0..modes.len()).filter(|&i| matches!(modes[i], b'o' | b'b' | b't'));
+                Some(
+                    outs.enumerate()
+                        .map(|(k, i)| {
+                            let name = (p.proargnames.as_ref().and_then(|n| n.get(i)))
+                                .filter(|n| !n.is_empty())
+                                .cloned()
+                                .unwrap_or_else(|| format!("column{}", k + 1));
+                            let t = types[i];
+                            (name, t, -1, cat.typ(t).map_or(0, |t| t.typcollation))
+                        })
+                        .collect(),
+                )
+            }
+            Expr::Var(v) if v.varattno > 0 => {
+                let p = self.up(v.varlevelsup);
+                match &p.rtable.get(v.varno.wrapping_sub(1))?.kind {
+                    RteKind::Subquery(q) => {
+                        let t = q.target_list.get(v.varattno as usize - 1)?;
+                        match &t.expr {
+                            Expr::Row(_) | Expr::Func(_) => self.record_columns(&t.expr),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// `ExpandRowReference`: the fields of a composite-valued expression.
     pub(super) fn expand_row_reference(
         &self,
@@ -1104,13 +1109,27 @@ impl ParseState<'_> {
         let t = base.typ();
         let cat = self.cx.cat;
         if t == catalog::pseudo::RECORD {
-            return match base {
-                Expr::Row(r) => Ok(r.colnames.into_iter().zip(r.args).collect()),
-                _ => Err(self.pos(
+            if let Expr::Row(r) = base {
+                return Ok(r.colnames.into_iter().zip(r.args).collect());
+            }
+            let Some(cols) = self.record_columns(&base) else {
+                return Err(self.pos(
                     not_supported("expanding a record that is not a row constructor"),
                     location,
-                )),
+                ));
             };
+            return Ok((cols.into_iter().enumerate())
+                .map(|(i, (name, resulttype, resulttypmod, resultcollid))| {
+                    let fs = Expr::FieldSelect(Box::new(FieldSelect {
+                        arg: base.clone(),
+                        fieldnum: i as i16 + 1,
+                        resulttype,
+                        resulttypmod,
+                        resultcollid,
+                    }));
+                    (name, fs)
+                })
+                .collect());
         }
         if !self.cx.is_complex(t) {
             return Err(self.pos(

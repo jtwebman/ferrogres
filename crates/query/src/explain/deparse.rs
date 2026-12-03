@@ -280,6 +280,64 @@ impl<'a> Ex<'a> {
         buf
     }
 
+    /// `printSubscripts`.
+    fn subscripts(
+        &self,
+        buf: &mut String,
+        s: &SubscriptingRef,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+    ) {
+        for (i, u) in s.refupperindexpr.iter().enumerate() {
+            buf.push('[');
+            if let Some(Some(l)) = s.reflowerindexpr.get(i) {
+                self.expr(buf, l, ctx, lvl, prefix, false);
+            }
+            if !s.reflowerindexpr.is_empty() {
+                buf.push(':');
+            }
+            if let Some(u) = u {
+                self.expr(buf, u, ctx, lvl, prefix, false);
+            }
+            buf.push(']');
+        }
+    }
+
+    /// `processIndirection`: the `[i]` and `.field` of an assignment;
+    /// returns the assigned value.
+    fn process_indirection<'e>(
+        &self,
+        buf: &mut String,
+        mut e: &'e Expr,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+    ) -> &'e Expr {
+        loop {
+            match e {
+                Expr::FieldStore(f) => {
+                    let relid = self.cat.typ(f.resulttype).map_or(0, |t| t.typrelid);
+                    let name = (self.cat.attribute(relid, f.fieldnums[0]))
+                        .map_or(String::new(), |a| a.attname.clone());
+                    let _ = write!(buf, ".{}", quote(&name));
+                    e = &f.newvals[0];
+                }
+                Expr::SubscriptingRef(s) if s.refassgnexpr.is_some() => {
+                    self.subscripts(buf, s, ctx, lvl, prefix);
+                    e = s.refassgnexpr.as_ref().unwrap();
+                }
+                Expr::CoerceToDomain(d)
+                    if d.coercionformat == CoercionForm::ImplicitCast
+                        && matches!(*d.arg, Expr::FieldStore(_) | Expr::SubscriptingRef(_)) =>
+                {
+                    e = &d.arg;
+                }
+                _ => return e,
+            }
+        }
+    }
+
     fn list(&self, buf: &mut String, es: &[Expr], ctx: &'a Plan, lvl: usize, prefix: bool) {
         for (i, e) in es.iter().enumerate() {
             if i > 0 {
@@ -1020,6 +1078,17 @@ impl<'a> Ex<'a> {
                     let _ = write!(buf, "::{}", self.type_name(a.array_typeid, -1));
                 }
             }
+            // ruleutils.c T_FieldStore: only the new values
+            Expr::FieldStore(f) => {
+                let many = f.newvals.len() != 1;
+                if many {
+                    buf.push_str("ROW(");
+                }
+                self.list(buf, &f.newvals, ctx, lvl, prefix);
+                if many {
+                    buf.push(')');
+                }
+            }
             Expr::Row(r) => {
                 buf.push_str("ROW(");
                 self.list(buf, &r.args, ctx, lvl, prefix);
@@ -1029,8 +1098,14 @@ impl<'a> Ex<'a> {
                 }
             }
             Expr::FieldSelect(f) => {
-                buf.push('(');
+                let parens = !matches!(f.arg, Expr::SubscriptingRef(_) | Expr::FieldSelect(_));
+                if parens {
+                    buf.push('(');
+                }
                 self.expr(buf, &f.arg, ctx, lvl, prefix, showimplicit);
+                if parens {
+                    buf.push(')');
+                }
                 let argt = f.arg.typ();
                 let name = match &f.arg {
                     Expr::Row(r) if argt == 2249 => {
@@ -1066,11 +1141,11 @@ impl<'a> Ex<'a> {
                     }
                     _ => self
                         .cat
-                        .typ(argt)
+                        .typ(self.cat.base_type(argt))
                         .and_then(|t| self.cat.attribute(t.typrelid, f.fieldnum))
                         .map(|a| a.attname.clone()),
                 };
-                let _ = write!(buf, ").{}", quote(&name.unwrap_or_else(|| "?".into())));
+                let _ = write!(buf, ".{}", quote(&name.unwrap_or_else(|| "?".into())));
             }
             Expr::RowCompare(r) => {
                 buf.push_str("(ROW(");
@@ -1080,7 +1155,12 @@ impl<'a> Ex<'a> {
                 buf.push_str("))");
             }
             Expr::SubscriptingRef(s) => {
-                let simple = matches!(s.refexpr, Expr::Var(_));
+                // an inner assignment level: just the value
+                if let (Expr::CaseTest(_), Some(v)) = (&s.refexpr, &s.refassgnexpr) {
+                    self.expr(buf, v, ctx, lvl, prefix, showimplicit);
+                    return;
+                }
+                let simple = matches!(s.refexpr, Expr::Var(_) | Expr::FieldSelect(_));
                 if !simple {
                     buf.push('(');
                 }
@@ -1088,18 +1168,12 @@ impl<'a> Ex<'a> {
                 if !simple {
                     buf.push(')');
                 }
-                for (i, u) in s.refupperindexpr.iter().enumerate() {
-                    buf.push('[');
-                    if let Some(Some(l)) = s.reflowerindexpr.get(i) {
-                        self.expr(buf, l, ctx, lvl, prefix, false);
-                    }
-                    if !s.reflowerindexpr.is_empty() {
-                        buf.push(':');
-                    }
-                    if let Some(u) = u {
-                        self.expr(buf, u, ctx, lvl, prefix, false);
-                    }
-                    buf.push(']');
+                if s.refassgnexpr.is_some() {
+                    let v = self.process_indirection(buf, e, ctx, lvl, prefix);
+                    buf.push_str(" := ");
+                    self.expr(buf, v, ctx, lvl, prefix, showimplicit);
+                } else {
+                    self.subscripts(buf, s, ctx, lvl, prefix);
                 }
             }
             Expr::NullTest(n) => {

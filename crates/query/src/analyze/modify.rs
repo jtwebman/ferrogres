@@ -18,6 +18,7 @@ use crate::nodes::*;
 use catalog::PgAttribute;
 use errors::{Result, error, sqlstate};
 use parser::ast::{self, CoercionForm, Node};
+use storage::Oid;
 
 impl super::Cx<'_> {
     /// `build_column_default` (rewriteHandler.c): column `a`'s default,
@@ -173,10 +174,37 @@ impl ParseState<'_> {
         if ind.is_empty() {
             return self.transform_assigned_expr(e, name, a);
         }
+        let t = (a.atttypid, a.atttypmod, a.attcollation);
+        self.assignment_indirection(Some(base), name, false, t, ind, e, location)
+    }
+
+    /// `transformAssignmentIndirection` (parse_target.c): `rhs` assigned
+    /// through `ind` into a value of type `t` (type, typmod, collation)
+    /// whose old value is `base` (inner levels: a CaseTest).
+    #[allow(clippy::too_many_arguments)]
+    fn assignment_indirection(
+        &mut self,
+        base: Option<Expr>,
+        name: &str,
+        subscripting: bool,
+        t: (Oid, i32, Oid),
+        ind: &[ast::IndirectionEl],
+        rhs: Expr,
+        location: i32,
+    ) -> Result<Expr> {
+        let (typ, typmod, _) = t;
+        let mut base = base.unwrap_or(Expr::CaseTest(CaseTestExpr {
+            type_id: t.0,
+            type_mod: t.1,
+            collation: t.2,
+        }));
         let mut subs = Vec::new();
-        for el in ind {
-            match el {
-                ast::IndirectionEl::AIndices(i) => subs.push(&**i),
+        for (i, el) in ind.iter().enumerate() {
+            let field = match el {
+                ast::IndirectionEl::AIndices(x) => {
+                    subs.push(&**x);
+                    continue;
+                }
                 ast::IndirectionEl::AStar => {
                     return Err(self.pos(
                         error!(
@@ -186,49 +214,135 @@ impl ParseState<'_> {
                         location,
                     ));
                 }
-                ast::IndirectionEl::String(_) => {
-                    return Err(self.pos(not_supported("assignment to a subfield"), location));
-                }
+                ast::IndirectionEl::String(f) => f,
+            };
+            if !subs.is_empty() {
+                return self.assignment_subscripts(base, name, t, &subs, &ind[i..], rhs, location);
             }
+            let cat = self.cx.cat;
+            let (btyp, bmod) = cat.base_type_and_typmod(typ, typmod);
+            let relid = cat.typ(btyp).map_or(0, |t| t.typrelid);
+            if relid == 0 {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "cannot assign to field \"%s\" of column \"%s\" because its type %s is not a composite type",
+                        field.as_str(),
+                        name,
+                        self.cx.format_type(typ)
+                    ),
+                    location,
+                ));
+            }
+            let Some(fa) =
+                (cat.columns(relid).iter()).find(|c| !c.attisdropped && c.attname == *field)
+            else {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::UNDEFINED_COLUMN,
+                        "cannot assign to field \"%s\" of column \"%s\" because there is no such column in data type %s",
+                        field.as_str(),
+                        name,
+                        self.cx.format_type(typ)
+                    ),
+                    location,
+                ));
+            };
+            let ft = (fa.atttypid, fa.atttypmod, fa.attcollation);
+            let attnum = fa.attnum;
+            let rhs =
+                self.assignment_indirection(None, field, false, ft, &ind[i + 1..], rhs, location)?;
+            let fs = Expr::FieldStore(Box::new(FieldStore {
+                arg: std::mem::replace(&mut base, null_const(UNKNOWN)),
+                newvals: vec![rhs],
+                fieldnums: vec![attnum],
+                resulttype: btyp,
+            }));
+            if btyp == typ {
+                return Ok(fs);
+            }
+            return Ok(self.cx.coerce_to_domain(
+                fs,
+                btyp,
+                bmod,
+                typ,
+                CoercionContext::Implicit,
+                CoercionForm::ImplicitCast,
+                location,
+                false,
+            ));
         }
-        // transformAssignmentSubscripts
-        let target = a.atttypid;
-        let container = match self.cx.cat.base_type(target) {
-            crate::exec::typeio::oid::INT2VECTOR => 1005,
-            crate::exec::typeio::oid::OIDVECTOR => 1028,
-            t => t,
-        };
-        let mut sbs =
-            self.transform_container_subscripts(base, container, a.atttypmod, &subs, true)?;
-        let (need, need_mod) = (sbs.refrestype, sbs.reftypmod);
-        let t = e.typ();
-        let rhs = match self.cx.coerce_to_target_type(
-            e,
-            t,
-            need,
-            need_mod,
+        if !subs.is_empty() {
+            return self.assignment_subscripts(base, name, t, &subs, &[], rhs, location);
+        }
+        let rt = rhs.typ();
+        match self.cx.coerce_to_target_type(
+            rhs,
+            rt,
+            typ,
+            typmod,
             CoercionContext::Assignment,
             CoercionForm::ImplicitCast,
             -1,
         )? {
-            Some(r) => r,
+            Some(r) => Ok(r),
             None => {
-                return Err(self.pos(
+                let e = if subscripting {
                     error!(
                         sqlstate::DATATYPE_MISMATCH,
                         "subscripted assignment to \"%s\" requires type %s but expression is of type %s",
                         name,
-                        self.cx.format_type(need),
-                        self.cx.format_type(t)
+                        self.cx.format_type(typ),
+                        self.cx.format_type(rt)
                     )
-                    .hint("You will need to rewrite or cast the expression.", vec![]),
+                } else {
+                    error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "subfield \"%s\" is of type %s but expression is of type %s",
+                        name,
+                        self.cx.format_type(typ),
+                        self.cx.format_type(rt)
+                    )
+                };
+                Err(self.pos(
+                    e.hint("You will need to rewrite or cast the expression.", vec![]),
                     location,
-                ));
+                ))
             }
+        }
+    }
+
+    /// `transformAssignmentSubscripts`.
+    #[allow(clippy::too_many_arguments)]
+    fn assignment_subscripts(
+        &mut self,
+        base: Expr,
+        name: &str,
+        t: (Oid, i32, Oid),
+        subs: &[&ast::AIndices],
+        rest: &[ast::IndirectionEl],
+        rhs: Expr,
+        location: i32,
+    ) -> Result<Expr> {
+        let (target, typmod, coll) = t;
+        // transformContainerType
+        let (b, cmod) = self.cx.cat.base_type_and_typmod(target, typmod);
+        let container = match b {
+            crate::exec::typeio::oid::INT2VECTOR => 1005,
+            crate::exec::typeio::oid::OIDVECTOR => 1028,
+            t => t,
         };
+        let mut sbs = self.transform_container_subscripts(base, container, cmod, subs, true)?;
+        let ccoll = if container == target {
+            coll
+        } else {
+            self.cx.cat.typ(container).map_or(0, |t| t.typcollation)
+        };
+        let need = (sbs.refrestype, sbs.reftypmod, ccoll);
+        let rhs = self.assignment_indirection(None, name, true, need, rest, rhs, location)?;
         sbs.refassgnexpr = Some(rhs);
         sbs.refrestype = container;
-        sbs.reftypmod = a.atttypmod;
+        sbs.reftypmod = cmod;
         let r = Expr::SubscriptingRef(Box::new(sbs));
         if container == target {
             return Ok(r);
@@ -237,7 +351,7 @@ impl ParseState<'_> {
             r,
             container,
             target,
-            a.atttypmod,
+            typmod,
             CoercionContext::Assignment,
             CoercionForm::ImplicitCast,
             -1,
@@ -254,7 +368,6 @@ impl ParseState<'_> {
             )),
         }
     }
-
     /// `transformReturningClause`: RETURNING over the namespace items
     /// visible to it, reading the target `rti`; sets `q`'s OLD/NEW aliases.
     pub(crate) fn transform_returning(
@@ -513,13 +626,15 @@ fn set_entries(attrs: &[PgAttribute], set: Vec<(i16, Expr)>, junk: Vec<Expr>) ->
 /// `get_assignment_input` (rewriteHandler.c).
 fn assignment_input(e: &Expr) -> Option<&Expr> {
     match e {
+        Expr::FieldStore(f) => Some(&f.arg),
         Expr::SubscriptingRef(r) if r.refassgnexpr.is_some() => Some(&r.refexpr),
         _ => None,
     }
 }
 
 /// `process_matched_tle`: a later assignment to the same column (`SET
-/// a[1] = x, a[2] = y`) applies on top of the earlier one.
+/// a[1] = x, a[2] = y`, `SET c.f = x, c.g = y`) applies on top of the
+/// earlier one.
 pub(crate) fn merge_assignment(prior: Expr, src: Expr, name: &str) -> Result<Expr> {
     let dup = || {
         error!(
@@ -527,6 +642,16 @@ pub(crate) fn merge_assignment(prior: Expr, src: Expr, name: &str) -> Result<Exp
             "multiple assignments to same column \"%s\"", name
         )
     };
+    // both coerced to the same domain: merge under one coercion
+    if let (Expr::CoerceToDomain(s), Expr::CoerceToDomain(p)) = (&src, &prior)
+        && s.resulttype == p.resulttype
+    {
+        let (Expr::CoerceToDomain(mut s), Expr::CoerceToDomain(p)) = (src, prior) else {
+            unreachable!()
+        };
+        s.arg = Box::new(merge_assignment(*p.arg, *s.arg, name)?);
+        return Ok(Expr::CoerceToDomain(s));
+    }
     let (Some(src_in), Some(mut bottom)) = (assignment_input(&src), assignment_input(&prior))
     else {
         return Err(dup());
@@ -537,14 +662,52 @@ pub(crate) fn merge_assignment(prior: Expr, src: Expr, name: &str) -> Result<Exp
     while let Some(b) = assignment_input(bottom) {
         bottom = b;
     }
-    if bottom != src_in {
+    // equal() ignores locations
+    let same = match (bottom, src_in) {
+        (Expr::Var(a), Expr::Var(b)) => {
+            (a.varno, a.varattno, a.varlevelsup) == (b.varno, b.varattno, b.varlevelsup)
+        }
+        (a, b) => a == b,
+    };
+    if !same {
         return Err(dup());
     }
-    let Expr::SubscriptingRef(mut r) = src else {
-        return Err(dup());
-    };
-    r.refexpr = prior;
-    Ok(Expr::SubscriptingRef(r))
+    Ok(match (src, prior) {
+        (Expr::FieldStore(mut s), Expr::FieldStore(mut p)) => {
+            p.newvals.append(&mut s.newvals);
+            p.fieldnums.append(&mut s.fieldnums);
+            Expr::FieldStore(p)
+        }
+        (Expr::FieldStore(mut s), prior) => {
+            s.arg = prior;
+            Expr::FieldStore(s)
+        }
+        (Expr::SubscriptingRef(mut r), prior) => {
+            r.refexpr = prior;
+            Expr::SubscriptingRef(r)
+        }
+        _ => return Err(dup()),
+    })
+}
+
+/// `rewriteTargetListIU`'s `process_matched_tle` over a target list:
+/// later entries for a column merge into its first.
+pub(crate) fn merge_matched(tl: &mut Vec<TargetEntry>) -> Result<()> {
+    let mut out: Vec<TargetEntry> = Vec::with_capacity(tl.len());
+    for t in std::mem::take(tl) {
+        match out
+            .iter_mut()
+            .find(|p| !t.resjunk && !p.resjunk && p.resno == t.resno)
+        {
+            Some(p) => {
+                let prior = std::mem::replace(&mut p.expr, null_const(UNKNOWN));
+                p.expr = merge_assignment(prior, t.expr, t.resname.as_deref().unwrap_or(""))?;
+            }
+            None => out.push(t),
+        }
+    }
+    *tl = out;
+    Ok(())
 }
 
 /// An UPDATE's new values as (attnum, value).
@@ -648,8 +811,11 @@ impl ParseState<'_> {
             }
             super::identity::check_update(a, &e)?;
             let e = self.transform_assigned_target(e, name, a, &t.indirection, base, t.location)?;
-            // process_matched_tle
-            match set.iter().position(|s| s.0 == a.attnum) {
+            // process_matched_tle (a rule's action is stored as written)
+            match set
+                .iter()
+                .position(|s| s.0 == a.attnum && !self.rule_action)
+            {
                 Some(i) => {
                     let prior = std::mem::replace(&mut set[i].1, null_const(UNKNOWN));
                     set[i].1 = merge_assignment(prior, e, name)?;

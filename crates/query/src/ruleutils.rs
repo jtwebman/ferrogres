@@ -764,6 +764,54 @@ impl<'a, 'b> Dp<'a, 'b> {
         self.buf.push(')');
     }
 
+    /// `printSubscripts`.
+    fn subscripts(&mut self, s: &SubscriptingRef) {
+        for (i, u) in s.refupperindexpr.iter().enumerate() {
+            self.buf.push('[');
+            if let Some(Some(l)) = s.reflowerindexpr.get(i) {
+                self.expr(l, false);
+            }
+            if !s.reflowerindexpr.is_empty() {
+                self.buf.push(':');
+            }
+            if let Some(u) = u {
+                self.expr(u, false);
+            }
+            self.buf.push(']');
+        }
+    }
+
+    /// `processIndirection`: print an INSERT/UPDATE target's `.field` and
+    /// `[i]` assignments; returns the assigned value.
+    pub(crate) fn process_indirection<'e>(&mut self, mut e: &'e Expr) -> &'e Expr {
+        let mut dom = None;
+        loop {
+            match e {
+                Expr::FieldStore(f) => {
+                    let relid = self.io.cat.typ(f.resulttype).map_or(0, |t| t.typrelid);
+                    let name = (self.io.cat.attribute(relid, f.fieldnums[0]))
+                        .map_or(String::new(), |a| a.attname.clone());
+                    let _ = write!(self.buf, ".{}", quote(&name));
+                    e = &f.newvals[0];
+                }
+                Expr::SubscriptingRef(s) if s.refassgnexpr.is_some() => {
+                    self.subscripts(s);
+                    e = s.refassgnexpr.as_ref().unwrap();
+                }
+                Expr::CoerceToDomain(d) if d.coercionformat == CoercionForm::ImplicitCast => {
+                    dom = Some(e);
+                    e = &d.arg;
+                }
+                _ => break,
+            }
+        }
+        // a domain coercion over a plain value: back up to it
+        match dom {
+            Some(d @ Expr::CoerceToDomain(c)) if std::ptr::eq(&*c.arg, e) => d,
+            _ => e,
+        }
+    }
+
     /// `get_rule_expr`.
     fn expr(&mut self, e: &Expr, showimplicit: bool) {
         match e {
@@ -944,6 +992,17 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.list(&m.args);
                 self.buf.push(')');
             }
+            // ruleutils.c T_FieldStore: only the new values
+            Expr::FieldStore(f) => {
+                let many = f.newvals.len() != 1;
+                if many {
+                    self.buf.push_str("ROW(");
+                }
+                self.list(&f.newvals);
+                if many {
+                    self.buf.push(')');
+                }
+            }
             Expr::Row(r) => {
                 self.buf.push_str("ROW(");
                 self.list(&r.args);
@@ -970,19 +1029,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 if need {
                     self.buf.push(')');
                 }
-                for (i, u) in s.refupperindexpr.iter().enumerate() {
-                    self.buf.push('[');
-                    if let Some(Some(l)) = s.reflowerindexpr.get(i) {
-                        self.expr(l, false);
-                    }
-                    if !s.reflowerindexpr.is_empty() {
-                        self.buf.push(':');
-                    }
-                    if let Some(u) = u {
-                        self.expr(u, false);
-                    }
-                    self.buf.push(']');
-                }
+                self.subscripts(s);
             }
             Expr::NullTest(n) => {
                 self.open();
