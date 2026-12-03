@@ -243,7 +243,7 @@ fn check_version(d: &RowDesc, natts: usize, version: u64) -> Result<()> {
     } else {
         desc_version
     };
-    if d.versions.len() > natts && version == cmp {
+    if version == cmp {
         return Ok(());
     }
     let e = if version < cmp {
