@@ -925,7 +925,11 @@ fn alter_table_rec(
                 COL_ATTRS,
                 Work::AddNotNull {
                     col: col.to_string(),
-                    name: None,
+                    // a recursing ATExecSetNotNull names the constraint
+                    name: match &cmd.def {
+                        Some(Node::Constraint(c)) => c.conname.clone(),
+                        _ => None,
+                    },
                     propagate: true,
                     set: true,
                 },
@@ -969,26 +973,11 @@ fn alter_table_rec(
                     ConstrType::Unique | ConstrType::Primary => {
                         let primary = c.contype == ConstrType::Primary;
                         let rv = crate::constraints::rangevar_of(cat, relid);
-                        // ponytail: NOT NULL doesn't recurse to partitions
-                        // yet, so their key columns must have it already.
-                        let has_nn = c.keys.iter().all(|k| {
-                            cat.attribute_by_name(relid, k)
-                                .is_some_and(|a| a.attnotnull)
-                        });
                         if rel.relkind == b'p'
                             && let Some(e) =
                                 crate::indexcmds::unique_foreign_partition_error(cat, relid, true)
                         {
                             return Err(e);
-                        }
-                        if primary
-                            && !cat.inheritance_children(relid).is_empty()
-                            && !(rel.relkind == b'p' && has_nn)
-                            && rel.relkind != b'p'
-                        {
-                            return Err(not_supported(
-                                "PRIMARY KEY on a table with inheritance children",
-                            ));
                         }
                         if let Some(ixname) = &c.indexname {
                             let ix = crate::constraints::check_using_index(cx, c, relid, ixname)?;
@@ -999,22 +988,25 @@ fn alter_table_rec(
                                     passes[COL_ATTRS].push(Work::AddNotNull {
                                         col,
                                         name: None,
-                                        propagate: false,
+                                        propagate: true,
                                         set: false,
                                     });
                                 }
                             }
                             (ADD_INDEX, Work::UsingIndex((**c).clone(), ix))
                         } else {
+                            let inh = stmt.relation.inh;
                             let stmt = crate::constraints::index_stmt(cx, c, &rv, None)?;
                             if primary {
                                 for col in &c.keys {
-                                    passes[COL_ATTRS].push(Work::AddNotNull {
-                                        col: col.clone(),
-                                        name: None,
-                                        propagate: rel.relkind == b'p',
-                                        set: false,
-                                    });
+                                    if pk_needs_not_null(cat, relid, col, inh)? {
+                                        passes[COL_ATTRS].push(Work::AddNotNull {
+                                            col: col.clone(),
+                                            name: None,
+                                            propagate: true,
+                                            set: false,
+                                        });
+                                    }
                                 }
                             }
                             (ADD_INDEX, Work::AddIndex(stmt))
@@ -1799,15 +1791,10 @@ fn exec_cmd<'a>(
                 }
                 for c in &tc.index_cons {
                     if c.contype == ConstrType::Primary {
-                        if !tab.cur.inheritance_children(relid).is_empty() {
-                            return Err(not_supported(
-                                "PRIMARY KEY on a table with inheritance children",
-                            ));
-                        }
                         passes[7].push(Work::AddNotNull {
                             col: def.colname.clone(),
                             name: None,
-                            propagate: false,
+                            propagate: true,
                             set: false,
                         });
                     }
@@ -1837,16 +1824,33 @@ fn exec_cmd<'a>(
             let attnum = find(&tab.cur, &col)?;
             // ATExecSetNotNull: an existing constraint is only adjusted.
             if let Some(con) = tab.cur.not_null_constraint(relid, attnum).cloned() {
+                // SET NOT NULL: ATExecSetNotNull; ADD CONSTRAINT:
+                // catalog/pg_constraint.c AdjustNotNullInheritance
+                if (!propagate && !con.connoinherit)
+                    || (propagate && con.connoinherit && tab.recurse)
+                {
+                    return Err(if set {
+                        error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "cannot change NO INHERIT status of NOT NULL constraint \"%s\" on relation \"%s\"",
+                            &con.conname,
+                            &relname
+                        )
+                    } else {
+                        error!(
+                            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            "cannot change NO INHERIT status of NOT NULL constraint \"%s\" on relation \"%s\"",
+                            &con.conname,
+                            &relname
+                        )
+                        .hint(
+                            "You might need to make the existing constraint inheritable using %s.",
+                            errors::args!["ALTER TABLE ... ALTER CONSTRAINT ... INHERIT"],
+                        )
+                    });
+                }
                 if !propagate {
                     return Ok(());
-                }
-                if con.connoinherit && tab.recurse {
-                    return Err(error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "cannot change NO INHERIT status of NOT NULL constraint \"%s\" on relation \"%s\"",
-                        &con.conname,
-                        &relname
-                    ));
                 }
                 let state = if tab.recursing {
                     (con.conislocal, con.coninhcount + 1, con.connoinherit)
@@ -1890,6 +1894,14 @@ fn exec_cmd<'a>(
             if !had {
                 tab.verify_not_null = true;
             }
+            // ADD CONSTRAINT ... NOT NULL NO INHERIT
+            if !propagate {
+                let con = tab.cur.not_null_constraint(relid, attnum).unwrap().oid;
+                x.command_counter_increment()?;
+                tab.cur = tab
+                    .cur
+                    .set_constraint_state(x, con, (true, 0, true), None)?;
+            }
             if propagate && (tab.recursing || no_inherit) {
                 let con = tab.cur.not_null_constraint(relid, attnum).unwrap().oid;
                 let state = if no_inherit {
@@ -1902,18 +1914,8 @@ fn exec_cmd<'a>(
             }
             if propagate && tab.recurse {
                 for child in children {
-                    let cmd = ast::AlterTableCmd {
-                        subtype: T::AddConstraint,
-                        def: Some(Node::Constraint(Box::new(ast::Constraint {
-                            contype: ConstrType::NotNull,
-                            conname: Some(name.clone()),
-                            keys: vec![col.clone()],
-                            initially_valid: true,
-                            ..Default::default()
-                        }))),
-                        ..Default::default()
-                    };
                     x.command_counter_increment()?;
+                    let cmd = not_null_cmd(&name, &col, set);
                     tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
                 }
             }
@@ -2660,7 +2662,7 @@ fn exec_cmd<'a>(
                 tab.recurse,
             )?;
         }
-        Work::AlterConstraint(c) => altertable::alter_constraint(ctx, tab, c)?,
+        Work::AlterConstraint(c) => altertable::alter_constraint(cx, ctx, tab, c, notices)?,
         Work::ReplicaIdentity(r) => altertable::replica_identity(ctx, tab, r)?,
         Work::ColumnOption(o) => altertable::column_options(cx, ctx, tab, o, notices)?,
         Work::ClusterOn(n) => altertable::cluster_on(ctx, tab, n)?,
@@ -3704,5 +3706,91 @@ pub fn remove_temp_relations(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> 
             }))
         }
         None => Ok(None),
+    }
+}
+
+/// `ATPrepAddPrimaryKey`: does PRIMARY KEY column `col` need a NOT NULL
+/// constraint queued (none yet)? Checks the one there, and with ONLY that
+/// every child has one.
+fn pk_needs_not_null(cat: &CatalogSnapshot, relid: Oid, col: &str, recurse: bool) -> Result<bool> {
+    // matches commands/tablecmds.c verifyNotNullPKCompatible
+    let verify = |c: &catalog::PgConstraint| {
+        let bad = if c.connoinherit {
+            Some((
+                "NO INHERIT",
+                "You might need to make the existing constraint inheritable using %s.",
+                "ALTER TABLE ... ALTER CONSTRAINT ... INHERIT",
+            ))
+        } else if !c.convalidated {
+            Some((
+                "NOT VALID",
+                "You might need to validate it using %s.",
+                "ALTER TABLE ... VALIDATE CONSTRAINT",
+            ))
+        } else {
+            None
+        };
+        match bad {
+            Some((what, hint, cmd)) => Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot create primary key on column \"%s\"", col
+            )
+            .detail(
+                "The constraint \"%s\" on column \"%s\" of table \"%s\", marked %s, is incompatible with a primary key.",
+                errors::args![
+                    &c.conname,
+                    col,
+                    cat.rel(c.conrelid).map_or("", |r| r.relname.as_str()),
+                    what
+                ],
+            )
+            .hint(hint, errors::args![cmd])),
+            None => Ok(()),
+        }
+    };
+    let nn = |rel: Oid| {
+        cat.attribute_by_name(rel, col)
+            .and_then(|a| cat.not_null_constraint(rel, a.attnum))
+    };
+    if let Some(c) = nn(relid) {
+        verify(c)?;
+        return Ok(false);
+    }
+    if !recurse {
+        for child in cat.inheritance_children(relid) {
+            match nn(child) {
+                Some(c) => verify(c)?,
+                None => {
+                    return Err(error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "column \"%s\" of table \"%s\" is not marked NOT NULL",
+                        col,
+                        cat.rel(child).map_or("", |r| r.relname.as_str())
+                    ));
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The child's part of a NOT NULL constraint `name` on `col`: SET NOT NULL
+/// (`set`, ATExecSetNotNull recursing) or ADD CONSTRAINT.
+pub(crate) fn not_null_cmd(name: &str, col: &str, set: bool) -> ast::AlterTableCmd {
+    ast::AlterTableCmd {
+        subtype: if set {
+            ast::AlterTableType::SetNotNull
+        } else {
+            ast::AlterTableType::AddConstraint
+        },
+        name: set.then(|| col.to_string()),
+        def: Some(Node::Constraint(Box::new(ast::Constraint {
+            contype: ConstrType::NotNull,
+            conname: Some(name.to_string()),
+            keys: vec![col.to_string()],
+            initially_valid: true,
+            ..Default::default()
+        }))),
+        ..Default::default()
     }
 }
