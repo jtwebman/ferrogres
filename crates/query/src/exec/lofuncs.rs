@@ -90,7 +90,12 @@ pub(super) fn compat(env: &Env) -> bool {
 }
 
 /// `pg_largeobject_aclmask_snapshot` for one privilege.
-pub(super) fn has_priv(cat: &CatalogSnapshot, role: Oid, m: &LoMeta, mask: catalog::AclMode) -> bool {
+pub(super) fn has_priv(
+    cat: &CatalogSnapshot,
+    role: Oid,
+    m: &LoMeta,
+    mask: catalog::AclMode,
+) -> bool {
     if cat.is_superuser(role) {
         return true;
     }

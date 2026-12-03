@@ -2155,7 +2155,8 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
                 return Ok(None);
             };
             Ok(Some(Datum::from_bool(first_visible(cx, o.oid, |ns| {
-                cat.opclass_by_name(o.opcmethod, &o.opcname, ns).map(|f| f.oid)
+                cat.opclass_by_name(o.opcmethod, &o.opcname, ns)
+                    .map(|f| f.oid)
             }))))
         }),
         "pg_opfamily_is_visible" => Scalar(|cx, a| {
@@ -2164,7 +2165,8 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
                 return Ok(None);
             };
             Ok(Some(Datum::from_bool(first_visible(cx, o.oid, |ns| {
-                cat.opfamily_by_name(o.opfmethod, &o.opfname, ns).map(|f| f.oid)
+                cat.opfamily_by_name(o.opfmethod, &o.opfname, ns)
+                    .map(|f| f.oid)
             }))))
         }),
         "pg_conversion_is_visible" => Scalar(|cx, a| {
@@ -2259,7 +2261,11 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
 
 /// The `*IsVisible` loop of namespace.c: the first search-path schema (not
 /// the temp one) that has an object of that name must have `oid`.
-fn first_visible(cx: &crate::exec::funcs::FnCx, oid: Oid, find: impl Fn(Oid) -> Option<Oid>) -> bool {
+fn first_visible(
+    cx: &crate::exec::funcs::FnCx,
+    oid: Oid,
+    find: impl Fn(Oid) -> Option<Oid>,
+) -> bool {
     (cx.io.sp.path.iter())
         .filter(|&&ns| Some(ns) != cx.io.sp.temp)
         .find_map(|&ns| find(ns))
