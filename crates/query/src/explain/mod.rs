@@ -2542,8 +2542,6 @@ impl<'a> Estimator<'a> {
         let rels = self.rels.borrow();
         let col = |v: &Var| {
             rels.get(&(lvl, v.varno)).map(|r| cost::ColStat {
-                tuples: r.0,
-                unique: cost::has_unique_index(self.cat, r.2, v.varattno),
                 // only ctid's estimate uses the page count
                 pages: if v.varattno == -1 {
                     let cur = (self.cat.locator(self.cluster, r.2))
@@ -2553,6 +2551,13 @@ impl<'a> Estimator<'a> {
                 } else {
                     0.0
                 },
+                ..cost::ColStat::of(
+                    self.cat,
+                    r.2,
+                    v.varattno,
+                    r.0,
+                    cost::has_unique_index(self.cat, r.2, v.varattno),
+                )
             })
         };
         cost::clauselist_selectivity_of(self.cat, quals, &col)
@@ -2572,7 +2577,7 @@ impl<'a> Estimator<'a> {
             .filter(|a| rt.is_none_or(|s| s.contains(a)))
             .map(|&a| match a {
                 a if a > 0 => attrs.get(a as usize - 1).map_or(0, |at| {
-                    cost::typavgwidth(self.cat, at.atttypid, at.atttypmod)
+                    cost::attavgwidth(self.cat, relid, a, at.atttypid, at.atttypmod)
                 }),
                 -1 => 6,
                 _ => 4,
@@ -2580,8 +2585,23 @@ impl<'a> Estimator<'a> {
             .sum()
     }
 
-    fn width(&self, es: &[Expr]) -> i32 {
-        es.iter().map(|e| cost::expr_width(self.cat, e)).sum()
+    /// `set_pathtarget_cost_width`: a column of a costed table scan by
+    /// its `attr_widths` (pg_statistic's width if analyzed).
+    fn width(&self, es: &[Expr], lvl: usize) -> i32 {
+        let rels = self.rels.borrow();
+        es.iter()
+            .map(|e| match e {
+                Expr::Var(v) if v.varattno > 0 && v.varlevelsup == 0 => {
+                    match rels.get(&(lvl, v.varno)) {
+                        Some(r) => {
+                            cost::attavgwidth(self.cat, r.2, v.varattno, v.vartype, v.vartypmod)
+                        }
+                        None => cost::expr_width(self.cat, e),
+                    }
+                }
+                _ => cost::expr_width(self.cat, e),
+            })
+            .sum()
     }
 
     /// The estimates of `raw` as shown (memoized).
@@ -2683,7 +2703,7 @@ impl<'a> Estimator<'a> {
             },
             Plan::ValuesScan { lists, qual, .. } => {
                 let mut e = scan(qual, lists.len() as f64, cp.cpu_operator_cost, 0.0);
-                e.width = lists.first().map_or(0, |l| self.width(l));
+                e.width = lists.first().map_or(0, |l| self.width(l, lvl));
                 e
             }
             Plan::FunctionScan {
@@ -3195,7 +3215,7 @@ impl<'a> Estimator<'a> {
                         + (cp.cpu_tuple_cost + tc.per_tuple) * input.rows
                         + (rows - input.rows) * cp.cpu_tuple_cost / 2.0,
                     rows,
-                    width: input.width + self.width(srfs),
+                    width: input.width + self.width(srfs, lvl),
                 }
             }
             Plan::Result { tlist, qual, child } => {
@@ -3208,7 +3228,7 @@ impl<'a> Estimator<'a> {
                             startup: i.startup + one,
                             total: i.total + one,
                             rows: i.rows,
-                            width: self.width(tlist),
+                            width: self.width(tlist, lvl),
                         }
                     }
                     None => {
@@ -3218,7 +3238,7 @@ impl<'a> Estimator<'a> {
                             startup,
                             total: startup + cp.cpu_tuple_cost + tc.per_tuple,
                             rows: 1.0,
-                            width: self.width(tlist),
+                            width: self.width(tlist, lvl),
                         }
                     }
                 }
@@ -3262,7 +3282,24 @@ impl<'a> Estimator<'a> {
             e.total += tc.startup + tc.per_tuple * e.rows;
             // a dummy scan has an empty reltarget
             if !matches!(p, Plan::Dummy { relids, .. } if relids.len() == 1) {
-                e.width = self.width(tl);
+                // an Agg's grouping columns are its input's
+                let tl: Vec<Expr> = match p {
+                    Plan::Agg { group, child, .. } => (tl.iter())
+                        .map(|t| match t {
+                            Expr::Var(v)
+                                if v.varno == AGG_VARNO
+                                    && v.varattno > 0
+                                    && v.varattno as usize <= group.len() =>
+                            {
+                                out_col(child, v.varattno as usize - 1, lvl)
+                                    .map_or_else(|| t.clone(), |c| c.expr.into_owned())
+                            }
+                            _ => t.clone(),
+                        })
+                        .collect(),
+                    _ => tl.to_vec(),
+                };
+                e.width = self.width(&tl, lvl);
             }
         }
         for (r, l) in [(Some(raw), lvl0), (sh.top, lvl)] {
@@ -3332,10 +3369,9 @@ impl<'a> Estimator<'a> {
     ) -> f64 {
         let rels = self.rels.borrow();
         let col = |v: &Var| {
-            rels.get(&(lvl, v.varno)).map(|r| cost::ColStat {
-                tuples: r.0,
-                unique: cost::has_unique_index(self.cat, r.2, v.varattno),
-                pages: 0.0,
+            rels.get(&(lvl, v.varno)).map(|r| {
+                let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
+                cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique)
             })
         };
         let rows = |v: &Var| rels.get(&(lvl, v.varno)).map(|r| r.1);
@@ -3461,7 +3497,9 @@ impl<'a> Estimator<'a> {
         let bucket = |nb: f64| {
             keys.iter()
                 .map(|k| self.bucketsize(k, nb, lvl))
-                .fold(1.0, f64::min)
+                .fold((1.0, 1.0), |(b, m): (f64, f64), (tb, tm)| {
+                    (b.min(tb), if tm > 0.0 { m.min(tm) } else { m })
+                })
         };
         self.cp
             .hashjoin_ex(o, i, hashclauses.len(), &bucket, hqc, oqc, tuples, rows, sc)
@@ -3501,29 +3539,50 @@ impl<'a> Estimator<'a> {
 
     /// `estimate_hash_bucket_stats` without statistics: the fraction of
     /// the inner rows in the bucket of a value of `key`.
-    fn bucketsize(&self, key: &Expr, nbuckets: f64, lvl: usize) -> f64 {
+    fn bucketsize(&self, key: &Expr, nbuckets: f64, lvl: usize) -> (f64, f64) {
         let vs = key.vars();
         let rels = self.rels.borrow();
         let rel = vs
             .first()
             .filter(|v| vs.iter().all(|x| x.varno == v.varno))
             .and_then(|v| rels.get(&(lvl, v.varno)));
+        let relid = rel.map_or(0, |r| r.2);
         let stat = |unique: bool| {
             rel.map(|r| cost::ColStat {
                 tuples: r.0,
                 unique,
+                relid,
                 ..Default::default()
             })
         };
+        let mut mcv_freq = 0.0;
         let (mut nd, isdefault) = match (cost::strip(key), vs.first()) {
-            (Expr::Var(v), _) => cost::numdistinct_ex(
-                v,
-                stat(cost::has_unique_index(
-                    self.cat,
-                    rel.map_or(0, |r| r.2),
-                    v.varattno,
-                )),
-            ),
+            (Expr::Var(v), _) => {
+                let unique = cost::has_unique_index(self.cat, relid, v.varattno);
+                let st = rel.map(|r| cost::ColStat::of(self.cat, relid, v.varattno, r.0, unique));
+                if st.is_some_and(|s| s.stats.is_some()) {
+                    use crate::plan::selfuncs::slot;
+                    if let Some(m) = slot(
+                        self.cat,
+                        relid,
+                        v.varattno,
+                        crate::analyzestats::STATISTIC_KIND_MCV,
+                    ) {
+                        mcv_freq = m.numbers.first().copied().unwrap_or(0.0);
+                    } else if slot(
+                        self.cat,
+                        relid,
+                        v.varattno,
+                        crate::analyzestats::STATISTIC_KIND_HISTOGRAM,
+                    )
+                    .is_some()
+                        && let Some(r) = rel.filter(|r| r.0 > 0.0)
+                    {
+                        mcv_freq = 1.0 / r.0;
+                    }
+                }
+                cost::numdistinct_ex(v, st)
+            }
             (_, Some(v)) => {
                 let fake = Var {
                     varattno: 1,
@@ -3535,18 +3594,19 @@ impl<'a> Estimator<'a> {
             _ => (cost::DEFAULT_NUM_DISTINCT, true),
         };
         if isdefault {
-            return 0.1;
+            return (f64::max(0.1, mcv_freq), mcv_freq);
         }
         if let Some(r) = rel
             && r.0 > 0.0
         {
             nd = clamp_row_est(nd * r.1 / r.0);
         }
-        if nd > nbuckets {
+        let estfract = if nd > nbuckets {
             1.0 / nbuckets
         } else {
             1.0 / nd
-        }
+        };
+        (estfract.max(mcv_freq), mcv_freq)
     }
 
     /// `SS_charge_for_initplans`: the cost of the level's InitPlans.
@@ -3628,7 +3688,8 @@ impl<'a> Estimator<'a> {
         let ng = cost::num_groups(keys, input.rows, &|v| {
             rels.get(&(lvl, v.varno)).map(|r| {
                 let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
-                (v.varno, r.0, r.1, unique)
+                let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique);
+                (v.varno, r.0, r.1, st)
             })
         });
         let cp = self.cp;
@@ -3667,7 +3728,8 @@ impl<'a> Estimator<'a> {
         cost::num_groups(&exprs, input_rows, &|v| {
             rels.get(&(lvl, v.varno)).map(|r| {
                 let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
-                (v.varno, r.0, r.1, unique)
+                let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique);
+                (v.varno, r.0, r.1, st)
             })
         })
     }

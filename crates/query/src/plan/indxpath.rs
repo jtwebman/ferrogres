@@ -689,15 +689,17 @@ fn bool_const(b: bool) -> Expr {
 
 impl Rel<'_, '_> {
     fn col_stat(&self, v: &Var) -> Option<ColStat> {
-        (v.varno == self.r.rti && v.varlevelsup == 0).then(|| ColStat {
-            tuples: self.tuples,
-            pages: self.pages,
-            unique: self.indexes.iter().any(|i| {
+        (v.varno == self.r.rti && v.varlevelsup == 0).then(|| {
+            let unique = self.indexes.iter().any(|i| {
                 i.unique
                     && i.nkeycolumns == 1
                     && i.keys[0] == v.varattno
                     && (i.pred.is_empty() || i.pred_ok)
-            }),
+            });
+            ColStat {
+                pages: self.pages,
+                ..ColStat::of(self.cat, self.r.relid, v.varattno, self.tuples, unique)
+            }
         })
     }
 
@@ -1780,6 +1782,24 @@ impl Rel<'_, '_> {
             pages_fetched = (pages_fetched * (1.0 - self.allvisfrac)).ceil();
         }
         let max_io = pages_fetched * cp.random_page_cost;
+        // the perfectly correlated case: selectivity * table pages, read
+        // in order
+        let mut pages_fetched = (isel * self.pages).ceil();
+        if only {
+            pages_fetched = (pages_fetched * (1.0 - self.allvisfrac)).ceil();
+        }
+        let min_io = if pages_fetched > 0.0 {
+            cp.random_page_cost + (pages_fetched - 1.0).max(0.0) * cp.seq_page_cost
+        } else {
+            0.0
+        };
+        let is_btree = ix.gin.is_none() && ix.brin.is_none() && !ix.gist && !ix.hash;
+        let corr = if is_btree {
+            self.bt_correlation(ix)
+        } else {
+            0.0
+        };
+        let max_io = max_io + corr * corr * (min_io - max_io);
         let qpquals: Vec<&Expr> = ix
             .restrict
             .iter()
@@ -2009,9 +2029,29 @@ impl Rel<'_, '_> {
         (startup, total, isel)
     }
 
+    /// `btcost_correlation`: the first column's correlation, if analyzed
+    /// with the index's `<`. ponytail: expression columns have none (no
+    /// index expression statistics).
+    fn bt_correlation(&self, ix: &IndexOpt) -> f64 {
+        let Some(&attno) = ix.keys.first().filter(|&&k| k > 0) else {
+            return 0.0;
+        };
+        let opcintype = (self.cat.index(ix.oid))
+            .and_then(|i| self.cat.opclass(*i.indclass.first()?))
+            .map_or(0, |o| o.opcintype);
+        let sortop =
+            (self.cat.amop(ix.opfamily[0], opcintype, opcintype, 1)).map_or(0, |a| a.amopopr);
+        let Some((op, c)) = super::selfuncs::correlation(self.cat, self.r.relid, attno) else {
+            return 0.0;
+        };
+        if sortop == 0 || op != sortop {
+            return 0.0;
+        }
+        let c = if ix.reverse[0] { -c } else { c };
+        if ix.nkeycolumns > 1 { c * 0.75 } else { c }
+    }
+
     /// `brincostestimate` (selfuncs.c): (startup, total, selectivity).
-    /// ponytail: no pg_statistic yet, so the correlation is 0 and every
-    /// range is expected to match.
     fn brincostestimate(
         &self,
         ix: &IndexOpt,
@@ -2021,7 +2061,11 @@ impl Rel<'_, '_> {
         let cp = &self.cp;
         let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
         let index_ranges = (self.pages / ppr).ceil().max(1.0);
-        let correlation: f64 = 0.0;
+        let correlation = (clauses.iter())
+            .filter_map(|c| ix.keys.get(c.col).filter(|&&k| k > 0))
+            .filter_map(|&k| super::selfuncs::correlation(self.cat, self.r.relid, k))
+            .map(|(_, c)| c.abs())
+            .fold(0.0, f64::max);
         let minimal = (index_ranges * self.selectivity(&quals)).ceil();
         let estimated = if correlation < 1.0e-10 {
             index_ranges

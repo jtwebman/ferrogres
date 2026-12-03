@@ -80,6 +80,7 @@
 
 pub mod aclchk;
 pub mod analyze;
+mod analyzestats;
 mod basetype;
 mod castagg;
 mod cluster;

@@ -6544,3 +6544,15 @@ fn near_pass_60() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
     assert!(sum.statements >= 80, "{sum:?}");
 }
+
+/// `sql/analyze_stats.sql` (P2-9: ANALYZE's pg_statistic rows through
+/// pg_stats, column lists, SET STATISTICS, n_distinct, and the planner's
+/// estimates from the statistics).
+#[test]
+fn analyze_stats() {
+    difftest_file(
+        "analyze_stats.sql",
+        include_str!("sql/analyze_stats.sql"),
+        10,
+    );
+}

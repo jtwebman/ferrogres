@@ -6,7 +6,7 @@
 
 use crate::exec::funcs::{FnCx, Native};
 use crate::exec::typeio;
-use catalog::{CatalogSnapshot, PG_STATISTIC_RELID, Tuple};
+use catalog::{CatalogSnapshot, Tuple};
 use errors::{Arg, PgError, Result, Severity, args, error, sqlstate};
 use parser::ast::ObjectType;
 use std::sync::Arc;
@@ -857,14 +857,9 @@ fn attribute_update_internal(
         bounds_typid = bt;
     }
 
-    let key = |v: &[Option<Datum>]| {
-        v[0].as_ref().map(|d| d.as_oid()) == Some(relid)
-            && v[1].as_ref().map(|d| d.as_i16()) == Some(attnum)
-            && v[2].as_ref().map(|d| d.as_bool()) == Some(inherited)
-    };
     let x = c.env.xact;
-    let mut t = match cat.catalog_tuple(x, PG_STATISTIC_RELID, key)? {
-        Some(t) => t,
+    let mut t = match cat.statistic(relid, attnum, inherited) {
+        Some(t) => t.clone(),
         None => empty_statistic(relid, attnum, inherited),
     };
     if let Some(d) = &a[NULL_FRAC] {
@@ -1024,8 +1019,7 @@ fn attribute_update_internal(
             attname
         ));
     }
-    cat.catalog_upsert(x, PG_STATISTIC_RELID, key, &t)?;
-    x.command_counter_increment()?;
+    c.set_cat(cat.put_statistics(x, vec![t])?);
     Ok(result)
 }
 
@@ -1068,12 +1062,7 @@ fn clear_attribute(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     }
     let attnum = att.unwrap().attnum;
     let inh = a[3].as_ref().unwrap().as_bool();
-    cat.catalog_delete(c.env.xact, PG_STATISTIC_RELID, 3, |v| {
-        v[0].as_ref().map(|d| d.as_oid()) == Some(relid)
-            && v[1].as_ref().map(|d| d.as_i16()) == Some(attnum)
-            && v[2].as_ref().map(|d| d.as_bool()) == Some(inh)
-    })?;
-    c.env.xact.command_counter_increment()?;
+    c.set_cat(cat.clear_statistic(c.env.xact, relid, attnum, inh)?);
     Ok(Some(Datum::ByVal(0)))
 }
 

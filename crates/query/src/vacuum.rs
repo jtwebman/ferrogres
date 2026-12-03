@@ -494,8 +494,12 @@ pub(crate) fn exec_vacuum(
             if matches!(r.relkind, b'r' | b'm') {
                 // ponytail: relallvisible/relallfrozen as VACUUM (or a
                 // former one) left them: there is no visibility map to count.
-                let (pages, live) = count(ctx, cat, relid, false)?;
-                set_stats(&mut cur, relid, pages, live, None)?;
+                let base = cur.as_ref().unwrap_or(cat);
+                let a = crate::analyzestats::analyze_rel(ctx, base, relid, va_cols)?;
+                if !a.stats.is_empty() {
+                    cur = Some(base.put_statistics(ctx.xact, a.stats)?);
+                }
+                set_stats(&mut cur, relid, a.pages, a.totalrows as f32, None)?;
             }
         }
     }
@@ -712,30 +716,6 @@ fn validate_va_cols(
         seen.push(a.attnum);
     }
     Ok(())
-}
-
-/// A heap's length in blocks and its live tuples: what committed (VACUUM:
-/// `HeapTupleSatisfiesVacuum` with nothing else running) or what this
-/// transaction's snapshot sees (ANALYZE, which counts its own inserts).
-fn count(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, vacuum: bool) -> Result<(i32, f32)> {
-    let c = ctx.xact.cluster();
-    let loc = cat.locator(c, relid)?;
-    let pages = c.nblocks(loc)?;
-    c.forget_target_block(loc); // the pg_class update's relcache invalidation
-    let mut live = 0u64;
-    if vacuum {
-        for t in c.scan(loc)? {
-            t?;
-            live += 1;
-        }
-    } else {
-        let snap = ctx.xact.snapshot();
-        for t in ctx.xact.scan(loc, &snap)? {
-            t?;
-            live += 1;
-        }
-    }
-    Ok((pages as i32, live as f32))
 }
 
 // --- CREATE TABLESPACE, DROP TABLESPACE ---

@@ -1,0 +1,686 @@
+//! ANALYZE's column statistics: src/backend/commands/analyze.c
+//! `do_analyze_rel`, `examine_attribute`, `acquire_sample_rows`,
+//! `std_typanalyze`, `compute_trivial_stats`, `compute_distinct_stats`,
+//! `compute_scalar_stats`, `analyze_mcv_list` and `build_statistic_tuple`.
+//!
+//! ponytail: every block is read (stock samples 300 * target blocks),
+//! so tables of at most 300 * target rows give stock's exact numbers and
+//! bigger ones a reservoir sample of their rows. Not done yet: index
+//! expression statistics, inheritance (`stainherit`) statistics, the
+//! element statistics of arrays and the custom typanalyze functions of
+//! tsvector and ranges (those columns get no row), extended statistics.
+//! Stored widths assume no compression: a varlena counts its 1- or
+//! 4-byte header as `heap_fill_tuple` would pick it.
+
+use crate::QueryCtx;
+use crate::statsimport::{empty_statistic, float4_array, set_slot};
+use catalog::{CatalogSnapshot, PgAttribute, Tuple};
+use errors::{PgError, Result};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use storage::Oid;
+use types::{Builtin, Datum, Support};
+
+/// `STATISTIC_KIND_*` (pg_statistic.h).
+pub(crate) const STATISTIC_KIND_MCV: i16 = 1;
+pub(crate) const STATISTIC_KIND_HISTOGRAM: i16 = 2;
+pub(crate) const STATISTIC_KIND_CORRELATION: i16 = 3;
+
+/// `WIDTH_THRESHOLD`: wider values are only counted.
+const WIDTH_THRESHOLD: usize = 1024;
+
+/// What ANALYZE of one table found.
+pub(crate) struct Analyzed {
+    pub pages: i32,
+    pub totalrows: f64,
+    /// The pg_statistic rows to write (`update_attstats`).
+    pub stats: Vec<Tuple>,
+}
+
+enum Compute {
+    Trivial,
+    Distinct(Builtin),
+    Scalar(Support),
+}
+
+/// `VacAttrStats` for one column.
+struct Col<'a> {
+    att: &'a PgAttribute,
+    target: i32,
+    compute: Compute,
+    eqopr: Oid,
+    ltopr: Oid,
+}
+
+/// The default btree `<` and `=` of `t` as `get_sort_group_operators`
+/// takes them from the type cache: an array's only if its element type
+/// has them too.
+fn std_ops(cat: &CatalogSnapshot, t: Oid) -> Result<(Oid, Oid)> {
+    let (mut lt, mut eq, _) = crate::analyze::sort_group_ops(cat, t)?;
+    let base = cat.base_type(t);
+    if let Some(ty) = cat.typ(base)
+        && ty.typelem != 0
+        && ty.typlen == -1
+        && ty.typsubscript != 0
+    {
+        let (elt, eleq) = std_ops(cat, ty.typelem)?;
+        if elt == 0 {
+            lt = 0;
+        }
+        if eleq == 0 {
+            eq = 0;
+        }
+    }
+    Ok((lt, eq))
+}
+
+/// `examine_attribute` + `std_typanalyze`: `None` if the column gets no
+/// statistics.
+fn examine<'a>(
+    cat: &CatalogSnapshot,
+    att: &'a PgAttribute,
+    default_target: i32,
+) -> Result<Option<Col<'a>>> {
+    if att.attisdropped || att.attgenerated == b'v' {
+        return Ok(None);
+    }
+    let target = match att.attstattarget {
+        Some(0) => return Ok(None),
+        Some(t) if t > 0 => t as i32,
+        _ => default_target,
+    };
+    let Some(ty) = cat.typ(att.atttypid) else {
+        return Ok(None);
+    };
+    if ty.typlen == -2 {
+        return Ok(None);
+    }
+    if ty.typanalyze != 0
+        && !cat
+            .proc(ty.typanalyze)
+            .is_some_and(|p| p.proname == "array_typanalyze")
+    {
+        // ponytail: ts_typanalyze, range_typanalyze, multirange_typanalyze
+        return Ok(None);
+    }
+    let (ltopr, eqopr) = std_ops(cat, att.atttypid)?;
+    let compute = if eqopr != 0 && ltopr != 0 {
+        match cat.type_cmp(att.atttypid) {
+            Ok(s) => Compute::Scalar(s),
+            Err(_) => Compute::Trivial,
+        }
+    } else if eqopr != 0 {
+        match cat.oper(eqopr).and_then(|o| cat.builtin(o.oprcode)) {
+            Some(f) => Compute::Distinct(f),
+            None => Compute::Trivial,
+        }
+    } else {
+        Compute::Trivial
+    };
+    Ok(Some(Col {
+        att,
+        target,
+        compute,
+        eqopr,
+        ltopr,
+    }))
+}
+
+/// A slot: kind, operator, numbers, values.
+type Slot = (i16, Oid, Option<Vec<f32>>, Option<Vec<Datum>>);
+/// Sampled rows' values.
+type Rows = Vec<Vec<Option<Datum>>>;
+
+/// A column statistic as the compute functions leave it.
+#[derive(Default)]
+struct Stats {
+    valid: bool,
+    nullfrac: f32,
+    width: i32,
+    distinct: f32,
+    /// (kind, operator, numbers, values)
+    slots: Vec<Slot>,
+}
+
+/// `do_analyze_rel` of a plain table or matview: sample, compute, and the
+/// rows to store.
+pub(crate) fn analyze_rel(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    va_cols: &[String],
+) -> Result<Analyzed> {
+    let default_target = ctx.guc.guc().int("default_statistics_target");
+    let mut cols = Vec::new();
+    if va_cols.is_empty() {
+        for a in cat.columns(relid) {
+            cols.extend(examine(cat, a, default_target)?);
+        }
+    } else {
+        for n in va_cols {
+            if let Some(a) = cat.attribute_by_name(relid, n) {
+                cols.extend(examine(cat, a, default_target)?);
+            }
+        }
+    }
+    let targrows = cols.iter().map(|c| 300 * c.target).fold(100, i32::max) as usize;
+    let (pages, rows, totalrows) = acquire_sample_rows(ctx, cat, relid, targrows)?;
+    let mut stats = Vec::new();
+    if !rows.is_empty() {
+        for c in &cols {
+            let i = (c.att.attnum - 1) as usize;
+            let vals: Vec<Option<&Datum>> = rows
+                .iter()
+                .map(|r| r.get(i).and_then(|v| v.as_ref()))
+                .collect();
+            // ponytail: a type whose comparison isn't implemented yet (an
+            // array of aclitem) gets the trivial statistics, not an error
+            let mut s =
+                compute(c, &vals, totalrows).unwrap_or_else(|_| compute_trivial_stats(c, &vals));
+            // (the cached attoptions miss ALTER COLUMN SET's change)
+            let opts = cat.attribute_options(ctx.xact, relid, c.att.attnum, "attoptions")?;
+            if let Some(nd) = attopt_n_distinct(&opts)
+                && nd != 0.0
+            {
+                s.distinct = nd as f32;
+            }
+            if s.valid {
+                stats.push(statistic_tuple(c, relid, &s)?);
+            }
+        }
+    }
+    Ok(Analyzed {
+        pages,
+        totalrows,
+        stats,
+    })
+}
+
+/// `get_attribute_options(...)->n_distinct`.
+fn attopt_n_distinct(opts: &[String]) -> Option<f64> {
+    opts.iter()
+        .find_map(|o| o.strip_prefix("n_distinct=")?.parse().ok())
+}
+
+/// `acquire_sample_rows`: the relation's length, the sampled rows in
+/// physical order, and the live rows in all.
+fn acquire_sample_rows(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    targrows: usize,
+) -> Result<(i32, Rows, f64)> {
+    let c = ctx.xact.cluster();
+    let loc = cat.locator(c, relid)?;
+    let pages = c.nblocks(loc)?;
+    c.forget_target_block(loc); // the pg_class update's relcache invalidation
+    let desc = cat.tuple_desc(relid);
+    let snap = ctx.xact.snapshot();
+    let mut rows: Rows = Vec::new();
+    let mut seen = 0u64;
+    // reservoir sampling (Algorithm R) once the sample is full
+    let mut rng = (relid as u64) << 32 | (std::process::id() as u64) | 1;
+    for t in ctx.xact.scan(loc, &snap)? {
+        let t = t?;
+        seen += 1;
+        if rows.len() < targrows {
+            rows.push(t.deform(c, &desc)?);
+            continue;
+        }
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let k = (rng % seen) as usize;
+        if k < targrows {
+            // keeps physical order only approximately (stock sorts by TID)
+            rows[k] = t.deform(c, &desc)?;
+        }
+    }
+    Ok((pages as i32, rows, seen as f64))
+}
+
+/// The width a value takes in a heap tuple (`VARSIZE_ANY`).
+fn stored_width(att: &PgAttribute, d: &Datum) -> f64 {
+    let n = d.as_bytes().len();
+    if att.attstorage != b'p' && n < 127 {
+        (n + 1) as f64
+    } else {
+        (n + 4) as f64
+    }
+}
+
+fn compute(c: &Col, vals: &[Option<&Datum>], totalrows: f64) -> Result<Stats> {
+    match &c.compute {
+        Compute::Trivial => Ok(compute_trivial_stats(c, vals)),
+        Compute::Distinct(eq) => compute_distinct_stats(c, *eq, vals, totalrows),
+        Compute::Scalar(cmp) => compute_scalar_stats(c, cmp, vals, totalrows),
+    }
+}
+
+/// Null fraction and width of the sample: (null count, non-null count,
+/// total width, too-wide values).
+fn only_nulls(c: &Col) -> Stats {
+    Stats {
+        valid: true,
+        nullfrac: 1.0,
+        width: if c.att.attlen < 0 {
+            0
+        } else {
+            c.att.attlen as i32
+        },
+        distinct: 0.0,
+        slots: Vec::new(),
+    }
+}
+
+fn width_of(c: &Col, total: f64, nonnull: usize) -> i32 {
+    if c.att.attlen < 0 {
+        (total / nonnull as f64) as i32
+    } else {
+        c.att.attlen as i32
+    }
+}
+
+/// `compute_trivial_stats`.
+fn compute_trivial_stats(c: &Col, vals: &[Option<&Datum>]) -> Stats {
+    let nulls = vals.iter().filter(|v| v.is_none()).count();
+    let nonnull = vals.len() - nulls;
+    let total: f64 = vals.iter().flatten().map(|d| stored_width(c.att, d)).sum();
+    if nonnull > 0 {
+        Stats {
+            valid: true,
+            nullfrac: (nulls as f64 / vals.len() as f64) as f32,
+            width: width_of(c, total, nonnull),
+            distinct: 0.0,
+            slots: Vec::new(),
+        }
+    } else if nulls > 0 {
+        only_nulls(c)
+    } else {
+        Stats::default()
+    }
+}
+
+/// The Haas-Stokes Duj1 estimate of the distinct values, clamped and
+/// rounded, as both compute functions make it.
+fn duj1(f1: i32, d: i32, samplerows: usize, null_cnt: usize, totalrows: f64, nullfrac: f32) -> f32 {
+    let n = (samplerows - null_cnt) as f64;
+    let big_n = totalrows * (1.0 - nullfrac as f64);
+    let mut stadistinct = if big_n > 0.0 {
+        (n * d as f64) / ((n - f1 as f64) + f1 as f64 * n / big_n)
+    } else {
+        0.0
+    };
+    if stadistinct < d as f64 {
+        stadistinct = d as f64;
+    }
+    if stadistinct > big_n {
+        stadistinct = big_n;
+    }
+    (stadistinct + 0.5).floor() as f32
+}
+
+/// `compute_distinct_stats`.
+fn compute_distinct_stats(
+    c: &Col,
+    eq: Builtin,
+    vals: &[Option<&Datum>],
+    totalrows: f64,
+) -> Result<Stats> {
+    let samplerows = vals.len();
+    let (mut null_cnt, mut nonnull_cnt, mut toowide_cnt) = (0usize, 0usize, 0usize);
+    let mut total_width = 0.0;
+    let mut num_mcv = c.target as usize;
+    let track_max = (2 * num_mcv).max(10);
+    let mut track: Vec<(&Datum, i32)> = Vec::with_capacity(track_max);
+    for v in vals {
+        let Some(value) = *v else {
+            null_cnt += 1;
+            continue;
+        };
+        nonnull_cnt += 1;
+        if c.att.attlen == -1 {
+            total_width += stored_width(c.att, value);
+            if value.as_bytes().len() + 4 > WIDTH_THRESHOLD {
+                toowide_cnt += 1;
+                continue;
+            }
+        }
+        let mut matched = None;
+        let mut firstcount1 = track.len();
+        for (j, t) in track.iter().enumerate() {
+            if eq(&[value.clone(), t.0.clone()])?.as_bool() {
+                matched = Some(j);
+                break;
+            }
+            if j < firstcount1 && t.1 == 1 {
+                firstcount1 = j;
+            }
+        }
+        if let Some(mut j) = matched {
+            track[j].1 += 1;
+            while j > 0 && track[j].1 > track[j - 1].1 {
+                track.swap(j, j - 1);
+                j -= 1;
+            }
+        } else if track.len() < track_max {
+            track.insert(firstcount1, (value, 1));
+        } else if firstcount1 < track_max {
+            // the oldest singly-seen value drops off the end
+            track.pop();
+            track.insert(firstcount1, (value, 1));
+        }
+    }
+    if nonnull_cnt == 0 {
+        return Ok(if null_cnt > 0 {
+            only_nulls(c)
+        } else {
+            Stats::default()
+        });
+    }
+    let track_cnt = track.len();
+    let nullfrac = (null_cnt as f64 / samplerows as f64) as f32;
+    let width = width_of(c, total_width, nonnull_cnt);
+    let mut nmultiple = 0;
+    let mut summultiple = 0;
+    while nmultiple < track_cnt && track[nmultiple].1 != 1 {
+        summultiple += track[nmultiple].1;
+        nmultiple += 1;
+    }
+    let mut distinct: f32 = if nmultiple == 0 {
+        (-(1.0 - nullfrac as f64)) as f32
+    } else if track_cnt < track_max && toowide_cnt == 0 && nmultiple == track_cnt {
+        track_cnt as f32
+    } else {
+        let f1 = nonnull_cnt as i32 - summultiple;
+        let d = f1 + nmultiple as i32;
+        duj1(f1, d, samplerows, null_cnt, totalrows, nullfrac)
+    };
+    if distinct as f64 > 0.1 * totalrows {
+        distinct = (-(distinct as f64 / totalrows)) as f32;
+    }
+    if track_cnt < track_max && toowide_cnt == 0 && distinct > 0.0 && track_cnt <= num_mcv {
+        num_mcv = track_cnt;
+    } else {
+        num_mcv = num_mcv.min(track_cnt);
+        if num_mcv > 0 {
+            let counts: Vec<i32> = track[..num_mcv].iter().map(|t| t.1).collect();
+            num_mcv = analyze_mcv_list(
+                &counts,
+                distinct as f64,
+                nullfrac as f64,
+                samplerows,
+                totalrows,
+            );
+        }
+    }
+    let mut slots = Vec::new();
+    if num_mcv > 0 {
+        let freqs = track[..num_mcv]
+            .iter()
+            .map(|t| (t.1 as f64 / samplerows as f64) as f32)
+            .collect();
+        let values = track[..num_mcv].iter().map(|t| t.0.clone()).collect();
+        slots.push((STATISTIC_KIND_MCV, c.eqopr, Some(freqs), Some(values)));
+    }
+    Ok(Stats {
+        valid: true,
+        nullfrac,
+        width,
+        distinct,
+        slots,
+    })
+}
+
+/// `compute_scalar_stats`.
+fn compute_scalar_stats(
+    c: &Col,
+    cmp: &Support,
+    vals: &[Option<&Datum>],
+    totalrows: f64,
+) -> Result<Stats> {
+    let samplerows = vals.len();
+    let (mut null_cnt, mut nonnull_cnt, mut toowide_cnt) = (0usize, 0usize, 0usize);
+    let mut total_width = 0.0;
+    let num_bins = c.target as usize;
+    let mut num_mcv = c.target as usize;
+    // (value, tupno)
+    let mut values: Vec<(&Datum, usize)> = Vec::with_capacity(samplerows);
+    for v in vals {
+        let Some(value) = *v else {
+            null_cnt += 1;
+            continue;
+        };
+        nonnull_cnt += 1;
+        if c.att.attlen == -1 {
+            total_width += stored_width(c.att, value);
+            if value.as_bytes().len() + 4 > WIDTH_THRESHOLD {
+                toowide_cnt += 1;
+                continue;
+            }
+        }
+        let n = values.len();
+        values.push((value, n));
+    }
+    let values_cnt = values.len();
+    if values_cnt == 0 {
+        if nonnull_cnt > 0 {
+            let nullfrac = (null_cnt as f64 / samplerows as f64) as f32;
+            return Ok(Stats {
+                valid: true,
+                nullfrac,
+                width: width_of(c, total_width, nonnull_cnt),
+                distinct: (-(1.0 - nullfrac as f64)) as f32,
+                slots: Vec::new(),
+            });
+        }
+        return Ok(if null_cnt > 0 {
+            only_nulls(c)
+        } else {
+            Stats::default()
+        });
+    }
+    // compare_scalars: by value, then by tupno (so a stable sort)
+    let err: RefCell<Option<PgError>> = RefCell::new(None);
+    let order = |a: &Datum, b: &Datum| -> Ordering {
+        match cmp.compare(a, b) {
+            Ok(r) => r.cmp(&0),
+            Err(e) => {
+                err.borrow_mut().get_or_insert(e);
+                Ordering::Equal
+            }
+        }
+    };
+    values.sort_by(|a, b| order(a.0, b.0));
+    let last_of_group: Vec<bool> = (0..values_cnt)
+        .map(|i| i + 1 == values_cnt || order(values[i].0, values[i + 1].0) != Ordering::Equal)
+        .collect();
+    if let Some(e) = err.into_inner() {
+        return Err(e);
+    }
+    let mut corr_xysum = 0.0f64;
+    let (mut ndistinct, mut nmultiple, mut dups_cnt) = (0usize, 0usize, 0i32);
+    // (count, first)
+    let mut track: Vec<(i32, usize)> = Vec::with_capacity(num_mcv);
+    for i in 0..values_cnt {
+        corr_xysum += i as f64 * values[i].1 as f64;
+        dups_cnt += 1;
+        if last_of_group[i] {
+            ndistinct += 1;
+            if dups_cnt > 1 {
+                nmultiple += 1;
+                if track.len() < num_mcv || dups_cnt > track[track.len() - 1].0 {
+                    if track.len() < num_mcv {
+                        track.push((0, 0));
+                    }
+                    let mut j = track.len() - 1;
+                    while j > 0 {
+                        if dups_cnt <= track[j - 1].0 {
+                            break;
+                        }
+                        track[j] = track[j - 1];
+                        j -= 1;
+                    }
+                    track[j] = (dups_cnt, i + 1 - dups_cnt as usize);
+                }
+            }
+            dups_cnt = 0;
+        }
+    }
+    let track_cnt = track.len();
+    let nullfrac = (null_cnt as f64 / samplerows as f64) as f32;
+    let width = width_of(c, total_width, nonnull_cnt);
+    let mut distinct: f32 = if nmultiple == 0 {
+        (-(1.0 - nullfrac as f64)) as f32
+    } else if toowide_cnt == 0 && nmultiple == ndistinct {
+        ndistinct as f32
+    } else {
+        let f1 = (ndistinct - nmultiple + toowide_cnt) as i32;
+        let d = f1 + nmultiple as i32;
+        duj1(f1, d, samplerows, null_cnt, totalrows, nullfrac)
+    };
+    if distinct as f64 > 0.1 * totalrows {
+        distinct = (-(distinct as f64 / totalrows)) as f32;
+    }
+    if track_cnt == ndistinct && toowide_cnt == 0 && distinct > 0.0 && track_cnt <= num_mcv {
+        num_mcv = track_cnt;
+    } else {
+        num_mcv = num_mcv.min(track_cnt);
+        if num_mcv > 0 {
+            let counts: Vec<i32> = track[..num_mcv].iter().map(|t| t.0).collect();
+            num_mcv = analyze_mcv_list(
+                &counts,
+                distinct as f64,
+                nullfrac as f64,
+                samplerows,
+                totalrows,
+            );
+        }
+    }
+    let mut slots = Vec::new();
+    if num_mcv > 0 {
+        let freqs = track[..num_mcv]
+            .iter()
+            .map(|t| (t.0 as f64 / samplerows as f64) as f32)
+            .collect();
+        let vals = track[..num_mcv]
+            .iter()
+            .map(|t| values[t.1].0.clone())
+            .collect();
+        slots.push((STATISTIC_KIND_MCV, c.eqopr, Some(freqs), Some(vals)));
+    }
+    let mut num_hist = ndistinct - num_mcv;
+    if num_hist > num_bins {
+        num_hist = num_bins + 1;
+    }
+    if num_hist >= 2 {
+        // the values minus the MCVs' groups
+        let mut mcvs: Vec<(i32, usize)> = track[..num_mcv].to_vec();
+        mcvs.sort_by_key(|t| t.1);
+        let mut rest: Vec<&Datum> = Vec::with_capacity(values_cnt);
+        let mut j = 0;
+        let mut src = 0;
+        while src < values_cnt {
+            if j < mcvs.len() && src >= mcvs[j].1 {
+                src = mcvs[j].1 + mcvs[j].0 as usize;
+                j += 1;
+                continue;
+            }
+            rest.push(values[src].0);
+            src += 1;
+        }
+        let nvals = rest.len();
+        let delta = (nvals - 1) / (num_hist - 1);
+        let deltafrac = (nvals - 1) % (num_hist - 1);
+        let (mut pos, mut posfrac) = (0, 0);
+        let mut hist = Vec::with_capacity(num_hist);
+        for _ in 0..num_hist {
+            hist.push(rest[pos].clone());
+            pos += delta;
+            posfrac += deltafrac;
+            if posfrac >= num_hist - 1 {
+                pos += 1;
+                posfrac -= num_hist - 1;
+            }
+        }
+        slots.push((STATISTIC_KIND_HISTOGRAM, c.ltopr, None, Some(hist)));
+    }
+    if values_cnt > 1 {
+        let n = values_cnt as f64;
+        let corr_xsum = (n - 1.0) * n / 2.0;
+        let corr_x2sum = (n - 1.0) * n * (2.0 * n - 1.0) / 6.0;
+        let corr =
+            (n * corr_xysum - corr_xsum * corr_xsum) / (n * corr_x2sum - corr_xsum * corr_xsum);
+        slots.push((
+            STATISTIC_KIND_CORRELATION,
+            c.ltopr,
+            Some(vec![corr as f32]),
+            None,
+        ));
+    }
+    Ok(Stats {
+        valid: true,
+        nullfrac,
+        width,
+        distinct,
+        slots,
+    })
+}
+
+/// `analyze_mcv_list`: how many of the candidate MCVs (`counts`, most
+/// common first) are worth keeping.
+fn analyze_mcv_list(
+    counts: &[i32],
+    stadistinct: f64,
+    stanullfrac: f64,
+    samplerows: usize,
+    totalrows: f64,
+) -> usize {
+    let mut num_mcv = counts.len();
+    if samplerows as f64 == totalrows || totalrows <= 1.0 {
+        return num_mcv;
+    }
+    let mut ndistinct_table = stadistinct;
+    if ndistinct_table < 0.0 {
+        ndistinct_table = -ndistinct_table * totalrows;
+    }
+    let mut sumcount: f64 = counts[..num_mcv - 1].iter().map(|&c| c as f64).sum();
+    while num_mcv > 0 {
+        let mut selec = (1.0 - sumcount / samplerows as f64 - stanullfrac).clamp(0.0, 1.0);
+        let otherdistinct = ndistinct_table - (num_mcv - 1) as f64;
+        if otherdistinct > 1.0 {
+            selec /= otherdistinct;
+        }
+        let big_n = totalrows;
+        let n = samplerows as f64;
+        let k = big_n * counts[num_mcv - 1] as f64 / n;
+        let variance = n * k * (big_n - k) * (big_n - n) / (big_n * big_n * (big_n - 1.0));
+        let stddev = variance.sqrt();
+        if counts[num_mcv - 1] as f64 > selec * samplerows as f64 + 2.0 * stddev + 0.5 {
+            break;
+        }
+        num_mcv -= 1;
+        if num_mcv == 0 {
+            break;
+        }
+        sumcount -= counts[num_mcv - 1] as f64;
+    }
+    num_mcv
+}
+
+/// `build_statistic_tuple`.
+fn statistic_tuple(c: &Col, relid: Oid, s: &Stats) -> Result<Tuple> {
+    let a = c.att;
+    let mut t = empty_statistic(relid, a.attnum, false);
+    t[crate::statsimport::STANULLFRAC] = Some(Datum::from_f32(s.nullfrac));
+    t[crate::statsimport::STAWIDTH] = Some(Datum::from_i32(s.width));
+    t[crate::statsimport::STADISTINCT] = Some(Datum::from_f32(s.distinct));
+    for (kind, op, nums, vals) in &s.slots {
+        let nums = nums.as_ref().map(|n| float4_array(n));
+        let vals = vals
+            .as_ref()
+            .map(|v| catalog::make_array(a.atttypid, 1, v, a.attlen, a.attalign));
+        set_slot(&mut t, *kind, *op, a.attcollation, nums, vals)?;
+    }
+    Ok(t)
+}
