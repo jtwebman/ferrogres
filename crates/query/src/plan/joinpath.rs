@@ -39,6 +39,7 @@
 //! references) keep the FROM order of nested loops.
 
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
+use super::equivclass::{self, Ec, Ecs};
 use super::indxpath::{Enable, ScanPaths};
 use super::{Planner, conjuncts, dummy, is_const_false, rels_of};
 use crate::explain::Estimator;
@@ -56,6 +57,8 @@ const COLLAPSE_LIMIT: usize = 8;
 pub(super) const POLYMORPHIC_EQ: [storage::Oid; 4] = [1070, 2988, 3882, 2860];
 /// The estimator's key for this query level (not a planned level).
 pub(super) const LVL: usize = usize::MAX;
+/// A join-pairing entry that is an equivalence class, not a clause.
+const NO_CLAUSE: usize = usize::MAX;
 /// `STD_FUZZ_FACTOR`.
 const FUZZ: f64 = 1.01;
 
@@ -73,8 +76,11 @@ enum Item {
 struct SemiJoin {
     jointype: JoinType,
     right: Problem,
-    /// The join quals (indexes into the clauses).
+    /// The join quals (indexes into the clauses) not taken by
+    /// equivalence classes.
     on: Vec<usize>,
+    /// All its quals (`compute_semijoin_info`).
+    uniq: Vec<usize>,
     /// `min_lefthand`.
     lhs: BTreeSet<usize>,
 }
@@ -104,6 +110,8 @@ pub(super) struct JoinSearch {
     clauses: Vec<Expr>,
     /// The relations in FROM order.
     rels: Vec<usize>,
+    /// Equivalence classes over several relations, without constants.
+    ecs: Vec<Ec>,
 }
 
 fn varnos(e: &Expr) -> BTreeSet<usize> {
@@ -128,28 +136,97 @@ fn problem_rels(p: &Problem, out: &mut BTreeSet<usize>) {
 }
 
 /// `deconstruct_jointree`'s state.
-struct Build {
+struct Build<'c> {
+    cat: &'c catalog::CatalogSnapshot,
     clauses: Vec<Expr>,
     pushed: HashMap<usize, Vec<Expr>>,
     too_big: bool,
+    ecs: Ecs,
+    /// The join domain being built, and the last one made.
+    domain: usize,
+    ndomains: usize,
 }
 
-impl Build {
+/// The relations on the nullable side of an outer join (or an anti
+/// join's RHS) within `p`.
+fn nullable_rels(p: &Problem, out: &mut BTreeSet<usize>) {
+    for it in &p.items {
+        match it {
+            Item::Rel(_) => {}
+            Item::Outer(o) => match o.jointype {
+                JoinType::Left => {
+                    nullable_rels(&o.left, out);
+                    problem_rels(&o.right, out);
+                }
+                JoinType::Right => {
+                    problem_rels(&o.left, out);
+                    nullable_rels(&o.right, out);
+                }
+                _ => {
+                    problem_rels(&o.left, out);
+                    problem_rels(&o.right, out);
+                }
+            },
+            Item::Semi(s) if s.jointype == JoinType::Semi => nullable_rels(&s.right, out),
+            Item::Semi(s) => problem_rels(&s.right, out),
+        }
+    }
+}
+
+fn level0(e: &Expr) -> BTreeSet<usize> {
+    (e.vars().iter())
+        .filter(|v| v.varlevelsup == 0)
+        .map(|v| v.varno)
+        .collect()
+}
+
+impl Build<'_> {
     fn add(&mut self, e: Expr) -> usize {
         self.clauses.push(e);
         self.clauses.len() - 1
     }
 
-    fn problem(&mut self, nodes: &[&JoinNode], mut pool: Vec<Expr>) -> Problem {
-        let mut p = Problem::default();
-        for n in nodes {
-            self.flatten(n, &mut p, &mut pool);
+    /// The join problem of `nodes`; their own quals are distributed
+    /// before `pool` (the quals of the join above them), like
+    /// `deconstruct_distribute`'s bottom-up order. `new_domain`: the
+    /// nullable side of an outer join (a join domain of its own), whose
+    /// equivalence classes give their restrictions back here.
+    fn problem(&mut self, nodes: &[&JoinNode], pool: Vec<Expr>, new_domain: bool) -> Problem {
+        let saved = self.domain;
+        if new_domain {
+            self.ndomains += 1;
+            self.domain = self.ndomains;
         }
+        let mut p = Problem::default();
+        let mut own = Vec::new();
+        for n in nodes {
+            self.flatten(n, &mut p, &mut own);
+        }
+        own.extend(pool);
         self.too_big |= p.items.len() > COLLAPSE_LIMIT;
-        for c in pool {
+        for c in own {
             self.distribute(&mut p, c);
         }
+        if new_domain {
+            for c in self.ecs.base_clauses(self.cat, self.domain) {
+                if level0(&c).is_empty() {
+                    let i = self.add(c);
+                    p.consts.push(i);
+                } else {
+                    self.place(&mut p, c);
+                }
+            }
+        }
+        self.domain = saved;
         p
+    }
+
+    /// Whether a conjunct reading level-0 `rels` can join an equivalence
+    /// class of `p`'s domain: not on a nullable side.
+    fn ec_ok(rels: &BTreeSet<usize>, p: &Problem) -> bool {
+        let mut nulls = BTreeSet::new();
+        nullable_rels(p, &mut nulls);
+        !rels.is_empty() && rels.is_disjoint(&nulls)
     }
 
     fn flatten(&mut self, n: &JoinNode, p: &mut Problem, pool: &mut Vec<Expr>) {
@@ -163,7 +240,7 @@ impl Build {
                 rels_of(&j.larg, &mut lrels);
                 let mut rrels = BTreeSet::new();
                 rels_of(&j.rarg, &mut rrels);
-                let (mut rpool, mut on) = (Vec::new(), Vec::new());
+                let (mut rpool, mut onq) = (Vec::new(), Vec::new());
                 let mut lhs = BTreeSet::new();
                 let mut qs = Vec::new();
                 if let Some(q) = j.quals.clone() {
@@ -178,17 +255,40 @@ impl Build {
                     {
                         pool.push(c);
                     } else {
-                        on.push(self.add(c));
+                        onq.push(c);
                     }
                 }
                 if lhs.is_empty() {
                     lhs = lrels;
                 }
-                let right = self.problem(&[&j.rarg], rpool);
+                let right = self.problem(&[&j.rarg], rpool, j.jointype != JoinType::Semi);
+                // a semi join's quals join the equivalence classes (an
+                // anti join's are outer-join quals)
+                let (mut on, mut uniq) = (Vec::new(), Vec::new());
+                for c in onq {
+                    let ok = j.jointype == JoinType::Semi
+                        && Self::ec_ok(&level0(&c), p)
+                        && Self::ec_ok(&level0(&c), &right);
+                    let c = if ok {
+                        match self.ecs.process(self.cat, c.clone(), self.domain) {
+                            Ok(()) => {
+                                uniq.push(self.add(c));
+                                continue;
+                            }
+                            Err(c) => c,
+                        }
+                    } else {
+                        c
+                    };
+                    let i = self.add(c);
+                    on.push(i);
+                    uniq.push(i);
+                }
                 p.items.push(Item::Semi(Box::new(SemiJoin {
                     jointype: j.jointype,
                     right,
                     on,
+                    uniq,
                     lhs,
                 })));
             }
@@ -225,8 +325,8 @@ impl Build {
                         _ => on.push(self.add(c)),
                     }
                 }
-                let left = self.problem(&[&j.larg], lpool);
-                let right = self.problem(&[&j.rarg], rpool);
+                let left = self.problem(&[&j.larg], lpool, j.jointype != JoinType::Left);
+                let right = self.problem(&[&j.rarg], rpool, j.jointype != JoinType::Right);
                 p.items.push(Item::Outer(Box::new(OuterJoin {
                     jointype: j.jointype,
                     left,
@@ -238,8 +338,22 @@ impl Build {
         }
     }
 
-    /// `distribute_qual_to_rels` of a conjunct with variables.
+    /// `distribute_qual_to_rels` of a conjunct with variables: into an
+    /// equivalence class if it can, else [`Build::place`].
     fn distribute(&mut self, p: &mut Problem, c: Expr) {
+        let c = if Self::ec_ok(&level0(&c), p) {
+            match self.ecs.process(self.cat, c, self.domain) {
+                Ok(()) => return,
+                Err(c) => c,
+            }
+        } else {
+            c
+        };
+        self.place(p, c);
+    }
+
+    /// The scan, join or outer-join filter a conjunct goes to.
+    fn place(&mut self, p: &mut Problem, c: Expr) {
         let r = varnos(&c);
         let holder = p.items.iter().position(|it| {
             let mut s = BTreeSet::new();
@@ -266,14 +380,14 @@ impl Build {
                     r.is_subset(&rels)
                 });
                 match side {
-                    Some(s) => self.distribute(s, c),
+                    Some(s) => self.place(s, c),
                     None => {
                         let i = self.add(c);
                         o.filter.push(i);
                     }
                 }
             }
-            Item::Semi(sj) => self.distribute(&mut sj.right, c),
+            Item::Semi(sj) => self.place(&mut sj.right, c),
         }
     }
 }
@@ -354,9 +468,6 @@ struct MClause {
     l: VarKey,
     r: VarKey,
     family: Oid,
-    /// An inner join clause: its sides are equal wherever both are
-    /// present (it makes an equivalence class).
-    ec: bool,
 }
 
 /// How a join is done.
@@ -576,6 +687,7 @@ struct Solver<'s, 'a> {
     /// Per clause: a merge-joinable one.
     mclause: Vec<Option<MClause>>,
     members: &'s Members,
+    ec: &'s EcInfo,
     /// The join clauses (of inner joins and outer joins' ON).
     joinclauses: Vec<usize>,
     /// ORDER BY's pathkeys (`query_pathkeys`), on whole classes.
@@ -658,7 +770,7 @@ impl<'a> Solver<'_, 'a> {
     /// The Vars equal to `seed` in a relation of `rels` by `family`: the
     /// equivalence class members there, in class order.
     fn closure(&self, seed: &[VarKey], rels: Option<&BTreeSet<usize>>, family: Oid) -> Vec<VarKey> {
-        ec_closure(&self.mclause, self.members, seed, rels, family)
+        self.ec.closure(self.members, seed, rels, family)
     }
 
     /// The relations a merge clause reads.
@@ -1445,6 +1557,12 @@ impl<'a> Solver<'_, 'a> {
                 pairing.push((c, item_mask(&varnos(&self.clauses[c])) | 1 << k));
             }
         }
+        // the equivalence classes join the items holding their members
+        // (have_relevant_eclass_joinclause)
+        for keys in &self.ec.keys {
+            let m = (keys.iter()).fold(0, |m, &k| m | item_mask(self.member_rels(k)));
+            pairing.push((NO_CLAUSE, m));
+        }
         let n = rels.len();
         let has_joininfo = |m: u32| pairing.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0);
         let relevant = |a: u32, b: u32| {
@@ -1623,11 +1741,39 @@ impl<'a> Solver<'_, 'a> {
             }
             None => None,
         };
-        let restrict: Vec<usize> = masks
+        let mut restrict: Vec<usize> = masks
             .iter()
-            .filter(|&&(_, cm)| cm & !m == 0 && cm & !m1 != 0 && cm & !m2 != 0)
+            .filter(|&&(c, cm)| c != NO_CLAUSE && cm & !m == 0 && cm & !m1 != 0 && cm & !m2 != 0)
             .map(|&(c, _)| c)
             .collect();
+        // build_joinrel_restrictlist: then one clause per equivalence class
+        // (generate_join_implied_equalities). ponytail: a semi join's RHS
+        // members are used above it only if nothing else can be (a semi
+        // join's output has its LHS only).
+        let usable = |r: usize, v: VarKey, strict: bool| {
+            let vr = self.member_rels(v);
+            vr.is_subset(&rels[r].relids)
+                && !(strict
+                    && semis.iter().any(|&(k, sj, _)| {
+                        let mut rhs = BTreeSet::new();
+                        problem_rels(&sj.right, &mut rhs);
+                        rels[r].mask & 1 << k != 0 && rels[r].mask != 1 << k && vr.is_subset(&rhs)
+                    }))
+        };
+        for k in 0..self.ec.keys.len() {
+            let pick = |strict: bool| {
+                self.ec.join_clause(
+                    &self.hashop,
+                    self.members,
+                    k,
+                    |v| usable(r1, v, strict),
+                    |v| usable(r2, v, strict),
+                )
+            };
+            if let Some(c) = pick(true).or_else(|| pick(false)) {
+                restrict.push(c);
+            }
+        }
         let j = match by_mask.get(&m) {
             Some(&j) => j,
             None => {
@@ -1747,7 +1893,7 @@ impl<'a> Solver<'_, 'a> {
         type Key = (Var, Option<Oid>, Option<(Oid, Oid)>);
         let mut keys: Vec<Key> = Vec::new();
         let (mut all_btree, mut all_hash) = (true, self.en.hashagg);
-        for &c in &sj.on {
+        for &c in &sj.uniq {
             let e = &self.clauses[c];
             let r = varnos(e);
             if r.is_disjoint(&x.relids) || r.is_subset(&x.relids) {
@@ -1937,12 +2083,16 @@ impl Planner<'_, '_> {
             }
         }
         let mut b = Build {
+            cat: self.cat,
             clauses: Vec::new(),
             pushed: HashMap::new(),
             too_big: false,
+            ecs: Ecs::default(),
+            domain: 0,
+            ndomains: 0,
         };
         let nodes: Vec<&JoinNode> = from.iter().collect();
-        let top = b.problem(&nodes, pool);
+        let top = b.problem(&nodes, pool, true);
         if b.too_big {
             return None;
         }
@@ -1956,28 +2106,63 @@ impl Planner<'_, '_> {
             top,
             clauses: b.clauses,
             rels,
+            ecs: b.ecs.0,
         })
     }
 
     /// The cheapest join plan of `s` (after `prepare_scans`).
     pub(super) fn plan_join_search(&mut self, s: JoinSearch) -> Result<Plan> {
         let cat = self.cat;
-        // the merge-joinable join clauses; inner join ones make
-        // equivalence classes
+        let JoinSearch {
+            top,
+            mut clauses,
+            rels: srels,
+            ecs,
+        } = s;
+        // the merge-joinable join clauses
         let mut members = Members::default();
-        let mut mclause: Vec<Option<MClause>> = s
-            .clauses
+        let mut mclause: Vec<Option<MClause>> = clauses
             .iter()
             .map(|c| merge_clause(cat, c, &mut members))
             .collect();
         let (mut inner, mut on) = (Vec::new(), Vec::new());
-        join_clauses(&s.top, &mut inner, &mut on);
-        for &c in &inner {
-            if let Some(m) = &mut mclause[c] {
-                m.ec = true;
+        join_clauses(&top, &mut inner, &mut on);
+        // the join clauses equivalence classes can make: one for each
+        // two members of different relations
+        let mut info = EcInfo::default();
+        for (k, ec) in ecs.into_iter().enumerate() {
+            let keys: Vec<VarKey> = (ec.members.iter())
+                .map(|m| members.add(&m.expr, m.typ))
+                .collect();
+            let ms = &ec.members;
+            for i in 0..ms.len() {
+                for j in i + 1..ms.len() {
+                    if !ms[i].relids.is_disjoint(&ms[j].relids) {
+                        continue;
+                    }
+                    let Some(op) = equivclass::eq_op(cat, &ec.families, ms[i].typ, ms[j].typ)
+                    else {
+                        continue;
+                    };
+                    let e = equivclass::make_eq(
+                        cat,
+                        op,
+                        ec.coll,
+                        ms[i].expr.clone(),
+                        ms[j].expr.clone(),
+                    );
+                    let c = clauses.len();
+                    mclause.push(merge_clause(cat, &e, &mut members));
+                    clauses.push(e);
+                    info.pair.insert((k, keys[i], keys[j]), c);
+                    info.pair.insert((k, keys[j], keys[i]), c);
+                    info.of.insert(c, k);
+                    inner.push(c);
+                }
             }
+            info.keys.push(keys);
+            info.ecs.push(ec);
         }
-        let mclause_b = mclause.clone();
         let joinclauses: Vec<usize> = inner.into_iter().chain(on).collect();
         // query_pathkeys: a plain SELECT's ORDER BY (no LIMIT: no
         // fractional costs here)
@@ -2000,7 +2185,7 @@ impl Planner<'_, '_> {
         for pk in &order {
             members.add(&pk.expr, pk.expr.typ());
         }
-        for &r in &s.rels {
+        for &r in &srels {
             self.join_wants.insert(
                 r,
                 super::indxpath::Want {
@@ -2022,7 +2207,7 @@ impl Planner<'_, '_> {
             }
         }
         let mut plans = HashMap::new();
-        for &r in &s.rels {
+        for &r in &srels {
             let (plan, params) = self.scan(r)?;
             if !params.is_empty() {
                 return Err(error!(
@@ -2050,14 +2235,15 @@ impl Planner<'_, '_> {
                 .collect();
             est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
             est.reltarget_cur = Some(&self.upper_needed);
-            let hashop = s.clauses.iter().map(|c| hashable_op(cat, c)).collect();
+            let hashop = clauses.iter().map(|c| hashable_op(cat, c)).collect();
             let mut solver = Solver {
                 est: &est,
                 plans: &plans,
-                clauses: &s.clauses,
+                clauses: &clauses,
                 hashop,
                 mclause,
                 members: &members,
+                ec: &info,
                 joinclauses,
                 query: Vec::new(),
                 en: env.enable,
@@ -2074,16 +2260,16 @@ impl Planner<'_, '_> {
                 })
                 .collect::<Option<_>>()
                 .unwrap_or_default();
-            let paths = solver.solve(&s.top)?;
+            let paths = solver.solve(&top)?;
             solver.ordered(&paths, width)
         };
         self.presorted = sorted;
         let b = Builder {
             cat,
             plans: &plans,
-            clauses: &s.clauses,
+            clauses: &clauses,
             members: &members,
-            mclause: &mclause_b,
+            ec: &info,
         };
         Ok(b.build(&best.shape))
     }
@@ -2161,7 +2347,6 @@ fn merge_clause(
         l: members.add(&o.args[0], op.oprleft),
         r: members.add(&o.args[1], op.oprright),
         family,
-        ec: false,
     })
 }
 
@@ -2192,62 +2377,78 @@ fn commute(cat: &catalog::CatalogSnapshot, c: &Expr) -> Expr {
     e
 }
 
-/// The relations a merge clause reads.
-fn clause_rels(members: &Members, m: &MClause) -> BTreeSet<usize> {
-    let ms = &members.0;
-    ms[m.l].relids.union(&ms[m.r].relids).copied().collect()
+/// The join search's equivalence classes and the join clauses they can
+/// make.
+#[derive(Default)]
+struct EcInfo {
+    ecs: Vec<Ec>,
+    /// Each class's members.
+    keys: Vec<Vec<VarKey>>,
+    /// The join clause of two members (either order) of a class.
+    pair: HashMap<(usize, VarKey, VarKey), usize>,
+    /// The class of a made join clause.
+    of: HashMap<usize, usize>,
 }
 
-/// The Vars equal to `seed` in a relation of `rels` by `family`: the
-/// equivalence class members there, in class order.
-fn ec_closure(
-    mclause: &[Option<MClause>],
-    members: &Members,
-    seed: &[VarKey],
-    rels: Option<&BTreeSet<usize>>,
-    family: Oid,
-) -> Vec<VarKey> {
-    let mut set: Vec<VarKey> = seed.to_vec();
-    loop {
-        let mut grew = false;
-        for m in mclause.iter().flatten() {
-            if !m.ec || m.family != family {
-                continue;
+impl EcInfo {
+    /// The Vars equal to `seed` in a relation of `rels` by `family`: the
+    /// equivalence class members there, in class order.
+    fn closure(
+        &self,
+        members: &Members,
+        seed: &[VarKey],
+        rels: Option<&BTreeSet<usize>>,
+        family: Oid,
+    ) -> Vec<VarKey> {
+        let mut out: Vec<VarKey> = Vec::new();
+        for &v in seed {
+            let class = (0..self.ecs.len())
+                .find(|&k| self.ecs[k].family() == family && self.keys[k].contains(&v));
+            match class {
+                Some(k) => {
+                    for &m in &self.keys[k] {
+                        let inside = rels.is_none_or(|r| members.0[m].relids.is_subset(r));
+                        if (inside || m == v) && !out.contains(&m) {
+                            out.push(m);
+                        }
+                    }
+                }
+                None if !out.contains(&v) => out.push(v),
+                None => {}
             }
-            if rels.is_some_and(|r| !clause_rels(members, m).is_subset(r)) {
-                continue;
-            }
-            for (a, b) in [(m.l, m.r), (m.r, m.l)] {
-                if set.contains(&a) && !set.contains(&b) {
-                    set.push(b);
-                    grew = true;
+        }
+        out
+    }
+
+    /// `generate_join_implied_equalities_normal`: the join clause of class
+    /// `k` between the members `outer` and `inner` can use (Vars and
+    /// hashable operators first), if both have one.
+    fn join_clause(
+        &self,
+        hashop: &[bool],
+        members: &Members,
+        k: usize,
+        outer: impl Fn(VarKey) -> bool,
+        inner: impl Fn(VarKey) -> bool,
+    ) -> Option<usize> {
+        let isvar = |m: VarKey| matches!(cost::strip(&members.0[m].expr), Expr::Var(_));
+        let (mut best, mut score) = (None, -1);
+        for &x in self.keys[k].iter().filter(|&&x| outer(x)) {
+            for &y in self.keys[k].iter().filter(|&&y| inner(y)) {
+                let Some(&c) = self.pair.get(&(k, x, y)) else {
+                    continue;
+                };
+                let sc = isvar(x) as i32 + isvar(y) as i32 + hashop[c] as i32;
+                if sc > score {
+                    (best, score) = (Some(c), sc);
+                    if sc == 3 {
+                        return best;
+                    }
                 }
             }
         }
-        if !grew {
-            break;
-        }
+        best
     }
-    set.sort_by_key(|v| ec_order(mclause, v, family));
-    set
-}
-
-/// A Var's position in its equivalence class (the order members join it).
-fn ec_order(mclause: &[Option<MClause>], v: &VarKey, family: Oid) -> usize {
-    let mut n = 0;
-    for m in mclause.iter().flatten() {
-        if m.family != family {
-            continue;
-        }
-        if m.l == *v {
-            return n;
-        }
-        if m.r == *v {
-            return n + 1;
-        }
-        n += 2;
-    }
-    n
 }
 
 /// The relations a plan shape reads.
@@ -2265,7 +2466,7 @@ struct Builder<'b> {
     plans: &'b HashMap<usize, ScanPaths>,
     clauses: &'b [Expr],
     members: &'b Members,
-    mclause: &'b [Option<MClause>],
+    ec: &'b EcInfo,
 }
 
 impl Builder<'_> {
@@ -2273,13 +2474,11 @@ impl Builder<'_> {
         ids.iter().map(|&i| self.clauses[i].clone()).collect()
     }
 
-    /// The clauses `ids` of an inner join of `o` and `i`, an equivalence
-    /// class's equalities rebuilt the way stock does
-    /// (`generate_join_implied_equalities_normal`): one clause per class
-    /// between the first member of each side (in class order), the side
-    /// with the first relation in the range table first (stock builds it
-    /// when the first of the two joins its relations). `ordered`: hash and
-    /// merge clauses, outer side first.
+    /// The clauses `ids` of an inner join of `o` and `i`; a join clause
+    /// of an equivalence class has the side with the first relation in
+    /// the range table first (stock builds it when the first of the two
+    /// joins its relations). `ordered`: hash and merge clauses, outer
+    /// side first.
     fn joined(
         &self,
         ids: &[usize],
@@ -2287,81 +2486,23 @@ impl Builder<'_> {
         i: &BTreeSet<usize>,
         ordered: bool,
     ) -> Vec<Expr> {
-        let mut seen: Vec<(Oid, VarKey)> = Vec::new();
-        let mut out = Vec::new();
         let outer_first = o.first() < i.first();
-        let (a, b) = if outer_first { (o, i) } else { (i, o) };
-        for &c in ids {
-            let Some(m) = self.mclause[c].filter(|m| m.ec) else {
-                out.push(self.clauses[c].clone());
-                continue;
-            };
-            let class = ec_closure(self.mclause, self.members, &[m.l], None, m.family);
-            let key = (m.family, class.iter().copied().min().unwrap_or(m.l));
-            if seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
-            let side = |s: &BTreeSet<usize>| -> Vec<VarKey> {
-                (class.iter().copied())
-                    .filter(|&k| {
-                        let r = &self.members.0[k].relids;
-                        !r.is_empty() && r.is_subset(s)
-                    })
-                    .collect()
-            };
-            let isvar = |k: VarKey| matches!(self.members.0[k].expr, Expr::Var(_));
-            let (mut best, mut score) = (None, -1);
-            'search: for x in side(a) {
-                for y in side(b) {
-                    let sc = isvar(x) as i32 + isvar(y) as i32 + 1;
-                    if sc > score {
-                        (best, score) = (Some((x, y)), sc);
-                        if sc == 3 {
-                            break 'search;
-                        }
-                    }
+        let a = if outer_first { o } else { i };
+        ids.iter()
+            .map(|&c| {
+                let e = &self.clauses[c];
+                let (Some(_), Expr::Op(op)) = (self.ec.of.get(&c), e) else {
+                    return e.clone();
+                };
+                let left_in_a = varnos(&op.args[0]).is_subset(a);
+                let target_first = !ordered || outer_first;
+                if left_in_a == target_first {
+                    e.clone()
+                } else {
+                    commute(self.cat, e)
                 }
-            }
-            let written = &self.clauses[c];
-            let clause = match best {
-                Some((x, y)) if (x, y) == (m.l, m.r) => Some(written.clone()),
-                Some((x, y)) if (x, y) == (m.r, m.l) => Some(commute(self.cat, written)),
-                // another pair of members of the same types
-                Some((x, y))
-                    if self.members.0[x].typ == self.members.0[m.l].typ
-                        && self.members.0[y].typ == self.members.0[m.r].typ =>
-                {
-                    let mut e = written.clone();
-                    if let Expr::Op(op) = &mut e {
-                        op.args[0] = self.members.0[x].expr.clone();
-                        op.args[1] = self.members.0[y].expr.clone();
-                    }
-                    Some(e)
-                }
-                _ => None,
-            };
-            // `clause` has the `a` side first
-            let clause = match clause {
-                Some(e) => e,
-                None => {
-                    // (no operator for the picked members: as written)
-                    let target = if ordered { o } else { a };
-                    out.push(if self.members.0[m.l].relids.is_subset(target) {
-                        written.clone()
-                    } else {
-                        commute(self.cat, written)
-                    });
-                    continue;
-                }
-            };
-            out.push(if ordered && !outer_first {
-                commute(self.cat, &clause)
-            } else {
-                clause
-            });
-        }
-        out
+            })
+            .collect()
     }
 
     fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {

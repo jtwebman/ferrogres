@@ -3433,7 +3433,7 @@ impl<'a> Estimator<'a> {
             .iter()
             .map(|c| self.selectivity(&[c], lvl))
             .product();
-        let tuples = clamp_row_est(o.rows * i.rows * sel);
+        let tuples = clamp_row_est(sel * o.rows * i.rows);
         let bucket = |nb: f64| {
             keys.iter()
                 .map(|k| self.bucketsize(k, nb, lvl))
@@ -3463,7 +3463,7 @@ impl<'a> Estimator<'a> {
             .iter()
             .map(|c| self.selectivity(&[c], lvl))
             .product();
-        let tuples = clamp_row_est(o.rows * i.rows * sel);
+        let tuples = clamp_row_est(sel * o.rows * i.rows);
         self.cp.mergejoin_ex(
             o,
             i,

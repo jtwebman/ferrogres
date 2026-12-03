@@ -57,6 +57,7 @@
 
 pub(crate) mod clauses;
 pub mod cost;
+mod equivclass;
 mod gsets;
 pub mod indxpath;
 pub(crate) mod inherit;
@@ -1102,6 +1103,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         {
             let mut cs = Vec::new();
             conjuncts(w, &mut cs);
+            if let [JoinNode::Rel(r)] = q.jointree.fromlist.as_slice()
+                && q.rte(*r).security_quals.is_empty()
+            {
+                cs = equivclass::base_quals(cat, cs);
+            }
             let mut nulls = BTreeSet::new();
             for n in &q.jointree.fromlist {
                 nullable(n, &mut nulls);
