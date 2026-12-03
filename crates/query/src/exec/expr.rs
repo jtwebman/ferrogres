@@ -852,7 +852,11 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 ));
             }
             let (imp, strict) = implementation(cat, f.funcid)?;
-            let (args, argtypes) = call_args(cat, f, layout)?;
+            let (args, mut argtypes) = call_args(cat, f, layout)?;
+            let mut rettype = f.funcresulttype;
+            if matches!(imp, Impl::Native(Native::Scalar(_))) {
+                super::funcs::io_retarget(cat, f.funcid, &mut argtypes, &mut rettype);
+            }
             match imp {
                 Impl::Sql => ExprState::SqlFunc(Box::new(super::sqlfunc::SqlFnCall::new(
                     f.funcid,
@@ -885,7 +889,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     strict,
                     args,
                     argtypes,
-                    rettype: f.funcresulttype,
+                    rettype,
                     variadic: f.funcvariadic,
                     collation: f.inputcollid,
                 })),

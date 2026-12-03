@@ -154,8 +154,72 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
             Some(t) if t.typelem != 0 && is_array_io(cx, t.typinput, "array_in") => {
                 array_input(cx, t.typelem, s, typmod)
             }
+            // CREATE TYPE ... (INPUT = fn): call the function
+            Some(t) if user_base_type(t) => {
+                let ioparam = if t.typelem != 0 { t.typelem } else { typ };
+                let args = vec![
+                    Some(Datum::from_bytes(s.as_bytes())),
+                    Some(Datum::from_oid(ioparam)),
+                    Some(Datum::from_i32(typmod)),
+                ];
+                let n = cx.cat.proc(t.typinput).map_or(1, |p| p.proargtypes.len());
+                match call_internal(cx, t.typinput, args[..n].to_vec(), typ)? {
+                    Some(d) => Ok(d),
+                    None => Err(error!(
+                        sqlstate::NULL_VALUE_NOT_ALLOWED,
+                        "input function %s returned null", &t.typname
+                    )),
+                }
+            }
             _ => Err(not_supported(cx.cat, "input", typ)),
         },
+    }
+}
+
+/// A type made by CREATE TYPE with I/O functions of its own.
+fn user_base_type(t: &catalog::PgType) -> bool {
+    t.typtype == b'b' && t.oid >= 16384 && t.typisdefined && t.typinput != 0 && t.typoutput != 0
+}
+
+/// Call the internal-language function `funcid` (a type's I/O function).
+fn call_internal(
+    cx: &IoCx,
+    funcid: Oid,
+    args: Vec<Option<Datum>>,
+    rettype: Oid,
+) -> Result<Option<Datum>> {
+    use super::expr::{Impl, implementation};
+    use super::funcs::{FnCx, Native};
+    let (imp, strict) = implementation(cx.cat, funcid)?;
+    if strict && args.iter().any(Option::is_none) {
+        return Ok(None);
+    }
+    let vals = || args.iter().map(|a| a.clone().unwrap()).collect::<Vec<_>>();
+    match imp {
+        Impl::Builtin(f) => f(&vals()).map(Some),
+        Impl::Cx(f) => f(&vals(), cx.dt).map(Some),
+        Impl::Full(f) => f(&args, cx.dt),
+        Impl::Native(Native::Scalar(f)) => {
+            let mut argtypes = cx
+                .cat
+                .proc(funcid)
+                .map_or(Vec::new(), |p| p.proargtypes.clone());
+            let mut rettype = rettype;
+            super::funcs::io_retarget(cx.cat, funcid, &mut argtypes, &mut rettype);
+            f(
+                &FnCx {
+                    io: cx,
+                    argtypes: &argtypes,
+                    rettype,
+                    variadic: false,
+                    collation: 0,
+                    coldefs: &[],
+                    scalar: false,
+                },
+                &args,
+            )
+        }
+        _ => Err(not_supported(cx.cat, "input", rettype)),
     }
 }
 
@@ -236,6 +300,10 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
             Some(t) if t.typtype == b'c' => super::record::record_out(cx, d)?,
             Some(t) if t.typelem != 0 && is_array_io(cx, t.typoutput, "array_out") => {
                 array_out(cx, t.typelem, d)?
+            }
+            Some(t) if user_base_type(t) => {
+                let r = call_internal(cx, t.typoutput, vec![Some(d.clone())], 2275)?;
+                String::from_utf8_lossy(r.as_ref().map_or(&[][..], |d| d.as_bytes())).into_owned()
             }
             _ => return Err(not_supported(cx.cat, "output", typ)),
         },

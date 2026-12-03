@@ -681,6 +681,36 @@ pub fn io_in(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     typeio::input(cx.io, cx.rettype, &s, typmod).map(Some)
 }
 
+/// A user-defined type may use a built-in I/O function (`casttesttype_in`
+/// is `textin`): run it as the built-in type's own.
+pub fn io_retarget(
+    cat: &catalog::CatalogSnapshot,
+    funcid: Oid,
+    argtypes: &mut [Oid],
+    rettype: &mut Oid,
+) {
+    let Some(p) = cat.proc(funcid) else { return };
+    let input = p.prosrc.ends_with("in") && p.proargtypes.first() == Some(&2275);
+    let output = p.prosrc.ends_with("out") && p.prorettype == 2275 && argtypes.len() == 1;
+    let typ = if input { *rettype } else { argtypes.first().copied().unwrap_or(0) };
+    if !(input || output) || typ < 16384 {
+        return;
+    }
+    let found = cat.rows.typ.iter().find(|t| {
+        t.oid < 16384
+            && cat
+                .proc(if input { t.typinput } else { t.typoutput })
+                .is_some_and(|q| q.prosrc == p.prosrc)
+    });
+    if let Some(t) = found {
+        if input {
+            *rettype = t.oid;
+        } else {
+            argtypes[0] = t.oid;
+        }
+    }
+}
+
 /// A type's output function called by name (`int4out(1)`).
 pub fn io_out(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let s = typeio::output(cx.io, cx.argtypes[0], a[0].as_ref().unwrap())?;
