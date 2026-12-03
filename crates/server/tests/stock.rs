@@ -1624,8 +1624,15 @@ fn correctness_126() {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let sum =
-            difftest::compare(&mut a, &mut b, &script, "correctness_126.sql", &opts, &mut out).unwrap();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "correctness_126.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
         assert!(sum.statements > 3, "{sum:?}");
         assert_eq!(
             sum.differ,

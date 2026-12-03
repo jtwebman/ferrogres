@@ -396,7 +396,11 @@ impl<'a, 'b> Dp<'a, 'b> {
                     let _ = write!(self.buf, " COLLATE {n}");
                 }
                 if e.inferopclass != 0 {
-                    let typ = self.io.cat.opclass(e.inferopclass).map_or(0, |o| o.opcintype);
+                    let typ = self
+                        .io
+                        .cat
+                        .opclass(e.inferopclass)
+                        .map_or(0, |o| o.opcintype);
                     let _ = super::opclass_name(self.io, e.inferopclass, typ, &mut self.buf);
                 }
             }
@@ -407,7 +411,11 @@ impl<'a, 'b> Dp<'a, 'b> {
             }
             self.varprefix = save;
         } else if oc.constraint != 0 {
-            let n = self.io.cat.constraint(oc.constraint).map_or("", |c| c.conname.as_str());
+            let n = self
+                .io
+                .cat
+                .constraint(oc.constraint)
+                .map_or("", |c| c.conname.as_str());
             let _ = write!(self.buf, " ON CONSTRAINT {}", quote(n));
         }
         match oc.action {

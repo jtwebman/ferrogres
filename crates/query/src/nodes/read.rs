@@ -1539,9 +1539,11 @@ impl Reader<'_> {
         let arbiter_where = self.node_field("arbiterWhere")?;
         let constraint = self.oid("constraint")?;
         let lock_strength = self.num("lockStrength")?;
-        let set = (self.list_field("onConflictSet", Reader::target_entry)?.into_iter())
-            .map(|t| (t.resno, t.expr))
-            .collect();
+        let set = (self
+            .list_field("onConflictSet", Reader::target_entry)?
+            .into_iter())
+        .map(|t| (t.resno, t.expr))
+        .collect();
         let where_clause = self.node_field("onConflictWhere")?;
         let excl_rel_index = self.num("exclRelIndex")?;
         self.skip_field("exclRelTlist")?;
