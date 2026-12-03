@@ -4112,11 +4112,10 @@ impl Planner<'_, '_> {
         }
         let mut cands = Vec::new();
         if let Some(est) = self.estimator() {
-            let n = keys.len();
             let el = est.est(&left, LVL);
             let er = est.est(&right, LVL);
-            let mut gl = est.groups(&left, LVL, 0..n, el.rows);
-            let gr = est.groups(&right, LVL, 0..n, er.rows);
+            let mut gl = est.setop_groups(&left, el.rows);
+            let gr = est.setop_groups(&right, er.rows);
             // INTERSECT puts the input with fewer groups first
             if op.op == SetOpKind::Intersect && gl > gr {
                 std::mem::swap(&mut left, &mut right);

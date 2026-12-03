@@ -106,7 +106,7 @@ pub(crate) fn var_eq_const(
         1.0 / s.tuples
     } else {
         let f = op_fn(cat, opno)?;
-        let mcv = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV).unwrap_or(Slot {
+        let mcv = slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV).unwrap_or(Slot {
             values: Vec::new(),
             numbers: Vec::new(),
             op: 0,
@@ -159,7 +159,7 @@ pub(crate) fn var_eq_non_const(
         if nd > 1.0 {
             selec /= nd;
         }
-        if let Some(m) = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV)
+        if let Some(m) = slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV)
             && let Some(&first) = m.numbers.first()
             && selec > first
         {
@@ -189,7 +189,7 @@ pub(crate) fn scalarineqsel(
     let f = op_fn(cat, opno)?;
     // mcv_selectivity
     let (mut mcv_selec, mut sumcommon): (f64, f64) = (0.0, 0.0);
-    if let Some(m) = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV) {
+    if let Some(m) = slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV) {
         for (val, n) in m.values.iter().zip(&m.numbers) {
             if call(f, val, cv) {
                 mcv_selec += n;
@@ -225,7 +225,7 @@ fn ineq_histogram_selectivity(
     iseq: bool,
     c: &Const,
 ) -> f64 {
-    let Some(h) = slot(cat, s.relid, v.varattno, STATISTIC_KIND_HISTOGRAM) else {
+    let Some(h) = slot(cat, s.relid, s.attno, STATISTIC_KIND_HISTOGRAM) else {
         return -1.0;
     };
     let cv = c.value.as_ref().unwrap();
@@ -263,7 +263,7 @@ fn ineq_histogram_selectivity(
         let mut eq_selec = 0.0;
         if i == 1 || isgt == iseq {
             let mut otherdistinct = numdistinct_ex(v, Some(*s)).0;
-            if let Some(m) = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV) {
+            if let Some(m) = slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV) {
                 otherdistinct -= m.numbers.len() as f64;
             }
             if otherdistinct > 1.0 {
@@ -470,14 +470,10 @@ fn convert_bytea_to_scalar(value: &[u8], lo: &[u8], hi: &[u8]) -> (f64, f64, f64
 
 /// `booltestsel` / `boolvarsel` with statistics: the frequencies of
 /// (true, null); `None` without statistics.
-pub(crate) fn bool_freqs(
-    cat: &CatalogSnapshot,
-    v: &Var,
-    st: Option<ColStat>,
-) -> Option<(Option<f64>, f64)> {
+pub(crate) fn bool_freqs(cat: &CatalogSnapshot, st: Option<ColStat>) -> Option<(Option<f64>, f64)> {
     let s = st.filter(|s| s.stats.is_some())?;
     let freq_null = nullfrac(st);
-    let t = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV)
+    let t = slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV)
         .filter(|m| !m.numbers.is_empty())
         .map(|m| {
             if m.values[0].as_bool() {
@@ -506,8 +502,8 @@ pub(crate) fn eqjoinsel_inner(
         s1.filter(|s| s.stats.is_some()),
         s2.filter(|s| s.stats.is_some()),
     ) {
-        (Some(a), Some(b)) => slot(cat, a.relid, v1.varattno, STATISTIC_KIND_MCV)
-            .zip(slot(cat, b.relid, v2.varattno, STATISTIC_KIND_MCV))
+        (Some(a), Some(b)) => slot(cat, a.relid, a.attno, STATISTIC_KIND_MCV)
+            .zip(slot(cat, b.relid, b.attno, STATISTIC_KIND_MCV))
             .zip(op_fn(cat, opno)),
         _ => None,
     };
@@ -571,8 +567,8 @@ pub(crate) fn eqjoinsel_semi(
     let (a1, a2) = (analyzed(side1), analyzed(side2));
     let nullfrac1 = a1.map_or(0.0, |(_, s)| nullfrac(Some(s)));
     let mcvs = match (a1, a2) {
-        (Some((v1, s1)), Some((v2, s2))) => slot(cat, s1.relid, v1.varattno, STATISTIC_KIND_MCV)
-            .zip(slot(cat, s2.relid, v2.varattno, STATISTIC_KIND_MCV))
+        (Some((_, s1)), Some((_, s2))) => slot(cat, s1.relid, s1.attno, STATISTIC_KIND_MCV)
+            .zip(slot(cat, s2.relid, s2.attno, STATISTIC_KIND_MCV))
             .zip(op_fn(cat, opno)),
         _ => None,
     };
@@ -682,7 +678,7 @@ pub(crate) fn patternsel(
     } else {
         let f = op_fn(cat, opno)?;
         // histogram_selectivity(min_hist_size 10, n_skip 1)
-        let hist = slot(cat, s.relid, v.varattno, STATISTIC_KIND_HISTOGRAM);
+        let hist = slot(cat, s.relid, s.attno, STATISTIC_KIND_HISTOGRAM);
         let hist_size = hist.as_ref().map_or(0, |h| h.values.len());
         let mut selec = match &hist {
             Some(h) if h.values.len() >= 10 => {
@@ -734,7 +730,7 @@ pub(crate) fn patternsel(
         }
         selec = selec.clamp(0.0001, 0.9999);
         let (mut mcv_selec, mut sumcommon) = (0.0, 0.0);
-        if let Some(m) = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV) {
+        if let Some(m) = slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV) {
             for (val, n) in m.values.iter().zip(&m.numbers) {
                 if call(f, val, pattern) {
                     mcv_selec += n;
