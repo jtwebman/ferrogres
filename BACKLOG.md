@@ -991,7 +991,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each fixed group gone from the affected files run individually through psql; stock test covering each 0 diffs; regress count ≥ 53.
 
 ### P1-134 functions behind the \gset syntax errors, large objects, ALTER DATABASE/TABLESPACE
-- status: todo
+- status: doing (agent p1-134)
 - deps: P1-133
 - owns: crates/query, crates/catalog, crates/types, crates/server (dbcommands only)
 - do: the 11 "syntax error" files are psql `\gset` variables left unset because a query failed earlier: large objects (`lo_from_bytea`, `lo_create`/`lo_import`/`lo_export`/`lo_open`/`loread`/`lowrite`/`lo_unlink`/`lo_get`/`lo_put`/…, pg_largeobject + pg_largeobject_metadata rows, ALTER/COMMENT/GRANT on LARGE OBJECT, psql `\lo_*`), `pg_stat_force_next_flush` (+ the pg_stat_* functions `stats` uses), `txid_current`/`pg_current_xact_id` family. Also the fallback leftovers: ALTER DATABASE (RENAME, OWNER, SET TABLESPACE, CONNECTION LIMIT, SET/RESET), ALTER TABLESPACE, CREATE TRANSFORM; `pg_listening_channels`/`pg_notify`/`pg_notification_queue_usage` (LISTEN/NOTIFY delivery across sessions: async.c queue, NotificationResponse at transaction end/idle); parameterized `DECLARE … CURSOR` inside SQL functions (`QueryCtx` param slot).
