@@ -732,6 +732,7 @@ fn alter_table_rec(
                     T::AddColumn
                         | T::ColumnDefault
                         | T::SetNotNull
+                        | T::DropNotNull
                         | T::AlterColumnType
                         | T::SetExpression
                         | T::DropExpression
@@ -1860,6 +1861,22 @@ fn exec_cmd<'a>(
                         )
                     });
                 }
+                if !tab.recursing
+                    && let Some(n) = &name
+                    && *n != con.conname
+                {
+                    return Err(error!(
+                        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "cannot create not-null constraint \"%s\" on column \"%s\" of table \"%s\"",
+                        n,
+                        &col,
+                        &relname
+                    )
+                    .detail(
+                        "A not-null constraint named \"%s\" already exists for this column.",
+                        errors::args![&con.conname],
+                    ));
+                }
                 if !propagate {
                     return Ok(());
                 }
@@ -1895,7 +1912,15 @@ fn exec_cmd<'a>(
             }
             let nsp = tab.cur.rel(relid).unwrap().relnamespace;
             let name = match name {
-                Some(n) => n,
+                Some(n) => {
+                    if (tab.cur.constraints_of(relid)).any(|k| k.conname == n && k.contypid == 0) {
+                        return Err(error!(
+                            sqlstate::DUPLICATE_OBJECT,
+                            "constraint \"%s\" for relation \"%s\" already exists", &n, &relname
+                        ));
+                    }
+                    n
+                }
                 None => tab
                     .cur
                     .choose_constraint_name(&relname, &col, "not_null", nsp, &[]),

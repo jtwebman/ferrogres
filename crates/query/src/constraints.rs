@@ -1017,6 +1017,31 @@ pub(crate) fn drop_constraint_rec(
             "cannot drop inherited constraint \"%s\" of relation \"%s\"", name, &relname
         ));
     }
+    // dropconstraint_internal: a not-null constraint a primary key or the
+    // replica identity index needs stays
+    if con.contype == b'n'
+        && let Some(&attnum) = con.conkey.as_ref().and_then(|k| k.first())
+    {
+        let col = cat
+            .attribute(relid, attnum)
+            .map_or(String::new(), |a| a.attname.clone());
+        let in_index = |f: fn(&catalog::PgIndex) -> bool| {
+            cat.indexes_of(relid)
+                .any(|i| f(i) && i.indkey[..i.indnkeyatts as usize].contains(&attnum))
+        };
+        if in_index(|i| i.indisprimary) {
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "column \"%s\" is in a primary key", &col
+            ));
+        }
+        if in_index(|i| i.indisreplident) {
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "column \"%s\" is in index used as replica identity", &col
+            ));
+        }
+    }
     // Children first: their copies lose a parent or go.
     let children = if matches!(con.contype, b'c' | b'n') && !con.connoinherit {
         cat.inheritance_children(relid)
