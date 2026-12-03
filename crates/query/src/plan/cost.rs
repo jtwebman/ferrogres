@@ -933,6 +933,8 @@ pub struct ColStat {
     pub pages: f64,
     /// The relation, 0 if not known: where its pg_statistic rows are.
     pub relid: Oid,
+    /// The column of `relid` (a subquery's Var: the column under it).
+    pub attno: i16,
     /// The column's (stanullfrac, stadistinct), if analyzed.
     pub stats: Option<(f64, f64)>,
 }
@@ -945,6 +947,7 @@ impl ColStat {
             unique,
             pages: 0.0,
             relid,
+            attno,
             stats: super::selfuncs::col_stats(cat, relid, attno),
         }
     }
@@ -1133,7 +1136,7 @@ fn nulltestsel(arg: &Expr, col: ColInfo) -> f64 {
 fn booltestsel(cat: &CatalogSnapshot, b: &BooleanTest, col: ColInfo) -> f64 {
     use parser::ast::BoolTestType as T;
     let freqs = match strip(&b.arg) {
-        Expr::Var(v) => super::selfuncs::bool_freqs(cat, v, col(v)),
+        Expr::Var(v) => super::selfuncs::bool_freqs(cat, col(v)),
         _ => None,
     };
     let selec = match freqs {

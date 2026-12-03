@@ -477,6 +477,9 @@ struct Shown<'a> {
     quals: Vec<At<'a>>,
     /// The root of the query level a folded Subquery Scan led into.
     top: Option<&'a Plan>,
+    /// The folded Subquery Scans of other query levels, with the level
+    /// each is in.
+    folded: Vec<(&'a Plan, usize)>,
 }
 
 fn has_vars(e: &Expr) -> bool {
@@ -519,6 +522,7 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
     let mut proj = None;
     let mut quals = Vec::new();
     let mut top = None;
+    let mut folded = Vec::new();
     loop {
         match p {
             Plan::Result {
@@ -540,11 +544,12 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 projects: false,
                 ..
             } if qual.is_empty() => {
-                p = child;
                 if let Some(l) = level {
+                    folded.push((p, lvl));
                     lvl = *l;
                     top = Some(&**child);
                 }
+                p = child;
             }
             // setrefs.c removes an Append of one partition.
             Plan::Append {
@@ -563,6 +568,7 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
         proj,
         quals,
         top,
+        folded,
     }
 }
 
@@ -593,6 +599,102 @@ fn ncols(p: &Plan) -> usize {
 /// A costed table scan's (tuples, rows, relid).
 type RelStat = (f64, f64, storage::Oid);
 
+/// A subquery scan's level and per output column: what
+/// [`subquery_col`] found and the column's width, if it has its Var's.
+type SubqueryCols = (usize, Vec<(std::result::Result<Var, bool>, Option<i32>)>);
+
+/// What estimation sees of output column `i` of the subquery plan `p` (at
+/// `lvl`).
+struct SubCol {
+    /// `examine_simple_variable`: the plain Var of the subquery's level
+    /// the column is, else whether the column is unique (the only
+    /// DISTINCT or GROUP BY column). Set operations and grouping sets
+    /// punt; DISTINCT and GROUP BY stop there.
+    var: std::result::Result<Var, bool>,
+    /// `set_subquery_size_estimates`: the Var whose width the column
+    /// has (a plain Var of its target list, set operations aside).
+    width_var: Option<Var>,
+}
+
+fn same_var(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Var(x), Expr::Var(y)) => (x.varno, x.varattno) == (y.varno, y.varattno),
+        _ => a == b,
+    }
+}
+
+fn subquery_col(p: &Plan, i: usize, lvl: usize) -> SubCol {
+    let Some(col) = out_col(p, i, lvl) else {
+        return SubCol {
+            var: Err(false),
+            width_var: None,
+        };
+    };
+    let plain = |e: &Expr| match e {
+        Expr::Var(v) if v.varlevelsup == 0 => Some(v.clone()),
+        _ => None,
+    };
+    let is_key = |input: &Plan, keys: &[SortKey]| matches!(keys, [k] if out_col(input, k.col, lvl).is_some_and(|c| same_var(&c.expr, &col.expr)));
+    let mut width_var = plain(&col.expr);
+    let mut distinct = None;
+    let mut n = p;
+    let var = loop {
+        n = match n {
+            Plan::Result { child: Some(c), .. }
+            | Plan::Sort { child: c, .. }
+            | Plan::Limit { child: c, .. }
+            | Plan::LockRows { child: c, .. }
+            | Plan::Material { child: c, .. }
+            | Plan::WindowAgg { child: c, .. } => c,
+            Plan::Unique { keys, child } => {
+                distinct.get_or_insert(is_key(child, keys));
+                child
+            }
+            // a hashed DISTINCT
+            Plan::Agg {
+                group,
+                layout,
+                sets: None,
+                child,
+                ..
+            } if layout.is_empty() => {
+                distinct.get_or_insert(is_key(child, group));
+                child
+            }
+            Plan::Agg {
+                group,
+                sets: None,
+                child,
+                ..
+            } if !group.is_empty() => {
+                let key = match &*col.expr {
+                    Expr::Var(v) if v.varno == AGG_VARNO && v.varattno > 0 => {
+                        Some(v.varattno as usize)
+                    }
+                    _ => None,
+                };
+                // the GROUP BY column's input
+                if let Some(k) = key.filter(|&k| k <= group.len()) {
+                    width_var = out_col(child, k - 1, lvl).and_then(|c| plain(&c.expr));
+                }
+                break Err(distinct.unwrap_or(group.len() == 1 && key == Some(1)));
+            }
+            Plan::Agg { sets: Some(_), .. } => break Err(false),
+            Plan::SetOp { .. } | Plan::RecursiveUnion { .. } | Plan::Append { apprelid: 0, .. } => {
+                return SubCol {
+                    var: Err(false),
+                    width_var: None,
+                };
+            }
+            _ => match distinct {
+                Some(u) => break Err(u),
+                None => break plain(&col.expr).ok_or(false),
+            },
+        };
+    };
+    SubCol { var, width_var }
+}
+
 /// The cost estimates of plan nodes, as costsize.c computes them for the
 /// paths the nodes come from. EXPLAIN shows them; the planner's join
 /// search compares them (`plan::joinpath`).
@@ -605,8 +707,12 @@ pub struct Estimator<'a> {
     /// Per query level: the WITH queries it materializes.
     pub(crate) level_ctes: Vec<&'a [usize]>,
     memo: RefCell<HashMap<*const Plan, Est>>,
-    /// (level, rti) → (tuples, rows, relid) of costed table scans.
+    /// (level, rti) → (tuples, rows, relid) of costed table scans
+    /// (relid 0: function, subquery and CTE scans).
     rels: RefCell<HashMap<(usize, usize), RelStat>>,
+    /// (level, rti) of costed subquery and CTE scans → the subquery's
+    /// level and columns.
+    subqs: RefCell<HashMap<(usize, usize), SubqueryCols>>,
     worktables: RefCell<HashMap<usize, f64>>,
     /// The root plan of each query level (where InitPlans are charged).
     pub(crate) roots: HashSet<*const Plan>,
@@ -628,6 +734,7 @@ impl<'a> Estimator<'a> {
             level_ctes: Vec::new(),
             memo: RefCell::default(),
             rels: RefCell::default(),
+            subqs: RefCell::default(),
             worktables: RefCell::default(),
             roots: HashSet::new(),
             pruned: HashMap::new(),
@@ -2786,26 +2893,108 @@ impl<'a> Estimator<'a> {
     pub(crate) fn selectivity(&self, quals: &[&Expr], lvl: usize) -> f64 {
         let rels = self.rels.borrow();
         let col = |v: &Var| {
-            rels.get(&(lvl, v.varno)).map(|r| cost::ColStat {
+            self.col_stat(&rels, lvl, v).map(|st| cost::ColStat {
                 // only ctid's estimate uses the page count
                 pages: if v.varattno == -1 {
-                    let cur = (self.cat.locator(self.cluster, r.2))
+                    let cur = (self.cat.locator(self.cluster, st.relid))
                         .and_then(|l| self.cluster.nblocks(l))
                         .unwrap_or(0);
-                    cost::rel_size(self.cat, r.2, cur).0
+                    cost::rel_size(self.cat, st.relid, cur).0
                 } else {
                     0.0
                 },
-                ..cost::ColStat::of(
-                    self.cat,
-                    r.2,
-                    v.varattno,
-                    r.0,
-                    cost::has_unique_index(self.cat, r.2, v.varattno),
-                )
+                ..st
             })
         };
         cost::clauselist_selectivity_of(self.cat, quals, &col)
+    }
+
+    /// A costed subquery or CTE scan: a relation of `tuples` rows whose
+    /// `n` columns are `child`'s (at level `l`). Only a subquery's columns
+    /// take their Vars' widths (`set_subquery_size_estimates`; a CTE's are
+    /// its types').
+    #[allow(clippy::too_many_arguments)]
+    fn subquery_rel(
+        &self,
+        lvl: usize,
+        rti: usize,
+        child: &Plan,
+        l: usize,
+        n: usize,
+        tuples: f64,
+        cte: bool,
+    ) {
+        // ponytail: set operation inputs all scan as SETOP_VARNO, so they
+        // can't be told apart here; their group estimates (upstream: in
+        // each input's subroot) keep the defaults.
+        if rti == SETOP_VARNO {
+            return;
+        }
+        self.rels
+            .borrow_mut()
+            .insert((lvl, rti), (tuples, tuples, 0));
+        let cols = (0..n)
+            .map(|i| {
+                let c = subquery_col(child, i, l);
+                let width = (c.width_var.filter(|_| !cte)).and_then(|v| self.var_width(&v, l));
+                (c.var, width)
+            })
+            .collect();
+        self.subqs.borrow_mut().insert((lvl, rti), (l, cols));
+    }
+
+    /// `examine_variable` of column `v` of a costed scan at `lvl`: a
+    /// table's statistics (`unique`: `has_unique_index`); a subquery's or
+    /// CTE's column (`examine_simple_variable`'s RTE_SUBQUERY and RTE_CTE
+    /// cases) has those of the column it is in the subquery, if it is a
+    /// plain one, and its scan's tuple count.
+    pub(crate) fn col_stat(
+        &self,
+        rels: &HashMap<(usize, usize), RelStat>,
+        lvl: usize,
+        v: &Var,
+    ) -> Option<cost::ColStat> {
+        let r = rels.get(&(lvl, v.varno))?;
+        if r.2 != 0 {
+            let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
+            return Some(cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique));
+        }
+        let mut st = cost::ColStat {
+            tuples: r.0,
+            ..Default::default()
+        };
+        self.simple_var(rels, lvl, v, &mut st);
+        Some(st)
+    }
+
+    /// `examine_simple_variable`: the statistics `v` (at `lvl`) has, into
+    /// `st`.
+    fn simple_var(
+        &self,
+        rels: &HashMap<(usize, usize), RelStat>,
+        lvl: usize,
+        v: &Var,
+        st: &mut cost::ColStat,
+    ) {
+        match rels.get(&(lvl, v.varno)) {
+            Some(r) if r.2 != 0 => {
+                st.relid = r.2;
+                st.attno = v.varattno;
+                st.stats = crate::plan::selfuncs::col_stats(self.cat, r.2, v.varattno);
+            }
+            Some(_) if v.varattno > 0 => {
+                let subqs = self.subqs.borrow();
+                let Some((l, cols)) = subqs.get(&(lvl, v.varno)) else {
+                    return;
+                };
+                match cols.get(v.varattno as usize - 1) {
+                    Some((Ok(sv), _)) => self.simple_var(rels, *l, sv, st),
+                    Some((Err(unique), _)) => st.unique |= unique,
+                    None => {}
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The width of a table scan returning `cols`.
@@ -2833,20 +3022,39 @@ impl<'a> Estimator<'a> {
     /// `set_pathtarget_cost_width`: a column of a costed table scan by
     /// its `attr_widths` (pg_statistic's width if analyzed).
     fn width(&self, es: &[Expr], lvl: usize) -> i32 {
-        let rels = self.rels.borrow();
         es.iter()
             .map(|e| match e {
-                Expr::Var(v) if v.varattno > 0 && v.varlevelsup == 0 => {
-                    match rels.get(&(lvl, v.varno)) {
-                        Some(r) => {
-                            cost::attavgwidth(self.cat, r.2, v.varattno, v.vartype, v.vartypmod)
-                        }
-                        None => cost::expr_width(self.cat, e),
-                    }
-                }
-                _ => cost::expr_width(self.cat, e),
+                Expr::Var(v) => self.var_width(v, lvl),
+                _ => None,
             })
+            .zip(es)
+            .map(|(w, e)| w.unwrap_or_else(|| cost::expr_width(self.cat, e)))
             .sum()
+    }
+
+    /// The `attr_widths` entry of Var `v` of a costed scan, if it has one:
+    /// a table column's, or a subquery column's that is a plain Var
+    /// (`set_subquery_size_estimates`).
+    fn var_width(&self, v: &Var, lvl: usize) -> Option<i32> {
+        if v.varattno <= 0 || v.varlevelsup != 0 {
+            return None;
+        }
+        let r = *self.rels.borrow().get(&(lvl, v.varno))?;
+        if r.2 != 0 {
+            return Some(cost::attavgwidth(
+                self.cat,
+                r.2,
+                v.varattno,
+                v.vartype,
+                v.vartypmod,
+            ));
+        }
+        let subqs = self.subqs.borrow();
+        subqs
+            .get(&(lvl, v.varno))?
+            .1
+            .get(v.varattno as usize - 1)?
+            .1
     }
 
     /// The estimates of `raw` as shown (memoized).
@@ -2865,6 +3073,19 @@ impl<'a> Estimator<'a> {
         let (p, lvl) = (sh.p, sh.lvl);
         let cp = self.cp;
         let merged: Vec<&Expr> = sh.quals.iter().map(|q| q.0).collect();
+        for &(f, l) in &sh.folded {
+            if let Plan::SubqueryScan {
+                scanrelid,
+                ncols,
+                child,
+                level: Some(sub),
+                ..
+            } = f
+            {
+                let rows = self.est(child, *sub).rows;
+                self.subquery_rel(l, *scanrelid, child, *sub, *ncols, rows, false);
+            }
+        }
         let scan = |own: &'a [Expr], tuples: f64, extra_per: f64, startup0: f64| -> Est {
             let quals: Vec<&Expr> = own.iter().chain(merged.iter().copied()).collect();
             let qc = self.qual_cost(quals.iter().copied());
@@ -3013,19 +3234,33 @@ impl<'a> Estimator<'a> {
                 e
             }
             Plan::SubqueryScan {
-                qual, child, level, ..
+                scanrelid,
+                ncols,
+                qual,
+                child,
+                level,
+                ..
             } => {
                 let c = self.est(child, level.unwrap_or(lvl));
+                if let Some(l) = level {
+                    self.subquery_rel(lvl, *scanrelid, child, *l, *ncols, c.rows, false);
+                }
                 let mut e = scan(qual, c.rows, 0.0, c.startup);
                 e.total += c.total - c.startup;
                 e.width = c.width;
                 e
             }
-            Plan::CteScan { cte, qual, .. } => {
+            Plan::CteScan {
+                scanrelid,
+                cte,
+                qual,
+                ncols,
+            } => {
                 let Some((plan, l)) = self.ctes.get(*cte).copied().flatten() else {
                     return Est::default();
                 };
                 let c = self.est(plan, l);
+                self.subquery_rel(lvl, *scanrelid, plan, l, *ncols, c.rows, true);
                 let mut e = scan(qual, c.rows, cp.cpu_tuple_cost, 0.0);
                 e.width = c.width;
                 e
@@ -3644,12 +3879,7 @@ impl<'a> Estimator<'a> {
         lvl: usize,
     ) -> f64 {
         let rels = self.rels.borrow();
-        let col = |v: &Var| {
-            rels.get(&(lvl, v.varno)).map(|r| {
-                let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
-                cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique)
-            })
-        };
+        let col = |v: &Var| self.col_stat(&rels, lvl, v);
         let rows = |v: &Var| rels.get(&(lvl, v.varno)).map(|r| r.1);
         cost::semi_selectivity(
             self.cat,
@@ -3835,24 +4065,13 @@ impl<'a> Estimator<'a> {
         let mut mcv_freq = 0.0;
         let (mut nd, isdefault) = match (cost::strip(key), vs.first()) {
             (Expr::Var(v), _) => {
-                let unique = cost::has_unique_index(self.cat, relid, v.varattno);
-                let st = rel.map(|r| cost::ColStat::of(self.cat, relid, v.varattno, r.0, unique));
-                if st.is_some_and(|s| s.stats.is_some()) {
+                let st = self.col_stat(&rels, lvl, v);
+                if let Some(s) = st.filter(|s| s.stats.is_some()) {
+                    use crate::analyzestats::{STATISTIC_KIND_HISTOGRAM, STATISTIC_KIND_MCV};
                     use crate::plan::selfuncs::slot;
-                    if let Some(m) = slot(
-                        self.cat,
-                        relid,
-                        v.varattno,
-                        crate::analyzestats::STATISTIC_KIND_MCV,
-                    ) {
+                    if let Some(m) = slot(self.cat, s.relid, s.attno, STATISTIC_KIND_MCV) {
                         mcv_freq = m.numbers.first().copied().unwrap_or(0.0);
-                    } else if slot(
-                        self.cat,
-                        relid,
-                        v.varattno,
-                        crate::analyzestats::STATISTIC_KIND_HISTOGRAM,
-                    )
-                    .is_some()
+                    } else if slot(self.cat, s.relid, s.attno, STATISTIC_KIND_HISTOGRAM).is_some()
                         && let Some(r) = rel.filter(|r| r.0 > 0.0)
                     {
                         mcv_freq = 1.0 / r.0;
@@ -3963,11 +4182,8 @@ impl<'a> Estimator<'a> {
     pub(crate) fn unique_est(&self, input: Est, keys: &[&Expr], hashed: bool, lvl: usize) -> Est {
         let rels = self.rels.borrow();
         let ng = cost::num_groups(keys, input.rows, &|v| {
-            rels.get(&(lvl, v.varno)).map(|r| {
-                let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
-                let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique);
-                (v.varno, r.0, r.1, st)
-            })
+            let r = rels.get(&(lvl, v.varno))?;
+            Some((v.varno, r.0, r.1, self.col_stat(&rels, lvl, v)?))
         });
         let cp = self.cp;
         let n = keys.len() as f64;
@@ -3996,11 +4212,8 @@ impl<'a> Estimator<'a> {
     pub(crate) fn num_groups(&self, exprs: &[&Expr], input_rows: f64, lvl: usize) -> (f64, bool) {
         let rels = self.rels.borrow();
         let info = |v: &Var| {
-            rels.get(&(lvl, v.varno)).map(|r| {
-                let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
-                let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique);
-                (v.varno, r.0, r.1, st)
-            })
+            let r = rels.get(&(lvl, v.varno))?;
+            Some((v.varno, r.0, r.1, self.col_stat(&rels, lvl, v)?))
         };
         let default = (exprs.iter())
             .flat_map(|e| e.vars())
@@ -4020,11 +4233,8 @@ impl<'a> Estimator<'a> {
         let exprs: Vec<&Expr> = cs.iter().map(|c| &*c.expr).collect();
         let rels = self.rels.borrow();
         cost::num_groups(&exprs, input_rows, &|v| {
-            rels.get(&(lvl, v.varno)).map(|r| {
-                let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
-                let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique);
-                (v.varno, r.0, r.1, st)
-            })
+            let r = rels.get(&(lvl, v.varno))?;
+            Some((v.varno, r.0, r.1, self.col_stat(&rels, lvl, v)?))
         })
     }
 
