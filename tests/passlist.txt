@@ -11,6 +11,7 @@ dbsize
 delete
 drop_operator
 float4
+foreign_data
 horology
 infinite_recurse
 init_privs
