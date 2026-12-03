@@ -2501,18 +2501,18 @@ fn exec_cmd<'a>(
         Work::Owner(owner) => {
             let r = tab.cur.rel(relid).unwrap();
             if r.relowner != owner && !ctx.superuser {
-                if r.relowner != ctx.role {
+                // matches tablecmds.c ATExecChangeOwner
+                if !crate::aclchk::owns(ctx, r.relowner) {
                     return Err(not_owner(r.relkind, &relname));
                 }
-                if owner != ctx.role {
-                    let name = tab
-                        .cur
-                        .authid(owner)
-                        .map_or(String::new(), |a| a.rolname.clone());
-                    return Err(error!(
-                        sqlstate::INSUFFICIENT_PRIVILEGE,
-                        "must be able to SET ROLE \"%s\"", name
-                    ));
+                crate::foreigncmds::check_can_set_role(ctx, owner)?;
+                let ns = r.relnamespace;
+                if !tab
+                    .cur
+                    .object_aclcheck(2615, ns, owner, catalog::ACL_CREATE)
+                {
+                    let nsname = tab.cur.namespace(ns).map_or("", |n| n.nspname.as_str());
+                    return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, nsname));
                 }
             }
             tab.cur = tab.cur.change_owner(x, relid, owner)?;
