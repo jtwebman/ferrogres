@@ -1154,9 +1154,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         virt: HashMap::new(),
         run_conds,
         scan_order: Vec::new(),
+        join_inputs: Vec::new(),
+        group_ecs: Vec::new(),
     };
     let cat = p.cat;
 
+    // Whether each candidate below is over the cheapest input path.
+    let mut cheap: Vec<bool> = Vec::new();
     let cands = if let Some(op) = &q.set_operations {
         let body = match recursive {
             Some(wt) => p.recursive_union(op, wt)?,
@@ -1332,7 +1336,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 || q.having_qual.is_some()
                 || !q.grouping_sets.is_empty()
             {
-                let mut cands = p.agg(child, top_quals)?;
+                let inputs = p.input_paths(child, searched);
+                let mut cands = p.agg(inputs, top_quals)?;
                 // create_minmaxagg_path: competes with the plain aggregate
                 if let Some(mm) = &minmax {
                     let mut qual = Vec::new();
@@ -1348,6 +1353,25 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                         child: None,
                     };
                     cands.push((plan, Some(Vec::new())));
+                }
+                cands
+            } else if !q.distinct_clause.is_empty() && !q.has_window_funcs {
+                // DISTINCT over each input path (create_final_distinct_paths)
+                let tlist: Vec<Expr> = q.target_list.iter().map(|t| t.expr.clone()).collect();
+                let mut cands = Vec::new();
+                for (i, (child, keys)) in p.input_paths(child, searched).into_iter().enumerate() {
+                    let order = if keys.is_empty() {
+                        p.scan_order.clone()
+                    } else {
+                        p.clauses_of(&keys)
+                    };
+                    let plan = Plan::Result {
+                        tlist: tlist.clone(),
+                        qual: top_quals.clone(),
+                        child: child.map(Box::new),
+                    };
+                    cands.push((plan, Some(order)));
+                    cheap.push(i == 0);
                 }
                 cands
             } else {
@@ -1375,8 +1399,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         out
     };
     let mut finished = Vec::new();
-    for (plan, hashed) in cands {
-        finished.extend(p.finish_upper(plan, hashed)?);
+    for (i, (plan, hashed)) in cands.into_iter().enumerate() {
+        finished.extend(p.finish_upper(plan, hashed, cheap.get(i).copied().unwrap_or(true))?);
     }
     let mut plan = if finished.len() == 1 {
         finished.pop().unwrap()
@@ -1684,6 +1708,12 @@ struct Planner<'a, 'g> {
     /// sorted on (its path's pathkeys, `convert_subquery_pathkeys` for a
     /// subquery).
     scan_order: Vec<SortGroupClause>,
+    /// A join search's final paths for a grouped or DISTINCT query,
+    /// cheapest total first, with their pathkeys as the upper query's.
+    join_inputs: Vec<(Plan, Vec<indxpath::PathKey>)>,
+    /// The top join domain's equivalence classes: their members and
+    /// btree opfamilies.
+    group_ecs: Vec<(Vec<Expr>, Vec<Oid>)>,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their
@@ -2629,13 +2659,92 @@ fn best_agg_pathkeys(
 }
 
 impl Planner<'_, '_> {
-    /// The plans of a grouped query up to its projection (see the module
-    /// docs): sorted grouping and hashed grouping where each can be done
-    /// (`add_paths_to_grouping_rel`), with whether it's the hashed one.
-    fn agg(&self, child: Option<Plan>, top_quals: Vec<Expr>) -> Result<Vec<(Plan, Sorted)>> {
+    /// The plans of a grouped query up to its projection over each input
+    /// path (`add_paths_to_grouping_rel`): `inputs` are the FROM list's
+    /// paths with their pathkeys, cheapest total first; each is grouped
+    /// by the GROUP BY orders it could use (`get_useful_group_keys_orderings`),
+    /// sorted as `make_ordered_path` would; the cheapest is also hashed.
+    fn agg(
+        &self,
+        mut inputs: Vec<(Option<Plan>, Vec<indxpath::PathKey>)>,
+        top_quals: Vec<Expr>,
+    ) -> Result<Vec<(Plan, Sorted)>> {
         let q = self.q;
-        let groups: Vec<&Expr> = q
-            .group_clause
+        if !q.grouping_sets.is_empty() {
+            let (child, _) = inputs.swap_remove(0);
+            return self.agg_one(&q.group_clause, child, top_quals, (&[], true), true);
+        }
+        let (gpk, k) = self.group_pathkeys();
+        let mut out = Vec::new();
+        for (i, (child, keys)) in inputs.iter().enumerate() {
+            for (j, gc) in self.group_orderings(&gpk, k, keys).iter().enumerate() {
+                out.extend(self.agg_one(
+                    gc,
+                    child.clone(),
+                    top_quals.clone(),
+                    (keys, i == 0),
+                    i == 0 && j == 0,
+                )?);
+            }
+        }
+        // the sorted ones first (kept on a tie)
+        out.sort_by_key(|c| c.1.is_none());
+        Ok(out)
+    }
+
+    /// `get_useful_group_keys_orderings` (`group_keys_reorder_by_pathkeys`):
+    /// GROUP BY as written (after `preprocess_groupclause`), and reordered
+    /// to follow the leading `keys` of an input path where they're group
+    /// keys. `gpk`: `group_pathkeys`, the first `k` the GROUP BY's.
+    fn group_orderings(
+        &self,
+        gpk: &[indxpath::PathKey],
+        k: usize,
+        keys: &[indxpath::PathKey],
+    ) -> Vec<Vec<SortGroupClause>> {
+        let gc = &self.group_clause();
+        let mut out = vec![gc.clone()];
+        let en = self.g.env.map(|e| e.enable);
+        if !en.is_some_and(|e| e.group_by_reordering)
+            || keys.is_empty()
+            || gpk.is_empty()
+            || (keys.len() <= gpk.len() && keys == &gpk[..keys.len()])
+        {
+            return out;
+        }
+        let mut idx: Vec<usize> = Vec::new();
+        for (i, pk) in keys.iter().enumerate() {
+            match (gpk[..k].iter()).position(|g| g == pk) {
+                Some(j) if i < k && !idx.contains(&j) => idx.push(j),
+                _ => break,
+            }
+        }
+        let n = idx.len();
+        if n == 0 || !(self.incremental_sort() || n == k) {
+            return out;
+        }
+        let rest: Vec<usize> = (0..k).filter(|j| !idx.contains(j)).collect();
+        idx.extend(rest);
+        if idx.iter().enumerate().any(|(a, &b)| a != b) {
+            out.push(idx.iter().map(|&j| gc[j].clone()).collect());
+        }
+        out
+    }
+
+    /// One grouping plan of [`Planner::agg`]: by `gc` over `child`, whose
+    /// rows come sorted on `from.0`; `from.1`: it's the cheapest input
+    /// (else it's only used when presorted, or partly with incremental
+    /// sort); `hash`: also the hashed grouping.
+    fn agg_one(
+        &self,
+        gc: &[SortGroupClause],
+        child: Option<Plan>,
+        top_quals: Vec<Expr>,
+        from: (&[indxpath::PathKey], bool),
+        hash: bool,
+    ) -> Result<Vec<(Plan, Sorted)>> {
+        let q = self.q;
+        let groups: Vec<&Expr> = gc
             .iter()
             .map(|g| &q.target_list[sort_group_col(&q.target_list, g)].expr)
             .collect();
@@ -2673,7 +2782,7 @@ impl Planner<'_, '_> {
             .map(|t| {
                 // A grouped output column is its own group key, even if
                 // another one is equal() (`GROUP BY x AS a, ROLLUP(x AS b)`).
-                match q.group_clause.iter().position(|g| {
+                match gc.iter().position(|g| {
                     t.ressortgroupref > 0 && g.tle_sort_group_ref == t.ressortgroupref
                 }) {
                     Some(i) => agg_var(i + 1, &t.expr),
@@ -2692,7 +2801,7 @@ impl Planner<'_, '_> {
                 g.refs
                     .iter()
                     .map(|r| {
-                        (q.group_clause.iter())
+                        (gc.iter())
                             .position(|c| c.tle_sort_group_ref == *r)
                             .unwrap_or(0)
                     })
@@ -2705,7 +2814,7 @@ impl Planner<'_, '_> {
         layout.extend((0..gfs.len()).map(|j| (AGG_VARNO, -1 - j as i16)));
 
         // GROUPING_CAN_USE_SORT / GROUPING_CAN_USE_HASH
-        let can_sort = q.group_clause.iter().all(|g| g.sortop != 0);
+        let can_sort = gc.iter().all(|g| g.sortop != 0);
         let ordered = aggs
             .iter()
             .any(|a| a.aggkind != b'n' || !a.aggorder.is_empty() || !a.aggdistinct.is_empty());
@@ -2724,8 +2833,7 @@ impl Planner<'_, '_> {
         let procs: Option<Vec<(Oid, Oid)>> = if k == 0 || ordered {
             None
         } else {
-            q.group_clause
-                .iter()
+            gc.iter()
                 .map(|g| group_hash_procs(self.cat, g.eqop))
                 .collect()
         };
@@ -2742,8 +2850,7 @@ impl Planner<'_, '_> {
         if can_sort && ordered {
             let en = self.g.env.is_none_or(|e| e.enable.presorted_aggregate);
             if en {
-                let gk: Vec<_> = q
-                    .group_clause
+                let gk: Vec<_> = gc
                     .iter()
                     .zip(&groups)
                     .filter_map(|(sc, e)| keyed(self.cat, &q.target_list, sc, e))
@@ -2788,7 +2895,7 @@ impl Planner<'_, '_> {
             },
         )?;
         let mut group = Vec::new();
-        for (i, g) in q.group_clause.iter().enumerate() {
+        for (i, g) in gc.iter().enumerate() {
             group.push(if can_sort {
                 sort_key(self.cat, g, i)?
             } else {
@@ -2806,7 +2913,7 @@ impl Planner<'_, '_> {
             child: Some(Box::new(agg)),
         };
         let mut out = Vec::new();
-        if let Some(procs) = procs
+        if let Some(procs) = procs.filter(|_| hash)
             && (!can_sort || self.g.env.is_some())
         {
             let (nbuckets, partitions) = match self.estimator() {
@@ -2840,19 +2947,36 @@ impl Planner<'_, '_> {
                 None,
             ));
         }
-        if can_sort {
-            if !agg_sort.is_empty() {
+        // make_ordered_path: the sort keys as pathkeys (None: not all
+        // have one), how many the input has already
+        let needed: Option<Vec<indxpath::PathKey>> = if !agg_sort.is_empty() {
+            Some(agg_keys.iter().map(|k| k.0.clone()).collect())
+        } else {
+            (gc.iter().zip(&groups))
+                .map(|(sc, e)| keyed(self.cat, &q.target_list, sc, e).map(|k| k.0))
+                .collect()
+        };
+        let (keys, cheapest) = from;
+        let n = needed.as_ref().map_or(0, |nd| {
+            nd.iter().zip(keys).take_while(|(a, b)| a == b).count()
+        });
+        let sorted = needed.as_ref().is_some_and(|nd| n == nd.len());
+        let sort_keys = if !agg_sort.is_empty() {
+            agg_sort
+        } else {
+            group.clone()
+        };
+        let usable = if sort_keys.is_empty() || sorted {
+            cheapest || !sort_keys.is_empty()
+        } else {
+            cheapest || (n > 0 && self.incremental_sort())
+        };
+        if can_sort && usable {
+            if !sort_keys.is_empty() && !sorted {
                 input = Plan::Sort {
-                    keys: agg_sort,
+                    keys: sort_keys,
                     exprs: Vec::new(),
-                    presorted: 0,
-                    child: Box::new(input),
-                };
-            } else if !group.is_empty() {
-                input = Plan::Sort {
-                    keys: group.clone(),
-                    exprs: Vec::new(),
-                    presorted: 0,
+                    presorted: if self.incremental_sort() { n } else { 0 },
                     child: Box::new(input),
                 };
             }
@@ -2868,7 +2992,7 @@ impl Planner<'_, '_> {
                         layout,
                         child: Box::new(input),
                     }),
-                    Some(q.group_clause.clone()),
+                    Some(gc.to_vec()),
                 ),
             );
         }
@@ -2878,7 +3002,9 @@ impl Planner<'_, '_> {
     /// The steps above grouping, windows and the projection: DISTINCT
     /// (sorted, and hashed where it can be: `create_final_distinct_paths`),
     /// ORDER BY, LIMIT. `by`: the order the grouping returns its rows in.
-    fn finish_upper(&self, plan: Plan, by: Sorted) -> Result<Vec<Plan>> {
+    /// `cheapest`: `plan` is over the cheapest input path (else DISTINCT
+    /// only uses it presorted, or partly with incremental sort).
+    fn finish_upper(&self, plan: Plan, by: Sorted, cheapest: bool) -> Result<Vec<Plan>> {
         let (q, cat) = (self.q, self.cat);
         // The order the rows are in so far (sort clauses), for ORDER BY.
         let mut sorted: Vec<&SortGroupClause> = Vec::new();
@@ -2897,7 +3023,7 @@ impl Planner<'_, '_> {
                 .collect();
             let allow_hash =
                 !can_sort || (!q.has_distinct_on && self.g.env.is_some_and(|e| e.enable.hashagg));
-            if let Some(procs) = procs.filter(|_| allow_hash) {
+            if let Some(procs) = procs.filter(|_| allow_hash && cheapest) {
                 let group = dclauses
                     .iter()
                     .map(|c| SortKey {
@@ -2959,6 +3085,8 @@ impl Planner<'_, '_> {
                     let n = common_prefix(&by, &sorted);
                     let child = if n == by.len() {
                         plan.clone()
+                    } else if !cheapest && (n == 0 || !self.incremental_sort()) {
+                        continue;
                     } else {
                         Plan::Sort {
                             keys,
@@ -3322,6 +3450,21 @@ impl Planner<'_, '_> {
         let [JoinNode::Rel(rti)] = q.jointree.fromlist.as_slice() else {
             return;
         };
+        // A grouped or DISTINCT query over one table: its scan paths
+        // sorted usefully for the grouping all go up (`input_paths`).
+        let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
+        if q.command_type == CmdType::Select
+            && matches!(q.rte(*rti).kind, RteKind::Relation { .. })
+            && !self.inh.contains_key(rti)
+            && q.grouping_sets.is_empty()
+            && !q.has_window_funcs
+            && (grouped || !q.distinct_clause.is_empty())
+            && !q.target_list.iter().any(|t| has_srf(&t.expr))
+        {
+            let w = self.upper_want(self.pushed.get(rti).map_or(&[][..], |v| v));
+            self.join_wants.insert(*rti, w);
+            return;
+        }
         let simple = q.command_type == CmdType::Select
             && matches!(q.rte(*rti).kind, RteKind::Relation { .. })
             && !self.inh.contains_key(rti)
@@ -3367,10 +3510,149 @@ impl Planner<'_, '_> {
                 pathkeys,
                 order,
                 merge: Vec::new(),
+                unordered: Vec::new(),
                 limit,
                 width,
             },
         ));
+    }
+
+    /// The FROM list's paths an upper step can start from, cheapest
+    /// total (`child`) first, with their pathkeys: a lone table's
+    /// [`Planner::upper_want`] scan paths, a lone subquery's order.
+    fn input_paths(
+        &mut self,
+        child: Option<Plan>,
+        searched: bool,
+    ) -> Vec<(Option<Plan>, Vec<indxpath::PathKey>)> {
+        let q = self.q;
+        let joined = std::mem::take(&mut self.join_inputs);
+        if searched {
+            if !joined.is_empty() && child.as_ref() == Some(&joined[0].0) {
+                return (joined.into_iter())
+                    .map(|(plan, keys)| (Some(plan), keys))
+                    .collect();
+            }
+        } else if let [JoinNode::Rel(r)] = q.jointree.fromlist.as_slice() {
+            if let Some(paths) = self.scan_paths.remove(r)
+                && child.as_ref() == Some(&paths[0].0)
+            {
+                return (paths.into_iter())
+                    .map(|(plan, keys, _)| (Some(plan), keys))
+                    .collect();
+            }
+            if let RteKind::Subquery(sub) = &q.rte(*r).kind {
+                let keys = self.subquery_pathkeys(*r, sub);
+                return vec![(child, keys)];
+            }
+        }
+        vec![(child, Vec::new())]
+    }
+
+    /// `processed_groupClause`: GROUP BY without the keys an equivalence
+    /// class makes equal to an earlier one (`pathkey_is_redundant`).
+    fn group_clause(&self) -> Vec<SortGroupClause> {
+        let (q, cat) = (self.q, self.cat);
+        let mut out: Vec<SortGroupClause> = Vec::new();
+        let mut seen: Vec<indxpath::PathKey> = Vec::new();
+        for sc in &q.group_clause {
+            let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
+            if let Some((pk, _, _)) = keyed(cat, &q.target_list, sc, e) {
+                let class = |x: &Expr| {
+                    (self.group_ecs.iter()).position(|(ms, fams)| {
+                        fams.contains(&pk.opfamily)
+                            && ms.iter().any(|m| cost::strip(m) == cost::strip(x))
+                    })
+                };
+                let c = class(&pk.expr);
+                if c.is_some()
+                    && seen
+                        .iter()
+                        .any(|s| s.opfamily == pk.opfamily && class(&s.expr) == c)
+                {
+                    continue;
+                }
+                seen.push(pk);
+            }
+            out.push(sc.clone());
+        }
+        out
+    }
+
+    /// The pathkeys a grouped or DISTINCT query's grouping could use
+    /// presorted (`group_pathkeys`, `distinct_pathkeys`); empty for other
+    /// queries.
+    fn upper_sets(&self) -> Vec<Vec<indxpath::PathKey>> {
+        let q = self.q;
+        let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
+        if q.command_type != CmdType::Select
+            || !q.grouping_sets.is_empty()
+            || q.has_window_funcs
+            || !(grouped || !q.distinct_clause.is_empty())
+            || q.target_list.iter().any(|t| has_srf(&t.expr))
+        {
+            return Vec::new();
+        }
+        self.upper_want(&[]).unordered
+    }
+
+    /// `standard_qp_callback` for a grouped or DISTINCT query: the
+    /// orders a scan feeding it could usefully have.
+    fn upper_want(&self, quals: &[Expr]) -> indxpath::Want {
+        let (q, cat) = (self.q, self.cat);
+        let sort = |l: &[SortGroupClause]| {
+            indxpath::sort_pathkeys(cat, &q.target_list, l, quals).unwrap_or_default()
+        };
+        let group = self.group_pathkeys().0;
+        let distinct = sort(&q.distinct_clause);
+        let order = sort(&q.sort_clause);
+        let pathkeys = if !group.is_empty() {
+            group.clone()
+        } else if distinct.len() > order.len() {
+            distinct.clone()
+        } else {
+            order.clone()
+        };
+        indxpath::Want {
+            pathkeys,
+            order,
+            unordered: vec![group, distinct],
+            ..Default::default()
+        }
+    }
+
+    /// `group_pathkeys` (with `adjust_group_pathkeys_for_groupagg`'s
+    /// aggregate keys after the GROUP BY ones) and the number of GROUP BY
+    /// keys among them (`num_groupby_pathkeys`); empty if some GROUP BY
+    /// key has no pathkey.
+    fn group_pathkeys(&self) -> (Vec<indxpath::PathKey>, usize) {
+        let (q, cat) = (self.q, self.cat);
+        let gc = self.group_clause();
+        let groups: Vec<&Expr> = (gc.iter())
+            .map(|g| &q.target_list[sort_group_col(&q.target_list, g)].expr)
+            .collect();
+        let gk: Vec<_> = (gc.iter().zip(&groups))
+            .filter_map(|(sc, e)| keyed(cat, &q.target_list, sc, e))
+            .collect();
+        if gk.len() != groups.len() {
+            return (Vec::new(), 0);
+        }
+        let n = gk.len();
+        let mut aggs = Vec::new();
+        for e in q.target_list.iter().map(|t| &t.expr).chain(&q.having_qual) {
+            upper_expr(e, &groups, &mut aggs, &mut Vec::new());
+        }
+        let ordered = aggs
+            .iter()
+            .any(|a| a.aggkind != b'n' || !a.aggorder.is_empty() || !a.aggdistinct.is_empty());
+        let mut keys = Vec::new();
+        if ordered && self.g.env.is_none_or(|e| e.enable.presorted_aggregate) {
+            keys = best_agg_pathkeys(cat, &aggs, &gk).1;
+        }
+        if keys.is_empty() {
+            keys = gk;
+        }
+        (keys.into_iter().map(|k| k.0).collect(), n)
     }
 
     /// `e` is the RETURNING list of an UPDATE/DELETE on a table: its columns

@@ -2378,8 +2378,10 @@ impl<'a> Ex<'a> {
                 let k = self.keys(p, lvl, keys.iter().map(|k| (k.col, Some(k))));
                 self.out.list("Sort Key", &k);
                 if *presorted > 0 {
-                    // show_incremental_sort_keys
-                    self.out.list("Presorted Key", &k[..*presorted]);
+                    // show_incremental_sort_keys: no sort operators
+                    let pk = keys[..*presorted].iter().map(|k| (k.col, None));
+                    let pk = self.keys(p, lvl, pk);
+                    self.out.list("Presorted Key", &pk);
                     if let Some(Extra::IncSort { full, prefix }) =
                         self.own_stats(sh).map(|i| i.extra)
                         && full.count > 0

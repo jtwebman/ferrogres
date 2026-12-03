@@ -821,6 +821,10 @@ struct Solver<'s, 'a> {
     joinclauses: Vec<usize>,
     /// ORDER BY's pathkeys (`query_pathkeys`), on whole classes.
     query: Vec<Pk>,
+    /// GROUP BY's and DISTINCT's pathkeys, on whole classes: leading
+    /// keys among them in any order are useful (`group_pathkeys`,
+    /// `distinct_pathkeys`).
+    unordered: Vec<Vec<Pk>>,
     en: Enable,
     env: &'s Env<'a>,
     /// The tables whose parameterized index scans a nested loop can use.
@@ -977,6 +981,14 @@ impl<'a> Solver<'_, 'a> {
         if order == keys.len() {
             return keys;
         }
+        // count_common_leading_pathkeys_unordered
+        let order = (self.unordered.iter())
+            .map(|set| {
+                (keys.iter())
+                    .take_while(|k| set.iter().any(|q| same_ec(k, q)))
+                    .count()
+            })
+            .fold(order, usize::max);
         let n = keys
             .iter()
             .take_while(|pk| {
@@ -2839,6 +2851,15 @@ impl Planner<'_, '_> {
         // the join clauses equivalence classes can make: one for each
         // two members of different relations
         let mut info = EcInfo::default();
+        // the top join domain's classes: GROUP BY keys equal to an
+        // earlier one's are redundant (processed_groupClause)
+        self.group_ecs = (ecs.iter())
+            .filter(|ec| ec.domain == 1)
+            .map(|ec| {
+                let es = ec.members.iter().map(|m| m.expr.clone()).collect();
+                (es, ec.families.clone())
+            })
+            .collect();
         for (k, ec) in ecs.into_iter().enumerate() {
             let keys: Vec<VarKey> = (ec.members.iter())
                 .map(|m| members.add(&m.expr, m.typ))
@@ -2889,7 +2910,9 @@ impl Planner<'_, '_> {
         } else {
             Vec::new()
         };
-        for pk in &order {
+        // a grouped or DISTINCT query: the orders its grouping can use
+        let upper = self.upper_sets();
+        for pk in order.iter().chain(upper.iter().flatten()) {
             members.add(&pk.expr, pk.expr.typ());
         }
         for &r in &srels {
@@ -2897,6 +2920,7 @@ impl Planner<'_, '_> {
                 r,
                 super::indxpath::Want {
                     pathkeys: order.clone(),
+                    unordered: upper.clone(),
                     ..Default::default()
                 },
             );
@@ -2934,6 +2958,7 @@ impl Planner<'_, '_> {
             .sum();
         let param_scans = std::mem::take(&mut self.param_scans);
         let empty = BTreeSet::new();
+        let mut alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let (best, sorted, nparams) = {
             let g = &*self.g;
             let scanrels = (param_scans.iter())
@@ -2971,6 +2996,7 @@ impl Planner<'_, '_> {
                 ec: &info,
                 joinclauses,
                 query: Vec::new(),
+                unordered: Vec::new(),
                 en: env.enable,
                 env,
                 scanrels,
@@ -2993,9 +3019,55 @@ impl Planner<'_, '_> {
                 })
                 .collect::<Option<_>>()
                 .unwrap_or_default();
+            let pks = |keys: &[super::indxpath::PathKey]| -> Option<Vec<Pk>> {
+                (keys.iter())
+                    .map(|pk| {
+                        let k = members.find(&pk.expr)?;
+                        Some(Pk {
+                            vars: solver.closure(&[k], None, pk.opfamily),
+                            opfamily: pk.opfamily,
+                            reverse: pk.reverse,
+                            nulls_first: pk.nulls_first,
+                        })
+                    })
+                    .collect()
+            };
+            solver.unordered = (upper.iter())
+                .map(|set| pks(set).unwrap_or_default())
+                .collect();
             let paths = solver.solve(&top)?;
-            let (best, sorted) = solver.ordered(&paths, width);
-            (best, sorted, solver.next_param.get())
+            if upper.is_empty() {
+                let (best, sorted) = solver.ordered(&paths, width);
+                (best, sorted, solver.next_param.get())
+            } else {
+                // every path goes up, cheapest total first, its pathkeys
+                // as the upper query's (add_paths_to_grouping_rel)
+                let ci = cheapest_of(&paths, false);
+                let wanted: Vec<&super::indxpath::PathKey> = upper.iter().flatten().collect();
+                for (i, p) in paths.iter().enumerate() {
+                    if i != ci && p.pathkeys.is_empty() {
+                        continue;
+                    }
+                    let keys = (p.pathkeys.iter())
+                        .map_while(|pk| {
+                            wanted
+                                .iter()
+                                .find(|w| {
+                                    w.opfamily == pk.opfamily
+                                        && w.reverse == pk.reverse
+                                        && w.nulls_first == pk.nulls_first
+                                        && members
+                                            .find(&w.expr)
+                                            .is_some_and(|k| pk.vars.contains(&k))
+                                })
+                                .map(|w| (*w).clone())
+                        })
+                        .collect();
+                    let at = if i == ci { 0 } else { alts.len() };
+                    alts.insert(at, (p.shape.clone(), keys));
+                }
+                (paths[ci].clone(), false, solver.next_param.get())
+            }
         };
         self.g.nparams = nparams;
         self.presorted = sorted;
@@ -3007,6 +3079,9 @@ impl Planner<'_, '_> {
             ec: &info,
             lparams: &lparams,
         };
+        self.join_inputs = (alts.iter())
+            .map(|(shape, keys)| (b.build(shape), keys.clone()))
+            .collect();
         Ok(b.build(&best.shape))
     }
 }
