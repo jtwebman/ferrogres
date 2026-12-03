@@ -388,6 +388,11 @@ fn acquire_sample_rows(
     Ok((pages as i32, rows, seen as f64, dead as f64))
 }
 
+/// The rows `acquire_sample_rows` would count as live (`totalrows`).
+pub(crate) fn count_live_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<f64> {
+    Ok(acquire_sample_rows(ctx, cat, relid, 0)?.2)
+}
+
 /// The width a value takes in a heap tuple (`VARSIZE_ANY`).
 fn stored_width(att: &PgAttribute, d: &Datum) -> f64 {
     let n = d.as_bytes().len();
