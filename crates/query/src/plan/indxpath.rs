@@ -35,7 +35,7 @@ const BT_LT: i16 = 1;
 const BT_LE: i16 = 2;
 const BT_EQ: i16 = 3;
 const BT_GE: i16 = 4;
-const BT_GT: i16 = 5;
+pub(crate) const BT_GT: i16 = 5;
 /// `indoption` bits.
 const INDOPTION_DESC: i16 = 1;
 const INDOPTION_NULLS_FIRST: i16 = 2;

@@ -525,6 +525,9 @@ enum Method {
     /// they aren't already; `mat`: a Material over the inner side.
     Merge {
         outer_sort: Option<Vec<Pk>>,
+        /// Leading outer sort keys the outer side is already sorted on
+        /// (an Incremental Sort when nonzero).
+        outer_presorted: usize,
         inner_sort: Option<Vec<Pk>>,
         mat: bool,
         strategies: Vec<(Oid, bool, bool)>,
@@ -1468,14 +1471,37 @@ impl<'a> Solver<'_, 'a> {
         let outer_sort = outer_sort.filter(|k| !contained_in(k, &o.pathkeys));
         let inner_sort = inner_sort.filter(|k| !contained_in(k, &i.pathkeys));
         let mut disabled = 0;
-        let mut sorted = |p: &Path, keys: &Option<Vec<Pk>>| match keys {
+        // initial_cost_mergejoin: an incremental sort of the outer side
+        // when it has presorted keys (never of the inner one: no
+        // mark/restore)
+        let outer_presorted = match &outer_sort {
+            Some(k) if self.en.incremental_sort => (k.iter().zip(&o.pathkeys))
+                .take_while(|(a, b)| a == b)
+                .count(),
+            _ => 0,
+        };
+        let oe = match &outer_sort {
+            Some(k) if outer_presorted > 0 => {
+                let exprs: Vec<&Expr> = (k[..outer_presorted].iter())
+                    .map(|pk| &self.members.0[pk.vars[0]].expr)
+                    .collect();
+                let rows = o.est.rows.max(2.0);
+                let (groups, _) = self.est.num_groups(&exprs, rows, LVL);
+                cp.incremental_sort(o.est, Some(groups), None)
+            }
             Some(_) => {
                 disabled += !self.en.sort as u32;
-                cp.sort(p.est, None)
+                cp.sort(o.est, None)
             }
-            None => p.est,
+            None => o.est,
         };
-        let (oe, ie) = (sorted(o, &outer_sort), sorted(i, &inner_sort));
+        let ie = match &inner_sort {
+            Some(_) => {
+                disabled += !self.en.sort as u32;
+                cp.sort(i.est, None)
+            }
+            None => i.est,
+        };
         let mc: Vec<&'a Expr> = mcs.iter().map(|m| &self.clauses[m.0]).collect();
         let others: Vec<&'a Expr> = (s.quals.iter())
             .filter(|q| !mcs.iter().any(|m| m.0 == **q))
@@ -1518,6 +1544,7 @@ impl<'a> Solver<'_, 'a> {
         let commuted = mcs.iter().map(|&(c, left)| (c, !left)).collect();
         let method = Method::Merge {
             outer_sort,
+            outer_presorted,
             inner_sort,
             mat,
             strategies,
@@ -3282,12 +3309,23 @@ impl Builder<'_> {
                     },
                     Method::Merge {
                         outer_sort,
+                        outer_presorted,
                         inner_sort,
                         mat,
                         strategies,
                     } => {
                         let outer = match outer_sort {
-                            Some(k) => self.sort(outer, k),
+                            Some(k) => match self.sort(outer, k) {
+                                Plan::Sort {
+                                    keys, exprs, child, ..
+                                } => Plan::Sort {
+                                    keys,
+                                    exprs,
+                                    presorted: *outer_presorted,
+                                    child,
+                                },
+                                p => p,
+                            },
                             None => outer,
                         };
                         let mut inner = match inner_sort {

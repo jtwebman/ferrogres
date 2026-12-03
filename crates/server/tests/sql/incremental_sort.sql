@@ -112,3 +112,13 @@ SELECT a, b, c, rank() OVER (PARTITION BY a ORDER BY b), count(*) OVER (PARTITIO
 FROM inc;
 SELECT a, b FROM (SELECT * FROM inc ORDER BY a) s ORDER BY a, b LIMIT 10;
 RESET enable_incremental_sort;
+
+-- a merge join's outer side sorted incrementally on a joined subquery's order
+SET enable_hashjoin = off;
+SET enable_nestloop = off;
+EXPLAIN (COSTS OFF)
+SELECT * FROM (SELECT * FROM inc ORDER BY a) s JOIN inc t ON s.a = t.a AND s.b = t.b;
+SELECT s.a, s.b, t.c FROM (SELECT * FROM inc ORDER BY a) s JOIN inc t ON s.a = t.a AND s.b = t.b
+ORDER BY 1, 2, 3 LIMIT 20;
+RESET enable_hashjoin;
+RESET enable_nestloop;

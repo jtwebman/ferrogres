@@ -3109,6 +3109,32 @@ impl Planner<'_, '_> {
         out
     }
 
+    /// `convert_subquery_pathkeys`: subquery `sub`'s ORDER BY as
+    /// pathkeys on its output columns (scan `rti`).
+    fn subquery_pathkeys(&self, rti: usize, sub: &Query) -> Vec<indxpath::PathKey> {
+        let mut out = Vec::new();
+        for sc in &sub.sort_clause {
+            let tle = &sub.target_list[sort_group_col(&sub.target_list, sc)];
+            let Some((family, _, strategy)) =
+                crate::analyze::ordering_op_properties(self.cat, sc.sortop)
+            else {
+                break;
+            };
+            if tle.resjunk {
+                break;
+            }
+            let e = &tle.expr;
+            out.push(indxpath::PathKey {
+                expr: crate::analyze::var(rti, tle.resno, e.typ(), e.typmod(), e.collation()),
+                opfamily: family,
+                collation: e.collation(),
+                reverse: strategy == indxpath::BT_GT,
+                nulls_first: sc.nulls_first,
+            });
+        }
+        out
+    }
+
     /// `enable_incremental_sort` (and costs to plan with).
     fn incremental_sort(&self) -> bool {
         self.g.env.is_some_and(|e| e.enable.incremental_sort)
@@ -3724,8 +3750,8 @@ impl Planner<'_, '_> {
                             None => pp.push((id, e)),
                         }
                     }
-                    if matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
-                    {
+                    let lone = matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
+                    if lone {
                         self.scan_order = self.subquery_order(rti, &sub);
                     }
                     let plan = Plan::SubqueryScan {
@@ -3736,6 +3762,12 @@ impl Planner<'_, '_> {
                         level: Some(level),
                         projects: sub.target_list.iter().any(|t| t.resjunk),
                     };
+                    // convert_subquery_pathkeys: a joined subquery's path
+                    // keeps its ORDER BY as pathkeys on its output columns
+                    if !lone && !sub.sort_clause.is_empty() && pp.is_empty() {
+                        let keys = self.subquery_pathkeys(rti, &sub);
+                        self.scan_paths.insert(rti, vec![(plan.clone(), keys, 0)]);
+                    }
                     return Ok((plan, pp));
                 }
                 RteKind::Cte {
