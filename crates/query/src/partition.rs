@@ -583,7 +583,10 @@ pub(crate) fn hash_value(
             let h = match (k.user_hash, cx) {
                 (Some(f), Some(cx)) => {
                     let p = cx.io.cat.proc(f).ok_or_else(|| {
-                        error!(sqlstate::INTERNAL_ERROR, "cache lookup failed for function %u", f)
+                        error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "cache lookup failed for function %u", f
+                        )
                     })?;
                     // ponytail: compiled per call; cache it with the
                     // router if routing through one is hot
