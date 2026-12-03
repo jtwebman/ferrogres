@@ -85,6 +85,12 @@ pub(crate) fn is_regress_library(lib: &str) -> bool {
     library_stem(lib) == "regress"
 }
 
+/// Whether `LOAD` has a library by this name: the ones we build in.
+pub fn library_loadable(lib: &str) -> bool {
+    let stem = library_stem(lib);
+    stem == "plpgsql" || is_regress_library(lib) || contrib::is_module(stem)
+}
+
 /// The library's file name without directory and extension.
 pub(crate) fn library_stem(lib: &str) -> &str {
     let file = lib.rsplit('/').next().unwrap_or(lib);

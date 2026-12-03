@@ -1025,6 +1025,29 @@ impl Session {
                 "%s can only be used in transaction blocks", "LOCK TABLE"
             )),
             Stmt::Fetch(f) => self.fetch_stmt(f),
+            // DiscardAll: the session-level half; the rest is query's.
+            Stmt::Discard(d) if d.target == parser::ast::DiscardMode::All => {
+                self.xact.prevent_in_block("DISCARD ALL")?;
+                self.set_value("session_authorization", None, Action::Set)?;
+                self.guc.reset_all();
+                self.sync_role();
+                self.portals.clear();
+                self.run_utility(sql, stmt)
+            }
+            // load_file (dfmgr.c); ponytail: no dlopen, only the libraries we build in.
+            Stmt::Load(l) => {
+                if !query::funccmds::library_loadable(&l.filename) {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_FILE,
+                        "could not access file \"%s\": No such file or directory",
+                        l.filename.as_str()
+                    ));
+                }
+                if l.filename.rsplit('/').next().is_some_and(|f| f.split('.').next() == Some("plpgsql")) {
+                    self.guc.mark_prefix_reserved("plpgsql");
+                }
+                Ok(Done::tag("LOAD"))
+            }
             s if query::utility::handles_utility(s) => self.run_utility(sql, s),
             s if crate::dbcommands::handles(s) => Ok(Done::tag(self.database_stmt(sql, s)?)),
             _ => Err(not_implemented()),
@@ -1193,8 +1216,42 @@ impl Session {
                     ));
                 }
                 self.warn_no_block("SET TRANSACTION");
-                // ponytail: ImportSnapshot needs snapshots (P2).
-                Err(not_implemented())
+                // ImportSnapshot (snapmgr.c). ponytail: nothing exports snapshots
+                // (no pg_export_snapshot), so a well-formed id never exists.
+                if self.xact.snapshot_set() || self.xact.is_sub() {
+                    return Err(error!(
+                        sqlstate::ACTIVE_SQL_TRANSACTION,
+                        "SET TRANSACTION SNAPSHOT must be called before any query"
+                    ));
+                }
+                if !matches!(
+                    self.guc.get("transaction_isolation").as_deref(),
+                    Some("serializable" | "repeatable read")
+                ) {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ"
+                    ));
+                }
+                let id = match s.args.first() {
+                    Some(Node::AConst(AConst {
+                        val: Some(Value::String(id)),
+                        ..
+                    })) => id.clone(),
+                    _ => return Err(not_implemented()),
+                };
+                if !id.bytes().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c) || c == b'-') {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "invalid snapshot identifier: \"%s\"",
+                        id.as_str()
+                    ));
+                }
+                Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "snapshot \"%s\" does not exist",
+                    id.as_str()
+                ))
             }
             V::Multi => {
                 // TRANSACTION sets transaction_*, SESSION CHARACTERISTICS
