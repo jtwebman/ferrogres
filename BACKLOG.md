@@ -925,7 +925,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P1-123 planner — equivalence classes, outer-join reduction, parameterized index scans
-- status: doing (agent p1-123)
+- status: todo (EC, reduce_outer_joins, Material over SubPlans done; left: parameterized inner index scans on nested loops, planner row estimates kept for EXPLAIN (join rows from the first-built pair), join widths from `build_joinrel_tlist`, `reconsider_outer_join_clauses`, RIGHT→LEFT swap before anti-join reduction, ECs merged with ORDER BY pathkeys, single-rel EC step for tables with security quals)
 - deps: P1-120
 - owns: crates/query (plan)
 - do: real EquivalenceClass generation (equivclass.c: derived join clauses like `sj1.a = sj2.a` from `a = b AND b = c`, `generate_base_implied_equalities` filters such as `Filter: (c = a)`), LEFT JOIN → inner reduction when a WHERE qual is strict on the nullable side (prepjointree.c `reduce_outer_joins`), parameterized inner index scans on nested loops, Material over unhashed uncorrelated SubPlans.
@@ -1078,6 +1078,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-123 `plan/equivclass.rs` (equivclass.c: classes from WHERE/inner ON/semi quals, outer-join-nullable sides separate, constant propagation, same-rel `Filter: (a = c)`, contradictions → One-Time Filter false, one derived clause per class per join, join search pairs EC-connected rels; `Builder::joined`/pathkeys read ECs); merge/hash join rows `sel*outer*inner` order; `plan/outerjoin.rs` reduce_outer_joins incl. LEFT JOIN … IS NULL → anti; Material over uncorrelated unhashed ANY/ALL SubPlans. Test `join_planning` (~100 stmts), 44 EXPLAIN stock tests 0 diffs.
 - P2-5 slice 2 multixacts: `MultiXactIdCreate/Expand`, pg_multixact pages + CREATE_ID/ZERO_* WAL like stock, counters in checkpoints/pg_control, members read back (stock folders too); full `compute_new_xmax_infomask` (subxact takeover ponytail gone); updater-in-multixact visibility; waits only on conflicting members (NOWAIT/SKIP LOCKED too); non-key UPDATE carries key-share locks; key-changing UPDATE takes the stronger lock (`update_wait(.., keys_updated)`); RI checks take FOR KEY SHARE again (row marks were never set). Test `multixact_locks`.
 - P1-120 scan `width=` from the rel's reltarget only; inner-join equalities rebuilt per equivalence class like `generate_join_implied_equalities` (range-table order, first member, one per class; hash/merge conds outer = inner); hashed SubPlans (`subplan_is_hashable`, hash-table probe with 3-valued NULL semantics, stock cost/EXPLAIN); SubPlan default selectivity 0.5. 42 EXPLAIN-containing stock tests 0 diffs. Left → P1-123.
 - P1-121 `CatalogSnapshot::merge`: a DDL commit after someone else's rereads only the catalogs that changed (inval.c idea) instead of a full reload under the `Catalogs` mutex (1,307 loads × 54 ms per repro before); `smgr` open-file LRU (fd.c VFD, 1000 files, EMFILE retry, handles dropped on unlink/truncate/replace/dropdb). Repro 85–97 s → 30 s, 0 timeouts. Found the VACUUM FULL pg_class vs CREATE TABLE race → P1-122.
