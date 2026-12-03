@@ -1735,7 +1735,7 @@ fn sql_validator(
             },
         )
     };
-    let queries = match body {
+    let mut queries = match body {
         Some(qs) => qs.clone(),
         None => {
             let src = &p.prosrc;
@@ -1796,7 +1796,7 @@ fn sql_validator(
     let cols = result_columns(cat, p, p.prorettype);
     check_retval(
         &vcx,
-        queries.last(),
+        queries.last_mut(),
         p.prorettype,
         cols.as_deref(),
         p.prokind,
