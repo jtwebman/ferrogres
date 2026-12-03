@@ -372,7 +372,7 @@ fn import_mcv(
                     c.type_name(typid)
                 )
             })?;
-        let cmp = crate::exec::expr::function(cat, amproc)?.0;
+        let cmp = crate::exec::expr::function_support(cat, amproc)?.0;
         cmps.push(cmp);
     }
     let list = McvList {
@@ -380,7 +380,7 @@ fn import_mcv(
         items,
     };
     let bytes = pgmcv::mcv_serialize(&list, &info, &mut |d, x, y| {
-        let r = cmps[d](&[x.clone(), y.clone()])?.as_i32();
+        let r = cmps[d].compare(x, y)?;
         Ok(r.cmp(&0))
     })?;
     Ok(Some(Datum::from_bytes(bytes)))

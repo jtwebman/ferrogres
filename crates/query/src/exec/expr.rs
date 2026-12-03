@@ -96,7 +96,7 @@ pub enum ExprState {
     Coalesce(Vec<ExprState>),
     /// GREATEST (`greatest`) or LEAST over the type's btree comparison.
     MinMax {
-        cmp: Builtin,
+        cmp: types::Support,
         greatest: bool,
         args: Vec<ExprState>,
     },
@@ -617,13 +617,13 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
 
 /// The default btree comparison function of `typ`
 /// (`TYPECACHE_CMP_PROC`).
-pub(super) fn type_cmp(cat: &CatalogSnapshot, typ: Oid) -> Result<Builtin> {
+pub(super) fn type_cmp(cat: &CatalogSnapshot, typ: Oid) -> Result<types::Support> {
     let opc = cat
         .default_opclass(typ, crate::analyze::BTREE_AM_OID)?
         .and_then(|o| cat.opclass(o));
     let proc = opc.and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1));
     match proc {
-        Some(p) => Ok(function(cat, p.amproc)?.0),
+        Some(p) => Ok(function_support(cat, p.amproc)?.0),
         None => Err(error!(
             sqlstate::UNDEFINED_FUNCTION,
             "could not identify a comparison function for type %s",
@@ -1518,7 +1518,7 @@ impl ExprState {
                     let Some(v) = ev(a)? else { continue };
                     best = Some(match best {
                         Some(b) => {
-                            let c = cmp(&[v.clone(), b.clone()])?.as_i32();
+                            let c = cmp.compare(&v, &b)?;
                             if (*greatest && c > 0) || (!*greatest && c < 0) {
                                 v
                             } else {
