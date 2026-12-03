@@ -3659,10 +3659,11 @@ pub(crate) fn create_table_as(
         owner: ctx.role,
         columns,
         persistence,
-        options: reloptions(&[], &into.options, false)?,
+        options: crate::utility::reloptions_create(&into.options)?,
         tablespace: 0,
         parents: Vec::new(),
         inherited_not_nulls: Vec::new(),
+        reserved_constraint_names: Vec::new(),
         kind: b'r',
     };
     crate::utility::check_on_commit(into.on_commit, persistence)?;

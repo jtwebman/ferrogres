@@ -477,7 +477,16 @@ pub(crate) fn define_index_with(
             false,
         ),
     };
-    let am = stmt.access_method.as_deref().unwrap_or("btree");
+    let mut am = stmt.access_method.as_deref().unwrap_or("btree");
+    // matches src/backend/commands/indexcmds.c DefineIndex: RTREE becomes GIST
+    if am == "rtree" && cat.am_by_name(am).is_none() {
+        notices.push(report!(
+            Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "substituting access method \"gist\" for obsolete method \"rtree\""
+        ));
+        am = "gist";
+    }
     let Some(am_oid) = cat.am_by_name(am).map(|a| a.oid) else {
         return Err(error!(
             sqlstate::UNDEFINED_OBJECT,
