@@ -2542,8 +2542,6 @@ impl<'a> Estimator<'a> {
         let rels = self.rels.borrow();
         let col = |v: &Var| {
             rels.get(&(lvl, v.varno)).map(|r| cost::ColStat {
-                tuples: r.0,
-                unique: cost::has_unique_index(self.cat, r.2, v.varattno),
                 // only ctid's estimate uses the page count
                 pages: if v.varattno == -1 {
                     let cur = (self.cat.locator(self.cluster, r.2))
@@ -2553,6 +2551,13 @@ impl<'a> Estimator<'a> {
                 } else {
                     0.0
                 },
+                ..cost::ColStat::of(
+                    self.cat,
+                    r.2,
+                    v.varattno,
+                    r.0,
+                    cost::has_unique_index(self.cat, r.2, v.varattno),
+                )
             })
         };
         cost::clauselist_selectivity_of(self.cat, quals, &col)
@@ -2572,7 +2577,7 @@ impl<'a> Estimator<'a> {
             .filter(|a| rt.is_none_or(|s| s.contains(a)))
             .map(|&a| match a {
                 a if a > 0 => attrs.get(a as usize - 1).map_or(0, |at| {
-                    cost::typavgwidth(self.cat, at.atttypid, at.atttypmod)
+                    cost::attavgwidth(self.cat, relid, a, at.atttypid, at.atttypmod)
                 }),
                 -1 => 6,
                 _ => 4,
@@ -2580,8 +2585,23 @@ impl<'a> Estimator<'a> {
             .sum()
     }
 
-    fn width(&self, es: &[Expr]) -> i32 {
-        es.iter().map(|e| cost::expr_width(self.cat, e)).sum()
+    /// `set_pathtarget_cost_width`: a column of a costed table scan by
+    /// its `attr_widths` (pg_statistic's width if analyzed).
+    fn width(&self, es: &[Expr], lvl: usize) -> i32 {
+        let rels = self.rels.borrow();
+        es.iter()
+            .map(|e| match e {
+                Expr::Var(v) if v.varattno > 0 && v.varlevelsup == 0 => {
+                    match rels.get(&(lvl, v.varno)) {
+                        Some(r) => {
+                            cost::attavgwidth(self.cat, r.2, v.varattno, v.vartype, v.vartypmod)
+                        }
+                        None => cost::expr_width(self.cat, e),
+                    }
+                }
+                _ => cost::expr_width(self.cat, e),
+            })
+            .sum()
     }
 
     /// The estimates of `raw` as shown (memoized).
@@ -2683,7 +2703,7 @@ impl<'a> Estimator<'a> {
             },
             Plan::ValuesScan { lists, qual, .. } => {
                 let mut e = scan(qual, lists.len() as f64, cp.cpu_operator_cost, 0.0);
-                e.width = lists.first().map_or(0, |l| self.width(l));
+                e.width = lists.first().map_or(0, |l| self.width(l, lvl));
                 e
             }
             Plan::FunctionScan {
@@ -3195,7 +3215,7 @@ impl<'a> Estimator<'a> {
                         + (cp.cpu_tuple_cost + tc.per_tuple) * input.rows
                         + (rows - input.rows) * cp.cpu_tuple_cost / 2.0,
                     rows,
-                    width: input.width + self.width(srfs),
+                    width: input.width + self.width(srfs, lvl),
                 }
             }
             Plan::Result { tlist, qual, child } => {
@@ -3208,7 +3228,7 @@ impl<'a> Estimator<'a> {
                             startup: i.startup + one,
                             total: i.total + one,
                             rows: i.rows,
-                            width: self.width(tlist),
+                            width: self.width(tlist, lvl),
                         }
                     }
                     None => {
@@ -3218,7 +3238,7 @@ impl<'a> Estimator<'a> {
                             startup,
                             total: startup + cp.cpu_tuple_cost + tc.per_tuple,
                             rows: 1.0,
-                            width: self.width(tlist),
+                            width: self.width(tlist, lvl),
                         }
                     }
                 }
@@ -3262,7 +3282,7 @@ impl<'a> Estimator<'a> {
             e.total += tc.startup + tc.per_tuple * e.rows;
             // a dummy scan has an empty reltarget
             if !matches!(p, Plan::Dummy { relids, .. } if relids.len() == 1) {
-                e.width = self.width(tl);
+                e.width = self.width(tl, lvl);
             }
         }
         for (r, l) in [(Some(raw), lvl0), (sh.top, lvl)] {
@@ -3332,10 +3352,9 @@ impl<'a> Estimator<'a> {
     ) -> f64 {
         let rels = self.rels.borrow();
         let col = |v: &Var| {
-            rels.get(&(lvl, v.varno)).map(|r| cost::ColStat {
-                tuples: r.0,
-                unique: cost::has_unique_index(self.cat, r.2, v.varattno),
-                pages: 0.0,
+            rels.get(&(lvl, v.varno)).map(|r| {
+                let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
+                cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique)
             })
         };
         let rows = |v: &Var| rels.get(&(lvl, v.varno)).map(|r| r.1);
@@ -3628,7 +3647,8 @@ impl<'a> Estimator<'a> {
         let ng = cost::num_groups(keys, input.rows, &|v| {
             rels.get(&(lvl, v.varno)).map(|r| {
                 let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
-                (v.varno, r.0, r.1, unique)
+                let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique);
+                (v.varno, r.0, r.1, st)
             })
         });
         let cp = self.cp;
@@ -3667,7 +3687,8 @@ impl<'a> Estimator<'a> {
         cost::num_groups(&exprs, input_rows, &|v| {
             rels.get(&(lvl, v.varno)).map(|r| {
                 let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
-                (v.varno, r.0, r.1, unique)
+                let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique);
+                (v.varno, r.0, r.1, st)
             })
         })
     }

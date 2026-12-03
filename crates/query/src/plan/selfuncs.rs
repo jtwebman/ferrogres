@@ -1,0 +1,646 @@
+//! The selectivity estimators of src/backend/utils/adt/selfuncs.c that
+//! use pg_statistic: `var_eq_const`, `var_eq_non_const`,
+//! `scalarineqsel` (`mcv_selectivity`, `ineq_histogram_selectivity`,
+//! `convert_to_scalar`), `booltestsel`, `eqjoinsel_inner`,
+//! `eqjoinsel_semi`, and `get_attstatsslot` to read the rows.
+//!
+//! ponytail: no `get_actual_variable_range` (the histogram's end points
+//! are never replaced by an index's actual min/max), and operators
+//! without a built-in implementation fall back on the no-statistics
+//! estimates; no collation checks (C collation).
+
+use super::cost::{ColStat, numdistinct_ex};
+use crate::analyzestats::{
+    STATISTIC_KIND_CORRELATION, STATISTIC_KIND_HISTOGRAM, STATISTIC_KIND_MCV,
+};
+use crate::nodes::*;
+use catalog::{CatalogSnapshot, Tuple};
+use storage::Oid;
+use types::{Builtin, Datum, typoid};
+
+/// pg_statistic column positions (Anum_pg_statistic_* - 1).
+const STANULLFRAC: usize = 3;
+const STADISTINCT: usize = 5;
+const STAKIND1: usize = 6;
+const STAOP1: usize = 11;
+const STANUMBERS1: usize = 21;
+const STAVALUES1: usize = 26;
+
+/// The (stanullfrac, stadistinct) of a column of `relid`, if analyzed
+/// (`examine_simple_variable`'s statsTuple). Parents of inheritance
+/// trees would need the `stainherit` rows, which ANALYZE doesn't make.
+pub(crate) fn col_stats(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> Option<(f64, f64)> {
+    let t = stats_tuple(cat, relid, attno)?;
+    let f = |i: usize| t[i].as_ref().map_or(0.0, |d| d.as_f32() as f64);
+    Some((f(STANULLFRAC), f(STADISTINCT)))
+}
+
+fn stats_tuple(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> Option<&Tuple> {
+    if relid == 0 || attno <= 0 || cat.rel(relid).is_none_or(|r| r.relhassubclass) {
+        return None;
+    }
+    cat.statistic(relid, attno, false)
+}
+
+/// One `AttStatsSlot`.
+pub(crate) struct Slot {
+    pub values: Vec<Datum>,
+    pub numbers: Vec<f64>,
+    pub op: Oid,
+}
+
+fn decode(cat: &CatalogSnapshot, d: &Datum) -> Option<Vec<Datum>> {
+    let b = d.as_bytes();
+    let elem = u32::from_le_bytes(b.get(8..12)?.try_into().ok()?);
+    let e = crate::exec::typeio::elem_info(cat, elem).ok()?;
+    let a = types::array::Array::decode(b, &e).ok()?;
+    a.items.into_iter().collect()
+}
+
+/// `get_attstatsslot` of the column `v` of `st`'s relation.
+pub(crate) fn slot(cat: &CatalogSnapshot, relid: Oid, attno: i16, kind: i16) -> Option<Slot> {
+    let t = stats_tuple(cat, relid, attno)?;
+    let i = (0..5).find(|&i| t[STAKIND1 + i].as_ref().is_some_and(|d| d.as_i16() == kind))?;
+    let values = match &t[STAVALUES1 + i] {
+        Some(d) => decode(cat, d)?,
+        None => Vec::new(),
+    };
+    let numbers = match &t[STANUMBERS1 + i] {
+        Some(d) => decode(cat, d)?.iter().map(|x| x.as_f32() as f64).collect(),
+        None => Vec::new(),
+    };
+    Some(Slot {
+        values,
+        numbers,
+        op: t[STAOP1 + i].as_ref().map_or(0, |d| d.as_oid()),
+    })
+}
+
+/// The built-in implementation of operator `opno`.
+pub(crate) fn op_fn(cat: &CatalogSnapshot, opno: Oid) -> Option<Builtin> {
+    cat.oper(opno).and_then(|o| cat.builtin(o.oprcode))
+}
+
+fn call(f: Builtin, a: &Datum, b: &Datum) -> bool {
+    f(&[a.clone(), b.clone()]).is_ok_and(|d| d.as_bool())
+}
+
+fn nullfrac(st: Option<ColStat>) -> f64 {
+    st.and_then(|s| s.stats).map_or(0.0, |s| s.0)
+}
+
+/// `var_eq_const`; `None` when there are no statistics to use (the
+/// caller's no-statistics estimate applies).
+pub(crate) fn var_eq_const(
+    cat: &CatalogSnapshot,
+    v: &Var,
+    st: Option<ColStat>,
+    opno: Oid,
+    c: &Datum,
+    varonleft: bool,
+    negate: bool,
+) -> Option<f64> {
+    let s = st.filter(|s| s.stats.is_some())?;
+    let nf = nullfrac(st);
+    let mut selec = if s.unique && s.tuples >= 1.0 {
+        1.0 / s.tuples
+    } else {
+        let f = op_fn(cat, opno)?;
+        let mcv = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV).unwrap_or(Slot {
+            values: Vec::new(),
+            numbers: Vec::new(),
+            op: 0,
+        });
+        let hit = mcv.values.iter().position(|m| {
+            if varonleft {
+                call(f, m, c)
+            } else {
+                call(f, c, m)
+            }
+        });
+        match hit {
+            Some(i) => mcv.numbers[i],
+            None => {
+                let sumcommon: f64 = mcv.numbers.iter().sum();
+                let mut selec = (1.0 - sumcommon - nf).clamp(0.0, 1.0);
+                let otherdistinct = numdistinct_ex(v, st).0 - mcv.numbers.len() as f64;
+                if otherdistinct > 1.0 {
+                    selec /= otherdistinct;
+                }
+                if let Some(&last) = mcv.numbers.last()
+                    && selec > last
+                {
+                    selec = last;
+                }
+                selec
+            }
+        }
+    };
+    if negate {
+        selec = 1.0 - selec - nf;
+    }
+    Some(selec.clamp(0.0, 1.0))
+}
+
+/// `var_eq_non_const`; `None` without statistics.
+pub(crate) fn var_eq_non_const(
+    cat: &CatalogSnapshot,
+    v: &Var,
+    st: Option<ColStat>,
+    negate: bool,
+) -> Option<f64> {
+    let s = st.filter(|s| s.stats.is_some())?;
+    let nf = nullfrac(st);
+    let mut selec = if s.unique && s.tuples >= 1.0 {
+        1.0 / s.tuples
+    } else {
+        let mut selec = 1.0 - nf;
+        let nd = numdistinct_ex(v, st).0;
+        if nd > 1.0 {
+            selec /= nd;
+        }
+        if let Some(m) = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV)
+            && let Some(&first) = m.numbers.first()
+            && selec > first
+        {
+            selec = first;
+        }
+        selec
+    };
+    if negate {
+        selec = 1.0 - selec - nf;
+    }
+    Some(selec.clamp(0.0, 1.0))
+}
+
+/// `scalarineqsel` with statistics, the variable on the left of `opno`
+/// (the caller commutes); `None` without statistics.
+pub(crate) fn scalarineqsel(
+    cat: &CatalogSnapshot,
+    v: &Var,
+    st: Option<ColStat>,
+    opno: Oid,
+    isgt: bool,
+    iseq: bool,
+    c: &Const,
+) -> Option<f64> {
+    let s = st.filter(|s| s.stats.is_some())?;
+    let cv = c.value.as_ref()?;
+    let f = op_fn(cat, opno)?;
+    // mcv_selectivity
+    let (mut mcv_selec, mut sumcommon): (f64, f64) = (0.0, 0.0);
+    if let Some(m) = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV) {
+        for (val, n) in m.values.iter().zip(&m.numbers) {
+            if call(f, val, cv) {
+                mcv_selec += n;
+            }
+            sumcommon += n;
+        }
+    }
+    let hist_selec = ineq_histogram_selectivity(cat, v, &s, opno, f, isgt, iseq, c);
+    let mut selec = 1.0 - nullfrac(st) - sumcommon;
+    selec *= if hist_selec >= 0.0 { hist_selec } else { 0.5 };
+    selec += mcv_selec;
+    Some(selec.clamp(0.0, 1.0))
+}
+
+/// Whether two comparison operators share a btree opfamily
+/// (`comparison_ops_are_compatible`).
+fn compatible(cat: &CatalogSnapshot, a: Oid, b: Oid) -> bool {
+    a == b
+        || cat.amops_of(a).filter(|x| x.amopmethod == 403).any(|x| {
+            cat.amops_of(b)
+                .any(|y| y.amopmethod == 403 && y.amopfamily == x.amopfamily)
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ineq_histogram_selectivity(
+    cat: &CatalogSnapshot,
+    v: &Var,
+    s: &ColStat,
+    opno: Oid,
+    f: Builtin,
+    isgt: bool,
+    iseq: bool,
+    c: &Const,
+) -> f64 {
+    let Some(h) = slot(cat, s.relid, v.varattno, STATISTIC_KIND_HISTOGRAM) else {
+        return -1.0;
+    };
+    let cv = c.value.as_ref().unwrap();
+    let n = h.values.len();
+    if n <= 1 {
+        return -1.0;
+    }
+    let cutoff_clamp = |x: f64| {
+        let cutoff = 0.01 / (n - 1) as f64;
+        x.clamp(cutoff, 1.0 - cutoff)
+    };
+    if !compatible(cat, h.op, opno) {
+        let nmatch = h.values.iter().filter(|x| call(f, x, cv)).count();
+        return cutoff_clamp(nmatch as f64 / n as f64);
+    }
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let probe = (lo + hi) / 2;
+        let mut ltcmp = call(f, &h.values[probe], cv);
+        if isgt {
+            ltcmp = !ltcmp;
+        }
+        if ltcmp {
+            lo = probe + 1;
+        } else {
+            hi = probe;
+        }
+    }
+    let histfrac = if lo == 0 {
+        0.0
+    } else if lo >= n {
+        1.0
+    } else {
+        let i = lo;
+        let mut eq_selec = 0.0;
+        if i == 1 || isgt == iseq {
+            let mut otherdistinct = numdistinct_ex(v, Some(*s)).0;
+            if let Some(m) = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV) {
+                otherdistinct -= m.numbers.len() as f64;
+            }
+            if otherdistinct > 1.0 {
+                eq_selec = 1.0 / otherdistinct;
+            }
+        }
+        let binfrac = match convert_to_scalar(
+            cv,
+            c.consttype,
+            &h.values[i - 1],
+            &h.values[i],
+            cat.base_type(v.vartype),
+        ) {
+            Some((val, low, high)) => {
+                if high <= low {
+                    0.5
+                } else if val <= low {
+                    0.0
+                } else if val >= high {
+                    1.0
+                } else {
+                    let b = (val - low) / (high - low);
+                    if b.is_nan() || !(0.0..=1.0).contains(&b) {
+                        0.5
+                    } else {
+                        b
+                    }
+                }
+            }
+            None => 0.5,
+        };
+        let mut histfrac = ((i - 1) as f64 + binfrac) / (n - 1) as f64;
+        if i == 1 {
+            histfrac += eq_selec * (1.0 - binfrac);
+        }
+        if isgt == iseq {
+            histfrac -= eq_selec;
+        }
+        histfrac
+    };
+    cutoff_clamp(if isgt { 1.0 - histfrac } else { histfrac })
+}
+
+/// `convert_to_scalar`: the value and the bin's bounds on one scale.
+fn convert_to_scalar(
+    value: &Datum,
+    valtype: Oid,
+    lo: &Datum,
+    hi: &Datum,
+    boundtype: Oid,
+) -> Option<(f64, f64, f64)> {
+    use typoid::*;
+    const REG: [Oid; 12] = [
+        24, 2202, 2203, 2204, 2205, 2206, 4191, 3734, 3769, 4096, 4089, 8326,
+    ];
+    match valtype {
+        BOOL | INT2 | INT4 | INT8 | FLOAT4 | FLOAT8 | NUMERIC | OID => {}
+        t if REG.contains(&t) => {}
+        CHAR | BPCHAR | VARCHAR | TEXT | NAME => {
+            let s = |d: &Datum, t: Oid| -> Option<Vec<u8>> {
+                Some(match t {
+                    CHAR => vec![d.as_i64() as u8],
+                    BPCHAR | VARCHAR | TEXT => d.as_bytes().to_vec(),
+                    NAME => {
+                        let b = d.as_bytes();
+                        b[..b.iter().position(|&x| x == 0).unwrap_or(b.len())].to_vec()
+                    }
+                    _ => return None,
+                })
+            };
+            return Some(convert_string_to_scalar(
+                &s(value, valtype)?,
+                &s(lo, boundtype)?,
+                &s(hi, boundtype)?,
+            ));
+        }
+        BYTEA => {
+            if boundtype != BYTEA {
+                return None;
+            }
+            return Some(convert_bytea_to_scalar(
+                value.as_bytes(),
+                lo.as_bytes(),
+                hi.as_bytes(),
+            ));
+        }
+        TIMESTAMP | TIMESTAMPTZ | DATE | INTERVAL | TIME | TIMETZ => {
+            return Some((
+                timevalue(value, valtype)?,
+                timevalue(lo, boundtype)?,
+                timevalue(hi, boundtype)?,
+            ));
+        }
+        _ => return None,
+    }
+    Some((
+        numeric_scalar(value, valtype)?,
+        numeric_scalar(lo, boundtype)?,
+        numeric_scalar(hi, boundtype)?,
+    ))
+}
+
+/// `convert_numeric_to_scalar`.
+fn numeric_scalar(d: &Datum, t: Oid) -> Option<f64> {
+    use typoid::*;
+    Some(match t {
+        BOOL => d.as_bool() as u8 as f64,
+        INT2 => d.as_i16() as f64,
+        INT4 => d.as_i32() as f64,
+        INT8 => d.as_i64() as f64,
+        FLOAT4 => d.as_f32() as f64,
+        FLOAT8 => d.as_f64(),
+        NUMERIC => types::numeric_float8_no_overflow(d.as_bytes()),
+        _ => d.as_oid() as f64,
+    })
+}
+
+/// `convert_timevalue_to_scalar`.
+fn timevalue(d: &Datum, t: Oid) -> Option<f64> {
+    use typoid::*;
+    const USECS_PER_DAY: f64 = 86_400_000_000.0;
+    Some(match t {
+        TIMESTAMP | TIMESTAMPTZ | TIME => d.as_i64() as f64,
+        DATE => match d.as_i32() {
+            i32::MIN => f64::NEG_INFINITY,
+            i32::MAX => f64::INFINITY,
+            v => v as f64 * USECS_PER_DAY,
+        },
+        INTERVAL => {
+            let b = d.as_bytes();
+            let time = i64::from_le_bytes(b.get(0..8)?.try_into().ok()?) as f64;
+            let day = i32::from_le_bytes(b.get(8..12)?.try_into().ok()?) as f64;
+            let month = i32::from_le_bytes(b.get(12..16)?.try_into().ok()?) as f64;
+            time + day * USECS_PER_DAY + month * ((365.25 / 12.0) * USECS_PER_DAY)
+        }
+        TIMETZ => {
+            let b = d.as_bytes();
+            let time = i64::from_le_bytes(b.get(0..8)?.try_into().ok()?) as f64;
+            let zone = i32::from_le_bytes(b.get(8..12)?.try_into().ok()?) as f64;
+            time + zone * 1000000.0
+        }
+        _ => return None,
+    })
+}
+
+/// `convert_string_to_scalar` (C collation: the bytes themselves).
+fn convert_string_to_scalar(value: &[u8], lo: &[u8], hi: &[u8]) -> (f64, f64, f64) {
+    let mut rangelo = *hi.first().unwrap_or(&0) as i32;
+    let mut rangehi = rangelo;
+    for &b in lo.iter().chain(hi) {
+        rangelo = rangelo.min(b as i32);
+        rangehi = rangehi.max(b as i32);
+    }
+    for (a, z) in [(b'A', b'Z'), (b'a', b'z'), (b'0', b'9')] {
+        if rangelo <= z as i32 && rangehi >= a as i32 {
+            rangelo = rangelo.min(a as i32);
+            rangehi = rangehi.max(z as i32);
+        }
+    }
+    if rangehi - rangelo < 9 {
+        rangelo = b' ' as i32;
+        rangehi = 127;
+    }
+    // strip the common prefix
+    let mut k = 0;
+    while k < lo.len() && k < hi.len() && k < value.len() && lo[k] == hi[k] && lo[k] == value[k] {
+        k += 1;
+    }
+    let one = |s: &[u8]| {
+        let s = &s[..s.len().min(12)];
+        if s.is_empty() {
+            return 0.0;
+        }
+        let base = (rangehi - rangelo + 1) as f64;
+        let (mut num, mut denom) = (0.0, base);
+        for &b in s {
+            let ch = (b as i32).clamp(rangelo - 1, rangehi + 1);
+            num += (ch - rangelo) as f64 / denom;
+            denom *= base;
+        }
+        num
+    };
+    (one(&value[k..]), one(&lo[k..]), one(&hi[k..]))
+}
+
+/// `convert_bytea_to_scalar`.
+fn convert_bytea_to_scalar(value: &[u8], lo: &[u8], hi: &[u8]) -> (f64, f64, f64) {
+    let minlen = value.len().min(lo.len()).min(hi.len());
+    let mut k = 0;
+    while k < minlen && lo[k] == hi[k] && lo[k] == value[k] {
+        k += 1;
+    }
+    let one = |s: &[u8]| {
+        let s = &s[..s.len().min(10)];
+        let (mut num, mut denom) = (0.0, 256.0);
+        for &b in s {
+            num += b as f64 / denom;
+            denom *= 256.0;
+        }
+        num
+    };
+    (one(&value[k..]), one(&lo[k..]), one(&hi[k..]))
+}
+
+/// `booltestsel` / `boolvarsel` with statistics: the frequencies of
+/// (true, null); `None` without statistics.
+pub(crate) fn bool_freqs(
+    cat: &CatalogSnapshot,
+    v: &Var,
+    st: Option<ColStat>,
+) -> Option<(Option<f64>, f64)> {
+    let s = st.filter(|s| s.stats.is_some())?;
+    let freq_null = nullfrac(st);
+    let t = slot(cat, s.relid, v.varattno, STATISTIC_KIND_MCV)
+        .filter(|m| !m.numbers.is_empty())
+        .map(|m| {
+            if m.values[0].as_bool() {
+                m.numbers[0]
+            } else {
+                1.0 - m.numbers[0] - freq_null
+            }
+        });
+    Some((t, freq_null))
+}
+
+/// `eqjoinsel_inner` with statistics on both sides; `None` otherwise.
+pub(crate) fn eqjoinsel_inner(
+    cat: &CatalogSnapshot,
+    opno: Oid,
+    (v1, s1): (&Var, Option<ColStat>),
+    (v2, s2): (&Var, Option<ColStat>),
+) -> Option<f64> {
+    let (nf1, nf2) = (nullfrac(s1), nullfrac(s2));
+    if s1.and_then(|s| s.stats).is_none() && s2.and_then(|s| s.stats).is_none() {
+        return None;
+    }
+    let nd1 = numdistinct_ex(v1, s1).0;
+    let nd2 = numdistinct_ex(v2, s2).0;
+    let mcvs = match (
+        s1.filter(|s| s.stats.is_some()),
+        s2.filter(|s| s.stats.is_some()),
+    ) {
+        (Some(a), Some(b)) => slot(cat, a.relid, v1.varattno, STATISTIC_KIND_MCV)
+            .zip(slot(cat, b.relid, v2.varattno, STATISTIC_KIND_MCV))
+            .zip(op_fn(cat, opno)),
+        _ => None,
+    };
+    let Some(((m1, m2), f)) = mcvs else {
+        let selec = (1.0 - nf1) * (1.0 - nf2);
+        return Some(selec / nd1.max(nd2));
+    };
+    let (hm1, hm2, nmatches, mut matchprodfreq) = find_matches(f, &m1, &m2);
+    matchprodfreq = matchprodfreq.clamp(0.0, 1.0);
+    let sum = |m: &Slot, hm: &[bool], want: bool| -> f64 {
+        let s: f64 = m
+            .numbers
+            .iter()
+            .zip(hm)
+            .filter(|x| *x.1 == want)
+            .map(|x| x.0)
+            .sum();
+        s.clamp(0.0, 1.0)
+    };
+    let (matchfreq1, unmatchfreq1) = (sum(&m1, &hm1, true), sum(&m1, &hm1, false));
+    let (matchfreq2, unmatchfreq2) = (sum(&m2, &hm2, true), sum(&m2, &hm2, false));
+    let otherfreq1 = (1.0 - nf1 - matchfreq1 - unmatchfreq1).clamp(0.0, 1.0);
+    let otherfreq2 = (1.0 - nf2 - matchfreq2 - unmatchfreq2).clamp(0.0, 1.0);
+    let (n1, n2, nm) = (
+        m1.values.len() as f64,
+        m2.values.len() as f64,
+        nmatches as f64,
+    );
+    let mut totalsel1 = matchprodfreq;
+    if nd2 > n2 {
+        totalsel1 += unmatchfreq1 * otherfreq2 / (nd2 - n2);
+    }
+    if nd2 > nm {
+        totalsel1 += otherfreq1 * (otherfreq2 + unmatchfreq2) / (nd2 - nm);
+    }
+    let mut totalsel2 = matchprodfreq;
+    if nd1 > n1 {
+        totalsel2 += unmatchfreq2 * otherfreq1 / (nd1 - n1);
+    }
+    if nd1 > nm {
+        totalsel2 += otherfreq2 * (otherfreq1 + unmatchfreq1) / (nd1 - nm);
+    }
+    Some(totalsel1.min(totalsel2))
+}
+
+/// `eqjoinsel_semi`: the fraction of the outer side (1) with a match in
+/// the inner (2); `nd` after the caller's clamping to the inner rows,
+/// with their `isdefault`.
+pub(crate) fn eqjoinsel_semi(
+    cat: &CatalogSnapshot,
+    opno: Oid,
+    side1: Option<(&Var, Option<ColStat>)>,
+    side2: Option<(&Var, Option<ColStat>)>,
+    (mut nd1, isdefault1): (f64, bool),
+    (mut nd2, isdefault2): (f64, bool),
+) -> f64 {
+    fn analyzed(s: Option<(&Var, Option<ColStat>)>) -> Option<(&Var, ColStat)> {
+        let (v, st) = s?;
+        Some((v, st.filter(|x| x.stats.is_some())?))
+    }
+    let (a1, a2) = (analyzed(side1), analyzed(side2));
+    let nullfrac1 = a1.map_or(0.0, |(_, s)| nullfrac(Some(s)));
+    let mcvs = match (a1, a2) {
+        (Some((v1, s1)), Some((v2, s2))) => slot(cat, s1.relid, v1.varattno, STATISTIC_KIND_MCV)
+            .zip(slot(cat, s2.relid, v2.varattno, STATISTIC_KIND_MCV))
+            .zip(op_fn(cat, opno)),
+        _ => None,
+    };
+    let Some(((m1, mut m2), f)) = mcvs else {
+        return if !isdefault1 && !isdefault2 {
+            if nd1 <= nd2 || nd2 < 0.0 {
+                1.0 - nullfrac1
+            } else {
+                (nd2 / nd1) * (1.0 - nullfrac1)
+            }
+        } else {
+            0.5 * (1.0 - nullfrac1)
+        };
+    };
+    let clamped = (m2.values.len() as f64).min(nd2).max(0.0) as usize;
+    m2.values.truncate(clamped);
+    m2.numbers.truncate(clamped);
+    let (hm1, _, nmatches, _) = find_matches(f, &m1, &m2);
+    let matchfreq1: f64 = m1
+        .numbers
+        .iter()
+        .zip(&hm1)
+        .filter(|x| *x.1)
+        .map(|x| x.0)
+        .sum();
+    let matchfreq1 = matchfreq1.clamp(0.0, 1.0);
+    let uncertainfrac = if !isdefault1 && !isdefault2 {
+        nd1 -= nmatches as f64;
+        nd2 -= nmatches as f64;
+        if nd1 <= nd2 || nd2 < 0.0 {
+            1.0
+        } else {
+            nd2 / nd1
+        }
+    } else {
+        0.5
+    };
+    let uncertain = (1.0 - matchfreq1 - nullfrac1).clamp(0.0, 1.0);
+    matchfreq1 + uncertainfrac * uncertain
+}
+
+/// `eqjoinsel_find_matches`: which MCVs of each side match one of the
+/// other's, how many pairs, and the pairs' frequency.
+fn find_matches(f: Builtin, m1: &Slot, m2: &Slot) -> (Vec<bool>, Vec<bool>, usize, f64) {
+    let mut hm1 = vec![false; m1.values.len()];
+    let mut hm2 = vec![false; m2.values.len()];
+    let (mut n, mut freq) = (0, 0.0);
+    for (i, a) in m1.values.iter().enumerate() {
+        for (j, b) in m2.values.iter().enumerate() {
+            if hm2[j] {
+                continue;
+            }
+            if call(f, a, b) {
+                hm1[i] = true;
+                hm2[j] = true;
+                freq += m1.numbers[i] * m2.numbers[j];
+                n += 1;
+                break;
+            }
+        }
+    }
+    (hm1, hm2, n, freq)
+}
+
+/// The correlation of an analyzed column (`btcost_correlation`'s
+/// STATISTIC_KIND_CORRELATION slot).
+/// (operator, correlation)
+pub(crate) fn correlation(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> Option<(Oid, f64)> {
+    let s = slot(cat, relid, attno, STATISTIC_KIND_CORRELATION)?;
+    Some((s.op, *s.numbers.first()?))
+}

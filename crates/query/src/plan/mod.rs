@@ -66,6 +66,7 @@ mod likesupport;
 mod merge;
 mod outerjoin;
 pub(crate) mod partprune;
+pub(crate) mod selfuncs;
 mod sublinks;
 
 use inherit::expand_inherited_tables;
