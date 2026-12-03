@@ -283,7 +283,7 @@ fn inline_function(
         None => {
             let raws = parser::raw_parser(&p.prosrc, Default::default(), &mut Vec::new()).map_err(
                 |mut e| {
-                    e.position = None;
+                    internal_pos(&mut e, &p.prosrc);
                     during(e)
                 },
             )?;
@@ -300,7 +300,7 @@ fn inline_function(
                 opened: Default::default(),
             };
             crate::analyze::analyze(&cx, &raws[0].stmt).map_err(|mut e| {
-                e.position = None;
+                internal_pos(&mut e, &p.prosrc);
                 during(e)
             })?
         }
@@ -453,5 +453,14 @@ fn substitute(e: &mut Expr, args: &[Expr]) {
     }
     for c in e.children_mut() {
         substitute(c, args);
+    }
+}
+
+/// sql_inline_error_callback: a cursor position inside the function body
+/// becomes an internal position in its source text.
+fn internal_pos(e: &mut errors::PgError, prosrc: &str) {
+    if let Some(p) = e.position.take().filter(|&p| p > 0) {
+        e.internal_position = Some(p);
+        e.internal_query = Some(prosrc.to_string());
     }
 }
