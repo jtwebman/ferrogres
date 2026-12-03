@@ -2035,6 +2035,17 @@ fn databases_in_use() {
         out += &srv.psql(&["-c", "drop database p16busy with (force)"]);
         let m = comparable(wire::read_backend(&mut r).unwrap());
         out += &format!("{m:?}\n");
+        // A running statement ends with the same FATAL, not a cancel ERROR.
+        out += &srv.psql(&["-c", "create database p16busy"]);
+        let (mut s, mut r) = srv.connect_to("p16busy");
+        until_ready(&mut r);
+        F::Query("select pg_sleep(60)".into())
+            .write(&mut s)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        out += &srv.psql(&["-c", "drop database p16busy with (force)"]);
+        let m = comparable(wire::read_backend(&mut r).unwrap());
+        out += &format!("{m:?}\n");
         out += &srv.psql(&["-c", "select datname from pg_database order by 1"]);
         out += &srv.psql(&["-c", "create database p16closed allow_connections false"]);
         out += &srv.psql(&["-d", "p16closed", "-c", "select 1"]);

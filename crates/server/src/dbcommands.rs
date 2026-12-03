@@ -174,6 +174,7 @@ fn terminate_others(shared: &Shared, me: i32, db: Oid, user: &str, superuser: bo
     }
     for (_, h) in others {
         h.flags.terminate.store(true, Ordering::SeqCst);
+        h.flags.cancel.store(true, Ordering::SeqCst);
         (h.wake)();
     }
     Ok(())
