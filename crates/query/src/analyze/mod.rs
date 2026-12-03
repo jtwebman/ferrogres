@@ -121,6 +121,12 @@ pub trait ParamHooks {
     ) -> Result<Option<Expr>>;
     /// `$n`; `None`: there is no such parameter.
     fn param_ref(&self, cx: &Cx, number: i32, location: i32) -> Result<Option<Expr>>;
+    /// A reference to a field of a composite parameter (`p.f`, `fn.p.f`)
+    /// nothing else matched: the parameter and the field name; the caller
+    /// selects the field (`ParseFuncOrColumn` in the hook upstream).
+    fn param_field(&self, _cx: &Cx, _cref: &ast::ColumnRef) -> Option<(Expr, String)> {
+        None
+    }
     /// `p_coerce_param_hook`: an `unknown` Param is being coerced to `target`.
     fn coerce_param(
         &self,
@@ -270,8 +276,18 @@ impl ParamHooks for FnParams {
     ) -> Result<Option<Expr>> {
         Ok(match found {
             Some(_) => None,
-            None => self.column_ref(cx.cat, cref),
+            None => match self.column_ref(cx.cat, cref) {
+                Some((p, None)) => Some(p),
+                _ => None,
+            },
         })
+    }
+
+    fn param_field(&self, cx: &Cx, cref: &ast::ColumnRef) -> Option<(Expr, String)> {
+        match self.column_ref(cx.cat, cref)? {
+            (p, Some(f)) => Some((p, f)),
+            _ => None,
+        }
     }
 
     fn param_ref(&self, cx: &Cx, number: i32, location: i32) -> Result<Option<Expr>> {
@@ -322,23 +338,37 @@ impl FnParams {
     }
 
     /// `sql_fn_post_column_ref` for a column reference nothing else
-    /// matched. Field selection from a composite parameter isn't here.
-    pub(crate) fn column_ref(&self, cat: &CatalogSnapshot, cref: &ast::ColumnRef) -> Option<Expr> {
-        let names: Vec<&str> = cref
-            .fields
-            .iter()
-            .filter_map(|f| match f {
-                ast::ColumnField::String(s) => Some(s.as_str()),
-                ast::ColumnField::AStar => None,
-            })
-            .collect();
-        if names.len() != cref.fields.len() {
-            return None; // whole-row references
+    /// matched: the parameter, and the field to select from it if any.
+    // matches src/backend/executor/functions.c sql_fn_post_column_ref
+    pub(crate) fn column_ref(
+        &self,
+        cat: &CatalogSnapshot,
+        cref: &ast::ColumnRef,
+    ) -> Option<(Expr, Option<String>)> {
+        if cref.fields.len() > 3 {
+            return None;
+        }
+        // A trailing `*` (whole-row reference) is left to the caller.
+        let mut fields = cref.fields.as_slice();
+        if let [rest @ .., ast::ColumnField::AStar] = fields {
+            fields = rest;
+        }
+        let mut names = Vec::new();
+        for f in fields {
+            match f {
+                ast::ColumnField::String(s) => names.push(s.as_str()),
+                ast::ColumnField::AStar => return None,
+            }
         }
         let loc = cref.location;
         match names.as_slice() {
-            [a] => self.by_name(cat, a, loc),
-            [f, b] if *f == self.fname => self.by_name(cat, b, loc),
+            [a] => Some((self.by_name(cat, a, loc)?, None)),
+            [f, b, c] if *f == self.fname => Some((self.by_name(cat, b, loc)?, Some(c.to_string()))),
+            [_, _, _] => None,
+            [f, b] if *f == self.fname && let Some(p) = self.by_name(cat, b, loc) => {
+                Some((p, None))
+            }
+            [a, b] => Some((self.by_name(cat, a, loc)?, Some(b.to_string()))),
             _ => None,
         }
     }

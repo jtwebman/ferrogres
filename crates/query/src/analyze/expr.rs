@@ -32,7 +32,15 @@ impl ParseState<'_> {
                     sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE
                 ) =>
             {
-                h.post_column_ref(self.cx, c, None)?.ok_or(e)
+                if let Some(p) = h.post_column_ref(self.cx, c, None)? {
+                    return Ok(p);
+                }
+                // A field of a composite parameter: if there's no such
+                // field, the original error stands.
+                match h.param_field(self.cx, c) {
+                    Some((p, f)) => self.field_select(p, &f, c.location).or(Err(e)),
+                    None => Err(e),
+                }
             }
             r => r,
         }
