@@ -47,3 +47,14 @@ DROP TABLE np_p;
 DROP FUNCTION np_f(int);
 DROP TABLE np_t1;
 DROP TYPE np_ty;
+
+-- CLUSTER on an expression index calls the expression once per row
+create function np_fn(int) returns int immutable language plpgsql as $$
+  begin raise notice 'called %', $1; return $1; end; $$;
+create table np_cl (i int);
+insert into np_cl values (2), (1);
+create index np_cl_idx on np_cl (np_fn(i));
+cluster np_cl using np_cl_idx;
+select * from np_cl;
+drop table np_cl;
+drop function np_fn(int);
