@@ -936,7 +936,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo
 - deps: —
 - owns: crates/query (plan: joins, cost, analyzejoins; explain estimator)
-- do: from P1-159: innerrel_is_unique / rel_is_distinct_for for DISTINCT/GROUP BY subqueries (hash join costs 3-6 high), mergejoinscansel (needs histograms, P2-9b), unused subquery output columns kept (as NULL) in widths/costs like stock, rescan cost of a subquery whose plan ends in Sort (stock charges full cost), CTE scan width without projection, GROUP BY/Agg using a sorted subquery's order, CTE pathkeys carried to merge joins.
+- do: from P1-159 (GROUP BY over a sorted subquery done in P1-158): innerrel_is_unique / rel_is_distinct_for for DISTINCT/GROUP BY subqueries (hash join costs 3-6 high), mergejoinscansel (needs histograms, P2-9b), unused subquery output columns kept (as NULL) in widths/costs like stock, rescan cost of a subquery whose plan ends in Sort (stock charges full cost), CTE scan width without projection, GROUP BY/Agg using a sorted subquery's order, CTE pathkeys carried to merge joins.
 - done when: matching hunks gone in join, subselect, with, union (run individually); stock test 0 diffs; regress count not lower.
 
 ### P1-168 polymorphic range/multirange resolution and unknown literals
@@ -1003,7 +1003,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: without_overlaps hunks for those gone (run individually); stock test 0 diffs; regress count not lower.
 
 ### P1-158 GROUP BY key reordering and presorted grouping input
-- status: doing (agent, branch p1-158; also P1-169 item "GROUP BY over a sorted subquery")
+- status: done (aggregates/select_distinct hunks not re-checked by the lead yet: verify at the next regress run)
 - deps: —
 - owns: crates/query (plan: grouping paths, pathkeys)
 - do: upstream get_useful_group_keys_orderings (pathkeys.c) + planner.c add_paths_to_grouping_rel using presorted/incremental-sorted input instead of a full Sort on top; also DISTINCT over a single table picking the index ordering (select_distinct `DISTINCT hundred, two FROM tenk1`).
@@ -1490,6 +1490,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-158: grouping and DISTINCT over presorted index/subquery/merge-join input, GROUP BY keys reordered to the input order, EC-redundant GROUP BY keys dropped, EXPLAIN Presorted Key without direction. Stock test group_presorted.
 - P1-170: ANALYZE builds pg_statistic_ext_data (extstats_build.rs: ndistinct, functional dependencies, MCV lists, expression stats, stattarget, warnings with schema/table). Stock test ext_stats_build.
 - P1-168: polymorphism — anycompatiblerange/multirange in check/enforce_generic_type_consistency, polymorphic args rechecked after defaults (recheck_cast_function_args), SQL inlining rejects pseudo-type results and reports internal position/QUERY, cstring datums (textin/array_in), array_larger/smaller over rows. polymorphism 749→0, multirangetypes 43→13, rangefuncs 227→197, rangetypes 133→113 (individual runs). Stock test poly_ranges.
 - P1-159: column stats through subquery/CTE scans (examine_simple_variable RTE_SUBQUERY/RTE_CTE; DISTINCT/GROUP BY → unique, set ops/grouping sets punt), one stats lookup shared by selectivity/join/group/hash-bucket estimation in explain/mod.rs, subquery column widths, set-op inputs' group estimates. incremental_sort merge-join estimate 7→4274 rows (= stock); subselect 1423→1365, join 4961→4928. Stock test subquery_stats; incremental_sort enable_incremental_sort=off case back.
