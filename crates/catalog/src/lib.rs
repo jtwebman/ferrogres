@@ -609,7 +609,7 @@ impl CatalogSnapshot {
             aggregate,
             operator,
             cast,
-        transform,
+            transform,
             attrdef,
             constraint,
             collation,

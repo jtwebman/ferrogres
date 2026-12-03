@@ -493,7 +493,8 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
                 .ok_or_else(|| {
                     error!(
                         sqlstate::UNDEFINED_OBJECT,
-                        "language \"%s\" does not exist", lang.as_str()
+                        "language \"%s\" does not exist",
+                        lang.as_str()
                     )
                 })?
                 .oid;

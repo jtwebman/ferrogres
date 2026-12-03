@@ -163,7 +163,10 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
         PG_TRANSFORM => {
             let t = cat.transform(obj)?;
             id.type_desc = "transform".into();
-            let (ty, lang) = (type_q(cat, t.trftype), cat.language(t.trflang)?.lanname.clone());
+            let (ty, lang) = (
+                type_q(cat, t.trftype),
+                cat.language(t.trflang)?.lanname.clone(),
+            );
             id.identity = format!("for {ty} language {lang}");
             id.names = vec![ty];
             id.args = vec![lang];

@@ -433,7 +433,8 @@ fn create_transform(
     let lang = cat.language_by_name(&s.lang).ok_or_else(|| {
         error!(
             sqlstate::UNDEFINED_OBJECT,
-            "language \"%s\" does not exist", s.lang.as_str()
+            "language \"%s\" does not exist",
+            s.lang.as_str()
         )
     })?;
     let langid = lang.oid;
@@ -514,7 +515,8 @@ fn drop_transforms(
             None => {
                 return Err(error!(
                     sqlstate::UNDEFINED_OBJECT,
-                    "language \"%s\" does not exist", lang.as_str()
+                    "language \"%s\" does not exist",
+                    lang.as_str()
                 ));
             }
         };

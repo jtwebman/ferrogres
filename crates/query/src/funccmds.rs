@@ -1111,14 +1111,16 @@ fn create_function(
             let elt = cat.element_type(cat.base_type(typeid));
             let typeid = if elt != 0 { elt } else { typeid };
             // get_transform_oid
-            let trf = cat.transform_by_type_lang(typeid, lang_oid).ok_or_else(|| {
-                error!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "transform for type %s language \"%s\" does not exist",
-                    crate::analyze::format_type_be(cat, cx.sp, typeid),
-                    &lang_name
-                )
-            })?;
+            let trf = cat
+                .transform_by_type_lang(typeid, lang_oid)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "transform for type %s language \"%s\" does not exist",
+                        crate::analyze::format_type_be(cat, cx.sp, typeid),
+                        &lang_name
+                    )
+                })?;
             types.push(typeid);
             trfoids.push(trf.oid);
         }
