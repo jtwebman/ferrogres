@@ -1731,6 +1731,11 @@ fn exec_cmd<'a>(
                     tab.rewrite_reason |= 2;
                     tab.gen_attnums.push(attnum);
                     tab.newvals.push((attnum, c.expr));
+                } else if col.generated == b'v' {
+                    // stock queues a new value for it too (but never rewrites)
+                    let reltype = tab.cur.rel(relid).map_or(0, |r| r.reltype);
+                    let ccx = cx.with_cat(&tab.cur);
+                    crate::typealter::find_composite_type_dependencies(&ccx, ctx, reltype, relid)?;
                 }
             }
             for child in children {
@@ -2712,7 +2717,7 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
     if !tab.newvals.is_empty() || tab.rewrite_reason & (2 | 4) != 0 {
         let reltype = tab.old.rel(relid).map_or(0, |r| r.reltype);
         if reltype != 0 {
-            let cx = cx.with_cat(tab.old);
+            let cx = cx.with_cat(&tab.cur);
             crate::typealter::find_composite_type_dependencies(&cx, ctx, reltype, relid)?;
         }
     }

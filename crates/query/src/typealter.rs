@@ -233,11 +233,34 @@ fn recurse(
             continue;
         }
         match dep.0 {
-            // operators, casts and functions using the type are fine
-            // ponytail: DEFAULT expressions and SQL-function bodies using
-            // the type should be rejected too
-            PG_OPERATOR | PG_CAST | PG_PROC => {}
-            PG_TYPE => recurse(cx, deps, dep.1, orig, visited)?,
+            // operators and casts using the type are fine
+            PG_OPERATOR | PG_CAST => {}
+            // so are functions, unless argument defaults or a SQL body (stored
+            // parse-analyzed) mention it
+            PG_PROC => {
+                let Some(p) = cat.proc(dep.1) else { continue };
+                let mut uses = match &p.proargdefaults {
+                    Some(s) => (crate::nodes::read::string_to_list(s)?.iter())
+                        .any(|e| expr_uses_type(e, typ)),
+                    None => false,
+                };
+                if let Some(Some(b)) = cat.rows.sqlbody.get(&dep.1) {
+                    uses |= (crate::nodes::read::string_to_body(b)?.iter())
+                        .any(|q| q.exprs().into_iter().any(|e| expr_uses_type(e, typ)));
+                }
+                if uses {
+                    return Err(report_expr(cx, dep, orig_rel));
+                }
+            }
+            PG_TYPE => {
+                recurse(cx, deps, dep.1, orig, visited)?;
+                // a domain's default expression
+                if let Some(s) = cat.typ(dep.1).and_then(|t| t.typdefaultbin.as_ref())
+                    && expr_uses_type(&crate::nodes::read::string_to_node(s)?, typ)
+                {
+                    return Err(report_expr(cx, dep, orig_rel));
+                }
+            }
             PG_CLASS => {
                 let Some(rel) = cat.rel(dep.1) else { continue };
                 let att = if dep.2 > 0 {
@@ -261,7 +284,7 @@ fn recurse(
                             Err(_) => vec![crate::nodes::read::string_to_node(s)?],
                         };
                         if l.iter().any(|e| expr_uses_type(e, typ)) {
-                            return Err(report_expr(cx, dep, &orig_rel));
+                            return Err(report_expr(cx, dep, orig_rel));
                         }
                     }
                 }
@@ -288,7 +311,7 @@ fn recurse(
                     recurse(cx, deps, rel.reltype, orig, visited)?;
                 }
             }
-            _ => return Err(report_expr(cx, dep, &orig_rel)),
+            _ => return Err(report_expr(cx, dep, orig_rel)),
         }
     }
     Ok(())

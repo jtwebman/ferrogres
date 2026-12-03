@@ -37,6 +37,8 @@ pub(super) struct OldIndex {
 /// replica identity / CLUSTER ON markings).
 pub(super) enum ReAdd {
     Index {
+        /// The indexed table.
+        relid: Oid,
         stmt: ast::IndexStmt,
         old: Option<OldIndex>,
         comment: Option<String>,
@@ -75,6 +77,25 @@ pub(super) fn remember(
     let cx = cx.with_cat(&cur);
     let io = ddl_io(&cur, ctx);
     for (class, objid, _) in cur.column_dependents(ctx.xact, tab.relid, attnum)? {
+        // A CHECK of another table using this table's column (through
+        // `(col).field` on a stored row type): stock re-adds it in that
+        // table's own queue entry; we only get as far as refusing when the
+        // row type is stored somewhere.
+        // ponytail: rebuilding other tables' CHECKs isn't done (indexes are).
+        let owner = match class {
+            PG_CONSTRAINT => cur
+                .constraint(objid)
+                .filter(|c| c.contype != b'f')
+                .map(|c| c.conrelid),
+            _ => None,
+        };
+        if owner.is_some_and(|o| o != tab.relid) {
+            let reltype = cur.rel(tab.relid).map_or(0, |r| r.reltype);
+            crate::typealter::find_composite_type_dependencies(&cx, ctx, reltype, tab.relid)?;
+            return Err(crate::analyze::not_supported(
+                "ALTER COLUMN TYPE under a CHECK constraint of another table",
+            ));
+        }
         let depends = || {
             vec![
                 Arg::Msg(crate::typecmds::describe(&cx, (class, objid, 0))),
@@ -263,6 +284,7 @@ pub(super) fn cleanup(
                 stmt.reset_default_tblspc = true;
                 stmt.table_space = index_tablespace(&cat, ctx, con.conindid)?;
                 old_index_pass.push(ReAdd::Index {
+                    relid: con.conrelid,
                     stmt,
                     old: if tab.rewrite {
                         None
@@ -295,9 +317,11 @@ pub(super) fn cleanup(
         };
         stmt.reset_default_tblspc = true;
         stmt.table_space = index_tablespace(&cat, ctx, *oid)?;
+        let irel = cat.index(*oid).map_or(tab.relid, |i| i.indrelid);
         old_index_pass.push(ReAdd::Index {
+            relid: irel,
             stmt: *stmt,
-            old: if tab.rewrite {
+            old: if tab.rewrite || irel != tab.relid {
                 None
             } else {
                 old_index(&cat, ctx, *oid)?
@@ -388,6 +412,7 @@ pub(super) fn exec(
     let relid = tab.relid;
     match r {
         ReAdd::Index {
+            relid: irel,
             stmt,
             old,
             comment,
@@ -403,12 +428,12 @@ pub(super) fn exec(
                 return Ok(());
             };
             x.command_counter_increment()?;
-            let heap = next.rel(relid).unwrap().clone();
+            let heap = next.rel(irel).unwrap().clone();
             let name = stmt.idxname.as_deref().unwrap_or_default();
             let ix = next
                 .rel_by_name(name, heap.relnamespace)
                 .map_or(0, |r| r.oid);
-            if heap.relkind != b'p' && !tab.rewrite {
+            if heap.relkind != b'p' && (!tab.rewrite || irel != relid) {
                 next = match &old {
                     Some(o) if compatible(&next, ix, o) => {
                         next.adopt_index_file(x, ix, o.locator)?
