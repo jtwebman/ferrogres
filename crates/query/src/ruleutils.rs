@@ -992,6 +992,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                     let _ = write!(self.buf, "::{}", self.type_name(a.array_typeid, -1));
                 }
             }
+            Expr::Coalesce(c) if c.syn.0 > 0 && self.join_column(c.syn) => {}
             Expr::Coalesce(c) => {
                 self.buf.push_str("COALESCE(");
                 self.list(&c.args);

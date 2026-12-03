@@ -407,12 +407,15 @@ impl ParseState<'_> {
                 *c = n.clone();
             }
         }
-        // The columns of an aliased join read as `alias.col` when printed.
-        if j.alias.is_some() {
-            for (i, c) in res_columns.iter_mut().enumerate() {
-                if let Some(Expr::Var(v)) = c {
-                    v.varsyn = Syn(rtindex, i as i16 + 1);
+        // The columns of an aliased join read as `alias.col` when printed;
+        // merged FULL JOIN columns as the join's name for them.
+        for (i, c) in res_columns.iter_mut().enumerate() {
+            match c {
+                Some(Expr::Var(v)) if j.alias.is_some() => {
+                    v.varsyn = Syn(rtindex, i as i16 + 1, 0);
                 }
+                Some(Expr::Coalesce(c)) => c.syn = Syn(rtindex, i as i16 + 1, 0),
+                _ => {}
             }
         }
         let ns = NsItem {
@@ -498,6 +501,7 @@ impl ParseState<'_> {
                     coalescecollid: 0,
                     args: vec![l, r],
                     location: Loc(-1),
+                    syn: Default::default(),
                 });
                 super::collate::assign_expr_collations(self.cx.cat, &mut e);
                 e

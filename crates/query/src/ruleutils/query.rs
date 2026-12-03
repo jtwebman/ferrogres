@@ -98,6 +98,31 @@ impl<'a, 'b> Dp<'a, 'b> {
         }
     }
 
+    /// A merged FULL JOIN USING column (a COALESCE flattened from the join's
+    /// alias var): the join's name for it. `false`: not resolvable here.
+    pub(super) fn join_column(&mut self, syn: Syn) -> bool {
+        let n = self.ns.len();
+        let Some(lev) = n.checked_sub(1 + syn.2 as usize) else {
+            return false;
+        };
+        let ns = &self.ns[lev];
+        let (j, a) = (syn.0, syn.1 as usize);
+        if j == 0 || j > ns.names.len() || !ns.cols[j - 1].is_join || a == 0 {
+            return false;
+        }
+        let Some(Some(col)) = ns.cols[j - 1].colnames.get(a - 1).cloned() else {
+            return false;
+        };
+        if let Some(r) = &ns.names[j - 1]
+            && self.varprefix
+        {
+            self.buf.push_str(&quote(r));
+            self.buf.push('.');
+        }
+        self.buf.push_str(&quote(&col));
+        true
+    }
+
     /// `get_variable`; returns the column name (`None`: whole-row).
     pub(super) fn variable(&mut self, v: &Var, istoplevel: bool) -> Option<String> {
         let n = self.ns.len();
@@ -109,7 +134,7 @@ impl<'a, 'b> Dp<'a, 'b> {
         let ns = &self.ns[n - 1 - lev];
         // a column of an aliased join is printed as the join's
         let (varno, varattno) = match v.varsyn {
-            Syn(j, a) if j > 0 && j <= ns.names.len() && ns.cols[j - 1].is_join => (j, a),
+            Syn(j, a, _) if j > 0 && j <= ns.names.len() && ns.cols[j - 1].is_join => (j, a),
             _ => (v.varno, v.varattno),
         };
         // might be returning old/new column value

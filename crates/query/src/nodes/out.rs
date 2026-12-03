@@ -432,7 +432,11 @@ fn node(s: &mut Out, e: &Expr) {
                 c.coalescecollid
             );
             list(s, &c.args, node);
-            s.push_str(" :location -1}");
+            s.push_str(" :location -1");
+            if c.syn.0 > 0 {
+                let _ = write!(s, " :joinsyn {} {} {}", c.syn.0, c.syn.1, c.syn.2);
+            }
+            s.push('}');
         }
         Expr::MinMax(m) => {
             w!(

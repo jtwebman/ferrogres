@@ -379,7 +379,7 @@ impl<'a> Reader<'a> {
                 // Only a referent other than the Var itself is kept (what
                 // `out.rs` writes for a flattened join column).
                 let varsyn = if synno > 0 && (synno as usize, synatt) != (varno, varattno as i32) {
-                    Syn(synno as usize, synatt as i16)
+                    Syn(synno as usize, synatt as i16, 0)
                 } else {
                     Syn::default()
                 };
@@ -691,6 +691,7 @@ impl<'a> Reader<'a> {
                 coalescecollid: self.oid("coalescecollid")?,
                 args: self.list_field("args", Reader::expr)?,
                 location: self.location()?,
+                syn: self.coalesce_syn()?,
             }),
             "XMLEXPR" => {
                 if self.int("op")? != 7 {
@@ -1111,6 +1112,20 @@ impl Reader<'_> {
             if depth <= 0 {
                 return Ok(());
             }
+        }
+    }
+
+    /// The optional `:joinsyn rti attno levelsup` after a COALESCE's location.
+    fn coalesce_syn(&mut self) -> Result<Syn> {
+        if self.peek() != Some(":joinsyn") {
+            return Ok(Syn::default());
+        }
+        self.token();
+        let (a, b, c) = (self.token(), self.token(), self.token());
+        let p = |t: Option<&str>| t.and_then(|t| t.parse::<i64>().ok());
+        match (p(a), p(b), p(c)) {
+            (Some(a), Some(b), Some(c)) => Ok(Syn(a as usize, b as i16, c as u32)),
+            _ => Err(self.bad()),
         }
     }
 
@@ -1848,11 +1863,12 @@ fn flatten_join_vars(q: &mut Query) {
         }
         let j = joins.get(v.varno)?.as_ref()?;
         let mut e = level_copy(j.get(v.varattno as usize - 1)?, d);
-        // A column of an aliased join prints as `alias.col`.
-        if aliased[v.varno]
-            && let Expr::Var(x) = &mut e
-        {
-            x.varsyn = Syn(v.varno, v.varattno);
+        // A column of an aliased join prints as `alias.col`; a merged
+        // FULL JOIN column as the join's column name.
+        match &mut e {
+            Expr::Var(x) if aliased[v.varno] => x.varsyn = Syn(v.varno, v.varattno, 0),
+            Expr::Coalesce(c) => c.syn = Syn(v.varno, v.varattno, d),
+            _ => {}
         }
         Some(e)
     };

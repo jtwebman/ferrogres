@@ -249,9 +249,11 @@ pub enum ReturningType {
 
 /// The syntactic referent of a [`Var`] (`varnosyn`/`varattnosyn`): a column
 /// of an aliased JOIN that the analyzer replaced by what it stands for, kept
-/// so ruleutils can print `alias.col`. `(0, 0)` is none. Never compared.
+/// so ruleutils can print `alias.col`. `(0, 0, 0)` is none. Never compared.
+/// The third field is the query level, for a [`CoalesceExpr`] (a Var has
+/// its own).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Syn(pub usize, pub i16);
+pub struct Syn(pub usize, pub i16, pub u32);
 
 impl PartialEq for Syn {
     fn eq(&self, _: &Syn) -> bool {
@@ -424,6 +426,8 @@ pub struct CoalesceExpr {
     pub coalescecollid: Oid,
     pub args: Vec<Expr>,
     pub location: Loc,
+    /// The merged FULL JOIN USING column this stands for.
+    pub syn: Syn,
 }
 
 /// `GREATEST(...)` / `LEAST(...)`: NULLs are ignored.
@@ -1923,6 +1927,7 @@ pub fn adjust_levels(e: &mut Expr, delta: i32, min: u32) {
     };
     match e {
         Expr::Var(v) => bump(&mut v.varlevelsup),
+        Expr::Coalesce(c) if c.syn.0 > 0 => bump(&mut c.syn.2),
         Expr::Aggref(a) => bump(&mut a.agglevelsup),
         Expr::GroupingFunc(g) => bump(&mut g.agglevelsup),
         Expr::Returning(r) => bump(&mut r.retlevelsup),
