@@ -234,7 +234,10 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             if role != p.proowner && !ctx.superuser {
                 check_owner_generic(ctx, p)?;
                 if !cx.cat.member_can_set_role(ctx.role, role) {
-                    let n = cx.cat.authid(role).map_or(String::new(), |r| r.rolname.clone());
+                    let n = cx
+                        .cat
+                        .authid(role)
+                        .map_or(String::new(), |r| r.rolname.clone());
                     return Err(error!(
                         sqlstate::INSUFFICIENT_PRIVILEGE,
                         "must be able to SET ROLE \"%s\"", n
@@ -246,7 +249,10 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                     role,
                     catalog::ACL_CREATE,
                 ) {
-                    let nsp = cx.cat.namespace(p.pronamespace).map_or("", |n| n.nspname.as_str());
+                    let nsp = cx
+                        .cat
+                        .namespace(p.pronamespace)
+                        .map_or("", |n| n.nspname.as_str());
                     return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, nsp));
                 }
             }
@@ -373,7 +379,10 @@ fn check_owner_generic(ctx: &QueryCtx, p: &PgProc) -> Result<()> {
     if crate::aclchk::owns(ctx, p.proowner) {
         return Ok(());
     }
-    Err(crate::aclchk::not_owner_error(ObjectType::Function, &p.proname))
+    Err(crate::aclchk::not_owner_error(
+        ObjectType::Function,
+        &p.proname,
+    ))
 }
 
 /// `IsThereFunctionInNamespace`.

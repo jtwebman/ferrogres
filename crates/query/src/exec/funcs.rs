@@ -1251,7 +1251,10 @@ fn input_soft(io: &typeio::IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Resul
     match super::expr::domain_check(io, typ, Some(d.clone())) {
         Err(e)
             if !(e.datatype.is_some()
-                && matches!(e.code, sqlstate::CHECK_VIOLATION | sqlstate::NOT_NULL_VIOLATION)) =>
+                && matches!(
+                    e.code,
+                    sqlstate::CHECK_VIOLATION | sqlstate::NOT_NULL_VIOLATION
+                )) =>
         {
             Err(e)
         }

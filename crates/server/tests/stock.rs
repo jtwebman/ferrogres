@@ -7476,6 +7476,15 @@ fn near_pass_138() {
     );
 }
 
+/// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,
+/// COPY FREEZE after a subtransaction TRUNCATE, whole-row CHECK names,
+/// composite domains in SQL functions, hard CHECK errors in
+/// pg_input_error_info); both protocols.
+#[test]
+fn sweep_145() {
+    difftest_file("sweep_145.sql", include_str!("sql/sweep_145.sql"), 15);
+}
+
 /// P1-165: ALTER COLUMN TYPE under a view over a composite-returning
 /// function (wrong type / dropped column errors) and under statistics.
 #[test]
