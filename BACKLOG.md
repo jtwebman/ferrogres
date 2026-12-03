@@ -1004,7 +1004,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P1-123 planner — equivalence classes, outer-join reduction, parameterized index scans
-- status: todo (EC, reduce_outer_joins, Material over SubPlans done; left: parameterized inner index scans on nested loops, planner row estimates kept for EXPLAIN (join rows from the first-built pair), join widths from `build_joinrel_tlist`, `reconsider_outer_join_clauses`, RIGHT→LEFT swap before anti-join reduction, ECs merged with ORDER BY pathkeys, single-rel EC step for tables with security quals)
+- status: doing (agent p1-123s2: parameterized inner index scans + Memoize; statement timeouts in join, memoize, subselect, groupingsets, vacuum) (EC, reduce_outer_joins, Material over SubPlans done; left: parameterized inner index scans on nested loops, planner row estimates kept for EXPLAIN (join rows from the first-built pair), join widths from `build_joinrel_tlist`, `reconsider_outer_join_clauses`, RIGHT→LEFT swap before anti-join reduction, ECs merged with ORDER BY pathkeys, single-rel EC step for tables with security quals)
 - deps: P1-120
 - owns: crates/query (plan)
 - do: real EquivalenceClass generation (equivclass.c: derived join clauses like `sj1.a = sj2.a` from `a = b AND b = c`, `generate_base_implied_equalities` filters such as `Filter: (c = a)`), LEFT JOIN → inner reduction when a WHERE qual is strict on the nullable side (prepjointree.c `reduce_outer_joins`), parameterized inner index scans on nested loops, Material over unhashed uncorrelated SubPlans.
