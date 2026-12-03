@@ -11,7 +11,7 @@ use crate::ddl::*;
 use crate::index::sort_deps;
 use crate::rows::make_array;
 use crate::tablecmds::swap_in;
-use crate::{CatalogSnapshot, PgConstraint};
+use crate::{CatalogSnapshot, PG_TRIGGER, PgConstraint};
 use errors::Result;
 use storage::{Oid, Transaction};
 use types::Datum;
@@ -73,6 +73,47 @@ pub struct NewForeignKey {
     pub initdeferred: bool,
     pub enforced: bool,
     pub validated: bool,
+    /// `conparentid`: a partition's (or referenced partition's) copy of
+    /// this constraint.
+    pub parent: Oid,
+    /// Which side a copy is for (tablecmds.c `addFkConstraintSides`).
+    pub side: FkSide,
+}
+
+/// tablecmds.c `addFkConstraintSides`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FkSide {
+    #[default]
+    Both,
+    Referenced,
+    Referencing,
+}
+
+impl NewForeignKey {
+    /// The definition stored in foreign key row `c` (`DeconstructFkConstraintRow`).
+    pub fn from_row(c: &PgConstraint) -> NewForeignKey {
+        NewForeignKey {
+            name: c.conname.clone(),
+            relid: c.conrelid,
+            fkattnum: c.conkey.clone().unwrap_or_default(),
+            pkrel: c.confrelid,
+            index: c.conindid,
+            pkattnum: c.confkey.clone().unwrap_or_default(),
+            pfeqop: c.conpfeqop.clone().unwrap_or_default(),
+            ppeqop: c.conppeqop.clone().unwrap_or_default(),
+            ffeqop: c.conffeqop.clone().unwrap_or_default(),
+            upd_action: c.confupdtype,
+            del_action: c.confdeltype,
+            match_type: c.confmatchtype,
+            del_set_cols: c.confdelsetcols.clone().unwrap_or_default(),
+            deferrable: c.condeferrable,
+            initdeferred: c.condeferred,
+            enforced: c.conenforced,
+            validated: c.convalidated,
+            parent: c.conparentid,
+            side: FkSide::Both,
+        }
+    }
 }
 
 /// The pg_constraint row of a CHECK, PRIMARY KEY or UNIQUE constraint.
@@ -167,12 +208,8 @@ impl CatalogSnapshot {
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
-    /// `addFkConstraint` + `createForeignKeyActionTriggers` +
-    /// `createForeignKeyCheckTriggers` for a plain (unpartitioned) pair of
-    /// tables: the pg_constraint row and its dependencies, then (if
-    /// enforced) the ON DELETE and ON UPDATE action triggers on the
-    /// referenced table and the INSERT and UPDATE check triggers on the
-    /// referencing one.
+    /// `addFkConstraint`: the pg_constraint row and its dependencies (a
+    /// copy's on its parent too). The triggers are the caller's.
     pub fn add_foreign_key(
         &self,
         x: &Transaction,
@@ -199,13 +236,17 @@ impl CatalogSnapshot {
             (fk.enforced, fk.validated),
             fk.relid,
             fk.index,
-            (true, 0, rel.relkind != b'p'),
+            match fk.parent {
+                0 => (true, 0, rel.relkind != b'p'),
+                _ => (false, 1, false),
+            },
             &fk.fkattnum,
             None,
         );
         for (k, v) in vals.iter_mut() {
             *v = match *k {
                 "confrelid" => oid(fk.pkrel),
+                "conparentid" => oid(fk.parent),
                 "confupdtype" => ch(fk.upd_action),
                 "confdeltype" => ch(fk.del_action),
                 "confmatchtype" => ch(fk.match_type),
@@ -243,21 +284,64 @@ impl CatalogSnapshot {
         for d in normal {
             w.depend(me, d, b'n')?;
         }
-        let snap = CatalogSnapshot::new(self.db, rows);
-        if !fk.enforced {
-            return Ok((con, snap));
+        if fk.parent != 0 {
+            let p = (PG_CONSTRAINT, fk.parent, 0);
+            match fk.side {
+                FkSide::Referenced => w.depend(me, p, b'i')?,
+                _ => {
+                    w.depend(me, p, b'P')?;
+                    w.depend(me, (PG_CLASS, fk.relid, 0), b'S')?;
+                }
+            }
         }
-        Ok((con, snap.create_fk_triggers(x, fk, con)?))
+        Ok((con, CatalogSnapshot::new(self.db, rows)))
     }
 
     /// `createForeignKeyActionTriggers` + `createForeignKeyCheckTriggers`
-    /// for constraint `con` (also ALTER CONSTRAINT ... ENFORCED).
+    /// for constraint `con` of a plain pair of tables (ALTER CONSTRAINT
+    /// ... ENFORCED).
     pub fn create_fk_triggers(
         &self,
         x: &Transaction,
         fk: &NewForeignKey,
         con: Oid,
     ) -> Result<CatalogSnapshot> {
+        let (_, snap) = self.create_fk_action_triggers(x, fk, con, (0, 0))?;
+        Ok(snap.create_fk_check_triggers(x, fk, con, (0, 0))?.1)
+    }
+
+    /// `createForeignKeyActionTriggers`: the ON DELETE and ON UPDATE
+    /// triggers on `fk.pkrel` (copies of `parents`' if set); their OIDs.
+    pub fn create_fk_action_triggers(
+        &self,
+        x: &Transaction,
+        fk: &NewForeignKey,
+        con: Oid,
+        parents: (Oid, Oid),
+    ) -> Result<((Oid, Oid), CatalogSnapshot)> {
+        self.fk_triggers(x, fk, con, true, parents)
+    }
+
+    /// `createForeignKeyCheckTriggers`: the INSERT and UPDATE triggers on
+    /// `fk.relid`; their OIDs.
+    pub fn create_fk_check_triggers(
+        &self,
+        x: &Transaction,
+        fk: &NewForeignKey,
+        con: Oid,
+        parents: (Oid, Oid),
+    ) -> Result<((Oid, Oid), CatalogSnapshot)> {
+        self.fk_triggers(x, fk, con, false, parents)
+    }
+
+    fn fk_triggers(
+        &self,
+        x: &Transaction,
+        fk: &NewForeignKey,
+        con: Oid,
+        action_side: bool,
+        parents: (Oid, Oid),
+    ) -> Result<((Oid, Oid), CatalogSnapshot)> {
         let mut snap = CatalogSnapshot::new(self.db, self.rows.clone());
         // trigger.h TRIGGER_TYPE_ROW, _INSERT, _DELETE, _UPDATE (AFTER = 0)
         const ROW: i16 = 1;
@@ -308,7 +392,7 @@ impl CatalogSnapshot {
         };
         let (del_fn, del_defer) = action(fk.del_action, true);
         let (upd_fn, upd_defer) = action(fk.upd_action, false);
-        let trigs = [
+        let all = [
             (
                 fk.pkrel,
                 fk.relid,
@@ -342,7 +426,9 @@ impl CatalogSnapshot {
                 true,
             ),
         ];
-        for (on, other, tname, func, event, defer) in trigs {
+        let trigs = if action_side { &all[..2] } else { &all[2..] };
+        let mut made = [0; 2];
+        for (k, &(on, other, tname, func, event, defer)) in trigs.iter().enumerate() {
             let t = crate::NewTrigger {
                 relid: on,
                 name: tname.into(),
@@ -353,12 +439,89 @@ impl CatalogSnapshot {
                 initdeferred: defer && fk.initdeferred,
                 internal_for: con,
                 constrindid: fk.index,
+                parent: if k == 0 { parents.0 } else { parents.1 },
                 ..Default::default()
             };
-            snap = snap.create_trigger(x, &t)?.1;
+            let (o, next) = snap.create_trigger(x, &t)?;
+            made[k] = o;
+            snap = next;
             x.command_counter_increment()?;
         }
-        Ok(snap)
+        Ok(((made[0], made[1]), snap))
+    }
+
+    /// `ConstraintSetParentConstraint`: foreign key `con` becomes a copy
+    /// of `parent` on partition `table`, or (`parent` 0) its table's own.
+    pub fn set_fk_parent(
+        &self,
+        x: &Transaction,
+        con: Oid,
+        parent: Oid,
+        table: Oid,
+    ) -> Result<CatalogSnapshot> {
+        let c = self
+            .constraint(con)
+            .ok_or_else(|| crate::lookup_failed(con))?;
+        let inh = c.coninhcount + if parent != 0 { 1 } else { -1 };
+        let new = self.update::<PgConstraint>(
+            x,
+            |c| c.oid == con,
+            |_, e| {
+                e.set("conislocal", boolean(parent == 0));
+                e.set("coninhcount", int2(inh));
+                e.set("conparentid", oid(parent));
+            },
+        )?;
+        let mut rows = self.rows.clone();
+        swap_in(&mut rows.constraint, new, |r| r.oid);
+        let w = Writer { snap: self, x };
+        let me = (PG_CONSTRAINT, con, 0);
+        if parent != 0 {
+            w.depend(me, (PG_CONSTRAINT, parent, 0), b'P')?;
+            w.depend(me, (PG_CLASS, table, 0), b'S')?;
+        } else {
+            let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+            self.delete_where(x, PG_DEPEND, 7, |v| {
+                o(v, 0) == PG_CONSTRAINT
+                    && o(v, 1) == con
+                    && v[6]
+                        .as_ref()
+                        .is_some_and(|d| matches!(d.as_char(), b'P' | b'S'))
+            })?;
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `TriggerSetParentTrigger(.., parent, table)` (attaching a partition's
+    /// foreign key to its parent's).
+    pub fn set_trigger_parent(
+        &self,
+        x: &Transaction,
+        trig: Oid,
+        parent: Oid,
+        table: Oid,
+    ) -> Result<CatalogSnapshot> {
+        if parent == 0 {
+            return self.detach_triggers(x, &[trig]);
+        }
+        let new = self.update::<crate::PgTrigger>(
+            x,
+            |t| t.oid == trig,
+            |_, e| e.set("tgparentid", oid(parent)),
+        )?;
+        let mut rows = self.rows.clone();
+        swap_in(&mut rows.trigger, new, |r| r.oid);
+        let w = Writer { snap: self, x };
+        w.depend((PG_TRIGGER, trig, 0), (PG_TRIGGER, parent, 0), b'P')?;
+        w.depend((PG_TRIGGER, trig, 0), (PG_CLASS, table, 0), b'S')?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// Delete triggers `trigs` (`DropForeignKeyConstraintTriggers`).
+    pub fn drop_triggers(&self, x: &Transaction, trigs: &[Oid]) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.delete_triggers(x, &mut rows, trigs, &[])?;
+        Ok(CatalogSnapshot::new(self.db, rows))
     }
 
     /// Change a constraint's inheritance state and flags (what merging a
@@ -403,20 +566,26 @@ impl CatalogSnapshot {
     /// UNIQUE constraint: the row, its dependencies and comments, the
     /// index it owns, `relchecks`.
     pub fn drop_constraint(&self, x: &Transaction, con: Oid) -> Result<CatalogSnapshot> {
-        let c = self
-            .constraint(con)
-            .ok_or_else(|| crate::lookup_failed(con))?
-            .clone();
+        // a partition's copy of a foreign key dropped already
+        let Some(c) = self.constraint(con).cloned() else {
+            return Ok(CatalogSnapshot::new(self.db, self.rows.clone()));
+        };
         let mut rows = self.rows.clone();
         if c.contype == b'f' {
-            // the RI triggers on both tables (internal to the constraint)
+            // its partitions' copies (PARTITION and INTERNAL dependencies)
+            let all = self.fk_and_copies(con);
+            // the RI triggers on both tables (internal to the constraints)
             let trigs: Vec<Oid> = (self.rows.trigger.iter())
-                .filter(|t| t.tgconstraint == con)
+                .filter(|t| all.contains(&t.tgconstraint))
                 .map(|t| t.oid)
                 .collect();
             self.delete_triggers(x, &mut rows, &trigs, &[])?;
+            for &k in all.iter().rev() {
+                self.remove_constraint(x, &mut rows, k)?;
+            }
+        } else {
+            self.remove_constraint(x, &mut rows, con)?;
         }
-        self.remove_constraint(x, &mut rows, con)?;
         if c.contype == b'c' && c.contypid == 0 {
             self.update_class(x, &mut rows, c.conrelid, |r, e| {
                 e.set("relchecks", int2(r.relchecks - 1))
@@ -427,6 +596,22 @@ impl CatalogSnapshot {
             return snap.drop_index(x, c.conindid);
         }
         Ok(snap)
+    }
+
+    /// Constraint `con` and the copies made from it, recursively.
+    pub fn fk_and_copies(&self, con: Oid) -> Vec<Oid> {
+        let mut all = vec![con];
+        let mut i = 0;
+        while i < all.len() {
+            let p = all[i];
+            all.extend(
+                (self.rows.constraint.iter())
+                    .filter(|k| k.conparentid == p)
+                    .map(|k| k.oid),
+            );
+            i += 1;
+        }
+        all
     }
 
     /// `index_constraint_create` for an existing unique index (ADD

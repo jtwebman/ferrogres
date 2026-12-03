@@ -1925,15 +1925,15 @@ impl<'c> Mt<'c, '_, '_> {
             }
             self.mine.insert((t.rel.oid, otid));
             if let Some(rt) = trig {
-                self.after.add(
+                self.after.add_crosspart(
                     cx,
                     rt,
                     ROW,
                     DELETE,
-                    old_full.as_ref(),
-                    None,
+                    (old_full.as_ref(), None),
                     None,
                     (Some(otid), None),
+                    Some(false),
                 )?;
             }
             if self.router.is_none() {
@@ -1971,6 +1971,38 @@ impl<'c> Mt<'c, '_, '_> {
                     Some(&lrow),
                     None,
                     (None, Some(ntid)),
+                )?;
+            }
+            // ExecCrossPartitionUpdateForeignKey: the root's UPDATE event
+            // for the foreign keys referencing it
+            if let (Some(m), Some(o)) = (&main.trigs, &old_full) {
+                if let Some(a) =
+                    crate::trigger::AfterQueue::referenced_ancestor(cat, t.rel.oid, relid)
+                {
+                    let name =
+                        |r: storage::Oid| cat.rel(r).map_or(String::new(), |r| r.relname.clone());
+                    return Err(errors::error!(
+                        errors::sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key"
+                    )
+                    .detail(
+                        "A foreign key points to ancestor \"%s\" but not the root ancestor \"%s\".",
+                        errors::args![name(a), name(relid)],
+                    )
+                    .hint(
+                        "Consider defining the foreign key on table \"%s\".",
+                        errors::args![name(relid)],
+                    ));
+                }
+                self.after.add_crosspart(
+                    cx,
+                    m,
+                    ROW,
+                    UPDATE,
+                    (Some(&in_main(t, o)), Some(&rr)),
+                    None,
+                    (Some(otid), None),
+                    Some(true),
                 )?;
             }
             let map = dt.map.as_deref().unwrap_or(&[]);

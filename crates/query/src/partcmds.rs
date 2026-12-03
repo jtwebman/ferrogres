@@ -104,6 +104,8 @@ pub(crate) fn define_partitioning(
             snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, relid)?;
         }
         snap = crate::trigger::clone_row_triggers(ctx, snap, parent, relid)?;
+        // empty: nothing to check
+        snap = crate::fkeys::clone_fks(ctx, snap, parent, relid, &mut Vec::new())?;
     }
     Ok(snap)
 }
@@ -716,6 +718,8 @@ pub(crate) fn attach_partition(
         snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, child)?;
     }
     snap = crate::trigger::clone_row_triggers(ctx, snap, parent, child)?;
+    let mut verify_fks = Vec::new();
+    snap = crate::fkeys::clone_fks(ctx, snap, parent, child, &mut verify_fks)?;
     // The new partition's rows must fit (QueuePartitionConstraintValidation),
     // and the default partition's must not now belong here.
     let bound_qual = part::qual_from_bound(&snap, parent, &key, &spec)?;
@@ -740,6 +744,10 @@ pub(crate) fn attach_partition(
                 return Err(violation(&snap, leaf, true));
             }
         }
+    }
+    for con in verify_fks {
+        x.command_counter_increment()?;
+        crate::fkeys::validate(ctx, &snap, con)?;
     }
     Ok(snap)
 }
@@ -796,5 +804,6 @@ pub(crate) fn detach_partition(
         snap = crate::typecmds::perform_deletion(&sub, ctx, &roots, false, &mut Vec::new())?;
         x.command_counter_increment()?;
     }
+    snap = crate::fkeys::detach_fks(ctx, snap, child)?;
     Ok(snap)
 }

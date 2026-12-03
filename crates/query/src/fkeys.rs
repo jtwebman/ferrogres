@@ -7,13 +7,18 @@
 //! (parse_utilcmd.c `transformFKConstraints`). The rows and RI triggers
 //! are written by `catalog`; the triggers run [`crate::ri_triggers`].
 //!
-//! Not here: partitioned tables, PERIOD (temporal) keys, ALTER CONSTRAINT,
-//! keeping a constraint across ALTER COLUMN TYPE (`old_check_ok`).
+//! Partitioned tables on either side get a pg_constraint row and RI
+//! triggers per partition (`addFkRecurseReferenced`,
+//! `addFkRecurseReferencing`, `CloneForeignKeyConstraints`,
+//! `DetachPartitionFinalize`).
+//!
+//! Not here: PERIOD (temporal) keys, keeping a constraint across ALTER
+//! COLUMN TYPE (`old_check_ok`).
 
 use crate::QueryCtx;
 use crate::analyze::{CoercionContext, Cx, format_type_be, not_supported};
 use crate::typecmds::describe;
-use catalog::{CatalogSnapshot, MaskHow, NewForeignKey};
+use catalog::{CatalogSnapshot, FkSide, MaskHow, NewForeignKey, PgConstraint};
 use errors::{Arg, Msg, PgError, Result, error, report, sqlstate};
 use parser::ast;
 use storage::Oid;
@@ -150,16 +155,17 @@ fn opfamily_member(cat: &CatalogSnapshot, fam: Oid, l: Oid, r: Oid, strategy: i1
         .map_or(0, |a| a.amopopr)
 }
 
-/// ALTER TABLE ADD CONSTRAINT ... FOREIGN KEY on `relid` (in `cat`):
-/// the catalogs after it, and the constraint if the existing rows must
-/// be checked (phase 3).
+/// ALTER TABLE [ONLY] ADD CONSTRAINT ... FOREIGN KEY on `relid` (in
+/// `cat`): the catalogs after it, and the constraints whose rows must be
+/// checked (phase 3).
 pub(crate) fn add_foreign_key(
     cx: &Cx,
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     relid: Oid,
     c: &ast::Constraint,
-) -> Result<(CatalogSnapshot, Option<Oid>)> {
+    recurse: bool,
+) -> Result<(CatalogSnapshot, Vec<Oid>)> {
     let rel = cat.rel(relid).unwrap().clone();
     // ATExecAddConstraint: the name.
     let name = match &c.conname {
@@ -209,6 +215,14 @@ pub(crate) fn add_foreign_key(
         )
         .detail(crate::tablecmds::relkind_detail(pk.relkind), vec![]));
     }
+    if !recurse && rel.relkind == b'p' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot use ONLY for foreign key on partitioned table \"%s\" referencing relation \"%s\"",
+            &rel.relname,
+            &pk.relname
+        ));
+    }
     if !matches!(pk.relkind, b'r' | b'p') {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
@@ -220,9 +234,6 @@ pub(crate) fn add_foreign_key(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied: \"%s\" is a system catalog", &pk.relname
         ));
-    }
-    if pk.relkind == b'p' || rel.relkind == b'p' {
-        return Err(not_supported("foreign keys on partitioned tables"));
     }
     let bad = |m: &'static str| {
         PgError::new(
@@ -430,11 +441,447 @@ pub(crate) fn add_foreign_key(
         initdeferred: c.initdeferred,
         enforced: c.is_enforced,
         validated: c.initially_valid,
+        ..Default::default()
     };
-    let (con, snap) = cat.add_foreign_key(ctx.xact, &fk)?;
-    ctx.xact.command_counter_increment()?;
-    let verify = (!c.skip_validation && c.is_enforced).then_some(con);
+    let x = ctx.xact;
+    let (con, snap) = cat.add_foreign_key(x, &fk)?;
+    x.command_counter_increment()?;
+    let snap = recurse_referenced(ctx, snap, &fk, &fk.name, con, (0, 0))?;
+    let mut verify = Vec::new();
+    let check = !c.skip_validation && c.is_enforced;
+    let snap = recurse_referencing(ctx, snap, &fk, &fk.name, con, (0, 0), check, &mut verify)?;
     Ok((snap, verify))
+}
+
+/// A partitioned table's partitions, in bound order (`RelationGetPartitionDesc`).
+fn partitions(cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Oid>> {
+    let key = crate::partition::part_key(cat, relid)?;
+    Ok(crate::partition::part_desc(cat, &key, relid)?.oids)
+}
+
+/// `attnums` of `from` as `to`'s (`build_attrmap_by_name`).
+fn map_attnums(cat: &CatalogSnapshot, from: Oid, to: Oid, attnums: &[i16]) -> Vec<i16> {
+    (attnums.iter())
+        .map(|&a| {
+            cat.attribute(from, a)
+                .and_then(|a| cat.attribute_by_name(to, &a.attname))
+                .map_or(0, |a| a.attnum)
+        })
+        .collect()
+}
+
+/// `addFkConstraint`'s name for a copy on `rel`: the parent's, unless
+/// `rel` has a constraint by that name already.
+fn copy_name(cat: &CatalogSnapshot, rel: Oid, name: &str) -> String {
+    if !cat
+        .constraints_of(rel)
+        .any(|k| k.conname == name && k.contypid == 0)
+    {
+        return name.to_string();
+    }
+    let nsp = cat.rel(rel).map_or(0, |r| r.relnamespace);
+    cat.choose_constraint_name(name, "", "", nsp, &[])
+}
+
+/// The RI triggers `con` has on `on`, by the other table: (INSERT or
+/// DELETE, UPDATE) (`GetForeignKeyCheckTriggers` / `GetForeignKeyActionTriggers`).
+fn fk_triggers_of(cat: &CatalogSnapshot, con: Oid, on: Oid, other: Oid, check: bool) -> (Oid, Oid) {
+    let mut out = (0, 0);
+    for t in cat
+        .rows
+        .trigger
+        .iter()
+        .filter(|t| t.tgconstraint == con && t.tgrelid == on && t.tgconstrrelid == other)
+    {
+        let is_check = matches!(
+            crate::ri_triggers::RiFn::of(cat, t.tgfoid),
+            Some(crate::ri_triggers::RiFn::CheckIns | crate::ri_triggers::RiFn::CheckUpd)
+        );
+        if is_check != check {
+            continue;
+        }
+        // trigger.h TRIGGER_TYPE_UPDATE
+        if t.tgtype & 16 != 0 {
+            out.1 = t.oid;
+        } else {
+            out.0 = t.oid;
+        }
+    }
+    out
+}
+
+/// `addFkRecurseReferenced`: the action triggers on `fk.pkrel`, then a
+/// copy of constraint `con` for each of its partitions (on their unique
+/// index), recursively. `base`: the name the copies' names come from.
+fn recurse_referenced(
+    ctx: &QueryCtx,
+    mut cat: CatalogSnapshot,
+    fk: &NewForeignKey,
+    base: &str,
+    con: Oid,
+    parents: (Oid, Oid),
+) -> Result<CatalogSnapshot> {
+    let x = ctx.xact;
+    let mut trigs = (0, 0);
+    if fk.enforced {
+        (trigs, cat) = cat.create_fk_action_triggers(x, fk, con, parents)?;
+    }
+    if cat.rel(fk.pkrel).is_none_or(|r| r.relkind != b'p') {
+        return Ok(cat);
+    }
+    for part in partitions(&cat, fk.pkrel)? {
+        let index = (cat.indexes_of(part))
+            .find(|i| cat.inheritance_parents(i.indexrelid).first() == Some(&fk.index))
+            .map(|i| i.indexrelid)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "index for %u not found in partition %s",
+                    fk.index,
+                    cat.rel(part).map_or(String::new(), |r| r.relname.clone())
+                )
+            })?;
+        let child = NewForeignKey {
+            name: copy_name(&cat, fk.relid, base),
+            pkrel: part,
+            index,
+            pkattnum: map_attnums(&cat, fk.pkrel, part, &fk.pkattnum),
+            parent: con,
+            side: FkSide::Referenced,
+            ..fk.clone()
+        };
+        let (c, next) = cat.add_foreign_key(x, &child)?;
+        x.command_counter_increment()?;
+        cat = recurse_referenced(ctx, next, &child, base, c, trigs)?;
+    }
+    Ok(cat)
+}
+
+/// `addFkRecurseReferencing`: the check triggers on `fk.relid`; a leaf's
+/// rows to check go to `verify` (if `check`), a partitioned table's
+/// partitions get a copy of constraint `con` (or have an equal one of
+/// their own attached to it), recursively.
+#[allow(clippy::too_many_arguments)]
+fn recurse_referencing(
+    ctx: &QueryCtx,
+    mut cat: CatalogSnapshot,
+    fk: &NewForeignKey,
+    base: &str,
+    con: Oid,
+    parents: (Oid, Oid),
+    check: bool,
+    verify: &mut Vec<Oid>,
+) -> Result<CatalogSnapshot> {
+    let x = ctx.xact;
+    let kind = cat.rel(fk.relid).map_or(0, |r| r.relkind);
+    if kind == b'f' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "foreign key constraints are not supported on foreign tables"
+        ));
+    }
+    let mut trigs = (0, 0);
+    if fk.enforced {
+        (trigs, cat) = cat.create_fk_check_triggers(x, fk, con, parents)?;
+    }
+    if kind == b'r' {
+        if check && fk.enforced {
+            verify.push(con);
+        }
+        return Ok(cat);
+    }
+    if kind != b'p' {
+        return Ok(cat);
+    }
+    for part in partitions(&cat, fk.relid)? {
+        crate::trigger::check_not_in_use(ctx, part, "ALTER TABLE")?;
+        let fkattnum = map_attnums(&cat, fk.relid, part, &fk.fkattnum);
+        let mut attached = None;
+        for pf in fks_of(&cat, part) {
+            if let Some(next) = try_attach(
+                ctx,
+                &cat,
+                &pf,
+                part,
+                con,
+                &fkattnum,
+                &fk.pkattnum,
+                &fk.pfeqop,
+                trigs,
+                verify,
+            )? {
+                attached = Some(next);
+                break;
+            }
+        }
+        if let Some(next) = attached {
+            cat = next;
+            continue;
+        }
+        let child = NewForeignKey {
+            name: copy_name(&cat, part, base),
+            relid: part,
+            fkattnum,
+            parent: con,
+            side: FkSide::Referencing,
+            ..fk.clone()
+        };
+        let (c, next) = cat.add_foreign_key(x, &child)?;
+        x.command_counter_increment()?;
+        cat = recurse_referencing(ctx, next, &child, base, c, trigs, check, verify)?;
+    }
+    Ok(cat)
+}
+
+/// `RelationGetFKeyList`: a table's foreign keys, by name.
+fn fks_of(cat: &CatalogSnapshot, relid: Oid) -> Vec<PgConstraint> {
+    let mut v: Vec<PgConstraint> = (cat.constraints_of(relid))
+        .filter(|k| k.contype == b'f' && k.contypid == 0)
+        .cloned()
+        .collect();
+    v.sort_by(|a, b| a.conname.as_bytes().cmp(b.conname.as_bytes()));
+    v
+}
+
+/// `tryAttachPartitionForeignKey` + `AttachPartitionForeignKey`: if
+/// partition `part`'s foreign key `pf` is the same as `parent`, it
+/// becomes `parent`'s copy (its action triggers and referenced-side
+/// copies go: the parent's do that now).
+#[allow(clippy::too_many_arguments)]
+fn try_attach(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    pf: &PgConstraint,
+    part: Oid,
+    parent: Oid,
+    conkey: &[i16],
+    confkey: &[i16],
+    pfeqop: &[Oid],
+    trigs: (Oid, Oid),
+    verify: &mut Vec<Oid>,
+) -> Result<Option<CatalogSnapshot>> {
+    let x = ctx.xact;
+    let p = cat.constraint(parent).unwrap().clone();
+    if pf.confrelid != p.confrelid
+        || pf.conkey.as_deref() != Some(conkey)
+        || pf.confkey.as_deref() != Some(confkey)
+        || pf.conpfeqop.as_deref() != Some(pfeqop)
+    {
+        return Ok(None);
+    }
+    if pf.conenforced != p.conenforced {
+        return Err(error!(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "constraint \"%s\" enforceability conflicts with constraint \"%s\" on relation \"%s\"",
+            &p.conname,
+            &pf.conname,
+            cat.rel(part).map_or(String::new(), |r| r.relname.clone())
+        ));
+    }
+    if pf.conparentid != 0
+        || pf.condeferrable != p.condeferrable
+        || pf.condeferred != p.condeferred
+        || pf.confupdtype != p.confupdtype
+        || pf.confdeltype != p.confdeltype
+        || pf.confmatchtype != p.confmatchtype
+    {
+        return Ok(None);
+    }
+    let mut cur = CatalogSnapshot::new(cat.db, cat.rows.clone());
+    // RemoveInheritedConstraint: its referenced-side copies
+    if cat.rel(pf.confrelid).is_some_and(|r| r.relkind == b'p') {
+        let copies: Vec<Oid> = (cat.constraints_of(part))
+            .filter(|k| k.conparentid == pf.oid)
+            .map(|k| k.oid)
+            .collect();
+        for k in copies {
+            cur = cur.drop_constraint(x, k)?;
+        }
+        x.command_counter_increment()?;
+    }
+    // DropForeignKeyConstraintTriggers: its action triggers
+    let (d, u) = fk_triggers_of(&cur, pf.oid, pf.confrelid, part, false);
+    let gone: Vec<Oid> = [d, u].into_iter().filter(|&t| t != 0).collect();
+    cur = cur.drop_triggers(x, &gone)?;
+    x.command_counter_increment()?;
+    cur = cur.set_fk_parent(x, pf.oid, parent, part)?;
+    if p.conenforced {
+        let (i, u) = fk_triggers_of(&cur, pf.oid, part, pf.confrelid, true);
+        cur = cur.set_trigger_parent(x, i, trigs.0, part)?;
+        cur = cur.set_trigger_parent(x, u, trigs.1, part)?;
+    }
+    x.command_counter_increment()?;
+    if p.convalidated && !pf.convalidated {
+        // QueueFKConstraintValidation
+        cur = cur.validate_constraint(x, pf.oid)?;
+        x.command_counter_increment()?;
+        if cur.rel(part).is_some_and(|r| r.relkind == b'r') {
+            verify.push(pf.oid);
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// `CloneForeignKeyConstraints`: partition `part` (new, or being
+/// attached) of `parent` gets copies of the foreign keys of `parent`
+/// and of those referencing it. `verify`: the copies whose rows to check
+/// (none for a new table).
+pub(crate) fn clone_fks(
+    ctx: &QueryCtx,
+    mut cat: CatalogSnapshot,
+    parent: Oid,
+    part: Oid,
+    verify: &mut Vec<Oid>,
+) -> Result<CatalogSnapshot> {
+    let x = ctx.xact;
+    // CloneFkReferencing
+    let clone = fks_of(&cat, parent);
+    if let Some(f) = clone.iter().find(|f| f.confrelid == part) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot attach table \"%s\" as a partition because it is referenced by foreign key \"%s\"",
+            cat.rel(part).map_or(String::new(), |r| r.relname.clone()),
+            &f.conname
+        ));
+    }
+    if !clone.is_empty() && cat.rel(part).is_some_and(|r| r.relkind == b'f') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "foreign key constraints are not supported on foreign tables"
+        ));
+    }
+    let ids: Vec<Oid> = clone.iter().map(|c| c.oid).collect();
+    let part_fks = fks_of(&cat, part);
+    for pc in &clone {
+        if ids.contains(&pc.conparentid) {
+            continue;
+        }
+        let pc = cat.constraint(pc.oid).unwrap().clone();
+        let base = NewForeignKey::from_row(&pc);
+        let conkey = map_attnums(&cat, parent, part, &base.fkattnum);
+        let trigs = match pc.conenforced {
+            true => fk_triggers_of(&cat, pc.oid, parent, pc.confrelid, true),
+            false => (0, 0),
+        };
+        let mut attached = None;
+        for pf in &part_fks {
+            let Some(pf) = cat.constraint(pf.oid).cloned() else {
+                continue;
+            };
+            if let Some(next) = try_attach(
+                ctx,
+                &cat,
+                &pf,
+                part,
+                pc.oid,
+                &conkey,
+                &base.pkattnum,
+                &base.pfeqop,
+                trigs,
+                verify,
+            )? {
+                attached = Some(next);
+                break;
+            }
+        }
+        if let Some(next) = attached {
+            cat = next;
+            continue;
+        }
+        let child = NewForeignKey {
+            name: copy_name(&cat, part, &pc.conname),
+            relid: part,
+            fkattnum: conkey,
+            parent: pc.oid,
+            side: FkSide::Referencing,
+            ..base
+        };
+        let (c, next) = cat.add_foreign_key(x, &child)?;
+        x.command_counter_increment()?;
+        cat = recurse_referencing(ctx, next, &child, &pc.conname, c, trigs, true, verify)?;
+    }
+    // CloneFkReferenced
+    let refs: Vec<Oid> = (cat.rows.constraint.iter())
+        .filter(|c| c.confrelid == parent && c.contype == b'f')
+        .map(|c| c.oid)
+        .collect();
+    for &r in &refs {
+        let rc = cat.constraint(r).unwrap().clone();
+        if refs.contains(&rc.conparentid) {
+            continue;
+        }
+        let base = NewForeignKey::from_row(&rc);
+        let index = (cat.indexes_of(part))
+            .find(|i| cat.inheritance_parents(i.indexrelid).first() == Some(&rc.conindid))
+            .map(|i| i.indexrelid)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "index for %u not found in partition %s",
+                    rc.conindid,
+                    cat.rel(part).map_or(String::new(), |r| r.relname.clone())
+                )
+            })?;
+        let trigs = match rc.conenforced {
+            true => fk_triggers_of(&cat, rc.oid, parent, rc.conrelid, false),
+            false => (0, 0),
+        };
+        let child = NewForeignKey {
+            name: copy_name(&cat, rc.conrelid, &rc.conname),
+            pkrel: part,
+            index,
+            pkattnum: map_attnums(&cat, parent, part, &base.pkattnum),
+            parent: rc.oid,
+            side: FkSide::Referenced,
+            ..base
+        };
+        let (c, next) = cat.add_foreign_key(x, &child)?;
+        x.command_counter_increment()?;
+        cat = recurse_referenced(ctx, next, &child, &rc.conname, c, trigs)?;
+    }
+    Ok(cat)
+}
+
+/// DETACH PARTITION's foreign key part (`ATDetachCheckNoForeignKeyRefs`,
+/// `DetachPartitionFinalize`): the partition's copies of its parent's
+/// foreign keys become its own (with their own action triggers and
+/// referenced-side copies); the copies referencing it go, if no row
+/// references it.
+pub(crate) fn detach_fks(
+    ctx: &QueryCtx,
+    mut cat: CatalogSnapshot,
+    part: Oid,
+) -> Result<CatalogSnapshot> {
+    let x = ctx.xact;
+    let refs: Vec<PgConstraint> = (cat.rows.constraint.iter())
+        .filter(|c| c.confrelid == part && c.contype == b'f' && c.conparentid != 0)
+        .cloned()
+        .collect();
+    for r in &refs {
+        let mut ecx = crate::copy::bare_cx(ctx);
+        ecx.io.cat = &cat;
+        crate::ri_triggers::partition_remove_check(&ecx, r.oid)?;
+    }
+    let fks = fks_of(&cat, part);
+    let ids: Vec<Oid> = fks.iter().map(|f| f.oid).collect();
+    for f in &fks {
+        if f.conparentid == 0 || ids.contains(&f.conparentid) {
+            continue;
+        }
+        cat = cat.set_fk_parent(x, f.oid, 0, 0)?;
+        if f.conenforced {
+            let (i, u) = fk_triggers_of(&cat, f.oid, part, f.confrelid, true);
+            cat = cat.detach_triggers(x, &[i, u])?;
+        }
+        x.command_counter_increment()?;
+        let base = NewForeignKey::from_row(cat.constraint(f.oid).unwrap());
+        cat = recurse_referenced(ctx, cat, &base, &f.conname, f.oid, (0, 0))?;
+    }
+    for r in &refs {
+        cat = cat.drop_constraint(x, r.oid)?;
+        x.command_counter_increment()?;
+    }
+    Ok(cat)
 }
 
 /// CREATE TABLE's FOREIGN KEYs, after the table and its indexes: valid
@@ -463,7 +910,7 @@ pub(crate) fn add_create_table_fks(
         c.initially_valid = c.is_enforced;
         let mut inner = cx.with_cat(&cat);
         inner.sp = &sp;
-        cat = add_foreign_key(&inner, ctx, &cat, relid, &c)?.0;
+        cat = add_foreign_key(&inner, ctx, &cat, relid, &c, true)?.0;
     }
     Ok(cat)
 }
@@ -571,4 +1018,31 @@ pub(crate) fn drop_dependent_fks(
         ctx.xact.command_counter_increment()?;
     }
     Ok(Some(cur))
+}
+
+/// VALIDATE CONSTRAINT of foreign key `con` (`QueueFKConstraintValidation`):
+/// the rows of each referencing leaf are checked, the copies not yet
+/// valid are validated too.
+pub(crate) fn validate_rec(
+    ctx: &QueryCtx,
+    mut cat: CatalogSnapshot,
+    con: &PgConstraint,
+    pkrel: Oid,
+) -> Result<CatalogSnapshot> {
+    let kind = |cat: &CatalogSnapshot, r: Oid| cat.rel(r).map_or(0, |r| r.relkind);
+    if kind(&cat, con.conrelid) == b'r' && con.confrelid == pkrel {
+        validate(ctx, &cat, con.oid)?;
+    }
+    if kind(&cat, con.conrelid) == b'p' || kind(&cat, con.confrelid) == b'p' {
+        let kids: Vec<PgConstraint> = (cat.rows.constraint.iter())
+            .filter(|k| k.conparentid == con.oid && !k.convalidated)
+            .cloned()
+            .collect();
+        for k in &kids {
+            cat = validate_rec(ctx, cat, k, pkrel)?;
+        }
+    }
+    let next = cat.validate_constraint(ctx.xact, con.oid)?;
+    ctx.xact.command_counter_increment()?;
+    Ok(next)
 }

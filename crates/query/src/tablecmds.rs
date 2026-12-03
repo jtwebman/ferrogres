@@ -732,6 +732,7 @@ fn alter_table_rec(
                     T::AddColumn
                         | T::ColumnDefault
                         | T::SetNotNull
+                        | T::DropNotNull
                         | T::AlterColumnType
                         | T::SetExpression
                         | T::DropExpression
@@ -755,7 +756,7 @@ fn alter_table_rec(
                 )
                 || (cmd.subtype == T::AddConstraint
                     && matches!(&cmd.def, Some(Node::Constraint(c))
-                        if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary | ConstrType::NotNull)
+                        if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary | ConstrType::NotNull | ConstrType::Foreign)
                             && c.indexname.is_none())));
         let kinds = altertable::relkinds(cmd.subtype);
         // ATSimplePermissions: what views take.
@@ -1860,6 +1861,22 @@ fn exec_cmd<'a>(
                         )
                     });
                 }
+                if !tab.recursing
+                    && let Some(n) = &name
+                    && *n != con.conname
+                {
+                    return Err(error!(
+                        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "cannot create not-null constraint \"%s\" on column \"%s\" of table \"%s\"",
+                        n,
+                        &col,
+                        &relname
+                    )
+                    .detail(
+                        "A not-null constraint named \"%s\" already exists for this column.",
+                        errors::args![&con.conname],
+                    ));
+                }
                 if !propagate {
                     return Ok(());
                 }
@@ -1895,7 +1912,15 @@ fn exec_cmd<'a>(
             }
             let nsp = tab.cur.rel(relid).unwrap().relnamespace;
             let name = match name {
-                Some(n) => n,
+                Some(n) => {
+                    if (tab.cur.constraints_of(relid)).any(|k| k.conname == n && k.contypid == 0) {
+                        return Err(error!(
+                            sqlstate::DUPLICATE_OBJECT,
+                            "constraint \"%s\" for relation \"%s\" already exists", &n, &relname
+                        ));
+                    }
+                    n
+                }
                 None => tab
                     .cur
                     .choose_constraint_name(&relname, &col, "not_null", nsp, &[]),
@@ -2618,6 +2643,12 @@ fn exec_cmd<'a>(
             missing_ok,
             cascade,
         } => {
+            // ATCheckPartitionsNotInUse
+            if tab.cur.rel(relid).is_some_and(|r| r.relkind == b'p') {
+                for p in tab.cur.find_all_inheritors(relid).into_iter().skip(1) {
+                    crate::trigger::check_not_in_use(ctx, p, "ALTER TABLE")?;
+                }
+            }
             // Foreign keys using a PRIMARY KEY or UNIQUE constraint's index.
             // The referenced table of a foreign key (CheckAlterTableIsSafe).
             if let Some(f) = (tab.cur.constraints_of(relid))
@@ -2654,7 +2685,8 @@ fn exec_cmd<'a>(
         Work::AddForeignKey(c) => {
             let cur = copy(&tab.cur);
             let ccx = cx.with_cat(&cur);
-            let (next, verify) = crate::fkeys::add_foreign_key(&ccx, ctx, &cur, relid, &c)?;
+            let (next, verify) =
+                crate::fkeys::add_foreign_key(&ccx, ctx, &cur, relid, &c, tab.recurse)?;
             tab.cur = next;
             tab.verify_fks.extend(verify);
         }
@@ -2738,7 +2770,8 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
     // partitions were altered and checked themselves, but the CHECK
     // constraints added through it are checked here).
     if tab.old.rel(relid).is_some_and(|r| r.relkind == b'p') {
-        return verify_new_checks(ctx, tab);
+        verify_new_checks(ctx, tab)?;
+        return verify_new_fks(ctx, tab);
     }
     // A foreign table has no rows to rewrite or check.
     if tab.old.rel(relid).is_some_and(|r| r.relkind == b'f') {
@@ -2842,9 +2875,13 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         altertable::set_tablespace(ctx, tab, spc)?;
     }
     verify_new_checks(ctx, tab)?;
-    // Foreign keys are checked in a final pass.
+    verify_new_fks(ctx, tab)
+}
+
+/// Foreign keys are checked in a final pass (of `tab` or its partitions).
+fn verify_new_fks(ctx: &QueryCtx, tab: &Altered) -> Result<()> {
     for &con in &tab.verify_fks {
-        x.command_counter_increment()?;
+        ctx.xact.command_counter_increment()?;
         crate::fkeys::validate(ctx, &tab.cur, con)?;
     }
     Ok(())
@@ -3354,14 +3391,44 @@ pub(crate) fn truncate(
     }
     // heap_truncate_find_FKs: the tables with foreign keys to `of` that
     // aren't in `of`, by OID.
+    // A partition's copy stands for its topmost constraint: the tables
+    // referencing that one's table count too.
     let referencing = |of: &[Oid]| -> Vec<Oid> {
-        let mut v: Vec<Oid> = (cat.rows.constraint.iter())
-            .filter(|c| c.contype == b'f' && of.contains(&c.confrelid) && !of.contains(&c.conrelid))
-            .map(|c| c.conrelid)
-            .collect();
-        v.sort_unstable();
-        v.dedup();
-        v
+        let mut oids = of.to_vec();
+        loop {
+            let mut v = Vec::new();
+            let mut parents: Vec<Oid> = Vec::new();
+            for c in (cat.rows.constraint.iter())
+                .filter(|c| c.contype == b'f' && oids.contains(&c.confrelid))
+            {
+                if c.conparentid != 0 && !parents.contains(&c.conparentid) {
+                    parents.push(c.conparentid);
+                }
+                if !of.contains(&c.conrelid) {
+                    v.push(c.conrelid);
+                }
+            }
+            let mut restart = false;
+            let mut i = 0;
+            while i < parents.len() {
+                if let Some(p) = cat.constraint(parents[i]) {
+                    if p.conparentid != 0 {
+                        if !parents.contains(&p.conparentid) {
+                            parents.push(p.conparentid);
+                        }
+                    } else if !oids.contains(&p.confrelid) {
+                        oids.push(p.confrelid);
+                        restart = true;
+                    }
+                }
+                i += 1;
+            }
+            if !restart {
+                v.sort_unstable();
+                v.dedup();
+                return v;
+            }
+        }
     };
     if stmt.behavior == ast::DropBehavior::Cascade {
         loop {

@@ -72,7 +72,7 @@ pub use aclcheck::*;
 pub use altertable::ConstraintChange;
 pub use castagg::AggDef;
 pub use collation::{NewCollation, PG_COLLATION};
-pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
+pub use constraint::{FkSide, IndexConstraint, NewCheck, NewForeignKey};
 pub use conversion::PG_CONVERSION;
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
