@@ -7,7 +7,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 ## Resume here (paused 2026-12-03)
 
 - main = regress **126/243** (tests/passcount.txt). Last regress diffs: `build/scratch/diffs126.txt` (main checkout).
-- Merged since 126: P1-153, P1-73 slice 3, P1-155, P1-154. Merged later: P1-157, P1-160, P1-162, P1-163. Run the full regress after P1-161 merges (CPU: not while agents run).
+- Merged since 126: P1-153, P1-73 slice 3, P1-155, P1-154. Merged later: P1-157, P1-160, P1-162, P1-163, P1-161 — full regress pending (CPU: not while agents run).
 - Next candidates by regress impact (from diffs126): whole-row Vars (create_view, P1-123/P1-132 leftovers), toast. reloptions (alter_table, reloptions, vacuum), privileges (pg_get_acl, pg_temp), P1-123 PHV leftovers (join, subselect).
 - Stale stock `postgres` servers from old test runs are still up (PIDs 2967, 14862, 14877, 14907, 46319, 73705, 83440, 89701, 89854, 99590); the human hasn't OK'd killing them. All ferrogres servers were stopped at pause.
 
@@ -946,7 +946,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: object_address hunks gone, privileges pg_get_acl hunks gone (run individually); stock test 0 diffs; regress count not lower.
 
 ### P1-161 dummy relations: provably-empty scans and joins
-- status: doing (agent, branch p1-161)
+- status: done (left: pull-up of subqueries with WHERE on the preserved side of outer joins (partition_join/partition_aggregate dummy hunks name `s`); constant folding runs before sublink pull-up (EXISTS (.. AND false) → InitPlan, not dummy semi/anti); join removal (`Replaces: Join on p, c` vs `Scan on p`); outer-join reordering in predicate; EC-derived constant false (p.b = 1 AND q.b = 2); PHV outputs over dummy sides (generated_virtual gtest32, join ss1.c1); LATERAL WHERE false → Join Filter: false; union "UNION ALL subqueries" hunks)
 - deps: —
 - owns: crates/query (plan: joinrels, relation exclusion, dummy paths; EXPLAIN Result/Replaces if needed)
 - do: upstream's dummy-rel handling: constant-false/NULL restrictions and contradictory quals mark a base rel dummy (relation_excluded_by_constraints incl. constraint_exclusion=partition/on, predicate_refuted_by on CHECK/NOT NULL); joinrels.c populate_joinrel_with_paths (inner join with a dummy side → dummy join; outer join with dummy nullable side keeps the outer rel; restriction_is_constant_false join clauses incl. FULL JOIN), mark_dummy_rel, dummy Appends; EXPLAIN `Result` + `Replaces: Scan on x` / `Join on a, b` + `One-Time Filter: false` exactly like stock.
@@ -1447,6 +1447,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-161: dummy relations — empty inner/semi/left/full/anti joins (populate_joinrel_with_paths), constant-false ON empties the nullable side, dummy subqueries and set-op children (Replaces: Aggregate), NOT NULL columns fold NullTests/BooleanTests/IS DISTINCT FROM/COALESCE, inheritance members exclude themselves, constraint_exclusion=on via CHECK/NOT NULL/partition constraint. Wrong-result fix: FULL/RIGHT merge join ON false returned the cross product (mergejoin.rs). predicate 737→166, union 1025→622, generated_virtual 92→44, join 8804→8612 (individual runs). Stock test dummy_rels.
 - P1-163: transforms — pg_transform + protrftypes in the snapshot, CREATE [OR REPLACE]/DROP TRANSFORM (check_transform_function msgids, deps on language/type/functions, generic drop path, extension membership), CREATE FUNCTION … TRANSFORM FOR TYPE, pg_get_functiondef line, describe/identify/object address, COMMENT ON TRANSFORM. object_address 75→0 (individual run). Stock test transforms.
 - P1-162: pg_get_object_address rewritten after upstream get_object_address for every kind (casts, conversions, default ACLs/values, domain constraints, operators/opclasses/opfamilies + AM members, TS objects, user mappings, LOs, AMs, subscriptions, tablespaces, …), pg_get_acl from the snapshot ACL map, missing objects identify/describe as NULL like stock. object_address 556→75 (rest = transforms, P1-163), privileges 654→576 (all pg_get_acl hunks). Stock test objaddr_kinds. Stock tests need `--test-threads=2`-ish when many run at once (shared memory).
 - P1-160: temporal FKs (PERIOD) — tablecmds validation + msgids, FindFKPeriodOpers, pg_constraint.conperiod, RI range_agg/<@ check and NO ACTION replacement-row queries, pg_get_constraintdef PERIOD; WITHOUT OVERLAPS PK/UNIQUE on partitioned tables (partition key matched by equality op); domain CHECKs folded inside range/array literals; USING INDEX default opclass for ranges. without_overlaps 1265→0 (individual run). Stock test temporal_fk.
