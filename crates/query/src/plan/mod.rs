@@ -1767,6 +1767,17 @@ pub(crate) fn fold_consts(cat: &CatalogSnapshot, e: &mut Expr) {
             }
             return;
         }
+        Expr::NullTest(n) if !n.argisrow && matches!(*n.arg, Expr::Const(_)) => {
+            let Expr::Const(k) = &*n.arg else {
+                unreachable!()
+            };
+            let isnull = k.value.is_none();
+            *e = clauses::bool_const(Some(match n.nulltesttype {
+                parser::ast::NullTestType::IsNull => isnull,
+                parser::ast::NullTestType::IsNotNull => !isnull,
+            }));
+            return;
+        }
         Expr::Array(a) if !a.multidims && all_const(&a.elements) => {
             let Ok(elem) = crate::exec::typeio::elem_info(cat, a.element_typeid) else {
                 return;
@@ -1932,8 +1943,10 @@ pub(crate) fn securely_promotable(
     security_level(sec, user, e) == 0 || !clauses::contain_leaked_vars(cat, e)
 }
 
-/// `subquery_is_pushdown_safe`, conservatively: no grouping, set
-/// operations, LIMIT, DISTINCT or window functions.
+/// A subquery without grouping, set operations, LIMIT, DISTINCT or window
+/// functions: one whose quals may also read other relations (LATERAL
+/// references become outer references inside it; stock gets those by
+/// pulling the subquery up).
 pub(super) fn subquery_pushdown_safe(sub: &Query) -> bool {
     !(sub.set_operations.is_some()
         || sub.has_aggs
@@ -1946,41 +1959,285 @@ pub(super) fn subquery_pushdown_safe(sub: &Query) -> bool {
         || sub.has_window_funcs)
 }
 
+// `pushdown_safety_info.unsafeFlags` bits
+const UNSAFE_HAS_VOLATILE_FUNC: u8 = 1;
+const UNSAFE_HAS_SET_FUNC: u8 = 2;
+const UNSAFE_NOTIN_DISTINCTON_CLAUSE: u8 = 4;
+const UNSAFE_NOTIN_PARTITIONBY_CLAUSE: u8 = 8;
+const UNSAFE_TYPE_MISMATCH: u8 = 16;
+
+/// `pushdown_safety_info`: `cols[k]`, the unsafe flags of output column k.
+struct Safety {
+    volatile: bool,
+    cols: Vec<u8>,
+}
+
+/// `subquery_is_pushdown_safe` (allpaths.c): None if no qual may go into
+/// `sub`, else what limits the quals that may.
+fn pushdown_safety(cat: &CatalogSnapshot, sub: &Query) -> Option<Safety> {
+    let mut s = Safety {
+        volatile: false,
+        cols: vec![0; sub.target_list.len() + 1],
+    };
+    pushdown_safe_rec(cat, sub, sub, &mut s).then_some(s)
+}
+
+// matches src/backend/optimizer/path/allpaths.c subquery_is_pushdown_safe
+fn pushdown_safe_rec(cat: &CatalogSnapshot, sub: &Query, top: &Query, s: &mut Safety) -> bool {
+    if sub.limit_offset.is_some() || sub.limit_count.is_some() || !sub.grouping_sets.is_empty() {
+        return false;
+    }
+    let srfs = sub.target_list.iter().any(|t| has_srf(&t.expr));
+    if !sub.distinct_clause.is_empty() || sub.has_window_funcs || srfs {
+        s.volatile = true;
+    }
+    if sub.set_operations.is_none() {
+        check_output_expressions(cat, sub, s);
+    }
+    if std::ptr::eq(sub, top) {
+        if let Some(op) = &sub.set_operations
+            && !recurse_pushdown_safe(cat, op, top, s)
+        {
+            return false;
+        }
+    } else {
+        // a set operation leaf with set operations of its own: too weird
+        if sub.set_operations.is_some() {
+            return false;
+        }
+        // compare_tlist_datatypes
+        let types = &top
+            .set_operations
+            .as_ref()
+            .expect("set operation")
+            .col_types;
+        for (t, ty) in sub.target_list.iter().filter(|t| !t.resjunk).zip(types) {
+            if t.expr.typ() != *ty {
+                s.cols[t.resno as usize] |= UNSAFE_TYPE_MISMATCH;
+            }
+        }
+    }
+    true
+}
+
+// matches src/backend/optimizer/path/allpaths.c recurse_pushdown_safe
+fn recurse_pushdown_safe(
+    cat: &CatalogSnapshot,
+    op: &SetOperationStmt,
+    top: &Query,
+    s: &mut Safety,
+) -> bool {
+    if op.op == SetOpKind::Except {
+        return false;
+    }
+    [&op.larg, &op.rarg].into_iter().all(|c| match c {
+        SetOpChild::Leaf(rti) => match &top.rte(*rti).kind {
+            RteKind::Subquery(sq) => pushdown_safe_rec(cat, sq, top, s),
+            _ => false,
+        },
+        SetOpChild::Op(o) => recurse_pushdown_safe(cat, o, top, s),
+    })
+}
+
+// matches src/backend/optimizer/path/allpaths.c check_output_expressions
+fn check_output_expressions(cat: &CatalogSnapshot, sub: &Query, s: &mut Safety) {
+    let flat;
+    let sub = if sub.group_rte().is_some() {
+        let mut f = sub.clone();
+        f.flatten_group_vars();
+        flat = f;
+        &flat
+    } else {
+        sub
+    };
+    for t in sub.target_list.iter().filter(|t| !t.resjunk) {
+        let flag = &mut s.cols[t.resno as usize];
+        if has_srf(&t.expr) {
+            *flag |= UNSAFE_HAS_SET_FUNC;
+        } else if cost::func_volatility(cat, &t.expr, b'v') {
+            *flag |= UNSAFE_HAS_VOLATILE_FUNC;
+        } else if sub.has_distinct_on && sort_group_eqop(&sub.distinct_clause, t) == 0 {
+            *flag |= UNSAFE_NOTIN_DISTINCTON_CLAUSE;
+        } else if sub.has_window_funcs && wincond::partition_eqop(sub, t) == 0 {
+            *flag |= UNSAFE_NOTIN_PARTITIONBY_CLAUSE;
+        }
+    }
+}
+
+/// The equality operator of `t` in `list` (`targetIsInSortList`), or 0.
+fn sort_group_eqop(list: &[SortGroupClause], t: &TargetEntry) -> Oid {
+    if t.ressortgroupref == 0 {
+        return 0;
+    }
+    list.iter()
+        .find(|c| c.tle_sort_group_ref == t.ressortgroupref)
+        .map_or(0, |c| c.eqop)
+}
+
+/// `subquery_column_grouping_eqop`: the equality operator `sub` groups
+/// output column `attno` by (DISTINCT, every window's PARTITION BY, a set
+/// operation), or 0.
+fn column_grouping_eqop(sub: &Query, attno: i16) -> Oid {
+    fn setop(op: &SetOperationStmt, attno: i16) -> Oid {
+        if let Some(c) = op.group_clauses.get(attno as usize - 1) {
+            return c.eqop;
+        }
+        [&op.larg, &op.rarg]
+            .into_iter()
+            .find_map(|c| match c {
+                SetOpChild::Op(o) => Some(setop(o, attno)).filter(|&e| e != 0),
+                SetOpChild::Leaf(_) => None,
+            })
+            .unwrap_or(0)
+    }
+    let Some(t) = (attno > 0)
+        .then(|| sub.target_list.get(attno as usize - 1))
+        .flatten()
+    else {
+        return 0;
+    };
+    let eq = sort_group_eqop(&sub.distinct_clause, t);
+    if eq != 0 {
+        return eq;
+    }
+    let eq = if sub.has_window_funcs {
+        wincond::partition_eqop(sub, t)
+    } else {
+        0
+    };
+    if eq != 0 {
+        return eq;
+    }
+    sub.set_operations.as_ref().map_or(0, |op| setop(op, attno))
+}
+
+fn setop_has_grouping(op: &SetOperationStmt) -> bool {
+    !op.group_clauses.is_empty()
+        || [&op.larg, &op.rarg]
+            .into_iter()
+            .any(|c| matches!(c, SetOpChild::Op(o) if setop_has_grouping(o)))
+}
+
 /// `qual_is_pushdown_safe` of `c` for subquery `sub` (range table entry
-/// `rti`, `barrier`: a security barrier, so `unsafeLeaky`): Vars of other
+/// `rti`, `barrier`: a security barrier, so `unsafeLeaky`). Vars of other
 /// relations (LATERAL references the subquery reads anyway) become outer
-/// references inside it.
-pub(super) fn qual_pushdown_safe(
+/// references inside a [`subquery_pushdown_safe`] one; stock punts on them.
+fn qual_pushdown_safe(
     cat: &CatalogSnapshot,
     rti: usize,
     sub: &Query,
+    s: &Safety,
     c: &Expr,
     barrier: bool,
-) -> bool {
-    let col_ok = |a: i16| {
-        (a > 0)
-            .then(|| sub.target_list.get(a as usize - 1))
+) -> wincond::Pushdown {
+    use wincond::Pushdown;
+    if has_subplan(c)
+        || has_sublink(c)
+        || (s.volatile && cost::func_volatility(cat, c, b'v'))
+        || (barrier && clauses::contain_leaked_vars(cat, c))
+    {
+        return Pushdown::Unsafe;
+    }
+    let lateral_ok = subquery_pushdown_safe(sub);
+    let mut safe = Pushdown::Safe;
+    for v in c.vars() {
+        if v.varlevelsup != 0 || (v.varno != rti && !lateral_ok) {
+            return Pushdown::Unsafe;
+        }
+        if v.varno != rti {
+            continue;
+        }
+        let Some(&f) = (v.varattno > 0)
+            .then(|| s.cols.get(v.varattno as usize))
             .flatten()
-            .is_some_and(|t| {
-                !t.resjunk && !has_srf(&t.expr) && !cost::func_volatility(cat, &t.expr, b'v')
-            })
-    };
-    !has_subplan(c)
-        && !has_sublink(c)
-        && !(barrier && clauses::contain_leaked_vars(cat, c))
-        && c.vars().iter().all(|v| {
-            v.varlevelsup == 0
-                && (v.varno != rti || col_ok(v.varattno))
-                && (v.varattno > 0 || v.varno != rti)
+        else {
+            return Pushdown::Unsafe;
+        };
+        if sub.target_list[v.varattno as usize - 1].resjunk
+            || f & !UNSAFE_NOTIN_PARTITIONBY_CLAUSE != 0
+        {
+            return Pushdown::Unsafe;
+        }
+        if f != 0 {
+            safe = Pushdown::RunCond;
+        }
+    }
+    if safe == Pushdown::Safe
+        && (sub.has_window_funcs
+            || !sub.distinct_clause.is_empty()
+            || sub
+                .set_operations
+                .as_ref()
+                .is_some_and(|o| setop_has_grouping(o)))
+        && wincond::grouping_conflict(cat, c, &|v: &Var| {
+            if v.varlevelsup != 0 || v.varno != rti {
+                0
+            } else {
+                column_grouping_eqop(sub, v.varattno)
+            }
         })
+    {
+        return Pushdown::Unsafe;
+    }
+    safe
+}
+
+/// `subquery_push_qual`: qual `c` over the outputs of `sub` (range table
+/// entry `rti`) goes into its WHERE (HAVING if it groups), into each leaf
+/// of a set operation.
+fn subquery_push_qual(cat: &CatalogSnapshot, sub: &mut Query, rti: usize, c: &Expr) {
+    if let Some(op) = sub.set_operations.take() {
+        // recurse_push_qual
+        let mut leaves = Vec::new();
+        setop_leaves(&op, &mut leaves);
+        for l in leaves {
+            if let RteKind::Subquery(sq) = &mut sub.rtable[l - 1].kind {
+                subquery_push_qual(cat, sq, rti, c);
+            }
+        }
+        sub.set_operations = Some(op);
+        return;
+    }
+    let mut c = c.clone();
+    crate::nodes::read::map_vars(&mut c, 0, &mut |v, d| {
+        if d != 0 || v.varlevelsup != 0 {
+            return None;
+        }
+        if v.varno == rti {
+            return Some(sub.target_list[v.varattno as usize - 1].expr.clone());
+        }
+        let mut o = v.clone();
+        o.varlevelsup = 1;
+        Some(Expr::Var(o))
+    });
+    // (the subquery's preprocess_expression)
+    fold_consts(cat, &mut c);
+    let c = clauses::canonicalize(c);
+    if matches!(&c, Expr::Const(k) if k.value.as_ref().is_some_and(|d| d.as_bool())) {
+        return;
+    }
+    let and = |w: Option<Expr>| match w {
+        None => c,
+        Some(w) => Expr::Bool(BoolExpr {
+            boolop: BoolExprType::And,
+            args: vec![w, c],
+            location: Loc(-1),
+        }),
+    };
+    if sub.has_aggs
+        || !sub.group_clause.is_empty()
+        || !sub.grouping_sets.is_empty()
+        || sub.having_qual.is_some()
+    {
+        sub.having_qual = Some(and(sub.having_qual.take()));
+    } else {
+        sub.jointree.quals = Some(and(sub.jointree.quals.take()));
+    }
 }
 
 /// `set_subquery_pathlist`'s qual pushdown: the quals of `qual` safe to
-/// run inside subquery `sub` (range table entry `rti`) become its WHERE
-/// quals; the others stay on the Subquery Scan.
-///
-/// ponytail: only subqueries without grouping, set operations, LIMIT,
-/// DISTINCT or window functions (stock also pushes into some of those).
+/// run inside subquery `sub` (range table entry `rti`) go into it; the
+/// others stay on the Subquery Scan.
 fn push_into_subquery(
     cat: &CatalogSnapshot,
     rti: usize,
@@ -1990,56 +2247,17 @@ fn push_into_subquery(
 ) -> (Query, Vec<Expr>, Vec<(usize, wincond::RunCond)>) {
     let mut sub = sub.clone();
     let mut run_conds = Vec::new();
-    // a subquery whose only obstacle is its window functions
-    let windows = sub.has_window_funcs && {
-        let mut s = sub.clone();
-        s.has_window_funcs = false;
-        subquery_pushdown_safe(&s)
-    };
-    if !windows && !subquery_pushdown_safe(&sub) {
+    let Some(safety) = pushdown_safety(cat, &sub) else {
         return (sub, qual, run_conds);
-    }
+    };
     let mut above = Vec::new();
     for c in qual {
-        let safe = if windows {
-            wincond::window_qual_safety(cat, rti, &sub, &c, barrier)
-        } else if qual_pushdown_safe(cat, rti, &sub, &c, barrier) {
-            wincond::Pushdown::Safe
-        } else {
-            wincond::Pushdown::Unsafe
-        };
-        match safe {
-            wincond::Pushdown::Safe => {}
+        match qual_pushdown_safe(cat, rti, &sub, &safety, &c, barrier) {
+            wincond::Pushdown::Safe => subquery_push_qual(cat, &mut sub, rti, &c),
             wincond::Pushdown::RunCond
-                if !wincond::check_and_push_window_quals(cat, &sub, &c, &mut run_conds) =>
-            {
-                continue;
-            }
-            _ => {
-                above.push(c);
-                continue;
-            }
+                if !wincond::check_and_push_window_quals(cat, &sub, &c, &mut run_conds) => {}
+            _ => above.push(c),
         }
-        let mut c = c;
-        crate::nodes::read::map_vars(&mut c, 0, &mut |v, d| {
-            if d != 0 || v.varlevelsup != 0 {
-                return None;
-            }
-            if v.varno == rti {
-                return Some(sub.target_list[v.varattno as usize - 1].expr.clone());
-            }
-            let mut o = v.clone();
-            o.varlevelsup = 1;
-            Some(Expr::Var(o))
-        });
-        sub.jointree.quals = Some(match sub.jointree.quals.take() {
-            None => c,
-            Some(w) => Expr::Bool(BoolExpr {
-                boolop: BoolExprType::And,
-                args: vec![w, c],
-                location: Loc(-1),
-            }),
-        });
     }
     (sub, above, run_conds)
 }

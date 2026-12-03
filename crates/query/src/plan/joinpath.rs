@@ -200,7 +200,10 @@ impl Build<'_> {
                 r.iter().all(|x| x == l || refs.contains(x))
                     // (else a Filter on its scan, with parameters)
                     && if super::subquery_pushdown_safe(sub) {
-                        super::qual_pushdown_safe(self.cat, *l, sub, c, false)
+                        super::pushdown_safety(self.cat, sub).is_some_and(|s| {
+                            super::qual_pushdown_safe(self.cat, *l, sub, &s, c, false)
+                                == super::wincond::Pushdown::Safe
+                        })
                     } else {
                         sub.set_operations.is_none()
                     }
