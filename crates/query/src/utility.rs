@@ -228,10 +228,34 @@ fn command_name(stmt: &Stmt) -> &'static str {
 
 /// Run a utility statement in `ctx.xact`, with the event triggers around it.
 pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
-    if crate::evtrig::applies(stmt, ctx) {
-        return crate::evtrig::process(sql, stmt, ctx);
+    // The maintenance commands run user functions (index expressions,
+    // matview queries) with search_path = pg_catalog, pg_temp
+    // (RestrictSearchPath in vacuum.c, analyze.c, indexcmds.c, matview.c, repack.c).
+    let restricted = matches!(
+        stmt,
+        Stmt::Vacuum(_) | Stmt::RefreshMatView(_) | Stmt::Index(_) | Stmt::Reindex(_) | Stmt::Repack(_)
+    ) || matches!(stmt, Stmt::CreateTableAs(c) if c.objtype == ObjectType::Matview);
+    let level = restricted.then(|| {
+        let mut g = ctx.guc.guc();
+        let level = g.new_nest_level();
+        let _ = g.set(
+            "search_path",
+            Some("pg_catalog, pg_temp"),
+            guc::Context::Userset,
+            guc::Source::Session,
+            guc::Action::Save,
+        );
+        level
+    });
+    let r = if crate::evtrig::applies(stmt, ctx) {
+        crate::evtrig::process(sql, stmt, ctx)
+    } else {
+        utility_inner(sql, stmt, ctx)
+    };
+    if let Some(level) = level {
+        ctx.guc.guc().end_nest_level(false, level);
     }
-    utility_inner(sql, stmt, ctx)
+    r
 }
 
 /// Run a table utility statement in `ctx.xact`.
