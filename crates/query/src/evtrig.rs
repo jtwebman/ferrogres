@@ -1262,20 +1262,43 @@ fn collected(
         let Stmt::Reindex(r) = stmt else {
             return Vec::new();
         };
-        let Some(rv) = &r.relation else {
-            return Vec::new();
+        let tables_indexes = |tables: Vec<Oid>| -> Vec<Oid> {
+            tables
+                .into_iter()
+                .flat_map(|t| {
+                    let mut v: Vec<Oid> = post.indexes_of(t).map(|i| i.indexrelid).collect();
+                    v.sort_unstable();
+                    v
+                })
+                .collect()
         };
-        let Some(rel) = rel_of(rv) else {
-            return Vec::new();
-        };
-        let idxs: Vec<Oid> = match r.kind {
-            ast::ReindexObjectType::Index => vec![rel],
-            ast::ReindexObjectType::Table => {
-                let mut v: Vec<Oid> = post.indexes_of(rel).map(|i| i.indexrelid).collect();
-                v.sort_unstable();
-                v
+        let idxs: Vec<Oid> = if r.kind == ast::ReindexObjectType::Schema {
+            let Some(n) = r.name.as_deref().and_then(|n| post.namespace_by_name(n)) else {
+                return Vec::new();
+            };
+            tables_indexes(crate::indexcmds::schema_tables(post, n.oid))
+        } else {
+            let Some(rv) = &r.relation else {
+                return Vec::new();
+            };
+            let Some(rel) = rel_of(rv) else {
+                return Vec::new();
+            };
+            let kind = post.rel(rel).map_or(0, |c| c.relkind);
+            match r.kind {
+                ast::ReindexObjectType::Index if kind == b'I' => (post.find_all_inheritors(rel))
+                    .into_iter()
+                    .filter(|&i| post.rel(i).is_some_and(|c| c.relkind == b'i'))
+                    .collect(),
+                ast::ReindexObjectType::Index => vec![rel],
+                ast::ReindexObjectType::Table if kind == b'p' => tables_indexes(
+                    (post.find_all_inheritors(rel).into_iter())
+                        .filter(|&t| post.rel(t).is_some_and(|c| matches!(c.relkind, b'r' | b'm')))
+                        .collect(),
+                ),
+                ast::ReindexObjectType::Table => tables_indexes(vec![rel]),
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
         };
         return idxs
             .into_iter()
