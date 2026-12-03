@@ -3366,14 +3366,44 @@ pub(crate) fn truncate(
     }
     // heap_truncate_find_FKs: the tables with foreign keys to `of` that
     // aren't in `of`, by OID.
+    // A partition's copy stands for its topmost constraint: the tables
+    // referencing that one's table count too.
     let referencing = |of: &[Oid]| -> Vec<Oid> {
-        let mut v: Vec<Oid> = (cat.rows.constraint.iter())
-            .filter(|c| c.contype == b'f' && of.contains(&c.confrelid) && !of.contains(&c.conrelid))
-            .map(|c| c.conrelid)
-            .collect();
-        v.sort_unstable();
-        v.dedup();
-        v
+        let mut oids = of.to_vec();
+        loop {
+            let mut v = Vec::new();
+            let mut parents: Vec<Oid> = Vec::new();
+            for c in (cat.rows.constraint.iter())
+                .filter(|c| c.contype == b'f' && oids.contains(&c.confrelid))
+            {
+                if c.conparentid != 0 && !parents.contains(&c.conparentid) {
+                    parents.push(c.conparentid);
+                }
+                if !of.contains(&c.conrelid) {
+                    v.push(c.conrelid);
+                }
+            }
+            let mut restart = false;
+            let mut i = 0;
+            while i < parents.len() {
+                if let Some(p) = cat.constraint(parents[i]) {
+                    if p.conparentid != 0 {
+                        if !parents.contains(&p.conparentid) {
+                            parents.push(p.conparentid);
+                        }
+                    } else if !oids.contains(&p.confrelid) {
+                        oids.push(p.confrelid);
+                        restart = true;
+                    }
+                }
+                i += 1;
+            }
+            if !restart {
+                v.sort_unstable();
+                v.dedup();
+                return v;
+            }
+        }
     };
     if stmt.behavior == ast::DropBehavior::Cascade {
         loop {
