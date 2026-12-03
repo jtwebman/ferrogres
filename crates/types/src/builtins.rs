@@ -786,6 +786,8 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         // int8.c: regr_count's transition (the inputs only matter as non-NULLs)
         "int8inc_float8_float8" => f3!(|n: i64, _: f64, _: f64| int8inc(n)),
         "int8dec_any" => f2!(|n: i64, _: u64| int8dec(n)),
+        // misc.c: the state (the first non-NULL input) stays
+        "any_value_transfn" => (|a: &[Datum]| Ok(a[0].clone())) as Builtin,
         // float.c aggregate support over float8[] states
         "float8_accum" => f2!(float8_accum),
         "float4_accum" => f2!(|t, x: f32| float8_accum(t, x as f64)),

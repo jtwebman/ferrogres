@@ -70,7 +70,7 @@ fn print_function_arguments(
     let mut insertorderbyat: i64 = -1;
     if p.prokind == b'a'
         && let Some(agg) = cat.aggregate(p.oid)
-        && agg.aggkind == b'o'
+        && matches!(agg.aggkind, b'o' | b'h')
     {
         insertorderbyat = agg.aggnumdirectargs as i64;
     }

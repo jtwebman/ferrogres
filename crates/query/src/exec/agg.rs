@@ -3,7 +3,7 @@
 //! (numeric.c, float.c, varlena.c) run natively here; the others are
 //! ordinary built-ins called with nodeAgg.c's NULL rules.
 
-use super::expr::{ExprState, Layout, Row, compile, function};
+use super::expr::{ExprState, Layout, Row, compile};
 use super::sort::sort_rows;
 use super::tuplehash::{Keys, SimpleHash};
 use super::typeio::IoCx;
@@ -258,7 +258,9 @@ impl Call {
             args,
             location: Loc(-1),
         });
-        let layout = (0..argtypes.len()).map(|i| ((1, i as i16 + 1), i)).collect();
+        let layout = (0..argtypes.len())
+            .map(|i| ((1, i as i16 + 1), i))
+            .collect();
         Ok(Call(compile(cat, &e, &layout)?))
     }
 
@@ -291,6 +293,15 @@ fn resolve_transtype(io: &IoCx, a: &Aggref, transtype: Oid) -> Result<Oid> {
         &mut p.proargtypes[..n].to_vec(),
         transtype,
     )
+}
+
+/// A plain built-in `f`, called directly; others go through [`Call`]
+/// (catalog-aware comparisons of records and arrays, other languages).
+fn plain_builtin(cat: &CatalogSnapshot, f: Oid) -> Option<Builtin> {
+    match super::expr::implementation(cat, f) {
+        Ok((super::expr::Impl::Builtin(b), _)) => Some(b),
+        _ => None,
+    }
 }
 
 fn proc_src(cat: &CatalogSnapshot, oid: Oid) -> &str {
@@ -397,13 +408,13 @@ impl AggRun {
                     // An internal state only works natively.
                     return Err(not_implemented(cat, agg.aggtransfn));
                 }
-                let builtin = function(cat, agg.aggtransfn).ok();
+                let builtin = plain_builtin(cat, agg.aggtransfn);
                 let strict = cat.proc(agg.aggtransfn).is_some_and(|p| p.proisstrict);
                 // max/min of an enum order by pg_enum.enumsortorder
                 let f = match proc_src(cat, agg.aggtransfn) {
                     "enum_larger" => Some(cat.enum_minmax_support(true)),
                     "enum_smaller" => Some(cat.enum_minmax_support(false)),
-                    _ => builtin.map(|(f, _)| Support::from(f)),
+                    _ => builtin.map(Support::from),
                 };
                 let call = if f.is_none() || !strict {
                     let mut types = vec![transtype];
@@ -474,7 +485,7 @@ impl AggRun {
                 } else {
                     0
                 };
-                let f = function(cat, fid).ok().map(|(f, _)| f);
+                let f = plain_builtin(cat, fid);
                 let call = if f.is_none() || !strict {
                     // build_aggregate_finalfn_expr: the extra arguments
                     // have the input types

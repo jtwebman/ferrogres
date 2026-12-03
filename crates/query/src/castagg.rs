@@ -1,23 +1,23 @@
-//! `CREATE CAST` (functioncmds.c `CreateCast`) and `CREATE AGGREGATE`
-//! for normal aggregates (aggregatecmds.c `DefineAggregate`, pg_aggregate.c
+//! `CREATE CAST` (functioncmds.c `CreateCast`) and `CREATE [OR REPLACE]
+//! AGGREGATE` (aggregatecmds.c `DefineAggregate`, pg_aggregate.c
 //! `AggregateCreate`). The rows are written by `catalog::castagg`.
 //!
-//! Not here: ordered-set and hypothetical aggregates, moving-aggregate
-//! parameters, polymorphic transition functions, the btree check of
-//! `SORTOP`, `DROP CAST`.
+//! Not here: the btree check of `SORTOP`, ACL checks on the support
+//! functions and types.
 
 use crate::QueryCtx;
 use crate::analyze::{Cx, format_type_be, not_supported};
-use crate::typecmds::{conflicting, creation_namespace, lookup_func, no_function, qualified_name};
+use crate::typecmds::{creation_namespace, func_signature, no_function, qualified_name};
 use crate::utility::UtilityResult;
 use catalog::{AggDef, CatalogSnapshot};
-use errors::{PgError, Result, args, error, report, sqlstate};
+use errors::{Arg, PgError, Result, Severity, args, error, report, sqlstate};
 use parser::ast::{self, DefElem, Node, ObjectType, Stmt, TypeName};
 use storage::Oid;
 
 const BOOL: Oid = 16;
 const INT4: Oid = 23;
 const INTERNAL: Oid = 2281;
+const BYTEA: Oid = 17;
 const ANY: Oid = 2276;
 
 pub fn handles(stmt: &Stmt) -> bool {
@@ -355,35 +355,65 @@ fn create_cast(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateCastStmt) -> Result<Catal
         .1)
 }
 
-/// `lookup_agg_function`: the function `names` taking `argtypes` (exactly
-/// or binary-coercibly), and its return type.
-fn lookup_agg_function(cx: &Cx, names: &[String], argtypes: &[Oid]) -> Result<(Oid, Oid)> {
-    let cat = cx.cat;
-    let found = lookup_func(cx, names, argtypes).or_else(|| {
-        let n = names.last()?;
-        cat.procs_named(n)
-            .find(|p| {
-                p.proargtypes.len() == argtypes.len()
-                    && p.proargtypes
-                        .iter()
-                        .zip(argtypes)
-                        .all(|(&a, &b)| binary_coercible(cat, b, a).is_some())
-            })
-            .map(|p| p.oid)
-    });
-    let f = found.ok_or_else(|| no_function(cx, names, argtypes))?;
-    let p = cat.proc(f).unwrap();
-    if p.proretset {
+/// `lookup_agg_function`: the function `names` taking `argtypes` (VARIADIC
+/// not expanded, polymorphic inputs allowed), and its result type refined
+/// by `enforce_generic_type_consistency`.
+fn lookup_agg_function(
+    cx: &Cx,
+    names: &[String],
+    argtypes: &[Oid],
+    variadic: Oid,
+) -> Result<(Oid, Oid)> {
+    let sig = |t: &[Oid]| Arg::Msg(func_signature(cx, names, t));
+    let Some((f, rettype, retset, vatype, mut true_types)) = cx.agg_func_detail(names, argtypes)?
+    else {
+        return Err(no_function(cx, names, argtypes));
+    };
+    if retset {
         return Err(error!(
             sqlstate::DATATYPE_MISMATCH,
             "function %s returns a set",
-            names.join(".")
+            sig(argtypes)
         ));
     }
-    Ok((f, p.prorettype))
+    if variadic == ANY && vatype != ANY {
+        return Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "function %s must accept VARIADIC ANY to be used in this aggregate",
+            sig(argtypes)
+        ));
+    }
+    let rettype =
+        cx.enforce_generic_type_consistency_poly(argtypes, &mut true_types, rettype, true)?;
+    if argtypes
+        .iter()
+        .zip(&true_types)
+        .any(|(&a, &t)| !cx.cat.is_binary_coercible(a, t))
+    {
+        return Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "function %s requires run-time type coercion",
+            sig(&true_types)
+        ));
+    }
+    Ok((f, rettype))
 }
 
-/// `DefineAggregate` + `AggregateCreate` for a normal aggregate.
+/// `[m]finalfunc_modify`'s catalog value.
+fn modify_flag(e: &DefElem, s: &str) -> Result<u8> {
+    match s {
+        "read_only" => Ok(b'r'),
+        "shareable" => Ok(b's'),
+        "read_write" => Ok(b'w'),
+        _ => Err(error!(
+            sqlstate::SYNTAX_ERROR,
+            "parameter \"%s\" must be READ_ONLY, SHAREABLE, or READ_WRITE",
+            e.defname.as_str()
+        )),
+    }
+}
+
+/// `DefineAggregate` + `AggregateCreate`.
 fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<CatalogSnapshot> {
     let cat = cx.cat;
     let (ns, name) = creation_namespace(cx, &d.defnames)?;
@@ -399,39 +429,12 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
         let n = cat.namespace(ns).map_or("", |n| n.nspname.as_str());
         return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, n));
     }
-    let mut p: std::collections::HashMap<&str, &DefElem> = Default::default();
-    for el in &d.definition {
-        let k = match el.defname.as_str() {
-            "sfunc" | "stype" | "sspace" | "finalfunc" | "finalfunc_extra" | "finalfunc_modify"
-            | "combinefunc" | "serialfunc" | "deserialfunc" | "initcond" | "sortop"
-            | "parallel" | "basetype" | "hypothetical" => el.defname.as_str(),
-            "msfunc" | "minvfunc" | "mstype" | "msspace" | "mfinalfunc" | "mfinalfunc_extra"
-            | "mfinalfunc_modify" | "minitcond" => {
-                return Err(not_supported(
-                    "moving-aggregate parameters of CREATE AGGREGATE",
-                ));
-            }
-            // old spellings
-            "sfunc1" => "sfunc",
-            "stype1" => "stype",
-            "initcond1" => "initcond",
-            other => {
-                cx.warnings.borrow_mut().push(cx.pos(
-                    report!(
-                        Warning,
-                        sqlstate::SYNTAX_ERROR,
-                        "aggregate attribute \"%s\" not recognized",
-                        other
-                    ),
-                    el.location,
-                ));
-                continue;
-            }
-        };
-        if p.insert(k, el).is_some() {
-            return Err(conflicting(cx, el));
-        }
-    }
+    let (args, ndirect) = match &d.args {
+        Some((a, n)) if !d.oldstyle => (&a[..], *n),
+        _ => (&[][..], -1),
+    };
+    let mut kind = if ndirect >= 0 { b'o' } else { b'n' };
+    let ndirect = ndirect.max(0) as usize;
     let str_of = |el: &DefElem| -> Result<String> {
         match &el.arg {
             Some(Node::String(s)) | Some(Node::Float(s)) => Ok(s.clone()),
@@ -459,57 +462,66 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
             },
         }
     };
-    if p.get("hypothetical")
-        .is_some_and(|e| bool_of(e).unwrap_or(true))
-    {
-        return Err(not_supported("hypothetical-set aggregates"));
-    }
-    // the input types
-    let argtypes: Vec<Oid> = match (&d.args, d.oldstyle) {
-        (Some((params, direct)), false) => {
-            if *direct >= 0 {
-                return Err(not_supported("ordered-set aggregates"));
-            }
-            let mut v = Vec::new();
-            for a in params {
-                if !matches!(
-                    a.mode,
-                    ast::FunctionParameterMode::In
-                        | ast::FunctionParameterMode::Default
-                        | ast::FunctionParameterMode::Variadic
-                ) {
-                    return Err(error!(
-                        sqlstate::INVALID_FUNCTION_DEFINITION,
-                        "aggregates cannot have output arguments"
-                    ));
-                }
-                v.push(type_id(cx, &a.arg_type)?);
-            }
-            v
+    // defGetTypeName: a type name, or a string naming one
+    let type_name_of = |el: &DefElem| -> Result<TypeName> {
+        match &el.arg {
+            Some(Node::TypeName(t)) => Ok((**t).clone()),
+            Some(Node::String(s)) => Ok(TypeName {
+                names: vec![s.clone()],
+                location: el.location,
+                ..Default::default()
+            }),
+            _ => Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "argument of %s must be a type name",
+                el.defname.as_str()
+            )),
         }
-        (_, true) => {
-            let Some(b) = p.get("basetype") else {
-                return Err(error!(
-                    sqlstate::INVALID_FUNCTION_DEFINITION,
-                    "aggregate input type must be specified"
+    };
+    // later settings win, as in DefineAggregate
+    let mut p: std::collections::HashMap<&str, &DefElem> = Default::default();
+    for el in &d.definition {
+        let k = match el.defname.as_str() {
+            "sfunc" | "finalfunc" | "combinefunc" | "serialfunc" | "deserialfunc" | "msfunc"
+            | "minvfunc" | "mfinalfunc" | "finalfunc_extra" | "mfinalfunc_extra"
+            | "finalfunc_modify" | "mfinalfunc_modify" | "sortop" | "support" | "basetype"
+            | "stype" | "sspace" | "mstype" | "msspace" | "initcond" | "minitcond" | "parallel" => {
+                el.defname.as_str()
+            }
+            "hypothetical" => {
+                if bool_of(el)? {
+                    if kind == b'n' {
+                        return Err(error!(
+                            sqlstate::INVALID_FUNCTION_DEFINITION,
+                            "only ordered-set aggregates can be hypothetical"
+                        ));
+                    }
+                    kind = b'h';
+                }
+                continue;
+            }
+            // obsolete spellings
+            "sfunc1" => "sfunc",
+            "stype1" => "stype",
+            "initcond1" => "initcond",
+            other => {
+                // sent at once: an error may follow
+                ctx.session.notices.borrow_mut().push(report!(
+                    Warning,
+                    sqlstate::SYNTAX_ERROR,
+                    "aggregate attribute \"%s\" not recognized",
+                    other
                 ));
-            };
-            let t = match &b.arg {
-                Some(Node::TypeName(t)) => (**t).clone(),
-                _ => {
-                    return Err(error!(
-                        sqlstate::SYNTAX_ERROR,
-                        "argument of %s must be a type name", "basetype"
-                    ));
-                }
-            };
-            if t.names.len() == 1 && t.names[0].eq_ignore_ascii_case("any") {
-                vec![ANY]
-            } else {
-                vec![type_id(cx, &t)?]
+                continue;
             }
-        }
-        (None, false) => Vec::new(),
+        };
+        p.insert(k, el);
+    }
+    let Some(stype) = p.get("stype") else {
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "aggregate stype must be specified"
+        ));
     };
     let Some(sfunc) = p.get("sfunc") else {
         return Err(error!(
@@ -517,52 +529,179 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
             "aggregate sfunc must be specified"
         ));
     };
-    let Some(stype) = p.get("stype") else {
-        return Err(error!(
-            sqlstate::INVALID_FUNCTION_DEFINITION,
-            "aggregate stype must be specified"
-        ));
-    };
-    let st = match &stype.arg {
-        Some(Node::TypeName(t)) => type_id(cx, t)?,
-        _ => {
+    if p.contains_key("mstype") {
+        if !p.contains_key("msfunc") {
             return Err(error!(
-                sqlstate::SYNTAX_ERROR,
-                "argument of %s must be a type name", "stype"
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "aggregate msfunc must be specified when mstype is specified"
             ));
         }
-    };
-    if cat.typ(st).is_some_and(|t| t.typtype == b'p')
-        && !matches!(
-            st,
-            INTERNAL | 2283 | 2277 | 2776 | 3115 | 3831 | 5077 | 5078 | 5079 | 4537
-        )
-    {
-        return Err(error!(
-            sqlstate::INVALID_FUNCTION_DEFINITION,
-            "aggregate transition data type cannot be %s",
-            format_type_be(cat, cx.sp, st)
-        ));
+        if !p.contains_key("minvfunc") {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "aggregate minvfunc must be specified when mstype is specified"
+            ));
+        }
+    } else {
+        for (k, m) in [
+            (
+                "msfunc",
+                "aggregate msfunc must not be specified without mstype",
+            ),
+            (
+                "minvfunc",
+                "aggregate minvfunc must not be specified without mstype",
+            ),
+            (
+                "mfinalfunc",
+                "aggregate mfinalfunc must not be specified without mstype",
+            ),
+            (
+                "msspace",
+                "aggregate msspace must not be specified without mstype",
+            ),
+            (
+                "minitcond",
+                "aggregate minitcond must not be specified without mstype",
+            ),
+        ] {
+            if p.contains_key(k) {
+                return Err(PgError::new(
+                    Severity::Error,
+                    sqlstate::INVALID_FUNCTION_DEFINITION,
+                    m,
+                    vec![],
+                ));
+            }
+        }
     }
-    let initval = p.get("initcond").map(|e| str_of(e)).transpose()?;
-    let sspace = match p.get("sspace") {
-        Some(e) => str_of(e)?.parse::<i32>().map_err(|_| {
-            error!(
-                sqlstate::SYNTAX_ERROR,
-                "%s requires an integer value", "sspace"
-            )
-        })?,
-        None => 0,
+    let names = |k: &str| -> Result<Option<Vec<String>>> {
+        p.get(k).map(|e| qualified_name(e)).transpose()
     };
-    if sspace < 0 {
-        return Err(error!(
-            sqlstate::INVALID_PARAMETER_VALUE,
-            "aggregate transition space must be positive"
-        ));
+    let flag = |k: &str| -> Result<bool> {
+        Ok(p.get(k).map(|e| bool_of(e)).transpose()?.unwrap_or(false))
+    };
+    let finalextra = flag("finalfunc_extra")?;
+    let mfinalextra = flag("mfinalfunc_extra")?;
+    let default_modify = if kind == b'n' { b'r' } else { b'w' };
+    let modify = |k: &str| -> Result<u8> {
+        match p.get(k) {
+            Some(e) => modify_flag(e, &str_of(e)?.to_ascii_lowercase()),
+            None => Ok(default_modify),
+        }
+    };
+    let finalmodify = modify("finalfunc_modify")?;
+    let mfinalmodify = modify("mfinalfunc_modify")?;
+    let space = |k: &str| -> Result<i32> {
+        match p.get(k) {
+            Some(e) => str_of(e)?
+                .parse::<i32>()
+                .map_err(|_| error!(sqlstate::SYNTAX_ERROR, "%s requires an integer value", k)),
+            None => Ok(0),
+        }
+    };
+    let sspace = space("sspace")?;
+    let msspace = space("msspace")?;
+    // the input types (interpret_function_parameter_list)
+    let mut argmodes = Vec::new();
+    let mut argnames = Vec::new();
+    let mut variadic = 0;
+    let argtypes: Vec<Oid> = if d.oldstyle {
+        let Some(b) = p.get("basetype") else {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "aggregate input type must be specified"
+            ));
+        };
+        let t = type_name_of(b)?;
+        if t.names.join(".").eq_ignore_ascii_case("any") && t.array_bounds.is_empty() {
+            Vec::new()
+        } else {
+            vec![type_id(cx, &t)?]
+        }
+    } else {
+        if p.contains_key("basetype") {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "basetype is redundant with aggregate input type specification"
+            ));
+        }
+        let mut v = Vec::new();
+        for a in args {
+            let mode = match a.mode {
+                ast::FunctionParameterMode::In | ast::FunctionParameterMode::Default => b'i',
+                ast::FunctionParameterMode::Variadic => b'v',
+                _ => {
+                    return Err(error!(
+                        sqlstate::INVALID_FUNCTION_DEFINITION,
+                        "aggregates cannot have output arguments"
+                    ));
+                }
+            };
+            let t = type_id(cx, &a.arg_type)?;
+            if mode == b'v' {
+                variadic = match t {
+                    ANY => ANY,
+                    catalog::pseudo::ANYARRAY => catalog::pseudo::ANYELEMENT,
+                    catalog::pseudo::ANYCOMPATIBLEARRAY => catalog::pseudo::ANYCOMPATIBLE,
+                    _ => cat.element_type(t),
+                };
+            }
+            argmodes.push(mode);
+            argnames.push(a.name.clone().unwrap_or_default());
+            v.push(t);
+        }
+        v
+    };
+    let type_of = |e: &DefElem| -> Result<Oid> {
+        let t = type_id(cx, &type_name_of(e)?)?;
+        if cat.typ(t).is_some_and(|t| t.typtype == b'p')
+            && !crate::analyze::is_polymorphic(t)
+            && !(t == INTERNAL && ctx.superuser)
+        {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "aggregate transition data type cannot be %s",
+                format_type_be(cat, cx.sp, t)
+            ));
+        }
+        Ok(t)
+    };
+    let st = type_of(stype)?;
+    match (p.contains_key("serialfunc"), p.contains_key("deserialfunc")) {
+        (true, true) if st != INTERNAL => {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "serialization functions may be specified only when the aggregate transition data type is %s",
+                format_type_be(cat, cx.sp, INTERNAL)
+            ));
+        }
+        (true, false) | (false, true) => {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "must specify both or neither of serialization and deserialization functions"
+            ));
+        }
+        _ => {}
+    }
+    let mst = p
+        .get("mstype")
+        .map(|e| type_of(e))
+        .transpose()?
+        .unwrap_or(0);
+    let initval = p.get("initcond").map(|e| str_of(e)).transpose()?;
+    let minitval = p.get("minitcond").map(|e| str_of(e)).transpose()?;
+    // the initial values must be valid input for a non-pseudo type
+    for (v, t) in [(&initval, st), (&minitval, mst)] {
+        if let Some(v) = v
+            && cat.typ(t).is_some_and(|t| t.typtype != b'p')
+        {
+            crate::bind_param(ctx, t, v)?;
+        }
     }
     let parallel = match p.get("parallel") {
         None => b'u',
-        Some(e) => match str_of(e)?.to_ascii_lowercase().as_str() {
+        Some(e) => match str_of(e)?.as_str() {
             "safe" => b's',
             "unsafe" => b'u',
             "restricted" => b'r',
@@ -574,67 +713,135 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
             }
         },
     };
-    let names = |k: &str| -> Result<Option<Vec<String>>> {
-        p.get(k).map(|e| qualified_name(e)).transpose()
-    };
-    // transition function: (state, inputs...)
-    let mut targs = vec![st];
-    targs.extend(&argtypes);
-    let sf_names = qualified_name(sfunc)?;
-    let (transfn, trettype) = lookup_agg_function(cx, &sf_names, &targs)?;
-    if trettype != st {
-        return Err(error!(
-            sqlstate::DATATYPE_MISMATCH,
-            "return type of transition function %s is not %s",
-            sf_names.join("."),
-            format_type_be(cat, cx.sp, st)
-        ));
-    }
-    if cat.proc(transfn).is_some_and(|f| f.proisstrict)
-        && initval.is_none()
-        && (argtypes.is_empty() || binary_coercible(cat, argtypes[0], st).is_none())
-    {
-        return Err(error!(
-            sqlstate::INVALID_FUNCTION_DEFINITION,
-            "must not omit initial value when transition function is strict and transition type is not compatible with input type"
-        ));
-    }
-    let finalextra = p
-        .get("finalfunc_extra")
-        .map(|e| bool_of(e))
-        .transpose()?
-        .unwrap_or(false);
-    let (finalfn, mut rettype) = match names("finalfunc")? {
-        Some(n) => {
-            let mut fargs = vec![st];
-            if finalextra {
-                // the extra arguments: the input types
-                fargs.extend(&argtypes);
+    // AggregateCreate
+    let nargs = argtypes.len();
+    let poly = |t: Oid, m: &'static str, code| -> Result<()> {
+        match crate::funccmds::polymorphic_signature_detail(cx, t, &argtypes) {
+            Some(d) => {
+                Err(PgError::new(Severity::Error, code, m, vec![]).detail("%s", vec![Arg::Msg(d)]))
             }
-            lookup_agg_function(cx, &n, &fargs)?
+            None => Ok(()),
         }
-        None => (0, st),
     };
-    if finalfn == 0 {
-        rettype = st;
+    poly(
+        st,
+        "cannot determine transition data type",
+        sqlstate::INVALID_FUNCTION_DEFINITION,
+    )?;
+    if mst != 0 {
+        poly(
+            mst,
+            "cannot determine transition data type",
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+        )?;
     }
-    let finalmodify = match p.get("finalfunc_modify") {
-        None => b'r',
-        Some(e) => match str_of(e)?.to_ascii_lowercase().as_str() {
-            "read_only" => b'r',
-            "shareable" => b's',
-            "read_write" => b'w',
-            _ => {
+    if kind != b'n' && variadic != 0 && variadic != ANY {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "a variadic ordered-set aggregate must use VARIADIC type ANY"
+        ));
+    }
+    if kind == b'h' && ndirect < nargs {
+        let nagg = nargs - ndirect;
+        if variadic != 0
+            || ndirect < nagg
+            || argtypes[ndirect - nagg..ndirect] != argtypes[ndirect..]
+        {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "a hypothetical-set aggregate must have direct arguments matching its aggregated arguments"
+            ));
+        }
+    }
+    // the transition function: (state, aggregated inputs)
+    let tinputs: &[Oid] = if kind == b'n' {
+        &argtypes
+    } else if ndirect < nargs {
+        &argtypes[ndirect..]
+    } else {
+        &argtypes[nargs - 1..]
+    };
+    let strict_of = |f: Oid| cat.proc(f).is_some_and(|f| f.proisstrict);
+    let check_strict_init = |f: Oid, init: &Option<String>, t: Oid| -> Result<()> {
+        if strict_of(f) && init.is_none() && (nargs < 1 || !cat.is_binary_coercible(argtypes[0], t))
+        {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "must not omit initial value when transition function is strict and transition type is not compatible with input type"
+            ));
+        }
+        Ok(())
+    };
+    let trans_lookup = |n: &[String], t: Oid, inverse: bool| -> Result<Oid> {
+        let mut targs = vec![t];
+        targs.extend(tinputs);
+        let (f, r) = lookup_agg_function(cx, n, &targs, variadic)?;
+        if r != t {
+            let m = if inverse {
+                "return type of inverse transition function %s is not %s"
+            } else {
+                "return type of transition function %s is not %s"
+            };
+            return Err(PgError::new(
+                Severity::Error,
+                sqlstate::DATATYPE_MISMATCH,
+                m,
+                args![n.join("."), format_type_be(cat, cx.sp, t)],
+            ));
+        }
+        Ok(f)
+    };
+    let transfn = trans_lookup(&qualified_name(sfunc)?, st, false)?;
+    check_strict_init(transfn, &initval, st)?;
+    let mtransfn = match names("msfunc")? {
+        Some(n) => {
+            let f = trans_lookup(&n, mst, false)?;
+            check_strict_init(f, &minitval, mst)?;
+            f
+        }
+        None => 0,
+    };
+    let minvtransfn = match names("minvfunc")? {
+        Some(n) => {
+            let f = trans_lookup(&n, mst, true)?;
+            if strict_of(f) != strict_of(mtransfn) {
                 return Err(error!(
-                    sqlstate::SYNTAX_ERROR,
-                    "parameter \"finalfunc_modify\" must be READ_ONLY, SHAREABLE, or READ_WRITE"
+                    sqlstate::INVALID_FUNCTION_DEFINITION,
+                    "strictness of aggregate's forward and inverse transition functions must match"
                 ));
             }
-        },
+            f
+        }
+        None => 0,
+    };
+    // a final function: (state, direct args) or with finalfunc_extra
+    // (state, all args)
+    let final_lookup = |n: &[String], t: Oid, extra: bool| -> Result<(Oid, Oid)> {
+        let mut fargs = vec![t];
+        let (k, va) = if extra {
+            (nargs, variadic)
+        } else if ndirect < nargs {
+            (ndirect, 0)
+        } else {
+            (ndirect, variadic)
+        };
+        fargs.extend(&argtypes[..k]);
+        let (f, r) = lookup_agg_function(cx, n, &fargs, va)?;
+        if extra && strict_of(f) {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "final function with extra arguments must not be declared STRICT"
+            ));
+        }
+        Ok((f, r))
+    };
+    let (finalfn, rettype) = match names("finalfunc")? {
+        Some(n) => final_lookup(&n, st, finalextra)?,
+        None => (0, st),
     };
     let combinefn = match names("combinefunc")? {
         Some(n) => {
-            let (f, r) = lookup_agg_function(cx, &n, &[st, st])?;
+            let (f, r) = lookup_agg_function(cx, &n, &[st, st], 0)?;
             if r != st {
                 return Err(error!(
                     sqlstate::DATATYPE_MISMATCH,
@@ -643,24 +850,89 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
                     format_type_be(cat, cx.sp, st)
                 ));
             }
+            if st == INTERNAL && strict_of(f) {
+                return Err(error!(
+                    sqlstate::INVALID_FUNCTION_DEFINITION,
+                    "combine function with transition type %s must not be declared STRICT",
+                    format_type_be(cat, cx.sp, st)
+                ));
+            }
             f
         }
         None => 0,
     };
     let serialfn = match names("serialfunc")? {
-        Some(n) => lookup_agg_function(cx, &n, &[INTERNAL])?.0,
+        Some(n) => {
+            let (f, r) = lookup_agg_function(cx, &n, &[INTERNAL], 0)?;
+            if r != BYTEA {
+                return Err(error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "return type of serialization function %s is not %s",
+                    n.join("."),
+                    format_type_be(cat, cx.sp, BYTEA)
+                ));
+            }
+            f
+        }
         None => 0,
     };
     let deserialfn = match names("deserialfunc")? {
-        Some(n) => lookup_agg_function(cx, &n, &[17, INTERNAL])?.0,
+        Some(n) => {
+            let (f, r) = lookup_agg_function(cx, &n, &[BYTEA, INTERNAL], 0)?;
+            if r != INTERNAL {
+                return Err(error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "return type of deserialization function %s is not %s",
+                    n.join("."),
+                    format_type_be(cat, cx.sp, INTERNAL)
+                ));
+            }
+            f
+        }
         None => 0,
     };
+    poly(
+        rettype,
+        "cannot determine result data type",
+        sqlstate::DATATYPE_MISMATCH,
+    )?;
+    if rettype == INTERNAL && !argtypes.contains(&INTERNAL) {
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "unsafe use of pseudo-type \"internal\""
+        )
+        .detail(
+            "%s",
+            vec![Arg::Msg(errors::Msg::new(
+                "A result of type internal requires at least one input of type internal.",
+            ))],
+        ));
+    }
+    let mut mfinalfn = 0;
+    if mst != 0 {
+        let mret = match names("mfinalfunc")? {
+            Some(n) => {
+                let (f, r) = final_lookup(&n, mst, mfinalextra)?;
+                mfinalfn = f;
+                r
+            }
+            None => mst,
+        };
+        if mret != rettype {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "moving-aggregate implementation returns type %s, but plain implementation returns type %s",
+                format_type_be(cat, cx.sp, mret),
+                format_type_be(cat, cx.sp, rettype)
+            ));
+        }
+    }
     let sortop = match names("sortop")? {
         Some(n) => {
-            if argtypes.len() != 1 {
+            if nargs != 1 {
                 return Err(error!(
                     sqlstate::INVALID_FUNCTION_DEFINITION,
-                    "a sort operator can only be specified for single-argument aggregates"
+                    "sort operator can only be specified for single-argument aggregates"
                 ));
             }
             let ns: Vec<&str> = n.iter().map(String::as_str).collect();
@@ -677,18 +949,84 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
         }
         None => 0,
     };
-    if cat.proc_by_signature(&name, &argtypes, ns).is_some() {
-        return Err(error!(
-            sqlstate::DUPLICATE_FUNCTION,
-            "function \"%s\" already exists with same argument types",
-            name.as_str()
-        ));
-    }
+    let support = match names("support")? {
+        Some(n) => {
+            let (f, r) = lookup_agg_function(cx, &n, &[INTERNAL], 0)?;
+            if r != INTERNAL {
+                return Err(error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "return type of support function %s is not %s",
+                    n.join("."),
+                    format_type_be(cat, cx.sp, INTERNAL)
+                ));
+            }
+            if !ctx.superuser {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "must be superuser to specify a support function"
+                ));
+            }
+            f
+        }
+        None => 0,
+    };
+    // ProcedureCreate's replace checks, then AggregateCreate's
+    let replace = match cat.proc_by_signature(&name, &argtypes, ns) {
+        None => None,
+        Some(_) if !d.replace => {
+            return Err(error!(
+                sqlstate::DUPLICATE_FUNCTION,
+                "function \"%s\" already exists with same argument types",
+                name.as_str()
+            ));
+        }
+        Some(old) => {
+            if old.prokind != b'a' {
+                let detail = match old.prokind {
+                    b'f' => "\"%s\" is a function.",
+                    b'p' => "\"%s\" is a procedure.",
+                    _ => "\"%s\" is a window function.",
+                };
+                return Err(
+                    error!(sqlstate::WRONG_OBJECT_TYPE, "cannot change routine kind")
+                        .detail(detail, args![name.clone()]),
+                );
+            }
+            if old.prorettype != rettype || old.proretset {
+                let sig = crate::funccmds::format_procedure(cx, old.oid);
+                return Err(error!(
+                    sqlstate::INVALID_FUNCTION_DEFINITION,
+                    "cannot change return type of existing function"
+                )
+                .hint("Use %s %s first.", args!["DROP AGGREGATE", sig]));
+            }
+            let oldagg = cat.aggregate(old.oid);
+            let oldkind = oldagg.map_or(b'n', |a| a.aggkind);
+            if oldkind != kind {
+                let detail = match oldkind {
+                    b'n' => "\"%s\" is an ordinary aggregate function.",
+                    b'o' => "\"%s\" is an ordered-set aggregate.",
+                    _ => "\"%s\" is a hypothetical-set aggregate.",
+                };
+                return Err(
+                    error!(sqlstate::WRONG_OBJECT_TYPE, "cannot change routine kind")
+                        .detail(detail, args![name.clone()]),
+                );
+            }
+            if oldagg.is_some_and(|a| a.aggnumdirectargs as usize != ndirect) {
+                return Err(error!(
+                    sqlstate::INVALID_FUNCTION_DEFINITION,
+                    "cannot change number of direct arguments of an aggregate function"
+                ));
+            }
+            Some(old.oid)
+        }
+    };
+    let named = argnames.iter().any(|n| !n.is_empty());
     let def = AggDef {
         name,
         namespace: ns,
         owner: ctx.role,
-        argtypes,
         rettype,
         parallel,
         transfn,
@@ -702,6 +1040,21 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
         transtype: st,
         transspace: sspace,
         initval,
+        kind,
+        numdirectargs: ndirect as i16,
+        variadic,
+        argmodes: (variadic != 0).then_some(argmodes),
+        argnames: named.then_some(argnames),
+        support,
+        mtransfn,
+        minvtransfn,
+        mfinalfn,
+        mfinalextra,
+        mfinalmodify,
+        mtranstype: mst,
+        mtransspace: msspace,
+        minitval,
+        argtypes,
     };
-    Ok(cat.aggregate_create(ctx.xact, &def)?.1)
+    Ok(cat.aggregate_create(ctx.xact, &def, replace)?.1)
 }

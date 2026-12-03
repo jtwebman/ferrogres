@@ -1015,9 +1015,7 @@ pub fn float8_regr_combine(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
     }
     if [sx, sxx, sy, syy, sxy].iter().any(|v| v.is_infinite()) {
         if ((sx.is_infinite() || sxx.is_infinite()) && !sx1.is_infinite() && !sx2.is_infinite())
-            || ((sy.is_infinite() || syy.is_infinite())
-                && !sy1.is_infinite()
-                && !sy2.is_infinite())
+            || ((sy.is_infinite() || syy.is_infinite()) && !sy1.is_infinite() && !sy2.is_infinite())
             || (sxy.is_infinite()
                 && !sx1.is_infinite()
                 && !sx2.is_infinite()

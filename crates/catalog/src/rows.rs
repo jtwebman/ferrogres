@@ -331,9 +331,11 @@ catalog_row!(/// `pg_aggregate`. `agginitval` is the transition state's initial 
 /// as text (the transition type's input function reads it), NULL for none.
 PgAggregate = 2600; {
     aggfnoid: Oid, aggkind: u8, aggnumdirectargs: i16, aggtransfn: Oid, aggfinalfn: Oid,
-    aggcombinefn: Oid, aggserialfn: Oid, aggdeserialfn: Oid, aggfinalextra: bool,
-    aggfinalmodify: u8, aggsortop: Oid, aggtranstype: Oid, aggtransspace: i32,
-    agginitval: Option<String>,
+    aggcombinefn: Oid, aggserialfn: Oid, aggdeserialfn: Oid, aggmtransfn: Oid,
+    aggminvtransfn: Oid, aggmfinalfn: Oid, aggfinalextra: bool, aggmfinalextra: bool,
+    aggfinalmodify: u8, aggmfinalmodify: u8, aggsortop: Oid, aggtranstype: Oid,
+    aggtransspace: i32, aggmtranstype: Oid, aggmtransspace: i32, agginitval: Option<String>,
+    aggminitval: Option<String>,
 });
 
 catalog_row!(/// `pg_cast`.
