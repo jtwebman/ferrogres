@@ -81,6 +81,7 @@
 pub mod aclchk;
 pub mod analyze;
 mod analyzestats;
+mod extstats_build;
 mod basetype;
 mod castagg;
 mod cluster;

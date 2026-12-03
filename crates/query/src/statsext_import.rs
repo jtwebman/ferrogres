@@ -59,7 +59,7 @@ fn array_of(c: &Ctx, d: &Datum, typ: Oid) -> Result<Array> {
     Array::decode(d.as_bytes(), &e)
 }
 
-fn statistic_typid(cat: &CatalogSnapshot) -> Oid {
+pub(crate) fn statistic_typid(cat: &CatalogSnapshot) -> Oid {
     cat.rel(PG_STATISTIC_RELID).map_or(0, |r| r.reltype)
 }
 

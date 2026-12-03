@@ -37,6 +37,10 @@ pub(crate) struct Analyzed {
     pub deadrows: f64,
     /// The pg_statistic rows to write (`update_attstats`).
     pub stats: Vec<Tuple>,
+    /// The pg_statistic_ext_data rows to write (`statext_store`).
+    pub ext: Vec<Tuple>,
+    /// WARNINGs of the extended statistics build.
+    pub warnings: Vec<PgError>,
 }
 
 enum Compute {
@@ -46,9 +50,9 @@ enum Compute {
 }
 
 /// `VacAttrStats` for one column.
-struct Col<'a> {
-    att: &'a PgAttribute,
-    target: i32,
+pub(crate) struct Col<'a> {
+    pub att: &'a PgAttribute,
+    pub target: i32,
     compute: Compute,
     eqopr: Oid,
     ltopr: Oid,
@@ -91,6 +95,15 @@ fn examine<'a>(
         Some(t) if t > 0 => t as i32,
         _ => default_target,
     };
+    examine_target(cat, att, target)
+}
+
+/// `examine_attribute` / `examine_expression` once the target is known.
+pub(crate) fn examine_target<'a>(
+    cat: &CatalogSnapshot,
+    att: &'a PgAttribute,
+    target: i32,
+) -> Result<Option<Col<'a>>> {
     let Some(ty) = cat.typ(att.atttypid) else {
         return Ok(None);
     };
@@ -131,12 +144,12 @@ fn examine<'a>(
 /// A slot: kind, operator, numbers, values.
 type Slot = (i16, Oid, Option<Vec<f32>>, Option<Vec<Datum>>);
 /// Sampled rows' values.
-type Rows = Vec<Vec<Option<Datum>>>;
+pub(crate) type Rows = Vec<Vec<Option<Datum>>>;
 
 /// A column statistic as the compute functions leave it.
 #[derive(Default)]
-struct Stats {
-    valid: bool,
+pub(crate) struct Stats {
+    pub valid: bool,
     nullfrac: f32,
     width: i32,
     distinct: f32,
@@ -191,8 +204,12 @@ pub(crate) fn analyze_rel(
         .chain(indexes.iter().flat_map(|i| i.1.iter().map(|c| &c.1))))
     .map(|c| 300 * c.target)
     .fold(100, i32::max) as usize;
+    let (ext_entries, ext_rows) = crate::extstats_build::entries(cat, relid, &cols, default_target)?;
+    let targrows = targrows.max(ext_rows);
     let (pages, rows, totalrows, deadrows) = acquire_sample_rows(ctx, cat, relid, targrows)?;
     let mut stats = Vec::new();
+    let mut ext = Vec::new();
+    let mut warnings = Vec::new();
     if !rows.is_empty() {
         for c in &cols {
             let i = (c.att.attnum - 1) as usize;
@@ -220,12 +237,17 @@ pub(crate) fn analyze_rel(
                 ctx, cat, relid, ind, icols, &rows, totalrows,
             )?);
         }
+        ext = crate::extstats_build::build(
+            ctx, cat, relid, &ext_entries, &cols, &rows, totalrows, &mut warnings,
+        )?;
     }
     Ok(Analyzed {
         pages,
         totalrows,
         deadrows,
         stats,
+        ext,
+        warnings,
     })
 }
 
@@ -369,7 +391,7 @@ fn stored_width(att: &PgAttribute, d: &Datum) -> f64 {
     }
 }
 
-fn compute(c: &Col, vals: &[Option<&Datum>], totalrows: f64) -> Result<Stats> {
+pub(crate) fn compute(c: &Col, vals: &[Option<&Datum>], totalrows: f64) -> Result<Stats> {
     match &c.compute {
         Compute::Trivial => Ok(compute_trivial_stats(c, vals)),
         Compute::Distinct(eq) => compute_distinct_stats(c, *eq, vals, totalrows),
@@ -402,7 +424,7 @@ fn width_of(c: &Col, total: f64, nonnull: usize) -> i32 {
 }
 
 /// `compute_trivial_stats`.
-fn compute_trivial_stats(c: &Col, vals: &[Option<&Datum>]) -> Stats {
+pub(crate) fn compute_trivial_stats(c: &Col, vals: &[Option<&Datum>]) -> Stats {
     let nulls = vals.iter().filter(|v| v.is_none()).count();
     let nonnull = vals.len() - nulls;
     let total: f64 = vals.iter().flatten().map(|d| stored_width(c.att, d)).sum();
@@ -789,7 +811,7 @@ fn analyze_mcv_list(
 }
 
 /// `build_statistic_tuple`.
-fn statistic_tuple(c: &Col, relid: Oid, s: &Stats) -> Result<Tuple> {
+pub(crate) fn statistic_tuple(c: &Col, relid: Oid, s: &Stats) -> Result<Tuple> {
     let a = c.att;
     let mut t = empty_statistic(relid, a.attnum, false);
     t[crate::statsimport::STANULLFRAC] = Some(Datum::from_f32(s.nullfrac));
