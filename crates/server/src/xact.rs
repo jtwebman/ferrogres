@@ -746,6 +746,7 @@ impl Xact {
         self.generation += 1;
         self.snapshot = None;
         let ddl = self.ddl.take();
+        let changed = ddl.clone();
         let shared = std::mem::take(&mut self.shared_ddl);
         let r = match self.tx.take() {
             Some(tx) => match &self.storage {
@@ -754,6 +755,9 @@ impl Xact {
             },
             None => Ok(()),
         };
+        if let (Ok(()), Some((l, h)), Some((base, ours))) = (&r, &self.stats, changed) {
+            l.borrow_mut().objects_changed(h, true, &base, &ours);
+        }
         self.stats_end(r.is_ok());
         r
     }
@@ -779,9 +783,12 @@ impl Xact {
         guc.end_nest_level(false, 1);
         self.aborted = true;
         self.snapshot = None;
-        self.ddl = None;
+        let ddl = self.ddl.take();
         self.shared_ddl = false;
         if self.tx.is_some() {
+            if let (Some((l, h)), Some((base, ours))) = (&self.stats, ddl) {
+                l.borrow_mut().objects_changed(h, false, &base, &ours);
+            }
             self.stats_end(false);
         }
         if let Some(tx) = self.tx.take()

@@ -496,6 +496,54 @@ impl Local {
         }
     }
 
+    /// An ending transaction changed the catalogs from `base` to `ours`
+    /// (`pgstat_create_transactional`/`pgstat_drop_transactional`, done at
+    /// transaction end by comparing the catalogs instead of at each
+    /// CREATE/DROP). The relations and functions it created start without
+    /// stats if it commits, and lose the ones it counted if it aborts;
+    /// the ones it dropped lose theirs if it commits.
+    pub fn objects_changed(
+        &mut self,
+        hub: &StatsHub,
+        commit: bool,
+        base: &catalog::CatalogSnapshot,
+        ours: &catalog::CatalogSnapshot,
+    ) {
+        let db = self.db;
+        let mut s = hub.store();
+        for c in &ours.rows.class {
+            if base.rel(c.oid).is_none() {
+                s.tabs.remove(&(db, c.oid));
+                if !commit {
+                    self.tabs.remove(&c.oid);
+                }
+            }
+        }
+        for p in &ours.rows.proc {
+            if base.proc(p.oid).is_none() {
+                s.funcs.remove(&(db, p.oid));
+                if !commit {
+                    self.funcs.remove(&p.oid);
+                }
+            }
+        }
+        if !commit {
+            return;
+        }
+        for c in &base.rows.class {
+            if ours.rel(c.oid).is_none() {
+                s.tabs.remove(&(db, c.oid));
+                self.tabs.remove(&c.oid);
+            }
+        }
+        for p in &base.rows.proc {
+            if ours.proc(p.oid).is_none() {
+                s.funcs.remove(&(db, p.oid));
+                self.funcs.remove(&p.oid);
+            }
+        }
+    }
+
     /// `pgstat_report_stat`: add the pending counts to the shared entries.
     fn flush(&mut self, hub: &StatsHub, commit: bool) {
         let db = self.db;
@@ -614,19 +662,23 @@ impl Local {
     }
 
     /// `pgstat_fetch_stat_tabentry`.
-    pub fn fetch_tab(&mut self, hub: &StatsHub, mode: Consistency, rel: Oid) -> Option<TabEntry> {
-        let k = (self.db, rel);
-        self.fetch(hub, mode, Key::Tab(rel), |s| s.tabs.get(&k).copied(), |s, v| {
+    /// `db` is 0 for a shared relation. Counts pending make an (empty)
+    /// entry, as stock's shared entry is made at the first count.
+    pub fn fetch_tab(&mut self, hub: &StatsHub, mode: Consistency, db: Oid, rel: Oid) -> Option<TabEntry> {
+        let k = (db, rel);
+        let e = self.fetch(hub, mode, Key::Tab(rel), |s| s.tabs.get(&k).copied(), |s, v| {
             s.tabs.insert(k, v);
-        })
+        });
+        e.or_else(|| self.has_pending(rel, false).then(TabEntry::default))
     }
 
     /// `pgstat_fetch_stat_funcentry`.
     pub fn fetch_func(&mut self, hub: &StatsHub, mode: Consistency, f: Oid) -> Option<FuncEntry> {
         let k = (self.db, f);
-        self.fetch(hub, mode, Key::Func(f), |s| s.funcs.get(&k).copied(), |s, v| {
+        let e = self.fetch(hub, mode, Key::Func(f), |s| s.funcs.get(&k).copied(), |s, v| {
             s.funcs.insert(k, v);
-        })
+        });
+        e.or_else(|| self.has_pending(f, true).then(FuncEntry::default))
     }
 
     /// `pgstat_fetch_stat_dbentry`.
@@ -647,6 +699,16 @@ impl Local {
             c.tuples_deleted += l.del;
         }
         Some(c)
+    }
+
+    /// Whether the session has counts pending for relation or function
+    /// `oid` (they have a shared entry in stock from the first count).
+    pub fn has_pending(&self, oid: Oid, func: bool) -> bool {
+        if func {
+            self.funcs.contains_key(&oid)
+        } else {
+            self.tabs.contains_key(&oid)
+        }
     }
 
     /// `find_funcstat_entry`.

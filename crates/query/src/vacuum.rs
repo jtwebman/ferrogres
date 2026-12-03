@@ -514,6 +514,12 @@ pub(crate) fn exec_vacuum(
                     cur = Some(base.put_statistics(ctx.xact, a.stats)?);
                 }
                 set_stats(&mut cur, relid, a.pages, a.totalrows as f32, None)?;
+            } else if r.relkind == b'p'
+                && let Some(h) = &ctx.session.stats_hub
+            {
+                // do_analyze_rel's inh pass of a partitioned table
+                let start = crate::pgstat::now();
+                h.report_analyze(cat.db.oid, relid, 0, 0, va_cols.is_empty(), start);
             }
         }
     }

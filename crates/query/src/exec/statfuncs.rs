@@ -23,7 +23,12 @@ fn oid0(a: &[Option<Datum>]) -> Oid {
 
 fn tab(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<TabEntry>> {
     let rel = oid0(a);
-    Ok(stats(cx, |l, h, m| l.fetch_tab(h, m, rel))?.flatten())
+    let shared = cx.io.cat.rel(rel).is_some_and(|r| r.relisshared);
+    Ok(stats(cx, |l, h, m| {
+        let db = if shared { 0 } else { l.db };
+        l.fetch_tab(h, m, db, rel)
+    })?
+    .flatten())
 }
 
 /// `PG_STAT_GET_RELENTRY_INT64`: 0 without an entry.
@@ -48,6 +53,10 @@ fn ts(t: i64) -> Option<Datum> {
 /// `PG_STAT_GET_XACT_RELENTRY_INT64`: the session's pending counts.
 fn xact_i64(cx: &FnCx, a: &[Option<Datum>], f: fn(&TabCounts) -> i64) -> Result<Option<Datum>> {
     let rel = oid0(a);
+    // pgstat_drop_relation zeroes a dropped table's counts
+    if cx.io.cat.rel(rel).is_none() {
+        return Ok(Some(Datum::from_i64(0)));
+    }
     let c = cx.env()?.session.stats.borrow().pending_tab(rel);
     Ok(Some(Datum::from_i64(c.map_or(0, |c| f(&c)))))
 }
@@ -90,7 +99,10 @@ fn text_arg(a: &[Option<Datum>], i: usize) -> Option<String> {
 fn reset_one(cx: &FnCx, a: &[Option<Datum>], func: bool) -> Result<Option<Datum>> {
     let env = cx.env()?;
     if let Some(h) = &env.session.stats_hub {
-        h.reset_one(env.session.stats.borrow().db, oid0(a), func);
+        // IsSharedRelation: a shared catalog's stats are under database 0
+        let shared = !func && cx.io.cat.rel(oid0(a)).is_some_and(|r| r.relisshared);
+        let db = if shared { 0 } else { env.session.stats.borrow().db };
+        h.reset_one(db, oid0(a), func);
     }
     void()
 }
@@ -323,12 +335,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let have = match kind.to_ascii_lowercase().as_str() {
                 "archiver" | "bgwriter" | "checkpointer" | "io" | "lock" | "slru" | "wal" => true,
                 k @ ("database" | "relation" | "function") => {
-                    stats(cx, |_, h, _| {
+                    stats(cx, |l, h, _| {
                         let s = h.store();
+                        let mine = db == l.db && l.has_pending(obj, k == "function");
                         match k {
-                            "database" => s.dbs.contains_key(&db),
-                            "relation" => s.tabs.contains_key(&(db, obj)),
-                            _ => s.funcs.contains_key(&(db, obj)),
+                            "database" => obj == 0 && s.dbs.contains_key(&db),
+                            "relation" => mine || s.tabs.contains_key(&(db, obj)),
+                            _ => mine || s.funcs.contains_key(&(db, obj)),
                         }
                     })?
                     .unwrap_or(false)
