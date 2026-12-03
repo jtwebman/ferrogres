@@ -882,6 +882,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: regress files where hash is the only gap pass (macaddr, macaddr8, uuid, oid8, xid, hash_index core cases); stock opens an index we built and returns the same rows, we read stock-built hash indexes; regress count not lower.
 
 
+### P4-4 SP-GiST access method, slice 1
+- status: doing (agent p4-4)
+- deps: P2-2, P2-3a
+- owns: crates/storage (new spgist module, its WAL + redo), crates/catalog/crates/query (AM dispatch points for spgist only), crates/types (spgist opclass support fns)
+- do: SP-GiST with stock's on-disk format (spgist_private.h: metapage, inner/leaf tuples, nodes, redirect/placeholder tuples, page types, last-used-page cache), `spgdoinsert` (choose/split/addNode, picksplit), scans (`inner_consistent`/`leaf_consistent`, ordered scans via `KNN` distance if cheap), VACUUM, WAL records like stock's spgist rmgr (pg_waldump) + our redo; built-in opclasses in order of regress use: quad_point_ops / kd_point_ops (point), range_ops, text_ops (radix tree), inet_ops, box_ops / poly_ops (quad tree over boxes); `spgcostestimate`; EXPLAIN like stock.
+- done when: create_index_spgist, spgist, box, inet, polygon and rangetypes spgist parts match stock when run individually through psql; stock opens an SP-GiST index we built (amcheck has no spgist: compare index scans + page bytes) and we read stock's; regress count not lower.
+
 ### P4-3b hash index leftovers
 - status: todo
 - deps: P4-3
