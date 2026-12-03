@@ -1196,6 +1196,12 @@ fn transform_select_stmt(
         if q.has_window_funcs {
             return not("%s is not allowed with window functions");
         }
+        fn srf(e: &Expr) -> bool {
+            matches!(e, Expr::Func(f) if f.funcretset) || e.children().into_iter().any(srf)
+        }
+        if q.target_list.iter().any(|t| srf(&t.expr)) {
+            return not("%s is not allowed with set-returning functions in the target list");
+        }
     }
     Ok(q)
 }

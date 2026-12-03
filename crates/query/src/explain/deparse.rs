@@ -106,6 +106,15 @@ fn scanrelid(p: &Plan) -> Option<usize> {
     }
 }
 
+/// The sort-input column a Var `(RESULT_VARNO, attno)` over `ctx` reads
+/// (under the final projection's ProjectSets).
+pub(super) fn result_col(mut ctx: &Plan, attno: i16, lvl: usize) -> Option<Col<'_>> {
+    while let Plan::ProjectSet { child: Some(c), .. } = ctx {
+        ctx = c;
+    }
+    out_col(ctx, usize::try_from(attno).ok()?.checked_sub(1)?, lvl)
+}
+
 /// Output column `i` (0-based) of `p`.
 pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
     match p {
@@ -203,6 +212,10 @@ impl<'a> Ex<'a> {
                 find(ctx, &|p| matches!(p, Plan::WindowAgg { .. }))
                 && let Some(c) = out_col(child, a - 1, lvl)
             {
+                return Def::Expr(c);
+            }
+        } else if varno == RESULT_VARNO {
+            if let Some(c) = result_col(ctx, attno, lvl) {
                 return Def::Expr(c);
             }
         } else if varno > WINDOW_VARNO && varno <= PROJSET_VARNO {

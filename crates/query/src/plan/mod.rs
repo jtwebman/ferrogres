@@ -1182,6 +1182,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 })),
             },
             Some(Vec::new()),
+            None,
         )]
     } else {
         p.collect_needed();
@@ -1394,16 +1395,18 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 plan = w;
                 hashed = Some(order);
             }
+            let (mut plan, post) = make_sort_input_target(cat, q, plan);
             if q.command_type == CmdType::Select {
                 mark_projecting_scan(&mut plan);
             }
-            out.push((p.push_target(project_set(cat, plan)?), hashed));
+            out.push((p.push_target(project_set(cat, plan)?), hashed, post));
         }
         out
     };
     let mut finished = Vec::new();
-    for (i, (plan, hashed)) in cands.into_iter().enumerate() {
-        finished.extend(p.finish_upper(plan, hashed, cheap.get(i).copied().unwrap_or(true))?);
+    for (i, (plan, hashed, post)) in cands.into_iter().enumerate() {
+        let cheapest = cheap.get(i).copied().unwrap_or(true);
+        finished.extend(p.finish_upper(plan, hashed, cheapest, post.as_ref())?);
     }
     let mut plan = if finished.len() == 1 {
         finished.pop().unwrap()
@@ -2299,6 +2302,104 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
     })
 }
 
+/// The final target list over a sort-input target, and the sort input's
+/// columns as target entries (for the Sort and Unique keys).
+type SortInput = (Vec<Expr>, Vec<TargetEntry>);
+
+/// matches planner.c `make_sort_input_target`: with ORDER BY, the
+/// set-returning and volatile columns that aren't sort / group / DISTINCT
+/// keys run after the Sort and Unique (SRFs only if none is a key). The
+/// projection `plan` then computes the other columns and the Vars the
+/// postponed ones read; the returned final target list reads those as
+/// `(RESULT_VARNO, n)`.
+///
+/// ponytail: expensive columns aren't postponed under a LIMIT (no row
+/// changes), nor columns with subqueries (nor any SRF if one has one).
+fn make_sort_input_target(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    plan: Plan,
+) -> (Plan, Option<SortInput>) {
+    let Plan::Result {
+        tlist,
+        qual,
+        child: Some(child),
+    } = plan
+    else {
+        return (plan, None);
+    };
+    let keyed = |i: usize| q.target_list.get(i).is_none_or(|t| t.ressortgroupref != 0);
+    let opaque = |e: &Expr| has_sublink(e) || has_subplan(e);
+    let srf_col = |i: usize| !keyed(i) && has_srf(&tlist[i]);
+    let srf_keys = (0..tlist.len()).any(|i| keyed(i) && has_srf(&tlist[i]));
+    let srfs = !srf_keys && (0..tlist.len()).any(srf_col);
+    let postpone: Vec<bool> = (0..tlist.len())
+        .map(|i| {
+            if srf_col(i) {
+                srfs
+            } else {
+                !keyed(i) && cost::func_volatility(cat, &tlist[i], b'v') && !opaque(&tlist[i])
+            }
+        })
+        .collect();
+    if q.sort_clause.is_empty()
+        || tlist.len() != q.target_list.len()
+        || (0..tlist.len()).any(|i| postpone[i] && opaque(&tlist[i]))
+        || !postpone.contains(&true)
+    {
+        let plan = Plan::Result {
+            tlist,
+            qual,
+            child: Some(child),
+        };
+        return (plan, None);
+    }
+    let out_var = |col: usize, e: &Expr| {
+        crate::analyze::var(
+            RESULT_VARNO,
+            col as i16 + 1,
+            e.typ(),
+            e.typmod(),
+            e.collation(),
+        )
+    };
+    let (mut lower, mut entries, mut top) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, e) in tlist.iter().enumerate() {
+        top.push(if postpone[i] {
+            e.clone()
+        } else {
+            lower.push(e.clone());
+            entries.push(q.target_list[i].clone());
+            out_var(lower.len() - 1, e)
+        });
+    }
+    for (i, e) in top.iter_mut().enumerate() {
+        if !postpone[i] {
+            continue;
+        }
+        crate::nodes::read::map_vars(e, 0, &mut |v, d| {
+            if v.varlevelsup != d {
+                return None;
+            }
+            let me = Expr::Var(Var {
+                varlevelsup: 0,
+                ..v.clone()
+            });
+            let col = lower.iter().position(|x| *x == me).unwrap_or_else(|| {
+                lower.push(me.clone());
+                lower.len() - 1
+            });
+            Some(out_var(col, &me))
+        });
+    }
+    let plan = Plan::Result {
+        tlist: lower,
+        qual,
+        child: Some(child),
+    };
+    (plan, Some((top, entries)))
+}
+
 /// The target list position of a sort or group clause's expression.
 pub(crate) fn sort_group_col(tlist: &[TargetEntry], sc: &SortGroupClause) -> usize {
     tlist
@@ -3018,8 +3119,18 @@ impl Planner<'_, '_> {
     /// ORDER BY, LIMIT. `by`: the order the grouping returns its rows in.
     /// `cheapest`: `plan` is over the cheapest input path (else DISTINCT
     /// only uses it presorted, or partly with incremental sort).
-    fn finish_upper(&self, plan: Plan, by: Sorted, cheapest: bool) -> Result<Vec<Plan>> {
+    /// `post`: the final target list over a sort-input target
+    /// ([`make_sort_input_target`]), projected after the ORDER BY.
+    fn finish_upper(
+        &self,
+        plan: Plan,
+        by: Sorted,
+        cheapest: bool,
+        post: Option<&SortInput>,
+    ) -> Result<Vec<Plan>> {
         let (q, cat) = (self.q, self.cat);
+        // the columns the Sort and Unique see
+        let tl: &[TargetEntry] = post.map_or(&q.target_list, |p| &p.1);
         // The order the rows are in so far (sort clauses), for ORDER BY.
         let mut sorted: Vec<&SortGroupClause> = Vec::new();
         if q.set_operations.is_none() {
@@ -3041,7 +3152,7 @@ impl Planner<'_, '_> {
                 let group = dclauses
                     .iter()
                     .map(|c| SortKey {
-                        col: sort_group_col(&q.target_list, c),
+                        col: sort_group_col(tl, c),
                         cmp_proc: 0,
                         reverse: false,
                         nulls_first: false,
@@ -3064,7 +3175,7 @@ impl Planner<'_, '_> {
                     } else {
                         dclauses.clone()
                     };
-                let dkeys = sort_keys(cat, &q.target_list, &dclauses)?;
+                let dkeys = sort_keys(cat, tl, &dclauses)?;
                 // get_useful_pathkeys_for_distinct: also the input's
                 // leading keys first, then the rest
                 let same = |a: &SortGroupClause, b: &SortGroupClause| {
@@ -3094,7 +3205,7 @@ impl Planner<'_, '_> {
                     }
                 }
                 for by in bys {
-                    let keys = sort_keys(cat, &q.target_list, &by)?;
+                    let keys = sort_keys(cat, tl, &by)?;
                     // make_ordered_path
                     let n = common_prefix(&by, &sorted);
                     let child = if n == by.len() {
@@ -3142,13 +3253,21 @@ impl Planner<'_, '_> {
             let n = common_prefix(&order, &sorted);
             let satisfied = (self.presorted && !q.has_window_funcs) || n == order.len();
             if !satisfied {
-                let keys = sort_keys(cat, &q.target_list, &order)?;
+                let keys = sort_keys(cat, tl, &order)?;
                 plan = Plan::Sort {
                     keys,
                     exprs: Vec::new(),
                     presorted: if self.incremental_sort() { n } else { 0 },
                     child: Box::new(plan),
                 };
+            }
+            if let Some((tlist, _)) = post {
+                let proj = Plan::Result {
+                    tlist: tlist.clone(),
+                    qual: Vec::new(),
+                    child: Some(Box::new(plan)),
+                };
+                plan = project_set(cat, proj)?;
             }
             if !q.row_marks.is_empty() {
                 // create_lockrows_path, under the LIMIT
@@ -3473,7 +3592,6 @@ impl Planner<'_, '_> {
             && q.grouping_sets.is_empty()
             && !q.has_window_funcs
             && (grouped || !q.distinct_clause.is_empty())
-            && !q.target_list.iter().any(|t| has_srf(&t.expr))
         {
             let w = self.upper_want(self.pushed.get(rti).map_or(&[][..], |v| v));
             self.join_wants.insert(*rti, w);
@@ -3485,8 +3603,7 @@ impl Planner<'_, '_> {
             && !q.has_aggs
             && q.group_clause.is_empty()
             && q.having_qual.is_none()
-            && q.distinct_clause.is_empty()
-            && !q.target_list.iter().any(|t| has_srf(&t.expr));
+            && q.distinct_clause.is_empty();
         if !simple {
             return;
         }
@@ -3603,7 +3720,6 @@ impl Planner<'_, '_> {
             || !q.grouping_sets.is_empty()
             || q.has_window_funcs
             || !(grouped || !q.distinct_clause.is_empty())
-            || q.target_list.iter().any(|t| has_srf(&t.expr))
         {
             return Vec::new();
         }
