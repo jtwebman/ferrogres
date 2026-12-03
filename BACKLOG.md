@@ -925,7 +925,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P1-123 planner — equivalence classes, outer-join reduction, parameterized index scans
-- status: todo
+- status: doing (agent p1-123)
 - deps: P1-120
 - owns: crates/query (plan)
 - do: real EquivalenceClass generation (equivclass.c: derived join clauses like `sj1.a = sj2.a` from `a = b AND b = c`, `generate_base_implied_equalities` filters such as `Filter: (c = a)`), LEFT JOIN → inner reduction when a WHERE qual is strict on the nullable side (prepjointree.c `reduce_outer_joins`), parameterized inner index scans on nested loops, Material over unhashed uncorrelated SubPlans.
