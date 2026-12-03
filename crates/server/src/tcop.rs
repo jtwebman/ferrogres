@@ -1189,6 +1189,14 @@ impl Session {
             Stmt::DeclareCursor(d)
                 if d.options & parser::ast::CURSOR_OPT_HOLD == 0 && !self.xact.in_block() =>
             {
+                // transformDeclareCursorStmt's analysis errors come before
+                // the execution-time block check
+                let raw = parser::ast::RawStmt {
+                    stmt: (*d.query).clone(),
+                    stmt_location: 0,
+                    stmt_len: 0,
+                };
+                self.with_query_ctx(|ctx| query::prepare(sql, &raw, ctx).map(drop))?;
                 Err(error!(
                     sqlstate::NO_ACTIVE_SQL_TRANSACTION,
                     "%s can only be used in transaction blocks", "DECLARE CURSOR"
