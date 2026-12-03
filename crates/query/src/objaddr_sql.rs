@@ -366,9 +366,7 @@ pub(crate) fn pg_get_object_address(
             let found = cat.publication_namespace(nsp, pubid).ok_or_else(|| {
                 error!(
                     sqlstate::UNDEFINED_OBJECT,
-                    "publication schema \"%s\" in publication \"%s\" does not exist",
-                    n0,
-                    pubname
+                    "publication schema \"%s\" in publication \"%s\" does not exist", n0, pubname
                 )
             })?;
             addr(PG_PUBLICATION_NAMESPACE, found.oid, 0)

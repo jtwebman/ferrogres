@@ -187,10 +187,16 @@ fn currtid_internal(io: &IoCx, relid: Oid, tid: &[u8]) -> Result<Vec<u8>> {
     }
     let c = io
         .env
-        .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "function needs a session but has none"))?
+        .ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })?
         .xact
         .cluster();
-    let blk = (u16::from_le_bytes([tid[0], tid[1]]) as u32) << 16 | u16::from_le_bytes([tid[2], tid[3]]) as u32;
+    let blk = (u16::from_le_bytes([tid[0], tid[1]]) as u32) << 16
+        | u16::from_le_bytes([tid[2], tid[3]]) as u32;
     let off = u16::from_le_bytes([tid[4], tid[5]]);
     if blk >= c.nblocks(cat.locator(c, relid)?)? {
         return Err(error!(

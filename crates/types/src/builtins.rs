@@ -1135,7 +1135,11 @@ fn oidvector_cmp(a: &Datum, b: &Datum) -> Result<std::cmp::Ordering> {
 fn oidvector_bytes(d: &Datum) -> Result<Vec<u8>> {
     let ops = array::elem_ops(typoid::OID).unwrap();
     let x = array::Array::decode(d.as_bytes(), &ops.elem)?;
-    Ok(x.items.iter().flatten().flat_map(|v| v.as_oid().to_le_bytes()).collect())
+    Ok(x.items
+        .iter()
+        .flatten()
+        .flat_map(|v| v.as_oid().to_le_bytes())
+        .collect())
 }
 
 /// A built-in with full call semantics: arguments may be NULL (non-strict

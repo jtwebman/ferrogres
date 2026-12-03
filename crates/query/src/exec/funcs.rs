@@ -692,7 +692,11 @@ pub fn io_retarget(
     let Some(p) = cat.proc(funcid) else { return };
     let input = p.prosrc.ends_with("in") && p.proargtypes.first() == Some(&2275);
     let output = p.prosrc.ends_with("out") && p.prorettype == 2275 && argtypes.len() == 1;
-    let typ = if input { *rettype } else { argtypes.first().copied().unwrap_or(0) };
+    let typ = if input {
+        *rettype
+    } else {
+        argtypes.first().copied().unwrap_or(0)
+    };
     if !(input || output) || typ < 16384 {
         return;
     }

@@ -329,7 +329,14 @@ impl Body {
             }
         };
         crate::aclchk::mark(cat, &mut query, None);
-        if self.readonly && let Some(what) = query.not_read_only() {
+        if let Source::Text(_, raws) = &self.src
+            && let parser::ast::Stmt::Select(sel) = &raws[i].stmt
+        {
+            query.row_marks = crate::rowsecurity::row_marks(&query, &sel.locking_clause);
+        }
+        if self.readonly
+            && let Some(what) = query.not_read_only()
+        {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "%s is not allowed in a non-volatile function", what

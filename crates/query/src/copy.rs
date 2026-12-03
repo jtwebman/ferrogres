@@ -33,6 +33,8 @@ pub trait Frontend {
     fn copy_out_start(&mut self, binary: bool, natts: usize) -> Result<()>;
     fn copy_out_data(&mut self, data: &[u8]) -> Result<()>;
     fn copy_out_end(&mut self) -> Result<()>;
+    /// Send a NOTICE/WARNING now (before the next row), if the client wants it.
+    fn notice(&mut self, _e: &PgError) {}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2408,6 +2410,22 @@ fn copy_to(
                 "COPY query must not be a utility command"
             ));
         }
+        if matches!(
+            raw.stmt,
+            Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
+        ) {
+            let acx = Cx {
+                cat: ctx.catalog,
+                sp: ctx.search_path,
+                dt: ctx.dt,
+                sql: cx.sql,
+                params: None,
+                warnings: Default::default(),
+                opened: Default::default(),
+            };
+            let q = crate::analyze::analyze(&acx, &raw.stmt)?;
+            crate::rewrite::copy_rule_check(ctx.catalog, ctx.search_path, q)?;
+        }
         let p = crate::prepare(cx.sql, &raw, ctx)?;
         let Some(cols) = p.columns() else {
             return Err(error!(
@@ -2492,8 +2510,14 @@ fn copy_to(
     // The binary header goes out with the first row (or the trailer).
     let mut bin_head = binary;
     let bcx = bare_cx(ctx);
-    let mut emit = |r: &[Option<String>]| -> Result<()> {
+    let mut emit = |r: &[Option<String>], raised: Vec<PgError>| -> Result<()> {
         cancel_check(ctx)?;
+        // what the query raised so far goes out before its next row
+        if let Sink::Fe(fe) = &mut sink {
+            for n in &raised {
+                fe.notice(n);
+            }
+        }
         line.clear();
         if binary {
             if std::mem::take(&mut bin_head) {
@@ -2547,8 +2571,14 @@ fn copy_to(
         count += 1;
         Ok(())
     };
-    crate::execute_with(&prep, ctx, &mut |r, _| {
-        if no_cols { emit(&[]) } else { emit(&r) }
+    crate::execute_with(&prep, ctx, &mut |r, mine| {
+        let mut raised = std::mem::take(&mut *ctx.session.notices.borrow_mut());
+        raised.splice(0..0, mine);
+        if no_cols {
+            emit(&[], raised)
+        } else {
+            emit(&r, raised)
+        }
     })?;
     if json && o.force_array {
         sink.send(b"]\n")?;
