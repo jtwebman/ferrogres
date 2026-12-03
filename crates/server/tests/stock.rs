@@ -6838,3 +6838,57 @@ fn memoize_lateral() {
         25,
     );
 }
+
+/// P1-143b: foreign keys on partitioned tables (both sides, ATTACH /
+/// PARTITION OF / DETACH, ENFORCED, VALIDATE, actions, cross-partition
+/// updates, TRUNCATE, SET CONSTRAINTS) through `difftest` on both
+/// protocols: zero differences; then stock reads the rows and triggers we
+/// wrote and enforces the same constraints.
+#[test]
+fn fk_partitions() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/fk_partitions.sql"));
+    for extended in [false, true] {
+        let (stock, mut ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "fk_partitions.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 90, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        if extended {
+            continue;
+        }
+        drop((a, b));
+        let check = ["-q", "-f", "fk_partitions_check.sql"];
+        let want = stock.psql(&check);
+        assert!(want.contains("violates foreign key constraint"), "{want}");
+        stock_on_our_folder(&bin, &mut ours);
+        let got = ours.psql(&check);
+        assert!(
+            want == got,
+            "fk_partitions_check.sql: {}",
+            first_diff(&want, &got)
+        );
+    }
+}
