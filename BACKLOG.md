@@ -897,7 +897,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: brin, brin_bloom, brin_multi regress files match stock individually (plus brin parts of indexing/stats/privileges/vacuum); stock opens our BRIN index and returns the same rows, we read stock's; pg_waldump types match; regress count not lower.
 
 ### P4-5b BRIN bloom + minmax-multi opclasses
-- status: doing (agent p4-5b)
+- status: done (left: autosummarize work items, summarize-fn owner checks, index relpages after TRUNCATE, brin_vacuum_scan init of uninitialized pages)
 - deps: P4-5
 - owns: crates/storage/src/brin, crates/query/src/brinutil.rs, crates/types (brin opclass support, pg_brin_*_summary types), crates/catalog (opclass options)
 - do: opclass options (`amoptions`/`opclass_options` support fn 4: CREATE INDEX ... (col opc(n_distinct_per_range=.., false_positive_rate=..)), stored in pg_index/indoption like stock, shown by pg_get_indexdef); brin_bloom.c (all bloom opclasses, `pg_brin_bloom_summary` type + output), brin_minmax_multi.c (`values_per_range`, distance fns, `pg_brin_minmax_multi_summary`); ponytail leftovers from P4-5: autosummarize work items, summarize-function owner checks, `brin_vacuum_scan`; index relpages after TRUNCATE (stock counts real pages, all AMs).
@@ -932,7 +932,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-140 whole parallel group stalls ~5 s under the regress schedule (correctness)
-- status: doing (agent p1-140)
+- status: done (Catalogs mutex reload → P1-144; 3-minute SIGTERM hang not reproduced)
 - deps: —
 - owns: whatever the cause is in (likely crates/catalog snapshot/reread, crates/query analyze/stats or lock waits); keep the fix small
 - do: in the 85/243 run (after P2-4c, P2-9, P1-139, P1-138, P4-5 merged) every file of the parallel group `unicode comments euc_kr misc_sanity mvcc expressions tstypes geometry pg_ndistinct database pg_dependencies xid oid8 horology regex opr_sanity encoding type_sanity stats_import` hit one `statement_timeout` (5 s) on trivial statements at the same moment, so horology and xid stopped passing. Something holds a global lock (catalog mutex, catalog snapshot merge/reread, stats cache, relation lock) for seconds. Reproduce with `FERRO_SCHEDULE` (scripts/regress.sh) on that group, bisect which file triggers it, find the lock, fix. Also seen: ferrogres with no clients didn't exit on SIGTERM within 3 minutes (stock smart shutdown exits at once) — check.
@@ -1286,6 +1286,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P4-5b BRIN bloom + minmax-multi: opclass options (support proc 5, attoptions, stock bounds errors), all bloom and minmax-multi opclasses + 17 distance fns, pg_brin_bloom_summary / pg_brin_minmax_multi_summary output; BRIN insert page choice like brin_getinsertbuffer (target block, FSM); brin_vacuum_scan before summarizing. bo_bloom/bo_multi pages byte-identical to stock in brin_index_files.
+- P1-140 stall: CREATE DATABASE copied ~300 files and fsynced each with F_FULLFSYNC (std sync_all) under the global buffer-pool lock, freezing every session's page reads; now copies under the lock and fsyncs after with plain fsync (Smgr::sync_dir), redo too. Fast shutdown and DROP DATABASE FORCE now also cancel a running statement (FATAL like stock). Stock test createdb_no_stall.
 - P1-123 slice 2: parameterized inner index/index-only/bitmap scans on nested loops (join clauses → index conds with outer params, EC members matching index columns, loop_count costing, rows capped at plain scan), for inner/LEFT/semi-unique joins; NestLoop carries planner rows for EXPLAIN; ScanCost.rel_rows fixes a cache-clobber bug. Timeouts: join 5→3, memoize 5→2, vacuum 1→0. Stock test param_index_scans.
 - P1-137: index tuples over 510-byte varlenas compressed like index_form_tuple (btree/GiST/GIN, lz4); heap fillfactor on INSERT/UPDATE (`brin` regress file matches individually); btree page deletion (half-dead/unlink with stock WAL), recycling via the index FSM with REUSE_PAGE, cleanup-only scans. vacuum_files/vacuum_wal_records_match_stock extended. Leftovers → P1-141.
 - P2-4c catalog indexes (`catalog::indexing`): every catalog insert/update maintains the system catalog btrees (own opclasses, uniqueness; never HOT); VACUUM FULL/CLUSTER of catalogs defers to rebuild; `heapam::inplace_update` for VACUUM/ANALYZE/index-build pg_class stats (stock's record); xid-less commits flush their WAL; DML on system catalogs allowed (CatalogSnapshot::reread). Stock opens our folders without ignore_system_indexes; amcheck clean on all catalog indexes. Stock test catalog_indexes.
