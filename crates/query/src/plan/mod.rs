@@ -2877,25 +2877,55 @@ impl Planner<'_, '_> {
                     } else {
                         dclauses.clone()
                     };
-                let keys = sort_keys(cat, &q.target_list, &by)?;
                 let dkeys = sort_keys(cat, &q.target_list, &dclauses)?;
-                // make_ordered_path
-                let n = common_prefix(&by, &sorted);
-                let child = if n == by.len() {
-                    plan
-                } else {
-                    Plan::Sort {
-                        keys,
-                        exprs: Vec::new(),
-                        presorted: if self.incremental_sort() { n } else { 0 },
-                        child: Box::new(plan),
+                // get_useful_pathkeys_for_distinct: also the input's
+                // leading keys first, then the rest
+                let same = |a: &SortGroupClause, b: &SortGroupClause| {
+                    (a.tle_sort_group_ref, a.sortop, a.nulls_first)
+                        == (b.tle_sort_group_ref, b.sortop, b.nulls_first)
+                };
+                let mut bys = vec![by.clone()];
+                if self.g.env.is_some_and(|e| e.enable.distinct_reordering) {
+                    let mut useful: Vec<&SortGroupClause> = Vec::new();
+                    for c in &sorted {
+                        if !by.iter().any(|b| same(b, c))
+                            || (q.has_distinct_on && !dclauses.iter().any(|d| same(d, c)))
+                        {
+                            break;
+                        }
+                        useful.push(c);
                     }
-                };
-                let unique = Plan::Unique {
-                    keys: dkeys,
-                    child: Box::new(child),
-                };
-                cands.insert(0, (unique, by));
+                    if !useful.is_empty() && (useful.len() == by.len() || self.incremental_sort()) {
+                        for b in &by {
+                            if !useful.iter().any(|u| same(u, b)) {
+                                useful.push(b);
+                            }
+                        }
+                        if !useful.iter().zip(&by).all(|(a, b)| same(a, b)) {
+                            bys.push(useful);
+                        }
+                    }
+                }
+                for by in bys {
+                    let keys = sort_keys(cat, &q.target_list, &by)?;
+                    // make_ordered_path
+                    let n = common_prefix(&by, &sorted);
+                    let child = if n == by.len() {
+                        plan.clone()
+                    } else {
+                        Plan::Sort {
+                            keys,
+                            exprs: Vec::new(),
+                            presorted: if self.incremental_sort() { n } else { 0 },
+                            child: Box::new(plan.clone()),
+                        }
+                    };
+                    let unique = Plan::Unique {
+                        keys: dkeys.clone(),
+                        child: Box::new(child),
+                    };
+                    cands.insert(0, (unique, by));
+                }
             }
         }
         // make_pathkeys_for_sortclauses: ORDER BY keys a WHERE clause
