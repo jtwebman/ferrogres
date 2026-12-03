@@ -65,15 +65,46 @@ pub(crate) fn run(
         Stmt::Vacuum(v) => exec_vacuum(cx, v, ctx, notices),
         Stmt::CreateTableSpace(c) => create_tablespace(cx, c, ctx, notices).map(|()| None),
         Stmt::DropTableSpace(d) => drop_tablespace(cx, d, ctx, notices).map(|()| None),
-        Stmt::CheckPoint(_) => checkpoint(ctx).map(|()| None),
+        Stmt::CheckPoint(c) => checkpoint(cx, &c.options, ctx).map(|()| None),
         _ => unreachable!(),
     }
 }
 
 /// checkpointer.c `ExecCheckpoint`: an immediate online checkpoint.
-// ponytail: MODE/FLUSH_UNLOGGED options are accepted unchecked (every
+// ponytail: MODE/FLUSH_UNLOGGED are checked but change nothing (every
 // checkpoint here is immediate and there is nothing unlogged to skip).
-fn checkpoint(ctx: &QueryCtx) -> Result<()> {
+fn checkpoint(cx: &Cx, options: &[DefElem], ctx: &QueryCtx) -> Result<()> {
+    for opt in options {
+        match opt.defname.as_str() {
+            "mode" => {
+                let mode = def_string(opt)?;
+                if mode != "spread" && mode != "fast" {
+                    return Err(cx.pos(
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "unrecognized value for %s option \"%s\": \"%s\"",
+                            "CHECKPOINT",
+                            "mode",
+                            mode
+                        ),
+                        opt.location,
+                    ));
+                }
+            }
+            "flush_unlogged" => {
+                def_bool(opt)?;
+            }
+            _ => {
+                return Err(cx.pos(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "unrecognized %s option \"%s\"", "CHECKPOINT", &opt.defname
+                    ),
+                    opt.location,
+                ));
+            }
+        }
+    }
     const ROLE_PG_CHECKPOINT: Oid = 4544;
     if !ctx.superuser && !ctx.catalog.has_privs_of_role(ctx.role, ROLE_PG_CHECKPOINT) {
         return Err(error!(
@@ -85,7 +116,11 @@ fn checkpoint(ctx: &QueryCtx) -> Result<()> {
             args!["pg_checkpoint"],
         ));
     }
-    ctx.xact.cluster().checkpoint()
+    ctx.xact.cluster().checkpoint()?;
+    if let Some(h) = &ctx.session.stats_hub {
+        h.count_checkpoint();
+    }
+    Ok(())
 }
 
 /// `defGetBoolean`.

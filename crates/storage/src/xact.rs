@@ -159,6 +159,11 @@ impl Cluster {
         self.buffers.with_wal(true, |w, _| Ok(w.insert_lsn()))
     }
 
+    /// Block I/O and WAL counts since startup, for the statistics.
+    pub fn io_counters(&self) -> (crate::bufmgr::IoCounters, crate::xlog::WalStats) {
+        self.buffers.io_counters()
+    }
+
     /// `TransactionIdIsInProgress` (callers check their own transaction
     /// first).
     pub fn xid_in_progress(&self, xid: TransactionId) -> bool {
