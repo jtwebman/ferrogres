@@ -2334,7 +2334,7 @@ pub enum Plan {
     Sort {
         keys: Vec<SortKey>,
         exprs: Vec<Expr>,
-        /// > 0: an Incremental Sort (nodeIncrementalSort.c), its input
+        /// Nonzero: an Incremental Sort (nodeIncrementalSort.c), its input
         /// already sorted on this many leading `keys`.
         presorted: usize,
         child: Box<Plan>,

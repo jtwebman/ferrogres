@@ -21,10 +21,10 @@ const MAX_FULL_SORT_GROUP_SIZE: i64 = 2 * MIN_GROUP_SIZE;
 /// `IncrementalSortExecutionStatus`.
 #[derive(Clone, Copy, PartialEq)]
 enum Status {
-    LoadFullSort,
-    LoadPrefixSort,
-    ReadFullSort,
-    ReadPrefixSort,
+    LoadFull,
+    LoadPrefix,
+    ReadFull,
+    ReadPrefix,
 }
 
 /// `IncrementalSortState`.
@@ -57,7 +57,7 @@ impl IncSort {
             presorted,
             bound: None,
             bound_done: 0,
-            status: Status::LoadFullSort,
+            status: Status::LoadFull,
             full_out: Vec::new().into_iter(),
             prefix_sort: None,
             prefix_out: Vec::new().into_iter(),
@@ -145,11 +145,11 @@ impl IncSort {
         if self.n_fullsort_remaining == 0 {
             self.group_pivot = self.transfer.take();
             self.prefix_sort = Some(sort);
-            self.status = Status::LoadPrefixSort;
+            self.status = Status::LoadPrefix;
         } else {
             self.prefix_out = Self::perform(&mut sort, true, cx)?;
             self.add_bound_done(n);
-            self.status = Status::ReadPrefixSort;
+            self.status = Status::ReadPrefix;
         }
         Ok(())
     }
@@ -158,8 +158,8 @@ impl IncSort {
     pub(super) fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
         cx.check_cancel()?;
         let mut n: i64 = 0;
-        if matches!(self.status, Status::ReadFullSort | Status::ReadPrefixSort) {
-            let r = if self.status == Status::ReadFullSort {
+        if matches!(self.status, Status::ReadFull | Status::ReadPrefix) {
+            let r = if self.status == Status::ReadFull {
                 self.full_out.next()
             } else {
                 self.prefix_out.next()
@@ -169,10 +169,10 @@ impl IncSort {
             } else if self.n_fullsort_remaining > 0 {
                 self.switch_to_prefix(cx)?;
             } else {
-                self.status = Status::LoadFullSort;
+                self.status = Status::LoadFull;
             }
         }
-        if self.status == Status::LoadFullSort {
+        if self.status == Status::LoadFull {
             let mut sort = Tuplesort::new(&self.keys);
             let min_group = match self.bound {
                 Some(b) => {
@@ -195,7 +195,7 @@ impl IncSort {
                 let Some(row) = self.child.next(cx)? else {
                     self.outer_done = true;
                     self.full_out = Self::perform(&mut sort, false, cx)?;
-                    self.status = Status::ReadFullSort;
+                    self.status = Status::ReadFull;
                     break;
                 };
                 if n < min_group {
@@ -211,7 +211,7 @@ impl IncSort {
                     self.group_pivot = Some(row);
                     self.add_bound_done(n);
                     self.full_out = Self::perform(&mut sort, false, cx)?;
-                    self.status = Status::ReadFullSort;
+                    self.status = Status::ReadFull;
                     break;
                 }
                 if n > MAX_FULL_SORT_GROUP_SIZE {
@@ -228,7 +228,7 @@ impl IncSort {
                 }
             }
         }
-        if self.status == Status::LoadPrefixSort {
+        if self.status == Status::LoadPrefix {
             let mut sort = self.prefix_sort.take().expect("prefix sort");
             let pivot = self.group_pivot.take().expect("group pivot");
             loop {
@@ -245,10 +245,10 @@ impl IncSort {
                 }
             }
             self.prefix_out = Self::perform(&mut sort, true, cx)?;
-            self.status = Status::ReadPrefixSort;
+            self.status = Status::ReadPrefix;
             self.add_bound_done(n);
         }
-        Ok(if self.status == Status::ReadFullSort {
+        Ok(if self.status == Status::ReadFull {
             self.full_out.next()
         } else {
             self.prefix_out.next()

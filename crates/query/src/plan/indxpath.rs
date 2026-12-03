@@ -172,6 +172,9 @@ impl PartialEq for PathKey {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Want {
     pub pathkeys: Vec<PathKey>,
+    /// The final ORDER BY's when `pathkeys` are the first window's
+    /// (`sort_pathkeys` beside `query_pathkeys`).
+    pub order: Vec<PathKey>,
     /// Ascending orders on these expressions (by these btree opfamilies)
     /// could feed a merge join (`pathkeys_useful_for_merging`).
     pub merge: Vec<(Expr, Oid)>,
@@ -359,10 +362,10 @@ pub(crate) fn best_scan(
     env: &Env,
     want: &Want,
     r: &ScanRel,
-) -> Result<(Plan, bool)> {
+) -> Result<(Plan, bool, Vec<PathKey>)> {
     rel_paths(cat, env, want, r, |rel, paths| {
         let (best, sorted) = rel.choose(&paths);
-        (rel.create_plan(&best), sorted)
+        (rel.create_plan(&best), sorted, best.pathkeys)
     })
 }
 
@@ -1547,12 +1550,14 @@ impl Rel<'_, '_> {
     /// `truncate_useless_pathkeys` for ordering (`pathkeys_useful_for_ordering`
     /// with incremental sort: the common prefix with ORDER BY).
     fn useful_pathkeys(&self, keys: Vec<PathKey>) -> Vec<PathKey> {
-        let want = &self.want.pathkeys;
-        let n = if contained_in(want, &keys) {
-            want.len()
-        } else {
-            keys.iter().zip(want).take_while(|(a, b)| a == b).count()
+        let common = |want: &[PathKey]| {
+            if contained_in(want, &keys) {
+                want.len()
+            } else {
+                keys.iter().zip(want).take_while(|(a, b)| a == b).count()
+            }
         };
+        let n = common(&self.want.pathkeys).max(common(&self.want.order));
         // pathkeys_useful_for_merging (right_merge_direction: ascending)
         let merge = keys
             .iter()
@@ -2816,21 +2821,31 @@ impl Rel<'_, '_> {
             let mut cand = p.clone();
             let mut sorted = true;
             if !want.pathkeys.is_empty() && !contained_in(&want.pathkeys, &p.pathkeys) {
-                if i != cheapest_i {
+                // create_ordered_paths: sort the cheapest path, and
+                // incrementally sort any path with presorted keys
+                let n = (want.pathkeys.iter().zip(&p.pathkeys))
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let incremental = n > 0 && self.en.incremental_sort;
+                if i != cheapest_i && !incremental {
                     continue;
                 }
-                let e = self.cp.sort(
-                    cost::Est {
-                        startup: p.startup,
-                        total: p.total,
-                        rows: p.rows,
-                        width: want.width,
-                    },
-                    limit_tuples,
-                );
+                let input = cost::Est {
+                    startup: p.startup,
+                    total: p.total,
+                    rows: p.rows,
+                    width: want.width,
+                };
+                let e = if incremental {
+                    let exprs: Vec<&Expr> = want.pathkeys[..n].iter().map(|k| &k.expr).collect();
+                    let groups = self.num_groups(&exprs, p.rows.max(2.0));
+                    self.cp.incremental_sort(input, Some(groups), limit_tuples)
+                } else {
+                    cand.disabled += !self.en.sort as u32;
+                    self.cp.sort(input, limit_tuples)
+                };
                 cand.startup = e.startup;
                 cand.total = e.total;
-                cand.disabled += !self.en.sort as u32;
                 cand.pathkeys = want.pathkeys.clone();
                 sorted = false;
             }
@@ -2856,6 +2871,18 @@ impl Rel<'_, '_> {
         }
         let tag = fl[cheapest(&fl)].tag;
         base.swap_remove(tag)
+    }
+
+    /// `estimate_num_groups` of expressions over this relation.
+    fn num_groups(&self, exprs: &[&Expr], rows: f64) -> f64 {
+        let (rti, relid) = (self.r.rti, self.r.relid);
+        cost::num_groups(exprs, rows, &|v| {
+            (v.varno == rti && v.varlevelsup == 0).then(|| {
+                let unique = cost::has_unique_index(self.cat, relid, v.varattno);
+                let st = cost::ColStat::of(self.cat, relid, v.varattno, self.tuples, unique);
+                (rti, self.tuples, self.base_rows, st)
+            })
+        })
     }
 
     // --- plans ---
