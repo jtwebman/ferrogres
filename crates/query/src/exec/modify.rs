@@ -135,9 +135,31 @@ pub(crate) fn check_constraints(
             })?;
             let mut e = crate::nodes::read::string_to_node(bin)?;
             crate::generated::expand_in_expr(cat, rel.oid, &mut e);
+            tableoid_const(&mut e, rel.oid);
             Ok((c.conname.clone(), compile(cat, &e, &layout)?))
         })
         .collect()
+}
+
+/// A CHECK constraint's `tableoid` is the table's OID (the only system
+/// column it may read; ExecConstraints sets `tts_tableOid` first).
+fn tableoid_const(e: &mut Expr, oid: storage::Oid) {
+    if let Expr::Var(v) = e
+        && v.varattno == -6
+    {
+        *e = Expr::Const(crate::nodes::Const {
+            consttype: types::typoid::OID,
+            consttypmod: -1,
+            constcollid: 0,
+            constlen: 4,
+            value: Some(Datum::from_oid(oid)),
+            location: v.location,
+        });
+        return;
+    }
+    for c in e.children_mut() {
+        tableoid_const(c, oid);
+    }
 }
 
 /// `ExecConstraints`, CHECK part: NULL passes.
@@ -312,6 +334,17 @@ pub(crate) fn partition_error(
         .map(|n| n.nspname.clone());
     e.table = Some(rel.relname.clone());
     Ok(e)
+}
+
+/// `ItemPointerSetInvalid`.
+const INVALID_TID: Tid = (u32::MAX, 0);
+
+/// `row` followed by its ctid and tableoid, which system columns read.
+fn with_sys(row: &[Option<Datum>], tid: Tid, toid: storage::Oid) -> Row {
+    let mut r = row.to_vec();
+    r.push(Some(tid_datum(tid)));
+    r.push(Some(Datum::from_oid(toid)));
+    r
 }
 
 /// `ExecWithCheckOptions(WCO_VIEW_CHECK)`: the written row `r` (its
@@ -1118,9 +1151,12 @@ pub(crate) fn run_into(
     }
     let attrs = main.attrs;
     let rls = {
-        let layout: Layout = (attrs.iter().enumerate())
+        // (the row, then its ctid and tableoid: see `with_sys`)
+        let mut layout: Layout = (attrs.iter().enumerate())
             .map(|(i, a)| ((*rti, a.attnum), i))
             .collect();
+        layout.insert((*rti, -1), attrs.len());
+        layout.insert((*rti, -6), attrs.len() + 1);
         let kinds = [
             WcoKind::RlsInsertCheck,
             WcoKind::RlsUpdateCheck,
@@ -1517,7 +1553,9 @@ fn run_merge(
                     CmdType::Update => WcoKind::RlsMergeUpdateCheck,
                     _ => WcoKind::RlsMergeDeleteCheck,
                 };
-                exec_checks(cx, &mt.rls, k, &input[..natts].to_vec())?;
+                let tid = ctid.as_ref().map_or(INVALID_TID, tid_of);
+                let r = with_sys(&input[..natts], tid, tableoid.unwrap_or(mt.relid));
+                exec_checks(cx, &mt.rls, k, &r)?;
             }
             let mut row: Row = match op {
                 CmdType::Insert => vec![None; natts],
@@ -1821,7 +1859,9 @@ impl<'c> Mt<'c, '_, '_> {
                 _ => None,
             };
             if let Some(k) = kind {
-                exec_checks(cx, &self.rls, k, prow.as_ref().unwrap_or(&wrow))?;
+                // the new row has no ctid yet
+                let r = with_sys(prow.as_ref().unwrap_or(&wrow), INVALID_TID, t.rel.oid);
+                exec_checks(cx, &self.rls, k, &r)?;
             }
         }
         // ExecUpdate: a row no longer in its partition moves
