@@ -7,8 +7,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 ## Resume here (paused 2026-12-03)
 
 - main = regress **126/243** (tests/passcount.txt). Last regress diffs: `build/scratch/diffs126.txt` (main checkout).
-- Merged since 126 (not yet in a regress count): P1-153 (agg/window planner), P1-73 slice 3 (view deparse). Run `scripts/ferro-regress.sh --check` after the next merges.
-- Paused, unmerged, both with commits on their branches: **P1-154** Incremental Sort (`p1-154`) and **P1-155** correctness bugs (`p1-155`); see their status lines. Resume each in its existing worktree rather than restarting. 
+- Merged since 126: P1-153, P1-73 slice 3, P1-155, P1-154. Run the full regress after P1-157/P1-160 merge (CPU: not while agents run).
 - Next candidates by regress impact (from diffs126): whole-row Vars (create_view, P1-123/P1-132 leftovers), toast. reloptions (alter_table, reloptions, vacuum), temporal FKs `PERIOD` (without_overlaps, 453 lines), object_address unsupported object types, privileges (pg_get_acl, pg_temp), P1-123 PHV leftovers (join, subselect).
 - Stale stock `postgres` servers from old test runs are still up (PIDs 2967, 14862, 14877, 14907, 46319, 73705, 83440, 89701, 89854, 99590); the human hasn't OK'd killing them. All ferrogres servers were stopped at pause.
 
@@ -924,6 +923,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (analyze/transform of targets and FROM functions, exec of FieldStore/record expansion), crates/parser if needed
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
+
+### P1-160 temporal foreign keys (PERIOD) and WITHOUT OVERLAPS leftovers
+- status: doing (agent, branch p1-160)
+- deps: —
+- owns: crates/query (fkeys.rs, RI triggers, tablecmds constraint add/validate), crates/catalog
+- do: `FOREIGN KEY (.., PERIOD x) REFERENCES t (.., PERIOD y)` like upstream ri_triggers.c hasperiod (check query with range_agg + `<@`, NO ACTION re-check for replacement rows, period_intersect), tablecmds.c FK validation (equality/overlaps/contained-by operators via GiST opclass, error msgids), pg_constraint conperiod; plus the other without_overlaps hunks: WITHOUT OVERLAPS PK/UNIQUE on partitioned tables, "could not identify an equality operator for foreign key", domain-over-int input (int4_d).
+- done when: without_overlaps hunks for those gone (run individually); stock test 0 diffs; regress count not lower.
 
 ### P1-158 GROUP BY key reordering and presorted grouping input
 - status: todo
