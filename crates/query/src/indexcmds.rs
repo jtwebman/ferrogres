@@ -100,6 +100,15 @@ pub(crate) fn gist_option(name: &str) -> Option<(u8, f64, f64)> {
     })
 }
 
+/// BRIN reloptions (reloptions.c, `RELOPT_KIND_BRIN`).
+pub(crate) fn brin_option(name: &str) -> Option<(u8, f64, f64)> {
+    Some(match name {
+        "pages_per_range" => (b'i', 1.0, 131072.0),
+        "autosummarize" => (b'b', 0.0, 0.0),
+        _ => return None,
+    })
+}
+
 /// Hash reloptions (reloptions.c, `RELOPT_KIND_HASH`).
 pub(crate) fn hash_option(name: &str) -> Option<(u8, f64, f64)> {
     (name == "fillfactor").then_some((b'i', 10.0, 100.0))
@@ -479,9 +488,10 @@ pub(crate) fn define_index_with(
     let gist = am_oid == crate::gistutil::GIST_AM_OID;
     let hash = am_oid == storage::hash::HASH_AM_OID;
     let spgist = am_oid == storage::spgist::SPGIST_AM_OID;
-    if am != "btree" && !gin && !gist && !hash && !spgist {
+    let brin = am_oid == crate::brinutil::BRIN_AM_OID;
+    if am != "btree" && !gin && !gist && !hash && !spgist && !brin {
         return Err(not_supported(
-            "index access methods other than btree, gin, gist, hash and spgist",
+            "index access methods other than btree, gin, gist, hash, spgist and brin",
         ));
     }
     let no_support = |m: &'static str| {
@@ -513,7 +523,7 @@ pub(crate) fn define_index_with(
             errors::args![am],
         ));
     }
-    if gin || hash || spgist {
+    if gin || hash || spgist || brin {
         // DefineIndex: what the AM can't do (amcanunique, amcaninclude,
         // amcanmulticol)
         let no = |m: &'static str| {
@@ -577,6 +587,8 @@ pub(crate) fn define_index_with(
             gist_option
         } else if hash || spgist {
             hash_option
+        } else if brin {
+            brin_option
         } else {
             btree_option
         },
@@ -761,7 +773,7 @@ pub(crate) fn define_index_with(
                 ));
             }
             opclass = resolve_opclass_am(cx, &elem.opclass, typid, am_oid, am)?;
-            if gin || gist || hash || spgist {
+            if gin || gist || hash || spgist || brin {
                 let no = |m: &'static str| {
                     let e = PgError::new(
                         errors::Severity::Error,
@@ -1466,6 +1478,8 @@ pub(crate) struct IndexInfo {
     pub hash: Option<crate::hashutil::HashInfo>,
     /// An SP-GiST index's state (`bt` then only names the index).
     pub spgist: Option<storage::spgist::SpgIndex>,
+    /// A BRIN index's state (`bt` then only names the index).
+    pub brin: Option<crate::brinutil::BrinDesc>,
     /// An exclusion constraint's operators (`ii_ExclusionOps`).
     excl: Option<Excl>,
     /// The index's pg_class OID.
@@ -1555,9 +1569,18 @@ fn index_info(
     } else {
         None
     };
+    let brin = if cat
+        .rel(index)
+        .is_some_and(|r| r.relam == crate::brinutil::BRIN_AM_OID)
+    {
+        Some(crate::brinutil::brin_index(cat, c, index)?)
+    } else {
+        None
+    };
     let named = gist
         .as_ref()
         .map(|g| (g.loc, g.name.clone()))
+        .or_else(|| brin.as_ref().map(|b| (b.ix.loc, b.ix.name.clone())))
         .or_else(|| hash.as_ref().map(|h| (h.ix.loc, h.ix.name.clone())))
         .or_else(|| spgist.as_ref().map(|s| (s.loc, s.name.clone())));
     let (bt, gin) = if let Some((loc, name)) = named {
@@ -1699,6 +1722,7 @@ fn index_info(
         gist,
         hash,
         spgist,
+        brin,
         schema,
     })
 }
@@ -1786,6 +1810,10 @@ pub(crate) fn insert_entries(
         }
         if let Some(s) = &ix.spgist {
             storage::spgist::insert::insert(cx.xact, s, &values, tid)?;
+            continue;
+        }
+        if let Some(b) = &ix.brin {
+            b.insert(cx, &values, tid)?;
             continue;
         }
         if let Some(h) = &ix.hash {
@@ -2052,6 +2080,7 @@ pub(crate) fn build_index(
     let mut gist_rows = Vec::new();
     let mut hash_rows = Vec::new();
     let mut spgist_rows = Vec::new();
+    let mut brin_rows = Vec::new();
     let mut live = Vec::new();
     let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, |tid, t, alive| {
         ctx_check_cancel(ctx)?;
@@ -2069,6 +2098,7 @@ pub(crate) fn build_index(
                     entries: crate::ginutil::entries(g, &values)?,
                 }),
                 None if info.spgist.is_some() => spgist_rows.push((tid, values)),
+                None if info.brin.is_some() => brin_rows.push((tid, values)),
                 None if info.hash.is_some() => {
                     if let Some(Some(v)) = values.first() {
                         let h = &info.hash.as_ref().unwrap().hash;
@@ -2100,6 +2130,10 @@ pub(crate) fn build_index(
         info.constraint_error(e)
     };
     let ntuples = match (&info.gin, &info.gist) {
+        _ if info.brin.is_some() => {
+            let n = c.nblocks(heap_loc)?;
+            info.brin.as_ref().unwrap().build(&ecx, brin_rows, n)?
+        }
         _ if info.spgist.is_some() => {
             storage::spgist::insert::build(x, info.spgist.as_ref().unwrap(), spgist_rows)?
         }
@@ -2156,6 +2190,35 @@ pub(crate) fn build_index(
     }
     x.command_counter_increment()?;
     Ok(snap)
+}
+
+/// The index columns of every row of index `index`'s table, as a build
+/// scan sees them (`table_index_build_scan`), in heap order.
+pub(crate) fn index_rows(cx: &ExecCx, index: Oid) -> Result<Vec<(Tid, Vec<Option<Datum>>)>> {
+    let cat = cx.io.cat;
+    let c = cx.cluster;
+    let heap = cat.index(index).map_or(0, |i| i.indrelid);
+    let layout = heap_layout(cat, heap);
+    let info = index_info(cat, c, index, &layout)?;
+    let desc = cat.tuple_desc(heap);
+    let heap_loc = cat.locator(c, heap)?;
+    let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
+    let mut out = Vec::new();
+    nbtree::build::heap_scan(cx.xact, heap_loc, &heap_name, |tid, t, _| {
+        cx.check_cancel()?;
+        let row = t.deform(c, &desc)?;
+        let row: Row = (row.into_iter().enumerate())
+            .map(|(i, v)| match v {
+                None if i >= t.natts() => cat.columns(heap)[i].missing_value(),
+                v => v,
+            })
+            .collect();
+        if let Some(values) = info.values(cx, &row)? {
+            out.push((tid, values));
+        }
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 pub(crate) fn ctx_check_cancel(ctx: &QueryCtx) -> Result<()> {

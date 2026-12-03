@@ -224,6 +224,9 @@ struct IndexOpt {
     spgist: bool,
     /// A hash index (`=` only, unordered, no `amoptionalkey`).
     hash: bool,
+    /// A BRIN index (bitmap scans only, unordered): its pages per range
+    /// and revmap pages (`brinGetStats`).
+    brin: Option<(f64, f64)>,
     /// Per column: `amcanreturn`.
     canreturn: Vec<bool>,
 }
@@ -731,13 +734,24 @@ impl Rel<'_, '_> {
             let is_hash = cat
                 .rel(id)
                 .is_some_and(|c| c.relam == storage::hash::HASH_AM_OID);
+            let is_brin = cat
+                .rel(id)
+                .is_some_and(|c| c.relam == crate::brinutil::BRIN_AM_OID);
             if !ind.indisvalid
-                || cat
-                    .rel(id)
-                    .is_none_or(|c| c.relam != BTREE_AM_OID && !is_gin && !is_gist && !is_hash)
+                || cat.rel(id).is_none_or(|c| {
+                    c.relam != BTREE_AM_OID && !is_gin && !is_gist && !is_hash && !is_brin
+                })
             {
                 continue;
             }
+            let brin = if is_brin {
+                match crate::brinutil::plan_stats(cat, env.cluster, id) {
+                    Some(s) => Some(s),
+                    None => continue,
+                }
+            } else {
+                None
+            };
             // Opclasses the storage layer can't handle yet.
             if is_spgist {
                 if crate::spgistutil::spgist_index(cat, env.cluster, id).is_err() {
@@ -746,7 +760,7 @@ impl Rel<'_, '_> {
             } else if is_gist && crate::gistutil::gist_index(cat, env.cluster, id).is_err() {
                 continue;
             }
-            let bt = if is_gin || is_gist || is_hash {
+            let bt = if is_gin || is_gist || is_hash || is_brin {
                 None
             } else {
                 let Ok(bt) = cat.btree(env.cluster, id) else {
@@ -864,12 +878,15 @@ impl Rel<'_, '_> {
                 gist: is_gist,
                 spgist: is_spgist,
                 hash: is_hash,
+                brin,
                 canreturn: (0..ind.indnatts as usize)
                     .map(|i| {
                         if is_spgist {
                             crate::spgistutil::can_return(cat, env.cluster, id, i)
                         } else {
-                            !is_hash && (!is_gist || crate::gistutil::can_return(cat, id, i))
+                            !is_hash
+                                && !is_brin
+                                && (!is_gist || crate::gistutil::can_return(cat, id, i))
                         }
                     })
                     .collect(),
@@ -1146,6 +1163,10 @@ impl Rel<'_, '_> {
         if ix.gist && !matches!(clause, Expr::Op(_) | Expr::NullTest(_) | Expr::Func(_)) {
             return None;
         }
+        // BRIN: operators and NULL tests only
+        if ix.brin.is_some() && !matches!(clause, Expr::Op(_) | Expr::NullTest(_)) {
+            return None;
+        }
         // hash: operators, and = ANY for bitmap scans only (no
         // amsearcharray, amsearchnulls)
         if ix.hash && !matches!(clause, Expr::Op(_) | Expr::ScalarArrayOp(_) | Expr::Func(_)) {
@@ -1359,7 +1380,7 @@ impl Rel<'_, '_> {
     /// `build_index_pathkeys`.
     fn index_pathkeys(&self, ix: &IndexOpt, backward: bool) -> Vec<PathKey> {
         let mut out: Vec<PathKey> = Vec::new();
-        if ix.gin.is_some() || ix.gist || ix.hash {
+        if ix.gin.is_some() || ix.gist || ix.hash || ix.brin.is_some() {
             return out;
         }
         for col in 0..ix.nkeycolumns {
@@ -1409,7 +1430,7 @@ impl Rel<'_, '_> {
 
     /// `check_index_only`.
     fn check_index_only(&self, ix: &IndexOpt) -> bool {
-        if !self.en.indexonlyscan || ix.gin.is_some() {
+        if !self.en.indexonlyscan || ix.gin.is_some() || ix.brin.is_some() {
             return false;
         }
         let mut used: BTreeSet<i16> = self.r.reltarget.clone();
@@ -1499,7 +1520,7 @@ impl Rel<'_, '_> {
                     bitindexpaths.push(Bitmap::Index(ip.clone()));
                 }
                 // amhasgettuple
-                if ix.gin.is_some() {
+                if ix.gin.is_some() || ix.brin.is_some() {
                     continue;
                 }
                 self.add_path(
@@ -1738,6 +1759,8 @@ impl Rel<'_, '_> {
         let cp = &self.cp;
         let (istartup, itotal, isel) = if ix.gin.is_some() {
             self.gincostestimate(ix, &clauses)
+        } else if let Some(st) = ix.brin {
+            self.brincostestimate(ix, &clauses, st)
         } else if ix.gist {
             self.gistcostestimate(ix, &clauses, &orderbys)
         } else if ix.hash {
@@ -1983,6 +2006,40 @@ impl Rel<'_, '_> {
         let d = (ix.tree_height + 1.0) * PAGE_CPU_MULTIPLIER * cp.cpu_operator_cost;
         startup += d;
         total += d;
+        (startup, total, isel)
+    }
+
+    /// `brincostestimate` (selfuncs.c): (startup, total, selectivity).
+    /// ponytail: no pg_statistic yet, so the correlation is 0 and every
+    /// range is expected to match.
+    fn brincostestimate(
+        &self,
+        ix: &IndexOpt,
+        clauses: &[IClause],
+        (ppr, revmap_pages): (f64, f64),
+    ) -> (f64, f64, f64) {
+        let cp = &self.cp;
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let index_ranges = (self.pages / ppr).ceil().max(1.0);
+        let correlation: f64 = 0.0;
+        let minimal = (index_ranges * self.selectivity(&quals)).ceil();
+        let estimated = if correlation < 1.0e-10 {
+            index_ranges
+        } else {
+            (minimal / correlation).min(index_ranges)
+        };
+        let isel = (estimated / index_ranges).clamp(0.0, 1.0);
+        let mut arg_cost = 0.0;
+        for q in &quals {
+            if let Expr::Op(o) = q {
+                let c = self.qual_cost([&o.args[1]]);
+                arg_cost += c.startup + c.per_tuple;
+            }
+        }
+        let startup = cp.seq_page_cost * revmap_pages + arg_cost;
+        let total = startup
+            + cp.random_page_cost * (ix.pages - revmap_pages)
+            + 0.1 * cp.cpu_operator_cost * estimated * ppr;
         (startup, total, isel)
     }
 

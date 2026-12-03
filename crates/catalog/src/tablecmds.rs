@@ -1331,6 +1331,18 @@ impl CatalogSnapshot {
             if rel.relpersistence == b'u' {
                 storage::hash::insert::build_empty(x, &ix, storage::Fork::Init)?;
             }
+        } else if index && rel.relam == storage::brin::BRIN_AM_OID {
+            // brinbuild of the empty table
+            let ix = storage::brin::BrinIndex {
+                loc: new,
+                name: rel.relname.clone(),
+            };
+            let ppr = self.brin_pages_per_range(relid);
+            let natts = self.index(relid).map_or(1, |i| i.indnkeyatts as usize);
+            storage::brin::build_empty_table(x, &ix, ppr, natts)?;
+            if rel.relpersistence == b'u' {
+                storage::brin::build_empty(x.cluster(), new, storage::Fork::Init, ppr)?;
+            }
         } else if index && rel.relam == storage::spgist::SPGIST_AM_OID {
             storage::spgist::insert::build_empty(x.cluster(), new, storage::Fork::Main)?;
             if rel.relpersistence == b'u' {

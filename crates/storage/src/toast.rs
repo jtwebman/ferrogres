@@ -752,7 +752,7 @@ fn data_size(desc: &[Attr], values: &[Option<Datum>], cols: &[Col]) -> usize {
 
 /// `toast_compress_datum`: the compressed varlena of `payload`, if it
 /// saves more than 2 bytes. `method`: `p` or `l`.
-fn compress_datum(payload: &[u8], method: u8) -> Result<Option<Vec<u8>>> {
+pub(crate) fn compress_datum(payload: &[u8], method: u8) -> Result<Option<Vec<u8>>> {
     let (data, cmid) = match method {
         b'p' => (types::pglz::compress(payload), TOAST_PGLZ_COMPRESSION_ID),
         b'l' => (

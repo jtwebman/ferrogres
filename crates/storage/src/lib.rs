@@ -52,6 +52,7 @@
 //! a folder that wasn't shut down cleanly.
 
 pub mod bootstrap;
+pub mod brin;
 pub mod bufmgr;
 pub mod clog;
 pub mod control;

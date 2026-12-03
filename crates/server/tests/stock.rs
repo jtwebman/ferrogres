@@ -5292,6 +5292,254 @@ fn spgist_wal_recovery() {
     }
 }
 
+/// `sql/brin.sql` (P4-5: BRIN minmax and inclusion opclasses: builds,
+/// inserts, bitmap scans, summarize and desummarize functions, VACUUM,
+/// REINDEX, TRUNCATE, plans, errors) through `difftest`, simple and
+/// extended protocol: zero differences.
+#[test]
+fn brin() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/brin.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "brin.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// The pages of BRIN index `name` in `s`'s folder (after a checkpoint),
+/// with `pd_lsn`, `pd_checksum` and the free space of regular pages (old
+/// bytes) blanked.
+fn brin_pages(s: &Server, name: &str) -> Vec<Vec<u8>> {
+    let q = format!(
+        "select (select oid from pg_database where datname = 'postgres') || '/' || relfilenode \
+         from pg_class where relname = '{name}'"
+    );
+    let out = s.psql(&["-q", "-c", "checkpoint", "-A", "-t", "-c", &q]);
+    let path = s.dir.join("data/base").join(out.trim());
+    let file = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]) as usize;
+    file.chunks(8192)
+        .map(|p| {
+            let mut p = p.to_vec();
+            p[..10].fill(0);
+            let (lower, upper) = (u16_at(&p, 12), u16_at(&p, 14));
+            // BRIN_PAGETYPE_REGULAR
+            if u16_at(&p, 8192 - 2) == 0xF093 && lower >= 24 && lower <= upper {
+                p[lower..upper].fill(0);
+            }
+            p
+        })
+        .collect()
+}
+
+/// P4-5: BRIN index files are stock's. `sql/brin_oracle.sql` (builds,
+/// widened and moved summaries, a revmap past one page, summarize and
+/// desummarize, VACUUM) on stock and on ferrogres gives the same index
+/// pages (all bytes but LSN, checksum and free space). Stock opens our
+/// folder and scans as in its own (`sql/brin_oracle_check.sql`); then
+/// ferrogres opens stock's folder, both add rows to the other's indexes
+/// (`sql/brin_oracle_more.sql`), and each scans the same.
+#[test]
+fn brin_index_files() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "brin_oracle.sql"]);
+        assert!(!out.contains("ERROR") && !out.contains(" f\n"), "{out}");
+    }
+    for name in ["bo_id", "bo_incl", "bo_long", "bw_a"] {
+        let (want, got) = (brin_pages(&stock, name), brin_pages(&ours, name));
+        assert!(want.len() >= 3, "{name}: {} pages", want.len());
+        assert_eq!(want.len(), got.len(), "{name}: page count");
+        for (blk, (w, g)) in want.iter().zip(&got).enumerate() {
+            let at = w.iter().zip(g).position(|(a, b)| a != b);
+            assert!(at.is_none(), "{name} block {blk} differs at byte {at:?}");
+        }
+    }
+    let check = |s: &Server| s.psql(&["-f", "brin_oracle_check.sql"]);
+    let want = check(&stock);
+    assert!(!want.contains("ERROR") && want.contains("lossy="), "{want}");
+    stock_on_our_folder(&bin, &mut ours);
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // ferrogres on stock's folder, stock on ours
+    stop(&bin, &mut stock);
+    restart(&bin, &mut stock, false);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "brin_oracle_more.sql"]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    let (want, got) = (check(&ours), check(&stock));
+    assert!(!want.contains("ERROR"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    stop(&bin, &mut stock);
+    start_stock_on(&bin, &stock);
+    let got = check(&stock);
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// P4-5: the BRIN WAL records (and full-page images) of builds, inserts,
+/// summarizing, desummarizing, a revmap extension and VACUUM are stock's,
+/// as `pg_waldump` shows them (rmgr, lengths, record type).
+#[test]
+fn brin_wal_records_match_stock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let setup = [
+        "-c",
+        "create table b (id int4, t text, r int4range, pad text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into b select i, 'w' || i, int4range(i, i + 5), repeat('p', 400) \
+         from generate_series(1, 2000) i",
+        "-c",
+        "create table bw (a int4, pad text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into bw select i, repeat('z', 900) from generate_series(1, 11000) i",
+        "-c",
+        "create unlogged table bu (a int4)",
+    ];
+    let work = [
+        "-c",
+        "create index b_id on b using brin (id, t) with (pages_per_range = 2)",
+        "-c",
+        "create index b_r on b using brin (r)",
+        "-c",
+        "insert into b select i, 'v' || i, null, repeat('p', 400) from generate_series(2001, 2300) i",
+        "-c",
+        "select brin_summarize_new_values('b_id')",
+        "-c",
+        "insert into b select -i, repeat(md5(i::text), 20), int4range(-i, i), repeat('q', 400) \
+         from generate_series(1, 20) i",
+        "-c",
+        "select brin_desummarize_range('b_id', 0)",
+        "-c",
+        "vacuum b",
+        "-c",
+        "create index bw_a on bw using brin (a) with (pages_per_range = 1)",
+        "-c",
+        "create index bu_a on bu using brin (a)",
+        "-c",
+        "insert into bu select generate_series(1, 10)",
+    ];
+    let mut dumps = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let out = s.psql(&setup);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        restart(&bin, s, is_stock);
+        let data = s.dir.join("data");
+        let start = controldata(&bin, &data, "Latest checkpoint location");
+        let out = s.psql(&work);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        let wd = waldump(&bin, &data, &start);
+        let records: String = (wd.lines())
+            .filter_map(|l| {
+                let rmgr = l.split_whitespace().nth(1).unwrap_or("");
+                let lens = (l.split("(rec/tot):").nth(1))
+                    .and_then(|r| r.split(',').next())
+                    .unwrap_or("")
+                    .replace(' ', "");
+                let desc = l.split("desc: ").nth(1).unwrap_or("");
+                let kind = desc.split_whitespace().next().unwrap_or("");
+                (rmgr == "BRIN").then(|| format!("{rmgr} {lens} {kind}\n"))
+            })
+            .collect();
+        dumps.push(records);
+    }
+    for kind in [
+        "CREATE_INDEX",
+        "INSERT",
+        "UPDATE",
+        "SAMEPAGE_UPDATE",
+        "REVMAP_EXTEND",
+        "DESUMMARIZE",
+    ] {
+        assert!(
+            dumps[0].contains(&format!(" {kind}\n")),
+            "stock has no {kind}:\n{}",
+            dumps[0]
+        );
+    }
+    assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
+}
+
+/// P4-5: BRIN builds, inserts, summarizing and VACUUM
+/// (`sql/brin_oracle.sql`, then `sql/brin_oracle_more.sql`) after a
+/// checkpoint, then a crash: stock recovers ferrogres's WAL and ferrogres
+/// stock's (`-m immediate`), and both scan (`sql/brin_oracle_check.sql`)
+/// as a stock that ran cleanly.
+#[test]
+fn brin_wal_recovery() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut ours, stock_crashed, clean) = std::thread::scope(|s| {
+        let a = s.spawn(|| Server::start(&bin, false, next_tag()));
+        let b = s.spawn(|| Server::start(&bin, true, next_tag()));
+        let c = s.spawn(|| Server::start(&bin, true, next_tag()));
+        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
+    });
+    let mut stock_crashed = stock_crashed;
+    for s in [&ours, &stock_crashed, &clean] {
+        let out = s.psql(&[
+            "-q",
+            "-c",
+            "checkpoint",
+            "-f",
+            "brin_oracle.sql",
+            "-f",
+            "brin_oracle_more.sql",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    start_stock_on(&bin, &ours);
+    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
+    assert!(log.contains("redo starts at"), "{log}");
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock_crashed.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    restart(&bin, &mut stock_crashed, false);
+    let check = |s: &Server| s.psql(&["-f", "brin_oracle_check.sql"]);
+    let want = check(&clean);
+    assert!(!want.contains("ERROR"), "{want}");
+    for s in [&ours, &stock_crashed] {
+        let got = check(s);
+        assert!(want == got, "{}", first_diff(&want, &got));
+    }
+}
+
 /// `sql/wal_check.sql` without its amcheck part (stock only).
 fn wal_check_ours() -> String {
     let all = std::fs::read_to_string(

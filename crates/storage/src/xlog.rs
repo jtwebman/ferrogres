@@ -46,6 +46,7 @@ pub const RM_BTREE_ID: u8 = 11;
 pub const RM_HASH_ID: u8 = 12;
 pub const RM_SEQ_ID: u8 = 15;
 pub const RM_SPGIST_ID: u8 = 16;
+pub const RM_BRIN_ID: u8 = 17;
 pub const RM_MAX_BUILTIN_ID: u8 = 21;
 
 /// `RmgrTable[].rm_name` for the built-in resource managers.
