@@ -272,6 +272,7 @@ pub(crate) fn store_new(
             sql: cx.sql,
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
             dt: cx.dt,
         };
         let c = cook(

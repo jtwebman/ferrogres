@@ -375,7 +375,8 @@ pub(crate) fn exec_vacuum(
         }
     }
     if o.skip_locked {
-        // ponytail: no table locks, so nothing is ever "lock not available".
+        // ponytail: SKIP_LOCKED waits like a plain VACUUM; stock skips with
+        // "skipping vacuum of \"%s\" --- lock not available".
     }
 
     let mut cur: Option<CatalogSnapshot> = None;
@@ -394,6 +395,13 @@ pub(crate) fn exec_vacuum(
     };
     for (relid, va_cols) in rels {
         let r = cat.rel(relid).unwrap();
+        // vacuum_rel / analyze_rel
+        let mode = if o.vacuum && o.full && r.relkind != b'p' {
+            storage::lmgr::ACCESS_EXCLUSIVE
+        } else {
+            storage::lmgr::SHARE_UPDATE_EXCLUSIVE
+        };
+        crate::lockcmds::lock_rel(ctx, relid, mode)?;
         if o.vacuum {
             if !matches!(r.relkind, b'r' | b'm' | b't' | b'p') {
                 warning(

@@ -241,6 +241,9 @@ fn cluster_rel(
     recheck: Recheck,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
+    // cluster_rel / vacuum_rel: the rewrite shuts out readers and writers
+    // (a catalog's: every DDL's catalog writes)
+    crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
     if cmd == Cmd::Repack {
         check_index_requirements(cat, cmd, relid)?;
     }
@@ -454,6 +457,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let (mut analyze, mut concurrently) = (false, false);
     for p in &s.params {
@@ -571,6 +575,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                     sql,
                     params: None,
                     warnings: Default::default(),
+                    opened: Default::default(),
                 };
                 if let Some(n) = crate::vacuum::exec_vacuum(&cx2, &vs, ctx, &mut notices)? {
                     cur = Some(n);

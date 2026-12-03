@@ -259,6 +259,7 @@ pub(crate) fn expand(
             sql: cx.sql,
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
             dt: cx.dt,
         }
     }

@@ -667,7 +667,7 @@ impl CatalogSnapshot {
         }
         // copyTemplateDependencies
         let sd_desc = self.tuple_desc(PG_SHDEPEND);
-        let sd_loc = self.locator(c, PG_SHDEPEND)?;
+        let sd_loc = self.write_locator(x, PG_SHDEPEND)?;
         let snap = x.snapshot();
         let mut copies = Vec::new();
         for t in x.scan(sd_loc, &snap)? {
@@ -783,7 +783,7 @@ impl CatalogSnapshot {
             .find(|r| r.1.setdatabase == db && r.1.setrole == role);
         let new = edit(found.as_ref().and_then(|r| r.1.setconfig.clone()))?;
         let relid = PgDbRoleSetting::RELID;
-        let loc = self.locator(x.cluster(), relid)?;
+        let loc = self.write_locator(x, relid)?;
         let desc = self.tuple_desc(relid);
         let array = |items: Vec<String>| {
             let elems: Vec<Datum> = items

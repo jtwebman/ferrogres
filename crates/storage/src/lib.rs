@@ -125,6 +125,8 @@ pub struct Cluster {
     pub(crate) relmap_write: std::sync::Mutex<()>,
     /// Where TOAST tables' `pg_class` rows are ([`toast`]'s relcache).
     pub(crate) toast_rels: toast::RelCache,
+    /// The relation lock table ([`lmgr`]).
+    pub(crate) locks: lmgr::LockTable,
 }
 
 impl Cluster {
@@ -147,6 +149,7 @@ impl Cluster {
             relmap_pending: Default::default(),
             relmap_write: Default::default(),
             toast_rels: Default::default(),
+            locks: Default::default(),
         })
     }
 

@@ -274,6 +274,7 @@ impl Body {
             sql,
             params: Some(&self.params),
             warnings: Default::default(),
+            opened: Default::default(),
         };
         let mut query = match &self.src {
             Source::Text(_, raws) => {
@@ -510,6 +511,7 @@ impl SqlFnCall {
                 sql: "",
                 params: None,
                 warnings: Default::default(),
+                opened: Default::default(),
             };
             let cols = result_columns(cat, p, self.rettype);
             check_retval(&cx, None, self.rettype, cols.as_deref(), p.prokind).map_err(startup)?;

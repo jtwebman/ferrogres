@@ -280,6 +280,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let mut notices = Vec::new();
     let catalog = match stmt {

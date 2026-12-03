@@ -242,6 +242,7 @@ fn inline_function(
                 sql: &p.prosrc,
                 params: Some(&params),
                 warnings: Default::default(),
+                opened: Default::default(),
             };
             crate::analyze::analyze(&cx, &raws[0].stmt).map_err(|mut e| {
                 e.position = None;
@@ -290,6 +291,7 @@ fn inline_function(
         sql: "",
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let body = query.target_list[0].expr.clone();
     let bt = body.typ();

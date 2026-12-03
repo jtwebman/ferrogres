@@ -64,6 +64,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let mut notices = Vec::new();
     let catalog = match stmt {
@@ -360,6 +361,13 @@ pub(crate) fn define_index_with(
             false,
         )?
         .unwrap();
+    // DefineIndex: ShareLock keeps writers out while the index is built
+    let mode = if stmt.concurrent {
+        storage::lmgr::SHARE_UPDATE_EXCLUSIVE
+    } else {
+        storage::lmgr::SHARE
+    };
+    crate::lockcmds::lock_rel(ctx, relid, mode)?;
     let rel = cat.rel(relid).unwrap().clone();
     if !crate::aclchk::owns(ctx, rel.relowner) {
         return Err(error!(
@@ -2157,6 +2165,16 @@ fn drop_index(
                 "permission denied: \"%s\" is a system catalog", &relname
             ));
         }
+        // RangeVarCallbackForDropRelation: the table, then the index
+        let mode = if stmt.concurrent {
+            storage::lmgr::SHARE_UPDATE_EXCLUSIVE
+        } else {
+            storage::lmgr::ACCESS_EXCLUSIVE
+        };
+        if let Some(i) = cat.index(relid) {
+            crate::lockcmds::lock_rel(ctx, i.indrelid, mode)?;
+        }
+        crate::lockcmds::lock_rel(ctx, relid, mode)?;
         // An index partition goes with its parent only (DEPENDENCY_PARTITION_PRI).
         if rel.relispartition
             && let Some(&p) = cat.inheritance_parents(relid).first()

@@ -778,6 +778,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let mut notices = Vec::new();
     let objects = target_oids(&cx, g)?;
@@ -1035,6 +1036,7 @@ fn alter_default_privileges(
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let action = &stmt.action;
     let (mut roles, mut schemas) = (None, None);
@@ -1223,6 +1225,7 @@ fn delete_default_acl(
         sql: cx.sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     crate::typecmds::perform_deletion(
         &cx2,

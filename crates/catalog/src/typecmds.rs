@@ -328,7 +328,7 @@ impl CatalogSnapshot {
         vals: &Vals,
     ) -> Result<R> {
         let desc = self.tuple_desc(relid);
-        let loc = self.locator(x.cluster(), relid)?;
+        let loc = self.write_locator(x, relid)?;
         let snap = x.snapshot();
         for t in x.scan(loc, &snap)? {
             let t = t?;

@@ -570,6 +570,7 @@ pub(crate) fn prepare_full(
         sql,
         params: pp.map(|p| p as &dyn analyze::ParamHooks),
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
     if let Some(pp) = pp {
@@ -577,6 +578,7 @@ pub(crate) fn prepare_full(
     }
     let warnings = cx.take_warnings();
     aclchk::mark(ctx.catalog, &mut query, Some(&stmt.stmt));
+    lockcmds::lock_query(ctx, &query, Some(&cx))?;
     let mut perms = aclchk::Perms::default();
     // (before inlining hides some calls)
     aclchk::collect_funcs(&query, &mut perms);
@@ -584,6 +586,10 @@ pub(crate) fn prepare_full(
     let rls = rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
     let (queries, tag) =
         rewrite::query_rewrite(ctx.catalog, ctx.search_path, ctx.dt, Some(rls), query)?;
+    // AcquireRewriteLocks: what views and rules brought in
+    for q in &queries {
+        lockcmds::lock_query(ctx, q, None)?;
+    }
     let env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
     let mut plan_error = None;
     let mut rls_used = false;

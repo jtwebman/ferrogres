@@ -1,11 +1,8 @@
 //! LOCK TABLE (src/backend/commands/lockcmds.c `LockTableCommand`,
-//! `LockTableRecurse`, `LockViewRecurse`).
+//! `LockTableRecurse`, `LockViewRecurse`), and the relation locks other
+//! statements take ([`lock_rel`], [`lock_query`]) through `storage::lmgr`.
 //!
-//! There is no lock manager yet (P2-5): the locks a statement takes are
-//! only remembered in the session until the transaction ends, so that
-//! `pg_locks` shows them; nothing ever waits and NOWAIT never fails.
-// ponytail: single-session semantics; blocking and NOWAIT errors arrive
-// with the lock manager, which should replace `Session::locks`.
+//! `pg_locks` shows only the locks LOCK TABLE took (`Session::locks`).
 
 use crate::QueryCtx;
 use crate::aclchk::{aclcheck_error, relkind_objtype};
@@ -18,6 +15,7 @@ use catalog::{
 use errors::{Result, error, sqlstate};
 use parser::ast::{ACCESS_SHARE_LOCK, ROW_EXCLUSIVE_LOCK, RangeVar, Stmt};
 use storage::Oid;
+use storage::lmgr::{self, Got};
 
 pub fn handles(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Lock(_))
@@ -25,33 +23,122 @@ pub fn handles(stmt: &Stmt) -> bool {
 
 /// The `mode` column of `pg_locks`.
 pub(crate) fn mode_name(mode: i32) -> &'static str {
-    match mode {
-        1 => "AccessShareLock",
-        2 => "RowShareLock",
-        3 => "RowExclusiveLock",
-        4 => "ShareUpdateExclusiveLock",
-        5 => "ShareLock",
-        6 => "ShareRowExclusiveLock",
-        7 => "ExclusiveLock",
-        _ => "AccessExclusiveLock",
+    lmgr::mode_name(mode)
+}
+
+/// The lock tag's database of relation `relid`: 0 for a shared one.
+fn lock_db(ctx: &QueryCtx, relid: Oid) -> Oid {
+    match ctx.catalog.rel(relid) {
+        Some(r) if r.relisshared => 0,
+        _ => ctx.catalog.db.oid,
     }
+}
+
+/// `LockRelationOid`: hold `mode` on `relid` until the transaction ends.
+pub(crate) fn lock_rel(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
+    ctx.xact.lock_relation(lock_db(ctx, relid), relid, mode)?;
+    Ok(())
+}
+
+/// [`lock_rel`] on `relid` and, if `inh`, its inheritance children (the
+/// planner's `expand_inherited_rtentry` locks them with the parent's mode).
+fn lock_rel_inh(ctx: &QueryCtx, relid: Oid, inh: bool, mode: i32) -> Result<()> {
+    lock_rel(ctx, relid, mode)?;
+    if inh && ctx.catalog.rel(relid).is_some_and(|r| r.relhassubclass) {
+        for c in ctx.catalog.find_all_inheritors(relid) {
+            lock_rel(ctx, c, mode)?;
+        }
+    }
+    Ok(())
+}
+
+/// The locks parse analysis and the rewriter take on the relations a
+/// query uses (parse_relation.c `parserOpenTable`, `addRangeTableEntry`,
+/// rewriteHandler.c `AcquireRewriteLocks`): RowExclusiveLock on the
+/// target, RowShareLock on FOR UPDATE/SHARE tables, else AccessShareLock.
+/// A failed wait points at where `cx`'s analysis found the relation.
+pub(crate) fn lock_query(ctx: &QueryCtx, q: &Query, cx: Option<&Cx>) -> Result<()> {
+    for (i, rte) in q.rtable.iter().enumerate() {
+        let rti = i + 1;
+        match &rte.kind {
+            &RteKind::Relation { relid, inh, .. } => {
+                let mode = if rti == q.result_relation || rti == q.merge_target_relation {
+                    lmgr::ROW_EXCLUSIVE
+                } else if q.locked.contains(&rti) || q.row_marks.iter().any(|m| m.rti == rti) {
+                    lmgr::ROW_SHARE
+                } else {
+                    lmgr::ACCESS_SHARE
+                };
+                // parse_node.c pcb_error_callback (not for a cancel)
+                lock_rel_inh(ctx, relid, inh, mode).map_err(|e| match cx {
+                    Some(cx) if e.code != sqlstate::QUERY_CANCELED => {
+                        let opened = cx.opened.borrow();
+                        let at = opened.iter().find(|o| o.0 == relid).map_or(-1, |o| o.1);
+                        cx.pos(e, at)
+                    }
+                    _ => e,
+                })?;
+            }
+            RteKind::Subquery(sq) => lock_query(ctx, sq, cx)?,
+            _ => {}
+        }
+    }
+    for c in &q.cte_list {
+        lock_query(ctx, &c.query, cx)?;
+    }
+    let mut err = None;
+    for e in q.exprs() {
+        lock_sublinks(ctx, e, cx, &mut err);
+    }
+    err.map_or(Ok(()), Err)
+}
+
+fn lock_sublinks(ctx: &QueryCtx, e: &Expr, cx: Option<&Cx>, err: &mut Option<errors::PgError>) {
+    walk_expr(e, 0, &mut |e, _| {
+        if err.is_some() {
+            return false;
+        }
+        let Expr::SubLink(s) = e else { return true };
+        if let Err(x) = lock_query(ctx, &s.subselect, cx) {
+            *err = Some(x);
+        }
+        if let Some(t) = &s.testexpr {
+            lock_sublinks(ctx, t, cx, err);
+        }
+        false
+    });
 }
 
 struct Lock<'a, 'b> {
     ctx: &'a QueryCtx<'b>,
     mode: i32,
+    nowait: bool,
 }
 
 impl Lock<'_, '_> {
-    /// `LockRelationOid`.
-    fn lock(&self, relid: Oid) {
-        let s = self.ctx.session;
-        let key = (s.xact_gen.get(), self.ctx.catalog.db.oid, relid, self.mode);
+    /// `LockRelationOid`, or with NOWAIT `ConditionalLockRelationOid`
+    /// failing with `name`'s error.
+    fn lock(&self, relid: Oid, name: &str) -> Result<()> {
+        let ctx = self.ctx;
+        let db = lock_db(ctx, relid);
+        if self.nowait {
+            if ctx.xact.try_lock_relation(db, relid, self.mode)? == Got::No {
+                return Err(error!(
+                    sqlstate::LOCK_NOT_AVAILABLE,
+                    "could not obtain lock on relation \"%s\"", name
+                ));
+            }
+        } else {
+            ctx.xact.lock_relation(db, relid, self.mode)?;
+        }
+        let s = ctx.session;
+        let key = (s.xact_gen.get(), ctx.catalog.db.oid, relid, self.mode);
         let mut l = s.locks.borrow_mut();
         l.retain(|k| k.0 == key.0);
         if !l.contains(&key) {
             l.push(key);
         }
+        Ok(())
     }
 
     /// `LockTableAclCheck`.
@@ -70,12 +157,18 @@ impl Lock<'_, '_> {
     }
 
     /// `LockTableRecurse`.
-    fn recurse(&self, relid: Oid) {
+    fn recurse(&self, relid: Oid) -> Result<()> {
         for c in self.ctx.catalog.find_all_inheritors(relid) {
             if c != relid {
-                self.lock(c);
+                let name = self
+                    .ctx
+                    .catalog
+                    .rel(c)
+                    .map_or(String::new(), |r| r.relname.clone());
+                self.lock(c, &name)?;
             }
         }
+        Ok(())
     }
 
     /// `LockViewRecurse`.
@@ -111,11 +204,12 @@ impl Lock<'_, '_> {
                 let name = cat.rel(relid).map_or("", |r| r.relname.as_str());
                 return Err(aclcheck_error(relkind_objtype(relkind), name));
             }
-            self.lock(relid);
+            let name = cat.rel(relid).map_or(String::new(), |r| r.relname.clone());
+            self.lock(relid, &name)?;
             if relkind == b'v' {
                 self.view(relid, ancestors)?;
             } else if inh {
-                self.recurse(relid);
+                self.recurse(relid)?;
             }
         }
         for rte in &q.rtable {
@@ -166,8 +260,13 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
-    let lk = Lock { ctx, mode: l.mode };
+    let lk = Lock {
+        ctx,
+        mode: l.mode,
+        nowait: l.nowait,
+    };
     for rv in &l.relations {
         let relid = relation_oid(&cx, rv)?;
         let c = ctx.catalog.rel(relid).unwrap();
@@ -183,11 +282,22 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         if !lk.acl_ok(relid, ctx.role) {
             return Err(aclcheck_error(relkind_objtype(c.relkind), &rv.relname));
         }
-        lk.lock(relid);
+        // namespace.c RangeVarGetRelidExtended's RVR_NOWAIT error
+        match lk.lock(relid, &rv.relname) {
+            Err(e) if e.code == sqlstate::LOCK_NOT_AVAILABLE && rv.schemaname.is_some() => {
+                return Err(error!(
+                    sqlstate::LOCK_NOT_AVAILABLE,
+                    "could not obtain lock on relation \"%s.%s\"",
+                    rv.schemaname.as_deref().unwrap(),
+                    rv.relname.as_str()
+                ));
+            }
+            r => r?,
+        }
         if c.relkind == b'v' {
             lk.view(relid, &mut Vec::new())?;
         } else if rv.inh {
-            lk.recurse(relid);
+            lk.recurse(relid)?;
         }
     }
     Ok(UtilityResult {

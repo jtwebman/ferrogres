@@ -711,6 +711,7 @@ fn complete_target_list(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -
                 dt: crate::exec::typeio::default_dt(),
                 params: None,
                 warnings: Default::default(),
+                opened: Default::default(),
             };
             crate::analyze::complete_insert(&cx, q, &attrs)?;
         }
@@ -898,6 +899,7 @@ pub(crate) fn complete_rel_expr(
         dt: crate::exec::typeio::default_dt(),
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let mut res = Ok(());
     complete_expr(&cx, e, &mut res);
@@ -952,6 +954,7 @@ pub(crate) fn complete(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) ->
         dt: crate::exec::typeio::default_dt(),
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     complete_query(&cx, q)
 }
@@ -1519,6 +1522,7 @@ fn rewrite_target_view(
         dt: crate::exec::typeio::default_dt(),
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let entry = |a: &catalog::PgAttribute, expr: Expr| TargetEntry {
         expr,

@@ -191,6 +191,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             sql: "",
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
         };
         crate::analyze::format_type_with_typemod(&cx, t, typmod)
     }
@@ -1878,6 +1879,7 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
                 dt: cx.io.dt,
                 params: None,
                 warnings: Default::default(),
+                opened: Default::default(),
             };
             let m = crate::typecmds::describe(&acx, (class, obj, sub.as_i32()));
             Ok(Some(Datum::from_bytes(m.render().as_bytes())))

@@ -116,7 +116,7 @@ impl CatalogSnapshot {
         mut edit: impl FnMut(&R, &mut Ed),
     ) -> Result<Vec<R>> {
         let desc = self.tuple_desc(R::RELID);
-        let loc = self.locator(x.cluster(), R::RELID)?;
+        let loc = self.write_locator(x, R::RELID)?;
         let mut out = Vec::new();
         for (tid, row, mut vals) in self.scan_rows::<R>(x)? {
             if !pred(&row) {

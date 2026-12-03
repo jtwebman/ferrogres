@@ -85,6 +85,7 @@ fn cx<'a>(ctx: &'a QueryCtx, sql: &'a str) -> Cx<'a> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     }
 }
 

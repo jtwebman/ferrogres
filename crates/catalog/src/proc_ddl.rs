@@ -314,7 +314,7 @@ impl CatalogSnapshot {
                 .expect("pg_proc column");
             values[i] = v.clone();
         }
-        let loc = self.locator(x.cluster(), PG_PROC)?;
+        let loc = self.write_locator(x, PG_PROC)?;
         if heapam::update(x, loc, tid, &desc, &values)?.is_err() {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
@@ -427,6 +427,7 @@ impl CatalogSnapshot {
         rows.proc.retain(|p| p.oid != proc);
         rows.aggregate.retain(|a| a.aggfnoid != proc);
         rows.sqlbody.remove(&proc);
+        rows.acls.remove(&(PG_PROC, proc, 0));
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }

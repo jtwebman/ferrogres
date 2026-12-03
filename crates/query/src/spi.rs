@@ -512,6 +512,7 @@ impl<'a> Spi<'a> {
             sql,
             params: hooks,
             warnings: Default::default(),
+            opened: Default::default(),
         };
         if let Stmt::Call(c) = &raw.stmt {
             let (func, p, outargs) = crate::funccmds::analyze_call_out(&cx, &c.funccall)?;
@@ -901,6 +902,7 @@ impl<'a> Spi<'a> {
             sql: "",
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
         };
         let p = Expr::Param(Param {
             paramkind: ParamKind::Extern,

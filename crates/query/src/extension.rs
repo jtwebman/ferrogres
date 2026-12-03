@@ -498,6 +498,7 @@ impl Run<'_, '_> {
             sql: self.sql,
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
         }
     }
 
@@ -1259,6 +1260,7 @@ impl Run<'_, '_> {
             sql: self.sql,
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
         };
         let snap = crate::typecmds::perform_deletion(
             &cx,

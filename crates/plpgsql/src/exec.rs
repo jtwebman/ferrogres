@@ -589,6 +589,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                     sql: "",
                     params: None,
                     warnings: Default::default(),
+                    opened: Default::default(),
                 };
                 return Err(error!(sqlstate::DATATYPE_MISMATCH, "%s", msg).detail(
                     "Returned type %s does not match expected type %s in column \"%s\" (position %d).",

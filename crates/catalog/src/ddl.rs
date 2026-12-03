@@ -164,7 +164,7 @@ pub(crate) struct Writer<'a> {
 
 impl Writer<'_> {
     fn loc(&self, relid: Oid) -> Result<RelFileLocator> {
-        self.snap.locator(self.x.cluster(), relid)
+        self.snap.write_locator(self.x, relid)
     }
 
     /// `CatalogTupleInsert`; every column must be named in `vals`.
@@ -1228,7 +1228,7 @@ impl CatalogSnapshot {
         ncols: usize,
         pred: impl Fn(&[Option<Datum>]) -> bool,
     ) -> Result<Vec<Vec<Option<Datum>>>> {
-        let loc = self.locator(x.cluster(), relid)?;
+        let loc = self.write_locator(x, relid)?;
         let desc = self.tuple_desc(relid);
         let snap = x.snapshot();
         let mut hits = Vec::new();

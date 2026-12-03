@@ -1361,6 +1361,7 @@ impl St<'_, '_> {
                     sql: self.cx.sql,
                     params: None,
                     warnings: Default::default(),
+                    opened: Default::default(),
                 };
                 let mut n = Vec::new();
                 let snap = crate::grantcmds::remove_role_from_default_acl(
@@ -1409,6 +1410,7 @@ impl St<'_, '_> {
                 sql: self.cx.sql,
                 params: None,
                 warnings: Default::default(),
+                opened: Default::default(),
             };
             let mut notices = Vec::new();
             let snap = crate::typecmds::perform_deletion(
@@ -1616,6 +1618,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             sql,
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
         },
         cur: None,
         notices: Vec::new(),

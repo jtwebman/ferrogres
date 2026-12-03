@@ -224,6 +224,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             sql,
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
         };
         // CreateTableAsRelExists
         if crate::tablecmds::ctas_exists(&cx, ctx, &c.into.rel)? {

@@ -58,7 +58,10 @@ impl ParseState<'_> {
             true,
         );
         let e = match r {
-            Ok(Some(o)) => return Ok(o),
+            Ok(Some(o)) => {
+                self.cx.opened.borrow_mut().push((o, rv.location));
+                return Ok(o);
+            }
             Err(e) => e,
             Ok(None) => match &rv.schemaname {
                 Some(s) => error!(

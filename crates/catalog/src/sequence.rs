@@ -288,14 +288,8 @@ impl CatalogSnapshot {
         }
         let desc = self.tuple_desc(PG_SEQUENCE);
         let vals: Vec<_> = form_vals(relid, form).into_iter().map(|v| v.1).collect();
-        storage::heapam::update(
-            x,
-            self.locator(x.cluster(), PG_SEQUENCE)?,
-            tid,
-            &desc,
-            &vals,
-        )?
-        .map_err(|_| error!(sqlstate::INTERNAL_ERROR, "tuple concurrently updated"))?;
+        storage::heapam::update(x, self.write_locator(x, PG_SEQUENCE)?, tid, &desc, &vals)?
+            .map_err(|_| error!(sqlstate::INTERNAL_ERROR, "tuple concurrently updated"))?;
         Ok(snap.unwrap_or_else(|| CatalogSnapshot::new(self.db, self.rows.clone())))
     }
 

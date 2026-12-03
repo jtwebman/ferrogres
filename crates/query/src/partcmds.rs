@@ -26,6 +26,7 @@ fn sub_cx<'a>(cx: &'a Cx, cat: &'a CatalogSnapshot) -> Cx<'a> {
         dt: cx.dt,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     }
 }
 

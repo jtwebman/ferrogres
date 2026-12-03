@@ -267,6 +267,12 @@ impl Xact {
         self.shared_ddl = true;
     }
 
+    /// Whether this transaction changed the catalogs (it sees its own then,
+    /// not others' later commits).
+    pub fn did_ddl(&self) -> bool {
+        self.ddl.is_some() || self.shared_ddl
+    }
+
     /// A DDL statement changed the catalogs from `base` (what it ran on)
     /// to `ours`.
     pub fn set_catalog(

@@ -308,6 +308,7 @@ impl<'a> Ex<'a> {
             sql: "",
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
         };
         crate::analyze::format_type_with_typemod(&cx, t, typmod)
     }

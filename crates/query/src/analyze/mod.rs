@@ -70,6 +70,9 @@ pub struct Cx<'a> {
     pub params: Option<&'a dyn ParamHooks>,
     /// WARNINGs raised while analyzing; [`Cx::take_warnings`] drains them.
     pub warnings: std::cell::RefCell<Vec<PgError>>,
+    /// The relations `parserOpenTable` resolved, with where they were
+    /// named: their lock waits' errors point there.
+    pub opened: std::cell::RefCell<Vec<(Oid, i32)>>,
 }
 
 impl<'a> Cx<'a> {
@@ -85,6 +88,7 @@ impl<'a> Cx<'a> {
             dt: self.dt,
             params: self.params,
             warnings: Default::default(),
+            opened: Default::default(),
         }
     }
 
