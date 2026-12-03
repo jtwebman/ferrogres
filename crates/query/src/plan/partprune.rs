@@ -1354,7 +1354,7 @@ fn hash_bounds(
     let mut r = StepResult::default();
     let n = b.indexes.len();
     if nvalues + nullkeys.len() == key.cols.len() {
-        let h = crate::partition::hash_value(key, values)?;
+        let h = crate::partition::hash_value(key, None, values)?;
         let off = (h % n as u64) as usize;
         if b.indexes[off] >= 0 {
             r.offsets.insert(off);

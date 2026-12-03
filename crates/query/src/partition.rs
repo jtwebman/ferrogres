@@ -44,6 +44,10 @@ pub(crate) struct KeyCol {
     pub opcintype: Oid,
     /// BTORDER_PROC (list, range) or HASHEXTENDED_PROC (hash).
     pub sup: types::Support,
+    /// A hash opclass whose support function is a user SQL/plpgsql
+    /// function: it needs an executor context, so only tuple routing
+    /// (`hash_value` with a `cx`) can call it; `sup` just errors.
+    pub user_hash: Option<Oid>,
 }
 
 /// `PartitionKeyData`.
@@ -104,6 +108,7 @@ pub(crate) fn part_key(cat: &CatalogSnapshot, relid: Oid) -> Result<PartKey> {
             (Some(e), t, m, c)
         };
         let procnum = if p.partstrat == b'h' { 2 } else { 1 };
+        let mut user_hash = None;
         let sup = match cat.amproc(opc.opcfamily, opc.opcintype, opc.opcintype, procnum) {
             Some(f) => {
                 let s = match procnum {
@@ -112,7 +117,20 @@ pub(crate) fn part_key(cat: &CatalogSnapshot, relid: Oid) -> Result<PartKey> {
                 };
                 match s {
                     Some(s) => Some(s),
-                    None => crate::partsupport::sql_support(cat, f.amproc)?,
+                    None => match crate::partsupport::sql_support(cat, f.amproc)? {
+                        Some(s) => Some(s),
+                        // FunctionCall2Coll(partsupfunc) at routing time
+                        None if procnum == 2
+                            && matches!(
+                                crate::exec::expr::implementation(cat, f.amproc),
+                                Ok((crate::exec::expr::Impl::Sql, _))
+                            ) =>
+                        {
+                            user_hash = Some(f.amproc);
+                            Some(types::Support::new(|_| Err(not_yet())))
+                        }
+                        None => None,
+                    },
                 }
             }
             None => None,
@@ -135,12 +153,20 @@ pub(crate) fn part_key(cat: &CatalogSnapshot, relid: Oid) -> Result<PartKey> {
             opfamily: opc.opcfamily,
             opcintype: opc.opcintype,
             sup,
+            user_hash,
         });
     }
     Ok(PartKey {
         strategy: p.partstrat,
         cols,
     })
+}
+
+fn not_yet() -> errors::PgError {
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "%s is not supported yet", "a partition key operator class function here"
+    )
 }
 
 fn cmp(k: &KeyCol, a: &Datum, b: &Datum) -> Result<i32> {
@@ -545,14 +571,38 @@ fn hash_bsearch(b: &Bounds, modulus: i32, remainder: i32) -> i32 {
 }
 
 /// `compute_partition_hash_value`.
-pub(crate) fn hash_value(key: &PartKey, vals: &[Option<Datum>]) -> Result<u64> {
+pub(crate) fn hash_value(
+    key: &PartKey,
+    cx: Option<&crate::exec::ExecCx>,
+    vals: &[Option<Datum>],
+) -> Result<u64> {
     let mut row: u64 = 0;
     for (k, v) in key.cols.iter().zip(vals) {
         if let Some(v) = v {
-            let h = k
-                .sup
-                .call(&[v.clone(), Datum::from_i64(HASH_PARTITION_SEED as i64)])?
-                .as_i64() as u64;
+            let seed = Datum::from_i64(HASH_PARTITION_SEED as i64);
+            let h = match (k.user_hash, cx) {
+                (Some(f), Some(cx)) => {
+                    let p = cx.io.cat.proc(f).ok_or_else(|| {
+                        error!(sqlstate::INTERNAL_ERROR, "cache lookup failed for function %u", f)
+                    })?;
+                    // ponytail: compiled per call; cache it with the
+                    // router if routing through one is hot
+                    let call = crate::exec::sqlfunc::SqlFnCall::new(
+                        f,
+                        p.prorettype,
+                        k.collation,
+                        p.proisstrict,
+                        Vec::new(),
+                        p.proargtypes.clone(),
+                    );
+                    call.eval_vals(vec![Some(v.clone()), Some(seed)], cx)?
+                        .ok_or_else(|| {
+                            error!(sqlstate::INTERNAL_ERROR, "function %u returned NULL", f)
+                        })?
+                        .as_i64() as u64
+                }
+                _ => k.sup.call(&[v.clone(), seed])?.as_i64() as u64,
+            };
             // hash_combine64
             row ^= h
                 .wrapping_add(0x49a0f4dd15e5a8e3)
@@ -567,6 +617,7 @@ pub(crate) fn hash_value(key: &PartKey, vals: &[Option<Datum>]) -> Result<u64> {
 pub(crate) fn partition_for(
     key: &PartKey,
     desc: &PartDesc,
+    cx: Option<&crate::exec::ExecCx>,
     vals: &[Option<Datum>],
 ) -> Result<Option<usize>> {
     let Some(b) = &desc.bounds else {
@@ -574,7 +625,7 @@ pub(crate) fn partition_for(
     };
     let part = match key.strategy {
         b'h' => {
-            let h = hash_value(key, vals)?;
+            let h = hash_value(key, cx, vals)?;
             b.indexes[(h % b.indexes.len() as u64) as usize]
         }
         b'l' => match &vals[0] {
@@ -1619,7 +1670,30 @@ pub(crate) fn satisfies_hash(
         }
         (key, vals)
     };
-    let h = hash_value(&key, &vals)?;
+    // a user hash function needs an executor context: build one from the
+    // calling statement's (as fmgr would call it with the caller's state)
+    let h = match fx.io.env.filter(|e| e.snapshot.is_some()) {
+        Some(env) if key.cols.iter().any(|k| k.user_hash.is_some()) => {
+            let io = crate::exec::typeio::IoCx {
+                cat,
+                sp: fx.io.sp,
+                cfg: fx.io.cfg,
+                dt: fx.io.dt,
+                env: Some(env),
+            };
+            let planned = crate::plan::plan(cat, &crate::analyze::empty_query(CmdType::Select))?;
+            let cx = crate::exec::ExecCx::new(
+                env.xact.cluster(),
+                env.xact,
+                env.snapshot.unwrap(),
+                io,
+                env.cancel,
+                &planned,
+            );
+            hash_value(&key, Some(&cx), &vals)?
+        }
+        _ => hash_value(&key, None, &vals)?,
+    };
     Ok(Some(Datum::from_bool(h % m as u64 == r as u64)))
 }
 
@@ -1711,7 +1785,7 @@ impl Router {
                     None => Ok(row[k.attnum as usize - 1].clone()),
                 })
                 .collect::<Result<_>>()?;
-            let Some(i) = partition_for(&d.key, &d.desc, &vals)? else {
+            let Some(i) = partition_for(&d.key, &d.desc, Some(cx), &vals)? else {
                 return Err(no_partition(cx, d, &vals));
             };
             let p = d.desc.oids[i];
