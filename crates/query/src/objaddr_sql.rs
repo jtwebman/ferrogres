@@ -112,17 +112,57 @@ pub(crate) fn pg_get_object_address(
         ));
     }
     let known = [
-        "table", "index", "sequence", "view", "materialized view", "foreign table",
-        "table column", "foreign table column", "aggregate", "function", "procedure",
-        "routine", "type", "cast", "collation", "table constraint", "domain constraint",
-        "conversion", "default value", "language", "large object", "operator",
-        "operator class", "operator family", "access method", "operator of access method",
-        "function of access method", "rule", "trigger", "schema", "text search parser",
-        "text search dictionary", "text search template", "text search configuration",
-        "role", "database", "tablespace", "foreign-data wrapper", "server", "user mapping",
-        "default acl", "extension", "event trigger", "policy", "publication",
-        "publication namespace", "publication relation", "publication excluded relation",
-        "subscription", "transform", "extended statistics",
+        "table",
+        "index",
+        "sequence",
+        "view",
+        "materialized view",
+        "foreign table",
+        "table column",
+        "foreign table column",
+        "aggregate",
+        "function",
+        "procedure",
+        "routine",
+        "type",
+        "cast",
+        "collation",
+        "table constraint",
+        "domain constraint",
+        "conversion",
+        "default value",
+        "language",
+        "large object",
+        "operator",
+        "operator class",
+        "operator family",
+        "access method",
+        "operator of access method",
+        "function of access method",
+        "rule",
+        "trigger",
+        "schema",
+        "text search parser",
+        "text search dictionary",
+        "text search template",
+        "text search configuration",
+        "role",
+        "database",
+        "tablespace",
+        "foreign-data wrapper",
+        "server",
+        "user mapping",
+        "default acl",
+        "extension",
+        "event trigger",
+        "policy",
+        "publication",
+        "publication namespace",
+        "publication relation",
+        "publication excluded relation",
+        "subscription",
+        "transform",
+        "extended statistics",
     ];
     if !known.contains(&ty.as_str()) && !UNMAPPED.contains(&ty.as_str()) {
         return Err(error!(
@@ -141,7 +181,12 @@ pub(crate) fn pg_get_object_address(
     };
     let names = items(&a[1]);
     let args = items(&a[2]);
-    if names.is_empty() && !matches!(ty.as_str(), "type" | "domain" | "cast" | "transform" | "domain constraint" | "large object") {
+    if names.is_empty()
+        && !matches!(
+            ty.as_str(),
+            "type" | "domain" | "cast" | "transform" | "domain constraint" | "large object"
+        )
+    {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
             "name list length must be at least %d", 1
@@ -200,11 +245,15 @@ pub(crate) fn pg_get_object_address(
     };
     let n0 = names.first().map(String::as_str).unwrap_or("");
     match ty.as_str() {
-        "table" | "index" | "sequence" | "view" | "materialized view" | "foreign table" => addr(PG_CLASS_RELID, relation(&nr)?, 0),
-        "table column"
-        | "foreign table column" => {
+        "table" | "index" | "sequence" | "view" | "materialized view" | "foreign table" => {
+            addr(PG_CLASS_RELID, relation(&nr)?, 0)
+        }
+        "table column" | "foreign table column" => {
             let Some((col, rel)) = nr.split_last().filter(|(_, r)| !r.is_empty()) else {
-                return Err(error!(sqlstate::SYNTAX_ERROR, "column name must be qualified"));
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "column name must be qualified"
+                ));
             };
             let r = relation(rel)?;
             let att = cat

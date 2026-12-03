@@ -8,12 +8,12 @@
 //! AND/OR/NOT and NULL tests; a plpgsql function or a body that needs the
 //! executor (volatile calls, subqueries) is "not supported yet".
 
+use crate::exec::expr::Impl;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use parser::ast::{BoolExprType, NullTestType};
 use storage::Oid;
-use crate::exec::expr::Impl;
 use types::{Builtin, BuiltinCx, BuiltinFull, Datum, Support};
 
 enum Node {
@@ -40,7 +40,11 @@ fn call(cat: &CatalogSnapshot, funcid: Oid, args: Vec<Node>) -> Option<Node> {
 }
 
 fn compile(cat: &CatalogSnapshot, e: &Expr) -> Option<Node> {
-    let all = |args: &[Expr]| args.iter().map(|a| compile(cat, a)).collect::<Option<Vec<_>>>();
+    let all = |args: &[Expr]| {
+        args.iter()
+            .map(|a| compile(cat, a))
+            .collect::<Option<Vec<_>>>()
+    };
     Some(match e {
         Expr::Const(c) => Node::Const(c.value.clone()),
         Expr::Param(p) if p.paramkind == ParamKind::Extern => Node::Arg(p.paramid - 1),
@@ -69,7 +73,12 @@ fn compile(cat: &CatalogSnapshot, e: &Expr) -> Option<Node> {
     })
 }
 
-fn eval(n: &Node, args: &[Datum], case: &Option<Datum>, dt: &types::DateTimeConfig) -> Result<Option<Datum>> {
+fn eval(
+    n: &Node,
+    args: &[Datum],
+    case: &Option<Datum>,
+    dt: &types::DateTimeConfig,
+) -> Result<Option<Datum>> {
     Ok(match n {
         Node::Const(v) => v.clone(),
         Node::Arg(i) => args.get(*i).cloned(),
@@ -183,11 +192,7 @@ pub(crate) fn sql_support(cat: &CatalogSnapshot, proc: Oid) -> Result<Option<Sup
         return Ok(None);
     };
     Ok(Some(Support::new(move |a| {
-        eval(&node, a, &None, &dt)?.ok_or_else(|| {
-            error!(
-                sqlstate::INTERNAL_ERROR,
-                "function %u returned NULL", proc
-            )
-        })
+        eval(&node, a, &None, &dt)?
+            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "function %u returned NULL", proc))
     })))
 }

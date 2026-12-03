@@ -1551,7 +1551,9 @@ impl St<'_, '_> {
                         d.2,
                         &vec![("proowner", Some(Datum::from_oid(newrole)))],
                     )?,
-                    catalog::PG_TYPE_RELID => self.cat().set_type_owner(self.ctx.xact, d.2, newrole)?,
+                    catalog::PG_TYPE_RELID => {
+                        self.cat().set_type_owner(self.ctx.xact, d.2, newrole)?
+                    }
                     catalog::PG_STATISTIC_EXT => self.cat().alter_statext(
                         self.ctx.xact,
                         d.2,

@@ -1406,9 +1406,19 @@ impl CatalogSnapshot {
         let owner_in_also = |c: Oid, o: Oid| -> bool {
             let r = match c {
                 PG_CLASS => Some(o),
-                2618 => self.rows.rewrite.iter().find(|r| r.oid == o).map(|r| r.ev_class),
+                2618 => self
+                    .rows
+                    .rewrite
+                    .iter()
+                    .find(|r| r.oid == o)
+                    .map(|r| r.ev_class),
                 PG_CONSTRAINT => self.constraint(o).map(|k| k.conrelid),
-                PG_ATTRDEF => self.rows.attrdef.iter().find(|a| a.oid == o).map(|a| a.adrelid),
+                PG_ATTRDEF => self
+                    .rows
+                    .attrdef
+                    .iter()
+                    .find(|a| a.oid == o)
+                    .map(|a| a.adrelid),
                 _ => None,
             };
             r.is_some_and(|r| also.contains(&r))

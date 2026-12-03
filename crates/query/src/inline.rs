@@ -105,9 +105,16 @@ fn inline_expr(
     if active.contains(&funcid) {
         return Ok(());
     }
-    if let Some(mut new) =
-        inline_function(cat, sp, dt, funcid, rettype, (collid, inputcollid), &args, false)?
-    {
+    if let Some(mut new) = inline_function(
+        cat,
+        sp,
+        dt,
+        funcid,
+        rettype,
+        (collid, inputcollid),
+        &args,
+        false,
+    )? {
         active.push(funcid);
         let r = inline_expr(cat, sp, dt, &mut new, active);
         active.pop();
@@ -208,6 +215,7 @@ pub(crate) fn has_nonstrict(cat: &CatalogSnapshot, e: &Expr) -> bool {
 }
 
 /// `inline_function`: the inlined expression, or `None` to keep the call.
+#[allow(clippy::too_many_arguments)]
 fn inline_function(
     cat: &CatalogSnapshot,
     sp: &SearchPath,

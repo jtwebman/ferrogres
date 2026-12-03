@@ -1074,12 +1074,9 @@ pub(crate) fn create_relation_ext(
                             ConstrType::Generated => "generated",
                             _ => continue,
                         };
-                        return Err(ps.pos(
-                            error!(
-                                sqlstate::FEATURE_NOT_SUPPORTED,
-                                "%s columns are not supported on typed tables", what
-                            ),
-                            k.location,
+                        return Err(error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "%s columns are not supported on typed tables", what
                         ));
                     }
                 }

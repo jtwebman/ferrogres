@@ -248,6 +248,7 @@ pub(crate) fn no_function(cx: &Cx, names: &[String], argtypes: &[Oid]) -> PgErro
 /// `DefineRange`.
 fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<CatalogSnapshot> {
     let (ns, name) = creation_namespace(cx, &s.type_name)?;
+    crate::opcmds::check_schema_create(cx.cat, ctx, ns)?;
     let mut moved = make_room(cx.cat, ctx, &name, ns)?;
     let shell = match moved.as_ref().unwrap_or(cx.cat).typ_by_name(&name, ns) {
         Some(t) if t.typisdefined => return Err(already_exists(&name)),

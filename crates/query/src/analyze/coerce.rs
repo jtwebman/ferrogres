@@ -150,8 +150,15 @@ impl Cx<'_> {
     /// `typeIsOfTypedTable`: `reltype` is the row type of a typed table of
     /// type `reloftype` (or a domain over it).
     fn type_is_of_typed_table(&self, reltype: Oid, reloftype: Oid) -> bool {
-        let relid = self.cat.typ(self.cat.base_type(reltype)).map_or(0, |t| t.typrelid);
-        relid != 0 && self.cat.rel(relid).is_some_and(|r| r.reloftype == reloftype)
+        let relid = self
+            .cat
+            .typ(self.cat.base_type(reltype))
+            .map_or(0, |t| t.typrelid);
+        relid != 0
+            && self
+                .cat
+                .rel(relid)
+                .is_some_and(|r| r.reloftype == reloftype)
     }
 
     /// `can_coerce_type`.

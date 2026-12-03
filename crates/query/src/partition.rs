@@ -1541,7 +1541,11 @@ pub(crate) fn satisfies_hash(
             "could not open relation with OID %u", relid
         ));
     };
-    if rel.relkind != b'p' || cat.partitioned_table(relid).is_none_or(|p| p.partstrat != b'h') {
+    if rel.relkind != b'p'
+        || cat
+            .partitioned_table(relid)
+            .is_none_or(|p| p.partstrat != b'h')
+    {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
             "\"%s\" is not a hash partitioned table", &rel.relname
