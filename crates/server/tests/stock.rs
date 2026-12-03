@@ -7468,6 +7468,14 @@ fn subquery_stats() {
     );
 }
 
+/// `sql/inner_unique.sql` (P1-169: innerrel_is_unique for unique indexes
+/// and DISTINCT / GROUP BY / UNION / aggregate subqueries; "Inner Unique"
+/// and the first-match join costs); plans with costs, both protocols.
+#[test]
+fn inner_unique() {
+    difftest_file("inner_unique.sql", include_str!("sql/inner_unique.sql"), 30);
+}
+
 /// P1-168: anycompatiblerange/multirange resolution, defaults of polymorphic
 /// parameters, cstring literals, `array_larger` over row arrays.
 #[test]

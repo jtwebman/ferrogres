@@ -94,6 +94,7 @@ impl<'a> MergeJoin {
             strategies,
             joinqual,
             qual,
+            ..
         } = plan
         else {
             unreachable!()

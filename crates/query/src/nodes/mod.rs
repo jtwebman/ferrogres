@@ -2215,6 +2215,10 @@ pub enum Plan {
         /// The planner's rows (a join with a parameterized inner scan:
         /// EXPLAIN can't recompute them from the clauses left at the join).
         rows: Option<f64>,
+        /// `inner_unique`: each outer row has at most one inner match
+        /// (`innerrel_is_unique`); the join's `SemiAntiJoinFactors` as the
+        /// planner computed them from all its clauses.
+        inner_unique: Option<(f64, f64)>,
     },
     /// A hash join (nodeHashjoin.c): `inner` is a [`Plan::Hash`] of the
     /// rows to hash on the inner sides of `hashclauses` (each
@@ -2228,6 +2232,8 @@ pub enum Plan {
         hashclauses: Vec<Expr>,
         joinqual: Vec<Expr>,
         qual: Vec<Expr>,
+        /// As for [`Plan::NestLoop`].
+        inner_unique: Option<(f64, f64)>,
     },
     /// A merge join (nodeMergejoin.c): `outer` and `inner` come sorted on
     /// the keys of `mergeclauses` (each `outer_expr = inner_expr` by a
@@ -2242,6 +2248,8 @@ pub enum Plan {
         strategies: Vec<(Oid, bool, bool)>,
         joinqual: Vec<Expr>,
         qual: Vec<Expr>,
+        /// As for [`Plan::NestLoop`].
+        inner_unique: Option<(f64, f64)>,
     },
     /// The inner side of a [`Plan::HashJoin`] (nodeHash.c).
     Hash {

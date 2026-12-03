@@ -1683,13 +1683,23 @@ impl<'a> Ex<'a> {
         if self.opts.verbose {
             self.show_tlist(&sh);
         }
-        // ponytail: inner_unique is never proven (innerrel_is_unique),
-        // only known for a unique-ified semi join RHS
-        if let Plan::NestLoop { jointype, .. }
-        | Plan::HashJoin { jointype, .. }
-        | Plan::MergeJoin { jointype, .. } = p
+        if let Plan::NestLoop {
+            jointype,
+            inner_unique,
+            ..
+        }
+        | Plan::HashJoin {
+            jointype,
+            inner_unique,
+            ..
+        }
+        | Plan::MergeJoin {
+            jointype,
+            inner_unique,
+            ..
+        } = p
         {
-            let unique = *jointype == JoinType::UniqueInner;
+            let unique = *jointype == JoinType::UniqueInner || inner_unique.is_some();
             if !text || (self.opts.verbose && unique) {
                 self.out.boolean("Inner Unique", unique);
             }
@@ -3307,8 +3317,9 @@ impl<'a> Estimator<'a> {
                 inner,
                 joinqual,
                 qual,
+                params,
                 rows: planned,
-                ..
+                inner_unique,
             } => {
                 let o = self.est(outer, lvl);
                 let i = self.est(inner, lvl);
@@ -3324,8 +3335,15 @@ impl<'a> Estimator<'a> {
                     self.join_rows(*jointype, o.rows, i.rows, &all_jq, &fq, &rhs, rhs_rows, lvl)
                 });
                 let qc = self.qual_cost(all_jq.iter().chain(&fq).copied());
-                let f = self.join_factors(*jointype, &all_jq, &fq, &rhs, rhs_rows, i.rows, lvl);
-                cp.nestloop_ex(o, i, self.rescan(inner, i, lvl), rows, qc, f)
+                let f = inner_unique.or_else(|| {
+                    self.join_factors(*jointype, &all_jq, &fq, &rhs, rhs_rows, i.rows, lvl)
+                });
+                // has_indexed_join_quals
+                let indexed = all_jq.is_empty()
+                    && fq.is_empty()
+                    && !params.is_empty()
+                    && crate::plan::indxpath::is_simple_index_scan(inner);
+                cp.nestloop_ex(o, i, self.rescan(inner, i, lvl), rows, qc, f, indexed)
             }
             Plan::HashJoin {
                 jointype,
@@ -3334,6 +3352,7 @@ impl<'a> Estimator<'a> {
                 hashclauses,
                 joinqual,
                 qual,
+                inner_unique,
             } => {
                 let o = self.est(outer, lvl);
                 let i = self.est(inner, lvl);
@@ -3350,7 +3369,9 @@ impl<'a> Estimator<'a> {
                 let others: Vec<&Expr> = jq[hc.len()..].iter().chain(&fq).copied().collect();
                 let keys: Vec<&Expr> = hc.iter().map(|c| inner_key(c)).collect();
                 let sc = cost::SemiCost {
-                    factors: self.join_factors(*jointype, &jq, &fq, &rhs, rhs_rows, i.rows, lvl),
+                    factors: inner_unique.or_else(|| {
+                        self.join_factors(*jointype, &jq, &fq, &rhs, rhs_rows, i.rows, lvl)
+                    }),
                     anti: *jointype == JoinType::Anti,
                     unique_inner_rel: matches!(
                         jointype,
@@ -3372,6 +3393,7 @@ impl<'a> Estimator<'a> {
                 mergeclauses,
                 joinqual,
                 qual,
+                inner_unique,
                 ..
             } => {
                 let o = self.est(outer, lvl);
@@ -3400,7 +3422,9 @@ impl<'a> Estimator<'a> {
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner_plan, o, i, lvl);
                 let rows = self.join_rows(*jointype, o.rows, i.rows, &jq, &fq, &rhs, rhs_rows, lvl);
                 let others: Vec<&Expr> = jq[mc.len()..].iter().chain(&fq).copied().collect();
-                let f = self.join_factors(*jointype, &jq, &fq, &rhs, rhs_rows, i.rows, lvl);
+                let f = inner_unique.or_else(|| {
+                    self.join_factors(*jointype, &jq, &fq, &rhs, rhs_rows, i.rows, lvl)
+                });
                 // skip_mark_restore, or a unique-ified outer side
                 let no_rescan =
                     (f.is_some() && others.is_empty()) || *jointype == JoinType::UniqueOuter;

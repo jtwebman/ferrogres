@@ -37,6 +37,7 @@
 //! LIMIT, and problems of more than eight items (or with LATERAL
 //! references) keep the FROM order of nested loops.
 
+use super::analyzejoins::{self, Distinct, JoinCol};
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
 use super::equivclass::{self, Ec, Ecs};
 use super::indxpath::{Enable, Env, ScanPaths, ScanRel};
@@ -552,6 +553,8 @@ enum Shape {
         conds: Vec<(usize, bool)>,
         joinqual: Vec<usize>,
         qual: Vec<usize>,
+        /// `inner_unique`, with the join's `SemiAntiJoinFactors`.
+        unique: Option<(f64, f64)>,
     },
     /// Proven empty (a constant FALSE inner join clause).
     Dummy(Rc<Shape>, BTreeSet<usize>),
@@ -737,6 +740,7 @@ fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &BTreeSet<usiz
             conds: Vec::new(),
             joinqual: Vec::new(),
             qual: Vec::new(),
+            unique: None,
         }),
         est: Est {
             width: ca.est.width + cb.est.width,
@@ -805,6 +809,8 @@ struct JoinSides<'p> {
     rows: f64,
     /// `SemiAntiJoinFactors` (semi, anti and unique-inner joins).
     factors: Option<(f64, f64)>,
+    /// `inner_unique`: an outer row has at most one inner match.
+    unique: bool,
 }
 
 struct Solver<'s, 'a> {
@@ -842,6 +848,8 @@ struct Solver<'s, 'a> {
     lateral: &'s HashMap<usize, BTreeSet<usize>>,
     /// Their scans' parameters.
     lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
+    /// The relations `innerrel_is_unique` may prove distinct.
+    distinct: &'s HashMap<usize, Distinct<'a>>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -1268,29 +1276,82 @@ impl<'a> Solver<'_, 'a> {
         (!keys.is_empty()).then_some((keys, binary))
     }
 
-    /// `innerrel_is_unique`, roughly: one of the clauses equates a column
-    /// of `r` with a unique index of its own to an outer expression.
-    fn unique_param_inner(&self, r: usize, clauses: &[usize], orels: &BTreeSet<usize>) -> bool {
-        let relid = self.scanrels[&r].relid;
-        clauses.iter().any(|&c| {
-            let (Some(_), Expr::Op(op)) = (self.mclause[c], &self.clauses[c]) else {
-                return false;
-            };
-            op.args.len() == 2
-                && op.args.iter().any(|a| {
-                    matches!(cost::strip(a), Expr::Var(v) if v.varno == r
-                        && cost::has_unique_index(self.est.cat, relid, v.varattno))
+    /// `innerrel_is_unique` (analyzejoins.c) of this join direction,
+    /// with add_paths_to_joinrel's cases: the inner side is one relation
+    /// proven distinct on the join's own mergejoinable clauses.
+    fn inner_unique(&self, s: &JoinSides) -> bool {
+        match s.jointype {
+            JoinType::Semi | JoinType::UniqueInnerPartial => return false,
+            JoinType::UniqueInner => return true,
+            _ => {}
+        }
+        if s.quals.is_empty() && s.filter.is_empty() || s.irels.len() != 1 {
+            return false;
+        }
+        let r = *s.irels.first().expect("one relation");
+        let Some(d) = self.distinct.get(&r) else {
+            return false;
+        };
+        let cols: Vec<JoinCol> = (s.quals.iter())
+            .filter_map(|&c| {
+                self.mclause[c]?;
+                let Expr::Op(op) = &self.clauses[c] else {
+                    return None;
+                };
+                let (l, rr) = (varnos(&op.args[0]), varnos(&op.args[1]));
+                let inner = if l.is_subset(s.orels) && rr.is_subset(s.irels) {
+                    &op.args[1]
+                } else if rr.is_subset(s.orels) && l.is_subset(s.irels) {
+                    &op.args[0]
+                } else {
+                    return None;
+                };
+                Some(JoinCol { op, inner })
+            })
+            .collect();
+        analyzejoins::is_distinct_for(self.est.cat, r, d, &cols)
+    }
+
+    /// [`Self::inner_unique`] of `s`, and then its `SemiAntiJoinFactors`
+    /// if it had none (`compute_semi_anti_join_factors`: `rhs` and
+    /// `rhs_rows` are the join's `min_righthand` side, whichever side is
+    /// inner).
+    fn with_unique<'p>(
+        &self,
+        s: JoinSides<'p>,
+        rhs: &BTreeSet<usize>,
+        rhs_rows: f64,
+    ) -> JoinSides<'p> {
+        let unique = self.inner_unique(&s);
+        let factors = match s.factors {
+            None if unique => {
+                let quals = self.exprs(s.quals);
+                let inner_rows = cheapest(s.inner).est.rows;
+                Some(match s.jointype {
+                    // eqjoinsel goes by the SpecialJoinInfo's join type:
+                    // a plain join's selectivity, not a semi join's
+                    JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+                        let sel = self.est.selectivity(&quals, LVL);
+                        let count = if sel > 0.0 { inner_rows.max(1.0) } else { 1.0 };
+                        (sel, count)
+                    }
+                    _ => self
+                        .est
+                        .semi_factors(&quals, rhs, rhs_rows, inner_rows, LVL),
                 })
-                && op.args.iter().any(|a| {
-                    let v = varnos(a);
-                    !v.is_empty() && v.is_subset(orels)
-                })
-        })
+            }
+            f => f,
+        };
+        JoinSides {
+            unique,
+            factors,
+            ..s
+        }
     }
 
     /// `get_memoize_path`: a Memoize over inner path `ip` for outer path
-    /// `o`, caching by `keys` (`binary`: compared bytewise). ponytail: no
-    /// `inner_unique` (single-row mode), so never for semi or anti joins.
+    /// `o`, caching by `keys` (`binary`: compared bytewise). ponytail:
+    /// never for semi or anti joins (no parameterized paths for them).
     fn memoize_path(
         &self,
         s: &JoinSides,
@@ -1517,6 +1578,7 @@ impl<'a> Solver<'_, 'a> {
                     .filter(|q| !used.contains(q))
                     .collect(),
                 qual: s.filter.to_vec(),
+                unique: if s.unique { s.factors } else { None },
             }),
         }
     }
@@ -1750,7 +1812,15 @@ impl<'a> Solver<'_, 'a> {
                 }
             }
             for o in s.outer {
-                let e = cp.nestloop_ex(o.est, ci.est, self.rescan(&ci), s.rows, qc, s.factors);
+                let e = cp.nestloop_ex(
+                    o.est,
+                    ci.est,
+                    self.rescan(&ci),
+                    s.rows,
+                    qc,
+                    s.factors,
+                    false,
+                );
                 let pathkeys = self.join_pathkeys(s, &o.pathkeys);
                 let off = !self.en.nestloop as u32;
                 let p = self.join_path(
@@ -1764,8 +1834,19 @@ impl<'a> Solver<'_, 'a> {
                     pathkeys.clone(),
                 );
                 add_path(list, p);
-                if let Some(mp) = self.memoize_path(s, o, &ci, keys.clone(), true) {
-                    let e = cp.nestloop_ex(o.est, mp.est, self.rescan(&mp), s.rows, qc, s.factors);
+                // (a unique inner side needs a parameterized path)
+                if !s.unique
+                    && let Some(mp) = self.memoize_path(s, o, &ci, keys.clone(), true)
+                {
+                    let e = cp.nestloop_ex(
+                        o.est,
+                        mp.est,
+                        self.rescan(&mp),
+                        s.rows,
+                        qc,
+                        s.factors,
+                        false,
+                    );
                     let p = self.join_path(s, Method::Nest, o, &mp, Vec::new(), e, off, pathkeys);
                     add_path(list, p);
                 }
@@ -1808,7 +1889,15 @@ impl<'a> Solver<'_, 'a> {
             for o in s.outer {
                 let pathkeys = self.join_pathkeys(s, &o.pathkeys);
                 if nest_ok {
-                    let e = cp.nestloop_ex(o.est, ci.est, self.rescan(&ci), s.rows, qc, s.factors);
+                    let e = cp.nestloop_ex(
+                        o.est,
+                        ci.est,
+                        self.rescan(&ci),
+                        s.rows,
+                        qc,
+                        s.factors,
+                        false,
+                    );
                     let p = self.join_path(
                         s,
                         Method::Nest,
@@ -1828,6 +1917,7 @@ impl<'a> Solver<'_, 'a> {
                             s.rows,
                             qc,
                             s.factors,
+                            false,
                         );
                         let p = self.join_path(
                             s,
@@ -1860,8 +1950,19 @@ impl<'a> Solver<'_, 'a> {
                         let qc = self
                             .est
                             .qual_cost(self.exprs(&rest).into_iter().chain(self.exprs(s.filter)));
-                        let e =
-                            cp.nestloop_ex(o.est, ip.est, self.rescan(&ip), s.rows, qc, s.factors);
+                        // has_indexed_join_quals
+                        let indexed = rest.is_empty()
+                            && s.filter.is_empty()
+                            && super::indxpath::is_simple_index_scan(&pp.plan);
+                        let e = cp.nestloop_ex(
+                            o.est,
+                            ip.est,
+                            self.rescan(&ip),
+                            s.rows,
+                            qc,
+                            s.factors,
+                            indexed,
+                        );
                         let p = self.join_path(
                             &s2,
                             Method::NestParam { rows: s.rows },
@@ -1875,8 +1976,7 @@ impl<'a> Solver<'_, 'a> {
                         add_path(list, p);
                         // get_memoize_path: with a unique inner side, every
                         // qual of the join must be the scan's
-                        let blocked = (!rest.is_empty() || !s.filter.is_empty())
-                            && self.unique_param_inner(*r, &pp.clauses, s.orels);
+                        let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
                         if !blocked
                             && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s.orels)
                             && let Some(mp) = self.memoize_path(s, o, &ip, keys, binary)
@@ -1888,6 +1988,7 @@ impl<'a> Solver<'_, 'a> {
                                 s.rows,
                                 qc,
                                 s.factors,
+                                false,
                             );
                             let p = self.join_path(
                                 &s2,
@@ -2055,7 +2156,9 @@ impl<'a> Solver<'_, 'a> {
                 filter: &oj.filter,
                 rows,
                 factors: None,
+                unique: false,
             };
+            let s = self.with_unique(s, &brels, cb.est.rows);
             self.add_paths(&mut list, &s);
         }
         if list.is_empty() {
@@ -2089,6 +2192,7 @@ impl<'a> Solver<'_, 'a> {
                     conds: Vec::new(),
                     joinqual: oj.on.clone(),
                     qual: oj.filter.clone(),
+                    unique: None,
                 }),
             });
         }
@@ -2322,6 +2426,7 @@ impl<'a> Solver<'_, 'a> {
                     conds,
                     joinqual,
                     qual,
+                    unique,
                 } = &*best.shape
                 {
                     best.shape = Rc::new(Shape::Join {
@@ -2332,6 +2437,7 @@ impl<'a> Solver<'_, 'a> {
                         conds: conds.clone(),
                         joinqual: joinqual.iter().chain(&p.consts).copied().collect(),
                         qual: qual.clone(),
+                        unique: *unique,
                     });
                 }
             }
@@ -2509,7 +2615,11 @@ impl<'a> Solver<'_, 'a> {
                     filter: &[],
                     rows,
                     factors: None,
+                    unique: false,
                 };
+                // (stock's dummy SpecialJoinInfo has rel2 on the right
+                // in both directions)
+                let s = self.with_unique(s, &rels[r2].relids, rels[r2].rows);
                 self.add_paths(&mut list, &s);
             }
             rels[j].paths = list;
@@ -2562,7 +2672,9 @@ impl<'a> Solver<'_, 'a> {
                 filter: &[],
                 rows,
                 factors,
+                unique: false,
             };
+            let s = self.with_unique(s, rhs, rhs_rows);
             self.add_paths(&mut list, &s);
         }
         rels[j].paths = list;
@@ -2937,6 +3049,26 @@ impl Planner<'_, '_> {
                 }
             }
         }
+        // the relations innerrel_is_unique can prove distinct (plancat.c:
+        // no indexes of a traditional inheritance parent)
+        let mut distinct = HashMap::new();
+        for &r in &srels {
+            let d = match &q.rte(r).kind {
+                RteKind::Relation { relid, relkind, .. }
+                    if !self.inh.contains_key(&r) || *relkind == b'p' =>
+                {
+                    Distinct::Table {
+                        relid: *relid,
+                        quals: self.pushed.get(&r).cloned().unwrap_or_default(),
+                    }
+                }
+                RteKind::Subquery(sq) => Distinct::Subquery(sq),
+                _ => continue,
+            };
+            if analyzejoins::supports_distinctness(cat, &d) {
+                distinct.insert(r, d);
+            }
+        }
         let mut plans = HashMap::new();
         let mut lparams = HashMap::new();
         for &r in &srels {
@@ -3006,6 +3138,7 @@ impl Planner<'_, '_> {
                 semi_unique: RefCell::default(),
                 lateral: &lateral,
                 lparams: &lparams,
+                distinct: &distinct,
             };
             solver.query = (order.iter())
                 .map(|pk| {
@@ -3446,6 +3579,7 @@ impl Builder<'_> {
                 conds: cond_ids,
                 joinqual: joinqual_ids,
                 qual: qual_ids,
+                unique,
             } => {
                 let outer = self.build(so);
                 let inner = self.build(si);
@@ -3486,6 +3620,7 @@ impl Builder<'_> {
                         hashclauses: conds,
                         joinqual,
                         qual,
+                        inner_unique: *unique,
                     },
                     Method::Merge {
                         outer_sort,
@@ -3526,6 +3661,7 @@ impl Builder<'_> {
                             strategies: strategies.clone(),
                             joinqual,
                             qual,
+                            inner_unique: *unique,
                         }
                     }
                     Method::Nest | Method::NestMat | Method::NestParam { .. } => Plan::NestLoop {
@@ -3558,6 +3694,7 @@ impl Builder<'_> {
                             Method::NestParam { rows } => Some(*rows),
                             _ => None,
                         },
+                        inner_unique: *unique,
                     },
                 }
             }

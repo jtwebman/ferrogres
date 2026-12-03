@@ -97,6 +97,7 @@ impl<'a> HashJoin {
             hashclauses,
             joinqual,
             qual,
+            ..
         } = plan
         else {
             unreachable!()

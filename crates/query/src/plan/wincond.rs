@@ -110,7 +110,7 @@ fn safe_index_member(cat: &CatalogSnapshot, opno: Oid) -> bool {
 }
 
 /// `equality_ops_are_compatible`: both in one btree or hash opfamily.
-fn equality_compatible(cat: &CatalogSnapshot, a: Oid, b: Oid) -> bool {
+pub(super) fn equality_compatible(cat: &CatalogSnapshot, a: Oid, b: Oid) -> bool {
     a == b
         || cat.amops_of(a).any(|x| {
             (x.amopmethod == BTREE_AM_OID || x.amopmethod == HASH_AM_OID)
@@ -118,7 +118,7 @@ fn equality_compatible(cat: &CatalogSnapshot, a: Oid, b: Oid) -> bool {
         })
 }
 
-fn nondeterministic(cat: &CatalogSnapshot, coll: Oid) -> bool {
+pub(super) fn nondeterministic(cat: &CatalogSnapshot, coll: Oid) -> bool {
     coll != 0 && cat.collation(coll).is_some_and(|c| !c.collisdeterministic)
 }
 

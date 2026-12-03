@@ -518,6 +518,22 @@ pub(crate) fn param_path(
     )
 }
 
+/// `has_indexed_join_quals`' test of a parameterized scan [`param_path`]
+/// made: an index scan, or a bitmap scan of one index, whose filter reads
+/// no parameter (all the join clauses it took are index conditions).
+pub(crate) fn is_simple_index_scan(p: &Plan) -> bool {
+    fn has_param(e: &Expr) -> bool {
+        matches!(e, Expr::Param(_)) || e.children().into_iter().any(has_param)
+    }
+    match p {
+        Plan::IndexScan { qual, .. } => !qual.iter().any(has_param),
+        Plan::BitmapHeapScan { qual, bitmap, .. } => {
+            matches!(**bitmap, Plan::BitmapIndexScan { .. }) && !qual.iter().any(has_param)
+        }
+        _ => false,
+    }
+}
+
 /// Restriction clauses `expr = constant` by a btree equality: the
 /// expression and the opfamilies (`process_equivalence` with a constant).
 fn const_exprs(cat: &CatalogSnapshot, quals: &[Expr]) -> Vec<(Expr, Vec<Oid>)> {

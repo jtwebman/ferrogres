@@ -55,6 +55,7 @@
 //! in [`crate::prepare`]; plans made by [`plan`] alone (SQL functions, SPI,
 //! CREATE TABLE AS) only get [`fold_consts`] on scan quals.
 
+mod analyzejoins;
 pub(crate) mod clauses;
 pub mod cost;
 mod equivclass;
@@ -1296,6 +1297,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     qual: Vec::new(),
                     params,
                     rows: None,
+                    inner_unique: None,
                 },
             });
         }
@@ -3857,6 +3859,7 @@ impl Planner<'_, '_> {
                     qual: Vec::new(),
                     params,
                     rows: None,
+                    inner_unique: None,
                 };
                 if empty {
                     let mut relids = BTreeSet::new();

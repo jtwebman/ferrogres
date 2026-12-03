@@ -773,13 +773,15 @@ impl Params {
         rows: f64,
         qc: QualCost,
     ) -> Est {
-        self.nestloop_ex(outer, inner, rescan, rows, qc, None)
+        self.nestloop_ex(outer, inner, rescan, rows, qc, None, false)
     }
 
     /// [`Params::nestloop`]; `factors`: a semi or anti join's (or one
     /// with a unique inner side) (`outer_match_frac`, `match_count`), the
-    /// inner scan stopping at the first match (no inner index scans on
-    /// the join quals: `has_indexed_join_quals` is false).
+    /// inner scan stopping at the first match; `indexed`:
+    /// `has_indexed_join_quals` (the inner side is an index scan
+    /// enforcing all the join's quals).
+    #[allow(clippy::too_many_arguments)]
     pub fn nestloop_ex(
         &self,
         outer: Est,
@@ -788,6 +790,7 @@ impl Params {
         rows: f64,
         qc: QualCost,
         factors: Option<(f64, f64)>,
+        indexed: bool,
     ) -> Est {
         let orows = outer.rows.max(1.0);
         let irows = inner.rows.max(1.0);
@@ -801,6 +804,22 @@ impl Params {
             let mut matched = (orows * frac).round_ties_even();
             let mut unmatched = orows - matched;
             let scan_frac = 2.0 / (count + 1.0);
+            if indexed {
+                // an unmatched outer row costs an empty index scan's start
+                run += inner_run * scan_frac;
+                if matched > 1.0 {
+                    run += (matched - 1.0) * inner_rescan_run * scan_frac;
+                }
+                run += unmatched * inner_rescan_run / irows;
+                let startup = outer.startup + inner.startup + qc.startup;
+                run += (self.cpu_tuple_cost + qc.per_tuple) * matched * irows * scan_frac;
+                return Est {
+                    startup,
+                    total: startup + run,
+                    rows,
+                    width: outer.width + inner.width,
+                };
+            }
             let ntuples = matched * irows * scan_frac + unmatched * irows;
             run += inner_run;
             if unmatched >= 1.0 {
