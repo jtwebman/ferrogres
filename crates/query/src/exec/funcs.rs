@@ -229,6 +229,23 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }
         "text_to_table" | "text_to_table_null" => Set(text_to_table),
         "show_all_settings" => Set(show_all_settings),
+        // multixactfuncs.c pg_get_multixact_members
+        "pg_get_multixact_members" => Set(|cx, a| {
+            let multi = a[0].as_ref().map_or(0, |d| d.as_oid());
+            if multi < 1 {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid MultiXactId: %u", multi
+                ));
+            }
+            let members = cx.env()?.xact.cluster().multi_members(multi)?;
+            Ok(Box::new(members.into_iter().map(|(x, s)| {
+                Ok(vec![
+                    Some(Datum::from_oid(x)),
+                    Some(text(s.name().as_bytes().to_vec())),
+                ])
+            })))
+        }),
         "pg_lock_status" => Set(|cx, _| {
             let s = cx.env()?.session;
             let gen_ = s.xact_gen.get();

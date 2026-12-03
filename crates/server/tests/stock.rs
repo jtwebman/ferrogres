@@ -5023,6 +5023,11 @@ fn multixact_locks() {
         (0, Run("begin")),
         (0, Run("update ml set v = 'b2' where id = 2")),
         (2, Run("select * from ml where id = 2 for key share")),
+        (
+            1,
+            Run("select m.mode from ml, pg_get_multixact_members(ml.xmax) m where ml.id = 2 order by m.xid::text::bigint"),
+        ),
+        (2, Run("select * from pg_get_multixact_members('0')")),
         (3, Blocks("delete from ml where id = 2")),
         (1, Run("commit")),
         (3, Pending),
