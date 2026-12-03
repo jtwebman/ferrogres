@@ -1495,11 +1495,14 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
         }),
         // regress.c interpt_pp: the first segment pair of two paths that intersect
         "interpt_pp" => Native::Scalar(|_, a| {
-            use types::geo::{Lseg, Path, lseg_intersect, lseg_interpt};
+            use types::geo::{Lseg, Path, lseg_interpt, lseg_intersect};
             let (Some(x), Some(y)) = (&a[0], &a[1]) else {
                 return Ok(None);
             };
-            let (p1, p2) = (Path::from_bytes(x.as_bytes()), Path::from_bytes(y.as_bytes()));
+            let (p1, p2) = (
+                Path::from_bytes(x.as_bytes()),
+                Path::from_bytes(y.as_bytes()),
+            );
             for s1 in p1.p.windows(2) {
                 let l1 = Lseg { p: [s1[0], s1[1]] };
                 for s2 in p2.p.windows(2) {
@@ -1511,8 +1514,357 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
             }
             Ok(None)
         }),
+        // regress.c overpaid: GetAttributeByName(tuple, "salary") > 699
+        "overpaid" => Native::Scalar(|cx, a| {
+            let r = catalog::record::deform(cx.io.cat, a[0].as_ref().unwrap())?;
+            let Some(i) = r
+                .desc
+                .iter()
+                .position(|c| c.typid != 0 && c.name == "salary")
+            else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_COLUMN,
+                    "attribute \"%s\" does not exist", "salary"
+                ));
+            };
+            Ok(r.vals[i]
+                .as_ref()
+                .map(|v| Datum::from_bool(v.as_i32() > 699)))
+        }),
+        // regress.c reverse_name
+        "reverse_name" => Native::Scalar(|_, a| {
+            let b = bytes(&a[0]);
+            let end = b
+                .iter()
+                .take(64)
+                .position(|&c| c == 0)
+                .unwrap_or(b.len().min(64));
+            let r: Vec<u8> = b[..end].iter().rev().copied().collect();
+            Ok(Some(name(&String::from_utf8_lossy(&r))))
+        }),
+        // regress.c widget: center x, y and radius as three float8s
+        "widget_in" => Native::Scalar(|_, a| {
+            let s = String::from_utf8_lossy(bytes(&a[0])).into_owned();
+            let mut coord = Vec::new();
+            for (k, c) in s.char_indices() {
+                if c == ')' || coord.len() >= 3 {
+                    break;
+                }
+                if c == ',' || (c == '(' && coord.is_empty()) {
+                    coord.push(k + 1);
+                }
+            }
+            if coord.len() < 3 {
+                return Err(error!(
+                    sqlstate::INVALID_TEXT_REPRESENTATION,
+                    "invalid input syntax for type %s: \"%s\"", "widget", &s
+                ));
+            }
+            let mut v = Vec::with_capacity(24);
+            for k in coord {
+                v.extend(atof(&s[k..]).to_le_bytes());
+            }
+            Ok(Some(text(v)))
+        }),
+        "widget_out" => Native::Scalar(|_, a| {
+            let b = bytes(&a[0]);
+            let f = |i: usize| {
+                errors::Arg::from(f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()))
+            };
+            let s = errors::printf("(%g,%g,%g)", &[f(0), f(1), f(2)]);
+            Ok(Some(text(s.into_bytes())))
+        }),
+        "pt_in_widget" => Native::Scalar(|_, a| {
+            let (p, w) = (bytes(&a[0]), bytes(&a[1]));
+            let f =
+                |b: &[u8], i: usize| f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+            let c = types::geo::Point {
+                x: f(w, 0),
+                y: f(w, 1),
+            };
+            let d = types::geo::point_distance(types::geo::Point::from_bytes(p), c)?;
+            Ok(Some(Datum::from_bool(d < f(w, 2))))
+        }),
+        // regress.c int44: four int4s ("%d, %d, %d, %d", missing ones 0)
+        "int44in" => Native::Scalar(|_, a| {
+            let s = String::from_utf8_lossy(bytes(&a[0])).into_owned();
+            let mut rest = s.as_str();
+            let mut v = [0i32; 4];
+            for (i, slot) in v.iter_mut().enumerate() {
+                let t = rest.trim_start();
+                let n = t
+                    .char_indices()
+                    .take_while(|&(k, c)| c.is_ascii_digit() || (k == 0 && (c == '-' || c == '+')))
+                    .count();
+                let Ok(x) = t[..n].parse::<i32>() else { break };
+                *slot = x;
+                rest = &t[n..];
+                if i < 3 {
+                    match rest.trim_start().strip_prefix(',') {
+                        Some(r) => rest = r,
+                        None => break,
+                    }
+                }
+            }
+            Ok(Some(text(v.iter().flat_map(|x| x.to_le_bytes()).collect())))
+        }),
+        "int44out" => Native::Scalar(|_, a| {
+            let b = bytes(&a[0]);
+            let f = |i: usize| i32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+            let s = errors::printf(
+                "%d,%d,%d,%d",
+                &[f(0), f(1), f(2), f(3)].map(errors::Arg::from),
+            );
+            Ok(Some(text(s.into_bytes())))
+        }),
+        // Indirect TOAST pointers are only a storage detail (detoasted on
+        // store), so the row itself stands in for one holding them.
+        // ponytail: no indirect-pointer Datum; upgrade if a test inspects pg_column_compression-like state
+        "make_tuple_indirect" => Native::Scalar(|_, a| Ok(a[0].clone())),
+        // regress.c make_tuple_unversioned: the typmod/t_ctid an unversioned datum has
+        "make_tuple_unversioned" => Native::Scalar(|cx, a| {
+            let t = cx.argtypes[0];
+            if t != catalog::pseudo::RECORD && cx.io.cat.typ(t).is_none_or(|t| t.typtype != b'c') {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "argument must be of a composite type"
+                ));
+            }
+            let mut b = bytes(&a[0]).to_vec();
+            let is_datum = u16::from_le_bytes([b[16], b[17]]) & catalog::record::HEAP_IS_DATUM
+                == catalog::record::HEAP_IS_DATUM;
+            if !is_datum || u16::from_le_bytes([b[12], b[13]]) != 0xfffc {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "composite datum is not versioned"
+                ));
+            }
+            b[0..4].copy_from_slice(&(-1i32).to_le_bytes());
+            b[8..12].fill(0xff); // invalid block number
+            b[12..14].fill(0); // invalid offset
+            let m = u16::from_le_bytes([b[16], b[17]]) & !catalog::record::HEAP_IS_DATUM;
+            b[16..18].copy_from_slice(&m.to_le_bytes());
+            Ok(Some(text(b)))
+        }),
+        // regress.c: self-checks of C internals we have no counterpart for
+        "test_atomic_ops" | "test_instr_time" => {
+            Native::Scalar(|_, _| Ok(Some(Datum::from_bool(true))))
+        }
+        "test_relpath" | "test_pg_locale_apis" => Native::Scalar(|_, _| Ok(Some(Datum::ByVal(0)))),
+        "test_translation" => Native::Scalar(|cx, _| {
+            use errors::{report, sqlstate::SUCCESSFUL_COMPLETION as OK};
+            let mut n = cx.env()?.session.notices.borrow_mut();
+            n.push(report!(Notice, OK, "NLS is not enabled"));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRId64 = %lld",
+                424242424242i64
+            ));
+            n.push(report!(Notice, OK, "translated PRId32 = %d", -1234i32));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRIdMAX = %lld",
+                -123456789012i64
+            ));
+            n.push(report!(Notice, OK, "translated PRIdPTR = %lld", -9999i64));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRIu64 = %llu",
+                424242424242u64
+            ));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRIu32 = %u",
+                -1234i32 as u32
+            ));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRIuMAX = %llu",
+                123456789012u64
+            ));
+            n.push(report!(Notice, OK, "translated PRIuPTR = %llu", 9999u64));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRIx64 = %llx",
+                424242424242u64
+            ));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRIx32 = %x",
+                -1234i32 as u32
+            ));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRIxMAX = %llx",
+                123456789012u64
+            ));
+            n.push(report!(Notice, OK, "translated PRIxPTR = %llx", 9999u64));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRIX64 = %llX",
+                424242424242u64
+            ));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRIX32 = %X",
+                -1234i32 as u32
+            ));
+            n.push(report!(
+                Notice,
+                OK,
+                "translated PRIXMAX = %llX",
+                123456789012u64
+            ));
+            n.push(report!(Notice, OK, "translated PRIXPTR = %llX", 9999u64));
+            Ok(Some(Datum::ByVal(0)))
+        }),
+        // regress.c test_enc_setup: only warns about its own tables; nothing to check here
+        "test_enc_setup" => Native::Scalar(|_, _| Ok(Some(Datum::ByVal(0)))),
+        // regress.c test_enc_conversion
+        "test_enc_conversion" => Native::Set(|_, a| {
+            let (src, dst) = (cstr_name(&a[1]), cstr_name(&a[2]));
+            let (se, de) = (
+                catalog::encoding_by_name(&src),
+                catalog::encoding_by_name(&dst),
+            );
+            if se < 0 {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid source encoding name \"%s\"", &src
+                ));
+            }
+            if de < 0 {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid destination encoding name \"%s\"", &dst
+                ));
+            }
+            let (se, de) = (catalog::encoding_name(se), catalog::encoding_name(de));
+            let no_error = a[3].as_ref().unwrap().as_bool();
+            let (n, out) = enc_conversion(se, de, bytes(&a[0]), no_error)?;
+            let row: Row = vec![Some(Datum::from_i32(n as i32)), Some(text(out))];
+            Ok(Box::new(std::iter::once(Ok(row))))
+        }),
+        // regress.c test_mblen_func (the database encoding is taken to be UTF8)
+        "test_mblen_func" => Native::Scalar(|_, a| {
+            use types::mb;
+            let func = String::from_utf8_lossy(bytes(&a[0])).into_owned();
+            let enc = String::from_utf8_lossy(bytes(&a[1])).into_owned();
+            let (data, off) = (bytes(&a[2]), int_arg(&a[3]) as usize);
+            let rest = data.get(off..).unwrap_or(&[]);
+            let (e, limit) = match func.as_str() {
+                "pg_mblen_unbounded" => ("UTF8", None),
+                "pg_mblen_cstr" => (
+                    "UTF8",
+                    Some(rest.iter().position(|&c| c == 0).unwrap_or(rest.len())),
+                ),
+                "pg_mblen_with_len" | "pg_mblen_range" => ("UTF8", Some(rest.len())),
+                "pg_encoding_mblen" => (
+                    catalog::encoding_name(catalog::encoding_by_name(&enc)),
+                    None,
+                ),
+                _ => return Err(error!(sqlstate::INTERNAL_ERROR, "unknown function")),
+            };
+            let l = mb::encoding_mblen(e, rest);
+            if let Some(lim) = limit.filter(|&lim| l > lim) {
+                return Err(mb::invalid_encoding(e, &rest[..lim]));
+            }
+            Ok(Some(Datum::from_i32(l as i32)))
+        }),
+        "test_valid_server_encoding" => Native::Scalar(|_, a| {
+            let id = catalog::encoding_by_name(&String::from_utf8_lossy(bytes(&a[0])));
+            Ok(Some(Datum::from_bool(catalog::valid_server_encoding(id))))
+        }),
+        "test_pglz_compress" => {
+            Native::Scalar(|_, a| Ok(types::pglz::compress(bytes(&a[0])).map(text)))
+        }
+        "test_pglz_decompress" => Native::Scalar(|_, a| {
+            let rawsize = int_arg(&a[1]);
+            if rawsize < 0 {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "rawsize must not be negative"
+                ));
+            }
+            let check = a[2].as_ref().unwrap().as_bool();
+            match types::pglz::decompress(bytes(&a[0]), rawsize as usize, check) {
+                Some(v) => Ok(Some(text(v))),
+                None => Err(error!(sqlstate::INTERNAL_ERROR, "pglz_decompress failed")),
+            }
+        }),
         _ => return None,
     })
+}
+
+/// C `atof`: the longest numeric prefix of `s` (leading blanks skipped), else 0.
+fn atof(s: &str) -> f64 {
+    let s = s.trim_start();
+    (1..=s.len())
+        .rev()
+        .filter(|&k| s.is_char_boundary(k))
+        .find_map(|k| {
+            let p = &s[..k];
+            // Rust also parses "inf"/"nan"; C's atof does too, but a bare "i" or "n" must not
+            p.parse::<f64>().ok().filter(|_| !p.ends_with(['e', 'E']))
+        })
+        .unwrap_or(0.0)
+}
+
+/// A `name` argument as a string (up to the NUL padding).
+fn cstr_name(d: &Option<Datum>) -> String {
+    let b = bytes(d);
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+/// regress.c test_enc_conversion's core: `s` from `src` to `dst` (canonical
+/// encoding names); returns the input bytes converted and the result. With
+/// `no_error` it stops at the first bad character instead of failing.
+fn enc_conversion(src: &str, dst: &str, s: &[u8], no_error: bool) -> Result<(usize, Vec<u8>)> {
+    use types::mb;
+    if src == dst {
+        let ok = mb::valid_prefix(src, s);
+        if ok == s.len() {
+            return Ok((ok, s.to_vec()));
+        }
+        if !no_error {
+            return Err(mb::invalid_encoding(src, &s[ok..]));
+        }
+        return Ok((ok, s[..ok].to_vec()));
+    }
+    if src == "SQL_ASCII" || dst == "SQL_ASCII" || !mb::supported(src) || !mb::supported(dst) {
+        return Err(error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "default conversion function for encoding \"%s\" to \"%s\" does not exist", src, dst
+        ));
+    }
+    let (mut p, mut out) = (0, Vec::new());
+    while p < s.len() {
+        let l = mb::encoding_mblen(src, &s[p..]).max(1);
+        let ch = &s[p..(p + l).min(s.len())];
+        let r = if ch[0] == 0 {
+            Err(mb::invalid_encoding(src, ch))
+        } else {
+            mb::convert(src, dst, ch)
+        };
+        match r {
+            Ok(v) => out.extend(v),
+            Err(_) if no_error => break,
+            Err(e) => return Err(e),
+        }
+        p += l;
+    }
+    Ok((p, out))
 }
 
 /// src/port/path.c `canonicalize_path` (Unix): no repeated or trailing

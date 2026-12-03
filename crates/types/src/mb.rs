@@ -230,6 +230,45 @@ pub fn complete_prefix(enc: &str, s: &[u8]) -> usize {
     p
 }
 
+/// `pg_encoding_mblen`: the length the first byte of `s` announces (`s` may
+/// end inside the character; missing bytes read as NUL).
+pub fn encoding_mblen(enc: &str, s: &[u8]) -> usize {
+    let mut b = [0u8; 4];
+    let n = s.len().min(4);
+    b[..n].copy_from_slice(&s[..n]);
+    if enc == "UTF8" {
+        utf8_len(b[0])
+    } else {
+        mblen(enc, &b)
+    }
+}
+
+/// `report_invalid_encoding`: the error for the bad character at the start of `s`.
+pub fn invalid_encoding(enc: &str, s: &[u8]) -> errors::PgError {
+    invalid(enc, s)
+}
+
+/// `pg_encoding_verifymbstr`: the length of the valid prefix of `s`.
+pub fn valid_prefix(enc: &str, s: &[u8]) -> usize {
+    let mut p = 0;
+    while p < s.len() {
+        let l = if enc == "UTF8" {
+            utf8_len(s[p])
+        } else {
+            mblen(enc, &s[p..])
+        };
+        let end = (p + l).min(s.len());
+        if verify(enc, &s[p..end]).is_err()
+            || end - p < l.max(1)
+            || (s[p] == 0 && enc != "SQL_ASCII")
+        {
+            break;
+        }
+        p = end;
+    }
+    p
+}
+
 /// `pg_verify_mbstr`: Ok if `s` is valid in `enc`.
 pub fn verify(enc: &str, s: &[u8]) -> Result<()> {
     match enc {
