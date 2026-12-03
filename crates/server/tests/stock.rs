@@ -5619,3 +5619,35 @@ fn multixact_locks() {
     );
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
+
+/// P1-129: `sql/rowtype_deps.sql` (ALTERs that change the layout of a row
+/// type stored in another table, array, domain, index expression, view or
+/// constraint are refused like `find_composite_type_dependencies`) through
+/// `difftest` on both protocols: zero differences.
+#[test]
+fn rowtype_deps() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/rowtype_deps.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "rowtype_deps.sql", &opts, &mut out)
+            .unwrap();
+        assert!(sum.statements > 60, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}

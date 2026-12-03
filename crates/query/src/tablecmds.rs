@@ -41,30 +41,6 @@ pub(crate) fn relkind_detail(relkind: u8) -> &'static str {
     }
 }
 
-/// `find_composite_type_dependencies` of a foreign table's row type: no
-/// column of another table may use it.
-fn check_row_type_unused(cat: &CatalogSnapshot, relid: Oid) -> Result<()> {
-    let rel = cat.rel(relid).unwrap();
-    for c in cat.rows.attribute.iter() {
-        if c.atttypid != rel.reltype || c.attrelid == relid || c.attisdropped || c.attnum <= 0 {
-            continue;
-        }
-        let Some(r) = cat.rel(c.attrelid) else {
-            continue;
-        };
-        if matches!(r.relkind, b'r' | b'm' | b'p' | b'f') {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "cannot alter foreign table \"%s\" because column \"%s.%s\" uses its row type",
-                rel.relname.as_str(),
-                r.relname.as_str(),
-                c.attname.as_str()
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// The `DefElem`s of a subcommand's option list.
 fn def_elems(def: &Option<Node>) -> Vec<ast::DefElem> {
     match def {
@@ -1091,8 +1067,14 @@ fn alter_table_rec(
                         typed.push((t, cmd.clone()));
                     }
                 }
-                if rel.relkind == b'f' {
-                    check_row_type_unused(cat, relid)?;
+                // relations without storage check now, others in phase 3
+                if matches!(rel.relkind, b'f' | b'p') {
+                    crate::typealter::find_composite_type_dependencies(
+                        cx,
+                        ctx,
+                        rel.reltype,
+                        relid,
+                    )?;
                 }
                 if !prep_recursing
                     && cat
@@ -1357,7 +1339,7 @@ fn alter_table_rec(
         ctx.xact.command_counter_increment()?;
     }
     // Phase 3 (ATRewriteTables).
-    phase3(ctx, &mut tab)?;
+    phase3(cx, ctx, &mut tab)?;
     Ok(Some(tab.cur))
 }
 
@@ -2712,7 +2694,7 @@ fn verify_new_checks(ctx: &QueryCtx, tab: &Altered) -> Result<()> {
 
 /// Phase 3: rewrite the table into a new file computing the new values,
 /// or check the rows against new NOT NULL constraints.
-fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
+fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
     let relid = tab.relid;
     let x = ctx.xact;
     // ATRewriteTables: a partitioned table has no rows of its own (its
@@ -2724,6 +2706,15 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
     // A foreign table has no rows to rewrite or check.
     if tab.old.rel(relid).is_some_and(|r| r.relkind == b'f') {
         return Ok(());
+    }
+    // New column values or a column rewrite would change stored composites
+    // of this row type (the DEFAULT_VAL | COLUMN_REWRITE reasons).
+    if !tab.newvals.is_empty() || tab.rewrite_reason & (2 | 4) != 0 {
+        let reltype = tab.old.rel(relid).map_or(0, |r| r.reltype);
+        if reltype != 0 {
+            let cx = cx.with_cat(tab.old);
+            crate::typealter::find_composite_type_dependencies(&cx, ctx, reltype, relid)?;
+        }
     }
     if tab.rewrite {
         crate::evtrig::table_rewrite(ctx, relid, tab.rewrite_reason)?;
