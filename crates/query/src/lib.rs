@@ -111,6 +111,7 @@ mod hashutil;
 mod indexcmds;
 mod inherit;
 mod inline;
+mod partsupport;
 mod jsondeparse;
 mod likeclause;
 mod lockcmds;
