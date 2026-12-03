@@ -2087,6 +2087,8 @@ impl Planner<'_, '_> {
             est.ctes = (g.ctes.iter().enumerate())
                 .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
                 .collect();
+            est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+            est.reltarget_cur = Some(&self.upper_needed);
             let hashop = s.clauses.iter().map(|c| hashable_op(cat, c)).collect();
             let mut solver = Solver {
                 est: &est,

@@ -106,6 +106,9 @@ pub struct Level {
     pub rtes: Vec<RteName>,
     /// Indexes into [`Planned::ctes`].
     pub ctes: Vec<usize>,
+    /// Per range table entry: the attnums used above its scan (`reltarget`,
+    /// what `set_rel_width` sizes the scan by).
+    pub reltarget: HashMap<usize, BTreeSet<i16>>,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -195,6 +198,8 @@ struct Glob<'a> {
     // ponytail: the location tells apart MERGE actions' numbering (each
     // starts at 1); rule-stored sublinks all have -1.
     multiexpr: HashMap<(usize, usize, i32), SubPlan>,
+    /// The finished level's `Planner::upper_needed`, for `plan_query`.
+    last_reltarget: HashMap<usize, BTreeSet<i16>>,
 }
 
 impl Glob<'_> {
@@ -279,6 +284,7 @@ pub fn plan_with<'a>(
         nsubplans: 0,
         merge_level: None,
         multiexpr: HashMap::new(),
+        last_reltarget: HashMap::new(),
     };
     let (plan, _) = plan_query(&mut g, q)?;
     Ok(Planned {
@@ -306,6 +312,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     g.levels.pop();
     let ctes = g.level_ctes.pop().unwrap_or_default();
     let (plan, rtable) = r?;
+    let reltarget = std::mem::take(&mut g.last_reltarget);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
     // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT
     if q.command_type == CmdType::Select
@@ -321,7 +328,11 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
             security_quals: Vec::new(),
         });
     }
-    g.done_levels.push(Level { rtes, ctes });
+    g.done_levels.push(Level {
+        rtes,
+        ctes,
+        reltarget,
+    });
     Ok((plan, g.done_levels.len() - 1))
 }
 
@@ -1207,6 +1218,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             ]),
         };
     }
+    p.g.last_reltarget = std::mem::take(&mut p.upper_needed);
     Ok((plan, q.rtable.clone()))
 }
 
@@ -2610,6 +2622,8 @@ impl Planner<'_, '_> {
         est.ctes = (g.ctes.iter().enumerate())
             .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
             .collect();
+        est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+        est.reltarget_cur = Some(&self.upper_needed);
         Some(est)
     }
 
