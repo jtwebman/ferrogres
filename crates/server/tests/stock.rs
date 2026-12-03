@@ -7272,3 +7272,10 @@ fn agg_gaps_rows() {
 fn transforms() {
     difftest_file("transforms.sql", include_str!("sql/transforms.sql"), 70);
 }
+
+/// P1-165: ALTER COLUMN TYPE under a view over a composite-returning
+/// function (wrong type / dropped column errors) and under statistics.
+#[test]
+fn datum_panics() {
+    difftest_file("datum_panics.sql", include_str!("sql/datum_panics.sql"), 30);
+}

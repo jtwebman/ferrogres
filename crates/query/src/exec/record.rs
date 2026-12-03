@@ -414,10 +414,12 @@ pub fn check_function_vars(io: &IoCx, q: &crate::nodes::Query) -> Result<()> {
                 }
                 let t = io.cat.base_type(f.funcexpr.typ());
                 if f.coldefs.is_empty() && io.cat.typ(t).is_some_and(|t| t.typrelid != 0) {
-                    let a = named_desc(io.cat, t)?.get(attno - first - 1).map(|a| a.typid);
+                    let a = named_desc(io.cat, t)?
+                        .get(attno - first - 1)
+                        .map(|a| a.typid);
                     if a == Some(0) {
                         return Err(error!(
-                            sqlstate::DATATYPE_MISMATCH,
+                            sqlstate::UNDEFINED_COLUMN,
                             "attribute %d of type %s has been dropped",
                             attno as i32,
                             name(RECORD)

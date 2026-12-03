@@ -1341,7 +1341,9 @@ impl CatalogSnapshot {
             .map(|d| d.1)
             .collect();
         if !stxs.is_empty() {
-            cur.delete_where(x, crate::PG_STATISTIC_EXT_DATA, 1, |v| stxs.contains(&o(v, 0)))?;
+            cur.delete_where(x, crate::PG_STATISTIC_EXT_DATA, 1, |v| {
+                stxs.contains(&o(v, 0))
+            })?;
         }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
