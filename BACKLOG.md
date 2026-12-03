@@ -926,7 +926,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
 ### P1-178 EXPLAIN of CREATE TABLE AS / SELECT INTO; partition keys with user-defined opclasses
-- status: doing (agent, branch p1-178)
+- status: done (left: user btree opclasses with non-inlinable support procs on list/range keys; plan-time hash pruning and ATTACH validation with such opclasses (no executor context in planner); user hash fn compiled per call (ponytail); user btree index opclass int4_custom_ops)
 - deps: —
 - owns: crates/query (explain utility dispatch for CTAS/SELECT INTO/CREATE MATVIEW, partition.rs key opclasses and partition routing/pruning support-proc calls)
 - do: (1) "EXPLAIN of this statement is not supported yet" for EXPLAIN [ANALYZE] CREATE TABLE AS / SELECT INTO / CREATE MATERIALIZED VIEW (explain.c ExplainOneUtility → ExplainOneQuery with the CTAS into clause; WITH NO DATA → "never executed"; select_into, matview). (2) "partitioning with operator class \"%s\" is not supported yet" (partition.rs:123): partition keys with user-defined btree/hash opclasses whose support procs are SQL/plpgsql functions (update, create_function_sql, hash_part: part_hashint4_*; partbounds.c / partitioning hash via FunctionCall2Coll(partsupfunc) with seed, errors raised inside them carry their CONTEXT).
@@ -1546,6 +1546,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-178: EXPLAIN [ANALYZE] SELECT INTO / CTAS EXECUTE (incl. WITH NO DATA never executed); DECLARE CURSOR ... INTO analyzed before the transaction-block check; hash partition keys with user SQL/plpgsql support fns (routing + satisfies_hash_partition, CONTEXT lines). select_into 38→0, update 80→53, create_function_sql 98→86. Stock test explain_ctas_partopclass.
 - P1-175: enum unsafe-value error at analysis with position; range_agg/multirange_agg over user-defined ranges, composite range subtypes compare via record/array cmp; COPY (DML RETURNING) emits each row before AFTER triggers (execute_copy); composite NullTest deparses IS [NOT] DISTINCT FROM NULL. enum, multirangetypes pass individually; copydml 33→13. Stock test near_pass_138.
 - P1-169: plan/analyzejoins.rs innerrel_is_unique (unique indexes, DISTINCT/GROUP BY/agg/set-op subqueries), Inner Unique in EXPLAIN, first-match join costs, memoize rules; mergejoinscansel + initial_cost_mergejoin scaling. join individual 7885→7720; subselect/union/with unchanged (their gaps are join removal, set-op qual pushdown, Merge Append). Stock test planner_costs.
 - P1-174: CatalogSnapshot::am_kind/rel_am map user AMs to the built-in AM by amhandler (index build, opclass DDL, scans, vacuum, cluster, planner relation_info); table AMs: CREATE ... USING / parent relam / default_table_access_method (check msgids), relam pg_depend, toast takes parent's relam, SET ACCESS METHOD rewrite (reason 8). create_am 348→0, event_trigger 12→0 individually. Stock test access_methods.
