@@ -1121,13 +1121,19 @@ impl CatalogSnapshot {
         }
 
         // pg_depend / pg_shdepend for the relation and its columns.
-        if !composite && !is_pinned(PG_AUTHID, def.owner) {
+        // (a composite type's owner is recorded for its pg_type row)
+        if !is_pinned(PG_AUTHID, def.owner) {
+            let (class, obj) = if composite {
+                (PG_TYPE, type_oid)
+            } else {
+                (PG_CLASS, relid)
+            };
             w.insert(
                 PG_SHDEPEND,
                 vec![
                     ("dbid", oid(self.db.oid)),
-                    ("classid", oid(PG_CLASS)),
-                    ("objid", oid(relid)),
+                    ("classid", oid(class)),
+                    ("objid", oid(obj)),
                     ("objsubid", int4(0)),
                     ("refclassid", oid(PG_AUTHID)),
                     ("refobjid", oid(def.owner)),
@@ -1339,6 +1345,18 @@ impl CatalogSnapshot {
     /// Anything else depending on the table (views, foreign keys,
     /// triggers, ...) is an error. Returns the snapshot without those rows.
     pub fn drop_table(&self, x: &Transaction, relid: Oid) -> Result<CatalogSnapshot> {
+        self.drop_table_with(x, relid, &[])
+    }
+
+    /// [`drop_table`](Self::drop_table) as one of the tables `also` that
+    /// go in the same command: what they (their rules, constraints, ...)
+    /// have on this one doesn't block it (views that use each other).
+    pub fn drop_table_with(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        also: &[Oid],
+    ) -> Result<CatalogSnapshot> {
         let rel = self.rel(relid).ok_or_else(|| crate::lookup_failed(relid))?;
         let relname = rel.relname.clone();
         if relid < FIRST_NORMAL_OBJECT_ID {
@@ -1385,9 +1403,29 @@ impl CatalogSnapshot {
             }
             i += 1;
         }
-        let blocked = deps
-            .iter()
-            .any(|&(c, o, rc, ro, _)| doomed.contains(&(rc, ro)) && !doomed.contains(&(c, o)));
+        let owner_in_also = |c: Oid, o: Oid| -> bool {
+            let r = match c {
+                PG_CLASS => Some(o),
+                2618 => self
+                    .rows
+                    .rewrite
+                    .iter()
+                    .find(|r| r.oid == o)
+                    .map(|r| r.ev_class),
+                PG_CONSTRAINT => self.constraint(o).map(|k| k.conrelid),
+                PG_ATTRDEF => self
+                    .rows
+                    .attrdef
+                    .iter()
+                    .find(|a| a.oid == o)
+                    .map(|a| a.adrelid),
+                _ => None,
+            };
+            r.is_some_and(|r| also.contains(&r))
+        };
+        let blocked = deps.iter().any(|&(c, o, rc, ro, _)| {
+            doomed.contains(&(rc, ro)) && !doomed.contains(&(c, o)) && !owner_in_also(c, o)
+        });
         if blocked {
             // ponytail: no DETAIL listing the dependents (needs getObjectDescription).
             return Err(error!(

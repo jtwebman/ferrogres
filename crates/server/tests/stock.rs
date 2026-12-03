@@ -6556,3 +6556,35 @@ fn analyze_stats() {
         10,
     );
 }
+
+/// P1-139: partition keys with SQL-function operator classes, typed tables
+/// (`CREATE TABLE ... OF type`), `pg_get_object_address` argument checks,
+/// views that use each other, DROP/REASSIGN OWNED of types, multirange
+/// privileges through `difftest` on both protocols: zero differences.
+#[test]
+fn p1_139() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/p1_139.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "p1_139.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 80, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}

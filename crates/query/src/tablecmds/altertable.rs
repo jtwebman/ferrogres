@@ -714,6 +714,29 @@ fn constraint_inheritability(
 
 // --- OF type, NOT OF ---
 
+/// `check_of_type`: `typid` must be a stand-alone composite type.
+pub(crate) fn check_of_type(cx: &Cx, cat: &catalog::CatalogSnapshot, typid: Oid) -> Result<()> {
+    let typ = cat.typ(typid).unwrap();
+    let be = crate::analyze::format_type_be(cat, cx.sp, typid);
+    if typ.typtype != b'c' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "type %s is not a composite type", be
+        ));
+    }
+    if cat.rel(typ.typrelid).is_none_or(|r| r.relkind != b'c') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "type %s is the row type of another table", be
+        )
+        .detail(
+            "A typed table must use a stand-alone composite type created with CREATE TYPE.",
+            vec![],
+        ));
+    }
+    Ok(())
+}
+
 /// `ATExecAddOf`.
 pub(super) fn add_of(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered, tn: &ast::TypeName) -> Result<()> {
     let relid = tab.relid;
@@ -723,25 +746,7 @@ pub(super) fn add_of(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered, tn: &ast::TypeN
     let typid = cat.typename_type_id(cx.sp, &names, false)?;
     let typ = cat.typ(typid).unwrap().clone();
     let be = |t: Oid| crate::analyze::format_type_be(cat, cx.sp, t);
-    // check_of_type
-    if typ.typtype != b'c' {
-        return Err(error!(
-            sqlstate::WRONG_OBJECT_TYPE,
-            "type %s is not a composite type",
-            be(typid)
-        ));
-    }
-    if cat.rel(typ.typrelid).is_none_or(|r| r.relkind != b'c') {
-        return Err(error!(
-            sqlstate::WRONG_OBJECT_TYPE,
-            "type %s is the row type of another table",
-            be(typid)
-        )
-        .detail(
-            "A typed table must use a stand-alone composite type created with CREATE TYPE.",
-            vec![],
-        ));
-    }
+    check_of_type(cx, cat, typid)?;
     if !ctx.superuser && !cat.object_aclcheck(1247, typid, ctx.role, catalog::ACL_USAGE) {
         return Err(crate::aclchk::aclcheck_error(ObjectType::Type, &be(typid)));
     }

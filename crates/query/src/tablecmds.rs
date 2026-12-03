@@ -369,6 +369,7 @@ fn requires_rewrite(
 // --- ALTER TABLE ---
 
 mod altertable;
+pub(crate) use altertable::check_of_type;
 mod rebuild;
 
 /// One phase-2 work item (`AlterTableCmd` after phase 1).

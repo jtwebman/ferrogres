@@ -1365,7 +1365,18 @@ impl St<'_, '_> {
                         | catalog::PG_NAMESPACE_RELID
                         | catalog::PG_DEFAULT_ACL
                         | catalog::PG_STATISTIC_EXT
-                        | catalog::PG_PUBLICATION),
+                        | catalog::PG_PUBLICATION
+                        | catalog::PG_TYPE_RELID
+                        | catalog::PG_PROC_RELID
+                        | catalog::PG_COLLATION
+                        | catalog::PG_CONVERSION
+                        | catalog::PG_OPERATOR
+                        | catalog::PG_OPCLASS
+                        | catalog::PG_OPFAMILY
+                        | catalog::PG_TS_DICT
+                        | catalog::PG_TS_PARSER
+                        | catalog::PG_TS_CONFIG
+                        | catalog::PG_TS_TEMPLATE),
                     ) => {
                         if !foreign.contains(&(c, d.2, 0)) {
                             foreign.push((c, d.2, 0));
@@ -1540,6 +1551,9 @@ impl St<'_, '_> {
                         d.2,
                         &vec![("proowner", Some(Datum::from_oid(newrole)))],
                     )?,
+                    catalog::PG_TYPE_RELID => {
+                        self.cat().set_type_owner(self.ctx.xact, d.2, newrole)?
+                    }
                     catalog::PG_STATISTIC_EXT => self.cat().alter_statext(
                         self.ctx.xact,
                         d.2,

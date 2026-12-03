@@ -104,20 +104,25 @@ pub(crate) fn part_key(cat: &CatalogSnapshot, relid: Oid) -> Result<PartKey> {
             (Some(e), t, m, c)
         };
         let procnum = if p.partstrat == b'h' { 2 } else { 1 };
-        let sup = cat
-            .amproc(opc.opcfamily, opc.opcintype, opc.opcintype, procnum)
-            .map(|f| match procnum {
-                2 => cat.hash_support(f.amproc, typid),
-                _ => cat.cmp_support(f.amproc, typid),
-            })
-            .transpose()?
-            .flatten()
-            .ok_or_else(|| {
-                error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "partitioning with operator class \"%s\" is not supported yet", &opc.opcname
-                )
-            })?;
+        let sup = match cat.amproc(opc.opcfamily, opc.opcintype, opc.opcintype, procnum) {
+            Some(f) => {
+                let s = match procnum {
+                    2 => cat.hash_support(f.amproc, typid)?,
+                    _ => cat.cmp_support(f.amproc, typid)?,
+                };
+                match s {
+                    Some(s) => Some(s),
+                    None => crate::partsupport::sql_support(cat, f.amproc)?,
+                }
+            }
+            None => None,
+        }
+        .ok_or_else(|| {
+            error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "partitioning with operator class \"%s\" is not supported yet", &opc.opcname
+            )
+        })?;
         let t = cat.typ(typid).unwrap();
         cols.push(KeyCol {
             attnum,
@@ -1530,8 +1535,21 @@ pub(crate) fn satisfies_hash(
         ));
     }
     let relid = p.as_oid();
-    if cat.rel(relid).is_none_or(|c| c.relkind != b'p') {
-        return Ok(None);
+    let Some(rel) = cat.rel(relid) else {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "could not open relation with OID %u", relid
+        ));
+    };
+    if rel.relkind != b'p'
+        || cat
+            .partitioned_table(relid)
+            .is_none_or(|p| p.partstrat != b'h')
+    {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "\"%s\" is not a hash partitioned table", &rel.relname
+        ));
     }
     let key = part_key(cat, relid)?;
     let vals = &args[3..];

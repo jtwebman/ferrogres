@@ -122,6 +122,7 @@ mod objaddr_sql;
 pub mod opcmds;
 pub(crate) mod partcmds;
 pub(crate) mod partition;
+mod partsupport;
 pub mod plan;
 mod policycmds;
 pub mod portalcmds;
