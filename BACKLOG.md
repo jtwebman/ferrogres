@@ -968,7 +968,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those join hunks gone run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-177 set operations: qual pushdown into set-op subqueries, Merge Append
-- status: todo
+- status: doing (agent, branch p1-177)
 - deps: —
 - owns: crates/query (plan: allpaths set-op subqueries, prepunion)
 - do: from P1-169: union/subselect hunks: pushing quals into UNION/INTERSECT/EXCEPT subqueries (allpaths.c subquery_is_safe / qual_is_pushdown_safe / recurse_pushdown_safe), Merge Append for ordered UNION ALL / set ops (prepunion.c generate_union_paths with sorted paths), UNION ALL parameterized append under Memoize.
