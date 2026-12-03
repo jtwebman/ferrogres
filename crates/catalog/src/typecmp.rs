@@ -10,13 +10,12 @@
 
 use crate::CatalogSnapshot;
 use crate::pseudo::RECORD;
-use crate::record::{COMPOSITE, DescOf, NAMES, Record, builtin_attr, deform_with, named_desc};
+use crate::record::{Record, RecordTypes, RowDesc, deform_with, lookup_record, row_desc};
 use errors::{Result, error, sqlstate};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 use storage::Oid;
-use storage::heap::Attr;
 use types::array::{self, Array, Elem};
 use types::range::{Canonical, RangeInfo};
 use types::{Datum, Support};
@@ -160,96 +159,151 @@ pub fn record_compare(
     Ok(result)
 }
 
-/// What comparing records of any type needs (see `record_dir`).
+/// What comparing and hashing records of any type needs without the
+/// catalog (see `record_dir`): every named composite type's columns, the
+/// blessed anonymous row types, and each other column type's comparison
+/// and hash function.
 #[derive(Default)]
-struct RecordDir {
-    attrs: HashMap<Oid, Attr>,
-    composites: HashMap<Oid, Vec<Attr>>,
+pub struct RecordDir {
+    composites: HashMap<Oid, RowDesc>,
+    records: Arc<RecordTypes>,
     cmps: HashMap<Oid, Support>,
+    hashes: HashMap<Oid, Support>,
+    /// Domains over composite types.
+    row_domains: std::collections::HashSet<Oid>,
+    /// Array types whose elements are rows (composites or domains over
+    /// them), by array type: the element.
+    row_arrays: HashMap<Oid, Elem>,
+    /// Type names, for errors.
+    names: HashMap<Oid, String>,
+}
+
+impl RecordDir {
+    /// `lookup_rowtype_tupdesc` + `heap_deform_tuple`.
+    pub fn deform(&self, d: &Datum) -> Result<Record> {
+        deform_with(d, &|typid, typmod| {
+            if typid == RECORD {
+                lookup_record(&self.records, typmod)
+            } else {
+                (self.composites.get(&typid).cloned()).ok_or_else(crate::record::corrupt)
+            }
+        })
+    }
+
+    /// Whether values of `t` are rows.
+    pub fn is_row(&self, t: Oid) -> bool {
+        t == RECORD || self.composites.contains_key(&t) || self.row_domains.contains(&t)
+    }
+
+    /// Whether `t` is an array type of rows.
+    pub fn is_row_array(&self, t: Oid) -> bool {
+        self.row_arrays.contains_key(&t)
+    }
+
+    /// The element of an array of rows (by the element type in its
+    /// header), `None` for other arrays.
+    pub fn row_elem(&self, a: &Datum) -> Option<Elem> {
+        let t = array::elemtype(a.as_bytes());
+        if t == RECORD {
+            return Some(Elem {
+                typ: RECORD,
+                len: -1,
+                byval: false,
+                align: b'd',
+                delim: b',',
+            });
+        }
+        self.row_arrays.values().find(|e| e.typ == t).cloned()
+    }
+
+    /// The btree comparison of column type `t`.
+    fn cmp_of(self: &Arc<Self>, t: Oid, mode: RecordMode) -> Result<Support> {
+        if let Some(s) = self.cmps.get(&t) {
+            return Ok(s.clone());
+        }
+        if self.is_row(t) {
+            return Ok(dir_record_support(self.clone(), mode));
+        }
+        if self.row_arrays.contains_key(&t) {
+            let dir = self.clone();
+            return Ok(Support::cmp(move |a, b| {
+                dir.compare_row_arrays(a, b, mode).map(|o| o as i32)
+            }));
+        }
+        Err(error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "could not identify a comparison function for type %s",
+            self.name(t)
+        ))
+    }
+
+    fn name(&self, t: Oid) -> String {
+        self.names.get(&t).cloned().unwrap_or_else(|| t.to_string())
+    }
+
+    /// rowtypes.c `hash_record` of `d`.
+    // matches src/backend/utils/adt/rowtypes.c hash_record
+    pub fn hash_record(&self, d: &Datum) -> Result<u32> {
+        let r = self.deform(d)?;
+        let mut result: u32 = 1;
+        for (at, v) in r.desc.iter().zip(&r.vals).filter(|(at, _)| at.typid != 0) {
+            let eh = match v {
+                None => 0,
+                Some(v) if self.is_row(at.typid) => self.hash_record(v)?,
+                Some(v) if self.row_arrays.contains_key(&at.typid) => self.hash_row_array(v)?,
+                Some(v) => match self.hashes.get(&at.typid) {
+                    Some(h) => h.call(std::slice::from_ref(v))?.as_i32() as u32,
+                    None => {
+                        return Err(error!(
+                            sqlstate::UNDEFINED_FUNCTION,
+                            "could not identify a hash function for type %s",
+                            self.name(at.typid)
+                        ));
+                    }
+                },
+            };
+            result = (result << 5).wrapping_sub(result).wrapping_add(eh);
+        }
+        Ok(result)
+    }
+
+    /// arrayfuncs.c `hash_array` of an array of rows.
+    pub fn hash_row_array(&self, a: &Datum) -> Result<u32> {
+        let e = self.row_elem(a).ok_or_else(crate::record::corrupt)?;
+        let x = Array::decode(a.as_bytes(), &e)?;
+        let mut r: u32 = 1;
+        for it in &x.items {
+            let eh = match it {
+                None => 0,
+                Some(v) => self.hash_record(v)?,
+            };
+            r = (r << 5).wrapping_sub(r).wrapping_add(eh);
+        }
+        Ok(r)
+    }
+
+    /// `record_cmp` (or `record_eq` / `record_image_cmp` by `mode`).
+    pub fn compare(self: &Arc<Self>, a: &Datum, b: &Datum, mode: RecordMode) -> Result<i32> {
+        let (r1, r2) = (self.deform(a)?, self.deform(b)?);
+        record_compare(&r1, &r2, mode, &|t| self.cmp_of(t, mode))
+    }
+
+    /// `array_cmp` of two arrays of rows (`record_cmp` per element).
+    pub fn compare_row_arrays(
+        self: &Arc<Self>,
+        a: &Datum,
+        b: &Datum,
+        mode: RecordMode,
+    ) -> Result<Ordering> {
+        let e = self.row_elem(a).ok_or_else(crate::record::corrupt)?;
+        array_cmp_with(a, b, &e, &|x, y| self.compare(x, y, mode))
+    }
 }
 
 /// `record_cmp` over all types, finding each record's columns from its
-/// header (a composite type's, or the column types it carries).
+/// header (a composite type's, or a blessed record's).
 fn dir_record_support(dir: Arc<RecordDir>, mode: RecordMode) -> Support {
-    Support::cmp(move |a, b| {
-        let of: DescOf = &|typid, ids| {
-            if typid == RECORD {
-                ids.iter()
-                    .map(|&t| match dir.attrs.get(&(t & !(COMPOSITE | NAMES))) {
-                        Some(a) if t & COMPOSITE == 0 => Ok(a.clone()),
-                        _ => builtin_attr(t),
-                    })
-                    .collect::<Result<_>>()
-            } else {
-                dir.composites
-                    .get(&typid)
-                    .cloned()
-                    .ok_or_else(crate::record::corrupt)
-            }
-        };
-        let (r1, r2) = (deform_with(a, of)?, deform_with(b, of)?);
-        let cmp_of = |t: Oid| -> Result<Support> {
-            if let Some(s) = dir.cmps.get(&t) {
-                return Ok(s.clone());
-            }
-            if t == RECORD || dir.composites.contains_key(&t) {
-                return Ok(dir_record_support(dir.clone(), mode));
-            }
-            builtin_cmp(t)
-        };
-        record_compare(&r1, &r2, mode, &cmp_of)
-    })
-}
-
-/// The comparison of a column type known without a catalog: the built-in
-/// scalar types and (anonymous) records of them.
-fn builtin_cmp(t: Oid) -> Result<Support> {
-    if t == RECORD {
-        return Ok(record_support(None, RecordMode::Cmp));
-    }
-    match array::elem_ops(t) {
-        Some(o) => Ok(Support::from(o.cmp)),
-        None => Err(error!(
-            sqlstate::UNDEFINED_FUNCTION,
-            "could not identify a comparison function for type %s",
-            type_name(t)
-        )),
-    }
-}
-
-/// A named composite type's columns and the comparison of each column type.
-type NamedCols = (Vec<Attr>, HashMap<Oid, Support>);
-
-/// A comparison of two records of type `desc` (all the columns of a named
-/// composite type), or of anonymous `record`s of built-in column types.
-fn record_support(desc: Option<(Oid, Arc<NamedCols>)>, mode: RecordMode) -> Support {
-    Support::cmp(move |a, b| {
-        let (r1, r2) = match &desc {
-            Some((t, d)) => {
-                // a datum of another type (an anonymous row) has its own columns
-                let of: DescOf = &|typid, ids| {
-                    if typid == *t {
-                        Ok(d.0.clone())
-                    } else {
-                        ids.iter().map(|&t| builtin_attr(t)).collect()
-                    }
-                };
-                (deform_with(a, of)?, deform_with(b, of)?)
-            }
-            None => {
-                let of: DescOf = &|_, ids| ids.iter().map(|&t| builtin_attr(t)).collect();
-                (deform_with(a, of)?, deform_with(b, of)?)
-            }
-        };
-        let cmp_of = |t: Oid| match &desc {
-            Some((_, d)) => match d.1.get(&t) {
-                Some(s) => Ok(s.clone()),
-                None => builtin_cmp(t),
-            },
-            None => builtin_cmp(t),
-        };
-        record_compare(&r1, &r2, mode, &cmp_of)
-    })
+    Support::cmp(move |a, b| dir.compare(a, b, mode))
 }
 
 /// `array_cmp` with the element type's comparison.
@@ -384,60 +438,118 @@ impl CatalogSnapshot {
                 } else {
                     RecordMode::Image
                 };
-                Some(dir_record_support(Arc::new(self.record_dir(mode)), mode))
+                Some(dir_record_support(self.record_dir(), mode))
             }
             _ => None,
         })
     }
 
-    /// The column types of every record a comparison could meet: storage
-    /// properties, every composite type's columns and (for comparing) every
-    /// type's comparison.
-    fn record_dir(&self, mode: RecordMode) -> RecordDir {
-        let mut d = RecordDir::default();
-        for t in self.rows.typ.iter() {
-            if t.typtype == b'c' {
-                if let Ok(desc) = named_desc(self, t.oid) {
-                    d.composites.insert(t.oid, desc);
+    /// Whether comparing values of `t` involves rows (a composite, a
+    /// domain over one, arrays or ranges of them).
+    fn involves_rows(&self, t: Oid) -> bool {
+        let b = self.base_type(t);
+        let Some(ty) = self.typ(b) else {
+            return false;
+        };
+        if b == RECORD || ty.typtype == b'c' {
+            return true;
+        }
+        if ty.typtype == b'r' {
+            return self
+                .range(b)
+                .is_some_and(|r| self.involves_rows(r.rngsubtype));
+        }
+        if ty.typtype == b'm' {
+            let r = self.get_multirange_range(b);
+            return self
+                .range(r)
+                .is_some_and(|r| self.involves_rows(r.rngsubtype));
+        }
+        ty.typcategory == b'A' && ty.typelem != 0 && self.involves_rows(ty.typelem)
+    }
+
+    /// Every record a comparison or hash could meet: every composite
+    /// type's columns, the blessed records, and every other type's
+    /// comparison and hash function. Built once per snapshot.
+    pub fn record_dir(&self) -> Arc<RecordDir> {
+        self.record_dir
+            .get_or_init(|| {
+                // Nothing here may come back to `record_dir` (a row type's
+                // comparison does): those types are resolved by the dir.
+                let mut d = RecordDir {
+                    records: self.rows.record_types.clone(),
+                    ..RecordDir::default()
+                };
+                for t in self.rows.typ.iter() {
+                    d.names.insert(t.oid, t.typname.clone());
+                    if t.typtype == b'c' {
+                        if let Ok(desc) = row_desc(self, t.oid) {
+                            d.composites.insert(t.oid, desc);
+                        }
+                        continue;
+                    }
+                    if t.typtype == b'p' {
+                        continue;
+                    }
+                    if self.involves_rows(t.oid) {
+                        let b = self.typ(self.base_type(t.oid));
+                        if b.is_some_and(|b| b.typtype == b'c') {
+                            d.row_domains.insert(t.oid);
+                        } else if let Some(b) = b.filter(|b| b.typcategory == b'A')
+                            && let Ok(e) = self.elem_of(b.typelem)
+                        {
+                            d.row_arrays.insert(t.oid, e);
+                        }
+                        // ponytail: ranges over rows aren't compared here
+                        continue;
+                    }
+                    if let Ok(s) = self.type_cmp(t.oid) {
+                        d.cmps.insert(t.oid, s);
+                    }
+                    if let Some(h) = self.type_hash(t.oid) {
+                        d.hashes.insert(t.oid, h);
+                    }
                 }
-                continue;
-            }
-            d.attrs
-                .insert(t.oid, crate::record::attr_of_type(self, t.oid));
-            if mode != RecordMode::Image
-                && t.typtype != b'p'
-                && let Ok(s) = self.type_cmp(t.oid)
-            {
-                d.cmps.insert(t.oid, s);
-            }
-        }
-        if mode != RecordMode::Image {
-            // anyarray columns (pg_stats): by the array's own element type
-            if let Ok(Some(s)) = self.array_any_support() {
-                d.cmps.insert(2277, s);
-            }
-        }
-        d
+                // anyarray columns (pg_stats): by the array's own element type
+                d.cmps.insert(2277, self.array_any_cmp(false));
+                Arc::new(d)
+            })
+            .clone()
     }
 
     /// `btarraycmp` finding the element type from each array.
     fn array_any_support(&self) -> Result<Option<Support>> {
+        Ok(Some(self.array_any_cmp(true)))
+    }
+
+    /// `btarraycmp` finding the element type from each array; `rows`:
+    /// arrays of rows too.
+    fn array_any_cmp(&self, rows: bool) -> Support {
         let mut tab = HashMap::new();
         for t in self.rows.typ.iter() {
             if t.typcategory == b'A'
                 && t.typelem != 0
                 && array::elem_ops(t.typelem).is_none()
+                && !self.involves_rows(t.typelem)
                 && let Ok(s) = self.array_cmp_support(t.oid)
             {
                 tab.insert(t.typelem, s);
             }
         }
-        Ok(Some(Support::cmp(move |a, b| {
+        let dir = rows.then(|| self.record_dir());
+        Support::cmp(move |a, b| {
+            if let Some(d) = &dir
+                && d.row_elem(a).is_some()
+            {
+                return d
+                    .compare_row_arrays(a, b, RecordMode::Cmp)
+                    .map(|o| o as i32);
+            }
             match tab.get(&array::elemtype(a.as_bytes())) {
                 Some(s) => s.compare(a, b),
                 None => array::array_cmp(a, b).map(|o| o as i32),
             }
-        })))
+        })
     }
 
     /// `enum_larger` / `enum_smaller` by `enumsortorder` (the transition
@@ -515,9 +627,8 @@ impl CatalogSnapshot {
             }
             // matches src/backend/utils/adt/rowtypes.c hash_record_extended
             "hash_record_extended" if t != RECORD => {
-                let desc = named_desc(self, t)?;
-                let hs: Vec<Option<Support>> = desc
-                    .iter()
+                let desc = row_desc(self, t)?;
+                let hs: Vec<Option<Support>> = (desc.attrs.iter())
                     .map(|a| {
                         (a.typid != 0)
                             .then(|| self.type_hash_extended(a.typid))
@@ -550,21 +661,8 @@ impl CatalogSnapshot {
     }
 
     /// `record_cmp` etc. for composite type `t` (or `record`).
-    fn record_cmp_support(&self, t: Oid, mode: RecordMode) -> Result<Support> {
-        if t == RECORD || self.typ(t).is_none_or(|t| t.typtype != b'c') {
-            return Ok(record_support(None, mode));
-        }
-        let desc = named_desc(self, t)?;
-        let mut cmps = HashMap::new();
-        if mode != RecordMode::Image {
-            for a in desc.iter().filter(|a| a.typid != 0) {
-                // A column type without a comparison fails only when compared.
-                if let Ok(s) = self.type_cmp(a.typid) {
-                    cmps.insert(a.typid, s);
-                }
-            }
-        }
-        Ok(record_support(Some((t, Arc::new((desc, cmps)))), mode))
+    fn record_cmp_support(&self, _t: Oid, mode: RecordMode) -> Result<Support> {
+        Ok(dir_record_support(self.record_dir(), mode))
     }
 
     /// `btarraycmp` for array type `t`.

@@ -85,3 +85,17 @@ select * from nested;
 select (n).a, (n).b from nested;
 select column_name, data_type, udt_name, ordinal_position from information_schema.columns where table_name = 't' order by ordinal_position;
 select table_name, column_name, data_type from information_schema.columns where table_name = 'nested' order by ordinal_position;
+-- P1-130: anonymous records are never stored
+create table rec_col (r record);
+create table rec_arr (r record[]);
+create type rec_attr as (r record);
+create table rec_ok (id int);
+alter table rec_ok add column r record;
+select '(1,2)'::record;
+select row(1, 'a')::text, (row(1, 2) = row(1, 2)), row(1, null) is null;
+select r from (select row(i, 'x' || i) r from generate_series(1, 3) i) s order by r desc;
+select array[row(1, 'a'::text), row(2, 'b'::text)] = array[row(1, 'a'::text), row(2, 'b'::text)];
+select row_to_json(row(1, 'a')), row_to_json(s) from (select 1 as a, 'b' as b) s;
+select distinct r from (select row(i % 2, 'x') r from generate_series(1, 6) i) s order by 1;
+select row(1, 'a'::text) is distinct from row(1, 'b'::text), nullif(row(1, 'a'::text), row(1, 'a'::text));
+select greatest(row(1, 'a'), row(2, 'b')), row(1, 'a'::text) in (row(1, 'a'::text), row(2, 'b'::text));

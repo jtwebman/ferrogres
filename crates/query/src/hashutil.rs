@@ -10,7 +10,7 @@ use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use storage::hash::{HASH_DEFAULT_FILLFACTOR, HashIndex};
 use storage::{Oid, Tid};
-use types::{Builtin, Datum};
+use types::{Datum, Support};
 
 /// `HASHSTANDARD_PROC`.
 const HASHSTANDARD_PROC: i16 = 1;
@@ -18,7 +18,7 @@ const HASHSTANDARD_PROC: i16 = 1;
 /// A hash index and the hash function of its column's type.
 pub(crate) struct HashInfo {
     pub ix: HashIndex,
-    pub hash: Builtin,
+    pub hash: Support,
 }
 
 fn no_hash_proc(t: Oid, fam: Oid) -> errors::PgError {
@@ -29,12 +29,12 @@ fn no_hash_proc(t: Oid, fam: Oid) -> errors::PgError {
 }
 
 /// The opfamily's hash function for type `t` (`index_getprocinfo`).
-fn hash_proc(cat: &CatalogSnapshot, fam: Oid, t: Oid) -> Result<(Oid, Builtin)> {
+fn hash_proc(cat: &CatalogSnapshot, fam: Oid, t: Oid) -> Result<(Oid, Support)> {
     let p = cat
         .amproc(fam, t, t, HASHSTANDARD_PROC)
         .ok_or_else(|| no_hash_proc(t, fam))?
         .amproc;
-    Ok((p, crate::exec::expr::function(cat, p)?.0))
+    Ok((p, crate::exec::expr::function_support(cat, p)?.0))
 }
 
 /// `index_open` of hash index `index`.
@@ -68,8 +68,8 @@ pub(crate) fn hash_index(
 }
 
 /// `_hash_datum2hashkey`.
-pub(crate) fn hashkey(f: Builtin, v: &Datum) -> Result<u32> {
-    Ok(f(std::slice::from_ref(v))?.as_i32() as u32)
+pub(crate) fn hashkey(f: &Support, v: &Datum) -> Result<u32> {
+    Ok(f.call(std::slice::from_ref(v))?.as_i32() as u32)
 }
 
 /// A hash index scan's key: the first `=` condition's comparison value
@@ -78,7 +78,7 @@ pub(crate) fn hashkey(f: Builtin, v: &Datum) -> Result<u32> {
 pub(crate) struct HashKeys {
     ix: HashIndex,
     arg: ExprState,
-    hash: Builtin,
+    hash: Support,
     /// `col = ANY (array)` (bitmap scans: one scan per element,
     /// `ExecIndexEvalArrayKeys`): the elements' type.
     array: Option<types::array::Elem>,
@@ -145,7 +145,7 @@ impl HashKeys {
             let Some(v) = v else {
                 return Ok((Vec::new(), 1));
             };
-            let t = storage::hash::search(cx.cluster, &self.ix, hashkey(self.hash, &v)?)?;
+            let t = storage::hash::search(cx.cluster, &self.ix, hashkey(&self.hash, &v)?)?;
             return Ok((t, 1));
         };
         let Some(a) = v else {
@@ -155,7 +155,7 @@ impl HashKeys {
         let n = arr.items.len();
         let mut out = Vec::new();
         for v in arr.items.into_iter().flatten() {
-            let key = hashkey(self.hash, &v)?;
+            let key = hashkey(&self.hash, &v)?;
             out.extend(storage::hash::search(cx.cluster, &self.ix, key)?);
         }
         Ok((out, n))

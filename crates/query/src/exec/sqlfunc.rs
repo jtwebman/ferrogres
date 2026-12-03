@@ -581,8 +581,7 @@ impl SqlFnCall {
                         }
                     })
                     .collect();
-                let tr = super::record::trailer(cat, &desc);
-                return super::record::form(base, &desc, &tr, &vals).map(Some);
+                return super::record::form_as(cat, base, &desc, &vals).map(Some);
             }
             let p = cat.proc(self.funcid);
             let cols = p.and_then(|p| result_columns(cat, p, self.rettype));
@@ -621,8 +620,7 @@ impl SqlFnCall {
                 .map(|&t| super::record::attr_of_type(cat, t))
                 .collect();
             let vals: Row = it.collect();
-            let tr = super::record::trailer(cat, &desc);
-            return super::record::form(RECORD, &desc, &tr, &vals).map(Some);
+            return super::record::form_as(cat, RECORD, &desc, &vals).map(Some);
         }
         Ok(rows
             .into_iter()

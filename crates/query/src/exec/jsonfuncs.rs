@@ -841,7 +841,7 @@ fn populate_record_value(
             cur.as_ref(),
         )?;
     }
-    let d = record::form(row.typ, &row.desc, &record::trailer(cat, &row.desc), &vals)?;
+    let d = record::form_as(cat, row.typ, &row.desc, &vals)?;
     if row.domain != 0 {
         super::expr::domain_check(io, row.domain, Some(d.clone()))?;
     }

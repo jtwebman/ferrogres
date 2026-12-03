@@ -17,3 +17,6 @@ select id, g from oc order by g, id limit 5;
 select id, ia from oc order by ia desc, id limit 5;
 select id, ca from oc order by ca desc, id limit 5;
 select id, ma from oc order by ma, id limit 5;
+select count(*), sum(id) from oc where r = row('pink', '[3,6)', 8)::rc;
+select count(*), sum(id) from oc where r < row('red', '[2,5)', 0)::rc;
+select id, r from oc order by r desc, id limit 5;

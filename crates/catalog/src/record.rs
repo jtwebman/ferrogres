@@ -1,55 +1,62 @@
-//! Composite datum layout and deforming (the part of the executor's
-//! `exec/record.rs` the comparison path needs): see there for the layout.
+//! Composite datums (htup_details.h `DatumTupleFields`, heaptuple.c
+//! `heap_form_tuple` / `heap_tuple_set_datum` / `heap_datum_check`,
+//! typcache.c `lookup_rowtype_tupdesc`), stock's on-disk format.
+//!
+//! A composite `Datum` holds the bytes of a stock composite datum after
+//! its 4-byte varlena header (`datum_len_`): `datum_typmod`,
+//! `datum_typeid`, `t_ctid`, the rest of the tuple header, then the null
+//! bitmap and the column data (offsets are a heap tuple's minus 4).
+//! `t_infomask` has `HEAP_IS_DATUM`. A named composite carries the
+//! attribute version (README.attver.md) of its last column: the low half
+//! in `datum_typmod`, the high half in `t_ctid`'s block, offset
+//! `VersionedDatumOffsetNumber`. An anonymous `record` carries the typmod
+//! of its blessed column list ([`RecordTypes`]) and an invalid `t_ctid`.
 
 use crate::CatalogSnapshot;
 use crate::pseudo::RECORD;
 use errors::{PgError, Result, error, sqlstate};
 use storage::Oid;
-use storage::heap::{Attr, HEADER_LEN, HeapTuple};
+pub use storage::heap::RecordTypes;
+use storage::heap::{
+    Attr, HEADER_LEN, HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HeapTuple, form_tuple,
+};
 use types::Datum;
 
-/// Set in the trailer's column type for a composite (or `record`) column.
-pub const COMPOSITE: u32 = 0x8000_0000;
-/// Set in the first column's trailer entry of an anonymous `record` that
-/// carries its column names (stock keeps them in the typmod registry):
-/// `\0name1\0name2...` sits between the column data and the trailer.
-pub const NAMES: u32 = 0x4000_0000;
+/// `HEAP_IS_DATUM`.
+pub const HEAP_IS_DATUM: u16 = HEAP_XMAX_COMMITTED | HEAP_XMAX_INVALID;
+/// `VersionedDatumOffsetNumber` (itemptr.h).
+const VERSIONED_DATUM_OFFSET: u16 = 0xfffc;
+
+/// A row type's columns (dropped ones as `typid` 0) and, for a named
+/// composite, each column's attribute version (`pg_attver`).
+#[derive(Clone, Debug, Default)]
+pub struct RowDesc {
+    pub attrs: Vec<Attr>,
+    pub versions: Vec<u64>,
+}
+
+impl RowDesc {
+    /// `TupleDescGetVersion`: the last column's version.
+    fn version(&self) -> u64 {
+        self.versions.last().copied().unwrap_or(0)
+    }
+}
 
 /// A deformed composite datum.
 pub struct Record {
     pub typid: Oid,
     /// One entry per column, dropped ones included (`typid` 0).
     pub desc: Vec<Attr>,
-    pub comp: Vec<bool>,
     pub vals: Vec<Option<Datum>>,
 }
 
-/// The storage properties of a built-in column type (no catalog).
-pub fn builtin_attr(typid: u32) -> Result<Attr> {
-    let typid = typid & !NAMES;
-    let mk = |len, byval, align| Attr {
-        name: String::new(),
-        typid: typid & !(COMPOSITE | NAMES),
-        len,
-        byval,
-        align,
-        storage: b'x',
-    };
-    if typid == 0 {
-        // dropped: always NULL
-        Ok(mk(-1, false, b'i'))
-    } else if typid == 705 {
-        Ok(mk(-2, false, b'c'))
-    } else if typid & COMPOSITE != 0 {
-        Ok(mk(-1, false, b'd'))
-    } else if let Some(o) = types::array::elem_ops(typid) {
-        Ok(mk(o.elem.len, o.elem.byval, o.elem.align))
-    } else {
-        Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "comparing record columns of type %u is not supported yet", typid
-        ))
-    }
+/// What `heap_tuple_set_datum` writes into a composite datum's header.
+#[derive(Clone, Copy, Debug)]
+pub struct Stamp {
+    pub typid: Oid,
+    /// `record`: the blessed typmod; else the attribute version.
+    typmod: i32,
+    version: u64,
 }
 
 /// The storage properties of a column of type `typid`.
@@ -74,27 +81,129 @@ pub fn attr_of_type(cat: &CatalogSnapshot, typid: Oid) -> Attr {
     }
 }
 
-/// The columns of composite type `typid`, dropped ones as `typid` 0.
-pub fn named_desc(cat: &CatalogSnapshot, typid: Oid) -> Result<Vec<Attr>> {
+/// `attoptions_get_version`: the `pg_attver` attribute option, 0 if none.
+pub fn attr_version(opts: Option<&[String]>) -> u64 {
+    opts.into_iter()
+        .flatten()
+        .find_map(|o| o.strip_prefix("pg_attver="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+fn not_composite(cat: &CatalogSnapshot, typid: Oid) -> PgError {
+    error!(
+        sqlstate::WRONG_OBJECT_TYPE,
+        "type %s is not composite",
+        cat.typ(typid).map_or("???", |t| t.typname.as_str())
+    )
+}
+
+/// The columns and attribute versions of named composite type `typid`.
+pub fn row_desc(cat: &CatalogSnapshot, typid: Oid) -> Result<RowDesc> {
     let relid = cat.typ(typid).map_or(0, |t| t.typrelid);
     if relid == 0 {
-        return Err(error!(
-            sqlstate::WRONG_OBJECT_TYPE,
-            "type %s is not composite",
-            cat.typ(typid).map_or("???", |t| t.typname.as_str())
-        ));
+        return Err(not_composite(cat, typid));
     }
-    Ok(cat
-        .columns(relid)
-        .iter()
-        .map(|a| {
-            let mut at = a.attr();
-            if a.attisdropped {
-                at.typid = 0;
-            }
-            at
-        })
-        .collect())
+    let cols = cat.columns(relid);
+    Ok(RowDesc {
+        attrs: cols
+            .iter()
+            .map(|a| {
+                let mut at = a.attr();
+                if a.attisdropped {
+                    at.typid = 0;
+                }
+                at
+            })
+            .collect(),
+        versions: cols
+            .iter()
+            .map(|a| attr_version(a.attoptions.as_deref()))
+            .collect(),
+    })
+}
+
+/// The columns of composite type `typid`, dropped ones as `typid` 0.
+pub fn named_desc(cat: &CatalogSnapshot, typid: Oid) -> Result<Vec<Attr>> {
+    Ok(row_desc(cat, typid)?.attrs)
+}
+
+/// `lookup_rowtype_tupdesc` from a blessed-record registry.
+pub fn lookup_record(records: &RecordTypes, typmod: i32) -> Result<RowDesc> {
+    match records.lookup(typmod) {
+        Some(d) => Ok(RowDesc {
+            attrs: d.to_vec(),
+            versions: Vec::new(),
+        }),
+        None => Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "record type has not been registered"
+        )),
+    }
+}
+
+/// `lookup_rowtype_tupdesc`: a named composite type's columns, or the
+/// blessed columns of anonymous record typmod `typmod`.
+pub fn lookup_rowtype(cat: &CatalogSnapshot, typid: Oid, typmod: i32) -> Result<RowDesc> {
+    if typid == RECORD {
+        lookup_record(&cat.rows.record_types, typmod)
+    } else {
+        row_desc(cat, typid)
+    }
+}
+
+/// The header of composites of type `typid` (a domain stands for its base
+/// type) with columns `desc`: an anonymous record's columns (names
+/// included) are blessed (`BlessTupleDesc`), a named type is stamped with
+/// its current attribute version.
+pub fn stamp(cat: &CatalogSnapshot, typid: Oid, desc: &[Attr]) -> Result<Stamp> {
+    let typid = cat.base_type(typid);
+    if typid == RECORD {
+        return Ok(Stamp {
+            typid,
+            typmod: cat.rows.record_types.bless(desc),
+            version: 0,
+        });
+    }
+    let d = row_desc(cat, typid)?;
+    Ok(Stamp {
+        typid,
+        typmod: -1,
+        version: d.version(),
+    })
+}
+
+/// `heap_form_tuple` of `vals` (columns `desc`) as a composite datum with
+/// header `st` (`heap_tuple_set_datum`). The values are plain (detoasted),
+/// so the datum needs no `toast_flatten_tuple_to_datum`.
+pub fn form(st: &Stamp, desc: &[Attr], vals: &[Option<Datum>]) -> Result<Datum> {
+    let mut t = form_tuple(desc, vals)?;
+    t[8..12].copy_from_slice(&st.typid.to_le_bytes());
+    if st.typid == RECORD {
+        t[4..8].copy_from_slice(&st.typmod.to_le_bytes());
+        // ItemPointerSetInvalid
+        t[12..18].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0, 0]);
+    } else {
+        // HeapTupleHeaderSetVersion
+        t[4..8].copy_from_slice(&(st.version as u32).to_le_bytes());
+        let hi = (st.version >> 32) as u32;
+        t[12..14].copy_from_slice(&((hi >> 16) as u16).to_le_bytes());
+        t[14..16].copy_from_slice(&(hi as u16).to_le_bytes());
+        t[16..18].copy_from_slice(&VERSIONED_DATUM_OFFSET.to_le_bytes());
+    }
+    let im = u16::from_le_bytes([t[20], t[21]]) | HEAP_IS_DATUM;
+    t[20..22].copy_from_slice(&im.to_le_bytes());
+    Ok(Datum::from_bytes(&t[4..]))
+}
+
+/// [`stamp`] and [`form`] in one.
+pub fn form_as(
+    cat: &CatalogSnapshot,
+    typid: Oid,
+    desc: &[Attr],
+    vals: &[Option<Datum>],
+) -> Result<Datum> {
+    form(&stamp(cat, typid, desc)?, desc, vals)
 }
 
 pub fn corrupt() -> PgError {
@@ -107,66 +216,159 @@ pub fn type_of(d: &Datum) -> Option<Oid> {
     (b.len() >= HEADER_LEN - 4).then(|| u32::from_le_bytes([b[4], b[5], b[6], b[7]]))
 }
 
-/// `heap_deform_tuple` of a composite datum; `desc_of` makes the column
-/// descriptors from the type and the trailer's column types.
-pub type DescOf<'a> = &'a dyn Fn(Oid, &[u32]) -> Result<Vec<Attr>>;
+/// A composite datum's type OID and typmod.
+pub fn type_and_typmod(d: &Datum) -> Option<(Oid, i32)> {
+    let b = d.as_bytes();
+    (b.len() >= HEADER_LEN - 4).then(|| {
+        (
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            i32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        )
+    })
+}
 
+/// The row type of a composite datum from its header's type OID and typmod.
+pub type DescOf<'a> = &'a dyn Fn(Oid, i32) -> Result<RowDesc>;
+
+/// `heap_datum_check`: may a datum of `natts` columns stamped `version`
+/// be deformed with `d`? (`datum_attribute_version_ok`)
+// matches src/backend/access/common/heaptuple.c heap_datum_check
+fn check_version(d: &RowDesc, natts: usize, version: u64) -> Result<()> {
+    let desc_version = d.version();
+    if version == desc_version || natts == 0 {
+        return Ok(());
+    }
+    let cmp = if d.versions.len() > natts {
+        d.versions[natts - 1]
+    } else {
+        desc_version
+    };
+    if version == cmp {
+        return Ok(());
+    }
+    let e = if version < cmp {
+        error!(
+            sqlstate::DATUM_VERSION_MISMATCH,
+            "row type of datum tuple was altered after the datum's creation"
+        )
+    } else {
+        error!(
+            sqlstate::DATUM_VERSION_MISMATCH,
+            "using outdated tuple descriptor when deforming row type"
+        )
+    };
+    Err(e.hint("See server log for additional details.", vec![]))
+}
+
+/// `DatumGetHeapTupleHeader` + `heap_deform_tuple` of a composite datum
+/// with the row type `desc_of` finds for its header.
 pub fn deform_with(d: &Datum, desc_of: DescOf) -> Result<Record> {
     let b = d.as_bytes();
-    let typid = type_of(d).ok_or_else(corrupt)?;
+    let (typid, typmod) = type_and_typmod(d).ok_or_else(corrupt)?;
     let mut tup = vec![0u8; 4];
     tup.extend_from_slice(b);
     let natts = (u16::from_le_bytes([tup[18], tup[19]]) & storage::heap::HEAP_NATTS_MASK) as usize;
-    let tail = b.len().checked_sub(natts * 4).ok_or_else(corrupt)?;
-    let ids: Vec<u32> = b[tail..]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let mut desc = desc_of(typid, &ids)?;
-    if typid == RECORD && ids.first().is_some_and(|i| i & NAMES != 0) {
-        let (mut end, mut names) = (tail, Vec::new());
-        for _ in 0..natts {
-            let start = b[..end].iter().rposition(|&c| c == 0).ok_or_else(corrupt)?;
-            names.push(String::from_utf8_lossy(&b[start + 1..end]).into_owned());
-            end = start;
-        }
-        for (a, n) in desc.iter_mut().zip(names.into_iter().rev()) {
-            a.name = n;
+    let infomask = u16::from_le_bytes([tup[20], tup[21]]);
+    let rd = desc_of(typid, typmod)?;
+    if typid != RECORD {
+        // An unmarked (pre-versioning) datum counts as version 0; a marked
+        // one whose t_ctid isn't a version isn't checked.
+        let is_datum = infomask & HEAP_IS_DATUM == HEAP_IS_DATUM;
+        let versioned = u16::from_le_bytes([tup[16], tup[17]]) == VERSIONED_DATUM_OFFSET;
+        if !is_datum {
+            check_version(&rd, natts, 0)?;
+        } else if versioned {
+            let hi = (u16::from_le_bytes([tup[12], tup[13]]) as u64) << 16
+                | u16::from_le_bytes([tup[14], tup[15]]) as u64;
+            let lo = u32::from_le_bytes([tup[4], tup[5], tup[6], tup[7]]) as u64;
+            check_version(&rd, natts, hi << 32 | lo)?;
         }
     }
     let t = HeapTuple::parse(tup, (0, 0), 0)?;
-    let vals = t.deform_with(&desc, &mut |_| {
+    let vals = t.deform_with(&rd.attrs, &mut |_| {
         Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "out-of-line TOAST values are not supported here"
         ))
     })?;
-    let comp = ids.iter().map(|i| i & COMPOSITE != 0).collect();
     Ok(Record {
         typid,
-        desc,
-        comp,
+        desc: rd.attrs,
         vals,
     })
 }
 
 /// `lookup_rowtype_tupdesc` + `heap_deform_tuple`.
 pub fn deform(cat: &CatalogSnapshot, d: &Datum) -> Result<Record> {
-    deform_with(d, &|typid, ids| {
-        if typid == RECORD {
-            Ok(ids
-                .iter()
-                .map(|&t| attr_of_type(cat, t & !(COMPOSITE | NAMES)))
-                .collect())
-        } else {
-            named_desc(cat, typid)
-        }
-    })
+    deform_with(d, &|typid, typmod| lookup_rowtype(cat, typid, typmod))
 }
 
-/// [`deform`] without a catalog, for built-in column types.
-pub fn deform_builtin(d: &Datum) -> Result<Record> {
-    deform_with(d, &|_, ids| ids.iter().map(|&t| builtin_attr(t)).collect())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int4(name: &str) -> Attr {
+        Attr {
+            name: name.into(),
+            typid: 23,
+            len: 4,
+            byval: true,
+            align: b'i',
+            storage: b'p',
+        }
+    }
+
+    #[test]
+    fn header_and_versions() {
+        let desc = vec![int4("a"), int4("b")];
+        let vals = [Some(Datum::from_i32(7)), None];
+        let rd = RowDesc {
+            attrs: desc.clone(),
+            versions: vec![5, 0x1_0000_0009],
+        };
+        let st = Stamp {
+            typid: 99999,
+            typmod: -1,
+            version: 0x1_0000_0009,
+        };
+        let d = form(&st, &desc, &vals).unwrap();
+        let b = d.as_bytes();
+        // datum_typmod = low half, ctid = (block 1, 0xfffc), HEAP_IS_DATUM
+        assert_eq!(&b[0..4], &9u32.to_le_bytes());
+        assert_eq!(&b[8..14], &[0, 0, 1, 0, 0xfc, 0xff]);
+        assert_eq!(
+            u16::from_le_bytes([b[16], b[17]]) & HEAP_IS_DATUM,
+            HEAP_IS_DATUM
+        );
+        let r = deform_with(&d, &|_, _| Ok(rd.clone())).unwrap();
+        assert_eq!(r.vals, vals);
+        // the type changed after the datum was formed
+        let newer = RowDesc {
+            versions: vec![5, 0x1_0000_000a],
+            ..rd.clone()
+        };
+        let e = deform_with(&d, &|_, _| Ok(newer.clone())).err().unwrap();
+        assert_eq!(e.code, sqlstate::DATUM_VERSION_MISMATCH);
+        // a column added later: the datum's columns still match
+        let added = RowDesc {
+            attrs: vec![int4("a"), int4("b"), int4("c")],
+            versions: vec![5, 0x1_0000_0009, 0x2_0000_0000],
+        };
+        let r = deform_with(&d, &|_, _| Ok(added.clone())).unwrap();
+        assert_eq!(r.vals, [vals[0].clone(), None, None]);
+        // anonymous records come from the registry
+        let reg = RecordTypes::default();
+        let m = reg.bless(&desc);
+        assert_eq!(reg.bless(&desc), m);
+        let st = Stamp {
+            typid: RECORD,
+            typmod: m,
+            version: 0,
+        };
+        let d = form(&st, &desc, &vals).unwrap();
+        let r = deform_with(&d, &|_, tm| lookup_record(&reg, tm)).unwrap();
+        assert_eq!((r.desc, r.vals), (desc, vals.to_vec()));
+        let bad = form(&Stamp { typmod: 7, ..st }, &[int4("a")], &[None]).unwrap();
+        assert!(deform_with(&bad, &|_, tm| lookup_record(&reg, tm)).is_err());
+    }
 }

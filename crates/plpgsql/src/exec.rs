@@ -768,12 +768,15 @@ impl<'f, 'a> Estate<'f, 'a> {
                     }
                 })
                 .collect();
-            return record::form(r.typid, &desc, &record::trailer(cat, &desc), &vals).map(Some);
+            return record::form_as(cat, r.typid, &desc, &vals).map(Some);
         }
         let desc: Vec<storage::Attr> = (r.cols.iter())
-            .map(|c| record::attr_of_type(cat, c.typ))
+            .map(|c| storage::Attr {
+                name: c.name.clone(),
+                ..record::attr_of_type(cat, c.typ)
+            })
             .collect();
-        record::form(RECORD, &desc, &record::trailer(cat, &desc), values).map(Some)
+        record::form_as(cat, RECORD, &desc, values).map(Some)
     }
 
     /// `exec_assign_value`: store `v` (of type `typ`) into `target`.

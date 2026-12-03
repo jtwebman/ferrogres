@@ -884,7 +884,7 @@ pub struct SetsRun {
 
 impl SetsRun {
     pub(super) fn new(cat: &CatalogSnapshot, s: &AggSets, ngroup: usize) -> Result<SetsRun> {
-        let f = |p| Ok(function(cat, p)?.0);
+        let f = |p| Ok(super::expr::function_support(cat, p)?.0);
         let mut run = SetsRun {
             sorted: Vec::new(),
             hashed: Vec::new(),

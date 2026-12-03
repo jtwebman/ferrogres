@@ -2754,6 +2754,58 @@ fn opclass_index_files() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P1-130: composite datums in stock's on-disk format. `sql/composite_oracle.sql`
+/// (named row type, domain over it, arrays of it, nested, long TOASTed text
+/// inside, NULL fields, btree indexes on composite columns) on both servers;
+/// stock opens our folder (amcheck clean, same values and comparisons), then
+/// ferrogres opens stock's.
+#[test]
+fn composite_files() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "composite_oracle.sql"]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    let check = |s: &Server| -> String {
+        // (stock warns about the TOAST index it uses on our folder)
+        (s.psql(&["-q", "-f", "composite_oracle_check.sql"]).lines())
+            .filter(|l| !l.contains("despite IgnoreSystemIndexes"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    let want = check(&stock);
+    assert!(
+        want.contains("(30 rows)") && !want.contains("ERROR"),
+        "{want}"
+    );
+    let before = check(&ours);
+    assert!(want == before, "{}", first_diff(&want, &before));
+    stock_on_our_folder(&bin, &mut ours);
+    let amcheck = ours.psql(&["-q", "-f", "composite_oracle_amcheck.sql"]);
+    assert!(
+        amcheck.contains("bt_index_parent_check") && !amcheck.contains("ERROR"),
+        "{amcheck}"
+    );
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    stop(&bin, &mut stock);
+    restart(&bin, &mut stock, false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !stock.psql(&["-c", "select 1"]).contains("(1 row)") {
+        assert!(
+            Instant::now() < deadline,
+            "ferrogres did not finish starting"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let got = check(&stock);
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// `sql/exclude.sql` (P4-2: EXCLUDE USING gist and WITHOUT OVERLAPS
 /// constraints: catalog rows, deparsing, checks, errors) through
 /// `difftest`: zero differences.

@@ -372,7 +372,7 @@ fn import_mcv(
                     c.type_name(typid)
                 )
             })?;
-        let cmp = crate::exec::expr::function(cat, amproc)?.0;
+        let cmp = crate::exec::expr::function_support(cat, amproc)?.0;
         cmps.push(cmp);
     }
     let list = McvList {
@@ -380,7 +380,7 @@ fn import_mcv(
         items,
     };
     let bytes = pgmcv::mcv_serialize(&list, &info, &mut |d, x, y| {
-        let r = cmps[d](&[x.clone(), y.clone()])?.as_i32();
+        let r = cmps[d].compare(x, y)?;
         Ok(r.cmp(&0))
     })?;
     Ok(Some(Datum::from_bytes(bytes)))
@@ -475,7 +475,7 @@ fn import_expressions(
     }
     let typid = statistic_typid(cat);
     let desc = record::named_desc(cat, typid)?;
-    let trailer = record::trailer(cat, &desc);
+    let stamp = record::stamp(cat, typid, &desc)?;
     let mut out: Vec<Option<Datum>> = Vec::new();
     let mut num_ok = 0;
     for (i, elem) in elems.iter().enumerate() {
@@ -484,7 +484,7 @@ fn import_expressions(
             Jv::Object(_) | Jv::Array(_) => {
                 match import_pg_statistic(c, cat, elem, exprnum, atts[i])? {
                     Some(t) => {
-                        out.push(Some(record::form(typid, &desc, &trailer, &t)?));
+                        out.push(Some(record::form(&stamp, &desc, &t)?));
                         num_ok += 1;
                     }
                     None => out.push(None),

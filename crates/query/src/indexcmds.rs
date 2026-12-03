@@ -1774,7 +1774,7 @@ pub(crate) fn insert_entries(
         if let Some(h) = &ix.hash {
             // hashinsert: NULLs aren't indexed
             if let Some(Some(v)) = values.first() {
-                let key = crate::hashutil::hashkey(h.hash, v)?;
+                let key = crate::hashutil::hashkey(&h.hash, v)?;
                 storage::hash::insert::insert(cx.xact, &h.ix, key, tid)?;
             }
             continue;
@@ -2052,7 +2052,7 @@ pub(crate) fn build_index(
                 }),
                 None if info.hash.is_some() => {
                     if let Some(Some(v)) = values.first() {
-                        let h = info.hash.as_ref().unwrap().hash;
+                        let h = &info.hash.as_ref().unwrap().hash;
                         hash_rows.push((crate::hashutil::hashkey(h, v)?, tid));
                     }
                 }

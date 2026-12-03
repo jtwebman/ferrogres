@@ -2334,7 +2334,7 @@ fn merge_clause(
         .min()?;
     let runs = |a: Oid, b: Oid| {
         cat.amproc(family, a, b, BTORDER_PROC)
-            .is_some_and(|p| crate::exec::expr::function(cat, p.amproc).is_ok())
+            .is_some_and(|p| crate::exec::expr::function_support(cat, p.amproc).is_ok())
     };
     if !(runs(op.oprleft, op.oprright)
         && runs(op.oprleft, op.oprleft)
@@ -2357,8 +2357,8 @@ fn hashable_op(cat: &catalog::CatalogSnapshot, c: &Expr) -> bool {
         && o.args.len() == 2
         && !POLYMORPHIC_EQ.contains(&o.opno)
         && crate::exec::hashjoin::hash_procs(cat, o.opno).is_some_and(|(l, r)| {
-            crate::exec::expr::function(cat, l).is_ok()
-                && crate::exec::expr::function(cat, r).is_ok()
+            crate::exec::expr::function_support(cat, l).is_ok()
+                && crate::exec::expr::function_support(cat, r).is_ok()
         })
         && !func_volatility(cat, c, b'v')
 }
