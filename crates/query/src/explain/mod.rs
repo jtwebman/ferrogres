@@ -265,7 +265,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             parser::ast::Stmt::DeclareCursor(d) => {
                 (&*d.query, d.options & parser::ast::CURSOR_OPT_SCROLL != 0)
             }
-            q => (stripped.as_ref().unwrap_or(q), false),
+            _ => (stripped.as_ref().unwrap_or(inner), false),
         };
         if !crate::handles(query) {
             return Err(crate::analyze::not_supported("EXPLAIN of this statement"));
