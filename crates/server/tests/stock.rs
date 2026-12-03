@@ -7269,6 +7269,18 @@ fn pullup() {
     difftest_file("pullup.sql", include_str!("sql/pullup.sql"), 20);
 }
 
+/// `sql/pullup_guards.sql` (P1-181: subqueries is_simple_subquery keeps
+/// whole, results compared; tlist SRFs and volatile columns after the
+/// Sort / Unique, make_sort_input_target).
+#[test]
+fn pullup_guards() {
+    difftest_file(
+        "pullup_guards.sql",
+        include_str!("sql/pullup_guards.sql"),
+        60,
+    );
+}
+
 /// P1-143b: foreign keys on partitioned tables (both sides, ATTACH /
 /// PARTITION OF / DETACH, ENFORCED, VALIDATE, actions, cross-partition
 /// updates, TRUNCATE, SET CONSTRAINTS) through `difftest` on both

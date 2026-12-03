@@ -25,7 +25,7 @@ use crate::plan::cost::{self, Est, Params, QualCost, clamp_row_est};
 use crate::utility::UtilityResult;
 use crate::{Column, QueryCtx};
 use catalog::{CatalogSnapshot, SearchPath};
-use deparse::{out_col, same_level_children};
+use deparse::{out_col, result_col, same_level_children};
 use errors::{Result, error, sqlstate};
 use format::{Format, Out};
 use parser::ast::{DefElem, ExplainStmt, JoinType, Node, RawStmt};
@@ -646,12 +646,19 @@ fn same_var(a: &Expr, b: &Expr) -> bool {
 }
 
 fn subquery_col(p: &Plan, i: usize, lvl: usize) -> SubCol {
-    let Some(col) = out_col(p, i, lvl) else {
+    let Some(mut col) = out_col(p, i, lvl) else {
         return SubCol {
             var: Err(false),
             width_var: None,
         };
     };
+    // a column of the final projection over a sort-input target
+    while let Expr::Var(v) = &*col.expr
+        && v.varno == RESULT_VARNO
+        && let Some(c) = result_col(col.ctx, v.varattno, lvl)
+    {
+        col = c;
+    }
     let plain = |e: &Expr| match e {
         Expr::Var(v) if v.varlevelsup == 0 => Some(v.clone()),
         _ => None,
@@ -667,7 +674,8 @@ fn subquery_col(p: &Plan, i: usize, lvl: usize) -> SubCol {
             | Plan::Limit { child: c, .. }
             | Plan::LockRows { child: c, .. }
             | Plan::Material { child: c, .. }
-            | Plan::WindowAgg { child: c, .. } => c,
+            | Plan::WindowAgg { child: c, .. }
+            | Plan::ProjectSet { child: Some(c), .. } => c,
             Plan::Unique { keys, child } => {
                 distinct.get_or_insert(is_key(child, keys));
                 child
@@ -1847,16 +1855,25 @@ impl<'a> Ex<'a> {
                     .map(|e| self.deparse(e, sh.p, sh.lvl, prefix, false))
                     .collect()
             }
-            None => (0..ncols(sh.p))
-                .filter_map(|i| out_col(sh.p, i, sh.lvl))
-                .map(|c| {
-                    if matches!(sh.p, Plan::ProjectSet { .. }) {
-                        self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
-                    } else {
-                        self.deparse_ref(&c, prefix, false)
-                    }
-                })
-                .collect(),
+            None => {
+                // a ProjectSet under a projection lists its SRFs first
+                // (split_pathtarget_at_srfs)
+                let n = ncols(sh.p);
+                let k = match sh.p {
+                    Plan::ProjectSet { srfs, .. } => srfs.len().min(n),
+                    _ => 0,
+                };
+                (n - k..n).chain(0..n - k)
+            }
+            .filter_map(|i| out_col(sh.p, i, sh.lvl))
+            .map(|c| {
+                if matches!(sh.p, Plan::ProjectSet { .. }) {
+                    self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
+                } else {
+                    self.deparse_ref(&c, prefix, false)
+                }
+            })
+            .collect(),
         };
         if !items.is_empty() {
             self.out.list("Output", &items);

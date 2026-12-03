@@ -2107,6 +2107,12 @@ pub const WINKEY_VARNO: usize = usize::MAX / 2 + 1;
 /// distinct window function call of the query.
 pub const WINDOW_VARNO: usize = usize::MAX / 2 + 2;
 
+/// `varno` of a [`Plan::Result`]'s output columns (attno 1..), as the
+/// nodes above it read them through Sort / Unique / Limit (setrefs.c's
+/// `OUTER_VAR`): the final projection over a sort-input target
+/// (`make_sort_input_target`).
+pub const RESULT_VARNO: usize = usize::MAX / 2 - 1;
+
 /// A plan tree (plannodes.h). Scans and joins output rows laid out as the
 /// concatenation of their range table entries' needed columns
 /// ([`Plan::layout`]); `Result` and everything above it output the target
@@ -2634,6 +2640,9 @@ impl Plan {
                 cols.iter().map(|&a| (*apprelid, a)).collect()
             }
             Plan::Dummy { layout, .. } => layout.clone(),
+            Plan::Result { tlist, .. } => (1..=tlist.len() as i16)
+                .map(|a| (RESULT_VARNO, a))
+                .collect(),
             _ => Vec::new(),
         }
     }
