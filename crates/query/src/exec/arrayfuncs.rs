@@ -126,11 +126,27 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
         // array_larger/array_smaller: the greater/lesser of the two by array_cmp
         "array_larger" => Scalar(|cx, a| {
             let gt = run(cx, a, false, |o| Datum::from_bool(o.is_gt()), None)?;
-            Ok(Some(a[if gt.is_some_and(|d| d.as_bool()) { 0 } else { 1 }].clone().unwrap()))
+            Ok(Some(
+                a[if gt.is_some_and(|d| d.as_bool()) {
+                    0
+                } else {
+                    1
+                }]
+                .clone()
+                .unwrap(),
+            ))
         }),
         "array_smaller" => Scalar(|cx, a| {
             let lt = run(cx, a, false, |o| Datum::from_bool(o.is_lt()), None)?;
-            Ok(Some(a[if lt.is_some_and(|d| d.as_bool()) { 0 } else { 1 }].clone().unwrap()))
+            Ok(Some(
+                a[if lt.is_some_and(|d| d.as_bool()) {
+                    0
+                } else {
+                    1
+                }]
+                .clone()
+                .unwrap(),
+            ))
         }),
         "btarraycmp" => Scalar(|cx, a| run(cx, a, false, |o| Datum::from_i32(o as i32), None)),
         // extended hashing of any element type with a hash opclass
