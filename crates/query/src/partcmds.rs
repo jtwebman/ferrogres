@@ -30,6 +30,28 @@ fn sub_cx<'a>(cx: &'a Cx, cat: &'a CatalogSnapshot) -> Cx<'a> {
     }
 }
 
+/// A partition's columns take their identity from the parent's
+/// (MergeAttributes / MergeAttributesIntoExisting `is_partition`).
+fn inherit_identity(
+    ctx: &QueryCtx,
+    mut snap: CatalogSnapshot,
+    parent: Oid,
+    child: Oid,
+) -> Result<CatalogSnapshot> {
+    let cols: Vec<(String, u8)> = (snap.columns(parent).iter())
+        .filter(|a| !a.attisdropped && a.attidentity != 0)
+        .map(|a| (a.attname.clone(), a.attidentity))
+        .collect();
+    for (name, ident) in cols {
+        let Some(n) = snap.attribute_by_name(child, &name).map(|a| a.attnum) else {
+            continue;
+        };
+        snap = snap.set_attidentity(ctx.xact, child, n, ident)?;
+        ctx.xact.command_counter_increment()?;
+    }
+    Ok(snap)
+}
+
 /// `DefineRelation` after `heap_create_with_catalog`: the partition bound
 /// (checked against the parent's other partitions and the default
 /// partition's rows), then the partition key. `snap` has the new table.
@@ -83,6 +105,7 @@ pub(crate) fn define_partitioning(
     // The parent's indexes, made on the new partition.
     if stmt.partbound.is_some() {
         let parent = snap.inheritance_parents(relid)[0];
+        snap = inherit_identity(ctx, snap, parent, relid)?;
         let idxs: Vec<Oid> = snap.indexes_of(parent).map(|i| i.indexrelid).collect();
         let foreign = snap.rel(relid).is_some_and(|r| r.relkind == b'f');
         for i in idxs {
@@ -702,6 +725,7 @@ pub(crate) fn attach_partition(
         spec.is_default,
     )?;
     x.command_counter_increment()?;
+    snap = inherit_identity(ctx, snap, parent, child)?;
     // AttachPartitionEnsureIndexes
     let mut idxs: Vec<Oid> = snap.indexes_of(parent).map(|i| i.indexrelid).collect();
     if c.relkind == b'f' {
@@ -782,6 +806,18 @@ pub(crate) fn detach_partition(
     let x = ctx.xact;
     let mut snap = cat.detach_partition(x, child, parent)?;
     x.command_counter_increment()?;
+    // the partition's identity columns stop being identity, in its own
+    // partitions too (the sequence stays the parent's)
+    for r in cat.find_all_inheritors(child) {
+        let idcols: Vec<i16> = (cat.columns(r).iter())
+            .filter(|a| !a.attisdropped && a.attidentity != 0)
+            .map(|a| a.attnum)
+            .collect();
+        for n in idcols {
+            snap = snap.set_attidentity(x, r, n, 0)?;
+            x.command_counter_increment()?;
+        }
+    }
     // DetachPartitionFinalize: the partition's indexes are its own again.
     let pidx: Vec<Oid> = cat.indexes_of(parent).map(|i| i.indexrelid).collect();
     let attached: Vec<Oid> = cat

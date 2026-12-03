@@ -1458,6 +1458,120 @@ fn column_error(col: &str, rel: &str) -> PgError {
     )
 }
 
+/// The ONLY / partition checks that open ATExecAddIdentity,
+/// ATExecSetIdentity and ATExecDropIdentity (`what` is the middle of the
+/// message: "add identity to", b's',
+/// b'd').
+fn identity_partition_checks(
+    c: &CatalogSnapshot,
+    relid: Oid,
+    recurse: bool,
+    what: u8,
+) -> Result<()> {
+    let rel = c.rel(relid).unwrap();
+    if rel.relkind == b'p' && !recurse {
+        let e = match what {
+            b'a' => error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "cannot add identity to a column of only the partitioned table"
+            ),
+            b's' => error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "cannot change identity column of only the partitioned table"
+            ),
+            _ => error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "cannot drop identity from a column of only the partitioned table"
+            ),
+        };
+        return Err(e.hint("Do not specify the ONLY keyword.", vec![]));
+    }
+    if rel.relispartition {
+        return Err(match what {
+            b'a' => error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "cannot add identity to a column of a partition"
+            ),
+            b's' => error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "cannot change identity column of a partition"
+            ),
+            _ => error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "cannot drop identity from a column of a partition"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The partitions of `relid`, whose identity `f` checks and sets to what it
+/// returns (the recursion of the ATExec*Identity functions).
+fn identity_in_partitions(
+    c: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    relid: Oid,
+    colname: &str,
+    mut f: impl FnMut(&CatalogSnapshot, &catalog::PgAttribute, &str) -> Result<Option<u8>>,
+) -> Result<Option<CatalogSnapshot>> {
+    let mut cur: Option<CatalogSnapshot> = None;
+    for child in c.find_all_inheritors(relid).into_iter().skip(1) {
+        let sn = cur.as_ref().unwrap_or(c);
+        let rn = sn.rel(child).unwrap().relname.clone();
+        let att = sn
+            .attribute_by_name(child, colname)
+            .filter(|a| !a.attisdropped)
+            .cloned()
+            .ok_or_else(|| column_error(colname, &rn))?;
+        if let Some(i) = f(sn, &att, &rn)? {
+            cur = Some(sn.set_attidentity(ctx.xact, child, att.attnum, i)?);
+            ctx.xact.command_counter_increment()?;
+        }
+    }
+    Ok(cur)
+}
+
+/// The checks of ATExecAddIdentity on a column.
+fn add_identity_checks(c: &CatalogSnapshot, att: &catalog::PgAttribute, rn: &str) -> Result<()> {
+    let colname = &att.attname;
+    if att.attnum <= 0 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot alter system column \"%s\"", colname
+        ));
+    }
+    let prereq = |m: &'static str| {
+        PgError::new(
+            errors::Severity::Error,
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            m,
+            errors::args![colname.clone(), rn.to_string()],
+        )
+    };
+    if !att.attnotnull {
+        return Err(prereq(
+            "column \"%s\" of relation \"%s\" must be declared NOT NULL before identity can be added",
+        ));
+    }
+    // matches commands/tablecmds.c ATExecAddIdentity
+    if let Some(k) = c.not_null_constraint(att.attrelid, att.attnum)
+        && !k.convalidated
+    {
+        return Err(crate::tablecmds::incompatible_not_valid(&k.conname, rn));
+    }
+    if att.attidentity != 0 {
+        return Err(prereq(
+            "column \"%s\" of relation \"%s\" is already an identity column",
+        ));
+    }
+    if att.atthasdef {
+        return Err(prereq(
+            "column \"%s\" of relation \"%s\" already has a default value",
+        ));
+    }
+    Ok(())
+}
+
 /// ALTER TABLE with serial or identity columns or identity commands: the
 /// commands run one at a time, each after the sequences it needs.
 // ponytail: stock runs all commands' sequences first and the commands in
@@ -1472,7 +1586,7 @@ fn alter_table_identity(
     let Some(relid) = lookup_rel(cx, &stmt.relation, stmt.missing_ok)? else {
         return crate::tablecmds::alter_table(cx, stmt, ctx, notices);
     };
-    if !matches!(cx.cat.rel(relid).unwrap().relkind, b'r' | b'f') {
+    if !matches!(cx.cat.rel(relid).unwrap().relkind, b'r' | b'f' | b'p') {
         return crate::tablecmds::alter_table(cx, stmt, ctx, notices);
     }
     // Only statements that touch identity or serial columns run step by
@@ -1530,6 +1644,7 @@ fn alter_table_identity(
                     let items = transform_column(&cxc, c, &t, &mut def2, true)?;
                     if items.iter().any(|i| i.identity != 0)
                         && stmt.relation.inh
+                        && rel.relkind != b'p'
                         && !c.inheritance_children(relid).is_empty()
                     {
                         return Err(error!(
@@ -1549,6 +1664,27 @@ fn alter_table_identity(
                     }
                     ctx.xact.command_counter_increment()?;
                     finish_col_sequences(&cxc, ctx, &mut inner, &items, &t, true)?;
+                    // partitions take the identity too (ATExecAddColumn recursing)
+                    if rel.relkind == b'p' && stmt.relation.inh {
+                        for it in items.iter().filter(|i| i.identity != 0) {
+                            let c3 = inner.as_ref().unwrap_or(c);
+                            let mut n =
+                                identity_in_partitions(c3, ctx, relid, &it.column, |_, _, _| {
+                                    Ok(Some(it.identity))
+                                })?;
+                            // the temporary nextval default goes as well
+                            for ch in c3.find_all_inheritors(relid).into_iter().skip(1) {
+                                let sn = n.as_ref().unwrap_or(c3);
+                                if let Some(a) =
+                                    sn.attribute_by_name(ch, &it.column).map(|a| a.attnum)
+                                {
+                                    n = Some(sn.set_default(ctx.xact, ch, a, None)?);
+                                    ctx.xact.command_counter_increment()?;
+                                }
+                            }
+                            inner = n.or(inner);
+                        }
+                    }
                     inner
                 }
             }
@@ -1557,6 +1693,7 @@ fn alter_table_identity(
                     unreachable!()
                 };
                 let rn = &rel.relname;
+                identity_partition_checks(c, relid, stmt.relation.inh, b'a')?;
                 let Some(att) = att else {
                     return Err(column_error(&colname, rn));
                 };
@@ -1569,47 +1706,21 @@ fn alter_table_identity(
                 }];
                 let mut inner: Option<CatalogSnapshot> = None;
                 create_col_sequences(&cxc, ctx, &mut inner, &items, t.owner, notices)?;
-                // ATExecAddIdentity
-                if att.attnum <= 0 {
-                    return Err(error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "cannot alter system column \"%s\"", &colname
-                    ));
-                }
-                let prereq = |m: &'static str| {
-                    PgError::new(
-                        errors::Severity::Error,
-                        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                        m,
-                        errors::args![colname.clone(), rn.clone()],
-                    )
-                };
-                if !att.attnotnull {
-                    return Err(prereq(
-                        "column \"%s\" of relation \"%s\" must be declared NOT NULL before identity can be added",
-                    ));
-                }
-                // matches commands/tablecmds.c ATExecAddIdentity
-                if let Some(k) = c.not_null_constraint(att.attrelid, att.attnum)
-                    && !k.convalidated
-                {
-                    return Err(crate::tablecmds::incompatible_not_valid(&k.conname, rn));
-                }
-                if att.attidentity != 0 {
-                    return Err(prereq(
-                        "column \"%s\" of relation \"%s\" is already an identity column",
-                    ));
-                }
-                if att.atthasdef {
-                    return Err(prereq(
-                        "column \"%s\" of relation \"%s\" already has a default value",
-                    ));
-                }
+                add_identity_checks(c, &att, rn)?;
                 finish_col_sequences(&cxc, ctx, &mut inner, &items, &t, false)?;
+                if rel.relkind == b'p' {
+                    let c3 = inner.as_ref().unwrap_or(c);
+                    inner = identity_in_partitions(c3, ctx, relid, &colname, |cc, a, rn| {
+                        add_identity_checks(cc, a, rn)?;
+                        Ok(Some(def.generated_when))
+                    })?
+                    .or(inner);
+                }
                 inner
             }
             T::SetIdentity => {
                 let rn = &rel.relname;
+                identity_partition_checks(c, relid, stmt.relation.inh, b's')?;
                 let Some(att) = att else {
                     return Err(column_error(&colname, rn));
                 };
@@ -1655,12 +1766,30 @@ fn alter_table_identity(
                         unreachable!()
                     };
                     let c2 = inner.as_ref().unwrap_or(c);
-                    inner = Some(c2.set_attidentity(ctx.xact, relid, att.attnum, *w as u8)?);
+                    let w = *w as u8;
+                    let mut n = c2.set_attidentity(ctx.xact, relid, att.attnum, w)?;
+                    if rel.relkind == b'p' {
+                        ctx.xact.command_counter_increment()?;
+                        n = identity_in_partitions(&n, ctx, relid, &colname, |_, a, rn| {
+                            if a.attidentity == 0 {
+                                return Err(error!(
+                                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                                    "column \"%s\" of relation \"%s\" is not an identity column",
+                                    &a.attname,
+                                    rn
+                                ));
+                            }
+                            Ok(Some(w))
+                        })?
+                        .unwrap_or(n);
+                    }
+                    inner = Some(n);
                 }
                 inner
             }
             T::DropIdentity => {
                 let rn = &rel.relname;
+                identity_partition_checks(c, relid, stmt.relation.inh, b'd')?;
                 let Some(att) = att else {
                     return Err(column_error(&colname, rn));
                 };
@@ -1696,8 +1825,22 @@ fn alter_table_identity(
                             rn
                         )
                     })?;
-                    let s1 = c.set_attidentity(ctx.xact, relid, att.attnum, 0)?;
+                    let mut s1 = c.set_attidentity(ctx.xact, relid, att.attnum, 0)?;
                     ctx.xact.command_counter_increment()?;
+                    if rel.relkind == b'p' {
+                        s1 = identity_in_partitions(&s1, ctx, relid, &colname, |_, a, rn| {
+                            if a.attidentity == 0 {
+                                return Err(error!(
+                                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                                    "column \"%s\" of relation \"%s\" is not an identity column",
+                                    &a.attname,
+                                    rn
+                                ));
+                            }
+                            Ok(Some(0))
+                        })?
+                        .unwrap_or(s1);
+                    }
                     let s2 = s1.set_sequence_owner(ctx.xact, seq, None, b'i')?;
                     ctx.xact.command_counter_increment()?;
                     let mut notes = Vec::new();

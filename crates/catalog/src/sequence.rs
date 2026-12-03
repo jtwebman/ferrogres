@@ -112,6 +112,15 @@ pub(crate) fn read_identity_seqs(
 impl CatalogSnapshot {
     /// `getIdentitySequence`: the sequence of an identity column.
     pub fn identity_sequence(&self, relid: Oid, attnum: i16) -> Option<Oid> {
+        // a partition's identity is the topmost partitioned table's
+        let (mut relid, mut attnum) = (relid, attnum);
+        if self.rel(relid).is_some_and(|r| r.relispartition) {
+            let name = self.attribute(relid, attnum)?.attname.clone();
+            while let Some(p) = self.partition_parent(relid) {
+                relid = p;
+            }
+            attnum = self.attribute_by_name(relid, &name)?.attnum;
+        }
         (self.rows.identity_seqs.iter())
             .find(|s| s.1 == relid && s.2 == attnum)
             .map(|s| s.0)
