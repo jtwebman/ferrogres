@@ -62,6 +62,19 @@ SELECT v.x, l.* FROM (VALUES (1), (4)) v(x),
   LATERAL (SELECT a, b FROM (SELECT * FROM inc WHERE a >= v.x ORDER BY a) s
            ORDER BY a, b LIMIT 40) l;
 
+SELECT inc_analyze('SELECT v.x, l.* FROM (VALUES (2), (3), (4), (99)) v(x),
+  LATERAL (SELECT a, b FROM (SELECT * FROM inc WHERE a >= v.x ORDER BY a) s
+           ORDER BY a, b LIMIT 40) l');
+-- two presorted keys, NULLs, DESC
+SELECT a, b, c FROM (SELECT * FROM inc ORDER BY a, b) s ORDER BY a, b, c DESC LIMIT 50;
+SELECT a, b, c FROM (SELECT * FROM inc ORDER BY a NULLS FIRST, b DESC) s
+ORDER BY a NULLS FIRST, b DESC, c LIMIT 60;
+-- DISTINCT sorts on the input's order first
+SET enable_hashagg = off;
+EXPLAIN (COSTS OFF) SELECT DISTINCT b, a FROM (SELECT * FROM inc ORDER BY a) s;
+SELECT DISTINCT b, a FROM (SELECT * FROM inc ORDER BY a) s;
+RESET enable_hashagg;
+
 -- an index on the prefix
 CREATE INDEX inc_a ON inc (a);
 SET enable_seqscan = off;
