@@ -294,7 +294,12 @@ impl SetCall {
                 let rettype = io.cat.base_type(self.rettype);
                 let rowtype = rettype == catalog::pseudo::RECORD
                     || io.cat.typ(rettype).is_some_and(|t| t.typrelid != 0);
-                if tuple || !rowtype {
+                if tuple && self.scalar && self.form.is_none() && rowtype {
+                    // a row of unknown columns as one value
+                    return Err(crate::analyze::not_supported(
+                        "SQL functions returning rows outside FROM",
+                    ));
+                } else if tuple || !rowtype {
                     Box::new(rows.into_iter().map(Ok))
                 } else if self.scalar {
                     // already one composite value per row

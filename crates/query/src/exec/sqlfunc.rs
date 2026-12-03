@@ -236,6 +236,7 @@ struct Body {
     proc: PgProc,
     params: FnParams,
     rettype: Oid,
+    coldefs: Vec<(Oid, i32)>,
     src: Source,
     stmts: RefCell<Vec<Rc<Prepared>>>,
     readonly: bool,
@@ -311,7 +312,7 @@ impl Body {
         }
         let mut result = None;
         if i + 1 == self.len() && !self.proc_is_void() {
-            let cols = result_columns(cat, &self.proc, self.rettype);
+            let cols = self.result_columns(cat);
             let pr = check_retval(
                 &cx,
                 Some(&query),
@@ -358,6 +359,13 @@ impl Body {
         });
         self.stmts.borrow_mut().push(p.clone());
         Ok(p)
+    }
+
+    /// [`result_columns`], else the call's column definition list.
+    fn result_columns(&self, cat: &CatalogSnapshot) -> Option<Vec<Option<(Oid, i32)>>> {
+        result_columns(cat, &self.proc, self.rettype).or_else(|| {
+            (!self.coldefs.is_empty()).then(|| self.coldefs.iter().map(|&c| Some(c)).collect())
+        })
     }
 
     fn proc_is_void(&self) -> bool {
@@ -409,6 +417,9 @@ pub struct SqlFnCall {
     /// A procedure called by a top-level CALL (or one non-atomic code
     /// CALLs): it may end transactions.
     pub nonatomic: bool,
+    /// A `record` function's column definition list in FROM: the result
+    /// columns the final statement is coerced to (`get_call_result_type`).
+    pub coldefs: Vec<(Oid, i32)>,
     body: OnceCell<Rc<Body>>,
 }
 
@@ -429,6 +440,7 @@ impl SqlFnCall {
             args,
             argtypes,
             nonatomic: false,
+            coldefs: Vec::new(),
             body: OnceCell::new(),
         }
     }
@@ -499,6 +511,7 @@ impl SqlFnCall {
             proc: p.clone(),
             params,
             rettype: self.rettype,
+            coldefs: self.coldefs.clone(),
             src,
             stmts: RefCell::new(Vec::new()),
             readonly: p.provolatile != b'v',
@@ -513,7 +526,7 @@ impl SqlFnCall {
                 warnings: Default::default(),
                 opened: Default::default(),
             };
-            let cols = result_columns(cat, p, self.rettype);
+            let cols = b.result_columns(cat);
             check_retval(&cx, None, self.rettype, cols.as_deref(), p.prokind).map_err(startup)?;
         }
         Ok(self.body.get_or_init(|| b).clone())
@@ -578,9 +591,34 @@ impl SqlFnCall {
                     "SQL functions returning rows outside FROM",
                 ));
             };
-            let desc: Vec<storage::Attr> = cols
+            let mut types: Vec<Oid> = cols.iter().map(|c| c.map_or(0, |c| c.0)).collect();
+            if let Some(p) = p
+                && types.iter().any(|&t| crate::analyze::is_polymorphic(t))
+            {
+                // resolve_polymorphic_tupdesc: from the actual arguments
+                let acx = Cx {
+                    cat,
+                    sp: cx.io.sp,
+                    dt: cx.io.dt,
+                    sql: "",
+                    params: None,
+                    warnings: Default::default(),
+                    opened: Default::default(),
+                };
+                for t in types
+                    .iter_mut()
+                    .filter(|t| crate::analyze::is_polymorphic(**t))
+                {
+                    *t = acx.enforce_generic_type_consistency(
+                        &self.argtypes,
+                        &mut p.proargtypes.clone(),
+                        *t,
+                    )?;
+                }
+            }
+            let desc: Vec<storage::Attr> = types
                 .iter()
-                .map(|c| super::record::attr_of_type(cat, c.map_or(0, |c| c.0)))
+                .map(|&t| super::record::attr_of_type(cat, t))
                 .collect();
             let vals: Row = it.collect();
             let tr = super::record::trailer(cat, &desc);
