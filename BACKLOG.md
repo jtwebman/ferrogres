@@ -7,7 +7,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 ## Resume here (paused 2026-12-03)
 
 - main = regress **134/243** (tests/passcount.txt; was 126: +compression_pglz, create_aggregate, functional_deps, indirect_toast, lock, nls, object_address, without_overlaps, nothing lost). Last regress diffs: `build/scratch/diffs134.txt` (main checkout).
-- Next candidates by regress impact (from diffs134): misc functional notation (`p.hobbies`, `name(equipment_r)`, 18 errors), indexing/identity ALTER TABLE on partitioned tables ("ALTER action … cannot be performed", 15), toast. reloptions (reloptions, vacuum, alter_table), create_am SET ACCESS METHOD (7), P1-158/P1-159 planner, P1-123 PHV leftovers (join, subselect).
+- Next candidates by regress impact (from diffs134): P1-167 identity on partitioned tables, toast. reloptions (reloptions, vacuum, alter_table), create_am SET ACCESS METHOD (7), P1-158/P1-159 planner, P1-123 PHV leftovers (join, subselect).
 - 134 run had 5 new 5 s statement timeouts (tsearch websearch_to_tsquery, btree_index DO loop, foreign_key, join, aggregates) while an agent was also building; websearch_to_tsquery is instant alone, so likely load or a lock wait. Recheck on the next run with no agents busy.
 - Stale stock `postgres` servers from old test runs are still up (PIDs 2967, 14862, 14877, 14907, 46319, 73705, 83440, 89701, 89854, 99590); the human hasn't OK'd killing them. All ferrogres servers were stopped at pause.
 
@@ -924,8 +924,15 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-167 identity columns on partitioned tables
+- status: todo
+- deps: —
+- owns: crates/query (seqcmds identity, tablecmds partition create/attach)
+- do: identity ALTERs (ADD/SET/DROP IDENTITY) recurse to partitions; new/attached partitions inherit the parent's identity (shared sequence); "cannot add identity to a column of only the partitioned table", "cannot add identity to a column of a partition" and related tablecmds.c msgids; seqcmds.rs handles identity only for relkinds r/f today.
+- done when: identity pitest hunks gone run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-166 %TYPE in CREATE FUNCTION; ALTER TABLE actions on partitioned tables
-- status: doing (agent, branch p1-166)
+- status: done (left: identity on partitioned tables → P1-167; indexing: CREATE/DROP INDEX CONCURRENTLY on partitioned tables, "multiple primary keys" for PARTITION OF (b primary key), PK relispartition; create_index CONCURRENTLY/REINDEX transaction-block errors)
 - deps: —
 - owns: crates/query (funccmds type resolution, tablecmds ALTER TABLE dispatch for partitioned tables), crates/parser if needed
 - do: (1) `tab.col%TYPE` (and `%ROWTYPE` where upstream allows) in CREATE FUNCTION argument/return types (functioncmds.c / parse_type.c LookupTypeName with pct_type, NOTICE "type reference %s converted to %s") — misc (cascades into p.hobbies / name(equipment_r) functional-notation errors), plpgsql; (2) "ALTER action %s cannot be performed on relation \"%s\"" raised wrongly for partitioned tables: ADD CONSTRAINT (indexing idxpart, idx_excl_part; create_index cwi_test), ATTACH PARTITION (indexing), identity column ALTERs (identity pitest1-3) — match tablecmds.c ATSimplePermissions/ATPrepCmd recursion rules.
@@ -1461,6 +1468,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-166: %TYPE in CREATE FUNCTION arg/return types (NOTICE "type reference %s converted to %s"), functional notation (rel.col → col(rel), name(composite) → column, (x).name → function), ALTER TABLE ADD CONSTRAINT/identity/ATTACH on partitioned relations pass ATSimplePermissions, EXCLUDE partition-key check, index partitions have no partition qual. misc 0 diffs, indexing 223→165, plpgsql 254→229 (individual runs). Stock test pcttype_partalter.
 - P1-165: Datum panics — Vars over composite-returning FROM functions checked against the current row type at executor start ("attribute %d of type record has wrong type"/"has been dropped"; exec/record.rs check_function_vars); ALTER COLUMN TYPE drops the column's pg_statistic from the snapshot and dependent pg_statistic_ext_data. Stock test datum_panics. Full server tests: run with `--test-threads=4` or so (shared memory runs out otherwise).
 - P1-164: near-pass sweep — DROP … CASCADE drops dependent indexes (oidjoins dangling pg_class/pg_attribute/pg_index rows after DROP COLLATION CASCADE), copy (matview msgids, COPY TO populated matview, FREEZE on foreign table, overlong constant default), CLUSTER on expression index sorts a heap scan (namespace), Parse rejects undetermined parameter types, REINDEX CONCURRENTLY top-level only (psql_pipeline), alter type index/partition-key deps. oidjoins, copy, namespace, psql_pipeline pass individually. Stock test near_pass_126.
 - P1-161: dummy relations — empty inner/semi/left/full/anti joins (populate_joinrel_with_paths), constant-false ON empties the nullable side, dummy subqueries and set-op children (Replaces: Aggregate), NOT NULL columns fold NullTests/BooleanTests/IS DISTINCT FROM/COALESCE, inheritance members exclude themselves, constraint_exclusion=on via CHECK/NOT NULL/partition constraint. Wrong-result fix: FULL/RIGHT merge join ON false returned the cross product (mergejoin.rs). predicate 737→166, union 1025→622, generated_virtual 92→44, join 8804→8612 (individual runs). Stock test dummy_rels.
