@@ -90,8 +90,69 @@ pub(crate) fn pg_get_object_address(
     let ty = String::from_utf8_lossy(t.as_bytes())
         .trim_end_matches('\0')
         .to_string();
+    // read_objtype_from_string: ObjectTypeMap; the ones with no ObjectType
+    // are "unsupported".
+    const UNMAPPED: [&str; 10] = [
+        "toast table",
+        "composite type",
+        "index column",
+        "sequence column",
+        "toast table column",
+        "view column",
+        "materialized view column",
+        "composite type column",
+        "role membership",
+        "statistics object",
+    ];
+    if UNMAPPED.contains(&ty.as_str()) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "unsupported object type \"%s\"",
+            ty.as_str()
+        ));
+    }
+    let known = [
+        "table", "index", "sequence", "view", "materialized view", "foreign table",
+        "table column", "foreign table column", "aggregate", "function", "procedure",
+        "routine", "type", "cast", "collation", "table constraint", "domain constraint",
+        "conversion", "default value", "language", "large object", "operator",
+        "operator class", "operator family", "access method", "operator of access method",
+        "function of access method", "rule", "trigger", "schema", "text search parser",
+        "text search dictionary", "text search template", "text search configuration",
+        "role", "database", "tablespace", "foreign-data wrapper", "server", "user mapping",
+        "default acl", "extension", "event trigger", "policy", "publication",
+        "publication namespace", "publication relation", "publication excluded relation",
+        "subscription", "transform", "extended statistics",
+    ];
+    if !known.contains(&ty.as_str()) && !UNMAPPED.contains(&ty.as_str()) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "unrecognized object type \"%s\"",
+            ty.as_str()
+        ));
+    }
+    let has_null = |d: &Option<Datum>| {
+        d.as_ref().is_some_and(|d| {
+            catalog::array_elems(d.as_bytes(), -1, b'i')
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.is_none())
+        })
+    };
     let names = items(&a[1]);
     let args = items(&a[2]);
+    if names.is_empty() && !matches!(ty.as_str(), "type" | "domain" | "cast" | "transform" | "domain constraint" | "large object") {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "name list length must be at least %d", 1
+        ));
+    }
+    if has_null(&a[1]) || has_null(&a[2]) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "name or argument lists may not contain nulls"
+        ));
+    }
     let missing = |what: &str, n: &[String]| {
         error!(
             sqlstate::UNDEFINED_OBJECT,
@@ -102,6 +163,29 @@ pub(crate) fn pg_get_object_address(
     };
     let nr: Vec<&str> = names.iter().map(String::as_str).collect();
     let relation = |nr: &[&str]| -> Result<Oid> {
+        // makeRangeVarFromNameList, then RangeVarGetRelid's database check
+        let nr = match nr {
+            [db, rest @ ..] if nr.len() == 3 => {
+                if cat.database(cat.db.oid).is_none_or(|d| d.datname != *db) {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cross-database references are not implemented: \"%s.%s.%s\"",
+                        nr[0],
+                        nr[1],
+                        nr[2]
+                    ));
+                }
+                rest
+            }
+            _ if nr.len() > 3 => {
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "improper relation name (too many dotted names): %s",
+                    nr.join(".")
+                ));
+            }
+            _ => nr,
+        };
         let (schema, name) = cat.deconstruct_qualified_name(nr)?;
         cat.range_var_get_relid(sp, None, schema, name, false)
             .map(|r| r.unwrap())
@@ -116,17 +200,11 @@ pub(crate) fn pg_get_object_address(
     };
     let n0 = names.first().map(String::as_str).unwrap_or("");
     match ty.as_str() {
-        "table" | "index" | "sequence" | "view" | "materialized view" | "foreign table"
-        | "composite type" => addr(PG_CLASS_RELID, relation(&nr)?, 0),
+        "table" | "index" | "sequence" | "view" | "materialized view" | "foreign table" => addr(PG_CLASS_RELID, relation(&nr)?, 0),
         "table column"
-        | "index column"
-        | "sequence column"
-        | "view column"
-        | "materialized view column"
-        | "foreign table column"
-        | "composite type column" => {
-            let Some((col, rel)) = nr.split_last() else {
-                return Err(missing("column", &names));
+        | "foreign table column" => {
+            let Some((col, rel)) = nr.split_last().filter(|(_, r)| !r.is_empty()) else {
+                return Err(error!(sqlstate::SYNTAX_ERROR, "column name must be qualified"));
             };
             let r = relation(rel)?;
             let att = cat

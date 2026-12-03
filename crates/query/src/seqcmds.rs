@@ -1194,6 +1194,21 @@ pub(crate) fn create_serial_table(
                     .constraints
                     .iter()
                     .any(|k| k.contype == ast::ConstrType::Identity);
+                if has_identity {
+                    let what = if stmt.of_typename.is_some() {
+                        Some("typed tables")
+                    } else if stmt.partbound.is_some() {
+                        Some("partitions")
+                    } else {
+                        None
+                    };
+                    if let Some(what) = what {
+                        return Err(error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "identity columns are not supported on %s", what
+                        ));
+                    }
+                }
                 items.extend(transform_column(&cx0, cat0, &t, col, false)?);
                 // MergeAttributes: an identity column can't override a
                 // parent's generated one.
