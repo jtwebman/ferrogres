@@ -395,6 +395,9 @@ enum Work<'a> {
         /// SET NOT NULL: ONLY on a table with children makes it NO
         /// INHERIT (ADD CONSTRAINT refuses).
         set: bool,
+        /// For a PRIMARY KEY (`ATPrepAddPrimaryKey`): the children get it
+        /// even with ONLY.
+        pk: bool,
     },
     /// ALTER TYPE creates a statistics object again.
     ReAddStatistics(crate::statscmds::Rebuild),
@@ -932,6 +935,7 @@ fn alter_table_rec(
                     },
                     propagate: true,
                     set: true,
+                    pk: false,
                 },
             ),
             T::AddConstraint => match &cmd.def {
@@ -966,6 +970,7 @@ fn alter_table_rec(
                         name: c.conname.clone(),
                         propagate: !c.is_no_inherit,
                         set: false,
+                        pk: false,
                     },
                 ),
                 Some(Node::Constraint(c)) => match c.contype {
@@ -990,6 +995,7 @@ fn alter_table_rec(
                                         name: None,
                                         propagate: true,
                                         set: false,
+                                        pk: false,
                                     });
                                 }
                             }
@@ -1005,6 +1011,7 @@ fn alter_table_rec(
                                             name: None,
                                             propagate: true,
                                             set: false,
+                                            pk: true,
                                         });
                                     }
                                 }
@@ -1777,6 +1784,7 @@ fn exec_cmd<'a>(
                     name,
                     propagate: true,
                     set: false,
+                    pk: false,
                 });
             }
             // CHECK, PRIMARY KEY and UNIQUE of the column definition (the
@@ -1796,6 +1804,7 @@ fn exec_cmd<'a>(
                             name: None,
                             propagate: true,
                             set: false,
+                            pk: true,
                         });
                     }
                     let stmt = crate::constraints::index_stmt(cx, c, &rv, None)?;
@@ -1820,8 +1829,10 @@ fn exec_cmd<'a>(
             name,
             propagate,
             set,
+            pk,
         } => {
             let attnum = find(&tab.cur, &col)?;
+            let recurse = tab.recurse || pk;
             // ATExecSetNotNull: an existing constraint is only adjusted.
             if let Some(con) = tab.cur.not_null_constraint(relid, attnum).cloned() {
                 // SET NOT NULL: ATExecSetNotNull; ADD CONSTRAINT:
@@ -1869,7 +1880,7 @@ fn exec_cmd<'a>(
             };
             // ONLY: SET NOT NULL makes it NO INHERIT, except on a
             // partitioned table.
-            let no_inherit = !tab.recurse && !children.is_empty();
+            let no_inherit = !recurse && !children.is_empty();
             if no_inherit {
                 let e = error!(
                     sqlstate::INVALID_TABLE_DEFINITION,
@@ -1912,7 +1923,7 @@ fn exec_cmd<'a>(
                 x.command_counter_increment()?;
                 tab.cur = tab.cur.set_constraint_state(x, con, state, None)?;
             }
-            if propagate && tab.recurse {
+            if propagate && recurse {
                 for child in children {
                     x.command_counter_increment()?;
                     let cmd = not_null_cmd(&name, &col, set);
