@@ -940,7 +940,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those union and subselect hunks gone run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-175 near-pass sweep from the 138/243 run (non-planner)
-- status: doing (agent, branch p1-175)
+- status: done (left: copydml rules with utility actions (DO INSTEAD NOTIFY: store/execute/deparse); create_table whole-row partition key needs ConvertRowtypeExpr (also appendrel translation); rangetypes spgist range_ops (P4-4b); strings/compression pg_column_compression needs the stored form carried from deform)
 - deps: —
 - owns: whatever each hunk needs, except crates/query/src/plan and EXPLAIN costing (P1-169); keep each fix small
 - do: re-run each on current main first (some may pass already): enum (unsafe enum value error lacks LINE/caret position), strings + compression (pg_column_compression reports lz4/pglz for values stock stores uncompressed/inline: read the stored form), copydml (CREATE RULE ... DO INSTEAD NOTIFY "this statement is not supported yet", then "COPY query must not be a utility command"; COPY (DML RETURNING) emits rows after AFTER-trigger NOTICEs, stock emits each row before), create_table (whole-row partition key: deparse `(partitioned.*)::partitioned` and partition constraint `IS DISTINCT FROM NULL` like ruleutils/partbounds), multirangetypes + rangetypes (range_agg over user-defined range types "this operation on user-defined range types is not supported yet"; "could not identify a comparison function for type two_ints": btree record comparison for named composite types), alter_column_type (should pass after P1-172).
@@ -1539,6 +1539,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-175: enum unsafe-value error at analysis with position; range_agg/multirange_agg over user-defined ranges, composite range subtypes compare via record/array cmp; COPY (DML RETURNING) emits each row before AFTER triggers (execute_copy); composite NullTest deparses IS [NOT] DISTINCT FROM NULL. enum, multirangetypes pass individually; copydml 33→13. Stock test near_pass_138.
 - P1-169: plan/analyzejoins.rs innerrel_is_unique (unique indexes, DISTINCT/GROUP BY/agg/set-op subqueries), Inner Unique in EXPLAIN, first-match join costs, memoize rules; mergejoinscansel + initial_cost_mergejoin scaling. join individual 7885→7720; subselect/union/with unchanged (their gaps are join removal, set-op qual pushdown, Merge Append). Stock test planner_costs.
 - P1-174: CatalogSnapshot::am_kind/rel_am map user AMs to the built-in AM by amhandler (index build, opclass DDL, scans, vacuum, cluster, planner relation_info); table AMs: CREATE ... USING / parent relam / default_table_access_method (check msgids), relam pg_depend, toast takes parent's relam, SET ACCESS METHOD rewrite (reason 8). create_am 348→0, event_trigger 12→0 individually. Stock test access_methods.
 - P1-173: toast. reloptions on the toast rel's pg_class (CREATE/CTAS/matview/ALTER SET/RESET, kept across rewrites), namespace/duplicate errors, toast-only option set, vacuum_index_cleanup boolean spellings, in_vacuum recursion error, parallel temp-table WARNING, VACUUM/ANALYZE expand partitions/children unless ONLY. reloptions individual 133→0. Stock test reloptions_toast.
