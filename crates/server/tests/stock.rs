@@ -6774,3 +6774,56 @@ fn param_index_scans() {
 fn record_gaps() {
     difftest_file("record_gaps.sql", include_str!("sql/record_gaps.sql"), 70);
 }
+
+/// P1-143: table-level NOT NULL constraints and NO INHERIT, btree
+/// exclusion constraints, PRIMARY KEY on inheritance parents, ALTER
+/// CONSTRAINT [NO] INHERIT with children, through `difftest` on both
+/// protocols: zero differences; then stock reads the rows we wrote.
+#[test]
+fn constraint_gaps() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/constraint_gaps.sql"));
+    for extended in [false, true] {
+        let (stock, mut ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "constraint_gaps.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 80, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        if extended {
+            continue;
+        }
+        drop((a, b));
+        let check = ["-q", "-f", "constraint_gaps_check.sql"];
+        let want = stock.psql(&check);
+        assert!(want.contains(" checked \n---------\n       7\n"), "{want}");
+        stock_on_our_folder(&bin, &mut ours);
+        let got = ours.psql(&check);
+        assert!(
+            want == got,
+            "constraint_gaps_check.sql: {}",
+            first_diff(&want, &got)
+        );
+    }
+}

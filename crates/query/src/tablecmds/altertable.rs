@@ -391,9 +391,11 @@ const DEFERRABLE_TRIGGERS: [&str; 4] = [
 
 /// `ATExecAlterConstraint`.
 pub(super) fn alter_constraint(
+    cx: &Cx,
     ctx: &QueryCtx,
     tab: &mut Altered,
     c: &ast::ATAlterConstraint,
+    notices: &mut Vec<PgError>,
 ) -> Result<()> {
     let relid = tab.relid;
     let rel = tab.cur.rel(relid).unwrap().clone();
@@ -515,7 +517,7 @@ pub(super) fn alter_constraint(
         x.command_counter_increment()?;
     }
     if c.alter_inheritability {
-        constraint_inheritability(ctx, tab, &con, c.noinherit)?;
+        constraint_inheritability(cx, ctx, tab, &con, c.noinherit, notices)?;
     }
     Ok(())
 }
@@ -683,13 +685,16 @@ fn check_enforceability(
     Ok(())
 }
 
-/// `ATExecAlterConstrInheritability` (children without NOT NULL
-/// propagation are not supported).
+/// `ATExecAlterConstrInheritability` (a NOT NULL constraint): the
+/// children's copies become local (NO INHERIT) or get the constraint
+/// (INHERIT, `ATExecSetNotNull` recursing).
 fn constraint_inheritability(
+    cx: &Cx,
     ctx: &QueryCtx,
     tab: &mut Altered,
     con: &catalog::PgConstraint,
     noinherit: bool,
+    notices: &mut Vec<PgError>,
 ) -> Result<()> {
     if noinherit == con.connoinherit {
         return Ok(());
@@ -704,10 +709,40 @@ fn constraint_inheritability(
         },
     )?;
     x.command_counter_increment()?;
-    if !tab.cur.inheritance_children(con.conrelid).is_empty() {
-        return Err(not_supported(
-            "ALTER CONSTRAINT ... [NO] INHERIT on a table with inheritance children",
-        ));
+    let attnum = con
+        .conkey
+        .as_ref()
+        .and_then(|k| k.first())
+        .copied()
+        .unwrap_or(0);
+    let col = tab
+        .cur
+        .attribute(con.conrelid, attnum)
+        .map_or(String::new(), |a| a.attname.clone());
+    for child in tab.cur.inheritance_children(con.conrelid) {
+        if noinherit {
+            let Some(cc) = (tab.cur.attribute_by_name(child, &col))
+                .and_then(|a| tab.cur.not_null_constraint(child, a.attnum))
+                .cloned()
+            else {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for not-null constraint on column \"%s\" of relation %u",
+                    &col,
+                    child
+                ));
+            };
+            tab.cur = tab.cur.set_constraint_state(
+                x,
+                cc.oid,
+                (true, cc.coninhcount - 1, cc.connoinherit),
+                None,
+            )?;
+        } else {
+            let cmd = super::not_null_cmd(&con.conname, &col, true);
+            tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
+        }
+        x.command_counter_increment()?;
     }
     Ok(())
 }

@@ -669,6 +669,7 @@ pub(crate) fn collect_table(
             out.index_cons.push(c.clone())
         }
         ConstrType::Foreign => out.fkeys.push(c.clone()),
+        ConstrType::NotNull => out.not_nulls.push(c.clone()),
         _ => return Err(cx.pos(not_supported("table constraints"), c.location)),
     }
     Ok(())
@@ -680,6 +681,8 @@ pub(crate) struct TableConstraints {
     pub checks: Vec<ast::Constraint>,
     pub index_cons: Vec<ast::Constraint>,
     pub fkeys: Vec<ast::Constraint>,
+    /// Table-level `NOT NULL col`.
+    pub not_nulls: Vec<ast::Constraint>,
 }
 
 /// Sort a column's (attribute-folded) constraints into `out`.

@@ -512,9 +512,6 @@ pub(crate) fn define_index_with(
             "access method \"%s\" does not support WITHOUT OVERLAPS constraints",
         ));
     }
-    if exclusion && !gist {
-        return Err(not_supported("exclusion constraints on btree indexes"));
-    }
     if gist && stmt.unique && !stmt.iswithoutoverlaps {
         return Err(PgError::new(
             errors::Severity::Error,
@@ -1872,6 +1869,9 @@ pub(crate) fn insert_entries(
             ix.bt.unique,
             &dup,
         )?;
+        if ix.excl.is_some() {
+            exclusion_conflict(cx, heap, ix, &values, Some(tid), Conflict::Error)?;
+        }
     }
     Ok(())
 }
@@ -1889,7 +1889,7 @@ fn exclusion_conflict(
     mode: Conflict,
 ) -> Result<Option<Tid>> {
     use storage::gist::scan::{KeyTest, Mode, ScanKey, search};
-    let (Some(ex), Some(g)) = (&ix.excl, &ix.gist) else {
+    let Some(ex) = &ix.excl else {
         return Ok(None);
     };
     let new_index = mode == Conflict::NewIndex;
@@ -1914,23 +1914,42 @@ fn exclusion_conflict(
     if values[..nkey].iter().any(Option::is_none) {
         return Ok(None);
     }
-    let keys: Vec<ScanKey> = (0..nkey)
-        .map(|i| ScanKey {
-            attno: i + 1,
-            test: KeyTest::Op {
-                strategy: ex.strats[i],
-                subtype: 0,
-                arg: values[i].clone().unwrap(),
-            },
-        })
-        .collect();
+    // (index entry, heap tuple, recheck)
+    let hits: Vec<(Tid, Tid, bool)> = match &ix.gist {
+        Some(g) => {
+            let keys: Vec<ScanKey> = (0..nkey)
+                .map(|i| ScanKey {
+                    attno: i + 1,
+                    test: KeyTest::Op {
+                        strategy: ex.strats[i],
+                        subtype: 0,
+                        arg: values[i].clone().unwrap(),
+                    },
+                })
+                .collect();
+            search(cx.cluster, g, &keys, &[], Mode::Tuples { want_itup: false })?
+                .into_iter()
+                .map(|h| (h.tid, h.tid, h.recheck))
+                .collect()
+        }
+        // ponytail: a btree exclusion constraint checks every heap tuple
+        // per row (O(n) each); scan the btree with the = keys if it matters.
+        None => {
+            let mut v = Vec::new();
+            nbtree::build::heap_scan(cx.xact, heap, &ix.bt.heap_name, |root, t, _| {
+                v.push((root, t.tid, true));
+                Ok(())
+            })?;
+            v
+        }
+    };
     let desc = cat.tuple_desc(ex.heap);
     let cols = cat.columns(ex.heap);
-    for h in search(cx.cluster, g, &keys, &[], Mode::Tuples { want_itup: false })? {
-        if Some(h.tid) == tid {
+    for (root, at, recheck) in hits {
+        if Some(root) == tid || Some(at) == tid {
             continue;
         }
-        let Some(t) = storage::heapam::read_tuple(cx.cluster, heap, h.tid)? else {
+        let Some(t) = storage::heapam::read_tuple(cx.cluster, heap, at)? else {
             continue;
         };
         if storage::heap::satisfies_dirty(&t, cx.xact)?.is_none() {
@@ -1945,7 +1964,7 @@ fn exclusion_conflict(
         let Some(existing) = ix.values(cx, &row)? else {
             continue;
         };
-        if h.recheck {
+        if recheck {
             // index_recheck_constraint
             let mut conflict = true;
             for i in 0..nkey {
@@ -1963,7 +1982,7 @@ fn exclusion_conflict(
             }
         }
         if mode == Conflict::Report {
-            return Ok(Some(h.tid));
+            return Ok(Some(at));
         }
         let new = ix.describe(cx, &values[..ix.key_types.len()]);
         let old = ix.describe(cx, &existing[..ix.key_types.len()]);
@@ -2126,7 +2145,12 @@ pub(crate) fn build_index(
                     }
                     gist_rows.push(storage::gist::build::BuildRow { tid, values })
                 }
-                None => tuples.push(nbtree::build::BuildTuple { tid, values, alive }),
+                None => {
+                    if alive && info.excl.is_some() {
+                        live.push((tid, values.clone()));
+                    }
+                    tuples.push(nbtree::build::BuildTuple { tid, values, alive })
+                }
             }
         }
         Ok(())
