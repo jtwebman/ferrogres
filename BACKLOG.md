@@ -926,7 +926,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
 ### P1-173 reloptions: toast.* namespace, validation; VACUUM option leftovers
-- status: doing (agent, branch p1-173)
+- status: done (left: ALTER TABLE SET (toast.x) on a table without a toast table drops the option (stock creates the toast table); vacuum: pg_relation_size after VACUUM (TRUNCATE FALSE) on temp table, VACUUM (PROCESS_MAIN FALSE, FULL) rewrites main (exec_vacuum_inner ignores process_main/process_toast for FULL), pg_column_toast_chunk_id; partitioned ANALYZE reltuples is a stand-in for inherited stats)
 - deps: —
 - owns: crates/query (reloptions parsing/validation, tablecmds SET/RESET, vacuum option handling), crates/catalog if toast pg_class rows need it
 - do: reloptions.c: `toast.` namespace (stored on the toast relation's pg_class.reloptions, created with it in NewRelationCreateToastTable/create_toast; ALTER TABLE SET/RESET (toast.x)), "unrecognized parameter namespace \"%s\"", "parameter \"%s\" specified more than once", vacuum_truncate / autovacuum_enabled etc.; vacuum_index_cleanup enum option accepting boolean spellings (reloptions.c enum with bool values: on/off/auto/true/false); vacuum.c "ANALYZE cannot be executed from VACUUM or ANALYZE" (nested from SQL function), parallel-vacuum temp-table WARNING, VACUUM (ONLY ...)/inheritance and partition stats rows (vacuum only_parted1/only_inh_child hunks). btree oversized internal tuple hunk is P2-4e, not here.
@@ -1511,6 +1511,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-173: toast. reloptions on the toast rel's pg_class (CREATE/CTAS/matview/ALTER SET/RESET, kept across rewrites), namespace/duplicate errors, toast-only option set, vacuum_index_cleanup boolean spellings, in_vacuum recursion error, parallel temp-table WARNING, VACUUM/ANALYZE expand partitions/children unless ONLY. reloptions individual 133→0. Stock test reloptions_toast.
 - P1-171: (1) not a concurrency bug: select_into's `INSERT INTO int4_tbl SELECT 1 INTO f` really inserted (misplaced INTO ignored); now "SELECT ... INTO is not allowed here" / "INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT" (analyze.c). (2) tablesample: pullup guard limited to inheritance parents, SampleScanGetSampleSize/cost_samplescan estimates, fillfactor in unanalyzed density, COALESCE of a leading constant folds. Cases in stock tests ddl, from_items.
 - P1-167: identity on partitioned tables — catalog identity_sequence resolves via topmost ancestor, PARTITION OF/ATTACH copy attidentity, DETACH clears it, ADD/SET/DROP IDENTITY + ADD COLUMN identity recurse with tablecmds msgids; owned sequences follow SET LOGGED/UNLOGGED. identity individual 141→0. Stock test identity_partitioned.
 - P1-172: extstats_build returns early on zero-column tables (was cat.columns()[0] panic); CREATE STATISTICS records a dependency on each expression's result type, so ALTER TYPE refuses (statscmds.rs expr_refs). Cases added to stock test ext_stats_build.
