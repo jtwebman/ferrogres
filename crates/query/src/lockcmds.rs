@@ -56,7 +56,8 @@ fn lock_rel_inh(ctx: &QueryCtx, relid: Oid, inh: bool, mode: i32) -> Result<()> 
 /// query uses (parse_relation.c `parserOpenTable`, `addRangeTableEntry`,
 /// rewriteHandler.c `AcquireRewriteLocks`): RowExclusiveLock on the
 /// target, RowShareLock on FOR UPDATE/SHARE tables, else AccessShareLock.
-pub(crate) fn lock_query(ctx: &QueryCtx, q: &Query) -> Result<()> {
+/// A failed wait points at where `cx`'s analysis found the relation.
+pub(crate) fn lock_query(ctx: &QueryCtx, q: &Query, cx: Option<&Cx>) -> Result<()> {
     for (i, rte) in q.rtable.iter().enumerate() {
         let rti = i + 1;
         match &rte.kind {
@@ -68,33 +69,41 @@ pub(crate) fn lock_query(ctx: &QueryCtx, q: &Query) -> Result<()> {
                 } else {
                     lmgr::ACCESS_SHARE
                 };
-                lock_rel_inh(ctx, relid, inh, mode)?;
+                // parse_node.c pcb_error_callback (not for a cancel)
+                lock_rel_inh(ctx, relid, inh, mode).map_err(|e| match cx {
+                    Some(cx) if e.code != sqlstate::QUERY_CANCELED => {
+                        let opened = cx.opened.borrow();
+                        let at = opened.iter().find(|o| o.0 == relid).map_or(-1, |o| o.1);
+                        cx.pos(e, at)
+                    }
+                    _ => e,
+                })?;
             }
-            RteKind::Subquery(sq) => lock_query(ctx, sq)?,
+            RteKind::Subquery(sq) => lock_query(ctx, sq, cx)?,
             _ => {}
         }
     }
     for c in &q.cte_list {
-        lock_query(ctx, &c.query)?;
+        lock_query(ctx, &c.query, cx)?;
     }
     let mut err = None;
     for e in q.exprs() {
-        lock_sublinks(ctx, e, &mut err);
+        lock_sublinks(ctx, e, cx, &mut err);
     }
     err.map_or(Ok(()), Err)
 }
 
-fn lock_sublinks(ctx: &QueryCtx, e: &Expr, err: &mut Option<errors::PgError>) {
+fn lock_sublinks(ctx: &QueryCtx, e: &Expr, cx: Option<&Cx>, err: &mut Option<errors::PgError>) {
     walk_expr(e, 0, &mut |e, _| {
         if err.is_some() {
             return false;
         }
         let Expr::SubLink(s) = e else { return true };
-        if let Err(x) = lock_query(ctx, &s.subselect) {
+        if let Err(x) = lock_query(ctx, &s.subselect, cx) {
             *err = Some(x);
         }
         if let Some(t) = &s.testexpr {
-            lock_sublinks(ctx, t, err);
+            lock_sublinks(ctx, t, cx, err);
         }
         false
     });
@@ -251,6 +260,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let lk = Lock {
         ctx,

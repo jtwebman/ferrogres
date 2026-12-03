@@ -427,6 +427,7 @@ impl CatalogSnapshot {
         rows.proc.retain(|p| p.oid != proc);
         rows.aggregate.retain(|a| a.aggfnoid != proc);
         rows.sqlbody.remove(&proc);
+        rows.acls.remove(&(PG_PROC, proc, 0));
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }

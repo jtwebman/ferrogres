@@ -322,6 +322,7 @@ fn analyze(cx: &ExecCx, text: &str, types: &[Oid]) -> Result<(crate::nodes::Quer
         sql: text,
         params: Some(&hooks),
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let mut q = crate::analyze::analyze(&acx, &raw.stmt)?;
     crate::analyze::collate::assign_query_collations(cat, &mut q);

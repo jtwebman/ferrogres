@@ -1427,6 +1427,7 @@ pub fn type_name_type_id_and_mod(
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     ParseState::new(&cx).typename_type_id_and_mod(tn)
 }
@@ -1503,6 +1504,7 @@ pub(crate) fn parse_type_string(
         sql: s,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let ps = ParseState::new(&cx);
     // (stock has no pstate here, so no positions)

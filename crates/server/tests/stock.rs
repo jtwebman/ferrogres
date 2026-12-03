@@ -4887,6 +4887,156 @@ fn row_lock_waits() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P1-122: relation locks. LOCK TABLE waits for conflicting holders and
+/// NOWAIT fails; DROP TABLE waits for a reader's transaction; SELECT
+/// waits behind ALTER TABLE / TRUNCATE and then sees what committed;
+/// CREATE INDEX waits for a writer; lock_timeout and statement_timeout end
+/// a wait; ROLLBACK TO releases the savepoint's locks; CREATE TABLE
+/// waits for a pg_class lock. Same replies as stock.
+#[test]
+fn table_locks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table tl (a int, b text)")),
+        (0, Run("insert into tl values (1, 'a'), (2, 'b')")),
+        (0, Run("create schema tls")),
+        (0, Run("create table tls.tl2 (a int)")),
+        // LOCK TABLE
+        (0, Run("begin")),
+        (0, Run("lock table tl in share mode")),
+        (1, Run("select * from tl order by a")),
+        (1, Run("begin")),
+        (1, Run("lock table tl in row exclusive mode nowait")),
+        (1, Run("rollback")),
+        (1, Blocks("insert into tl values (3, 'c')")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("lock table tls.tl2")),
+        (1, Run("begin")),
+        (1, Run("lock table tls.tl2 in access share mode nowait")),
+        (1, Run("rollback")),
+        (1, Blocks("select * from tls.tl2")),
+        (0, Run("rollback")),
+        (1, Await),
+        // DROP TABLE waits for a reader
+        (0, Run("create table tld (a int)")),
+        (0, Run("begin")),
+        (0, Run("select * from tld")),
+        (1, Blocks("drop table tld")),
+        (0, Pending),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("select * from tld")),
+        // SELECT waits behind ALTER TABLE and TRUNCATE
+        (0, Run("begin")),
+        (0, Run("alter table tl add column c int default 7")),
+        (1, Blocks("select * from tl order by a")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("truncate tl")),
+        (1, Blocks("select count(*) from tl")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("insert into tl values (1, 'x')")),
+        // CREATE INDEX waits for a writer
+        (0, Run("begin")),
+        (0, Run("insert into tl values (2, 'y')")),
+        (1, Blocks("create index tl_a on tl (a)")),
+        (0, Run("commit")),
+        (1, Await),
+        // timeouts
+        (0, Run("begin")),
+        (0, Run("lock table tl in exclusive mode")),
+        (1, Run("set lock_timeout = '100ms'")),
+        (1, Run("update tl set b = 'z'")),
+        (1, Run("reset lock_timeout")),
+        (1, Run("set statement_timeout = '100ms'")),
+        (1, Run("select * from tl for update")),
+        (1, Run("reset statement_timeout")),
+        (1, Run("select count(*) from tl")),
+        (0, Run("commit")),
+        // a savepoint's locks go with ROLLBACK TO
+        (0, Run("begin")),
+        (0, Run("savepoint s")),
+        (0, Run("lock table tl")),
+        (0, Run("rollback to s")),
+        (1, Run("select count(*) from tl")),
+        (0, Run("savepoint s2")),
+        (0, Run("lock table tl")),
+        (0, Run("release s2")),
+        (1, Blocks("select count(*) from tl")),
+        (0, Run("commit")),
+        (1, Await),
+        // catalog writers wait for a pg_class lock (our VACUUM FULL of a
+        // catalog also waits for open DDL transactions, stock's doesn't:
+        // it copies their uncommitted rows)
+        (0, Run("create table tlc (a int)")),
+        (1, Run("vacuum full pg_class")),
+        (0, Run("begin")),
+        (0, Run("lock table pg_class")),
+        (1, Blocks("create table tlc2 (a int)")),
+        (0, Run("commit")),
+        (1, Await),
+        (
+            0,
+            Run("select relname from pg_class where relname like 'tlc%' order by 1"),
+        ),
+        (0, Run("insert into tlc2 values (1) returning *")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
+/// P1-122: one session creating tables while another runs VACUUM FULL
+/// pg_class keeps every committed table (the rewrite used to copy
+/// pg_class without the rows committed meanwhile).
+#[test]
+fn catalog_rewrite_race() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    let n = 60;
+    let mut a = difftest::Session::connect(config(&ours)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let creator = std::thread::spawn(move || {
+        for i in 0..n {
+            let sql = format!("create table rc_{i} (a int, b text)");
+            let o = a.run(&sql, None, false, false);
+            let r = difftest::diff::render(&o, false, &Default::default()).join("\n");
+            assert!(!r.contains("ERROR") && o.lost.is_none(), "{sql}: {r}");
+        }
+        a
+    });
+    for _ in 0..15 {
+        let o = b.run("vacuum full pg_class", None, false, false);
+        let r = difftest::diff::render(&o, false, &Default::default()).join("\n");
+        assert!(!r.contains("ERROR") && o.lost.is_none(), "{r}");
+    }
+    let mut a = creator.join().unwrap();
+    let o = a.run(
+        "select count(*) from pg_class where relname like 'rc\\_%'",
+        None,
+        false,
+        false,
+    );
+    let got = difftest::diff::render(&o, false, &Default::default()).join("\n");
+    assert!(got.contains(&format!("{n}")), "{got}");
+}
+
 /// P2-5: SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE: LockRows in
 /// EXPLAIN, a locked row blocks other lockers and updaters until its
 /// transaction ends, NOWAIT fails and SKIP LOCKED skips it, REPEATABLE

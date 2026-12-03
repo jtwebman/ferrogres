@@ -457,6 +457,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let (mut analyze, mut concurrently) = (false, false);
     for p in &s.params {
@@ -574,6 +575,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                     sql,
                     params: None,
                     warnings: Default::default(),
+                    opened: Default::default(),
                 };
                 if let Some(n) = crate::vacuum::exec_vacuum(&cx2, &vs, ctx, &mut notices)? {
                     cur = Some(n);

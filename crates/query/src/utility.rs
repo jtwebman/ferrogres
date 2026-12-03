@@ -133,6 +133,7 @@ pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     tablecmds::analyze_ctas(&cx, stmt)
 }
@@ -326,6 +327,7 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let mut notices = Vec::new();
     let n = &mut notices;
@@ -886,6 +888,7 @@ pub(crate) fn create_composite(
                 sql: cx.sql,
                 params: None,
                 warnings: Default::default(),
+                opened: Default::default(),
             };
             let stmt = composite_stmt(c);
             let r = create_relation(&cx2, &stmt, ctx, notices, b'c')?;
@@ -1179,6 +1182,7 @@ pub(crate) fn create_relation_ext(
             sql: cx.sql,
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
             dt: cx.dt,
         };
         snap = crate::constraints::add_new_checks(&pcx, ctx, relid, &checks, (true, true))?.0;
@@ -1189,6 +1193,7 @@ pub(crate) fn create_relation_ext(
                 sql: cx.sql,
                 params: None,
                 warnings: Default::default(),
+                opened: Default::default(),
                 dt: cx.dt,
             };
             if let Some(n) = crate::indexcmds::define_index(&pcx, s, ctx, notices, false)? {

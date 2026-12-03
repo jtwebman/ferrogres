@@ -629,6 +629,7 @@ fn recurse_child(
         sql: cx.sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
         dt: cx.dt,
     };
     Ok(alter_table_rec(&ccx, &stmt, ctx, notices, true)?.unwrap_or_else(|| copy(cat)))
@@ -1261,6 +1262,7 @@ fn alter_table_rec(
                     dt: cx.dt,
                     params: cx.params,
                     warnings: Default::default(),
+                    opened: Default::default(),
                 };
                 tab.cur =
                     crate::statscmds::drop_for_rebuild(&ccx, ctx, &tab.stats_rebuild, notices)?;
@@ -1474,6 +1476,7 @@ fn exec_cmd<'a>(
                     sql: cx.sql,
                     params: None,
                     warnings: Default::default(),
+                    opened: Default::default(),
                     dt: cx.dt,
                 };
                 let (c, _) =
@@ -1532,6 +1535,7 @@ fn exec_cmd<'a>(
                 sql: cx.sql,
                 params: None,
                 warnings: Default::default(),
+                opened: Default::default(),
             };
             let mut ps = ParseState::new(&pcx);
             let col = crate::utility::column_def(&mut ps, def, &relname, true)?;
@@ -1646,6 +1650,7 @@ fn exec_cmd<'a>(
                     sql: cx.sql,
                     params: None,
                     warnings: Default::default(),
+                    opened: Default::default(),
                 };
                 let c = crate::generated::cook(
                     &gcx,
@@ -1848,6 +1853,7 @@ fn exec_cmd<'a>(
                 dt: cx.dt,
                 params: cx.params,
                 warnings: Default::default(),
+                opened: Default::default(),
             };
             if let Some(n) = crate::statscmds::recreate(&ccx, ctx, &r, notices)? {
                 tab.cur = n;
@@ -1886,6 +1892,7 @@ fn exec_cmd<'a>(
                         sql: cx.sql,
                         params: None,
                         warnings: Default::default(),
+                        opened: Default::default(),
                     };
                     let mut ps = ParseState::new(&pcx);
                     cook_default(&mut ps, raw, col, a.atttypid, a.atttypmod).map_err(no_position)?
@@ -1953,6 +1960,7 @@ fn exec_cmd<'a>(
                 sql: cx.sql,
                 params: None,
                 warnings: Default::default(),
+                opened: Default::default(),
             };
             let c = crate::generated::cook(
                 &pcx,
@@ -2208,6 +2216,7 @@ fn exec_cmd<'a>(
                     dt: cx.dt,
                     params: cx.params,
                     warnings: Default::default(),
+                    opened: Default::default(),
                 };
                 let root = (1259, relid, a.attnum as i32);
                 tab.cur = crate::typecmds::perform_deletion(&ccx, ctx, &[root], cascade, notices)?;
@@ -2273,6 +2282,7 @@ fn exec_cmd<'a>(
                         sql: cx.sql,
                         params: None,
                         warnings: Default::default(),
+                        opened: Default::default(),
                     };
                     // No collation pass here, as in stock.
                     let Some(e) = pcx.coerce_to_target_type(
@@ -2500,6 +2510,7 @@ fn exec_cmd<'a>(
                 sql: cx.sql,
                 params: None,
                 warnings: Default::default(),
+                opened: Default::default(),
                 dt: cx.dt,
             };
             if let Some(next) = crate::indexcmds::define_index(&pcx, &stmt, ctx, notices, true)? {

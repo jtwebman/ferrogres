@@ -50,6 +50,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let catalog = match stmt {
         Stmt::CreateCast(c) => create_cast(&cx, ctx, c)?,

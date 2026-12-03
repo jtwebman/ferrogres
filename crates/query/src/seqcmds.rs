@@ -73,6 +73,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     let mut notices = Vec::new();
     let catalog = match stmt {
@@ -453,6 +454,7 @@ fn process_owned_by(
             sql: cx.sql,
             params: None,
             warnings: Default::default(),
+            opened: Default::default(),
         };
         let tab = lookup_rel(&cx2, &rv, false)?.unwrap();
         let t = cat.rel(tab).unwrap();
@@ -960,6 +962,7 @@ fn sub_cx<'a>(cx: &Cx<'a>, cat: &'a CatalogSnapshot) -> Cx<'a> {
         sql: cx.sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     }
 }
 

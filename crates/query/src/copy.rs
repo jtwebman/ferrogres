@@ -2829,6 +2829,7 @@ pub fn run(
         sql,
         params: None,
         warnings: Default::default(),
+        opened: Default::default(),
     };
     check_file_privs(stmt, ctx)?;
     let o = process_options(&cx, stmt.is_from, &stmt.options)?;
