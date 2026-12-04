@@ -3932,6 +3932,7 @@ pub(crate) fn create_table_as(
             inhcount: 0,
             is_local: true,
             compression: 0,
+            storage: 0,
         });
     }
     if names.next().is_some() {

@@ -42,6 +42,36 @@ fn toastable(cat: &CatalogSnapshot, typ: Oid) -> bool {
         .is_some_and(|t| t.typlen == -1 && t.typstorage != b'p')
 }
 
+/// `GetAttributeStorage`: `attstorage` for `STORAGE name`.
+pub(crate) fn attribute_storage(
+    cat: &CatalogSnapshot,
+    sp: &catalog::SearchPath,
+    typid: Oid,
+    s: &str,
+) -> Result<u8> {
+    let c = match s.to_ascii_lowercase().as_str() {
+        "plain" => b'p',
+        "external" => b'e',
+        "extended" => b'x',
+        "main" => b'm',
+        "default" => cat.typ(typid).map_or(b'p', |t| t.typstorage),
+        _ => {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid storage type \"%s\"", s
+            ));
+        }
+    };
+    if !(c == b'p' || toastable(cat, typid)) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "column data type %s can only have storage PLAIN",
+            crate::analyze::format_type_be(cat, sp, typid)
+        ));
+    }
+    Ok(c)
+}
+
 /// `GetAttributeCompression`: `attcompression` for `COMPRESSION method`.
 pub(crate) fn attribute_compression(
     cat: &CatalogSnapshot,
@@ -168,27 +198,7 @@ pub(super) fn column_options(
         }
         match &w {
             ColOpt::Storage(_, s) => {
-                // GetAttributeStorage
-                let c = match s.to_ascii_lowercase().as_str() {
-                    "plain" => b'p',
-                    "external" => b'e',
-                    "extended" => b'x',
-                    "main" => b'm',
-                    "default" => tab.cur.typ(att.atttypid).map_or(b'p', |t| t.typstorage),
-                    _ => {
-                        return Err(error!(
-                            sqlstate::INVALID_PARAMETER_VALUE,
-                            "invalid storage type \"%s\"", *s
-                        ));
-                    }
-                };
-                if !(c == b'p' || toastable(&tab.cur, att.atttypid)) {
-                    return Err(error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "column data type %s can only have storage PLAIN",
-                        crate::analyze::format_type_be(&tab.cur, cx.sp, att.atttypid)
-                    ));
-                }
+                let c = attribute_storage(&tab.cur, cx.sp, att.atttypid, s)?;
                 storage = Some(c);
                 compression = None;
             }

@@ -521,6 +521,7 @@ pub(crate) fn create_view(
             inhcount: 0,
             is_local: true,
             compression: 0,
+            storage: 0,
         });
     }
     let mut made = None;

@@ -19,7 +19,7 @@ use catalog::{
 use errors::{PgError, Result, error, sqlstate};
 use parser::ast::{
     self, CREATE_TABLE_LIKE_COMMENTS, CREATE_TABLE_LIKE_CONSTRAINTS, CREATE_TABLE_LIKE_DEFAULTS,
-    CREATE_TABLE_LIKE_GENERATED, CREATE_TABLE_LIKE_IDENTITY, CREATE_TABLE_LIKE_INDEXES,
+    CREATE_TABLE_LIKE_COMPRESSION, CREATE_TABLE_LIKE_GENERATED, CREATE_TABLE_LIKE_STORAGE, CREATE_TABLE_LIKE_IDENTITY, CREATE_TABLE_LIKE_INDEXES,
     CREATE_TABLE_LIKE_STATISTICS, ObjectType, SortByDir, SortByNulls, TableLikeClause,
 };
 use storage::Oid;
@@ -181,7 +181,15 @@ pub(crate) fn transform(cx: &Cx, ctx: &QueryCtx, l: &TableLikeClause) -> Result<
             inhcount: 0,
             is_local: true,
             compression: 0,
+            storage: 0,
         };
+        // expandTableLikeClause: INCLUDING STORAGE / COMPRESSION
+        if opts & CREATE_TABLE_LIKE_STORAGE != 0 {
+            col.storage = a.attstorage;
+        }
+        if opts & CREATE_TABLE_LIKE_COMPRESSION != 0 {
+            col.compression = a.attcompression;
+        }
         if a.atthasdef && a.attgenerated != 0 {
             if opts & CREATE_TABLE_LIKE_GENERATED != 0
                 && let Some(d) = cat.attrdef(relid, a.attnum)

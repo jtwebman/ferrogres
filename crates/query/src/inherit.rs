@@ -217,6 +217,14 @@ pub(crate) fn merge_attributes(
                             errors::args![coll_name(cx, prevcoll), coll_name(cx, a.attcollation)],
                         ));
                     }
+                    merge_storage_compression(
+                        &mut prev.storage,
+                        &mut prev.compression,
+                        a.attstorage,
+                        a.attcompression,
+                        attname,
+                        true,
+                    )?;
                     if prev.generated != a.attgenerated {
                         return Err(error!(
                             sqlstate::DATATYPE_MISMATCH,
@@ -240,7 +248,8 @@ pub(crate) fn merge_attributes(
                         generated: a.attgenerated,
                         inhcount: 1,
                         is_local: false,
-                        compression: 0,
+                        compression: a.attcompression,
+                        storage: a.attstorage,
                     });
                     defaults.push(None);
                     inh.len() - 1
@@ -426,6 +435,14 @@ pub(crate) fn merge_attributes(
                 errors::args![kind(def.generated), kind(new.generated)],
             ));
         }
+        merge_storage_compression(
+            &mut def.storage,
+            &mut def.compression,
+            new.storage,
+            new.compression,
+            attname,
+            false,
+        )?;
         if new.generated != 0 {
             // its own expression replaces the inherited one
             defaults[i] = None;
@@ -488,6 +505,60 @@ pub(crate) fn merge_attributes(
 }
 
 /// `equal()` of two stored expressions.
+/// The "Copy/check storage parameter" and "compression parameter" steps of
+/// MergeInheritedAttribute / MergeChildAttribute (the two differ only in the
+/// storage message, and in that a parent's storage is always set).
+// matches src/backend/commands/tablecmds.c MergeInheritedAttribute
+fn merge_storage_compression(
+    storage: &mut u8,
+    compression: &mut u8,
+    new_storage: u8,
+    new_compression: u8,
+    attname: &str,
+    inherited: bool,
+) -> Result<()> {
+    let storage_name = |c| match c {
+        b'p' => "PLAIN",
+        b'e' => "EXTERNAL",
+        b'x' => "EXTENDED",
+        b'm' => "MAIN",
+        _ => "???",
+    };
+    let method = |c| if c == b'l' { "lz4" } else { "pglz" };
+    if *storage == 0 {
+        *storage = new_storage;
+    } else if new_storage != 0 && *storage != new_storage {
+        let e = if inherited {
+            error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "inherited column \"%s\" has a storage parameter conflict", attname
+            )
+        } else {
+            error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" has a storage parameter conflict", attname
+            )
+        };
+        return Err(e.detail(
+            "%s versus %s",
+            errors::args![storage_name(*storage), storage_name(new_storage)],
+        ));
+    }
+    if *compression == 0 {
+        *compression = new_compression;
+    } else if new_compression != 0 && *compression != new_compression {
+        return Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "column \"%s\" has a compression method conflict", attname
+        )
+        .detail(
+            "%s versus %s",
+            errors::args![method(*compression), method(new_compression)],
+        ));
+    }
+    Ok(())
+}
+
 fn same_expr(a: &str, b: &str) -> Result<bool> {
     Ok(a == b || string_to_node(a)? == string_to_node(b)?)
 }

@@ -1027,6 +1027,10 @@ pub(crate) fn column_def(
         }
         None => 0,
     };
+    let storage = match &col.storage_name {
+        Some(s) => crate::tablecmds::altertable::attribute_storage(ps.cx.cat, ps.cx.sp, typid, s)?,
+        None => 0,
+    };
     Ok((
         ColumnDef {
             name: col.colname.clone(),
@@ -1042,6 +1046,7 @@ pub(crate) fn column_def(
             inhcount: 0,
             is_local: true,
             compression,
+            storage,
         },
         default,
     ))
@@ -1201,6 +1206,7 @@ pub(crate) fn create_relation_ext(
                     inhcount: 0,
                     is_local: true,
                     compression: 0,
+                    storage: 0,
                 });
             }
         }
