@@ -97,7 +97,8 @@ struct Estate<'f, 'a> {
     ret_expr_cols: Option<Vec<SpiColumn>>,
     /// A RETURN expression's composite value, deformed into `rettuple`
     /// once the function is done (`estate->retval`).
-    ret_datum: Option<Datum>,
+    /// With whether it is a record variable's (an expanded record).
+    ret_datum: Option<(Datum, bool)>,
     tuple_rows: Vec<Row>,
     /// The result row type of a set or composite result.
     result_cols: Option<Vec<(Oid, i32)>>,
@@ -439,7 +440,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             ));
         }
         self.err_text = Some("while casting return value to function's return type");
-        self.finish_ret_datum()?;
+        self.finish_ret_datum(false)?;
         if let Some(cols) = self.ret_expr_cols.take() {
             self.check_row_types(&cols)?;
         }
@@ -583,7 +584,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 "trigger procedure cannot return a set"
             ));
         }
-        self.finish_ret_datum()?;
+        self.finish_ret_datum(true)?;
         let (Some(row), true) = (self.rettuple.take(), row_level) else {
             return Ok(None);
         };
@@ -623,12 +624,23 @@ impl<'f, 'a> Estate<'f, 'a> {
     }
 
     /// The RETURN expression's composite value as the result row
-    /// (`deconstruct_composite_datum` after the function body).
-    fn finish_ret_datum(&mut self) -> Result<()> {
-        let Some(d) = self.ret_datum.take() else {
+    /// (`deconstruct_composite_datum` after the function body). A record
+    /// variable's tuple returned as it is (by a trigger, or as the
+    /// function's own type) is read by the caller in stock: its errors get
+    /// no line from this function.
+    fn finish_ret_datum(&mut self, trigger: bool) -> Result<()> {
+        let Some((d, er)) = self.ret_datum.take() else {
             return Ok(());
         };
-        let (cols, row) = self.datum_row(&d)?;
+        let callers = er
+            && (trigger || catalog::record::type_of(&d) == Some(self.func.fn_rettype));
+        let (cols, row) = match self.datum_row(&d) {
+            Err(e) if callers => {
+                self.annotated = true;
+                return Err(e);
+            }
+            r => r?,
+        };
         self.ret_expr_cols = Some(cols.clone());
         self.rettuple = Some(self.coerce_row(&cols, row)?);
         self.rettuple_cols = Some(cols);
@@ -2025,6 +2037,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                     self.retval = self.datum_value(d)?;
                     self.rettype = self.datum_type_info(d)?.0;
                 }
+                // an expanded record: its tuple, formed with its own
+                // descriptor (read with the type's at function exit)
+                Val::Rec(Some(r)) if r.desc.is_some() && r.values.is_some() => {
+                    self.ret_datum = self.form_record(&r.clone())?.map(|d| (d, true));
+                }
                 _ => {
                     let (cols, vals) = self.row_of(d)?;
                     self.rettuple = match vals {
@@ -2048,7 +2065,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                         "cannot return non-composite value from function returning composite type"
                     ));
                 }
-                self.ret_datum = Some(d.clone());
+                self.ret_datum = Some((d.clone(), false));
                 return Ok(Rc_::Return);
             }
             self.retval = v;
