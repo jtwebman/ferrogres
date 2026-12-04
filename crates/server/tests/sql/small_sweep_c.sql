@@ -197,3 +197,16 @@ CREATE FUNCTION func_with_set_params() RETURNS integer
     IMMUTABLE STRICT;
 SELECT proconfig, pg_get_functiondef('func_with_set_params()'::regprocedure) FROM pg_proc WHERE proname = 'func_with_set_params';
 drop function func_with_set_params;
+-- planner support function (regress.c test_support_func)
+create table ts_tenk (unique1 int, unique2 int, hundred int);
+insert into ts_tenk select (i * 7919) % 10000, i, i % 100 from generate_series(0, 9999) i;
+create unique index ts_tenk_unique1 on ts_tenk (unique1); create table ts_tenk2 as select * from ts_tenk; create unique index ts_tenk2_unique1 on ts_tenk2 (unique1); vacuum analyze ts_tenk2;
+vacuum analyze ts_tenk;
+CREATE FUNCTION my_int_eq(int, int) RETURNS bool LANGUAGE internal STRICT IMMUTABLE PARALLEL SAFE AS $$int4eq$$;
+EXPLAIN (COSTS OFF) SELECT * FROM ts_tenk a JOIN ts_tenk2 b ON a.unique1 = b.unique1 WHERE my_int_eq(a.unique2, 42);
+CREATE FUNCTION test_support_func(internal) RETURNS internal AS '@REGRESSLIB@', 'test_support_func' LANGUAGE C STRICT;
+ALTER FUNCTION my_int_eq(int, int) SUPPORT test_support_func;
+EXPLAIN (COSTS OFF) SELECT * FROM ts_tenk a JOIN ts_tenk2 b ON a.unique1 = b.unique1 WHERE my_int_eq(a.unique2, 42);
+CREATE FUNCTION my_gen_series(int, int) RETURNS SETOF integer LANGUAGE internal STRICT IMMUTABLE PARALLEL SAFE AS $$generate_series_int4$$ SUPPORT test_support_func;
+EXPLAIN (COSTS OFF) SELECT * FROM ts_tenk a JOIN my_gen_series(1,1000) g ON a.unique1 = g;
+EXPLAIN (COSTS OFF) SELECT * FROM ts_tenk a JOIN my_gen_series(1,10) g ON a.unique1 = g;

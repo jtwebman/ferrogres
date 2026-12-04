@@ -1244,6 +1244,11 @@ pub fn clause_selectivity(cat: &CatalogSnapshot, e: &Expr, col: ColInfo) -> f64 
         Expr::Op(o) if o.kind == OpKind::Distinct => {
             1.0 - op_selectivity(cat, o.opno, &o.args, col)
         }
+        // SupportRequestSelectivity of regress.c test_support_func (written
+        // for int4eq): the selectivity of `=` (Int4EqualOperator, 96)
+        Expr::Func(f) if crate::funccmds::is_test_support_func(cat, f.funcid) => {
+            op_selectivity(cat, 96, &f.args, col)
+        }
         Expr::ScalarArrayOp(s) => scalararraysel(cat, s, col),
         // matches selfuncs.c rowcomparesel: the first column's operator
         Expr::RowCompare(r) => op_selectivity(

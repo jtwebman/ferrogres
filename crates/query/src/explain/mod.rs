@@ -5144,6 +5144,13 @@ impl<'a> Estimator<'a> {
         if !p.proretset {
             return 1.0;
         }
+        // SupportRequestRows of regress.c test_support_func (generate_series_int4)
+        if crate::funccmds::is_test_support_func(self.cat, f.funcid)
+            && let [Expr::Const(a), Expr::Const(b)] = &f.args[..]
+            && let (Some(x), Some(y)) = (&a.value, &b.value)
+        {
+            return clamp_row_est((y.as_i32() as f64) - (x.as_i32() as f64) + 1.0);
+        }
         if p.proname == "generate_series"
             && matches!(f.args.len(), 3 | 4)
             && let (Expr::Const(a1), Expr::Const(a2), Expr::Const(a3)) =
