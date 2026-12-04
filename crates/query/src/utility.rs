@@ -455,19 +455,32 @@ pub(crate) fn access_temp(
     ctx: &QueryCtx,
     made: &mut Option<CatalogSnapshot>,
 ) -> Result<Oid> {
-    if let Some(n) = ctx.session.temp_namespace(ctx.xact) {
-        return Ok(n);
+    let (nsp, snap) = access_temp_in(ctx.session, ctx.xact, made.as_ref().unwrap_or(cx.cat))?;
+    if snap.is_some() {
+        *made = snap;
     }
-    let cat = made.as_ref().unwrap_or(cx.cat);
-    let (nsp, toast, snap) = cat.init_temp_namespace(ctx.xact, ctx.session.proc_number)?;
-    ctx.session.temp.set(Some(crate::TempNamespace {
+    Ok(nsp)
+}
+
+/// [`access_temp`] over `cat`: the catalogs with a namespace made now.
+// matches src/backend/catalog/namespace.c AccessTempTableNamespace
+pub(crate) fn access_temp_in(
+    session: &crate::Session,
+    x: &storage::Transaction,
+    cat: &CatalogSnapshot,
+) -> Result<(Oid, Option<CatalogSnapshot>)> {
+    x.note_temp_access();
+    if let Some(n) = session.temp_namespace(x) {
+        return Ok((n, None));
+    }
+    let (nsp, toast, snap) = cat.init_temp_namespace(x, session.proc_number)?;
+    session.temp.set(Some(crate::TempNamespace {
         nsp,
         toast,
-        xid: ctx.xact.xid()?,
+        xid: x.xid()?,
         committed: false,
     }));
-    *made = Some(snap);
-    Ok(nsp)
+    Ok((nsp, Some(snap)))
 }
 
 /// `RangeVarGetCreationNamespace`: where a new relation named `rv` goes,

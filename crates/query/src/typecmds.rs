@@ -860,6 +860,11 @@ pub(crate) fn perform_deletion(
             }
         }
     }
+    // dropcmds.c RemoveObjects: note a temp namespace's objects
+    let temp = ctx.session.temp_namespace(ctx.xact);
+    if temp.is_some() && (roots.iter()).any(|&r| crate::objaddr::object_namespace(cat, r) == temp) {
+        ctx.xact.note_temp_access();
+    }
     let (plan, blocked) = cat.find_dependent_objects(ctx.xact, roots, cascade)?;
     // An object that is internally part of another can't be dropped alone.
     for (o, from, k) in &plan.objects {

@@ -371,9 +371,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         "current_user" => Scalar(|cx, _| current_user(cx).map(Some)),
         "session_user" => Scalar(|cx, _| session_user(cx).map(Some)),
-        "current_schema" => Scalar(|cx, _| Ok(current_schemas(cx, false).first().map(|s| name(s)))),
+        "current_schema" => {
+            Scalar(|cx, _| Ok(current_schemas(cx, false)?.first().map(|s| name(s))))
+        }
         "current_schemas" => Scalar(|cx, a| {
-            let names: Vec<Datum> = current_schemas(cx, a[0].as_ref().unwrap().as_bool())
+            let names: Vec<Datum> = current_schemas(cx, a[0].as_ref().unwrap().as_bool())?
                 .iter()
                 .map(|s| name(s))
                 .collect();
@@ -1197,8 +1199,26 @@ fn session_user(cx: &FnCx) -> Result<Datum> {
 
 /// `fetch_search_path`: the search path's schemas; without the implicit
 /// ones, it starts at the creation namespace.
-fn current_schemas(cx: &FnCx, implicit: bool) -> Vec<String> {
-    let sp = cx.io.sp;
+fn current_schemas(cx: &FnCx, implicit: bool) -> Result<Vec<String>> {
+    let mut sp = cx.io.sp;
+    let mut cat = cx.io.cat;
+    // the temp namespace is made now if its creation is pending
+    let new;
+    if sp.temp_creation_pending
+        && let Some(env) = cx.io.env
+    {
+        let (temp, snap) = crate::utility::access_temp_in(env.session, env.xact, cat)?;
+        if let Some(c) = snap {
+            env.session.set_catalog(std::sync::Arc::new(c));
+        }
+        let c = env.session.catalog.borrow().clone();
+        let setting = env.guc.guc().str("search_path").to_string();
+        new = c.map(|c| (c.search_path(&setting, sp.role, Some(temp)), c));
+        if let Some((Ok(p), c)) = &new {
+            sp = p;
+            cat = c;
+        }
+    }
     let path: &[Oid] = if implicit {
         &sp.path
     } else {
@@ -1210,9 +1230,10 @@ fn current_schemas(cx: &FnCx, implicit: bool) -> Vec<String> {
             None => &[],
         }
     };
-    path.iter()
-        .filter_map(|&o| cx.io.cat.namespace(o).map(|n| n.nspname.clone()))
-        .collect()
+    Ok(path
+        .iter()
+        .filter_map(|&o| cat.namespace(o).map(|n| n.nspname.clone()))
+        .collect())
 }
 
 /// `version()`: stock's `PG_VERSION_STR` layout.

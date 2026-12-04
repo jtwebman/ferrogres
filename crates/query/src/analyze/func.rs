@@ -610,11 +610,21 @@ impl Cx<'_> {
 
     /// `FuncNameAsType`: a type named like the function, for
     /// `typename(arg)` casts.
+    // matches src/backend/parser/parse_func.c FuncNameAsType: temp_ok =
+    // false, so an unqualified name skips pg_temp as functions do
     fn func_name_as_type(&self, names: &[&str]) -> Option<Oid> {
-        let t = self
-            .cat
-            .lookup_type_name(self.sp, names, false, true)
-            .ok()??;
+        let t = match names {
+            [name] => {
+                (self.sp.path.iter())
+                    .filter(|&&n| Some(n) != self.sp.temp)
+                    .find_map(|&n| self.cat.typ_by_name(name, n))?
+                    .oid
+            }
+            _ => self
+                .cat
+                .lookup_type_name(self.sp, names, false, true)
+                .ok()??,
+        };
         let t = self.cat.typ(t)?;
         (t.typisdefined && t.typrelid == 0).then_some(t.oid)
     }

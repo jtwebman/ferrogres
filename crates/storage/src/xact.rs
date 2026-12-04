@@ -442,6 +442,8 @@ pub struct Transaction {
     /// [`Transaction::arm_lock_retry`]'s mark, and whether a wait asked.
     pub(crate) retry_mark: Cell<Option<crate::lmgr::WriteMark>>,
     pub(crate) retry_wanted: Cell<bool>,
+    /// `XACT_FLAGS_ACCESSEDTEMPNAMESPACE`: temp objects were used.
+    accessed_temp: Cell<bool>,
 }
 
 /// One level of a transaction (`TransactionStateData`'s xid parts).
@@ -500,7 +502,19 @@ impl Transaction {
             lock_wait: RefCell::default(),
             retry_mark: Cell::new(None),
             retry_wanted: Cell::new(false),
+            accessed_temp: Cell::new(false),
         }
+    }
+
+    /// Note that this transaction used temp objects
+    /// (`MyXactFlags |= XACT_FLAGS_ACCESSEDTEMPNAMESPACE`).
+    pub fn note_temp_access(&self) {
+        self.accessed_temp.set(true);
+    }
+
+    /// Whether [`Self::note_temp_access`] was called.
+    pub fn accessed_temp(&self) -> bool {
+        self.accessed_temp.get()
     }
 
     /// Set `default_toast_compression` (`p` or `l`) for this transaction's
