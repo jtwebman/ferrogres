@@ -937,6 +937,7 @@ fn remove_self_join_rel(cat: &CatalogSnapshot, q: &Query, k: usize, r: usize) ->
             })
         })
     });
+    rename_whole_rows(&mut q, 0, r, k);
     // the kept relation has the same security quals
     let rte = &mut q.rtable[r - 1];
     rte.security_quals.clear();
@@ -960,6 +961,32 @@ fn remove_self_join_rel(cat: &CatalogSnapshot, q: &Query, k: usize, r: usize) ->
         }
     }
     Some(q)
+}
+
+/// The whole-row references to relation `r` (`RowExpr.wholerow`, at
+/// query depth `depth`) are to `k`.
+fn rename_whole_rows(q: &mut Query, depth: u32, r: usize, k: usize) {
+    fn expr(e: &mut Expr, depth: u32, r: usize, k: usize) {
+        match e {
+            Expr::Row(row) if row.wholerow.0 == r && row.wholerow.2 == depth => row.wholerow.0 = k,
+            Expr::SubLink(s) => rename_whole_rows(&mut s.subselect, depth + 1, r, k),
+            _ => {}
+        }
+        for c in e.children_mut() {
+            expr(c, depth, r, k);
+        }
+    }
+    for e in q.exprs_mut() {
+        expr(e, depth, r, k);
+    }
+    for rte in &mut q.rtable {
+        if let RteKind::Subquery(sq) = &mut rte.kind {
+            rename_whole_rows(sq, depth + 1, r, k);
+        }
+    }
+    for c in &mut q.cte_list {
+        rename_whole_rows(&mut c.query, depth + 1, r, k);
+    }
 }
 
 /// The junk `ctid<n>` / `tableoid<n>` columns of row mark `n` go, the

@@ -8873,6 +8873,18 @@ fn join_removal() {
     difftest_file("join_removal.sql", include_str!("sql/join_removal.sql"), 20);
 }
 
+/// `sql/self_join_elim.sql` (P1-233: an inner self-join on a unique key is
+/// one scan; not across outer joins, differing row marks, the result
+/// relation or TABLESAMPLE).
+#[test]
+fn self_join_elim() {
+    difftest_file(
+        "self_join_elim.sql",
+        include_str!("sql/self_join_elim.sql"),
+        40,
+    );
+}
+
 /// `sql/join_wholerow_scoping.sql` (P1-220: whole-row references are NULL
 /// above the outer join that null-extends them; UPDATE FROM / DELETE USING
 /// items can't see the target; FOR UPDATE of a join alias).
