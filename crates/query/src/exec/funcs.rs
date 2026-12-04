@@ -1923,7 +1923,11 @@ fn atof(s: &str) -> f64 {
 
 /// lower/upper/initcap/casefold: Unicode case mapping under the builtin provider's
 /// C.UTF-8 (simple) and PG_UNICODE_FAST (full) locales, ASCII-only otherwise.
-fn case_map(cx: &FnCx, a: &[Option<Datum>], kind: types::unicode_case::Kind) -> Result<Option<Datum>> {
+fn case_map(
+    cx: &FnCx,
+    a: &[Option<Datum>],
+    kind: types::unicode_case::Kind,
+) -> Result<Option<Datum>> {
     use types::unicode_case::{Kind, convert};
     let Some(d) = &a[0] else { return Ok(None) };
     let s = d.as_bytes();
@@ -1944,7 +1948,7 @@ fn case_map(cx: &FnCx, a: &[Option<Datum>], kind: types::unicode_case::Kind) -> 
     })))
 }
 
-const INT4_ELEM:types::array::Elem = types::array::Elem {
+const INT4_ELEM: types::array::Elem = types::array::Elem {
     typ: types::typoid::INT4,
     len: 4,
     byval: true,

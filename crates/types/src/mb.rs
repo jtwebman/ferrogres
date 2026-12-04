@@ -355,11 +355,7 @@ pub fn to_utf8(enc: &str, s: &[u8]) -> Result<Vec<u8>> {
 
 /// `LocalToUtf` (conv.c): the bytes consumed, the output so far and the error
 /// raised without noError, if the input stopped early.
-fn local_to_utf8_core(
-    enc: &str,
-    m: &Map,
-    s: &[u8],
-) -> (usize, Vec<u8>, Option<errors::PgError>) {
+fn local_to_utf8_core(enc: &str, m: &Map, s: &[u8]) -> (usize, Vec<u8>, Option<errors::PgError>) {
     let combined = crate::mb_tables::combined(enc);
     let mut out = Vec::with_capacity(s.len() * 2);
     let mut p = 0;
@@ -381,7 +377,10 @@ fn local_to_utf8_core(
         } else if let Some(&(_, u1, u2)) = combined.iter().find(|c| c.0 == code) {
             push_code(&mut out, u1);
             push_code(&mut out, u2);
-        } else if let Some(u) = (enc == "GB18030").then(|| conv_18030_to_utf8(code)).flatten() {
+        } else if let Some(u) = (enc == "GB18030")
+            .then(|| conv_18030_to_utf8(code))
+            .flatten()
+        {
             push_code(&mut out, u);
         } else {
             return (p, out, Some(untranslatable(enc, "UTF8", &s[p..])));
@@ -442,7 +441,10 @@ fn utf8_to_local_core(
         };
         if let Some(x) = x {
             push_code(&mut out, x);
-        } else if let Some(x) = (enc == "GB18030").then(|| conv_utf8_to_18030(first)).flatten() {
+        } else if let Some(x) = (enc == "GB18030")
+            .then(|| conv_utf8_to_18030(first))
+            .flatten()
+        {
             push_code(&mut out, x);
         } else {
             return (p, out, Some(untranslatable("UTF8", enc, rest)));
@@ -629,31 +631,6 @@ pub fn convert(src: &str, dst: &str, s: &[u8]) -> Result<Vec<u8>> {
     from_utf8(dst, &to_utf8(src, s)?)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn euc_kr_gb18030_latin9() {
-        let kr = b"\xbc\xf6\xc7\xd0";
-        assert_eq!(to_utf8("EUC_KR", kr).unwrap(), "수학".as_bytes());
-        assert_eq!(from_utf8("EUC_KR", "수학".as_bytes()).unwrap(), kr);
-        assert_eq!(from_utf8("GB18030", "あ".as_bytes()).unwrap(), b"\xa4\xa2");
-        assert!(to_utf8("EUC_JP", "あ".as_bytes()).is_err());
-        assert_eq!(from_utf8("LATIN9", "€".as_bytes()).unwrap(), b"\xa4");
-    }
-
-    #[test]
-    fn normalization() {
-        let n = |s: &str, f: &str| {
-            crate::unicode_norm::unicode_normalize(s.as_bytes(), f.as_bytes()).unwrap()
-        };
-        assert_eq!(n("a\u{308}", "NFC"), "\u{e4}".as_bytes());
-        assert_eq!(n("\u{ac01}", "NFD"), "\u{1100}\u{1161}\u{11a8}".as_bytes());
-        assert_eq!(n("\u{24d1}", "NFKC"), b"b");
-    }
-}
-
 /// `pg_encoding_mb2wchar_with_len` for the server encodings: UTF8, the EUC family
 /// and single-byte ones. Stops at NUL or a character cut short by the end
 /// (matches src/common/wchar.c pg_*2wchar_with_len, MB2CHAR_NEED_AT_LEAST).
@@ -737,4 +714,29 @@ pub fn wchar2mb(enc: &str, w: &[u32]) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn euc_kr_gb18030_latin9() {
+        let kr = b"\xbc\xf6\xc7\xd0";
+        assert_eq!(to_utf8("EUC_KR", kr).unwrap(), "수학".as_bytes());
+        assert_eq!(from_utf8("EUC_KR", "수학".as_bytes()).unwrap(), kr);
+        assert_eq!(from_utf8("GB18030", "あ".as_bytes()).unwrap(), b"\xa4\xa2");
+        assert!(to_utf8("EUC_JP", "あ".as_bytes()).is_err());
+        assert_eq!(from_utf8("LATIN9", "€".as_bytes()).unwrap(), b"\xa4");
+    }
+
+    #[test]
+    fn normalization() {
+        let n = |s: &str, f: &str| {
+            crate::unicode_norm::unicode_normalize(s.as_bytes(), f.as_bytes()).unwrap()
+        };
+        assert_eq!(n("a\u{308}", "NFC"), "\u{e4}".as_bytes());
+        assert_eq!(n("\u{ac01}", "NFD"), "\u{1100}\u{1161}\u{11a8}".as_bytes());
+        assert_eq!(n("\u{24d1}", "NFKC"), b"b");
+    }
 }
