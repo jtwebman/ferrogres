@@ -113,3 +113,6 @@ select g1.id, s.* from g1 full join (select id, 'x'::text as t from g2) s on s.i
 select g1.id, s.* from g1 left join (select id, coalesce(k, 0) + 1 as c, 5 as five from g2) s
   on s.id = g1.id order by 1, 2;
 select g1.id, s.* from g1 left join (select id, k is null as n from g2) s on s.id = g1.id order by 1, 2;
+-- a childless Result under Materialize: EXPLAIN VERBOSE once recursed forever
+explain (verbose, costs off) select 1 = all (select (select 1));
+select 1 = all (select (select 1));

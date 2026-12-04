@@ -109,8 +109,22 @@ fn scanrelid(p: &Plan) -> Option<usize> {
 /// The sort-input column a Var `(RESULT_VARNO, attno)` over `ctx` reads
 /// (under the final projection's ProjectSets).
 pub(super) fn result_col(mut ctx: &Plan, attno: i16, lvl: usize) -> Option<Col<'_>> {
-    while let Plan::ProjectSet { child: Some(c), .. } = ctx {
-        ctx = c;
+    // Down to the Result whose columns RESULT_VARNO names. Starting at a
+    // pass-through node instead recursed forever: out_col's fallback
+    // returns the node's own RESULT_VARNO layout Var with ctx = itself.
+    loop {
+        ctx = match ctx {
+            Plan::ProjectSet { child: Some(c), .. } => c,
+            Plan::Sort { child, .. }
+            | Plan::Limit { child, .. }
+            | Plan::LockRows { child, .. }
+            | Plan::Unique { child, .. }
+            | Plan::Material { child, .. }
+            | Plan::Hash { child, .. }
+            | Plan::Memoize { child, .. } => child,
+            Plan::Result { .. } => break,
+            _ => return None,
+        };
     }
     out_col(ctx, usize::try_from(attno).ok()?.checked_sub(1)?, lvl)
 }
