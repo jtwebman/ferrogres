@@ -912,7 +912,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: brin_bloom and brin_multi regress files match stock individually; brin_index_files extended to a bloom and a minmax-multi index byte-identical to stock; regress count not lower.
 
 ### P4-4b SP-GiST slice 2 — inet_ops, range_ops, leftovers
-- status: todo
+- status: doing (agent, branch p4-4b)
 - deps: P4-4
 - owns: crates/storage (spgist), crates/types (spgist opclasses)
 - do: inet_ops (network_spgist.c), range_ops (rangetypes_spgist.c) — inet and rangetypes regress files need them; SP-GiST free space map; index-only scans returning index values; EXCLUDE with SP-GiST; redirect age by xmin horizon instead of "not in progress"; allTheSame random node choice (stock random too — test avoids it).
