@@ -994,7 +994,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: generated_virtual hunk gone; stock 0 diffs.
 
 ### P1-199 create_table_like + update sweep (159 run)
-- status: doing (agent, branch p1-199)
+- status: done
+- note: create_table_like passes individually. update left: planner `Output: t.a, t.ctid` order; RLS check vs partition BEFORE INSERT trigger order on cross-partition move (expected ~633-645).
 - deps: —
 - owns: crates/query (tablecmds create/LIKE/inheritance merge, exec modifytable returning), crates/catalog (constraints)
 - do: create_table_like: CHECK constraints from LIKE INCLUDING CONSTRAINTS merged with inherited ones ("merging constraint \"%s\" with inherited definition" NOTICE, not "already exists"); NOT NULL NO INHERIT copied by LIKE; "not-null constraints on partitioned tables cannot be NO INHERIT" / "cannot add NO INHERIT constraint to partitioned table"; LIKE of/into foreign tables (no index creation on foreign tables, \d+ output); recheck storage hunks after P1-192. update: "cannot retrieve a system column in this context" for RETURNING system columns (xmin/xmax) on a routed partitioned INSERT/UPDATE (stock: virtual slot after routing); upsert_test `t t` vs `t f` hunk. Leave planner Output-order hunks (P1-196 area).
@@ -1712,6 +1713,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-199: LIKE INCLUDING CONSTRAINTS merges with inherited checks (NOTICE), NO INHERIT not-null copied (partitioned errors), LIKE-copied not-null names kept on merge, foreign-table LIKE skips indexes/storage; RETURNING system columns on unconverted routed rows error; ON CONFLICT DO UPDATE locks the row first (xmax). create_table_like passes individually. Whole stock 211/211.
 - P1-196: EXPLAIN prints physical tlists where createplan would (CP_EXACT/SMALL/LABEL_TLIST derived in explain, punts per use_physical_tlist); no physical tlist for rels pulled up under grouping sets; EXISTS subplans simplified (no `Output: 1`). tsrf passes individually; select_parallel 44→10 hunks. Stock physical_tlist. Whole stock 210/210.
 - P1-192: CREATE TABLE STORAGE clause (ColumnDef storage/storage_clause, shared attribute_storage), LIKE INCLUDING STORAGE/COMPRESSION, inheritance storage/compression merge + conflict errors, inline-compressed values keep their method on copy (recompressed with the stored method, ponytail). compression, compression_lz4 pass individually.
 - P1-195: Spi::execute_oneshot analyzes each statement of an EXECUTE string right before running it (multi-statement create+insert works). Cases in stock plpgsql.
