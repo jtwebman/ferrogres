@@ -1027,7 +1027,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: listed hunks gone (files run individually); stock 0 diffs; regress count not lower.
 
 ### P2-14 on-access heap pruning (heap_page_prune_opt)
-- status: todo
+- status: doing (agent, branch p2-14)
 - deps: —
 - owns: crates/storage (heapam pruning, visibility map), crates/query (scan hooks)
 - do: from P2-4g: stock prunes/defrags pages and may set hint bits on reads (pruneheap.c heap_page_prune_opt when free space is low), which affects VACUUM page counts (vacuum `vac_reltuples_new` expects reltuples -1) and tuple placement. Must keep page bytes identical to stock (oracle tests). Includes HOT chains if not done (P2-4e).
@@ -1248,7 +1248,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tidrangescan passes; join_hash / select_parallel counts drop (report); whole stock 0 diffs.
 
 ### P2-17 bulk relation extension (hio.c RelationAddBlocks with BulkInsertState)
-- status: doing (agent, branch p2-17)
+- status: done
+- note: heapam BulkInsert/insert_bulk (extend 1,1,2,4,…≤64, leftover pages first, extra pages to FSM when used, all-zero until used) for CTAS, matview/refresh, ALTER rewrite; COPY FROM buffers 1000 rows/64KB into heapam::insert_multi (heap_multi_insert), per-row lineno for flush errors, row-at-a-time fallback with BEFORE/INSTEAD triggers or volatile defaults; Transaction::storage_made_in_xact. Left: partitioned COPY row by row (stock buffers per partition); INSERT after first scan of a bulk-loaded table goes elsewhere in stock (scan sets VM → target block dropped; needs P2-14).
 - deps: —
 - owns: crates/storage (heap insert / hio, smgr extend), crates/query (CTAS/COPY/matview/rewrite bulk insert state)
 - do: CTAS of 10000 (int, text) rows: same 54 pages of tuples as stock, but stock's file is 64 pages — with a BulkInsertState, RelationGetBufferForTuple extends by several pages at once (hio.c RelationAddBlocks: extend_by_pages grows with bistate->already_extended_by, capped at MAX_BUFFERS_TO_EXTEND_BY; unused pages go to the FSM / bistate next_free..last_free). Affects pg_relation_size, relpages and costs-on EXPLAIN after CTAS/COPY/CREATE MATERIALIZED VIEW/ALTER rewrite. Plain INSERT (no bistate) already matches. Also check COPY FROM (multi-insert, heap_multi_insert) page counts.
@@ -1980,6 +1981,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-17: bulk relation extension + COPY multi-insert; file sizes after CTAS/COPY/matview/rewrite match stock.
 - P1-226: Parallel Tid Range Scan, parallel joins + Parallel Hash; tidrangescan passes, join_hash 31→18.
 - P2-15: GIN fastupdate pending list; gin passes.
 - P1-224: parallel plans (Gather, Parallel Seq Scan, partial aggregation), leader-only execution; write_parallel passes.
