@@ -2074,6 +2074,10 @@ pub struct SortKey {
     pub cmp_proc: Oid,
     pub reverse: bool,
     pub nulls_first: bool,
+    /// The collation of the key's expression; `Some(0)` if the parser found
+    /// none (a collatable type then fails when compared); `None` if the
+    /// planner did not record it.
+    pub collation: Option<Oid>,
 }
 
 /// Hashed grouping of a [`Plan::Agg`] (nodeAgg.c `AGG_HASHED`).

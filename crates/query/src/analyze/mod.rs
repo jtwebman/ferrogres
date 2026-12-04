@@ -1853,7 +1853,9 @@ fn values_collations(cx: &Cx, lists: &mut [Vec<Expr>]) -> Vec<Oid> {
         }
     }
     (0..lists.first().map_or(0, Vec::len))
-        .map(|i| collate::common_collation(cx.cat, &lists.iter().map(|l| &l[i]).collect::<Vec<_>>()))
+        .map(|i| {
+            collate::common_collation(cx.cat, &lists.iter().map(|l| &l[i]).collect::<Vec<_>>())
+        })
         .collect()
 }
 

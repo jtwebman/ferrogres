@@ -474,6 +474,7 @@ impl super::Planner<'_, '_> {
                     cmp_proc: 0,
                     reverse: false,
                     nulls_first: false,
+                    collation: None,
                 })
             }
         };

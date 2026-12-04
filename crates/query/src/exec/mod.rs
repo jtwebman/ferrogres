@@ -1011,7 +1011,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     (Some(_), _) | (_, Some(_)) => Vec::new(),
                     _ => group
                         .iter()
-                        .map(|k| Ok((k.clone(), expr::sort_function(cat, k.cmp_proc)?)))
+                        .map(|k| sort_fn(cat, k))
                         .collect::<Result<_>>()?,
                 },
                 hash,
@@ -1262,9 +1262,32 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
 
 /// Sort keys with their comparison functions.
 fn sort_fns(cat: &catalog::CatalogSnapshot, keys: &[SortKey]) -> Result<Vec<(SortKey, Support)>> {
-    keys.iter()
-        .map(|k| Ok((k.clone(), expr::sort_function(cat, k.cmp_proc)?)))
-        .collect()
+    keys.iter().map(|k| sort_fn(cat, k)).collect()
+}
+
+/// A sort key with its comparison function. varstr_cmp's check_collation_set
+/// fails when two rows are compared with no collation (bttextcmp, bpcharcmp).
+fn sort_fn(cat: &catalog::CatalogSnapshot, k: &SortKey) -> Result<(SortKey, Support)> {
+    if k.collation == Some(0) && matches!(k.cmp_proc, 360 | 1078) {
+        let f = Support::new(|_| {
+            Err(error!(
+                sqlstate::INDETERMINATE_COLLATION,
+                "could not determine which collation to use for string comparison"
+            )
+            .hint(
+                "Use the COLLATE clause to set the collation explicitly.",
+                vec![],
+            ))
+        });
+        return Ok((
+            SortKey {
+                cmp_proc: 0,
+                ..k.clone()
+            },
+            f,
+        ));
+    }
+    Ok((k.clone(), expr::sort_function(cat, k.cmp_proc)?))
 }
 
 fn input<'a>(cx: &ExecCx<'a>, child: &Option<Box<Plan>>) -> Result<Input> {

@@ -1361,11 +1361,30 @@ impl<'a> Ex<'a> {
                 {
                     self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
                 }
+                // a collation-only RelabelType (COLLATE in ORDER BY) shows its argument
+                Some(mut c) if sk.is_some() => {
+                    if let Expr::Relabel(r) = &*c.expr
+                        && r.arg.typ() == r.resulttype
+                        && r.arg.typmod() == r.resulttypmod
+                    {
+                        c.expr = std::borrow::Cow::Owned((*r.arg).clone());
+                    }
+                    self.deparse_ref(&c, prefix, true)
+                }
                 Some(c) => self.deparse_ref(&c, prefix, true),
                 None => "?".into(),
             };
             if let Some(k) = sk {
-                // show_sortorder_options (ponytail: no COLLATE)
+                // show_sortorder_options: COLLATE if not the type's default
+                if let Some(coll) = k.collation.filter(|&c| c != 0)
+                    && let Some(c) = out_col(child, col, lvl).or_else(|| out_col(sh.p, col, sh.lvl))
+                    && self
+                        .cat
+                        .typ(c.expr.typ())
+                        .is_some_and(|t| t.typcollation != coll)
+                {
+                    s.push_str(&format!(" COLLATE {}", self.collation_name(coll)));
+                }
                 if k.reverse {
                     s.push_str(" DESC");
                 }

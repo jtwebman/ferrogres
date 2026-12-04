@@ -1,0 +1,29 @@
+-- P1-218: implicit collation conflicts (parse_collate.c), ILIKE per collation.
+CREATE TABLE cc1 (a int, x text COLLATE "C", y text COLLATE "POSIX");
+CREATE TABLE cc2 (a int, x text COLLATE "POSIX");
+INSERT INTO cc1 VALUES (1, 'hij', 'HIJ'), (2, 'HIJ', 'hij');
+INSERT INTO cc2 VALUES (1, 'abc');
+SELECT array_agg(a ORDER BY x||y) FROM cc1;
+SELECT array_agg(a ORDER BY x) FROM cc1;
+SELECT x, y FROM cc1 ORDER BY x || y;
+SELECT x, y FROM cc1 GROUP BY x || y;
+SELECT x FROM cc1 UNION SELECT x FROM cc2;
+SELECT x FROM cc1 INTERSECT SELECT x FROM cc2;
+SELECT x FROM cc1 EXCEPT SELECT x FROM cc2;
+SELECT x FROM cc1 UNION ALL SELECT x FROM cc2;
+SELECT x COLLATE "C" FROM cc1 UNION SELECT x FROM cc2;
+SELECT x FROM cc1 UNION SELECT x COLLATE "POSIX" FROM cc2;
+SELECT x < y FROM cc1;
+SELECT x = y FROM cc1;
+SELECT x < y FROM cc1 WHERE false;
+SELECT x || y FROM cc1;
+SELECT x FROM cc1 UNION ALL SELECT x FROM cc2 ORDER BY 1;
+WITH RECURSIVE foo(x) AS
+   (SELECT x FROM (VALUES('a' COLLATE "C"),('b')) t(x)
+   UNION ALL
+   SELECT (x || 'c') COLLATE "POSIX" FROM foo WHERE length(x) < 3)
+SELECT * FROM foo;
+SET client_encoding TO UTF8;
+SELECT 'ÉA' ILIKE 'éa' COLLATE PG_C_UTF8 AS a, 'ÉA' ILIKE 'éa' COLLATE "C" AS c;
+SELECT 'É' NOT ILIKE 'é' COLLATE PG_UNICODE_FAST AS a, 'É' NOT ILIKE 'é' COLLATE "C" AS c;
+SELECT 'ǅ' ILIKE 'ǆ' COLLATE PG_UNICODE_FAST AS a;

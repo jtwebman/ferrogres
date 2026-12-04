@@ -159,6 +159,8 @@ pub fn regex_native(prosrc: &str) -> Option<Native> {
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
     Some(match prosrc {
+        "texticlike" | "nameiclike" => Scalar(|cx, a| ilike(cx, a, false)),
+        "texticnlike" | "nameicnlike" => Scalar(|cx, a| ilike(cx, a, true)),
         // formatting.c str_tolower etc. under a builtin collation's ctype (pg_locale_builtin.c)
         "lower" => Scalar(|cx, a| case_map(cx, a, types::unicode_case::Kind::Lower)),
         "upper" => Scalar(|cx, a| case_map(cx, a, types::unicode_case::Kind::Upper)),
@@ -1977,16 +1979,19 @@ fn case_map(
     a: &[Option<Datum>],
     kind: types::unicode_case::Kind,
 ) -> Result<Option<Datum>> {
-    use types::unicode_case::{Kind, convert};
     let Some(d) = &a[0] else { return Ok(None) };
-    let s = d.as_bytes();
+    Ok(Some(text(map_case(cx, d.as_bytes(), kind))))
+}
+
+fn map_case(cx: &FnCx, s: &[u8], kind: types::unicode_case::Kind) -> Vec<u8> {
+    use types::unicode_case::{Kind, convert};
     let locale = cx
         .io
         .cat
         .collation(cx.collation)
         .filter(|c| c.collprovider == b'b')
         .and_then(|c| c.colllocale.as_deref());
-    Ok(Some(text(match locale {
+    match locale {
         Some("C.UTF-8") => convert(s, kind, false),
         Some("PG_UNICODE_FAST") => convert(s, kind, true),
         _ => match kind {
@@ -1994,7 +1999,23 @@ fn case_map(
             Kind::Title => types::initcap(s),
             _ => types::lower(s),
         },
-    })))
+    }
+}
+
+/// like.c Generic_Text_IC_like: both sides through the collation's `lower()`.
+fn ilike(cx: &FnCx, a: &[Option<Datum>], negate: bool) -> Result<Option<Datum>> {
+    let (Some(s), Some(p)) = (&a[0], &a[1]) else {
+        return Ok(None);
+    };
+    let lo = |d: &Datum| {
+        map_case(
+            cx,
+            types::name_str(d.as_bytes()),
+            types::unicode_case::Kind::Lower,
+        )
+    };
+    let m = types::textlike(&lo(s), &lo(p))?;
+    Ok(Some(Datum::from_bool(m != negate)))
 }
 
 const INT4_ELEM: types::array::Elem = types::array::Elem {

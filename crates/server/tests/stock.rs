@@ -4728,6 +4728,24 @@ fn regex_locale() {
     assert!(a == b, "regex_locale.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-218: `sql/collate_conflict.sql` (implicit collation conflicts, ILIKE per
+/// collation): identical to stock.
+#[test]
+fn collate_conflict() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "collate_conflict.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "collate_conflict.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("implicit collations"), "stock:\n{a}");
+    assert!(a == b, "collate_conflict.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-96: `sql/merge.sql` (upstream merge.sql without what needs features
 /// outside MERGE, plus EXPLAIN ANALYZE counters, PREPARE, partitions)
 /// through psql on fresh stock and ferrogres folders: identical output.

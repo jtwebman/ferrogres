@@ -533,7 +533,14 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
     // case mapping depends on the call's collation
     if matches!(
         p.prosrc.as_str(),
-        "lower" | "upper" | "initcap" | "casefold"
+        "lower"
+            | "upper"
+            | "initcap"
+            | "casefold"
+            | "texticlike"
+            | "texticnlike"
+            | "nameiclike"
+            | "nameicnlike"
     ) && let Some(n) = super::funcs::native(&p.prosrc)
     {
         return Ok((Impl::Native(n), p.proisstrict));
@@ -1570,12 +1577,27 @@ fn hashed_keys(
         let Some(col) = sp.param_ids.iter().position(|&i| i == p.paramid) else {
             return Ok(None);
         };
-        keys.push((
-            c(l)?,
-            function_support(cat, lf)?.0,
-            col,
-            function_support(cat, rf)?.0,
-        ));
+        // hashtext, hashbpchar: check_collation_set-like error for "string hashing"
+        let hashfn = |f| {
+            if o.inputcollid == 0
+                && cat
+                    .proc(f)
+                    .is_some_and(|p| matches!(p.prosrc.as_str(), "hashtext" | "hashbpchar"))
+            {
+                return Ok(types::Support::new(|_| {
+                    Err(error!(
+                        sqlstate::INDETERMINATE_COLLATION,
+                        "could not determine which collation to use for string hashing"
+                    )
+                    .hint(
+                        "Use the COLLATE clause to set the collation explicitly.",
+                        vec![],
+                    ))
+                }));
+            }
+            function_support(cat, f).map(|s| s.0)
+        };
+        keys.push((c(l)?, hashfn(lf)?, col, hashfn(rf)?));
     }
     Ok(Some(keys))
 }
@@ -1704,7 +1726,10 @@ impl ExprState {
                         sqlstate::INDETERMINATE_COLLATION,
                         "could not determine which collation to use for string comparison"
                     )
-                    .hint("Use the COLLATE clause to set the collation explicitly.", vec![]));
+                    .hint(
+                        "Use the COLLATE clause to set the collation explicitly.",
+                        vec![],
+                    ));
                 }
                 None
             }

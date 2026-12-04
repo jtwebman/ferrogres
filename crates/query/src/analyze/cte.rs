@@ -294,6 +294,29 @@ impl ParseState<'_> {
                         te.expr.location(),
                     ));
                 }
+                if te.expr.collation() != cols.colls[i] {
+                    let name = |o| {
+                        self.cx
+                            .cat
+                            .collation(o)
+                            .map_or(String::new(), |c| c.collname.clone())
+                    };
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::COLLATION_MISMATCH,
+                            "recursive query \"%s\" column %d has collation \"%s\" in non-recursive term but collation \"%s\" overall",
+                            &item.name,
+                            i as i32 + 1,
+                            name(cols.colls[i]),
+                            name(te.expr.collation())
+                        )
+                        .hint(
+                            "Use the COLLATE clause to set the collation of the non-recursive term.",
+                            vec![],
+                        ),
+                        te.expr.location(),
+                    ));
+                }
             }
         }
         if item.search.is_some() || item.cycle_raw.is_some() {
