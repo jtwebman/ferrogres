@@ -2606,8 +2606,11 @@ impl<'f, 'a> Estate<'f, 'a> {
             // exec_dynquery_with_params + SPI_cursor_parse_open
             let (sql, vals, hooks) = self.dyn_query(d, params)?;
             let mode = RawParseMode::Default;
+            let plan = self.spi_call(mode, &sql, true, |s| {
+                s.spi.prepare(&sql, mode, Some(&hooks))
+            })?;
+            Spi::check_cursor_plan(&plan)?;
             return self.spi_call(mode, &sql, true, |s| {
-                let plan = s.spi.prepare(&sql, mode, Some(&hooks))?;
                 s.spi.cursor_open(name, &plan, &vals, opts)
             });
         } else if let Some(c) = decl {
@@ -2626,6 +2629,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         let e = &self.func.exprs[q];
         let (mode, sql) = (e.mode, e.query.clone());
         let p = self.spi_call(mode, &sql, true, |s| s.plan(q))?;
+        Spi::check_cursor_plan(&p.plan)?;
         let vals = self.param_values(&p)?;
         self.spi_call(mode, &sql, true, |s| {
             s.spi.cursor_open(name, &p.plan, &vals, opts)

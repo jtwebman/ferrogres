@@ -146,6 +146,45 @@ pub(crate) fn columns_of(q: &Query) -> Option<Vec<SpiColumn>> {
     )
 }
 
+/// The statement of a plan a cursor can run (`SPI_is_cursor_plan`).
+fn cursor_stmt(plan: &SpiPlan) -> Result<(&Query, &Planned, &crate::aclchk::Perms)> {
+    // matches src/backend/executor/spi.c SPI_cursor_open_internal
+    match &plan.stmts[..] {
+        [
+            SpiStmt::Planned {
+                query,
+                planned,
+                perms,
+                columns: Some(_),
+            },
+        ] => Ok((query, planned, perms)),
+        [s] => {
+            let tag = match s {
+                SpiStmt::Planned { query, .. } => match query.command_type {
+                    CmdType::Insert => "INSERT",
+                    CmdType::Update => "UPDATE",
+                    CmdType::Delete => "DELETE",
+                    CmdType::Merge => "MERGE",
+                    CmdType::Select => "SELECT INTO",
+                },
+                SpiStmt::Utility(raw) => match &raw.stmt {
+                    Stmt::CreateTableAs(c) if c.is_select_into => "SELECT INTO",
+                    st => crate::funccmds::tag(st),
+                },
+                SpiStmt::Call { .. } => "CALL",
+            };
+            Err(error!(
+                sqlstate::INVALID_CURSOR_DEFINITION,
+                "cannot open %s query as cursor", tag
+            ))
+        }
+        _ => Err(error!(
+            sqlstate::INVALID_CURSOR_DEFINITION,
+            "cannot open multi-query plan as cursor"
+        )),
+    }
+}
+
 /// A prepared query string.
 pub struct SpiPlan {
     /// The catalogs it was analyzed against (re-prepare if they changed).
@@ -815,6 +854,11 @@ impl<'a> Spi<'a> {
         f(&ctx)
     }
 
+    /// `SPI_is_cursor_plan`, with `SPI_cursor_open`'s errors when not.
+    pub fn check_cursor_plan(plan: &SpiPlan) -> Result<()> {
+        cursor_stmt(plan).map(drop)
+    }
+
     /// `SPI_cursor_open`: open `plan` with `params` as SQL cursor `name`,
     /// which the caller checked is free.
     pub fn cursor_open(
@@ -824,43 +868,7 @@ impl<'a> Spi<'a> {
         params: &[Option<Datum>],
         options: i32,
     ) -> Result<()> {
-        // matches src/backend/executor/spi.c SPI_cursor_open_internal
-        let (query, planned, perms) = match &plan.stmts[..] {
-            [
-                SpiStmt::Planned {
-                    query,
-                    planned,
-                    perms,
-                    columns: Some(_),
-                },
-            ] => (query, planned, perms),
-            [s] => {
-                let tag = match s {
-                    SpiStmt::Planned { query, .. } => match query.command_type {
-                        CmdType::Insert => "INSERT",
-                        CmdType::Update => "UPDATE",
-                        CmdType::Delete => "DELETE",
-                        CmdType::Merge => "MERGE",
-                        CmdType::Select => "SELECT INTO",
-                    },
-                    SpiStmt::Utility(raw) => match &raw.stmt {
-                        Stmt::CreateTableAs(c) if c.is_select_into => "SELECT INTO",
-                        st => crate::funccmds::tag(st),
-                    },
-                    SpiStmt::Call { .. } => "CALL",
-                };
-                return Err(error!(
-                    sqlstate::INVALID_CURSOR_DEFINITION,
-                    "cannot open %s query as cursor", tag
-                ));
-            }
-            _ => {
-                return Err(error!(
-                    sqlstate::INVALID_CURSOR_DEFINITION,
-                    "cannot open multi-query plan as cursor"
-                ));
-            }
-        };
+        let (query, planned, perms) = cursor_stmt(plan)?;
         if self.readonly_func
             && let Some(what) = query.not_read_only()
         {
@@ -870,26 +878,30 @@ impl<'a> Spi<'a> {
             ));
         }
         let cat = &plan.catalog;
-        let columns = columns_of(query).map(|cols| {
-            cols.into_iter()
-                .map(|c| {
-                    let (typ, typmod) = cat.base_type_and_typmod(c.typ, c.typmod);
-                    crate::Column {
-                        name: c.name,
-                        table_oid: 0,
-                        column: 0,
-                        type_oid: typ,
-                        type_size: cat.typ(typ).map_or(-1, |t| t.typlen),
-                        type_modifier: typmod,
-                    }
-                })
-                .collect()
-        });
+        let tl = match query.command_type {
+            CmdType::Select => &query.target_list,
+            _ => &query.returning_list,
+        };
+        let columns = tl
+            .iter()
+            .filter(|t| !t.resjunk)
+            .map(|t| {
+                let (typ, typmod) = cat.base_type_and_typmod(t.expr.typ(), t.expr.typmod());
+                crate::Column {
+                    name: t.resname.clone().unwrap_or_else(|| "?column?".into()),
+                    table_oid: t.resorigtbl,
+                    column: t.resorigcol,
+                    type_oid: typ,
+                    type_size: cat.typ(typ).map_or(-1, |t| t.typlen),
+                    type_modifier: typmod,
+                }
+            })
+            .collect();
         let p = crate::Prepared {
-            query: (**query).clone(),
-            plan: (**planned).clone(),
+            query: query.clone(),
+            plan: planned.clone(),
             perms: perms.clone(),
-            columns,
+            columns: Some(columns),
             notices: RefCell::new(Vec::new()),
             plan_error: None,
             rules: Default::default(),
