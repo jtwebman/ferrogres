@@ -71,3 +71,18 @@ SELECT name, overpaid(emp.*) FROM emp ORDER BY name;
 CREATE FUNCTION test_translation() RETURNS void
     AS :'regresslib' LANGUAGE C;
 SELECT test_translation();
+
+-- trigger_return_old: BEFORE ROW trigger returning tg_trigtuple
+CREATE FUNCTION trigger_return_old() RETURNS trigger
+    AS :'regresslib' LANGUAGE C;
+CREATE TABLE tro (f1 int, f2 text);
+CREATE TRIGGER tro BEFORE INSERT OR UPDATE OR DELETE ON tro
+    FOR EACH ROW EXECUTE PROCEDURE trigger_return_old();
+INSERT INTO tro VALUES (1, 'foo');
+SELECT * FROM tro;
+UPDATE tro SET f1 = 10, f2 = 'bar';
+SELECT * FROM tro;
+DELETE FROM tro;
+SELECT * FROM tro;
+DROP TABLE tro;
+DROP FUNCTION trigger_return_old();
