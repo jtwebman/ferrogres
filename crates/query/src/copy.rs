@@ -1922,6 +1922,15 @@ fn copy_from(
                     match r {
                         Ok(d) => row[m] = d,
                         Err(e) if o.on_error == OnError::Stop => return Err(e),
+                        // matches fmgr.c InputFunctionCallSafe: C-language input
+                        // functions (regress.c widget_in) can't report soft errors
+                        Err(e)
+                            if ecx.io.cat.typ(a.atttypid).is_some_and(|t| {
+                                ecx.io.cat.proc(t.typinput).is_some_and(|p| p.prolang == 13)
+                            }) =>
+                        {
+                            return Err(e);
+                        }
                         Err(_) => {
                             // matches copyfromparse.c: a domain rejecting NULL
                             // makes ON_ERROR SET_NULL an error

@@ -1243,6 +1243,43 @@ fn copy() {
     }
 }
 
+/// `sql/small_sweep_a.sql` (P1-221: small regress-file fixes) through
+/// `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn small_sweep_a() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let text = include_str!("sql/small_sweep_a.sql").replace("@REGRESSLIB@", &regress_lib(&bin));
+    let script = difftest::split::split(&text);
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "small_sweep_a.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/vacuum.sql` (VACUUM, ANALYZE, tablespaces, P1-60) through
 /// `difftest`, simple protocol: zero differences.
 #[test]
