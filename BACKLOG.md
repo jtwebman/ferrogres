@@ -1087,7 +1087,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: temp passes individually; stock 0 diffs; regress count not lower.
 
 ### P1-208 backend exit: temp schema cleanup finishes before the session is gone
-- status: doing (agent, branch p1-208)
+- status: done (no change)
+- note: stock has the same race: Terminate → proc_exit, temp cleanup in a before_shmem_exit callback after the socket closes; psql \c connects before PQfinish. Stock showed the old temp tables in 13/400 reconnects. No regress test can rely on it.
 - deps: —
 - owns: crates/server (session exit), crates/query (temp namespace cleanup)
 - do: from P1-205: after psql `\c`, our old session drops its temp tables asynchronously, so a new session's catalog lookup can still see them. Stock removes temp objects in the exiting backend (ShutdownPostgres → RemoveTempRelationsCallback) before the client sees the connection close? Check what ordering stock guarantees (pg_regress tests rely on it) and match: e.g. do the cleanup before acknowledging Terminate / closing the socket.
@@ -1819,6 +1820,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-208: no change: stock also cleans temp schemas after the client disconnects (raced 13/400 against stock).
 - P1-207: ON COMMIT actions like PreCommit_on_commit_actions (truncate DELETE ROWS tables, then one CASCADE drop of ON COMMIT DROP tables; partitioned tables not truncated — was "could not find relation mapping"/"cache lookup failed"); heap_truncate_check_fks shared with TRUNCATE; func-style type cast skips pg_temp; storage Transaction accessed_temp flag → PREPARE refused; current_schema() creates a pending temp namespace. Stock temp_oncommit. Whole stock 219/219.
 - P1-205: system catalogs get index paths (ignore_system_indexes honoured); index/index-only/bitmap/hash fetches and CLUSTER follow HOT chains (heap_hot_search_buffer) — catalog lookups returned 0 rows for initdb's HOT-updated tuples; LIKE prefix consts take string_to_const collation; skip-scan uses column n_distinct; relabel-over-relabel collapsed after pull-up. regex, btree_index pass. Stock catalog_indexscan. Whole stock 219/219.
 - P1-206: SQL SRFs in FROM inlined like inline_function_in_from (all stock conditions, EXECUTE checked, LATERAL args, polymorphic/record), regress test_inline_in_from_support_func; DISTINCT ON keys fixed by constants dropped, none left → Limit; Subquery Scan kept when the final tlist has junk columns. select_distinct_on passes; select_distinct -3 hunks. Stock srf_inline. Whole stock 218/218.
