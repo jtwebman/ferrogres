@@ -40,6 +40,36 @@ impl RowDesc {
     fn version(&self) -> u64 {
         self.versions.last().copied().unwrap_or(0)
     }
+
+    /// The header of composites of named type `typid` formed with this
+    /// descriptor (`heap_tuple_set_datum` with the descriptor's version).
+    pub fn stamp(&self, typid: Oid) -> Stamp {
+        Stamp {
+            typid,
+            typmod: -1,
+            version: self.version(),
+        }
+    }
+
+    /// Same descriptor version (`er_tupdesc_id` equal, as far as layouts go).
+    pub fn same_version(&self, o: &RowDesc) -> bool {
+        self.versions == o.versions
+    }
+
+    /// pl_exec.c `compatible_tupdescs`: may a tuple of `self` be stored
+    /// as one of `dst`?
+    // matches src/pl/plpgsql/src/pl_exec.c compatible_tupdescs
+    pub fn compatible_with(&self, dst: &RowDesc) -> bool {
+        self.attrs.len() == dst.attrs.len()
+            && self.attrs.iter().zip(&dst.attrs).all(|(s, d)| {
+                (s.typid == 0) == (d.typid == 0)
+                    && if d.typid != 0 {
+                        s.typid == d.typid
+                    } else {
+                        s.len == d.len && s.align == d.align
+                    }
+            })
+    }
 }
 
 /// A deformed composite datum.
