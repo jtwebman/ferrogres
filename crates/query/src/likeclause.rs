@@ -44,6 +44,8 @@ pub(crate) struct Like {
     nn_comments: Vec<(String, String)>,
     /// INCLUDING GENERATED: `(column, source table, source's adbin)`.
     pub gens: Vec<(String, Oid, String)>,
+    /// Columns whose NOT NULL constraint is NO INHERIT in the source.
+    pub noinherit_nn: Vec<String>,
 }
 
 /// Whether the clause copies identity columns.
@@ -117,7 +119,12 @@ pub(crate) fn identity_columns(
 }
 
 /// `transformTableLikeClause`.
-pub(crate) fn transform(cx: &Cx, ctx: &QueryCtx, l: &TableLikeClause) -> Result<Like> {
+pub(crate) fn transform(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    l: &TableLikeClause,
+    isforeign: bool,
+) -> Result<Like> {
     let cat = cx.cat;
     let relid = source(cx, l, false)?.unwrap();
     let rel = cat.rel(relid).unwrap();
@@ -162,12 +169,19 @@ pub(crate) fn transform(cx: &Cx, ctx: &QueryCtx, l: &TableLikeClause) -> Result<
         col_comments: Vec::new(),
         nn_comments: Vec::new(),
         gens: Vec::new(),
+        noinherit_nn: Vec::new(),
     };
     for a in cat.columns(relid) {
         if a.attisdropped {
             continue;
         }
         let nn = not_nulls.iter().find(|n| n.1 == a.attnum);
+        if nn.is_some_and(|n| {
+            cat.constraints_of(relid)
+                .any(|c| c.oid == n.2 && c.connoinherit)
+        }) {
+            like.noinherit_nn.push(a.attname.clone());
+        }
         let mut col = ColumnDef {
             name: a.attname.clone(),
             typid: a.atttypid,
@@ -186,10 +200,10 @@ pub(crate) fn transform(cx: &Cx, ctx: &QueryCtx, l: &TableLikeClause) -> Result<
             storage_clause: 0,
         };
         // expandTableLikeClause: INCLUDING STORAGE / COMPRESSION
-        if opts & CREATE_TABLE_LIKE_STORAGE != 0 {
+        if opts & CREATE_TABLE_LIKE_STORAGE != 0 && !isforeign {
             col.storage = a.attstorage;
         }
-        if opts & CREATE_TABLE_LIKE_COMPRESSION != 0 {
+        if opts & CREATE_TABLE_LIKE_COMPRESSION != 0 && !isforeign {
             col.compression = a.attcompression;
         }
         if a.atthasdef && a.attgenerated != 0 {
@@ -293,29 +307,56 @@ pub(crate) fn expand(
                     ),
                 ));
             }
-            if snap.constraints_of(new).any(|k| k.conname == c.conname) {
-                return Err(error!(
-                    sqlstate::DUPLICATE_OBJECT,
-                    "constraint \"%s\" for relation \"%s\" already exists",
-                    &c.conname,
-                    &new_rv.relname
-                ));
-            }
             let k = crate::constraints::describe(&snap, new, e)?;
-            let chk = NewCheck {
-                name: c.conname.clone(),
-                conbin: k.conbin,
-                conkey: k.conkey,
-                deps: k.deps,
-                is_local: true,
-                inhcount: 0,
-                no_inherit: c.connoinherit,
-                enforced: c.conenforced,
-                // sic: initially_valid = enforced
-                validated: c.conenforced,
+            // AddRelationNewConstraints with allow_merge: an inherited check of
+            // the same name and expression is merged.
+            let ac = ast::Constraint {
+                conname: Some(c.conname.clone()),
+                is_enforced: c.conenforced,
+                initially_valid: c.conenforced,
+                is_no_inherit: c.connoinherit,
+                ..Default::default()
             };
-            snap = snap.add_check(ctx.xact, new, &chk)?;
-            ctx.xact.command_counter_increment()?;
+            let cooked = crate::constraints::Cooked {
+                expr: k.expr.clone(),
+                conbin: k.conbin.clone(),
+                conkey: k.conkey.clone(),
+                deps: k.deps.clone(),
+            };
+            let merged = crate::constraints::merge_existing(
+                ctx,
+                &snap,
+                new,
+                &c.conname,
+                &cooked,
+                (true, true),
+                &ac,
+            )?;
+            if let Some(next) = merged {
+                snap = next;
+            } else {
+                if c.connoinherit && snap.rel(new).is_some_and(|r| r.relkind == b'p') {
+                    return Err(error!(
+                        sqlstate::INVALID_TABLE_DEFINITION,
+                        "cannot add NO INHERIT constraint to partitioned table \"%s\"",
+                        &new_rv.relname
+                    ));
+                }
+                let chk = NewCheck {
+                    name: c.conname.clone(),
+                    conbin: k.conbin,
+                    conkey: k.conkey,
+                    deps: k.deps,
+                    is_local: true,
+                    inhcount: 0,
+                    no_inherit: c.connoinherit,
+                    enforced: c.conenforced,
+                    // sic: initially_valid = enforced
+                    validated: c.conenforced,
+                };
+                snap = snap.add_check(ctx.xact, new, &chk)?;
+                ctx.xact.command_counter_increment()?;
+            }
             if opts & CREATE_TABLE_LIKE_COMMENTS != 0
                 && let Some(text) = snap.get_comment(ctx.xact, PG_CONSTRAINT, c.oid, 0)?
                 && let Some(nc) = snap.constraints_of(new).find(|k| k.conname == c.conname)
@@ -324,7 +365,10 @@ pub(crate) fn expand(
             }
         }
     }
-    if opts & CREATE_TABLE_LIKE_INDEXES != 0 && snap.rel(src).is_some_and(|r| r.relhasindex) {
+    if opts & CREATE_TABLE_LIKE_INDEXES != 0
+        && snap.rel(src).is_some_and(|r| r.relhasindex)
+        && snap.rel(new).is_some_and(|r| r.relkind != b'f')
+    {
         let mut indexes: Vec<PgIndex> = snap.indexes_of(src).cloned().collect();
         indexes.sort_by_key(|i| i.indexrelid);
         for ix in indexes {

@@ -1187,6 +1187,33 @@ fn inherit() {
     }
 }
 
+/// P1-199: `sql/create_table_like_159.sql` (LIKE merging inherited checks, NO
+/// INHERIT not-null, foreign table LIKE, RETURNING system columns of routed
+/// rows, ON CONFLICT DO UPDATE xmax) through `difftest`: zero differences.
+#[test]
+fn create_table_like_159() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/create_table_like_159.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "create_table_like_159.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements >= 25, "{sum:?}");
+}
+
 /// `sql/copy.sql` (COPY, P1-40) through `difftest`, simple and extended
 /// protocol: zero differences.
 #[test]

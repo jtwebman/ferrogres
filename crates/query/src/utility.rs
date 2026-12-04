@@ -1245,7 +1245,7 @@ pub(crate) fn create_relation_ext(
                 continue;
             }
             TableElt::TableLikeClause(l) => {
-                let like = crate::likeclause::transform(cx, ctx, l)?;
+                let like = crate::likeclause::transform(cx, ctx, l, foreign.is_some())?;
                 columns.extend(like.columns.iter().cloned());
                 likes.push(like);
                 continue;
@@ -1359,7 +1359,21 @@ pub(crate) fn create_relation_ext(
             }
         }
     }
-    let noinh = not_null_constraints(stmt, &mut m, &tcons.not_nulls, kind)?;
+    let mut noinh = not_null_constraints(stmt, &mut m, &tcons.not_nulls, kind)?;
+    // transformTableLikeClause: a NO INHERIT NOT NULL is copied as such.
+    for l in &likes {
+        for col in &l.noinherit_nn {
+            if kind == b'p' {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "not-null constraints on partitioned tables cannot be NO INHERIT"
+                ));
+            }
+            if !noinh.contains(col) {
+                noinh.push(col.clone());
+            }
+        }
+    }
     // transformIndexConstraints: PRIMARY KEY columns are NOT NULL.
     let table_rv = ast::RangeVar {
         catalogname: None,
