@@ -1034,7 +1034,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: vacuum passes individually; oracle tests byte-identical; stock 0 diffs.
 
 ### P2-15 GIN fastupdate pending list
-- status: doing (agent, branch p2-15)
+- status: done
+- note: gin/fast.rs (fast insert, ginInsertCleanup in work_mem batches, GIN_DELETED list pages to FSM, alloc reuses FSM pages); vacuum flushes; reloptions fastupdate/gin_pending_list_limit. gin passes individually; gin_pending stock test byte-identical sizes. Left: no GIN WAL records (FPIs only, no gin redo); pg_relation_size(idx,'fsm') reads disk not buffers (0 until checkpoint; dbsizefuncs.rs); planner ignores pending pages; batch split is an allocator estimate; autovacuum/analyze cleanup variants.
 - deps: —
 - owns: crates/storage (gin)
 - do: from P2-4g: ginfast.c pending list (ginInsertCleanup, gin_clean_pending_list returning pages processed, flush on vacuum/autovacuum/work_mem, gin_pending_list_limit reloption/GUC); gin line 12 hunk.
@@ -1239,14 +1240,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join-alias whole-row EXPLAIN hunks in join.out gone; stock 0 diffs.
 
 ### P1-226 parallel query part 2: parallel joins, Parallel Hash, Parallel Append, parallel index/tidrange scans
-- status: todo
+- status: doing (agent, branch p1-226)
 - deps: P1-224
 - owns: crates/query (plan: partial join paths, parallel append, parallel index paths; exec: Parallel Hash as leader-only)
 - do: P1-224 left these (see its note). join_hash (31 hunks, Parallel Hash Join / Parallel Hash), select_parallel join + append cases, tidrangescan (Parallel Tid Range Scan, 3 hunks), partition_prune/partition_aggregate parallel hunks. Port joinpath.c consider_parallel_nestloop / consider_parallel_mergejoin / hash_inner_and_outer partial paths (parallel_hash), allpaths.c add_paths_to_append_rel partial + parallel-aware append, create_partial_bitmap_paths, indxpath partial index paths (compute_parallel_worker with index pages), tidpath parallel range scan. Executor stays leader-only.
 - done when: tidrangescan passes; join_hash / select_parallel counts drop (report); whole stock 0 diffs.
 
 ### P2-17 bulk relation extension (hio.c RelationAddBlocks with BulkInsertState)
-- status: todo
+- status: doing (agent, branch p2-17)
 - deps: —
 - owns: crates/storage (heap insert / hio, smgr extend), crates/query (CTAS/COPY/matview/rewrite bulk insert state)
 - do: CTAS of 10000 (int, text) rows: same 54 pages of tuples as stock, but stock's file is 64 pages — with a BulkInsertState, RelationGetBufferForTuple extends by several pages at once (hio.c RelationAddBlocks: extend_by_pages grows with bistate->already_extended_by, capped at MAX_BUFFERS_TO_EXTEND_BY; unused pages go to the FSM / bistate next_free..last_free). Affects pg_relation_size, relpages and costs-on EXPLAIN after CTAS/COPY/CREATE MATERIALIZED VIEW/ALTER rewrite. Plain INSERT (no bistate) already matches. Also check COPY FROM (multi-insert, heap_multi_insert) page counts.
@@ -1964,6 +1965,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-15: GIN fastupdate pending list; gin passes.
 - P1-224: parallel plans (Gather, Parallel Seq Scan, partial aggregation), leader-only execution; write_parallel passes.
 - P1-223: insertion-ordered reltarget; scan Output order matches stock.
 - P1-220: nulled whole-row Vars are NULL, UPDATE FROM target scoping errors, FOR UPDATE of a join error.
