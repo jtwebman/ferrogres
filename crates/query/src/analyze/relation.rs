@@ -674,6 +674,7 @@ impl ParseState<'_> {
             },
             row_format: ast::CoercionForm::ImplicitCast,
             colnames: if named { Vec::new() } else { colnames },
+            wholerow: Syn(ns.rtindex, 0, up),
             location: Loc(loc),
         });
         // `old` / `new`: NULL when that row doesn't exist

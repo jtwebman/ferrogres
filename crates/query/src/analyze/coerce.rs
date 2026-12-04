@@ -452,6 +452,7 @@ impl Cx<'_> {
             row_typeid: base,
             row_format: cformat,
             colnames: Vec::new(),
+            wholerow: Default::default(),
             location: Loc(location),
         });
         // a domain target applies its constraints

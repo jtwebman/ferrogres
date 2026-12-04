@@ -886,6 +886,18 @@ impl Ece<'_, '_> {
             }
             Expr::FieldSelect(mut f) => {
                 self.fold_mut(&mut f.arg)?;
+                // a field of a ROW (a whole-row reference here) is that
+                // argument (rowtype_field_matches: of the same type)
+                if let Expr::Row(r) = &f.arg
+                    && let Some(fld) = (f.fieldnum > 0)
+                        .then(|| r.args.get(f.fieldnum as usize - 1))
+                        .flatten()
+                    && fld.typ() == f.resulttype
+                    && fld.typmod() == f.resulttypmod
+                    && fld.collation() == f.resultcollid
+                {
+                    return Ok(fld.clone());
+                }
                 Expr::FieldSelect(f)
             }
             Expr::FieldStore(mut f) => {

@@ -8569,6 +8569,18 @@ fn join_removal() {
     difftest_file("join_removal.sql", include_str!("sql/join_removal.sql"), 20);
 }
 
+/// `sql/join_wholerow_scoping.sql` (P1-220: whole-row references are NULL
+/// above the outer join that null-extends them; UPDATE FROM / DELETE USING
+/// items can't see the target; FOR UPDATE of a join alias).
+#[test]
+fn join_wholerow_scoping() {
+    difftest_file(
+        "join_wholerow_scoping.sql",
+        include_str!("sql/join_wholerow_scoping.sql"),
+        30,
+    );
+}
+
 /// `sql/planner_costs.sql` (P1-169: innerrel_is_unique for unique indexes
 /// and DISTINCT / GROUP BY / UNION / aggregate subqueries, "Inner Unique"
 /// and the first-match join costs; mergejoinscansel); plans with costs,

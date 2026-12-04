@@ -463,6 +463,10 @@ pub struct RowExpr {
     pub row_format: CoercionForm,
     /// Field names, for `record` only.
     pub colnames: Vec<String>,
+    /// The whole-row Var `(rtindex, 0, levelsup)` the analyzer expanded
+    /// into this row of its columns (`makeWholeRowVar`); `(0, 0, 0)` for
+    /// none. The planner nulls it above outer joins (`plan::wholerow`).
+    pub wholerow: Syn,
     pub location: Loc,
 }
 
@@ -771,6 +775,29 @@ pub struct SubPlan {
     /// `useHashTable`: an uncorrelated ANY is answered by probing a hash
     /// table of the subquery's rows.
     pub use_hash_table: bool,
+}
+
+impl RowExpr {
+    /// The table whole-row Var this row of the table's columns stands for
+    /// (as the analyzer expands one), with attno 1.
+    pub fn table_whole_row(&self) -> Option<&Var> {
+        let Some(Expr::Var(v)) = self.args.first() else {
+            return None;
+        };
+        (self.row_format == parser::ast::CoercionForm::ImplicitCast
+            && self.row_typeid != 2249
+            && v.varattno == 1
+            && self.args.iter().enumerate().all(|(i, a)| match a {
+                Expr::Var(w) => {
+                    w.varno == v.varno
+                        && w.varlevelsup == v.varlevelsup
+                        && w.varattno as usize == i + 1
+                }
+                Expr::Const(c) => c.value.is_none(),
+                _ => false,
+            }))
+        .then_some(v)
+    }
 }
 
 impl Expr {
@@ -1964,6 +1991,7 @@ pub fn adjust_levels(e: &mut Expr, delta: i32, min: u32) {
     match e {
         Expr::Var(v) => bump(&mut v.varlevelsup),
         Expr::Coalesce(c) if c.syn.0 > 0 => bump(&mut c.syn.2),
+        Expr::Row(r) if r.wholerow.0 > 0 => bump(&mut r.wholerow.2),
         Expr::Aggref(a) => bump(&mut a.agglevelsup),
         Expr::GroupingFunc(g) => bump(&mut g.agglevelsup),
         Expr::Returning(r) => bump(&mut r.retlevelsup),

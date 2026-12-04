@@ -358,6 +358,8 @@ impl<'a> Ex<'a> {
                 self.resolve(v.varno, v.varattno, c.ctx, c.lvl),
                 Def::Aggref(..) | Def::Grouping(..)
             ),
+            // a whole-row Var computed at the scan (plan::wholerow)
+            Expr::Row(r) => r.table_whole_row().is_none(),
             _ => true,
         };
         if paren { format!("({s})") } else { s }
@@ -646,11 +648,22 @@ impl<'a> Ex<'a> {
                         }
                         .to_string(),
                     ),
-                    a => Some(
-                        rte.and_then(|r| r.colnames.get(a as usize - 1))
-                            .cloned()
-                            .unwrap_or_else(|| "?column?".into()),
-                    ),
+                    // past a subquery's named columns: the whole row the
+                    // planner added (plan::wholerow)
+                    a => match rte {
+                        Some(r)
+                            if a as usize > r.colnames.len()
+                                && r.relid == 0
+                                && r.ctename.is_none() =>
+                        {
+                            None
+                        }
+                        _ => Some(
+                            rte.and_then(|r| r.colnames.get(a as usize - 1))
+                                .cloned()
+                                .unwrap_or_else(|| "?column?".into()),
+                        ),
+                    },
                 };
                 if let Some(r) = &refname
                     && (prefix || attname.is_none() || alias.is_some())
@@ -1249,21 +1262,7 @@ impl<'a> Ex<'a> {
                 }
             }
             // `t.*` (the analyzer makes a whole-row Var a typed ROW of its columns)
-            Expr::Row(r)
-                if r.row_format == CoercionForm::ImplicitCast
-                    && r.row_typeid != 2249
-                    && let Some(Expr::Var(v)) = r.args.first()
-                    && v.varattno == 1
-                    && r.args.iter().enumerate().all(|(i, a)| match a {
-                        Expr::Var(w) => {
-                            w.varno == v.varno
-                                && w.varlevelsup == v.varlevelsup
-                                && w.varattno as usize == i + 1
-                        }
-                        Expr::Const(c) => c.value.is_none(),
-                        _ => false,
-                    }) =>
-            {
+            Expr::Row(r) if let Some(v) = r.table_whole_row() => {
                 let v = Var {
                     varattno: 0,
                     ..v.clone()

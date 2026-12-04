@@ -1019,6 +1019,7 @@ impl ParseState<'_> {
             row_typeid: catalog::pseudo::RECORD,
             row_format: r.row_format,
             colnames,
+            wholerow: Default::default(),
             location: Loc(r.location),
         }))
     }
