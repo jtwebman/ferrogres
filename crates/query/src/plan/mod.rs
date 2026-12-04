@@ -2395,6 +2395,19 @@ fn is_dummy_plan(p: &Plan) -> bool {
     }
 }
 
+/// A plan whose order comes from a full Sort at its top (under
+/// projections): no sorted path of its own.
+fn fully_sorted_on_top(p: &Plan) -> bool {
+    match p {
+        Plan::SubqueryScan { child, .. }
+        | Plan::Result {
+            child: Some(child), ..
+        } => fully_sorted_on_top(child),
+        Plan::Sort { presorted, .. } => *presorted == 0,
+        _ => false,
+    }
+}
+
 /// The empty stand-in for `p`, which reads `relids`.
 fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
     Plan::Dummy {
@@ -4953,6 +4966,11 @@ impl Planner<'_, '_> {
         let Some(sorted) = sorted.into_iter().collect::<Option<Vec<Plan>>>() else {
             return Ok(plain);
         };
+        // add_paths_to_append_rel's all_child_pathkeys: a Merge Append
+        // only when some child has a sorted path of its own
+        if sorted.iter().all(fully_sorted_on_top) {
+            return Ok(plain);
+        }
         let merged = append(sorted, by.sort_keys(self.cat)?);
         if self.ordered_cheaper(&plain, std::slice::from_ref(&merged)) > 0 {
             self.presorted = true;
