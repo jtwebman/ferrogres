@@ -17,7 +17,9 @@ case
 char
 circle
 cluster
+collate
 collate.linux.utf8
+collate.utf8
 collate.windows.win1252
 combocid
 comments
@@ -25,6 +27,7 @@ compression
 compression_lz4
 compression_pglz
 constraints
+conversion
 copy
 copydml
 copyencoding
@@ -50,6 +53,7 @@ dependency
 domain
 drop_if_exists
 drop_operator
+encoding
 enum
 errors
 euc_kr
@@ -151,7 +155,9 @@ spgist
 sqljson_queryfuncs
 stats_rewrite
 strings
+subscription
 tablesample
+tablespace
 test_setup
 text
 tid
