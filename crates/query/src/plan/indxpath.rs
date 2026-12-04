@@ -360,6 +360,8 @@ enum Kind {
     Tid(Vec<Expr>, bool),
     /// A Gather over a parallel seq scan with this many workers.
     Gather(u32),
+    /// A Gather Merge over it sorted on the path's pathkeys.
+    GatherMerge(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -524,6 +526,9 @@ fn rel_paths_ex<T>(
     if want.partial_workers > 0 {
         let g = rel.gather_seqscan(want.partial_workers);
         rel.add_path(&mut paths, g);
+        if let Some(g) = rel.gather_merge_seqscan(want.partial_workers) {
+            rel.add_path(&mut paths, g);
+        }
     }
     rel.index_paths(&mut paths);
     rel.tid_paths(&mut paths);
@@ -1221,17 +1226,7 @@ impl Rel<'_, '_> {
     /// `cost_seqscan` of a parallel seq scan with `workers`, under
     /// `cost_gather`.
     fn gather_seqscan(&self, workers: u32) -> Path {
-        let qc = self.qual_cost(&self.r.quals);
-        let div = self.cp.parallel_divisor(workers);
-        let sub = cost::Est {
-            startup: qc.startup,
-            total: qc.startup
-                + (self.cp.cpu_tuple_cost + qc.per_tuple) * self.tuples / div
-                + self.cp.seq_page_cost * self.pages,
-            rows: clamp_row_est(self.rows / div),
-            width: 0,
-        };
-        let g = self.cp.gather(sub, workers);
+        let g = self.cp.gather(self.partial_seqscan(workers), workers);
         Path {
             kind: Kind::Gather(workers),
             startup: g.startup,
@@ -1240,6 +1235,79 @@ impl Rel<'_, '_> {
             disabled: !self.en.seqscan as u32,
             pathkeys: Vec::new(),
             tag: 0,
+        }
+    }
+
+    /// `cost_seqscan` with `workers`: per worker.
+    fn partial_seqscan(&self, workers: u32) -> cost::Est {
+        let qc = self.qual_cost(&self.r.quals);
+        let div = self.cp.parallel_divisor(workers);
+        cost::Est {
+            startup: qc.startup,
+            total: qc.startup
+                + (self.cp.cpu_tuple_cost + qc.per_tuple) * self.tuples / div
+                + self.cp.seq_page_cost * self.pages,
+            rows: clamp_row_est(self.rows / div),
+            width: self.want.width,
+        }
+    }
+
+    /// generate_useful_gather_paths: a Gather Merge over the partial seq
+    /// scan sorted on `query_pathkeys` (when they're over this table and
+    /// parallel safe).
+    fn gather_merge_seqscan(&self, workers: u32) -> Option<Path> {
+        let keys = &self.want.pathkeys;
+        let rti = self.r.rti;
+        let ok = keys.iter().all(|k| {
+            let vs = k.expr.vars();
+            vs.iter().all(|v| v.varno == rti && v.varlevelsup == 0)
+                && super::parallel::safe(self.cat, [&k.expr])
+        });
+        if keys.is_empty() || !ok {
+            return None;
+        }
+        let sorted = self.cp.sort(self.partial_seqscan(workers), None);
+        let g = self.cp.gather_merge(sorted, workers);
+        Some(Path {
+            kind: Kind::GatherMerge(workers),
+            startup: g.startup,
+            total: g.total,
+            rows: g.rows,
+            disabled: !self.en.seqscan as u32 + !self.en.sort as u32,
+            pathkeys: keys.clone(),
+            tag: 0,
+        })
+    }
+
+    /// A Sort of `child` (this table's scan) on `keys`.
+    fn sort_on(&self, child: Plan, keys: &[PathKey]) -> Plan {
+        let layout = child.layout();
+        let mut exprs: Vec<Expr> = Vec::new();
+        let mut sk = Vec::new();
+        for k in keys {
+            let col = match &k.expr {
+                Expr::Var(v) if layout.contains(&(v.varno, v.varattno)) => {
+                    layout.iter().position(|l| *l == (v.varno, v.varattno))
+                }
+                e => {
+                    exprs.push(e.clone());
+                    Some(layout.len() + exprs.len() - 1)
+                }
+            };
+            let t = k.expr.typ();
+            sk.push(SortKey {
+                col: col.unwrap_or(0),
+                cmp_proc: self.cat.amproc(k.opfamily, t, t, 1).map_or(0, |p| p.amproc),
+                reverse: k.reverse,
+                nulls_first: k.nulls_first,
+                collation: Some(k.collation),
+            });
+        }
+        Plan::Sort {
+            keys: sk,
+            exprs,
+            presorted: 0,
+            child: Box::new(child),
         }
     }
 
@@ -3314,6 +3382,19 @@ impl Rel<'_, '_> {
                 invisible: false,
                 merge: Vec::new(),
             },
+            Kind::GatherMerge(w) => {
+                let sort = self.sort_on(partial_seqscan(self.cat, r, *w), &p.pathkeys);
+                let Plan::Sort { keys, .. } = &sort else {
+                    unreachable!()
+                };
+                Plan::Gather {
+                    merge: keys.clone(),
+                    child: Box::new(sort),
+                    workers: *w,
+                    single_copy: false,
+                    invisible: false,
+                }
+            }
             Kind::Index(ip) => {
                 let ix = &self.indexes[ip.index];
                 let stripped: Vec<Expr> = ip.clauses.iter().flat_map(|c| c.quals.clone()).collect();

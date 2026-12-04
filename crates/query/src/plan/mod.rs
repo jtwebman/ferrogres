@@ -3076,10 +3076,11 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
                 hashed,
                 child,
                 layout,
+                split,
                 ..
             } => {
                 n += (hashed.is_some() && !en.hashagg) as u32;
-                if layout.is_empty() {
+                if layout.is_empty() || *split == AggSplit::Final {
                     // hashed DISTINCT
                     child
                 } else {
@@ -3105,6 +3106,11 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
                     n += (matches!(**c, Plan::Sort { .. }) && !en.sort) as u32;
                 }
                 return n;
+            }
+            // the partial plan's disabled nodes but its scan (a partial
+            // seq scan, made only when it's no worse than the others)
+            Plan::Gather { child, .. } => {
+                return n + tree_disabled(child, en).saturating_sub(!en.seqscan as u32);
             }
             _ => return n,
         }

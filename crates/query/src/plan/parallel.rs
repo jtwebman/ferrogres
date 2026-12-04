@@ -39,6 +39,9 @@ pub(crate) fn hazard(cat: &CatalogSnapshot, e: &Expr) -> u8 {
             Expr::Aggref(a) => func_parallel(cat, a.aggfnoid),
             Expr::WindowFunc(w) => rank_max(func_parallel(cat, w.winfnoid), RESTRICTED),
             Expr::NextValue(_) => UNSAFE,
+            // an InitPlan's value (the leader computes it), an uncorrelated
+            // (hashed) subplan
+            Expr::SubPlan(sp) if sp.par_params.is_empty() => SAFE,
             Expr::CoerceToDomain(_) | Expr::SubLink(_) | Expr::SubPlan(_) => RESTRICTED,
             Expr::Param(p) if p.paramkind != ParamKind::Extern => RESTRICTED,
             _ => SAFE,
@@ -149,7 +152,11 @@ impl super::Planner<'_, '_> {
     /// `quals` (`create_plain_partial_paths`); 0: no partial path.
     pub(super) fn partial_workers(&self, rti: usize, relid: Oid, quals: &[Expr]) -> u32 {
         let Some(env) = self.g.env else { return 0 };
+        // ponytail: no parallel index scans yet; with seq scans disabled a
+        // partial seq scan would beat a serial index scan
+        let disabled = !env.enable.seqscan && self.cat.rel(relid).is_some_and(|r| r.relhasindex);
         if !self.g.parallel_ok
+            || disabled
             || !matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
             || !rel_consider_parallel(self.cat, self.q.rte(rti), quals)
         {
