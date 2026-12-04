@@ -545,7 +545,7 @@ impl Session {
     pub(crate) fn intern_search_path(&self, sp: SearchPath) -> &'static SearchPath {
         let mut known = self.sp_intern.borrow_mut();
         match known.iter().find(|k| ***k == sp) {
-            Some(k) => *k,
+            Some(k) => k,
             None => {
                 let k: &'static SearchPath = Box::leak(Box::new(sp));
                 known.push(k);
