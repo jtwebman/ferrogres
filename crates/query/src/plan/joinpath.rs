@@ -2752,7 +2752,7 @@ impl<'a> Solver<'_, 'a> {
             };
             let procs = eqop
                 .filter(|_| self.hashop[c])
-                .and_then(|eq| super::group_hash_procs(cat, eq));
+                .and_then(|eq| super::group_hash_procs(cat, eq, 0));
             all_hash &= procs.is_some();
             if !(all_btree || all_hash) {
                 return None;

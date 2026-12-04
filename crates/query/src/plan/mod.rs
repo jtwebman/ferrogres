@@ -723,7 +723,7 @@ fn testexpr_is_hashable(cat: &CatalogSnapshot, t: &Expr, param_ids: &[usize]) ->
         });
         o.kind == OpKind::Op
             && strict
-            && !joinpath::POLYMORPHIC_EQ.contains(&o.opno)
+            && (!joinpath::POLYMORPHIC_EQ.contains(&o.opno) || type_hashable(cat, l.typ()))
             && crate::exec::hashjoin::hash_procs(cat, o.opno).is_some()
             && !lhs_params
             && r.vars().is_empty()
@@ -2679,16 +2679,60 @@ pub(crate) fn sort_key(cat: &CatalogSnapshot, sc: &SortGroupClause, col: usize) 
     })
 }
 
-/// The hash function and equality function of grouping by equality
-/// operator `eqop` (`grouping_is_hashable`), if hashable here.
-fn group_hash_procs(cat: &CatalogSnapshot, eqop: Oid) -> Option<(Oid, Oid)> {
-    if joinpath::POLYMORPHIC_EQ.contains(&eqop) {
+/// The hash function and equality function of grouping values of type
+/// `typ` by equality operator `eqop` (`grouping_is_hashable`), if
+/// hashable here.
+fn group_hash_procs(cat: &CatalogSnapshot, eqop: Oid, typ: Oid) -> Option<(Oid, Oid)> {
+    if joinpath::POLYMORPHIC_EQ.contains(&eqop) && !type_hashable(cat, typ) {
         return None;
     }
     let (hf, _) = crate::exec::hashjoin::hash_procs(cat, eqop)?;
     let eq = cat.oper(eqop)?.oprcode;
     let runs = |f| crate::exec::expr::function_support(cat, f).is_ok();
     (runs(hf) && runs(eq)).then_some((hf, eq))
+}
+
+/// typcache.c `TYPECACHE_HASH_PROC`: `typ`'s default hash opclass has a
+/// hash function that works for it: an array's if its element type is
+/// hashable, a composite's if all its columns are (never plain RECORD),
+/// a range's if its subtype is. ponytail: multiranges never.
+// matches src/backend/utils/cache/typcache.c lookup_type_cache
+fn type_hashable(cat: &CatalogSnapshot, typ: Oid) -> bool {
+    const HASH_AM: Oid = 405;
+    let t = cat.base_type(typ);
+    let Some(opc) = (cat.default_opclass(t, HASH_AM).ok().flatten()).and_then(|o| cat.opclass(o))
+    else {
+        return false;
+    };
+    let Some(p) = cat.amproc(opc.opcfamily, opc.opcintype, opc.opcintype, 1) else {
+        return false;
+    };
+    match p.amproc {
+        // hash_array: array_element_has_hashing
+        626 => cat
+            .typ(t)
+            .is_some_and(|ty| ty.typelem != 0 && type_hashable(cat, ty.typelem)),
+        // hash_record: record_fields_have_hashing
+        6192 => cat.typ(t).is_some_and(|ty| {
+            ty.typrelid != 0
+                && (cat.attributes(ty.typrelid).iter())
+                    .filter(|a| a.attnum > 0 && !a.attisdropped)
+                    .all(|a| type_hashable(cat, a.atttypid))
+        }),
+        // hash_range: range_element_has_hashing
+        3902 => cat
+            .range(t)
+            .is_some_and(|r| type_hashable(cat, r.rngsubtype)),
+        4278 => false,
+        _ => true,
+    }
+}
+
+/// The type of the grouped expression of `sgc` in `q`'s target list.
+fn sgc_type(q: &Query, sgc: &SortGroupClause) -> Oid {
+    (q.target_list.iter())
+        .find(|t| t.ressortgroupref == sgc.tle_sort_group_ref)
+        .map_or(0, |t| t.expr.typ())
 }
 
 /// The sort clauses a grouping plan returns its rows in (None: unsorted).
@@ -3255,7 +3299,7 @@ impl Planner<'_, '_> {
             None
         } else {
             gc.iter()
-                .map(|g| group_hash_procs(self.cat, g.eqop))
+                .map(|g| group_hash_procs(self.cat, g.eqop, sgc_type(self.q, g)))
                 .collect()
         };
         if !can_sort && procs.is_none() {
@@ -3450,7 +3494,7 @@ impl Planner<'_, '_> {
             let can_sort = dclauses.iter().all(|c| c.sortop != 0);
             let procs: Option<Vec<(Oid, Oid)>> = dclauses
                 .iter()
-                .map(|c| group_hash_procs(cat, c.eqop))
+                .map(|c| group_hash_procs(cat, c.eqop, sgc_type(q, c)))
                 .collect();
             let allow_hash =
                 !can_sort || (!q.has_distinct_on && self.g.env.is_some_and(|e| e.enable.hashagg));
@@ -5093,7 +5137,8 @@ impl Planner<'_, '_> {
             let procs: Option<Vec<(Oid, Oid)>> = op
                 .group_clauses
                 .iter()
-                .map(|c| group_hash_procs(self.cat, c.eqop))
+                .zip(&op.col_types)
+                .map(|(c, &t)| group_hash_procs(self.cat, c.eqop, t))
                 .collect();
             let mut cands = Vec::new();
             if let Some(procs) = procs
@@ -5155,7 +5200,8 @@ impl Planner<'_, '_> {
         let procs: Option<Vec<(Oid, Oid)>> = op
             .group_clauses
             .iter()
-            .map(|c| group_hash_procs(self.cat, c.eqop))
+            .zip(&op.col_types)
+            .map(|(c, &t)| group_hash_procs(self.cat, c.eqop, t))
             .collect();
         let keys = if can_sort || procs.is_none() {
             self.set_op_keys(op)?
