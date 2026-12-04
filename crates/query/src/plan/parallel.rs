@@ -171,6 +171,127 @@ impl super::Planner<'_, '_> {
     }
 }
 
+impl super::Planner<'_, '_> {
+    /// add_paths_to_append_rel's partial paths for inheritance parent
+    /// `rti` (scanned with `qual`) over its members' cheapest paths `np`
+    /// and cheapest partial paths `partial`: an Append of the partial
+    /// paths (parallel-aware with enable_parallel_append) and a Parallel
+    /// Append mixing partial and non-partial paths; the cheaper of the
+    /// two. ponytail: the mixed Append's rows aren't overridden by the
+    /// partial one's (`partial_rows`).
+    pub(super) fn partial_append(
+        &self,
+        rti: usize,
+        qual: &[Expr],
+        np: Vec<&Plan>,
+        partial: Vec<Option<Plan>>,
+        cols: &[i16],
+    ) -> Option<Plan> {
+        let env = self.g.env?;
+        let members = self.inh.get(&rti)?;
+        // set_rel_consider_parallel of the parent and each member
+        let consider = self.g.parallel_ok
+            && rel_consider_parallel(self.cat, self.q.rte(rti), qual)
+            && (members.iter()).all(|c| rel_consider_parallel(self.cat, self.q.rte(c.rti), &[]));
+        if !consider || np.is_empty() {
+            return None;
+        }
+        // (the estimator memoizes by address: plans costed in place)
+        type Cost = (u32, f64, f64);
+        let cost_of = |est: &crate::explain::Estimator, p: &Plan| -> Cost {
+            let e = est.est(p, super::LVL);
+            (super::tree_disabled(p, &env.enable), e.startup, e.total)
+        };
+        let est = self.estimator()?;
+        let npc: Vec<Cost> = np.iter().map(|p| cost_of(&est, p)).collect();
+        let pc: Vec<Option<Cost>> = (partial.iter())
+            .map(|p| p.as_ref().map(|p| cost_of(&est, p)))
+            .collect();
+        let max_workers = env.par.max_workers_per_gather;
+        // pg_leftmost_one_pos32(# children) + 1
+        let log_workers = (u32::BITS - (np.len() as u32).leading_zeros()).min(max_workers);
+        // create_append_path's orders: non-partial by total cost, partial
+        // by startup cost, both descending (members in order on ties)
+        let sort = |mut v: Vec<(usize, Cost)>, total: bool| -> Vec<usize> {
+            let key = |c: Cost| {
+                if total {
+                    (c.0, c.2, c.1)
+                } else {
+                    (c.0, c.1, c.2)
+                }
+            };
+            v.sort_by(|a, b| {
+                (key(b.1).partial_cmp(&key(a.1)))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.cmp(&b.0))
+            });
+            v.into_iter().map(|x| x.0).collect()
+        };
+        let partial_of = |i: usize| partial[i].clone().unwrap();
+        let workers_of = |idx: &[usize]| {
+            (idx.iter())
+                .map(|&i| crate::explain::partial_workers(partial[i].as_ref().unwrap()))
+                .max()
+                .unwrap_or(0)
+        };
+        let append = |children: Vec<Plan>, parallel, aware| Plan::Append {
+            children,
+            apprelid: rti,
+            cols: cols.to_vec(),
+            prune: None,
+            merge: Vec::new(),
+            ordered: false,
+            parallel,
+            aware,
+        };
+        let mut cands = Vec::new();
+        if pc.iter().all(Option::is_some) {
+            let all: Vec<usize> = (0..np.len()).collect();
+            let mut w = workers_of(&all);
+            let order = if env.par.append {
+                w = w.max(log_workers).min(max_workers);
+                sort(all.iter().map(|&i| (i, pc[i].unwrap())).collect(), false)
+            } else {
+                all
+            };
+            let children = order.into_iter().map(partial_of).collect();
+            cands.push(append(children, w, env.par.append.then_some(0)));
+        }
+        if env.par.append {
+            let (mut subs, mut parts) = (Vec::new(), Vec::new());
+            for i in 0..np.len() {
+                let safe = plan_safe(self.cat, np[i]);
+                match (safe, pc[i]) {
+                    (false, None) => {
+                        subs.clear();
+                        break;
+                    }
+                    (_, Some(p)) if !safe || p.2 < npc[i].2 => parts.push((i, p)),
+                    _ => subs.push((i, npc[i])),
+                }
+            }
+            if !subs.is_empty() {
+                let pidx: Vec<usize> = parts.iter().map(|p| p.0).collect();
+                let w = workers_of(&pidx).max(log_workers).min(max_workers);
+                let first = subs.len();
+                let children = (sort(subs, true).into_iter())
+                    .map(|i| np[i].clone())
+                    .chain(sort(parts, false).into_iter().map(partial_of))
+                    .collect();
+                cands.push(append(children, w, Some(first)));
+            }
+        }
+        // add_partial_path: the cheaper total (fewer disabled nodes first)
+        let est = self.estimator()?;
+        let cc: Vec<Cost> = cands.iter().map(|p| cost_of(&est, p)).collect();
+        let best = match cc.as_slice() {
+            [a, b] if (b.0, b.2) < (a.0, a.2 / 1.0000000001) => 1,
+            _ => 0,
+        };
+        cands.into_iter().nth(best)
+    }
+}
+
 /// The `internal` pseudo-type.
 const INTERNAL: Oid = 2281;
 

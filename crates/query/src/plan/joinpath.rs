@@ -1983,6 +1983,8 @@ impl<'a> Solver<'_, 'a> {
             prune,
             merge,
             ordered: false,
+            parallel: 0,
+            ..
         } = self.plan_of(r, 0)
         else {
             return None;
@@ -2063,6 +2065,8 @@ impl<'a> Solver<'_, 'a> {
             prune,
             merge: Vec::new(),
             ordered: false,
+            parallel: 0,
+            aware: None,
         };
         Some((plan, [startup, total, rows], disabled))
     }
