@@ -932,6 +932,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: inet: btree index quals derived from `i << cidr` / `<<=` (network.c network_subset_support / match_network_subset: >= network_scan_first and <= network_scan_last), so inet_idx1 plans match; rangetypes: `elem <@ range` planner support (rangetypes.c elem_contained_by_range_support → plain comparisons with the bounds); CREATE TYPE ... AS RANGE checks USAGE on the subtype ("permission denied for type %s").
 - done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
 
+### P2-12 durability: committed CREATE TYPE lost after fast shutdown + quick restart
+- status: doing (agent, branch p2-12)
+- deps: —
+- owns: crates/storage (xlog, checkpoint, shutdown, smgr sync), crates/server (signal handling / shutdown sequence), crates/catalog (catalog write path)
+- do: correctness/data loss, reported by the P1-189 agent: once, a committed `CREATE TYPE` was gone after SIGINT (fast shutdown) to ferrogres and a restart ~1 s later; not reproduced with a 2 s wait. Suspects: shutdown not waiting for in-flight commits / WAL flush / shutdown checkpoint to finish before exit; postmaster.pid or lock released before data is durable so the new server starts on a not-yet-synced cluster; catalog cache/relmap state not flushed; restart racing with the old process still writing. Write a stress test: loop DDL+DML commits, SIGINT, restart immediately (also SIGKILL + recovery), verify every acknowledged commit survives; match upstream fast shutdown (postmaster.c pmdie SIGINT → backends terminated, checkpointer shutdown checkpoint, then exit; new postmaster refuses to start while the old pid lives).
+- done when: root cause found and fixed; stress test (in-repo, deterministic enough to run in check.sh or as an ignored long test) shows no lost acknowledged commits over many cycles of SIGINT and SIGKILL restarts.
+
+### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
+- status: todo
+- deps: —
+- owns: crates/storage (toast write), crates/catalog (ColumnDef storage), crates/query (tablecmds create, inheritance merge)
+- do: from P1-191: values copied by CTAS / INSERT ... SELECT / matviews / partition routing keep their compressed form (Datum::Toasted) instead of being recompressed with the target's method (toast_tuple_init / heap_toast_insert_or_update reuse; compression_lz4 hunks); bug: CREATE TABLE ignores a column's STORAGE clause (attstorage stays type default; ALTER ... SET STORAGE works) — add storage to catalog::ColumnDef; "column \"%s\" has a compression method conflict" on inheritance merge (tablecmds.c MergeAttributes).
+- done when: compression_lz4 passes run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-191 pg_column_compression / pg_column_size from the stored form
 - status: done (left: copied compressed values recompressed instead of kept (CTAS/INSERT SELECT/matview/partitions; compression_lz4) → P1-192; CREATE TABLE ignores column STORAGE clause (bug) → P1-192; compression method conflict on inheritance merge; pg_column_size 1-byte header assumption for PLAIN (ponytail))
 - deps: —
@@ -947,7 +961,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: as many of those files as possible pass run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-189 P1-183 leftovers: PHV quals as index conds, hashable arrays/records, appendrel gaps
-- status: doing (agent, branch p1-189; slice: PHV index quals, hashable arrays/records, boolean index quals)
+- status: todo (slice done in P1-189; left: ROW(const)::t_rec folding (clauses.c T_RowExpr); zero-column set ops (hash Disabled, no empty Sort Key); xid HashAggregate Disabled: true; Merge Append on expression keys / over DISTINCT subqueries; nested append flattening; UNION ALL in FROM as appendrel; min/max over appendrel; ordered Append multi-level partitions; merge joins over Merge Append; parent own vs inherited stats; int4range ANALYZE width 32 vs 14; ROW(..) NOT IN (subquery) "subquery has too few columns"; cross-type array/record hash join ops)
 - deps: —
 - owns: crates/query (plan: indxpath, prepunion/allpaths appendrels, minmax; exec hash for arrays/records)
 - do: first check correctness: indxpath matches a PlaceHolderVar qual to an index (exposed when inheritance members got index scans; join diff +17 lines) — make sure no wrong rows, match indxpath.c (PHVs never index quals unless phexpr is a plain Var eval'd at the rel). Then: array/record types hashable for HashAggregate/HashSetOp (hash_array/hash_record, typcache hash support); Merge Append on expression keys (abs(b), 1-id); flatten nested Merge Appends; UNION ALL in FROM subquery pulled up as appendrel (pull_up_simple_union_all); min/max over appendrel (planagg.c); ordered Append for multi-level partitions; merge joins over Merge Append; parent's own vs inherited stats; boolean quals as index conds (match_boolean_index_clause).
@@ -1637,6 +1651,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-189 (slice): quals with expanded PHVs never index/TID conds; PHVs evaluable at inheritance/partitioned parents (pull-up allowed, members compute them); arrays/composites/ranges hashable per typcache rules (HashAgg/HashSetOp/hashed SubPlan/hash join/semi-join unique), hash_array over composites; boolean keys fixed by a qual kept in sort keys when the query sorts on them. union 223→170, subselect 1229→1166, inherit bool_rp gone. Whole stock 205/205 after merge with P1-191.
 - P1-191: Datum::Toasted (detoasted bytes + stored size, compression method, chunk id; eq/hash/accessors see plain bytes) from deform for compressed/external values; pg_column_compression/size/toast_chunk_id read the stored form, stored_form guess removed; catalog rows.rs ByRef matches fixed. compression and strings pass individually; whole stock 205/205. Cases in stock test toast.
 - P1-190: function SET clauses (proconfig) applied at call time at a new GUC nest level (fmgr_security_definer), not inlined; NOTICE/ERROR for bad TS config in SET; domain CHECK not mentioning the type is dropped/re-added on ALTER TYPE ALTER/DROP ATTRIBUTE; own virtualxid in pg_locks; query_id for own backend; set-returning operators planned as function calls. domain 30→0, guc 60→0. Stock test near_pass_154.
 - P1-186: network_subset_support lossy btree quals for <</<<= (plan/likesupport.rs), elem <@ range / range @> elem simplification at fold time (plan/clauses.rs simplify_support), CREATE TYPE AS RANGE subtype USAGE check. inet and rangetypes pass individually; whole stock binary 204/204. Cases in stock test spgist_inet_range.
