@@ -534,8 +534,17 @@ fn exec_vacuum_inner(
             }
             if r.relkind != b'p' {
                 if o.full {
+                    // vacuum_rel: without PROCESS_MAIN only the TOAST table
+                    // is rewritten (PROCESS_TOAST is required with FULL).
+                    let target = if o.process_main {
+                        relid
+                    } else {
+                        r.reltoastrelid
+                    };
                     let base = cur.as_ref().unwrap_or(cat);
-                    if let Some(n) = crate::cluster::vacuum_full(ctx, base, relid, notices)? {
+                    if target != 0
+                        && let Some(n) = crate::cluster::vacuum_full(ctx, base, target, notices)?
+                    {
                         cur = Some(n);
                     }
                     continue;
@@ -713,8 +722,10 @@ fn lazy_vacuum_rel(
             .filter(|v| !v.eq_ignore_ascii_case("auto"))
             .and_then(|v| crate::utility::guc_bool(&v)),
     };
+    // matches commands/vacuum.c vacuum_rel: the reloption, else the GUC.
     let truncate = o.truncate.unwrap_or_else(|| {
         reloption("vacuum_truncate")
+            .or_else(|| ctx.guc.guc().get("vacuum_truncate"))
             .and_then(|v| crate::utility::guc_bool(&v))
             .unwrap_or(true)
     });

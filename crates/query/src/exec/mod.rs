@@ -445,10 +445,16 @@ pub enum Node {
     },
     LockRows {
         child: Box<Node>,
-        marks: Vec<(crate::nodes::LockMark, storage::RelFileLocator, String)>,
+        /// With the mark's table's file (`None`: an inheritance parent).
+        marks: Vec<(
+            crate::nodes::LockMark,
+            Option<storage::RelFileLocator>,
+            String,
+        )>,
         /// The rows locked for the row returned last (`WHERE CURRENT OF`
-        /// reads the row mark's ctid, execCurrent.c `execCurrentOf`).
-        last: Vec<(Oid, storage::Tid)>,
+        /// reads the row mark's ctid, execCurrent.c `execCurrentOf`): the
+        /// mark's table, the member the row is in, its tid.
+        last: Vec<(Oid, Oid, storage::Tid)>,
     },
     Limit {
         child: Box<Node>,
@@ -924,11 +930,11 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                             "could not open relation with OID %u", m.relid
                         )
                     })?;
-                    Ok((
-                        m.clone(),
-                        cat.locator(cx.cluster, m.relid)?,
-                        rel.relname.clone(),
-                    ))
+                    let loc = match m.tableoid {
+                        Some(_) => None,
+                        None => Some(cat.locator(cx.cluster, m.relid)?),
+                    };
+                    Ok((m.clone(), loc, rel.relname.clone()))
                 })
                 .collect::<Result<_>>()?,
         },
@@ -1342,7 +1348,7 @@ impl<'a> Node {
     }
 
     /// The rows a LockRows node under Limit and Result nodes locked last.
-    pub fn locked_tids(&self) -> Vec<(Oid, storage::Tid)> {
+    pub fn locked_tids(&self) -> Vec<(Oid, Oid, storage::Tid)> {
         match self {
             Node::LockRows { last, .. } => last.clone(),
             Node::Limit { child, .. } | Node::Subquery { child, .. } => child.locked_tids(),
@@ -1653,18 +1659,31 @@ impl<'a> Node {
                 let Some(row) = child.next(cx)? else {
                     break Ok(None);
                 };
+                let mut locked = Vec::new();
                 for (m, loc, name) in marks.iter() {
-                    if !lock_row(cx, m, *loc, name, &row)? {
+                    // an inheritance parent: lock in the row's member
+                    let member;
+                    let (rel, loc, name) = match (loc, m.tableoid) {
+                        (Some(l), _) => (m.relid, *l, name.as_str()),
+                        (None, Some(c)) => {
+                            let Some(d) = &row[c] else {
+                                return Err(error!(sqlstate::INTERNAL_ERROR, "tableoid is NULL"));
+                            };
+                            let r = d.as_oid();
+                            member = cx.io.cat.rel(r).map(|c| c.relname.clone());
+                            let n = member.as_deref().unwrap_or_default();
+                            (r, cx.io.cat.locator(cx.cluster, r)?, n)
+                        }
+                        (None, None) => unreachable!(),
+                    };
+                    if !lock_row(cx, m, loc, name, &row)? {
                         continue 'row;
                     }
+                    if let Some(d) = row[m.col].as_ref() {
+                        locked.push((m.relid, rel, types::tid::tid_parts(d.as_bytes())));
+                    }
                 }
-                *last = marks
-                    .iter()
-                    .filter_map(|(m, ..)| {
-                        let d = row[m.col].as_ref()?;
-                        Some((m.relid, types::tid::tid_parts(d.as_bytes())))
-                    })
-                    .collect();
+                *last = locked;
                 break Ok(Some(row));
             },
             Node::Limit {

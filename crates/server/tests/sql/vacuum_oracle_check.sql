@@ -45,3 +45,9 @@ select relpages, reltuples, pg_relation_size('ff') / 8192 as blocks from pg_clas
 select 'ff' as rel, blkno, avail from pg_freespace('ff') where avail > 0;
 select md5(string_agg(ctid::text || ':' || id, ',' order by ctid)) from ff;
 select (ctid::text::point)[0] as blk, count(*) from ff group by 1 order by 1 limit 5;
+-- P2-4g: oversized pivots on internal pages (VACUUM FULL)
+select root, level, fastroot, fastlevel from bt_metap('nic_idx');
+select blkno, type, live_items, avg_item_size, free_size, btpo_prev, btpo_next, btpo_level, btpo_flags
+  from bt_multi_page_stats('nic_idx', 1, -1);
+select bt_index_check('nic_idx', true);
+select pg_relation_size('nic_idx');

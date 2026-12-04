@@ -1113,8 +1113,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         renumber_junk(&mut q.target_list);
     }
     // preprocess_rowmarks + preprocess_targetlist: SELECT ... FOR UPDATE
-    // reads each locked row's ctid. ponytail: plain tables only (no
-    // inheritance children, views or subqueries in FROM).
+    // reads each locked row's ctid, and an inheritance parent's member's
+    // tableoid. ponytail: tables only (no views or subqueries in FROM).
     if q.command_type == CmdType::Select {
         // CheckValidRowMarkRel (execMain.c); `locked` are the relations a
         // locked view's query reads (markQueryForLocking)
@@ -1142,19 +1142,35 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.command_type == CmdType::Select && !q.row_marks.is_empty() {
         let cat = g.cat;
         q.row_marks.retain(|m| {
-            matches!(q.rtable[m.rti - 1].kind, RteKind::Relation { relkind: b'r', relid, inh, .. }
-                if !(inh && cat.rel(relid).is_some_and(|c| c.relhassubclass)))
+            matches!(
+                q.rtable[m.rti - 1].kind,
+                RteKind::Relation {
+                    relkind: b'r' | b'p',
+                    ..
+                }
+            )
         });
+        let junk = |rti, attno, typ, name: String| TargetEntry {
+            expr: crate::analyze::var(rti, attno, typ, -1, 0),
+            resno: 0,
+            resname: Some(name),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        };
+        let tid = crate::exec::typeio::oid::TID;
         for (i, m) in q.row_marks.iter().enumerate() {
-            q.target_list.push(TargetEntry {
-                expr: crate::analyze::var(m.rti, -1, crate::exec::typeio::oid::TID, -1, 0),
-                resno: 0,
-                resname: Some(format!("ctid{}", i + 1)),
-                ressortgroupref: 0,
-                resorigtbl: 0,
-                resorigcol: 0,
-                resjunk: true,
-            });
+            q.target_list
+                .push(junk(m.rti, -1, tid, format!("ctid{}", i + 1)));
+        }
+        // expand_inherited_rtentry adds the tableoids after all the ctids
+        for (i, m) in q.row_marks.iter().enumerate() {
+            if is_inh_parent(cat, &q.rtable[m.rti - 1].kind) {
+                let oid = types::typoid::OID;
+                q.target_list
+                    .push(junk(m.rti, -6, oid, format!("tableoid{}", i + 1)));
+            }
         }
         renumber_junk(&mut q.target_list);
     }
@@ -3767,6 +3783,10 @@ impl Planner<'_, '_> {
                             col: (q.target_list.iter())
                                 .position(|t| t.resjunk && t.resname.as_deref() == Some(&name))
                                 .unwrap(),
+                            tableoid: (q.target_list.iter()).position(|t| {
+                                t.resjunk
+                                    && t.resname.as_deref() == Some(&format!("tableoid{}", i + 1))
+                            }),
                             strength: m.strength,
                             wait: m.wait,
                         }
@@ -5875,4 +5895,11 @@ impl Planner<'_, '_> {
         };
         Ok((plan, cur))
     }
+}
+
+/// An RTE that inheritance expansion turns into an Append of its members
+/// (`PlanRowMark.isParent`).
+fn is_inh_parent(cat: &CatalogSnapshot, k: &RteKind) -> bool {
+    matches!(*k, RteKind::Relation { relkind, relid, inh: true, .. }
+        if relkind == b'p' || cat.rel(relid).is_some_and(|c| c.relhassubclass))
 }

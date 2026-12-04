@@ -245,10 +245,11 @@ pub fn find_other(
     }
 }
 
-/// `_bt_check_third_page`.
+/// `_bt_check_third_page`; `leaf` is also `needheaptidspace` (version 4:
+/// only leaf tuples may need room for a pivot's heap TID).
 pub(crate) fn check_third_page(ix: &BtIndex, leaf: bool, t: &[u8]) -> Result<()> {
     let itemsz = maxalign(tuple_size(t));
-    if itemsz <= MAX_ITEM_SIZE {
+    if itemsz <= MAX_ITEM_SIZE || (!leaf && itemsz <= MAX_ITEM_SIZE_NO_HEAP_TID) {
         return Ok(());
     }
     if !leaf {
