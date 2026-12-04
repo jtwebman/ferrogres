@@ -36,6 +36,14 @@ fn lock_db(ctx: &QueryCtx, relid: Oid) -> Oid {
 
 /// `LockRelationOid`: hold `mode` on `relid` until the transaction ends.
 pub(crate) fn lock_rel(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
+    // relation.c relation_open, lockcmds.c: a temp relation was used
+    if ctx
+        .catalog
+        .rel(relid)
+        .is_some_and(|r| r.relpersistence == b't')
+    {
+        ctx.xact.note_temp_access();
+    }
     ctx.xact.lock_relation(lock_db(ctx, relid), relid, mode)?;
     Ok(())
 }
@@ -278,6 +286,9 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 rv.relname.as_str()
             )
             .detail(crate::tablecmds::relkind_detail(c.relkind), errors::args![]));
+        }
+        if c.relpersistence == b't' {
+            ctx.xact.note_temp_access();
         }
         if !lk.acl_ok(relid, ctx.role) {
             return Err(aclcheck_error(relkind_objtype(c.relkind), &rv.relname));

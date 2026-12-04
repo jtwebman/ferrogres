@@ -83,7 +83,7 @@ impl PreparedStmt {
     }
 }
 
-fn cx<'a>(ctx: &'a QueryCtx, sql: &'a str) -> Cx<'a> {
+pub(crate) fn cx<'a>(ctx: &'a QueryCtx, sql: &'a str) -> Cx<'a> {
     Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,

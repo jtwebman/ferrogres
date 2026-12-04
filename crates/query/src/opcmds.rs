@@ -200,10 +200,12 @@ pub(crate) fn creation_namespace(cx: &Cx, names: &[String]) -> Result<(Oid, Stri
 /// `object_aclcheck(NamespaceRelationId, ns, GetUserId(), ACL_CREATE)`
 /// and the error for a denial.
 pub(crate) fn check_schema_create(cat: &CatalogSnapshot, ctx: &QueryCtx, ns: Oid) -> Result<()> {
-    if ctx.superuser
-        || ctx.session.temp_namespace(ctx.xact) == Some(ns)
-        || cat.object_aclcheck(PG_NAMESPACE_RELID, ns, ctx.role, ACL_CREATE)
-    {
+    let temp = ctx.session.temp_namespace(ctx.xact) == Some(ns);
+    if temp {
+        // AccessTempTableNamespace
+        ctx.xact.note_temp_access();
+    }
+    if ctx.superuser || temp || cat.object_aclcheck(PG_NAMESPACE_RELID, ns, ctx.role, ACL_CREATE) {
         return Ok(());
     }
     let n = cat.namespace(ns).map_or("", |n| n.nspname.as_str());

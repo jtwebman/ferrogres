@@ -807,6 +807,13 @@ impl Xact {
     /// with `max_prepared_transactions = 0` (the default) says the same.
     // ponytail: 2PC needs the storage transaction (P2).
     fn prepare_transaction(&mut self, _guc: &mut Guc) -> Result<(), PgError> {
+        // matches src/backend/access/transam/xact.c PrepareTransaction
+        if self.tx.as_ref().is_some_and(|t| t.accessed_temp()) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot PREPARE a transaction that has operated on temporary objects"
+            ));
+        }
         Err(error!(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "prepared transactions are disabled"
