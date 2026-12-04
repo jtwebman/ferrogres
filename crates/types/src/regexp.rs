@@ -8,12 +8,14 @@
 
 use crate::Result;
 use errors::{PgError, error, sqlstate};
+pub use regex::Ctype;
 use regex::*;
 
 /// One compiled pattern in a [`RegexCache`].
 struct CachedRe {
     pat: Vec<u8>,
     cflags: i32,
+    ct: Ctype,
     re: Regex,
 }
 
@@ -22,6 +24,42 @@ struct CachedRe {
 #[derive(Default)]
 pub struct RegexCache {
     res: Vec<CachedRe>,
+    /// Character classification of the collation of the call in progress
+    /// (`pg_set_regex_collation`); part of the cache key.
+    ct: Ctype,
+}
+
+/// The regex ctype of a builtin-provider locale (`pg_locale_builtin.c`
+/// `wc_is*_builtin`, `wc_to*_builtin`); `posix` is `!casemap_full`
+/// (C.UTF-8) vs PG_UNICODE_FAST. Other collations get the C ctype.
+pub fn builtin_ctype(locale: Option<&str>) -> Ctype {
+    use crate::unicode_case as u;
+    fn is(cls: usize, c: Chr, posix: bool) -> bool {
+        match cls {
+            locale::CC_DIGIT => u::isdigit(c, posix),
+            locale::CC_ALPHA => u::isalpha(c),
+            locale::CC_ALNUM => u::isalnum(c, posix),
+            locale::CC_WORD => c == b'_' as Chr || u::isalnum(c, posix),
+            locale::CC_UPPER => u::isupper(c),
+            locale::CC_LOWER => u::islower(c),
+            locale::CC_GRAPH => u::isgraph(c),
+            locale::CC_PRINT => u::isprint(c),
+            locale::CC_PUNCT => u::ispunct(c, posix),
+            locale::CC_SPACE => u::isspace(c),
+            _ => false,
+        }
+    }
+    let is: fn(usize, Chr) -> bool = match locale {
+        Some("C.UTF-8") => |cls, c| is(cls, c, true),
+        Some("PG_UNICODE_FAST") => |cls, c| is(cls, c, false),
+        _ => return Ctype::C,
+    };
+    Ctype {
+        is,
+        upper: u::upper_simple,
+        lower: u::lower_simple,
+        c_locale: false,
+    }
 }
 
 const MAX_CACHED_RES: usize = 32;
@@ -31,13 +69,18 @@ impl RegexCache {
         RegexCache::default()
     }
 
+    /// Set the collation's ctype for the following compiles.
+    pub fn set_ctype(&mut self, ct: Ctype) {
+        self.ct = ct;
+    }
+
     /// `RE_compile_and_cache`: the compiled form of `pat`, moved to the
     /// front of the list.
     pub fn compile(&mut self, pat: &[u8], cflags: i32) -> Result<&Regex> {
         if let Some(i) = self
             .res
             .iter()
-            .position(|c| c.cflags == cflags && c.pat == pat)
+            .position(|c| c.cflags == cflags && c.ct == self.ct && c.pat == pat)
         {
             if i > 0 {
                 let c = self.res.remove(i);
@@ -45,7 +88,7 @@ impl RegexCache {
             }
             return Ok(&self.res[0].re);
         }
-        let re = Regex::new(&wchars(pat), cflags).map_err(|e| {
+        let re = Regex::with_ctype(&wchars(pat), cflags, self.ct).map_err(|e| {
             error!(
                 sqlstate::INVALID_REGULAR_EXPRESSION,
                 "invalid regular expression: %s",
@@ -58,6 +101,7 @@ impl RegexCache {
             CachedRe {
                 pat: pat.to_vec(),
                 cflags,
+                ct: self.ct,
                 re,
             },
         );

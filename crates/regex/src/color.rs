@@ -52,6 +52,7 @@ pub(crate) struct ColorMap {
     free: Color,
     locolormap: Vec<Color>,
     classbits: [usize; locale::NUM_CCLASSES],
+    ct: locale::Ctype,
     cmranges: Vec<CmRange>,
     hicolormap: Vec<Color>,
     hiarrayrows: usize,
@@ -64,7 +65,7 @@ fn unused(cd: &ColorDesc) -> bool {
 
 impl ColorMap {
     /// `initcm`.
-    pub fn new() -> ColorMap {
+    pub fn new(ct: locale::Ctype) -> ColorMap {
         let mut cd = vec![BLANK_CD; NINLINECDS];
         cd[0] = ColorDesc {
             nschrs: MAX_SIMPLE_CHR as i32 + 1,
@@ -79,6 +80,7 @@ impl ColorMap {
             free: 0,
             locolormap: vec![WHITE; MAX_SIMPLE_CHR as usize + 1],
             classbits: [0; locale::NUM_CCLASSES],
+            ct,
             cmranges: Vec::new(),
             hicolormap: vec![WHITE],
             hiarrayrows: 1,
@@ -269,21 +271,11 @@ impl ColorMap {
     fn cclass_column_index(&self, c: Chr) -> usize {
         use locale::*;
         let mut colnum = 0;
-        type Probe = (usize, fn(Chr) -> bool);
-        let probes: [Probe; 10] = [
-            (CC_PRINT, isprint),
-            (CC_ALNUM, isalnum),
-            (CC_ALPHA, isalpha),
-            (CC_WORD, isword),
-            (CC_DIGIT, isdigit),
-            (CC_PUNCT, ispunct),
-            (CC_SPACE, isspace),
-            (CC_LOWER, islower),
-            (CC_UPPER, isupper),
-            (CC_GRAPH, isgraph),
-        ];
-        for (cls, f) in probes {
-            if self.classbits[cls] != 0 && f(c) {
+        for cls in [
+            CC_PRINT, CC_ALNUM, CC_ALPHA, CC_WORD, CC_DIGIT, CC_PUNCT, CC_SPACE, CC_LOWER,
+            CC_UPPER, CC_GRAPH,
+        ] {
+            if self.classbits[cls] != 0 && (self.ct.is)(cls, c) {
                 colnum |= self.classbits[cls];
             }
         }

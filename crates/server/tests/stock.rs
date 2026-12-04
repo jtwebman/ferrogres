@@ -4672,6 +4672,24 @@ fn encoding_case() {
     assert!(a == b, "encoding_case.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-215: `sql/regex_locale.sql` (regex character classes and case-insensitive
+/// matching per builtin-provider collation): identical to stock.
+#[test]
+fn regex_locale() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "regex_locale.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "regex_locale.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("posix"), "stock:\n{a}");
+    assert!(a == b, "regex_locale.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-96: `sql/merge.sql` (upstream merge.sql without what needs features
 /// outside MERGE, plus EXPLAIN ANALYZE counters, PREPARE, partitions)
 /// through psql on fresh stock and ferrogres folders: identical output.

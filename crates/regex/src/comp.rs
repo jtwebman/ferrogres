@@ -74,6 +74,7 @@ pub(crate) struct Compiler<'a> {
     pub now: usize,
     pub stop: usize,
     pub cflags: i32,
+    pub ct: locale::Ctype,
     pub info: i64,
     pub lasttype: u8,
     pub nexttype: u8,
@@ -91,7 +92,7 @@ pub(crate) struct Compiler<'a> {
 }
 
 /// `pg_regcomp`.
-pub(crate) fn compile(pattern: &[Chr], flags: i32) -> R<Regex> {
+pub(crate) fn compile(pattern: &[Chr], flags: i32, ct: locale::Ctype) -> R<Regex> {
     if flags & REG_QUOTE != 0 && flags & (REG_ADVANCED | REG_EXPANDED | REG_NEWLINE) != 0 {
         return Err(Error::InvArg);
     }
@@ -103,6 +104,7 @@ pub(crate) fn compile(pattern: &[Chr], flags: i32) -> R<Regex> {
         now: 0,
         stop: pattern.len(),
         cflags: flags,
+        ct,
         info: 0,
         lasttype: 0,
         nexttype: 0,
@@ -111,7 +113,7 @@ pub(crate) fn compile(pattern: &[Chr], flags: i32) -> R<Regex> {
         nsubexp: 0,
         subs: vec![NIL; 10],
         nfa: Nfa::new(true, 0)?,
-        cm: ColorMap::new(),
+        cm: ColorMap::new(ct),
         nlcolor: COLORLESS,
         wordchrs: NIL,
         tree: Vec::new(),
@@ -149,6 +151,7 @@ pub(crate) fn compile(pattern: &[Chr], flags: i32) -> R<Regex> {
         nsub: v.nsubexp,
         info: v.info,
         cflags: v.cflags,
+        ct,
         tree: v.tree,
         root,
         search,
@@ -750,7 +753,7 @@ impl Compiler<'_> {
     /// `charclass`: arcs for a character class.
     fn charclass(&mut self, cls: usize, lp: usize, rp: usize) -> R<()> {
         self.note(REG_ULOCALE);
-        let cv = locale::cclasscvec(cls, self.cflags & REG_ICASE != 0);
+        let cv = locale::cclasscvec(&self.ct, cls, self.cflags & REG_ICASE != 0);
         color::subcolorcvec(&mut self.cm, &mut self.nfa, &cv, lp, rp)
     }
 
@@ -758,7 +761,7 @@ impl Compiler<'_> {
     fn charclasscomplement(&mut self, cls: usize, lp: usize, rp: usize) -> R<()> {
         let cstate = self.newstate()?;
         self.note(REG_ULOCALE);
-        let cv = locale::cclasscvec(cls, self.cflags & REG_ICASE != 0);
+        let cv = locale::cclasscvec(&self.ct, cls, self.cflags & REG_ICASE != 0);
         color::subcolorcvec(&mut self.cm, &mut self.nfa, &cv, cstate, cstate)?;
         color::okcolors(&mut self.nfa, &mut self.cm)?;
         color::colorcomplement(&mut self.nfa, &mut self.cm, PLAIN, cstate, lp, rp)?;
@@ -911,7 +914,7 @@ impl Compiler<'_> {
                     return Err(Error::ECollate);
                 }
                 let c = locale::element(&self.pat[sp..ep], &mut self.info)?;
-                let cv = locale::eclass(c, icase, self.cflags & REG_FAKE != 0);
+                let cv = locale::eclass(&self.ct, c, icase, self.cflags & REG_FAKE != 0);
                 return color::subcolorcvec(&mut self.cm, &mut self.nfa, &cv, lp, rp);
             }
             CCLASS => {
@@ -957,7 +960,7 @@ impl Compiler<'_> {
         if startc != endc {
             self.note(REG_UUNPORT);
         }
-        let cv = locale::range(startc, endc, icase)?;
+        let cv = locale::range(&self.ct, startc, endc, icase)?;
         color::subcolorcvec(&mut self.cm, &mut self.nfa, &cv, lp, rp)
     }
 
@@ -980,7 +983,7 @@ impl Compiler<'_> {
             let mut last = COLORLESS;
             return color::subcoloronechr(&mut self.cm, &mut self.nfa, c, lp, rp, &mut last);
         }
-        let cv = locale::allcases(c);
+        let cv = locale::allcases(&self.ct, c);
         color::subcolorcvec(&mut self.cm, &mut self.nfa, &cv, lp, rp)
     }
 
@@ -1002,7 +1005,7 @@ impl Compiler<'_> {
         }
         let cstate = self.newstate()?;
         self.note(REG_ULOCALE);
-        let cv = locale::cclasscvec(CC_WORD, self.cflags & REG_ICASE != 0);
+        let cv = locale::cclasscvec(&self.ct, CC_WORD, self.cflags & REG_ICASE != 0);
         color::subcolorcvec(&mut self.cm, &mut self.nfa, &cv, cstate, cstate)?;
         color::okcolors(&mut self.nfa, &mut self.cm)?;
         self.wordchrs = cstate;
