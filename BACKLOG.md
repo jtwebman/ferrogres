@@ -947,6 +947,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: correctness/data loss, reported by the P1-189 agent: once, a committed `CREATE TYPE` was gone after SIGINT (fast shutdown) to ferrogres and a restart ~1 s later; not reproduced with a 2 s wait. Suspects: shutdown not waiting for in-flight commits / WAL flush / shutdown checkpoint to finish before exit; postmaster.pid or lock released before data is durable so the new server starts on a not-yet-synced cluster; catalog cache/relmap state not flushed; restart racing with the old process still writing. Write a stress test: loop DDL+DML commits, SIGINT, restart immediately (also SIGKILL + recovery), verify every acknowledged commit survives; match upstream fast shutdown (postmaster.c pmdie SIGINT → backends terminated, checkpointer shutdown checkpoint, then exit; new postmaster refuses to start while the old pid lives).
 - done when: root cause found and fixed; stress test (in-repo, deterministic enough to run in check.sh or as an ignored long test) shows no lost acknowledged commits over many cycles of SIGINT and SIGKILL restarts.
 
+### P1-193 near-pass sweep (159 run): planner/EXPLAIN
+- status: doing (agent, branch p1-193)
+- deps: —
+- owns: crates/query (plan, explain)
+- do: small hunks keeping files from passing: tsrf (SRF arg already computed below shows bare `generate_series(2, 4)` not `(…)`; constant tlist entry `'foo'::text` sorted/projected below ProjectSet instead of staying in the top tlist); generated_virtual (virtual generated columns not expanded in EXPLAIN tlists of the nullable side `(20)`, `(COALESCE(t2.f, 100))`; `((20) = (20))` vs `((20) = 20)`; missing "column \"x\" of relation \"gtest27\" contains null values" on SET NOT NULL over a virtual column); index_including (row comparison `ROW(c1,c2) <= ROW(2,5)` as btree index cond, RowCompareExpr indexquals); tsearch (`FROM test_tsquery, to_tsquery('new') q` — function RTE with a constant immutable call not pulled up/inlined to a const, so no Seq Scan Filter); insert_conflict (Index Only Scan for ON CONFLICT DO UPDATE subquery; arbiter inference for an expression index `nn_expr_key` fails with "there is no unique or exclusion constraint matching…").
+- done when: those hunks gone (files run individually); whole stock binary 0 diffs; regress count not lower.
+
+### P1-194 near-pass sweep (159 run): deparse / misc
+- status: todo
+- deps: —
+- owns: crates/query (ruleutils deparse, portalcmds), crates/server (sysviews)
+- do: create_table (ConvertRowtypeExpr / whole-row Var of a partition deparsed `(partitioned.*)::partitioned`); sqljson_queryfuncs (JSON_VALUE/JSON_QUERY in CHECK deparsed with extra parens; "functions in index expression must be marked IMMUTABLE" for JSON_QUERY with datetime jsonpath — contain_mutable_functions over JsonExpr jsonpath mutability, jsonpath_exec jspIsMutable); portals_inflight ("cannot drop portal \"c\" while it is being set up"); sysviews (pg_backend_memory_contexts lacks a Bump "Caller tuples" context during a sort); psql_pipeline (`0` vs `5s` statement_timeout — harness artifact? check).
+- done when: those hunks gone; stock 0 diffs; regress count not lower.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: todo
 - deps: —
