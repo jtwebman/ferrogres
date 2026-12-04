@@ -937,6 +937,9 @@ type ParamPaths = HashMap<(usize, BTreeSet<usize>), Option<Rc<ParamPath>>>;
 
 #[derive(Clone)]
 struct Path {
+    /// Not `parallel_safe` (has a Gather, or its relation isn't); `add_path`
+    /// keeps a parallel-safe path that an unsafe one beats only on cost.
+    par_unsafe: bool,
     disabled: u32,
     est: Est,
     shape: Rc<Shape>,
@@ -995,8 +998,15 @@ fn add_path(list: &mut Vec<Path>, new: Path) {
         let costcmp = compare(&new, old, FUZZ);
         if let Some(keyscmp) = compare_pathkeys(&new.pathkeys, &old.pathkeys) {
             match (costcmp, keyscmp) {
-                (Equal, Less) => remove_old = true,
-                (Equal, Greater) => return,
+                // (a parallel-safe path goes only to a parallel-safe one)
+                (Equal, Less) => remove_old = new.par_unsafe <= old.par_unsafe,
+                (Equal, Greater) if new.par_unsafe >= old.par_unsafe => return,
+                (Equal, Equal) if new.par_unsafe != old.par_unsafe => {
+                    if new.par_unsafe {
+                        return;
+                    }
+                    remove_old = true;
+                }
                 (Equal, Equal) => {
                     if compare(&new, old, 1.0000000001) == Less {
                         remove_old = true;
@@ -1004,8 +1014,8 @@ fn add_path(list: &mut Vec<Path>, new: Path) {
                         return;
                     }
                 }
-                (Less, k) if k != Greater => remove_old = true,
-                (Greater, k) if k != Less => return,
+                (Less, k) if k != Greater => remove_old = new.par_unsafe <= old.par_unsafe,
+                (Greater, k) if k != Less && new.par_unsafe >= old.par_unsafe => return,
                 _ => {}
             }
         }
@@ -1060,6 +1070,7 @@ fn cheapest(list: &[Path]) -> Path {
 fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &BTreeSet<usize>) -> Vec<Path> {
     let (ca, cb) = (cheapest(a), cheapest(b));
     let join = Path {
+        par_unsafe: false,
         shape: Rc::new(Shape::Join {
             method: Method::Nest,
             jointype,
@@ -1087,6 +1098,7 @@ fn dummy_paths(list: &[Path], relids: &BTreeSet<usize>) -> Vec<Path> {
         _ => Rc::new(Shape::Dummy(best.shape.clone(), relids.clone())),
     };
     vec![Path {
+        par_unsafe: false,
         disabled: 0,
         est: Est {
             width: best.est.width,
@@ -1143,6 +1155,8 @@ struct JoinSides<'p> {
     factors: Option<(f64, f64)>,
     /// `inner_unique`: an outer row has at most one inner match.
     unique: bool,
+    /// The join relation's `consider_parallel`.
+    safe: bool,
 }
 
 /// An inheritance parent of a join search: its members' scans (as
@@ -1767,6 +1781,7 @@ impl<'a> Solver<'_, 'a> {
             .cp
             .memoize_estimates(est, calls, ndistinct, key_width);
         Some(Path {
+            par_unsafe: false,
             disabled: ip.disabled,
             est,
             shape: Rc::new(Shape::Memo(
@@ -2079,6 +2094,7 @@ impl<'a> Solver<'_, 'a> {
     ) -> Path {
         let used: Vec<usize> = conds.iter().map(|h| h.0).collect();
         Path {
+            par_unsafe: o.par_unsafe || i.par_unsafe || !s.safe,
             disabled: o.disabled + i.disabled + disabled,
             est,
             pathkeys,
@@ -2462,6 +2478,7 @@ impl<'a> Solver<'_, 'a> {
                     }
                     for (r, pp) in &pps {
                         let ip = Path {
+                            par_unsafe: false,
                             disabled: pp.disabled,
                             est: pp.est,
                             shape: Rc::new(Shape::Param(*r, pp.clone())),
@@ -2735,6 +2752,7 @@ impl<'a> Solver<'_, 'a> {
                 }
                 for (r, pp) in &pps {
                     let ip = Path {
+                        par_unsafe: false,
                         disabled: pp.disabled,
                         est: pp.est,
                         shape: Rc::new(Shape::Param(*r, pp.clone())),
@@ -2820,6 +2838,7 @@ impl<'a> Solver<'_, 'a> {
         };
         let w = self.workers(&p.shape);
         let g = Path {
+            par_unsafe: true,
             disabled: p.disabled,
             est: self.est.cp.gather(p.est, w, Some(rel.rows)),
             shape: Rc::new(Shape::Gather {
@@ -2851,6 +2870,7 @@ impl<'a> Solver<'_, 'a> {
                             })
                             .collect();
                         Path {
+                            par_unsafe: matches!(plan, Plan::Gather { .. }) || !self.rel_safe(*r),
                             disabled: *disabled,
                             est: self.est.est(plan, LVL),
                             shape: Rc::new(Shape::Rel(*r, k)),
@@ -2953,6 +2973,7 @@ impl<'a> Solver<'_, 'a> {
                     rows,
                     factors: None,
                     unique: false,
+                    safe,
                 };
                 let s = self.with_unique(s, &brels, cb.est.rows);
                 self.add_paths(&mut list, &s);
@@ -2981,6 +3002,7 @@ impl<'a> Solver<'_, 'a> {
                 .cp
                 .nestloop(ca.est, cb.est, self.rescan(&cb), rows, qc);
             list.push(Path {
+                par_unsafe: true,
                 disabled: ca.disabled + cb.disabled,
                 est: e,
                 pathkeys: Vec::new(),
@@ -3033,6 +3055,7 @@ impl<'a> Solver<'_, 'a> {
                 rows,
                 factors: None,
                 unique: false,
+                safe,
             };
             let s = self.with_unique(s, brels, cb.est.rows);
             self.add_paths(list, &s);
@@ -3310,6 +3333,7 @@ impl<'a> Solver<'_, 'a> {
             if p.consts.iter().any(|&c| is_const_false(&self.clauses[c])) {
                 let best = cheapest(&paths);
                 return Ok(vec![Path {
+                    par_unsafe: best.par_unsafe,
                     disabled: best.disabled,
                     est: Est {
                         width: best.est.width,
@@ -3591,6 +3615,7 @@ impl<'a> Solver<'_, 'a> {
                     rows,
                     factors: None,
                     unique: false,
+                    safe: rels[j].safe,
                 };
                 // (stock's dummy SpecialJoinInfo has rel2 on the right
                 // in both directions)
@@ -3652,6 +3677,7 @@ impl<'a> Solver<'_, 'a> {
                 rows,
                 factors,
                 unique: false,
+                safe: rels[j].safe,
             };
             let s = self.with_unique(s, rhs, rhs_rows);
             self.add_paths(&mut list, &s);
@@ -3766,6 +3792,7 @@ impl<'a> Solver<'_, 'a> {
                     add_path(
                         &mut list,
                         Path {
+                            par_unsafe: false,
                             disabled,
                             est,
                             pathkeys,
@@ -3794,6 +3821,7 @@ impl<'a> Solver<'_, 'a> {
             add_path(
                 &mut list,
                 Path {
+                    par_unsafe: false,
                     disabled: p.disabled,
                     est,
                     pathkeys: Vec::new(),

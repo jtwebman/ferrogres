@@ -801,26 +801,33 @@ fn compare_costs(a: &Path, b: &Path, fuzz: f64, startup: bool) -> CostCmp {
 
 /// `add_path` (no parameterization, no parallelism).
 fn add_path(list: &mut Vec<Path>, new: Path, consider_startup: bool) {
+    // a Gather isn't parallel safe: it never beats a parallel-safe path on
+    // that
+    let gather = |p: &Path| matches!(p.kind, Kind::Gather(_) | Kind::GatherMerge(_));
     let mut accept = true;
     let mut insert_at = 0;
     let mut i = 0;
     while i < list.len() {
         let old = &list[i];
         let mut remove_old = false;
+        let (ng, og) = (gather(&new), gather(old));
         let costcmp = compare_costs(&new, old, FUZZ, consider_startup);
         if costcmp != CostCmp::Different {
             let keyscmp = compare_pathkeys(&new.pathkeys, &old.pathkeys);
             if keyscmp != KeysCmp::Different {
                 match costcmp {
                     CostCmp::Equal => match keyscmp {
-                        KeysCmp::Better1 => remove_old = new.rows <= old.rows,
+                        KeysCmp::Better1 => remove_old = new.rows <= old.rows && ng <= og,
                         KeysCmp::Better2 => {
-                            if new.rows >= old.rows {
+                            if new.rows >= old.rows && ng >= og {
                                 accept = false;
                             }
                         }
                         _ => {
-                            if new.rows < old.rows {
+                            if ng != og {
+                                remove_old = !ng;
+                                accept = !ng;
+                            } else if new.rows < old.rows {
                                 remove_old = true;
                             } else if new.rows > old.rows {
                                 accept = false;
@@ -835,11 +842,11 @@ fn add_path(list: &mut Vec<Path>, new: Path, consider_startup: bool) {
                     },
                     CostCmp::Better1 => {
                         if keyscmp != KeysCmp::Better2 {
-                            remove_old = new.rows <= old.rows;
+                            remove_old = new.rows <= old.rows && ng <= og;
                         }
                     }
                     CostCmp::Better2 => {
-                        if keyscmp != KeysCmp::Better1 && new.rows >= old.rows {
+                        if keyscmp != KeysCmp::Better1 && new.rows >= old.rows && ng >= og {
                             accept = false;
                         }
                     }
