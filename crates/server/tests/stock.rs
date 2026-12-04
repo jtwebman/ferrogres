@@ -1317,6 +1317,38 @@ fn small_sweep_b() {
     }
 }
 
+/// `sql/bulk_extend.sql` (P2-17: CTAS, matviews, ALTER TABLE rewrites and
+/// COPY FROM extend the relation like hio.c RelationAddBlocks does with a
+/// BulkInsertState: file sizes, last ctids, FSM) through `difftest`, simple
+/// and extended protocol: zero differences.
+#[test]
+fn bulk_extend() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/bulk_extend.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "bulk_extend.sql", &opts, &mut out).unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 40, "{sum:?}");
+    }
+}
+
 /// `sql/vacuum.sql` (VACUUM, ANALYZE, tablespaces, P1-60) through
 /// `difftest`, simple protocol: zero differences.
 #[test]
