@@ -687,6 +687,12 @@ pub(crate) struct RuleStmts {
 }
 
 impl Prepared {
+    /// Still good with catalogs `now`, planned with `then`: unchanged, or
+    /// only changed for relations it doesn't use (`PlanCacheRelCallback`).
+    pub fn catalog_valid(&self, then: &Arc<CatalogSnapshot>, now: &Arc<CatalogSnapshot>) -> bool {
+        Arc::ptr_eq(then, now) || then.plan_still_valid(now, &self.perms.relids())
+    }
+
     /// Still good for the current user and `row_security` setting.
     pub(crate) fn rls_valid(&self, ctx: &QueryCtx) -> bool {
         self.rls_env

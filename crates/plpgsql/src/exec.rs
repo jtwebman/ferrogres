@@ -33,6 +33,8 @@ const UNKNOWN: Oid = 705;
 /// A prepared expression (`expr->plan`).
 pub struct CachedPlan {
     pub plan: SpiPlan,
+    /// The latest catalogs it was found still good with.
+    pub valid_for: RefCell<Arc<CatalogSnapshot>>,
     pub simple: bool,
     /// The datums it reads, with the types they had when it was planned.
     pub params: Vec<(Dno, Oid)>,
@@ -1081,12 +1083,13 @@ impl<'f, 'a> Estate<'f, 'a> {
         let e = &self.func.exprs[id];
         let cached = e.plan.borrow().clone();
         if let Some(p) = cached {
-            let fresh = Arc::ptr_eq(&p.plan.catalog, &self.cat)
+            let fresh = p.plan.catalog_valid(&p.valid_for.borrow(), &self.cat)
                 && p.enrs == self.enrs
                 && p.params
                     .iter()
                     .all(|&(d, t)| self.datum_type_info(d).map(|x| x.0).unwrap_or(0) == t);
             if fresh {
+                *p.valid_for.borrow_mut() = self.cat.clone();
                 return Ok(p);
             }
         }
@@ -1106,6 +1109,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             .collect::<Result<Vec<_>>>()?;
         let simple = plan.is_simple();
         let p = Rc::new(CachedPlan {
+            valid_for: RefCell::new(plan.catalog.clone()),
             plan,
             simple,
             params,
@@ -1229,7 +1233,7 @@ impl<'f, 'a> Estate<'f, 'a> {
     fn assign_expr(&mut self, target: Dno, id: ExprId) -> Result<()> {
         let (v, t, m) = self.eval_expr(id)?;
         if let (nodes::Datum::Rec(r), Some(d)) = (&self.func.datums[target], &v)
-            && let Some(src) = self.er_source(id, d)?
+            && let Some(src) = self.er_source(target, id, d)?
             && self.move_er_to_er(target, r.rectypeid, src)?
         {
             return Ok(());
@@ -1239,12 +1243,14 @@ impl<'f, 'a> Estate<'f, 'a> {
 
     /// The record variable whose expanded record expression `id` passed
     /// through as its value `d` (stock hands `r2 := r1` the expanded
-    /// record itself): its only parameter, when `d` is that variable's
+    /// record itself): its only parameter but the target, when `d` is that variable's
     /// value unchanged.
-    fn er_source(&self, id: ExprId, d: &Datum) -> Result<Option<Dno>> {
+    fn er_source(&self, target: Dno, id: ExprId, d: &Datum) -> Result<Option<Dno>> {
         let plan = self.func.exprs[id].plan.borrow().clone();
         let Some(p) = plan else { return Ok(None) };
-        let &[(src, _)] = p.params.as_slice() else {
+        // an assignment's plan also reads its target
+        let mut srcs = p.params.iter().map(|&(d, _)| d).filter(|&d| d != target);
+        let (Some(src), None) = (srcs.next(), srcs.next()) else {
             return Ok(None);
         };
         if !matches!(&self.vals[src], Val::Rec(Some(r)) if r.desc.is_some()) {

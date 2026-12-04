@@ -295,8 +295,9 @@ pub fn plan_execute(
         let kept = ent.cache.generic.borrow().clone();
         let p = match (kept, &cat) {
             (Some((c, sp, p)), Some(now))
-                if Arc::ptr_eq(&c, now) && sp == *ctx.search_path && p.rls_valid(ctx) =>
+                if sp == *ctx.search_path && p.rls_valid(ctx) && p.catalog_valid(&c, now) =>
             {
+                *ent.cache.generic.borrow_mut() = Some((now.clone(), sp, p.clone()));
                 p
             }
             _ => {
