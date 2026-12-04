@@ -138,6 +138,11 @@ pub struct Cluster {
     /// (`RelationGetTargetBlock`). ponytail: one per cluster, not per
     /// backend; forgotten where stock's relcache invalidation would.
     pub(crate) target_blocks: std::sync::Mutex<std::collections::HashMap<RelFileLocator, u32>>,
+    /// Relation files removed by an ended transaction (`backend` cleared):
+    /// a catalog snapshot that still names one is stale ([`Cluster::locator`]).
+    // ponytail: never shrinks (a few bytes per DROP/TRUNCATE/rewrite);
+    // prune entries older than every live catalog snapshot if it matters.
+    pub(crate) dropped_files: std::sync::Mutex<std::collections::HashSet<RelFileLocator>>,
 }
 
 impl Cluster {
@@ -163,6 +168,7 @@ impl Cluster {
             locks: Default::default(),
             record_types: Default::default(),
             target_blocks: Default::default(),
+            dropped_files: Default::default(),
         })
     }
 
@@ -230,7 +236,7 @@ impl Cluster {
                 )
             })?
         };
-        Ok(match db {
+        let loc = match db {
             None => RelFileLocator {
                 spc: smgr::GLOBAL_TABLESPACE,
                 db: 0,
@@ -247,7 +253,27 @@ impl Cluster {
                 rel,
                 backend: None,
             },
-        })
+        };
+        // The caller's pg_class row is older than a committed rewrite
+        // (VACUUM FULL, CLUSTER, TRUNCATE, ALTER TABLE) that removed its
+        // file: use the committed row instead, as stock's relcache entry is
+        // rebuilt by AcceptInvalidationMessages after the relation lock
+        // (lmgr.c LockRelationOid, relcache.c RelationInitPhysicalAddr).
+        if let Some(d) = db
+            && relfilenode != 0
+            && self.file_dropped(loc)
+            && let Some((node, spc)) = toast::committed_file(self, d, relid)?
+            && node != relfilenode
+        {
+            return self.locator(db, relid, relname, node, spc);
+        }
+        Ok(loc)
+    }
+
+    /// Whether an ended transaction removed `rel`'s files.
+    fn file_dropped(&self, rel: RelFileLocator) -> bool {
+        let m = self.dropped_files.lock().unwrap_or_else(|e| e.into_inner());
+        m.contains(&RelFileLocator { backend: None, ..rel })
     }
 
     /// Sequential scan of a heap's latest committed tuples (no snapshot;
