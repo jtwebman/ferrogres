@@ -260,9 +260,40 @@ fn check_version(d: &RowDesc, natts: usize, version: u64) -> Result<()> {
     Err(e.hint("See server log for additional details.", vec![]))
 }
 
+/// `composite_type_mismatch`: what a datum version mismatch does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mismatch {
+    #[default]
+    Error,
+    Warn,
+    Disabled,
+}
+
+impl Mismatch {
+    /// From the GUC's value.
+    pub fn from_guc(v: Option<&str>) -> Mismatch {
+        match v {
+            Some("warn") => Mismatch::Warn,
+            Some("disabled") => Mismatch::Disabled,
+            _ => Mismatch::Error,
+        }
+    }
+}
+
 /// `DatumGetHeapTupleHeader` + `heap_deform_tuple` of a composite datum
 /// with the row type `desc_of` finds for its header.
 pub fn deform_with(d: &Datum, desc_of: DescOf) -> Result<Record> {
+    deform_mode(d, desc_of, Mismatch::Error).map(|(r, _)| r)
+}
+
+/// [`deform_with`] under `composite_type_mismatch` = `mode`; with `warn`
+/// the mismatch comes back as a WARNING to report.
+pub fn deform_mode(
+    d: &Datum,
+    desc_of: DescOf,
+    mode: Mismatch,
+) -> Result<(Record, Option<PgError>)> {
+    let mut warning = None;
     let b = d.as_bytes();
     let (typid, typmod) = type_and_typmod(d).ok_or_else(corrupt)?;
     let mut tup = vec![0u8; 4];
@@ -270,18 +301,27 @@ pub fn deform_with(d: &Datum, desc_of: DescOf) -> Result<Record> {
     let natts = (u16::from_le_bytes([tup[18], tup[19]]) & storage::heap::HEAP_NATTS_MASK) as usize;
     let infomask = u16::from_le_bytes([tup[20], tup[21]]);
     let rd = desc_of(typid, typmod)?;
-    if typid != RECORD {
+    if typid != RECORD && mode != Mismatch::Disabled {
         // An unmarked (pre-versioning) datum counts as version 0; a marked
         // one whose t_ctid isn't a version isn't checked.
         let is_datum = infomask & HEAP_IS_DATUM == HEAP_IS_DATUM;
         let versioned = u16::from_le_bytes([tup[16], tup[17]]) == VERSIONED_DATUM_OFFSET;
-        if !is_datum {
-            check_version(&rd, natts, 0)?;
+        let checked = if !is_datum {
+            check_version(&rd, natts, 0)
         } else if versioned {
             let hi = (u16::from_le_bytes([tup[12], tup[13]]) as u64) << 16
                 | u16::from_le_bytes([tup[14], tup[15]]) as u64;
             let lo = u32::from_le_bytes([tup[4], tup[5], tup[6], tup[7]]) as u64;
-            check_version(&rd, natts, hi << 32 | lo)?;
+            check_version(&rd, natts, hi << 32 | lo)
+        } else {
+            Ok(())
+        };
+        if let Err(mut e) = checked {
+            if mode == Mismatch::Error {
+                return Err(e);
+            }
+            e.severity = errors::Severity::Warning;
+            warning = Some(e);
         }
     }
     let t = HeapTuple::parse(tup, (0, 0), 0)?;
@@ -291,11 +331,14 @@ pub fn deform_with(d: &Datum, desc_of: DescOf) -> Result<Record> {
             "out-of-line TOAST values are not supported here"
         ))
     })?;
-    Ok(Record {
-        typid,
-        desc: rd.attrs,
-        vals,
-    })
+    Ok((
+        Record {
+            typid,
+            desc: rd.attrs,
+            vals,
+        },
+        warning,
+    ))
 }
 
 /// `lookup_rowtype_tupdesc` + `heap_deform_tuple`.

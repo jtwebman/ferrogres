@@ -8,6 +8,7 @@
 
 use super::typeio::{self, IoCx};
 pub use catalog::record::{
+    Mismatch,
     Record, Stamp, attr_of_type, corrupt, deform, form, form_as, named_desc, stamp, type_of,
 };
 use catalog::{CatalogSnapshot, pseudo::RECORD};
@@ -57,7 +58,7 @@ pub fn tupledesc_match(io: &IoCx, expected: &[Oid], got: &[Attr]) -> Result<()> 
 /// as composite type `to` (columns `desc`, dropped ones typid 0), each
 /// column taken from the input column of the same name.
 pub fn convert_by_name(io: &IoCx, d: &Datum, to: Oid, desc: &[Attr], st: &Stamp) -> Result<Datum> {
-    let mut r = deform(io.cat, d)?;
+    let mut r = deform_io(io, d)?;
     let name = |t| crate::analyze::format_type_be(io.cat, io.sp, t);
     let mut vals = Vec::with_capacity(desc.len());
     for out in desc {
@@ -90,6 +91,25 @@ pub fn convert_by_name(io: &IoCx, d: &Datum, to: Oid, desc: &[Attr], st: &Stamp)
     form(st, desc, &vals)
 }
 
+/// `heap_deform_tuple` of a composite datum as stock's typcache sees it:
+/// with the session's newest catalogs (DDL run by a function since the
+/// statement began counts, like an invalidated typcache entry) and under
+/// its `composite_type_mismatch` (a `warn` mismatch becomes a notice).
+pub fn deform_io(io: &IoCx, d: &Datum) -> Result<Record> {
+    let Some(env) = &io.env else {
+        return deform(io.cat, d);
+    };
+    let now = env.session.catalog.borrow().clone();
+    let cat = now.as_deref().unwrap_or(io.cat);
+    let mode = Mismatch::from_guc(env.guc.guc().get("composite_type_mismatch").as_deref());
+    let desc_of = |t, m| catalog::record::lookup_rowtype(cat, t, m);
+    let (r, warning) = catalog::record::deform_mode(d, &desc_of, mode)?;
+    if let Some(w) = warning {
+        env.session.notices.borrow_mut().push(w);
+    }
+    Ok(r)
+}
+
 /// `ExecMakeTableFunctionResult` storing a composite result of a FROM
 /// function: its columns (all NULL for a NULL result), checked against
 /// `expected` when known.
@@ -101,7 +121,7 @@ pub fn split_result(
     let Some(d) = v else {
         return Ok(vec![None; expected.map_or(0, <[Oid]>::len)]);
     };
-    let r = deform(io.cat, &d)?;
+    let r = deform_io(io, &d)?;
     if let Some(e) = expected {
         tupledesc_match(io, e, &r.desc)?;
     }
@@ -110,7 +130,7 @@ pub fn split_result(
 
 /// `record_out`.
 pub fn record_out(io: &IoCx, d: &Datum) -> Result<String> {
-    let r = deform(io.cat, d)?;
+    let r = deform_io(io, d)?;
     let mut buf = String::from("(");
     let mut comma = false;
     for (a, v) in r.desc.iter().zip(&r.vals) {

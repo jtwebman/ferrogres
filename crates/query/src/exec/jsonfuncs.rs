@@ -62,7 +62,7 @@ impl ToJsonHooks for Hooks<'_, '_> {
         Array::decode(d.as_bytes(), &e)
     }
     fn composite(&self, _typ: Oid, d: &Datum) -> Result<Vec<(String, Oid, Option<Datum>)>> {
-        let r = record::deform(self.0.cat, d)?;
+        let r = record::deform_io(self.0, d)?;
         Ok(r.desc
             .iter()
             .zip(r.vals)
@@ -965,7 +965,7 @@ fn record_row(cx: &FnCx, t: &Target, base: Option<&Datum>, fields: &[(String, Js
             if cx.scalar {
                 Ok(vec![Some(d)])
             } else {
-                Ok(record::deform(io.cat, &d)?.vals)
+                Ok(record::deform_io(io, &d)?.vals)
             }
         }
     }
@@ -980,7 +980,7 @@ fn null_row(cx: &FnCx, t: &Target, base: Option<&Datum>) -> Result<Row> {
     match (base, cx.scalar) {
         (Some(b), true) => Ok(vec![Some(b.clone())]),
         (None, true) => Ok(vec![None]),
-        (Some(b), false) => Ok(record::deform(cx.io.cat, b)?.vals),
+        (Some(b), false) => Ok(record::deform_io(&cx.io, b)?.vals),
         (None, false) => Ok(vec![None; n]),
     }
 }

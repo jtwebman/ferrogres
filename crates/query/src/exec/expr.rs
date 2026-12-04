@@ -1995,7 +1995,7 @@ impl ExprState {
             ExprState::Field(a, n) => match ev(a)? {
                 None => None,
                 Some(d) => {
-                    let mut r = super::record::deform(io.cat, &d)?;
+                    let mut r = super::record::deform_io(io, &d)?;
                     if *n == 0 || *n > r.vals.len() {
                         return Err(error!(
                             sqlstate::INTERNAL_ERROR,
@@ -2014,7 +2014,7 @@ impl ExprState {
                 fields,
             } => {
                 let mut vals = match ev(arg)? {
-                    Some(d) => super::record::deform(io.cat, &d)?.vals,
+                    Some(d) => super::record::deform_io(io, &d)?.vals,
                     None => Vec::new(),
                 };
                 vals.resize(desc.len(), None);
