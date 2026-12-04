@@ -368,6 +368,30 @@ impl<'a> Ex<'a> {
         Def::Rte(lvl, varno)
     }
 
+    /// A projection's plain Var reading a column that `own`, the node
+    /// shown, computes itself (a childless Result under a folded Subquery
+    /// Scan): the expression, unparenthesized (setrefs.c puts a trivial
+    /// SubqueryScan's subplan in its place).
+    pub(super) fn own_column(
+        &self,
+        e: &Expr,
+        ctx: &'a Plan,
+        lvl: usize,
+        own: &'a Plan,
+        prefix: bool,
+    ) -> Option<String> {
+        let Expr::Var(v) = e else { return None };
+        if !matches!(own, Plan::Result { child: None, .. }) {
+            return None;
+        }
+        match self.resolve(v.varno, v.varattno, ctx, lvl) {
+            Def::Expr(c) if std::ptr::eq(c.ctx, own) => {
+                Some(self.deparse(&c.expr, c.ctx, c.lvl, prefix, false))
+            }
+            _ => None,
+        }
+    }
+
     /// A child's output column as an upper node's tlist refers to it
     /// (parenthesized unless it is a plain column).
     pub(super) fn deparse_ref(&self, c: &Col<'a>, prefix: bool, showimplicit: bool) -> String {

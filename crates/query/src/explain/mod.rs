@@ -2322,7 +2322,10 @@ impl<'a> Ex<'a> {
         let items: Vec<String> = match sh.proj {
             Some((tl, ctx, l)) => tl
                 .iter()
-                .map(|e| self.deparse_top(e, ctx, l, prefix))
+                .map(|e| {
+                    (self.own_column(e, ctx, l, sh.p, prefix))
+                        .unwrap_or_else(|| self.deparse_top(e, ctx, l, prefix))
+                })
                 .collect(),
             // the RETURNING list
             None if let Plan::ModifyTable {
