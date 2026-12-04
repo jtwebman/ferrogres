@@ -175,8 +175,12 @@ impl TidNode {
                         tids.push(tid_of(&d));
                     }
                 }
+                // matches execCurrentOf's "some other inheritance child
+                // produced the row": nothing on this member
                 TidArg::Current(name, relid) => {
-                    if let Some((_, t)) = crate::portalcmds::current_of_tid(&cx.io, name, *relid)? {
+                    if let Some((r, t)) = crate::portalcmds::current_of_tid(&cx.io, name, *relid)?
+                        && r == self.relid
+                    {
                         tids.push(t);
                     }
                 }
