@@ -409,12 +409,14 @@ fn get_functiondef(io: &IoCx, p: &PgProc) -> Result<String> {
                 if i > 0 {
                     buf.push_str(", ");
                 }
+                d.buf.clear();
                 d.constant_text(v);
+                buf.push_str(&d.buf);
             }
         } else {
             d.constant_text(value);
+            buf.push_str(&d.buf);
         }
-        buf.push_str(&d.buf);
         buf.push('\n');
     }
     if let Some(body) = cat

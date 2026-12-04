@@ -183,3 +183,17 @@ create rule rr as on update to rule_t1 do instead UPDATE rule_dest trgt
   SET (f2[1], f1, tag) = (SELECT new.f2, new.f1, 'updated'::varchar)
   WHERE trgt.f1 = new.f1 RETURNING new.*;
 select definition from pg_rules where tablename = 'rule_t1';
+-- pg_get_functiondef with SET parameters
+CREATE FUNCTION func_with_set_params() RETURNS integer
+    AS 'select 1;'
+    LANGUAGE SQL
+    SET search_path TO PG_CATALOG
+    SET extra_float_digits TO 2
+    SET work_mem TO '4MB'
+    SET datestyle to iso, mdy
+    SET temp_tablespaces to NULL
+    SET local_preload_libraries TO "Mixed/Case", 'c:/''a"/path', '', '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789'
+    SET DateStyle to 'ISO, dmy'
+    IMMUTABLE STRICT;
+SELECT proconfig, pg_get_functiondef('func_with_set_params()'::regprocedure) FROM pg_proc WHERE proname = 'func_with_set_params';
+drop function func_with_set_params;
