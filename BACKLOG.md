@@ -932,6 +932,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: inet: btree index quals derived from `i << cidr` / `<<=` (network.c network_subset_support / match_network_subset: >= network_scan_first and <= network_scan_last), so inet_idx1 plans match; rangetypes: `elem <@ range` planner support (rangetypes.c elem_contained_by_range_support → plain comparisons with the bounds); CREATE TYPE ... AS RANGE checks USAGE on the subtype ("permission denied for type %s").
 - done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
 
+### P1-191 pg_column_compression / pg_column_size from the stored form
+- status: doing (agent, branch p1-191)
+- deps: —
+- owns: crates/query (exec: deform / Var evaluation, pg_column_compression, pg_column_size, pg_column_toast_chunk_id), crates/storage toast only for read helpers
+- do: compression and strings are each 1 line from passing: pg_column_compression reports pglz/lz4 for values stock stores uncompressed (storage EXTERNAL/PLAIN, or inline below the threshold), because we detoast at deform and guess from the size (stored_form). Upstream varlena.c pg_column_compression / pg_column_size / pg_column_toast_chunk_id inspect the datum as stored (VARATT_IS_COMPRESSED / VARATT_IS_EXTERNAL_ONDISK, toast_get_compression_id). Give these functions the stored bytes: e.g. a toasted-pointer / compressed Datum variant kept until first use, or a narrow path where these functions' Var argument fetches the raw attribute. Pick the smallest design that stays correct for all callers (row comparison, hashing, output must still see detoasted values).
+- done when: compression and strings pass run individually; existing toast/compression stock tests unchanged; stock test 0 diffs; regress count not lower.
+
 ### P1-190 near-pass sweep from the 154/243 run (non-planner)
 - status: done (left: compression/strings pg_column_compression needs the stored varlena form through the executor; sysviews Bump "Caller tuples" context; tsrf ProjectSet tlist parens + unneeded Sort under degenerate ORDER BY (planner); portals_inflight needs plpgsql cursors as real portals; ALTER FUNCTION ... SET replaces proconfig instead of merging (bug, stock merges))
 - deps: —
