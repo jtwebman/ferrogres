@@ -86,6 +86,9 @@ struct Estate<'f, 'a> {
     rettuple: Option<Row>,
     /// Its columns (checked against a trigger's table).
     rettuple_cols: Option<Vec<SpiColumn>>,
+    /// Columns of a RETURN expression's row, whose types must match the
+    /// result type's at function end.
+    ret_expr_cols: Option<Vec<SpiColumn>>,
     tuple_rows: Vec<Row>,
     /// The result row type of a set or composite result.
     result_cols: Option<Vec<(Oid, i32)>>,
@@ -134,6 +137,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             rettype: 0,
             rettuple: None,
             rettuple_cols: None,
+            ret_expr_cols: None,
             tuple_rows: Vec::new(),
             result_cols: None,
             err_stmt: None,
@@ -425,6 +429,9 @@ impl<'f, 'a> Estate<'f, 'a> {
             ));
         }
         self.err_text = Some("while casting return value to function's return type");
+        if let Some(cols) = self.ret_expr_cols.take() {
+            self.check_row_types(&cols)?;
+        }
         if func.fn_retset {
             let _ = set;
             let tuple = func.fn_retistuple;
@@ -1875,6 +1882,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                     ));
                 }
                 let (cols, row) = self.datum_row(d)?;
+                self.ret_expr_cols = Some(cols.clone());
                 self.rettuple = Some(self.coerce_row(&cols, row)?);
                 self.rettuple_cols = Some(cols);
                 return Ok(Rc_::Return);
@@ -1883,6 +1891,41 @@ impl<'f, 'a> Estate<'f, 'a> {
             self.rettype = t;
         }
         Ok(Rc_::Return)
+    }
+
+    /// matches tupconvert.c convert_tuples_by_position: a returned row
+    /// expression's column types must equal the result type's (no casts).
+    fn check_row_types(&self, cols: &[SpiColumn]) -> Result<()> {
+        let cat = self.cat.clone();
+        let Some(t) = cat
+            .typ(cat.base_type(self.func.fn_rettype))
+            .filter(|t| t.typrelid != 0)
+        else {
+            return Ok(());
+        };
+        let want = cat.columns(t.typrelid).iter().filter(|a| !a.attisdropped);
+        if want.clone().count() != cols.len() {
+            return Ok(()); // coerce_row reports the count mismatch
+        }
+        for (i, (a, c)) in want.zip(cols).enumerate() {
+            if a.atttypid != c.typ {
+                let sp = self.spi.sp();
+                return Err(error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "returned record type does not match expected record type"
+                )
+                .detail(
+                    "Returned type %s does not match expected type %s in column \"%s\" (position %d).",
+                    vec![
+                        Arg::from(query::analyze::format_type_be(&cat, sp, c.typ)),
+                        Arg::from(query::analyze::format_type_be(&cat, sp, a.atttypid)),
+                        Arg::from(a.attname.clone()),
+                        Arg::from(i as i32 + 1),
+                    ],
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// A row of columns `cols` as the function's result row type.
