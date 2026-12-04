@@ -4761,7 +4761,9 @@ impl Planner<'_, '_> {
                             if *relid >= FIRST_NORMAL_OBJECT_ID
                                 && self.q.rte(rti).tablesample.is_none()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
-                                    // a TID scan is a path too
+                                    // a TID scan is a path too (parameterized
+                                    // by a join clause on ctid: tidpath.c)
+                                    || (self.join_wants.contains_key(&rti) && cols.contains(&-1))
                                     || qual.iter().any(|q| {
                                         q.vars().iter().any(|v| {
                                             v.varno == rti && v.varattno == -1 && v.varlevelsup == 0

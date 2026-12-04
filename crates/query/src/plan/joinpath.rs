@@ -1495,7 +1495,9 @@ impl<'a> Solver<'_, 'a> {
         let width = self.est.est(self.plan_of(r, 0), LVL).width;
         let pp = found.map(|(plan, disabled)| {
             let c = match &plan {
-                Plan::IndexScan { cost, .. } | Plan::BitmapHeapScan { cost, .. } => *cost,
+                Plan::IndexScan { cost, .. }
+                | Plan::BitmapHeapScan { cost, .. }
+                | Plan::TidScan { cost, .. } => *cost,
                 _ => ScanCost::default(),
             };
             Rc::new(ParamPath {

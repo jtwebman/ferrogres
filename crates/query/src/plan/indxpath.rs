@@ -468,6 +468,7 @@ fn rel_paths_ex<T>(
         rel.base_rows = clamp_row_est(tuples * rel.selectivity(&base));
         rel.rows = rel.rows.min(rel.base_rows);
         rel.index_paths(&mut paths);
+        rel.param_tid_paths(&mut paths);
         return Ok(f(&rel, paths));
     }
     let seq = rel.seqscan();
@@ -1180,7 +1181,45 @@ impl Rel<'_, '_> {
         }
     }
 
-    /// `create_tidscan_paths` (unparameterized paths).
+    /// `BuildParameterizedTidPaths` (tidpath.c): one TID scan per
+    /// `ctid = outer` join clause moved into the scan or made from an
+    /// equivalence class (`ec_member_matches_ctid`).
+    fn param_tid_paths(&self, paths: &mut Vec<Path>) {
+        if !self.en.tidscan {
+            return;
+        }
+        let ppi = &self.r.quals[self.r.quals.len() - self.nppi..];
+        let mut seen: Vec<&Expr> = Vec::new();
+        for c in ppi.iter().chain(self.ec_clauses.iter().map(|(e, _)| e)) {
+            if seen.contains(&c)
+                || !self.promotable(c)
+                || self.binary_tid_clause(c) != Some(crate::exec::tidscan::TID_EQ)
+            {
+                continue;
+            }
+            seen.push(c);
+            // cost_tidscan with param_info: one tuple, all quals but the
+            // TID one (ppi_clauses included) per tuple
+            let all = self.qual_cost(&self.r.quals);
+            let tc = self.qual_cost(std::slice::from_ref(c));
+            let startup = all.startup + tc.per_tuple;
+            let cpu_per_tuple = self.cp.cpu_tuple_cost + all.per_tuple - tc.per_tuple;
+            let total = startup + self.cp.random_page_cost + cpu_per_tuple;
+            self.add_path(
+                paths,
+                Path {
+                    kind: Kind::Tid(vec![c.clone()], false),
+                    startup,
+                    total,
+                    rows: self.rows,
+                    disabled: 0,
+                    pathkeys: Vec::new(),
+                    tag: 0,
+                },
+            );
+        }
+    }
+
     /// `create_tidscan_paths`; a `WHERE CURRENT OF` TID scan replaces the
     /// other paths.
     fn tid_paths(&self, paths: &mut Vec<Path>) {
@@ -3130,7 +3169,11 @@ impl Rel<'_, '_> {
                         if *range {
                             !tq.contains(q)
                         } else if tq.len() == 1 {
+                            // is_redundant_derived_clause: same class
                             **q != tq[0]
+                                && self
+                                    .ec_class(q)
+                                    .is_none_or(|k| self.ec_class(&tq[0]) != Some(k))
                         } else {
                             **q != cond
                         }
