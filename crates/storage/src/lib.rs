@@ -298,7 +298,12 @@ impl Cluster {
 
     /// `RelationGetNumberOfBlocks`: the main fork's length in blocks.
     pub fn nblocks(&self, rel: RelFileLocator) -> Result<u32> {
-        self.buffers.lock().nblocks(&self.smgr, rel, Fork::Main)
+        self.fork_nblocks(rel, Fork::Main)
+    }
+
+    /// `smgrnblocks` of any fork (0 if it doesn't exist).
+    pub fn fork_nblocks(&self, rel: RelFileLocator, fork: Fork) -> Result<u32> {
+        self.buffers.lock().nblocks(&self.smgr, rel, fork)
     }
 }
 

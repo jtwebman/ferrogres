@@ -1027,6 +1027,7 @@ fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         params: Default::default(),
         ext_params: Vec::new(),
         root: std::ptr::null(),
+        scan_read_only: false,
         cte_plans: &[],
         ctes: Vec::new(),
         worktables: Default::default(),

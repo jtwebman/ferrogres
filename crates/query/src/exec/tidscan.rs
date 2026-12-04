@@ -165,7 +165,9 @@ impl TidNode {
             }
             if !self.empty {
                 let loc = cx.io.cat.locator(cx.cluster, self.heap.relid())?;
-                self.scan = Some(HeapScan::shared(cx.xact.cluster().clone(), loc)?);
+                let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
+                scan.prune_on_access(cx.prune_opt(self.heap.relid()));
+                self.scan = Some(scan);
             }
             return Ok(());
         }

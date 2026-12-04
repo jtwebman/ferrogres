@@ -1573,6 +1573,9 @@ pub(crate) struct IndexInfo {
     /// A DEFERRABLE constraint's index (`!indimmediate`): conflicts are
     /// checked by its `unique_key_recheck` trigger.
     deferred: bool,
+    /// The heap columns the index reads (key and INCLUDE columns, those
+    /// of its expressions and predicate; 0: the whole row).
+    cols: Vec<i16>,
 }
 
 /// `ii_ExclusionOps` / `ii_ExclusionStrats` / `ii_WithoutOverlaps`.
@@ -1687,14 +1690,18 @@ fn index_info(
         Some(s) => crate::nodes::read::string_to_list(s)?,
         None => Vec::new(),
     };
-    let pred = match &ind.indpred {
-        Some(s) => Some(compile(
-            cat,
-            &crate::nodes::read::string_to_node(s)?,
-            layout,
-        )?),
+    let pred_node = match &ind.indpred {
+        Some(s) => Some(crate::nodes::read::string_to_node(s)?),
         None => None,
     };
+    let pred = match &pred_node {
+        Some(n) => Some(compile(cat, n, layout)?),
+        None => None,
+    };
+    let mut ix_cols: Vec<i16> = ind.indkey.iter().copied().filter(|&a| a != 0).collect();
+    for e in exprs.iter().chain(&pred_node) {
+        var_attnos(e, &mut ix_cols);
+    }
     let heap = ind.indrelid;
     let nkey = ind.indnkeyatts as usize;
     let cols: Vec<String> = (0..nkey)
@@ -1791,7 +1798,40 @@ fn index_info(
         brin,
         schema,
         deferred: !ind.indimmediate,
+        cols: ix_cols,
     })
+}
+
+/// The attnums of the Vars in `e` (`pull_varattnos`).
+fn var_attnos(e: &Expr, out: &mut Vec<i16>) {
+    if let Expr::Var(v) = e {
+        out.push(v.varattno);
+    }
+    for c in e.children() {
+        var_attnos(c, out);
+    }
+}
+
+/// How an update from `old` to `new` meets the indexes (heapam.c
+/// `HeapDetermineColumnsInfo` with relcache.c `RelationGetIndexAttrBitmap`'s
+/// `INDEX_ATTR_BITMAP_HOT_BLOCKING` / `_SUMMARIZED`): whether no column a
+/// non-summarizing index reads changes (HOT is possible), and whether a
+/// column of a summarizing (BRIN) index does.
+pub(crate) fn hot_update(
+    indexes: &[IndexInfo],
+    old: &[Option<Datum>],
+    new: &[Option<Datum>],
+) -> (bool, bool) {
+    let changed = |ix: &IndexInfo| {
+        ix.cols.iter().any(|&a| match a {
+            0 => old != new,
+            a if a > 0 => old.get(a as usize - 1) != new.get(a as usize - 1),
+            _ => false,
+        })
+    };
+    let hot = !indexes.iter().any(|ix| ix.brin.is_none() && changed(ix));
+    let summarized = indexes.iter().any(|ix| ix.brin.is_some() && changed(ix));
+    (hot, summarized)
 }
 
 impl IndexInfo {
@@ -1987,6 +2027,34 @@ pub(crate) fn insert_entries(
     row: &Row,
     tid: Tid,
 ) -> Result<()> {
+    insert_entries_of(cx, heap, indexes.iter(), row, tid)
+}
+
+/// The index entries of an updated row's new version `tid`: none if the
+/// update was HOT, but in the summarizing indexes if `summarized` (their
+/// columns changed); else all (`TU_UpdateIndexes`).
+pub(crate) fn update_entries(
+    cx: &ExecCx,
+    heap: RelFileLocator,
+    indexes: &[IndexInfo],
+    row: &Row,
+    tid: Tid,
+    (hot, summarized): (bool, bool),
+) -> Result<()> {
+    let all = !hot;
+    let ixs = indexes
+        .iter()
+        .filter(|ix| all || summarized && ix.brin.is_some());
+    insert_entries_of(cx, heap, ixs, row, tid)
+}
+
+fn insert_entries_of<'i>(
+    cx: &ExecCx,
+    heap: RelFileLocator,
+    indexes: impl Iterator<Item = &'i IndexInfo>,
+    row: &Row,
+    tid: Tid,
+) -> Result<()> {
     for ix in indexes {
         let Some(values) = ix.values(cx, row)? else {
             continue;
@@ -2113,10 +2181,22 @@ fn exclusion_conflict(
         if Some(root) == tid || Some(at) == tid {
             continue;
         }
-        let Some(t) = storage::heapam::read_tuple(cx.cluster, heap, at)? else {
+        // an index entry: the live member of its HOT chain
+        let dirty =
+            |t: &storage::HeapTuple| Ok(storage::heap::satisfies_dirty(t, cx.xact)?.is_some());
+        let t = if root == at {
+            storage::heapam::hot_search(cx.cluster, heap, at, dirty)?
+        } else {
+            match storage::heapam::read_tuple(cx.cluster, heap, at)? {
+                Some(t) if dirty(&t)? => Some(t),
+                _ => None,
+            }
+        };
+        let Some(t) = t else {
             continue;
         };
-        if storage::heap::satisfies_dirty(&t, cx.xact)?.is_none() {
+        let at = t.tid;
+        if Some(at) == tid {
             continue;
         }
         let row: Row = (t.deform(cx.cluster, &desc)?.into_iter().enumerate())

@@ -36,11 +36,8 @@ fn rel_size(io: &IoCx, relid: Oid, forks: &[Fork]) -> Result<i64> {
     let loc = cat.locator(c, r.oid)?;
     let mut total = 0i64;
     for &f in forks {
-        let blocks = match f {
-            Fork::Main => c.nblocks(loc)?,
-            _ if c.smgr.exists(&loc, f) => c.smgr.nblocks(&loc, f)?,
-            _ => 0,
-        };
+        // (blocks the pool added and hasn't written yet included)
+        let blocks = c.fork_nblocks(loc, f)?;
         total += blocks as i64 * BLCKSZ as i64;
     }
     Ok(total)

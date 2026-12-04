@@ -2,7 +2,8 @@
 //! nodeModifyTable.c `ExecInsert`/`ExecUpdate`/`ExecDelete`, execMain.c
 //! `ExecConstraints` for NOT NULL and CHECK, `ExecBuildSlotValueDescription`).
 //!
-//! Indexes are maintained (`crate::indexcmds::insert_entries`; no HOT),
+//! Indexes are maintained (`crate::indexcmds::insert_entries`; HOT updates
+//! add no entries),
 //! except system catalogs' (P2-4b), whose tables are refused.
 //! Triggers fire here ([`crate::trigger`]): statement and row, BEFORE,
 //! AFTER (queued, fired when the statement ends) and INSTEAD OF on views.
@@ -1012,19 +1013,22 @@ fn on_conflict_update(
         }
         return Err(concurrent(cx.xact_snapshot, true, f));
     }
-    let newtid = match heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &new, keys)? {
-        Ok(n) => n,
-        // ExecUpdate's TM_SelfModified: already updated by this command
-        // (a data-modifying WITH query the SET read), nothing to do.
-        Err(TmFailure::SelfModified { cmax })
-            if t.trigs.is_none() && cmax == cx.xact.command_id(false) =>
-        {
-            return Ok(None);
-        }
-        Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
-    };
-    cx.stat(|s, n| s.count_update(t.rel.oid, n, false, newtid.0 != tid.0));
-    crate::indexcmds::insert_entries(cx, t.loc, &t.indexes, &new, newtid)?;
+    let (hot_ok, summarized) = crate::indexcmds::hot_update(&t.indexes, &old, &new);
+    let newtid =
+        match heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &new, keys, hot_ok)? {
+            Ok(n) => n,
+            // ExecUpdate's TM_SelfModified: already updated by this command
+            // (a data-modifying WITH query the SET read), nothing to do.
+            Err(TmFailure::SelfModified { cmax })
+                if t.trigs.is_none() && cmax == cx.xact.command_id(false) =>
+            {
+                return Ok(None);
+            }
+            Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
+        };
+    let hot = hot_ok && newtid.0 == tid.0;
+    cx.stat(|s, n| s.count_update(t.rel.oid, n, hot, newtid.0 != tid.0));
+    crate::indexcmds::update_entries(cx, t.loc, &t.indexes, &new, newtid, (hot, summarized))?;
     if let Some(rt) = &t.trigs {
         after.add(
             cx,
@@ -2238,17 +2242,27 @@ impl<'c> Mt<'c, '_, '_> {
                 TmFailure::SelfModified { cmax },
             ));
         }
+        let mut hot = (false, false);
         let done = match (operation, old) {
             (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, &wrow)?),
             (CmdType::Update, Some(tid)) => {
                 let w = cx.wait(&t.rel.relname);
+                let fetched;
+                let o = match &oldrow {
+                    Some(o) => Some(o),
+                    None if !t.indexes.is_empty() => {
+                        fetched = fetch_row(cx, t, tid)?;
+                        fetched.as_ref()
+                    }
+                    None => None,
+                };
                 let keys = t.indexes.iter().any(|i| i.is_fk_key())
-                    && match &oldrow {
-                        Some(o) => crate::indexcmds::keys_updated(&t.indexes, o, &wrow),
-                        None => fetch_row(cx, t, tid)?
-                            .is_some_and(|o| crate::indexcmds::keys_updated(&t.indexes, &o, &wrow)),
-                    };
-                heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &wrow, keys)?
+                    && o.is_some_and(|o| crate::indexcmds::keys_updated(&t.indexes, o, &wrow));
+                // (a row gone since can't be updated: whatever HOT says)
+                hot = o.map_or((true, false), |o| {
+                    crate::indexcmds::hot_update(&t.indexes, o, &wrow)
+                });
+                heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &wrow, keys, hot.0)?
             }
             (_, Some(tid)) => {
                 let w = cx.wait(&t.rel.relname);
@@ -2279,16 +2293,19 @@ impl<'c> Mt<'c, '_, '_> {
                 ));
             }
         };
+        if let Some(o) = old {
+            hot.0 &= o.0 == tid.0;
+        }
         cx.stat(|s, n| match (operation, old) {
             (CmdType::Insert, _) => s.count_insert(t.rel.oid, n, 1),
-            (CmdType::Update, Some(o)) => s.count_update(t.rel.oid, n, false, o.0 != tid.0),
+            (CmdType::Update, Some(o)) => s.count_update(t.rel.oid, n, hot.0, o.0 != tid.0),
             _ => s.count_delete(t.rel.oid, n),
         });
         if let Some(o) = old {
             self.mine.insert((t.rel.oid, o));
         }
         if operation != CmdType::Delete {
-            crate::indexcmds::insert_entries(cx, t.loc, &t.indexes, &wrow, tid)?;
+            crate::indexcmds::update_entries(cx, t.loc, &t.indexes, &wrow, tid, hot)?;
         }
         if let Some(rt) = trig {
             let new = (operation != CmdType::Delete).then_some(&wrow);
