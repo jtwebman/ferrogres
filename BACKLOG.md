@@ -1152,7 +1152,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: repro and the partition_join query return stock's rows; plan shows the clause; whole stock 0 diffs; regress count not lower.
 
 ### P1-215 regex: locale-aware character classes and case-insensitive matching
-- status: todo
+- status: doing (agent, branch p1-215)
 - deps: —
 - owns: crates/types (regex: lexer/compiler/color map/cache)
 - do: from P1-213: our regex engine only knows C-locale ctype. collate.utf8 (and collate.icu/collate.linux.utf8 likely): `~*` with non-ASCII ranges, [[:punct:]], \d etc. under builtin C.UTF-8 / PG_UNICODE_FAST (regc_pg_locale.c pg_wc_isdigit/isalpha/ispunct/toupper... per provider, cached per collation). Thread the collation through compile and cache key.
@@ -1167,7 +1167,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: listed hunks gone (files run individually); stock 0 diffs.
 
 ### P1-217 type USAGE checks; plpgsql cursors as portals
-- status: todo
+- status: doing (agent, branch p1-217)
 - deps: —
 - owns: crates/query (aclchk on types: aggregate, domain, function args/result, ALTER TABLE, index exprs, views, policies, casts…), crates/plpgsql (cursor storage)
 - do: from P1-216: stock checks USAGE on every type referenced by definitions/expressions (aclchk.c / parse_type.c typenameTypeId with aclcheck, ~17 sites; privileges.out 9 hunks + DROP USER cascade); plpgsql cursors live in plpgsql state, not session portals, so SQL FETCH of a function-opened cursor and WHERE CURRENT OF on it (forc01) fail — open them as real portals (SPI_cursor_open semantics).
