@@ -988,7 +988,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: index_including passes individually; stock 0 diffs; regress count not lower.
 
 ### P1-198 virtual generated columns wrapped in PlaceHolderVars under grouping sets / outer joins
-- status: todo
+- status: doing (agent, branch p1-202)
 - deps: —
 - owns: crates/query (analyze/rewrite of virtual columns, plan)
 - do: from P1-193: stock expands virtual generated columns into PlaceHolderVars where needed (rewriteHandler.c expand_generated_columns_in_query / ReplaceVarsFromTargetList with nullingrels), so a HAVING `20` literal doesn't match the grouped column: `((20) = 20)` not `((20) = (20))`. Expanding to a bare Const gives the wrong EXPLAIN and risks wrong results when constants are matched to grouping keys.
@@ -1038,6 +1038,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/storage (gin)
 - do: from P2-4g: ginfast.c pending list (ginInsertCleanup, gin_clean_pending_list returning pages processed, flush on vacuum/autovacuum/work_mem, gin_pending_list_limit reloption/GUC); gin line 12 hunk.
 - done when: gin passes individually; stock 0 diffs.
+
+### P1-202 tidscan: parameterized TID scans on joins; SIReadLock on TID fetch
+- status: doing (agent, branch p1-202)
+- deps: —
+- owns: crates/query (plan tidpath, exec tidscan), crates/storage (predicate locks if needed)
+- do: tidscan: `t1.ctid = t2.ctid` join should plan Nested Loop with a parameterized Tid Scan on the inner side (tidpath.c create_tidscan_paths with join clauses / BuildParameterizedTidPaths, TID Cond: (t1.ctid = ctid)) for inner and left joins; serializable TID fetch takes a tuple SIReadLock (pg_locks shows `tuple | SIReadLock`; heapam_fetch_row_version / PredicateLockTID).
+- done when: tidscan passes individually; stock 0 diffs; regress count not lower.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
