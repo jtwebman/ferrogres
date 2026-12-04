@@ -29,6 +29,7 @@ compression_pglz
 constraints
 conversion
 copy
+copy2
 copydml
 copyencoding
 copyselect
@@ -63,10 +64,12 @@ fast_default
 float4
 float8
 foreign_data
+foreign_key
 functional_deps
 generated_stored
 generated_virtual
 geometry
+gin
 gist
 guc
 hash_func
@@ -131,9 +134,11 @@ polymorphism
 portals
 portals_inflight
 portals_p2
+predicate
 prepare
 prepared_xacts
 psql_crosstab
+psql_pipeline
 publication
 random
 rangetypes
@@ -176,10 +181,12 @@ txid
 type_sanity
 typed_table
 unicode
+update
 uuid
 vacuum_parallel
 varchar
 without_overlaps
+write_parallel
 xid
 xml
 xmlmap
