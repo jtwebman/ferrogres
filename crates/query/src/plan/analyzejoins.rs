@@ -2,13 +2,17 @@
 //! columns (plan/analyzejoins.c `rel_supports_distinctness`,
 //! `rel_is_distinct_for`, `query_supports_distinctness`,
 //! `query_is_distinct_for`; path/indxpath.c
-//! `relation_has_unique_index_for`), for `innerrel_is_unique`.
+//! `relation_has_unique_index_for`), for `innerrel_is_unique`; and the
+//! join removals built on them: left joins, unique semi joins and
+//! self-joins (analyzejoins.c `remove_useless_self_joins`, matched against
+//! upstream's jointree-based version).
 
+use super::equivclass::{self, Ecs, Em};
 use super::wincond::{equality_compatible, nondeterministic};
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use parser::ast::JoinType;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use storage::Oid;
 
 const BTREE_AM_OID: Oid = 403;
@@ -79,7 +83,7 @@ pub(super) fn is_distinct_for(
 
 /// `relation_has_unique_index_for`: a unique index whose every key column
 /// is equated to an outer expression by `cols`, or to a constant by a
-/// restriction qual. ponytail: expression index columns never match.
+/// restriction qual.
 fn unique_index_for(
     cat: &CatalogSnapshot,
     rti: usize,
@@ -87,7 +91,27 @@ fn unique_index_for(
     quals: &[Expr],
     cols: &[JoinCol],
 ) -> bool {
-    let mut all: Vec<JoinCol> = Vec::new();
+    unique_index_extra(cat, rti, relid, quals, cols).is_some()
+}
+
+/// [`unique_index_for`], giving the restriction quals the proof used
+/// (`extra_clauses`); join columns are tried first.
+fn unique_index_extra<'q>(
+    cat: &CatalogSnapshot,
+    rti: usize,
+    relid: Oid,
+    quals: &'q [Expr],
+    cols: &[JoinCol],
+) -> Option<Vec<&'q Expr>> {
+    let mut all: Vec<(JoinCol, Option<&'q Expr>)> = (cols.iter())
+        .map(|c| {
+            let jc = JoinCol {
+                op: c.op,
+                inner: c.inner,
+            };
+            (jc, None)
+        })
+        .collect();
     for q in quals {
         let Expr::Op(op) = q else { continue };
         if op.kind != OpKind::Op || op.args.len() != 2 {
@@ -105,38 +129,57 @@ fn unique_index_for(
             (true, false) => &op.args[0],
             _ => continue,
         };
-        all.push(JoinCol { op, inner });
+        all.push((JoinCol { op, inner }, Some(q)));
     }
-    all.extend(cols.iter().map(|c| JoinCol {
-        op: c.op,
-        inner: c.inner,
-    }));
     if all.is_empty() {
-        return false;
+        return None;
     }
-    cat.indexes_of(relid).any(|ind| {
+    cat.indexes_of(relid).find_map(|ind| {
         if !ind.indisunique || !ind.indimmediate || !ind.indisvalid || ind.indpred.is_some() {
-            return false;
+            return None;
         }
-        (0..ind.indnkeyatts as usize).all(|c| {
-            let attno = ind.indkey.get(c).copied().unwrap_or(0);
-            let Some(family) = ind
-                .indclass
-                .get(c)
-                .and_then(|oc| cat.opclass(*oc))
-                .map(|oc| oc.opcfamily)
-            else {
-                return false;
-            };
-            let coll = ind.indcollation.get(c).copied().unwrap_or(0);
-            attno != 0
-                && all.iter().any(|jc| {
-                    merge_family(cat, jc.op.opno, family)
-                        && collations_agree(cat, coll, jc.op.inputcollid)
-                        && matches!(super::cost::strip(jc.inner),
-                            Expr::Var(v) if v.varno == rti && v.varattno == attno)
+        // RelationGetIndexExpressions
+        let mut exprs = match &ind.indexprs {
+            Some(s) => crate::nodes::read::string_to_list(s).ok()?,
+            None => Vec::new(),
+        };
+        for e in &mut exprs {
+            super::fold_consts(cat, e);
+            crate::nodes::read::map_vars(e, 0, &mut |v, d| {
+                (v.varlevelsup == d).then(|| {
+                    Expr::Var(Var {
+                        varno: rti,
+                        ..v.clone()
+                    })
                 })
-        })
+            });
+        }
+        let mut exprs = exprs.iter();
+        let mut used = Vec::new();
+        for c in 0..ind.indnkeyatts as usize {
+            let attno = ind.indkey.get(c).copied().unwrap_or(0);
+            let key = if attno == 0 {
+                Some(exprs.next()?)
+            } else {
+                None
+            };
+            let family = (ind.indclass.get(c))
+                .and_then(|oc| cat.opclass(*oc))
+                .map(|oc| oc.opcfamily)?;
+            let coll = ind.indcollation.get(c).copied().unwrap_or(0);
+            // match_index_to_operand
+            let (_, extra) = all.iter().find(|(jc, _)| {
+                merge_family(cat, jc.op.opno, family)
+                    && collations_agree(cat, coll, jc.op.inputcollid)
+                    && match key {
+                        None => matches!(super::cost::strip(jc.inner),
+                            Expr::Var(v) if v.varno == rti && v.varattno == attno),
+                        Some(k) => super::cost::strip(jc.inner) == super::cost::strip(k),
+                    }
+            })?;
+            used.extend(*extra);
+        }
+        Some(used)
     })
 }
 
@@ -395,10 +438,22 @@ fn reduce_semijoin(n: &mut JoinNode, inner: usize) -> bool {
     reduce_semijoin(&mut j.larg, inner) || reduce_semijoin(&mut j.rarg, inner)
 }
 
+/// query_planner's join simplification loop (planmain.c `restart`):
+/// outer joins, semi joins and (`sje`: `enable_self_join_elimination`)
+/// self joins, until none goes. A removed relation stays in the range
+/// table, unscanned (`remove_rels_from_query_tree`).
+pub(super) fn remove_useless_joins(cat: &CatalogSnapshot, q: &mut Query, sje: bool) {
+    loop {
+        remove_useless_outer_joins(cat, q);
+        if !(sje && remove_useless_self_joins(cat, q)) {
+            break;
+        }
+    }
+}
+
 /// `remove_useless_outer_joins` (until nothing more goes) and
-/// `reduce_unique_semijoins`, on the join tree. A removed relation stays
-/// in the range table, unscanned (`remove_rels_from_query_tree`).
-pub(super) fn remove_useless_joins(cat: &CatalogSnapshot, q: &mut Query) {
+/// `reduce_unique_semijoins`, on the join tree.
+fn remove_useless_outer_joins(cat: &CatalogSnapshot, q: &mut Query) {
     while let Some(inner) =
         (q.jointree.fromlist.iter()).find_map(|n| removable_left_join(cat, q, n))
     {
@@ -421,4 +476,580 @@ pub(super) fn remove_useless_joins(cat: &CatalogSnapshot, q: &mut Query) {
             break;
         }
     }
+}
+
+/// What self-join elimination reads of the join tree (the parts of
+/// `deconstruct_jointree` it uses): equivalence classes, restriction
+/// quals, special joins' sides and the joinlist levels.
+#[derive(Default)]
+struct SjeInfo {
+    ecs: Ecs,
+    /// `baserestrictinfo` of each relation.
+    restrict: HashMap<usize, Vec<Expr>>,
+    /// `syn_lefthand` and `syn_righthand` of each special join.
+    special: Vec<(BTreeSet<usize>, BTreeSet<usize>)>,
+    /// The relations of each joinlist level (a FULL JOIN's sides are
+    /// levels of their own).
+    levels: Vec<Vec<usize>>,
+    /// Each join domain's parent domain, and the domain of each relation.
+    parent: Vec<usize>,
+    domain_of: HashMap<usize, usize>,
+    /// Conjuncts in distribution order (bottom-up), with their domain.
+    quals: Vec<(usize, Expr)>,
+}
+
+fn conj(e: &Option<Expr>) -> Vec<Expr> {
+    let mut cs = Vec::new();
+    if let Some(e) = e.clone() {
+        super::conjuncts(e, &mut cs);
+    }
+    cs
+}
+
+impl SjeInfo {
+    fn new_domain(&mut self, parent: usize) -> usize {
+        self.parent.push(parent);
+        self.parent.len() - 1
+    }
+
+    fn new_level(&mut self) -> usize {
+        self.levels.push(Vec::new());
+        self.levels.len() - 1
+    }
+
+    /// `deconstruct_recurse`, collecting.
+    fn walk(&mut self, n: &JoinNode, d: usize, level: usize) {
+        let j = match n {
+            JoinNode::Rel(r) => {
+                self.domain_of.insert(*r, d);
+                self.levels[level].push(*r);
+                return;
+            }
+            JoinNode::Join(j) => j,
+        };
+        let (mut l, mut r) = (BTreeSet::new(), BTreeSet::new());
+        super::rels_of(&j.larg, &mut l);
+        super::rels_of(&j.rarg, &mut r);
+        // an outer join's quals of its nullable side alone filter that side
+        let side_quals = |side: &BTreeSet<usize>| -> Vec<Expr> {
+            (conj(&j.quals).into_iter())
+                .filter(|c| {
+                    let v = level0_varnos(c);
+                    !v.is_empty() && v.is_subset(side)
+                })
+                .collect()
+        };
+        match j.jointype {
+            JoinType::Inner | JoinType::Semi => {
+                self.walk(&j.larg, d, level);
+                self.walk(&j.rarg, d, level);
+                self.quals
+                    .extend(conj(&j.quals).into_iter().map(|c| (d, c)));
+            }
+            JoinType::Left | JoinType::Anti => {
+                self.walk(&j.larg, d, level);
+                let d2 = self.new_domain(d);
+                self.walk(&j.rarg, d2, level);
+                self.quals
+                    .extend(side_quals(&r).into_iter().map(|c| (d2, c)));
+            }
+            JoinType::Right => {
+                let d2 = self.new_domain(d);
+                self.walk(&j.larg, d2, level);
+                self.walk(&j.rarg, d, level);
+                self.quals
+                    .extend(side_quals(&l).into_iter().map(|c| (d2, c)));
+            }
+            _ => {
+                let (dl, ll) = (self.new_domain(d), self.new_level());
+                self.walk(&j.larg, dl, ll);
+                let (dr, lr) = (self.new_domain(d), self.new_level());
+                self.walk(&j.rarg, dr, lr);
+            }
+        }
+        if j.jointype != JoinType::Inner {
+            self.special.push((l, r));
+        }
+    }
+
+    /// Whether relation `x` is in a join domain below `d` (on a nullable
+    /// side within it).
+    fn below(&self, x: usize, d: usize) -> bool {
+        let Some(&(mut e)) = self.domain_of.get(&x) else {
+            return false;
+        };
+        while e != 0 {
+            e = self.parent[e];
+            if e == d {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn build(cat: &CatalogSnapshot, q: &Query) -> SjeInfo {
+        let mut s = SjeInfo {
+            parent: vec![0],
+            levels: vec![Vec::new()],
+            ..Default::default()
+        };
+        for n in &q.jointree.fromlist {
+            s.walk(n, 0, 0);
+        }
+        s.quals
+            .extend(conj(&q.jointree.quals).into_iter().map(|c| (0, c)));
+        // distribute_qual_to_rels
+        for (d, c) in std::mem::take(&mut s.quals) {
+            let rels = level0_varnos(&c);
+            if rels.is_empty() {
+                continue;
+            }
+            let c = if rels.iter().any(|&x| s.below(x, d)) {
+                c
+            } else {
+                match s.ecs.process(cat, c, d) {
+                    Ok(()) => continue,
+                    Err(c) => c,
+                }
+            };
+            if let [x] = rels.iter().copied().collect::<Vec<_>>()[..]
+                && s.domain_of.get(&x) == Some(&d)
+            {
+                s.restrict.entry(x).or_default().push(c);
+            }
+        }
+        // generate_base_implied_equalities
+        for d in 0..s.parent.len() {
+            for c in s.ecs.base_clauses(cat, d) {
+                if let [x] = level0_varnos(&c).into_iter().collect::<Vec<_>>()[..] {
+                    s.restrict.entry(x).or_default().push(c);
+                }
+            }
+        }
+        s
+    }
+
+    /// `generate_join_implied_equalities` for outer relation `r` and inner
+    /// `k`: one `r member = k member` per class over both.
+    fn join_equalities(&self, cat: &CatalogSnapshot, r: usize, k: usize) -> Vec<Expr> {
+        let is_var = |e: &Expr| matches!(super::cost::strip(e), Expr::Var(_));
+        let mut out = Vec::new();
+        for ec in self.ecs.0.iter().filter(|ec| !ec.has_const()) {
+            let side = |x| {
+                (ec.members.iter())
+                    .filter(move |m: &&Em| m.relids.len() == 1 && m.relids.contains(&x))
+            };
+            let mut best: Option<(i32, &Em, &Em, Oid)> = None;
+            'outer: for o in side(r) {
+                for i in side(k) {
+                    let Some(op) = equivclass::eq_op(cat, &ec.families, o.typ, i.typ) else {
+                        continue;
+                    };
+                    let score = is_var(&o.expr) as i32
+                        + is_var(&i.expr) as i32
+                        + cat.oper(op).is_some_and(|x| x.oprcanhash) as i32;
+                    if best.as_ref().is_none_or(|b| score > b.0) {
+                        best = Some((score, o, i, op));
+                        if score == 3 {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if let Some((_, o, i, op)) = best {
+                let (o, i) = (o.expr.clone(), i.expr.clone());
+                out.push(equivclass::make_eq(cat, op, ec.coll, o, i));
+            }
+        }
+        out
+    }
+}
+
+/// `e` with its level-0 Vars of relation `from` reading `to`
+/// (`ChangeVarNodes` of an expression).
+fn change_varno(e: &Expr, from: usize, to: usize) -> Expr {
+    let mut e = e.clone();
+    crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+        (v.varno == from && v.varlevelsup == d).then(|| {
+            Expr::Var(Var {
+                varno: to,
+                ..v.clone()
+            })
+        })
+    });
+    e
+}
+
+/// The relations of a joinlist level self-join elimination can merge
+/// (`remove_self_joins_recurse`), in rtindex order, with their table and
+/// checking user.
+fn sje_candidates(cat: &CatalogSnapshot, q: &Query, rels: &[usize]) -> Vec<(usize, Oid, Oid)> {
+    let mut out: Vec<(usize, Oid, Oid)> = (rels.iter().copied())
+        .filter_map(|rti| {
+            let rte = q.rte(rti);
+            let RteKind::Relation {
+                relid,
+                relkind: b'r',
+                inh,
+            } = rte.kind
+            else {
+                return None;
+            };
+            let inh = inh && cat.rel(relid).is_some_and(|c| c.relhassubclass);
+            let target = rti == q.result_relation || rti == q.merge_target_relation;
+            let user = rte.perm.as_ref().map_or(0, |p| p.check_as);
+            (!inh && rte.tablesample.is_none() && !target).then_some((rti, relid, user))
+        })
+        .collect();
+    out.sort_by_key(|c| c.0);
+    out
+}
+
+/// Relations `r` < `k` of one table whose join quals prove each row of
+/// `r` matches only itself in `k` (`remove_self_joins_one_group`'s tests).
+fn self_join_removable(cat: &CatalogSnapshot, q: &Query, s: &SjeInfo, r: usize, k: usize) -> bool {
+    // both on the same side of every outer join
+    if (s.special.iter())
+        .any(|(l, rr)| l.contains(&k) != l.contains(&r) || rr.contains(&k) != rr.contains(&r))
+    {
+        return false;
+    }
+    // row marks of one strength (an unlocked relation of a locking query
+    // has a ROW_MARK_REFERENCE one)
+    let mark = |x| q.row_marks.iter().find(|m| m.rti == x).map(|m| m.strength);
+    if mark(r) != mark(k) {
+        return false;
+    }
+    let restrictlist = s.join_equalities(cat, r, k);
+    // split_selfjoin_quals: the `x = x` ones
+    let cols: Vec<JoinCol> = (restrictlist.iter())
+        .filter_map(|c| match c {
+            Expr::Op(o)
+                if super::cost::strip(&o.args[0])
+                    == &change_varno(super::cost::strip(&o.args[1]), k, r) =>
+            {
+                Some(JoinCol {
+                    op: o,
+                    inner: &o.args[1],
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let RteKind::Relation { relid, .. } = q.rte(k).kind else {
+        return false;
+    };
+    let none = Vec::new();
+    let kquals = s.restrict.get(&k).unwrap_or(&none);
+    // (with no `x = x` quals the restrictions alone may prove it)
+    if restrictlist.is_empty() {
+        return false;
+    }
+    let Some(uclauses) = unique_index_extra(cat, k, relid, kquals, &cols) else {
+        return false;
+    };
+    // match_unique_clauses: `r` has the restrictions the proof used
+    let rquals = s.restrict.get(&r).unwrap_or(&none);
+    (uclauses.iter()).all(|c| rquals.contains(&change_varno(c, k, r)))
+}
+
+/// The kept relation and its table.
+type Kept = (usize, Oid);
+
+enum Rm {
+    NotHere,
+    /// This node was the relation.
+    Gone,
+    /// Quals of a join that went, still to place.
+    Up(Vec<Expr>),
+    Done,
+    /// They would have to go to a FULL JOIN side.
+    Fail,
+}
+
+/// `remove_rel_from_jointree`: a join one of whose sides was relation
+/// `r` becomes its other side, its quals going to the nearest enclosing
+/// join that can take them: an inner join, or an outer join's nullable
+/// side (a qual of that side alone filters it as the ON clause would).
+/// ponytail: stock keeps them in a FromExpr in place; we give up below a
+/// FULL JOIN.
+fn remove_rel(n: &mut JoinNode, r: usize) -> Rm {
+    let j = match n {
+        JoinNode::Rel(x) if *x == r => return Rm::Gone,
+        JoinNode::Rel(_) => return Rm::NotHere,
+        JoinNode::Join(j) => j,
+    };
+    let (res, left) = match remove_rel(&mut j.larg, r) {
+        Rm::NotHere => (remove_rel(&mut j.rarg, r), false),
+        x => (x, true),
+    };
+    match res {
+        Rm::Gone if j.jointype == JoinType::Inner => {
+            let qs = conj(&j.quals);
+            let other = if left { &mut j.rarg } else { &mut j.larg };
+            *n = std::mem::replace(other, JoinNode::Rel(0));
+            Rm::Up(qs)
+        }
+        Rm::Gone => Rm::Fail,
+        Rm::Up(qs) => {
+            let takes = match j.jointype {
+                JoinType::Inner => true,
+                JoinType::Left | JoinType::Semi | JoinType::Anti => !left,
+                JoinType::Right => left,
+                _ => return Rm::Fail,
+            };
+            if takes {
+                prepend(&mut j.quals, qs);
+                Rm::Done
+            } else {
+                Rm::Up(qs)
+            }
+        }
+        x => x,
+    }
+}
+
+/// `merge_quals`: `lower` first.
+fn prepend(quals: &mut Option<Expr>, lower: Vec<Expr>) {
+    // a constant TRUE (`ON true`) adds nothing
+    let mut cs: Vec<Expr> = (lower.into_iter())
+        .filter(|c| !matches!(c, Expr::Const(k) if k.value.as_ref().is_some_and(|d| d.as_bool())))
+        .collect();
+    if cs.is_empty() {
+        return;
+    }
+    cs.extend(conj(quals));
+    *quals = Some(super::sublinks::and_of(cs));
+}
+
+/// `replace_selfjoin_qual`: `x = x` (strict, mergejoinable, `x` not
+/// volatile) becomes `x IS NOT NULL`.
+fn replace_selfjoin_qual(cat: &CatalogSnapshot, c: Expr) -> Expr {
+    let Expr::Op(o) = &c else { return c };
+    if o.kind != OpKind::Op || o.args.len() != 2 || o.args[0] != o.args[1] {
+        return c;
+    }
+    let Some(op) = cat.oper(o.opno) else { return c };
+    if !op.oprcanmerge
+        || !cat.proc(op.oprcode).is_some_and(|p| p.proisstrict)
+        || super::cost::func_volatility(cat, &o.args[0], b'v')
+    {
+        return c;
+    }
+    Expr::NullTest(NullTest {
+        arg: Box::new(o.args[0].clone()),
+        nulltesttype: parser::ast::NullTestType::IsNotNull,
+        argisrow: false,
+        location: Loc(-1),
+    })
+}
+
+/// `fixup_selfjoin_quals`: the conjuncts reading `k` with `x = x`
+/// replaced and duplicates dropped; `x IS NOT NULL` of a NOT NULL column
+/// is (`restriction_is_always_true`).
+fn fixup_selfjoin_quals(cat: &CatalogSnapshot, quals: Vec<Expr>, k: Kept) -> Option<Expr> {
+    let (k, relid) = k;
+    let mut out: Vec<Expr> = Vec::new();
+    for c in quals {
+        if level0_varnos(&c).contains(&k) {
+            let mut c = replace_selfjoin_qual(cat, c);
+            if matches!(c, Expr::NullTest(_)) {
+                super::reduce_nulltests(cat, relid, k, &mut c);
+                if matches!(&c, Expr::Const(b) if b.value.as_ref().is_some_and(|d| d.as_bool())) {
+                    continue;
+                }
+            }
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    (!out.is_empty()).then(|| super::sublinks::and_of(out))
+}
+
+/// `fixup_selfjoin_jointree` below the top: the quals to hoist above
+/// this node (they read `k`, which it doesn't hold), and whether it holds
+/// `k`.
+fn fixup_selfjoin(cat: &CatalogSnapshot, n: &mut JoinNode, k: Kept) -> (Vec<Expr>, bool) {
+    let j = match n {
+        JoinNode::Rel(x) => return (Vec::new(), *x == k.0),
+        JoinNode::Join(j) => j,
+    };
+    let (mut sub, fl) = fixup_selfjoin(cat, &mut j.larg, k);
+    let (sr, fr) = fixup_selfjoin(cat, &mut j.rarg, k);
+    sub.extend(sr);
+    let own = conj(&j.quals);
+    let (quals, hoist, found) = if fl || fr {
+        sub.extend(own);
+        (sub, Vec::new(), true)
+    } else {
+        let (h, keep): (Vec<Expr>, Vec<Expr>) = own
+            .into_iter()
+            .partition(|c| level0_varnos(c).contains(&k.0));
+        sub.extend(h);
+        (keep, sub, false)
+    };
+    j.quals = fixup_selfjoin_quals(cat, quals, k);
+    (hoist, found)
+}
+
+/// `remove_self_join_rel`: relation `r` goes from the join tree and every
+/// reference to it reads `k`. `None` if its quals had nowhere to go.
+fn remove_self_join_rel(cat: &CatalogSnapshot, q: &Query, k: usize, r: usize) -> Option<Query> {
+    let kept = match q.rte(k).kind {
+        RteKind::Relation { relid, .. } => (k, relid),
+        _ => return None,
+    };
+    let mut q = q.clone();
+    let mut at = None;
+    for (i, n) in q.jointree.fromlist.iter_mut().enumerate() {
+        match remove_rel(n, r) {
+            Rm::NotHere => continue,
+            x => {
+                at = Some((i, x));
+                break;
+            }
+        }
+    }
+    match at? {
+        (i, Rm::Gone) => {
+            q.jointree.fromlist.remove(i);
+        }
+        (_, Rm::Up(qs)) => prepend(&mut q.jointree.quals, qs),
+        (_, Rm::Done) => {}
+        _ => return None,
+    }
+    // ChangeVarNodes; a PlaceHolderVar computed at `r`'s scan becomes one
+    // of `k`'s
+    let base = q.placeholders.iter().filter(|p| p.rti == k).count() as i16;
+    let mut attnos = HashMap::new();
+    for p in &mut q.placeholders {
+        if p.rti == r && p.eval_at.is_empty() {
+            let a = PHV_ATTNO + base + attnos.len() as i16;
+            attnos.insert(p.attno, a);
+            (p.rti, p.attno) = (k, a);
+        }
+        if p.eval_at.remove(&r) {
+            p.eval_at.insert(k);
+        }
+    }
+    crate::nodes::read::map_query_vars(&mut q, 0, &mut |v, d| {
+        (v.varno == r && v.varlevelsup == d).then(|| {
+            Expr::Var(Var {
+                varno: k,
+                varattno: attnos.get(&v.varattno).copied().unwrap_or(v.varattno),
+                ..v.clone()
+            })
+        })
+    });
+    rename_whole_rows(&mut q, 0, r, k);
+    // the kept relation has the same security quals
+    let rte = &mut q.rtable[r - 1];
+    rte.security_quals.clear();
+    if let RteKind::Relation { inh, .. } = &mut rte.kind {
+        *inh = false;
+    }
+    // fixup_selfjoin_jointree
+    let mut sub = Vec::new();
+    for n in &mut q.jointree.fromlist {
+        sub.extend(fixup_selfjoin(cat, n, kept).0);
+    }
+    sub.extend(conj(&q.jointree.quals));
+    q.jointree.quals = fixup_selfjoin_quals(cat, sub, kept);
+    // both locked (with one strength): `k`'s mark stays
+    if let Some(m) = q.row_marks.iter().position(|m| m.rti == r) {
+        if q.row_marks.iter().any(|m| m.rti == k) {
+            q.row_marks.remove(m);
+            drop_mark_columns(&mut q.target_list, m + 1);
+        } else {
+            q.row_marks[m].rti = k;
+        }
+    }
+    Some(q)
+}
+
+/// The whole-row references to relation `r` (`RowExpr.wholerow`, at
+/// query depth `depth`) are to `k`.
+fn rename_whole_rows(q: &mut Query, depth: u32, r: usize, k: usize) {
+    fn expr(e: &mut Expr, depth: u32, r: usize, k: usize) {
+        match e {
+            Expr::Row(row) if row.wholerow.0 == r && row.wholerow.2 == depth => row.wholerow.0 = k,
+            Expr::SubLink(s) => rename_whole_rows(&mut s.subselect, depth + 1, r, k),
+            _ => {}
+        }
+        for c in e.children_mut() {
+            expr(c, depth, r, k);
+        }
+    }
+    for e in q.exprs_mut() {
+        expr(e, depth, r, k);
+    }
+    for rte in &mut q.rtable {
+        if let RteKind::Subquery(sq) = &mut rte.kind {
+            rename_whole_rows(sq, depth + 1, r, k);
+        }
+    }
+    for c in &mut q.cte_list {
+        rename_whole_rows(&mut c.query, depth + 1, r, k);
+    }
+}
+
+/// The junk `ctid<n>` / `tableoid<n>` columns of row mark `n` go, the
+/// later marks' move down one.
+fn drop_mark_columns(tl: &mut Vec<TargetEntry>, n: usize) {
+    let num = |t: &TargetEntry, p: &str| {
+        (t.resname.as_deref())
+            .filter(|_| t.resjunk)
+            .and_then(|s| s.strip_prefix(p))
+            .and_then(|s| s.parse::<usize>().ok())
+    };
+    tl.retain(|t| num(t, "ctid") != Some(n) && num(t, "tableoid") != Some(n));
+    for t in tl.iter_mut() {
+        for p in ["ctid", "tableoid"] {
+            if let Some(i) = num(t, p).filter(|&i| i > n) {
+                t.resname = Some(format!("{p}{}", i - 1));
+            }
+        }
+    }
+    super::renumber_junk(tl);
+}
+
+/// `remove_useless_self_joins`: the first relation (of a joinlist level)
+/// proven a unique self-join with a later one of its table and checking
+/// user is merged into it. Whether one was.
+/// ponytail: stock goes on through the pass with stale facts; the caller
+/// starts over instead.
+fn remove_useless_self_joins(cat: &CatalogSnapshot, q: &mut Query) -> bool {
+    // no work without a table read twice
+    let mut rels = BTreeSet::new();
+    q.jointree
+        .fromlist
+        .iter()
+        .for_each(|n| super::rels_of(n, &mut rels));
+    let mut tables = BTreeSet::new();
+    let twice = (rels.iter()).any(|&r| match q.rte(r).kind {
+        RteKind::Relation { relid, .. } => !tables.insert(relid),
+        _ => false,
+    });
+    if !twice {
+        return false;
+    }
+    let s = SjeInfo::build(cat, q);
+    for level in &s.levels {
+        let cands = sje_candidates(cat, q, level);
+        for (i, &(r, relid, user)) in cands.iter().enumerate() {
+            for &(k, krelid, kuser) in &cands[i + 1..] {
+                if (krelid, kuser) == (relid, user)
+                    && self_join_removable(cat, q, &s, r, k)
+                    && let Some(nq) = remove_self_join_rel(cat, q, k, r)
+                {
+                    *q = nq;
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

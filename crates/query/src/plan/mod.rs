@@ -1226,7 +1226,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     if g.env.is_some() {
         outerjoin::reduce_outer_joins(g.cat, &mut q);
-        analyzejoins::remove_useless_joins(g.cat, &mut q);
+        let sje = g.env.is_some_and(|e| e.enable.self_join_elimination);
+        analyzejoins::remove_useless_joins(g.cat, &mut q, sje);
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
