@@ -56,6 +56,7 @@ pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
         | Plan::ProjectSet { child, .. }
         | Plan::FunctionScan { child, .. }
         | Plan::TableFuncScan { child, .. } => child.iter().map(|c| &**c).collect(),
+        Plan::Project { child, .. } => vec![child],
         Plan::NestLoop { outer, inner, .. }
         | Plan::HashJoin { outer, inner, .. }
         | Plan::MergeJoin { outer, inner, .. } => vec![outer, inner],
@@ -144,6 +145,11 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
         Plan::Result { tlist, child, .. } => Some(Col {
             expr: Cow::Borrowed(tlist.get(i)?),
             ctx: child.as_deref().unwrap_or(p),
+            lvl,
+        }),
+        Plan::Project { tlist, child, .. } => Some(Col {
+            expr: Cow::Borrowed(tlist.get(i)?),
+            ctx: child,
             lvl,
         }),
         // a merge join's Sort computing a key: its resjunk column
@@ -308,6 +314,16 @@ impl<'a> Ex<'a> {
             if let Some(c) = result_col(ctx, attno, lvl) {
                 return Def::Expr(c);
             }
+        } else if attno >= PHV_ATTNO
+            && let Some(p @ Plan::Project { layout, .. }) = find(
+                ctx,
+                &|p| matches!(p, Plan::Project { layout, .. } if layout.contains(&(varno, attno))),
+            )
+            && let Some(i) = layout.iter().position(|&l| l == (varno, attno))
+            && let Some(c) = out_col(p, i, lvl)
+        {
+            // a PlaceHolderVar a join computes
+            return Def::Expr(c);
         } else if varno > WINDOW_VARNO && varno <= PROJSET_VARNO {
             if let Some(Plan::ProjectSet { srfs, child, .. }) = find(
                 ctx,
@@ -350,6 +366,30 @@ impl<'a> Ex<'a> {
             return Def::Expr(c);
         }
         Def::Rte(lvl, varno)
+    }
+
+    /// A projection's plain Var reading a column that `own`, the node
+    /// shown, computes itself (a childless Result under a folded Subquery
+    /// Scan): the expression, unparenthesized (setrefs.c puts a trivial
+    /// SubqueryScan's subplan in its place).
+    pub(super) fn own_column(
+        &self,
+        e: &Expr,
+        ctx: &'a Plan,
+        lvl: usize,
+        own: &'a Plan,
+        prefix: bool,
+    ) -> Option<String> {
+        let Expr::Var(v) = e else { return None };
+        if !matches!(own, Plan::Result { child: None, .. }) {
+            return None;
+        }
+        match self.resolve(v.varno, v.varattno, ctx, lvl) {
+            Def::Expr(c) if std::ptr::eq(c.ctx, own) => {
+                Some(self.deparse(&c.expr, c.ctx, c.lvl, prefix, false))
+            }
+            _ => None,
+        }
     }
 
     /// A child's output column as an upper node's tlist refers to it

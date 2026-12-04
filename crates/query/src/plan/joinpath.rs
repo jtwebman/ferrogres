@@ -151,6 +151,21 @@ fn varnos(e: &Expr) -> BTreeSet<usize> {
     e.vars().iter().map(|v| v.varno).collect()
 }
 
+/// [`varnos`] with the Vars of join PlaceHolderVars standing for the
+/// relations they are evaluated at.
+pub(super) fn phv_varnos(e: &Expr, phvs: &[JoinPhv]) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for v in e.vars() {
+        match phvs.iter().find(|p| (p.0, p.1) == (v.varno, v.varattno)) {
+            Some(p) => out.extend(&p.3),
+            None => {
+                out.insert(v.varno);
+            }
+        }
+    }
+    out
+}
+
 fn item_rels(it: &Item, out: &mut BTreeSet<usize>) {
     match it {
         Item::Rel(r) => {
@@ -509,6 +524,8 @@ struct Flat<'a> {
     clauses: &'a [Expr],
     lateral: &'a HashMap<usize, BTreeSet<usize>>,
     req: HashMap<usize, BTreeSet<usize>>,
+    /// The join PlaceHolderVars' `ph_eval_at`.
+    phvs: Vec<&'a BTreeSet<usize>>,
 }
 
 impl Flat<'_> {
@@ -651,6 +668,13 @@ impl Flat<'_> {
                 || lo.delay_upper
             {
                 min_r.extend(&lo.syn_l | &lo.syn_r);
+            }
+        }
+        // a PlaceHolderVar it nulls is computed in its RHS (nullingrels
+        // keep stock from commuting the join below its evaluation)
+        for e in &self.phvs {
+            if e.is_subset(&syn_r) {
+                min_r.extend(e.iter());
             }
         }
         if min_l.is_empty() {
@@ -1206,6 +1230,7 @@ struct Solver<'s, 'a> {
     lateral: &'s HashMap<usize, BTreeSet<usize>>,
     /// Their scans' parameters.
     lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
+    phvs: &'s [JoinPhv],
     /// The relations `innerrel_is_unique` may prove distinct.
     distinct: &'s HashMap<usize, Distinct<'a>>,
     /// [`JoinSearch::req`].
@@ -2350,7 +2375,7 @@ impl<'a> Solver<'_, 'a> {
             for (_, e) in (s.irels.iter())
                 .filter_map(|r| self.lparams.get(r))
                 .flatten()
-                .filter(|(_, e)| varnos(e).is_subset(s.orels))
+                .filter(|(_, e)| phv_varnos(e, self.phvs).is_subset(s.orels))
             {
                 if !keys.contains(e) {
                     keys.push(e.clone());
@@ -3887,7 +3912,15 @@ impl Planner<'_, '_> {
                         if let Expr::Var(v) = e
                             && v.varlevelsup == depth
                         {
-                            refs.insert(v.varno);
+                            // (a join PlaceHolderVar: where it is computed)
+                            match (q.placeholders.iter()).find(|p| {
+                                !p.eval_at.is_empty() && (p.rti, p.attno) == (v.varno, v.varattno)
+                            }) {
+                                Some(p) => refs.extend(&p.eval_at),
+                                None => {
+                                    refs.insert(v.varno);
+                                }
+                            }
                         }
                         true
                     });
@@ -3945,6 +3978,10 @@ impl Planner<'_, '_> {
             clauses: &b.clauses,
             lateral: &lateral,
             req: HashMap::new(),
+            phvs: (q.placeholders.iter())
+                .filter(|p| p.eval_at.len() > 1)
+                .map(|p| &p.eval_at)
+                .collect(),
         };
         let top = f.problem(top);
         let req = f.req;
@@ -3969,6 +4006,7 @@ impl Planner<'_, '_> {
             lateral,
             req,
         } = s;
+        let phvs = self.join_phvs();
         // the merge-joinable join clauses
         let mut members = Members::default();
         let mut mclause: Vec<Option<MClause>> = clauses
@@ -4182,6 +4220,7 @@ impl Planner<'_, '_> {
                 semi_unique: RefCell::default(),
                 lateral: &lateral,
                 lparams: &lparams,
+                phvs: &phvs,
                 distinct: &distinct,
                 req: &req,
                 top_partial: RefCell::default(),
@@ -4258,6 +4297,9 @@ impl Planner<'_, '_> {
             members: &members,
             ec: &info,
             lparams: &lparams,
+            phvs: &phvs,
+            phv_only: &self.phv_only,
+            scan_only: &self.scan_only,
         };
         self.join_inputs = (alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
@@ -4504,6 +4546,57 @@ struct Builder<'b> {
     ec: &'b EcInfo,
     /// The parameters of the LATERAL relations' scans.
     lparams: &'b HashMap<usize, Vec<(usize, Expr)>>,
+    phvs: &'b [JoinPhv],
+    /// The columns only `phvs` read above the scans.
+    phv_only: &'b std::collections::HashSet<(usize, i16)>,
+    /// The columns only their scans' quals read.
+    scan_only: &'b std::collections::HashSet<(usize, i16)>,
+}
+
+/// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
+/// expression and `ph_eval_at`.
+pub(super) type JoinPhv = (usize, i16, Expr, BTreeSet<usize>);
+
+/// [`Builder::with_phvs`].
+// matches src/backend/optimizer/util/placeholder.c add_placeholders_to_joinrel
+pub(super) fn with_phvs(
+    join: Plan,
+    o: &BTreeSet<usize>,
+    i: &BTreeSet<usize>,
+    phvs: &[JoinPhv],
+    phv_only: &std::collections::HashSet<(usize, i16)>,
+    scan_only: &std::collections::HashSet<(usize, i16)>,
+) -> Plan {
+    let rels = o | i;
+    let here: Vec<&JoinPhv> = (phvs.iter())
+        .filter(|p| p.3.is_subset(&rels) && !p.3.is_subset(o) && !p.3.is_subset(i))
+        .collect();
+    if here.is_empty() {
+        return join;
+    }
+    let mut layout = Vec::new();
+    let mut tlist = Vec::new();
+    for (r, a) in join.layout() {
+        let reads = |e: &Expr| e.vars().iter().any(|v| (v.varno, v.varattno) == (r, a));
+        // (another join PlaceHolderVar's, computed above, stays)
+        if scan_only.contains(&(r, a))
+            || phv_only.contains(&(r, a))
+                && (phvs.iter()).all(|p| !reads(&p.2) || p.3.is_subset(&rels))
+        {
+            continue;
+        }
+        layout.push((r, a));
+        tlist.push(crate::analyze::var(r, a, 0, -1, 0));
+    }
+    for p in here {
+        layout.push((p.0, p.1));
+        tlist.push(p.2.clone());
+    }
+    Plan::Project {
+        tlist,
+        layout,
+        child: Box::new(join),
+    }
 }
 
 impl Builder<'_> {
@@ -4540,6 +4633,15 @@ impl Builder<'_> {
                 }
             })
             .collect()
+    }
+
+    /// `join` of `o` and `i` computing the PlaceHolderVars first computable
+    /// there (placeholder.c `add_placeholders_to_joinrel`; above it
+    /// setrefs.c `fix_join_expr` matches them as Vars), without the columns
+    /// only PlaceHolderVars computed at or below it read
+    /// (`build_joinrel_tlist`).
+    fn with_phvs(&self, join: Plan, o: &BTreeSet<usize>, i: &BTreeSet<usize>) -> Plan {
+        with_phvs(join, o, i, self.phvs, self.phv_only, self.scan_only)
     }
 
     fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {
@@ -4614,7 +4716,19 @@ impl Builder<'_> {
                 hit_ratio: m.hit_ratio,
                 mem_limit: m.mem_limit,
             },
-            Shape::Dummy(inner, relids) => dummy(&self.build(inner), relids.clone()),
+            // (the PlaceHolderVars stay computed above it, for EXPLAIN)
+            Shape::Dummy(inner, relids) => match self.build(inner) {
+                Plan::Project {
+                    tlist,
+                    layout,
+                    child,
+                } => Plan::Project {
+                    tlist,
+                    layout,
+                    child: Box::new(dummy(&child, relids.clone())),
+                },
+                p => dummy(&p, relids.clone()),
+            },
             Shape::Unique {
                 child,
                 keys,
@@ -4712,7 +4826,7 @@ impl Builder<'_> {
                     joinqual = self.joined(joinqual_ids, &o, &i, false);
                     qual = self.joined(qual_ids, &o, &i, false);
                 }
-                match method {
+                let join = match method {
                     Method::Hash { parallel, .. } => Plan::HashJoin {
                         jointype: *jointype,
                         outer: Box::new(outer),
@@ -4788,7 +4902,7 @@ impl Builder<'_> {
                                 (shape_rels(si).iter())
                                     .filter_map(|r| self.lparams.get(r))
                                     .flatten()
-                                    .filter(|(_, e)| varnos(e).is_subset(&o))
+                                    .filter(|(_, e)| phv_varnos(e, self.phvs).is_subset(&o))
                                     .cloned()
                                     .collect()
                             }
@@ -4799,7 +4913,8 @@ impl Builder<'_> {
                         },
                         inner_unique: *unique,
                     },
-                }
+                };
+                self.with_phvs(join, &shape_rels(so), &shape_rels(si))
             }
         }
     }

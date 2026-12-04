@@ -87,3 +87,50 @@ SELECT bar.*, unnamed_join.* FROM
   (wr_t1 JOIN wr_t2 USING (a) AS foo) AS bar, wr_t3 AS unnamed_join
   FOR UPDATE OF bar;
 SELECT * FROM wr_t1 JOIN wr_t2 USING (a) AS foo FOR UPDATE OF wr_t1;
+
+-- P1-225: PlaceHolderVars computed at joins: a join alias's whole row
+-- (EXPLAIN shows ROW(...) / '()'::record at the join)
+ANALYZE wr_i4;
+ANALYZE wr_i8;
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT t1.q2, count(t23) FROM wr_i8 t1
+  LEFT JOIN (wr_i8 t2 JOIN wr_i4 t3 ON t3.f1 = 0) t23 ON (t1.q2 = t23.q1)
+GROUP BY t1.q2 ORDER BY 1;
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT t1.q1, t1.q2, (SELECT t23::text) FROM wr_i8 t1
+  LEFT JOIN ((SELECT FROM wr_i4 WHERE f1 = 0) t2
+             CROSS JOIN (SELECT FROM wr_i4 WHERE f1 = 0) t3) t23
+  ON (t1.q1 = 123)
+ORDER BY 1, 2;
+-- passed to a LATERAL subquery as a parameter
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT ss.j FROM
+  wr_i4 a LEFT JOIN (wr_i4 b CROSS JOIN wr_i4 c) j ON true,
+  LATERAL ((SELECT j OFFSET 0) UNION ALL SELECT null) ss;
+SELECT ss.j FROM
+  wr_i4 a LEFT JOIN (wr_i4 b CROSS JOIN wr_i4 c) j ON true,
+  LATERAL ((SELECT j OFFSET 0) UNION ALL SELECT null) ss
+ORDER BY 1 LIMIT 5;
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT ss.x FROM wr_i4 a, LATERAL (SELECT a.f1 UNION ALL SELECT null) ss(x);
+
+-- a pulled-up subquery's variable-free output needing a join (the outer
+-- join above can't commute below where it is computed)
+SELECT foo1.join_key AS foo1_id, foo3.join_key AS foo3_id, bug_field FROM
+  (VALUES (0), (1)) foo1(join_key)
+LEFT JOIN
+  (SELECT join_key, bug_field FROM
+    (SELECT ss1.join_key, ss1.bug_field FROM
+      (SELECT f1 AS join_key, 666 AS bug_field FROM wr_i4 i1) ss1
+    ) foo2
+   LEFT JOIN
+    (SELECT q1 AS join_key FROM wr_i8 i2) ss2
+   USING (join_key)
+  ) foo3
+USING (join_key);
+SELECT count(*) FROM wr_i4 t1 LEFT JOIN
+  (SELECT b.q1 AS bx, 1 AS one FROM wr_i4 a LEFT JOIN wr_i8 b ON a.f1 = b.q2) t2
+    ON true
+  LEFT JOIN LATERAL
+    (SELECT c.f1 AS cnt FROM wr_i4 c WHERE c.f1 = t2.one OFFSET 0) t3
+    ON t2.bx = t3.cnt;

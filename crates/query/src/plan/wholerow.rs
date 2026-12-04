@@ -10,14 +10,13 @@
 //! - a FROM subquery's: an extra output column of the subquery,
 //!   which pull-up turns into a PlaceHolderVar like any non-strict output
 //!   (`pullup_replace_vars_callback`'s whole-row RowExpr);
-//! - a join's (or any other): `CASE WHEN <present> THEN ROW(...) END`,
-//!   with `<present>` a constant `true` computed at a relation that has a
-//!   row whenever the join does.
+//! - a join's: a PlaceHolderVar the join computes ([`place_join_placeholders`]
+//!   decides after pull-up), else (or for any other relation)
+//!   `CASE WHEN <present> THEN ROW(...) END`, with `<present>` a constant
+//!   `true` computed at a relation that has a row whenever the join does.
 //!
-//! ponytail: stock evaluates a join's whole row as a PlaceHolderVar at the
-//! join (no PHVs at joins here), so EXPLAIN shows the CASE instead; a
-//! relation that can't carry the `true` (a function, VALUES, a set
-//! operation) keeps the ROW.
+//! ponytail: a relation that can't carry the `true` (a function, VALUES, a
+//! set operation) keeps the ROW.
 
 use super::clauses::bool_const;
 use super::pullup::plain_table;
@@ -147,11 +146,31 @@ fn find_node(n: &JoinNode, rti: usize) -> Option<&JoinNode> {
     }
 }
 
+/// The join tree node at or under `n` whose relations are `rels`.
+fn node_of<'a>(n: &'a JoinNode, rels: &BTreeSet<usize>) -> Option<&'a JoinNode> {
+    let mut mine = BTreeSet::new();
+    super::rels_of(n, &mut mine);
+    if mine == *rels {
+        return Some(n);
+    }
+    match n {
+        JoinNode::Join(j) if rels.is_subset(&mine) => {
+            node_of(&j.larg, rels).or_else(|| node_of(&j.rarg, rels))
+        }
+        _ => None,
+    }
+}
+
 /// A placeholder of `expr` computed at table `rti`'s scan: its Var.
 fn placeholder(q: &mut Query, rti: usize, expr: Expr) -> Expr {
     let attno = PHV_ATTNO + q.placeholders.iter().filter(|p| p.rti == rti).count() as i16;
     let v = crate::analyze::var(rti, attno, expr.typ(), expr.typmod(), expr.collation());
-    q.placeholders.push(PlaceHolder { rti, attno, expr });
+    q.placeholders.push(PlaceHolder {
+        rti,
+        attno,
+        expr,
+        eval_at: BTreeSet::new(),
+    });
     v
 }
 
@@ -223,7 +242,22 @@ fn recipe(
             Some(Recipe::Var(add_output(q, rti, Expr::Row(row))))
         }
         RteKind::Join { aliasvars, .. } if aliasvars.len() != row.args.len() => None,
-        RteKind::Subquery(_) | RteKind::Join { .. } => {
+        RteKind::Join { .. } => {
+            let n = q.jointree.fromlist.iter().find_map(|n| find_node(n, rti))?;
+            let mut eval_at = BTreeSet::new();
+            super::rels_of(n, &mut eval_at);
+            let attno = PHV_ATTNO + q.placeholders.iter().filter(|p| p.rti == rti).count() as i16;
+            let expr = Expr::Row(row);
+            let v = crate::analyze::var(rti, attno, expr.typ(), expr.typmod(), expr.collation());
+            q.placeholders.push(PlaceHolder {
+                rti,
+                attno,
+                expr,
+                eval_at,
+            });
+            Some(Recipe::Var(v))
+        }
+        RteKind::Subquery(_) => {
             let n = q
                 .jointree
                 .fromlist
@@ -234,6 +268,169 @@ fn recipe(
         }
         _ => None,
     }
+}
+
+/// After pull-up, before planning (placeholder.c `find_placeholder_info`):
+/// each join PlaceHolderVar's `ph_eval_at`, the relations of its scope its
+/// expression reads (else the scope), with both sides of the outer joins
+/// in the scope nulling them (stock's Vars' `varnullingrels`). One of a
+/// single plain table becomes that table's scan's; one read only above
+/// the join search (`joins`: there is one), not by quals, LATERAL items or
+/// other placeholders, stays the join's; any other is replaced by
+/// `CASE WHEN <present> THEN <expr> END`.
+// matches src/backend/optimizer/util/placeholder.c find_placeholder_info
+pub(super) fn place_join_placeholders(q: &mut Query, joins: bool) {
+    let mut i = 0;
+    while i < q.placeholders.len() {
+        let p = &q.placeholders[i];
+        if p.eval_at.is_empty() {
+            i += 1;
+            continue;
+        }
+        let (rti, attno, scope) = (p.rti, p.attno, p.eval_at.clone());
+        let used = super::sublinks::level_varnos(&p.expr, 0);
+        let mut eval: BTreeSet<usize> = &used & &scope;
+        if eval.is_empty() {
+            eval = scope.clone();
+        }
+        loop {
+            let before = eval.len();
+            for n in &q.jointree.fromlist {
+                outer_sides(n, &scope, &mut eval);
+            }
+            if eval.len() == before {
+                break;
+            }
+        }
+        let keep = joins
+            && used.is_subset(&scope)
+            && !reads_below(q, i, rti, attno)
+            && (eval.len() > 1 || plain_table(q.rte(*eval.first().unwrap())));
+        if keep && eval.len() == 1 {
+            // the scan's
+            let r = *eval.first().unwrap();
+            let a = PHV_ATTNO
+                + q.placeholders
+                    .iter()
+                    .filter(|p| p.rti == r && p.eval_at.is_empty())
+                    .count() as i16;
+            let p = &mut q.placeholders[i];
+            (p.rti, p.attno, p.eval_at) = (r, a, BTreeSet::new());
+            let v = crate::analyze::var(r, a, p.expr.typ(), p.expr.typmod(), p.expr.collation());
+            replace_var(q, rti, attno, &v);
+        } else if keep {
+            q.placeholders[i].eval_at = eval;
+        } else {
+            let p = q.placeholders.remove(i);
+            // (a join alias's node, else the one of the scope's relations)
+            let n = (q.jointree.fromlist.iter())
+                .find_map(|n| find_node(n, rti).or_else(|| node_of(n, &scope)))
+                .cloned();
+            let e = match n.and_then(|n| present(q, &n)) {
+                Some(present) => Expr::Case(CaseExpr {
+                    casetype: p.expr.typ(),
+                    casecollid: p.expr.collation(),
+                    arg: None,
+                    args: vec![CaseWhen {
+                        expr: present,
+                        result: p.expr.clone(),
+                        location: Loc(-1),
+                    }],
+                    defresult: Box::new(crate::analyze::null_const(p.expr.typ())),
+                    location: Loc(-1),
+                }),
+                // ponytail: not nulled
+                None => p.expr,
+            };
+            replace_var(q, rti, attno, &e);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Both sides of the outer joins at or under `n` whose relations are all
+/// in `scope` and whose nullable side has a relation of `eval`, into `eval`.
+fn outer_sides(n: &JoinNode, scope: &BTreeSet<usize>, eval: &mut BTreeSet<usize>) {
+    let JoinNode::Join(j) = n else { return };
+    outer_sides(&j.larg, scope, eval);
+    outer_sides(&j.rarg, scope, eval);
+    let (mut l, mut r) = (BTreeSet::new(), BTreeSet::new());
+    super::rels_of(&j.larg, &mut l);
+    super::rels_of(&j.rarg, &mut r);
+    let nulls = match j.jointype {
+        JoinType::Left => r.clone(),
+        JoinType::Right => l.clone(),
+        JoinType::Full => &l | &r,
+        _ => return,
+    };
+    if l.is_subset(scope) && r.is_subset(scope) && !nulls.is_disjoint(eval) {
+        eval.extend(l);
+        eval.extend(r);
+    }
+}
+
+/// Placeholder `i`'s Var `(rti, attno)` is read by a qual, a LATERAL
+/// item other than a subquery or another placeholder (not only above the
+/// join search or as a parameter of a LATERAL subquery).
+pub(super) fn reads_below(q: &Query, i: usize, rti: usize, attno: i16) -> bool {
+    let mut found = false;
+    let mut f = |e: &Expr, d: u32| {
+        if let Expr::Var(v) = e
+            && (v.varno, v.varattno, v.varlevelsup) == (rti, attno, d)
+        {
+            found = true;
+        }
+        !found
+    };
+    let mut quals = Vec::new();
+    for n in &q.jointree.fromlist {
+        join_quals(n, &mut quals);
+    }
+    quals.extend(&q.jointree.quals);
+    for e in quals {
+        walk_expr(e, 0, &mut f);
+    }
+    for (k, p) in q.placeholders.iter().enumerate() {
+        if k != i {
+            walk_expr(&p.expr, 0, &mut f);
+        }
+    }
+    for rte in &q.rtable {
+        for e in rte
+            .security_quals
+            .iter()
+            .chain(rte.tablesample.iter().flat_map(|t| t.exprs()))
+        {
+            walk_expr(e, 0, &mut f);
+        }
+        match &rte.kind {
+            RteKind::Function { functions, .. } => functions
+                .iter()
+                .for_each(|x| walk_expr(&x.funcexpr, 0, &mut f)),
+            RteKind::Values { lists, .. } => {
+                lists.iter().flatten().for_each(|e| walk_expr(e, 0, &mut f))
+            }
+            RteKind::TableFunc(tf) => tf.exprs().for_each(|e| walk_expr(e, 0, &mut f)),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn join_quals<'a>(n: &'a JoinNode, out: &mut Vec<&'a Expr>) {
+    if let JoinNode::Join(j) = n {
+        join_quals(&j.larg, out);
+        join_quals(&j.rarg, out);
+        out.extend(&j.quals);
+    }
+}
+
+/// Every Var `(rti, attno)` of `q` (any depth) replaced by `e`.
+fn replace_var(q: &mut Query, rti: usize, attno: i16, e: &Expr) {
+    crate::nodes::read::map_query_vars(q, 0, &mut |v, d| {
+        ((v.varno, v.varattno, v.varlevelsup) == (rti, attno, d)).then(|| level_copy(e, d))
+    });
 }
 
 /// A level-0 expression that is true where `n` has a row and NULL where an

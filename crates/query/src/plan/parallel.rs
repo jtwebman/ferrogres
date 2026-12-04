@@ -352,6 +352,7 @@ pub(crate) fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
         Plan::Result { tlist, qual, child } => {
             ex(tlist) && ex(qual) && child.as_deref().is_none_or(ps)
         }
+        Plan::Project { tlist, child, .. } => ex(tlist) && ps(child),
         Plan::SeqScan {
             relid,
             qual,

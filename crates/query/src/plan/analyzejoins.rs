@@ -406,6 +406,9 @@ pub(super) fn remove_useless_joins(cat: &CatalogSnapshot, q: &mut Query) {
             break;
         }
         q.placeholders.retain(|p| p.rti != inner);
+        for p in &mut q.placeholders {
+            p.eval_at.remove(&inner);
+        }
         let rte = &mut q.rtable[inner - 1];
         rte.security_quals.clear();
         rte.tablesample = None;
