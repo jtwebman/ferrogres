@@ -230,7 +230,7 @@ fn same_expr(a: &str, b: &Expr) -> Result<bool> {
 /// the table and the new definition merged into it, `None` if the name is
 /// free.
 #[allow(clippy::too_many_arguments)]
-fn merge_existing(
+pub(crate) fn merge_existing(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     relid: Oid,
