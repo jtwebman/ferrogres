@@ -536,7 +536,11 @@ fn exec_vacuum_inner(
                 if o.full {
                     // vacuum_rel: without PROCESS_MAIN only the TOAST table
                     // is rewritten (PROCESS_TOAST is required with FULL).
-                    let target = if o.process_main { relid } else { r.reltoastrelid };
+                    let target = if o.process_main {
+                        relid
+                    } else {
+                        r.reltoastrelid
+                    };
                     let base = cur.as_ref().unwrap_or(cat);
                     if target != 0
                         && let Some(n) = crate::cluster::vacuum_full(ctx, base, target, notices)?

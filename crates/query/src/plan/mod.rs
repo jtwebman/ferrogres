@@ -1142,7 +1142,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.command_type == CmdType::Select && !q.row_marks.is_empty() {
         let cat = g.cat;
         q.row_marks.retain(|m| {
-            matches!(q.rtable[m.rti - 1].kind, RteKind::Relation { relkind: b'r' | b'p', .. })
+            matches!(
+                q.rtable[m.rti - 1].kind,
+                RteKind::Relation {
+                    relkind: b'r' | b'p',
+                    ..
+                }
+            )
         });
         let junk = |rti, attno, typ, name: String| TargetEntry {
             expr: crate::analyze::var(rti, attno, typ, -1, 0),
@@ -1155,13 +1161,15 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         };
         let tid = crate::exec::typeio::oid::TID;
         for (i, m) in q.row_marks.iter().enumerate() {
-            q.target_list.push(junk(m.rti, -1, tid, format!("ctid{}", i + 1)));
+            q.target_list
+                .push(junk(m.rti, -1, tid, format!("ctid{}", i + 1)));
         }
         // expand_inherited_rtentry adds the tableoids after all the ctids
         for (i, m) in q.row_marks.iter().enumerate() {
             if is_inh_parent(cat, &q.rtable[m.rti - 1].kind) {
                 let oid = types::typoid::OID;
-                q.target_list.push(junk(m.rti, -6, oid, format!("tableoid{}", i + 1)));
+                q.target_list
+                    .push(junk(m.rti, -6, oid, format!("tableoid{}", i + 1)));
             }
         }
         renumber_junk(&mut q.target_list);
@@ -3754,8 +3762,7 @@ impl Planner<'_, '_> {
                                 .unwrap(),
                             tableoid: (q.target_list.iter()).position(|t| {
                                 t.resjunk
-                                    && t.resname.as_deref()
-                                        == Some(&format!("tableoid{}", i + 1))
+                                    && t.resname.as_deref() == Some(&format!("tableoid{}", i + 1))
                             }),
                             strength: m.strength,
                             wait: m.wait,

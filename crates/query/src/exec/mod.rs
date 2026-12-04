@@ -446,7 +446,11 @@ pub enum Node {
     LockRows {
         child: Box<Node>,
         /// With the mark's table's file (`None`: an inheritance parent).
-        marks: Vec<(crate::nodes::LockMark, Option<storage::RelFileLocator>, String)>,
+        marks: Vec<(
+            crate::nodes::LockMark,
+            Option<storage::RelFileLocator>,
+            String,
+        )>,
         /// The rows locked for the row returned last (`WHERE CURRENT OF`
         /// reads the row mark's ctid, execCurrent.c `execCurrentOf`): the
         /// mark's table, the member the row is in, its tid.

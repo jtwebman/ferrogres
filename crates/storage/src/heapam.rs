@@ -35,13 +35,13 @@ use types::Datum;
 
 /// `heap_form_tuple` + the size check of `RelationGetBufferForTuple`, with
 /// the header `heap_prepare_insert` gives: xmin, cmin, invalid xmax.
+/// `rewrite`: see [`insert_rewrite`].
 fn prepare(
     x: &Transaction,
     rel: RelFileLocator,
     desc: &[Attr],
     values: &[Option<Datum>],
-    xid: TransactionId,
-    cid: CommandId,
+    (xid, cid): (TransactionId, CommandId),
     infomask: u16,
     rewrite: bool,
 ) -> Result<Vec<u8>> {
@@ -327,7 +327,7 @@ fn insert_opts(
     rewrite: bool,
 ) -> Result<Tid> {
     let xid = x.xid()?;
-    let t = prepare(x, rel, desc, values, xid, x.command_id(true), 0, rewrite)?;
+    let t = prepare(x, rel, desc, values, (xid, x.command_id(true)), 0, rewrite)?;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
     let at = put_anywhere(&mut pool, c, rel, &t, xid, x.target_page_free_space(rel))?;
@@ -895,7 +895,7 @@ pub fn update_wait(
 ) -> Result<Result<Tid, TmFailure>> {
     let xid = x.xid()?;
     let cid = x.command_id(true);
-    let mut newtup = prepare(x, rel, desc, values, xid, cid, HEAP_UPDATED, false)?;
+    let mut newtup = prepare(x, rel, desc, values, (xid, cid), HEAP_UPDATED, false)?;
     let c = x.cluster();
     let mode = if keys_updated {
         LockMode::Exclusive
