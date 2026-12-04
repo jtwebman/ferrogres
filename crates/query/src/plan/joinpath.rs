@@ -834,8 +834,11 @@ enum Method {
     },
     /// A nested loop over a Material of the inner side.
     NestMat,
+    /// `parallel`: a Parallel Hash Join (a shared table built from a
+    /// partial inner side).
     Hash {
         batches: f64,
+        parallel: bool,
     },
     /// A merge join; the sides are sorted on these pathkeys first if
     /// they aren't already; `mat`: a Material over the inner side.
@@ -873,6 +876,8 @@ enum Shape {
     },
     /// Proven empty (a constant FALSE inner join clause).
     Dummy(Rc<Shape>, BTreeSet<usize>),
+    /// A Gather over a partial path.
+    Gather { child: Rc<Shape>, workers: u32 },
     /// A semi join RHS made unique on `keys` (each with its btree
     /// opfamily): a hashed Agg, else a Unique over the child (sorted on
     /// `sort` first if given).
@@ -919,11 +924,22 @@ struct Memo {
     mem_limit: u64,
 }
 
+/// [`Solver::hash_parts`]: hash clauses, inner keys, other quals.
+type HashParts<'a> = (
+    Vec<(usize, bool)>,
+    Vec<&'a Expr>,
+    Vec<&'a Expr>,
+    cost::SemiCost,
+);
+
 /// Parameterized paths by (relation, required outer relations).
 type ParamPaths = HashMap<(usize, BTreeSet<usize>), Option<Rc<ParamPath>>>;
 
 #[derive(Clone)]
 struct Path {
+    /// Not `parallel_safe` (has a Gather, or its relation isn't); `add_path`
+    /// keeps a parallel-safe path that an unsafe one beats only on cost.
+    par_unsafe: bool,
     disabled: u32,
     est: Est,
     shape: Rc<Shape>,
@@ -982,8 +998,15 @@ fn add_path(list: &mut Vec<Path>, new: Path) {
         let costcmp = compare(&new, old, FUZZ);
         if let Some(keyscmp) = compare_pathkeys(&new.pathkeys, &old.pathkeys) {
             match (costcmp, keyscmp) {
-                (Equal, Less) => remove_old = true,
-                (Equal, Greater) => return,
+                // (a parallel-safe path goes only to a parallel-safe one)
+                (Equal, Less) => remove_old = new.par_unsafe <= old.par_unsafe,
+                (Equal, Greater) if new.par_unsafe >= old.par_unsafe => return,
+                (Equal, Equal) if new.par_unsafe != old.par_unsafe => {
+                    if new.par_unsafe {
+                        return;
+                    }
+                    remove_old = true;
+                }
                 (Equal, Equal) => {
                     if compare(&new, old, 1.0000000001) == Less {
                         remove_old = true;
@@ -991,8 +1014,8 @@ fn add_path(list: &mut Vec<Path>, new: Path) {
                         return;
                     }
                 }
-                (Less, k) if k != Greater => remove_old = true,
-                (Greater, k) if k != Less => return,
+                (Less, k) if k != Greater => remove_old = new.par_unsafe <= old.par_unsafe,
+                (Greater, k) if k != Less && new.par_unsafe >= old.par_unsafe => return,
                 _ => {}
             }
         }
@@ -1047,6 +1070,7 @@ fn cheapest(list: &[Path]) -> Path {
 fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &BTreeSet<usize>) -> Vec<Path> {
     let (ca, cb) = (cheapest(a), cheapest(b));
     let join = Path {
+        par_unsafe: false,
         shape: Rc::new(Shape::Join {
             method: Method::Nest,
             jointype,
@@ -1074,6 +1098,7 @@ fn dummy_paths(list: &[Path], relids: &BTreeSet<usize>) -> Vec<Path> {
         _ => Rc::new(Shape::Dummy(best.shape.clone(), relids.clone())),
     };
     vec![Path {
+        par_unsafe: false,
         disabled: 0,
         est: Est {
             width: best.est.width,
@@ -1105,6 +1130,10 @@ struct JoinRel {
     relids: BTreeSet<usize>,
     rows: f64,
     paths: Vec<Path>,
+    /// `partial_pathlist`, cheapest first.
+    partial: Vec<Path>,
+    /// `consider_parallel`.
+    safe: bool,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -1126,6 +1155,8 @@ struct JoinSides<'p> {
     factors: Option<(f64, f64)>,
     /// `inner_unique`: an outer row has at most one inner match.
     unique: bool,
+    /// The join relation's `consider_parallel`.
+    safe: bool,
 }
 
 /// An inheritance parent of a join search: its members' scans (as
@@ -1179,6 +1210,8 @@ struct Solver<'s, 'a> {
     distinct: &'s HashMap<usize, Distinct<'a>>,
     /// [`JoinSearch::req`].
     req: &'s HashMap<usize, BTreeSet<usize>>,
+    /// The top join relation's partial paths (for partial aggregation).
+    top_partial: RefCell<Vec<Path>>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -1229,7 +1262,7 @@ impl<'a> Solver<'_, 'a> {
                 (self.est.cp).memoize_rescan(p.est, m.ndistinct, m.entries, m.hit_ratio)
             }
             Shape::Join {
-                method: Method::Hash { batches },
+                method: Method::Hash { batches, .. },
                 ..
             } => self.est.cp.rescan_of(
                 Rescan::HashJoin {
@@ -1748,6 +1781,7 @@ impl<'a> Solver<'_, 'a> {
             .cp
             .memoize_estimates(est, calls, ndistinct, key_width);
         Some(Path {
+            par_unsafe: false,
             disabled: ip.disabled,
             est,
             shape: Rc::new(Shape::Memo(
@@ -2060,6 +2094,7 @@ impl<'a> Solver<'_, 'a> {
     ) -> Path {
         let used: Vec<usize> = conds.iter().map(|h| h.0).collect();
         Path {
+            par_unsafe: o.par_unsafe || i.par_unsafe || !s.safe,
             disabled: o.disabled + i.disabled + disabled,
             est,
             pathkeys,
@@ -2443,6 +2478,7 @@ impl<'a> Solver<'_, 'a> {
                     }
                     for (r, pp) in &pps {
                         let ip = Path {
+                            par_unsafe: false,
                             disabled: pp.disabled,
                             est: pp.est,
                             shape: Rc::new(Shape::Param(*r, pp.clone())),
@@ -2521,81 +2557,338 @@ impl<'a> Solver<'_, 'a> {
         }
         // hash_inner_and_outer
         if self.en.hashjoin || s.jointype == JoinType::Full {
-            let hash = self.hash_clauses(s.quals, s.orels, s.irels);
-            if !hash.is_empty() {
-                let hc: Vec<&'a Expr> = hash.iter().map(|h| &self.clauses[h.0]).collect();
-                let keys: Vec<&Expr> = hash
-                    .iter()
-                    .map(|&(c, swap)| match &self.clauses[c] {
-                        Expr::Op(op) => &op.args[if swap { 0 } else { 1 }],
-                        e => e,
-                    })
-                    .collect();
-                let others: Vec<&'a Expr> = (s.quals.iter())
-                    .filter(|q| !hash.iter().any(|h| h.0 == **q))
-                    .map(|&q| &self.clauses[q])
-                    .chain(self.exprs(s.filter))
-                    .collect();
-                let (so, to) = (cheapest_of(s.outer, true), cheapest_of(s.outer, false));
-                let outers = if so == to { vec![so] } else { vec![so, to] };
-                let sc = cost::SemiCost {
-                    factors: s.factors,
-                    anti: s.jointype == JoinType::Anti,
-                    unique_inner_rel: matches!(
-                        s.jointype,
-                        JoinType::UniqueInner | JoinType::UniqueInnerPartial
-                    ),
-                };
-                for k in outers {
-                    let o = &s.outer[k];
-                    let (e, batches) = self
-                        .est
-                        .hashjoin_est(o.est, ci.est, &hc, &others, &keys, s.rows, sc, LVL);
-                    let p = self.join_path(
-                        s,
-                        Method::Hash { batches },
-                        o,
-                        &ci,
-                        hash.clone(),
-                        e,
-                        !self.en.hashjoin as u32,
-                        Vec::new(),
-                    );
-                    add_path(list, p);
-                }
+            let Some(h) = self.hash_parts(s) else {
+                return;
+            };
+            let (so, to) = (cheapest_of(s.outer, true), cheapest_of(s.outer, false));
+            let outers = if so == to { vec![so] } else { vec![so, to] };
+            for k in outers {
+                let p = self.hash_path(s, &h, &s.outer[k], &ci, false);
+                add_path(list, p);
             }
         }
     }
 
-    fn item(&self, it: &Item) -> Result<(Vec<Path>, BTreeSet<usize>)> {
-        let mut rels = BTreeSet::new();
-        item_rels(it, &mut rels);
-        let paths = match it {
-            Item::Rel(r) => (self.plans[r].iter().enumerate())
-                .map(|(k, (plan, keys, disabled))| {
-                    let pks = keys
-                        .iter()
-                        .map_while(|pk| {
-                            Some(Pk {
-                                vars: vec![self.members.find(&pk.expr)?],
-                                opfamily: pk.opfamily,
-                                reverse: pk.reverse,
-                                nulls_first: pk.nulls_first,
-                            })
+    /// A hash join's clauses (each with whether to commute it), their
+    /// inner keys, the join's other quals and `SemiCost`.
+    fn hash_parts(&self, s: &JoinSides) -> Option<HashParts<'a>> {
+        let hash = self.hash_clauses(s.quals, s.orels, s.irels);
+        if hash.is_empty() {
+            return None;
+        }
+        let keys: Vec<&'a Expr> = hash
+            .iter()
+            .map(|&(c, swap)| match &self.clauses[c] {
+                Expr::Op(op) => &op.args[if swap { 0 } else { 1 }],
+                e => e,
+            })
+            .collect();
+        let others: Vec<&'a Expr> = (s.quals.iter())
+            .filter(|q| !hash.iter().any(|h| h.0 == **q))
+            .map(|&q| &self.clauses[q])
+            .chain(self.exprs(s.filter))
+            .collect();
+        let sc = cost::SemiCost {
+            factors: s.factors,
+            anti: s.jointype == JoinType::Anti,
+            unique_inner_rel: matches!(
+                s.jointype,
+                JoinType::UniqueInner | JoinType::UniqueInnerPartial
+            ),
+            parallel: None,
+        };
+        Some((hash, keys, others, sc))
+    }
+
+    /// A hash join path of `o` and `i` (`parallel`: a Parallel Hash Join
+    /// of partial sides); with a partial outer side, a partial path.
+    fn hash_path(
+        &self,
+        s: &JoinSides,
+        h: &HashParts<'a>,
+        o: &Path,
+        i: &Path,
+        parallel: bool,
+    ) -> Path {
+        let (hash, keys, others, sc) = h;
+        let hc: Vec<&'a Expr> = hash.iter().map(|h| &self.clauses[h.0]).collect();
+        let cp = self.est.cp;
+        let ow = self.workers(&o.shape);
+        let mut sc = *sc;
+        if parallel {
+            let iw = self.workers(&i.shape);
+            sc.parallel = Some((i.est.rows * cp.parallel_divisor(iw), ow));
+        }
+        let rows = self.partial_rows(s.rows, ow);
+        let (e, batches) = self
+            .est
+            .hashjoin_est(o.est, i.est, &hc, others, keys, rows, sc, LVL);
+        self.join_path(
+            s,
+            Method::Hash { batches, parallel },
+            o,
+            i,
+            hash.clone(),
+            e,
+            !self.en.hashjoin as u32,
+            Vec::new(),
+        )
+    }
+
+    /// A join's rows per worker of a partial path with `workers`.
+    fn partial_rows(&self, rows: f64, workers: u32) -> f64 {
+        if workers == 0 {
+            rows
+        } else {
+            clamp_row_est(rows / self.est.cp.parallel_divisor(workers))
+        }
+    }
+
+    /// A path's `parallel_workers` (a partial path's).
+    fn workers(&self, s: &Shape) -> u32 {
+        match s {
+            Shape::Rel(r, k) => crate::explain::partial_workers(self.plan_of(*r, *k)),
+            Shape::Join { outer, .. } => self.workers(outer),
+            _ => 0,
+        }
+    }
+
+    /// A path's `parallel_safe`.
+    fn safe(&self, s: &Shape) -> bool {
+        let cat = self.est.cat;
+        match s {
+            Shape::Rel(r, k) => super::parallel::plan_safe(cat, self.plan_of(*r, *k)),
+            // (the nested loop's parameters are the worker's own)
+            Shape::Param(r, _) => self.rel_safe(*r),
+            Shape::Memo(c, m) => self.safe(c) && super::parallel::safe(cat, &m.keys),
+            Shape::Join {
+                outer,
+                inner,
+                conds,
+                joinqual,
+                qual,
+                ..
+            } => {
+                self.safe(outer)
+                    && self.safe(inner)
+                    && (conds.iter().map(|c| c.0).chain(joinqual.iter().copied()))
+                        .chain(qual.iter().copied())
+                        .all(|c| super::parallel::safe(cat, [&self.clauses[c]]))
+            }
+            Shape::Gather { .. } => false,
+            Shape::Dummy(..) => true,
+            Shape::Unique { child, .. } => self.safe(child),
+        }
+    }
+
+    /// A base relation's `consider_parallel`.
+    fn rel_safe(&self, r: usize) -> bool {
+        (self.plans.get(&r).into_iter().flatten())
+            .any(|p| super::parallel::plan_safe(self.est.cat, &p.0))
+    }
+
+    /// The partial paths of a join (`consider_parallel_nestloop`,
+    /// `hash_inner_and_outer`'s partial hash joins; the join relation
+    /// is parallel safe). ponytail: no partial merge joins.
+    fn add_partial(
+        &self,
+        plist: &mut Vec<Path>,
+        s: &JoinSides,
+        opartial: &[Path],
+        ipartial: &[Path],
+    ) {
+        let Some(co) = opartial.first() else {
+            return;
+        };
+        // (partial paths can't be parameterized)
+        if !self.req(s.jrels).is_empty() {
+            return;
+        }
+        let cp = self.est.cp;
+        let ci = cheapest(s.inner);
+        let mut by_total: Vec<&Path> = s.inner.iter().collect();
+        by_total.sort_by(|a, b| cheaper(a, b, false));
+        // get_cheapest_parallel_safe_total_inner
+        let safe_inner = by_total.iter().find(|p| self.safe(&p.shape)).copied();
+        let nest_ok = !matches!(
+            s.jointype,
+            JoinType::Right | JoinType::Full | JoinType::RightAnti | JoinType::RightSemi
+        );
+        if nest_ok {
+            let qc = self
+                .est
+                .qual_cost(self.exprs(s.quals).into_iter().chain(self.exprs(s.filter)));
+            let ci_safe = self.safe(&ci.shape);
+            let matpath = (self.en.material && ci_safe && !self.materializes(&ci))
+                .then(|| cp.material(ci.est));
+            let pps = if s.irels.iter().all(|&r| self.rel_safe(r))
+                && matches!(
+                    s.jointype,
+                    JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
+                ) {
+                self.param_paths(s)
+            } else {
+                Vec::new()
+            };
+            for o in opartial {
+                let ow = self.workers(&o.shape);
+                let rows = self.partial_rows(s.rows, ow);
+                let pathkeys = self.join_pathkeys(s, &o.pathkeys);
+                let off = !self.en.nestloop as u32;
+                if ci_safe {
+                    let e =
+                        cp.nestloop_ex(o.est, ci.est, self.rescan(&ci), rows, qc, s.factors, false);
+                    let p = self.join_path(
+                        s,
+                        Method::Nest,
+                        o,
+                        &ci,
+                        Vec::new(),
+                        e,
+                        off,
+                        pathkeys.clone(),
+                    );
+                    add_path(plist, p);
+                }
+                for (r, pp) in &pps {
+                    let ip = Path {
+                        par_unsafe: false,
+                        disabled: pp.disabled,
+                        est: pp.est,
+                        shape: Rc::new(Shape::Param(*r, pp.clone())),
+                        pathkeys: Vec::new(),
+                    };
+                    let rest: Vec<usize> = (s.quals.iter().copied())
+                        .filter(|c| {
+                            !pp.clauses.contains(c)
+                                && !(self.ec.of.get(c).is_some_and(|k| pp.ecs.contains(k))
+                                    && self.ec_split(*c, s.orels, s.irels))
                         })
                         .collect();
-                    Path {
-                        disabled: *disabled,
-                        est: self.est.est(plan, LVL),
-                        shape: Rc::new(Shape::Rel(*r, k)),
-                        pathkeys: self.useful(&rels, pks),
-                    }
-                })
-                .collect(),
-            Item::Outer(o) => self.outer_join(o)?,
-            Item::Semi(sj) => self.solve(&sj.right)?,
+                    let s2 = JoinSides { quals: &rest, ..*s };
+                    let qc = self
+                        .est
+                        .qual_cost(self.exprs(&rest).into_iter().chain(self.exprs(s.filter)));
+                    let indexed = rest.is_empty()
+                        && s.filter.is_empty()
+                        && super::indxpath::is_simple_index_scan(&pp.plan);
+                    let e = cp.nestloop_ex(
+                        o.est,
+                        ip.est,
+                        self.rescan(&ip),
+                        rows,
+                        qc,
+                        s.factors,
+                        indexed,
+                    );
+                    let p = self.join_path(
+                        &s2,
+                        Method::NestParam { rows },
+                        o,
+                        &ip,
+                        Vec::new(),
+                        e,
+                        off,
+                        pathkeys.clone(),
+                    );
+                    add_path(plist, p);
+                }
+                if let Some(m) = matpath {
+                    let e = cp.nestloop_ex(
+                        o.est,
+                        m,
+                        cp.rescan_of(Rescan::Materialized, m),
+                        rows,
+                        qc,
+                        s.factors,
+                        false,
+                    );
+                    let p = self.join_path(s, Method::NestMat, o, &ci, Vec::new(), e, 0, pathkeys);
+                    add_path(plist, p);
+                }
+            }
+        }
+        if (self.en.hashjoin || s.jointype == JoinType::Full)
+            && s.jointype != JoinType::RightSemi
+            && let Some(h) = self.hash_parts(s)
+        {
+            if let Some(pi) = ipartial.first()
+                && self.env.par.hash
+            {
+                let p = self.hash_path(s, &h, co, pi, true);
+                add_path(plist, p);
+            }
+            if !matches!(
+                s.jointype,
+                JoinType::Full | JoinType::Right | JoinType::RightAnti
+            ) && let Some(si) = safe_inner
+            {
+                let p = self.hash_path(s, &h, co, si, false);
+                add_path(plist, p);
+            }
+        }
+    }
+
+    /// `generate_gather_paths` of a join relation: a Gather over its
+    /// cheapest partial path, with the relation's rows.
+    /// ponytail: no Gather Merge of join relations.
+    fn gather_paths(&self, rel: &mut JoinRel) {
+        let Some(p) = rel.partial.first() else {
+            return;
         };
-        Ok((paths, rels))
+        let w = self.workers(&p.shape);
+        let g = Path {
+            par_unsafe: true,
+            disabled: p.disabled,
+            est: self.est.cp.gather(p.est, w, Some(rel.rows)),
+            shape: Rc::new(Shape::Gather {
+                child: p.shape.clone(),
+                workers: w,
+            }),
+            pathkeys: Vec::new(),
+        };
+        add_path(&mut rel.paths, g);
+    }
+
+    /// An item's paths and partial paths (a table's partial scans).
+    fn item(&self, it: &Item) -> Result<(Vec<Path>, Vec<Path>, BTreeSet<usize>)> {
+        let mut rels = BTreeSet::new();
+        item_rels(it, &mut rels);
+        let (paths, mut plist): (Vec<Path>, Vec<Path>) = match it {
+            Item::Rel(r) => (
+                (self.plans[r].iter().enumerate())
+                    .map(|(k, (plan, keys, disabled))| {
+                        let pks = keys
+                            .iter()
+                            .map_while(|pk| {
+                                Some(Pk {
+                                    vars: vec![self.members.find(&pk.expr)?],
+                                    opfamily: pk.opfamily,
+                                    reverse: pk.reverse,
+                                    nulls_first: pk.nulls_first,
+                                })
+                            })
+                            .collect();
+                        Path {
+                            par_unsafe: matches!(plan, Plan::Gather { .. }) || !self.rel_safe(*r),
+                            disabled: *disabled,
+                            est: self.est.est(plan, LVL),
+                            shape: Rc::new(Shape::Rel(*r, k)),
+                            pathkeys: self.useful(&rels, pks),
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+                Vec::new(),
+            ),
+            Item::Outer(o) => self.outer_join(o)?,
+            Item::Semi(sj) => (self.solve(&sj.right)?, self.top_partial.take()),
+        };
+        let (partial, paths): (Vec<Path>, Vec<Path>) =
+            paths.into_iter().partition(|p| self.workers(&p.shape) > 0);
+        for p in partial {
+            add_path(&mut plist, p);
+        }
+        Ok((paths, plist, rels))
     }
 
     /// A merge-joinable clause between these sides (stock's
@@ -2613,13 +2906,13 @@ impl<'a> Solver<'_, 'a> {
             && (l.is_subset(a) && r.is_subset(b) || l.is_subset(b) && r.is_subset(a))
     }
 
-    fn outer_join(&self, oj: &OuterJoin) -> Result<Vec<Path>> {
-        let (l, lrels) = self.side(&oj.left)?;
-        let (r, rrels) = self.side(&oj.right)?;
+    fn outer_join(&self, oj: &OuterJoin) -> Result<(Vec<Path>, Vec<Path>)> {
+        let (l, lp, lrels) = self.side(&oj.left)?;
+        let (r, rp, rrels) = self.side(&oj.right)?;
         // a RIGHT join is a LEFT join the other way around
-        let ((a, arels), (mut b, brels), jt) = match oj.jointype {
-            JoinType::Right => ((r, rrels), (l, lrels), JoinType::Left),
-            jt => ((l, lrels), (r, rrels), jt),
+        let ((a, ap, arels), (mut b, bp, brels), jt) = match oj.jointype {
+            JoinType::Right => ((r, rp, rrels), (l, lp, lrels), JoinType::Left),
+            jt => ((l, lp, lrels), (r, rp, rrels), jt),
         };
         // populate_joinrel_with_paths: an empty outer side, or both sides
         // of a FULL join, empty the join; a constant FALSE join clause
@@ -2627,13 +2920,13 @@ impl<'a> Solver<'_, 'a> {
         let jrels: BTreeSet<usize> = arels.union(&brels).copied().collect();
         if jt == JoinType::Left {
             if self.is_dummy(&a) || self.const_false(&oj.filter) {
-                return Ok(dummy_join(&a, &b, jt, &jrels));
+                return Ok((dummy_join(&a, &b, jt, &jrels), Vec::new()));
             }
             if self.const_false(&oj.on) && !self.is_dummy(&b) {
                 b = dummy_paths(&b, &brels);
             }
         } else if self.is_dummy(&a) && self.is_dummy(&b) || self.const_false(&oj.filter) {
-            return Ok(dummy_join(&a, &b, jt, &jrels));
+            return Ok((dummy_join(&a, &b, jt, &jrels), Vec::new()));
         }
         let (ca, cb) = (cheapest(&a), cheapest(&b));
         let rows = self.est.join_rows(
@@ -2647,19 +2940,27 @@ impl<'a> Solver<'_, 'a> {
             LVL,
         );
         let mut list = Vec::new();
+        let mut plist = Vec::new();
         if jt == JoinType::Left {
             self.left_paths(
-                &mut list,
-                (&a, &arels),
-                (&b, &brels),
+                (&mut list, &mut plist),
+                (&a, &arels, &ap),
+                (&b, &brels, &bp),
                 &jrels,
                 &oj.on,
                 &oj.filter,
                 rows,
             );
         } else {
-            for (outer, orels, inner, irels) in [(&a, &arels, &b, &brels), (&b, &brels, &a, &arels)]
-            {
+            let safe = jrels.iter().all(|&r| self.rel_safe(r))
+                && super::parallel::safe(
+                    self.est.cat,
+                    self.exprs(&oj.on).into_iter().chain(self.exprs(&oj.filter)),
+                );
+            for (outer, orels, inner, irels, op, ip) in [
+                (&a, &arels, &b, &brels, &ap, &bp),
+                (&b, &brels, &a, &arels, &bp, &ap),
+            ] {
                 let s = JoinSides {
                     jointype: jt,
                     outer,
@@ -2672,9 +2973,13 @@ impl<'a> Solver<'_, 'a> {
                     rows,
                     factors: None,
                     unique: false,
+                    safe,
                 };
                 let s = self.with_unique(s, &brels, cb.est.rows);
                 self.add_paths(&mut list, &s);
+                if safe {
+                    self.add_partial(&mut plist, &s, op, ip);
+                }
             }
         }
         if list.is_empty() {
@@ -2697,6 +3002,7 @@ impl<'a> Solver<'_, 'a> {
                 .cp
                 .nestloop(ca.est, cb.est, self.rescan(&cb), rows, qc);
             list.push(Path {
+                par_unsafe: true,
                 disabled: ca.disabled + cb.disabled,
                 est: e,
                 pathkeys: Vec::new(),
@@ -2712,22 +3018,27 @@ impl<'a> Solver<'_, 'a> {
                 }),
             });
         }
-        Ok(list)
+        Ok((list, plist))
     }
 
     /// The paths of LEFT join `a` ⟕ `b` (and `b` RIGHT JOIN `a`).
     #[allow(clippy::too_many_arguments)]
     fn left_paths(
         &self,
-        list: &mut Vec<Path>,
-        (a, arels): (&[Path], &BTreeSet<usize>),
-        (b, brels): (&[Path], &BTreeSet<usize>),
+        (list, plist): (&mut Vec<Path>, &mut Vec<Path>),
+        (a, arels, ap): (&[Path], &BTreeSet<usize>, &[Path]),
+        (b, brels, bp): (&[Path], &BTreeSet<usize>, &[Path]),
         jrels: &BTreeSet<usize>,
         on: &[usize],
         filter: &[usize],
         rows: f64,
     ) {
         let cb = cheapest(b);
+        let safe = jrels.iter().all(|&r| self.rel_safe(r))
+            && super::parallel::safe(
+                self.est.cat,
+                self.exprs(on).into_iter().chain(self.exprs(filter)),
+            );
         for (jointype, outer, orels, inner, irels) in [
             (JoinType::Left, a, arels, b, brels),
             (JoinType::Right, b, brels, a, arels),
@@ -2744,16 +3055,27 @@ impl<'a> Solver<'_, 'a> {
                 rows,
                 factors: None,
                 unique: false,
+                safe,
             };
             let s = self.with_unique(s, brels, cb.est.rows);
             self.add_paths(list, &s);
+            if safe {
+                let (op, ip) = if jointype == JoinType::Left {
+                    (ap, bp)
+                } else {
+                    (bp, ap)
+                };
+                self.add_partial(plist, &s, op, ip);
+            }
         }
     }
 
-    fn side(&self, p: &Problem) -> Result<(Vec<Path>, BTreeSet<usize>)> {
+    /// A sub-problem's paths, partial paths and relations.
+    fn side(&self, p: &Problem) -> Result<(Vec<Path>, Vec<Path>, BTreeSet<usize>)> {
         let mut rels = BTreeSet::new();
         problem_rels(p, &mut rels);
-        Ok((self.solve(p)?, rels))
+        let paths = self.solve(p)?;
+        Ok((paths, self.top_partial.take(), rels))
     }
 
     /// The cheapest of the final relation's paths in ORDER BY order
@@ -2794,7 +3116,7 @@ impl<'a> Solver<'_, 'a> {
 
     /// The paths of a join problem's result (`standard_join_search`).
     fn solve(&self, p: &Problem) -> Result<Vec<Path>> {
-        let base: Vec<(Vec<Path>, BTreeSet<usize>)> = p
+        let base: Vec<(Vec<Path>, Vec<Path>, BTreeSet<usize>)> = p
             .items
             .iter()
             .map(|it| self.item(it))
@@ -2802,14 +3124,17 @@ impl<'a> Solver<'_, 'a> {
         let mut rels: Vec<JoinRel> = Vec::new();
         let mut by_mask: HashMap<u32, usize> = HashMap::new();
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
-        for (k, (paths, relids)) in base.into_iter().enumerate() {
+        for (k, (paths, partial, relids)) in base.into_iter().enumerate() {
             by_mask.insert(1 << k, rels.len());
             levels[1].push(rels.len());
+            let safe = matches!(p.items[k], Item::Rel(r) if self.rel_safe(r));
             rels.push(JoinRel {
                 mask: 1 << k,
                 rows: cheapest(&paths).est.rows,
                 relids,
                 paths,
+                partial,
+                safe,
             });
         }
         // the items each clause reads
@@ -2951,6 +3276,23 @@ impl<'a> Solver<'_, 'a> {
                     r2,
                 );
             }
+            // generate_useful_gather_paths of the level's join relations
+            // (stock does the top one's in apply_scanjoin_target_to_paths)
+            for &j in &levels[level] {
+                let mut rel = std::mem::replace(
+                    &mut rels[j],
+                    JoinRel {
+                        mask: 0,
+                        relids: BTreeSet::new(),
+                        rows: 0.0,
+                        paths: Vec::new(),
+                        partial: Vec::new(),
+                        safe: false,
+                    },
+                );
+                self.gather_paths(&mut rel);
+                rels[j] = rel;
+            }
             // nothing legal: clauseless joins of the last level and
             // single items
             // ponytail: no have_join_order_restriction, so a needed
@@ -2983,6 +3325,7 @@ impl<'a> Solver<'_, 'a> {
             ));
         };
         let top = &rels[top];
+        *self.top_partial.borrow_mut() = top.partial.clone();
         let mut paths = top.paths.clone();
         if !p.consts.is_empty() {
             let mut relids = BTreeSet::new();
@@ -2990,6 +3333,7 @@ impl<'a> Solver<'_, 'a> {
             if p.consts.iter().any(|&c| is_const_false(&self.clauses[c])) {
                 let best = cheapest(&paths);
                 return Ok(vec![Path {
+                    par_unsafe: best.par_unsafe,
                     disabled: best.disabled,
                     est: Est {
                         width: best.est.width,
@@ -3176,11 +3520,17 @@ impl<'a> Solver<'_, 'a> {
                     ),
                 };
                 let relids = rels[r1].relids.union(&rels[r2].relids).copied().collect();
+                // build_join_rel's consider_parallel
+                let safe = rels[r1].safe
+                    && rels[r2].safe
+                    && super::parallel::safe(self.est.cat, self.exprs(&restrict));
                 rels.push(JoinRel {
                     mask: m,
                     relids,
                     rows,
                     paths: Vec::new(),
+                    partial: Vec::new(),
+                    safe,
                 });
                 by_mask.insert(m, rels.len() - 1);
                 level.push(rels.len() - 1);
@@ -3236,19 +3586,22 @@ impl<'a> Solver<'_, 'a> {
                 true => dummy_paths(&rels[b].paths, &rels[b].relids),
                 false => rels[b].paths.clone(),
             };
+            let mut plist = std::mem::take(&mut rels[j].partial);
             self.left_paths(
-                &mut list,
-                (&rels[a].paths, &rels[a].relids),
-                (&bpaths, &rels[b].relids),
+                (&mut list, &mut plist),
+                (&rels[a].paths, &rels[a].relids, &rels[a].partial),
+                (&bpaths, &rels[b].relids, &rels[b].partial),
                 &rels[j].relids,
                 &sj.on,
                 &restrict,
                 rows,
             );
             rels[j].paths = list;
+            rels[j].partial = plist;
             return;
         }
         let Some((a, b, sj, full)) = special else {
+            let mut plist = std::mem::take(&mut rels[j].partial);
             for (a, b) in [(r1, r2), (r2, r1)] {
                 let s = JoinSides {
                     jointype: JoinType::Inner,
@@ -3262,13 +3615,18 @@ impl<'a> Solver<'_, 'a> {
                     rows,
                     factors: None,
                     unique: false,
+                    safe: rels[j].safe,
                 };
                 // (stock's dummy SpecialJoinInfo has rel2 on the right
                 // in both directions)
                 let s = self.with_unique(s, &rels[r2].relids, rels[r2].rows);
                 self.add_paths(&mut list, &s);
+                if rels[j].safe {
+                    self.add_partial(&mut plist, &s, &rels[a].partial, &rels[b].partial);
+                }
             }
             rels[j].paths = list;
+            rels[j].partial = plist;
             return;
         };
         // populate_joinrel_with_paths: SEMI / RIGHT SEMI, then the
@@ -3319,6 +3677,7 @@ impl<'a> Solver<'_, 'a> {
                 rows,
                 factors,
                 unique: false,
+                safe: rels[j].safe,
             };
             let s = self.with_unique(s, rhs, rhs_rows);
             self.add_paths(&mut list, &s);
@@ -3433,6 +3792,7 @@ impl<'a> Solver<'_, 'a> {
                     add_path(
                         &mut list,
                         Path {
+                            par_unsafe: false,
                             disabled,
                             est,
                             pathkeys,
@@ -3461,6 +3821,7 @@ impl<'a> Solver<'_, 'a> {
             add_path(
                 &mut list,
                 Path {
+                    par_unsafe: false,
                     disabled: p.disabled,
                     est,
                     pathkeys: Vec::new(),
@@ -3752,6 +4113,7 @@ impl Planner<'_, '_> {
         let param_inh = std::mem::take(&mut self.param_inh);
         let empty = super::AttSet::default();
         let mut alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
+        let partial;
         let (best, sorted, nparams) = {
             let g = &*self.g;
             let scanrels = (param_scans.iter())
@@ -3822,6 +4184,7 @@ impl Planner<'_, '_> {
                 lparams: &lparams,
                 distinct: &distinct,
                 req: &req,
+                top_partial: RefCell::default(),
             };
             solver.query = (order.iter())
                 .map(|pk| {
@@ -3852,6 +4215,7 @@ impl Planner<'_, '_> {
                 .map(|set| pks(set).unwrap_or_default())
                 .collect();
             let paths = solver.solve(&top)?;
+            partial = (solver.top_partial.take().first()).map(|p| p.shape.clone());
             if upper.is_empty() {
                 let (best, sorted) = solver.ordered(&paths, width);
                 (best, sorted, solver.next_param.get())
@@ -3898,6 +4262,8 @@ impl Planner<'_, '_> {
         self.join_inputs = (alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
             .collect();
+        // the cheapest partial path, for partial aggregation
+        self.partial = partial.map(|s| b.build(&s));
         Ok(b.build(&best.shape))
     }
 }
@@ -4121,7 +4487,10 @@ impl EcInfo {
 fn shape_rels(s: &Shape) -> BTreeSet<usize> {
     match s {
         Shape::Rel(r, _) | Shape::Param(r, _) => BTreeSet::from([*r]),
-        Shape::Dummy(c, _) | Shape::Unique { child: c, .. } | Shape::Memo(c, _) => shape_rels(c),
+        Shape::Dummy(c, _)
+        | Shape::Unique { child: c, .. }
+        | Shape::Memo(c, _)
+        | Shape::Gather { child: c, .. } => shape_rels(c),
         Shape::Join { outer, inner, .. } => &shape_rels(outer) | &shape_rels(inner),
     }
 }
@@ -4228,6 +4597,13 @@ impl Builder<'_> {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
             Shape::Param(_, pp) => pp.plan.clone(),
+            Shape::Gather { child, workers } => Plan::Gather {
+                child: Box::new(self.build(child)),
+                workers: *workers,
+                single_copy: false,
+                invisible: false,
+                merge: Vec::new(),
+            },
             Shape::Memo(c, m) => Plan::Memoize {
                 child: Box::new(self.build(c)),
                 keys: m.keys.clone(),
@@ -4337,11 +4713,12 @@ impl Builder<'_> {
                     qual = self.joined(qual_ids, &o, &i, false);
                 }
                 match method {
-                    Method::Hash { .. } => Plan::HashJoin {
+                    Method::Hash { parallel, .. } => Plan::HashJoin {
                         jointype: *jointype,
                         outer: Box::new(outer),
                         inner: Box::new(Plan::Hash {
                             child: Box::new(inner),
+                            parallel: *parallel,
                         }),
                         hashclauses: conds,
                         joinqual,

@@ -358,10 +358,11 @@ enum Kind {
     Bitmap(Bitmap),
     /// A TID scan: its quals (OR'ed, or AND'ed with `range`).
     Tid(Vec<Expr>, bool),
-    /// A Gather over a parallel seq scan with this many workers.
-    Gather(u32),
-    /// A Gather Merge over it sorted on the path's pathkeys.
-    GatherMerge(u32),
+    /// A Gather over a partial path.
+    Gather(Box<Path>),
+    /// A Gather Merge over a partial path (sorted on the path's pathkeys
+    /// first if it isn't).
+    GatherMerge(Box<Path>),
 }
 
 #[derive(Clone, Debug)]
@@ -374,6 +375,8 @@ struct Path {
     pathkeys: Vec<PathKey>,
     /// For the final relation's paths: which scan path it ends in.
     tag: usize,
+    /// A partial path's workers (0: not partial).
+    workers: u32,
 }
 
 /// Planning state for one table.
@@ -420,6 +423,19 @@ pub(crate) fn best_scan(
     })
 }
 
+/// The cheapest partial path of `r` (`want.partial_workers` > 0), for
+/// partial aggregation.
+pub(crate) fn cheapest_partial(
+    cat: &CatalogSnapshot,
+    env: &Env,
+    want: &Want,
+    r: &ScanRel,
+) -> Result<Option<Plan>> {
+    rel_paths(cat, env, want, r, |rel, _| {
+        rel.partial_paths().first().map(|p| rel.create_plan(p))
+    })
+}
+
 /// A (with `workers`, parallel) seq scan of `r`.
 pub(crate) fn partial_seqscan(cat: &CatalogSnapshot, r: &ScanRel, workers: u32) -> Plan {
     Plan::SeqScan {
@@ -446,8 +462,10 @@ pub(crate) fn scan_paths(
 ) -> Result<ScanPaths> {
     rel_paths(cat, env, want, r, |rel, mut paths| {
         let best = paths.remove(cheapest(&paths));
+        // then the partial paths (the join search tells them apart)
         std::iter::once(best)
             .chain(paths)
+            .chain(rel.partial_paths())
             .map(|p| (rel.create_plan(&p), p.pathkeys.clone(), p.disabled))
             .collect()
     })
@@ -523,15 +541,11 @@ fn rel_paths_ex<T>(
     }
     let seq = rel.seqscan();
     rel.add_path(&mut paths, seq);
-    if want.partial_workers > 0 {
-        let g = rel.gather_seqscan(want.partial_workers);
-        rel.add_path(&mut paths, g);
-        if let Some(g) = rel.gather_merge_seqscan(want.partial_workers) {
-            rel.add_path(&mut paths, g);
-        }
-    }
     rel.index_paths(&mut paths);
     rel.tid_paths(&mut paths);
+    // set_rel_pathlist: generate_useful_gather_paths after the scans
+    let partial = rel.partial_paths();
+    rel.gather_paths(&mut paths, &partial);
     Ok(f(&rel, paths))
 }
 
@@ -787,26 +801,33 @@ fn compare_costs(a: &Path, b: &Path, fuzz: f64, startup: bool) -> CostCmp {
 
 /// `add_path` (no parameterization, no parallelism).
 fn add_path(list: &mut Vec<Path>, new: Path, consider_startup: bool) {
+    // a Gather isn't parallel safe: it never beats a parallel-safe path on
+    // that
+    let gather = |p: &Path| matches!(p.kind, Kind::Gather(_) | Kind::GatherMerge(_));
     let mut accept = true;
     let mut insert_at = 0;
     let mut i = 0;
     while i < list.len() {
         let old = &list[i];
         let mut remove_old = false;
+        let (ng, og) = (gather(&new), gather(old));
         let costcmp = compare_costs(&new, old, FUZZ, consider_startup);
         if costcmp != CostCmp::Different {
             let keyscmp = compare_pathkeys(&new.pathkeys, &old.pathkeys);
             if keyscmp != KeysCmp::Different {
                 match costcmp {
                     CostCmp::Equal => match keyscmp {
-                        KeysCmp::Better1 => remove_old = new.rows <= old.rows,
+                        KeysCmp::Better1 => remove_old = new.rows <= old.rows && ng <= og,
                         KeysCmp::Better2 => {
-                            if new.rows >= old.rows {
+                            if new.rows >= old.rows && ng >= og {
                                 accept = false;
                             }
                         }
                         _ => {
-                            if new.rows < old.rows {
+                            if ng != og {
+                                remove_old = !ng;
+                                accept = !ng;
+                            } else if new.rows < old.rows {
                                 remove_old = true;
                             } else if new.rows > old.rows {
                                 accept = false;
@@ -821,16 +842,60 @@ fn add_path(list: &mut Vec<Path>, new: Path, consider_startup: bool) {
                     },
                     CostCmp::Better1 => {
                         if keyscmp != KeysCmp::Better2 {
-                            remove_old = new.rows <= old.rows;
+                            remove_old = new.rows <= old.rows && ng <= og;
                         }
                     }
                     CostCmp::Better2 => {
-                        if keyscmp != KeysCmp::Better1 && new.rows >= old.rows {
+                        if keyscmp != KeysCmp::Better1 && new.rows >= old.rows && ng >= og {
                             accept = false;
                         }
                     }
                     CostCmp::Different => {}
                 }
+            }
+        }
+        if remove_old {
+            list.remove(i);
+        } else {
+            if new.disabled > old.disabled
+                || (new.disabled == old.disabled && new.total >= old.total)
+            {
+                insert_at = i + 1;
+            }
+            i += 1;
+        }
+        if !accept {
+            break;
+        }
+    }
+    if accept {
+        list.insert(insert_at, new);
+    }
+}
+
+/// pathnode.c `add_partial_path`: no row count or startup cost
+/// comparison, the cheapest total first.
+fn add_partial_path(list: &mut Vec<Path>, new: Path) {
+    let mut accept = true;
+    let mut insert_at = 0;
+    let mut i = 0;
+    while i < list.len() {
+        let old = &list[i];
+        let mut remove_old = false;
+        let keyscmp = compare_pathkeys(&new.pathkeys, &old.pathkeys);
+        if keyscmp != KeysCmp::Different {
+            match compare_costs(&new, old, FUZZ, false) {
+                CostCmp::Better1 => remove_old = keyscmp != KeysCmp::Better2,
+                CostCmp::Better2 => accept = keyscmp == KeysCmp::Better1,
+                _ => match keyscmp {
+                    KeysCmp::Better1 => remove_old = true,
+                    KeysCmp::Better2 => accept = false,
+                    _ => {
+                        remove_old =
+                            compare_costs(&new, old, 1.0000000001, false) == CostCmp::Better1;
+                        accept = remove_old;
+                    }
+                },
             }
         }
         if remove_old {
@@ -1220,42 +1285,99 @@ impl Rel<'_, '_> {
             disabled: !self.en.seqscan as u32,
             pathkeys: Vec::new(),
             tag: 0,
+            workers: 0,
         }
     }
 
-    /// `cost_seqscan` of a parallel seq scan with `workers`, under
-    /// `cost_gather`.
-    fn gather_seqscan(&self, workers: u32) -> Path {
-        let g = self.cp.gather(self.partial_seqscan(workers), workers);
-        Path {
-            kind: Kind::Gather(workers),
-            startup: g.startup,
-            total: g.total,
-            rows: g.rows,
-            disabled: !self.en.seqscan as u32,
-            pathkeys: Vec::new(),
-            tag: 0,
-        }
-    }
-
-    /// `cost_seqscan` with `workers`: per worker.
-    fn partial_seqscan(&self, workers: u32) -> cost::Est {
+    /// `cost_seqscan` of a parallel seq scan with `workers`: per worker.
+    fn partial_seqscan(&self, workers: u32) -> Path {
         let qc = self.qual_cost(&self.r.quals);
         let div = self.cp.parallel_divisor(workers);
-        cost::Est {
-            startup: qc.startup,
-            total: qc.startup
+        let startup = qc.startup;
+        Path {
+            kind: Kind::Seq,
+            startup,
+            total: startup
                 + (self.cp.cpu_tuple_cost + qc.per_tuple) * self.tuples / div
                 + self.cp.seq_page_cost * self.pages,
             rows: clamp_row_est(self.rows / div),
-            width: self.want.width,
+            disabled: !self.en.seqscan as u32,
+            pathkeys: Vec::new(),
+            tag: 0,
+            workers,
         }
     }
 
-    /// generate_useful_gather_paths: a Gather Merge over the partial seq
-    /// scan sorted on `query_pathkeys` (when they're over this table and
-    /// parallel safe).
-    fn gather_merge_seqscan(&self, workers: u32) -> Option<Path> {
+    /// The relation's `partial_pathlist` (`create_plain_partial_paths`,
+    /// the parallel TID range scan of `create_tidscan_paths`), cheapest
+    /// first.
+    fn partial_paths(&self) -> Vec<Path> {
+        let w = self.want.partial_workers;
+        let mut list = Vec::new();
+        if w == 0 {
+            return list;
+        }
+        add_partial_path(&mut list, self.partial_seqscan(w));
+        if self.en.tidscan
+            && let Some(p) = self.tidrange_path(w)
+        {
+            add_partial_path(&mut list, p);
+        }
+        list
+    }
+
+    /// `generate_useful_gather_paths`: a Gather over the cheapest partial
+    /// path, Gather Merges over the sorted ones and the cheapest one sorted
+    /// on `query_pathkeys` (when they're over this table and parallel
+    /// safe).
+    fn gather_paths(&self, paths: &mut Vec<Path>, partial: &[Path]) {
+        let Some(cheapest) = partial.first() else {
+            return;
+        };
+        let gather = |sub: &Path, keys: Vec<PathKey>, sort: bool| {
+            let est = |p: &Path| cost::Est {
+                startup: p.startup,
+                total: p.total,
+                rows: p.rows,
+                width: self.want.width,
+            };
+            let (g, disabled) = if keys.is_empty() {
+                (
+                    self.cp.gather(est(sub), sub.workers, Some(self.rows)),
+                    sub.disabled,
+                )
+            } else if sort {
+                let sorted = self.cp.sort(est(sub), None);
+                (
+                    self.cp.gather_merge(sorted, sub.workers, Some(self.rows)),
+                    sub.disabled + !self.en.sort as u32,
+                )
+            } else {
+                (
+                    self.cp.gather_merge(est(sub), sub.workers, Some(self.rows)),
+                    sub.disabled,
+                )
+            };
+            Path {
+                kind: if keys.is_empty() {
+                    Kind::Gather(Box::new(sub.clone()))
+                } else {
+                    Kind::GatherMerge(Box::new(sub.clone()))
+                },
+                startup: g.startup,
+                total: g.total,
+                rows: g.rows,
+                disabled,
+                pathkeys: keys,
+                tag: 0,
+                workers: 0,
+            }
+        };
+        self.add_path(paths, gather(cheapest, Vec::new(), false));
+        // generate_gather_paths: the sorted partial paths
+        for p in partial.iter().filter(|p| !p.pathkeys.is_empty()) {
+            self.add_path(paths, gather(p, p.pathkeys.clone(), false));
+        }
         let keys = &self.want.pathkeys;
         let rti = self.r.rti;
         let ok = keys.iter().all(|k| {
@@ -1263,20 +1385,11 @@ impl Rel<'_, '_> {
             vs.iter().all(|v| v.varno == rti && v.varlevelsup == 0)
                 && super::parallel::safe(self.cat, [&k.expr])
         });
-        if keys.is_empty() || !ok {
-            return None;
+        if keys.is_empty() || !ok || contained_in(keys, &cheapest.pathkeys) {
+            return;
         }
-        let sorted = self.cp.sort(self.partial_seqscan(workers), None);
-        let g = self.cp.gather_merge(sorted, workers);
-        Some(Path {
-            kind: Kind::GatherMerge(workers),
-            startup: g.startup,
-            total: g.total,
-            rows: g.rows,
-            disabled: !self.en.seqscan as u32 + !self.en.sort as u32,
-            pathkeys: keys.clone(),
-            tag: 0,
-        })
+        // ponytail: no Incremental Sort below a Gather Merge
+        self.add_path(paths, gather(cheapest, keys.clone(), true));
     }
 
     /// A Sort of `child` (this table's scan) on `keys`.
@@ -1462,6 +1575,7 @@ impl Rel<'_, '_> {
                     disabled: 0,
                     pathkeys: Vec::new(),
                     tag: 0,
+                    workers: 0,
                 },
             );
         }
@@ -1470,7 +1584,6 @@ impl Rel<'_, '_> {
     /// `create_tidscan_paths`; a `WHERE CURRENT OF` TID scan replaces the
     /// other paths.
     fn tid_paths(&self, paths: &mut Vec<Path>) {
-        use crate::exec::tidscan::{TID_GE, TID_GT, TID_LE, TID_LT};
         let quals: Vec<&Expr> = self.r.quals.iter().collect();
         let cur = quals.iter().find(|q| {
             matches!(q, Expr::CurrentOf(c) if c.args.first().is_some_and(|a| self.is_ctid(a)))
@@ -1512,17 +1625,23 @@ impl Rel<'_, '_> {
                     disabled: 0,
                     pathkeys: Vec::new(),
                     tag: 0,
+                    workers: 0,
                 },
             );
             if cur.is_some() {
                 return;
             }
         }
-        // TidRangeQualFromRestrictInfoList
-        let rangequals: Vec<Expr> = self
-            .r
-            .quals
-            .iter()
+        if let Some(p) = self.tidrange_path(0) {
+            self.add_path(paths, p);
+        }
+    }
+
+    /// `create_tidrangescan_path` (`TidRangeQualFromRestrictInfoList`)
+    /// with `workers` (0: not partial).
+    fn tidrange_path(&self, workers: u32) -> Option<Path> {
+        use crate::exec::tidscan::{TID_GE, TID_GT, TID_LE, TID_LT};
+        let rangequals: Vec<Expr> = (self.r.quals.iter())
             .filter(|q| {
                 matches!(
                     self.binary_tid_clause(q),
@@ -1531,31 +1650,35 @@ impl Rel<'_, '_> {
             })
             .cloned()
             .collect();
-        if !rangequals.is_empty() {
-            // cost_tidrangescan
-            let sel = self.selectivity(&rangequals.iter().collect::<Vec<_>>());
-            let pages = (sel * self.pages).ceil().max(1.0);
-            let ntuples = sel * self.tuples;
-            let tc = self.qual_cost(&rangequals);
-            let startup = all.startup + tc.per_tuple;
-            let cpu_per_tuple = cp.cpu_tuple_cost + all.per_tuple - tc.per_tuple;
-            let total = startup
-                + cpu_per_tuple * ntuples
-                + cp.random_page_cost
-                + cp.seq_page_cost * (pages - 1.0);
-            self.add_path(
-                paths,
-                Path {
-                    kind: Kind::Tid(rangequals, true),
-                    startup,
-                    total,
-                    rows,
-                    disabled: 0,
-                    pathkeys: Vec::new(),
-                    tag: 0,
-                },
-            );
+        if rangequals.is_empty() {
+            return None;
         }
+        // cost_tidrangescan
+        let cp = &self.cp;
+        let all = self.qual_cost(&self.r.quals);
+        let sel = self.selectivity(&rangequals.iter().collect::<Vec<_>>());
+        let pages = (sel * self.pages).ceil().max(1.0);
+        let ntuples = sel * self.tuples;
+        let tc = self.qual_cost(&rangequals);
+        let startup = all.startup + tc.per_tuple;
+        let cpu_per_tuple = cp.cpu_tuple_cost + all.per_tuple - tc.per_tuple;
+        let mut cpu_run = cpu_per_tuple * ntuples;
+        let mut rows = self.rows;
+        if workers > 0 {
+            let div = cp.parallel_divisor(workers);
+            cpu_run /= div;
+            rows = clamp_row_est(rows / div);
+        }
+        Some(Path {
+            kind: Kind::Tid(rangequals, true),
+            startup,
+            total: startup + cpu_run + cp.random_page_cost + cp.seq_page_cost * (pages - 1.0),
+            rows,
+            disabled: 0,
+            pathkeys: Vec::new(),
+            tag: 0,
+            workers,
+        })
     }
 
     // --- clause matching ---
@@ -2145,6 +2268,7 @@ impl Rel<'_, '_> {
                             disabled: ip.disabled,
                             pathkeys: ip.pathkeys.clone(),
                             tag: 0,
+                            workers: 0,
                             kind: Kind::Index(ip),
                         };
                         self.add_path(paths, p);
@@ -2171,6 +2295,7 @@ impl Rel<'_, '_> {
                         disabled: ip.disabled,
                         pathkeys: ip.pathkeys.clone(),
                         tag: 0,
+                        workers: 0,
                     },
                 );
             }
@@ -3151,6 +3276,7 @@ impl Rel<'_, '_> {
             disabled: !self.en.bitmapscan as u32,
             pathkeys: Vec::new(),
             tag: 0,
+            workers: 0,
         }
     }
 
@@ -3374,23 +3500,29 @@ impl Rel<'_, '_> {
     fn create_plan(&self, p: &Path) -> Plan {
         let r = self.r;
         match &p.kind {
-            Kind::Seq => partial_seqscan(self.cat, r, 0),
-            Kind::Gather(w) => Plan::Gather {
-                child: Box::new(partial_seqscan(self.cat, r, *w)),
-                workers: *w,
+            Kind::Seq => partial_seqscan(self.cat, r, p.workers),
+            Kind::Gather(sub) => Plan::Gather {
+                child: Box::new(self.create_plan(sub)),
+                workers: sub.workers,
                 single_copy: false,
                 invisible: false,
                 merge: Vec::new(),
             },
-            Kind::GatherMerge(w) => {
-                let sort = self.sort_on(partial_seqscan(self.cat, r, *w), &p.pathkeys);
-                let Plan::Sort { keys, .. } = &sort else {
-                    unreachable!()
+            Kind::GatherMerge(sub) => {
+                let mut child = self.create_plan(sub);
+                if !contained_in(&p.pathkeys, &sub.pathkeys) {
+                    child = self.sort_on(child, &p.pathkeys);
+                }
+                let merge = match &child {
+                    Plan::Sort { keys, .. } => keys.clone(),
+                    // ponytail: sorted partial paths (parallel index
+                    // scans) aren't made yet
+                    _ => Vec::new(),
                 };
                 Plan::Gather {
-                    merge: keys.clone(),
-                    child: Box::new(sort),
-                    workers: *w,
+                    merge,
+                    child: Box::new(child),
+                    workers: sub.workers,
                     single_copy: false,
                     invisible: false,
                 }
@@ -3462,6 +3594,7 @@ impl Rel<'_, '_> {
                     qual: super::order_qual_clauses(self.cat, qual, r.security, r.qual_level),
                     tidcond: cond,
                     range: *range,
+                    parallel: p.workers,
                     cost: self.cost_of(p),
                 }
             }

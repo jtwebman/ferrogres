@@ -105,7 +105,7 @@ impl<'a> HashJoin {
         let cat = cx.io.cat;
         let hash_plan: &Plan = inner;
         let inner = match &**inner {
-            Plan::Hash { child } => child,
+            Plan::Hash { child, .. } => child,
             other => other,
         };
         let (ol, il) = (layout_of(&outer.layout()), layout_of(&inner.layout()));

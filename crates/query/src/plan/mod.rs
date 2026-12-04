@@ -4434,6 +4434,7 @@ impl Planner<'_, '_> {
                 && child.as_ref() == Some(&paths[0].0)
             {
                 return (paths.into_iter())
+                    .filter(|p| crate::explain::partial_workers(&p.0) == 0)
                     .map(|(plan, keys, _)| (Some(plan), keys))
                     .collect();
             }
@@ -5053,9 +5054,10 @@ impl Planner<'_, '_> {
                             };
                             let mut w = want.clone().unwrap_or_default();
                             w.partial_workers = workers;
-                            if workers > 0 {
-                                self.partial =
-                                    Some(indxpath::partial_seqscan(self.cat, &sr, workers));
+                            if workers > 0
+                                && matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
+                            {
+                                self.partial = indxpath::cheapest_partial(self.cat, env, &w, &sr)?;
                             }
                             if let Some(jw) = self.join_wants.get(&rti)
                                 && want.is_none()

@@ -858,6 +858,8 @@ pub struct Estimator<'a> {
     /// Per query level: the WITH queries it materializes.
     pub(crate) level_ctes: Vec<&'a [usize]>,
     memo: RefCell<HashMap<*const Plan, Est>>,
+    /// Partial joins' relation rows (their estimate is per worker).
+    rel_rows: RefCell<HashMap<*const Plan, f64>>,
     /// (level, rti) → (tuples, rows, relid) of costed table scans
     /// (relid 0: function, subquery and CTE scans).
     rels: RefCell<HashMap<(usize, usize), RelStat>>,
@@ -884,6 +886,7 @@ impl<'a> Estimator<'a> {
             ctes: Vec::new(),
             level_ctes: Vec::new(),
             memo: RefCell::default(),
+            rel_rows: RefCell::default(),
             rels: RefCell::default(),
             subqs: RefCell::default(),
             worktables: RefCell::default(),
@@ -892,6 +895,47 @@ impl<'a> Estimator<'a> {
             reltargets: Vec::new(),
             reltarget_cur: None,
         }
+    }
+}
+
+/// An Agg's input column `i` over `child`: a Finalize Aggregate's group
+/// columns are the Partial Aggregate's input's.
+fn group_col(mut child: &Plan, mut i: usize, lvl: usize) -> Option<deparse::Col<'_>> {
+    loop {
+        match child {
+            Plan::Gather { child: c, .. } | Plan::Sort { child: c, .. } => child = c,
+            Plan::Agg {
+                group,
+                child: c,
+                split: AggSplit::Initial,
+                ..
+            } => {
+                i = group.get(i)?.col;
+                child = c;
+            }
+            _ => return out_col(child, i, lvl),
+        }
+    }
+}
+
+/// A partial plan's workers (its path's `parallel_workers`): a parallel
+/// scan's, a join's outer side's; 0: not partial.
+pub(crate) fn partial_workers(p: &Plan) -> u32 {
+    match p {
+        Plan::NestLoop { outer, .. }
+        | Plan::HashJoin { outer, .. }
+        | Plan::MergeJoin { outer, .. } => partial_workers(outer),
+        Plan::Hash { child, .. }
+        | Plan::Sort { child, .. }
+        | Plan::Material { child, .. }
+        | Plan::Memoize { child, .. }
+        | Plan::Agg { child, .. }
+        | Plan::Result {
+            child: Some(child), ..
+        } => partial_workers(child),
+        // a scan computing PlaceHolderVars (the planner's virtual_scan)
+        Plan::Append { children, .. } if children.len() == 1 => partial_workers(&children[0]),
+        p => p.parallel_workers(),
     }
 }
 
@@ -1660,7 +1704,15 @@ impl<'a> Ex<'a> {
                     ("Bitmap Heap Scan".into(), "Bitmap Heap Scan", None, None)
                 }
                 Plan::TidScan { range: false, .. } => ("Tid Scan".into(), "Tid Scan", None, None),
-                Plan::TidScan { .. } => ("Tid Range Scan".into(), "Tid Range Scan", None, None),
+                Plan::TidScan { parallel: 0, .. } => {
+                    ("Tid Range Scan".into(), "Tid Range Scan", None, None)
+                }
+                Plan::TidScan { .. } => (
+                    "Parallel Tid Range Scan".into(),
+                    "Tid Range Scan",
+                    None,
+                    None,
+                ),
                 Plan::BitmapIndexScan { .. } => {
                     ("Bitmap Index Scan".into(), "Bitmap Index Scan", None, None)
                 }
@@ -1745,6 +1797,9 @@ impl<'a> Ex<'a> {
                 split: AggSplit::Final,
                 ..
             } => format!("Finalize {pname}"),
+            Plan::Hash { .. } | Plan::HashJoin { .. } if text && p.parallel_aware() => {
+                format!("Parallel {pname}")
+            }
             _ => pname,
         };
         self.out
@@ -1786,7 +1841,7 @@ impl<'a> Ex<'a> {
             if let Some(n) = &plan_name {
                 self.out.text("Subplan Name", n);
             }
-            let aware = matches!(p, Plan::SeqScan { parallel, .. } if *parallel > 0);
+            let aware = p.parallel_aware();
             self.out.boolean("Parallel Aware", aware);
             self.out.boolean("Async Capable", false);
         }
@@ -3615,6 +3670,35 @@ impl<'a> Estimator<'a> {
             .1
     }
 
+    /// The rows of `p`'s relation: a partial plan's estimate is per
+    /// worker (costsize.c divides by `get_parallel_divisor`).
+    pub(crate) fn rel_rows(&self, p: &'a Plan, lvl: usize) -> f64 {
+        let e = self.est(p, lvl);
+        if partial_workers(p) == 0 {
+            return e.rows;
+        }
+        match shown(p, lvl).p {
+            Plan::SeqScan { scanrelid, .. } | Plan::TidScan { scanrelid, .. } => {
+                (self.rels.borrow().get(&(lvl, *scanrelid))).map_or(e.rows, |r| r.1)
+            }
+            Plan::Hash { child, .. }
+            | Plan::Sort { child, .. }
+            | Plan::Material { child, .. }
+            | Plan::Memoize { child, .. } => self.rel_rows(child, lvl),
+            _ => (self.rel_rows.borrow().get(&(p as *const Plan)).copied()).unwrap_or(e.rows),
+        }
+    }
+
+    /// A partial join's estimate from its relation's `rows`.
+    fn partial_join_rows(&self, raw: &Plan, outer: &Plan, rows: f64) -> f64 {
+        let w = partial_workers(outer);
+        if w == 0 {
+            return rows;
+        }
+        self.rel_rows.borrow_mut().insert(raw as *const Plan, rows);
+        clamp_row_est(rows / self.cp.parallel_divisor(w))
+    }
+
     /// The estimates of `raw` as shown (memoized).
     pub(crate) fn est(&self, raw: &'a Plan, lvl: usize) -> Est {
         if let Some(e) = self.memo.borrow().get(&(raw as *const Plan)) {
@@ -3693,6 +3777,7 @@ impl<'a> Estimator<'a> {
                     .borrow_mut()
                     .insert((lvl, *scanrelid), (tuples, tuples, *relid));
                 let mut e = scan(qual, tuples, 0.0, 0.0);
+                let rel_rows = e.rows;
                 if *parallel > 0 {
                     // cost_seqscan: the CPU cost and rows are per worker
                     let div = cp.parallel_divisor(*parallel);
@@ -3702,7 +3787,7 @@ impl<'a> Estimator<'a> {
                 e.total += page_cost * pages;
                 self.rels
                     .borrow_mut()
-                    .insert((lvl, *scanrelid), (tuples, e.rows, *relid));
+                    .insert((lvl, *scanrelid), (tuples, rel_rows, *relid));
                 e.width = self.cols_width(lvl, *scanrelid, *relid, cols);
                 e
             }
@@ -3870,9 +3955,11 @@ impl<'a> Estimator<'a> {
                     fq.extend(merged.iter().copied());
                 }
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner, o, i, lvl);
+                let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner, lvl));
                 let rows = planned.unwrap_or_else(|| {
-                    self.join_rows(*jointype, o.rows, i.rows, &all_jq, &fq, &rhs, rhs_rows, lvl)
+                    self.join_rows(*jointype, orows, irows, &all_jq, &fq, &rhs, rhs_rows, lvl)
                 });
+                let rows = self.partial_join_rows(raw, outer, rows);
                 let qc = self.qual_cost(all_jq.iter().chain(&fq).copied());
                 let f = inner_unique.or_else(|| {
                     self.join_factors(*jointype, &all_jq, &fq, &rhs, rhs_rows, i.rows, lvl)
@@ -3904,7 +3991,13 @@ impl<'a> Estimator<'a> {
                     fq.extend(merged.iter().copied());
                 }
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner, o, i, lvl);
-                let rows = self.join_rows(*jointype, o.rows, i.rows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner, lvl));
+                let rows = self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let rows = self.partial_join_rows(raw, outer, rows);
+                let parallel = inner.parallel_aware().then(|| {
+                    let iw = partial_workers(inner);
+                    (i.rows * cp.parallel_divisor(iw), partial_workers(outer))
+                });
                 let others: Vec<&Expr> = jq[hc.len()..].iter().chain(&fq).copied().collect();
                 let keys: Vec<&Expr> = hc.iter().map(|c| inner_key(c)).collect();
                 let sc = cost::SemiCost {
@@ -3916,11 +4009,12 @@ impl<'a> Estimator<'a> {
                         jointype,
                         JoinType::UniqueInner | JoinType::UniqueInnerPartial
                     ),
+                    parallel,
                 };
                 self.hashjoin_est(o, i, &hc, &others, &keys, rows, sc, lvl)
                     .0
             }
-            Plan::Hash { child } => {
+            Plan::Hash { child, .. } => {
                 let mut e = self.est(child, lvl);
                 e.startup = e.total;
                 e
@@ -3942,10 +4036,22 @@ impl<'a> Estimator<'a> {
                             + cp.parallel_tuple_cost * sub.rows,
                         ..sub
                     }
-                } else if merge.is_empty() {
-                    cp.gather(sub, *workers)
                 } else {
-                    cp.gather_merge(sub, *workers)
+                    // a scan or join relation's partial path: the relation's
+                    // rows (a partial aggregate's: compute_gather_rows)
+                    let mut c: &Plan = child;
+                    while let Plan::Sort { child, .. } = c {
+                        c = child;
+                    }
+                    let rows = match c {
+                        Plan::Agg { .. } => None,
+                        c => Some(self.rel_rows(c, lvl)),
+                    };
+                    if merge.is_empty() {
+                        cp.gather(sub, *workers, rows)
+                    } else {
+                        cp.gather_merge(sub, *workers, rows)
+                    }
                 }
             }
             Plan::MergeJoin {
@@ -3982,7 +4088,9 @@ impl<'a> Estimator<'a> {
                     p => p,
                 };
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner_plan, o, i, lvl);
-                let rows = self.join_rows(*jointype, o.rows, i.rows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner_plan, lvl));
+                let rows = self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let rows = self.partial_join_rows(raw, outer, rows);
                 let others: Vec<&Expr> = jq[mc.len()..].iter().chain(&fq).copied().collect();
                 let f = inner_unique.or_else(|| {
                     self.join_factors(*jointype, &jq, &fq, &rhs, rhs_rows, i.rows, lvl)
@@ -4478,6 +4586,33 @@ impl<'a> Estimator<'a> {
             e.total += qc.startup + e.rows * qc.per_tuple;
             e.rows = clamp_row_est(e.rows * self.selectivity(&merged, lvl));
         }
+        if let Plan::Agg {
+            group,
+            aggs,
+            child,
+            split: AggSplit::Initial,
+            ..
+        } = p
+        {
+            // the partial grouping target: the group columns and the
+            // aggregates' (serialized) transition values
+            let keys: Vec<Expr> = (group.iter())
+                .filter_map(|k| out_col(child, k.col, lvl).map(|c| c.expr.into_owned()))
+                .collect();
+            let aw: i32 = (aggs.iter())
+                .map(|a| {
+                    let t = self.cat.aggregate(a.aggfnoid).map_or(0, |ag| {
+                        if ag.aggtranstype == 2281 && ag.aggserialfn != 0 {
+                            types::typoid::BYTEA
+                        } else {
+                            ag.aggtranstype
+                        }
+                    });
+                    cost::typavgwidth(self.cat, t, -1)
+                })
+                .sum();
+            e.width = self.width(&keys, lvl) + aw;
+        }
         if let Some((tl, _, _)) = sh.proj {
             let tc = self.qual_cost(tl.iter());
             e.startup += tc.startup;
@@ -4493,7 +4628,7 @@ impl<'a> Estimator<'a> {
                                     && v.varattno > 0
                                     && v.varattno as usize <= group.len() =>
                             {
-                                out_col(child, v.varattno as usize - 1, lvl)
+                                group_col(child, v.varattno as usize - 1, lvl)
                                     .map_or_else(|| t.clone(), |c| c.expr.into_owned())
                             }
                             _ => t.clone(),
@@ -4607,7 +4742,7 @@ impl<'a> Estimator<'a> {
                 let mut p = side;
                 loop {
                     match shown(p, lvl).p {
-                        Plan::Hash { child }
+                        Plan::Hash { child, .. }
                         | Plan::Material { child, .. }
                         | Plan::Memoize { child, .. }
                         | Plan::Sort { child, .. } => p = child,
@@ -4968,7 +5103,7 @@ impl<'a> Estimator<'a> {
         cols: impl Iterator<Item = usize>,
         input_rows: f64,
     ) -> f64 {
-        let cs: Vec<_> = cols.filter_map(|c| out_col(child, c, lvl)).collect();
+        let cs: Vec<_> = cols.filter_map(|c| group_col(child, c, lvl)).collect();
         let exprs: Vec<&Expr> = cs.iter().map(|c| &*c.expr).collect();
         let rels = self.rels.borrow();
         cost::num_groups(&exprs, input_rows, &|v| {
