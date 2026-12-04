@@ -1118,11 +1118,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: predicate hunks gone (run individually); whole stock 0 diffs; regress count not lower.
 
 ### P1-211 outer-join reordering (make_outerjoininfo identities, join_is_legal)
-- status: todo
+- status: doing (agent, branch p1-211)
 - deps: —
 - owns: crates/query (plan: join search, initsplan outer-join info)
 - do: our join search never reorders outer joins (joinpath.rs module comment). Port initsplan.c make_outerjoininfo (min_lefthand/min_righthand, strict-qual identities 1-3 using find_nonnullable_rels), joinrels.c join_is_legal / have_join_order_restriction, and nullingrels bookkeeping needed so quals land correctly after reordering. predicate (lines ~348/384: `t1 LJ ((t2 LJ t3) LJ t4)` reordered by `t3.b IS NOT NULL`), join and others with nested LEFT JOIN plan shapes. Correctness critical: reordered outer joins must give identical rows; test NULL-extension heavily against stock.
 - done when: predicate nested outer-join hunks gone; join hunk count lower; whole stock 0 diffs; regress count not lower.
+
+### P1-212 subscriptions (catalog side) + REINDEX TABLESPACE/SYSTEM/DATABASE
+- status: doing (agent, branch p1-212)
+- deps: —
+- owns: crates/query (subscriptioncmds, reindex), crates/catalog (pg_subscription, pg_subscription_rel), crates/server (sysviews pg_stat_subscription(_stats))
+- do: subscription.out (64 lines, 179 run): CREATE/ALTER/DROP SUBSCRIPTION with connect = false / slot_name = NONE (no replication worker: catalog + validation + messages only, subscriptioncmds.c), dependencies on foreign servers (`cannot drop server ... because subscription ... depends on it`, user mapping WARNINGs), pg_stat_subscription_stats + pg_stat_reset_subscription_stats. tablespace.out (95 lines): "REINDEX (TABLESPACE) is not supported yet", "REINDEX SYSTEM and DATABASE is not supported yet" (reindex.c ReindexMultipleTables / ReindexRelationConcurrently not needed — plain REINDEX ... TABLESPACE moves index storage), and other tablespace hunks.
+- done when: subscription and tablespace pass individually (or remaining hunks listed); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
