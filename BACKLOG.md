@@ -1168,7 +1168,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: listed hunks gone (files run individually); stock 0 diffs.
 
 ### P1-217 type USAGE checks; plpgsql cursors as portals
-- status: doing (agent, branch p1-217)
+- status: done
+- note: portals_inflight passes. Left: pinned portals not enforced (closing a cursor under a FOR loop → "cursor does not exist" instead of "cannot drop pinned portal"); pg_cursors omits the extended-protocol unnamed portal; type USAGE not checked in trigger WHEN / stats / publication WHERE. plpgsql left: composite return mismatch accepted, Gather plan, lateral function-scan plan.
 - deps: —
 - owns: crates/query (aclchk on types: aggregate, domain, function args/result, ALTER TABLE, index exprs, views, policies, casts…), crates/plpgsql (cursor storage)
 - do: from P1-216: stock checks USAGE on every type referenced by definitions/expressions (aclchk.c / parse_type.c typenameTypeId with aclcheck, ~17 sites; privileges.out 9 hunks + DROP USER cascade); plpgsql cursors live in plpgsql state, not session portals, so SQL FETCH of a function-opened cursor and WHERE CURRENT OF on it (forc01) fail — open them as real portals (SPI_cursor_open semantics).
@@ -1893,6 +1894,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-217: plpgsql OPEN creates session portals (named/unnamed), FETCH/MOVE/CLOSE via the portal; SQL FETCH on function-opened cursors, WHERE CURRENT OF via refcursor variable value, pg_cursors; type USAGE checks (aggregate, domain, function args/defaults/bodies, table/column types/defaults/checks, LIKE, CTAS/matview, views/rules, index exprs, partition keys, policies). Stock plpgsql_portals_typeacl. Whole stock 230/230.
 - P1-215: regex Ctype per collation (lexer classes, bracket/range expansion, case-insensitive ranges with REG_ETOOBIG cap, color map, backrefs); builtin C.UTF-8 posix flavour, PG_UNICODE_FAST full; cache keyed by ctype. collate.utf8, regex pass. Stock regex_locale. Whole stock 229/229.
 - P1-216: QueryCtx::restricted_as: index builds, CLUSTER/VACUUM FULL, ANALYZE, REFRESH MV, brin_summarize_range run as the table owner with SECURITY_RESTRICTED_OPERATION (temp tables, WITH HOLD cursors, deferred triggers refused); MAINTAIN for REINDEX/REFRESH; trusted language USAGE; error details hide unreadable columns; transition tables in trigger EXPLAIN; plpgsql polymorphic from ranges; NO SCROLL FETCH LAST. Stock plpgsql_privs_179. Whole stock 228/228.
 - P1-203: ConvertRowtypeExpr (child row → ancestor by column name, extra columns dropped); composite[]→record[] passthrough; all-const ROW folded; record field selection through subqueries/CTEs/joins/consts (real names in EXPLAIN/viewdef); record comparison errors at parse time; function-call syntax prefers functions over same-named columns (bug); ROW IN / ROW IS NULL per field; expanded_record_* built-ins. create_table, typed_table pass. Stock row_convert. Whole stock 227/227.
