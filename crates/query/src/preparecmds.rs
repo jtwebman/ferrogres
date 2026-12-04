@@ -6,7 +6,9 @@
 //! is how stock's revalidation after DDL looks from outside: a dropped
 //! table is an error, a changed result type raises
 //! `cached plan must not change result type`. The generic plan (Params kept)
-//! is reused while the session's catalogs are the same snapshot.
+//! is reused while the catalogs it uses are unchanged
+//! ([`crate::Prepared::catalog_valid`]); constants in it then outlive an
+//! ALTER of their row type, as in stock.
 //!
 //! ponytail: `plan_cache_mode = auto` runs custom plans for the first five
 //! executions (like stock) and the generic plan after that; stock then
