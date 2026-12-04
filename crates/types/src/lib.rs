@@ -90,6 +90,9 @@ mod strfuncs;
 mod text;
 pub mod tid;
 pub mod tsearch;
+pub mod unicode_case;
+#[rustfmt::skip]
+mod unicode_case_tables;
 mod unicode_norm;
 #[rustfmt::skip]
 mod unicode_tables;

@@ -2,7 +2,7 @@
 //! catalog/objectaddress.c `get_object_address`, `check_object_ownership`).
 //! The rows are written by `catalog::schema`.
 //!
-//! Not here: comments on collations, conversions, operator classes and
+//! Not here: comments on collations, operator classes and
 //! families, text search objects, extensions, foreign-data objects,
 //! publications, large objects, rules and policies (the catalogs
 //! or the DDL for them don't exist yet).
@@ -19,6 +19,7 @@ const PG_TYPE: Oid = 1247;
 const PG_PROC: Oid = 1255;
 const PG_CAST: Oid = 2605;
 const PG_CONSTRAINT: Oid = 2606;
+const PG_CONVERSION: Oid = 2607;
 const PG_NAMESPACE: Oid = 2615;
 const PG_OPERATOR: Oid = 2617;
 const PG_LANGUAGE: Oid = 2612;
@@ -599,6 +600,13 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
                 })?;
             type_owner(cx, ctx, typid)?;
             Ok((PG_CONSTRAINT, k.oid, 0))
+        }
+        O::Conversion => {
+            let ns: Vec<String> = names(&c.object).iter().map(|s| s.to_string()).collect();
+            let id = crate::conversioncmds::lookup(cx, &ns, false)?.unwrap();
+            let owner = cx.cat.conversion(id).map_or(0, |v| v.conowner);
+            not_owner(ctx, owner, O::Conversion, &ns.join("."))?;
+            Ok((PG_CONVERSION, id, 0))
         }
         O::StatisticExt => {
             let ns: Vec<String> = names(&c.object).iter().map(|s| s.to_string()).collect();

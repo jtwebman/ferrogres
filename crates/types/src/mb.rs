@@ -347,23 +347,247 @@ pub fn to_utf8(enc: &str, s: &[u8]) -> Result<Vec<u8>> {
         _ => {}
     }
     let m = map(enc).ok_or_else(|| unsupported(enc, "UTF8"))?;
-    verify(enc, s)?;
+    match local_to_utf8_core(enc, m, s) {
+        (_, out, None) => Ok(out),
+        (_, _, Some(e)) => Err(e),
+    }
+}
+
+/// `LocalToUtf` (conv.c): the bytes consumed, the output so far and the error
+/// raised without noError, if the input stopped early.
+fn local_to_utf8_core(enc: &str, m: &Map, s: &[u8]) -> (usize, Vec<u8>, Option<errors::PgError>) {
+    let combined = crate::mb_tables::combined(enc);
     let mut out = Vec::with_capacity(s.len() * 2);
     let mut p = 0;
     while p < s.len() {
+        if s[p] == 0 {
+            return (p, out, Some(invalid(enc, &s[p..])));
+        }
         if s[p] < 0x80 {
             out.push(s[p]);
             p += 1;
             continue;
         }
-        let l = verify_char(enc, &s[p..]).unwrap_or(1);
-        match lookup(&m.fwd, code_of(&s[p..p + l])) {
-            Some(u) => push_code(&mut out, u),
-            None => return Err(untranslatable(enc, "UTF8", &s[p..])),
+        let Some(l) = verify_char(enc, &s[p..]) else {
+            return (p, out, Some(invalid(enc, &s[p..])));
+        };
+        let code = code_of(&s[p..p + l]);
+        if let Some(u) = lookup(&m.fwd, code) {
+            push_code(&mut out, u);
+        } else if let Some(&(_, u1, u2)) = combined.iter().find(|c| c.0 == code) {
+            push_code(&mut out, u1);
+            push_code(&mut out, u2);
+        } else if let Some(u) = (enc == "GB18030")
+            .then(|| conv_18030_to_utf8(code))
+            .flatten()
+        {
+            push_code(&mut out, u);
+        } else {
+            return (p, out, Some(untranslatable(enc, "UTF8", &s[p..])));
         }
         p += l;
     }
-    Ok(out)
+    (p, out, None)
+}
+
+/// `UtfToLocal` (conv.c), including its combined-character lookahead: the bytes
+/// consumed, the output so far and the error raised without noError.
+fn utf8_to_local_core(
+    enc: &str,
+    m: Option<&Map>,
+    s: &[u8],
+) -> (usize, Vec<u8>, Option<errors::PgError>) {
+    let combined = crate::mb_tables::combined(enc);
+    let legal = |c: &[u8]| crate::verify_utf8(c).is_ok();
+    let mut out = Vec::with_capacity(s.len());
+    let mut p = 0;
+    while p < s.len() {
+        let rest = &s[p..];
+        let l = utf8_len(rest[0]);
+        if rest[0] == 0 || rest.len() < l || !legal(&rest[..l]) {
+            return (p, out, Some(invalid("UTF8", rest)));
+        }
+        if l == 1 {
+            out.push(rest[0]);
+            p += 1;
+            continue;
+        }
+        let first = code_of(&rest[..l]);
+        if !combined.is_empty() && rest.len() > l {
+            let next = &rest[l..];
+            let l2 = utf8_len(next[0]);
+            if next.len() < l2 {
+                // "need more data to decide": upstream's len stays decremented
+                return (p, out, Some(invalid("UTF8", &rest[..next.len()])));
+            }
+            if !legal(&next[..l2]) {
+                return (p, out, Some(invalid("UTF8", next)));
+            }
+            if l2 > 1 {
+                let second = code_of(&next[..l2]);
+                if let Some(&(local, _, _)) =
+                    combined.iter().find(|c| c.1 == first && c.2 == second)
+                {
+                    push_code(&mut out, local);
+                    p += l + l2;
+                    continue;
+                }
+            }
+        }
+        // LATIN1 (no map): the code point itself when it fits a byte
+        let x = match m {
+            Some(m) => lookup(&m.rev, first),
+            None => Some(utf8word_to_unicode(first)).filter(|&u| u <= 0xff),
+        };
+        if let Some(x) = x {
+            push_code(&mut out, x);
+        } else if let Some(x) = (enc == "GB18030")
+            .then(|| conv_utf8_to_18030(first))
+            .flatten()
+        {
+            push_code(&mut out, x);
+        } else {
+            return (p, out, Some(untranslatable("UTF8", enc, rest)));
+        }
+        p += l;
+    }
+    (p, out, None)
+}
+
+fn gb_linear(gb: u32) -> u32 {
+    (gb >> 24) * 12600 + ((gb >> 16) & 0xff) * 1260 + ((gb >> 8) & 0xff) * 10 + (gb & 0xff)
+        - (0x81 * 12600 + 0x30 * 1260 + 0x81 * 10 + 0x30)
+}
+
+fn gb_unlinear(lin: u32) -> u32 {
+    (0x81 + lin / 12600) << 24
+        | (0x30 + (lin / 1260) % 10) << 16
+        | (0x81 + (lin / 10) % 126) << 8
+        | (0x30 + lin % 10)
+}
+
+/// The UTF8 bytes of a code point as one big-endian word (`unicode_to_utf8word`).
+fn unicode_to_utf8word(c: u32) -> u32 {
+    let mut b = Vec::new();
+    push_code_point(&mut b, c);
+    code_of(&b)
+}
+
+fn push_code_point(out: &mut Vec<u8>, c: u32) {
+    match c {
+        0..=0x7f => out.push(c as u8),
+        0x80..=0x7ff => out.extend([0xc0 | (c >> 6) as u8, 0x80 | (c & 0x3f) as u8]),
+        0x800..=0xffff => out.extend([
+            0xe0 | (c >> 12) as u8,
+            0x80 | ((c >> 6) & 0x3f) as u8,
+            0x80 | (c & 0x3f) as u8,
+        ]),
+        _ => out.extend([
+            0xf0 | (c >> 18) as u8,
+            0x80 | ((c >> 12) & 0x3f) as u8,
+            0x80 | ((c >> 6) & 0x3f) as u8,
+            0x80 | (c & 0x3f) as u8,
+        ]),
+    }
+}
+
+/// `utf8word_to_unicode`.
+fn utf8word_to_unicode(c: u32) -> u32 {
+    if c <= 0x7f {
+        c
+    } else if c <= 0xffff {
+        ((c >> 8) & 0x1f) << 6 | (c & 0x3f)
+    } else if c <= 0xff_ffff {
+        ((c >> 16) & 0x0f) << 12 | ((c >> 8) & 0x3f) << 6 | (c & 0x3f)
+    } else {
+        ((c >> 24) & 0x07) << 18 | ((c >> 16) & 0x3f) << 12 | ((c >> 8) & 0x3f) << 6 | (c & 0x3f)
+    }
+}
+
+/// GB18030 4-byte code ranges mapped algorithmically: (first code point, first
+/// GB18030 code, last GB18030 code) (utf8_and_gb18030.c conv_18030_to_utf8).
+const GB18030_RANGES: [(u32, u32, u32); 13] = [
+    (0x0452, 0x8130D330, 0x8136A531),
+    (0x2643, 0x8137A839, 0x8138FD38),
+    (0x361B, 0x8230A633, 0x8230F237),
+    (0x3CE1, 0x8231D438, 0x8232AF32),
+    (0x4160, 0x8232C937, 0x8232F837),
+    (0x44D7, 0x8233A339, 0x8233C931),
+    (0x478E, 0x8233E838, 0x82349638),
+    (0x49B8, 0x8234A131, 0x8234E733),
+    (0x9FA6, 0x82358F33, 0x8336C738),
+    (0xE865, 0x8336D030, 0x84308534),
+    (0xFA2A, 0x84309C38, 0x84318537),
+    (0xFFE6, 0x8431A234, 0x8431A439),
+    (0x10000, 0x90308130, 0xE3329A35),
+];
+
+/// matches utf8_and_gb18030.c conv_18030_to_utf8.
+fn conv_18030_to_utf8(code: u32) -> Option<u32> {
+    GB18030_RANGES
+        .iter()
+        .find(|r| (r.1..=r.2).contains(&code))
+        .map(|r| unicode_to_utf8word(gb_linear(code) - gb_linear(r.1) + r.0))
+}
+
+/// matches utf8_and_gb18030.c conv_utf8_to_18030.
+fn conv_utf8_to_18030(code: u32) -> Option<u32> {
+    let ucs = utf8word_to_unicode(code);
+    // the last code point each range covers, see the upstream's convutf8 calls
+    const MAX: [u32; 13] = [
+        0x200F, 0x2E80, 0x3917, 0x4055, 0x4336, 0x464B, 0x4946, 0x4C76, 0xD7FF, 0xF92B, 0xFE2F,
+        0xFFFF, 0x10FFFF,
+    ];
+    GB18030_RANGES
+        .iter()
+        .zip(MAX)
+        .find(|(r, max)| (r.0..=*max).contains(&ucs))
+        .map(|(r, _)| gb_unlinear(ucs - r.0 + gb_linear(r.1)))
+}
+
+/// `pg_do_encoding_conversion_buf` of regress.c's test_enc_conversion: `s` from
+/// `src` to `dst` (both known, different, supported), stopping at the first
+/// bad character with `no_error`, else failing. Returns the bytes converted and
+/// the output.
+pub fn convert_buf(src: &str, dst: &str, s: &[u8], no_error: bool) -> Result<(usize, Vec<u8>)> {
+    let fin = |(n, out, e): (usize, Vec<u8>, Option<errors::PgError>)| match e {
+        Some(e) if !no_error => Err(e),
+        _ => Ok((n, out)),
+    };
+    if dst == "UTF8" {
+        return match src {
+            "LATIN1" => Ok((s.len(), to_utf8(src, s)?)),
+            _ => fin(local_to_utf8_core(
+                src,
+                map(src).ok_or_else(|| unsupported(src, dst))?,
+                s,
+            )),
+        };
+    }
+    if src == "UTF8" {
+        return match dst {
+            "LATIN1" => fin(utf8_to_local_core(dst, None, s)),
+            _ => fin(utf8_to_local_core(
+                dst,
+                Some(map(dst).ok_or_else(|| unsupported(src, dst))?),
+                s,
+            )),
+        };
+    }
+    // two local encodings: character by character through UTF8
+    let (mut p, mut out) = (0, Vec::new());
+    while p < s.len() {
+        let l = encoding_mblen(src, &s[p..]).max(1).min(s.len() - p);
+        let ch = &s[p..p + l];
+        let step = to_utf8(src, ch).and_then(|u| from_utf8(dst, &u));
+        match step {
+            Ok(v) => out.extend(v),
+            Err(_) if no_error => break,
+            Err(e) => return Err(e),
+        }
+        p += l;
+    }
+    Ok((p, out))
 }
 
 /// UTF8 to a local encoding (`UtfToLocal`); the input is verified first.
@@ -374,40 +598,18 @@ pub fn from_utf8(enc: &str, s: &[u8]) -> Result<Vec<u8>> {
             return Ok(s.to_vec());
         }
         "LATIN1" => {
-            let mut out = Vec::with_capacity(s.len());
-            for ch in crate::verify_utf8(s)?.chars() {
-                match u8::try_from(ch as u32) {
-                    Ok(b) => out.push(b),
-                    Err(_) => {
-                        let mut buf = [0; 4];
-                        return Err(untranslatable(
-                            "UTF8",
-                            enc,
-                            ch.encode_utf8(&mut buf).as_bytes(),
-                        ));
-                    }
-                }
-            }
-            return Ok(out);
+            return match utf8_to_local_core(enc, None, s) {
+                (_, out, None) => Ok(out),
+                (_, _, Some(e)) => Err(e),
+            };
         }
         _ => {}
     }
     let m = map(enc).ok_or_else(|| unsupported("UTF8", enc))?;
-    let text = crate::verify_utf8(s)?;
-    let mut out = Vec::with_capacity(s.len());
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            out.push(ch as u8);
-            continue;
-        }
-        let mut buf = [0; 4];
-        let b = ch.encode_utf8(&mut buf).as_bytes();
-        match lookup(&m.rev, code_of(b)) {
-            Some(x) => push_code(&mut out, x),
-            None => return Err(untranslatable("UTF8", enc, b)),
-        }
+    match utf8_to_local_core(enc, Some(m), s) {
+        (_, out, None) => Ok(out),
+        (_, _, Some(e)) => Err(e),
     }
-    Ok(out)
 }
 
 fn unsupported(src: &str, dst: &str) -> errors::PgError {
@@ -427,6 +629,91 @@ pub fn convert(src: &str, dst: &str, s: &[u8]) -> Result<Vec<u8>> {
         return Err(unsupported(src, dst));
     }
     from_utf8(dst, &to_utf8(src, s)?)
+}
+
+/// `pg_encoding_mb2wchar_with_len` for the server encodings: UTF8, the EUC family
+/// and single-byte ones. Stops at NUL or a character cut short by the end
+/// (matches src/common/wchar.c pg_*2wchar_with_len, MB2CHAR_NEED_AT_LEAST).
+pub fn mb2wchar(enc: &str, s: &[u8]) -> Vec<u32> {
+    let need = |c: u8| -> usize {
+        if enc == "UTF8" {
+            return match c {
+                _ if c & 0x80 == 0 => 1,
+                _ if c & 0xe0 == 0xc0 => 2,
+                _ if c & 0xf0 == 0xe0 => 3,
+                _ if c & 0xf8 == 0xf0 => 4,
+                _ => 1,
+            };
+        }
+        if !enc.starts_with("EUC") {
+            return 1;
+        }
+        match (enc, c) {
+            ("EUC_TW", 0x8e) => 4,
+            ("EUC_TW", 0x8f) | ("EUC_CN", 0x8e | 0x8f) | (_, 0x8f) => 3,
+            (_, 0x8e) => 2,
+            (_, c) if c >= 0x80 => 2,
+            _ => 1,
+        }
+    };
+    let (mut p, mut out) = (0, Vec::new());
+    while p < s.len() && s[p] != 0 {
+        let n = need(s[p]);
+        if s.len() - p < n {
+            break;
+        }
+        let b = &s[p..p + n];
+        let c = |i: usize, m: u8| (b[i] & m) as u32;
+        out.push(if enc == "UTF8" {
+            match n {
+                2 => c(0, 0x1f) << 6 | c(1, 0x3f),
+                3 => c(0, 0x0f) << 12 | c(1, 0x3f) << 6 | c(2, 0x3f),
+                4 => c(0, 0x07) << 18 | c(1, 0x3f) << 12 | c(2, 0x3f) << 6 | c(3, 0x3f),
+                _ => b[0] as u32,
+            }
+        } else {
+            code_of(b)
+        });
+        p += n;
+    }
+    out
+}
+
+/// `pg_encoding_wchar2mb_with_len` (wchar.c pg_wchar2utf_with_len, pg_wchar2euc_with_len,
+/// pg_wchar2single_with_len): stops at a zero wchar.
+pub fn wchar2mb(enc: &str, w: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &c in w.iter().take_while(|&&c| c != 0) {
+        if enc == "UTF8" {
+            // unicode_to_utf8
+            match c {
+                0..=0x7f => out.push(c as u8),
+                0x80..=0x7ff => out.extend([0xc0 | (c >> 6) as u8, 0x80 | (c & 0x3f) as u8]),
+                0x800..=0xffff => out.extend([
+                    0xe0 | (c >> 12) as u8,
+                    0x80 | ((c >> 6) & 0x3f) as u8,
+                    0x80 | (c & 0x3f) as u8,
+                ]),
+                _ => out.extend([
+                    0xf0 | (c >> 18) as u8,
+                    0x80 | ((c >> 12) & 0x3f) as u8,
+                    0x80 | ((c >> 6) & 0x3f) as u8,
+                    0x80 | (c & 0x3f) as u8,
+                ]),
+            }
+        } else if enc.starts_with("EUC") {
+            let n = match c {
+                0x100_0000.. => 4,
+                0x1_0000.. => 3,
+                0x100.. => 2,
+                _ => 1,
+            };
+            out.extend(&c.to_be_bytes()[4 - n..]);
+        } else {
+            out.push(c as u8);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

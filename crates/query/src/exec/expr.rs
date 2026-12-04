@@ -518,6 +518,14 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
     if let Some(n) = super::funcs::regex_native(&p.prosrc) {
         return Ok((Impl::Native(n), p.proisstrict));
     }
+    // case mapping depends on the call's collation
+    if matches!(
+        p.prosrc.as_str(),
+        "lower" | "upper" | "initcap" | "casefold"
+    ) && let Some(n) = super::funcs::native(&p.prosrc)
+    {
+        return Ok((Impl::Native(n), p.proisstrict));
+    }
     // comparisons of types whose ordering needs the catalog
     if ctx {
         let n = (super::record::cmp_native(&p.prosrc))

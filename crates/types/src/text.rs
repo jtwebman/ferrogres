@@ -56,8 +56,13 @@ pub fn textin(s: &str) -> Vec<u8> {
 }
 
 pub fn textout(t: &[u8]) -> String {
-    // ponytail: lossy for non-UTF8 bytes; add when we support other server encodings.
-    String::from_utf8_lossy(t).into_owned()
+    // ponytail: a String can't carry invalid UTF8, which only corrupted text (regress's
+    // test_bytea_to_text) has; a NUL ends the string like a C string. Stock sends the raw bytes and psql drops an incomplete
+    // trailing character; we drop the bad bytes. Upgrade: output as bytes.
+    t[..t.iter().position(|&c| c == 0).unwrap_or(t.len())]
+        .utf8_chunks()
+        .map(|c| c.valid())
+        .collect()
 }
 
 pub fn textrecv(buf: &mut &[u8]) -> Result<Vec<u8>> {
@@ -74,8 +79,28 @@ pub fn textcat(a: &[u8], b: &[u8]) -> Vec<u8> {
 }
 
 /// `length(text)` in characters.
-pub fn textlen(t: &[u8]) -> i32 {
-    mbstrlen(t) as i32
+pub fn textlen(t: &[u8]) -> Result<i32> {
+    Ok(mbstrlen_with_len(t)? as i32)
+}
+
+/// `pg_mbstrlen_with_len` for UTF8: stops at a NUL, and a character announced
+/// to run past the end is an error (`pg_mblen_with_len`).
+pub fn mbstrlen_with_len(t: &[u8]) -> Result<usize> {
+    let (mut p, mut n) = (0, 0);
+    while p < t.len() && t[p] != 0 {
+        p += mblen_with_len(&t[p..])?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// `pg_mblen_with_len`/`pg_mblen_range` for UTF8 (`s` is the rest of the string).
+pub fn mblen_with_len(s: &[u8]) -> Result<usize> {
+    let l = crate::mb::encoding_mblen("UTF8", s);
+    if l > s.len() {
+        return Err(crate::mb::invalid_encoding("UTF8", s));
+    }
+    Ok(l)
 }
 
 /// `octet_length(text)`.

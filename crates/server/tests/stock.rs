@@ -4578,6 +4578,33 @@ fn like_collate() {
     assert!(a == b, "like_collate.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-213: `sql/encoding_case.sql` (builtin-provider case mapping, conversions with
+/// combined characters and GB18030 mapping functions, COMMENT ON CONVERSION,
+/// multibyte text functions) through psql on fresh stock and ferrogres folders:
+/// identical output.
+#[test]
+fn encoding_case() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "encoding_case.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "encoding_case.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    if let Ok(d) = std::env::var("FERRO_DUMP_DIR") {
+        let _ = std::fs::write(format!("{d}/encoding_case.stock"), &a);
+        let _ = std::fs::write(format!("{d}/encoding_case.ours"), &b);
+    }
+    assert!(
+        a.contains("COMMENT ON CONVERSION") && a.contains("ǅxx"),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "encoding_case.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-96: `sql/merge.sql` (upstream merge.sql without what needs features
 /// outside MERGE, plus EXPLAIN ANALYZE counters, PREPARE, partitions)
 /// through psql on fresh stock and ferrogres folders: identical output.

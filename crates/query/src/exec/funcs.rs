@@ -146,6 +146,11 @@ pub fn regex_native(prosrc: &str) -> Option<Native> {
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
     Some(match prosrc {
+        // formatting.c str_tolower etc. under a builtin collation's ctype (pg_locale_builtin.c)
+        "lower" => Scalar(|cx, a| case_map(cx, a, types::unicode_case::Kind::Lower)),
+        "upper" => Scalar(|cx, a| case_map(cx, a, types::unicode_case::Kind::Upper)),
+        "initcap" => Scalar(|cx, a| case_map(cx, a, types::unicode_case::Kind::Title)),
+        "casefold" => Scalar(|cx, a| case_map(cx, a, types::unicode_case::Kind::Fold)),
         // varlena.c, misc.c: NULL-aware and variadic "any"
         "text_concat" => Scalar(concat),
         "text_concat_ws" => Scalar(concat_ws),
@@ -1852,6 +1857,31 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
             }
             Ok(Some(Datum::from_i32(l as i32)))
         }),
+        // regress.c test_text_to_wchars
+        "test_text_to_wchars" => Native::Scalar(|_, a| {
+            let enc = wchar_encoding(&a[0])?;
+            let w = types::mb::mb2wchar(enc, bytes(&a[1]));
+            let items = w
+                .into_iter()
+                .map(|c| Some(Datum::from_i32(c as i32)))
+                .collect();
+            Ok(Some(
+                types::array::Array::from_items(types::typoid::INT4, items).encode(&INT4_ELEM),
+            ))
+        }),
+        // regress.c test_wchars_to_text
+        "test_wchars_to_text" => Native::Scalar(|_, a| {
+            let enc = wchar_encoding(&a[0])?;
+            let items = types::array::Array::decode(bytes(&a[1]), &INT4_ELEM)?.items;
+            let mut w = Vec::new();
+            for i in items {
+                let Some(i) = i else {
+                    return Err(error!(sqlstate::INTERNAL_ERROR, "unexpected NULL in array"));
+                };
+                w.push(i.as_i32() as u32);
+            }
+            Ok(Some(text(types::mb::wchar2mb(enc, &w))))
+        }),
         "test_valid_server_encoding" => Native::Scalar(|_, a| {
             let id = catalog::encoding_by_name(&String::from_utf8_lossy(bytes(&a[0])));
             Ok(Some(Datum::from_bool(catalog::valid_server_encoding(id))))
@@ -1891,6 +1921,54 @@ fn atof(s: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// lower/upper/initcap/casefold: Unicode case mapping under the builtin provider's
+/// C.UTF-8 (simple) and PG_UNICODE_FAST (full) locales, ASCII-only otherwise.
+fn case_map(
+    cx: &FnCx,
+    a: &[Option<Datum>],
+    kind: types::unicode_case::Kind,
+) -> Result<Option<Datum>> {
+    use types::unicode_case::{Kind, convert};
+    let Some(d) = &a[0] else { return Ok(None) };
+    let s = d.as_bytes();
+    let locale = cx
+        .io
+        .cat
+        .collation(cx.collation)
+        .filter(|c| c.collprovider == b'b')
+        .and_then(|c| c.colllocale.as_deref());
+    Ok(Some(text(match locale {
+        Some("C.UTF-8") => convert(s, kind, false),
+        Some("PG_UNICODE_FAST") => convert(s, kind, true),
+        _ => match kind {
+            Kind::Upper => types::upper(s),
+            Kind::Title => types::initcap(s),
+            _ => types::lower(s),
+        },
+    })))
+}
+
+const INT4_ELEM: types::array::Elem = types::array::Elem {
+    typ: types::typoid::INT4,
+    len: 4,
+    byval: true,
+    align: b'i',
+    delim: b',',
+};
+
+/// The canonical encoding named by a text argument (regress.c's pg_char_to_encoding use).
+fn wchar_encoding(d: &Option<Datum>) -> Result<&'static str> {
+    let name = String::from_utf8_lossy(bytes(d)).into_owned();
+    let id = catalog::encoding_by_name(&name);
+    if id < 0 {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "unknown encoding name: %s", &name
+        ));
+    }
+    Ok(catalog::encoding_name(id))
+}
+
 /// A `name` argument as a string (up to the NUL padding).
 fn cstr_name(d: &Option<Datum>) -> String {
     let b = bytes(d);
@@ -1919,23 +1997,7 @@ fn enc_conversion(src: &str, dst: &str, s: &[u8], no_error: bool) -> Result<(usi
             "default conversion function for encoding \"%s\" to \"%s\" does not exist", src, dst
         ));
     }
-    let (mut p, mut out) = (0, Vec::new());
-    while p < s.len() {
-        let l = mb::encoding_mblen(src, &s[p..]).max(1);
-        let ch = &s[p..(p + l).min(s.len())];
-        let r = if ch[0] == 0 {
-            Err(mb::invalid_encoding(src, ch))
-        } else {
-            mb::convert(src, dst, ch)
-        };
-        match r {
-            Ok(v) => out.extend(v),
-            Err(_) if no_error => break,
-            Err(e) => return Err(e),
-        }
-        p += l;
-    }
-    Ok((p, out))
+    mb::convert_buf(src, dst, s, no_error)
 }
 
 /// src/port/path.c `canonicalize_path` (Unix): no repeated or trailing
