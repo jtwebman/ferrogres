@@ -966,7 +966,7 @@ impl ParseState<'_> {
         let location = if sb.location >= 0 {
             sb.location
         } else {
-            tlist[i].expr.location()
+            sb.node.location()
         };
         let (sortop, eqop, reverse) = match sb.sortby_dir {
             ast::SortByDir::Default | ast::SortByDir::Asc => {
@@ -1096,6 +1096,38 @@ pub(crate) fn sort_group_ops(cat: &catalog::CatalogSnapshot, t: Oid) -> Result<(
         ops.1 = cat
             .amop(o.opcfamily, o.opcintype, o.opcintype, 1)
             .map_or(0, |a| a.amopopr);
+    }
+    // typcache.c array_element_has_* / record_fields_have_*: the array and
+    // record operators only where the element / every field has them (an
+    // anonymous record is assumed to).
+    const ARRAY_OPS: (Oid, Oid, Oid) = (1072, 1070, 1073);
+    const RECORD_OPS: (Oid, Oid, Oid) = (2990, 2988, 2991);
+    let base = cat.base_type(t);
+    let parts = if ops.0 == ARRAY_OPS.0 || ops.1 == ARRAY_OPS.1 {
+        vec![cat.element_type(base)]
+    } else if (ops.0 == RECORD_OPS.0 || ops.1 == RECORD_OPS.1) && base != catalog::pseudo::RECORD {
+        let relid = cat.typ(base).map_or(0, |t| t.typrelid);
+        (cat.columns(relid).iter())
+            .filter(|a| !a.attisdropped)
+            .map(|a| a.atttypid)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (mut eq, mut cmp) = (true, true);
+    for p in parts.into_iter().filter(|&p| p != 0) {
+        let o = sort_group_ops(cat, p)?;
+        eq &= o.1 != 0;
+        cmp &= o.0 != 0;
+    }
+    for (op, has, (a, r)) in [
+        (&mut ops.0, cmp, (ARRAY_OPS.0, RECORD_OPS.0)),
+        (&mut ops.1, eq, (ARRAY_OPS.1, RECORD_OPS.1)),
+        (&mut ops.2, cmp, (ARRAY_OPS.2, RECORD_OPS.2)),
+    ] {
+        if !has && (*op == a || *op == r) {
+            *op = 0;
+        }
     }
     Ok(ops)
 }

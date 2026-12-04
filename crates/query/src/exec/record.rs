@@ -246,7 +246,22 @@ pub fn compare_cat(
     mode: catalog::typecmp::RecordMode,
 ) -> Result<i32> {
     let (r1, r2) = (deform(cat, a)?, deform(cat, b)?);
-    catalog::typecmp::record_compare(&r1, &r2, mode, &|t| cat.type_cmp(t))
+    // record_eq looks up the columns' equality operators, record_cmp their
+    // comparison functions.
+    // ponytail: equality still compares with the btree comparison, so a
+    // column type with only a hash opclass is refused.
+    catalog::typecmp::record_compare(&r1, &r2, mode, &|t| {
+        cat.type_cmp(t).map_err(|e| {
+            if mode != catalog::typecmp::RecordMode::Eq || e.code != sqlstate::UNDEFINED_FUNCTION {
+                return e;
+            }
+            error!(
+                sqlstate::UNDEFINED_FUNCTION,
+                "could not identify an equality operator for type %s",
+                cat.typ(t).map_or(String::new(), |t| t.typname.clone())
+            )
+        })
+    })
 }
 
 /// `record_eq`, `record_lt`, `btrecordcmp`, `record_image_*` and the like,
