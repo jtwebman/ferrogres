@@ -1522,6 +1522,10 @@ impl<'a> Node {
                 if h + r > 0 {
                     cx.stat(|s, _| s.count_blocks(*relid, h, r));
                 }
+                let pruned = scan.take_pruned();
+                if pruned > 0 {
+                    cx.stat(|s, _| s.count_pruned(*relid, pruned));
+                }
                 *last = None;
                 let t = t?;
                 if let Some(s) = sample

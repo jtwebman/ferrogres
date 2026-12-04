@@ -815,11 +815,11 @@ pub fn prune_wanted(c: &Cluster, rel: RelFileLocator, p: &[u8], o: &PruneOpt) ->
         return false;
     }
     let h = page::header(p);
-    if h.prune_xid == 0 || !xid_precedes(h.prune_xid, c.removable_horizon(rel, o.top_xid)) {
-        return false;
-    }
     let minfree = o.target_free.max(BLCKSZ / 10);
-    h.flags & PD_PAGE_FULL != 0 || page::heap_free_space(p) < minfree
+    // (the horizon, which takes a lock, last)
+    h.prune_xid != 0
+        && (h.flags & PD_PAGE_FULL != 0 || page::heap_free_space(p) < minfree)
+        && xid_precedes(h.prune_xid, c.removable_horizon(rel, o.top_xid))
 }
 
 /// `heap_page_prune_opt` (pruneheap.c) of block `blk`, as a scan calls it
@@ -827,18 +827,19 @@ pub fn prune_wanted(c: &Cluster, rel: RelFileLocator, p: &[u8], o: &PruneOpt) ->
 /// [`prune_wanted`]; a read-only scan may set the page all-visible (no
 /// freezing, `PRUNE_ON_ACCESS` record), and then records its free space.
 /// (No cleanup lock to wait for: the pool lock is it, and scans read
-/// copies.) Whether the page was looked at (`prune_wanted`).
-pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Result<bool> {
+/// copies.) `None` if the page wasn't [`prune_wanted`], else the number
+/// of dead tuples removed for good (for `n_dead_tup`).
+pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Result<Option<u64>> {
     const XLOG_HEAP2_PRUNE_ON_ACCESS: u8 = 0x10;
     let mut pool = c.buffers.lock();
     {
         let mut copy = Box::new([0u8; BLCKSZ]);
         if blk >= pool.nblocks(&c.smgr, rel, Fork::Main)? {
-            return Ok(false);
+            return Ok(None);
         }
         pool.get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut copy)?;
         if !prune_wanted(c, rel, &copy[..], o) {
-            return Ok(false);
+            return Ok(None);
         }
     }
     // visibilitymap_pin: extends the map (vm_extend's smgr invalidation
@@ -851,7 +852,7 @@ pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Re
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
         p[20..24].fill(0);
         pool.skip_wal(rel, Fork::Main, blk);
-        return Ok(true);
+        return Ok(Some(0));
     }
     let pp = PruneParams {
         horizon,
@@ -867,7 +868,8 @@ pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Re
         let free = page::heap_free_space(&p[..]);
         crate::freespace::record(&mut pool, c, rel, blk, free)?;
     }
-    Ok(true)
+    // (pgstat_update_heap_dead_tuples: the items gone for good)
+    Ok(Some(st.ndeleted.saturating_sub(st.nowdead.len() as u64)))
 }
 
 /// `visibilitymap_pin`'s `vm_readbuf(extend)`: the map covers `blk`.

@@ -596,6 +596,11 @@ impl Local {
         t.trans.last_mut().unwrap()
     }
 
+    /// `pgstat_update_heap_dead_tuples`: pruning removed `n` dead tuples.
+    pub fn count_pruned(&mut self, rel: Oid, n: u64) {
+        self.tab(rel).counts.delta_dead_tuples -= n as Counter;
+    }
+
     /// `pgstat_count_buffer_read` / `_hit`: `hits` of `hits + reads` blocks
     /// of `rel` were in the pool.
     pub fn count_blocks(&mut self, rel: Oid, hits: u32, reads: u32) {

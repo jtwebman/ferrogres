@@ -888,8 +888,10 @@ pub struct HeapScan<'a> {
     /// WARNINGs raised while reading (checksum failures), for the caller to
     /// pass on to the client and log.
     pub notices: Vec<PgError>,
-    /// Prune pages on reaching them ([`Self::prune_on_access`]).
+    /// Prune pages on reaching them ([`Self::prune_on_access`]), and the
+    /// dead tuples that removed since [`Self::take_pruned`].
     prune: Option<crate::vacuumlazy::PruneOpt>,
+    pruned: u64,
 }
 
 impl<'a> HeapScan<'a> {
@@ -920,6 +922,7 @@ impl<'a> HeapScan<'a> {
             reads: 0,
             notices: Vec::new(),
             prune: None,
+            pruned: 0,
         })
     }
 
@@ -956,8 +959,9 @@ impl<'a> HeapScan<'a> {
         }
         if let Some(o) = &self.prune
             && crate::vacuumlazy::prune_wanted(c, self.rel, &self.page[..], o)
-            && crate::vacuumlazy::prune_opt(c, self.rel, blkno, o)?
+            && let Some(n) = crate::vacuumlazy::prune_opt(c, self.rel, blkno, o)?
         {
+            self.pruned += n;
             c.buffers
                 .read(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
         }
@@ -977,6 +981,11 @@ impl<'a> HeapScan<'a> {
             std::mem::take(&mut self.hits),
             std::mem::take(&mut self.reads),
         )
+    }
+
+    /// The dead tuples pruning removed since the last call.
+    pub fn take_pruned(&mut self) -> u64 {
+        std::mem::take(&mut self.pruned)
     }
 
     fn step(&mut self) -> Result<Option<HeapTuple>> {

@@ -77,3 +77,7 @@ update lk set a = a where a < 0;
 select pg_relation_size('lk', 'vm') as vm;
 vacuum lk;
 select relallvisible from pg_class where relname = 'lk';
+-- n_dead_tup: pruning takes off what it removed for good
+select pg_stat_force_next_flush();
+select relname, n_dead_tup from pg_stat_user_tables
+  where relname in ('h', 'n', 'ff', 'lk', 'bl') order by 1;

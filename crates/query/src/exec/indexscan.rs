@@ -76,8 +76,12 @@ impl HeapCols {
         let hit = cx.cluster.block_cached(self.loc, tid.0);
         cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
         let t = if hot {
-            if self.last_blk.replace(Some(tid.0)) != Some(tid.0) {
-                storage::vacuumlazy::prune_opt(cx.cluster, self.loc, tid.0, &self.prune)?;
+            if self.last_blk.replace(Some(tid.0)) != Some(tid.0)
+                && let Some(n) =
+                    storage::vacuumlazy::prune_opt(cx.cluster, self.loc, tid.0, &self.prune)?
+                && n > 0
+            {
+                cx.stat(|s, _| s.count_pruned(self.relid, n));
             }
             cx.xact.fetch_hot(self.loc, tid, cx.snapshot)?
         } else {
