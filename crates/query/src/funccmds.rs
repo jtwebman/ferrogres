@@ -1474,7 +1474,10 @@ fn create_function(
     expr_deps.extend(trfoids.iter().map(|&t| (catalog::PG_TRANSFORM, t, 0)));
     if let Some((qs, _)) = &body_queries {
         // recordDependencyOnExpr over the body (pg_proc.c ProcedureCreate)
-        expr_deps.extend(crate::view::queries_references(cat, &qs.iter().collect::<Vec<_>>())?);
+        expr_deps.extend(crate::view::queries_references(
+            cat,
+            &qs.iter().collect::<Vec<_>>(),
+        )?);
     }
     // matches pg_proc.c ProcedureCreate: warn about a dependency on a temporary object
     // (find_temp_object), unless the function itself is temporary.
