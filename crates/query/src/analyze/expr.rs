@@ -255,14 +255,26 @@ impl ParseState<'_> {
                     Localtimestamp | LocaltimestampN => 1114,
                     _ => types::typoid::NAME,
                 };
-                if f.typmod > 6 {
-                    // ponytail: stock warns "precision reduced to maximum allowed".
-                    return Err(self.pos(not_supported("this precision"), f.location));
+                use types::datetime::{date::anytime_typmod_check, timestamp::anytimestamp_typmod_check};
+                let chk = match f.op {
+                    CurrentTimeN => Some(anytime_typmod_check(true, f.typmod)),
+                    LocaltimeN => Some(anytime_typmod_check(false, f.typmod)),
+                    CurrentTimestampN => Some(anytimestamp_typmod_check(true, f.typmod)),
+                    LocaltimestampN => Some(anytimestamp_typmod_check(false, f.typmod)),
+                    _ => None,
+                };
+                let mut typmod = f.typmod;
+                if let Some(r) = chk {
+                    let (m, w) = r.map_err(|e| self.pos(e, f.location))?;
+                    if let Some(w) = w {
+                        self.cx.warn(w);
+                    }
+                    typmod = m;
                 }
                 Ok(Expr::SqlValueFunction(SqlValueFunction {
                     op: f.op,
                     typ,
-                    typmod: f.typmod,
+                    typmod,
                     location: Loc(f.location),
                 }))
             }
