@@ -517,6 +517,45 @@ impl<'a> Spi<'a> {
         })
     }
 
+    /// `_SPI_prepare_oneshot_plan` + `_SPI_execute_plan` over the raw parse
+    /// list: each statement is analyzed right before it runs, so later ones
+    /// see the effects of earlier ones. `check(plan, is_last)` vets each
+    /// one-statement plan before it runs. Returns the last result.
+    pub fn execute_oneshot(
+        &self,
+        sql: &str,
+        mode: RawParseMode,
+        hooks: Option<&dyn ParamHooks>,
+        params: &[Option<Datum>],
+        limit: u64,
+        check: &mut dyn FnMut(&SpiPlan, bool) -> Result<()>,
+    ) -> Result<SpiResult> {
+        let mut notices = Vec::new();
+        let raws = parser::raw_parser_mode(sql, mode, Default::default(), &mut notices);
+        self.session().notices.borrow_mut().extend(notices);
+        let raws = raws?;
+        let n = raws.len();
+        let mut last = None;
+        for (i, raw) in raws.into_iter().enumerate() {
+            let cat = self.catalog()?;
+            let st = self.prepare_one(&cat, sql, raw, hooks)?;
+            let plan = SpiPlan {
+                catalog: cat,
+                sql: sql.into(),
+                stmts: vec![st],
+            };
+            check(&plan, i + 1 == n)?;
+            last = Some(self.execute(&plan, params, limit)?);
+        }
+        Ok(last.unwrap_or(SpiResult {
+            kind: SpiKind::Utility,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            processed: 0,
+            error: None,
+        }))
+    }
+
     fn prepare_one(
         &self,
         cat: &CatalogSnapshot,
