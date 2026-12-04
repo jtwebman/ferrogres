@@ -139,6 +139,28 @@ impl ParseState<'_> {
         Ok(ns)
     }
 
+    /// UPDATE's FROM / DELETE's USING: the target is visible there only to
+    /// LATERAL items, which may not reference it either (it yields an
+    /// error rather than a silent outer reference).
+    // matches src/backend/parser/analyze.c transformUpdateStmt
+    fn transform_from_clause_beside_target(
+        &mut self,
+        rti: usize,
+        from: &[ast::TableRef],
+    ) -> Result<()> {
+        self.target_rti = Some(rti);
+        let set = |ps: &mut Self, lateral_only: bool| {
+            for n in ps.namespace.iter_mut().filter(|n| n.rtindex == rti) {
+                n.lateral_only = lateral_only;
+                n.lateral_ok = !lateral_only;
+            }
+        };
+        set(self, true);
+        let r = self.transform_from_clause(from);
+        set(self, false);
+        r
+    }
+
     /// `transformAssignedExpr`'s coercion to the column type.
     pub(crate) fn transform_assigned_expr(
         &self,
@@ -1005,7 +1027,7 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
     let RteKind::Relation { relid, .. } = ps.rtable[rti - 1].kind else {
         unreachable!()
     };
-    ps.transform_from_clause(&stmt.from_clause)?;
+    ps.transform_from_clause_beside_target(rti, &stmt.from_clause)?;
     let quals = current_of(cx, stmt.where_clause.as_ref(), rti, relid)?;
     let quals = match quals {
         Some(q) => Some(q),
@@ -1061,7 +1083,7 @@ pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) 
     let RteKind::Relation { relid, .. } = ps.rtable[rti - 1].kind else {
         unreachable!()
     };
-    ps.transform_from_clause(&stmt.using_clause)?;
+    ps.transform_from_clause_beside_target(rti, &stmt.using_clause)?;
     let quals = current_of(cx, stmt.where_clause.as_ref(), rti, relid)?;
     let quals = match quals {
         Some(q) => Some(q),

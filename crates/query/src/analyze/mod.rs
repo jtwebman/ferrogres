@@ -683,6 +683,9 @@ pub(crate) struct ParseState<'a> {
     /// target list as written, without what the rewriter adds
     /// (`rewriteTargetListIU`: defaults, unchanged columns, row identity).
     pub rule_action: bool,
+    /// The UPDATE/DELETE/MERGE target's range table index
+    /// (`p_target_nsitem`), for check_lateral_ref_ok's hint.
+    pub target_rti: Option<usize>,
 }
 
 impl ParseState<'_> {
@@ -821,6 +824,7 @@ impl<'a> ParseState<'a> {
             windowdefs: Vec::new(),
             has_window_funcs: false,
             rule_action: false,
+            target_rti: None,
         }
     }
 

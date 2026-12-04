@@ -307,17 +307,23 @@ impl ParseState<'_> {
     /// `check_lateral_ref_ok`.
     fn check_lateral_ref_ok(&self, ns: &NsItem, location: i32) -> Result<()> {
         if ns.lateral_only && !ns.lateral_ok {
-            return Err(self.pos(
-                error!(
-                    sqlstate::INVALID_COLUMN_REFERENCE,
-                    "invalid reference to FROM-clause entry for table \"%s\"", &ns.names.aliasname
+            let refname = &ns.names.aliasname;
+            let e = error!(
+                sqlstate::INVALID_COLUMN_REFERENCE,
+                "invalid reference to FROM-clause entry for table \"%s\"", refname
+            );
+            let e = if self.target_rti == Some(ns.rtindex) {
+                e.hint(
+                    "There is an entry for table \"%s\", but it cannot be referenced from this part of the query.",
+                    errors::args![refname],
                 )
-                .detail(
+            } else {
+                e.detail(
                     "The combining JOIN type must be INNER or LEFT for a LATERAL reference.",
                     vec![],
-                ),
-                location,
-            ));
+                )
+            };
+            return Err(self.pos(e, location));
         }
         Ok(())
     }
