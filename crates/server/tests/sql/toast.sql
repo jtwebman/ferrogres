@@ -47,3 +47,25 @@ select c1, c30 from bigv order by 1;
 drop view bigv;
 drop table wide;
 drop table big;
+
+-- P1-192: STORAGE in CREATE TABLE, LIKE, inheritance; compressed values keep their form on copy
+create table st1 (a text storage external, b text compression pglz);
+select attname, attstorage from pg_attribute where attrelid = 'st1'::regclass and attnum > 0 order by attnum;
+create table st2 (like st1 including storage including compression);
+select attname, attstorage, attcompression from pg_attribute where attrelid = 'st2'::regclass and attnum > 0 order by attnum;
+create table st3 () inherits (st1);
+select attname, attstorage from pg_attribute where attrelid = 'st3'::regclass and attnum > 0 order by attnum;
+create table st4 (a text storage main) inherits (st1);
+create table st5 (b text compression lz4) inherits (st1);
+create table st6 (b text compression pglz);
+create table st7 (b text compression lz4);
+create table st8 () inherits (st6, st7);
+create table st9 () inherits (st1, st6);
+create table cm1 (f text compression pglz);
+insert into cm1 values (repeat('1234567890', 1000));
+create table cm2 (f text compression lz4);
+insert into cm2 select f from cm1;
+select pg_column_compression(f) from cm2;
+create table cm3 as select f from cm1;
+select pg_column_compression(f) from cm3;
+drop table st1, st2, st3, st6, st7, cm1, cm2, cm3 cascade;

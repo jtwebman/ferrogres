@@ -44,10 +44,11 @@ fn prepare(
     cid: CommandId,
     infomask: u16,
 ) -> Result<Vec<u8>> {
-    let mut t = heap::form_tuple(desc, values)?;
+    let kept = crate::toast::kept_compressed(desc, values)?;
+    let mut t = heap::form_tuple_raw(desc, values, &kept)?;
     if t.len() > crate::toast::TOAST_TUPLE_THRESHOLD {
         // heap_prepare_insert: heap_toast_insert_or_update
-        t = crate::toast::toast_tuple(x, rel, desc, values)?;
+        t = crate::toast::toast_tuple(x, rel, desc, values, kept)?;
     }
     if t.len() > MAX_HEAP_TUPLE_SIZE {
         return Err(error!(
