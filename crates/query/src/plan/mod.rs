@@ -2455,6 +2455,31 @@ fn fully_sorted_on_top(p: &Plan) -> bool {
 
 /// The empty stand-in for `p`, which reads `relids`.
 fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
+    // a scan computing VIRTUAL columns ([`Planner::virtual_scan`]): the
+    // empty rel still emits its PlaceHolderVars
+    if let Plan::Append {
+        children,
+        apprelid,
+        cols,
+        ..
+    } = p
+        && *apprelid > 0
+        && let [Plan::Result { tlist, child: Some(c), .. }] = children.as_slice()
+        && relids.len() == 1
+    {
+        return Plan::Append {
+            children: vec![Plan::Result {
+                tlist: tlist.clone(),
+                qual: Vec::new(),
+                child: Some(Box::new(dummy(c, relids))),
+            }],
+            apprelid: *apprelid,
+            cols: cols.clone(),
+            prune: None,
+            merge: Vec::new(),
+            ordered: false,
+        };
+    }
     Plan::Dummy {
         layout: p.layout(),
         relids: relids.into_iter().collect(),
@@ -4292,10 +4317,16 @@ impl Planner<'_, '_> {
                         crate::generated::retarget(&mut e, rti, 0);
                     }
                     set.extend(e.vars().iter().map(|v| v.varattno));
+                    // (eval_const_expressions after the expansion)
+                    fold_consts(self.cat, &mut e);
                     exprs.push((a, e));
                 }
             }
             if !exprs.is_empty() {
+                // the reltarget: the columns, then the PlaceHolderVars
+                // (add_placeholders_to_base_rels)
+                let mut out = out;
+                out.sort_by_key(|a| exprs.iter().any(|e| e.0 == *a));
                 self.virt.insert(rti, (out, exprs));
             }
         }
