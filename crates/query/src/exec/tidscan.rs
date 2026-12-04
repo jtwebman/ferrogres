@@ -230,7 +230,7 @@ impl TidNode {
             let Some(tid) = self.tids.as_mut().and_then(|t| t.next()) else {
                 return Ok(None);
             };
-            let Some(row) = self.heap.fetch(cx, tid)? else {
+            let Some(row) = self.heap.fetch_tid(cx, tid)? else {
                 continue;
             };
             if qual(&self.filter, &row, cx)? {

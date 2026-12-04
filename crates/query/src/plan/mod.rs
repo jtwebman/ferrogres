@@ -4842,11 +4842,8 @@ impl Planner<'_, '_> {
                         .get(&rti)
                         .map_or(Vec::new(), |s| s.iter().copied().collect());
                     match self.g.env {
-                        // ponytail: system catalogs' indexes aren't kept up
-                        // to date yet (P2-4c), so catalogs are always seq scanned.
                         Some(env)
-                            if *relid >= FIRST_NORMAL_OBJECT_ID
-                                && self.q.rte(rti).tablesample.is_none()
+                            if self.q.rte(rti).tablesample.is_none()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
                                     // a TID scan is a path too (parameterized
                                     // by a join clause on ctid: tidpath.c)

@@ -54,14 +54,30 @@ impl HeapCols {
         self.relid
     }
 
-    /// The row at `tid`, if visible to the statement's snapshot.
-    pub(super) fn fetch(&self, cx: &ExecCx, tid: Tid) -> Result<Option<Row>> {
+    /// The row an index entry `tid` points at (the visible member of its
+    /// HOT chain) and that row's own tid, if any (`index_fetch_heap`).
+    pub(super) fn fetch(&self, cx: &ExecCx, tid: Tid) -> Result<Option<(Row, Tid)>> {
+        self.fetch_with(cx, tid, true)
+    }
+
+    /// The row at exactly `tid`, if visible to the statement's snapshot
+    /// (`heap_fetch`, as TID scans read).
+    pub(super) fn fetch_tid(&self, cx: &ExecCx, tid: Tid) -> Result<Option<Row>> {
+        Ok(self.fetch_with(cx, tid, false)?.map(|(r, _)| r))
+    }
+
+    fn fetch_with(&self, cx: &ExecCx, tid: Tid, hot: bool) -> Result<Option<(Row, Tid)>> {
         let hit = cx.cluster.block_cached(self.loc, tid.0);
         cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
-        let Some(t) = cx.xact.fetch(self.loc, tid, cx.snapshot)? else {
+        let t = if hot {
+            cx.xact.fetch_hot(self.loc, tid, cx.snapshot)?
+        } else {
+            cx.xact.fetch(self.loc, tid, cx.snapshot)?
+        };
+        let Some(t) = t else {
             return Ok(None);
         };
-        self.row(cx, &t).map(Some)
+        Ok(Some((self.row(cx, &t)?, t.tid)))
     }
 
     /// The number of line pointers on heap page `blk` (0 past the end).
@@ -500,13 +516,14 @@ impl GistNode {
             } else if self.reached_end {
                 return Ok(None);
             }
-            let Some(hit) = self.hits.as_mut().unwrap().next() else {
+            let Some(mut hit) = self.hits.as_mut().unwrap().next() else {
                 self.reached_end = true;
                 continue;
             };
-            let Some(row) = heap.fetch(cx, hit.tid)? else {
+            let Some((row, tid)) = heap.fetch(cx, hit.tid)? else {
                 continue;
             };
+            hit.tid = tid;
             if hit.recheck && !super::expr::qual_n(&self.recheck, &row, cx, 2)? {
                 continue;
             }
@@ -673,7 +690,7 @@ impl<'a> IndexScanNode {
                     return Ok(None);
                 };
                 cx.stat(|s, _| s.count_returned(id, 1));
-                let Some(row) = self.heap.fetch(cx, tid)? else {
+                let Some((row, tid)) = self.heap.fetch(cx, tid)? else {
                     continue;
                 };
                 cx.stat(|s, _| s.count_fetched(id, 1));
@@ -713,7 +730,7 @@ impl<'a> IndexScanNode {
             };
             let (tid, _) = r?;
             cx.stat(|s, _| s.count_returned(id, 1));
-            let Some(row) = self.heap.fetch(cx, tid)? else {
+            let Some((row, tid)) = self.heap.fetch(cx, tid)? else {
                 // kill_prior_tuple (index_fetch_heap's all_dead)
                 if cx.xact.surely_dead(self.heap.loc, tid)? {
                     self.cur.as_mut().unwrap().kill_prior();
@@ -1015,7 +1032,7 @@ impl BitmapHeapNode {
                     }
                 }
             };
-            let Some(row) = self.heap.fetch(cx, tid)? else {
+            let Some((row, _)) = self.heap.fetch(cx, tid)? else {
                 continue;
             };
             let rel = self.heap.relid;

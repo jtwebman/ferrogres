@@ -65,6 +65,8 @@ pub struct Enable {
     pub memoize: bool,
     pub partition_pruning: bool,
     pub constraint_exclusion: ConstraintExclusion,
+    /// `ignore_system_indexes` (`IgnoreSystemIndexes`).
+    pub ignore_system_indexes: bool,
 }
 
 /// `constraint_exclusion`.
@@ -97,6 +99,7 @@ impl Default for Enable {
             memoize: true,
             partition_pruning: true,
             constraint_exclusion: ConstraintExclusion::Partition,
+            ignore_system_indexes: false,
         }
     }
 }
@@ -136,6 +139,7 @@ impl<'a> Env<'a> {
                     Some("off") => ConstraintExclusion::Off,
                     _ => ConstraintExclusion::Partition,
                 },
+                ignore_system_indexes: g.bool("ignore_system_indexes"),
             },
         }
     }
@@ -848,6 +852,11 @@ impl Rel<'_, '_> {
     fn relation_info(&self, env: &Env) -> Result<Vec<IndexOpt>> {
         let cat = self.cat;
         let mut ids: Vec<Oid> = cat.indexes_of(self.r.relid).map(|i| i.indexrelid).collect();
+        // matches src/backend/optimizer/util/plancat.c get_relation_info
+        // (IgnoreSystemIndexes && IsSystemRelation: hasindex = false)
+        if env.enable.ignore_system_indexes && self.r.relid < storage::xact::FIRST_NORMAL_OBJECT_ID {
+            ids.clear();
+        }
         // RelationGetIndexList's OID order, reversed by get_relation_info's lcons
         ids.sort_unstable_by(|a, b| b.cmp(a));
         let mut out = Vec::new();

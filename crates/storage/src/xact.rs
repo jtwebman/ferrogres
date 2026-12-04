@@ -845,6 +845,19 @@ impl Transaction {
         Ok(heap::satisfies_mvcc(&t, snapshot, self)?.then_some(t))
     }
 
+    /// `heap_hot_search_buffer`: the member of the HOT chain an index
+    /// entry `tid` points at that is visible to `snapshot`.
+    pub fn fetch_hot(
+        &self,
+        rel: RelFileLocator,
+        tid: heap::Tid,
+        snapshot: &Snapshot,
+    ) -> Result<Option<heap::HeapTuple>> {
+        crate::heapam::hot_search(&self.cluster, rel, tid, |t| {
+            heap::satisfies_mvcc(t, snapshot, self)
+        })
+    }
+
     /// `heap_hot_search_buffer`'s `all_dead` for an index entry pointing
     /// at `tid`: the tuple there is dead to every transaction
     /// (`HeapTupleIsSurelyDead`), so the entry can be killed.

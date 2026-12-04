@@ -98,6 +98,66 @@ pub fn read_tuple(c: &Cluster, rel: RelFileLocator, tid: Tid) -> Result<Option<H
     }))
 }
 
+/// `heap_hot_search_buffer` (first call): the first member of the HOT
+/// chain an index entry `tid` points at (through a redirect) that
+/// `visible` accepts. Stock's data folders have HOT chains in their
+/// catalogs even though our updates are never HOT.
+// matches src/backend/access/heap/heapam_indexscan.c heap_hot_search_buffer
+pub fn hot_search(
+    c: &Cluster,
+    rel: RelFileLocator,
+    (blk, off): Tid,
+    mut visible: impl FnMut(&HeapTuple) -> Result<bool>,
+) -> Result<Option<HeapTuple>> {
+    if blk >= c.buffers.lock().nblocks(&c.smgr, rel, Fork::Main)? {
+        return Ok(None);
+    }
+    let mut p = Box::new([0u8; BLCKSZ]);
+    c.buffers.read(&c.smgr, rel, Fork::Main, blk, &mut p)?;
+    let max = if page::is_new(&p[..]) {
+        0
+    } else {
+        page::max_offset(&p[..])
+    };
+    let mut off = off;
+    let mut at_chain_start = true;
+    let mut prev_xmax: Option<TransactionId> = None;
+    // (a chain can't be longer than the page's line pointers)
+    for _ in 0..=max {
+        if off == 0 || off > max {
+            break;
+        }
+        let lp = page::item_id(&p[..], off);
+        if lp.flags == page::LP_REDIRECT && at_chain_start {
+            off = lp.off;
+            at_chain_start = false;
+            continue;
+        }
+        let (s, l) = (lp.off as usize, lp.len as usize);
+        if lp.flags != LP_NORMAL || s + l > BLCKSZ || l < heap::HEADER_LEN {
+            break;
+        }
+        let mut t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
+        t.rel = Some(rel);
+        if at_chain_start && t.infomask2 & heap::HEAP_ONLY_TUPLE != 0 {
+            break;
+        }
+        if prev_xmax.is_some_and(|x| x != t.xmin) {
+            break;
+        }
+        if visible(&t)? {
+            return Ok(Some(t));
+        }
+        if t.infomask2 & HEAP_HOT_UPDATED == 0 || t.ctid.0 != blk {
+            break;
+        }
+        off = t.ctid.1;
+        at_chain_start = false;
+        prev_xmax = Some(heap::update_xid(&t, c)?);
+    }
+    Ok(None)
+}
+
 /// Write back the header fields a delete/update changes.
 fn store_header(p: &mut [u8], t: &HeapTuple) {
     let at = page::item_id(p, t.tid.1).off as usize;
