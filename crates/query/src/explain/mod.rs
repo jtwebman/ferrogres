@@ -862,6 +862,10 @@ pub(crate) struct Ex<'a> {
     /// function it computes prints bare, one from below parenthesized
     /// (get_variable).
     cur_window: std::cell::Cell<*const Plan>,
+    /// The indexed expressions of the index-only scan's quals being shown:
+    /// stock's INDEX_VAR Vars over a non-Var index column print
+    /// parenthesized (ruleutils.c get_special_variable).
+    index_exprs: RefCell<Vec<*const Expr>>,
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
@@ -939,6 +943,7 @@ impl<'a> Ex<'a> {
             printed: HashSet::new(),
             minmax_levels: HashSet::new(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
+            index_exprs: RefCell::default(),
             windows: HashMap::new(),
             ctx,
             stats: None,
@@ -2513,8 +2518,30 @@ impl<'a> Ex<'a> {
                     self.show_storage(sh);
                 }
             }
-            Plan::IndexScan { qual, index, .. } => {
+            Plan::IndexScan {
+                qual,
+                index,
+                index_only,
+                ..
+            } => {
                 let prefix = self.opts.verbose;
+                if *index_only {
+                    let mut ix = self.index_exprs.borrow_mut();
+                    for (_, e) in index.quals.iter().chain(&index.orderbys) {
+                        let ops: &[Expr] = match e {
+                            Expr::Op(o) => &o.args[..1],
+                            Expr::ScalarArrayOp(o) => &o.args[..1],
+                            Expr::NullTest(n) => std::slice::from_ref(&*n.arg),
+                            Expr::RowCompare(r) => &r.largs,
+                            _ => &[],
+                        };
+                        ix.extend(
+                            ops.iter()
+                                .filter(|o| !matches!(cost::strip(o), Expr::Var(_)))
+                                .map(|o| o as *const Expr),
+                        );
+                    }
+                }
                 let iq: Vec<At<'a>> = index.quals.iter().map(|(_, e)| (e, p, lvl)).collect();
                 self.show_qual_sorted("Index Cond", &iq, prefix, false);
                 if !iq.is_empty() {

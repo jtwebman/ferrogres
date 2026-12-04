@@ -930,6 +930,25 @@ impl<'a> Ex<'a> {
         prefix: bool,
         showimplicit: bool,
     ) {
+        // an index-only scan's INDEX_VAR over an index expression
+        if self.index_exprs.borrow().contains(&(e as *const Expr)) {
+            buf.push('(');
+            self.expr_node(buf, e, ctx, lvl, prefix, showimplicit);
+            buf.push(')');
+        } else {
+            self.expr_node(buf, e, ctx, lvl, prefix, showimplicit);
+        }
+    }
+
+    fn expr_node(
+        &self,
+        buf: &mut String,
+        e: &Expr,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+        showimplicit: bool,
+    ) {
         errors::check_stack_depth_unwind();
         match e {
             Expr::Var(v) => self.var(buf, v, ctx, lvl, prefix),
