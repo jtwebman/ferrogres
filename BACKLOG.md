@@ -1176,7 +1176,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: privileges type-USAGE hunks and plpgsql cursor hunks gone; stock 0 diffs.
 
 ### P1-218 collation conflict detection (parse_collate.c) + LIKE/ILIKE ctype
-- status: doing (agent, branch p1-218)
+- status: done
+- note: merge_collation_state strength rules ported (setops, aggregate ORDER BY, concat feeding comparisons, runtime indeterminate-collation error); ILIKE/regex use input collation ctype. collate passes. Left: min(x||y) with conflicting implicit collations doesn't error (agg transition fns skip the check); plpgsql record-field params and exclusion constraints approximate with the type's collation; plain LIKE unchanged (as upstream).
 - deps: —
 - owns: crates/query (analyze/collate.rs, setops collation), crates/types (like.rs)
 - do: collate.out (179 run, ~190 lines): "collation mismatch between implicit collations \"%s\" and \"%s\"" (+ LINE/HINT) not raised for UNION/INTERSECT/EXCEPT columns (transformSetOperationTree select_common_collation), aggregate ORDER BY args, string concatenation feeding a comparison, etc.; "could not determine which collation to use for string comparison" at execution when the collation is indeterminate (C vs POSIX both implicit). Port parse_collate.c assign_collations_walker / merge_collation_state strength rules exactly (explicit > implicit > none, conflict state carried to the point of use). Also LIKE/ILIKE use the collation ctype (P1-215 left).
@@ -1901,6 +1902,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-218: collation conflict detection (parse_collate.c strength rules), ILIKE ctype; collate passes.
 - P1-217: plpgsql OPEN creates session portals (named/unnamed), FETCH/MOVE/CLOSE via the portal; SQL FETCH on function-opened cursors, WHERE CURRENT OF via refcursor variable value, pg_cursors; type USAGE checks (aggregate, domain, function args/defaults/bodies, table/column types/defaults/checks, LIKE, CTAS/matview, views/rules, index exprs, partition keys, policies). Stock plpgsql_portals_typeacl. Whole stock 230/230.
 - P1-215: regex Ctype per collation (lexer classes, bracket/range expansion, case-insensitive ranges with REG_ETOOBIG cap, color map, backrefs); builtin C.UTF-8 posix flavour, PG_UNICODE_FAST full; cache keyed by ctype. collate.utf8, regex pass. Stock regex_locale. Whole stock 229/229.
 - P1-216: QueryCtx::restricted_as: index builds, CLUSTER/VACUUM FULL, ANALYZE, REFRESH MV, brin_summarize_range run as the table owner with SECURITY_RESTRICTED_OPERATION (temp tables, WITH HOLD cursors, deferred triggers refused); MAINTAIN for REINDEX/REFRESH; trusted language USAGE; error details hide unreadable columns; transition tables in trigger EXPLAIN; plpgsql polymorphic from ranges; NO SCROLL FETCH LAST. Stock plpgsql_privs_179. Whole stock 228/228.
