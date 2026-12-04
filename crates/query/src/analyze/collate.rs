@@ -242,7 +242,7 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
     if let Expr::Case(c) = e {
         // The test expression was done on its own (transformCaseExpr).
         if let Some(a) = &mut c.arg {
-            walk(cat, a);
+            loc.err = loc.err.or(walk(cat, a).err);
         }
         for w in &mut c.args {
             loc.merge(walk(cat, &mut w.expr));
@@ -257,7 +257,7 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             .chain(&mut r.reflowerindexpr)
             .flatten()
         {
-            walk(cat, i);
+            loc.err = loc.err.or(walk(cat, i).err);
         }
         loc.merge(walk(cat, &mut r.refexpr));
         if let Some(a) = &mut r.refassgnexpr {
@@ -324,18 +324,20 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             }
         }
         if let Some(f) = &mut a.aggfilter {
-            walk(cat, f);
+            loc.err = loc.err.or(walk(cat, f).err);
         }
     } else if let Expr::Aggref(a) = e {
         // assign_aggregate_collations: junk (ORDER BY) entries on their own.
         for t in &mut a.args {
             let st = walk_tle(cat, t);
-            if !t.resjunk {
+            if t.resjunk {
+                loc.err = loc.err.or(st.err);
+            } else {
                 loc.merge(st);
             }
         }
         if let Some(f) = &mut a.aggfilter {
-            walk(cat, f);
+            loc.err = loc.err.or(walk(cat, f).err);
         }
     } else if let Expr::WindowFunc(w) = e {
         // Only the arguments count; the filter is done on its own.
@@ -343,7 +345,7 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             loc.merge(walk(cat, a));
         }
         if let Some(f) = &mut w.aggfilter {
-            walk(cat, f);
+            loc.err = loc.err.or(walk(cat, f).err);
         }
     } else {
         for c in e.children_mut() {
