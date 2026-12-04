@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-184 check_stack_depth at upstream's recursion points (one session's overflow aborts the server)
+- status: doing (agent, branch p1-184)
+- deps: —
+- owns: call sites across crates/query (analyze, plan, exec, explain/deparse, rewrite, ruleutils), crates/types recursive parsers if missing; errors::stack stays as is
+- do: crash safety. A Rust stack overflow aborts the whole process (all sessions); stock's check_stack_depth turns runaway recursion into "stack depth limit exceeded". We call errors::check_stack_depth in only ~4 query sites; the EXPLAIN VERBOSE loop found in P1-177 killed the regress server. Map upstream's call sites (grep check_stack_depth in upstream/src/backend: expression_tree_walker/mutator, transformExprRecurse, ExecInitNode/ExecInitExprRec/ExecEvalExpr paths, ExecProcNode first call, get_rule_expr/ruleutils, subquery_planner, eval_const_expressions, rewriteHandler fireRIRrules, plpgsql exec_stmts, json/jsonpath/regex parsers already partly) onto our recursive functions, plus our own recursive helpers with no upstream counterpart (explain deparse resolve/out_col chains, nodes::read walkers, plan tree walkers). Make sure the session thread stack size leaves headroom above max_stack_depth (crates/server spawn).
+- done when: a test drives deep recursion through each major path (deep nested expression/sublink, deep view nesting, deep EXPLAIN VERBOSE nesting, deep plpgsql recursion) and gets "stack depth limit exceeded" with the server still up; stock test 0 diffs where stock output is deterministic; regress count not lower.
+
 ### P1-183 Merge Append; hashable array/record set ops
 - status: todo
 - deps: —
