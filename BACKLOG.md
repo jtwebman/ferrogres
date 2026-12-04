@@ -1027,7 +1027,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: listed hunks gone (files run individually); stock 0 diffs; regress count not lower.
 
 ### P2-14 on-access heap pruning (heap_page_prune_opt)
-- status: doing (agent, branch p2-14)
+- status: done
+- note: shared per-page prune (vacuumlazy) used on access by seq/tidrange/index/bitmap scans in read-only statements (statement-wide check); inserts set pd_prune_xid; prune sets all-visible + FSM; VM fork extension resets insert target; temp tables use session horizon; HOT updates (no indexed column changed; BRIN-only index updates), XLOG_HEAP_HOT_UPDATE, PD_PAGE_FULL; unique/exclusion checks follow HOT chains. vacuum passes. Left: catalogs never HOT-updated and catalog loading doesn't prune; skip-if-dirty-needs-FPI and VM corruption repair not done; tidrange n_dead_tup; MVCC scans don't set hint bits; n_live_tup after CTAS differs (pre-existing).
 - deps: —
 - owns: crates/storage (heapam pruning, visibility map), crates/query (scan hooks)
 - do: from P2-4g: stock prunes/defrags pages and may set hint bits on reads (pruneheap.c heap_page_prune_opt when free space is low), which affects VACUUM page counts (vacuum `vac_reltuples_new` expects reltuples -1) and tuple placement. Must keep page bytes identical to stock (oracle tests). Includes HOT chains if not done (P2-4e).
@@ -1233,7 +1234,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tidrangescan + write_parallel pass or nearly; select_parallel/join_hash hunk counts drop (report before/after); whole stock 0 diffs.
 
 ### P1-225 PlaceHolderVars evaluated at joins
-- status: todo
+- status: doing (agent, branch p1-225)
 - deps: —
 - owns: crates/query (plan: placeholder.c equivalents, join tlists, setrefs)
 - do: P1-220 left join-alias whole rows as CASE WHEN (true) ... because PHVs can only be computed at scans; upstream computes a PHV at its ph_eval_at join (placeholder.c, add_placeholders_to_joinrel). EXPLAIN in join.out should show ROW(...) / '()'::record at the join. Also lets subquery-pullup PHVs with multi-rel eval levels match stock.
@@ -1989,6 +1990,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-14: on-access pruning + HOT updates; vacuum passes; insert placement after first scan matches stock.
 - P1-228: planner_est/expressions/rules/misc_functions fixes (prosupport rows/selectivity, DEFAULT in rule VALUES, MERGE deparse).
 - P2-17: bulk relation extension + COPY multi-insert; file sizes after CTAS/COPY/matview/rewrite match stock.
 - P1-226: Parallel Tid Range Scan, parallel joins + Parallel Hash; tidrangescan passes, join_hash 31→18.
