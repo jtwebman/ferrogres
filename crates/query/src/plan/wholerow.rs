@@ -396,14 +396,20 @@ pub(super) fn reads_below(q: &Query, i: usize, rti: usize, attno: i16) -> bool {
         }
     }
     for rte in &q.rtable {
-        for e in rte.security_quals.iter().chain(rte.tablesample.iter().flat_map(|t| t.exprs())) {
+        for e in rte
+            .security_quals
+            .iter()
+            .chain(rte.tablesample.iter().flat_map(|t| t.exprs()))
+        {
             walk_expr(e, 0, &mut f);
         }
         match &rte.kind {
-            RteKind::Function { functions, .. } => {
-                functions.iter().for_each(|x| walk_expr(&x.funcexpr, 0, &mut f))
+            RteKind::Function { functions, .. } => functions
+                .iter()
+                .for_each(|x| walk_expr(&x.funcexpr, 0, &mut f)),
+            RteKind::Values { lists, .. } => {
+                lists.iter().flatten().for_each(|e| walk_expr(e, 0, &mut f))
             }
-            RteKind::Values { lists, .. } => lists.iter().flatten().for_each(|e| walk_expr(e, 0, &mut f)),
             RteKind::TableFunc(tf) => tf.exprs().for_each(|e| walk_expr(e, 0, &mut f)),
             _ => {}
         }
