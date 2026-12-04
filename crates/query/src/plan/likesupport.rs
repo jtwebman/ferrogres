@@ -175,7 +175,11 @@ fn match_pattern_prefix(
         Expr::Const(Const {
             consttype: rtype,
             consttypmod: -1,
-            constcollid: patt.constcollid,
+            // like_support.c string_to_const / string_to_bytea_const
+            constcollid: match rtype {
+                typoid::BYTEA => 0,
+                _ => 100, // DEFAULT_COLLATION_OID
+            },
             constlen: -1,
             value: Some(Datum::from_bytes(v)),
             location: Loc(-1),

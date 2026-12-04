@@ -65,6 +65,8 @@ pub struct Enable {
     pub memoize: bool,
     pub partition_pruning: bool,
     pub constraint_exclusion: ConstraintExclusion,
+    /// `ignore_system_indexes` (`IgnoreSystemIndexes`).
+    pub ignore_system_indexes: bool,
 }
 
 /// `constraint_exclusion`.
@@ -97,6 +99,7 @@ impl Default for Enable {
             memoize: true,
             partition_pruning: true,
             constraint_exclusion: ConstraintExclusion::Partition,
+            ignore_system_indexes: false,
         }
     }
 }
@@ -136,6 +139,7 @@ impl<'a> Env<'a> {
                     Some("off") => ConstraintExclusion::Off,
                     _ => ConstraintExclusion::Partition,
                 },
+                ignore_system_indexes: g.bool("ignore_system_indexes"),
             },
         }
     }
@@ -848,6 +852,12 @@ impl Rel<'_, '_> {
     fn relation_info(&self, env: &Env) -> Result<Vec<IndexOpt>> {
         let cat = self.cat;
         let mut ids: Vec<Oid> = cat.indexes_of(self.r.relid).map(|i| i.indexrelid).collect();
+        // matches src/backend/optimizer/util/plancat.c get_relation_info
+        // (IgnoreSystemIndexes && IsSystemRelation: hasindex = false)
+        if env.enable.ignore_system_indexes && self.r.relid < storage::xact::FIRST_NORMAL_OBJECT_ID
+        {
+            ids.clear();
+        }
         // RelationGetIndexList's OID order, reversed by get_relation_info's lcons
         ids.sort_unstable_by(|a, b| b.cmp(a));
         let mut out = Vec::new();
@@ -2272,7 +2282,7 @@ impl Rel<'_, '_> {
                 eq_here = false;
                 while indexcol < ic.col {
                     found_array = true;
-                    let (mut nd, isdefault) = self.indexcol_numdistinct();
+                    let (mut nd, isdefault) = self.indexcol_numdistinct(ix, indexcol);
                     if isdefault {
                         num_sa_scans = prev;
                         break;
@@ -2770,13 +2780,27 @@ impl Rel<'_, '_> {
 
     /// `get_variable_numdistinct` of an index column: (estimate, is it
     /// the default).
-    fn indexcol_numdistinct(&self) -> (f64, bool) {
-        // examine_indexcol_variable fills in neither the type nor
-        // uniqueness: without statistics only the table size counts
-        if self.tuples <= 0.0 || self.tuples >= cost::DEFAULT_NUM_DISTINCT {
-            (cost::DEFAULT_NUM_DISTINCT, true)
+    fn indexcol_numdistinct(&self, ix: &IndexOpt, col: usize) -> (f64, bool) {
+        // examine_indexcol_variable: the table column's statistics for a
+        // plain key column, the index's own for an expression; it fills
+        // in neither the type nor uniqueness (selfuncs.c
+        // get_variable_numdistinct)
+        let stats = if ix.keys[col] != 0 {
+            super::selfuncs::col_stats(self.cat, self.r.relid, ix.keys[col])
         } else {
+            super::selfuncs::col_stats(self.cat, ix.oid, col as i16 + 1)
+        };
+        let stadistinct = stats.map_or(0.0, |s| s.1);
+        if stadistinct > 0.0 {
+            (clamp_row_est(stadistinct), false)
+        } else if self.tuples <= 0.0 {
+            (cost::DEFAULT_NUM_DISTINCT, true)
+        } else if stadistinct < 0.0 {
+            (clamp_row_est(-stadistinct * self.tuples), false)
+        } else if self.tuples < cost::DEFAULT_NUM_DISTINCT {
             (clamp_row_est(self.tuples), false)
+        } else {
+            (cost::DEFAULT_NUM_DISTINCT, true)
         }
     }
 

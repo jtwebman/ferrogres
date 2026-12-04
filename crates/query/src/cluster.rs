@@ -402,7 +402,7 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
         for r in BtScan::new(c, &bt, Vec::new(), false) {
             crate::indexcmds::ctx_check_cancel(ctx)?;
             let (tid, _) = r?;
-            if let Some(t) = x.fetch(loc, tid, &snap)? {
+            if let Some(t) = x.fetch_hot(loc, tid, &snap)? {
                 rows.push(row(&t)?);
             }
         }
