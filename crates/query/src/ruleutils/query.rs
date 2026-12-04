@@ -760,7 +760,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.values_def(lists);
             return;
         }
-        self.buf.push_str("SELECT");
+        self.buf.push_str(if q.is_return { "RETURN" } else { "SELECT" });
         if !q.distinct_clause.is_empty() {
             if q.has_distinct_on {
                 self.buf.push_str(" DISTINCT ON (");

@@ -1827,7 +1827,7 @@ impl Reader<'_> {
             self.fixed(f, "false")?;
         }
         self.boolean("hasGroupRTE")?;
-        self.boolean("isReturn")?;
+        q.is_return = self.boolean("isReturn")?;
         q.cte_list = self.list_field("cteList", Reader::cte)?;
         let outer_joins = std::mem::take(&mut self.joins);
         let rtable = self.list_field("rtable", Reader::rte)?;

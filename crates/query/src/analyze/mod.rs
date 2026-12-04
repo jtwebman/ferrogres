@@ -891,6 +891,7 @@ pub(crate) fn analyze_in(ps: ParseState, stmt: &Stmt) -> Result<Query> {
 fn transform_return_stmt(mut ps: ParseState, r: &ast::ReturnStmt) -> Result<Query> {
     let cx = ps.cx;
     let mut q = empty_query(CmdType::Select);
+    q.is_return = true;
     let expr = ps.with_kind(ExprKind::SelectTarget, |ps| ps.transform_expr(&r.returnval))?;
     q.target_list = vec![TargetEntry {
         expr,
@@ -940,6 +941,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         returning_new_alias: None,
         distinct_clause: Vec::new(),
         has_distinct_on: false,
+        is_return: false,
         set_operations: None,
         cte_list: Vec::new(),
         has_window_funcs: false,

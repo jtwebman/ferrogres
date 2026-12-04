@@ -1243,7 +1243,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         b(q.has_distinct_on),
         b(q.cte_list.iter().any(|c| c.recursive)),
         b(grti > 0),
-        b(is_return)
+        b(is_return || q.is_return)
     );
     // Nulling at the top (target list, WHERE) and inside each join.
     let mut at = vec![None; q.rtable.len() + 2];

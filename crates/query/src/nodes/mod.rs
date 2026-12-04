@@ -1572,6 +1572,8 @@ pub struct Query {
     /// SELECT DISTINCT [ON]: the target entries made distinct.
     pub distinct_clause: Vec<SortGroupClause>,
     pub has_distinct_on: bool,
+    /// A SQL-standard function body's RETURN.
+    pub is_return: bool,
     /// UNION/INTERSECT/EXCEPT: the leaves are subquery range table entries
     /// and the target list is Vars of the leftmost one.
     pub set_operations: Option<Box<SetOperationStmt>>,
