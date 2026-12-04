@@ -3835,11 +3835,19 @@ impl Planner<'_, '_> {
         }
         for &r in &rels {
             if let RteKind::Relation { relid, .. } = q.rte(r).kind {
-                let cur = cat
-                    .locator(env.cluster, relid)
-                    .and_then(|l| env.cluster.nblocks(l))
-                    .unwrap_or(0);
-                self.total_table_pages += cost::rel_size(cat, relid, cur).0;
+                // an inheritance parent's pages are its members'
+                // ponytail: before pruning and constraint exclusion
+                let members: Vec<Oid> = match self.inh.get(&r) {
+                    Some(m) => m.iter().map(|c| c.relid).collect(),
+                    None => vec![relid],
+                };
+                for relid in members {
+                    let cur = cat
+                        .locator(env.cluster, relid)
+                        .and_then(|l| env.cluster.nblocks(l))
+                        .unwrap_or(0);
+                    self.total_table_pages += cost::rel_size(cat, relid, cur).0;
+                }
             }
         }
         // a scan's quals compute its PlaceHolderVars themselves (setrefs.c

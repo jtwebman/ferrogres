@@ -446,7 +446,7 @@ impl Planner<'_, '_> {
         let children = self.inh[&rti]
             .iter()
             .map(|c| {
-                let scan = Plan::SeqScan {
+                let seq = Plan::SeqScan {
                     scanrelid: c.rti,
                     relid: c.relid,
                     cols: read.iter().map(|&a| child_attno(c, a)).collect(),
@@ -461,8 +461,9 @@ impl Planner<'_, '_> {
                         .collect(),
                     sample: sample.clone(),
                 };
+                let scan = self.member_scan(rti, c, seq)?;
                 if read.len() == cols.len() {
-                    return scan;
+                    return Ok(scan);
                 }
                 let tlist = cols
                     .iter()
@@ -478,13 +479,13 @@ impl Planner<'_, '_> {
                         )
                     })
                     .collect();
-                Plan::Result {
+                Ok(Plan::Result {
                     tlist,
                     qual: Vec::new(),
                     child: Some(Box::new(scan)),
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Plan::Append {
             children,
             apprelid: rti,
@@ -492,5 +493,46 @@ impl Planner<'_, '_> {
             prune: None,
             merge: Vec::new(),
         })
+    }
+
+    /// A member table's scan chosen by cost among `seq` and its index
+    /// paths, like a plain table's (`set_plain_rel_pathlist` per child).
+    fn member_scan(&self, rti: usize, c: &InhChild, seq: Plan) -> Result<Plan> {
+        let Plan::SeqScan {
+            cols,
+            qual,
+            sample: None,
+            ..
+        } = &seq
+        else {
+            return Ok(seq);
+        };
+        let Some(env) = self.g.env else {
+            return Ok(seq);
+        };
+        let ctid = qual.iter().any(|q| {
+            (q.vars().iter()).any(|v| v.varno == c.rti && v.varattno == -1 && v.varlevelsup == 0)
+        });
+        if c.relid < super::FIRST_NORMAL_OBJECT_ID
+            || !(ctid || self.cat.rel(c.relid).is_some_and(|r| r.relhasindex))
+        {
+            return Ok(seq);
+        }
+        let reltarget = (self.upper_needed.get(&rti).into_iter().flatten())
+            .map(|&a| child_attno(c, a))
+            .collect();
+        let sr = super::indxpath::ScanRel {
+            rti: c.rti,
+            relid: c.relid,
+            cols: cols.clone(),
+            quals: qual.clone(),
+            reltarget: &reltarget,
+            total_table_pages: self.total_table_pages,
+            is_target: rti == self.q.result_relation
+                || self.q.row_marks.iter().any(|m| m.rti == rti),
+            security: &self.q.rte(c.rti).security_quals,
+            qual_level: super::qual_level(&self.q.rtable),
+        };
+        Ok(super::indxpath::best_scan(self.cat, env, &Default::default(), &sr)?.0)
     }
 }
