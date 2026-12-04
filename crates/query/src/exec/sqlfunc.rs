@@ -528,6 +528,51 @@ pub(crate) fn as_role<T>(
     r
 }
 
+/// Call the SQL or procedural function `funcid` from native code that has
+/// no executor context (a cast function `to_json` uses), as the current user.
+pub(crate) fn call_by_oid(io: &IoCx, funcid: Oid, args: Row) -> Result<Option<Datum>> {
+    let cat = io.cat;
+    let p = cat.proc(funcid).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for function %u", funcid
+        )
+    })?;
+    let env = io.env.ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "function needs a session but has none"
+        )
+    })?;
+    let snap = env.snapshot.cloned().unwrap_or_else(|| env.xact.snapshot());
+    let planned = crate::plan::plan(cat, &crate::analyze::empty_query(CmdType::Select))?;
+    let io = IoCx {
+        cat,
+        sp: io.sp,
+        cfg: io.cfg,
+        dt: io.dt,
+        env: Some(env),
+    };
+    let mut cx = ExecCx::new(
+        env.xact.cluster(),
+        env.xact,
+        &snap,
+        io,
+        env.cancel,
+        &planned,
+    );
+    cx.read_only = env.read_only;
+    let call = SqlFnCall::new(
+        funcid,
+        p.prorettype,
+        0,
+        p.proisstrict,
+        Vec::new(),
+        p.proargtypes.clone(),
+    );
+    call.eval_vals(args, &cx)
+}
+
 /// A compiled call of a SQL function.
 pub struct SqlFnCall {
     pub funcid: Oid,
