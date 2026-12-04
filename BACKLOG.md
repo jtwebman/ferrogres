@@ -912,7 +912,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: brin_bloom and brin_multi regress files match stock individually; brin_index_files extended to a bloom and a minmax-multi index byte-identical to stock; regress count not lower.
 
 ### P4-4b SP-GiST slice 2 — inet_ops, range_ops, leftovers
-- status: doing (agent, branch p4-4b)
+- status: done (left: SP-GiST free space map; EXCLUDE with SP-GiST; redirect age by xmin horizon; allTheSame random node choice; inet/rangetypes non-SP-GiST hunks → P1-186)
 - deps: P4-4
 - owns: crates/storage (spgist), crates/types (spgist opclasses)
 - do: inet_ops (network_spgist.c), range_ops (rangetypes_spgist.c) — inet and rangetypes regress files need them; SP-GiST free space map; index-only scans returning index values; EXCLUDE with SP-GiST; redirect age by xmin horizon instead of "not in progress"; allTheSame random node choice (stock random too — test avoids it).
@@ -924,6 +924,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (analyze/transform of targets and FROM functions, exec of FieldStore/record expansion), crates/parser if needed
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
+
+### P1-186 inet/rangetypes leftovers: network << index quals, range <@ simplification, range subtype USAGE
+- status: todo
+- deps: —
+- owns: crates/query (plan: indxpath special operators / planner support functions), crates/query typecmds
+- do: inet: btree index quals derived from `i << cidr` / `<<=` (network.c network_subset_support / match_network_subset: >= network_scan_first and <= network_scan_last), so inet_idx1 plans match; rangetypes: `elem <@ range` planner support (rangetypes.c elem_contained_by_range_support → plain comparisons with the bounds); CREATE TYPE ... AS RANGE checks USAGE on the subtype ("permission denied for type %s").
+- done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
+
+### P1-187 rule actions that are utility statements (DO INSTEAD NOTIFY)
+- status: doing (agent, branch p1-187)
+- deps: —
+- owns: crates/query (rewrite, stored Query read/write for CMD_UTILITY, ruleutils deparse, copy)
+- do: CREATE RULE ... DO [INSTEAD|ALSO] NOTIFY ch: "this statement is not supported yet" today; stored rule actions with commandType CMD_UTILITY (readfuncs/outfuncs utilityStmt = NotifyStmt), "node field commandType other than 1 to 4 is not supported yet" when reading them, execution in rewriteHandler (utility actions run as separate statements), pg_get_ruledef / \d deparse; COPY (query) where a rule turns it into a utility → "COPY query must not be a utility command" (copydml); the rest of the rules file hunks that come from this.
+- done when: copydml passes, the rules hunks from utility rule actions gone (run individually); stock test 0 diffs; regress count not lower.
 
 ### P1-185 wrong result: SELECT DISTINCT random(-0.5, 0.49) occasionally returns 101 groups
 - status: done (left: rows=1 group estimate for DISTINCT of a volatile expression)
@@ -1595,6 +1609,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P4-4b: SP-GiST inet_ops (types/spgist_inet.rs, network_spgist.c, can_return) and range_ops (types/spgist_range.rs, rangetypes_spgist.c; comparison from the column's range type via query/spgistutil.rs). All SP-GiST statements in inet and rangetypes match; inet+rangetypes 171→132. Stock test spgist_inet_range.
 - P1-184: 30 check_stack_depth sites (analyze, rewrite, plan_query, init_node, fold, plpgsql parser/exec, jsonpath) + errors::check_stack_depth_unwind for no-Result walkers (walk_expr/walk_query/map_vars/ruleutils/EXPLAIN deparse; session panic_error returns the PgError). Real overflows fixed: nested plpgsql blocks, jsonpath parens, 100k-UNION AST clone, 3000+ join chains. Session threads 64MB. Stock test stack_depth extended.
 - P1-185: root cause in exec/tuplehash.rs: grow_threshold was f64 (size*0.9 = 7.2), stock's uint32 truncates to 7, so a size-8 table filled completely, SH_GROW found no empty start bucket and broke robin hood order; lookups stopped early and HashAggregate made duplicate groups (any hashed grouping passing through size 8). Unit test grow_keeps_every_key_findable; seeded case in stock test hashagg.
 - P1-177: quals pushed into UNION/UNION ALL/INTERSECT leaves and DISTINCT/DISTINCT ON/grouped subqueries (allpaths.c subquery_is_pushdown_safe, check_output_expressions, subquery_push_qual), folded so WHERE false leaves drop out. union 597→467, subselect 2166→2063. Also found the 145+ crash: EXPLAIN VERBOSE `select 1 = all (select (select 1))` overflowed the stack and aborted the server (P1-181's Result layout + out_col fallback loop); fixed in P1-177 (Material passthrough) and by the lead (result_col walks pass-through nodes to the Result). Stock test setop_plans.
