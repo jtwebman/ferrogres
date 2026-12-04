@@ -82,3 +82,21 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM (SELECT *, 12 AS phv FROM sp_pt) AS s
 SELECT * FROM (SELECT *, 12 AS phv FROM sp_pt) AS ss RIGHT JOIN sp_i4 ON true WHERE f1 = 0 ORDER BY 1;
 CREATE TABLE sp_ip (a int PRIMARY KEY, b int);
 EXPLAIN SELECT * FROM (SELECT *, 12 AS phv FROM sp_ip) AS ss RIGHT JOIN sp_i4 ON true WHERE ss.a = ss.phv AND f1 = 0;
+-- boolean index / partition keys a qual fixes (`b`, `NOT b`) are skipped
+-- in pathkeys only when the query doesn't sort on them (no EC)
+CREATE TABLE sp_bx (b bool, a int);
+CREATE INDEX ON sp_bx (b, a);
+INSERT INTO sp_bx SELECT i % 2 = 0, i FROM generate_series(1, 2000) i;
+ANALYZE sp_bx;
+EXPLAIN SELECT * FROM sp_bx WHERE b = true ORDER BY b, a;
+EXPLAIN SELECT * FROM sp_bx WHERE b ORDER BY a;
+EXPLAIN SELECT * FROM sp_bx WHERE NOT b ORDER BY b DESC, a DESC LIMIT 1;
+CREATE TABLE sp_brp (b bool, a int) PARTITION BY RANGE (b, a);
+CREATE TABLE sp_brp_f1 PARTITION OF sp_brp FOR VALUES FROM (false, 0) TO (false, 1000);
+CREATE TABLE sp_brp_t1 PARTITION OF sp_brp FOR VALUES FROM (true, 0) TO (true, 1000);
+CREATE TABLE sp_brp_f2 PARTITION OF sp_brp FOR VALUES FROM (false, 1000) TO (false, 2000);
+CREATE TABLE sp_brp_t2 PARTITION OF sp_brp FOR VALUES FROM (true, 1000) TO (true, 2000);
+CREATE INDEX ON sp_brp (b, a);
+EXPLAIN (COSTS OFF) SELECT * FROM sp_brp WHERE b = true ORDER BY b, a;
+EXPLAIN (COSTS OFF) SELECT * FROM sp_brp WHERE b = false ORDER BY a;
+EXPLAIN (COSTS OFF) SELECT * FROM sp_brp WHERE b ORDER BY b DESC, a DESC;

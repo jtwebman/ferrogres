@@ -1557,10 +1557,19 @@ impl Rel<'_, '_> {
                 reverse: ix.reverse[col] != backward,
                 nulls_first: ix.nulls_first[col] != backward,
             };
-            // indexcol_is_bool_constant_for_query
+            // indexcol_is_bool_constant_for_query: only for a key in no
+            // EquivalenceClass (one the query doesn't sort, group or merge on)
+            let w = self.want;
+            let in_ec = (w
+                .pathkeys
+                .iter()
+                .chain(&w.order)
+                .chain(w.unordered.iter().flatten()))
+            .any(|k| same_expr(&k.expr, &pk.expr))
+                || w.merge.iter().any(|(e, _)| same_expr(e, &pk.expr));
             let fam = ix.opfamily[col];
-            let bool_const = (BOOL_FAMILIES.contains(&fam)
-                || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
+            let bool_const = !in_ec
+                && (BOOL_FAMILIES.contains(&fam) || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
                 && self
                     .r
                     .quals

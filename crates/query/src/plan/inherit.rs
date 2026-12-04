@@ -735,8 +735,10 @@ impl Planner<'_, '_> {
                 ..pk.clone()
             };
             // partkey_is_bool_constant_for_query: a boolean key a qual
-            // (`b`, `NOT b`) fixes
-            let bool_const = k.typid == BOOLOID
+            // (`b`, `NOT b`) fixes, in no EquivalenceClass (not wanted)
+            let in_ec = wanted.iter().any(|w| w.expr == pk.expr);
+            let bool_const = !in_ec
+                && k.typid == BOOLOID
                 && quals.iter().any(|q| match q {
                     Expr::Bool(b) if b.boolop == parser::ast::BoolExprType::Not => {
                         b.args.first() == Some(&pk.expr)
