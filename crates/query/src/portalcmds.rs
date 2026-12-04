@@ -800,8 +800,26 @@ fn with_cursor<R>(
             "portal \"%s\" cannot be run", name
         ))
     } else {
+        // A composite datum failing its version check while the row is
+        // output leaves a held cursor usable (checked against stock: FETCH
+        // works again after the transaction rolls back), other errors
+        // fail the portal.
+        let mismatch = |r: &Result<R>| {
+            r.as_ref()
+                .err()
+                .is_some_and(|e| e.code == sqlstate::DATUM_VERSION_MISMATCH)
+        };
+        let pos = (c.held && c.portal.scroll()).then(|| {
+            let p = &c.portal;
+            (p.cur, p.cur_tid, p.at_start, p.at_end, p.pos)
+        });
         let r = f(&mut c);
-        c.failed |= r.is_err();
+        if let (Some(p), true) = (pos, mismatch(&r)) {
+            // the stored result is read again from where it was
+            (c.portal.cur, c.portal.cur_tid) = (p.0, p.1);
+            (c.portal.at_start, c.portal.at_end, c.portal.pos) = (p.2, p.3, p.4);
+        }
+        c.failed |= r.is_err() && !(c.held && mismatch(&r));
         r
     };
     ctx.session.cursors.borrow_mut().insert(name.into(), c);

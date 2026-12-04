@@ -5180,9 +5180,9 @@ impl<'a> Estimator<'a> {
         }
         if p.proname == "generate_series"
             && matches!(f.args.len(), 2 | 3)
-            && f.args.iter().all(|a| {
-                matches!(a, Expr::Const(c) if c.consttype == types::typoid::NUMERIC)
-            })
+            && f.args
+                .iter()
+                .all(|a| matches!(a, Expr::Const(c) if c.consttype == types::typoid::NUMERIC))
         {
             // matches numeric.c generate_series_numeric_support
             // (ponytail: f64 arithmetic instead of NumericVar, differs only past 2^53)
