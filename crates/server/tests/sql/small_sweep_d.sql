@@ -18,3 +18,16 @@ EXPLAIN (VERBOSE, COSTS OFF)
 SELECT JSON_ARRAYAGG(i NULL ON NULL RETURNING jsonb) OVER (ORDER BY i DESC) AS ja, row_number() OVER (ORDER BY i) AS rn FROM generate_series(1, 3) i;
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT sum(i) OVER (ORDER BY i DESC) AS ja, row_number() OVER (ORDER BY i) AS rn FROM generate_series(1, 3) i;
+-- psql: SQL-function body deparse qualifies columns; COPY of a missing table has no position; empty ACL has one dimension
+SELECT pg_get_functiondef('information_schema._pg_index_position'::regproc);
+SELECT pg_get_functiondef('ts_debug(text)'::regprocedure);
+COPY  no_such_table FROM STDIN;
+COPY no_such_table TO STDOUT;
+BEGIN;
+CREATE ROLE zp_owner;
+GRANT ALL ON SCHEMA public TO zp_owner;
+SET LOCAL ROLE zp_owner;
+CREATE TABLE zp_tbl (a int);
+REVOKE ALL ON TABLE zp_tbl FROM CURRENT_USER;
+SELECT relacl, array_length(relacl, 1) FROM pg_class WHERE relname = 'zp_tbl';
+ROLLBACK;
