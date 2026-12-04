@@ -1,0 +1,131 @@
+-- P1-231: composite datums formed before an ALTER of their row type, read
+-- after it (attribute versions, README.attver.md).
+CREATE FUNCTION dv_exec(cmd text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE cmd;
+END;
+$$;
+
+-- A cached plan survives an ALTER of a type it doesn't scan
+CREATE TABLE dv_tab (a int, b bytea);
+PREPARE dv_const AS SELECT '(1,\\x4649584d45)'::dv_tab;
+PREPARE dv_field AS
+  SELECT (r).b FROM (VALUES ('(1,\\x4649584d45)'::dv_tab),
+                            ('(2,\\x464958544f4f)'::dv_tab)) v(r);
+EXECUTE dv_const;
+EXECUTE dv_field;
+ALTER TABLE dv_tab ALTER COLUMN b TYPE bytea;
+EXECUTE dv_const;
+EXECUTE dv_field;
+ALTER TABLE dv_tab ALTER COLUMN b TYPE text;
+EXECUTE dv_const;
+EXECUTE dv_field;
+-- composite_type_mismatch
+SET composite_type_mismatch = warn;
+EXECUTE dv_const;
+SET composite_type_mismatch = disabled;
+EXECUTE dv_const;
+RESET composite_type_mismatch;
+DEALLOCATE dv_const;
+DEALLOCATE dv_field;
+-- a plan over the table itself is made again
+PREPARE dv_scan AS SELECT * FROM dv_tab;
+EXECUTE dv_scan;
+ALTER TABLE dv_tab ADD COLUMN c int;
+EXECUTE dv_scan;
+DEALLOCATE dv_scan;
+DROP TABLE dv_tab;
+
+-- ALTER by a function while the query calling it runs
+CREATE TABLE dv_tab (a int, b bytea);
+SELECT '(1,\\x4649584d45)'::dv_tab,
+       dv_exec('ALTER TABLE dv_tab ALTER COLUMN b TYPE text'),
+       '(2,\\x464958544f4f)'::dv_tab;
+DROP TABLE dv_tab;
+
+-- PL/pgSQL variables keep the descriptor of their first value
+CREATE TYPE dv_type AS (a bytea, b bytea);
+DO $$
+DECLARE
+  r dv_type;
+BEGIN
+  r := ROW('\x4649584d45', '\x464958544f4f');
+  RAISE NOTICE 'before alter: %', r;
+  ALTER TYPE dv_type ALTER ATTRIBUTE a TYPE text;
+  RAISE NOTICE 'after alter: %', r;
+END;
+$$;
+DROP TYPE dv_type;
+
+CREATE TABLE dv_tab (a int, b bytea);
+INSERT INTO dv_tab VALUES (1, '\x4649584d45');
+DO $$
+DECLARE
+  r dv_tab;
+BEGIN
+  r := dv_tab FROM dv_tab;
+  RAISE NOTICE 'r before: %', r;
+  ALTER TABLE dv_tab ALTER COLUMN b TYPE text;
+  r := dv_tab FROM dv_tab;
+  RAISE NOTICE 'r after: %', r;
+END;
+$$;
+DROP TABLE dv_tab;
+
+CREATE TYPE dv_type AS (b text);
+DO $$
+DECLARE
+  r1 dv_type;
+  r2 dv_type;
+BEGIN
+  r2 := ROW('old')::dv_type;
+  ALTER TYPE dv_type ALTER ATTRIBUTE b TYPE bytea;
+  r1 := ROW('\x4649584d45')::dv_type;
+  r2 := r1;
+  RAISE NOTICE 'r2.b: %', r2.b;
+END;
+$$;
+-- unchanged layouts assign fine
+DO $$
+DECLARE
+  r1 dv_type;
+  r2 dv_type;
+BEGIN
+  r2 := ROW('\x00')::dv_type;
+  r1 := ROW('\x4649584d45')::dv_type;
+  r2 := r1;
+  RAISE NOTICE 'r2.b: %', r2.b;
+END;
+$$;
+DROP TYPE dv_type;
+
+-- A variable returned after the ALTER
+CREATE TYPE dv_type AS (b bytea);
+CREATE FUNCTION dv_func() RETURNS dv_type LANGUAGE plpgsql AS $$
+DECLARE
+  r dv_type;
+BEGIN
+  SELECT '\x4649584d45'::bytea INTO r.b;
+  ALTER TYPE dv_type ALTER ATTRIBUTE b TYPE text;
+  RETURN r;
+END;
+$$;
+SELECT r FROM (SELECT dv_func() AS r OFFSET 0) s;
+DROP FUNCTION dv_func();
+DROP TYPE dv_type;
+
+-- RETURN of a row expression is read at function exit
+CREATE TYPE dv_src AS (a int, b bytea);
+CREATE TYPE dv_dst AS (a int, b bytea);
+CREATE FUNCTION dv_func() RETURNS dv_dst LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN ROW(1, '\x4649584d45'::bytea)::dv_src;
+END;
+$$;
+SELECT dv_func();
+ALTER TYPE dv_src ALTER ATTRIBUTE b TYPE text;
+ALTER TYPE dv_dst ALTER ATTRIBUTE b TYPE text;
+SELECT dv_func();
+DROP FUNCTION dv_func();
+DROP TYPE dv_src, dv_dst;
+DROP FUNCTION dv_exec(text);
