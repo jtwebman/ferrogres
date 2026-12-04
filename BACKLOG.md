@@ -926,11 +926,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
 ### P1-186 inet/rangetypes leftovers: network << index quals, range <@ simplification, range subtype USAGE
-- status: todo
+- status: doing (agent, branch p1-186)
 - deps: —
 - owns: crates/query (plan: indxpath special operators / planner support functions), crates/query typecmds
 - do: inet: btree index quals derived from `i << cidr` / `<<=` (network.c network_subset_support / match_network_subset: >= network_scan_first and <= network_scan_last), so inet_idx1 plans match; rangetypes: `elem <@ range` planner support (rangetypes.c elem_contained_by_range_support → plain comparisons with the bounds); CREATE TYPE ... AS RANGE checks USAGE on the subtype ("permission denied for type %s").
 - done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
+
+### P1-190 near-pass sweep from the 154/243 run (non-planner)
+- status: doing (agent, branch p1-190)
+- deps: —
+- owns: whatever each hunk needs, except crates/query/src/plan (P1-186); keep each fix small
+- do: re-run each on current main first: compression + strings (pg_column_compression reports lz4/pglz for values stock stores uncompressed: carry the stored form from deform, or decide from the on-disk varlena header), domain (ALTER TYPE ALTER/DROP ATTRIBUTE on a composite used by a domain CHECK: "cannot alter type \"%s\" because constraint c1 uses it" vs stock), guc ("function already exists with same argument types" + rest), sysviews (Bump memory context row, pg_locks rows), tsrf ("set-returning functions is not supported yet" contexts), portals_inflight (plpgsql OPEN while a portal is being set up: "cannot drop portal \"%s\" while it is being set up"; plpgsql cursors visible as SQL portals).
+- done when: as many of those files as possible pass run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-189 P1-183 leftovers: PHV quals as index conds, hashable arrays/records, appendrel gaps
 - status: todo
