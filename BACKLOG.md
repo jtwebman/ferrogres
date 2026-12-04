@@ -980,7 +980,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone; whole stock 0 diffs; regress count not lower.
 
 ### P1-197 RowCompare index quals
-- status: doing (agent, branch p1-197)
+- status: done
+- note: executor uses the row's first column as a scan key + heap recheck of the whole row (not nbtree SK_ROW_HEADER keys): exact but reads more entries than stock. Fixed btree bug: DESC/NULLS FIRST scans stopped at leading NULLs (wrong results for plain quals too). Left: btree_index ROW hunks on pg_proc (catalogs always seq-scanned, P2-4c); create_index `(a,b) in ((1,1001),(null,null))` stays ROW = ROW (parse).
 - deps: —
 - owns: crates/query (plan indxpath, exec index scan keys)
 - do: from P1-193: `ROW(c1, c2) <= ROW(2, 5)` as a btree index cond (indxpath.c match_rowcompare_to_indexcol, expand_indexqual_rowcompare incl. `<`→`<=` when truncated to a prefix), costing, executor row-compare scan keys (nbtree SK_ROW_HEADER). index_including hunks; also check create_index / btree_index for row-compare plans.
@@ -1000,6 +1001,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (tablecmds create/LIKE/inheritance merge, exec modifytable returning), crates/catalog (constraints)
 - do: create_table_like: CHECK constraints from LIKE INCLUDING CONSTRAINTS merged with inherited ones ("merging constraint \"%s\" with inherited definition" NOTICE, not "already exists"); NOT NULL NO INHERIT copied by LIKE; "not-null constraints on partitioned tables cannot be NO INHERIT" / "cannot add NO INHERIT constraint to partitioned table"; LIKE of/into foreign tables (no index creation on foreign tables, \d+ output); recheck storage hunks after P1-192. update: "cannot retrieve a system column in this context" for RETURNING system columns (xmin/xmax) on a routed partitioned INSERT/UPDATE (stock: virtual slot after routing); upsert_test `t t` vs `t f` hunk. Leave planner Output-order hunks (P1-196 area).
 - done when: create_table_like passes individually (or remaining hunks listed); update hunks above gone; stock 0 diffs.
+
+### P1-200 near-pass sweep (167 run): planner/EXPLAIN gist, limit
+- status: doing (agent, branch p1-200)
+- deps: —
+- owns: crates/query (plan, explain)
+- do: gist: trivial Subquery Scan over a LATERAL Limit not removed (setrefs.c trivial_subqueryscan / set_subqueryscan_references); expression-index Index Cond / Order By printed `((circle(p, '1'::double precision)) @> ...)` — stock parens the index expression only when it's a Var-like index column reference (ruleutils get_rule_expr on index expressions). limit: Result above Sort for a projection with SRF/volatile (expected `->  Result` over Sort with physical Output); extra parens around Agg-output references `((sum(tenthous)))::double precision` in upper Output lines. Run the files individually first; the 167 diffs are build/scratch/diffs167.txt.
+- done when: gist and limit pass individually; whole stock 0 diffs; regress count not lower.
+
+### P2-4f near-pass sweep (167 run): storage vacuum, gin, portals
+- status: doing (agent, branch p2-4f)
+- deps: —
+- owns: crates/storage (nbtree, gin, heapam/FSM, vacuum), crates/query (vacuum command)
+- do: vacuum: "cannot insert oversized tuple of size 2712 on internal page of index \"no_index_cleanup_idx\"" where stock succeeds (nbtsplitloc / _bt_truncate suffix truncation of pivot tuples, _bt_check_third_page limits; from P2-4e) and six `t`/`f` lines (check what they test: relpages/reltuples/visibility after VACUUM options like INDEX_CLEANUP, TRUNCATE, PROCESS_TOAST, SKIP_DATABASE_STATS, BUFFER_USAGE_LIMIT); gin: line 12 `t` vs `f` (pending list / fastupdate?); portals: expected ~1280 `28 | one` vs `18 | one` (heap tuple placement / FSM after UPDATE: where stock puts the new tuple version).
+- done when: vacuum, gin, portals pass individually; stock 0 diffs; regress count not lower.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1713,6 +1728,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-197: RowCompare btree index conds (match_rowcompare_to_indexcol / expand_indexqual_rowcompare, `<`→`<=` on prefix), rowcomparesel costing, executor first-column key + recheck; RowExpr comparison collations; btree scans on DESC/NULLS FIRST indexes no longer stop at leading NULLs (wrong results). index_including passes. Stock rowcompare_index. Whole stock 212/212. Regress before merge: 167/243.
 - P1-199: LIKE INCLUDING CONSTRAINTS merges with inherited checks (NOTICE), NO INHERIT not-null copied (partitioned errors), LIKE-copied not-null names kept on merge, foreign-table LIKE skips indexes/storage; RETURNING system columns on unconverted routed rows error; ON CONFLICT DO UPDATE locks the row first (xmax). create_table_like passes individually. Whole stock 211/211.
 - P1-196: EXPLAIN prints physical tlists where createplan would (CP_EXACT/SMALL/LABEL_TLIST derived in explain, punts per use_physical_tlist); no physical tlist for rels pulled up under grouping sets; EXISTS subplans simplified (no `Output: 1`). tsrf passes individually; select_parallel 44→10 hunks. Stock physical_tlist. Whole stock 210/210.
 - P1-192: CREATE TABLE STORAGE clause (ColumnDef storage/storage_clause, shared attribute_storage), LIKE INCLUDING STORAGE/COMPRESSION, inheritance storage/compression merge + conflict errors, inline-compressed values keep their method on copy (recompressed with the stored method, ponytail). compression, compression_lz4 pass individually.
