@@ -1352,6 +1352,8 @@ pub(crate) struct AfterEvent {
     new: Option<Row>,
     /// The new row's tid (an RI check skips a row that is gone by then).
     new_tid: Option<storage::Tid>,
+    /// The old row's tid.
+    old_tid: Option<storage::Tid>,
     /// The statement's transition tables, for a trigger that names them.
     trans: Option<Rc<TransTables>>,
     /// The subtransaction that queued it: rolling that back drops it.
@@ -1645,6 +1647,7 @@ impl AfterQueue {
                 old: old.cloned(),
                 new: new.cloned(),
                 new_tid: tids.1,
+                old_tid: tids.0,
                 trans: (t.row.tgoldtable.is_some() || t.row.tgnewtable.is_some())
                     .then(|| self.trans_for(rt.rel.oid, event)),
                 subid: cx.xact.subid(),
@@ -1709,48 +1712,79 @@ impl AfterQueue {
         let mut q: std::collections::VecDeque<AfterEvent> =
             std::mem::take(&mut *self.0.borrow_mut()).into();
         while let Some(e) = q.pop_front() {
-            let t = &e.rt.trigs[e.trig];
-            if t.recheck
-                && let (Some(n), Some(tid)) = (e.new.as_ref(), e.new_tid)
-            {
-                let t0 = std::time::Instant::now();
-                let index = t.row.tgconstrindid;
-                crate::indexcmds::unique_recheck(cx, e.rt.rel.oid, index, n, tid, true)?;
-                cx.trigger_fired(e.rt.rel.oid, &t.row, t0.elapsed().as_secs_f64());
-                continue;
-            }
-            if let Some(f) = t.ri {
-                let mut spill = AfterQueue(Default::default(), trans.clone());
-                let t0 = std::time::Instant::now();
-                crate::ri_triggers::fire(
-                    cx,
-                    f,
-                    t.row.tgconstraint,
-                    (e.old.as_ref(), e.new.as_ref()),
-                    e.new_tid,
-                    &mut spill,
-                )?;
-                cx.trigger_fired(e.rt.rel.oid, &t.row, t0.elapsed().as_secs_f64());
-                let new = std::mem::take(&mut *spill.0.borrow_mut());
-                q.retain(|x| !new.iter().any(|n| x.superseded_by(n)));
-                q.extend(new);
-                continue;
-            }
-            let call = |cx: &ExecCx| {
-                e.rt.call(
-                    cx,
-                    t,
-                    e.event,
-                    e.old.as_ref(),
-                    e.new.as_ref(),
-                    e.trans.as_deref(),
-                )
+            // AfterTriggerExecute fetches the rows into slots: their pages
+            // stay pinned while the trigger runs (no pruning there)
+            let pins: Vec<(storage::RelFileLocator, u32)> = match e.event & ROW {
+                0 => Vec::new(),
+                _ => {
+                    let loc = cx.io.cat.locator(cx.cluster, e.rt.rel.oid)?;
+                    [e.old_tid, e.new_tid]
+                        .into_iter()
+                        .flatten()
+                        .map(|t| (loc, t.0))
+                        .collect()
+                }
             };
-            match e.role {
-                Some(r) => crate::exec::sqlfunc::as_role(cx, r, call)?,
-                None => call(cx)?,
-            };
+            for &(l, b) in &pins {
+                cx.cluster.pin(l, b);
+            }
+            let r = Self::fire_one(cx, &e, &trans, &mut q);
+            for &(l, b) in &pins {
+                cx.cluster.unpin(l, b);
+            }
+            r?;
         }
+        Ok(())
+    }
+
+    /// One event of [`Self::fire`]; events it queues go on `q`.
+    fn fire_one(
+        cx: &ExecCx,
+        e: &AfterEvent,
+        trans: &Trans,
+        q: &mut std::collections::VecDeque<AfterEvent>,
+    ) -> Result<()> {
+        let t = &e.rt.trigs[e.trig];
+        if t.recheck
+            && let (Some(n), Some(tid)) = (e.new.as_ref(), e.new_tid)
+        {
+            let t0 = std::time::Instant::now();
+            let index = t.row.tgconstrindid;
+            crate::indexcmds::unique_recheck(cx, e.rt.rel.oid, index, n, tid, true)?;
+            cx.trigger_fired(e.rt.rel.oid, &t.row, t0.elapsed().as_secs_f64());
+            return Ok(());
+        }
+        if let Some(f) = t.ri {
+            let mut spill = AfterQueue(Default::default(), trans.clone());
+            let t0 = std::time::Instant::now();
+            crate::ri_triggers::fire(
+                cx,
+                f,
+                t.row.tgconstraint,
+                (e.old.as_ref(), e.new.as_ref()),
+                e.new_tid,
+                &mut spill,
+            )?;
+            cx.trigger_fired(e.rt.rel.oid, &t.row, t0.elapsed().as_secs_f64());
+            let new = std::mem::take(&mut *spill.0.borrow_mut());
+            q.retain(|x| !new.iter().any(|n| x.superseded_by(n)));
+            q.extend(new);
+            return Ok(());
+        }
+        let call = |cx: &ExecCx| {
+            e.rt.call(
+                cx,
+                t,
+                e.event,
+                e.old.as_ref(),
+                e.new.as_ref(),
+                e.trans.as_deref(),
+            )
+        };
+        match e.role {
+            Some(r) => crate::exec::sqlfunc::as_role(cx, r, call)?,
+            None => call(cx)?,
+        };
         Ok(())
     }
 }

@@ -845,6 +845,10 @@ pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Re
     // visibilitymap_pin: extends the map (vm_extend's smgr invalidation
     // makes the next insert ask the FSM)
     vm_pin(&mut pool, c, rel, blk)?;
+    // ConditionalLockBufferForCleanup: someone else has it pinned
+    if c.pinned(rel, blk) {
+        return Ok(Some(0));
+    }
     let horizon = c.removable_horizon(rel, o.top_xid);
     let old_vmbits = pool_vm_status(&mut pool, c, rel, blk)?;
     if old_vmbits & VM_ALL_VISIBLE != 0 {

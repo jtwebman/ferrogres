@@ -896,6 +896,8 @@ pub struct HeapScan<'a> {
     /// buffer while the scan is on it (`rs_cbuf`), also between a
     /// cursor's FETCHes.
     pin: Option<crate::bufmgr::LocalPin>,
+    /// The block we hold a pin on (the page being read).
+    pinned: Option<u32>,
 }
 
 impl<'a> HeapScan<'a> {
@@ -928,6 +930,7 @@ impl<'a> HeapScan<'a> {
             prune: None,
             pruned: 0,
             pin: None,
+            pinned: None,
         })
     }
 
@@ -949,8 +952,16 @@ impl<'a> HeapScan<'a> {
         self.prune = Some(o);
     }
 
+    /// Let go of the page we were on (`ReleaseBuffer`).
+    fn unpin(&mut self) {
+        if let Some(b) = self.pinned.take() {
+            self.cluster.unpin(self.rel, b);
+        }
+    }
+
     fn load(&mut self, blkno: u32) -> Result<()> {
         self.release();
+        self.unpin();
         let c = &*self.cluster;
         let (ours, pin) =
             (c.buffers).read_pinned(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page, true)?;
@@ -983,6 +994,8 @@ impl<'a> HeapScan<'a> {
             c.buffers
                 .read(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
         }
+        c.pin(self.rel, blkno);
+        self.pinned = Some(blkno);
         self.max_off = if page::is_new(&self.page[..]) {
             0
         } else {
@@ -1011,6 +1024,7 @@ impl<'a> HeapScan<'a> {
             if self.off >= self.max_off {
                 if self.next_block >= self.nblocks {
                     self.release();
+                    self.unpin();
                     return Ok(None);
                 }
                 self.next_block += 1;
@@ -1057,6 +1071,7 @@ impl HeapScan<'static> {
 impl Drop for HeapScan<'_> {
     fn drop(&mut self) {
         self.release();
+        self.unpin();
     }
 }
 
