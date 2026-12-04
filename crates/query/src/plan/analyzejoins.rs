@@ -2,7 +2,10 @@
 //! columns (plan/analyzejoins.c `rel_supports_distinctness`,
 //! `rel_is_distinct_for`, `query_supports_distinctness`,
 //! `query_is_distinct_for`; path/indxpath.c
-//! `relation_has_unique_index_for`), for `innerrel_is_unique`.
+//! `relation_has_unique_index_for`), for `innerrel_is_unique`; and the
+//! join removals built on them: left joins, unique semi joins and
+//! self-joins (analyzejoins.c `remove_useless_self_joins`, matched against
+//! upstream's jointree-based version).
 
 use super::equivclass::{self, Ecs, Em};
 use super::wincond::{equality_compatible, nondeterministic};
@@ -435,9 +438,10 @@ fn reduce_semijoin(n: &mut JoinNode, inner: usize) -> bool {
     reduce_semijoin(&mut j.larg, inner) || reduce_semijoin(&mut j.rarg, inner)
 }
 
-/// `remove_useless_outer_joins` (until nothing more goes) and
-/// `reduce_unique_semijoins`, on the join tree. A removed relation stays
-/// in the range table, unscanned (`remove_rels_from_query_tree`).
+/// query_planner's join simplification loop (planmain.c `restart`):
+/// outer joins, semi joins and (`sje`: `enable_self_join_elimination`)
+/// self joins, until none goes. A removed relation stays in the range
+/// table, unscanned (`remove_rels_from_query_tree`).
 pub(super) fn remove_useless_joins(cat: &CatalogSnapshot, q: &mut Query, sje: bool) {
     loop {
         remove_useless_outer_joins(cat, q);
@@ -447,6 +451,8 @@ pub(super) fn remove_useless_joins(cat: &CatalogSnapshot, q: &mut Query, sje: bo
     }
 }
 
+/// `remove_useless_outer_joins` (until nothing more goes) and
+/// `reduce_unique_semijoins`, on the join tree.
 fn remove_useless_outer_joins(cat: &CatalogSnapshot, q: &mut Query) {
     while let Some(inner) =
         (q.jointree.fromlist.iter()).find_map(|n| removable_left_join(cat, q, n))
@@ -1015,6 +1021,20 @@ fn drop_mark_columns(tl: &mut Vec<TargetEntry>, n: usize) {
 /// ponytail: stock goes on through the pass with stale facts; the caller
 /// starts over instead.
 fn remove_useless_self_joins(cat: &CatalogSnapshot, q: &mut Query) -> bool {
+    // no work without a table read twice
+    let mut rels = BTreeSet::new();
+    q.jointree
+        .fromlist
+        .iter()
+        .for_each(|n| super::rels_of(n, &mut rels));
+    let mut tables = BTreeSet::new();
+    let twice = (rels.iter()).any(|&r| match q.rte(r).kind {
+        RteKind::Relation { relid, .. } => !tables.insert(relid),
+        _ => false,
+    });
+    if !twice {
+        return false;
+    }
     let s = SjeInfo::build(cat, q);
     for level in &s.levels {
         let cands = sje_candidates(cat, q, level);
