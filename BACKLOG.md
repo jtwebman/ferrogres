@@ -1199,7 +1199,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those join hunks gone; stock test with the cases; whole stock 0 diffs.
 
 ### P1-221 small-file sweep A: copy2, psql_pipeline, sqljson_jsontable, vacuum, update, privileges TRUNCATE
-- status: todo
+- status: doing (agent, branch p1-221)
 - deps: —
 - owns: crates/query (copy on_error, truncate perms, jsontable plan order, update RLS order), crates/server (pipeline GUC reset), crates/storage/vacuum (reltuples)
 - do: 185 run, each file 1–3 hunks: copy2 — ON_ERROR ignore must still raise a hard (non-soft) input error ("invalid input syntax for type widget") with COPY CONTEXT; psql_pipeline — statement_timeout shows 5s instead of 0 after a pipeline (SET LOCAL/transaction-end reset inside pipeline?); sqljson_jsontable — nested PLAN rows ordered wrong (outer-first nesting); vacuum — reltuples stays -1 ("reltuples_unknown" t) after the VACUUM cases in vacuum.out ~744/777; update — RLS WITH CHECK on cross-partition move checked before the destination BEFORE trigger (error lands on the wrong statement) and Seq Scan Output column order `t.a, t.ctid`; privileges — TRUNCATE of a parent checks children's privileges (stock: only named rels).
