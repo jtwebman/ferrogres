@@ -182,6 +182,10 @@ pub struct JsonConstructorExpr {
     pub returning: JsonReturning,
     pub absent_on_null: bool,
     pub unique: bool,
+    /// JSON_ARRAY(query): the transformed subquery, kept for ruleutils.
+    pub orig_query: Option<Box<Query>>,
+    /// Input FORMAT of JSON_ARRAY(query).
+    pub format: Option<parser::ast::JsonFormat>,
     pub location: Loc,
 }
 

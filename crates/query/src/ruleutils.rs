@@ -336,7 +336,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             Collate(_) => false,
             FieldSelect(_) => !matches!(parent, FieldSelect(_)),
             Op(o) if o.kind == OpKind::NullIf => true,
-            Op(_) | SubLink(_) | NullTest(_) | BooleanTest(_) => {
+            Op(_) | SubLink(_) | NullTest(_) | BooleanTest(_) | JsonIsPredicate(_) => {
                 if self.pretty.paren
                     && let Op(po) = parent
                     && po.kind == OpKind::Op
@@ -772,9 +772,12 @@ impl<'a, 'b> Dp<'a, 'b> {
         }
         let _ = write!(self.buf, "{}(", jd::ctor_name(c.ctype));
         if c.ctype == JsonCtorType::ArrayQuery {
-            // ponytail: the original subquery isn't kept, so the executable
-            // COALESCE form is shown.
-            if let Some(f) = &c.func {
+            if let Some(q) = &c.orig_query {
+                self.query_def(q, None, false, self.indent_level);
+                if let Some(f) = &c.format {
+                    self.buf.push_str(&jd::format(f));
+                }
+            } else if let Some(f) = &c.func {
                 self.expr(f, true);
             }
         }

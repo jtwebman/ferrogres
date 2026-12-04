@@ -603,9 +603,21 @@ fn node(s: &mut Out, e: &Expr) {
             s.push_str(" :returning {JSONRETURNING :format ");
             json_format(s, &c.returning.format);
             w!(
-                " :typid {} :typmod {}}} :orig_query <> :format <> :absent_on_null {} :unique {} :location -1}}",
+                " :typid {} :typmod {}}} :orig_query ",
                 c.returning.typid,
-                c.returning.typmod,
+                c.returning.typmod
+            );
+            match &c.orig_query {
+                Some(q) => query(s, q, false),
+                None => s.push_str("<>"),
+            }
+            s.push_str(" :format ");
+            match &c.format {
+                Some(f) => json_format(s, f),
+                None => s.push_str("<>"),
+            }
+            w!(
+                " :absent_on_null {} :unique {} :location -1}}",
                 c.absent_on_null,
                 c.unique
             );

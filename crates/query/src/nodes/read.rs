@@ -259,11 +259,15 @@ impl<'a> Reader<'a> {
 
     /// `:name {JSONFORMAT ...}`.
     fn json_format(&mut self, name: &str) -> Result<parser::ast::JsonFormat> {
-        use parser::ast::{JsonEncoding as E, JsonFormatType as F};
         match self.token() {
             Some(t) if t.strip_prefix(':') == Some(name) => {}
             _ => return Err(self.bad()),
         }
+        self.json_format_body()
+    }
+
+    fn json_format_body(&mut self) -> Result<parser::ast::JsonFormat> {
+        use parser::ast::{JsonEncoding as E, JsonFormatType as F};
         self.expect("{")?;
         self.expect("JSONFORMAT")?;
         let format_type = match self.int("format_type")? {
@@ -559,8 +563,20 @@ impl<'a> Reader<'a> {
                 let typid = self.oid("typid")?;
                 let typmod = self.int("typmod")?;
                 self.expect("}")?;
-                self.fixed("orig_query", "<>")?;
-                self.fixed("format", "<>")?;
+                self.expect(":orig_query")?;
+                let orig_query = if self.peek() == Some("<>") {
+                    self.token();
+                    None
+                } else {
+                    Some(Box::new(self.query()?))
+                };
+                self.expect(":format")?;
+                let ifmt = if self.peek() == Some("<>") {
+                    self.token();
+                    None
+                } else {
+                    Some(self.json_format_body()?)
+                };
                 Expr::JsonConstructor(Box::new(JsonConstructorExpr {
                     ctype,
                     args,
@@ -573,6 +589,8 @@ impl<'a> Reader<'a> {
                     },
                     absent_on_null: self.boolean("absent_on_null")?,
                     unique: self.boolean("unique")?,
+                    orig_query,
+                    format: ifmt,
                     location: self.location()?,
                 }))
             }
