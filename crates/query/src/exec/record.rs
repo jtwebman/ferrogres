@@ -291,12 +291,21 @@ pub fn compare_cat(
     b: &Datum,
     mode: catalog::typecmp::RecordMode,
 ) -> Result<i32> {
-    let (r1, r2) = (deform(cat, a)?, deform(cat, b)?);
+    compare_records(cat, &deform(cat, a)?, &deform(cat, b)?, mode)
+}
+
+/// [`compare_cat`] of two deformed records.
+fn compare_records(
+    cat: &CatalogSnapshot,
+    r1: &Record,
+    r2: &Record,
+    mode: catalog::typecmp::RecordMode,
+) -> Result<i32> {
     // record_eq looks up the columns' equality operators, record_cmp their
     // comparison functions.
     // ponytail: equality still compares with the btree comparison, so a
     // column type with only a hash opclass is refused.
-    catalog::typecmp::record_compare(&r1, &r2, mode, &|t| {
+    catalog::typecmp::record_compare(r1, r2, mode, &|t| {
         cat.type_cmp(t).map_err(|e| {
             if mode != catalog::typecmp::RecordMode::Eq || e.code != sqlstate::UNDEFINED_FUNCTION {
                 return e;
@@ -318,12 +327,9 @@ pub fn cmp_native(prosrc: &str) -> Option<super::funcs::Native> {
     macro_rules! op {
         ($mode:expr, |$c:ident| $e:expr) => {
             Scalar(|cx, a| {
-                let $c = compare_cat(
-                    cx.io.cat,
-                    a[0].as_ref().unwrap(),
-                    a[1].as_ref().unwrap(),
-                    $mode,
-                )?;
+                let (x, y) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
+                let (x, y) = (deform_io(&cx.io, x)?, deform_io(&cx.io, y)?);
+                let $c = compare_records(cx.io.cat, &x, &y, $mode)?;
                 Ok(Some($e))
             })
         };
