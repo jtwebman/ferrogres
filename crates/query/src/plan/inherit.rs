@@ -550,6 +550,8 @@ impl Planner<'_, '_> {
             prune,
             merge,
             ordered,
+            parallel: 0,
+            aware: None,
         }
     }
 
@@ -558,7 +560,10 @@ impl Planner<'_, '_> {
     /// (`set_append_rel_size` + `create_append_plan`). A scan that reads
     /// columns only for its quals projects them away (a `Result`).
     pub(super) fn inherited_scan(&self, rti: usize, qual: Vec<Expr>) -> Result<Plan> {
-        Ok(self.inherited_scans(rti, qual, None, None)?.swap_remove(0))
+        Ok(self
+            .inherited_scans(rti, qual, None, None)?
+            .0
+            .swap_remove(0))
     }
 
     /// [`Planner::inherited_scan`] and, with `order` (the ORDER BY's
@@ -574,7 +579,7 @@ impl Planner<'_, '_> {
         qual: Vec<Expr>,
         order: Option<(&super::indxpath::Want, &[SortGroupClause])>,
         mut scans: Option<&mut Vec<MemberScan>>,
-    ) -> Result<Vec<Plan>> {
+    ) -> Result<(Vec<Plan>, Option<Plan>)> {
         let cols = self.append_cols(rti, &qual);
         let mut read = cols.clone();
         for &a in self.needed.get(&rti).into_iter().flatten() {
@@ -682,9 +687,10 @@ impl Planner<'_, '_> {
                 {
                     out.push(self.member_scan(rti, c, cols.clone(), qual.clone()));
                 }
+                let partial = self.member_partial(rti, c, &seq)?;
                 let paths = self.member_paths(rti, c, seq, want)?;
                 if read.len() == cols.len() {
-                    return Ok(paths);
+                    return Ok((paths, partial));
                 }
                 let tlist: Vec<Expr> = cols
                     .iter()
@@ -700,19 +706,30 @@ impl Planner<'_, '_> {
                         )
                     })
                     .collect();
-                Ok((paths.into_iter())
-                    .map(|(scan, keys)| {
-                        let p = Plan::Result {
-                            tlist: tlist.clone(),
-                            qual: Vec::new(),
-                            child: Some(Box::new(scan)),
-                        };
-                        (p, keys)
-                    })
-                    .collect())
+                let project = |scan| Plan::Result {
+                    tlist: tlist.clone(),
+                    qual: Vec::new(),
+                    child: Some(Box::new(scan)),
+                };
+                Ok((
+                    (paths.into_iter())
+                        .map(|(scan, keys)| (project(scan), keys))
+                        .collect(),
+                    partial.map(project),
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
+        let (members, partials): (Vec<_>, Vec<_>) = members.into_iter().unzip();
+        let partial = self.partial_append(
+            rti,
+            &qual,
+            members.iter().map(|m| &m[0].0).collect(),
+            partials,
+            &cols,
+        );
         let append = |children: Vec<Plan>, merge: Vec<SortKey>, ordered| Plan::Append {
+            parallel: 0,
+            aware: None,
             children,
             apprelid: rti,
             cols: cols.clone(),
@@ -726,7 +743,7 @@ impl Planner<'_, '_> {
             false,
         )];
         let (Some(w), Some(est)) = (want, self.estimator()) else {
-            return Ok(out);
+            return Ok((out, partial));
         };
         let member_keys = |c| {
             let mut keys = w.pathkeys.clone();
@@ -741,7 +758,7 @@ impl Planner<'_, '_> {
                 .any(|(_, pk)| !pk.is_empty() && (pk.starts_with(&keys) || keys.starts_with(pk)))
         });
         if !some_sorted {
-            return Ok(out);
+            return Ok((out, partial));
         }
         let en = self.g.env.map(|e| e.enable).unwrap_or_default();
         let (mut total, mut startup) = (Vec::new(), Vec::new());
@@ -815,7 +832,7 @@ impl Planner<'_, '_> {
                 }
             };
             let (Some(t), Some(s)) = (by(0), by(1)) else {
-                return Ok(out);
+                return Ok((out, partial));
             };
             total.push(t);
             startup.push(s);
@@ -831,7 +848,54 @@ impl Planner<'_, '_> {
             }
             out.push(append(children, keys.clone(), asc || desc));
         }
-        Ok(out)
+        Ok((out, partial))
+    }
+
+    /// A member's cheapest partial path (`create_plain_partial_paths` for
+    /// an other-member rel: no minimum size), `seq` its plain scan; None
+    /// without workers.
+    fn member_partial(&self, rti: usize, c: &InhChild, seq: &Plan) -> Result<Option<Plan>> {
+        let (
+            Some(env),
+            Plan::SeqScan {
+                cols,
+                qual,
+                sample: None,
+                ..
+            },
+        ) = (self.g.env, seq)
+        else {
+            return Ok(None);
+        };
+        if !self.g.parallel_ok
+            || !super::parallel::rel_consider_parallel(self.cat, self.q.rte(c.rti), qual)
+        {
+            return Ok(None);
+        }
+        let cur = (self.cat.locator(env.cluster, c.relid))
+            .and_then(|l| env.cluster.nblocks(l))
+            .unwrap_or(0);
+        let (pages, _) = super::cost::rel_size(self.cat, c.relid, cur);
+        let workers =
+            super::parallel::compute_parallel_worker(self.cat, env.par, c.relid, pages, -1.0, true);
+        if workers == 0 {
+            return Ok(None);
+        }
+        if !self.cat.rel(c.relid).is_some_and(|r| r.relhasindex) {
+            let mut p = seq.clone();
+            if let Plan::SeqScan { parallel, .. } = &mut p {
+                *parallel = workers;
+            }
+            return Ok(Some(p));
+        }
+        let ms = self.member_scan(rti, c, cols.clone(), qual.clone());
+        let w = super::indxpath::Want {
+            partial_workers: workers,
+            parallel: true,
+            member: true,
+            ..Default::default()
+        };
+        super::indxpath::cheapest_partial(self.cat, env, &w, &ms.scanrel(self))
     }
 
     /// `build_partition_pathkeys` when the members are a partitioned

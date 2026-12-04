@@ -2403,7 +2403,10 @@ pub enum Plan {
     /// `merge` keys a Merge Append (nodeMergeAppend.c): each child sorted
     /// on them, merged into one sorted stream. `ordered`: a plain Append
     /// whose children already come in the wanted order (costed like
-    /// cost_append's ordered case).
+    /// cost_append's ordered case). `parallel`: a partial Append's
+    /// workers (0: not partial); `aware`: a parallel-aware one ("Parallel
+    /// Append") with its first partial child (`first_partial_path`; the
+    /// children before it are non-partial).
     Append {
         children: Vec<Plan>,
         apprelid: usize,
@@ -2411,6 +2414,8 @@ pub enum Plan {
         prune: Option<Box<AppendPrune>>,
         merge: Vec<SortKey>,
         ordered: bool,
+        parallel: u32,
+        aware: Option<usize>,
     },
     /// A scan or join proven empty by a constant FALSE qual (a dummy rel;
     /// stock's Result of `RESULT_TYPE_SCAN` / `RESULT_TYPE_JOIN`): returns
@@ -2646,6 +2651,8 @@ pub struct ScanCost {
     pub rel_rows: f64,
     /// The table's tuple count (`baserel->tuples`).
     pub tuples: f64,
+    /// A partial (parallel) scan's workers (0: not partial).
+    pub workers: u32,
 }
 
 /// Run-time pruning of a partitioned table's Append (`PartitionPruneInfo`):
@@ -2684,7 +2691,10 @@ impl Plan {
     /// A parallel-aware scan's workers (`parallel_workers`); 0: not one.
     pub fn parallel_workers(&self) -> u32 {
         match self {
-            Plan::SeqScan { parallel, .. } | Plan::TidScan { parallel, .. } => *parallel,
+            Plan::SeqScan { parallel, .. }
+            | Plan::TidScan { parallel, .. }
+            | Plan::Append { parallel, .. } => *parallel,
+            Plan::IndexScan { cost, .. } | Plan::BitmapHeapScan { cost, .. } => cost.workers,
             _ => 0,
         }
     }
@@ -2694,6 +2704,7 @@ impl Plan {
         match self {
             Plan::Hash { parallel, .. } => *parallel,
             Plan::HashJoin { inner, .. } => inner.parallel_aware(),
+            Plan::Append { aware, .. } => aware.is_some(),
             p => p.parallel_workers() > 0,
         }
     }

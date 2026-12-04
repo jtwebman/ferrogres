@@ -900,8 +900,13 @@ enum Shape {
     },
     /// Proven empty (a constant FALSE inner join clause).
     Dummy(Rc<Shape>, BTreeSet<usize>),
-    /// A Gather over a partial path.
-    Gather { child: Rc<Shape>, workers: u32 },
+    /// A Gather over a partial path; with `merge` keys a Gather Merge
+    /// (the child sorted on them first if `sort`).
+    Gather {
+        child: Rc<Shape>,
+        workers: u32,
+        merge: Option<(Vec<Pk>, bool)>,
+    },
     /// A semi join RHS made unique on `keys` (each with its btree
     /// opfamily): a hashed Agg, else a Unique over the child (sorted on
     /// `sort` first if given).
@@ -1983,6 +1988,8 @@ impl<'a> Solver<'_, 'a> {
             prune,
             merge,
             ordered: false,
+            parallel: 0,
+            ..
         } = self.plan_of(r, 0)
         else {
             return None;
@@ -2063,6 +2070,8 @@ impl<'a> Solver<'_, 'a> {
             prune,
             merge: Vec::new(),
             ordered: false,
+            parallel: 0,
+            aware: None,
         };
         Some((plan, [startup, total, rows], disabled))
     }
@@ -2713,8 +2722,8 @@ impl<'a> Solver<'_, 'a> {
     }
 
     /// The partial paths of a join (`consider_parallel_nestloop`,
-    /// `hash_inner_and_outer`'s partial hash joins; the join relation
-    /// is parallel safe). ponytail: no partial merge joins.
+    /// `consider_parallel_mergejoin`, `hash_inner_and_outer`'s partial
+    /// hash joins; the join relation is parallel safe).
     fn add_partial(
         &self,
         plist: &mut Vec<Path>,
@@ -2808,7 +2817,8 @@ impl<'a> Solver<'_, 'a> {
                     );
                     let p = self.join_path(
                         &s2,
-                        Method::NestParam { rows },
+                        // (the relation's rows: EXPLAIN divides them)
+                        Method::NestParam { rows: s.rows },
                         o,
                         &ip,
                         Vec::new(),
@@ -2833,6 +2843,38 @@ impl<'a> Solver<'_, 'a> {
                 }
             }
         }
+        // consider_parallel_mergejoin: each partial outer path merged with
+        // the parallel-safe inner paths
+        let (mcs, merge_allowed) = if s.jointype == JoinType::RightSemi {
+            (Vec::new(), false)
+        } else if self.en.mergejoin || s.jointype == JoinType::Full {
+            self.merge_clauses(s)
+        } else {
+            (Vec::new(), true)
+        };
+        if merge_allowed
+            && !mcs.is_empty()
+            && safe_inner.is_some()
+            && !matches!(
+                s.jointype,
+                JoinType::Full | JoinType::Right | JoinType::RightAnti
+            )
+        {
+            let safe: Vec<Path> = (s.inner.iter())
+                .filter(|p| self.safe(&p.shape))
+                .cloned()
+                .collect();
+            for o in opartial {
+                let rows = self.partial_rows(s.rows, self.workers(&o.shape));
+                let s2 = JoinSides {
+                    inner: &safe,
+                    rows,
+                    ..*s
+                };
+                let pathkeys = self.join_pathkeys(s, &o.pathkeys);
+                self.generate_mergejoin_paths(plist, &s2, &mcs, o, false, &pathkeys);
+            }
+        }
         if (self.en.hashjoin || s.jointype == JoinType::Full)
             && s.jointype != JoinType::RightSemi
             && let Some(h) = self.hash_parts(s)
@@ -2854,25 +2896,68 @@ impl<'a> Solver<'_, 'a> {
         }
     }
 
-    /// `generate_gather_paths` of a join relation: a Gather over its
-    /// cheapest partial path, with the relation's rows.
-    /// ponytail: no Gather Merge of join relations.
+    /// `generate_useful_gather_paths` of a join relation: a Gather over
+    /// its cheapest partial path, with the relation's rows, Gather Merges
+    /// over its sorted partial paths and over the cheapest one sorted on
+    /// the query's pathkeys (the leading ones the relation can compute,
+    /// parallel safe: `get_useful_pathkeys_for_relation`).
+    /// ponytail: no Incremental Sort below a Gather Merge.
     fn gather_paths(&self, rel: &mut JoinRel) {
-        let Some(p) = rel.partial.first() else {
+        let Some(cheapest) = rel.partial.first().cloned() else {
             return;
         };
-        let w = self.workers(&p.shape);
-        let g = Path {
-            par_unsafe: true,
-            disabled: p.disabled,
-            est: self.est.cp.gather(p.est, w, Some(rel.rows)),
-            shape: Rc::new(Shape::Gather {
-                child: p.shape.clone(),
-                workers: w,
-            }),
-            pathkeys: Vec::new(),
+        let cp = self.est.cp;
+        let gather = |p: &Path, merge: Option<(Vec<Pk>, bool)>| {
+            let w = self.workers(&p.shape);
+            let (est, disabled, keys) = match &merge {
+                None => (cp.gather(p.est, w, Some(rel.rows)), p.disabled, Vec::new()),
+                Some((k, false)) => (
+                    cp.gather_merge(p.est, w, Some(rel.rows)),
+                    p.disabled,
+                    k.clone(),
+                ),
+                Some((k, true)) => (
+                    cp.gather_merge(
+                        cp.sort(p.est, None),
+                        w,
+                        Some(cp.sorted_gather_rows(p.est.rows, w, rel.rows)),
+                    ),
+                    p.disabled + !self.en.sort as u32,
+                    k.clone(),
+                ),
+            };
+            Path {
+                par_unsafe: true,
+                disabled,
+                est,
+                shape: Rc::new(Shape::Gather {
+                    child: p.shape.clone(),
+                    workers: w,
+                    merge,
+                }),
+                pathkeys: keys,
+            }
         };
-        add_path(&mut rel.paths, g);
+        let mut new = vec![gather(&cheapest, None)];
+        for p in rel.partial.iter().filter(|p| !p.pathkeys.is_empty()) {
+            new.push(gather(p, Some((p.pathkeys.clone(), false))));
+        }
+        let ms = &self.members.0;
+        let n = (self.query.iter())
+            .take_while(|pk| {
+                pk.vars.iter().any(|&v| {
+                    ms[v].relids.is_subset(&rel.relids)
+                        && super::parallel::safe(self.est.cat, [&ms[v].expr])
+                })
+            })
+            .count();
+        let keys = &self.query[..n];
+        if !keys.is_empty() && !contained_in(keys, &cheapest.pathkeys) {
+            new.push(gather(&cheapest, Some((keys.to_vec(), true))));
+        }
+        for g in new {
+            add_path(&mut rel.paths, g);
+        }
     }
 
     /// An item's paths and partial paths (a table's partial scans).
@@ -4699,13 +4784,36 @@ impl Builder<'_> {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
             Shape::Param(_, pp) => pp.plan.clone(),
-            Shape::Gather { child, workers } => Plan::Gather {
-                child: Box::new(self.build(child)),
-                workers: *workers,
-                single_copy: false,
-                invisible: false,
-                merge: Vec::new(),
-            },
+            Shape::Gather {
+                child,
+                workers,
+                merge,
+            } => {
+                let mut child = self.build(child);
+                // (a presorted child: its pathkeys as sort keys over its
+                // columns)
+                let mut keys = Vec::new();
+                if let Some((k, sort)) = merge {
+                    let s = self.sort(child.clone(), k);
+                    if let Plan::Sort {
+                        keys: sk, exprs, ..
+                    } = &s
+                        && (*sort || exprs.is_empty())
+                    {
+                        keys = sk.clone();
+                    }
+                    if *sort {
+                        child = s;
+                    }
+                }
+                Plan::Gather {
+                    child: Box::new(child),
+                    workers: *workers,
+                    single_copy: false,
+                    invisible: false,
+                    merge: keys,
+                }
+            }
             Shape::Memo(c, m) => Plan::Memoize {
                 child: Box::new(self.build(c)),
                 keys: m.keys.clone(),

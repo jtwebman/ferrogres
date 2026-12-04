@@ -224,6 +224,11 @@ pub(crate) struct Want {
     /// The workers of a partial (parallel) seq scan path to Gather
     /// (`create_plain_partial_paths` + `generate_gather_paths`); 0: none.
     pub partial_workers: u32,
+    /// The relation's `consider_parallel` (partial index and bitmap paths
+    /// too), and whether it's an inheritance member (no minimum size in
+    /// `compute_parallel_worker`).
+    pub parallel: bool,
+    pub member: bool,
 }
 
 /// The table to scan (a `RelOptInfo`'s inputs).
@@ -326,7 +331,7 @@ struct IClause {
 }
 
 /// `IndexPath`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct IndexPath {
     index: usize,
     clauses: Vec<IClause>,
@@ -341,6 +346,12 @@ struct IndexPath {
     total: f64,
     rows: f64,
     disabled: u32,
+    /// cost_index's parts for a partial path: the CPU run cost (divided
+    /// among the workers), the heap pages fetched (`rand_heap_pages`) and
+    /// the index pages read (amcostestimate's `indexPages`).
+    cpu: f64,
+    heap_pages: f64,
+    index_pages: f64,
 }
 
 /// A bitmap tree path (`IndexPath` / `BitmapAndPath` / `BitmapOrPath`).
@@ -407,6 +418,9 @@ struct Rel<'a, 'q> {
     /// classes (`match_eclass_clauses_to_index`; those not among the
     /// `ppi_clauses` are index conditions only).
     ec_clauses: Vec<(Expr, usize)>,
+    par: Parallel,
+    /// The partial index and bitmap heap paths `index_paths` made.
+    partial_ix: std::cell::RefCell<Vec<Path>>,
 }
 
 /// The cheapest scan of `r` for `want`, and whether it returns the rows
@@ -525,6 +539,8 @@ fn rel_paths_ex<T>(
         base_rows: 0.0,
         nppi: param.map_or(0, |p| p.0),
         ec_clauses: param.map_or(Vec::new(), |p| p.2.to_vec()),
+        par: env.par,
+        partial_ix: Default::default(),
     };
     rel.indexes = rel.relation_info(env)?;
     rel.rows = clamp_row_est(tuples * rel.selectivity(&r.quals.iter().collect::<Vec<_>>()));
@@ -1314,11 +1330,17 @@ impl Rel<'_, '_> {
     fn partial_paths(&self) -> Vec<Path> {
         let w = self.want.partial_workers;
         let mut list = Vec::new();
-        if w == 0 {
+        if !self.want.parallel {
             return list;
         }
-        add_partial_path(&mut list, self.partial_seqscan(w));
-        if self.en.tidscan
+        if w > 0 {
+            add_partial_path(&mut list, self.partial_seqscan(w));
+        }
+        for p in self.partial_ix.borrow().iter() {
+            add_partial_path(&mut list, p.clone());
+        }
+        if w > 0
+            && self.en.tidscan
             && let Some(p) = self.tidrange_path(w)
         {
             add_partial_path(&mut list, p);
@@ -1334,7 +1356,8 @@ impl Rel<'_, '_> {
         let Some(cheapest) = partial.first() else {
             return;
         };
-        let gather = |sub: &Path, keys: Vec<PathKey>, sort: bool| {
+        // `sort`: sorted first, incrementally with that many presorted keys
+        let gather = |sub: &Path, keys: Vec<PathKey>, sort: Option<usize>| {
             let est = |p: &Path| cost::Est {
                 startup: p.startup,
                 total: p.total,
@@ -1346,10 +1369,20 @@ impl Rel<'_, '_> {
                     self.cp.gather(est(sub), sub.workers, Some(self.rows)),
                     sub.disabled,
                 )
-            } else if sort {
-                let sorted = self.cp.sort(est(sub), None);
+            } else if let Some(n) = sort {
+                let sorted = if n > 0 {
+                    let exprs: Vec<&Expr> = keys[..n].iter().map(|k| &k.expr).collect();
+                    let groups = self.num_groups(&exprs, sub.rows.max(2.0));
+                    self.cp.incremental_sort(est(sub), Some(groups), None)
+                } else {
+                    self.cp.sort(est(sub), None)
+                };
                 (
-                    self.cp.gather_merge(sorted, sub.workers, Some(self.rows)),
+                    self.cp.gather_merge(
+                        sorted,
+                        sub.workers,
+                        Some(self.cp.sorted_gather_rows(sub.rows, sub.workers, self.rows)),
+                    ),
                     sub.disabled + !self.en.sort as u32,
                 )
             } else {
@@ -1373,10 +1406,10 @@ impl Rel<'_, '_> {
                 workers: 0,
             }
         };
-        self.add_path(paths, gather(cheapest, Vec::new(), false));
+        self.add_path(paths, gather(cheapest, Vec::new(), None));
         // generate_gather_paths: the sorted partial paths
         for p in partial.iter().filter(|p| !p.pathkeys.is_empty()) {
-            self.add_path(paths, gather(p, p.pathkeys.clone(), false));
+            self.add_path(paths, gather(p, p.pathkeys.clone(), None));
         }
         let keys = &self.want.pathkeys;
         let rti = self.r.rti;
@@ -1385,11 +1418,29 @@ impl Rel<'_, '_> {
             vs.iter().all(|v| v.varno == rti && v.varlevelsup == 0)
                 && super::parallel::safe(self.cat, [&k.expr])
         });
-        if keys.is_empty() || !ok || contained_in(keys, &cheapest.pathkeys) {
+        if keys.is_empty() || !ok {
             return;
         }
-        // ponytail: no Incremental Sort below a Gather Merge
-        self.add_path(paths, gather(cheapest, keys.clone(), true));
+        // the cheapest partial path sorted, and any partially sorted one
+        // incrementally sorted
+        for (i, p) in partial.iter().enumerate() {
+            if contained_in(keys, &p.pathkeys) {
+                continue;
+            }
+            let n = self.presorted(keys, &p.pathkeys);
+            if i == 0 || n > 0 {
+                self.add_path(paths, gather(p, keys.clone(), Some(n)));
+            }
+        }
+    }
+
+    /// The leading `keys` that `have` already gives, when an incremental
+    /// sort is allowed.
+    fn presorted(&self, keys: &[PathKey], have: &[PathKey]) -> usize {
+        match self.en.incremental_sort {
+            true => keys.iter().zip(have).take_while(|(a, b)| a == b).count(),
+            false => 0,
+        }
     }
 
     /// A Sort of `child` (this table's scan) on `keys`.
@@ -2185,13 +2236,22 @@ impl Rel<'_, '_> {
         };
         let only = !bitmap && self.check_index_only(ix);
         let mut out = Vec::new();
+        // a partial path too (amcanparallel, consider_parallel, not
+        // parameterized, not for a bitmap scan)
+        let partial = !bitmap && self.want.parallel && self.nppi == 0;
+        let mut add = |ip: IndexPath| {
+            if partial && let Some(p) = self.partial_index(&Rc::new(ip.clone())) {
+                self.partial_ix.borrow_mut().push(p);
+            }
+            out.push(ip);
+        };
         if !clauses.is_empty() || !fwd_keys.is_empty() || useful_predicate || only {
-            out.push(self.cost_index(ixno, clauses.clone(), fwd_keys, orderbys, false, only));
+            add(self.cost_index(ixno, clauses.clone(), fwd_keys, orderbys, false, only));
         }
         if useful_possible && !ix.gist {
             let back = self.useful_pathkeys(self.index_pathkeys(ix, true));
             if !back.is_empty() {
-                out.push(self.cost_index(ixno, clauses, back, Vec::new(), true, only));
+                add(self.cost_index(ixno, clauses, back, Vec::new(), true, only));
             }
         }
         out
@@ -2318,8 +2378,13 @@ impl Rel<'_, '_> {
         }
         if !bitindexpaths.is_empty() {
             let bq = self.choose_bitmap_and(bitindexpaths);
-            let p = self.bitmap_heap_path(bq);
+            let p = self.bitmap_heap_path(bq.clone());
             self.add_path(paths, p);
+            if self.want.parallel
+                && let Some(p) = self.bitmap_heap_path_ex(bq, true)
+            {
+                self.partial_ix.borrow_mut().push(p);
+            }
         }
     }
 
@@ -2533,6 +2598,9 @@ impl Rel<'_, '_> {
     ) -> IndexPath {
         let ix = &self.indexes[ixno];
         let cp = &self.cp;
+        // (only btree indexes can be scanned in parallel: their index
+        // pages)
+        let mut index_pages = -1.0;
         let (istartup, itotal, isel) = if ix.gin.is_some() {
             self.gincostestimate(ix, &clauses)
         } else if let Some(st) = ix.brin {
@@ -2542,7 +2610,9 @@ impl Rel<'_, '_> {
         } else if ix.hash {
             self.hashcostestimate(ix, &clauses)
         } else {
-            self.btcostestimate(ix, &clauses)
+            let (s, t, sel, pages) = self.btcostestimate(ix, &clauses);
+            index_pages = pages;
+            (s, t, sel)
         };
         let tuples_fetched = clamp_row_est(isel * self.tuples);
         let (lc, rows) = self.param_of(&clauses);
@@ -2562,6 +2632,11 @@ impl Rel<'_, '_> {
         };
         // the perfectly correlated case: selectivity * table pages, read
         // in order
+        let heap_pages = fetched(if lc > 1.0 {
+            tuples_fetched * lc
+        } else {
+            tuples_fetched
+        });
         let (max_io, min_io) = if lc > 1.0 {
             // repeated scans: cache effects over all of them, pro-rated
             let max_io = fetched(tuples_fetched * lc) * cp.random_page_cost / lc;
@@ -2597,8 +2672,8 @@ impl Rel<'_, '_> {
             .collect();
         let qc = self.qual_cost(qpquals);
         let startup = istartup + qc.startup;
-        let run =
-            (itotal - istartup) + max_io + (cp.cpu_tuple_cost + qc.per_tuple) * tuples_fetched;
+        let cpu = (cp.cpu_tuple_cost + qc.per_tuple) * tuples_fetched;
+        let run = (itotal - istartup) + max_io + cpu;
         // enable_indexscan disables index-only scans too
         let en = self.en.indexscan;
         IndexPath {
@@ -2614,12 +2689,47 @@ impl Rel<'_, '_> {
             total: startup + run,
             rows,
             disabled: !en as u32,
+            cpu,
+            heap_pages,
+            index_pages,
         }
+    }
+
+    /// cost_index's partial path of `ip` (`amcanparallel`: btree), with
+    /// `compute_parallel_worker` on its heap pages (none for an index-only
+    /// scan) and index pages; None without workers.
+    fn partial_index(&self, ip: &Rc<IndexPath>) -> Option<Path> {
+        if ip.index_pages < 0.0 {
+            return None;
+        }
+        let heap = if ip.only { -1.0 } else { ip.heap_pages };
+        let w = super::parallel::compute_parallel_worker(
+            self.cat,
+            self.par,
+            self.r.relid,
+            heap,
+            ip.index_pages,
+            self.want.member,
+        );
+        if w == 0 {
+            return None;
+        }
+        let div = self.cp.parallel_divisor(w);
+        Some(Path {
+            kind: Kind::Index(ip.clone()),
+            startup: ip.startup,
+            total: ip.total - ip.cpu + ip.cpu / div,
+            rows: clamp_row_est(ip.rows / div),
+            disabled: ip.disabled,
+            pathkeys: ip.pathkeys.clone(),
+            tag: 0,
+            workers: w,
+        })
     }
 
     /// `btcostestimate` + `genericcostestimate`: (startup, total,
     /// selectivity) of reading the index.
-    fn btcostestimate(&self, ix: &IndexOpt, clauses: &[IClause]) -> (f64, f64, f64) {
+    fn btcostestimate(&self, ix: &IndexOpt, clauses: &[IClause]) -> (f64, f64, f64, f64) {
         let cp = &self.cp;
         let mut indexcol = 0;
         let mut eq_here = false;
@@ -2783,7 +2893,7 @@ impl Rel<'_, '_> {
         let d = (ix.tree_height + 1.0) * PAGE_CPU_MULTIPLIER * cp.cpu_operator_cost;
         startup += d;
         total += num_sa_scans * d;
-        (startup, total, isel)
+        (startup, total, isel, num_pages)
     }
 
     /// `gistcostestimate` (`genericcostestimate` with no non-leaf pages,
@@ -3226,6 +3336,12 @@ impl Rel<'_, '_> {
 
     /// `cost_bitmap_heap_scan` (with `compute_bitmap_pages`).
     fn bitmap_heap_path(&self, bq: Bitmap) -> Path {
+        self.bitmap_heap_path_ex(bq, false).unwrap()
+    }
+
+    /// `cost_bitmap_heap_scan`; `partial`: create_partial_bitmap_paths'
+    /// path (workers by the heap pages fetched; None without).
+    fn bitmap_heap_path_ex(&self, bq: Bitmap, partial: bool) -> Option<Path> {
         let cp = &self.cp;
         let (icost, isel) = self.tree_cost(&bq);
         let mut tuples_fetched = clamp_row_est(isel * self.tuples);
@@ -3249,6 +3365,24 @@ impl Rel<'_, '_> {
         } else {
             pages_fetched.ceil()
         };
+        let workers = match partial {
+            true => super::parallel::compute_parallel_worker(
+                self.cat,
+                self.par,
+                self.r.relid,
+                pages_fetched,
+                -1.0,
+                self.want.member,
+            ),
+            false => 0,
+        };
+        if partial && workers == 0 {
+            return None;
+        }
+        let div = match workers {
+            0 => 1.0,
+            w => cp.parallel_divisor(w),
+        };
         if maxentries < heap_pages {
             let lossy = (heap_pages - maxentries / 2.0).max(0.0);
             let exact = heap_pages - lossy;
@@ -3266,18 +3400,23 @@ impl Rel<'_, '_> {
         };
         let qc = self.qual_cost(&self.r.quals);
         let startup = icost + qc.startup;
-        let run =
-            pages_fetched * cost_per_page + (cp.cpu_tuple_cost + qc.per_tuple) * tuples_fetched;
-        Path {
+        let run = pages_fetched * cost_per_page
+            + (cp.cpu_tuple_cost + qc.per_tuple) * tuples_fetched / div;
+        let rows = if join { self.rows } else { self.base_rows };
+        Some(Path {
             kind: Kind::Bitmap(bq),
             startup,
             total: startup + run,
-            rows: if join { self.rows } else { self.base_rows },
+            rows: if workers > 0 {
+                clamp_row_est(rows / div)
+            } else {
+                rows
+            },
             disabled: !self.en.bitmapscan as u32,
             pathkeys: Vec::new(),
             tag: 0,
-            workers: 0,
-        }
+            workers,
+        })
     }
 
     /// `find_indexpath_quals`: the clauses and predicates a bitmap tree uses.
@@ -3493,6 +3632,7 @@ impl Rel<'_, '_> {
             rows: p.rows,
             tuples: self.tuples,
             rel_rows: self.base_rows,
+            workers: p.workers,
         }
     }
 
@@ -3511,13 +3651,26 @@ impl Rel<'_, '_> {
             Kind::GatherMerge(sub) => {
                 let mut child = self.create_plan(sub);
                 if !contained_in(&p.pathkeys, &sub.pathkeys) {
-                    child = self.sort_on(child, &p.pathkeys);
+                    child = match self.sort_on(child, &p.pathkeys) {
+                        Plan::Sort {
+                            keys, exprs, child, ..
+                        } => Plan::Sort {
+                            keys,
+                            exprs,
+                            presorted: self.presorted(&p.pathkeys, &sub.pathkeys),
+                            child,
+                        },
+                        c => c,
+                    };
                 }
                 let merge = match &child {
                     Plan::Sort { keys, .. } => keys.clone(),
-                    // ponytail: sorted partial paths (parallel index
-                    // scans) aren't made yet
-                    _ => Vec::new(),
+                    // a sorted partial path (a parallel index scan): its
+                    // pathkeys as sort keys over its columns
+                    c => match self.sort_on(c.clone(), &p.pathkeys) {
+                        Plan::Sort { keys, exprs, .. } if exprs.is_empty() => keys,
+                        _ => Vec::new(),
+                    },
                 };
                 Plan::Gather {
                     merge,

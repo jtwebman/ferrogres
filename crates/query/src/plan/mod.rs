@@ -2700,6 +2700,8 @@ fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
             prune: None,
             merge: Vec::new(),
             ordered: false,
+            parallel: 0,
+            aware: None,
         };
     }
     Plan::Dummy {
@@ -4456,6 +4458,8 @@ impl Planner<'_, '_> {
                 limit,
                 width,
                 partial_workers: 0,
+                parallel: false,
+                member: false,
             },
         ));
     }
@@ -4807,6 +4811,8 @@ impl Planner<'_, '_> {
             prune,
             merge,
             ordered,
+            parallel,
+            aware,
             ..
         } = &scan
             && *apprelid == rti
@@ -4838,6 +4844,8 @@ impl Planner<'_, '_> {
                 prune: prune.clone(),
                 merge: Vec::new(),
                 ordered: *ordered,
+                parallel: *parallel,
+                aware: *aware,
             };
         }
         Plan::Append {
@@ -4851,6 +4859,8 @@ impl Planner<'_, '_> {
             prune: None,
             merge: Vec::new(),
             ordered: false,
+            parallel: 0,
+            aware: None,
         }
     }
 
@@ -4929,12 +4939,31 @@ impl Planner<'_, '_> {
         // a join search's member: its members' scans, for parameterized
         // Appends (add_paths_to_append_rel's parameterized paths)
         let mut scans = (want.is_none() && self.join_wants.contains_key(&rti)).then(Vec::new);
-        let mut cands = self.inherited_scans(
+        let (mut cands, partial) = self.inherited_scans(
             rti,
             qual.clone(),
             want.as_ref().map(|w| (w, &q.sort_clause[..])),
             scans.as_mut(),
         )?;
+        // generate_useful_gather_paths: a Gather over the cheapest partial
+        // path, if cheaper than the plain Append
+        if let Some(p) = partial {
+            if matches!(q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti) {
+                self.partial = Some(p.clone());
+            }
+            let gather = Plan::Gather {
+                workers: p.parallel_workers(),
+                child: Box::new(p),
+                single_copy: false,
+                invisible: false,
+                merge: Vec::new(),
+            };
+            let pair = [cands[0].clone(), gather];
+            if self.cheapest_index(&pair, tree_disabled) == 1 {
+                let [_, g] = pair;
+                cands[0] = g;
+            }
+        }
         if let Some(scans) = scans
             && scans.len() == self.inh[&rti].len()
         {
@@ -5091,7 +5120,7 @@ impl Planner<'_, '_> {
                 }
                 RteKind::Relation { relid, .. } => {
                     let cols = self.scan_cols(rti);
-                    let workers = self.partial_workers(rti, *relid, &qual);
+                    let (consider, workers) = self.partial_workers(rti, *relid, &qual);
                     match self.g.env {
                         Some(env)
                             if self.q.rte(rti).tablesample.is_none()
@@ -5130,7 +5159,8 @@ impl Planner<'_, '_> {
                             };
                             let mut w = want.clone().unwrap_or_default();
                             w.partial_workers = workers;
-                            if workers > 0
+                            w.parallel = consider;
+                            if consider
                                 && matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
                             {
                                 self.partial = indxpath::cheapest_partial(self.cat, env, &w, &sr)?;
@@ -5140,6 +5170,7 @@ impl Planner<'_, '_> {
                             {
                                 let mut jw = jw.clone();
                                 jw.partial_workers = workers;
+                                jw.parallel = consider;
                                 let paths = indxpath::scan_paths(self.cat, env, &jw, &sr)?;
                                 let plan = paths[0].0.clone();
                                 self.param_scans
@@ -5564,6 +5595,8 @@ impl Planner<'_, '_> {
                 prune: None,
                 merge,
                 ordered: false,
+                parallel: 0,
+                aware: None,
             },
         };
         let plain = append(children, Vec::new());
@@ -5638,6 +5671,8 @@ impl Planner<'_, '_> {
                     prune: None,
                     merge: Vec::new(),
                     ordered: false,
+                    parallel: 0,
+                    aware: None,
                 }
             };
             if op.all {
@@ -5693,6 +5728,8 @@ impl Planner<'_, '_> {
                         prune: None,
                         merge: keys.clone(),
                         ordered: false,
+                        parallel: 0,
+                        aware: None,
                     },
                 };
                 cands.push(Plan::Unique {

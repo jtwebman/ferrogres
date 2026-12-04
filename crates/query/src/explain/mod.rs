@@ -1805,7 +1805,13 @@ impl<'a> Ex<'a> {
                 split: AggSplit::Final,
                 ..
             } => format!("Finalize {pname}"),
-            Plan::Hash { .. } | Plan::HashJoin { .. } if text && p.parallel_aware() => {
+            Plan::Hash { .. }
+            | Plan::HashJoin { .. }
+            | Plan::Append { .. }
+            | Plan::IndexScan { .. }
+            | Plan::BitmapHeapScan { .. }
+                if text && p.parallel_aware() =>
+            {
                 format!("Parallel {pname}")
             }
             _ => pname,
@@ -3689,13 +3695,18 @@ impl<'a> Estimator<'a> {
             return e.rows;
         }
         match shown(p, lvl).p {
-            Plan::SeqScan { scanrelid, .. } | Plan::TidScan { scanrelid, .. } => {
+            Plan::SeqScan { scanrelid, .. }
+            | Plan::TidScan { scanrelid, .. }
+            | Plan::IndexScan { scanrelid, .. }
+            | Plan::BitmapHeapScan { scanrelid, .. } => {
                 (self.rels.borrow().get(&(lvl, *scanrelid))).map_or(e.rows, |r| r.1)
             }
             Plan::Hash { child, .. }
             | Plan::Sort { child, .. }
             | Plan::Material { child, .. }
             | Plan::Memoize { child, .. } => self.rel_rows(child, lvl),
+            // an appendrel's rows: its members'
+            Plan::Append { children, .. } => children.iter().map(|c| self.rel_rows(c, lvl)).sum(),
             _ => (self.rel_rows.borrow().get(&(p as *const Plan)).copied()).unwrap_or(e.rows),
         }
     }
@@ -4056,6 +4067,9 @@ impl<'a> Estimator<'a> {
                     }
                     let rows = match c {
                         Plan::Agg { .. } => None,
+                        c if !merge.is_empty() && matches!(**child, Plan::Sort { .. }) => {
+                            Some(cp.sorted_gather_rows(sub.rows, *workers, self.rel_rows(c, lvl)))
+                        }
                         c => Some(self.rel_rows(c, lvl)),
                     };
                     if merge.is_empty() {
@@ -4452,6 +4466,50 @@ impl<'a> Estimator<'a> {
                 Est {
                     startup,
                     total,
+                    rows,
+                    width: es.first().map_or(0, |e| e.width),
+                }
+            }
+            Plan::Append {
+                children,
+                parallel,
+                aware: Some(first),
+                ..
+            } => {
+                // cost_append's parallel-aware case
+                let es: Vec<Est> = children.iter().map(|c| self.est(c, lvl)).collect();
+                let w = *parallel;
+                let div = cp.parallel_divisor(w);
+                let (mut startup, mut total, mut rows) = (0.0, 0.0, 0.0);
+                for (i, (c, e)) in children.iter().zip(&es).enumerate() {
+                    if i == 0 {
+                        startup = e.startup;
+                    } else if i < w as usize {
+                        startup = f64::min(startup, e.startup);
+                    }
+                    if i < *first {
+                        rows += e.rows / div;
+                    } else {
+                        rows += e.rows * (cp.parallel_divisor(partial_workers(c)) / div);
+                        total += e.total;
+                    }
+                    rows = clamp_row_est(rows);
+                }
+                // append_nonpartial_cost
+                let n = (*first).min(es.len());
+                if n > 0 {
+                    let arrlen = (w as usize).min(n);
+                    let mut arr: Vec<f64> = es[..arrlen].iter().map(|e| e.total).collect();
+                    let mut min = arrlen - 1;
+                    for e in &es[arrlen..n] {
+                        arr[min] += e.total;
+                        min = (0..arrlen).fold(0, |m, i| if arr[i] < arr[m] { i } else { m });
+                    }
+                    total += arr.iter().copied().fold(f64::MIN, f64::max);
+                }
+                Est {
+                    startup,
+                    total: total + cp.cpu_tuple_cost * 0.5 * rows,
                     rows,
                     width: es.first().map_or(0, |e| e.width),
                 }
