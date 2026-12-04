@@ -109,6 +109,21 @@ pub struct Env<'a> {
     pub cluster: &'a storage::Cluster,
     pub cp: Params,
     pub enable: Enable,
+    pub par: Parallel,
+}
+
+/// The parallel query GUCs the planner reads.
+#[derive(Clone, Copy, Debug)]
+pub struct Parallel {
+    pub max_workers_per_gather: u32,
+    /// `min_parallel_table_scan_size` / `min_parallel_index_scan_size`
+    /// in pages.
+    pub min_table_pages: f64,
+    pub min_index_pages: f64,
+    /// `debug_parallel_query`: 0 off, 1 on, 2 regress.
+    pub debug: u8,
+    pub append: bool,
+    pub hash: bool,
 }
 
 impl<'a> Env<'a> {
@@ -140,6 +155,18 @@ impl<'a> Env<'a> {
                     _ => ConstraintExclusion::Partition,
                 },
                 ignore_system_indexes: g.bool("ignore_system_indexes"),
+            },
+            par: Parallel {
+                max_workers_per_gather: g.int("max_parallel_workers_per_gather").max(0) as u32,
+                min_table_pages: g.int("min_parallel_table_scan_size") as f64,
+                min_index_pages: g.int("min_parallel_index_scan_size") as f64,
+                debug: match g.get("debug_parallel_query").as_deref() {
+                    Some("on") => 1,
+                    Some("regress") => 2,
+                    _ => 0,
+                },
+                append: g.bool("enable_parallel_append"),
+                hash: g.bool("enable_parallel_hash"),
             },
         }
     }
@@ -194,6 +221,9 @@ pub(crate) struct Want {
     pub unordered: Vec<Vec<PathKey>>,
     pub limit: Option<cost::LimitArgs>,
     pub width: i32,
+    /// The workers of a partial (parallel) seq scan path to Gather
+    /// (`create_plain_partial_paths` + `generate_gather_paths`); 0: none.
+    pub partial_workers: u32,
 }
 
 /// The table to scan (a `RelOptInfo`'s inputs).
@@ -328,6 +358,8 @@ enum Kind {
     Bitmap(Bitmap),
     /// A TID scan: its quals (OR'ed, or AND'ed with `range`).
     Tid(Vec<Expr>, bool),
+    /// A Gather over a parallel seq scan with this many workers.
+    Gather(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -384,6 +416,18 @@ pub(crate) fn best_scan(
         let (best, sorted) = rel.choose(&paths);
         (rel.create_plan(&best), sorted, best.pathkeys)
     })
+}
+
+/// A (with `workers`, parallel) seq scan of `r`.
+pub(crate) fn partial_seqscan(cat: &CatalogSnapshot, r: &ScanRel, workers: u32) -> Plan {
+    Plan::SeqScan {
+        parallel: workers,
+        scanrelid: r.rti,
+        relid: r.relid,
+        cols: r.cols.clone(),
+        qual: super::order_qual_clauses(cat, r.quals.clone(), r.security, r.qual_level),
+        sample: None,
+    }
 }
 
 /// Scan plans with their pathkeys and disabled nodes.
@@ -477,6 +521,10 @@ fn rel_paths_ex<T>(
     }
     let seq = rel.seqscan();
     rel.add_path(&mut paths, seq);
+    if want.partial_workers > 0 {
+        let g = rel.gather_seqscan(want.partial_workers);
+        rel.add_path(&mut paths, g);
+    }
     rel.index_paths(&mut paths);
     rel.tid_paths(&mut paths);
     Ok(f(&rel, paths))
@@ -1164,6 +1212,31 @@ impl Rel<'_, '_> {
             startup,
             total,
             rows: self.rows,
+            disabled: !self.en.seqscan as u32,
+            pathkeys: Vec::new(),
+            tag: 0,
+        }
+    }
+
+    /// `cost_seqscan` of a parallel seq scan with `workers`, under
+    /// `cost_gather`.
+    fn gather_seqscan(&self, workers: u32) -> Path {
+        let qc = self.qual_cost(&self.r.quals);
+        let div = self.cp.parallel_divisor(workers);
+        let sub = cost::Est {
+            startup: qc.startup,
+            total: qc.startup
+                + (self.cp.cpu_tuple_cost + qc.per_tuple) * self.tuples / div
+                + self.cp.seq_page_cost * self.pages,
+            rows: clamp_row_est(self.rows / div),
+            width: 0,
+        };
+        let g = self.cp.gather(sub, workers);
+        Path {
+            kind: Kind::Gather(workers),
+            startup: g.startup,
+            total: g.total,
+            rows: g.rows,
             disabled: !self.en.seqscan as u32,
             pathkeys: Vec::new(),
             tag: 0,
@@ -3233,17 +3306,13 @@ impl Rel<'_, '_> {
     fn create_plan(&self, p: &Path) -> Plan {
         let r = self.r;
         match &p.kind {
-            Kind::Seq => Plan::SeqScan {
-                scanrelid: r.rti,
-                relid: r.relid,
-                cols: r.cols.clone(),
-                qual: super::order_qual_clauses(
-                    self.cat,
-                    r.quals.clone(),
-                    r.security,
-                    r.qual_level,
-                ),
-                sample: None,
+            Kind::Seq => partial_seqscan(self.cat, r, 0),
+            Kind::Gather(w) => Plan::Gather {
+                child: Box::new(partial_seqscan(self.cat, r, *w)),
+                workers: *w,
+                single_copy: false,
+                invisible: false,
+                merge: Vec::new(),
             },
             Kind::Index(ip) => {
                 let ix = &self.indexes[ip.index];

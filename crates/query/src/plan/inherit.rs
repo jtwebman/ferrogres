@@ -655,6 +655,7 @@ impl Planner<'_, '_> {
             .iter()
             .map(|c| {
                 let seq = Plan::SeqScan {
+                    parallel: 0,
                     scanrelid: c.rti,
                     relid: c.relid,
                     cols: read.iter().map(|&a| child_attno(c, a)).collect(),

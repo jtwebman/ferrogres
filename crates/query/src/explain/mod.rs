@@ -1623,7 +1623,12 @@ impl<'a> Ex<'a> {
                 Plan::SeqScan {
                     sample: Some(_), ..
                 } => ("Sample Scan".into(), "Sample Scan", None, None),
-                Plan::SeqScan { .. } => ("Seq Scan".into(), "Seq Scan", None, None),
+                Plan::SeqScan { parallel: 0, .. } => ("Seq Scan".into(), "Seq Scan", None, None),
+                Plan::SeqScan { .. } => ("Parallel Seq Scan".into(), "Seq Scan", None, None),
+                Plan::Gather { merge, .. } if !merge.is_empty() => {
+                    ("Gather Merge".into(), "Gather Merge", None, None)
+                }
+                Plan::Gather { .. } => ("Gather".into(), "Gather", None, None),
                 Plan::IndexScan {
                     index_only: false, ..
                 } => ("Index Scan".into(), "Index Scan", None, None),
@@ -1708,6 +1713,17 @@ impl<'a> Ex<'a> {
                     (op.into(), "ModifyTable", None, Some(op))
                 }
             };
+        let pname = match p {
+            Plan::Agg {
+                split: AggSplit::Initial,
+                ..
+            } => format!("Partial {pname}"),
+            Plan::Agg {
+                split: AggSplit::Final,
+                ..
+            } => format!("Finalize {pname}"),
+            _ => pname,
+        };
         self.out
             .open_group("Plan", relationship.is_none().then_some("Plan"), true);
         let save_indent = self.out.indent;
@@ -1730,8 +1746,13 @@ impl<'a> Ex<'a> {
             if let Some(s) = strategy {
                 self.out.text("Strategy", s);
             }
-            if matches!(p, Plan::Agg { .. }) {
-                self.out.text("Partial Mode", "Simple");
+            if let Plan::Agg { split, .. } = p {
+                let mode = match split {
+                    AggSplit::Simple => "Simple",
+                    AggSplit::Initial => "Partial",
+                    AggSplit::Final => "Finalize",
+                };
+                self.out.text("Partial Mode", mode);
             }
             if let Some(o) = operation {
                 self.out.text("Operation", o);
@@ -1742,7 +1763,8 @@ impl<'a> Ex<'a> {
             if let Some(n) = &plan_name {
                 self.out.text("Subplan Name", n);
             }
-            self.out.boolean("Parallel Aware", false);
+            let aware = matches!(p, Plan::SeqScan { parallel, .. } if *parallel > 0);
+            self.out.boolean("Parallel Aware", aware);
             self.out.boolean("Async Capable", false);
         }
         // ExplainIndexScanDetails
@@ -2824,6 +2846,25 @@ impl<'a> Ex<'a> {
                 }
             }
             Plan::Hash { .. } => self.show_hash_info(sh),
+            Plan::Gather {
+                workers,
+                single_copy,
+                merge,
+                ..
+            } => {
+                self.show_qual("Filter", &merged, upper);
+                if !merged.is_empty() {
+                    self.show_count("Rows Removed by Filter", 1, sh);
+                }
+                self.out.integer("Workers Planned", None, *workers as i64);
+                if self.opts.analyze {
+                    // ponytail: the leader runs the plan alone (no workers)
+                    self.out.integer("Workers Launched", None, 0);
+                }
+                if merge.is_empty() && (*single_copy || self.out.format != Format::Text) {
+                    self.out.boolean("Single Copy", *single_copy);
+                }
+            }
             Plan::Material { .. } | Plan::RecursiveUnion { .. } => self.show_storage(sh),
             Plan::Memoize { .. } => self.show_memoize_info(p, sh, lvl),
             Plan::Sort {
@@ -2991,6 +3032,7 @@ impl<'a> Ex<'a> {
                         self.out.buf.push_str(op);
                     }
                     let target = Plan::SeqScan {
+                        parallel: 0,
                         scanrelid: c.rti,
                         relid: c.relid,
                         cols: Vec::new(),
@@ -3585,6 +3627,7 @@ impl<'a> Estimator<'a> {
                 cols,
                 qual,
                 sample,
+                parallel,
             } => {
                 let cur = self
                     .cat
@@ -3608,6 +3651,12 @@ impl<'a> Estimator<'a> {
                     .borrow_mut()
                     .insert((lvl, *scanrelid), (tuples, tuples, *relid));
                 let mut e = scan(qual, tuples, 0.0, 0.0);
+                if *parallel > 0 {
+                    // cost_seqscan: the CPU cost and rows are per worker
+                    let div = cp.parallel_divisor(*parallel);
+                    e.total = e.startup + (e.total - e.startup) / div;
+                    e.rows = clamp_row_est(e.rows / div);
+                }
                 e.total += page_cost * pages;
                 self.rels
                     .borrow_mut()
@@ -3834,6 +3883,19 @@ impl<'a> Estimator<'a> {
                 e.startup = e.total;
                 e
             }
+            Plan::Gather {
+                child,
+                workers,
+                merge,
+                ..
+            } => {
+                let sub = self.est(child, lvl);
+                if merge.is_empty() {
+                    cp.gather(sub, *workers)
+                } else {
+                    cp.gather_merge(sub, *workers)
+                }
+            }
             Plan::MergeJoin {
                 jointype,
                 outer,
@@ -3956,18 +4018,36 @@ impl<'a> Estimator<'a> {
                 aggs,
                 sets,
                 layout,
+                split,
                 child,
                 ..
             } => {
                 let input = self.est(child, lvl);
                 let mut trans = QualCost::default();
                 let mut fin = QualCost::default();
+                // get_agg_clause_costs by aggsplit
                 for a in aggs {
                     if let Some(ag) = self.cat.aggregate(a.aggfnoid) {
-                        trans.per_tuple += cp.function_cost(self.cat, ag.aggtransfn);
-                        if ag.aggfinalfn != 0 {
-                            fin.per_tuple += cp.function_cost(self.cat, ag.aggfinalfn);
+                        let f = |f: storage::Oid| {
+                            if f != 0 {
+                                cp.function_cost(self.cat, f)
+                            } else {
+                                0.0
+                            }
+                        };
+                        match split {
+                            AggSplit::Final => {
+                                trans.per_tuple += f(ag.aggcombinefn) + f(ag.aggdeserialfn)
+                            }
+                            _ => trans.per_tuple += f(ag.aggtransfn),
                         }
+                        match split {
+                            AggSplit::Initial => fin.per_tuple += f(ag.aggserialfn),
+                            _ => fin.per_tuple += f(ag.aggfinalfn),
+                        }
+                    }
+                    if *split == AggSplit::Final {
+                        continue;
                     }
                     let ac = self.qual_cost(
                         (a.aggdirectargs.iter())

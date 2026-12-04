@@ -4254,6 +4254,7 @@ impl Builder<'_> {
                 };
                 match hash {
                     Some(h) => Plan::Agg {
+                        split: crate::nodes::AggSplit::Simple,
                         group: keys
                             .iter()
                             .map(|(v, _)| SortKey {

@@ -59,9 +59,10 @@ pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
         Plan::NestLoop { outer, inner, .. }
         | Plan::HashJoin { outer, inner, .. }
         | Plan::MergeJoin { outer, inner, .. } => vec![outer, inner],
-        Plan::Hash { child } | Plan::Material { child, .. } | Plan::Memoize { child, .. } => {
-            vec![child]
-        }
+        Plan::Hash { child }
+        | Plan::Material { child, .. }
+        | Plan::Memoize { child, .. }
+        | Plan::Gather { child, .. } => vec![child],
         Plan::Unique { child, .. }
         | Plan::Sort { child, .. }
         | Plan::Limit { child, .. }
@@ -127,7 +128,8 @@ pub(super) fn result_col(mut ctx: &Plan, attno: i16, lvl: usize) -> Option<Col<'
             | Plan::Unique { child, .. }
             | Plan::Material { child, .. }
             | Plan::Hash { child, .. }
-            | Plan::Memoize { child, .. } => child,
+            | Plan::Memoize { child, .. }
+            | Plan::Gather { child, .. } => child,
             Plan::Result { .. } => break,
             _ => return None,
         };
@@ -156,6 +158,7 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
         | Plan::Limit { child, .. }
         | Plan::LockRows { child, .. }
         | Plan::Material { child, .. }
+        | Plan::Gather { child, .. }
         | Plan::Unique { child, .. } => out_col(child, i, lvl),
         // hashed DISTINCT
         Plan::Agg { layout, child, .. } if layout.is_empty() => out_col(child, i, lvl),

@@ -2158,6 +2158,24 @@ impl AggSets {
 /// (attno 1..) and then its aggregates (setrefs.c's `OUTER_VAR` role).
 pub const AGG_VARNO: usize = usize::MAX;
 
+/// How a [`Plan::Agg`] splits aggregation (nodes.h `AggSplit`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AggSplit {
+    #[default]
+    Simple,
+    /// `AGGSPLIT_INITIAL_SERIAL`: under a Gather, one row per group and
+    /// worker ("Partial Aggregate").
+    Initial,
+    /// `AGGSPLIT_FINAL_DESERIAL`: combines the partial rows of each group
+    /// ("Finalize Aggregate"); its aggregates' argument is the partial
+    /// aggregate's column.
+    Final,
+}
+
+/// `varno` of a Partial [`Plan::Agg`]'s aggregate columns (attno 1..),
+/// which the Finalize Agg above it combines.
+pub const PARTIAL_VARNO: usize = usize::MAX / 2 - 2;
+
 /// `varno` of the set-returning function results of the first (lowest)
 /// [`Plan::ProjectSet`]; the next one up uses one less, and so on.
 pub const PROJSET_VARNO: usize = usize::MAX - 1;
@@ -2196,6 +2214,9 @@ pub enum Plan {
         qual: Vec<Expr>,
         /// `TABLESAMPLE`: a Sample Scan (nodeSamplescan.c).
         sample: Option<Box<TableSampleClause>>,
+        /// A Parallel Seq Scan (a partial path's): the workers it was
+        /// costed for; 0 if not parallel.
+        parallel: u32,
     },
     /// A btree index scan (nodeIndexscan.c, nodeIndexonlyscan.c): the
     /// rows of `relid` whose `indexid` entries satisfy `indexqual`, in
@@ -2464,7 +2485,20 @@ pub enum Plan {
         /// columns not in it come out NULL) and `hashed` is None.
         sets: Option<Box<AggSets>>,
         layout: Vec<(usize, i16)>,
+        /// Partial / Finalize aggregation (`aggsplit`).
+        split: AggSplit,
         child: Box<Plan>,
+    },
+    /// The rows of a parallel plan (nodeGather.c; with `merge` keys
+    /// nodeGatherMerge.c, `child` sorted on them). `workers` planned;
+    /// `single_copy`: one copy of `child` runs (debug_parallel_query);
+    /// `invisible`: EXPLAIN hides it (debug_parallel_query = regress).
+    Gather {
+        child: Box<Plan>,
+        workers: u32,
+        single_copy: bool,
+        invisible: bool,
+        merge: Vec<SortKey>,
     },
     /// The window functions of one window (`WindowAgg`, nodeWindowAgg.c).
     /// The child's rows come sorted on `partition` then `order`; each
@@ -2662,6 +2696,7 @@ impl Plan {
                 l
             }
             Plan::Hash { child }
+            | Plan::Gather { child, .. }
             | Plan::Material { child, .. }
             | Plan::Memoize { child, .. }
             | Plan::Sort { child, .. } => child.layout(),
