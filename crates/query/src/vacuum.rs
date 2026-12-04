@@ -1175,7 +1175,9 @@ fn drop_tablespace(
     // checkSharedDependencies: relations without files in the tablespace
     let q = |s: &str| guc::quote_identifier(s, false);
     let mut lines: Vec<String> = Vec::new();
-    for (_, id) in cx.cat.tablespace_dependents(ctx.xact, spc.oid)? {
+    let mut deps = cx.cat.tablespace_dependents(ctx.xact, spc.oid)?;
+    deps.sort_by_key(|d| (d.1, d.0));
+    for (_, id) in deps {
         let Some(r) = cx.cat.rel(id) else { continue };
         let kind = if matches!(r.relkind, b'i' | b'I') {
             "index"
@@ -1191,7 +1193,6 @@ fn drop_tablespace(
         });
     }
     if !lines.is_empty() {
-        lines.sort();
         return Err(error!(
             sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
             "tablespace \"%s\" cannot be dropped because some objects depend on it", name
