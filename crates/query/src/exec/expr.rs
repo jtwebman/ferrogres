@@ -1350,7 +1350,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             use super::typeio::oid::TID;
             use types::typoid::{OID, TEXT};
             let mut args = vec![
-                ExprState::Const(Some(Datum::from_bytes(c.cursor_name.as_bytes()))),
+                current_of_name(cat, c, layout)?,
                 ExprState::Const(Some(Datum::from_oid(c.relid))),
             ];
             for a in &c.args {
@@ -2467,4 +2467,27 @@ impl SubPlanState {
             SubLinkType::All => Some(Datum::from_bool(true)),
         })
     }
+}
+
+/// The cursor name of `WHERE CURRENT OF`: its name, or the refcursor
+/// parameter's value (`fetch_cursor_param_value`).
+pub(crate) fn current_of_name(
+    cat: &CatalogSnapshot,
+    c: &CurrentOfExpr,
+    layout: &Layout,
+) -> Result<ExprState> {
+    if c.cursor_param == 0 {
+        return Ok(ExprState::Const(Some(Datum::from_bytes(
+            c.cursor_name.as_bytes(),
+        ))));
+    }
+    let p = Expr::Param(Param {
+        paramkind: ParamKind::Extern,
+        paramid: c.cursor_param,
+        paramtype: super::typeio::oid::REFCURSOR,
+        paramtypmod: -1,
+        paramcollid: 0,
+        location: Loc(-1),
+    });
+    compile(cat, &p, layout)
 }

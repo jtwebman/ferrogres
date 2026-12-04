@@ -1384,6 +1384,9 @@ impl<'a> Ex<'a> {
             }
             Expr::SubLink(_) => buf.push_str("(SubLink)"),
             Expr::MergeSupportFunc(_) => buf.push_str("MERGE_ACTION()"),
+            Expr::CurrentOf(c) if c.cursor_param > 0 => {
+                buf.push_str(&format!("CURRENT OF ${}", c.cursor_param));
+            }
             Expr::CurrentOf(c) => {
                 buf.push_str("CURRENT OF ");
                 buf.push_str(&quote(&c.cursor_name));

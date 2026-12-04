@@ -681,9 +681,10 @@ fn node(s: &mut Out, e: &Expr) {
                 _ => 0,
             };
             w!(
-                "{{CURRENTOFEXPR :cvarno {} :cursor_name {} :cursor_param 0}}",
+                "{{CURRENTOFEXPR :cvarno {} :cursor_name {} :cursor_param {}}}",
                 cvarno,
-                c.cursor_name
+                c.cursor_name,
+                c.cursor_param
             );
         }
         Expr::MergeSupportFunc(m) => {

@@ -64,10 +64,10 @@ struct Cached {
 #[derive(Default)]
 pub struct State {
     funcs: HashMap<(Oid, Vec<Oid>, Oid, Oid), Cached>,
-    pub portals: HashMap<String, exec::Portal>,
-    /// The transaction the portals belong to.
-    pub portal_xact: usize,
+    /// `unnamed_portal_count` (portalmem.c).
     pub unnamed_portals: u32,
+    /// The cursors FOR loops run over (`portalPinned`), innermost last.
+    pub pinned: Vec<String>,
     /// CONTEXT lines of the PL/pgSQL frames up the stack, outermost
     /// first (`error_context_stack`, for GET DIAGNOSTICS PG_CONTEXT).
     pub ctx_stack: Vec<Msg>,
