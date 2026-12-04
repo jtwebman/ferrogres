@@ -16,6 +16,7 @@ use crate::analyze::{Cx, FnParams};
 use crate::exec::expr::Row;
 use crate::exec::typeio::{self, IoCx};
 use crate::exec::{self, ExecCx};
+use crate::nodes::RteKind;
 use crate::trigger::AfterQueue;
 use catalog::{CatalogSnapshot, PgConstraint};
 use errors::{Arg, Msg, PgError, Result, error, sqlstate};
@@ -174,7 +175,39 @@ pub(crate) fn needed(
                     return Ok(true);
                 }
             }
-            Ok(!keys_equal(old, new, &i.fk))
+            // ri_KeysEqual -> ri_CompareWithCast: the FK column's cast function
+            // to the equality operator's input type needs EXECUTE for the user.
+            // ponytail: the comparison itself stays binary equality.
+            let (role, su) = cx.io.env.map_or((0, true), |e| (e.role, e.superuser));
+            for (n, &a) in i.fk.iter().enumerate() {
+                let (_, ft) = att(cat, relid, a);
+                let left = i
+                    .con
+                    .conffeqop
+                    .as_ref()
+                    .and_then(|o| o.get(n))
+                    .and_then(|&o| cat.oper(o))
+                    .map(|o| o.oprleft);
+                if let Some(left) = left
+                    && left != ft
+                    && let Some(c) = cat.cast(ft, left).filter(|c| c.castfunc != 0)
+                {
+                    let funcs = vec![(c.castfunc, false)];
+                    crate::aclchk::check_as(
+                        cat,
+                        role,
+                        su,
+                        &crate::aclchk::Perms {
+                            rels: Vec::new(),
+                            funcs,
+                        },
+                    )?;
+                }
+                if old.get(a as usize - 1) != new.get(a as usize - 1) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
         _ => {
             let Some(old) = old else { return Ok(true) };
@@ -298,6 +331,26 @@ pub(crate) fn run(
     };
     let cat = cx.io.cat;
     let (q, stmt) = analyze(cx, sql, types).map_err(wrap)?;
+    // ExecCheckXactReadOnly (execMain.c): a row lock on a non-temporary
+    // relation is not allowed in a read-only transaction.
+    if cx.read_only
+        && let Some(tag) = q.not_read_only().filter(|_| {
+            q.row_marks.iter().any(|m| {
+                matches!(q.rtable[m.rti - 1].kind, RteKind::Relation { relid, .. }
+                    if cat.rel(relid).is_some_and(|r| r.relpersistence != b't'))
+            })
+        })
+    {
+        let e = error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction", tag
+        );
+        // the fast path (ri_FastPathCheck) reports it without SPI's context
+        return Err(match who {
+            Who::Owner(_, true) => e,
+            _ => wrap(e),
+        });
+    }
     if who != Who::Scan {
         let mut perms = crate::aclchk::collect(cat, &q, Some(&stmt));
         // FOR KEY SHARE needs UPDATE on some column (ACL_SELECT_FOR_UPDATE).
@@ -322,7 +375,11 @@ pub(crate) fn run(
             Who::Owner(_, true) => r?,
             _ => r.map_err(wrap)?,
         }
-        crate::aclchk::check_as(cat, role, su, &perms).map_err(wrap)?;
+        let r = crate::aclchk::check_as(cat, role, su, &perms);
+        match who {
+            Who::Owner(_, true) => r?,
+            _ => r.map_err(wrap)?,
+        }
     }
     execute(cx, q, vals, fresh, who == Who::Scan, spill).map_err(wrap)
 }
@@ -719,7 +776,17 @@ fn check(
         qual(cat, &mut sql, "", (&p, types[n - 1]), agged, agg);
         sql.push_str("(x1.r)");
     }
-    let who = Who::Owner(pk_rel, true);
+    // ri_fastpath_is_applicable / ri_check_fastpath_index (the part that
+    // changes which errors carry SPI's context)
+    // ponytail: btree index, collation and opfamily conditions not checked.
+    let fast = i.period.is_none()
+        && cat.rel(pk_rel).is_some_and(|r| r.relkind != b'p')
+        && (0..n).all(|k| {
+            let ft = att(cat, fk_rel, i.fk[k]).1;
+            cat.oper(i.pf[k])
+                .is_some_and(|o| cat.is_binary_coercible(ft, o.oprright))
+        });
+    let who = Who::Owner(pk_rel, fast);
     let (n, _) = run(cx, &sql, (&types, key_vals(new, &i.fk)), false, who, spill)?;
     if n == 0 {
         return Err(violation(
