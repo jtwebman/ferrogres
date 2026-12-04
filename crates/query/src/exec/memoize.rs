@@ -39,7 +39,7 @@ fn entry_bytes(key: &Key, rows: &[Row]) -> u64 {
         let data: usize = (r.iter().flatten())
             .map(|d| match d {
                 Datum::ByVal(_) => 8,
-                Datum::ByRef(b) => b.len(),
+                b => b.as_bytes().len(),
             })
             .sum();
         (16 + data).div_ceil(8) as u64 * 8

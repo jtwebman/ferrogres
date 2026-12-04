@@ -35,7 +35,7 @@ macro_rules! scalar {
     ($($t:ty => $as:ident),*) => {$(
         impl FromDatum for $t {
             fn from_datum(d: Option<&Datum>) -> Option<$t> {
-                match d? { Datum::ByVal(_) => Some(d?.$as()), Datum::ByRef(_) => None }
+                match d? { Datum::ByVal(_) => Some(d?.$as()), _ => None }
             }
         }
     )*};
@@ -46,7 +46,7 @@ scalar!(bool => as_bool, u8 => as_char, i16 => as_i16, i32 => as_i32, i64 => as_
 /// `name` (NUL-padded to 64 bytes) or `text`.
 impl FromDatum for String {
     fn from_datum(d: Option<&Datum>) -> Option<String> {
-        let Datum::ByRef(b) = d? else { return None };
+        let b = d?.as_arc()?;
         let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
         Some(String::from_utf8_lossy(&b[..end]).into_owned())
     }
@@ -85,7 +85,7 @@ impl Elem for String {
 /// `"char"[]`).
 impl<T: Elem> FromDatum for Vec<T> {
     fn from_datum(d: Option<&Datum>) -> Option<Vec<T>> {
-        let Datum::ByRef(b) = d? else { return None };
+        let b = d?.as_arc()?;
         array_elems(b, T::LEN, T::ALIGN)?
             .iter()
             .map(|e| T::from_datum(e.as_ref()))
@@ -179,7 +179,7 @@ pub fn make_array(elemtype: Oid, lbound: i32, elems: &[Datum], len: i16, align: 
                 v.extend_from_slice(b);
             }
             (_, Datum::ByVal(w)) => v.extend_from_slice(&w.to_le_bytes()[..len as usize]),
-            (_, Datum::ByRef(b)) => v.extend_from_slice(b),
+            (_, d) => v.extend_from_slice(d.as_bytes()),
         }
         v.resize(v.len().next_multiple_of(a), 0);
     }
@@ -268,9 +268,7 @@ impl PgAttribute {
         if !self.atthasmissing {
             return None;
         }
-        let Some(Datum::ByRef(b)) = &self.attmissingval else {
-            return None;
-        };
+        let b = self.attmissingval.as_ref()?.as_arc()?;
         array_elems(b, self.attlen, self.attalign)?
             .into_iter()
             .next()
@@ -476,7 +474,7 @@ mod tests {
 /// `text` shared between snapshots (big node trees).
 impl FromDatum for std::sync::Arc<str> {
     fn from_datum(d: Option<&Datum>) -> Option<Self> {
-        let Datum::ByRef(b) = d? else { return None };
+        let b = d?.as_arc()?;
         Some(String::from_utf8_lossy(b).into())
     }
 }

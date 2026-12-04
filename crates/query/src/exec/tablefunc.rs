@@ -124,10 +124,7 @@ impl Pl {
         else {
             unreachable!()
         };
-        let buf = match item {
-            Datum::ByRef(b) => b.clone(),
-            Datum::ByVal(_) => Vec::new().into(),
-        };
+        let buf = item.as_arc().cloned().unwrap_or_else(|| Vec::new().into());
         let mut items = Vec::new();
         let r = jpe::execute(
             path,

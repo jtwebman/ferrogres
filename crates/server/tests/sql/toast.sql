@@ -22,6 +22,21 @@ select id, length(c) from st order by id;
 delete from st where id = 50;
 select count(*) from st;
 drop table st;
+-- the stored form (P1-191): pg_column_compression / pg_column_size /
+-- pg_column_toast_chunk_id per storage, inline, compressed and external
+create table sf (id int, p text, e text, m text, x text compression pglz, l text compression lz4);
+alter table sf alter p set storage plain, alter e set storage external, alter m set storage main;
+insert into sf values (1, 'tiny', 'tiny', 'tiny', 'tiny', 'tiny');
+insert into sf values (2, repeat('p', 3000), repeat('e', 3000), null, repeat('x', 1500), repeat('l', 1500));
+insert into sf values (3, null, null, repeat('m', 6000), repeat('x', 6000), repeat('l', 6000));
+insert into sf select 4, null, repeat('e', 30000), repeat('m', 30000), string_agg(md5(g::text), ''), repeat('l', 300000) from generate_series(1, 300) g;
+insert into sf select 5, null, null, null, repeat('x', 300000), string_agg(md5(g::text), '') from generate_series(1, 300) g;
+select id, pg_column_compression(p) p, pg_column_compression(e) e, pg_column_compression(m) m, pg_column_compression(x) x, pg_column_compression(l) l from sf order by id;
+select id, pg_column_size(p) p, pg_column_size(e) e, pg_column_size(m) m, pg_column_size(x) x, pg_column_size(l) l from sf order by id;
+select id, pg_column_toast_chunk_id(e) is not null e, pg_column_toast_chunk_id(m) is not null m, pg_column_toast_chunk_id(x) is not null x from sf order by id;
+select pg_column_size(x || '') s, pg_column_compression(x || '') c1, pg_column_compression(coalesce(x, '')) c2, pg_column_size(coalesce(x, '')) s2 from sf where id = 3;
+select id, pg_column_compression(m) from (select id, m from sf order by id offset 0) s where m is not null order by id;
+drop table sf;
 delete from big;
 select count(*) from big;
 create table wide (x1 int, x2 int, x3 int, x4 int, x5 int, x6 int, x7 int, x8 int, x9 int, x10 int, x11 int, x12 int, x13 int, x14 int, x15 int, x16 int, x17 int, x18 int, x19 int, x20 int, x21 int, x22 int, x23 int, x24 int, x25 int, x26 int, x27 int, x28 int, x29 int, x30 int);

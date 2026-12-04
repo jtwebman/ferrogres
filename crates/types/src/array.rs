@@ -322,7 +322,7 @@ fn put_elem(v: &mut Vec<u8>, d: &Datum, e: &Elem) {
             v.push(0);
         }
         (l, Datum::ByVal(w)) => v.extend_from_slice(&w.to_le_bytes()[..l as usize]),
-        (_, Datum::ByRef(b)) => v.extend_from_slice(b),
+        (_, d) => v.extend_from_slice(d.as_bytes()),
     }
 }
 
