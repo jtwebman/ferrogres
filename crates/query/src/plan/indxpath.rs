@@ -205,7 +205,7 @@ pub(crate) struct ScanRel<'q> {
     /// `baserestrictinfo`, in stock's order.
     pub quals: Vec<Expr>,
     /// The columns needed above the scan (`reltarget`).
-    pub reltarget: &'q BTreeSet<i16>,
+    pub reltarget: &'q super::AttSet,
     /// `root->total_table_pages`.
     pub total_table_pages: f64,
     /// UPDATE/DELETE target: quals implied by an index predicate stay.
@@ -1875,7 +1875,7 @@ impl Rel<'_, '_> {
         if !self.en.indexonlyscan || ix.gin.is_some() || ix.brin.is_some() {
             return false;
         }
-        let mut used: BTreeSet<i16> = self.r.reltarget.clone();
+        let mut used: BTreeSet<i16> = self.r.reltarget.iter().copied().collect();
         for q in &ix.restrict {
             for v in q.vars() {
                 if v.varno == self.r.rti && v.varlevelsup == 0 {

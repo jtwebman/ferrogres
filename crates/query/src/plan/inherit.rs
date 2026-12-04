@@ -10,7 +10,7 @@ use crate::analyze::var;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 const OIDOID: storage::Oid = 26;
 const BOOLOID: storage::Oid = 16;
@@ -295,7 +295,7 @@ pub(super) struct MemberScan {
     pub c: InhChild,
     pub cols: Vec<i16>,
     pub quals: Vec<Expr>,
-    pub reltarget: BTreeSet<i16>,
+    pub reltarget: super::AttSet,
     pub phv_quals: Vec<Expr>,
     pub is_target: bool,
 }

@@ -3750,7 +3750,7 @@ impl Planner<'_, '_> {
             .sum();
         let param_scans = std::mem::take(&mut self.param_scans);
         let param_inh = std::mem::take(&mut self.param_inh);
-        let empty = BTreeSet::new();
+        let empty = super::AttSet::default();
         let mut alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let (best, sorted, nparams) = {
             let g = &*self.g;
