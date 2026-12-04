@@ -85,11 +85,15 @@ impl<'a, 'b> Dp<'a, 'b> {
             names,
             cols,
             ctes: q.cte_list.iter().map(|c| c.ctename.clone()).collect(),
+            cte_queries: q.cte_list.iter().map(|c| c.query.clone()).collect(),
             subq: q
                 .rtable
                 .iter()
                 .map(|r| match &r.kind {
-                    RteKind::Subquery(s) => Some((**s).clone()),
+                    RteKind::Subquery(s) => Some(super::Sub::Query(s.clone())),
+                    RteKind::Cte {
+                        ctename, levelsup, ..
+                    } => Some(super::Sub::Cte(ctename.clone(), *levelsup)),
                     _ => None,
                 })
                 .collect(),

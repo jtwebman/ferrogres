@@ -93,6 +93,14 @@ pub enum ExprState {
         from: Oid,
         to: Oid,
     },
+    /// `ConvertRowtypeExpr` (`ExecEvalConvertRowtype`): the input row's
+    /// columns picked by name into composite type `to`.
+    ConvertRowtype {
+        arg: Box<ExprState>,
+        to: Oid,
+        desc: Vec<storage::heap::Attr>,
+        stamp: super::record::Stamp,
+    },
     Case {
         arg: Option<Box<ExprState>>,
         whens: Vec<(ExprState, ExprState)>,
@@ -1216,6 +1224,15 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 None => c(&r.retexpr)?,
             }
         }
+        Expr::ConvertRowtype(cr) => {
+            let desc = super::record::named_desc(cat, cr.resulttype)?;
+            ExprState::ConvertRowtype {
+                arg: Box::new(c(&cr.arg)?),
+                to: cr.resulttype,
+                stamp: super::record::stamp(cat, cr.resulttype, &desc)?,
+                desc,
+            }
+        }
         Expr::CoerceViaIO(io) => ExprState::CoerceViaIO {
             arg: Box::new(c(&io.arg)?),
             from: io.arg.typ(),
@@ -1737,6 +1754,15 @@ impl ExprState {
                 }
             }
             ExprState::Not(a) => ev(a)?.map(|v| Datum::from_bool(!v.as_bool())),
+            ExprState::ConvertRowtype {
+                arg,
+                to,
+                desc,
+                stamp,
+            } => match ev(arg)? {
+                None => None,
+                Some(d) => Some(super::record::convert_by_name(io, &d, *to, desc, stamp)?),
+            },
             ExprState::CoerceViaIO { arg, from, to } => match ev(arg)? {
                 None => None,
                 Some(v) => {

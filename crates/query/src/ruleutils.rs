@@ -77,16 +77,26 @@ struct Cols {
     parent_using: Vec<String>,
 }
 
+/// A range table entry whose record columns can be followed.
+#[derive(Clone)]
+enum Sub {
+    Query(Box<Query>),
+    /// WITH query `name` of the level `levelsup` above this entry's.
+    Cte(String, u32),
+}
+
 /// `deparse_namespace` without the plan fields: one query level.
 #[derive(Default, Clone)]
 struct Ns {
     /// `rtable_names`: `None` for joins without alias.
     names: Vec<Option<String>>,
     cols: Vec<Cols>,
-    /// Names of the query's WITH items.
+    /// Names of the query's WITH items, and their queries.
     ctes: Vec<String>,
-    /// The subquery of each subquery entry (to resolve record fields).
-    subq: Vec<Option<Query>>,
+    cte_queries: Vec<Query>,
+    /// What each subquery or WITH query entry reads (to resolve record
+    /// fields).
+    subq: Vec<Option<Sub>>,
     /// What OLD and NEW are called in the query's RETURNING.
     ret_old: Option<String>,
     ret_new: Option<String>,
@@ -153,6 +163,7 @@ fn relation_ns(cat: &CatalogSnapshot, relid: Oid) -> Ns {
             ..Default::default()
         }],
         ctes: Vec::new(),
+        cte_queries: Vec::new(),
         subq: Vec::new(),
         ret_old: None,
         ret_new: None,
@@ -921,6 +932,13 @@ impl<'a, 'b> Dp<'a, 'b> {
             }
             Expr::CoerceViaIO(c) => {
                 if c.coerceformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr_paren(&c.arg, false, e);
+                } else {
+                    self.coercion(&c.arg, c.resulttype, -1, e);
+                }
+            }
+            Expr::ConvertRowtype(c) => {
+                if c.convertformat == CoercionForm::ImplicitCast && !showimplicit {
                     self.expr_paren(&c.arg, false, e);
                 } else {
                     self.coercion(&c.arg, c.resulttype, -1, e);

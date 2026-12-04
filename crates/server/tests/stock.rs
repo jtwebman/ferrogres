@@ -7665,6 +7665,13 @@ fn rowtype_deps() {
     }
 }
 
+/// P1-203: `sql/row_convert.sql` (ConvertRowtypeExpr: a child's row cast to
+/// an ancestor's row type by column name, record coercions): zero differences.
+#[test]
+fn row_convert() {
+    difftest_file("row_convert.sql", include_str!("sql/row_convert.sql"), 40);
+}
+
 /// LISTEN/NOTIFY across two sessions (P1-134): delivery at commit, nothing
 /// for a rolled-back NOTIFY, dedupe, `pg_notify`, `pg_listening_channels`.
 /// Same messages as stock (the sender's pid masked).

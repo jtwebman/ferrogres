@@ -682,6 +682,22 @@ impl Ece<'_, '_> {
                     _ => Expr::CoerceViaIO(c),
                 }
             }
+            // clauses.c T_ConvertRowtypeExpr: nested conversions go straight
+            // from the leaf row to the topmost type
+            Expr::ConvertRowtype(mut c) => {
+                c.arg = self.fold(c.arg)?;
+                if let Expr::ConvertRowtype(inner) = c.arg {
+                    if c.convertformat == CoercionForm::ImplicitCast {
+                        c.convertformat = inner.convertformat;
+                    }
+                    c.arg = inner.arg;
+                }
+                if is_const(&c.arg) {
+                    self.evaluate(Expr::ConvertRowtype(c))?
+                } else {
+                    Expr::ConvertRowtype(c)
+                }
+            }
             Expr::ArrayCoerce(mut a) => {
                 *a.arg = self.fold(*a.arg)?;
                 let saved = self.case_val.take();
@@ -732,7 +748,7 @@ impl Ece<'_, '_> {
                     _ => Expr::Coalesce(CoalesceExpr { args, ..c }),
                 }
             }
-            e @ (Expr::Array(_) | Expr::MinMax(_) | Expr::SubscriptingRef(_)) => {
+            e @ (Expr::Array(_) | Expr::Row(_) | Expr::MinMax(_) | Expr::SubscriptingRef(_)) => {
                 let mut e = e;
                 for c in e.children_mut() {
                     self.fold_mut(c)?;
@@ -745,6 +761,46 @@ impl Ece<'_, '_> {
             }
             Expr::NullTest(mut n) => {
                 *n.arg = self.fold(*n.arg)?;
+                // clauses.c: ROW(...) IS [NOT] NULL as scalar tests of its
+                // fields (not a table's whole-row reference, a Var upstream)
+                if n.argisrow
+                    && let Expr::Row(r) = &*n.arg
+                    && !(r.row_format == CoercionForm::ImplicitCast
+                        && r.row_typeid != RECORDOID
+                        && r.colnames.is_empty())
+                {
+                    let is_null = n.nulltesttype == NullTestType::IsNull;
+                    let mut tests = Vec::new();
+                    for a in &r.args {
+                        if let Expr::Const(k) = a {
+                            if k.value.is_none() != is_null {
+                                return Ok(bool_const(Some(false)));
+                            }
+                            continue;
+                        }
+                        if self.nonnullable(a) {
+                            if is_null {
+                                return Ok(bool_const(Some(false)));
+                            }
+                            continue;
+                        }
+                        tests.push(Expr::NullTest(NullTest {
+                            arg: Box::new(a.clone()),
+                            nulltesttype: n.nulltesttype,
+                            argisrow: false,
+                            location: n.location,
+                        }));
+                    }
+                    return Ok(match tests.len() {
+                        0 => bool_const(Some(true)),
+                        1 => tests.pop().unwrap(),
+                        _ => Expr::Bool(BoolExpr {
+                            boolop: BoolExprType::And,
+                            args: tests,
+                            location: Loc(-1),
+                        }),
+                    });
+                }
                 match &*n.arg {
                     Expr::Const(k) if !n.argisrow => bool_const(Some(match n.nulltesttype {
                         NullTestType::IsNull => k.value.is_none(),
@@ -811,12 +867,6 @@ impl Ece<'_, '_> {
                     self.fold_mut(f)?;
                 }
                 Expr::Aggref(a)
-            }
-            // ponytail: folds the argument only; stock also folds a FieldSelect of a
-            // constant ROW/record (needs record deform here).
-            Expr::Row(mut r) => {
-                r.args = self.fold_all(std::mem::take(&mut r.args))?;
-                Expr::Row(r)
             }
             Expr::RowCompare(mut r) => {
                 r.largs = self.fold_all(std::mem::take(&mut r.largs))?;
@@ -1137,6 +1187,7 @@ pub(crate) fn contain_leaked_vars(cat: &CatalogSnapshot, e: &Expr) -> bool {
         | Expr::NamedArg(_)
         | Expr::Bool(_)
         | Expr::Relabel(_)
+        | Expr::ConvertRowtype(_)
         | Expr::Collate(_)
         | Expr::Returning(_)
         | Expr::Case(_)

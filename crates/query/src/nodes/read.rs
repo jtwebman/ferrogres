@@ -503,6 +503,12 @@ impl<'a> Reader<'a> {
                 coerceformat: self.coercion_form("coerceformat")?,
                 location: self.location()?,
             }),
+            "CONVERTROWTYPEEXPR" => Expr::ConvertRowtype(Box::new(ConvertRowtypeExpr {
+                arg: *self.expr_field("arg")?,
+                resulttype: self.oid("resulttype")?,
+                convertformat: self.coercion_form("convertformat")?,
+                location: self.location()?,
+            })),
             "ARRAYCOERCEEXPR" => Expr::ArrayCoerce(ArrayCoerceExpr {
                 arg: self.expr_field("arg")?,
                 elemexpr: self.expr_field("elemexpr")?,

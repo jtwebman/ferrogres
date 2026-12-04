@@ -52,6 +52,44 @@ pub fn tupledesc_match(io: &IoCx, expected: &[Oid], got: &[Attr]) -> Result<()> 
     Ok(())
 }
 
+/// `ExecEvalConvertRowtype` with `convert_tuples_by_name`
+/// (src/backend/access/common/attmap.c build_attrmap_by_name): row `d`
+/// as composite type `to` (columns `desc`, dropped ones typid 0), each
+/// column taken from the input column of the same name.
+pub fn convert_by_name(io: &IoCx, d: &Datum, to: Oid, desc: &[Attr], st: &Stamp) -> Result<Datum> {
+    let mut r = deform(io.cat, d)?;
+    let name = |t| crate::analyze::format_type_be(io.cat, io.sp, t);
+    let mut vals = Vec::with_capacity(desc.len());
+    for out in desc {
+        if out.typid == 0 {
+            vals.push(None);
+            continue;
+        }
+        let Some(i) = r
+            .desc
+            .iter()
+            .position(|a| a.typid != 0 && a.name == out.name)
+        else {
+            return Err(
+                error!(sqlstate::DATATYPE_MISMATCH, "could not convert row type").detail(
+                    "Attribute \"%s\" of type %s does not exist in type %s.",
+                    errors::args![out.name.clone(), name(to), name(r.typid)],
+                ),
+            );
+        };
+        if r.desc[i].typid != out.typid {
+            return Err(
+                error!(sqlstate::DATATYPE_MISMATCH, "could not convert row type").detail(
+                    "Attribute \"%s\" of type %s does not match corresponding attribute of type %s.",
+                    errors::args![out.name.clone(), name(to), name(r.typid)],
+                ),
+            );
+        }
+        vals.push(r.vals[i].take());
+    }
+    form(st, desc, &vals)
+}
+
 /// `ExecMakeTableFunctionResult` storing a composite result of a FROM
 /// function: its columns (all NULL for a NULL result), checked against
 /// `expected` when known.
@@ -208,7 +246,22 @@ pub fn compare_cat(
     mode: catalog::typecmp::RecordMode,
 ) -> Result<i32> {
     let (r1, r2) = (deform(cat, a)?, deform(cat, b)?);
-    catalog::typecmp::record_compare(&r1, &r2, mode, &|t| cat.type_cmp(t))
+    // record_eq looks up the columns' equality operators, record_cmp their
+    // comparison functions.
+    // ponytail: equality still compares with the btree comparison, so a
+    // column type with only a hash opclass is refused.
+    catalog::typecmp::record_compare(&r1, &r2, mode, &|t| {
+        cat.type_cmp(t).map_err(|e| {
+            if mode != catalog::typecmp::RecordMode::Eq || e.code != sqlstate::UNDEFINED_FUNCTION {
+                return e;
+            }
+            error!(
+                sqlstate::UNDEFINED_FUNCTION,
+                "could not identify an equality operator for type %s",
+                cat.typ(t).map_or(String::new(), |t| t.typname.clone())
+            )
+        })
+    })
 }
 
 /// `record_eq`, `record_lt`, `btrecordcmp`, `record_image_*` and the like,

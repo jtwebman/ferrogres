@@ -1491,7 +1491,37 @@ fn create_function(
                 .is_some_and(|r| r.relpersistence == b't' && !temp_ns))
         .then_some(o)
     });
-    if let Some(t) = temp {
+    // the return and parameter types come first in ProcedureCreate's list
+    let temp_type = std::iter::once(rettype)
+        .chain(if has_modes {
+            params.all_types.iter().copied()
+        } else {
+            params.in_types.iter().copied()
+        })
+        .find(|&t| {
+            !temp_ns
+                && cat.typ(t).is_some_and(|ty| {
+                    cat.namespace(ty.typnamespace)
+                        .is_some_and(|n| n.nspname.starts_with("pg_temp_"))
+                })
+        });
+    if let Some(t) = temp_type {
+        ctx.session.notices.borrow_mut().push(
+            report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "function \"%s\" will be effectively temporary",
+                funcname
+            )
+            .detail(
+                "It depends on temporary %s.",
+                vec![Arg::Msg(Msg {
+                    id: "type %s",
+                    args: vec![Arg::from(cx.format_type(t))],
+                })],
+            ),
+        );
+    } else if let Some(t) = temp {
         let kind = match cat.rel(t).map(|r| r.relkind) {
             Some(b'v') => "view %s",
             Some(b'S') => "sequence %s",
