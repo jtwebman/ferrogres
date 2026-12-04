@@ -1240,7 +1240,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join-alias whole-row EXPLAIN hunks in join.out gone; stock 0 diffs.
 
 ### P1-226 parallel query part 2: parallel joins, Parallel Hash, Parallel Append, parallel index/tidrange scans
-- status: doing (agent, branch p1-226)
+- status: done
+- note: tidrangescan passes; join_hash 31→18; select_parallel 32 (append/index hunks). Partial path lists on base rels, Gather from cheapest partial (full rel rows), parallel nestloop/hash/Parallel Hash (inner/left/full/semi), Gather over join rels, partial agg over joins, add_path keeps parallel-safe paths. Left → P1-227.
 - deps: P1-224
 - owns: crates/query (plan: partial join paths, parallel append, parallel index paths; exec: Parallel Hash as leader-only)
 - do: P1-224 left these (see its note). join_hash (31 hunks, Parallel Hash Join / Parallel Hash), select_parallel join + append cases, tidrangescan (Parallel Tid Range Scan, 3 hunks), partition_prune/partition_aggregate parallel hunks. Port joinpath.c consider_parallel_nestloop / consider_parallel_mergejoin / hash_inner_and_outer partial paths (parallel_hash), allpaths.c add_paths_to_append_rel partial + parallel-aware append, create_partial_bitmap_paths, indxpath partial index paths (compute_parallel_worker with index pages), tidpath parallel range scan. Executor stays leader-only.
@@ -1252,6 +1253,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/storage (heap insert / hio, smgr extend), crates/query (CTAS/COPY/matview/rewrite bulk insert state)
 - do: CTAS of 10000 (int, text) rows: same 54 pages of tuples as stock, but stock's file is 64 pages — with a BulkInsertState, RelationGetBufferForTuple extends by several pages at once (hio.c RelationAddBlocks: extend_by_pages grows with bistate->already_extended_by, capped at MAX_BUFFERS_TO_EXTEND_BY; unused pages go to the FSM / bistate next_free..last_free). Affects pg_relation_size, relpages and costs-on EXPLAIN after CTAS/COPY/CREATE MATERIALIZED VIEW/ALTER rewrite. Plain INSERT (no bistate) already matches. Also check COPY FROM (multi-insert, heap_multi_insert) page counts.
 - done when: pg_relation_size after CTAS/COPY of 10k and 100k rows matches stock; oracle file tests identical; stock 0 diffs.
+
+### P1-227 parallel query part 3: Parallel Append, parallel index/bitmap scans, partial merge joins, Gather Merge on joins
+- status: todo
+- deps: P1-226
+- owns: crates/query (plan: append partial paths, indxpath partial paths, create_partial_bitmap_paths, joinpath partial mergejoin, generate_useful_gather_paths for join rels)
+- do: P1-226 left: Parallel Append (first 5 select_parallel hunks + UNION ALL case; allpaths.c add_paths_to_append_rel partial/parallel-aware append), parallel index/index-only/bitmap heap scans (remove the P1-224 skip when enable_seqscan off), partial merge joins, Gather Merge on join rels, Memoize in parallel nestloops; partial join rows ~0.005 cost off for partial agg; join widths for SELECT * / subquery joins differ (78 vs 74, 8 vs 4) — trace. join_hash leftovers: EXPLAIN ANALYZE batch counts (executor batching), extremely_skewed join order (serial plan too), SubPlan placement.
+- done when: select_parallel / join_hash counts drop (report); whole stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1965,6 +1973,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-226: Parallel Tid Range Scan, parallel joins + Parallel Hash; tidrangescan passes, join_hash 31→18.
 - P2-15: GIN fastupdate pending list; gin passes.
 - P1-224: parallel plans (Gather, Parallel Seq Scan, partial aggregation), leader-only execution; write_parallel passes.
 - P1-223: insertion-ordered reltarget; scan Output order matches stock.
