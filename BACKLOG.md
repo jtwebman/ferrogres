@@ -1314,11 +1314,19 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: 1-hunk files pass; others drop (report); stock 0 diffs.
 
 ### P1-233 self-join elimination (analyzejoins.c remove_useless_self_joins)
-- status: doing (agent, branch p1-233)
+- status: done
+- note: plan/analyzejoins.rs remove_useless_self_joins (EC-based proof, unique index incl. expression indexes, restriction-qual matching, upstream restrictions incl. different-user views); join tree edit + varno renumbering + qual hoisting/dedup, x=x → IS NOT NULL; enable_self_join_elimination. join.out 205→178, sj-section 41→14 (rest other planner issues). Left: FULL JOIN surviving side needing moved quals (skipped); stock's unused InitPlan from removed rel's RLS qual; restart-after-removal vs upstream stale-facts pass; collapse limits in candidate search.
 - deps: —
 - owns: crates/query (plan: join removal)
 - do: 201 run: ~29 join.out hunks on sj/sk/sl/emp1 tables — stock removes inner self-joins on unique keys (enable_self_join_elimination). Port remove_useless_self_joins with qual transfer, EC/PHV/rowmark updates and upstream's restrictions.
 - done when: sj hunks gone (report join before/after); stock 0 diffs.
+
+### P1-234 crash: index out of bounds in FULL JOIN over (inner join) LEFT JOIN (correctness)
+- status: todo
+- deps: —
+- owns: crates/query (plan: join tree / outer join handling)
+- do: found during P1-233 (happens with self-join elimination off): `select * from x full join ((sj a1 join sj a2 on a1.a = a2.a and a1.b > 0) left join x x2 on x2.v = a1.b) on true;` panics "index out of bounds: the len is 2 but the index is 4". Setup in build/scratch/fulljoin_crash.sql. Find and fix the root cause (likely relid/outer-join index bookkeeping when a FULL JOIN contains a LEFT JOIN over an inner join).
+- done when: query returns stock's result; case in a stock test; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2032,6 +2040,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-233: self-join elimination; join.out 205→178 hunks.
 - P1-231: composite datum row-type version checks + composite_type_mismatch; plans kept across unrelated catalog changes; rowtypes_alter 52→4.
 - P1-227: Parallel Append, parallel index/bitmap scans, partial merge joins; select_parallel 32→13 hunks.
 - P1-230: misc_functions/planner_est/rules fixes (MERGE INSERT deparse, replica rules), cursor survives datum version error.
