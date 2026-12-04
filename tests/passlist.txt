@@ -19,6 +19,7 @@ collate.linux.utf8
 collate.windows.win1252
 combocid
 comments
+compression
 compression_pglz
 constraints
 copy
@@ -40,6 +41,7 @@ date
 dbsize
 delete
 dependency
+domain
 drop_if_exists
 drop_operator
 enum
@@ -54,6 +56,7 @@ foreign_data
 functional_deps
 generated_stored
 geometry
+guc
 hash_func
 hash_index
 hash_part
@@ -61,6 +64,7 @@ horology
 identity
 index_including_gist
 indirect_toast
+inet
 infinite_recurse
 init_privs
 insert
@@ -114,6 +118,7 @@ prepared_xacts
 psql_crosstab
 publication
 random
+rangetypes
 regproc
 reloptions
 replica_identity
@@ -128,6 +133,7 @@ select_views
 sequence
 spgist
 stats_rewrite
+strings
 tablesample
 test_setup
 text

@@ -932,6 +932,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: inet: btree index quals derived from `i << cidr` / `<<=` (network.c network_subset_support / match_network_subset: >= network_scan_first and <= network_scan_last), so inet_idx1 plans match; rangetypes: `elem <@ range` planner support (rangetypes.c elem_contained_by_range_support → plain comparisons with the bounds); CREATE TYPE ... AS RANGE checks USAGE on the subtype ("permission denied for type %s").
 - done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
 
+### P2-13 concurrent VACUUM FULL of a catalog: other sessions open the dropped file
+- status: doing (agent, branch p2-13)
+- deps: —
+- owns: crates/catalog (snapshot / relfilenode invalidation), crates/storage (smgr unlink timing), crates/query (vacuum full / cluster / rewrite commit path)
+- do: correctness. 159 run: create_am got `could not open file "base/16384/2601": No such file or directory` (pg_am's original file) while vacuum.sql ran `VACUUM FULL pg_am` (also pg_class, pg_database) in the same parallel group; the session kept the old relfilenode and the file was already unlinked. Upstream: the rewrite commits a new relfilenode, sends relcache invalidation; other backends process invalidations when they acquire a lock on the relation (AcceptInvalidationMessages in LockRelationOid) and re-read pg_class; mdunlink keeps the first segment (truncated) until the next checkpoint so stale opens don't fail (md.c mdunlinkfork / register_unlink_segment). Find our path (catalog snapshot cache, Cluster::toast_rels-style position caches, smgr unlink), fix so a concurrent session never reads a dropped file and always sees the new relfilenode after the rewriter commits. Also covers user tables rewritten by another session (VACUUM FULL / CLUSTER / ALTER TABLE rewrite / TRUNCATE).
+- done when: a concurrency test (two sessions: loop VACUUM FULL pg_am / pg_class / a user table vs. loop of queries touching them) runs many iterations with no "could not open file" or wrong results; create_am + vacuum in parallel pass; stock tests 0 diffs; regress count not lower.
+
 ### P2-12 durability: committed CREATE TYPE lost after fast shutdown + quick restart
 - status: doing (agent, branch p2-12)
 - deps: —
