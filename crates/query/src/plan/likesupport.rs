@@ -44,7 +44,11 @@ pub(super) fn index_condition(
     indexcollation: Oid,
 ) -> Option<Vec<Expr>> {
     let support = cat.proc(funcid)?.prosupport;
-    let ptype = match cat.proc(support)?.proname.as_str() {
+    let sname = cat.proc(support)?.proname.as_str();
+    if sname == "network_subset_support" {
+        return network_subset(cat, clause, funcid, indexarg, opfamily);
+    }
+    let ptype = match sname {
         "textlike_support" => Ptype::Like,
         "texticlike_support" => Ptype::LikeIc,
         "textregexeq_support" => Ptype::Regex,
@@ -64,6 +68,74 @@ pub(super) fn index_condition(
         return None;
     };
     match_pattern_prefix(cat, left, right, ptype, opfamily, indexcollation)
+}
+
+/// `network_subset_support` / `match_network_function` /
+/// `match_network_subset` (network.c): `i << c` gives
+/// `i > network_scan_first(c) AND i <= network_scan_last(c)` (`>=` for
+/// `<<=`), the indexkey on the side of the subnet.
+fn network_subset(
+    cat: &CatalogSnapshot,
+    clause: &Expr,
+    funcid: Oid,
+    indexarg: usize,
+    opfamily: Oid,
+) -> Option<Vec<Expr>> {
+    let args = match clause {
+        Expr::Op(o) => &o.args,
+        Expr::Func(f) => &f.args,
+        _ => return None,
+    };
+    let [l, r] = args.as_slice() else {
+        return None;
+    };
+    let (sub_side, is_eq) = match (cat.proc(funcid)?.proname.as_str(), indexarg) {
+        ("network_sub", 0) => (true, false),
+        ("network_subeq", 0) => (true, true),
+        ("network_sup", 1) => (false, false),
+        ("network_supeq", 1) => (false, true),
+        _ => return None,
+    };
+    let (key, Expr::Const(c)) = (if sub_side { (l, r) } else { (r, l) }) else {
+        return None;
+    };
+    let v = c.value.as_ref()?.as_bytes();
+    let in_family = |op: Oid| {
+        cat.amops_of(op)
+            .any(|a| a.amopfamily == opfamily && a.amoppurpose == b's')
+    };
+    let (ge, le) = (if is_eq { 1206 } else { 1205 }, 1204);
+    if !in_family(ge) || !in_family(le) {
+        return None;
+    }
+    let mk = |opno: Oid, v: Vec<u8>| {
+        Expr::Op(OpExpr {
+            kind: OpKind::Op,
+            opno,
+            opfuncid: cat.oper(opno).map_or(0, |o| o.oprcode),
+            opresulttype: typoid::BOOL,
+            opretset: false,
+            opcollid: 0,
+            inputcollid: 0,
+            args: vec![
+                key.clone(),
+                Expr::Const(Const {
+                    consttype: typoid::INET,
+                    consttypmod: -1,
+                    constcollid: 0,
+                    constlen: -1,
+                    value: Some(Datum::from_bytes(v)),
+                    location: Loc(-1),
+                }),
+            ],
+            location: Loc(-1),
+        })
+    };
+    let last = types::network::inet_set_masklen(&types::network::network_broadcast(v), -1).ok()?;
+    Some(vec![
+        mk(ge, types::network::network_network(v)),
+        mk(le, last),
+    ])
 }
 
 /// `match_pattern_prefix`.

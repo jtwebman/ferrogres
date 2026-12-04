@@ -327,6 +327,13 @@ fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<Cat
             format_type_be(cat, cx.sp, subtype)
         ));
     }
+    if !ctx.superuser && !cat.object_aclcheck(1247, subtype, ctx.role, catalog::ACL_USAGE) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied for type %s",
+            format_type_be(cat, cx.sp, subtype)
+        ));
+    }
     // findRangeSubOpclass
     let subopclass = match &opc {
         Some(names) => {

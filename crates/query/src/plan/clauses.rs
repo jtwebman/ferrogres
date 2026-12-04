@@ -12,7 +12,7 @@
 //! (`expr_is_nonnullable`, `NOTNULL_SOURCE_HASHTABLE`).
 //!
 //! ponytail: that only in SELECTs, and only for Vars of tables (not of
-//! subqueries pulled up later); no prosupport simplification, no simplify_aggref; SQL functions are inlined before
+//! subqueries pulled up later); prosupport simplification only for range element operators, no simplify_aggref; SQL functions are inlined before
 //! this by the `inline` module, so their bodies fold here too.
 
 use crate::exec::ExecCx;
@@ -592,7 +592,11 @@ impl Ece<'_, '_> {
                 }
                 f.args = self.fold_all(std::mem::take(&mut f.args))?;
                 let (id, args) = (f.funcid, f.args.clone());
-                self.eval_function(id, &args, Expr::Func(f))?
+                let e = self.eval_function(id, &args, Expr::Func(f))?;
+                match (&e, self.simplify_support(id, &args)) {
+                    (Expr::Func(_), Some(s)) => s,
+                    _ => e,
+                }
             }
             Expr::Op(mut o) => {
                 o.args = self.fold_all(std::mem::take(&mut o.args))?;
@@ -839,6 +843,97 @@ impl Ece<'_, '_> {
         })
     }
 
+    /// `SupportRequestSimplify` (rangetypes.c `elem_contained_by_range_support`,
+    /// `range_contains_elem_support`, `find_simplified_clause`): `elem <@ range`
+    /// of a constant range as comparisons with its bounds.
+    /// ponytail: only the range element support functions.
+    fn simplify_support(&self, funcid: Oid, args: &[Expr]) -> Option<Expr> {
+        let cat = self.cat();
+        let sname = &cat.proc(cat.proc(funcid)?.prosupport)?.proname;
+        let (range, elem) = match sname.as_str() {
+            "elem_contained_by_range_support" => (args.get(1)?, args.first()?),
+            "range_contains_elem_support" => (args.first()?, args.get(1)?),
+            _ => return None,
+        };
+        let Expr::Const(rc) = range else { return None };
+        let rngtypid = range.typ();
+        let r = cat.range(rngtypid)?;
+        let rcx = crate::exec::rangefuncs::range_cx(cat, rngtypid).ok()?;
+        let rng = types::range::Range::decode(rc.value.as_ref()?.as_bytes(), &rcx.info()).ok()?;
+        if rng.empty {
+            return Some(bool_const(Some(false)));
+        }
+        if rng.lower.infinite && rng.upper.infinite {
+            return Some(bool_const(Some(true)));
+        }
+        if !rng.lower.infinite && !rng.upper.infinite {
+            // the element expression is evaluated twice
+            if crate::inline::volatility(cat, elem) == b'v' {
+                return None;
+            }
+            fn subq(e: &Expr) -> bool {
+                matches!(e, Expr::SubLink(_) | Expr::SubPlan(_))
+                    || e.children().into_iter().any(subq)
+            }
+            if subq(elem) {
+                return None;
+            }
+            let params = super::cost::Params::default();
+            let mut c = super::cost::QualCost::default();
+            params.expr_cost(cat, elem, &mut c, &|_| super::cost::QualCost::default());
+            if c.startup + c.per_tuple > 10.0 * params.cpu_operator_cost {
+                return None;
+            }
+        }
+        let fam = cat.opclass(r.rngsubopc)?.opcfamily;
+        let et = cat.typ(r.rngsubtype)?;
+        let build = |b: &types::range::Bound, lower: bool| -> Option<Expr> {
+            let strat = match (lower, b.inclusive) {
+                (true, true) => 4,
+                (true, false) => 5,
+                (false, true) => 2,
+                (false, false) => 1,
+            };
+            let opno = cat.amop(fam, r.rngsubtype, r.rngsubtype, strat)?.amopopr;
+            Some(Expr::Op(OpExpr {
+                kind: OpKind::Op,
+                opno,
+                opfuncid: cat.oper(opno)?.oprcode,
+                opresulttype: typoid::BOOL,
+                opretset: false,
+                opcollid: 0,
+                inputcollid: r.rngcollation,
+                args: vec![
+                    elem.clone(),
+                    Expr::Const(Const {
+                        consttype: r.rngsubtype,
+                        consttypmod: -1,
+                        constcollid: et.typcollation,
+                        constlen: et.typlen,
+                        value: Some(b.val.clone()),
+                        location: Loc(-1),
+                    }),
+                ],
+                location: Loc(-1),
+            }))
+        };
+        let lo = if rng.lower.infinite {
+            None
+        } else {
+            Some(build(&rng.lower, true)?)
+        };
+        let hi = if rng.upper.infinite {
+            None
+        } else {
+            Some(build(&rng.upper, false)?)
+        };
+        Some(match (lo, hi) {
+            (Some(a), Some(b)) => bool_expr(BoolExprType::And, vec![a, b]),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return None,
+        })
+    }
+
     fn fold_op(&mut self, o: OpExpr) -> Result<Expr> {
         if o.opretset {
             return Ok(Expr::Op(o));
@@ -846,6 +941,9 @@ impl Ece<'_, '_> {
         let (f, args) = (o.opfuncid, o.args.clone());
         let e = self.eval_function(f, &args, Expr::Op(o))?;
         let Expr::Op(o) = e else { return Ok(e) };
+        if let Some(s) = self.simplify_support(f, &args) {
+            return Ok(s);
+        }
         // simplify_boolean_equality: `x = true` is `x`, `x = false` is `NOT x`
         if (o.opno == BOOLEAN_EQUAL_OPERATOR || o.opno == BOOLEAN_NOT_EQUAL_OPERATOR)
             && o.args.len() == 2

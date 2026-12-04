@@ -156,3 +156,39 @@ select sr_check('ir', '@>', 'empty', 'int4range');
 select sr_check('ir', '=', '[1,2)', 'int4range');
 
 drop table si, sr;
+
+-- planner support: network subset operators as btree index conditions
+create table inet_bt (i inet);
+insert into inet_bt select ('10.' || a || '.' || b || '.1')::inet from generate_series(0,9) a, generate_series(0,9) b;
+insert into inet_bt values ('10.1.0.0/16'), ('10.1.1.0/24'), ('::1');
+create index inet_bt_i on inet_bt (i);
+vacuum analyze inet_bt;
+set enable_seqscan = off;
+explain (costs off) select * from inet_bt where i << '10.1.0.0/16'::cidr order by i;
+select * from inet_bt where i << '10.1.0.0/16'::cidr order by i;
+explain (costs off) select * from inet_bt where i <<= '10.1.0.0/16'::inet order by i;
+select * from inet_bt where i <<= '10.1.0.0/16'::inet order by i;
+explain (costs off) select * from inet_bt where '10.1.1.0/24'::inet >> i;
+reset enable_seqscan;
+
+-- planner support: elem <@ range with a constant range
+explain (verbose, costs off) select current_date <@ daterange 'empty';
+explain (verbose, costs off) select current_date <@ daterange(NULL, NULL);
+explain (verbose, costs off) select current_date <@ daterange('2000-01-01', NULL, '[)');
+explain (verbose, costs off) select daterange('2002-09-25'::date, 'Infinity', '[]') @> current_date;
+explain (verbose, costs off) select clock_timestamp() <@ tstzrange('2024-01-20 00:00', '2024-01-21 00:00');
+explain (costs off) select * from generate_series(1,10) g where g <@ int4range(3, 6);
+
+-- CREATE TYPE AS RANGE needs USAGE on the subtype
+create role regress_rsub;
+create type rsub_t as enum ('a', 'b');
+revoke usage on type rsub_t from public;
+set role regress_rsub;
+create type rsub_r as range (subtype = rsub_t);
+reset role;
+grant usage on type rsub_t to regress_rsub;
+set role regress_rsub;
+create type rsub_r as range (subtype = rsub_t);
+reset role;
+drop type rsub_t cascade;
+drop role regress_rsub;
