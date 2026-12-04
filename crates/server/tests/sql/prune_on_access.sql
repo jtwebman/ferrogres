@@ -81,3 +81,20 @@ select relallvisible from pg_class where relname = 'lk';
 select pg_stat_force_next_flush();
 select relname, n_dead_tup from pg_stat_user_tables
   where relname in ('h', 'n', 'ff', 'lk', 'bl') order by 1;
+-- conflicts with a HOT-updated row: the live member of its chain
+create table ex (r int4range, note text, exclude using gist (r with &&));
+insert into ex values ('[1,10)', 'a'), ('[20,30)', 'b');
+update ex set note = 'aa' where r = '[1,10)';
+update ex set note = 'aaa' where r = '[1,10)';
+select ctid, * from ex order by r;
+insert into ex values ('[5,6)', 'c');
+insert into ex values ('[5,6)', 'c') on conflict do nothing;
+select ctid, * from ex order by r;
+create table ub (id int primary key, v text);
+insert into ub values (1, 'x');
+update ub set v = 'y';
+insert into ub values (1, 'z') on conflict (id) do update set v = excluded.v;
+update ub set v = 'w';
+insert into ub values (1, 'q') on conflict (id) do update set v = ub.v || excluded.v returning ctid, *;
+insert into ub values (1, 'q');
+select ctid, * from ub;

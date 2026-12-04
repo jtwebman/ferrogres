@@ -2181,10 +2181,22 @@ fn exclusion_conflict(
         if Some(root) == tid || Some(at) == tid {
             continue;
         }
-        let Some(t) = storage::heapam::read_tuple(cx.cluster, heap, at)? else {
+        // an index entry: the live member of its HOT chain
+        let dirty =
+            |t: &storage::HeapTuple| Ok(storage::heap::satisfies_dirty(t, cx.xact)?.is_some());
+        let t = if root == at {
+            storage::heapam::hot_search(cx.cluster, heap, at, dirty)?
+        } else {
+            match storage::heapam::read_tuple(cx.cluster, heap, at)? {
+                Some(t) if dirty(&t)? => Some(t),
+                _ => None,
+            }
+        };
+        let Some(t) = t else {
             continue;
         };
-        if storage::heap::satisfies_dirty(&t, cx.xact)?.is_none() {
+        let at = t.tid;
+        if Some(at) == tid {
             continue;
         }
         let row: Row = (t.deform(cx.cluster, &desc)?.into_iter().enumerate())
