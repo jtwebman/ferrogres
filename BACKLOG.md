@@ -1224,7 +1224,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: update.out hunk at ~185 gone; Output-line hunks in join/union/with drop (report counts); stock 0 diffs.
 
 ### P1-224 parallel query plans (Gather, partial paths), executed by the leader
-- status: doing (agent, branch p1-224)
+- status: done
+- note: plan/parallel.rs (max_parallel_hazard, consider_parallel, compute_parallel_worker); parallel seq scan + Gather/Gather Merge costs; Partial/Finalize Agg (plain/group/hash; combinefn required); debug_parallel_query single-copy Gather. Executor runs Gather children in the leader (Finalize uses any_value over the already-final partial results; ponytail). EXPLAIN ANALYZE prints Workers Launched: 0. select_parallel 44→32, write_parallel passes. Left (P1-226): Parallel Append, parallel index/IOS/bitmap/tidrange scans, parallel joins + Parallel Hash (join_hash), Incremental Sort under Gather Merge, verbose PARTIAL agg(), InitPlans to the top Gather with debug_parallel_query, real worker threads.
 - deps: —
 - owns: crates/query (plan: consider_parallel, partial paths, gather/gather merge paths, partial/finalize aggregation, parallel append/hash; exec: Gather/Gather Merge nodes; explain: Workers Planned/Launched, Single Copy)
 - do: 185 run: 17 files miss parallel plans (select_parallel 189 lines, join_hash 72, partition_prune 68, partition_aggregate 49, incremental_sort 48, aggregates 23, tidrangescan 15, write_parallel 12, select_distinct 12, explain, subselect, join, eager_aggregate, plpgsql debug_parallel_query). Port allpaths.c set_rel_consider_parallel / create_plain_partial_paths / generate_gather_paths / generate_useful_gather_paths, costsize.c cost_gather/parallel divisor, planner.c partial grouping (create_partial_grouping_paths, Finalize/Partial Aggregate), max_parallel_workers_per_gather / parallel_setup_cost / parallel_tuple_cost / min_parallel_table_scan_size GUCs, function parallel safety (proparallel), debug_parallel_query (Single Copy Gather). Executor: first cut runs the partial plan in the leader only (results correct, costs-off EXPLAIN matches); real worker threads later (ponytail note). EXPLAIN ANALYZE "Workers Launched" will differ until then.
@@ -1236,6 +1237,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (plan: placeholder.c equivalents, join tlists, setrefs)
 - do: P1-220 left join-alias whole rows as CASE WHEN (true) ... because PHVs can only be computed at scans; upstream computes a PHV at its ph_eval_at join (placeholder.c, add_placeholders_to_joinrel). EXPLAIN in join.out should show ROW(...) / '()'::record at the join. Also lets subquery-pullup PHVs with multi-rel eval levels match stock.
 - done when: join-alias whole-row EXPLAIN hunks in join.out gone; stock 0 diffs.
+
+### P1-226 parallel query part 2: parallel joins, Parallel Hash, Parallel Append, parallel index/tidrange scans
+- status: todo
+- deps: P1-224
+- owns: crates/query (plan: partial join paths, parallel append, parallel index paths; exec: Parallel Hash as leader-only)
+- do: P1-224 left these (see its note). join_hash (31 hunks, Parallel Hash Join / Parallel Hash), select_parallel join + append cases, tidrangescan (Parallel Tid Range Scan, 3 hunks), partition_prune/partition_aggregate parallel hunks. Port joinpath.c consider_parallel_nestloop / consider_parallel_mergejoin / hash_inner_and_outer partial paths (parallel_hash), allpaths.c add_paths_to_append_rel partial + parallel-aware append, create_partial_bitmap_paths, indxpath partial index paths (compute_parallel_worker with index pages), tidpath parallel range scan. Executor stays leader-only.
+- done when: tidrangescan passes; join_hash / select_parallel counts drop (report); whole stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1949,6 +1957,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-224: parallel plans (Gather, Parallel Seq Scan, partial aggregation), leader-only execution; write_parallel passes.
 - P1-223: insertion-ordered reltarget; scan Output order matches stock.
 - P1-220: nulled whole-row Vars are NULL, UPDATE FROM target scoping errors, FOR UPDATE of a join error.
 - P1-222: rule-action EXPLAIN, ATTACH in-use, index NullTest reduction, plpgsql RETURN row check, to_json cast functions.
