@@ -72,6 +72,22 @@ impl CatalogSnapshot {
             .collect())
     }
 
+    /// `object_aclcheck(TableSpaceRelationId, spc, role, ACL_CREATE)`.
+    pub fn tablespace_create_ok(&self, spc: &PgTablespace, role: Oid) -> bool {
+        if self.is_superuser(role) {
+            return true;
+        }
+        let acl = (self.acl(PG_TABLESPACE, spc.oid, 0).cloned())
+            .unwrap_or_else(|| crate::acl_default(crate::AclKind::Tablespace, spc.spcowner));
+        self.aclmask(
+            &acl,
+            role,
+            spc.spcowner,
+            crate::ACL_CREATE,
+            crate::MaskHow::Any,
+        ) != 0
+    }
+
     /// The `pg_tablespace` row with OID `spc`.
     pub fn tablespace_by_oid(&self, x: &Transaction, spc: Oid) -> Result<Option<PgTablespace>> {
         Ok((self.scan_rows::<PgTablespace>(x)?.into_iter())

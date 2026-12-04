@@ -503,6 +503,44 @@ impl Grant<'_, '_> {
         self.ctx.xact.command_counter_increment()
     }
 
+    /// `ExecGrant_Tablespace`: the owner comes from the `pg_tablespace` row.
+    fn tablespace(&mut self, spc: Oid) -> Result<()> {
+        let (cat, x) = (self.ctx.catalog, self.ctx.xact);
+        let t = cat.tablespace_by_oid(x, spc)?.ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for tablespace %u", spc
+            )
+        })?;
+        let privileges = if self.all_privs && self.privileges == 0 {
+            catalog::ACL_ALL_RIGHTS_TABLESPACE
+        } else {
+            self.privileges
+        };
+        let class = catalog::PG_TABLESPACE_RELID;
+        let stored = self.stored(class, spc, 0);
+        let old = stored
+            .clone()
+            .unwrap_or_else(|| acl_default(AclKind::Tablespace, t.spcowner));
+        let (grantor, avail) =
+            cat.select_best_grantor(self.ctx.role, self.grantor, privileges, &old, t.spcowner)?;
+        let this = self.restrict_and_check(
+            avail,
+            self.all_privs,
+            privileges,
+            spc,
+            grantor,
+            AclKind::Tablespace,
+            &t.spcname,
+            0,
+            None,
+        )?;
+        let new = self.merge(&old, this, grantor, t.spcowner)?;
+        cat.write_acl(x, class, spc, 0, t.spcowner, stored.as_ref(), Some(&new))?;
+        self.pending.insert((class, spc, 0), Some(new));
+        x.command_counter_increment()
+    }
+
     /// `ExecGrant_Largeobject`: the ACL lives in `pg_largeobject_metadata`,
     /// read from the heap, not the catalog snapshot.
     fn large_object(&mut self, loid: Oid) -> Result<()> {
@@ -755,6 +793,7 @@ fn class_of(kind: AclKind) -> Oid {
     match kind {
         AclKind::Schema => PG_NAMESPACE_RELID,
         AclKind::Database => PG_DATABASE_RELID,
+        AclKind::Tablespace => catalog::PG_TABLESPACE_RELID,
         AclKind::Function => PG_PROC_RELID,
         AclKind::Language => PG_LANGUAGE_RELID,
         AclKind::Type => PG_TYPE_RELID,
@@ -824,7 +863,20 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         opened: Default::default(),
     };
     let mut notices = Vec::new();
-    let objects = if g.objtype == ObjectType::Largeobject {
+    let objects = if g.objtype == ObjectType::Tablespace {
+        let mut v = Vec::new();
+        for n in &g.objects {
+            let s = node_string(n);
+            let Some(t) = ctx.catalog.tablespace_by_name(ctx.xact, s)? else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "tablespace \"%s\" does not exist", s
+                ));
+            };
+            v.push(t.oid);
+        }
+        v
+    } else if g.objtype == ObjectType::Largeobject {
         // objectNamesToOids: each must exist
         let mut v = Vec::new();
         for n in &g.objects {
@@ -848,6 +900,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         ),
         ObjectType::Sequence => (ACL_ALL_RIGHTS_SEQUENCE, "sequence"),
         ObjectType::Database => (catalog::ACL_ALL_RIGHTS_DATABASE, "database"),
+        ObjectType::Tablespace => (catalog::ACL_ALL_RIGHTS_TABLESPACE, "tablespace"),
         ObjectType::Domain => (ACL_ALL_RIGHTS_TYPE, "domain"),
         ObjectType::Function => (ACL_ALL_RIGHTS_FUNCTION, "function"),
         ObjectType::Language => (catalog::ACL_ALL_RIGHTS_LANGUAGE, "language"),
@@ -970,6 +1023,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             ObjectType::Database => {
                 gr.common(PG_DATABASE_RELID, o, catalog::ACL_ALL_RIGHTS_DATABASE)?
             }
+            ObjectType::Tablespace => gr.tablespace(o)?,
             ObjectType::Domain | ObjectType::Type => {
                 let t = ctx.catalog.typ(o).unwrap();
                 if t.typelem != 0 && t.typlen == -1 && t.typsubscript == 6179 {

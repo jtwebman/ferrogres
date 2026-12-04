@@ -1059,7 +1059,7 @@ fn alter_table_move_all(
             "cannot move relations in to or out of pg_global tablespace"
         ));
     }
-    if new.oid != cat.db.tablespace && !crate::aclchk::owns(ctx, new.spcowner) {
+    if new.oid != cat.db.tablespace && !cat.tablespace_create_ok(&new, ctx.role) {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied for tablespace %s", &new.spcname

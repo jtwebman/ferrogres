@@ -1313,6 +1313,7 @@ pub(crate) fn create_relation_ext(
             persistence,
             kind == b'p',
             parent_spc,
+            true,
         )?
     };
     // MergeAttributes: a partition's column options.
@@ -1684,7 +1685,7 @@ pub(crate) fn relation_tablespace(
     name: Option<&str>,
     persistence: u8,
 ) -> Result<Oid> {
-    relation_tablespace_for(cx, ctx, name, persistence, false, None)
+    relation_tablespace_for(cx, ctx, name, persistence, false, None, true)
 }
 
 /// [`relation_tablespace`] for a `partitioned` relation, which may not name
@@ -1697,6 +1698,7 @@ pub(crate) fn relation_tablespace_for(
     persistence: u8,
     partitioned: bool,
     parent_spc: Option<Oid>,
+    check_rights: bool,
 ) -> Result<Oid> {
     let db_spc = cx.cat.db.tablespace;
     let no_default = || {
@@ -1737,8 +1739,7 @@ pub(crate) fn relation_tablespace_for(
     if t.oid == db_spc {
         return Ok(0);
     }
-    // pg_tablespace_aclcheck(ACL_CREATE): superusers and the owner.
-    if !crate::aclchk::owns(ctx, t.spcowner) {
+    if check_rights && !cx.cat.tablespace_create_ok(&t, ctx.role) {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied for tablespace %s", &t.spcname

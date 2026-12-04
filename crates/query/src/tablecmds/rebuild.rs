@@ -451,8 +451,9 @@ pub(super) fn exec(
             let pcx = cx.with_cat(&cur);
             // skip_build: phase 3 builds it after the rewrite, or it takes
             // the old index's file
-            let Some(mut next) =
-                crate::indexcmds::define_index_with(&pcx, &stmt, ctx, notices, true, None, false)?
+            let Some(mut next) = crate::indexcmds::define_index_with(
+                &pcx, &stmt, ctx, notices, true, None, false, false,
+            )?
             else {
                 return Ok(());
             };

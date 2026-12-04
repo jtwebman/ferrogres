@@ -345,7 +345,7 @@ pub(crate) fn define_index(
     notices: &mut Vec<PgError>,
     alter: bool,
 ) -> Result<Option<CatalogSnapshot>> {
-    define_index_with(cx, stmt, ctx, notices, alter, None, true)
+    define_index_with(cx, stmt, ctx, notices, alter, None, true, true)
 }
 
 /// Already-cooked index expressions and predicate (a cloned index of
@@ -356,6 +356,7 @@ pub(crate) struct CookedIndex {
     pub pred: Option<Expr>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn define_index_with(
     cx: &Cx,
     stmt: &ast::IndexStmt,
@@ -364,6 +365,8 @@ pub(crate) fn define_index_with(
     alter: bool,
     cooked: Option<&CookedIndex>,
     build: bool,
+    // false for an index re-made by ALTER TYPE: no CREATE check on its tablespace
+    check_rights: bool,
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let rv = stmt.relation.as_ref().expect("CREATE INDEX relation");
@@ -449,6 +452,7 @@ pub(crate) fn define_index_with(
             rel.relpersistence,
             rel.relkind == b'p',
             None,
+            check_rights,
         )?
     };
     let colnames = index_column_names(&all);
@@ -2608,7 +2612,7 @@ fn reindex(
                     "tablespace \"%s\" does not exist", &n
                 )
             })?;
-            if t.oid != cat.db.tablespace && !crate::aclchk::owns(ctx, t.spcowner) {
+            if t.oid != cat.db.tablespace && !cat.tablespace_create_ok(&t, ctx.role) {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
                     "permission denied for tablespace %s", &t.spcname

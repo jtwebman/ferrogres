@@ -2750,9 +2750,9 @@ fn exec_cmd<'a>(
                 dt: cx.dt,
             };
             let build = !tab.rewrite;
-            if let Some(next) =
-                crate::indexcmds::define_index_with(&pcx, &stmt, ctx, notices, true, None, build)?
-            {
+            if let Some(next) = crate::indexcmds::define_index_with(
+                &pcx, &stmt, ctx, notices, true, None, build, true,
+            )? {
                 tab.cur = next;
             }
         }
