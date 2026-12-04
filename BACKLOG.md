@@ -1270,6 +1270,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: 192 run: planner_est — generate_series(timestamp[tz], …) row estimates via prosupport (generate_series_timestamp_support; rows=30 not 1000); expressions — current_time(7) etc. WARNING "TIME(%d)%s precision reduced to maximum allowed, %d" instead of "not supported yet", hashed ScalarArrayOp with a custom type; rules — DEFAULT kept in multi-row VALUES of rule actions (deparsed as DEFAULT, not nextval), multi-assignment SET (f2[1], f1, tag) = (SELECT …) deparse, proconfig deparse in pg_get_functiondef (quote_ident GUC names "DateStyle", GUC_LIST_QUOTE list values), \sf of BEGIN ATOMIC with MERGE … RETURNING; misc_functions — planner support functions (SupportRequestSelectivity / SupportRequestRows: test_support_func in regress.c), pg_log_backend_memory_contexts for the checkpointer.
 - done when: those hunks gone (or leftovers listed); stock 0 diffs.
 
+### P1-229 small-file sweep D: sqljson, psql, tuplesort
+- status: doing (agent, branch p1-229)
+- deps: —
+- owns: crates/query (ruleutils deparse, JSON_ARRAY(query) transform, window tlist), crates/query exec/sort (tie order), crates/server or query (COPY error position)
+- do: 192 run: sqljson — JSON_ARRAY(SELECT …) deparses as its COALESCE(JSON_ARRAYAGG) expansion (upstream keeps the JsonConstructorExpr with the original query for ruleutils, parse_expr.c transformJsonArrayQueryConstructor), `NOT ('[]'::text IS JSON ARRAY)` extra parens, window Output lists `i` twice; psql — \sf / view deparse of SQL-function bodies qualifies columns (`(ss.a).n`, `ts_debug.alias`) where stock doesn't and vice versa, COPY no_such_table error LINE/position missing in stock; tuplesort — equal-key row order differs from stock (port of pg qsort / tuplesort abbreviated keys + tiebreak order must match exactly), incremental sort DESC hunks (planner; list if large).
+- done when: those hunks gone (or leftovers listed); stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
