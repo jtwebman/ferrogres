@@ -713,16 +713,16 @@ fn proconfig(
             None
         };
         // validate_option_array_item: a bad text search configuration is a NOTICE here
-        if let Some(val) = &value {
-            if crate::varcmds::check_ts_config_setting(cx.cat, cx.sp, &name, val).is_err() {
-                // session notices survive the error that follows
-                ctx.session.notices.borrow_mut().push(report!(
-                    Notice,
-                    sqlstate::UNDEFINED_OBJECT,
-                    "text search configuration \"%s\" does not exist",
-                    val.as_str()
-                ));
-            }
+        if let Some(val) = &value
+            && crate::varcmds::check_ts_config_setting(cx.cat, cx.sp, &name, val).is_err()
+        {
+            // session notices survive the error that follows
+            ctx.session.notices.borrow_mut().push(report!(
+                Notice,
+                sqlstate::UNDEFINED_OBJECT,
+                "text search configuration \"%s\" does not exist",
+                val.as_str()
+            ));
         }
         let mut v: Vec<String> = cur.take().unwrap_or_default();
         v.retain(|e| e.split('=').next() != Some(name.as_str()));

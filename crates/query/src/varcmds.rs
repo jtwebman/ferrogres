@@ -174,7 +174,13 @@ pub fn set_function_items(
     for it in items {
         let (n, v) = it.split_once('=').unwrap_or((it, ""));
         let canon = check_ts_config_setting(cat, sp, n, v)?;
-        g.set(n, canon.as_deref().or(Some(v)), context, Source::Session, Action::Save)?;
+        g.set(
+            n,
+            canon.as_deref().or(Some(v)),
+            context,
+            Source::Session,
+            Action::Save,
+        )?;
     }
     Ok(())
 }

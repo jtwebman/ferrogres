@@ -7536,6 +7536,18 @@ fn near_pass_138() {
     );
 }
 
+/// `sql/near_pass_154.sql` (P1-190: function SET clauses at call time, bad
+/// text search config in function SET, pg_locks virtualxid, own query_id,
+/// ALTER TYPE under a domain CHECK, set-returning operators); both protocols.
+#[test]
+fn near_pass_154() {
+    difftest_file(
+        "near_pass_154.sql",
+        include_str!("sql/near_pass_154.sql"),
+        15,
+    );
+}
+
 /// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,
 /// COPY FREEZE after a subtransaction TRUNCATE, whole-row CHECK names,
 /// composite domains in SQL functions, hard CHECK errors in

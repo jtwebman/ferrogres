@@ -321,8 +321,7 @@ fn recurse(
                 };
                 let uses = c.contypid != typ
                     || c.conbin.as_ref().is_some_and(|s| {
-                        crate::nodes::read::string_to_node(s)
-                            .is_ok_and(|e| expr_uses_type(&e, typ))
+                        crate::nodes::read::string_to_node(s).is_ok_and(|e| expr_uses_type(&e, typ))
                     });
                 if uses {
                     return Err(report_expr(cx, dep, orig_rel));

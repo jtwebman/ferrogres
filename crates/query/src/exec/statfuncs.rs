@@ -166,7 +166,9 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
             // track_activities (else the id isn't reported).
             if pid == env.session.backend_pid && !b.query.is_empty() {
                 let g = env.guc.guc();
-                if g.bool("track_activities") && g.show_opt("compute_query_id").is_some_and(|v| v == "on") {
+                if g.bool("track_activities")
+                    && g.show_opt("compute_query_id").is_some_and(|v| v == "on")
+                {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     b.query.hash(&mut h);
