@@ -15,6 +15,7 @@
 //! "hashed SubPlan".
 
 mod deparse;
+pub(crate) use deparse::member_rti;
 pub mod format;
 
 use crate::exec::instr::{Extra, Instr, Instrumentation};

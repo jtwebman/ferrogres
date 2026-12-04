@@ -4593,6 +4593,7 @@ impl Planner<'_, '_> {
             && members.len() == children.len()
         {
             let children = (children.iter().zip(members))
+                .map(|(c, ic)| (c, self.member(rti, c).unwrap_or(ic)))
                 .map(|(c, ic)| Plan::Result {
                     tlist: (tlist.iter())
                         .map(|e| {

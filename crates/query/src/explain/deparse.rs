@@ -90,6 +90,12 @@ fn find<'a>(p: &'a Plan, f: &dyn Fn(&Plan) -> bool) -> Option<&'a Plan> {
     same_level_children(p).into_iter().find_map(|c| find(c, f))
 }
 
+/// The range table entry of the first scan under `p` (an Append member's
+/// table).
+pub(crate) fn member_rti(p: &Plan) -> Option<usize> {
+    find(p, &|p| scanrelid(p).is_some()).and_then(scanrelid)
+}
+
 fn scanrelid(p: &Plan) -> Option<usize> {
     match p {
         Plan::SeqScan { scanrelid, .. }

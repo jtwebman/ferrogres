@@ -365,6 +365,12 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// The member of `rti` that Append member plan `p` scans.
+    pub(super) fn member(&self, rti: usize, p: &Plan) -> Option<&InhChild> {
+        let r = crate::explain::member_rti(p)?;
+        self.inh.get(&rti)?.iter().find(|c| c.rti == r)
+    }
+
     /// The parent's columns the Append outputs, in the order stock's
     /// reltarget has them (`build_base_rel_tlists`: target list first,
     /// then the other expressions), without those only `qual` (pushed
@@ -467,19 +473,71 @@ impl Planner<'_, '_> {
             .into_iter()
             .zip(&self.inh[&rti])
             .map(|(scan, ic)| {
+                // (a descending ordered Append has them backwards)
+                let ic = self.member(rti, &scan).unwrap_or(ic);
+                let tlist: Vec<Expr> = (tlist.iter())
+                    .map(|e| {
+                        let mut e = e.clone();
+                        translate(&mut e, rti, ic);
+                        e
+                    })
+                    .collect();
                 let scan = match scan {
                     Plan::Result { child: Some(s), .. } => *s,
+                    // a member sorted for the Merge Append or ordered
+                    // Append: projected below its Sort, which then sorts on
+                    // the projected columns (the target is applied to the
+                    // member's paths before the Append is built)
+                    Plan::Sort {
+                        keys,
+                        exprs,
+                        presorted,
+                        child,
+                    } => {
+                        let layout = child.layout();
+                        let pos = |e: &Expr| tlist.iter().position(|t| t == e);
+                        let moved: Option<Vec<SortKey>> = (keys.iter())
+                            .map(|k| {
+                                let col = match layout.get(k.col) {
+                                    Some(&(r, a)) => tlist.iter().position(|t| {
+                                        matches!(t, Expr::Var(v) if v.varno == r && v.varattno == a && v.varlevelsup == 0)
+                                    }),
+                                    None => pos(exprs.get(k.col - layout.len())?),
+                                }?;
+                                Some(SortKey { col, ..k.clone() })
+                            })
+                            .collect();
+                        let Some(keys) = moved else {
+                            return Plan::Result {
+                                tlist,
+                                qual: Vec::new(),
+                                child: Some(Box::new(Plan::Sort {
+                                    keys,
+                                    exprs,
+                                    presorted,
+                                    child,
+                                })),
+                            };
+                        };
+                        let child = match *child {
+                            Plan::Result { child: Some(s), .. } => *s,
+                            s => s,
+                        };
+                        return Plan::Sort {
+                            keys,
+                            exprs: Vec::new(),
+                            presorted,
+                            child: Box::new(Plan::Result {
+                                tlist,
+                                qual: Vec::new(),
+                                child: Some(Box::new(child)),
+                            }),
+                        };
+                    }
                     s => s,
                 };
                 Plan::Result {
-                    tlist: tlist
-                        .iter()
-                        .map(|e| {
-                            let mut e = e.clone();
-                            translate(&mut e, rti, ic);
-                            e
-                        })
-                        .collect(),
+                    tlist,
                     qual: Vec::new(),
                     child: Some(Box::new(scan)),
                 }
@@ -695,6 +753,30 @@ impl Planner<'_, '_> {
                     (p, (super::tree_disabled(p, &en), e.total, e.startup))
                 })
                 .collect();
+            // an ordered Append's member without a sorted path: sorted,
+            // computing expression keys (prepare_sort_from_pathkeys)
+            let mut expr_sort = None;
+            if merge.is_empty()
+                && (asc || desc)
+                && let Some((_, clauses)) = order
+                && clauses.len() == keys.len()
+            {
+                let (mut sk, mut exprs) = (Vec::new(), Vec::new());
+                for (pk, sc) in keys.iter().zip(clauses) {
+                    let col = match &pk.expr {
+                        Expr::Var(v) if v.varno == c.rti && v.varlevelsup == 0 => {
+                            cols.iter().position(|&a| child_attno(c, a) == v.varattno)
+                        }
+                        _ => None,
+                    };
+                    let col = col.unwrap_or_else(|| {
+                        exprs.push(pk.expr.clone());
+                        cols.len() + exprs.len() - 1
+                    });
+                    sk.push(super::sort_key(self.cat, sc, col)?);
+                }
+                expr_sort = Some((sk, exprs));
+            }
             let by = |i: usize| {
                 let best = (sorted.iter()).min_by(|a, b| {
                     let (x, y) = (a.1, b.1);
@@ -707,8 +789,15 @@ impl Planner<'_, '_> {
                 });
                 match best {
                     Some(s) => Some(s.0.clone()),
-                    // ponytail: no Sort on expression keys
-                    None if merge.is_empty() => None,
+                    // ponytail: no Merge Append on expression keys
+                    None if merge.is_empty() => {
+                        expr_sort.as_ref().map(|(keys, exprs)| Plan::Sort {
+                            keys: keys.clone(),
+                            exprs: exprs.clone(),
+                            presorted: 0,
+                            child: Box::new(paths[0].0.clone()),
+                        })
+                    }
                     // create_merge_append_plan: an incremental sort when
                     // the cheapest path has a prefix of the order
                     None => Some(Plan::Sort {
@@ -749,7 +838,6 @@ impl Planner<'_, '_> {
     /// (`partitions_are_ordered`): the partition key's pathkeys forward,
     /// up to the first the query doesn't mention (keys `quals` make
     /// constant skipped), and whether that cut some off (partial).
-    /// ponytail: one partitioning level only.
     fn partition_pathkeys(
         &self,
         rti: usize,
@@ -769,12 +857,26 @@ impl Planner<'_, '_> {
         let Some(b) = &desc.bounds else {
             return Ok(None);
         };
-        if desc.is_leaf.iter().any(|l| !l) {
-            return Ok(None);
+        // the partitions scanned; a sub-partitioned one scanning one leaf
+        // is that leaf (accumulate_append_subpath flattens its Append)
+        let scanned = |o: storage::Oid| self.inh[&rti].iter().any(|c| c.relid == o);
+        let mut live: Vec<usize> = Vec::new();
+        for (i, (&o, &leaf)) in desc.oids.iter().zip(&desc.is_leaf).enumerate() {
+            let n = if leaf {
+                scanned(o) as usize
+            } else {
+                (partition_leaves(self.cat, o)?.into_iter())
+                    .filter(|&l| scanned(l))
+                    .count()
+            };
+            match n {
+                0 => {}
+                1 => live.push(i),
+                // ponytail: no Merge Append of a sub-partitioned partition's
+                // leaves inside the ordered Append
+                _ => return Ok(None),
+            }
         }
-        let live: Vec<usize> = (self.inh[&rti].iter())
-            .filter_map(|c| desc.oids.iter().position(|&o| o == c.relid))
-            .collect();
         let ordered = match key.strategy {
             b'r' => b.default_index < 0 || !live.contains(&(b.default_index as usize)),
             b'l' => {
