@@ -119,6 +119,14 @@ impl ParseState<'_> {
     /// `setTargetTable` (with `alsoSource`): the target is the first range
     /// table entry, in the join tree and visible to name lookup.
     fn set_target_table(&mut self, rv: &ast::RangeVar) -> Result<NsItem> {
+        // a transition table is found before any relation of the name
+        // matches src/backend/parser/parse_clause.c setTargetTable
+        if rv.schemaname.is_none() && self.cx.params.and_then(|p| p.enr(&rv.relname)).is_some() {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "relation \"%s\" cannot be the target of a modifying statement", &rv.relname
+            ));
+        }
         let ns = self.add_relation(rv)?;
         self.joinlist.push(JoinNode::Rel(ns.rtindex));
         self.namespace.push(ns.clone());

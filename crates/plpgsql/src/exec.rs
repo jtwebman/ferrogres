@@ -2742,7 +2742,9 @@ fn portal_fetch(
             } else {
                 p.pos as i64 + count
             };
-            if target < p.pos as i64 && p.no_scroll {
+            // (DoPortalRunFetch: FETCH_ABSOLUTE with a negative count runs to
+            // the end, then steps backward)
+            if (target < p.pos as i64 || (dir == FetchDir::Absolute && count < 0)) && p.no_scroll {
                 return Err(backward_err());
             }
             let t = target.clamp(0, n as i64 + 1) as usize;

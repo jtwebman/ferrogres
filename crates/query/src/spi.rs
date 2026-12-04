@@ -892,7 +892,15 @@ impl<'a> Spi<'a> {
         self.session().nonatomic.set(nonatomic);
         // A transition table named in a persistent object: statements
         // analyzed here can't see it, which stock reports specially.
+        // (find_expr_references_walker: only objects that store the query)
+        let persistent = matches!(
+            raw.stmt,
+            Stmt::View(_) | Stmt::Rule(_) | Stmt::CreateFunction(_)
+        );
         let r = r.map_err(|e| {
+            if !persistent {
+                return e;
+            }
             let name = match &e.message.args[..] {
                 [errors::Arg::Str(n)]
                     if e.code == sqlstate::UNDEFINED_TABLE

@@ -333,7 +333,7 @@ pub struct Session {
     /// The relation locks LOCK TABLE took, `(xact_gen, database, relation,
     /// mode)`; see the `lockcmds` module.
     pub(crate) locks: RefCell<Vec<(u64, Oid, Oid, i32)>>,
-    pub(crate) enrs: RefCell<Vec<(String, std::rc::Rc<Vec<exec::expr::Row>>)>>,
+    pub(crate) enrs: RefCell<Vec<Enr>>,
     /// `CurrentExtensionObject`: the extension whose script is running
     /// (0 if none; `creating_extension`).
     pub(crate) creating_extension: Cell<Oid>,
@@ -423,6 +423,36 @@ pub(crate) struct OnCommit {
 /// Whether work of transaction `xid` stands: ours, or committed.
 pub(crate) fn xid_stands(x: &Transaction, xid: storage::TransactionId) -> bool {
     x.is_current(xid) || x.cluster().xid_did_commit(xid).unwrap_or(false)
+}
+
+/// A registered transition table (`EphemeralNamedRelation`): its name,
+/// rows, and columns.
+pub(crate) type Enr = (
+    String,
+    std::rc::Rc<Vec<exec::expr::Row>>,
+    Vec<(String, Oid, i32)>,
+);
+
+/// Name resolution that knows only the session's transition tables, for
+/// statements analyzed without a function's own hooks (EXPLAIN in
+/// procedural code).
+pub(crate) struct EnrHooks<'a>(pub &'a Session);
+
+impl analyze::ParamHooks for EnrHooks<'_> {
+    fn post_column_ref(
+        &self,
+        _cx: &analyze::Cx,
+        _cref: &parser::ast::ColumnRef,
+        _found: Option<&nodes::Expr>,
+    ) -> Result<Option<nodes::Expr>> {
+        Ok(None)
+    }
+    fn param_ref(&self, _cx: &analyze::Cx, _n: i32, _loc: i32) -> Result<Option<nodes::Expr>> {
+        Ok(None)
+    }
+    fn enr(&self, name: &str) -> Option<Vec<(String, Oid, i32)>> {
+        self.0.enr_cols(name)
+    }
 }
 
 /// Guard of [`Session::restricted`] and [`QueryCtx::restricted_as`].
@@ -522,6 +552,13 @@ impl Session {
                 k
             }
         }
+    }
+
+    /// The columns (name, type, typmod) of the registered transition table
+    /// `name` (`get_visible_ENR`).
+    pub(crate) fn enr_cols(&self, name: &str) -> Option<Vec<(String, Oid, i32)>> {
+        let e = self.enrs.borrow();
+        e.iter().rev().find(|e| e.0 == name).map(|e| e.2.clone())
     }
 
     /// The registered transition table `name` (the innermost call's).

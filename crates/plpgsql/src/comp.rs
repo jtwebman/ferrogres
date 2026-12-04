@@ -152,18 +152,38 @@ fn resolve_polymorphic(
         // resolve_anyelement_from_others (from the array; ranges: no
         // catalog support yet)
         if (want[f][0] || want[f][1]) && a[0] == 0 {
-            if a[1] == 0 {
-                return Err(undetermined());
-            }
-            let base = cat.base_type(a[1]);
-            a[0] = cat.element_type(base);
-            if a[0] == 0 {
-                return Err(error!(
+            // matches funcapi.c resolve_anyelement_from_others: array,
+            // then range, then multirange
+            let not_a = |what: &'static str, declared: &'static str, t: Oid| {
+                error!(
                     sqlstate::DATATYPE_MISMATCH,
-                    "argument declared %s is not an array but type %s",
-                    "anyarray",
-                    query::analyze::format_type_be(cat, sp, base)
-                ));
+                    "argument declared %s is not %s but type %s",
+                    declared,
+                    what,
+                    query::analyze::format_type_be(cat, sp, t)
+                )
+            };
+            if a[1] != 0 {
+                let base = cat.base_type(a[1]);
+                a[0] = cat.element_type(base);
+                if a[0] == 0 {
+                    return Err(not_a("an array", "anyarray", base));
+                }
+            } else if a[2] != 0 {
+                let base = cat.base_type(a[2]);
+                a[0] = cat.get_range_subtype(base);
+                if a[0] == 0 {
+                    return Err(not_a("a range type", "anyrange", base));
+                }
+            } else if a[3] != 0 {
+                let base = cat.base_type(a[3]);
+                let range = cat.get_multirange_range(base);
+                if range == 0 {
+                    return Err(not_a("a multirange type", "anymultirange", base));
+                }
+                a[0] = cat.get_range_subtype(range);
+            } else {
+                return Err(undetermined());
             }
         }
         // resolve_anyarray_from_others
