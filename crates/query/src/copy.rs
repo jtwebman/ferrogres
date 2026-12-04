@@ -1620,6 +1620,7 @@ fn copy_from(
     // Defaults for columns not in the list, and for the DEFAULT marker.
     let empty = Layout::new();
     let mut defexprs: Vec<Option<ExprState>> = Vec::new();
+    let mut volatile_defexprs = false;
     for (i, a) in attrs.iter().enumerate() {
         let listed = attnums.contains(&i);
         let mut d = None;
@@ -1635,6 +1636,9 @@ fn copy_from(
             let folds = matches!(&e, Some(Expr::Func(f))
                 if f.args.iter().all(|x| matches!(x, Expr::Const(_)))
                     && cat.proc(f.funcid).is_some_and(|p| p.provolatile == b'i'));
+            volatile_defexprs |= e
+                .as_ref()
+                .is_some_and(|e| crate::tablecmds::is_volatile(cat, e));
             d = e.map(|e| compile(cat, &e, &empty)).transpose()?;
             if let (true, Some(st)) = (folds, &d) {
                 st.eval(&[], &bare_cx(ctx), None)?;
@@ -1734,10 +1738,66 @@ fn copy_from(
     }
     let mut processed = 0u64;
     let mut num_errors = 0u64;
+    // CopyFrom: a BulkInsertState always; the FSM is skipped for storage
+    // made in this transaction; rows are buffered for heap_multi_insert
+    // (CIM_MULTI) unless a BEFORE/INSTEAD row trigger or a volatile default
+    // could look at the table.
+    // ponytail: partitioned targets insert one row at a time, with no
+    // bulk state (stock buffers per partition).
+    let mut bi = heapam::BulkInsert::new(loc.is_some_and(|l| ctx.xact.storage_made_in_xact(l)));
+    let multi = !view
+        && !partitioned
+        && !volatile_defexprs
+        && trigs.as_ref().is_none_or(|t| !t.has_insert_before_row());
+    let mut pend: Vec<Row> = Vec::new();
+    let mut pend_bytes = 0usize;
+    let mut pend_lines: Vec<u64> = Vec::new();
     if let Some(rt) = &trigs {
         rt.before_statement(&ecx, INSERT, None)?;
     }
     let result = (|| -> Result<()> {
+        macro_rules! after_insert {
+            ($row:expr, $tid:expr) => {{
+                let (row, tid) = (&$row, $tid);
+                ecx.stat(|s, n| s.count_insert(rel.oid, n, 1));
+                if !indexes.is_empty() {
+                    // Stock indexes the rows when it flushes its multi-insert
+                    // buffer, where the line is no longer at hand.
+                    wh.line = None;
+                    crate::indexcmds::insert_entries(&ecx, loc.unwrap(), &indexes, &row, tid)?;
+                }
+                if let Some(rt) = &trigs {
+                    after.add(
+                        &ecx,
+                        rt,
+                        ROW,
+                        INSERT,
+                        None,
+                        Some(&row),
+                        None,
+                        (None, Some(tid)),
+                    )?;
+                }
+                if let Some(rt) = &trigs {
+                    after.capture(rt, INSERT, None, Some(&row));
+                }
+                processed += 1;
+                prog.set(2, processed as i64);
+            }};
+        }
+        macro_rules! flush {
+            () => {{
+                if !pend.is_empty() {
+                    let tids = heapam::insert_multi(ctx.xact, loc.unwrap(), &desc, &pend, &mut bi)?;
+                    // CopyMultiInsertBufferFlush: cur_lineno = linenos[i]
+                    for ((row, tid), ln) in pend.drain(..).zip(tids).zip(pend_lines.drain(..)) {
+                        wh.lineno = ln;
+                        after_insert!(row, tid);
+                    }
+                    pend_bytes = 0;
+                }
+            }};
+        }
         loop {
             cancel_check(ctx)?;
             if inp.bytes != last_bytes {
@@ -2082,32 +2142,21 @@ fn copy_from(
             {
                 return Err(modify::partition_error(&ecx, rel, attrs, &row)?);
             }
-            let tid = heapam::insert(ctx.xact, loc, &desc, &row)?;
-            ecx.stat(|s, n| s.count_insert(rel.oid, n, 1));
-            if !indexes.is_empty() {
-                // Stock indexes the rows when it flushes its multi-insert
-                // buffer, where the line is no longer at hand.
-                wh.line = None;
-                crate::indexcmds::insert_entries(&ecx, loc, &indexes, &row, tid)?;
+            if multi {
+                // CopyMultiInsertInfoStore: bufferedBytes counts the input line
+                pend_bytes += if binary { 0 } else { inp.line.len() };
+                pend.push(row);
+                pend_lines.push(inp.lineno);
+                if pend.len() >= 1000 || pend_bytes >= 65535 {
+                    flush!();
+                }
+                continue;
             }
-            if let Some(rt) = &trigs {
-                after.add(
-                    &ecx,
-                    rt,
-                    ROW,
-                    INSERT,
-                    None,
-                    Some(&row),
-                    None,
-                    (None, Some(tid)),
-                )?;
-            }
-            if let Some(rt) = &trigs {
-                after.capture(rt, INSERT, None, Some(&row));
-            }
-            processed += 1;
-            prog.set(2, processed as i64);
+            let tid = heapam::insert_bulk(ctx.xact, loc, &desc, &row, &mut bi)?;
+            after_insert!(row, tid);
         }
+        wh.line = None;
+        flush!();
         Ok(())
     })();
     let wait = match inp.src {

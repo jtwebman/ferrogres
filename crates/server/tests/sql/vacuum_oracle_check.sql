@@ -51,3 +51,6 @@ select blkno, type, live_items, avg_item_size, free_size, btpo_prev, btpo_next, 
   from bt_multi_page_stats('nic_idx', 1, -1);
 select bt_index_check('nic_idx', true);
 select pg_relation_size('nic_idx');
+-- P2-17: CTAS's bulk-extended file (64 blocks for 54 of tuples)
+select pg_relation_size('bx') / 8192 as blocks, max(ctid), count(*) from bx;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from bx;

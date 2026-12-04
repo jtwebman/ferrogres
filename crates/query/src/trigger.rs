@@ -971,6 +971,14 @@ pub(crate) struct RelTriggers {
 }
 
 impl RelTriggers {
+    /// `trig_insert_before_row || trig_insert_instead_row`.
+    pub(crate) fn has_insert_before_row(&self) -> bool {
+        self.trigs.iter().any(|t| {
+            matches(t.row.tgtype, ROW, BEFORE, INSERT)
+                || matches(t.row.tgtype, ROW, INSTEAD, INSERT)
+        })
+    }
+
     /// `RelationBuildTriggers`: `None` if the table has no triggers.
     pub(crate) fn load(cx: &ExecCx, relid: Oid) -> Result<Option<Rc<RelTriggers>>> {
         let cat = cx.io.cat;

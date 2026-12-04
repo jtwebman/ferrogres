@@ -266,7 +266,7 @@ pub(crate) fn scan_table(
 }
 
 /// `contain_volatile_functions` for one expression.
-fn is_volatile(cat: &CatalogSnapshot, e: &Expr) -> bool {
+pub(crate) fn is_volatile(cat: &CatalogSnapshot, e: &Expr) -> bool {
     let f = match e {
         Expr::Func(f) => f.funcid,
         Expr::Op(o) => o.opfuncid,
@@ -3064,6 +3064,8 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             .filter(|a| tab.cur.att_not_null_valid(a) && !a.attisdropped && a.attgenerated != b'v')
             .map(|a| a.attnum)
             .collect();
+        // ATRewriteTable: TABLE_INSERT_SKIP_FSM with a BulkInsertState
+        let mut bi = heapam::BulkInsert::new(true);
         for r in rows {
             let vals: Vec<Option<Datum>> =
                 slots.iter().map(|s| s.and_then(|i| r[i].clone())).collect();
@@ -3072,7 +3074,7 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                     return Err(null_values(&tab.cur, relid, &a.attname, &tab.relname));
                 }
             }
-            heapam::insert(x, st.new, &desc, &vals)?;
+            heapam::insert_bulk(x, st.new, &desc, &vals, &mut bi)?;
         }
         note_new_files(ctx, relid)?;
         // finish_heap_swap's reindex_relation: every index, the ones made
@@ -4047,9 +4049,11 @@ pub(crate) fn create_table_as(
     let desc = snap.tuple_desc(relid);
     let loc = snap.locator(ctx.xact.cluster(), relid)?;
     let n = desc.len();
+    // createas.c: TABLE_INSERT_SKIP_FSM with a BulkInsertState
+    let mut bi = heapam::BulkInsert::new(true);
     for mut r in rows.iter().cloned() {
         r.truncate(n);
-        heapam::insert(ctx.xact, loc, &desc, &r)?;
+        heapam::insert_bulk(ctx.xact, loc, &desc, &r, &mut bi)?;
     }
     Ok((format!("SELECT {}", rows.len()), Some(snap)))
 }
