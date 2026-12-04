@@ -1716,14 +1716,16 @@ impl AfterQueue {
             // stay pinned while the trigger runs (no pruning there)
             let pins: Vec<(storage::RelFileLocator, u32)> = match e.event & ROW {
                 0 => Vec::new(),
-                _ => {
-                    let loc = cx.io.cat.locator(cx.cluster, e.rt.rel.oid)?;
-                    [e.old_tid, e.new_tid]
+                // A partitioned parent has no storage (its rows' tids are
+                // the partitions'): nothing to pin.
+                _ => match cx.io.cat.locator(cx.cluster, e.rt.rel.oid) {
+                    Ok(loc) if e.rt.rel.relkind != b'p' => [e.old_tid, e.new_tid]
                         .into_iter()
                         .flatten()
                         .map(|t| (loc, t.0))
-                        .collect()
-                }
+                        .collect(),
+                    _ => Vec::new(),
+                },
             };
             for &(l, b) in &pins {
                 cx.cluster.pin(l, b);
