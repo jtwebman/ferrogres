@@ -1034,7 +1034,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: vacuum passes individually; oracle tests byte-identical; stock 0 diffs.
 
 ### P2-15 GIN fastupdate pending list
-- status: todo
+- status: doing (agent, branch p2-15)
 - deps: —
 - owns: crates/storage (gin)
 - do: from P2-4g: ginfast.c pending list (ginInsertCleanup, gin_clean_pending_list returning pages processed, flush on vacuum/autovacuum/work_mem, gin_pending_list_limit reloption/GUC); gin line 12 hunk.
