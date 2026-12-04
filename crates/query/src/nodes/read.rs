@@ -1782,11 +1782,17 @@ impl Reader<'_> {
     fn query(&mut self) -> Result<Query> {
         self.expect("{")?;
         self.expect("QUERY")?;
+        let mut utility = false;
         let cmd = match self.int("commandType")? {
             1 => CmdType::Select,
             2 => CmdType::Update,
             3 => CmdType::Insert,
             4 => CmdType::Delete,
+            // CMD_UTILITY: only NOTIFY, as a rule action
+            6 => {
+                utility = true;
+                CmdType::Select
+            }
             7 => {
                 self.nothing = true;
                 CmdType::Select
@@ -1796,7 +1802,20 @@ impl Reader<'_> {
         let mut q = crate::analyze::empty_query(cmd);
         self.fixed("querySource", "0")?;
         self.boolean("canSetTag")?;
-        self.fixed("utilityStmt", "<>")?;
+        if utility {
+            self.expect(":utilityStmt")?;
+            self.expect("{")?;
+            self.expect("NOTIFYSTMT")?;
+            let conditionname = self.string("conditionname")?;
+            let payload = self.opt_string("payload")?;
+            self.expect("}")?;
+            q.utility = Some(Box::new(parser::ast::NotifyStmt {
+                conditionname,
+                payload,
+            }));
+        } else {
+            self.fixed("utilityStmt", "<>")?;
+        }
         q.result_relation = self.num("resultRelation")?;
         q.has_aggs = self.boolean("hasAggs")?;
         q.has_window_funcs = self.boolean("hasWindowFuncs")?;
@@ -1821,10 +1840,16 @@ impl Reader<'_> {
         }
         self.skip_field("rteperminfos")?;
         self.expect(":jointree")?;
-        self.expect("{")?;
-        self.expect("FROMEXPR")?;
-        q.jointree.fromlist = self.list_field("fromlist", Reader::join_node)?;
-        q.jointree.quals = self.node_field("quals")?;
+        let mut no_close = true;
+        if utility {
+            self.expect("<>")?;
+        } else {
+            self.expect("{")?;
+            self.expect("FROMEXPR")?;
+            q.jointree.fromlist = self.list_field("fromlist", Reader::join_node)?;
+            q.jointree.quals = self.node_field("quals")?;
+            no_close = false;
+        }
         fn fill(
             n: &mut JoinNode,
             cols: &mut std::collections::HashMap<usize, (usize, Vec<usize>, Vec<usize>)>,
@@ -1840,7 +1865,9 @@ impl Reader<'_> {
         for n in &mut q.jointree.fromlist {
             fill(n, &mut join_cols);
         }
-        self.expect("}")?;
+        if !no_close {
+            self.expect("}")?;
+        }
         self.fixed("mergeActionList", "<>")?;
         self.fixed("mergeTargetRelation", "0")?;
         self.fixed("mergeJoinCondition", "<>")?;

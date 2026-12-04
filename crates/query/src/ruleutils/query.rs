@@ -236,6 +236,17 @@ impl<'a, 'b> Dp<'a, 'b> {
         self.indent_level = start_indent;
         self.ns.push(ns);
         match q.command_type {
+            // get_utility_query_def
+            CmdType::Select if q.utility.is_some() => {
+                let n = q.utility.as_ref().unwrap();
+                self.keyword("", 0, PRETTYINDENT_STD, 1);
+                self.buf.push_str("NOTIFY ");
+                self.buf.push_str(&quote(&n.conditionname));
+                if let Some(p) = &n.payload {
+                    self.buf.push_str(", ");
+                    self.constant_text(p);
+                }
+            }
             CmdType::Select => self.select_query_def(q),
             CmdType::Insert => {
                 self.result_desc = None;
@@ -1807,8 +1818,13 @@ pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Opt
         buf.push_str("INSTEAD ");
     }
     let desc = (rule.ev_type == b'1').then(|| view_desc(io.cat, rule.ev_class));
-    let def = |d: &mut Dp, a: &Option<Query>| {
+    let def = |buf: &mut String, d: &mut Dp, a: &Option<Query>| {
         d.buf.clear();
+        // (appendContextKeyword strips the blanks before its newline)
+        if pretty.indent && a.as_ref().is_some_and(|q| q.utility.is_some()) {
+            let n = buf.trim_end_matches(' ').len();
+            buf.truncate(n);
+        }
         match a {
             Some(q) => d.query_def(q, desc.clone(), true, 0),
             None => d.buf.push_str("NOTHING"),
@@ -1818,7 +1834,8 @@ pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Opt
     if actions.len() > 1 {
         buf.push('(');
         for a in &actions {
-            buf.push_str(&def(&mut d, a));
+            let t = def(&mut buf, &mut d, a);
+            buf.push_str(&t);
             buf.push_str(if pretty.paren || pretty.indent || pretty.schema {
                 ";\n"
             } else {
@@ -1827,7 +1844,8 @@ pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Opt
         }
         buf.push_str(");");
     } else if let Some(a) = actions.first() {
-        buf.push_str(&def(&mut d, a));
+        let t = def(&mut buf, &mut d, a);
+        buf.push_str(&t);
         buf.push(';');
     }
     Ok(Some(buf))

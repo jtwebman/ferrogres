@@ -1623,6 +1623,10 @@ pub struct Query {
     pub row_marks: Vec<RowMark>,
     /// The PlaceHolderVars of pulled-up subqueries (planner only).
     pub placeholders: Vec<PlaceHolder>,
+    /// A rule action that is a utility statement (`CMD_UTILITY`, `utilityStmt`;
+    /// only NOTIFY can be one). `command_type` is `Select` then, with
+    /// nothing else set.
+    pub utility: Option<Box<parser::ast::NotifyStmt>>,
 }
 
 /// `PlaceHolderVar` + `PlaceHolderInfo` of a single evaluation relation:
