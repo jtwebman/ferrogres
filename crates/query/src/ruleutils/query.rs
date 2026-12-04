@@ -243,7 +243,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             std::mem::replace(&mut self.result_desc, result_desc),
         );
         let ns = self.query_ns(q);
-        self.varprefix = !self.ns.is_empty() || q.rtable.len() != 1;
+        self.varprefix = !self.ns.is_empty() || q.rtable.len() != 1 || self.funcargs.is_some();
         self.in_group_by = false;
         self.var_in_order_by = false;
         self.col_names_visible = col_names_visible;

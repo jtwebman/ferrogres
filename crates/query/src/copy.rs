@@ -1490,7 +1490,11 @@ fn copy_from(
     }
     let cat = ctx.catalog;
     let mut ps = ParseState::new(cx);
-    let nsitem = ps.add_relation(rv)?;
+    // DoCopy opens the relation with table_openrv: no error position.
+    let nsitem = ps.add_relation(&RangeVar {
+        location: -1,
+        ..rv.clone()
+    })?;
     ps.namespace.push(nsitem.clone());
     let RteKind::Relation { relid, .. } = ps.rtable[nsitem.rtindex - 1].kind else {
         unreachable!()
@@ -2473,7 +2477,10 @@ fn copy_to(
     let mut progress_rel = 0;
     let (names, prep, no_cols, force_quote, types) = if let Some(rv) = &stmt.relation {
         let mut ps = ParseState::new(cx);
-        let nsitem = ps.add_relation(rv)?;
+        let nsitem = ps.add_relation(&RangeVar {
+            location: -1,
+            ..rv.clone()
+        })?;
         let RteKind::Relation { relid, .. } = ps.rtable[nsitem.rtindex - 1].kind else {
             unreachable!()
         };

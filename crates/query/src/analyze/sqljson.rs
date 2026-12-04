@@ -379,6 +379,8 @@ impl ParseState<'_> {
             returning,
             absent_on_null,
             unique,
+            orig_query: None,
+            format: None,
             location: Loc(location),
         })))
     }
@@ -447,7 +449,10 @@ impl ParseState<'_> {
             location: loc,
         };
         // Validates that the query has a single column.
-        self.transform_sub_link(&sublink(ctor.query.clone()), None)?;
+        let orig = match self.transform_sub_link(&sublink(ctor.query.clone()), None)? {
+            Expr::SubLink(s) => Some(s.subselect),
+            _ => None,
+        };
         let colref = Node::ColumnRef(ast::ColumnRef {
             fields: vec![
                 ast::ColumnField::String("q".into()),
@@ -537,7 +542,7 @@ impl ParseState<'_> {
             r.typid = rt;
             r.format.format_type = if rt == JSONB { Ft::Jsonb } else { Ft::Json };
         }
-        self.make_json_constructor_expr(
+        let mut e = self.make_json_constructor_expr(
             JsonCtorType::ArrayQuery,
             vec![],
             Some(coalesce),
@@ -545,7 +550,12 @@ impl ParseState<'_> {
             false,
             ctor.absent_on_null,
             loc,
-        )
+        )?;
+        if let Expr::JsonConstructor(c) = &mut e {
+            c.orig_query = orig;
+            c.format = Some(ctor.format.clone());
+        }
+        Ok(e)
     }
 
     /// `transformJsonAggConstructor` + `transformJsonObjectAgg` /

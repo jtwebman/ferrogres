@@ -358,24 +358,30 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
             keyed.push((k, r));
         }
         let mut err = None;
-        keyed.sort_by(|a, b| {
+        types::tsearch::pg_qsort(&mut keyed, &mut |a, b| {
             for (i, k) in ii.bt.keys.iter().enumerate() {
                 match storage::nbtree::sort_cmp(k, a.0[i].as_ref(), b.0[i].as_ref()) {
                     Ok(0) => {}
-                    Ok(r) => return r.cmp(&0),
+                    Ok(r) => return r,
                     Err(e) => {
                         err.get_or_insert(e);
                     }
                 }
             }
-            std::cmp::Ordering::Equal
+            0
         });
         if let Some(e) = err {
             return Err(e);
         }
         return Ok(keyed.into_iter().map(|(_, r)| r).collect());
     }
-    if index == 0 || catalog {
+    // plan_cluster_use_sort: a heap scan and a sort when index scans are
+    // off (the cost comparison itself isn't modelled).
+    let use_sort = index != 0
+        && !(ctx.guc.guc().get("enable_indexscan"))
+            .and_then(|v| crate::utility::guc_bool(&v))
+            .unwrap_or(true);
+    if index == 0 || catalog || use_sort {
         for t in x.scan(loc, &snap)? {
             crate::indexcmds::ctx_check_cancel(ctx)?;
             rows.push(row(&t?)?);
@@ -384,18 +390,19 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
             let bt = cat.btree(c, index)?;
             let cols = &cat.index(index).unwrap().indkey;
             let mut err = None;
-            rows.sort_by(|a: &Row, b: &Row| {
+            // tuplesort's qsort: equal keys come out in its order
+            types::tsearch::pg_qsort(&mut rows, &mut |a: &Row, b: &Row| {
                 for (k, &col) in bt.keys.iter().zip(cols) {
                     let i = col as usize - 1;
                     match storage::nbtree::sort_cmp(k, a[i].as_ref(), b[i].as_ref()) {
                         Ok(0) => {}
-                        Ok(r) => return r.cmp(&0),
+                        Ok(r) => return r,
                         Err(e) => {
                             err.get_or_insert(e);
                         }
                     }
                 }
-                std::cmp::Ordering::Equal
+                0
             });
             if let Some(e) = err {
                 return Err(e);

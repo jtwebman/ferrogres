@@ -141,11 +141,12 @@ impl AclItem {
 }
 
 /// The `_aclitem` value (no varlena header; see [`make_array`]). An empty
-/// ACL is the empty array, as `allocacl(0)` makes.
+/// ACL is a one-dimensional array of zero items (`allocacl(0)`: ndim 1,
+/// dims 0, so `array_length(acl, 1)` is 0, not NULL).
 pub fn acl_to_datum(acl: &[AclItem]) -> Datum {
     if acl.is_empty() {
         let mut v = Vec::new();
-        for w in [0, 0, ACLITEM_OID as i32] {
+        for w in [1, 0, ACLITEM_OID as i32, 0, 1] {
             v.extend(w.to_le_bytes());
         }
         return Datum::from_bytes(v.as_slice());
@@ -160,7 +161,9 @@ pub fn acl_from_datum(d: &Datum) -> Option<Acl> {
     if b.len() < 12 {
         return None;
     }
-    if i32::from_le_bytes(b[..4].try_into().ok()?) == 0 {
+    if i32::from_le_bytes(b[..4].try_into().ok()?) == 0
+        || (b.len() >= 20 && i32::from_le_bytes(b[12..16].try_into().ok()?) == 0)
+    {
         return Some(Vec::new());
     }
     array_elems(b, 16, b'd')?

@@ -6007,6 +6007,15 @@ impl Planner<'_, '_> {
             (1..=keys.len()).map(|a| (WINKEY_VARNO, a as i16)).collect();
         for (j, &i) in keys.iter().enumerate() {
             let e = &tlist[i];
+            // A plain column key is also the column other references read
+            // (add_column_to_pathtarget doesn't add it twice).
+            if let Expr::Var(v) = e
+                && v.varno != WINKEY_VARNO
+                && !layout.contains(&(v.varno, v.varattno))
+            {
+                layout[j] = (v.varno, v.varattno);
+                continue;
+            }
             tlist[i] = crate::analyze::var(
                 WINKEY_VARNO,
                 j as i16 + 1,
