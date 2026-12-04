@@ -1391,6 +1391,43 @@ fn small_sweep_d() {
     }
 }
 
+/// `sql/small_sweep_e.sql` (P1-230: misc_functions, planner_est, rules, attribute_version) through
+/// `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn small_sweep_e() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let text = include_str!("sql/small_sweep_e.sql").replace("@REGRESSLIB@", &regress_lib(&bin));
+    let script = difftest::split::split(&text);
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "small_sweep_e.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/bulk_extend.sql` (P2-17: CTAS, matviews, ALTER TABLE rewrites and
 /// COPY FROM extend the relation like hio.c RelationAddBlocks does with a
 /// BulkInsertState: file sizes, last ctids, FSM) through `difftest`, simple
