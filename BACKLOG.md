@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-183 Merge Append; hashable array/record set ops
+- status: todo
+- deps: —
+- owns: crates/query (plan: prepunion/allpaths append paths, cost; exec: MergeAppend node; EXPLAIN)
+- do: (1) MergeAppend plan node (nodeMergeAppend.c: binary heap merge of sorted children), cost_merge_append, EXPLAIN "Merge Append" + Sort Key; generate_union_paths / build_setop_child_paths planning each leaf with the set op's pathkeys so leaves can use index scans; ordered UNION ALL and partitioned/inheritance appends with pathkeys (generate_orderedappend_paths); choose by cost vs Sort over Append vs hash. ~8 union hunks plus partition/inherit plan hunks. (2) array and record types hashable for HashAggregate / HashSetOp (hash_array / hash_record, typcache TYPECACHE_HASH_PROC rules: element/column types all hashable): union @538/@572, subselect t_rec hunks.
+- done when: those union/subselect hunks gone run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-182 built-in functions still "not implemented" (145 run)
 - status: done (left: rowtypes_alter record_send should raise "row type of datum tuple was altered" for field-wise-assigned plpgsql vars; sysviews Bump memory context + pg_locks rows; gist_translate_cmptype_common, priv_testenum1_to_json; pg_config fixed /usr/local/pgsql defaults; pg_get_multixact_stats members from offset 0; pg_show_all_file_settings/pg_prepared_xact/pg_get_aios/pg_get_shmem_allocations return no rows (ponytail))
 - deps: —
@@ -968,7 +975,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those join hunks gone run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-177 set operations: qual pushdown into set-op subqueries, Merge Append
-- status: doing (agent, branch p1-177)
+- status: done (left: Merge Append (8 union hunks; no MergeAppend node at all) → P1-183; array/record types not hashable for set ops/grouping (union @538/@572, subselect t_rec); zero-column set ops; parameterized UNION ALL under a join (expensivefunc); UNION ALL subquery not flattened into parent Append (quals stay above); pushed-down constant key still sorted (stock drops it, GroupAggregate); (values(1)) leaf as Result; INTERSECT input order; VERBOSE nested Append flattening)
 - deps: —
 - owns: crates/query (plan: allpaths set-op subqueries, prepunion)
 - do: from P1-169: union/subselect hunks: pushing quals into UNION/INTERSECT/EXCEPT subqueries (allpaths.c subquery_is_safe / qual_is_pushdown_safe / recurse_pushdown_safe), Merge Append for ordered UNION ALL / set ops (prepunion.c generate_union_paths with sorted paths), UNION ALL parameterized append under Memoize.
@@ -1574,6 +1581,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-177: quals pushed into UNION/UNION ALL/INTERSECT leaves and DISTINCT/DISTINCT ON/grouped subqueries (allpaths.c subquery_is_pushdown_safe, check_output_expressions, subquery_push_qual), folded so WHERE false leaves drop out. union 597→467, subselect 2166→2063. Also found the 145+ crash: EXPLAIN VERBOSE `select 1 = all (select (select 1))` overflowed the stack and aborted the server (P1-181's Result layout + out_col fallback loop); fixed in P1-177 (Material passthrough) and by the lead (result_col walks pass-through nodes to the Result). Stock test setop_plans.
 - P1-182: exec/sysviewfuncs.rs (pg_config, pg_hba_file_rules, pg_ident_file_mappings, pg_get_wait_events, pg_tablespace_location, pg_char_to_encoding, pg_settings_get_flags, pg_get_multixact_stats, pg_replication_origin_create, empty-row stubs), tz-aware timestamp/date cross-type ops in ScalarArrayOp, record_send, *_to_xml family + XMLFOREST raise NO_XML_SUPPORT (ferrogres is a no-libxml build; local stock has libxml, so XML stays out of stock tests). xmlmap passes; sysviews 112→26, guc 137→60. Stock test builtins_145.
 - P1-181: root cause was not pull-up: no make_sort_input_target, so tlist SRFs ran below Sort/Unique (DISTINCT ON dropped rows; top-level too). Now SRFs/volatile non-key columns postponed past Sort/Unique (RESULT_VARNO refs into the sorted input), FOR UPDATE + SRF error; pull-up audit vs is_simple_subquery found one hole: volatility didn't look into sublinks (cost::func_volatility). join 6992→6981. Stock test pullup_guards.
 - P1-179: ALTER FUNCTION/AGGREGATE OWNER/RENAME/SET SCHEMA in alter.c check order (SET ROLE, schema CREATE, then conflicts); TRUNCATE in a subtransaction gets new files at the current level (xact is_current_level), so COPY FREEZE works; whole-row CHECK name; composite domains as SQL function results/FROM; domain CHECK evaluation errors hard in pg_input_error_info. alter_generic passes individually. Stock test sweep_145.
