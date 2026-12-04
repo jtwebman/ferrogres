@@ -880,6 +880,8 @@ pub struct Estimator<'a> {
     /// (`LVL`): the attnums used above each scan (`reltarget`).
     pub(crate) reltargets: Vec<&'a HashMap<usize, crate::plan::AttSet>>,
     pub(crate) reltarget_cur: Option<&'a HashMap<usize, crate::plan::AttSet>>,
+    /// The planner's `Env::expr_stats_denied`.
+    pub(crate) expr_stats_denied: &'a [storage::Oid],
 }
 
 impl<'a> Estimator<'a> {
@@ -899,6 +901,7 @@ impl<'a> Estimator<'a> {
             pruned: HashMap::new(),
             reltargets: Vec::new(),
             reltarget_cur: None,
+            expr_stats_denied: &[],
         }
     }
 }
@@ -1035,6 +1038,7 @@ impl<'a> Ex<'a> {
             .collect();
         e.level_ctes = p.levels.iter().map(|l| &l.ctes[..]).collect();
         e.reltargets = p.levels.iter().map(|l| &l.reltarget).collect();
+        e.expr_stats_denied = &p.expr_stats_denied;
         let mut ex = Ex {
             e,
             sp: ctx.search_path,
@@ -3537,7 +3541,11 @@ impl<'a> Estimator<'a> {
                 ..st
             })
         };
-        cost::clauselist_selectivity_of(self.cat, quals, &col)
+        let table = |varno: usize| {
+            let r = rels.get(&(lvl, varno))?;
+            (r.2 != 0).then(|| (r.2, r.0, self.expr_stats_denied.contains(&r.2)))
+        };
+        cost::selectivity_with_index_exprs(self.cat, quals, &table, &col)
     }
 
     /// A costed subquery or CTE scan: a relation of `tuples` rows whose

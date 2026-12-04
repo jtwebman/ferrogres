@@ -868,7 +868,8 @@ pub(crate) fn prepare_full(
     for q in &queries {
         lockcmds::lock_query(ctx, q, None)?;
     }
-    let env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
+    let mut env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
+    (env.role, env.superuser) = (ctx.role, ctx.superuser);
     let mut plan_error = None;
     let mut rls_used = false;
     let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {

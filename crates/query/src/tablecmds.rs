@@ -207,6 +207,7 @@ pub(crate) fn run_plan(
         nworktables: 0,
         cte_info: Vec::new(),
         levels: Vec::new(),
+        expr_stats_denied: Vec::new(),
     };
     let snapshot = ctx.xact.snapshot();
     let io = ddl_io(cat, ctx);

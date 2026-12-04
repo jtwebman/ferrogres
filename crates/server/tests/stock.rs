@@ -8910,6 +8910,18 @@ fn planner_costs() {
     );
 }
 
+/// `sql/planner_sweep.sql` (P1-232: expression index statistics in
+/// selectivity, with the privilege and leakproof checks); plans with
+/// costs, both protocols.
+#[test]
+fn planner_sweep() {
+    difftest_file(
+        "planner_sweep.sql",
+        include_str!("sql/planner_sweep.sql"),
+        20,
+    );
+}
+
 /// `sql/parallel_plans.sql` (P1-224: Gather / Gather Merge over a parallel
 /// seq scan, partial aggregation, debug_parallel_query); plans and
 /// results, both protocols.

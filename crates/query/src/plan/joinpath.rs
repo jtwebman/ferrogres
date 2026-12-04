@@ -4278,6 +4278,7 @@ impl Planner<'_, '_> {
                 })
                 .collect();
             let mut est = Estimator::new(cat, env.cluster, env.cp);
+            est.expr_stats_denied = &env.expr_stats_denied;
             est.ctes = (g.ctes.iter().enumerate())
                 .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
                 .collect();

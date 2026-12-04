@@ -672,7 +672,9 @@ impl<'a> Spi<'a> {
         crate::rewrite::rewrite(cat, self.sp(), self.dt, Some(rls), &mut query)?;
         let perms = crate::aclchk::perms_of(&query);
         // pg_plan_queries: costed with the session's planner settings
-        let env = crate::plan::indxpath::Env::from_guc(self.xact.cluster(), &self.env.guc.guc());
+        let mut env =
+            crate::plan::indxpath::Env::from_guc(self.xact.cluster(), &self.env.guc.guc());
+        (env.role, env.superuser) = (self.env.role, self.env.superuser);
         let planned = crate::plan::plan_with(cat, &query, Some(&env))?;
         let columns = columns_of(&query);
         Ok(SpiStmt::Planned {
@@ -1177,6 +1179,7 @@ impl<'a> Spi<'a> {
             nworktables: 0,
             cte_info: Vec::new(),
             levels: Vec::new(),
+            expr_stats_denied: Vec::new(),
         };
         let snap = self.snapshot.borrow().clone();
         let mut cx = ExecCx::new(
