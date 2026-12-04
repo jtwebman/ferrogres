@@ -1019,7 +1019,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: vacuum, gin, portals pass individually; stock 0 diffs; regress count not lower.
 
 ### P1-201 near-pass sweep (167 run): sqljson, copy2, foreign_key
-- status: doing (agent, branch p1-201)
+- status: done
+- note: sqljson_queryfuncs passes individually. Left: foreign_key rule DO ALSO EXPLAIN (multiple rewritten queries) and ATTACH PARTITION "being used by active queries"; sqljson_jsontable row order (JSON_TABLE scan above lateral join instead of under it); copy2 widget (create_type regress lib). ponytail: JSON ON ERROR treats DIVISION_BY_ZERO as hard (real rule: errors evaluating a domain CHECK expr are never soft).
 - deps: —
 - owns: crates/query (ruleutils deparse of JSON_TABLE, sqljson exec, copy, ri triggers), crates/types (jsonpath)
 - do: sqljson_jsontable: view deparse appends alias `"json_table"` stock omits (ruleutils get_from_clause_item: JSON_TABLE default alias not printed); a row-order hunk (check plan / ORDER BY). sqljson_queryfuncs: DEFAULT (SELECT ...) refused with "can only specify a constant, non-aggregate function, or operator expression for DEFAULT"; PASSING a custom type value ("could not convert value of type %u to jsonpath"); division by zero in DEFAULT ... ON ERROR evaluated. copy2: ON_ERROR SET_NULL into NOT NULL domain errors (DETAIL/CONTEXT) and other hunks. foreign_key: "writing values of type ri_ctext is not supported yet" (binary/record write of a domain/custom type?) and the aborted-transaction cascade after it; ACL on FK operator functions ("permission denied for function"); "cannot execute SELECT FOR KEY SHARE in a read-only transaction"; "cannot ALTER TABLE ... because it is being used by active queries in this session"; array FK "Key (a)=({3}) is not present".
@@ -1045,6 +1046,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (plan tidpath, exec tidscan), crates/storage (predicate locks if needed)
 - do: tidscan: `t1.ctid = t2.ctid` join should plan Nested Loop with a parameterized Tid Scan on the inner side (tidpath.c create_tidscan_paths with join clauses / BuildParameterizedTidPaths, TID Cond: (t1.ctid = ctid)) for inner and left joins; serializable TID fetch takes a tuple SIReadLock (pg_locks shows `tuple | SIReadLock`; heapam_fetch_row_version / PredicateLockTID).
 - done when: tidscan passes individually; stock 0 diffs; regress count not lower.
+
+### P1-203 ConvertRowtypeExpr: child row → ancestor row casts
+- status: todo
+- deps: —
+- owns: crates/query (analyze coerce, exec expr)
+- do: from P1-201: `('(1,x,5)'::child)::parent` where the child has extra (or reordered/dropped) columns must convert by attribute mapping (parse_coerce.c coerce_type → ConvertRowtypeExpr, execExprInterp ExecEvalConvertRowtype with convert_tuples_by_name); today refused with "cannot cast type %s to %s" unless the columns are identical (relabel). Also deparse `(x.*)::parent` (P1-194 printing-side approximation) could then come from the real node.
+- done when: stock test with extra/dropped child columns matches stock; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1758,6 +1766,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-201: user base types with built-in text I/O work (ri_ctext; foreign_key cascade of errors gone); FK update check needs EXECUTE on the cast fn, FOR KEY SHARE refused in read-only xacts; ALTER CONSTRAINT enforceability+deferrability together; COPY ON_ERROR SET_NULL domain NOT NULL error; JSON_TABLE default alias not deparsed; child→parent row cast (identical columns only; lead fix: extra child columns were kept in the value). sqljson_queryfuncs passes. Stock near_pass_167b. Whole stock 215/215.
 - P2-4g: FOR UPDATE/SHARE of inheritance parents and partitioned tables was silently dropped (no locks; WHERE CURRENT OF updated 0 rows): row marks kept with tableoid junk column, locks in the source child. btree internal pages allow the no-heap-TID item limit; vacuum_truncate GUC honoured; PROCESS_MAIN FALSE + FULL rewrites only TOAST; VACUUM FULL/CLUSTER keep TOAST value ids. portals passes. Stock storage_near_pass_167, vacuum_oracle cases. Whole stock 214/214.
 - P1-200: final projection merged into the sort-input one (no stacked projections); EXPLAIN keeps a computing Result over Sort/Unique/Limit; index-only scan Index Cond/Order By parenthesize index expressions; trivial subquery scans (resjunk-only difference, physical-tlist parent) hidden. gist, limit pass individually. Stock near_pass_167. Whole stock 213/213.
 - P1-197: RowCompare btree index conds (match_rowcompare_to_indexcol / expand_indexqual_rowcompare, `<`→`<=` on prefix), rowcomparesel costing, executor first-column key + recheck; RowExpr comparison collations; btree scans on DESC/NULLS FIRST indexes no longer stop at leading NULLs (wrong results). index_including passes. Stock rowcompare_index. Whole stock 212/212. Regress before merge: 167/243.
