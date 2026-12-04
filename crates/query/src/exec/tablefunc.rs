@@ -242,12 +242,12 @@ impl TableFuncState {
         let mut out = Vec::new();
         let mut vars = Vec::new();
         for (name, typ, e) in &self.passing {
-            vars.push(jpe::Var {
-                name: name.clone(),
-                typ: *typ,
-                typmod: -1,
-                value: e.eval(input, cx, None)?,
-            });
+            vars.push(super::sqljson::passing_var(
+                cx,
+                name,
+                *typ,
+                e.eval(input, cx, None)?,
+            )?);
         }
         let ev = Ev { cx, vars };
         let Some(doc) = self.doc.eval(input, cx, None)? else {

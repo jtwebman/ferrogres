@@ -149,6 +149,27 @@ impl Cx<'_> {
 
     /// `typeIsOfTypedTable`: `reltype` is the row type of a typed table of
     /// type `reloftype` (or a domain over it).
+    /// `typeInheritsFrom` for a child whose first columns are the parent's.
+    fn child_row_is_parent_row(&self, child: Oid, parent: Oid) -> bool {
+        let rel = |t: Oid| {
+            self.cat
+                .typ(self.cat.base_type(t))
+                .map_or(0, |t| t.typrelid)
+        };
+        let (c, p) = (rel(child), rel(parent));
+        if c == 0 || p == 0 || !self.cat.find_all_inheritors(p).contains(&c) {
+            return false;
+        }
+        let (ca, pa) = (self.cat.columns(c), self.cat.columns(p));
+        pa.len() <= ca.len()
+            && pa.iter().zip(ca).all(|(x, y)| {
+                !x.attisdropped
+                    && !y.attisdropped
+                    && x.attname == y.attname
+                    && x.atttypid == y.atttypid
+            })
+    }
+
     fn type_is_of_typed_table(&self, reltype: Oid, reloftype: Oid) -> bool {
         let relid = self
             .cat
@@ -196,7 +217,9 @@ impl Cx<'_> {
             if self.type_is_of_typed_table(input, target) {
                 continue;
             }
-            // ponytail: no typeInheritsFrom.
+            if self.child_row_is_parent_row(input, target) {
+                continue;
+            }
             return false;
         }
         !have_generics || self.check_generic_type_consistency(inputs, targets)
@@ -328,6 +351,11 @@ impl Cx<'_> {
         if self.type_is_of_typed_table(input, target) {
             // ponytail: a ConvertRowtypeExpr in stock; a typed table's columns
             // are the type's, so relabeling is enough.
+            return Ok(relabel(node, target, -1, cformat, location));
+        }
+        if self.child_row_is_parent_row(input, target) {
+            // ponytail: a ConvertRowtypeExpr in stock; relabeling is right
+            // while the child's leading columns are the parent's, in place.
             return Ok(relabel(node, target, -1, cformat, location));
         }
         if target == RECORDARRAY {
