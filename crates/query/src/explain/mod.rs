@@ -342,6 +342,9 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.out.begin();
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
+    let mut trivial = HashSet::new();
+    ex.junk_trivial(&prepared.plan.plan, top, true, CP_EXACT_TLIST, &mut trivial);
+    ex.trivial = trivial;
     ex.node(&prepared.plan.plan, top, None, None, true, CP_EXACT_TLIST);
     if opts.memory {
         // ponytail: no memory contexts; plausible fixed sizes
@@ -569,7 +572,15 @@ fn computes_over_nonprojecting(tlist: &[Expr], c: &Plan) -> bool {
     ) && tlist.iter().any(|e| !matches!(e, Expr::Var(_)))
 }
 
-fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
+fn shown(p: &Plan, lvl: usize) -> Shown<'_> {
+    shown_junk(p, lvl, false)
+}
+
+/// [`shown`]; `junk`: a subquery scan at `p` whose parent takes a physical
+/// target list is trivial though its subquery has resjunk columns
+/// (plancat.c build_physical_tlist keeps them; setrefs.c
+/// trivial_subqueryscan).
+fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool) -> Shown<'_> {
     let raw = p;
     let mut proj = None;
     let mut quals = Vec::new();
@@ -595,9 +606,9 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 qual,
                 child,
                 level,
-                projects: false,
+                projects,
                 ..
-            } if qual.is_empty() => {
+            } if qual.is_empty() && (!projects || (junk && std::ptr::eq(p, raw))) => {
                 if let Some(l) = level {
                     folded.push((p, lvl));
                     lvl = *l;
@@ -866,6 +877,9 @@ pub(crate) struct Ex<'a> {
     /// stock's INDEX_VAR Vars over a non-Var index column print
     /// parenthesized (ruleutils.c get_special_variable).
     index_exprs: RefCell<Vec<*const Expr>>,
+    /// Subquery scans setrefs.c removes though their subquery has resjunk
+    /// columns (`shown_junk`), found by [`Self::junk_trivial`].
+    trivial: HashSet<*const Plan>,
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
@@ -944,6 +958,7 @@ impl<'a> Ex<'a> {
             minmax_levels: HashSet::new(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
             index_exprs: RefCell::default(),
+            trivial: HashSet::new(),
             windows: HashMap::new(),
             ctx,
             stats: None,
@@ -1498,8 +1513,19 @@ impl<'a> Ex<'a> {
         top: bool,
         flags: u8,
     ) {
-        let sh = shown(raw, lvl);
-        let est = self.est(raw, lvl);
+        let sh = shown_junk(raw, lvl, self.trivial.contains(&(raw as *const Plan)));
+        let est = match sh.folded.first() {
+            Some((
+                Plan::SubqueryScan {
+                    projects: true,
+                    child,
+                    level: Some(l),
+                    ..
+                },
+                _,
+            )) => self.est(child, *l),
+            _ => self.est(raw, lvl),
+        };
         let top = top || sh.lvl != lvl;
         // a query level's top node returns its exact target list
         let flags = if top || sh.exact {
@@ -1868,6 +1894,35 @@ impl<'a> Ex<'a> {
             self.out.indent = save_indent;
         }
         self.out.close_group("Plan", true);
+    }
+
+    /// The subquery scans under `raw` (shown with `top` and `flags` as
+    /// [`Self::node`] does) whose parent takes a physical target list.
+    /// ponytail: not inside SubPlans and InitPlans.
+    fn junk_trivial(
+        &self,
+        raw: &'a Plan,
+        lvl: usize,
+        top: bool,
+        flags: u8,
+        out: &mut HashSet<*const Plan>,
+    ) {
+        let junk = !top && flags & (CP_EXACT_TLIST | CP_SMALL_TLIST) == 0;
+        let sh = shown_junk(raw, lvl, junk);
+        if let Some((Plan::SubqueryScan { projects: true, .. }, _)) = sh.folded.first() {
+            out.insert(raw);
+        }
+        let top = top || sh.lvl != lvl;
+        let flags = if top || sh.exact {
+            CP_EXACT_TLIST
+        } else {
+            flags
+        };
+        let cf = self.child_flags(sh.p, flags, sh.lvl);
+        for (i, (c, l, _)) in self.children(&sh).into_iter().enumerate() {
+            let f = cf.get(i).copied().unwrap_or(CP_EXACT_TLIST);
+            self.junk_trivial(c, l, l != sh.lvl, f, out);
+        }
     }
 
     /// A Param's referent, prefixed, parenthesized unless atomic.

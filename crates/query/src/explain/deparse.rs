@@ -248,14 +248,18 @@ impl<'a> Ex<'a> {
                     lvl,
                 });
             }
-        } else if let Some(Plan::SubqueryScan {
-            qual,
-            child,
-            level,
-            projects,
-            ..
-        }) = find(ctx, &|p| scanrelid(p) == Some(varno))
-            && ((qual.is_empty() && !projects) || varno == SETOP_VARNO)
+        } else if let Some(
+            scan @ Plan::SubqueryScan {
+                qual,
+                child,
+                level,
+                projects,
+                ..
+            },
+        ) = find(ctx, &|p| scanrelid(p) == Some(varno))
+            && ((qual.is_empty() && !projects)
+                || varno == SETOP_VARNO
+                || self.trivial.contains(&(scan as *const Plan)))
             && a > 0
             && let Some(c) = out_col(child, a - 1, level.unwrap_or(lvl))
         {
