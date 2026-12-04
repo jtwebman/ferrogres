@@ -310,6 +310,7 @@ impl<'a, 'b> Dp<'a, 'b> {
         };
         match node {
             Var(_) | Const(_) | Param(_) | CoerceToDomainValue(_) => true,
+            Row(r) if whole_row_var(r).is_some() => true,
             JsonConstructor(_) => true,
             JsonValueExpr(j) => self.is_simple(&j.raw_expr, node),
             SubscriptingRef(_) | Array(_) | Coalesce(_) | MinMax(_) | SqlValueFunction(_)
@@ -1027,26 +1028,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 }
             }
             // `t.*` (the analyzer makes a whole-row Var a typed ROW of its columns)
-            Expr::Row(r)
-                if r.row_format == CoercionForm::ImplicitCast
-                    && r.row_typeid != 2249
-                    && let Some(Expr::Var(v)) = r.args.first()
-                    && v.varattno == 1
-                    && r.args.iter().enumerate().all(|(i, a)| match a {
-                        Expr::Var(w) => {
-                            w.varno == v.varno
-                                && w.varlevelsup == v.varlevelsup
-                                && w.varattno as usize == i + 1
-                        }
-                        Expr::Const(c) => c.value.is_none(),
-                        _ => false,
-                    }) =>
-            {
-                let v = Var {
-                    varattno: 0,
-                    vartype: r.row_typeid,
-                    ..v.clone()
-                };
+            Expr::Row(r) if let Some(v) = whole_row_var(r) => {
                 self.variable(&v, false);
             }
             Expr::Row(r) => {
@@ -2334,4 +2316,27 @@ fn first_visible(
         .filter(|&&ns| Some(ns) != cx.io.sp.temp)
         .find_map(|&ns| find(ns))
         == Some(oid)
+}
+
+/// `t.*`: the analyzer makes a whole-row Var a typed ROW of its columns; this is the Var back.
+fn whole_row_var(r: &RowExpr) -> Option<Var> {
+    if r.row_format != CoercionForm::ImplicitCast || r.row_typeid == 2249 {
+        return None;
+    }
+    let Some(Expr::Var(v)) = r.args.first() else {
+        return None;
+    };
+    let ok = v.varattno == 1
+        && r.args.iter().enumerate().all(|(i, a)| match a {
+            Expr::Var(w) => {
+                w.varno == v.varno && w.varlevelsup == v.varlevelsup && w.varattno as usize == i + 1
+            }
+            Expr::Const(c) => c.value.is_none(),
+            _ => false,
+        });
+    ok.then(|| Var {
+        varattno: 0,
+        vartype: r.row_typeid,
+        ..v.clone()
+    })
 }

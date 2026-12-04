@@ -1396,9 +1396,9 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
                 .collect::<Vec<_>>()
         });
     if let Some(rt) = &main.trigs {
-        rt.before_statement(cx, event, upd)?;
+        rt.before_statement_once(cx, after, event, upd)?;
         if let Some(c) = &set_cols {
-            rt.before_statement(cx, UPDATE, Some(c))?;
+            rt.before_statement_once(cx, after, UPDATE, Some(c))?;
         }
     }
     let mut mt = Mt {
@@ -1598,13 +1598,13 @@ fn run_merge(
     }
     if let Some(rt) = &mt.main.trigs {
         if has(Cmd::Insert) {
-            rt.before_statement(cx, INSERT, None)?;
+            rt.before_statement_once(cx, mt.after, INSERT, None)?;
         }
         if has(Cmd::Update) {
-            rt.before_statement(cx, UPDATE, Some(&upd_cols))?;
+            rt.before_statement_once(cx, mt.after, UPDATE, Some(&upd_cols))?;
         }
         if has(Cmd::Delete) {
-            rt.before_statement(cx, DELETE, None)?;
+            rt.before_statement_once(cx, mt.after, DELETE, None)?;
         }
     }
     let mut node = init(cx, child)?;

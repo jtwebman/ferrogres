@@ -467,15 +467,24 @@ pub(crate) fn as_definer<T>(
     funcid: Oid,
     f: impl FnOnce(&ExecCx) -> Result<T>,
 ) -> Result<T> {
+    match cx.io.cat.proc(funcid).filter(|p| p.prosecdef) {
+        Some(p) => as_role(cx, p.proowner, f),
+        None => f(cx),
+    }
+}
+
+/// Run `f` with `role` as the current user (`SetUserIdAndSecContext`).
+pub(crate) fn as_role<T>(
+    cx: &ExecCx,
+    role: Oid,
+    f: impl FnOnce(&ExecCx) -> Result<T>,
+) -> Result<T> {
     let cat = cx.io.cat;
-    let Some(p) = cat.proc(funcid).filter(|p| p.prosecdef) else {
+    let Some(mut env) = cx.io.env.filter(|e| e.role != role) else {
         return f(cx);
     };
-    let Some(mut env) = cx.io.env.filter(|e| e.role != p.proowner) else {
-        return f(cx);
-    };
-    env.role = p.proowner;
-    env.superuser = cat.is_superuser(p.proowner);
+    env.role = role;
+    env.superuser = cat.is_superuser(role);
     let io = IoCx {
         cat,
         sp: cx.io.sp,

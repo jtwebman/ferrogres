@@ -797,3 +797,30 @@ delete from rt where a > 9;
 select tgname, tgtype, tgoldtable, tgnewtable from pg_trigger where tgrelid in ('rt'::regclass, 'xp'::regclass) order by 1;
 drop table xp, rt;
 drop function xp_upd(), xp_ins(), xp_del();
+-- P1-188: BEFORE STATEMENT triggers once for RI cascades sharing a query level
+create function bs_note() returns trigger language plpgsql as
+$$ begin raise notice 'bs % %', tg_op, tg_level; return null; end $$;
+create table sr (a int primary key, b int references sr(a) on delete cascade);
+create trigger sr_bs before delete on sr for each statement execute function bs_note();
+insert into sr values (1, null), (2, 1), (3, 2), (4, 3);
+delete from sr where a = 1;
+drop table sr;
+-- deferred triggers fire as the role that queued them; whole-row WHEN deparse
+create role regress_q188;
+create function who188() returns trigger language plpgsql as
+$$ begin raise notice 'I am %', current_user; return null; end $$;
+create table dt188 (id int);
+grant insert on dt188 to public;
+create constraint trigger who188 after insert on dt188 deferrable initially deferred
+  for each row execute function who188();
+begin;
+set role regress_q188;
+insert into dt188 values (1);
+reset role;
+commit;
+create trigger wr188 before update on dt188 for each row
+  when (old.* is distinct from new.*) execute function bs_note();
+select pg_get_triggerdef(oid, true) from pg_trigger where tgname = 'wr188';
+drop table dt188;
+drop function who188(), bs_note();
+drop role regress_q188;
