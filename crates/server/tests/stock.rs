@@ -8060,6 +8060,20 @@ fn near_pass_167() {
     );
 }
 
+/// `sql/near_pass_167b.sql` (P1-201: user-defined text-I/O base types without
+/// RECEIVE/SEND, FK lock in a read-only transaction, ALTER CONSTRAINT changing
+/// enforceability and deferrability, COPY SET_NULL into a NOT NULL domain,
+/// JSON_TABLE deparse, PASSING string-category types, child-to-parent cast);
+/// both protocols.
+#[test]
+fn near_pass_167b() {
+    difftest_file(
+        "near_pass_167b.sql",
+        include_str!("sql/near_pass_167b.sql"),
+        25,
+    );
+}
+
 /// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,
 /// COPY FREEZE after a subtransaction TRUNCATE, whole-row CHECK names,
 /// composite domains in SQL functions, hard CHECK errors in

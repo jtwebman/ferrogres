@@ -510,7 +510,9 @@ pub(super) fn alter_constraint(
             b'f' => fk_enforceability(ctx, tab, &con, c.is_enforced)?,
             _ => check_enforceability(ctx, tab, &con, c.is_enforced, false, &[])?,
         }
-    } else if c.alter_deferrability
+    }
+    // ATExecAlterConstraint: enforceability and deferrability can change together
+    if c.alter_deferrability
         && (con.condeferrable != c.deferrable || con.condeferred != c.initdeferred)
     {
         let x = ctx.xact;

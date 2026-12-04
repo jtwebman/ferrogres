@@ -730,13 +730,24 @@ impl CatalogSnapshot {
             .filter_map(|t| Some((src_key(t), *by_funcs.get(&io_key(t))?)))
             .filter(|(k, _)| !k.0.is_empty() && !k.0.starts_with("array_"))
             .collect();
+        // CREATE TYPE without RECEIVE/SEND (foreign_key's ri_ctext, LIKE = text):
+        // match on the text I/O functions alone.
+        let by_text_io: HashMap<_, TypeIo> =
+            by_src.iter().map(|(k, io)| ((k.0, k.1), *io)).collect();
         let type_io: HashMap<Oid, TypeIo> = r
             .typ
             .iter()
             .filter_map(|t| {
                 let io = by_funcs.get(&io_key(t)).or_else(|| {
                     (t.oid >= storage::xact::FIRST_NORMAL_OBJECT_ID && t.typtype == b'b')
-                        .then(|| by_src.get(&src_key(t)))
+                        .then(|| {
+                            let k = src_key(t);
+                            by_src.get(&k).or_else(|| {
+                                (k.2.is_empty() && k.3.is_empty())
+                                    .then(|| by_text_io.get(&(k.0, k.1)))
+                                    .flatten()
+                            })
+                        })
                         .flatten()
                 });
                 Some((t.oid, *io?))

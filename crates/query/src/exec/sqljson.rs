@@ -240,6 +240,37 @@ const BEHAVIOR_NAMES: [&str; 9] = [
     "DEFAULT",
 ];
 
+/// A PASSING variable. Like `JsonItemFromDatum` (jsonpath_exec.c), a value of a
+/// string-category type it doesn't know uses the type's output function.
+pub(super) fn passing_var(
+    cx: &ExecCx,
+    name: &str,
+    typ: Oid,
+    value: Option<Datum>,
+) -> Result<jpe::Var> {
+    use types::typoid::{BPCHAR, NAME, TEXT, VARCHAR};
+    let (mut typ, mut value) = (typ, value);
+    if let Some(d) = &value
+        && !matches!(typ, TEXT | VARCHAR | BPCHAR | NAME)
+        && cx
+            .io
+            .cat
+            .typ(typ)
+            .is_some_and(|t| t.typcategory == b'S' && t.typtype == b'b')
+    {
+        value = Some(Datum::from_bytes(
+            typeio::output(&cx.io, typ, d)?.into_bytes(),
+        ));
+        typ = TEXT;
+    }
+    Ok(jpe::Var {
+        name: name.to_string(),
+        typ,
+        typmod: -1,
+        value,
+    })
+}
+
 impl JsonExprState {
     pub fn eval(
         &self,
@@ -251,12 +282,7 @@ impl JsonExprState {
         let path = self.path.eval(row, cx, case)?;
         let mut vars = Vec::new();
         for (name, typ, e) in &self.passing {
-            vars.push(jpe::Var {
-                name: name.clone(),
-                typ: *typ,
-                typmod: -1,
-                value: e.eval(row, cx, case)?,
-            });
+            vars.push(passing_var(cx, name, *typ, e.eval(row, cx, case)?)?);
         }
         let io = &cx.io;
         let throw = self.on_error.as_ref().is_none_or(|b| b.btype == B::Error);
@@ -266,7 +292,9 @@ impl JsonExprState {
         // A coercion error is soft unless ON ERROR is ERROR.
         let soft = |r: Result<Option<Datum>>, error: &mut bool| -> Result<Option<Datum>> {
             match r {
-                Err(_) if !throw => {
+                // ponytail: only errsave-style errors are soft in stock; a domain
+                // CHECK that divides by zero is a hard error, the one hard case seen
+                Err(e) if !throw && e.code != errors::sqlstate::DIVISION_BY_ZERO => {
                     *error = true;
                     Ok(None)
                 }

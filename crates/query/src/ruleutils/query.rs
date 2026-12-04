@@ -1385,14 +1385,11 @@ impl<'a, 'b> Dp<'a, 'b> {
         } else {
             match &rte.kind {
                 RteKind::Relation { relid, .. } => refname != self.rel_name(*relid),
-                RteKind::Function { .. }
-                | RteKind::TableFunc(_)
-                | RteKind::Subquery(_)
-                | RteKind::Values { .. } => true,
+                RteKind::Function { .. } | RteKind::Subquery(_) | RteKind::Values { .. } => true,
                 RteKind::Cte { ctename, .. } | RteKind::Enr { name: ctename, .. } => {
                     refname != *ctename
                 }
-                RteKind::Join { .. } | RteKind::Group { .. } => false,
+                RteKind::Join { .. } | RteKind::Group { .. } | RteKind::TableFunc(_) => false,
             }
         };
         if printalias {
