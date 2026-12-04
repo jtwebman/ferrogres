@@ -219,6 +219,8 @@ pub(crate) fn transform(
         {
             col.default = Some(d.adbin.clone());
             col.default_deps = crate::utility::expr_references(cat, &string_to_node(&d.adbin)?)?;
+            // matches src/backend/commands/tablecmds.c ATExecCookedColumnDefault
+            crate::aclchk::check_usage_on_types(ctx, cat, &col.default_deps)?;
         }
         if opts & CREATE_TABLE_LIKE_COMMENTS != 0
             && let Some(c) = cat.get_comment(ctx.xact, PG_CLASS, relid, a.attnum as i32)?
@@ -307,6 +309,10 @@ pub(crate) fn expand(
                     ),
                 ));
             }
+            // matches src/backend/parser/parse_utilcmd.c expandTableLikeClause
+            let mut refs = crate::utility::expr_references(&snap, &e)?;
+            refs.push((catalog::PG_TYPE_RELID, e.typ(), 0));
+            crate::aclchk::check_usage_on_types(ctx, &snap, &refs)?;
             let k = crate::constraints::describe(&snap, new, e)?;
             // AddRelationNewConstraints with allow_merge: an inherited check of
             // the same name and expression is merged.

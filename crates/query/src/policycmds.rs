@@ -142,7 +142,7 @@ fn role_list(
 /// A cooked policy expression and what it uses.
 type Cooked = (Expr, Vec<(Oid, Oid, i32)>);
 
-fn cook(cx: &Cx, relid: Oid, raw: &Node) -> Result<Cooked> {
+fn cook(cx: &Cx, ctx: &QueryCtx, relid: Oid, raw: &Node) -> Result<Cooked> {
     let cat = cx.cat;
     let mut ps = ParseState::new(cx);
     let ns = ps.add_relation(&crate::constraints::rangevar_of(cat, relid))?;
@@ -156,6 +156,8 @@ fn cook(cx: &Cx, relid: Oid, raw: &Node) -> Result<Cooked> {
     let mut e = cx.coerce_to_boolean(e, "POLICY").map_err(unplaced)?;
     assign_expr_collations(cat, &mut e);
     let refs = stored_refs(cat, relid, &e)?;
+    // matches src/backend/commands/policy.c CreatePolicy / AlterPolicy
+    crate::aclchk::check_usage_on_types(ctx, cat, &refs)?;
     Ok((e, refs))
 }
 
@@ -209,7 +211,7 @@ fn create_policy(
     let mut refs = Vec::new();
     let mut cook_opt = |n: &Option<Node>| -> Result<Option<String>> {
         let Some(raw) = n else { return Ok(None) };
-        let (e, r) = cook(cx, relid, raw)?;
+        let (e, r) = cook(cx, ctx, relid, raw)?;
         refs.extend(r);
         Ok(Some(crate::nodes::out::node_to_string_cat(cat, &e)))
     };
@@ -254,7 +256,7 @@ fn alter_policy(
     };
     let relid = policy_table(cx, ctx, &s.table)?;
     let cat = cx.cat;
-    let cooked = |n: &Option<Node>| n.as_ref().map(|raw| cook(cx, relid, raw)).transpose();
+    let cooked = |n: &Option<Node>| n.as_ref().map(|raw| cook(cx, ctx, relid, raw)).transpose();
     let qual = cooked(&s.qual)?;
     let with_check = cooked(&s.with_check)?;
     let relname = &cat.rel(relid).unwrap().relname;

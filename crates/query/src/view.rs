@@ -534,6 +534,12 @@ pub(crate) fn create_view(
     let cat = made.as_ref().unwrap_or(cx.cat);
     let action = crate::nodes::out::actions_to_string(cat, std::slice::from_ref(&q));
     let refs = query_references(cat, &q)?;
+    // DefineVirtualRelation's BuildDescForRelation, then InsertRule
+    // (rewriteDefine.c): USAGE on the column types and the query's types
+    for t in q.target_list.iter().filter(|t| !t.resjunk) {
+        crate::aclchk::check_type_usage(ctx, cat, t.expr.typ())?;
+    }
+    crate::aclchk::check_usage_on_types(ctx, cat, &refs)?;
     if let Some(old) = cat.rel_by_name(&rv.relname, namespace)
         && stmt.replace
     {

@@ -429,6 +429,9 @@ fn define_rule(cx: &Cx, ctx: &QueryCtx, s: &ast::RuleStmt) -> Result<CatalogSnap
         Some(e) => crate::view::expr_references_in(cat, e, sub_action(qs[0]))?,
         None => Vec::new(),
     };
+    // matches src/backend/rewrite/rewriteDefine.c InsertRule
+    crate::aclchk::check_usage_on_types(ctx, cat, &action_refs)?;
+    crate::aclchk::check_usage_on_types(ctx, cat, &qual_refs)?;
     let rule = NewRule {
         relid,
         name: s.rulename.clone(),

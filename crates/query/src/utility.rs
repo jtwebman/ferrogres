@@ -1191,6 +1191,7 @@ pub(crate) fn create_relation_ext(
     }
     let mut ps = ParseState::new(cx);
     let mut columns = Vec::new();
+    let mut raw_default_deps: Vec<Vec<(Oid, Oid, i32)>> = Vec::new();
     let mut tcons = crate::constraints::TableConstraints::default();
     // A partition's `col WITH OPTIONS ...` (MergeAttributes' saved_columns).
     let mut part_opts: Vec<&ast::ColumnDef> = Vec::new();
@@ -1213,6 +1214,7 @@ pub(crate) fn create_relation_ext(
     if let Some(tn) = &stmt.of_typename {
         of_type = ps.typename_type_id_and_mod(tn)?.0;
         crate::tablecmds::check_of_type(cx, cat, of_type)?;
+        crate::aclchk::check_type_usage(ctx, cat, of_type)?;
         let typ = cat.typ(of_type).unwrap();
         for a in cat.attributes(typ.typrelid) {
             if a.attnum > 0 && !a.attisdropped {
@@ -1281,6 +1283,7 @@ pub(crate) fn create_relation_ext(
             Some(e) => expr_references(cx.cat, e)?,
             None => Vec::new(),
         };
+        raw_default_deps.push(c.default_deps.clone());
         c.default = default.as_ref().map(node_to_string);
         columns.push(c);
     }
@@ -1388,6 +1391,7 @@ pub(crate) fn create_relation_ext(
                             Some(e) => expr_references(cx.cat, e)?,
                             None => Vec::new(),
                         };
+                        raw_default_deps.push(c.default_deps.clone());
                         c.default = d.as_ref().map(node_to_string);
                     }
                 }
@@ -1436,6 +1440,10 @@ pub(crate) fn create_relation_ext(
     // BuildDescForRelation: USAGE on every column's type
     for c in &m.columns {
         crate::opcmds::check_type_usage(cx, ctx, c.typid)?;
+    }
+    // AddRelationNewConstraints: and on the types the new defaults use
+    for d in &raw_default_deps {
+        crate::aclchk::check_usage_on_types(ctx, cx.cat, d)?;
     }
     let inh_checks = std::mem::take(&mut m.checks);
     let inh_gens = std::mem::take(&mut m.gen_exprs);
@@ -1508,7 +1516,8 @@ pub(crate) fn create_relation_ext(
             opened: Default::default(),
             dt: cx.dt,
         };
-        snap = crate::constraints::add_new_checks(&pcx, ctx, relid, &checks, (true, true))?.0;
+        snap =
+            crate::constraints::add_new_checks(&pcx, ctx, relid, &checks, (true, true), false)?.0;
         for s in &ix_stmts {
             let pcx = Cx {
                 cat: &snap,
