@@ -4819,7 +4819,8 @@ impl Planner<'_, '_> {
             } else {
                 Default::default()
             };
-            if (rt.mutable || rt.exec_param) && !rt.contradictory {
+            // (setrefs.c removes an Append of one member, its pruning too)
+            if (rt.mutable || rt.exec_param) && !rt.contradictory && self.inh[&rti].len() > 1 {
                 let parts: Vec<Oid> = self.inh[&rti].iter().map(|c| c.relid).collect();
                 let mut scan = self.inh_scan(rti, qual.clone())?;
                 if let Plan::Append { prune, .. } = &mut scan {

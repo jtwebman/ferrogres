@@ -1976,7 +1976,7 @@ impl<'a> Solver<'_, 'a> {
         }
         total += self.est.cp.cpu_tuple_cost * 0.5 * rows;
         let mut prune = prune.clone();
-        if ir.pruning {
+        if ir.pruning && ir.members.len() > 1 {
             let quals: Vec<Expr> = ir.quals.iter().chain(ppi).cloned().collect();
             let rt = super::partprune::prune(
                 self.est.cat,

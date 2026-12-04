@@ -48,6 +48,7 @@ use expr::{ExprState, Layout, Row, compile, layout_of, qual, qual_n};
 use parser::ast::JoinType;
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
 use storage::{Attr, Cluster, HeapScan, Oid, Snapshot, Transaction};
@@ -92,7 +93,18 @@ pub struct ExecCx<'a> {
     /// The relations the plan's nodes opened (`ExecOpenScanRelation`,
     /// `ExecOpenIndices`), in the session's `rels_open` until this drops.
     pub(crate) held: RefCell<Vec<Oid>>,
+    /// Bumped whenever a `PARAM_EXEC` value is set.
+    pub(crate) param_gen: std::cell::Cell<u64>,
+    /// Initplan values (uncorrelated SubPlans: by plan and MULTIEXPR
+    /// column) with the [`Self::param_gen`] they were computed at: stock
+    /// computes an initplan once, until a parameter changes
+    /// (`ExecSetParamPlan`, `chgParam`), however many expressions read it.
+    pub(crate) initplans: RefCell<HashMap<(usize, usize), InitPlanValue>>,
 }
+
+/// A computed initplan: its parameter generation, value, and plan (kept
+/// alive so that its address stays its key).
+pub(crate) type InitPlanValue = (u64, Option<Datum>, std::sync::Arc<Plan>);
 
 impl Drop for ExecCx<'_> {
     fn drop(&mut self) {
@@ -147,6 +159,8 @@ impl<'a> ExecCx<'a> {
             cte_after: RefCell::new(None),
             modified_cols: RefCell::new(Vec::new()),
             held: Default::default(),
+            param_gen: Default::default(),
+            initplans: Default::default(),
         }
     }
 
@@ -2034,6 +2048,7 @@ impl<'a> NestLoop {
                             for (id, e) in &self.params {
                                 let v = e.eval(&r, cx, None)?;
                                 cx.params.borrow_mut()[*id] = v;
+                                cx.param_gen.set(cx.param_gen.get() + 1);
                             }
                             if let (Some((keys, floats, cache)), Plan::Memoize { child, .. }) =
                                 (&mut self.memo, p)
