@@ -527,6 +527,55 @@ pub(crate) fn param_path(
     )
 }
 
+/// An inheritance member's scan for a parameterized Append
+/// (`get_cheapest_parameterized_child_path`): the cheapest of its
+/// parameterized index scans ([`param_path`]) and its seq scan
+/// reparameterized (`reparameterize_path`: the join clauses as filters),
+/// by total cost: the plan, its startup and total costs and rows, its
+/// disabled nodes, and whether it has a parameterized path of its own
+/// (add_paths_to_append_rel's `all_child_outers`). ponytail:
+/// unparameterized index scans aren't reparameterized.
+pub(crate) fn child_param_path(
+    cat: &CatalogSnapshot,
+    env: &Env,
+    r: &ScanRel,
+    ppi: &[Expr],
+    ecs: &[(Expr, usize)],
+    loop_count: f64,
+) -> Result<(Plan, [f64; 3], u32, bool)> {
+    let pr = ScanRel {
+        rti: r.rti,
+        relid: r.relid,
+        cols: r.cols.clone(),
+        quals: r.quals.iter().chain(ppi).cloned().collect(),
+        reltarget: r.reltarget,
+        total_table_pages: r.total_table_pages,
+        is_target: r.is_target,
+        security: r.security,
+        qual_level: r.qual_level,
+        phv_quals: r.phv_quals.clone(),
+    };
+    let want = Want::default();
+    rel_paths_ex(
+        cat,
+        env,
+        &want,
+        &pr,
+        Some((ppi.len(), loop_count, ecs)),
+        |rel, mut paths| {
+            let own = !paths.is_empty();
+            paths.push(rel.seqscan());
+            let best = &paths[cheapest(&paths)];
+            (
+                rel.create_plan(best),
+                [best.startup, best.total, best.rows],
+                best.disabled,
+                own,
+            )
+        },
+    )
+}
+
 /// `has_indexed_join_quals`' test of a parameterized scan [`param_path`]
 /// made: an index scan, or a bitmap scan of one index, whose filter reads
 /// no parameter (all the join clauses it took are index conditions).

@@ -1128,6 +1128,16 @@ struct JoinSides<'p> {
     unique: bool,
 }
 
+/// An inheritance parent of a join search: its members' scans (as
+/// `ScanRel`s over their own columns), its restriction clauses and
+/// whether run-time pruning applies (a partitioned table).
+struct InhRel<'a> {
+    members: Vec<(InhChild, ScanRel<'a>)>,
+    quals: &'a [Expr],
+    relid: Oid,
+    pruning: bool,
+}
+
 struct Solver<'s, 'a> {
     est: &'s Estimator<'a>,
     plans: &'a HashMap<usize, ScanPaths>,
@@ -1150,6 +1160,8 @@ struct Solver<'s, 'a> {
     env: &'s Env<'a>,
     /// The tables whose parameterized index scans a nested loop can use.
     scanrels: HashMap<usize, ScanRel<'a>>,
+    /// The inheritance parents whose parameterized Appends it can use.
+    inh_rels: HashMap<usize, InhRel<'a>>,
     /// Their parameterized paths by (relation, required outer relations).
     ppaths: RefCell<ParamPaths>,
     /// The parameter of each outer Var such a scan reads, and the next
@@ -1559,7 +1571,8 @@ impl<'a> Solver<'_, 'a> {
         let Some(&r) = s.irels.first() else {
             return Vec::new();
         };
-        if s.irels.len() != 1 || !self.scanrels.contains_key(&r) {
+        if s.irels.len() != 1 || !(self.scanrels.contains_key(&r) || self.inh_rels.contains_key(&r))
+        {
             return Vec::new();
         }
         let rset = BTreeSet::from([r]);
@@ -1816,30 +1829,64 @@ impl<'a> Solver<'_, 'a> {
                     .fold(rows, |n, u| n.min(u.1))
             })
             .fold(f64::INFINITY, f64::min);
-        let found = super::indxpath::param_path(
-            self.est.cat,
-            self.env,
-            &self.scanrels[&r],
-            &ppi,
-            &ec_clauses,
-            loop_count,
-        )
-        .ok()
-        .flatten();
+        let found = match self.inh_rels.get(&r) {
+            Some(ir) => {
+                // a member's class-made join clause is built outer member
+                // first (generate_join_implied_equalities)
+                let orient = |e: &Expr, k: usize| match e {
+                    Expr::Op(op)
+                        if op.args.len() == 2
+                            && varnos(&op.args[1]).is_empty()
+                            && !varnos(&op.args[0]).is_empty() =>
+                    {
+                        let ec = &self.ec.ecs[k];
+                        let (l, rr) = (op.args[1].clone(), op.args[0].clone());
+                        match equivclass::eq_op(self.est.cat, &ec.families, l.typ(), rr.typ()) {
+                            Some(o) => equivclass::make_eq(self.est.cat, o, ec.coll, l, rr),
+                            None => e.clone(),
+                        }
+                    }
+                    _ => e.clone(),
+                };
+                let ppi: Vec<Expr> = (clauses.iter().zip(&ppi))
+                    .map(|(c, e)| match self.ec.of.get(c) {
+                        Some(&k) => orient(e, k),
+                        None => e.clone(),
+                    })
+                    .collect();
+                let ec_clauses: Vec<(Expr, usize)> = (ec_clauses.iter())
+                    .map(|(e, k)| (orient(e, *k), *k))
+                    .collect();
+                self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count)
+            }
+            None => super::indxpath::param_path(
+                self.est.cat,
+                self.env,
+                &self.scanrels[&r],
+                &ppi,
+                &ec_clauses,
+                loop_count,
+            )
+            .ok()
+            .flatten()
+            .map(|(plan, disabled)| {
+                let c = match &plan {
+                    Plan::IndexScan { cost, .. }
+                    | Plan::BitmapHeapScan { cost, .. }
+                    | Plan::TidScan { cost, .. } => *cost,
+                    _ => ScanCost::default(),
+                };
+                (plan, [c.startup, c.total, c.rows], disabled)
+            }),
+        };
         // (not `self.est.est`: that memoizes by address)
         let width = self.est.est(self.plan_of(r, 0), LVL).width;
-        let pp = found.map(|(plan, disabled)| {
-            let c = match &plan {
-                Plan::IndexScan { cost, .. }
-                | Plan::BitmapHeapScan { cost, .. }
-                | Plan::TidScan { cost, .. } => *cost,
-                _ => ScanCost::default(),
-            };
+        let pp = found.map(|(plan, [startup, total, rows], disabled)| {
             Rc::new(ParamPath {
                 est: Est {
-                    startup: c.startup,
-                    total: c.total,
-                    rows: c.rows,
+                    startup,
+                    total,
+                    rows,
                     width,
                 },
                 plan,
@@ -1851,6 +1898,114 @@ impl<'a> Solver<'_, 'a> {
         });
         self.ppaths.borrow_mut().insert(key, pp.clone());
         pp
+    }
+
+    /// A parameterized Append of inheritance parent `r` (`ppi`, `ecs` and
+    /// `loop_count` as for [`super::indxpath::param_path`], over the
+    /// parent's columns): each member's cheapest scan with the join
+    /// clauses (`get_cheapest_parameterized_child_path`), when some member
+    /// has a parameterized path (add_paths_to_append_rel's
+    /// `all_child_outers`); costed as `cost_append`. With run-time
+    /// pruning the join clauses prune too (create_append_plan's
+    /// `prmquals`). ponytail: one partitioning level of Append (members
+    /// that are Appends themselves aren't flattened here).
+    fn append_param_path(
+        &self,
+        r: usize,
+        ir: &InhRel<'a>,
+        ppi: &[Expr],
+        ecs: &[(Expr, usize)],
+        loop_count: f64,
+    ) -> Option<(Plan, [f64; 3], u32)> {
+        let Plan::Append {
+            children,
+            apprelid,
+            cols,
+            prune,
+            merge,
+            ordered: false,
+        } = self.plan_of(r, 0)
+        else {
+            return None;
+        };
+        if *apprelid != r || !merge.is_empty() || children.len() != ir.members.len() {
+            return None;
+        }
+        let mut out = Vec::new();
+        let (mut startup, mut total, mut rows, mut disabled) = (0.0, 0.0, 0.0, 0);
+        let mut any_param = false;
+        for (i, (child, (ic, sr))) in children.iter().zip(&ir.members).enumerate() {
+            let tr = |e: &Expr| {
+                let mut e = e.clone();
+                super::inherit::translate(&mut e, r, ic);
+                e
+            };
+            let cppi: Vec<Expr> = ppi.iter().map(tr).collect();
+            let cecs: Vec<(Expr, usize)> = ecs.iter().map(|(e, k)| (tr(e), *k)).collect();
+            let (plan, c, d, own) = super::indxpath::child_param_path(
+                self.est.cat,
+                self.env,
+                sr,
+                &cppi,
+                &cecs,
+                loop_count,
+            )
+            .ok()?;
+            any_param |= own;
+            if i == 0 {
+                startup = c[0];
+            }
+            total += c[1];
+            rows += c[2];
+            disabled += d;
+            out.push(match child {
+                Plan::Result {
+                    tlist,
+                    qual,
+                    child: Some(_),
+                } => Plan::Result {
+                    tlist: tlist.clone(),
+                    qual: qual.clone(),
+                    child: Some(Box::new(plan)),
+                },
+                _ => plan,
+            });
+        }
+        if !any_param {
+            return None;
+        }
+        total += self.est.cp.cpu_tuple_cost * 0.5 * rows;
+        let mut prune = prune.clone();
+        if ir.pruning && ir.members.len() > 1 {
+            let quals: Vec<Expr> = ir.quals.iter().chain(ppi).cloned().collect();
+            let rt = super::partprune::prune(
+                self.est.cat,
+                ir.relid,
+                r,
+                &quals,
+                super::partprune::Target::Check,
+                &mut |_| unreachable!("checking evaluates nothing"),
+            )
+            .ok()?;
+            if (rt.mutable || rt.exec_param) && !rt.contradictory {
+                prune = Some(Box::new(AppendPrune {
+                    relid: ir.relid,
+                    quals,
+                    parts: ir.members.iter().map(|(c, _)| c.relid).collect(),
+                    initial: rt.mutable,
+                    exec: rt.exec_param,
+                }));
+            }
+        }
+        let plan = Plan::Append {
+            children: out,
+            apprelid: r,
+            cols: cols.clone(),
+            prune,
+            merge: Vec::new(),
+            ordered: false,
+        };
+        Some((plan, [startup, total, rows], disabled))
     }
 
     /// `replace_nestloop_params`: `e` with the Vars of `req` as the
@@ -3594,6 +3749,7 @@ impl Planner<'_, '_> {
             .map(|t| cost::expr_width(cat, &t.expr))
             .sum();
         let param_scans = std::mem::take(&mut self.param_scans);
+        let param_inh = std::mem::take(&mut self.param_inh);
         let empty = BTreeSet::new();
         let mut alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let (best, sorted, nparams) = {
@@ -3617,6 +3773,25 @@ impl Planner<'_, '_> {
                     (rti, sr)
                 })
                 .collect();
+            let pruning = env.enable.partition_pruning;
+            let inh_rels = (param_inh.iter())
+                .filter(|(r, _)| !self.virt.contains_key(r))
+                .filter_map(|(&rti, (scans, quals))| {
+                    let RteKind::Relation { relid, relkind, .. } = q.rte(rti).kind else {
+                        return None;
+                    };
+                    let members = (scans.iter())
+                        .map(|m| (m.c.clone(), m.scanrel(self)))
+                        .collect();
+                    let ir = InhRel {
+                        members,
+                        quals,
+                        relid,
+                        pruning: pruning && relkind == b'p',
+                    };
+                    Some((rti, ir))
+                })
+                .collect();
             let mut est = Estimator::new(cat, env.cluster, env.cp);
             est.ctes = (g.ctes.iter().enumerate())
                 .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
@@ -3638,6 +3813,7 @@ impl Planner<'_, '_> {
                 en: env.enable,
                 env,
                 scanrels,
+                inh_rels,
                 ppaths: RefCell::default(),
                 pvars: RefCell::default(),
                 next_param: Cell::new(g.nparams),

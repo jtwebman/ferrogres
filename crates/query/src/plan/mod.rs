@@ -1201,6 +1201,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         join_wants: HashMap::new(),
         scan_paths: HashMap::new(),
         param_scans: HashMap::new(),
+        param_inh: HashMap::new(),
         virt: HashMap::new(),
         run_conds,
         exists,
@@ -1797,6 +1798,9 @@ struct Planner<'a, 'g> {
     /// Such a relation's table, scan columns and restriction clauses, for
     /// its parameterized scans.
     param_scans: HashMap<usize, (Oid, Vec<i16>, Vec<Expr>)>,
+    /// An inheritance parent's such members' scans, and its restriction
+    /// clauses, for its parameterized Appends.
+    param_inh: HashMap<usize, (Vec<inherit::MemberScan>, Vec<Expr>)>,
     /// Per relation: its output columns and the VIRTUAL ones among them
     /// that its scan computes ([`Planner::virtual_scan`]).
     virt: HashMap<usize, VirtScan>,
@@ -4589,6 +4593,7 @@ impl Planner<'_, '_> {
             && members.len() == children.len()
         {
             let children = (children.iter().zip(members))
+                .map(|(c, ic)| (c, self.member(rti, c).unwrap_or(ic)))
                 .map(|(c, ic)| Plan::Result {
                     tlist: (tlist.iter())
                         .map(|e| {
@@ -4697,8 +4702,20 @@ impl Planner<'_, '_> {
             }
         };
         let q = self.q;
-        let mut cands =
-            self.inherited_scans(rti, qual, want.as_ref().map(|w| (w, &q.sort_clause[..])))?;
+        // a join search's member: its members' scans, for parameterized
+        // Appends (add_paths_to_append_rel's parameterized paths)
+        let mut scans = (want.is_none() && self.join_wants.contains_key(&rti)).then(Vec::new);
+        let mut cands = self.inherited_scans(
+            rti,
+            qual.clone(),
+            want.as_ref().map(|w| (w, &q.sort_clause[..])),
+            scans.as_mut(),
+        )?;
+        if let Some(scans) = scans
+            && scans.len() == self.inh[&rti].len()
+        {
+            self.param_inh.insert(rti, (scans, qual));
+        }
         if cands.len() == 1 {
             return Ok(cands.swap_remove(0));
         }
@@ -4803,7 +4820,8 @@ impl Planner<'_, '_> {
             } else {
                 Default::default()
             };
-            if (rt.mutable || rt.exec_param) && !rt.contradictory {
+            // (setrefs.c removes an Append of one member, its pruning too)
+            if (rt.mutable || rt.exec_param) && !rt.contradictory && self.inh[&rti].len() > 1 {
                 let parts: Vec<Oid> = self.inh[&rti].iter().map(|c| c.relid).collect();
                 let mut scan = self.inh_scan(rti, qual.clone())?;
                 if let Plan::Append { prune, .. } = &mut scan {
@@ -4812,6 +4830,7 @@ impl Planner<'_, '_> {
                         quals: qual,
                         parts,
                         initial: rt.mutable,
+                        exec: rt.exec_param,
                     }));
                 }
                 return Ok((scan, Vec::new()));

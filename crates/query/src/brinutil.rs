@@ -1034,6 +1034,8 @@ fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         cte_after: Default::default(),
         modified_cols: Default::default(),
         held: Default::default(),
+        param_gen: Default::default(),
+        initplans: Default::default(),
     })
 }
 

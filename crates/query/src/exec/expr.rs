@@ -1002,6 +1002,8 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
         cte_after: Default::default(),
         modified_cols: Default::default(),
         held: Default::default(),
+        param_gen: Default::default(),
+        initplans: Default::default(),
     };
     st.eval(&[], &ecx, None).map(drop)
 }
@@ -2372,6 +2374,22 @@ impl SubPlanState {
         if !correlated && let Some(c) = self.cache.get() {
             return self.cached(c, row, cx);
         }
+        // an initplan proper: one value for every expression reading it
+        let key = (std::sync::Arc::as_ptr(&self.plan) as usize, self.out_col);
+        let initplan = !correlated
+            && matches!(
+                self.kind,
+                SubLinkType::Exists
+                    | SubLinkType::Expr
+                    | SubLinkType::MultiExpr
+                    | SubLinkType::Array
+            );
+        if initplan
+            && let Some((g, v, _)) = cx.initplans.borrow().get(&key)
+            && *g == cx.param_gen.get()
+        {
+            return Ok(v.clone());
+        }
         if correlated {
             let vals = self
                 .args
@@ -2382,6 +2400,7 @@ impl SubPlanState {
             for (&id, v) in self.par_params.iter().zip(vals) {
                 p[id] = v;
             }
+            cx.param_gen.set(cx.param_gen.get() + 1);
         }
         cx.reset_ctes(self.ctes.clone());
         let mut node = super::init(cx, &self.plan)?;
@@ -2424,6 +2443,10 @@ impl SubPlanState {
                 Cached::Rows(rows)
             }
         };
+        if initplan && let Cached::Value(v) = &c {
+            let e = (cx.param_gen.get(), v.clone(), self.plan.clone());
+            cx.initplans.borrow_mut().insert(key, e);
+        }
         let c = self.cache.get_or_init(|| c);
         self.cached(c, row, cx)
     }
@@ -2470,6 +2493,7 @@ impl SubPlanState {
         for (i, &id) in self.param_ids.iter().enumerate() {
             p[id] = r[i].clone();
         }
+        cx.param_gen.set(cx.param_gen.get() + 1);
     }
 
     /// `ExecScanSubPlan` over the subquery's rows.

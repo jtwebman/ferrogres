@@ -34,6 +34,9 @@ const INVALID: i16 = 0;
 pub(crate) enum Target {
     Planner,
     Initial,
+    /// `PARTTARGET_EXEC`: also `PARAM_EXEC` values (nested loop
+    /// parameters, initplans), pruning again at each (re)scan.
+    Exec,
     /// Steps as for `Initial`, only to see what they'd use (over the
     /// levels `Planner` keeps).
     Check,
@@ -135,10 +138,29 @@ pub(crate) fn initial_mask(
     p: &AppendPrune,
     rti: usize,
 ) -> Result<Vec<bool>> {
+    mask(cx, p, rti, Target::Initial)
+}
+
+/// Exec-time pruning (`ExecFindMatchingSubPlans` at each (re)scan): which
+/// children survive with the `PARAM_EXEC` values too.
+pub(crate) fn exec_mask(
+    cx: &crate::exec::ExecCx,
+    p: &AppendPrune,
+    rti: usize,
+) -> Result<Vec<bool>> {
+    mask(cx, p, rti, Target::Exec)
+}
+
+fn mask(
+    cx: &crate::exec::ExecCx,
+    p: &AppendPrune,
+    rti: usize,
+    target: Target,
+) -> Result<Vec<bool>> {
     use crate::exec::expr::{Layout, compile};
     let cat = cx.io.cat;
     let mut eval = |e: &Expr| compile(cat, e, &Layout::new())?.eval(&[], cx, None);
-    let pr = prune(cat, p.relid, rti, &p.quals, Target::Initial, &mut eval)?;
+    let pr = prune(cat, p.relid, rti, &p.quals, target, &mut eval)?;
     Ok(p.parts.iter().map(|o| pr.leaves.contains(o)).collect())
 }
 
@@ -559,19 +581,21 @@ impl Gen<'_> {
             Expr::Func(f) if self.volatility(f.funcid) == b'v' => volatile = true,
             Expr::Op(o) if self.volatility(o.opfuncid) == b'v' => volatile = true,
             Expr::Param(p) if p.paramkind != ParamKind::Extern => exec = true,
+            // an initplan (its output is a PARAM_EXEC upstream)
+            Expr::SubPlan(sp) if sp.par_params.is_empty() && sp.args.is_empty() => exec = true,
             Expr::SubPlan(_) | Expr::SubLink(_) => subplan = true,
             _ => {}
         });
         if vars || volatile {
             return false;
         }
-        if exec {
-            // Usable only by exec-time pruning, which isn't done.
-            self.exec_param = true;
-            return false;
-        }
         if subplan {
             return false;
+        }
+        if exec {
+            // usable only by exec-time pruning
+            self.exec_param = true;
+            return self.target == Target::Exec;
         }
         self.mutable = true;
         true

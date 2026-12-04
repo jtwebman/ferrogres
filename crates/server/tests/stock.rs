@@ -4124,6 +4124,30 @@ fn partition_prune() {
     assert!(a == b, "partition_prune.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-219: `sql/append_index_paths.sql` (Append members' own access paths:
+/// parameterized Appends of index scans under nested loops, reparameterized
+/// seq scans, run-time pruning with nested loop params and initplans,
+/// EXPLAIN ANALYZE EXECUTE of a generic plan, ordered Appends with sorted
+/// members on expression keys) through psql: identical output.
+#[test]
+fn append_index_paths() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "append_index_paths.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "append_index_paths.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("Index Cond: (a = apo.k)") && a.contains("(never executed)"),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "append_index_paths.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-73 slice 2: `sql/viewdef.sql` (`pg_get_viewdef` in all forms,
 /// `pg_get_ruledef`, `pg_views` over user views and every system view, and
 /// psql's `\d+` on views) through psql on fresh stock and ferrogres folders:
