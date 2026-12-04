@@ -922,9 +922,21 @@ impl<'a> Ex<'a> {
             ex.prescan(c, p.cte_info.get(i).map_or(top, |c| c.1), &mut used);
         }
         // set_rtable_names over the flattened range table: the
-        // statement's level first, then the others as planned.
+        // statement's level first, then the subqueries its plan scans in
+        // the order set_plan_references reaches them, then the others as
+        // planned.
+        fn scanned(p: &Plan, out: &mut Vec<usize>) {
+            if let Plan::SubqueryScan { level: Some(l), .. } = p
+                && !out.contains(l)
+            {
+                out.push(*l);
+            }
+            plan_children(p).into_iter().for_each(|c| scanned(c, out));
+        }
+        let mut order = vec![top];
+        scanned(&p.plan, &mut order);
+        order.extend((0..top).filter(|l| !order.contains(l)).collect::<Vec<_>>());
         let mut taken: HashSet<String> = HashSet::new();
-        let order = std::iter::once(top).chain(0..top);
         for lvl in order {
             for (i, r) in p.levels[lvl].rtes.iter().enumerate() {
                 let (Some(name), true) = (&r.refname, used.contains(&(lvl, i + 1))) else {
