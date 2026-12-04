@@ -75,34 +75,39 @@ pub fn run(_sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             done("UNLISTEN", None)
         }
         Stmt::Notify(n) => {
-            // Async_Notify
-            let c = n.conditionname.len();
-            let p = n.payload.as_ref().map_or(0, |p| p.len());
-            if c == 0 {
-                return Err(error!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "channel name cannot be empty"
-                ));
-            }
-            if c >= NAMEDATALEN {
-                return Err(error!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "channel name too long"
-                ));
-            }
-            if p >= NOTIFY_PAYLOAD_MAX_LENGTH {
-                return Err(error!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "payload string too long"
-                ));
-            }
-            crate::notify::queue(
-                ctx.session,
-                &n.conditionname,
-                n.payload.as_deref().unwrap_or(""),
-            );
+            notify(ctx, n)?;
             done("NOTIFY", None)
         }
         _ => unreachable!(),
     }
+}
+
+/// `Async_Notify`.
+pub(crate) fn notify(ctx: &QueryCtx, n: &parser::ast::NotifyStmt) -> Result<()> {
+    let c = n.conditionname.len();
+    let p = n.payload.as_ref().map_or(0, |p| p.len());
+    if c == 0 {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "channel name cannot be empty"
+        ));
+    }
+    if c >= NAMEDATALEN {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "channel name too long"
+        ));
+    }
+    if p >= NOTIFY_PAYLOAD_MAX_LENGTH {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "payload string too long"
+        ));
+    }
+    crate::notify::queue(
+        ctx.session,
+        &n.conditionname,
+        n.payload.as_deref().unwrap_or(""),
+    );
+    Ok(())
 }

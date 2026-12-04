@@ -63,7 +63,9 @@ pub(crate) fn query_rewrite(
         crate::inline::inline_query(cat, sp, dt, &mut q)?;
         match src {
             Source::Original => tag = Some(i),
-            Source::Instead | Source::QualInstead if q.command_type == orig_cmd => {
+            Source::Instead | Source::QualInstead
+                if q.command_type == orig_cmd && q.utility.is_none() =>
+            {
                 last_instead = Some(i)
             }
             _ => {}
@@ -103,6 +105,13 @@ pub(crate) fn copy_rule_check(cat: &CatalogSnapshot, sp: &SearchPath, q: Query) 
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "multi-statement DO INSTEAD rules are not supported for COPY"
+        ));
+    }
+    // (the only utility command a rule can make is NOTIFY)
+    if list[0].0.utility.is_some() {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY query must not be a utility command"
         ));
     }
     Ok(())
@@ -626,6 +635,10 @@ fn rewrite_rule_action(
     returning: &mut bool,
 ) -> Result<Query> {
     let mut action = action.clone();
+    // a utility action (NOTIFY) reads nothing of q: it runs as it is
+    if action.utility.is_some() {
+        return Ok(action);
+    }
     let rt_length = q.rtable.len();
     let new_varno = NEW_VARNO + rt_length;
     let event = q.command_type;

@@ -1024,6 +1024,7 @@ fn rules() {
     };
     for (name, sql, min) in [
         ("rules.sql", include_str!("sql/rules.sql"), 450),
+        ("rule_notify.sql", include_str!("sql/rule_notify.sql"), 20),
         (
             "check_option.sql",
             include_str!("sql/check_option.sql"),

@@ -1208,7 +1208,20 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         });
         f
     });
+    let utility = q.utility.as_ref().map(|n| {
+        let mut o = Out::default();
+        o.push_str("{NOTIFYSTMT :conditionname ");
+        token(&mut o, &n.conditionname);
+        o.push_str(" :payload ");
+        match &n.payload {
+            Some(p) => token(&mut o, p),
+            None => o.push_str("<>"),
+        }
+        o.push('}');
+        o.s
+    });
     let cmd = match q.command_type {
+        _ if utility.is_some() => 6,
         CmdType::Select => 1,
         CmdType::Update => 2,
         CmdType::Insert => 3,
@@ -1216,10 +1229,11 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         CmdType::Merge => 5,
     };
     w!(
-        "{{QUERY :commandType {cmd} :querySource 0 :canSetTag true :utilityStmt <> \
+        "{{QUERY :commandType {cmd} :querySource 0 :canSetTag true :utilityStmt {} \
          :resultRelation {} :hasAggs {} :hasWindowFuncs {} :hasTargetSRFs {} \
          :hasSubLinks {} :hasDistinctOn {} :hasRecursive {} :hasModifyingCTE false \
          :hasForUpdate false :hasRowSecurity false :hasGroupRTE {} :isReturn {} :cteList ",
+        utility.as_deref().unwrap_or("<>"),
         q.result_relation,
         b(q.has_aggs),
         b(q.has_window_funcs),
@@ -1565,12 +1579,18 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         }
         s.push(')');
     }
-    s.push_str(" :jointree {FROMEXPR :fromlist ");
     *s.levels.last_mut().unwrap() = top.clone();
-    list(s, &q.jointree.fromlist, |s, n| join_node(s, n, q, &at));
-    s.push_str(" :quals ");
-    opt(s, q.jointree.quals.as_ref());
-    s.push_str("} :mergeActionList <> :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ");
+    if utility.is_some() {
+        // (a utility query has no jointree)
+        s.push_str(" :jointree <> :mergeActionList");
+    } else {
+        s.push_str(" :jointree {FROMEXPR :fromlist ");
+        list(s, &q.jointree.fromlist, |s, n| join_node(s, n, q, &at));
+        s.push_str(" :quals ");
+        opt(s, q.jointree.quals.as_ref());
+        s.push_str("} :mergeActionList");
+    }
+    s.push_str(" <> :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ");
     let sets = crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, None)
         .unwrap_or_default();
     let nulled: Vec<i16> = (q.group_clause.iter().enumerate())

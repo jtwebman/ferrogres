@@ -261,6 +261,13 @@ fn define_rule(cx: &Cx, ctx: &QueryCtx, s: &ast::RuleStmt) -> Result<CatalogSnap
         sub.namespace = vec![hidden(&old_ns), hidden(&new_ns)];
         sub.rule_action = true;
         let mut top = crate::analyze::analyze_in(sub, action)?;
+        // parse_utilcmd.c transformRuleStmt
+        if top.utility.is_some() && qual.is_some() {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "rules with WHERE conditions can only have SELECT, INSERT, UPDATE, or DELETE actions"
+            ));
+        }
         let q = sub_action(&top);
         if q.set_operations.is_some() && qual.is_some() {
             return Err(error!(

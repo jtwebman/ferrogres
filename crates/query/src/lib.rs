@@ -792,16 +792,24 @@ pub(crate) fn prepare_full(
         }
     };
     let none = rules.skip_main.is_some();
-    let tl = match query.command_type {
-        // no statement sets the tag, but a rule's RETURNING rows still go
-        // to the client (PortalRunMulti sends every statement's rows)
-        _ if none => (rules.before.iter().chain(&rules.after))
+    // the rows of a rule's SELECT (or RETURNING) go to the client too
+    let rule_tl = || {
+        (rules.before.iter().chain(&rules.after))
             .map(|r| &r.0)
-            .find(|q| !q.returning_list.is_empty())
-            .map(|q| &q.returning_list),
+            .find_map(|q| match q.command_type {
+                CmdType::Select if q.utility.is_none() => {
+                    (!q.target_list.is_empty()).then_some(&q.target_list)
+                }
+                _ => (!q.returning_list.is_empty()).then_some(&q.returning_list),
+            })
+    };
+    let tl = match query.command_type {
+        // no statement sets the tag, but a rule's rows still go to the
+        // client (PortalRunMulti sends every statement's rows)
+        _ if none => rule_tl(),
         CmdType::Select => Some(&query.target_list),
         _ if !query.returning_list.is_empty() => Some(&query.returning_list),
-        _ => None,
+        _ => rule_tl(),
     };
     let columns = tl.map(|tl| {
         tl.iter()
@@ -1078,7 +1086,7 @@ fn execute_params_ex(
                 &mut started,
                 q,
                 planned,
-                &mut Vec::new(),
+                &mut rule_rows,
             )?);
         }
         let io = io_cx(ctx);
@@ -1109,6 +1117,12 @@ fn execute_params_ex(
         })?;
         pending.extend(cx.notices.take());
     }
+    if p.query.command_type != CmdType::Select && p.query.returning_list.is_empty() {
+        let io = io_cx(ctx);
+        for r in rule_rows {
+            sink(output_row(&io, cols, r)?, Vec::new())?;
+        }
+    }
     let tag = match p.query.command_type {
         CmdType::Select => format!("SELECT {count}"),
         CmdType::Insert => format!("INSERT 0 {count}"),
@@ -1136,6 +1150,10 @@ fn run_rule_stmt(
         ctx.xact.command_counter_increment()?;
         snap.curcid = ctx.xact.command_id(false);
     }
+    if let Some(n) = &q.utility {
+        sessioncmds::notify(ctx, n)?;
+        return Ok(Vec::new());
+    }
     let mut cx = exec::ExecCx::new(
         ctx.xact.cluster(),
         ctx.xact,
@@ -1151,8 +1169,9 @@ fn run_rule_stmt(
         rows.extend(exec::modify::run(&cx, &planned.plan)?.1);
     } else if q.command_type == CmdType::Select {
         let mut node = exec::init(&cx, &planned.plan)?;
-        while node.next(&cx)?.is_some() {
+        while let Some(r) = node.next(&cx)? {
             cx.check_cancel()?;
+            rows.push(r);
         }
     }
     Ok(cx.notices.take())

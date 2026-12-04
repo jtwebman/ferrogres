@@ -876,6 +876,12 @@ pub(crate) fn analyze_in(ps: ParseState, stmt: &Stmt) -> Result<Query> {
         Stmt::Merge(m) => merge::transform_merge_stmt(ps, m),
         Stmt::Return(r) => transform_return_stmt(ParseState::new(cx), r),
         Stmt::PLAssign(a) => transform_pl_assign_stmt(ParseState::new(cx), a),
+        // transformStmt's default: CMD_UTILITY (only NOTIFY gets here, as a rule action)
+        Stmt::Notify(n) => {
+            let mut q = empty_query(CmdType::Select);
+            q.utility = Some(n.clone());
+            Ok(q)
+        }
         _ => Err(not_supported("this statement")),
     }
 }
@@ -952,6 +958,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         locked: Vec::new(),
         row_marks: Vec::new(),
         placeholders: Vec::new(),
+        utility: None,
     }
 }
 
@@ -1204,6 +1211,44 @@ fn transform_select_stmt(
         }
         if q.target_list.iter().any(|t| srf(&t.expr)) {
             return not("%s is not allowed with set-returning functions in the target list");
+        }
+    }
+    // transformLockingClause: FOR UPDATE OF names relations of the FROM clause
+    // (not a rule's OLD and NEW)
+    for l in &s.locking_clause {
+        fn in_from(n: &JoinNode, out: &mut Vec<usize>) {
+            match n {
+                JoinNode::Rel(r) => out.push(*r),
+                JoinNode::Join(j) => {
+                    out.push(j.rtindex);
+                    in_from(&j.larg, out);
+                    in_from(&j.rarg, out);
+                }
+            }
+        }
+        let mut visible = Vec::new();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| in_from(n, &mut visible));
+        for rv in &l.locked_rels {
+            let found = visible.iter().any(|&i| {
+                let rte = &q.rtable[i - 1];
+                rte.eref.aliasname == rv.relname
+                    && (rte.alias.is_some()
+                        || !matches!(rte.kind, RteKind::Join { .. } | RteKind::Subquery(_)))
+            });
+            if !found {
+                return Err(cx.pos(
+                    PgError::new(
+                        errors::Severity::Error,
+                        sqlstate::UNDEFINED_TABLE,
+                        "relation \"%s\" in %s clause not found in FROM clause",
+                        errors::args![rv.relname.as_str(), setop::lcs_as_string(l.strength)],
+                    ),
+                    rv.location,
+                ));
+            }
         }
     }
     Ok(q)
