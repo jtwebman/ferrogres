@@ -3,10 +3,13 @@
 //! the cleanup pass counts pages and entries into the metapage
 //! (`ginUpdateStats`).
 //!
+//! Both first move the pending list into the trees (`ginInsertCleanup`
+//! with `maintenance_work_mem`; after a bulk delete the cleanup finds it
+//! empty).
+//!
 //! Not done (ponytail): deleting emptied posting tree pages
-//! (`ginDeletePostingPage`: they stay, empty), the pending list cleanup
-//! (we never write one), and GIN's own WAL records: changed pages are
-//! logged as full-page images like every other GIN write.
+//! (`ginDeletePostingPage`: they stay, empty), and GIN's own WAL records:
+//! changed pages are logged as full-page images like every other GIN write.
 
 use super::btree::vacuum_data_leaf;
 use super::*;
@@ -21,7 +24,12 @@ pub struct Stats {
 }
 
 /// `ginbulkdelete`.
-pub fn bulk_delete(c: &Cluster, ix: &GinIndex, gone: &HashSet<Tid>) -> Result<Stats> {
+pub fn bulk_delete(
+    c: &Cluster,
+    ix: &GinIndex,
+    gone: &HashSet<Tid>,
+    work_mem_kb: usize,
+) -> Result<Stats> {
     let mut pool = c.buffers.lock();
     let mut r = Rel {
         pool: &mut pool,
@@ -29,6 +37,7 @@ pub fn bulk_delete(c: &Cluster, ix: &GinIndex, gone: &HashSet<Tid>) -> Result<St
         ix,
         stats: None,
     };
+    r.insert_cleanup(true, false, work_mem_kb)?;
     let mut stats = Stats::default();
     let is_gone = |t: Tid| gone.contains(&t);
     // the leftmost entry leaf
@@ -112,16 +121,33 @@ pub fn bulk_delete(c: &Cluster, ix: &GinIndex, gone: &HashSet<Tid>) -> Result<St
     Ok(stats)
 }
 
-/// `ginvacuumcleanup`: the metapage's page and entry counts; the index's
-/// tuples are the heap's (`num_heap_tuples`).
-pub fn cleanup(c: &Cluster, ix: &GinIndex, num_heap_tuples: f64) -> Result<Stats> {
+/// `ginvacuumcleanup`: the metapage's page and entry counts, free pages
+/// into the free space map; the index's tuples are the heap's
+/// (`num_heap_tuples`).
+pub fn cleanup(
+    c: &Cluster,
+    ix: &GinIndex,
+    num_heap_tuples: f64,
+    work_mem_kb: usize,
+) -> Result<Stats> {
     let mut pool = c.buffers.lock();
+    Rel {
+        pool: &mut pool,
+        c,
+        ix,
+        stats: None,
+    }
+    .insert_cleanup(true, false, work_mem_kb)?;
     let npages = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
     let (mut entry_pages, mut data_pages, mut entries) = (0u32, 0u32, 0i64);
     let mut p = new_page();
     for blk in GIN_ROOT_BLKNO..npages {
         pool.get(&c.smgr, c.checksums(), ix.loc, Fork::Main, blk, &mut p)?;
-        if page::is_new(&p[..]) || flags(&p[..]) & GIN_DELETED != 0 {
+        if recyclable(&p[..]) {
+            crate::freespace::record(&mut pool, c, ix.loc, blk, BLCKSZ - 1)?;
+            continue;
+        }
+        if flags(&p[..]) & GIN_DELETED != 0 {
             continue;
         }
         if is_data(&p[..]) {
@@ -146,6 +172,8 @@ pub fn cleanup(c: &Cluster, ix: &GinIndex, num_heap_tuples: f64) -> Result<Stats
     m.n_data_pages = data_pages;
     m.n_entries = entries;
     write_meta(&mut mp[..], &m);
+    // IndexFreeSpaceMapVacuum
+    crate::freespace::vacuum_range(&mut pool, c, ix.loc, 0, u32::MAX)?;
     Ok(Stats {
         num_pages: npages,
         num_index_tuples: num_heap_tuples.max(0.0),

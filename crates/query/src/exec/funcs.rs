@@ -420,8 +420,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 "libnuma initialization failed or NUMA is not supported on this platform"
             ))
         }),
-        // matches src/backend/access/gin/ginfast.c gin_clean_pending_list;
-        // inserts never go to a pending list here, so nothing is flushed
+        // matches src/backend/access/gin/ginfast.c gin_clean_pending_list
         "gin_clean_pending_list" => Scalar(|cx, a| {
             let Some(d) = &a[0] else { return Ok(None) };
             let cat = cx.io.cat;
@@ -451,7 +450,16 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     &r.relname,
                 ));
             }
-            Ok(Some(Datum::from_i64(0)))
+            // an invalid index is skipped (DEBUG1 only)
+            if !cat.index(relid).is_some_and(|i| i.indisvalid) {
+                return Ok(Some(Datum::from_i64(0)));
+            }
+            let limits = crate::ginutil::trgm_limits(Some(&cx.io));
+            let c = env.xact.cluster();
+            let g = crate::ginutil::gin_info(cat, c, relid, limits)?;
+            let mwm = crate::ginutil::mem_kb(&cx.io, "maintenance_work_mem");
+            let n = storage::gin::fast::clean_pending_list(c, &g.ix, mwm)?;
+            Ok(Some(Datum::from_i64(n as i64)))
         }),
         "pg_trigger_depth" => Scalar(|cx, _| {
             Ok(Some(Datum::from_i32(

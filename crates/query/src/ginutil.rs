@@ -34,6 +34,32 @@ pub(crate) struct GinInfo {
     pub ops: Vec<Box<dyn GinOpclass>>,
     /// Per column: has a comparePartial proc (`canPartialMatch`).
     pub can_partial: Vec<bool>,
+    /// `GinGetUseFastUpdate`.
+    pub fastupdate: bool,
+    /// The `gin_pending_list_limit` reloption, in kB.
+    pub pending_list_limit: Option<usize>,
+}
+
+/// The session's memory GUC `name` in kB (its boot value without one).
+pub(crate) fn mem_kb(io: &IoCx, name: &str) -> usize {
+    match io.env.as_ref() {
+        Some(env) => env.guc.guc().int(name).max(64) as usize,
+        None => 4096,
+    }
+}
+
+/// `gininsert`: index heap row `tid` with entries `e`, through the
+/// pending list when `fastupdate` is on.
+pub(crate) fn insert(cx: &ExecCx, g: &GinInfo, e: &[Key], tid: Tid) -> Result<()> {
+    if !g.fastupdate {
+        return gin::build::insert(cx.cluster, &g.ix, e, tid);
+    }
+    // GinGetPendingListCleanupSize
+    let limit = g
+        .pending_list_limit
+        .unwrap_or_else(|| mem_kb(&cx.io, "gin_pending_list_limit"));
+    let work_mem = mem_kb(&cx.io, "work_mem");
+    gin::fast::insert(cx.cluster, &g.ix, e, tid, limit, work_mem)
 }
 
 /// The session's pg_trgm thresholds (boot values without a session).
@@ -139,6 +165,14 @@ pub(crate) fn gin_info(
         ops.push(op);
         can_partial.push(partial);
     }
+    let (mut fastupdate, mut pending_list_limit) = (true, None);
+    for opt in rel.reloptions.iter().flatten() {
+        match opt.split_once('=') {
+            Some(("fastupdate", v)) => fastupdate = crate::varcmds::parse_bool(v).unwrap_or(true),
+            Some(("gin_pending_list_limit", v)) => pending_list_limit = v.parse().ok(),
+            _ => {}
+        }
+    }
     Ok(GinInfo {
         ix: GinIndex {
             loc: cat.locator(c, index)?,
@@ -148,6 +182,8 @@ pub(crate) fn gin_info(
         },
         ops,
         can_partial,
+        fastupdate,
+        pending_list_limit,
     })
 }
 

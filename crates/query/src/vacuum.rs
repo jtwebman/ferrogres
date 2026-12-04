@@ -767,6 +767,7 @@ fn lazy_vacuum_rel(
         old_rel_tuples: r.reltuples as f64,
     };
     let trgm = crate::ginutil::trgm_limits(None);
+    let mwm = ctx.guc.guc().int("maintenance_work_mem").max(64) as usize;
     // (index pages, index tuples) of each bulk delete
     let mut istats: Vec<Option<(u32, f64)>> = vec![None; indexes.len()];
     // btree: all of btbulkdelete's stats, for btvacuumcleanup
@@ -795,7 +796,7 @@ fn lazy_vacuum_rel(
                     }
                     GIN_AM_OID => {
                         let g = crate::ginutil::gin_info(cat, c, i, trgm)?;
-                        let s = storage::gin::vacuum::bulk_delete(c, &g.ix, gone)?;
+                        let s = storage::gin::vacuum::bulk_delete(c, &g.ix, gone, mwm)?;
                         Some((s.num_pages, s.num_index_tuples))
                     }
                     GIST_AM_OID => {
@@ -848,7 +849,7 @@ fn lazy_vacuum_rel(
                 },
                 GIN_AM_OID => {
                     let g = crate::ginutil::gin_info(cat, c, i, trgm)?;
-                    let s = storage::gin::vacuum::cleanup(c, &g.ix, heap_tuples)?;
+                    let s = storage::gin::vacuum::cleanup(c, &g.ix, heap_tuples, mwm)?;
                     // estimated_count is the heap's
                     (!estimated).then_some((s.num_pages, s.num_index_tuples))
                 }

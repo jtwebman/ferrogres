@@ -10,21 +10,21 @@
 //!   entries a partial match accepts, of a whole column, and the
 //!   pending list;
 //! - [`btree`]: the entry and data trees (ginbtree.c, ginentrypage.c,
-//!   gindatapage.c), page splits included.
+//!   gindatapage.c), page splits included;
+//! - [`fast`]: the fast-update pending list (ginfast.c).
 //!
 //! Keys are compared with the opclass's compare proc (support 1), handed
 //! in by the caller in [`GinIndex`]; extracting keys from values and
 //! queries (support 2-6) is the caller's business.
 //!
-//! Not done (ponytail): WAL, VACUUM and page deletion, the free space map
-//! (new pages always extend the file), crash leftovers (incomplete splits
-//! are not finished), compression of large keys, and writing the
-//! fast-update pending list: inserts always go straight into the trees, as
-//! with `fastupdate = off` (scans do read a pending list stock left).
+//! Not done (ponytail): GIN's own WAL records (pages are logged as
+//! full-page images), posting tree page deletion, crash leftovers
+//! (incomplete splits are not finished) and compression of large keys.
 //! Writers hold the page pool's lock for a whole insert.
 
 pub mod btree;
 pub mod build;
+pub mod fast;
 pub mod postinglist;
 pub mod scan;
 pub mod vacuum;
@@ -494,14 +494,32 @@ impl Rel<'_> {
         dst.copy_from_slice(p);
         Ok(())
     }
-    /// `GinNewBuffer`: a new page at the end of the file (initialized
-    /// by the caller).
+    /// `GinNewBuffer`: a recyclable page the free space map knows of,
+    /// else a new page at the end of the file (initialized by the caller).
     pub fn alloc(&mut self) -> Result<u32> {
+        let loc = self.ix.loc;
+        let c = self.c;
+        // GetFreeIndexPage
+        while let Some(blk) =
+            crate::freespace::get_page_with_free_space(self.pool, c, loc, BLCKSZ / 2)?
+        {
+            crate::freespace::record(self.pool, c, loc, blk, 0)?;
+            let mut p = new_page();
+            (self.pool).get(&c.smgr, c.checksums(), loc, Fork::Main, blk, &mut p)?;
+            if recyclable(&p[..]) {
+                return Ok(blk);
+            }
+        }
         let (blk, _) = self
             .pool
             .extend(&self.c.smgr, self.ix.loc, Fork::Main, |p| init_page(p, 0))?;
         Ok(blk)
     }
+}
+
+/// `GinPageIsRecyclable` (pages we delete carry no delete xid).
+pub(crate) fn recyclable(p: &[u8]) -> bool {
+    page::is_new(p) || (flags(p) & GIN_DELETED != 0 && page::header(p).prune_xid == 0)
 }
 
 /// `PageIndexTupleDelete`.
