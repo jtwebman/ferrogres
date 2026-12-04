@@ -948,6 +948,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     inline_ctes(g, &mut q)?;
     if g.env.is_some() {
         pullup::pull_up_subqueries(g.cat, &mut q);
+        pullup::pull_up_constant_functions(g.cat, &mut q);
         // (the WITH references of the subqueries pulled up)
         inline_ctes(g, &mut q)?;
     }
