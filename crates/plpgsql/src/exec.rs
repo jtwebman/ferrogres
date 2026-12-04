@@ -695,7 +695,10 @@ impl<'f, 'a> Estate<'f, 'a> {
             }
             (nodes::Datum::RecField(f), _) => {
                 let (_, c) = self.recfield(f)?;
-                Ok((c.typ, c.typmod, 0))
+                // ponytail: the type's collation, not the column's attcollation
+                // (SpiColumn has none); add it when a record carries collations
+                let coll = self.cat.typ(c.typ).map_or(0, |t| t.typcollation);
+                Ok((c.typ, c.typmod, coll))
             }
             _ => Ok((RECORD, -1, 0)),
         }

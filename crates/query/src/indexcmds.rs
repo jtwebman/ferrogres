@@ -2247,7 +2247,8 @@ fn op_holds(cx: &ExecCx, opno: Oid, typ: Oid, a: &Datum, b: &Datum) -> Result<bo
         opresulttype: types::typoid::BOOL,
         opretset: false,
         opcollid: 0,
-        inputcollid: 0,
+        // ponytail: the type's collation, not the index column's
+        inputcollid: cat.typ(typ).map_or(0, |t| t.typcollation),
         args: vec![k(a), k(b)],
         location: crate::nodes::Loc(-1),
     });
