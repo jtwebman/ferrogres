@@ -934,6 +934,14 @@ impl Transaction {
             .collect()
     }
 
+    /// Whether any open (sub)transaction made the relation's current files
+    /// (`rd_createSubid` or `rd_firstRelfilelocatorSubid` set): COPY then
+    /// skips the FSM.
+    pub fn storage_made_in_xact(&self, rel: RelFileLocator) -> bool {
+        (self.pending_deletes.borrow().iter())
+            .any(|(p, at_commit, _)| !at_commit && matches!(p, Pending::Rel(r) if *r == rel))
+    }
+
     /// Whether this (sub)transaction, or a committed child of it, made the
     /// relation's current files (`rd_createSubid` or
     /// `rd_newRelfilelocatorSubid` equal to the current subtransaction):

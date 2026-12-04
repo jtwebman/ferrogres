@@ -266,7 +266,7 @@ pub(crate) fn scan_table(
 }
 
 /// `contain_volatile_functions` for one expression.
-fn is_volatile(cat: &CatalogSnapshot, e: &Expr) -> bool {
+pub(crate) fn is_volatile(cat: &CatalogSnapshot, e: &Expr) -> bool {
     let f = match e {
         Expr::Func(f) => f.funcid,
         Expr::Op(o) => o.opfuncid,

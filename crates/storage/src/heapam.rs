@@ -364,6 +364,15 @@ fn put_anywhere(
     for _ in 1..extend_by {
         pool.extend(&c.smgr, rel, Fork::Main, |_| {})?;
     }
+    // with a bistate only the pages beyond the ones the caller needs go
+    // into the FSM (not_in_fsm_pages)
+    let not_in_fsm = num_pages;
+    if use_fsm && bi.is_some() && not_in_fsm < extend_by {
+        for i in not_in_fsm..extend_by {
+            crate::freespace::record(pool, c, rel, blk + i, BLCKSZ - page::HEADER_SIZE)?;
+        }
+        crate::freespace::vacuum_range(pool, c, rel, blk + not_in_fsm, blk + extend_by)?;
+    }
     if let Some(b) = bi {
         (b.next_free, b.last_free) = if extend_by > 1 {
             (Some(blk + 1), blk + extend_by - 1)
@@ -491,6 +500,78 @@ fn insert_opts(
     )?;
     log_insert(&mut pool, c, rel, at, &t, xid)?;
     Ok(at.tid)
+}
+
+/// `heap_multi_insert_pages`: whole pages the tuples from `done` on need.
+fn multi_insert_pages(tups: &[Vec<u8>], done: usize, save: usize) -> u32 {
+    let avail = BLCKSZ - page::HEADER_SIZE - save;
+    let (mut page_avail, mut npages) = (avail, 1);
+    for t in &tups[done..] {
+        let sz = 4 + t.len().next_multiple_of(8);
+        if page_avail < sz {
+            npages += 1;
+            page_avail = avail;
+        }
+        page_avail = page_avail.saturating_sub(sz);
+    }
+    npages
+}
+
+/// `heap_multi_insert`: several rows at once (COPY's buffer). The page
+/// count the relation is extended by follows the rows still to place.
+pub fn insert_multi(
+    x: &Transaction,
+    rel: RelFileLocator,
+    desc: &[Attr],
+    rows: &[Vec<Option<Datum>>],
+    bi: &mut BulkInsert,
+) -> Result<Vec<Tid>> {
+    let xid = x.xid()?;
+    let cid = (xid, x.command_id(true));
+    let tups = (rows.iter())
+        .map(|r| prepare(x, rel, desc, r, cid, 0, false))
+        .collect::<Result<Vec<_>>>()?;
+    let c = x.cluster();
+    let mut pool = c.buffers.lock();
+    let save = x.target_page_free_space(rel);
+    let mut out = Vec::with_capacity(tups.len());
+    let (mut npages, mut npages_used, mut starting_empty) = (0, 0, false);
+    let mut i = 0;
+    while i < tups.len() {
+        if i == 0 || !starting_empty {
+            npages = multi_insert_pages(&tups, i, save);
+            npages_used = 0;
+        } else {
+            npages_used += 1;
+        }
+        let at = put_anywhere(
+            &mut pool,
+            c,
+            rel,
+            &tups[i],
+            xid,
+            save,
+            Some(bi),
+            (npages - npages_used).max(1),
+        )?;
+        starting_empty = at.tid.1 == 1;
+        let blk = at.tid.0;
+        log_insert(&mut pool, c, rel, at, &tups[i], xid)?;
+        out.push(at.tid);
+        i += 1;
+        // as many more as the page takes
+        while i < tups.len() {
+            let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+            if page::heap_free_space(&p[..]) < tups[i].len().next_multiple_of(8) + save {
+                break;
+            }
+            let at = put(&mut pool, c, rel, blk, &tups[i], xid)?.expect("free space was checked");
+            log_insert(&mut pool, c, rel, at, &tups[i], xid)?;
+            out.push(at.tid);
+            i += 1;
+        }
+    }
+    Ok(out)
 }
 
 /// `LockTupleMode`, weakest first.
