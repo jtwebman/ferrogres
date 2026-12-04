@@ -425,8 +425,15 @@ impl Ece<'_, '_> {
         qual(&mut q.jointree.quals);
         qual(&mut q.having_qual);
         for rte in &mut q.rtable {
-            if let RteKind::Subquery(sq) = &mut rte.kind {
-                self.query(sq)?;
+            match &mut rte.kind {
+                RteKind::Subquery(sq) => self.query(sq)?,
+                // preprocess_function_rtes
+                RteKind::Function { functions, .. } => {
+                    for f in functions {
+                        self.fold_mut(&mut f.funcexpr)?;
+                    }
+                }
+                _ => {}
             }
         }
         self.case_val = saved;

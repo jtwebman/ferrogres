@@ -3022,7 +3022,24 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             slots[i] = Some(tlist.len());
             tlist.push(e);
         }
+        // matches tablecmds.c ATRewriteTable notnull_virtual_attrs: a
+        // VIRTUAL NOT NULL column's expression is evaluated over the new row
+        let mut virt_nn = Vec::new();
+        for a in tab.cur.columns(relid) {
+            if a.attgenerated == b'v' && !a.attisdropped && tab.cur.att_not_null_valid(a) {
+                let mut e = var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation);
+                crate::generated::expand_in_expr(&tab.cur, relid, &mut e);
+                subst_new_values(&mut e, tab, a.attnum);
+                virt_nn.push((a.attname.clone(), tlist.len()));
+                tlist.push(e);
+            }
+        }
         let rows = scan_table(tab.old, ctx, relid, tlist)?;
+        if let Some((name, _)) =
+            (virt_nn.iter()).find(|(_, i)| rows.iter().any(|r| r[*i].is_none()))
+        {
+            return Err(null_values(&tab.cur, relid, name, &tab.relname));
+        }
         let (st, next) = tab.cur.rewrite_table(x, relid)?;
         tab.cur = next;
         let desc = tab.cur.tuple_desc(relid);

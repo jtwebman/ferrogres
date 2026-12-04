@@ -211,6 +211,9 @@ struct Glob<'a> {
     /// For the next query planned: run conditions on its window
     /// functions, by output column.
     run_conds: Vec<(usize, wincond::RunCond)>,
+    /// The next query planned is an EXISTS subquery: it needs one row
+    /// (make_subplan `tuple_fraction = 1.0`).
+    exists: bool,
 }
 
 impl Glob<'_> {
@@ -297,6 +300,7 @@ pub fn plan_with<'a>(
         multiexpr: HashMap::new(),
         last_reltarget: HashMap::new(),
         run_conds: Vec::new(),
+        exists: false,
     };
     let (plan, _) = plan_query(&mut g, q)?;
     Ok(Planned {
@@ -595,6 +599,7 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
     }
     let ctes_start = g.ctes.len();
     let plan_name = g.choose_plan_name(sublink_type_name(s.sub_link_type), true);
+    g.exists = s.sub_link_type == SubLinkType::Exists;
     let (plan, pp, level) = plan_child(g, &s.subselect)?;
     g.nsubplans += 1;
     let ctes = ctes_start..g.ctes.len();
@@ -934,6 +939,7 @@ fn inline_ctes(g: &Glob, q: &mut Query) -> Result<()> {
 fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let recursive = g.recursive.take();
     let run_conds = std::mem::take(&mut g.run_conds);
+    let exists = std::mem::take(&mut g.exists);
     let mut q = q.clone();
     plan_ctes(g, &q)?;
     if g.env.is_some() {
@@ -942,6 +948,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     inline_ctes(g, &mut q)?;
     if g.env.is_some() {
         pullup::pull_up_subqueries(g.cat, &mut q);
+        pullup::pull_up_constant_functions(g.cat, &mut q);
         // (the WITH references of the subqueries pulled up)
         inline_ctes(g, &mut q)?;
     }
@@ -1157,6 +1164,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         param_scans: HashMap::new(),
         virt: HashMap::new(),
         run_conds,
+        exists,
         scan_order: Vec::new(),
         join_inputs: Vec::new(),
         group_ecs: Vec::new(),
@@ -1490,14 +1498,45 @@ fn infer_arbiter_indexes(
     }
     // RelationGetIndexExpressions / RelationGetIndexPredicate:
     // eval_const_expressions, as the ON CONFLICT clause had
+    // clauses.c simplify COALESCE: arguments after a NOT NULL column of
+    // the target (or a non-null constant) are never reached
+    fn notnull_coalesce(cat: &CatalogSnapshot, relid: storage::Oid, e: &mut Expr) {
+        for c in e.children_mut() {
+            notnull_coalesce(cat, relid, c);
+        }
+        if let Expr::Coalesce(c) = e {
+            let nonnull = |a: &Expr| match a {
+                Expr::Const(k) => k.value.is_some(),
+                Expr::Var(v) => {
+                    v.varlevelsup == 0
+                        && v.varattno > 0
+                        && cat
+                            .attribute(relid, v.varattno)
+                            .is_some_and(|a| cat.att_not_null_valid(a))
+                }
+                _ => false,
+            };
+            if let Some(i) = c.args.iter().position(nonnull) {
+                c.args.truncate(i + 1);
+            }
+            if c.args.len() == 1 && c.args[0].typ() == c.coalescetype {
+                *e = c.args.pop().expect("one argument");
+            }
+        }
+    }
     let folded = |mut e: Expr| {
         fold_consts(cat, &mut e);
+        notnull_coalesce(cat, relid, &mut e);
         table_one(&mut e);
         e
     };
+    let mut elems = oc.arbiter_elems.clone();
+    for el in &mut elems {
+        notnull_coalesce(cat, relid, &mut el.expr);
+    }
     let mut infer_attrs: Vec<i16> = Vec::new();
     let mut infer_exprs: Vec<String> = Vec::new();
-    for el in &oc.arbiter_elems {
+    for el in &elems {
         match &el.expr {
             Expr::Var(v) if v.varattno == 0 => {
                 return Err(error!(
@@ -1585,7 +1624,7 @@ fn infer_arbiter_indexes(
         // infer_collation_opclass_match, and each expression element must
         // be one the index has
         let mut ok = true;
-        for el in &oc.arbiter_elems {
+        for el in &elems {
             if el.infercollid != 0 || el.inferopclass != 0 {
                 let this = match &el.expr {
                     Expr::Var(v) => Some(v.varattno),
@@ -1716,6 +1755,8 @@ struct Planner<'a, 'g> {
     virt: HashMap<usize, VirtScan>,
     /// Run conditions on the window functions of output columns.
     run_conds: Vec<(usize, wincond::RunCond)>,
+    /// An EXISTS subquery: plan for its first row, just like a LIMIT 1.
+    exists: bool,
     /// The ORDER BY / window clauses the lone FROM item's rows come
     /// sorted on (its path's pathkeys, `convert_subquery_pathkeys` for a
     /// subquery).
@@ -2415,6 +2456,37 @@ fn fully_sorted_on_top(p: &Plan) -> bool {
 
 /// The empty stand-in for `p`, which reads `relids`.
 fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
+    // a scan computing VIRTUAL columns ([`Planner::virtual_scan`]): the
+    // empty rel still emits its PlaceHolderVars
+    if let Plan::Append {
+        children,
+        apprelid,
+        cols,
+        ..
+    } = p
+        && *apprelid > 0
+        && let [
+            Plan::Result {
+                tlist,
+                child: Some(c),
+                ..
+            },
+        ] = children.as_slice()
+        && relids.len() == 1
+    {
+        return Plan::Append {
+            children: vec![Plan::Result {
+                tlist: tlist.clone(),
+                qual: Vec::new(),
+                child: Some(Box::new(dummy(c, relids))),
+            }],
+            apprelid: *apprelid,
+            cols: cols.clone(),
+            prune: None,
+            merge: Vec::new(),
+            ordered: false,
+        };
+    }
     Plan::Dummy {
         layout: p.layout(),
         relids: relids.into_iter().collect(),
@@ -2579,7 +2651,7 @@ fn make_sort_input_target(
             }
         })
         .collect();
-    if q.sort_clause.is_empty()
+    if q.sort_clause.iter().all(|sc| const_sort_key(q, sc))
         || tlist.len() != q.target_list.len()
         || (0..tlist.len()).any(|i| postpone[i] && opaque(&tlist[i]))
         || !postpone.contains(&true)
@@ -2635,6 +2707,18 @@ fn make_sort_input_target(
         child: Some(child),
     };
     (plan, Some((top, entries)))
+}
+
+/// A sort clause over a constant: its pathkey is redundant
+/// (`get_eclass_for_sort_expr` marks the class `ec_has_const`). Not
+/// under grouping sets, which null the grouped constant (a Var there).
+fn const_sort_key(q: &Query, sc: &SortGroupClause) -> bool {
+    q.set_operations.is_none()
+        && q.grouping_sets.is_empty()
+        && matches!(
+            cost::strip(&q.target_list[sort_group_col(&q.target_list, sc)].expr),
+            Expr::Const(_)
+        )
 }
 
 /// The target list position of a sort or group clause's expression.
@@ -3582,6 +3666,10 @@ impl Planner<'_, '_> {
         // equates to a constant are redundant.
         // ponytail: only without grouping, windows, DISTINCT or set operations.
         let mut order: Vec<&SortGroupClause> = q.sort_clause.iter().collect();
+        if q.set_operations.is_none() {
+            // a constant key (EC_MUST_BE_REDUNDANT)
+            order.retain(|sc| !const_sort_key(q, sc));
+        }
         if q.set_operations.is_none()
             && !q.has_aggs
             && !q.has_window_funcs
@@ -4003,7 +4091,8 @@ impl Planner<'_, '_> {
             return;
         };
         let limit = (!q.has_window_funcs && (q.limit_count.is_some() || q.limit_offset.is_some()))
-            .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()));
+            .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()))
+            .or(self.exists.then_some((None, Some(Some(1.0)))));
         let width = q
             .target_list
             .iter()
@@ -4237,10 +4326,16 @@ impl Planner<'_, '_> {
                         crate::generated::retarget(&mut e, rti, 0);
                     }
                     set.extend(e.vars().iter().map(|v| v.varattno));
+                    // (eval_const_expressions after the expansion)
+                    fold_consts(self.cat, &mut e);
                     exprs.push((a, e));
                 }
             }
             if !exprs.is_empty() {
+                // the reltarget: the columns, then the PlaceHolderVars
+                // (add_placeholders_to_base_rels)
+                let mut out = out;
+                out.sort_by_key(|a| exprs.iter().any(|e| e.0 == *a));
                 self.virt.insert(rti, (out, exprs));
             }
         }

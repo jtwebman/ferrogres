@@ -626,3 +626,44 @@ fn simple_values_to_result(cat: &CatalogSnapshot, q: &mut Query) {
     rte.eref.aliasname = "*RESULT*".into();
     rte.alias = None;
 }
+
+/// prepjointree.c `pull_up_constant_function`: a FROM-list function
+/// call that folded to a scalar constant goes away, its column replaced
+/// by the constant.
+// ponytail: top-level FROM items only (not inside joins).
+pub(super) fn pull_up_constant_functions(cat: &CatalogSnapshot, q: &mut Query) {
+    if q.command_type != CmdType::Select || !q.grouping_sets.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    while i < q.jointree.fromlist.len() {
+        let JoinNode::Rel(rti) = q.jointree.fromlist[i] else {
+            i += 1;
+            continue;
+        };
+        let k = match &q.rtable[rti - 1].kind {
+            RteKind::Function {
+                functions,
+                ordinality: false,
+            } => match functions.as_slice() {
+                [f] if f.colcount == 1 && f.coldefs.is_empty() => match &f.funcexpr {
+                    Expr::Const(k) if cat.typ(k.consttype).is_some_and(|t| t.typtype != b'c') => {
+                        Some(k.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(k) = k else {
+            i += 1;
+            continue;
+        };
+        let k = Expr::Const(k);
+        map_query_vars(q, 0, &mut |v, d| {
+            (v.varno == rti && v.varlevelsup == d && v.varattno == 1).then(|| level_copy(&k, d))
+        });
+        q.jointree.fromlist.remove(i);
+    }
+}
