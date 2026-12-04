@@ -109,6 +109,43 @@ pub struct Planned {
     pub levels: Vec<Level>,
 }
 
+/// Attnums in the order they were first added (`reltarget->exprs`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AttSet(Vec<i16>);
+
+impl AttSet {
+    pub fn insert(&mut self, a: i16) {
+        if !self.0.contains(&a) {
+            self.0.push(a);
+        }
+    }
+    pub fn contains(&self, a: &i16) -> bool {
+        self.0.contains(a)
+    }
+    pub fn iter(&self) -> std::slice::Iter<'_, i16> {
+        self.0.iter()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl FromIterator<i16> for AttSet {
+    fn from_iter<I: IntoIterator<Item = i16>>(it: I) -> Self {
+        let mut s = AttSet::default();
+        it.into_iter().for_each(|a| s.insert(a));
+        s
+    }
+}
+
+impl<'a> IntoIterator for &'a AttSet {
+    type Item = &'a i16;
+    type IntoIter = std::slice::Iter<'a, i16>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 /// One query level as EXPLAIN names it: its range table entries and the
 /// WITH queries it materializes.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -118,7 +155,7 @@ pub struct Level {
     pub ctes: Vec<usize>,
     /// Per range table entry: the attnums used above its scan (`reltarget`,
     /// what `set_rel_width` sizes the scan by).
-    pub reltarget: HashMap<usize, BTreeSet<i16>>,
+    pub reltarget: HashMap<usize, AttSet>,
     /// Range table entries pulled up into a grouping sets query: stock
     /// wraps their outputs in PlaceHolderVars (`REPLACE_WRAP_ALL`).
     pub phv_rels: BTreeSet<usize>,
@@ -212,7 +249,7 @@ struct Glob<'a> {
     // starts at 1); rule-stored sublinks all have -1.
     multiexpr: HashMap<(usize, usize, i32), SubPlan>,
     /// The finished level's `Planner::upper_needed`, for `plan_query`.
-    last_reltarget: HashMap<usize, BTreeSet<i16>>,
+    last_reltarget: HashMap<usize, AttSet>,
     /// The finished level's [`Level::phv_rels`].
     last_phv_rels: BTreeSet<usize>,
     /// For the next query planned: run conditions on its window
@@ -1786,7 +1823,7 @@ struct Planner<'a, 'g> {
     /// The member tables of each inheritance parent (`append_rel_list`).
     inh: HashMap<usize, Vec<InhChild>>,
     /// Attnums used above each relation's scan (`reltarget`).
-    upper_needed: HashMap<usize, BTreeSet<i16>>,
+    upper_needed: HashMap<usize, AttSet>,
     /// The ORDER BY / LIMIT a lone table's scan may satisfy.
     want: Option<(usize, indxpath::Want)>,
     /// That scan returns the rows in ORDER BY order.
@@ -4188,7 +4225,10 @@ impl Planner<'_, '_> {
             return;
         };
         // reltarget: every Var use except inside the pushed quals
+        // (in order of appearance: build_base_rel_tlists adds the target
+        // list's Vars first, then those of the quals needed above the scan)
         let mut count: HashMap<(usize, i16), i64> = HashMap::new();
+        let mut occ: Vec<(usize, i16)> = Vec::new();
         for e in q.exprs() {
             if self.placeholder_expr(e) {
                 continue;
@@ -4197,6 +4237,7 @@ impl Planner<'_, '_> {
             for v in e.vars() {
                 if !(ret && v.varno == q.result_relation) {
                     *count.entry((v.varno, v.varattno)).or_default() += 1;
+                    occ.push((v.varno, v.varattno));
                 }
             }
         }
@@ -4207,11 +4248,13 @@ impl Planner<'_, '_> {
                         && v.varlevelsup == depth
                     {
                         *count.entry((v.varno, v.varattno)).or_default() += 1;
+                        occ.push((v.varno, v.varattno));
                     }
                     true
                 });
             }
         }
+        let mut skip: HashMap<(usize, i16), i64> = count.clone();
         for qs in self.pushed.values() {
             for e in qs {
                 for v in e.vars() {
@@ -4233,10 +4276,19 @@ impl Planner<'_, '_> {
                 }
             }
         }
-        for ((varno, attno), n) in count {
-            if n > 0 {
-                self.upper_needed.entry(varno).or_default().insert(attno);
+        // the uses removed above are taken to be the latest ones (the target list comes first)
+        for (k, s) in skip.iter_mut() {
+            *s -= count[k].max(0);
+        }
+        let mut kept = Vec::new();
+        for k in occ.into_iter().rev() {
+            match skip.get_mut(&k) {
+                Some(s) if *s > 0 => *s -= 1,
+                _ => kept.push(k),
             }
+        }
+        for k in kept.into_iter().rev() {
+            self.upper_needed.entry(k.0).or_default().insert(k.1);
         }
         let mut rels = BTreeSet::new();
         for n in &q.jointree.fromlist {
@@ -4500,6 +4552,21 @@ impl Planner<'_, '_> {
     /// evaluated).
     fn placeholder_expr(&self, e: &Expr) -> bool {
         self.q.placeholders.iter().any(|p| std::ptr::eq(&p.expr, e))
+    }
+
+    /// A scan's columns: the reltarget's, in its order, then those only the
+    /// scan's own quals read (EXPLAIN shows just the reltarget's).
+    fn scan_cols(&self, rti: usize) -> Vec<i16> {
+        let Some(need) = self.needed.get(&rti) else {
+            return Vec::new();
+        };
+        let mut cols: Vec<i16> = (self.upper_needed.get(&rti).into_iter().flatten())
+            .copied()
+            .filter(|a| need.contains(a))
+            .collect();
+        let rest: Vec<i16> = need.iter().copied().filter(|a| !cols.contains(a)).collect();
+        cols.extend(rest);
+        cols
     }
 
     fn collect_needed(&mut self) {
@@ -4815,8 +4882,7 @@ impl Planner<'_, '_> {
                 Plan::SeqScan {
                     scanrelid: rti,
                     relid,
-                    cols: (self.needed.get(&rti))
-                        .map_or(Vec::new(), |s| s.iter().copied().collect()),
+                    cols: self.scan_cols(rti),
                     qual: Vec::new(),
                     sample: None,
                 }
@@ -4914,10 +4980,7 @@ impl Planner<'_, '_> {
                     relkind: b'p',
                     ..
                 } => {
-                    let cols: Vec<i16> = self
-                        .needed
-                        .get(&rti)
-                        .map_or(Vec::new(), |s| s.iter().copied().collect());
+                    let cols = self.scan_cols(rti);
                     let scan = Plan::SeqScan {
                         scanrelid: rti,
                         relid: *relid,
@@ -4928,10 +4991,7 @@ impl Planner<'_, '_> {
                     dummy(&scan, BTreeSet::from([rti]))
                 }
                 RteKind::Relation { relid, .. } => {
-                    let cols: Vec<i16> = self
-                        .needed
-                        .get(&rti)
-                        .map_or(Vec::new(), |s| s.iter().copied().collect());
+                    let cols = self.scan_cols(rti);
                     match self.g.env {
                         Some(env)
                             if self.q.rte(rti).tablesample.is_none()
@@ -4952,7 +5012,7 @@ impl Planner<'_, '_> {
                                     None
                                 }
                             };
-                            let empty = BTreeSet::new();
+                            let empty = AttSet::default();
                             let sr = indxpath::ScanRel {
                                 rti,
                                 relid: *relid,

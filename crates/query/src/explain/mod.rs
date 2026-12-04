@@ -856,8 +856,8 @@ pub struct Estimator<'a> {
     pruned: HashMap<*const Plan, Vec<bool>>,
     /// Per finished query level, and for the one being planned
     /// (`LVL`): the attnums used above each scan (`reltarget`).
-    pub(crate) reltargets: Vec<&'a HashMap<usize, BTreeSet<i16>>>,
-    pub(crate) reltarget_cur: Option<&'a HashMap<usize, BTreeSet<i16>>>,
+    pub(crate) reltargets: Vec<&'a HashMap<usize, crate::plan::AttSet>>,
+    pub(crate) reltarget_cur: Option<&'a HashMap<usize, crate::plan::AttSet>>,
 }
 
 impl<'a> Estimator<'a> {
@@ -2256,6 +2256,13 @@ impl<'a> Ex<'a> {
                 (n - k..n).chain(0..n - k)
             }
             .filter_map(|i| out_col(sh.p, i, sh.lvl))
+            // (a scan also returns the columns only its own quals read)
+            .filter(|c| match (&*c.expr, self.reltargets.get(sh.lvl)) {
+                (Expr::Var(v), Some(r)) if c.lvl == sh.lvl && v.varlevelsup == 0 => {
+                    r.get(&v.varno).is_none_or(|s| s.contains(&v.varattno))
+                }
+                _ => true,
+            })
             .map(|c| {
                 if matches!(sh.p, Plan::ProjectSet { .. }) {
                     self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
