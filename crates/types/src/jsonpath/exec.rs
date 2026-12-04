@@ -358,6 +358,7 @@ impl<'a> Cx<'a> {
     }
 
     fn exec_inner(&mut self, jsp: &Item, jb: &JV, mut found: Found, unwrap: bool) -> Result<R> {
+        errors::check_stack_depth()?;
         let next = jsp.next();
         let mut res = R::NotFound;
         let opname = operation_name(jsp.t);
@@ -1023,6 +1024,7 @@ impl<'a> Cx<'a> {
 
     /// `executeBoolItem`.
     fn bool_item(&mut self, jsp: &Item, jb: &JV, can_have_next: bool) -> Result<B> {
+        errors::check_stack_depth()?;
         if !can_have_next && jsp.next.is_some() {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,

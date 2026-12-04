@@ -1340,6 +1340,7 @@ impl<'a> Compiler<'a> {
 
     /// proc_stmt from its first token: `Err(t)` if `t` starts none.
     fn proc_stmt(&mut self, t: TokInfo) -> Result<std::result::Result<Option<Stmt>, TokInfo>> {
+        errors::check_stack_depth()?;
         let loc = t.loc;
         let s = match &t.tok {
             Tok::Kw(Kw::BEGIN | Kw::DECLARE) => {
