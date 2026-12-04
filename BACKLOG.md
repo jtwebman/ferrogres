@@ -1263,7 +1263,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: select_parallel / join_hash counts drop (report); whole stock 0 diffs.
 
 ### P1-228 small-file sweep C: planner_est, expressions, rules, misc_functions
-- status: doing (agent, branch p1-228)
+- status: done
+- note: planner_est generate_series(timestamp) rows; expressions precision WARNINGs + SQL/PL operator functions in ScalarArrayOp; rules: multi-row VALUES keep DEFAULT markers (rewrite.rs values_defaults, skips views/generated cols), multiassign SET deparse, proconfig canonical GUC names, MERGE in stored trees + ruleutils merge_query_def; misc_functions test_support_func (selectivity/rows), checkpointer listed in pg_stat_activity. Left: hashed ScalarArrayOp not implemented (non-hashed eval); other aux processes not in pg_stat_activity; MERGE stored tree has empty updateColnos and no permission info.
 - deps: —
 - owns: crates/query (prosupport hooks, ruleutils deparse, rewriter DEFAULT in rule VALUES), crates/types (time precision)
 - do: 192 run: planner_est — generate_series(timestamp[tz], …) row estimates via prosupport (generate_series_timestamp_support; rows=30 not 1000); expressions — current_time(7) etc. WARNING "TIME(%d)%s precision reduced to maximum allowed, %d" instead of "not supported yet", hashed ScalarArrayOp with a custom type; rules — DEFAULT kept in multi-row VALUES of rule actions (deparsed as DEFAULT, not nextval), multi-assignment SET (f2[1], f1, tag) = (SELECT …) deparse, proconfig deparse in pg_get_functiondef (quote_ident GUC names "DateStyle", GUC_LIST_QUOTE list values), \sf of BEGIN ATOMIC with MERGE … RETURNING; misc_functions — planner support functions (SupportRequestSelectivity / SupportRequestRows: test_support_func in regress.c), pg_log_backend_memory_contexts for the checkpointer.
@@ -1981,6 +1982,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-228: planner_est/expressions/rules/misc_functions fixes (prosupport rows/selectivity, DEFAULT in rule VALUES, MERGE deparse).
 - P2-17: bulk relation extension + COPY multi-insert; file sizes after CTAS/COPY/matview/rewrite match stock.
 - P1-226: Parallel Tid Range Scan, parallel joins + Parallel Hash; tidrangescan passes, join_hash 31→18.
 - P2-15: GIN fastupdate pending list; gin passes.
