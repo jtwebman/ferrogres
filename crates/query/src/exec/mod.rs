@@ -100,11 +100,25 @@ pub struct ExecCx<'a> {
     /// computes an initplan once, until a parameter changes
     /// (`ExecSetParamPlan`, `chgParam`), however many expressions read it.
     pub(crate) initplans: RefCell<HashMap<(usize, usize), InitPlanValue>>,
+    /// No relation the statement scans is written or row-locked by it
+    /// (`ScanRelIsReadOnly`, statement-wide: no UPDATE/DELETE/MERGE, no
+    /// FOR UPDATE/SHARE).
+    pub(crate) scan_read_only: bool,
 }
 
 /// A computed initplan: its parameter generation, value, and plan (kept
 /// alive so that its address stays its key).
 pub(crate) type InitPlanValue = (u64, Option<Datum>, std::sync::Arc<Plan>);
+
+/// Whether plan `p` writes or row-locks a relation it scans (an UPDATE,
+/// DELETE, MERGE or FOR UPDATE/SHARE somewhere in it).
+fn plan_writes(p: &Plan) -> bool {
+    matches!(p, Plan::ModifyTable { operation, .. } if *operation != crate::nodes::CmdType::Insert)
+        || matches!(p, Plan::LockRows { .. })
+        || crate::explain::plan_children(p)
+            .into_iter()
+            .any(plan_writes)
+}
 
 impl Drop for ExecCx<'_> {
     fn drop(&mut self) {
@@ -161,6 +175,24 @@ impl<'a> ExecCx<'a> {
             held: Default::default(),
             param_gen: Default::default(),
             initplans: Default::default(),
+            scan_read_only: !plan_writes(&p.plan) && !p.ctes.iter().any(plan_writes),
+        }
+    }
+
+    /// How a scan of `relid` prunes its pages (`heap_page_prune_opt`'s
+    /// arguments).
+    pub(crate) fn prune_opt(&self, relid: Oid) -> storage::vacuumlazy::PruneOpt {
+        let ff: usize = (self.io.cat.rel(relid))
+            .and_then(|r| {
+                (r.reloptions.iter().flatten())
+                    .find_map(|o| o.strip_prefix("fillfactor=")?.parse().ok())
+            })
+            .unwrap_or(100);
+        storage::vacuumlazy::PruneOpt {
+            target_free: storage::BLCKSZ * (100 - ff) / 100,
+            read_only: self.scan_read_only,
+            xid: self.xact.xid_if_any().unwrap_or(0),
+            top_xid: self.xact.top_xid_if_any().unwrap_or(0),
         }
     }
 
@@ -800,8 +832,10 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let desc: Vec<Attr> = attrs[..maxatt].iter().map(|a| a.attr()).collect();
             let missing = attrs[..maxatt].iter().map(|a| a.missing_value()).collect();
             let loc = cat.locator(cx.cluster, *relid)?;
+            let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
+            scan.prune_on_access(cx.prune_opt(*relid));
             Node::SeqScan {
-                scan: HeapScan::shared(cx.xact.cluster().clone(), loc)?,
+                scan,
                 relid: *relid,
                 desc,
                 cols: cols.clone(),

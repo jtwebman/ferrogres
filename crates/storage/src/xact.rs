@@ -226,6 +226,25 @@ impl Cluster {
         h
     }
 
+    /// `GlobalVisTestFor(rel)`'s horizon: xids before it are removable.
+    /// A temporary relation is only ours to see: its horizon is our own
+    /// top xid (`top_xid`, 0: none) or else `latestCompletedXid + 1`
+    /// (`temp_oldest_nonremovable`).
+    pub fn removable_horizon(
+        &self,
+        rel: crate::RelFileLocator,
+        top_xid: TransactionId,
+    ) -> TransactionId {
+        if rel.backend.is_none() {
+            return self.oldest_nonremovable(None);
+        }
+        if top_xid != 0 {
+            return top_xid;
+        }
+        let h = self.transam.lock().latest_completed.wrapping_add(1);
+        h.max(FIRST_NORMAL_XID)
+    }
+
     /// `TransactionIdDidCommit` (bootstrap and frozen xids always did).
     pub fn xid_did_commit(&self, xid: TransactionId) -> Result<bool> {
         if xid < FIRST_NORMAL_XID {

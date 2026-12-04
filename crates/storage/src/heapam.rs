@@ -1182,6 +1182,11 @@ pub fn update_wait(
         set_xmax(x, &mut old, xid, cid, mode, new_tid)?;
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
         store_header(&mut p[..], &old);
+        if new_tid.0 != tid.0 {
+            // PageSetFull: the old page could use pruning
+            let f = page::header(&p[..]).flags;
+            page::set_flags(&mut p[..], f | page::PD_PAGE_FULL);
+        }
         page::set_prunable(&mut p[..], xid);
         let (old_cleared, old_vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
         let cleared = (old_cleared, old_vm);

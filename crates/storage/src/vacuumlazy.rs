@@ -654,6 +654,240 @@ fn log_prune(
     c.buffers.log(pool, &r).map(drop)
 }
 
+/// `PruneFreezeParams`: the removal horizon (`vistest` / `OldestXmin`),
+/// `FreezeLimit` if freezing (`HEAP_PAGE_PRUNE_FREEZE`), the other
+/// options, the record (`PruneReason`) and our xid for it.
+struct PruneParams {
+    horizon: TransactionId,
+    freeze_limit: Option<TransactionId>,
+    mark_unused_now: bool,
+    set_vm: bool,
+    reason: u8,
+    xid: TransactionId,
+}
+
+/// `heap_page_prune_and_freeze` past the fast path, on block `blk` whose
+/// map bits are `old_vmbits`: sets the hints, prunes, freezes, sets the
+/// map and logs it all; the plan it went by (`set_all_visible`: the page
+/// was newly set all-visible).
+fn prune_and_freeze(
+    pool: &mut crate::bufmgr::Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+    pp: &PruneParams,
+    old_vmbits: u8,
+) -> Result<Plan> {
+    let hint_fpi = set_hints(pool, c, rel, blk)?;
+    let freeze_limit = pp.freeze_limit.unwrap_or(pp.horizon);
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+    let mut st = plan(
+        c,
+        &p[..],
+        blk,
+        (pp.horizon, freeze_limit),
+        pp.mark_unused_now,
+    )?;
+    st.set_all_visible &= pp.set_vm;
+    if pp.freeze_limit.is_none() {
+        // (prune_freeze_setup: set_all_frozen needs attempt_freeze)
+        st.set_all_frozen = false;
+        st.frozen.clear();
+        st.freeze_required = false;
+    }
+    st.set_all_frozen &= st.set_all_visible;
+    if st.set_all_visible
+        && is_normal(st.newest_live_xid)
+        && !xid_precedes(st.newest_live_xid, pp.horizon)
+    {
+        st.set_all_visible = false;
+        st.set_all_frozen = false;
+    }
+    let do_prune = !st.redirected.is_empty() || !st.nowdead.is_empty() || !st.nowunused.is_empty();
+    let h = page::header(&p[..]);
+    let do_hint_prune = h.prune_xid != st.new_prune_xid || h.flags & PD_PAGE_FULL != 0;
+    // heap_page_will_freeze: required, or opportunistic if the page
+    // would be all-frozen and gets an image anyway
+    let mut do_freeze = st.freeze_required;
+    if !do_freeze
+        && st.set_all_frozen
+        && !st.frozen.is_empty()
+        && pool.needs_wal(&c.smgr, rel, Fork::Main)
+    {
+        let backup = h.lsn <= c.buffers.with_wal(true, |w, _| Ok(w.redo))?;
+        do_freeze =
+            hint_fpi || do_prune && backup || !do_prune && do_hint_prune && c.checksums() && backup;
+    }
+    if !do_freeze {
+        if !st.frozen.is_empty() {
+            st.set_all_frozen = false;
+        }
+        st.frozen.clear();
+    }
+    if !st.deadoffsets.is_empty() {
+        st.set_all_visible = false;
+        st.set_all_frozen = false;
+    }
+    // heap_page_will_set_vm. ponytail: an on-access prune that only sets
+    // the map doesn't check for a dirty page needing an image
+    // (BufferIsDirty && XLogCheckBufferNeedsBackup): we don't track dirty.
+    let mut new_vmbits = 0;
+    if st.set_all_visible {
+        new_vmbits = VM_ALL_VISIBLE | if st.set_all_frozen { VM_ALL_FROZEN } else { 0 };
+        if new_vmbits == old_vmbits {
+            new_vmbits = 0;
+        }
+    }
+    let do_set_vm = new_vmbits != 0;
+    let mut conflict_xid = if do_set_vm { st.newest_live_xid } else { 0 };
+    if do_freeze && follows(st.freeze_conflict, conflict_xid) {
+        conflict_xid = st.freeze_conflict;
+    }
+    if do_prune && follows(st.latest_xid_removed, conflict_xid) {
+        conflict_xid = st.latest_xid_removed;
+    }
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+    if do_hint_prune {
+        p[20..24].copy_from_slice(&st.new_prune_xid.to_le_bytes());
+        let f = page::header(&p[..]).flags;
+        page::set_flags(&mut p[..], f & !PD_PAGE_FULL);
+    }
+    if do_prune || do_freeze || do_set_vm {
+        if do_prune {
+            execute(&mut p[..], &st, false);
+        }
+        // heap_freeze_prepared_tuples
+        for &(off, xmax, im2, im) in &st.frozen {
+            let s = page::item_id(&p[..], off).off as usize;
+            p[s + 4..s + 8].copy_from_slice(&xmax.to_le_bytes());
+            p[s + 18..s + 20].copy_from_slice(&im2.to_le_bytes());
+            p[s + 20..s + 22].copy_from_slice(&im.to_le_bytes());
+        }
+        let mut vm = None;
+        if do_set_vm {
+            let f = page::header(&p[..]).flags;
+            page::set_flags(&mut p[..], f | PD_ALL_VISIBLE);
+            p[20..24].fill(0);
+            vm = Some(vm_set(pool, c, rel, blk, new_vmbits)?);
+        }
+        log_prune(
+            pool,
+            c,
+            rel,
+            blk,
+            vm,
+            new_vmbits,
+            conflict_xid,
+            do_prune,
+            pp.reason,
+            &st.frozen,
+            &st.redirected,
+            &st.nowdead,
+            &st.nowunused,
+            pp.xid,
+        )?;
+    } else {
+        // MarkBufferDirtyHint, or nothing changed
+        pool.skip_wal(rel, Fork::Main, blk);
+    }
+    st.set_all_visible = do_set_vm && old_vmbits & VM_ALL_VISIBLE == 0;
+    Ok(st)
+}
+
+/// How a scan prunes the pages it reads (`heap_page_prune_opt`'s
+/// arguments): the free space under which a page is worth it
+/// (`RelationGetTargetPageFreeSpace`), whether the query leaves the
+/// relation alone (`SO_HINT_REL_READ_ONLY`: the page may be set
+/// all-visible), and the scanning transaction's xid (0: none) for the
+/// record and its top xid for a temporary relation's horizon.
+#[derive(Clone, Copy, Debug)]
+pub struct PruneOpt {
+    pub target_free: usize,
+    pub read_only: bool,
+    pub xid: TransactionId,
+    pub top_xid: TransactionId,
+}
+
+/// `heap_page_prune_opt`'s quick test on a copy of the page: it has a
+/// prune hint older than the horizon and is full or short of free space.
+pub fn prune_wanted(c: &Cluster, rel: RelFileLocator, p: &[u8], o: &PruneOpt) -> bool {
+    if page::is_new(p) {
+        return false;
+    }
+    let h = page::header(p);
+    if h.prune_xid == 0 || !xid_precedes(h.prune_xid, c.removable_horizon(rel, o.top_xid)) {
+        return false;
+    }
+    let minfree = o.target_free.max(BLCKSZ / 10);
+    h.flags & PD_PAGE_FULL != 0 || page::heap_free_space(p) < minfree
+}
+
+/// `heap_page_prune_opt` (pruneheap.c) of block `blk`, as a scan calls it
+/// on reaching a page: prune and repair fragmentation if
+/// [`prune_wanted`]; a read-only scan may set the page all-visible (no
+/// freezing, `PRUNE_ON_ACCESS` record), and then records its free space.
+/// (No cleanup lock to wait for: the pool lock is it, and scans read
+/// copies.) Whether the page was looked at (`prune_wanted`).
+pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Result<bool> {
+    const XLOG_HEAP2_PRUNE_ON_ACCESS: u8 = 0x10;
+    let mut pool = c.buffers.lock();
+    {
+        let mut copy = Box::new([0u8; BLCKSZ]);
+        if blk >= pool.nblocks(&c.smgr, rel, Fork::Main)? {
+            return Ok(false);
+        }
+        pool.get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut copy)?;
+        if !prune_wanted(c, rel, &copy[..], o) {
+            return Ok(false);
+        }
+    }
+    // visibilitymap_pin: extends the map (vm_extend's smgr invalidation
+    // makes the next insert ask the FSM)
+    vm_pin(&mut pool, c, rel, blk)?;
+    let horizon = c.removable_horizon(rel, o.top_xid);
+    let old_vmbits = pool_vm_status(&mut pool, c, rel, blk)?;
+    if old_vmbits & VM_ALL_VISIBLE != 0 {
+        // prune_freeze_fast_path: clear the stale hint
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+        p[20..24].fill(0);
+        pool.skip_wal(rel, Fork::Main, blk);
+        return Ok(true);
+    }
+    let pp = PruneParams {
+        horizon,
+        freeze_limit: None,
+        mark_unused_now: false,
+        set_vm: o.read_only,
+        reason: XLOG_HEAP2_PRUNE_ON_ACCESS,
+        xid: o.xid,
+    };
+    let st = prune_and_freeze(&mut pool, c, rel, blk, &pp, old_vmbits)?;
+    if st.set_all_visible {
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+        let free = page::heap_free_space(&p[..]);
+        crate::freespace::record(&mut pool, c, rel, blk, free)?;
+    }
+    Ok(true)
+}
+
+/// `visibilitymap_pin`'s `vm_readbuf(extend)`: the map covers `blk`.
+fn vm_pin(
+    pool: &mut crate::bufmgr::Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+) -> Result<()> {
+    let map_blk = blk / VM_PER_PAGE;
+    let n = pool.nblocks(&c.smgr, rel, Fork::Vm)?;
+    if map_blk >= n {
+        for _ in n..=map_blk {
+            pool.extend(&c.smgr, rel, Fork::Vm, |_| {})?;
+        }
+        c.forget_target_block(rel);
+    }
+    Ok(())
+}
+
 /// `heap_vacuum_rel` up to the index cleanup: both heap passes, with
 /// `bulk_delete` called on the dead TIDs (if any, and not bypassed)
 /// before the second. Runs in `x`, whose own snapshot doesn't hold back
@@ -677,7 +911,6 @@ pub fn vacuum_heap(
     } else {
         crate::clog::FIRST_NORMAL_XID
     };
-    let needs_wal = c.buffers.lock().needs_wal(&c.smgr, rel, Fork::Main);
     let xid = x.xid_if_any().unwrap_or(0);
     let rel_pages = c.buffers.lock().nblocks(&c.smgr, rel, Fork::Main)?;
     let mut out = Outcome {
@@ -788,98 +1021,21 @@ pub fn vacuum_heap(
             }
             pool.skip_wal(rel, Fork::Main, blk);
         } else {
-            let hint_fpi = set_hints(&mut pool, c, rel, blk)?;
-            let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-            let mut st = plan(c, &p[..], blk, (oldest, freeze_limit), mark_unused_now)?;
-            if st.set_all_visible
-                && is_normal(st.newest_live_xid)
-                && !xid_precedes(st.newest_live_xid, oldest)
-            {
-                st.set_all_visible = false;
-                st.set_all_frozen = false;
-            }
-            let do_prune =
-                !st.redirected.is_empty() || !st.nowdead.is_empty() || !st.nowunused.is_empty();
-            let h = page::header(&p[..]);
-            let do_hint_prune = h.prune_xid != st.new_prune_xid || h.flags & PD_PAGE_FULL != 0;
-            // heap_page_will_freeze: required, or opportunistic if the page
-            // would be all-frozen and gets an image anyway
-            let mut do_freeze = st.freeze_required;
-            if !do_freeze && st.set_all_frozen && !st.frozen.is_empty() && needs_wal {
-                let backup = h.lsn <= c.buffers.with_wal(true, |w, _| Ok(w.redo))?;
-                do_freeze = hint_fpi
-                    || do_prune && backup
-                    || !do_prune && do_hint_prune && c.checksums() && backup;
-            }
-            if !do_freeze {
-                if !st.frozen.is_empty() {
-                    st.set_all_frozen = false;
-                }
-                st.frozen.clear();
-            }
-            if !st.deadoffsets.is_empty() {
-                st.set_all_visible = false;
-                st.set_all_frozen = false;
-            }
-            // heap_page_will_set_vm
-            let mut new_vmbits = 0;
-            if st.set_all_visible {
-                new_vmbits = VM_ALL_VISIBLE | if st.set_all_frozen { VM_ALL_FROZEN } else { 0 };
-                if new_vmbits == old_vmbits {
-                    new_vmbits = 0;
-                }
-            }
-            let do_set_vm = new_vmbits != 0;
-            let mut conflict_xid = if do_set_vm { st.newest_live_xid } else { 0 };
-            if do_freeze && follows(st.freeze_conflict, conflict_xid) {
-                conflict_xid = st.freeze_conflict;
-            }
-            if do_prune && follows(st.latest_xid_removed, conflict_xid) {
-                conflict_xid = st.latest_xid_removed;
-            }
-            if do_hint_prune {
-                p[20..24].copy_from_slice(&st.new_prune_xid.to_le_bytes());
-                let f = page::header(&p[..]).flags;
-                page::set_flags(&mut p[..], f & !PD_PAGE_FULL);
-            }
-            if do_prune || do_freeze || do_set_vm {
-                if do_prune {
-                    execute(&mut p[..], &st, false);
-                }
-                // heap_freeze_prepared_tuples
-                for &(off, xmax, im2, im) in &st.frozen {
-                    let s = page::item_id(&p[..], off).off as usize;
-                    p[s + 4..s + 8].copy_from_slice(&xmax.to_le_bytes());
-                    p[s + 18..s + 20].copy_from_slice(&im2.to_le_bytes());
-                    p[s + 20..s + 22].copy_from_slice(&im.to_le_bytes());
-                }
-                let mut vm = None;
-                if do_set_vm {
-                    let f = page::header(&p[..]).flags;
-                    page::set_flags(&mut p[..], f | PD_ALL_VISIBLE);
-                    p[20..24].fill(0);
-                    vm = Some(vm_set(&mut pool, c, rel, blk, new_vmbits)?);
-                }
-                log_prune(
-                    &mut pool,
-                    c,
-                    rel,
-                    blk,
-                    vm,
-                    new_vmbits,
-                    conflict_xid,
-                    do_prune,
-                    XLOG_HEAP2_PRUNE_VACUUM_SCAN,
-                    &st.frozen,
-                    &st.redirected,
-                    &st.nowdead,
-                    &st.nowunused,
+            let st = prune_and_freeze(
+                &mut pool,
+                c,
+                rel,
+                blk,
+                &PruneParams {
+                    horizon: oldest,
+                    freeze_limit: Some(freeze_limit),
+                    mark_unused_now,
+                    set_vm: true,
+                    reason: XLOG_HEAP2_PRUNE_VACUUM_SCAN,
                     xid,
-                )?;
-            } else {
-                // MarkBufferDirtyHint, or nothing changed
-                pool.skip_wal(rel, Fork::Main, blk);
-            }
+                },
+                old_vmbits,
+            )?;
             out.tuples_deleted += st.ndeleted;
             out.lpdead_items += st.deadoffsets.len() as u64;
             live += st.live_tuples as f64;

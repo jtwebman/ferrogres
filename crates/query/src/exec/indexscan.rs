@@ -34,6 +34,10 @@ pub struct HeapCols {
     desc: Vec<Attr>,
     cols: Vec<i16>,
     missing: Vec<Option<Datum>>,
+    /// The last block an index entry led to, and how to prune a new one
+    /// (`heapam_index_fetch_tuple`'s `heap_page_prune_opt`).
+    last_blk: std::cell::Cell<Option<u32>>,
+    prune: storage::vacuumlazy::PruneOpt,
 }
 
 impl HeapCols {
@@ -47,6 +51,8 @@ impl HeapCols {
             desc: attrs[..maxatt].iter().map(|a| a.attr()).collect(),
             cols: cols.to_vec(),
             missing: attrs[..maxatt].iter().map(|a| a.missing_value()).collect(),
+            last_blk: Default::default(),
+            prune: cx.prune_opt(relid),
         })
     }
 
@@ -70,6 +76,9 @@ impl HeapCols {
         let hit = cx.cluster.block_cached(self.loc, tid.0);
         cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
         let t = if hot {
+            if self.last_blk.replace(Some(tid.0)) != Some(tid.0) {
+                storage::vacuumlazy::prune_opt(cx.cluster, self.loc, tid.0, &self.prune)?;
+            }
             cx.xact.fetch_hot(self.loc, tid, cx.snapshot)?
         } else {
             cx.xact.fetch(self.loc, tid, cx.snapshot)?

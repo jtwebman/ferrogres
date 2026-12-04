@@ -997,6 +997,7 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
         params: Default::default(),
         ext_params: Vec::new(),
         root: std::ptr::null(),
+        scan_read_only: false,
         cte_plans: &[],
         ctes: Vec::new(),
         worktables: Default::default(),

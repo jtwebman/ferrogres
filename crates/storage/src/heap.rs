@@ -888,6 +888,8 @@ pub struct HeapScan<'a> {
     /// WARNINGs raised while reading (checksum failures), for the caller to
     /// pass on to the client and log.
     pub notices: Vec<PgError>,
+    /// Prune pages on reaching them ([`Self::prune_on_access`]).
+    prune: Option<crate::vacuumlazy::PruneOpt>,
 }
 
 impl<'a> HeapScan<'a> {
@@ -917,7 +919,14 @@ impl<'a> HeapScan<'a> {
             hits: 0,
             reads: 0,
             notices: Vec::new(),
+            prune: None,
         })
+    }
+
+    /// Prune each page as it's reached (`heap_prepare_pagescan`'s
+    /// `heap_page_prune_opt`).
+    pub fn prune_on_access(&mut self, o: crate::vacuumlazy::PruneOpt) {
+        self.prune = Some(o);
     }
 
     fn load(&mut self, blkno: u32) -> Result<()> {
@@ -944,6 +953,13 @@ impl<'a> HeapScan<'a> {
                 blkno,
                 self.rel.path(Fork::Main)
             ));
+        }
+        if let Some(o) = &self.prune
+            && crate::vacuumlazy::prune_wanted(c, self.rel, &self.page[..], o)
+            && crate::vacuumlazy::prune_opt(c, self.rel, blkno, o)?
+        {
+            c.buffers
+                .read(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
         }
         self.max_off = if page::is_new(&self.page[..]) {
             0
