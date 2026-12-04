@@ -902,11 +902,13 @@ impl Session {
             self.search_path = None;
         }
         self.sync_role();
-        self.sync_local_buffers(false);
+        let temp = (self.xact.tx().ok()).and_then(|tx| self.query.temp_namespace(tx));
+        // Temp tables may have been read since: learn whether the local
+        // buffers are made.
+        self.sync_local_buffers(temp.is_some() && self.guc.nloc_buffer == 0);
         let setting = self.guc.str("search_path");
         let user = self.current_user();
         let role = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
-        let temp = (self.xact.tx().ok()).and_then(|tx| self.query.temp_namespace(tx));
         if !matches!(&self.search_path, Some((s, u, p)) if s == setting && u == user && p.temp == temp)
         {
             let sp = self.catalog.search_path(setting, role, temp)?;

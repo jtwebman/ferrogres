@@ -5245,6 +5245,36 @@ fn temp_oncommit() {
     assert!(a == b, "temp_oncommit.sql: {}", first_diff(&a, &b));
 }
 
+/// P2-16: `sql/local_buffers.sql` (temp tables bigger than a small
+/// temp_buffers: eviction, cursors holding pins across fetches, "no empty
+/// local buffer available" in a transaction, a savepoint and an exception
+/// block, rolled-back DROP/TRUNCATE keeping dirty pages, temp_buffers
+/// frozen after first use) through psql on fresh stock and ferrogres
+/// folders: identical output.
+#[test]
+fn local_buffers() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "local_buffers.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "local_buffers.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    if let Ok(d) = std::env::var("FERRO_DUMP_DIR") {
+        let _ = std::fs::write(format!("{d}/local_buffers.stock"), &a);
+        let _ = std::fs::write(format!("{d}/local_buffers.ours"), &b);
+    }
+    assert!(
+        a.matches("no empty local buffer available").count() == 3
+            && a.contains("cannot be changed after any temporary tables"),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "local_buffers.sql: {}", first_diff(&a, &b));
+}
+
 /// P2-7: after a mix of RELEASE and ROLLBACK TO (and exception blocks) in
 /// ferrogres and a clean shutdown, stock opens the folder, reads our
 /// `pg_xact` and sees exactly the rows that stand.
