@@ -941,7 +941,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a concurrency test (two sessions: loop VACUUM FULL pg_am / pg_class / a user table vs. loop of queries touching them) runs many iterations with no "could not open file" or wrong results; create_am + vacuum in parallel pass; stock tests 0 diffs; regress count not lower.
 
 ### P2-12 durability: committed CREATE TYPE lost after fast shutdown + quick restart
-- status: doing (agent, branch p2-12)
+- status: done
+- note: exact CREATE TYPE loss not reproduced; forced overlap showed two servers on one folder corrupting pg_control/WAL. Fixed: CreateLockFile-style postmaster.pid lock, shutdown order, sessions leave the list after abort, commit vs online checkpoint (DELAY_CHKPT_START), lock file rewritten in place. Left: plain fsync not F_FULLFSYNC on macOS; 5 s session wait at shutdown (stock waits forever); missing data dir says "could not create lock file".
 - deps: —
 - owns: crates/storage (xlog, checkpoint, shutdown, smgr sync), crates/server (signal handling / shutdown sequence), crates/catalog (catalog write path)
 - do: correctness/data loss, reported by the P1-189 agent: once, a committed `CREATE TYPE` was gone after SIGINT (fast shutdown) to ferrogres and a restart ~1 s later; not reproduced with a 2 s wait. Suspects: shutdown not waiting for in-flight commits / WAL flush / shutdown checkpoint to finish before exit; postmaster.pid or lock released before data is durable so the new server starts on a not-yet-synced cluster; catalog cache/relmap state not flushed; restart racing with the old process still writing. Write a stress test: loop DDL+DML commits, SIGINT, restart immediately (also SIGKILL + recovery), verify every acknowledged commit survives; match upstream fast shutdown (postmaster.c pmdie SIGINT → backends terminated, checkpointer shutdown checkpoint, then exit; new postmaster refuses to start while the old pid lives).
@@ -960,6 +961,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (ruleutils deparse, portalcmds), crates/server (sysviews)
 - do: create_table (ConvertRowtypeExpr / whole-row Var of a partition deparsed `(partitioned.*)::partitioned`); sqljson_queryfuncs (JSON_VALUE/JSON_QUERY in CHECK deparsed with extra parens; "functions in index expression must be marked IMMUTABLE" for JSON_QUERY with datetime jsonpath — contain_mutable_functions over JsonExpr jsonpath mutability, jsonpath_exec jspIsMutable); portals_inflight ("cannot drop portal \"c\" while it is being set up"); sysviews (pg_backend_memory_contexts lacks a Bump "Caller tuples" context during a sort); psql_pipeline (`0` vs `5s` statement_timeout — harness artifact? check).
 - done when: those hunks gone; stock 0 diffs; regress count not lower.
+
+### P1-195 PL/pgSQL EXECUTE of a multi-statement string analyzes all statements up front
+- status: todo
+- deps: —
+- owns: crates/plpgsql (exec_stmt_dynexecute), crates/query (SPI multi-statement execution)
+- do: from P2-12: `EXECUTE 'create table x (a int); insert into x values (1)'` fails with "relation \"x\" does not exist"; upstream (spi.c _SPI_execute_plan with a raw parse list) analyzes each statement right before running it. Same for SPI_execute / multi-statement simple queries if they share the path.
+- done when: stock test case passes; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: todo
@@ -1673,6 +1681,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-12: durability: data folder lock taken at startup (a second server refuses), shutdown refuses connections → ends sessions → checkpoint → removes sockets → postmaster.pid last; commits delay online checkpoints (DELAY_CHKPT_START, a commit before the redo point could be lost in recovery). Stock tests durability_restarts (+ ignored _long, DURABILITY_CYCLES). Whole stock 207/207.
 - P2-13: concurrent VACUUM FULL/CLUSTER/TRUNCATE of a catalog or table no longer makes other sessions open the dropped file: removed files recorded on Cluster before unlink, `Cluster::locator` re-reads the committed pg_class row for them. create_am passes in parallel with vacuum. Stock test vacuum_full_concurrent.
 - P1-189 (slice): quals with expanded PHVs never index/TID conds; PHVs evaluable at inheritance/partitioned parents (pull-up allowed, members compute them); arrays/composites/ranges hashable per typcache rules (HashAgg/HashSetOp/hashed SubPlan/hash join/semi-join unique), hash_array over composites; boolean keys fixed by a qual kept in sort keys when the query sorts on them. union 223→170, subselect 1229→1166, inherit bool_rp gone. Whole stock 205/205 after merge with P1-191.
 - P1-191: Datum::Toasted (detoasted bytes + stored size, compression method, chunk id; eq/hash/accessors see plain bytes) from deform for compressed/external values; pg_column_compression/size/toast_chunk_id read the stored form, stored_form guess removed; catalog rows.rs ByRef matches fixed. compression and strings pass individually; whole stock 205/205. Cases in stock test toast.
