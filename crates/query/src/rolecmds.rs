@@ -1365,6 +1365,7 @@ impl St<'_, '_> {
         let mut tables: Vec<Oid> = Vec::new();
         let mut doomed_pols: Vec<Oid> = Vec::new();
         let mut foreign: Vec<catalog::ObjAddr> = Vec::new();
+        let mut large_objects: Vec<Oid> = Vec::new();
         for &r in &ids {
             if CatalogSnapshot::role_is_pinned(r) {
                 return Err(self.pinned_error(r, true));
@@ -1420,6 +1421,11 @@ impl St<'_, '_> {
                     }
                     // shared objects are not dropped here
                     (b'o', catalog::PG_SUBSCRIPTION) => {}
+                    (b'o', catalog::PG_LARGEOBJECT) => {
+                        if !large_objects.contains(&d.2) {
+                            large_objects.push(d.2);
+                        }
+                    }
                     (b'o', _) => {
                         return Err(error!(
                             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1475,6 +1481,9 @@ impl St<'_, '_> {
             self.cci()?;
         }
         // shdepDropOwned: one performMultipleDeletions over everything owned
+        for lo in large_objects {
+            self.cat().lo_drop(self.ctx.xact, lo)?;
+        }
         for t in tables {
             if self.cat().rel(t).is_some() {
                 foreign.push((1259, t, 0));

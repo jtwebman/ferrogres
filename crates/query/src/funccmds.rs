@@ -1154,6 +1154,21 @@ fn create_function(
         )
     })?;
     let lang_oid = lang.oid;
+    if lang.lanpltrusted
+        && !ctx.superuser
+        && !cat.object_aclcheck(
+            catalog::PG_LANGUAGE_RELID,
+            lang_oid,
+            ctx.role,
+            catalog::ACL_USAGE,
+        )
+    {
+        // trusted language: USAGE needed
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied for language %s", &lang_name
+        ));
+    }
     if !lang.lanpltrusted && !ctx.superuser {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,

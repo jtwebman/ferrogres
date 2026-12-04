@@ -1847,8 +1847,35 @@ impl IndexInfo {
         // hides the table's rows
         let rls = (cx.io.cat.index(self.oid))
             .is_some_and(|i| crate::rowsecurity::hides(&cx.io, i.indrelid));
+        // BuildIndexValueDescription: SELECT on the table, or on every key
+        // column (an expression column: no detail)
+        let allowed = match (
+            cx.io.env.filter(|e| !e.superuser),
+            cx.io.cat.index(self.oid),
+        ) {
+            (Some(env), Some(i)) => {
+                let cat = cx.io.cat;
+                cat.pg_class_aclmask(
+                    i.indrelid,
+                    env.role,
+                    catalog::ACL_SELECT,
+                    catalog::MaskHow::Any,
+                ) != 0
+                    || i.indkey[..i.indnkeyatts as usize].iter().all(|&k| {
+                        k != 0
+                            && cat.pg_attribute_aclcheck(
+                                i.indrelid,
+                                k,
+                                env.role,
+                                catalog::ACL_SELECT,
+                            )
+                    })
+            }
+            _ => true,
+        };
         if let Ok(d) = detail
             && !rls
+            && allowed
         {
             e = e.detail("Key %s already exists.", errors::args![d]);
         }

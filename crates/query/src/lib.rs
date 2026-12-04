@@ -471,10 +471,7 @@ impl<'a> QueryCtx<'a> {
             Ok(level) => {
                 guard.guc = Some((self.guc, level));
                 let temp = self.session.temp_namespace(self.xact);
-                if let Ok(sp) = self
-                    .catalog
-                    .search_path("pg_catalog, pg_temp", owner, temp)
-                {
+                if let Ok(sp) = self.catalog.search_path("pg_catalog, pg_temp", owner, temp) {
                     ctx.search_path = self.session.intern_search_path(sp);
                 }
             }
@@ -949,6 +946,16 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
     );
     cx.xact_snapshot = ctx.xact_snapshot;
     cx.read_only = ctx.read_only;
+    // the columns the statement names (perminfo's insertedCols, updatedCols):
+    // error details show them to a user who can't SELECT them
+    if p.query.command_type == CmdType::Insert {
+        let mut cols: Vec<i16> = (p.perms.rels.iter())
+            .flat_map(|r| r.inserted.iter().chain(&r.updated).copied())
+            .collect();
+        cols.sort_unstable();
+        cols.dedup();
+        cx.modified_cols.replace(cols);
+    }
     cx
 }
 
