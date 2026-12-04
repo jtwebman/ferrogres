@@ -276,7 +276,7 @@ pub(super) fn member_qual_const(
     walk(cat, c, &q)
 }
 
-fn translate(e: &mut Expr, rti: usize, c: &InhChild) {
+pub(super) fn translate(e: &mut Expr, rti: usize, c: &InhChild) {
     if let Expr::Var(v) = e
         && v.varno == rti
         && v.varlevelsup == 0
@@ -300,8 +300,10 @@ impl Planner<'_, '_> {
         let mut add = |e: &Expr| {
             let ret = self.target_returning(e);
             for v in e.vars() {
+                // (PlaceHolderVars: computed over the Append, `virtual_scan`)
                 if v.varno == rti
                     && v.varlevelsup == 0
+                    && v.varattno < PHV_ATTNO
                     && !(ret && v.varno == skip)
                     && !out.contains(&v.varattno)
                 {
@@ -733,8 +735,10 @@ impl Planner<'_, '_> {
                 ..pk.clone()
             };
             // partkey_is_bool_constant_for_query: a boolean key a qual
-            // (`b`, `NOT b`) fixes
-            let bool_const = k.typid == BOOLOID
+            // (`b`, `NOT b`) fixes, in no EquivalenceClass (not wanted)
+            let in_ec = wanted.iter().any(|w| w.expr == pk.expr);
+            let bool_const = !in_ec
+                && k.typid == BOOLOID
                 && quals.iter().any(|q| match q {
                     Expr::Bool(b) if b.boolop == parser::ast::BoolExprType::Not => {
                         b.args.first() == Some(&pk.expr)
@@ -783,8 +787,26 @@ impl Planner<'_, '_> {
         {
             return Ok(vec![(seq, Vec::new())]);
         }
+        // (a PlaceHolderVar computed over the Append: the columns it reads)
         let reltarget = (self.upper_needed.get(&rti).into_iter().flatten())
-            .map(|&a| child_attno(c, a))
+            .flat_map(|&a| {
+                match self
+                    .q
+                    .placeholders
+                    .iter()
+                    .find(|p| p.rti == rti && p.attno == a)
+                {
+                    Some(p) => p
+                        .expr
+                        .vars()
+                        .iter()
+                        .filter(|v| v.varno == rti)
+                        .map(|v| v.varattno)
+                        .collect(),
+                    None => vec![a],
+                }
+            })
+            .map(|a| child_attno(c, a))
             .collect();
         let sr = super::indxpath::ScanRel {
             rti: c.rti,
@@ -797,6 +819,13 @@ impl Planner<'_, '_> {
                 || self.q.row_marks.iter().any(|m| m.rti == rti),
             security: &self.q.rte(c.rti).security_quals,
             qual_level: super::qual_level(&self.q.rtable),
+            phv_quals: (self.phv_quals.get(&rti).into_iter().flatten())
+                .map(|e| {
+                    let mut e = e.clone();
+                    translate(&mut e, rti, c);
+                    e
+                })
+                .collect(),
         };
         let Some(w) = want else {
             let plan = super::indxpath::best_scan(self.cat, env, &Default::default(), &sr)?.0;

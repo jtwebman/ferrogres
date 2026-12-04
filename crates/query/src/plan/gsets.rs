@@ -307,7 +307,7 @@ impl super::Planner<'_, '_> {
         };
         let procs: Vec<Option<(Oid, Oid)>> = gc
             .iter()
-            .map(|g| super::group_hash_procs(cat, g.eqop))
+            .map(|g| super::group_hash_procs(cat, g.eqop, super::sgc_type(q, g)))
             .collect();
         let unsortable: Vec<u32> = (gc.iter())
             .filter(|g| g.sortop == 0)

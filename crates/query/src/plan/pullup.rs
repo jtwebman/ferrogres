@@ -212,9 +212,14 @@ fn full_join_quals(n: &mut JoinNode) -> Vec<&mut Expr> {
 
 /// A table whose scan can compute PlaceHolderVars
 /// ([`super::Planner::virtual_scan`]).
-fn plain_table(cat: &CatalogSnapshot, rte: &RangeTblEntry) -> bool {
-    matches!(rte.kind, RteKind::Relation { relkind: b'r' | b'm', relid, inh, .. }
-        if !(inh && cat.rel(relid).is_some_and(|c| c.relhassubclass)))
+fn plain_table(rte: &RangeTblEntry) -> bool {
+    matches!(
+        rte.kind,
+        RteKind::Relation {
+            relkind: b'r' | b'm' | b'p',
+            ..
+        }
+    )
 }
 
 /// `jointree_contains_lateral_outer_refs` (level-1 references of `sub`'s
@@ -280,7 +285,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         // ponytail: an inheritance parent's TABLESAMPLE can't read other
         // relations yet; it stays a LATERAL subquery scan
         if (sub.rtable.iter()).any(|r| {
-            !plain_table(cat, r)
+            !plain_table(r)
                 && (r.tablesample.iter()).any(|t| t.exprs().any(|e| !level_varnos(e, 1).is_empty()))
         }) {
             return;
@@ -394,13 +399,13 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             return;
         }
         let r = match sibling {
-            Some(Some(r)) => plain_table(cat, q.rte(r)).then_some(r),
+            Some(Some(r)) => plain_table(q.rte(r)).then_some(r),
             Some(None) => None,
             None => {
                 let used = &level_varnos(e, 0) & &subrels;
                 let at = if used.is_empty() { &subrels } else { &used };
                 match at.iter().collect::<Vec<_>>().as_slice() {
-                    [r] if plain_table(cat, sub.rte(**r)) => Some(**r + q.rtable.len()),
+                    [r] if plain_table(sub.rte(**r)) => Some(**r + q.rtable.len()),
                     _ => None,
                 }
             }
