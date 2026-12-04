@@ -1048,10 +1048,11 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tidscan passes individually; stock 0 diffs; regress count not lower.
 
 ### P1-203 ConvertRowtypeExpr: child row → ancestor row casts
-- status: todo
+- status: doing (agent, branch p1-203)
 - deps: —
 - owns: crates/query (analyze coerce, exec expr)
 - do: from P1-201: `('(1,x,5)'::child)::parent` where the child has extra (or reordered/dropped) columns must convert by attribute mapping (parse_coerce.c coerce_type → ConvertRowtypeExpr, execExprInterp ExecEvalConvertRowtype with convert_tuples_by_name); today refused with "cannot cast type %s to %s" unless the columns are identical (relabel). Also deparse `(x.*)::parent` (P1-194 printing-side approximation) could then come from the real node.
+- also (179 run, rowtypes): "row type coercion is not supported yet" (record → named composite, ROW(...)::composite with conversion, RECORDARRAY targets: parse_coerce.c coerce_record_to_complex), "could not identify column \"%s\" in record data type" (field selection from a RECORD whose type is known only at run time / via typmod blessing: ParseComplexProjection, get_expr_result_tupdesc), "could not identify a comparison function for type point" (record comparison message/behaviour), expanded_record_info/identity regress C functions.
 - done when: stock test with extra/dropped child columns matches stock; stock 0 diffs.
 
 ### P1-204 password storage: SCRAM-SHA-256 / MD5 like stock (passwords are stored in plaintext today)
