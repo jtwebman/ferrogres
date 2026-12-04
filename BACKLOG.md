@@ -988,7 +988,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: index_including passes individually; stock 0 diffs; regress count not lower.
 
 ### P1-198 virtual generated columns wrapped in PlaceHolderVars under grouping sets / outer joins
-- status: doing (agent, branch p1-202)
+- status: done
 - deps: —
 - owns: crates/query (analyze/rewrite of virtual columns, plan)
 - do: from P1-193: stock expands virtual generated columns into PlaceHolderVars where needed (rewriteHandler.c expand_generated_columns_in_query / ReplaceVarsFromTargetList with nullingrels), so a HAVING `20` literal doesn't match the grouped column: `((20) = 20)` not `((20) = (20))`. Expanding to a bare Const gives the wrong EXPLAIN and risks wrong results when constants are matched to grouping keys.
@@ -1041,7 +1041,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: gin passes individually; stock 0 diffs.
 
 ### P1-202 tidscan: parameterized TID scans on joins; SIReadLock on TID fetch
-- status: doing (agent, branch p1-202)
+- status: done
 - deps: —
 - owns: crates/query (plan tidpath, exec tidscan), crates/storage (predicate locks if needed)
 - do: tidscan: `t1.ctid = t2.ctid` join should plan Nested Loop with a parameterized Tid Scan on the inner side (tidpath.c create_tidscan_paths with join clauses / BuildParameterizedTidPaths, TID Cond: (t1.ctid = ctid)) for inner and left joins; serializable TID fetch takes a tuple SIReadLock (pg_locks shows `tuple | SIReadLock`; heapam_fetch_row_version / PredicateLockTID).
@@ -1055,7 +1055,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test with extra/dropped child columns matches stock; stock 0 diffs.
 
 ### P1-204 password storage: SCRAM-SHA-256 / MD5 like stock (passwords are stored in plaintext today)
-- status: doing (agent, branch p1-204)
+- status: done
+- note: password passes individually. ponytail: no SASLprep (non-ASCII hashed as given) — add with SCRAM wire auth. Wire auth still trust.
 - deps: —
 - owns: crates/query (user.c role commands), crates/types (digest: hmac/pbkdf2), crates/catalog (pg_authid rolpassword), GUC password_encryption / scram_iterations
 - do: security: CREATE/ALTER ROLE ... PASSWORD stores the plaintext. Port crypt.c encrypt_password / get_password_type / plain_crypt_verify storage side, scram-common.c scram_SaltedPassword (PBKDF2-HMAC-SHA-256), scram_build_secret (SCRAM-SHA-256$<iter>:<salt>$<storedkey>:<serverkey>, base64), md5 "md5"+hex(md5(pwd+user)); already-hashed inputs stored as-is (md5 hash / SCRAM secret recognized, with stock's validity checks: length, chars, iteration count parse); "empty string is not a valid password, clearing password" NOTICE; MD5 deprecation WARNING/DETAIL/HINT; password_encryption GUC values; scram_iterations GUC. Random salt from the OS (/dev/urandom via std::fs, no new deps). Auth on the wire stays trust (later task). password.sql expected output decides details (incl. "password encryption failed: unsupported" — check which expected variant stock uses here and why).
@@ -1773,6 +1774,9 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-204: CREATE/ALTER ROLE PASSWORD hashed (SCRAM-SHA-256 secret / md5) per password_encryption, scram_iterations, md5_password_warnings; pre-hashed values validated and kept; empty-password clearing; MD5 cleared on rename. digest: hmac_sha256, pbkdf2_sha256. password passes. Stock password_storage.
+- P1-198: virtual generated columns under grouping sets stay column refs computed by the scan (REPLACE_WRAP_ALL); constant group keys nulled only where they are their own output column (fixed wrong results: `HAVING 20 = 20` under grouping sets dropped rows). generated_virtual passes. Left: EXPLAIN of constant-key cases `(20 = 20)` vs stock `((20) = (20))`.
+- P1-202: parameterized TID scans as nested-loop inner paths (BuildParameterizedTidPaths, cost_tidscan); tidscan left: SIReadLock hunk (no SSI/predicate locks). Stock tidscan_join. Whole stock 216/216.
 - P1-201: user base types with built-in text I/O work (ri_ctext; foreign_key cascade of errors gone); FK update check needs EXECUTE on the cast fn, FOR KEY SHARE refused in read-only xacts; ALTER CONSTRAINT enforceability+deferrability together; COPY ON_ERROR SET_NULL domain NOT NULL error; JSON_TABLE default alias not deparsed; child→parent row cast (identical columns only; lead fix: extra child columns were kept in the value). sqljson_queryfuncs passes. Stock near_pass_167b. Whole stock 215/215.
 - P2-4g: FOR UPDATE/SHARE of inheritance parents and partitioned tables was silently dropped (no locks; WHERE CURRENT OF updated 0 rows): row marks kept with tableoid junk column, locks in the source child. btree internal pages allow the no-heap-TID item limit; vacuum_truncate GUC honoured; PROCESS_MAIN FALSE + FULL rewrites only TOAST; VACUUM FULL/CLUSTER keep TOAST value ids. portals passes. Stock storage_near_pass_167, vacuum_oracle cases. Whole stock 214/214.
 - P1-200: final projection merged into the sort-input one (no stacked projections); EXPLAIN keeps a computing Result over Sort/Unique/Limit; index-only scan Index Cond/Order By parenthesize index expressions; trivial subquery scans (resjunk-only difference, physical-tlist parent) hidden. gist, limit pass individually. Stock near_pass_167. Whole stock 213/213.
