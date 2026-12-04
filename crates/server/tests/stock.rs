@@ -1412,6 +1412,33 @@ fn vacuum() {
     assert!(sum.statements > 100, "{sum:?}");
 }
 
+/// P2-14: `sql/prune_on_access.sql` (scans prune pages and set them
+/// all-visible, HOT updates; row placement, sizes, HOT counts) through
+/// `difftest`: zero differences.
+#[test]
+fn prune_on_access() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/prune_on_access.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "prune_on_access.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 60, "{sum:?}");
+}
+
 /// P2-4g: `sql/storage_near_pass_167.sql` (oversized btree pivots after
 /// VACUUM FULL, the vacuum_truncate GUC, PROCESS_MAIN FALSE with FULL,
 /// TOAST value IDs kept by a rewrite, FOR UPDATE of inheritance parents

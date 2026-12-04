@@ -1,0 +1,79 @@
+-- P2-14 prune_on_access: scans prune pages (heap_page_prune_opt), read-only
+-- scans set them all-visible, HOT updates; ctids, sizes and stats as stock.
+-- HOT and non-HOT updates, scans prune, inserts reuse the space
+create table h (id int4, k int4, pad text) with (autovacuum_enabled = off);
+create index h_k on h (k);
+insert into h select g, g, repeat('p', 60) from generate_series(1, 400) g;
+-- HOT: pad changes, k doesn't
+update h set pad = repeat('q', 60) where id % 3 = 0;
+update h set pad = repeat('r', 60) where id % 3 = 0;
+select count(*) from h;
+update h set pad = repeat('s', 60) where id % 3 = 0;
+select count(*) from h where k < 50;
+-- non-HOT: k changes
+update h set k = k + 1000 where id % 5 = 0;
+select count(*) from h;
+update h set k = k + 1000 where id % 5 = 0;
+select sum(k) from h;
+insert into h select g, g, 'new' from generate_series(1001, 1100) g;
+select md5(string_agg(ctid::text || ':' || id, ',' order by ctid)) from h;
+select (ctid::text::point)[0] as blk, count(*) from h group by 1 order by 1;
+select pg_relation_size('h') / 8192 as blocks, pg_relation_size('h', 'vm') as vm;
+select pg_stat_force_next_flush();
+select n_tup_upd, n_tup_hot_upd, n_tup_newpage_upd from pg_stat_user_tables where relname = 'h';
+set enable_seqscan = off;
+select count(*), sum(id) from h where k between 100 and 300;
+reset enable_seqscan;
+-- no index: all same-page updates are HOT
+create table n (a int4, b text) with (autovacuum_enabled = off);
+insert into n select g, repeat('y', 50) from generate_series(1, 300) g;
+update n set b = b || 'z' where a % 2 = 0;
+select count(*) from n;
+update n set b = b || 'z' where a % 2 = 0;
+select count(*) from n;
+update n set b = b || 'z' where a % 4 = 0;
+select count(*) from n;
+insert into n select g, 'w' from generate_series(301, 400) g;
+select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from n;
+select (ctid::text::point)[0] as blk, count(*) from n group by 1 order by 1;
+select pg_relation_size('n') / 8192 as blocks, pg_relation_size('n', 'vm') as vm;
+select pg_stat_force_next_flush();
+select n_tup_upd, n_tup_hot_upd, n_tup_newpage_upd from pg_stat_user_tables where relname = 'n';
+-- the P2-17 case: insert after the first scan of a bulk-loaded table
+create table bl as select g as a, repeat('x', 100) as b from generate_series(1, 4000) g;
+select count(*) from bl;
+insert into bl values (0, 'new');
+select ctid from bl where a = 0;
+select pg_relation_size('bl') / 8192 as blocks, pg_relation_size('bl', 'vm') as vm;
+vacuum bl;
+select relpages, reltuples, relallvisible from pg_class where relname = 'bl';
+-- fillfactor: pages prune once free space is under the fillfactor target
+create table ff (id int4, t text) with (fillfactor = 50, autovacuum_enabled = off);
+insert into ff select g, md5(g::text) from generate_series(1, 600) g;
+update ff set t = md5(t) where id % 2 = 0;
+select count(*) from ff;
+update ff set t = md5(t) where id % 2 = 0;
+select count(*) from ff where id > 0;
+insert into ff select g, md5(g::text) from generate_series(601, 700) g;
+select md5(string_agg(ctid::text || ':' || id, ',' order by ctid)) from ff;
+select pg_relation_size('ff') / 8192 as blocks;
+-- a temporary table: only our own transaction holds the horizon back
+create temp table tt as select g as a, repeat('x', 100) as b from generate_series(1, 2000) g;
+begin;
+select count(*) from tt;
+delete from tt where a % 10 = 0;
+select count(*) from tt;
+commit;
+select count(*) from tt;
+vacuum tt;
+select relpages, reltuples, relallvisible from pg_class where relname = 'tt';
+insert into tt values (0, 'new');
+select ctid from tt where a = 0;
+-- SELECT FOR UPDATE and UPDATE scans prune but don't set the map
+create table lk as select g as a, repeat('x', 100) as b from generate_series(1, 1000) g;
+select count(*) from (select * from lk for update) s;
+select pg_relation_size('lk', 'vm') as vm;
+update lk set a = a where a < 0;
+select pg_relation_size('lk', 'vm') as vm;
+vacuum lk;
+select relallvisible from pg_class where relname = 'lk';

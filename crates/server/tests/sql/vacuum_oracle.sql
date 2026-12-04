@@ -64,3 +64,23 @@ insert into nic select g, repeat('1234567890', 269) from generate_series(1, 30) 
 vacuum full nic;
 -- P2-17: CTAS extends the file by several pages at once (hio.c RelationAddBlocks)
 create table bx as select g as a, g::text as b from generate_series(1, 10000) g;
+-- P2-14: HOT and non-HOT updates; scans prune the pages (read-only ones
+-- set them all-visible), and inserts then go where stock puts them
+create table hp (id int4, k int4, pad text) with (fillfactor = 70, autovacuum_enabled = off);
+create index hp_k on hp (k);
+insert into hp select g, g, repeat('p', 60) from generate_series(1, 400) g;
+update hp set pad = repeat('q', 60) where id % 3 = 0;
+update hp set pad = repeat('r', 60) where id % 3 = 0;
+\o /dev/null
+select count(*) from hp;
+update hp set k = k + 1000 where id % 5 = 0;
+select count(*) from hp where k > 0;
+update hp set k = k + 1000, pad = 'x' where id % 7 = 0;
+select count(*) from hp;
+\o
+insert into hp select g, g, 'new' from generate_series(1001, 1100) g;
+create table bl as select g as a, repeat('x', 100) as b from generate_series(1, 4000) g;
+\o /dev/null
+select count(*) from bl;
+\o
+insert into bl values (0, 'new');

@@ -54,3 +54,19 @@ select pg_relation_size('nic_idx');
 -- P2-17: CTAS's bulk-extended file (64 blocks for 54 of tuples)
 select pg_relation_size('bx') / 8192 as blocks, max(ctid), count(*) from bx;
 select md5(string_agg(ctid::text || ':' || a, ',' order by ctid)) from bx;
+-- P2-14: pruned pages (line pointers, HOT bits, page flags), placement
+select blkno, (h).flags, (h).lower, (h).upper
+  from (select b as blkno, page_header(get_raw_page('hp', b)) h
+        from generate_series(0, (pg_relation_size('hp') / 8192)::int - 1) b) s;
+select b as blkno, lp_flags, count(*), sum(t_infomask2 & 49152)
+  from generate_series(0, (pg_relation_size('hp') / 8192)::int - 1) b,
+       heap_page_items(get_raw_page('hp', b))
+  group by 1, 2 order by 1, 2;
+select md5(string_agg(concat_ws(':', b, lp, lp_flags, lp_off, lp_len, t_ctid, t_infomask2), ','
+  order by b, lp))
+  from generate_series(0, (pg_relation_size('hp') / 8192)::int - 1) b,
+       heap_page_items(get_raw_page('hp', b));
+select md5(string_agg(ctid::text || ':' || id, ',' order by ctid)) from hp;
+select bt_index_check('hp_k', true), pg_relation_size('hp_k');
+select pg_relation_size('bl') / 8192 as blocks, pg_relation_size('bl', 'vm') as vm,
+  (select ctid from bl where a = 0);
