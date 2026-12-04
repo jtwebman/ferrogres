@@ -220,11 +220,11 @@ PgTablespace = 1213; { oid: Oid, spcname: String, spcowner: Oid });
 catalog_row!(/// `pg_db_role_setting` (shared): `ALTER DATABASE/ROLE ... SET`.
 PgDbRoleSetting = 2964; { setdatabase: Oid, setrole: Oid, setconfig: Option<Vec<String>> });
 
-catalog_row!(/// `pg_authid` (shared). `rolpassword` is left out on purpose.
+catalog_row!(/// `pg_authid` (shared). `rolvaliduntil` is left out.
 PgAuthid = 1260; {
     oid: Oid, rolname: String, rolsuper: bool, rolinherit: bool, rolcreaterole: bool,
     rolcreatedb: bool, rolcanlogin: bool, rolreplication: bool, rolbypassrls: bool,
-    rolconnlimit: i32,
+    rolconnlimit: i32, rolpassword: Option<String>,
 });
 
 catalog_row!(/// `pg_auth_members` (shared).

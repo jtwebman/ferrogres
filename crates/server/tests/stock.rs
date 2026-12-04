@@ -2053,6 +2053,33 @@ fn roles() {
     }
 }
 
+/// `sql/password_storage.sql` (P1-204: SCRAM/MD5 password storage, rename,
+/// empty-password rules) through `difftest`: zero differences.
+#[test]
+fn password_storage() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/password_storage.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let opts = difftest::Options::default();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "password_storage.sql",
+        &opts,
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements > 20, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/plpgsql.sql` (P1-55: DO, PL/pgSQL functions and procedures)
 /// through `difftest`, simple and extended protocol: zero differences.
 #[test]
