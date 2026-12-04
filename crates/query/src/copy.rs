@@ -1921,6 +1921,26 @@ fn copy_from(
                         Ok(d) => row[m] = d,
                         Err(e) if o.on_error == OnError::Stop => return Err(e),
                         Err(_) => {
+                            // matches copyfromparse.c: a domain rejecting NULL
+                            // makes ON_ERROR SET_NULL an error
+                            if o.on_error == OnError::SetNull
+                                && typeio::input_null(&ecx.io, a.atttypid).is_err()
+                            {
+                                let tn = ecx
+                                    .io
+                                    .cat
+                                    .typ(a.atttypid)
+                                    .map_or("?", |t| t.typname.as_str());
+                                return Err(error!(
+                                    sqlstate::NOT_NULL_VIOLATION,
+                                    "domain %s does not allow null values",
+                                    tn
+                                )
+                                .detail(
+                                    "ON_ERROR SET_NULL cannot be applied because column \"%s\" (domain %s) does not accept null values.",
+                                    errors::args![a.attname.clone(), tn],
+                                ));
+                            }
                             soft_error(o, &wh, &mut num_errors, &mut row_erroneous, notices);
                             if o.on_error == OnError::Ignore {
                                 prog.set(6, num_errors as i64);
