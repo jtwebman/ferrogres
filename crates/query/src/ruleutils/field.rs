@@ -70,7 +70,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             .flatten();
         // the query read and the level it sits under
         let (sq, lev) = match sub {
-            Some(super::Sub::Query(q)) => (q, lev),
+            Some(super::Sub::Query(q)) => (*q, lev),
             Some(super::Sub::Cte(name, up)) => {
                 let owner = lev + up as usize;
                 let q = (owner < n).then(|| &self.ns[n - 1 - owner]).and_then(|ns| {

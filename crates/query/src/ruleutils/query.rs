@@ -90,7 +90,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 .rtable
                 .iter()
                 .map(|r| match &r.kind {
-                    RteKind::Subquery(s) => Some(super::Sub::Query((**s).clone())),
+                    RteKind::Subquery(s) => Some(super::Sub::Query(s.clone())),
                     RteKind::Cte {
                         ctename, levelsup, ..
                     } => Some(super::Sub::Cte(ctename.clone(), *levelsup)),

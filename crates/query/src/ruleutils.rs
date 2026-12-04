@@ -80,7 +80,7 @@ struct Cols {
 /// A range table entry whose record columns can be followed.
 #[derive(Clone)]
 enum Sub {
-    Query(Query),
+    Query(Box<Query>),
     /// WITH query `name` of the level `levelsup` above this entry's.
     Cte(String, u32),
 }
