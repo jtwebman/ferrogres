@@ -1490,14 +1490,45 @@ fn infer_arbiter_indexes(
     }
     // RelationGetIndexExpressions / RelationGetIndexPredicate:
     // eval_const_expressions, as the ON CONFLICT clause had
+    // clauses.c simplify COALESCE: arguments after a NOT NULL column of
+    // the target (or a non-null constant) are never reached
+    fn notnull_coalesce(cat: &CatalogSnapshot, relid: storage::Oid, e: &mut Expr) {
+        for c in e.children_mut() {
+            notnull_coalesce(cat, relid, c);
+        }
+        if let Expr::Coalesce(c) = e {
+            let nonnull = |a: &Expr| match a {
+                Expr::Const(k) => k.value.is_some(),
+                Expr::Var(v) => {
+                    v.varlevelsup == 0
+                        && v.varattno > 0
+                        && cat
+                            .attribute(relid, v.varattno)
+                            .is_some_and(|a| cat.att_not_null_valid(a))
+                }
+                _ => false,
+            };
+            if let Some(i) = c.args.iter().position(nonnull) {
+                c.args.truncate(i + 1);
+            }
+            if c.args.len() == 1 && c.args[0].typ() == c.coalescetype {
+                *e = c.args.pop().expect("one argument");
+            }
+        }
+    }
     let folded = |mut e: Expr| {
         fold_consts(cat, &mut e);
+        notnull_coalesce(cat, relid, &mut e);
         table_one(&mut e);
         e
     };
+    let mut elems = oc.arbiter_elems.clone();
+    for el in &mut elems {
+        notnull_coalesce(cat, relid, &mut el.expr);
+    }
     let mut infer_attrs: Vec<i16> = Vec::new();
     let mut infer_exprs: Vec<String> = Vec::new();
-    for el in &oc.arbiter_elems {
+    for el in &elems {
         match &el.expr {
             Expr::Var(v) if v.varattno == 0 => {
                 return Err(error!(
@@ -1585,7 +1616,7 @@ fn infer_arbiter_indexes(
         // infer_collation_opclass_match, and each expression element must
         // be one the index has
         let mut ok = true;
-        for el in &oc.arbiter_elems {
+        for el in &elems {
             if el.infercollid != 0 || el.inferopclass != 0 {
                 let this = match &el.expr {
                     Expr::Var(v) => Some(v.varattno),
