@@ -8,7 +8,8 @@ $$;
 
 -- A cached plan survives an ALTER of a type it doesn't scan
 CREATE TABLE dv_tab (a int, b bytea);
-PREPARE dv_const AS SELECT '(1,\\x4649584d45)'::dv_tab;
+-- (read by the cast to text: stock reports output errors after RowDescription)
+PREPARE dv_const AS SELECT ('(1,\\x4649584d45)'::dv_tab)::text;
 PREPARE dv_field AS
   SELECT (r).b FROM (VALUES ('(1,\\x4649584d45)'::dv_tab),
                             ('(2,\\x464958544f4f)'::dv_tab)) v(r);
@@ -29,9 +30,10 @@ RESET composite_type_mismatch;
 DEALLOCATE dv_const;
 DEALLOCATE dv_field;
 -- a plan over the table itself is made again
-PREPARE dv_scan AS SELECT * FROM dv_tab;
+INSERT INTO dv_tab VALUES (7, 'x');
+PREPARE dv_scan AS SELECT a FROM dv_tab;
 EXECUTE dv_scan;
-ALTER TABLE dv_tab ADD COLUMN c int;
+ALTER TABLE dv_tab DROP COLUMN b;
 EXECUTE dv_scan;
 DEALLOCATE dv_scan;
 DROP TABLE dv_tab;
