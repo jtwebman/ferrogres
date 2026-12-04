@@ -940,7 +940,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a test drives deep recursion through each major path (deep nested expression/sublink, deep view nesting, deep EXPLAIN VERBOSE nesting, deep plpgsql recursion) and gets "stack depth limit exceeded" with the server still up; stock test 0 diffs where stock output is deterministic; regress count not lower.
 
 ### P1-183 Merge Append; hashable array/record set ops
-- status: todo
+- status: doing (agent, branch p1-183; part 1 Merge Append first)
 - deps: —
 - owns: crates/query (plan: prepunion/allpaths append paths, cost; exec: MergeAppend node; EXPLAIN)
 - do: (1) MergeAppend plan node (nodeMergeAppend.c: binary heap merge of sorted children), cost_merge_append, EXPLAIN "Merge Append" + Sort Key; generate_union_paths / build_setop_child_paths planning each leaf with the set op's pathkeys so leaves can use index scans; ordered UNION ALL and partitioned/inheritance appends with pathkeys (generate_orderedappend_paths); choose by cost vs Sort over Append vs hash. ~8 union hunks plus partition/inherit plan hunks. (2) array and record types hashable for HashAggregate / HashSetOp (hash_array / hash_record, typcache TYPECACHE_HASH_PROC rules: element/column types all hashable): union @538/@572, subselect t_rec hunks.
