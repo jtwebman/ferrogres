@@ -13,7 +13,7 @@
 //!
 //! ponytail: no parameterized (nested loop inner) index paths, no
 //! incremental sort, no index support functions (LIKE prefixes), no
-//! row comparisons, no skip-scan descents beyond what default
+//! skip-scan descents beyond what default
 //! statistics give, and predicate proofs only for the btree operator,
 //! IS NOT NULL and AND/OR shapes.
 
@@ -1417,8 +1417,124 @@ impl Rel<'_, '_> {
             Expr::Bool(b) if b.boolop == BoolExprType::Or => {
                 self.match_orclause(ix, col, &b.args).and_then(one)
             }
+            Expr::RowCompare(rc) if !gin && !ix.gist && ix.brin.is_none() && !ix.hash => {
+                self.match_rowcompare(ix, col, clause, rc)
+            }
             _ => None,
         }
+    }
+
+    /// `match_rowcompare_to_indexcol` + `expand_indexqual_rowcompare`
+    /// (indxpath.c): the row's first column matches `col`; later columns
+    /// join in while they match some key column the same way (same side,
+    /// same strategy). A truncated row is lossy and its `<` / `>` become
+    /// `<=` / `>=`.
+    fn match_rowcompare(
+        &self,
+        ix: &IndexOpt,
+        col: usize,
+        clause: &Expr,
+        rc: &RowCompareExpr,
+    ) -> Option<IClause> {
+        if !Self::coll_ok(ix, col, rc.inputcollids[0]) {
+            return None;
+        }
+        let var_on_left = if self.matches_col(ix, col, &rc.largs[0]) && self.other_ok(&rc.rargs[0])
+        {
+            true
+        } else if self.matches_col(ix, col, &rc.rargs[0]) && self.other_ok(&rc.largs[0]) {
+            false
+        } else {
+            return None;
+        };
+        let (vargs, cargs) = if var_on_left {
+            (&rc.largs, &rc.rargs)
+        } else {
+            (&rc.rargs, &rc.largs)
+        };
+        let commute = |op: Oid| {
+            if var_on_left {
+                Some(op)
+            } else {
+                self.cat.oper(op).map(|o| o.oprcom).filter(|&c| c != 0)
+            }
+        };
+        let props = |op: Oid, fam: Oid| {
+            self.cat
+                .amops_of(op)
+                .find(|a| a.amopfamily == fam && a.amoppurpose == b's')
+                .map(|a| (a.amopstrategy, a.amoplefttype, a.amoprighttype))
+        };
+        let op = commute(rc.opnos[0])?;
+        let (mut strategy, lt, rt) = props(op, ix.opfamily[col])?;
+        if !matches!(strategy, BT_LT | BT_LE | BT_GE | BT_GT) {
+            return None;
+        }
+        let mut ops = vec![op];
+        let mut members = vec![(ix.opfamily[col], lt, rt)];
+        while ops.len() < vargs.len() {
+            let n = ops.len();
+            let Some(op) = commute(rc.opnos[n]) else {
+                break;
+            };
+            if !self.other_ok(&cargs[n]) {
+                break;
+            }
+            // the Var side can match any key column of the index
+            let Some((fam, lt, rt)) = (0..ix.nkeycolumns).find_map(|i| {
+                let p = props(op, ix.opfamily[i])?;
+                (self.matches_col(ix, i, &vargs[n])
+                    && p.0 == strategy
+                    && Self::coll_ok(ix, i, rc.inputcollids[n]))
+                .then_some((ix.opfamily[i], p.1, p.2))
+            }) else {
+                break;
+            };
+            ops.push(op);
+            members.push((fam, lt, rt));
+        }
+        let n = ops.len();
+        let lossy = n != rc.opnos.len();
+        let qual = if var_on_left && !lossy {
+            clause.clone()
+        } else {
+            if lossy && (strategy == BT_LT || strategy == BT_GT) {
+                strategy = if strategy == BT_LT { BT_LE } else { BT_GE };
+                ops = members
+                    .iter()
+                    .map(|&(fam, lt, rt)| self.cat.amop(fam, lt, rt, strategy).map(|a| a.amopopr))
+                    .collect::<Option<_>>()?;
+            }
+            if n > 1 {
+                Expr::RowCompare(Box::new(RowCompareExpr {
+                    rctype: strategy,
+                    opnos: ops,
+                    opfamilies: rc.opfamilies[..n].to_vec(),
+                    inputcollids: rc.inputcollids[..n].to_vec(),
+                    largs: vargs[..n].to_vec(),
+                    rargs: cargs[..n].to_vec(),
+                }))
+            } else {
+                Expr::Op(OpExpr {
+                    kind: OpKind::Op,
+                    opno: ops[0],
+                    opfuncid: self.cat.oper(ops[0]).map_or(0, |o| o.oprcode),
+                    opresulttype: types::typoid::BOOL,
+                    opretset: false,
+                    opcollid: 0,
+                    inputcollid: rc.inputcollids[0],
+                    args: vec![vargs[0].clone(), cargs[0].clone()],
+                    location: Loc(-1),
+                })
+            }
+        };
+        Some(IClause {
+            rinfo: clause.clone(),
+            id: clause,
+            quals: vec![qual],
+            col,
+            lossy,
+        })
     }
 
     /// `match_orclause_to_indexcol`: `col op c1 OR col op c2 ...` (same
@@ -2098,6 +2214,7 @@ impl Rel<'_, '_> {
         let mut eq_here = false;
         let mut found_array = false;
         let mut found_is_null = false;
+        let mut found_row_compare = false;
         let mut num_sa_scans: f64 = 1.0;
         let mut bound: Vec<&Expr> = Vec::new();
         let mut skip_quals: Vec<&Expr> = Vec::new();
@@ -2105,6 +2222,10 @@ impl Rel<'_, '_> {
             if indexcol < ic.col {
                 // skip arrays for the columns without an = qual
                 let prev = num_sa_scans;
+                // no skip arrays after a RowCompare (nbtree limitation)
+                if found_row_compare {
+                    break;
+                }
                 if eq_here {
                     indexcol += 1;
                     skip_quals.clear();
@@ -2144,6 +2265,11 @@ impl Rel<'_, '_> {
             for q in &ic.quals {
                 let op = match q {
                     Expr::Op(o) => o.opno,
+                    // only the first column, as rowcomparesel does
+                    Expr::RowCompare(rc) => {
+                        found_row_compare = true;
+                        rc.opnos[0]
+                    }
                     Expr::ScalarArrayOp(s) => {
                         found_array = true;
                         let n = cost::estimate_array_length(&s.args[1]);
@@ -2224,13 +2350,14 @@ impl Rel<'_, '_> {
         // index_other_operands_eval_cost
         let mut arg_cost = 0.0;
         for q in &quals {
-            let other = match q {
-                Expr::Op(o) => Some(&o.args[1]),
-                Expr::ScalarArrayOp(s) => Some(&s.args[1]),
-                _ => None,
+            let other: &[Expr] = match q {
+                Expr::Op(o) => &o.args[1..],
+                Expr::ScalarArrayOp(s) => &s.args[1..],
+                Expr::RowCompare(rc) => &rc.rargs,
+                _ => &[],
             };
-            if let Some(o) = other {
-                let c = self.qual_cost([o]);
+            if !other.is_empty() {
+                let c = self.qual_cost(other);
                 arg_cost += c.startup + c.per_tuple;
             }
         }

@@ -177,6 +177,23 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
         }
         _ => {}
     }
+    // matches parse_collate.c assign_collations_walker T_RowCompareExpr:
+    // each column pair's common collation (0 on a conflict);
+    // the boolean result has none.
+    if let Expr::RowCompare(r) = e {
+        let mut err = None;
+        for (i, (l, rr)) in r.largs.iter_mut().zip(&mut r.rargs).enumerate() {
+            let mut st = walk(cat, l);
+            st.merge(walk(cat, rr));
+            err = err.or(st.err);
+            r.inputcollids[i] = if st.strength == Strength::Conflict {
+                0
+            } else {
+                st.collation
+            };
+        }
+        return State { err, ..NONE };
+    }
     let mut loc = NONE;
     if let Expr::Collate(k) = e {
         let a = walk(cat, &mut k.arg);

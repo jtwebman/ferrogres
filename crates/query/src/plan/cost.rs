@@ -222,6 +222,14 @@ impl Params {
         match e {
             Expr::Func(f) => c.per_tuple += self.function_cost(cat, f.funcid),
             Expr::Op(o) => c.per_tuple += self.function_cost(cat, o.opfuncid),
+            // matches costsize.c cost_qual_eval_walker: assume all the
+            // columns are checked
+            Expr::RowCompare(r) => {
+                for op in &r.opnos {
+                    let f = cat.oper(*op).map_or(0, |o| o.oprcode);
+                    c.per_tuple += self.function_cost(cat, f);
+                }
+            }
             Expr::ScalarArrayOp(s) => {
                 let n = estimate_array_length(&s.args[1]);
                 c.per_tuple += self.function_cost(cat, s.opfuncid) * n * 0.5;
@@ -1156,6 +1164,13 @@ pub fn clause_selectivity(cat: &CatalogSnapshot, e: &Expr, col: ColInfo) -> f64 
             1.0 - op_selectivity(cat, o.opno, &o.args, col)
         }
         Expr::ScalarArrayOp(s) => scalararraysel(cat, s, col),
+        // matches selfuncs.c rowcomparesel: the first column's operator
+        Expr::RowCompare(r) => op_selectivity(
+            cat,
+            r.opnos[0],
+            &[r.largs[0].clone(), r.rargs[0].clone()],
+            col,
+        ),
         Expr::BooleanTest(b) => booltestsel(cat, b, col),
         // clause_selectivity_ext: the default for unhandled clause types
         Expr::SubPlan(_) => 0.5,

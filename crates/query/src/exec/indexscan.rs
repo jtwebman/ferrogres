@@ -119,6 +119,14 @@ enum KeyKind {
         elem: types::array::Elem,
     },
     IsNull,
+    /// A row comparison: a key on its first column (`<` / `>` loosened to
+    /// `<=` / `>=`), and the whole row rechecked on the heap row.
+    // ponytail: no SK_ROW_HEADER keys in BtScan; the leading column
+    // positions and stops the scan, the recheck decides the rest.
+    Row {
+        strategy: u16,
+        cmp: types::Support,
+    },
     /// Rechecked only.
     Other,
 }
@@ -200,6 +208,21 @@ impl IndexKeys {
                         Some(compile(cat, &s.args[1], &empty)?),
                     )
                 }
+                Expr::RowCompare(rc) => {
+                    let (strategy, l, r) = amop(rc.opnos[0])?;
+                    let strategy = match strategy {
+                        1 => 2,
+                        5 => 4,
+                        s => s,
+                    };
+                    (
+                        KeyKind::Row {
+                            strategy,
+                            cmp: cmp_of(l, r)?,
+                        },
+                        Some(compile(cat, &rc.rargs[0], &empty)?),
+                    )
+                }
                 Expr::NullTest(n) if n.nulltesttype == NullTestType::IsNull => {
                     (KeyKind::IsNull, None)
                 }
@@ -234,15 +257,20 @@ impl IndexKeys {
         };
         for (qi, q) in self.quals.iter().enumerate() {
             match &q.kind {
-                KeyKind::Op { strategy, cmp } => {
+                KeyKind::Op { strategy, cmp } | KeyKind::Row { strategy, cmp } => {
                     let v = q.arg.as_ref().unwrap().eval(&[], cx, None)?;
                     let Some(v) = v else {
                         return Ok((Vec::new(), recheck));
                     };
+                    if matches!(q.kind, KeyKind::Row { .. }) {
+                        recheck.push(qi);
+                    }
                     // ponytail: BtScan can't position on a cross-type key
                     // (and then stops early on it), so those are rechecked.
                     if has(&keys, q.col, *strategy) || !self.own_cmp(q.col, cmp) {
-                        recheck.push(qi);
+                        if !recheck.contains(&qi) {
+                            recheck.push(qi);
+                        }
                         continue;
                     }
                     keys.push(ScanKey {
@@ -695,12 +723,12 @@ impl<'a> IndexScanNode {
             cx.stat(|s, _| s.count_fetched(id, 1));
             let mut ok = true;
             for &i in &self.recheck {
-                if !self.keys.as_ref().unwrap().quals[i]
-                    .recheck
-                    .eval(&row, cx, None)?
-                    .is_some_and(|d| d.as_bool())
-                {
-                    cx.filtered(2);
+                let q = &self.keys.as_ref().unwrap().quals[i];
+                if !q.recheck.eval(&row, cx, None)?.is_some_and(|d| d.as_bool()) {
+                    // nbtree checks row comparisons itself: not counted
+                    if !matches!(q.kind, KeyKind::Row { .. }) {
+                        cx.filtered(2);
+                    }
                     ok = false;
                     break;
                 }
