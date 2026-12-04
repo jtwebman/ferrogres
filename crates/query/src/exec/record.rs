@@ -110,6 +110,32 @@ pub fn deform_io(io: &IoCx, d: &Datum) -> Result<Record> {
     Ok(r)
 }
 
+/// `ExecEvalFieldSelect`'s check of field `n` of composite `d` against
+/// the type the query expects, with the row type as it is now (a cached
+/// plan can outlive an ALTER of it).
+// matches src/backend/executor/execExprInterp.c ExecEvalFieldSelect
+pub fn check_field_type(io: &IoCx, d: &Datum, n: usize, want: Oid) -> Result<()> {
+    let now = io.env.as_ref().and_then(|e| e.session.catalog.borrow().clone());
+    let cat = now.as_deref().unwrap_or(io.cat);
+    let Some((t, m)) = catalog::record::type_and_typmod(d) else {
+        return Ok(());
+    };
+    let rd = catalog::record::lookup_rowtype(cat, t, m)?;
+    match rd.attrs.get(n.wrapping_sub(1)) {
+        Some(a) if a.typid != 0 && a.typid != want => {
+            let name = |t| crate::analyze::format_type_be(cat, io.sp, t);
+            Err(
+                error!(sqlstate::DATATYPE_MISMATCH, "attribute %d has wrong type", n as i32)
+                    .detail(
+                        "Table has type %s, but query expects %s.",
+                        errors::args![name(a.typid), name(want)],
+                    ),
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `ExecMakeTableFunctionResult` storing a composite result of a FROM
 /// function: its columns (all NULL for a NULL result), checked against
 /// `expected` when known.

@@ -1135,7 +1135,7 @@ impl CatalogSnapshot {
             enums, ts_parser, ts_template, ts_dict, ts_config, ts_config_map, extension,
             rewrite, policy, statistic_ext, event_trigger, default_acl, publication,
             publication_rel, publication_namespace, subscription_rel, fdw, foreign_server,
-            user_mapping, foreign_table, trigger, index, sqlbody, identity_seqs,
+            user_mapping, foreign_table, trigger, sqlbody, identity_seqs,
         );
         if !rest {
             return false;
@@ -1173,7 +1173,12 @@ impl CatalogSnapshot {
                 (None, None) => true,
             }
         });
-        class_ok && att_ok && typ_ok
+        // (a rewrite's new TOAST index, say)
+        let index_ok = changed(&a.index, &b.index, |i| i.indexrelid).iter().all(|o| {
+            let heap = |c: &CatalogSnapshot| c.index(*o).map(|i| i.indrelid);
+            [heap(self), heap(now)].iter().flatten().all(|h| !deps.contains(h))
+        });
+        class_ok && att_ok && typ_ok && index_ok
     }
 
     /// `find_all_inheritors`: `parent` and all its descendants,
