@@ -4,9 +4,9 @@
 //!
 //! The caller resolves the relation's files and descriptor (dropped columns
 //! included, as NULL) and checks constraints. Big values are TOASTed on the
-//! way in ([`crate::toast`]). Not done here, all phase 2: HOT (updates always make a new, non-heap-only version), index maintenance
-//! (**don't write to a relation with indexes**: stock's index scans would
-//! miss our rows), the FSM (we try the last page, then extend). Given a
+//! way in ([`crate::toast`]). Updates are HOT when the caller says no
+//! indexed column changes ([`update_wait`]); index entries are the
+//! caller's. Given a
 //! [`Wait`], delete/update wait for a conflicting transaction like stock;
 //! without one the conflict comes back as [`TmFailure::BeingModified`].
 //! Row locks of several transactions (and an updater with lockers) share
@@ -390,6 +390,7 @@ fn put_anywhere(
 const XLOG_HEAP_INSERT: u8 = 0x00;
 const XLOG_HEAP_DELETE: u8 = 0x10;
 const XLOG_HEAP_UPDATE: u8 = 0x20;
+const XLOG_HEAP_HOT_UPDATE: u8 = 0x40;
 const XLOG_HEAP_LOCK: u8 = 0x60;
 const XLOG_HEAP_INPLACE: u8 = 0x70;
 const XLOG_HEAP_INIT_PAGE: u8 = 0x80;
@@ -1116,13 +1117,17 @@ pub fn update(
     desc: &[Attr],
     values: &[Option<Datum>],
 ) -> Result<Result<Tid, TmFailure>> {
-    update_wait(x, None, rel, tid, desc, values, false)
+    update_wait(x, None, rel, tid, desc, values, false, false)
 }
 
 /// [`update`], waiting with `w` for a transaction changing or locking the
 /// row. `keys_updated`: a column of a unique index usable by a foreign
 /// key changes (`key_intact` false), so the update takes
-/// `LockTupleExclusive` and conflicts with FOR KEY SHARE.
+/// `LockTupleExclusive` and conflicts with FOR KEY SHARE. `hot_ok`: no
+/// column of an index (other than summarizing ones) changes, so a new
+/// version on the same page is heap-only (a HOT update: the new tid is on
+/// the old one's page, and needs no entries in those indexes).
+#[allow(clippy::too_many_arguments)]
 pub fn update_wait(
     x: &Transaction,
     w: Option<&Wait>,
@@ -1131,6 +1136,7 @@ pub fn update_wait(
     desc: &[Attr],
     values: &[Option<Datum>],
     keys_updated: bool,
+    hot_ok: bool,
 ) -> Result<Result<Tid, TmFailure>> {
     let xid = x.xid()?;
     let cid = x.command_id(true);
@@ -1165,7 +1171,15 @@ pub fn update_wait(
         } else {
             0
         };
-        let new_at = match put(&mut pool, c, rel, tid.0, &newtup, xid)? {
+        let set_im2 = |t: &mut [u8], on: bool, bit: u16| {
+            let im2 = u16::from_le_bytes([t[18], t[19]]);
+            let im2 = if on { im2 | bit } else { im2 & !bit };
+            t[18..20].copy_from_slice(&im2.to_le_bytes());
+        };
+        set_im2(&mut newtup, hot_ok, heap::HEAP_ONLY_TUPLE);
+        let same = put(&mut pool, c, rel, tid.0, &newtup, xid)?;
+        set_im2(&mut newtup, hot_ok && same.is_some(), heap::HEAP_ONLY_TUPLE);
+        let new_at = match same {
             Some(t) => t,
             None => put_anywhere(
                 &mut pool,
@@ -1180,6 +1194,9 @@ pub fn update_wait(
         };
         let new_tid = new_at.tid;
         set_xmax(x, &mut old, xid, cid, mode, new_tid)?;
+        if hot_ok && new_tid.0 == tid.0 {
+            old.infomask2 |= HEAP_HOT_UPDATED;
+        }
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
         store_header(&mut p[..], &old);
         if new_tid.0 != tid.0 {
@@ -1214,7 +1231,7 @@ pub fn update_wait(
     Ok(Ok(new_tid))
 }
 
-/// `log_heap_update` (never HOT): the new version `newtup` at `new`, the
+/// `log_heap_update`: the new version `newtup` at `new`, the
 /// old one `old` (its header as now stored) whose page's all-visible
 /// clearing is `old_cleared`.
 #[allow(clippy::too_many_arguments)]
@@ -1252,7 +1269,12 @@ fn log_update(
             }
         }
     }
-    let mut info = XLOG_HEAP_UPDATE;
+    let hot = u16::from_le_bytes([newtup[18], newtup[19]]) & heap::HEAP_ONLY_TUPLE != 0;
+    let mut info = if hot {
+        XLOG_HEAP_HOT_UPDATE
+    } else {
+        XLOG_HEAP_UPDATE
+    };
     let mut flags = xlog::REGBUF_STANDARD;
     if only_tuple(pool, c, rel, new.tid)? {
         info |= XLOG_HEAP_INIT_PAGE;
