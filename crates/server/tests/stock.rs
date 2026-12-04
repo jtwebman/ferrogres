@@ -1242,6 +1242,85 @@ fn vacuum() {
     assert!(sum.statements > 100, "{sum:?}");
 }
 
+/// VACUUM FULL / TRUNCATE in one session while another reads and writes
+/// the same catalogs and table (P2-13): the reader never opens a dropped
+/// relfilenode ("could not open file") and sees every row it wrote.
+#[test]
+fn vacuum_full_concurrent() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    let run = |s: &mut difftest::Session, sql: &str| {
+        let o = s.run(sql, None, false, false);
+        difftest::diff::render(&o, false, &Default::default()).join("\n")
+    };
+    let mut a = difftest::Session::connect(config(&ours)).unwrap();
+    run(
+        &mut a,
+        "create table vfc (x int); create table vfc_t (x int)",
+    );
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let errs = std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            let mut b = difftest::Session::connect(config(&ours)).unwrap();
+            let mut errs = Vec::new();
+            let mut n = 0;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                n += 1;
+                for sql in [
+                    "insert into vfc values (1)",
+                    "insert into vfc_t values (1)",
+                    "create access method vfc_am type table handler heap_tableam_handler",
+                    "select amname from pg_am where amname = 'vfc_am'",
+                    "drop access method vfc_am",
+                    "select count(*) > 5 from pg_am",
+                    "select relname from pg_class where relname = 'vfc'",
+                    "begin; select count(*) from vfc; select count(*) from pg_am; commit",
+                    // a transaction with its own catalogs (did DDL) keeps
+                    // reading relations others rewrite meanwhile
+                    "begin",
+                    "create table vfc_d (x int)",
+                    "select count(*) > 5 from pg_am",
+                    "select count(*) >= 0 from vfc",
+                    "insert into vfc_t values (2)",
+                    "rollback",
+                ] {
+                    let o = run(&mut b, sql);
+                    if o.contains("ERROR") {
+                        errs.push(format!("{sql}: {o}"));
+                    }
+                }
+                let o = run(&mut b, "select count(*) from vfc");
+                if !o.contains(&format!("{n}")) {
+                    errs.push(format!("after {n} inserts: {o}"));
+                }
+            }
+            errs
+        });
+        let mut errs = Vec::new();
+        for _ in 0..40 {
+            for sql in [
+                "vacuum full pg_am",
+                "vacuum full pg_class",
+                "vacuum full vfc",
+                "truncate vfc_t",
+                "cluster pg_am using pg_am_oid_index",
+            ] {
+                let o = run(&mut a, sql);
+                if o.contains("ERROR") {
+                    errs.push(format!("{sql}: {o}"));
+                }
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        errs.extend(reader.join().unwrap());
+        errs
+    });
+    assert!(errs.is_empty(), "{}", errs.join("\n"));
+}
+
 /// `sql/reloptions_toast.sql` (P1-173: `toast.` reloptions, VACUUM leftovers)
 /// through `difftest`: zero differences.
 #[test]

@@ -163,6 +163,20 @@ fn find_class(
     Ok(found)
 }
 
+/// The file (`relfilenode`, `reltablespace`) of relation `relid` in
+/// database `db` by its latest committed `pg_class` row, if it has one.
+pub(crate) fn committed_file(c: &Cluster, db: Db, relid: Oid) -> Result<Option<(Oid, Oid)>> {
+    let class = c.locator(Some(db), bootstrap::PG_CLASS, "pg_class", 0, 0)?;
+    let cd = class_desc();
+    for t in c.scan(class)? {
+        let r = class_row(&t?, &cd)?;
+        if r.oid == relid && r.filenode != 0 {
+            return Ok(Some((r.filenode, r.tablespace)));
+        }
+    }
+    Ok(None)
+}
+
 /// `table_open(va_toastrelid)` + `toast_open_indexes`, for a value found
 /// in relation `heap`: the TOAST table's and its index's `pg_class` rows,
 /// read from the heap's database (remembered in [`RelCache`]).
