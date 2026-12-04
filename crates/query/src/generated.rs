@@ -384,6 +384,9 @@ pub(crate) fn expand_virtual(cat: &CatalogSnapshot, q: &mut Query) {
 struct Level {
     virt: Virt,
     nulled: BTreeSet<usize>,
+    /// The query has grouping sets: every expansion is a PlaceHolderVar
+    /// (`REPLACE_WRAP_ALL`), so all references are left for the scan.
+    gsets: bool,
 }
 
 fn expand_query(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<Level>) {
@@ -394,6 +397,7 @@ fn expand_query(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<Level>) {
     stack.push(Level {
         virt: virt_of(cat, q),
         nulled,
+        gsets: false,
     });
     // A join's quals see only the outer joins below it.
     let mut from = std::mem::take(&mut q.jointree.fromlist);
@@ -401,6 +405,11 @@ fn expand_query(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<Level>) {
         expand_join(cat, n, stack);
     }
     q.jointree.fromlist = from;
+    // (a PlaceHolderVar in WHERE is evaluated at the scan: plain expansion)
+    if let Some(w) = &mut q.jointree.quals {
+        expand_expr(cat, w, stack);
+    }
+    stack.last_mut().expect("pushed").gsets = !q.grouping_sets.is_empty();
     for e in q.exprs_mut() {
         expand_expr(cat, e, stack);
     }
@@ -448,9 +457,12 @@ fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<Level>) {
         && let Some(Some(cols)) = lvl.virt.get(v.varno - 1)
         && let Some((_, t)) = cols.iter().find(|c| c.0 == v.varattno)
     {
-        // Nulled, and not strict in the table's columns: left for the scan.
-        if lvl.nulled.contains(&v.varno)
-            && (t.vars().is_empty() || crate::inline::has_nonstrict(cat, t))
+        // Nulled, and not strict in the table's columns, or under grouping
+        // sets (matches prepjointree.c expand_virtual_generated_columns'
+        // REPLACE_WRAP_ALL): left for the scan.
+        if lvl.gsets
+            || lvl.nulled.contains(&v.varno)
+                && (t.vars().is_empty() || crate::inline::has_nonstrict(cat, t))
         {
             return;
         }
@@ -512,6 +524,7 @@ pub(crate) fn expand_in_expr_at(cat: &CatalogSnapshot, relid: Oid, e: &mut Expr,
     let level = Level {
         virt,
         nulled: BTreeSet::new(),
+        gsets: false,
     };
     expand_expr(cat, e, &mut vec![level]);
 }
