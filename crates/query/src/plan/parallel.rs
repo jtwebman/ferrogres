@@ -343,3 +343,112 @@ impl super::Planner<'_, '_> {
         Ok(out)
     }
 }
+
+fn temp(cat: &CatalogSnapshot, relid: Oid) -> bool {
+    cat.rel(relid).is_none_or(|r| r.relpersistence == b't')
+}
+
+/// A plan's `parallel_safe`: every node could run in a worker (no CTE,
+/// temporary table, Gather, row locking or window function), every
+/// expression parallel safe.
+fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
+    let ex = |es: &[Expr]| safe(cat, es);
+    let ps = |p: &Plan| plan_safe(cat, p);
+    match p {
+        Plan::Result { tlist, qual, child } => {
+            ex(tlist) && ex(qual) && child.as_deref().is_none_or(ps)
+        }
+        Plan::SeqScan {
+            relid,
+            qual,
+            sample,
+            ..
+        } => sample.is_none() && !temp(cat, *relid) && ex(qual),
+        Plan::IndexScan {
+            relid, qual, index, ..
+        } => !temp(cat, *relid) && ex(qual) && index.quals.iter().all(|q| safe(cat, [&q.1])),
+        Plan::BitmapHeapScan {
+            relid,
+            qual,
+            recheck,
+            bitmap,
+            ..
+        } => !temp(cat, *relid) && ex(qual) && ex(recheck) && ps(bitmap),
+        Plan::BitmapIndexScan { index, .. } => index.quals.iter().all(|q| safe(cat, [&q.1])),
+        Plan::BitmapAnd { children, .. }
+        | Plan::BitmapOr { children, .. }
+        | Plan::Append { children, .. } => children.iter().all(ps),
+        Plan::TidScan {
+            relid,
+            qual,
+            tidcond,
+            ..
+        } => !temp(cat, *relid) && ex(qual) && safe(cat, [tidcond]),
+        Plan::ValuesScan { lists, qual, .. } => ex(qual) && lists.iter().all(|l| ex(l)),
+        Plan::FunctionScan {
+            functions,
+            qual,
+            child: None,
+            ..
+        } => ex(qual) && functions.iter().all(|f| safe(cat, [&f.funcexpr])),
+        Plan::SubqueryScan { child, qual, .. } => ex(qual) && ps(child),
+        Plan::NestLoop {
+            outer,
+            inner,
+            joinqual,
+            qual,
+            params,
+            ..
+        } => params.is_empty() && ex(joinqual) && ex(qual) && ps(outer) && ps(inner),
+        Plan::HashJoin {
+            outer,
+            inner,
+            hashclauses,
+            joinqual,
+            qual,
+            ..
+        }
+        | Plan::MergeJoin {
+            outer,
+            inner,
+            mergeclauses: hashclauses,
+            joinqual,
+            qual,
+            ..
+        } => ex(hashclauses) && ex(joinqual) && ex(qual) && ps(outer) && ps(inner),
+        Plan::Hash { child } | Plan::Material { child, .. } | Plan::Unique { child, .. } => {
+            ps(child)
+        }
+        Plan::Memoize { child, keys, .. } => ex(keys) && ps(child),
+        Plan::Sort { exprs, child, .. } => ex(exprs) && ps(child),
+        Plan::Limit {
+            offset,
+            count,
+            child,
+            ..
+        } => safe(cat, offset.iter().chain(count)) && ps(child),
+        Plan::Agg { aggs, child, .. } => {
+            aggs.iter()
+                .all(|a| safe(cat, [&Expr::Aggref(Box::new(a.clone()))]))
+                && ps(child)
+        }
+        Plan::SetOp { left, right, .. } => ps(left) && ps(right),
+        Plan::Dummy { .. } => true,
+        _ => false,
+    }
+}
+
+/// standard_planner's `debug_parallel_query`: a single-copy Gather (one
+/// worker) over a parallel-safe plan.
+pub(crate) fn debug_gather(cat: &CatalogSnapshot, env: Option<&Env>, ok: bool, plan: Plan) -> Plan {
+    match env {
+        Some(e) if e.par.debug > 0 && ok && plan_safe(cat, &plan) => Plan::Gather {
+            child: Box::new(plan),
+            workers: 1,
+            single_copy: true,
+            invisible: e.par.debug == 2,
+            merge: Vec::new(),
+        },
+        _ => plan,
+    }
+}

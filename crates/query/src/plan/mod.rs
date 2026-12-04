@@ -352,6 +352,7 @@ pub fn plan_with<'a>(
         parallel_ok: parallel::mode_ok(cat, env, q),
     };
     let (plan, _) = plan_query(&mut g, q)?;
+    let plan = parallel::debug_gather(cat, env, g.parallel_ok, plan);
     Ok(Planned {
         plan,
         nparams: g.nparams,

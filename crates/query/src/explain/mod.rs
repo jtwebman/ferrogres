@@ -354,10 +354,11 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
     let mut trivial = HashSet::new();
-    ex.junk_trivial(&prepared.plan.plan, top, true, CP_EXACT_TLIST, &mut trivial);
+    let root = shown_root(&prepared.plan.plan);
+    ex.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
     ex.trivial = trivial;
     let node_start = ex.out.buf.len();
-    ex.node(&prepared.plan.plan, top, None, None, true, CP_EXACT_TLIST);
+    ex.node(root, top, None, None, true, CP_EXACT_TLIST);
     if opts.format == Format::Text && !opts.analyze {
         // ExplainQuery: every statement the rewriter made, ExplainSeparatePlans
         // (a blank line) between them.
@@ -371,9 +372,10 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                 x.out.begin();
                 let top = p.levels.len().saturating_sub(1);
                 let mut trivial = HashSet::new();
-                x.junk_trivial(&p.plan, top, true, CP_EXACT_TLIST, &mut trivial);
+                let root = shown_root(&p.plan);
+                x.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
                 x.trivial = trivial;
-                x.node(&p.plan, top, None, None, true, CP_EXACT_TLIST);
+                x.node(root, top, None, None, true, CP_EXACT_TLIST);
                 x.out.end();
                 std::mem::take(&mut x.out.buf)
             };
@@ -483,6 +485,19 @@ pub(crate) fn node_disabled(p: &Plan, en: &crate::plan::indxpath::Enable) -> boo
         Plan::Material { .. } => !en.material,
         Plan::Memoize { .. } => !en.memoize,
         _ => false,
+    }
+}
+
+/// The top node EXPLAIN shows: not a debug_parallel_query = regress
+/// Gather (explain.c: an `invisible` Gather).
+fn shown_root(p: &Plan) -> &Plan {
+    match p {
+        Plan::Gather {
+            child,
+            invisible: true,
+            ..
+        } => child,
+        _ => p,
     }
 }
 
@@ -1010,6 +1025,14 @@ impl<'a> Ex<'a> {
             ext_params,
         };
         ex.roots.insert(&p.plan as *const Plan);
+        if let Plan::Gather {
+            child,
+            single_copy: true,
+            ..
+        } = &p.plan
+        {
+            ex.roots.insert(&**child as *const Plan);
+        }
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
         // ExplainPreScanNode: the entries scans read.
         let mut used = HashSet::new();
@@ -3887,10 +3910,20 @@ impl<'a> Estimator<'a> {
                 child,
                 workers,
                 merge,
+                single_copy,
                 ..
             } => {
                 let sub = self.est(child, lvl);
-                if merge.is_empty() {
+                if *single_copy {
+                    // standard_planner's debug_parallel_query Gather
+                    Est {
+                        startup: sub.startup + cp.parallel_setup_cost,
+                        total: sub.total
+                            + cp.parallel_setup_cost
+                            + cp.parallel_tuple_cost * sub.rows,
+                        ..sub
+                    }
+                } else if merge.is_empty() {
                     cp.gather(sub, *workers)
                 } else {
                     cp.gather_merge(sub, *workers)
