@@ -210,6 +210,9 @@ pub(crate) struct ScanRel<'q> {
     /// the security level of the query's own quals.
     pub security: &'q [Expr],
     pub qual_level: usize,
+    /// The quals that compute this relation's PlaceHolderVars (see
+    /// `Planner::phv_quals`): no index or TID conditions.
+    pub phv_quals: Vec<Expr>,
 }
 
 /// `IndexOptInfo`.
@@ -500,6 +503,7 @@ pub(crate) fn param_path(
         is_target: r.is_target,
         security: r.security,
         qual_level: r.qual_level,
+        phv_quals: r.phv_quals.clone(),
     };
     let want = Want::default();
     rel_paths_ex(
@@ -1303,7 +1307,8 @@ impl Rel<'_, '_> {
     /// A qual that may be an index condition: one that needn't wait for
     /// a lower-security-level qual (`restriction_is_securely_promotable`).
     fn promotable(&self, q: &Expr) -> bool {
-        super::securely_promotable(self.cat, self.r.security, self.r.qual_level, q)
+        !self.r.phv_quals.contains(q)
+            && super::securely_promotable(self.cat, self.r.security, self.r.qual_level, q)
     }
 
     /// `match_clause_to_index`: the first key column the clause matches.

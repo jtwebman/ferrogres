@@ -3125,6 +3125,7 @@ impl Planner<'_, '_> {
                             || q.row_marks.iter().any(|m| m.rti == rti),
                         security: &q.rte(rti).security_quals,
                         qual_level: super::qual_level(&q.rtable),
+                        phv_quals: self.phv_quals.get(&rti).cloned().unwrap_or_default(),
                     };
                     (rti, sr)
                 })

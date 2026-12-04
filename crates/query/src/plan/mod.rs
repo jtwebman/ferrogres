@@ -1146,6 +1146,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         g,
         needed: HashMap::new(),
         pushed: HashMap::new(),
+        phv_quals: HashMap::new(),
         inh,
         upper_needed: HashMap::new(),
         want: None,
@@ -1688,6 +1689,10 @@ struct Planner<'a, 'g> {
     needed: HashMap<usize, BTreeSet<i16>>,
     /// WHERE conjuncts pushed into each base relation's scan.
     pushed: HashMap<usize, Vec<Expr>>,
+    /// The `pushed` quals that compute the relation's own PlaceHolderVars
+    /// (expanded): never index conditions, since the PHV references the
+    /// relation itself (`right_relids` includes `ph_eval_at`).
+    phv_quals: HashMap<usize, Vec<Expr>>,
     /// The member tables of each inheritance parent (`append_rel_list`).
     inh: HashMap<usize, Vec<InhChild>>,
     /// Attnums used above each relation's scan (`reltarget`).
@@ -3902,7 +3907,11 @@ impl Planner<'_, '_> {
         if !q.placeholders.is_empty() {
             for (&rti, qs) in self.pushed.iter_mut() {
                 for e in qs.iter_mut() {
+                    let before = e.clone();
                     pullup::expand_placeholders(q, rti, e);
+                    if *e != before {
+                        self.phv_quals.entry(rti).or_default().push(e.clone());
+                    }
                 }
             }
         }
@@ -4258,7 +4267,47 @@ impl Planner<'_, '_> {
                     )
                 }
             })
-            .collect();
+            .collect::<Vec<Expr>>();
+        // an inheritance parent's members compute them themselves
+        // (set_append_rel_size translates the reltarget's PlaceHolderVars)
+        if let Plan::Append {
+            children,
+            apprelid,
+            prune,
+            merge,
+            ordered,
+            ..
+        } = &scan
+            && *apprelid == rti
+            && merge.is_empty()
+            && let Some(members) = self.inh.get(&rti)
+            && members.len() == children.len()
+        {
+            let children = (children.iter().zip(members))
+                .map(|(c, ic)| Plan::Result {
+                    tlist: (tlist.iter())
+                        .map(|e| {
+                            let mut e = e.clone();
+                            inherit::translate(&mut e, rti, ic);
+                            e
+                        })
+                        .collect(),
+                    qual: Vec::new(),
+                    child: Some(Box::new(match c {
+                        Plan::Result { child: Some(s), .. } => (**s).clone(),
+                        s => s.clone(),
+                    })),
+                })
+                .collect();
+            return Plan::Append {
+                children,
+                apprelid: rti,
+                cols: out.clone(),
+                prune: prune.clone(),
+                merge: Vec::new(),
+                ordered: *ordered,
+            };
+        }
         Plan::Append {
             children: vec![Plan::Result {
                 tlist,
@@ -4533,6 +4582,7 @@ impl Planner<'_, '_> {
                                     || self.q.row_marks.iter().any(|m| m.rti == rti),
                                 security: &self.q.rte(rti).security_quals,
                                 qual_level: qual_level(&self.q.rtable),
+                                phv_quals: self.phv_quals.get(&rti).cloned().unwrap_or_default(),
                             };
                             let w = want.clone().unwrap_or_default();
                             if let Some(jw) = self.join_wants.get(&rti)
