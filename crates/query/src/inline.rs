@@ -163,6 +163,27 @@ pub(crate) fn volatility(cat: &CatalogSnapshot, e: &Expr) -> u8 {
                 }
             }
             Expr::SqlValueFunction(_) => see(b's'),
+            // matches clauses.c contain_mutable_functions_walker on JsonExpr
+            Expr::JsonExpr(j) => {
+                let mutable = match &j.path_spec {
+                    Expr::Const(c) => c.value.as_ref().is_some_and(|d| {
+                        use types::typoid::{DATE, TIME, TIMESTAMP, TIMESTAMPTZ, TIMETZ};
+                        let vars: Vec<_> = (j.passing_names.iter().cloned())
+                            .zip(j.passing_values.iter().map(|v| match v.typ() {
+                                DATE | TIME | TIMESTAMP => Some(false),
+                                TIMETZ | TIMESTAMPTZ => Some(true),
+                                _ => None,
+                            }))
+                            .collect();
+                        types::jsonpath::decode(d.as_bytes())
+                            .is_ok_and(|p| types::jsonpath::jsp_is_mutable(&p, &vars))
+                    }),
+                    _ => true,
+                };
+                if mutable {
+                    see(b's');
+                }
+            }
             Expr::NextValue(_) => see(b'v'),
             Expr::SubLink(_) | Expr::SubPlan(_) => {}
             _ => {}

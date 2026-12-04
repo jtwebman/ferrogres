@@ -90,6 +90,8 @@ struct Ns {
     /// What OLD and NEW are called in the query's RETURNING.
     ret_old: Option<String>,
     ret_new: Option<String>,
+    /// The row type of each relation entry (0: not a relation).
+    reltypes: Vec<Oid>,
 }
 
 /// `deparse_context`: the namespaces `ns` are innermost last
@@ -154,6 +156,7 @@ fn relation_ns(cat: &CatalogSnapshot, relid: Oid) -> Ns {
         subq: Vec::new(),
         ret_old: None,
         ret_new: None,
+        reltypes: vec![cat.rel(relid).map_or(0, |r| r.reltype)],
     }
 }
 
@@ -311,7 +314,7 @@ impl<'a, 'b> Dp<'a, 'b> {
         match node {
             Var(_) | Const(_) | Param(_) | CoerceToDomainValue(_) => true,
             Row(r) if whole_row_var(r).is_some() => true,
-            JsonConstructor(_) => true,
+            JsonConstructor(_) | JsonExpr(_) => true,
             JsonValueExpr(j) => self.is_simple(&j.raw_expr, node),
             SubscriptingRef(_) | Array(_) | Coalesce(_) | MinMax(_) | SqlValueFunction(_)
             | NextValue(_) | Aggref(_) | WindowFunc(_) | Func(_) | Case(_) => true,
@@ -1029,7 +1032,22 @@ impl<'a, 'b> Dp<'a, 'b> {
             }
             // `t.*` (the analyzer makes a whole-row Var a typed ROW of its columns)
             Expr::Row(r) if let Some(v) = whole_row_var(r) => {
+                // a partition's whole-row Var converted to the parent's type
+                // (stock: ConvertRowtypeExpr over the Var of the child's type)
+                let n = self.ns.len();
+                let child = (v.varlevelsup as usize)
+                    .lt(&n)
+                    .then(|| &self.ns[n - 1 - v.varlevelsup as usize])
+                    .and_then(|ns| ns.reltypes.get(v.varno.wrapping_sub(1)))
+                    .copied()
+                    .filter(|&t| t != 0 && t != r.row_typeid);
+                if child.is_some() {
+                    self.buf.push('(');
+                }
                 self.variable(&v, false);
+                if child.is_some() {
+                    let _ = write!(self.buf, ")::{}", self.type_name(r.row_typeid, -1));
+                }
             }
             Expr::Row(r) => {
                 self.buf.push_str("ROW(");

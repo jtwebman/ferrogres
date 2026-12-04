@@ -7925,6 +7925,18 @@ fn near_pass_159() {
     );
 }
 
+/// `sql/near_pass_159b.sql` (P1-194: partition whole-row Var deparsed with its
+/// cast, JSON_VALUE in a CHECK without extra parentheses, mutable jsonpath
+/// datetime methods in an index, closing a cursor being set up); both protocols.
+#[test]
+fn near_pass_159b() {
+    difftest_file(
+        "near_pass_159b.sql",
+        include_str!("sql/near_pass_159b.sql"),
+        15,
+    );
+}
+
 /// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,
 /// COPY FREEZE after a subtransaction TRUNCATE, whole-row CHECK names,
 /// composite domains in SQL functions, hard CHECK errors in

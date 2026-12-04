@@ -1158,7 +1158,23 @@ impl<'a> Ex<'a> {
                     varattno: 0,
                     ..v.clone()
                 };
+                // a partition's whole-row Var converted to the parent's type
+                // (stock: ConvertRowtypeExpr over the Var of the child's type)
+                let child = match self.resolve(v.varno, 0, ctx, lvl) {
+                    Def::Rte(l, vn) => (self.p.levels.get(l))
+                        .and_then(|l| l.rtes.get(vn.wrapping_sub(1)))
+                        .and_then(|e| self.cat.rel(e.relid))
+                        .map(|c| c.reltype)
+                        .is_some_and(|t| t != r.row_typeid),
+                    _ => false,
+                };
+                if child {
+                    buf.push('(');
+                }
                 self.var(buf, &v, ctx, lvl, prefix);
+                if child {
+                    let _ = write!(buf, ")::{}", self.type_name(r.row_typeid, -1));
+                }
             }
             Expr::Row(r) => {
                 buf.push_str("ROW(");

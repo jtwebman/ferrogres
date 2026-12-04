@@ -331,6 +331,11 @@ fn dch_datetime_type(nodes: &[Node<Dk>]) -> u32 {
     flags
 }
 
+/// `datetime_format_has_tz`.
+pub fn datetime_format_has_tz(fmt: &str) -> bool {
+    dch_datetime_type(&dch_parse(fmt.as_bytes())) & DCH_ZONED != 0
+}
+
 const MONTHS_FULL: [&str; 12] = [
     "January",
     "February",
