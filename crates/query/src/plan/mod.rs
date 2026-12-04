@@ -117,6 +117,9 @@ pub struct Level {
     /// Per range table entry: the attnums used above its scan (`reltarget`,
     /// what `set_rel_width` sizes the scan by).
     pub reltarget: HashMap<usize, BTreeSet<i16>>,
+    /// Range table entries pulled up into a grouping sets query: stock
+    /// wraps their outputs in PlaceHolderVars (`REPLACE_WRAP_ALL`).
+    pub phv_rels: BTreeSet<usize>,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -208,6 +211,8 @@ struct Glob<'a> {
     multiexpr: HashMap<(usize, usize, i32), SubPlan>,
     /// The finished level's `Planner::upper_needed`, for `plan_query`.
     last_reltarget: HashMap<usize, BTreeSet<i16>>,
+    /// The finished level's [`Level::phv_rels`].
+    last_phv_rels: BTreeSet<usize>,
     /// For the next query planned: run conditions on its window
     /// functions, by output column.
     run_conds: Vec<(usize, wincond::RunCond)>,
@@ -299,6 +304,7 @@ pub fn plan_with<'a>(
         merge_level: None,
         multiexpr: HashMap::new(),
         last_reltarget: HashMap::new(),
+        last_phv_rels: BTreeSet::new(),
         run_conds: Vec::new(),
         exists: false,
     };
@@ -330,6 +336,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let ctes = g.level_ctes.pop().unwrap_or_default();
     let (plan, rtable) = r?;
     let reltarget = std::mem::take(&mut g.last_reltarget);
+    let phv_rels = std::mem::take(&mut g.last_phv_rels);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
     // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT
     if q.command_type == CmdType::Select
@@ -349,6 +356,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         rtes,
         ctes,
         reltarget,
+        phv_rels,
     });
     Ok((plan, g.done_levels.len() - 1))
 }
@@ -953,8 +961,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         sublinks::pull_up_sublinks(g.cat, &mut q);
     }
     inline_ctes(g, &mut q)?;
+    let mut phv_rels = BTreeSet::new();
     if g.env.is_some() {
+        let n0 = q.rtable.len();
         pullup::pull_up_subqueries(g.cat, &mut q);
+        if !q.grouping_sets.is_empty() {
+            phv_rels.extend(n0 + 1..=q.rtable.len());
+        }
         pullup::pull_up_constant_functions(g.cat, &mut q);
         // (the WITH references of the subqueries pulled up)
         inline_ctes(g, &mut q)?;
@@ -964,6 +977,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             if let RteKind::Subquery(sq) = &q.rtable[i].kind
                 && let Some(inner) = simple_values(sq)
             {
+                if !q.grouping_sets.is_empty() {
+                    phv_rels.insert(i + 1);
+                }
                 // Like stock, the dead subquery entry stays in the range
                 // table (EXPLAIN's prefix rule counts it).
                 let dead = std::mem::replace(&mut q.rtable[i], inner);
@@ -1472,6 +1488,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         };
     }
     p.g.last_reltarget = std::mem::take(&mut p.upper_needed);
+    p.g.last_phv_rels = phv_rels;
     Ok((plan, q.rtable.clone()))
 }
 

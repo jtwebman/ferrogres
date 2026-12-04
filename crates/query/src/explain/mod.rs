@@ -2023,7 +2023,14 @@ impl<'a> Ex<'a> {
     /// scan are needed above it.
     fn physical_cols(&self, lvl: usize, rti: usize, n: usize) -> Option<Vec<Expr>> {
         let needed = self.reltargets.get(lvl).and_then(|r| r.get(&rti));
-        if needed.is_some_and(|s| s.iter().any(|&a| a <= 0 || a >= PHV_ATTNO)) {
+        let phv = self
+            .p
+            .levels
+            .get(lvl)
+            .is_some_and(|l| l.phv_rels.contains(&rti));
+        if needed
+            .is_some_and(|s| !s.is_empty() && phv || s.iter().any(|&a| a <= 0 || a >= PHV_ATTNO))
+        {
             return None;
         }
         Some(
