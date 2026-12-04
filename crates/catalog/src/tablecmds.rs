@@ -1368,11 +1368,24 @@ impl CatalogSnapshot {
         rows: &mut crate::Rows,
         relid: Oid,
     ) -> Result<NewStorage> {
+        self.set_new_relfilenode_in(x, rows, relid, None)
+    }
+
+    /// [`Self::set_new_relfilenode`] that also moves the relation to
+    /// tablespace `spc` (0: the database's default), REINDEX (TABLESPACE).
+    pub(crate) fn set_new_relfilenode_in(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        relid: Oid,
+        spc: Option<Oid>,
+    ) -> Result<NewStorage> {
         let rel = self.rel_row(relid)?.clone();
         let old = self.locator(x.cluster(), relid)?;
         let new_rel = self.new_relfilenode(x, old.backend)?;
         let new = RelFileLocator {
             rel: new_rel,
+            spc: spc.map_or(old.spc, |s| if s == 0 { self.db.tablespace } else { s }),
             ..old
         };
         self.create_rel_storage(x, new, rel.relpersistence)?;
@@ -1434,6 +1447,9 @@ impl CatalogSnapshot {
         self.update_class(x, rows, relid, |_, e| {
             if !mapped {
                 e.set("relfilenode", oid(new_rel));
+            }
+            if let Some(s) = spc {
+                e.set("reltablespace", oid(s));
             }
             // index_update_stats leaves a never-counted index at -1.
             e.set("relpages", int4(0));

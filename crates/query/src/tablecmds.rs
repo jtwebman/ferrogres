@@ -3066,7 +3066,7 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         let mut ixs: Vec<Oid> = (tab.cur.indexes_of(relid)).map(|i| i.indexrelid).collect();
         ixs.sort_unstable();
         for ix in ixs {
-            let next = tab.cur.reindex_new_file(x, ix)?;
+            let next = tab.cur.reindex_new_file(x, ix, None)?;
             x.command_counter_increment()?;
             tab.cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
         }

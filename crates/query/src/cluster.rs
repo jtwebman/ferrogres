@@ -449,7 +449,7 @@ fn rebuild_relation(
     let mut ixs: Vec<Oid> = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
     ixs.sort_unstable();
     for ix in ixs {
-        let mut next = cur.reindex_new_file(x, ix)?;
+        let mut next = cur.reindex_new_file(x, ix, None)?;
         x.command_counter_increment()?;
         // ResetReindexProcessing: the build's own pg_class updates go in
         next.rows.pending_reindex.retain(|&i| i != ix);

@@ -762,9 +762,15 @@ impl CatalogSnapshot {
 
     /// REINDEX's catalog part (`RelationSetNewRelfilenumber` on an index):
     /// a new, empty file; the caller builds into it and updates the stats.
-    pub fn reindex_new_file(&self, x: &Transaction, index: Oid) -> Result<CatalogSnapshot> {
+    /// `spc`: also move the index there (0: the database's default).
+    pub fn reindex_new_file(
+        &self,
+        x: &Transaction,
+        index: Oid,
+        spc: Option<Oid>,
+    ) -> Result<CatalogSnapshot> {
         let mut rows = self.rows.clone();
-        self.set_new_relfilenode(x, &mut rows, index)?;
+        self.set_new_relfilenode_in(x, &mut rows, index, spc)?;
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }

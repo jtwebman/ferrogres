@@ -321,7 +321,7 @@ fn refresh_data(
     crate::tablecmds::note_created(ctx, relid)?;
     let indexes: Vec<Oid> = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
     for index in indexes {
-        let next = cur.reindex_new_file(x, index)?;
+        let next = cur.reindex_new_file(x, index, None)?;
         x.command_counter_increment()?;
         cur = crate::indexcmds::build_index(ctx, &next, index, true)?;
     }
