@@ -1261,6 +1261,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: P1-226 left: Parallel Append (first 5 select_parallel hunks + UNION ALL case; allpaths.c add_paths_to_append_rel partial/parallel-aware append), parallel index/index-only/bitmap heap scans (remove the P1-224 skip when enable_seqscan off), partial merge joins, Gather Merge on join rels, Memoize in parallel nestloops; partial join rows ~0.005 cost off for partial agg; join widths for SELECT * / subquery joins differ (78 vs 74, 8 vs 4) — trace. join_hash leftovers: EXPLAIN ANALYZE batch counts (executor batching), extremely_skewed join order (serial plan too), SubPlan placement.
 - done when: select_parallel / join_hash counts drop (report); whole stock 0 diffs.
 
+### P1-228 small-file sweep C: planner_est, expressions, rules, misc_functions
+- status: doing (agent, branch p1-228)
+- deps: —
+- owns: crates/query (prosupport hooks, ruleutils deparse, rewriter DEFAULT in rule VALUES), crates/types (time precision)
+- do: 192 run: planner_est — generate_series(timestamp[tz], …) row estimates via prosupport (generate_series_timestamp_support; rows=30 not 1000); expressions — current_time(7) etc. WARNING "TIME(%d)%s precision reduced to maximum allowed, %d" instead of "not supported yet", hashed ScalarArrayOp with a custom type; rules — DEFAULT kept in multi-row VALUES of rule actions (deparsed as DEFAULT, not nextval), multi-assignment SET (f2[1], f1, tag) = (SELECT …) deparse, proconfig deparse in pg_get_functiondef (quote_ident GUC names "DateStyle", GUC_LIST_QUOTE list values), \sf of BEGIN ATOMIC with MERGE … RETURNING; misc_functions — planner support functions (SupportRequestSelectivity / SupportRequestRows: test_support_func in regress.c), pg_log_backend_memory_contexts for the checkpointer.
+- done when: those hunks gone (or leftovers listed); stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
