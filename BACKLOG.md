@@ -1011,7 +1011,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: gist and limit pass individually; whole stock 0 diffs; regress count not lower.
 
 ### P2-4g near-pass sweep (167 run): storage vacuum, gin, portals
-- status: doing (agent, branch p2-4g)
+- status: done
+- note: portals passes individually; vacuum 8→2 hunks; gin unchanged. Left → new tasks: on-access pruning (vacuum reltuples -1), GIN pending list (gin). Also seen: Result over Append for expression sort; FOR UPDATE OF a carries ctid/tableoid of unlocked rels; "does not have a FOR UPDATE/SHARE reference" for pruned partitions in WHERE CURRENT OF.
 - deps: —
 - owns: crates/storage (nbtree, gin, heapam/FSM, vacuum), crates/query (vacuum command)
 - do: vacuum: "cannot insert oversized tuple of size 2712 on internal page of index \"no_index_cleanup_idx\"" where stock succeeds (nbtsplitloc / _bt_truncate suffix truncation of pivot tuples, _bt_check_third_page limits; from P2-4e) and six `t`/`f` lines (check what they test: relpages/reltuples/visibility after VACUUM options like INDEX_CLEANUP, TRUNCATE, PROCESS_TOAST, SKIP_DATABASE_STATS, BUFFER_USAGE_LIMIT); gin: line 12 `t` vs `f` (pending list / fastupdate?); portals: expected ~1280 `28 | one` vs `18 | one` (heap tuple placement / FSM after UPDATE: where stock puts the new tuple version).
@@ -1023,6 +1024,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (ruleutils deparse of JSON_TABLE, sqljson exec, copy, ri triggers), crates/types (jsonpath)
 - do: sqljson_jsontable: view deparse appends alias `"json_table"` stock omits (ruleutils get_from_clause_item: JSON_TABLE default alias not printed); a row-order hunk (check plan / ORDER BY). sqljson_queryfuncs: DEFAULT (SELECT ...) refused with "can only specify a constant, non-aggregate function, or operator expression for DEFAULT"; PASSING a custom type value ("could not convert value of type %u to jsonpath"); division by zero in DEFAULT ... ON ERROR evaluated. copy2: ON_ERROR SET_NULL into NOT NULL domain errors (DETAIL/CONTEXT) and other hunks. foreign_key: "writing values of type ri_ctext is not supported yet" (binary/record write of a domain/custom type?) and the aborted-transaction cascade after it; ACL on FK operator functions ("permission denied for function"); "cannot execute SELECT FOR KEY SHARE in a read-only transaction"; "cannot ALTER TABLE ... because it is being used by active queries in this session"; array FK "Key (a)=({3}) is not present".
 - done when: listed hunks gone (files run individually); stock 0 diffs; regress count not lower.
+
+### P2-14 on-access heap pruning (heap_page_prune_opt)
+- status: todo
+- deps: —
+- owns: crates/storage (heapam pruning, visibility map), crates/query (scan hooks)
+- do: from P2-4g: stock prunes/defrags pages and may set hint bits on reads (pruneheap.c heap_page_prune_opt when free space is low), which affects VACUUM page counts (vacuum `vac_reltuples_new` expects reltuples -1) and tuple placement. Must keep page bytes identical to stock (oracle tests). Includes HOT chains if not done (P2-4e).
+- done when: vacuum passes individually; oracle tests byte-identical; stock 0 diffs.
+
+### P2-15 GIN fastupdate pending list
+- status: todo
+- deps: —
+- owns: crates/storage (gin)
+- do: from P2-4g: ginfast.c pending list (ginInsertCleanup, gin_clean_pending_list returning pages processed, flush on vacuum/autovacuum/work_mem, gin_pending_list_limit reloption/GUC); gin line 12 hunk.
+- done when: gin passes individually; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1736,6 +1751,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-4g: FOR UPDATE/SHARE of inheritance parents and partitioned tables was silently dropped (no locks; WHERE CURRENT OF updated 0 rows): row marks kept with tableoid junk column, locks in the source child. btree internal pages allow the no-heap-TID item limit; vacuum_truncate GUC honoured; PROCESS_MAIN FALSE + FULL rewrites only TOAST; VACUUM FULL/CLUSTER keep TOAST value ids. portals passes. Stock storage_near_pass_167, vacuum_oracle cases. Whole stock 214/214.
 - P1-200: final projection merged into the sort-input one (no stacked projections); EXPLAIN keeps a computing Result over Sort/Unique/Limit; index-only scan Index Cond/Order By parenthesize index expressions; trivial subquery scans (resjunk-only difference, physical-tlist parent) hidden. gist, limit pass individually. Stock near_pass_167. Whole stock 213/213.
 - P1-197: RowCompare btree index conds (match_rowcompare_to_indexcol / expand_indexqual_rowcompare, `<`→`<=` on prefix), rowcomparesel costing, executor first-column key + recheck; RowExpr comparison collations; btree scans on DESC/NULLS FIRST indexes no longer stop at leading NULLs (wrong results). index_including passes. Stock rowcompare_index. Whole stock 212/212. Regress before merge: 167/243.
 - P1-199: LIKE INCLUDING CONSTRAINTS merges with inherited checks (NOTICE), NO INHERIT not-null copied (partitioned errors), LIKE-copied not-null names kept on merge, foreign-table LIKE skips indexes/storage; RETURNING system columns on unconverted routed rows error; ON CONFLICT DO UPDATE locks the row first (xmax). create_table_like passes individually. Whole stock 211/211.
