@@ -3,6 +3,7 @@ alter_column_type
 alter_generic
 alter_operator
 amutils
+arrays
 async
 bit
 bitmapops
@@ -11,6 +12,7 @@ box
 brin
 brin_bloom
 brin_multi
+btree_index
 case
 char
 circle
@@ -31,6 +33,7 @@ create_aggregate
 create_am
 create_cast
 create_function_c
+create_function_sql
 create_index_spgist
 create_misc
 create_operator
@@ -58,13 +61,16 @@ float8
 foreign_data
 functional_deps
 generated_stored
+generated_virtual
 geometry
+gist
 guc
 hash_func
 hash_index
 hash_part
 horology
 identity
+index_including
 index_including_gist
 indirect_toast
 inet
@@ -83,6 +89,7 @@ jsonb_jsonpath
 jsonpath
 jsonpath_encoding
 largeobject
+limit
 line
 lock
 lseg
@@ -108,6 +115,7 @@ oid8
 oidjoins
 opr_sanity
 partition_info
+password
 path
 pg_dependencies
 pg_lsn
@@ -116,6 +124,7 @@ plancache
 point
 polygon
 polymorphism
+portals
 portals_inflight
 portals_p2
 prepare
@@ -124,6 +133,7 @@ psql_crosstab
 publication
 random
 rangetypes
+regex
 regproc
 reloptions
 replica_identity
@@ -131,12 +141,14 @@ roleattributes
 sanity_check
 security_label
 select
+select_distinct_on
 select_having
 select_implicit
 select_into
 select_views
 sequence
 spgist
+sqljson_queryfuncs
 stats_rewrite
 strings
 tablesample
