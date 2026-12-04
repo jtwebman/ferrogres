@@ -1143,7 +1143,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: encoding, collate.utf8, conversion pass individually (or remaining hunks listed); stock 0 diffs.
 
 ### P1-214 WRONG RESULTS: EC-derived join clause with a multi-rel member dropped
-- status: doing (agent, branch p1-214)
+- status: done
+- note: cosmetic leftovers: merge-join sort key on a COALESCE member lacks stock's ::text wrapper; clause side order `t1.a = t3.a` vs stock `t3.a = t1.a` when index paths build it first.
 - deps: —
 - owns: crates/query (plan: equivalence classes, generate_join_implied_equalities, join clause placement)
 - do: correctness: `select count(*) from p4 t1 join p3 t2 on t1.a = t2.a join p1 t3 on t2.a = t3.a, i4 t5 where t1.c = coalesce(t3.c, t5.f1::text) and t3.b = 0` with enable_mergejoin off returns 22 rows (stock 6): the qual `t1.c = COALESCE(t3.c, t5.f1::text)` (an EC whose member spans t3 and t5) never appears in the plan. Full repro: build/scratch/ec_drop_repro.sql (main checkout). Seen in partition_join (expected ~line 921, "bug with duplicate clauses for a parameterized child join, when an EquivalenceClass member references a rel outside the join"): 50 rows vs 10. Upstream: equivclass.c generate_join_implied_equalities / generate_join_implied_equalities_normal (ec members whose relids span both sides), ec_has_volatile, the "ec_broken" path, and createplan join qual collection.
@@ -1868,6 +1869,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-214: WRONG RESULTS fixed: EC members spanning both join sides (e.g. COALESCE(t3.c, t5.f1)) never got their clause; generate_join_implied_equalities_normal new-member chaining ported; parameterized nestloops only drop cross-side EC clauses (ec_split); broken-EC detection over all member pairs. Repro 22→6 rows (stock 6), partition_join 50→10. Stock ec_multirel. Whole stock 225/225.
 - P1-213: length/substring/reverse/ascii raise invalid byte sequence on truncated chars, NUL ends counting; test_text_to_wchars/test_wchars_to_text; void plpgsql returns non-null; lower/upper/initcap/casefold per collation (unicode_case.rs, generated tables); EUC_JIS_2004/SHIFT_JIS_2004 combining, GB18030 4-byte ranges, UtfToLocal/LocalToUtf; COMMENT ON CONVERSION. encoding, conversion pass. Stock encoding_case.
 - P1-211: outer-join reordering: LEFT/RIGHT joins flattened into the join search with make_outerjoininfo min sets + join_is_legal/have_join_order_restriction; fixed wrong rows: IS NULL quals made redundant by anti-join reduction now stripped from join quals (remove_redundant_nullability_quals). predicate 7→5, join 238→223 hunks. Stock outer_join_order. Whole stock 224/224.
 - P1-212: REINDEX (TABLESPACE) INDEX/TABLE/SCHEMA with stock errors, REINDEX SYSTEM/DATABASE; partitions inherit parent tablespace, partitioned SET TABLESPACE + deps; ALL IN TABLESPACE; CTAS/matview TABLESPACE; GRANT ON TABLESPACE + CREATE checks; pg_stat_subscription_stats + reset; DROP SERVER blocked by subscriptions. subscription, tablespace pass. Stock subscription_reindex_ts. Whole stock 223/223.
