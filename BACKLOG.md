@@ -1207,7 +1207,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those files pass individually (or leftovers listed); stock 0 diffs.
 
 ### P1-222 small-file sweep B: foreign_key, predicate, plpgsql, privileges
-- status: doing (agent, branch p1-222)
+- status: done
+- note: landed foreign_key rule-action EXPLAIN (text, no ANALYZE) and ATTACH in-use error; predicate (reduce_nulltests on index exprs/preds; btree costing uses expression-index stats; plain EXPLAIN cost 16.03 vs 8.60 remains); plpgsql RETURN row column-type check; to_json/to_jsonb call SQL cast functions with EXECUTE check (exec/sqlfunc.rs call_by_oid). Left: privileges nestloop needs expression-index stats in general restriction selectivity (abs(a) <<< 5).
 - deps: —
 - owns: crates/query (rules on DELETE in EXPLAIN, ATTACH busy check, predtest, index matching IS TRUE), crates/plpgsql (record return check)
 - do: 185 run: foreign_key — EXPLAIN of a DELETE with a DO ALSO rule shows only the original plan (rule action plans missing); ATTACH PARTITION must raise "cannot ALTER TABLE \"%s\" because it is being used by active queries in this session"; predicate — index on `(a < 5 AND …)` expression used for `IS TRUE` (Index Cond `= true`), partial index predicate implied with IS NOT NULL clauses; plpgsql — RETURN of a row with an unknown-typed column into compostype must error "returned record type does not match expected record type"; privileges — C-language cast function priv_testenum1_to_json "not implemented", nestloop vs hash with leaky operator `<<<`.
@@ -1932,6 +1933,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-222: rule-action EXPLAIN, ATTACH in-use, index NullTest reduction, plpgsql RETURN row check, to_json cast functions.
 - P1-221: COPY on_error hard errors, cross-partition UPDATE RLS order, TRUNCATE child privs; regress statement_timeout default off.
 - P1-219: index paths on partition/inheritance members, parameterized Append, exec-time pruning; partition_prune 43→23 hunks.
 - P1-218: collation conflict detection (parse_collate.c strength rules), ILIKE ctype; collate passes.
