@@ -1929,7 +1929,7 @@ fn copy_from(
                                 ecx.io.cat.proc(t.typinput).is_some_and(|p| p.prolang == 13)
                             }) =>
                         {
-                            return Err(e)
+                            return Err(e);
                         }
                         Err(_) => {
                             // matches copyfromparse.c: a domain rejecting NULL

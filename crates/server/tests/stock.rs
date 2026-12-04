@@ -1262,9 +1262,15 @@ fn small_sweep_a() {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let sum =
-            difftest::compare(&mut a, &mut b, &script, "small_sweep_a.sql", &opts, &mut out)
-                .unwrap();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "small_sweep_a.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(
             sum.differ,
             0,
