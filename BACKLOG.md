@@ -1077,6 +1077,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: clauses.c inline_set_returning_function: `SELECT * FROM foo_from_bar()` where the SQL function is a single SELECT becomes a subquery (misc_functions `Seq Scan on text_tbl`, create_function_sql functest_sri1/2 `Seq Scan on functest3`); conditions per stock (LANGUAGE sql, not SECURITY DEFINER, no SET, STABLE/IMMUTABLE or volatile rules, RETURNS SETOF/TABLE, single SELECT, no polymorphic issues). select_distinct_on: DISTINCT ON keys all fixed by equality to constants → `Limit` (planner.c create_final_distinct_paths / pathkeys redundant → limit 1), DISTINCT ON subquery pulled up / sort key naming (`s.y` vs base rel), presorted keys.
 - done when: listed hunks gone (files run individually); whole stock 0 diffs; regress count not lower.
 
+### P1-207 temp tables: ON COMMIT on partitioned/inherited tables (internal errors), pg_temp lookup rules
+- status: doing (agent, branch p1-207)
+- deps: —
+- owns: crates/query (tablecmds ON COMMIT, xact-end actions, namespace lookup), crates/storage (relmap only if the bug is there)
+- do: correctness: temp.sql partitioned temp tables with ON COMMIT DROP / DELETE ROWS give "could not find relation mapping for relation \"temp_parted_oncommit\", OID %u", later "cache lookup failed for relation %u", tables vanish or survive wrongly (tablecmds.c PreCommit_on_commit_actions, heap_truncate over partitions/children, ON COMMIT inherited by partitions? check stock rules). Also: "unsupported ON COMMIT and foreign key combination" (heap_truncate_check_FKs); functions/types-as-functions not looked up in pg_temp (`nonempty('')` → "function nonempty(unknown) does not exist", namespace.c FuncnameGetCandidates skips temp namespace); "cannot PREPARE a transaction that has operated on temporary objects" checked before "prepared transactions are disabled" (xact.c PrepareTransaction / MyXactFlags XACT_FLAGS_ACCESSEDTEMPNAMESPACE).
+- done when: temp passes individually; stock 0 diffs; regress count not lower.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
