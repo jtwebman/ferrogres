@@ -1017,6 +1017,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: vacuum: "cannot insert oversized tuple of size 2712 on internal page of index \"no_index_cleanup_idx\"" where stock succeeds (nbtsplitloc / _bt_truncate suffix truncation of pivot tuples, _bt_check_third_page limits; from P2-4e) and six `t`/`f` lines (check what they test: relpages/reltuples/visibility after VACUUM options like INDEX_CLEANUP, TRUNCATE, PROCESS_TOAST, SKIP_DATABASE_STATS, BUFFER_USAGE_LIMIT); gin: line 12 `t` vs `f` (pending list / fastupdate?); portals: expected ~1280 `28 | one` vs `18 | one` (heap tuple placement / FSM after UPDATE: where stock puts the new tuple version).
 - done when: vacuum, gin, portals pass individually; stock 0 diffs; regress count not lower.
 
+### P1-201 near-pass sweep (167 run): sqljson, copy2, foreign_key
+- status: doing (agent, branch p1-201)
+- deps: —
+- owns: crates/query (ruleutils deparse of JSON_TABLE, sqljson exec, copy, ri triggers), crates/types (jsonpath)
+- do: sqljson_jsontable: view deparse appends alias `"json_table"` stock omits (ruleutils get_from_clause_item: JSON_TABLE default alias not printed); a row-order hunk (check plan / ORDER BY). sqljson_queryfuncs: DEFAULT (SELECT ...) refused with "can only specify a constant, non-aggregate function, or operator expression for DEFAULT"; PASSING a custom type value ("could not convert value of type %u to jsonpath"); division by zero in DEFAULT ... ON ERROR evaluated. copy2: ON_ERROR SET_NULL into NOT NULL domain errors (DETAIL/CONTEXT) and other hunks. foreign_key: "writing values of type ri_ctext is not supported yet" (binary/record write of a domain/custom type?) and the aborted-transaction cascade after it; ACL on FK operator functions ("permission denied for function"); "cannot execute SELECT FOR KEY SHARE in a read-only transaction"; "cannot ALTER TABLE ... because it is being used by active queries in this session"; array FK "Key (a)=({3}) is not present".
+- done when: listed hunks gone (files run individually); stock 0 diffs; regress count not lower.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
