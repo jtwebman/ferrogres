@@ -4558,6 +4558,7 @@ struct Builder<'b> {
 pub(super) type JoinPhv = (usize, i16, Expr, BTreeSet<usize>);
 
 /// [`Builder::with_phvs`].
+// matches src/backend/optimizer/util/placeholder.c add_placeholders_to_joinrel
 pub(super) fn with_phvs(
     join: Plan,
     o: &BTreeSet<usize>,

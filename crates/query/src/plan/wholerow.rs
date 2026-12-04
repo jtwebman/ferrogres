@@ -278,6 +278,7 @@ fn recipe(
 /// the join search (`joins`: there is one), not by quals, LATERAL items or
 /// other placeholders, stays the join's; any other is replaced by
 /// `CASE WHEN <present> THEN <expr> END`.
+// matches src/backend/optimizer/util/placeholder.c find_placeholder_info
 pub(super) fn place_join_placeholders(q: &mut Query, joins: bool) {
     let mut i = 0;
     while i < q.placeholders.len() {
