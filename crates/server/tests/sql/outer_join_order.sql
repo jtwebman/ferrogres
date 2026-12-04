@@ -218,3 +218,14 @@ select * from oj1 t1
   left join oj4 t4 on t3.b = t4.a
   where coalesce(t4.b, t2.a, 0) <> 1
   order by 1, 2, 3, 4, 5, 6, 7, 8;
+-- an IS NULL above a LEFT join made an anti join is redundant: it must
+-- not filter the anti join's nullable side
+select count(*) from (oj3 t2 left join oj4 t3 on t2.b = t3.a and t2.b > 1)
+  join oj1 t4 on t3.a is null;
+select * from (oj3 t2 left join oj4 t3 on t2.b = t3.a)
+  join oj1 t4 on t3.a is null and t4.a = t2.a
+  order by 1, 2, 3, 4, 5, 6;
+select * from oj1 t1
+  left join (oj3 t2 left join oj4 t3 on t3.a = t2.a) on t1.a = t2.b
+  left join oj2 t4 on t3.a is null
+  order by 1, 2, 3, 4, 5, 6, 7, 8;
