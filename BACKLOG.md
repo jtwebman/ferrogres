@@ -965,14 +965,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone; stock 0 diffs; regress count not lower.
 
 ### P1-195 PL/pgSQL EXECUTE of a multi-statement string analyzes all statements up front
-- status: todo
+- status: doing (agent, branch p1-195)
 - deps: —
 - owns: crates/plpgsql (exec_stmt_dynexecute), crates/query (SPI multi-statement execution)
 - do: from P2-12: `EXECUTE 'create table x (a int); insert into x values (1)'` fails with "relation \"x\" does not exist"; upstream (spi.c _SPI_execute_plan with a raw parse list) analyzes each statement right before running it. Same for SPI_execute / multi-statement simple queries if they share the path.
 - done when: stock test case passes; stock 0 diffs.
 
 ### P1-196 physical tlist (use_physical_tlist)
-- status: todo
+- status: doing (agent, branch p1-196)
 - deps: —
 - owns: crates/query (plan createplan tlists, explain)
 - do: from P1-193: stock emits every table column in a base scan's tlist when the parent doesn't need a projection from it (createplan.c use_physical_tlist / build_physical_tlist: under joins, Agg, ProjectSet, etc.), so EXPLAIN VERBOSE Output lists all columns; we list only needed ones. Last tsrf hunk, part of generated_virtual `on false`, several aggregates hunks; grep regression.diffs for scan Output lines with fewer columns.
@@ -993,7 +993,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: generated_virtual hunk gone; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
-- status: todo
+- status: doing (agent, branch p1-195)
 - deps: —
 - owns: crates/storage (toast write), crates/catalog (ColumnDef storage), crates/query (tablecmds create, inheritance merge)
 - do: from P1-191: values copied by CTAS / INSERT ... SELECT / matviews / partition routing keep their compressed form (Datum::Toasted) instead of being recompressed with the target's method (toast_tuple_init / heap_toast_insert_or_update reuse; compression_lz4 hunks); bug: CREATE TABLE ignores a column's STORAGE clause (attstorage stays type default; ALTER ... SET STORAGE works) — add storage to catalog::ColumnDef; "column \"%s\" has a compression method conflict" on inheritance merge (tablecmds.c MergeAttributes).
