@@ -2995,6 +2995,34 @@ fn indexscan() {
     assert!(sum.statements > 120, "{sum:?}");
 }
 
+/// `sql/catalog_indexscan.sql` (P1-205: index scans on system catalogs:
+/// plans, LIKE/regex prefixes on name columns, and results equal to a seq
+/// scan's through HOT chains, DDL, rollback, shared catalogs, catalog DML,
+/// REINDEX and VACUUM FULL) through `difftest`: zero differences.
+#[test]
+fn catalog_indexscan() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/catalog_indexscan.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "catalog_indexscan.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 100, "{sum:?}");
+}
+
 /// `sql/rowcompare_index.sql` (P1-197: row comparisons as btree index
 /// conditions: truncated / commuted rows, NULLs, DESC and NULLS FIRST
 /// columns, cross-type operators, index, index-only and bitmap scans,

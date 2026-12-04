@@ -3248,10 +3248,7 @@ impl Rel<'_, '_> {
             quals: ip
                 .clauses
                 .iter()
-                .flat_map(|c| {
-                    let ix = &self.indexes[ip.index];
-                    (c.quals.iter()).map(|q| (c.col + 1, self.fix_indexqual(ix, c.col, q)))
-                })
+                .flat_map(|c| c.quals.iter().map(|q| (c.col + 1, q.clone())))
                 .collect(),
             orderbys: ip
                 .orderbys
@@ -3259,25 +3256,6 @@ impl Rel<'_, '_> {
                 .map(|(c, e)| (c + 1, e.clone()))
                 .collect(),
         }
-    }
-
-    /// `fix_indexqual_clause` (createplan.c): the index side of an index
-    /// condition on a plain column loses its binary-compatible relabeling
-    /// (`fix_indexqual_operand`), as EXPLAIN shows the index column.
-    fn fix_indexqual(&self, ix: &IndexOpt, col: usize, q: &Expr) -> Expr {
-        let fix = |e: &mut Expr| {
-            if ix.keys[col] != 0 && matches!(e, Expr::Relabel(_)) && self.matches_col(ix, col, e) {
-                *e = strip(e).clone();
-            }
-        };
-        let mut q = q.clone();
-        match &mut q {
-            Expr::Op(o) if o.args.len() == 2 => fix(&mut o.args[0]),
-            Expr::ScalarArrayOp(s) => fix(&mut s.args[0]),
-            Expr::NullTest(n) => fix(&mut n.arg),
-            _ => {}
-        }
-        q
     }
 
     /// `create_bitmap_subplan`: the plan, its `bitmapqualorig` and

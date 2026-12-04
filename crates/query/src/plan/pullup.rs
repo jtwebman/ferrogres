@@ -497,6 +497,11 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         let t = tlist.iter().find(|t| t.resno == v.varattno)?;
         Some(level_copy(&t.expr, d))
     });
+    // A relabeled output under a relabeling of the Var collapses, as the
+    // eval_const_expressions after stock's pull-up does (applyRelabelType).
+    for e in q.exprs_mut() {
+        collapse_relabels(e);
+    }
     let mut items = std::mem::take(&mut sub.jointree.fromlist);
     let mut wq = Vec::new();
     if let Some(w) = sub.jointree.quals.take() {
@@ -564,6 +569,30 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             unreachable!()
         };
         prepend(&mut g.quals, wq);
+    }
+}
+
+/// `applyRelabelType`'s stripping of a relabeling under a relabeling.
+fn collapse_relabels(e: &mut Expr) {
+    for c in e.children_mut() {
+        collapse_relabels(c);
+    }
+    if let Expr::Relabel(r) = e
+        && matches!(*r.arg, Expr::Relabel(_))
+    {
+        let mut arg = (*r.arg).clone();
+        while let Expr::Relabel(inner) = arg {
+            arg = *inner.arg;
+        }
+        *e = if arg.typ() == r.resulttype
+            && arg.typmod() == r.resulttypmod
+            && arg.collation() == r.resultcollid
+        {
+            arg
+        } else {
+            *r.arg = arg;
+            Expr::Relabel(r.clone())
+        };
     }
 }
 
