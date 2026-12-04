@@ -1054,6 +1054,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-201: `('(1,x,5)'::child)::parent` where the child has extra (or reordered/dropped) columns must convert by attribute mapping (parse_coerce.c coerce_type → ConvertRowtypeExpr, execExprInterp ExecEvalConvertRowtype with convert_tuples_by_name); today refused with "cannot cast type %s to %s" unless the columns are identical (relabel). Also deparse `(x.*)::parent` (P1-194 printing-side approximation) could then come from the real node.
 - done when: stock test with extra/dropped child columns matches stock; stock 0 diffs.
 
+### P1-204 password storage: SCRAM-SHA-256 / MD5 like stock (passwords are stored in plaintext today)
+- status: doing (agent, branch p1-204)
+- deps: —
+- owns: crates/query (user.c role commands), crates/types (digest: hmac/pbkdf2), crates/catalog (pg_authid rolpassword), GUC password_encryption / scram_iterations
+- do: security: CREATE/ALTER ROLE ... PASSWORD stores the plaintext. Port crypt.c encrypt_password / get_password_type / plain_crypt_verify storage side, scram-common.c scram_SaltedPassword (PBKDF2-HMAC-SHA-256), scram_build_secret (SCRAM-SHA-256$<iter>:<salt>$<storedkey>:<serverkey>, base64), md5 "md5"+hex(md5(pwd+user)); already-hashed inputs stored as-is (md5 hash / SCRAM secret recognized, with stock's validity checks: length, chars, iteration count parse); "empty string is not a valid password, clearing password" NOTICE; MD5 deprecation WARNING/DETAIL/HINT; password_encryption GUC values; scram_iterations GUC. Random salt from the OS (/dev/urandom via std::fs, no new deps). Auth on the wire stays trust (later task). password.sql expected output decides details (incl. "password encryption failed: unsupported" — check which expected variant stock uses here and why).
+- done when: password passes individually; no plaintext passwords stored; stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
