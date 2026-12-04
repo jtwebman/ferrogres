@@ -22,6 +22,7 @@ comments
 compression_pglz
 constraints
 copy
+copydml
 copyencoding
 copyselect
 create_aggregate
@@ -123,6 +124,7 @@ select
 select_having
 select_implicit
 select_into
+select_views
 sequence
 spgist
 stats_rewrite
@@ -135,6 +137,7 @@ timestamp
 timestamptz
 timetz
 transactions
+triggers
 truncate
 tsdicts
 tstypes
