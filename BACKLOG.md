@@ -1259,7 +1259,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pg_relation_size after CTAS/COPY of 10k and 100k rows matches stock; oracle file tests identical; stock 0 diffs.
 
 ### P1-227 parallel query part 3: Parallel Append, parallel index/bitmap scans, partial merge joins, Gather Merge on joins
-- status: doing (agent, branch p1-227)
+- status: done
+- note: select_parallel 32→13. Parallel Append (partial/mixed), btree parallel index/IOS + partial bitmap heap, Gather Merge over sorted partial paths, partial mergejoin, Gather Merge on join rels, Incremental Sort below Gather Merge (single rel); fixed double worker division in partial param nestloop. Left: UNION ALL Parallel Append (plan_child/set_op partial plans), part_pa_test missing SubPlan in agg arg (non-parallel EXPLAIN bug), mixed Parallel Append rows, join widths include join-clause-only columns (12 vs 8), LIMIT startup-cost in join search, Incremental Sort under join Gather Merge, Workers Launched (executor), hashed NOT IN parallel, SRF/Result hunks.
 - deps: P1-226
 - owns: crates/query (plan: append partial paths, indxpath partial paths, create_partial_bitmap_paths, joinpath partial mergejoin, generate_useful_gather_paths for join rels)
 - do: P1-226 left: Parallel Append (first 5 select_parallel hunks + UNION ALL case; allpaths.c add_paths_to_append_rel partial/parallel-aware append), parallel index/index-only/bitmap heap scans (remove the P1-224 skip when enable_seqscan off), partial merge joins, Gather Merge on join rels, Memoize in parallel nestloops; partial join rows ~0.005 cost off for partial agg; join widths for SELECT * / subquery joins differ (78 vs 74, 8 vs 4) — trace. join_hash leftovers: EXPLAIN ANALYZE batch counts (executor batching), extremely_skewed join order (serial plan too), SubPlan placement.
@@ -2016,6 +2017,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-227: Parallel Append, parallel index/bitmap scans, partial merge joins; select_parallel 32→13 hunks.
 - P1-230: misc_functions/planner_est/rules fixes (MERGE INSERT deparse, replica rules), cursor survives datum version error.
 - P2-18: on-access pruning skips pinned pages; copy2 placement fixed.
 - P1-225: PlaceHolderVars evaluated at joins; join-alias whole rows show ROW(...) like stock.
