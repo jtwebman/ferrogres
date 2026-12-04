@@ -933,7 +933,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-188 triggers leftovers (after trigger_return_old)
-- status: todo
+- status: doing (agent, branch p1-188)
 - deps: —
 - owns: crates/query (trigger.rs, fkeys RI actions, ruleutils whole-row deparse, security definer in triggers)
 - do: triggers regress, 21 diff lines left: pg_get_triggerdef deparses `(old.*) IS DISTINCT FROM (new.*)` with extra parens (ruleutils: whole-row Var in WHEN); BEFORE STATEMENT DELETE triggers fire again for each FK cascade level on self_ref/trig_table (stock fires statement triggers for RI cascades once per query level as AfterTriggerBeginQuery…); SECURITY DEFINER trigger function / current_user inside triggers ("I am regress_caller"/"I am regress_fn_owner": triggers run as the function owner when SECURITY DEFINER, else the invoking role, not the session user).
