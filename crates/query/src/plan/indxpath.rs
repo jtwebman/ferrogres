@@ -854,7 +854,8 @@ impl Rel<'_, '_> {
         let mut ids: Vec<Oid> = cat.indexes_of(self.r.relid).map(|i| i.indexrelid).collect();
         // matches src/backend/optimizer/util/plancat.c get_relation_info
         // (IgnoreSystemIndexes && IsSystemRelation: hasindex = false)
-        if env.enable.ignore_system_indexes && self.r.relid < storage::xact::FIRST_NORMAL_OBJECT_ID {
+        if env.enable.ignore_system_indexes && self.r.relid < storage::xact::FIRST_NORMAL_OBJECT_ID
+        {
             ids.clear();
         }
         // RelationGetIndexList's OID order, reversed by get_relation_info's lcons
