@@ -34,6 +34,48 @@ select 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1;
 select catch_deep('select 1' || repeat('+1', 200));
 select catch_deep('select 1' || repeat('+1', 100000));
 select catch_deep('select x' || repeat('+x', 100000) || ' from (values (1)) v(x)');
+-- P1-184: every recursive path errors instead of overflowing the thread
+-- stack (nesting of 100000 is far past stock's 2MB, and ours)
+create table deep_t (x int);
+insert into deep_t values (1);
+-- Parenthesized nesting overflows stock's grammar stack ("memory exhausted",
+-- a syntax error) before check_stack_depth; either error counts here.
+create function catch_nested(q text) returns text language plpgsql as $$
+begin
+  execute q;
+  return 'ok';
+exception when statement_too_complex or syntax_error then
+  return 'handled';
+end $$;
+-- nested sublinks, EXISTS, function calls, CASE, boolean operators
+select catch_nested('select ' || repeat('(select ', 100000) || '1' || repeat(')', 100000));
+select catch_nested('select 1 where ' || repeat('exists (select 1 where ', 100000) || 'true' || repeat(')', 100000));
+select catch_nested('select ' || repeat('abs(', 100000) || '1' || repeat(')', 100000));
+select catch_nested('select ' || repeat('case when true then ', 100000) || '1' || repeat(' end', 100000));
+select catch_nested('select x from deep_t where ' || repeat('(x = 1 and ', 100000) || 'true' || repeat(')', 100000));
+select catch_nested('select x from deep_t where ' || repeat('not ', 100000) || 'true');
+-- the planner and EXPLAIN VERBOSE (deparse) of deep trees
+select catch_nested('explain verbose select ' || repeat('abs(', 100000) || 'x' || repeat(')', 100000) || ' from deep_t');
+select catch_nested('explain verbose select x from deep_t where ' || repeat('(x = 1 and ', 100000) || 'true' || repeat(')', 100000));
+select catch_deep('select x from deep_t ' || repeat('join deep_t using (x) ', 100000));
+select catch_deep('select x from deep_t ' || repeat('union select x from deep_t ', 100000));
+select catch_nested('select x from ' || repeat('(select x from ', 100000) || 'deep_t' || repeat(') q', 100000));
+select catch_nested('explain verbose select x from ' || repeat('(select x from ', 100000) || 'deep_t' || repeat(') q', 100000));
+select catch_nested('with recursive w as (select 1) select ' || repeat('(with w as (select 1) select ', 100000) || '1' || repeat(')', 100000));
+-- deparsing a view that parse analysis accepted
+create function deep_view(n int) returns text language plpgsql as $$
+begin
+  execute 'create or replace view deep_v as select x from ' || repeat('(select x from ', n) || 'deep_t' || repeat(') q', n);
+  return left(pg_get_viewdef('deep_v'), 20);
+end $$;
+select deep_view(10);
+-- PL/pgSQL nesting: parser and executor
+select catch_nested('do $d$ begin ' || repeat('begin ', 100000) || 'null;' || repeat(' end;', 100000) || ' end $d$');
+select catch_nested('do $d$ begin ' || repeat('if true then ', 100000) || 'null;' || repeat(' end if;', 100000) || ' end $d$');
+select catch_nested('do $d$ begin ' || repeat('loop ', 100000) || 'exit;' || repeat(' end loop;', 100000) || ' end $d$');
+-- jsonpath
+select catch_nested('select ''' || repeat('(', 100000) || '$.a' || repeat(')', 100000) || '''::jsonpath');
+select 1 as still_here_2;
 -- the error itself, outside a function
 do $$ begin execute 'select 1' || repeat('+1', 100000); end $$;
 -- the hint shows max_stack_depth
