@@ -18,6 +18,7 @@ pub mod oid {
     pub const INT2VECTOR: Oid = 22;
     pub const REGPROC: Oid = 24;
     pub const TID: Oid = 27;
+    pub const REFCURSOR: Oid = 1790;
     pub const XID: Oid = 28;
     pub const CID: Oid = 29;
     pub const OIDVECTOR: Oid = 30;

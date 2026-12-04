@@ -130,6 +130,10 @@ pub(crate) fn create(
             "too many column names were specified"
         ));
     }
+    // BuildDescForRelation: USAGE on every column's type
+    for c in &columns {
+        crate::aclchk::check_type_usage(ctx, cat, c.typid)?;
+    }
     crate::utility::check_on_commit(into.on_commit, persistence)?;
     let def = CreateTable {
         name: rv.relname.clone(),
@@ -153,6 +157,8 @@ pub(crate) fn create(
     };
     let action = crate::nodes::out::actions_to_string(cat, std::slice::from_ref(&q));
     let refs = crate::view::query_references(cat, &q)?;
+    // matches src/backend/rewrite/rewriteDefine.c InsertRule
+    crate::aclchk::check_usage_on_types(ctx, cat, &refs)?;
     let (relid, snap) = cat.create_view(ctx.xact, &def, &action, &refs)?;
     crate::tablecmds::note_created(ctx, relid)?;
     ctx.xact.command_counter_increment()?;

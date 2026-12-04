@@ -13,7 +13,7 @@
 
 use super::coerce::CoercionContext;
 use super::{NsItem, ParseState, empty_query, not_supported, null_const, var};
-use crate::exec::typeio::oid::{TID, UNKNOWN};
+use crate::exec::typeio::oid::{REFCURSOR, TID, UNKNOWN};
 use crate::nodes::*;
 use catalog::PgAttribute;
 use errors::{Result, error, sqlstate};
@@ -959,13 +959,32 @@ fn current_of(
             "WHERE CURRENT OF on a view is not implemented"
         ));
     }
-    // ponytail: a cursor named by a parameter (PL/pgSQL's refcursor
-    // variables, `cursor_param`) isn't supported yet.
+    // ponytail: `WHERE CURRENT OF $n` (no name) isn't supported yet.
     let Some(name) = &c.cursor_name else {
         return Err(not_supported("WHERE CURRENT OF a cursor parameter"));
     };
+    // matches src/backend/parser/parse_expr.c transformCurrentOfExpr: a
+    // name the parser hooks turn into a refcursor parameter (PL/pgSQL)
+    let mut cursor_param = 0;
+    if let Some(h) = cx.params {
+        let cref = ast::ColumnRef {
+            fields: vec![ast::ColumnField::String(name.clone())],
+            location: -1,
+        };
+        let node = match h.pre_column_ref(cx, &cref)? {
+            Some(n) => Some(n),
+            None => h.post_column_ref(cx, &cref, None)?,
+        };
+        if let Some(Expr::Param(p)) = node
+            && p.paramkind == ParamKind::Extern
+            && p.paramtype == REFCURSOR
+        {
+            cursor_param = p.paramid;
+        }
+    }
     Ok(Some(Expr::CurrentOf(Box::new(CurrentOfExpr {
         cursor_name: name.clone(),
+        cursor_param,
         relid,
         args: vec![
             var(rti, -1, TID, -1, 0),

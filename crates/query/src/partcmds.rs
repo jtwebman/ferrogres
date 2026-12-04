@@ -99,6 +99,8 @@ pub(crate) fn define_partitioning(
             let pcx = sub_cx(cx, &snap);
             compute_partition_attrs(&pcx, relid, spec)?
         };
+        // matches src/backend/catalog/heap.c StorePartitionKey
+        crate::aclchk::check_usage_on_types(ctx, &snap, &k.expr_deps)?;
         snap = snap.store_partition_key(x, relid, &k)?;
         x.command_counter_increment()?;
     }

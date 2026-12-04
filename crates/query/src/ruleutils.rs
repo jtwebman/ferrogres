@@ -1196,6 +1196,9 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::WindowFunc(w) => self.window_func(w),
             Expr::SubLink(s) => self.sublink(e, s),
             Expr::MergeSupportFunc(_) => self.buf.push_str("MERGE_ACTION()"),
+            Expr::CurrentOf(c) if c.cursor_param > 0 => {
+                self.buf.push_str(&format!("CURRENT OF ${}", c.cursor_param));
+            }
             Expr::CurrentOf(c) => {
                 self.buf.push_str("CURRENT OF ");
                 self.buf.push_str(&quote(&c.cursor_name));

@@ -957,6 +957,14 @@ pub(crate) fn define_index_with(
         }
         None => Vec::new(),
     };
+    // matches src/backend/commands/indexcmds.c DefineIndex: USAGE on the
+    // types (as the user, named under ComputeIndexAttrs' restricted path)
+    if check_rights && (!exprs.is_empty() || pred.is_some()) {
+        let temp = ctx.session.temp_namespace(ctx.xact);
+        let sp = cat.search_path("pg_catalog, pg_temp", ctx.role, temp)?;
+        crate::aclchk::check_usage_on_types_in(ctx, cat, &sp, &expr_deps)?;
+        crate::aclchk::check_usage_on_types_in(ctx, cat, &sp, &pred_deps)?;
+    }
     let def = CreateIndex {
         name: name.clone(),
         heap: relid,

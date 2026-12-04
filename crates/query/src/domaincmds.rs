@@ -91,6 +91,8 @@ fn cook_domain_default(
         return Ok(None);
     };
     let deps = crate::utility::expr_references(cx.cat, &e)?;
+    // matches src/backend/commands/typecmds.c DefineDomain / AlterDomainDefault
+    crate::aclchk::check_usage_on_types(ctx, cx.cat, &deps)?;
     Ok(Some(((deparse(ctx, cx.cat, &e), node_to_string(&e)), deps)))
 }
 
@@ -105,6 +107,7 @@ pub(crate) fn add_check(
     (base, basemod): (Oid, i32),
     c: &ast::Constraint,
     domain_name: &str,
+    is_readd: bool,
 ) -> Result<(String, CatalogSnapshot)> {
     let ns = cat.typ(domain).map_or(0, |t| t.typnamespace);
     let name = match &c.conname {
@@ -143,7 +146,10 @@ pub(crate) fn add_check(
     }
     let conbin = node_to_string(&e);
     let deps = crate::utility::expr_references(cat, &e)?;
-    let _ = ctx;
+    // matches src/backend/commands/typecmds.c domainAddCheckConstraint
+    if !is_readd {
+        crate::aclchk::check_usage_on_types(ctx, cat, &deps)?;
+    }
     let (_, cat) = cat.add_domain_constraint(
         ctx.xact,
         domain,
@@ -231,6 +237,7 @@ pub(crate) fn create_domain(
             tn.location,
         ));
     }
+    crate::aclchk::check_type_usage(ctx, cat, base)?;
     let domaincoll = match &s.coll_clause {
         Some(c) => crate::indexcmds::collation_oid(cat, cx.sp, &c.collname)?,
         None => bt.typcollation,
@@ -387,7 +394,7 @@ pub(crate) fn create_domain(
     for c in &s.constraints {
         match c.contype {
             ConstrType::Check => {
-                cat = add_check(cx, ctx, &cat, id, (base, basemod), c, &name)?.1;
+                cat = add_check(cx, ctx, &cat, id, (base, basemod), c, &name, false)?.1;
             }
             ConstrType::NotNull => cat = add_not_null(ctx, &cat, id, c, &name)?,
             _ => continue,
@@ -712,6 +719,7 @@ pub(crate) fn alter_domain(
                         (t.typbasetype, t.typtypmod),
                         c,
                         &t.typname,
+                        false,
                     )?;
                     ctx.xact.command_counter_increment()?;
                     if !c.skip_validation {

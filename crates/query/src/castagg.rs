@@ -1194,6 +1194,15 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
         }
         None => 0,
     };
+    // matches src/backend/catalog/pg_aggregate.c AggregateCreate: USAGE on used types
+    for &t in argtypes
+        .iter()
+        .chain([&st])
+        .chain((mst != 0).then_some(&mst))
+    {
+        crate::aclchk::check_type_usage(ctx, cat, t)?;
+    }
+    crate::aclchk::check_type_usage(ctx, cat, rettype)?;
     // ProcedureCreate's replace checks, then AggregateCreate's
     let replace = match cat.proc_by_signature(&name, &argtypes, ns) {
         None => None,

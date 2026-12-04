@@ -326,6 +326,8 @@ pub(crate) fn add_new_checks(
     relid: Oid,
     cons: &[&ast::Constraint],
     (allow_merge, is_local): (bool, bool),
+    // a constraint re-added by ALTER COLUMN TYPE: no USAGE checks
+    internal: bool,
 ) -> Result<(CatalogSnapshot, Vec<(String, Expr)>)> {
     let mut cat = CatalogSnapshot::new(cx.cat.db, cx.cat.rows.clone());
     let rel = cat.rel(relid).unwrap().clone();
@@ -343,6 +345,10 @@ pub(crate) fn add_new_checks(
             dt: cx.dt,
         };
         let cooked = cook_check(&inner, relid, raw)?;
+        // matches src/backend/catalog/heap.c AddRelationNewConstraints
+        if !internal {
+            crate::aclchk::check_usage_on_types(ctx, &cat, &cooked.deps)?;
+        }
         let name = match &c.conname {
             Some(n) => {
                 if names.contains(n) {
@@ -935,6 +941,7 @@ pub(crate) fn add_check_rec(
     relid: Oid,
     c: &ast::Constraint,
     (recurse, recursing): (bool, bool),
+    internal: bool,
     verify: &mut Vec<(Oid, String, Expr)>,
 ) -> Result<CatalogSnapshot> {
     let inner = Cx {
@@ -947,8 +954,8 @@ pub(crate) fn add_check_rec(
         dt: cx.dt,
     };
     let rows_before = cat.constraints_of(relid).count();
-    let (mut cat, v) =
-        add_new_checks(&inner, ctx, relid, &[c], (recursing, !recursing)).map_err(|mut e| {
+    let (mut cat, v) = add_new_checks(&inner, ctx, relid, &[c], (recursing, !recursing), internal)
+        .map_err(|mut e| {
             if recursing {
                 e.position = None;
             }
@@ -978,7 +985,16 @@ pub(crate) fn add_check_rec(
             .map(|k| k.conname.clone());
     }
     for child in children {
-        cat = add_check_rec(cx, ctx, &cat, child, &named, (recurse, true), verify)?;
+        cat = add_check_rec(
+            cx,
+            ctx,
+            &cat,
+            child,
+            &named,
+            (recurse, true),
+            internal,
+            verify,
+        )?;
     }
     Ok(cat)
 }

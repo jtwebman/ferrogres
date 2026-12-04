@@ -126,6 +126,65 @@ pub enum SpiStmt {
     },
 }
 
+/// The result columns of `q` (its target list or RETURNING list), if
+/// it returns rows.
+pub(crate) fn columns_of(q: &Query) -> Option<Vec<SpiColumn>> {
+    let tl = match q.command_type {
+        CmdType::Select => &q.target_list,
+        _ if !q.returning_list.is_empty() => &q.returning_list,
+        _ => return None,
+    };
+    Some(
+        tl.iter()
+            .filter(|t| !t.resjunk)
+            .map(|t| SpiColumn {
+                name: t.resname.clone().unwrap_or_else(|| "?column?".into()),
+                typ: t.expr.typ(),
+                typmod: t.expr.typmod(),
+            })
+            .collect(),
+    )
+}
+
+/// The statement of a plan a cursor can run (`SPI_is_cursor_plan`).
+fn cursor_stmt(plan: &SpiPlan) -> Result<(&Query, &Planned, &crate::aclchk::Perms)> {
+    // matches src/backend/executor/spi.c SPI_cursor_open_internal
+    match &plan.stmts[..] {
+        [
+            SpiStmt::Planned {
+                query,
+                planned,
+                perms,
+                columns: Some(_),
+            },
+        ] => Ok((query, planned, perms)),
+        [s] => {
+            let tag = match s {
+                SpiStmt::Planned { query, .. } => match query.command_type {
+                    CmdType::Insert => "INSERT",
+                    CmdType::Update => "UPDATE",
+                    CmdType::Delete => "DELETE",
+                    CmdType::Merge => "MERGE",
+                    CmdType::Select => "SELECT INTO",
+                },
+                SpiStmt::Utility(raw) => match &raw.stmt {
+                    Stmt::CreateTableAs(c) if c.is_select_into => "SELECT INTO",
+                    st => crate::funccmds::tag(st),
+                },
+                SpiStmt::Call { .. } => "CALL",
+            };
+            Err(error!(
+                sqlstate::INVALID_CURSOR_DEFINITION,
+                "cannot open %s query as cursor", tag
+            ))
+        }
+        _ => Err(error!(
+            sqlstate::INVALID_CURSOR_DEFINITION,
+            "cannot open multi-query plan as cursor"
+        )),
+    }
+}
+
 /// A prepared query string.
 pub struct SpiPlan {
     /// The catalogs it was analyzed against (re-prepare if they changed).
@@ -598,21 +657,7 @@ impl<'a> Spi<'a> {
         // pg_plan_queries: costed with the session's planner settings
         let env = crate::plan::indxpath::Env::from_guc(self.xact.cluster(), &self.env.guc.guc());
         let planned = crate::plan::plan_with(cat, &query, Some(&env))?;
-        let tl = match query.command_type {
-            CmdType::Select => Some(&query.target_list),
-            _ if !query.returning_list.is_empty() => Some(&query.returning_list),
-            _ => None,
-        };
-        let columns = tl.map(|tl| {
-            tl.iter()
-                .filter(|t| !t.resjunk)
-                .map(|t| SpiColumn {
-                    name: t.resname.clone().unwrap_or_else(|| "?column?".into()),
-                    typ: t.expr.typ(),
-                    typmod: t.expr.typmod(),
-                })
-                .collect()
-        });
+        let columns = columns_of(&query);
         Ok(SpiStmt::Planned {
             perms,
             query: Box::new(query),
@@ -807,6 +852,95 @@ impl<'a> Spi<'a> {
             dt: self.dt,
         };
         f(&ctx)
+    }
+
+    /// `SPI_is_cursor_plan`, with `SPI_cursor_open`'s errors when not.
+    pub fn check_cursor_plan(plan: &SpiPlan) -> Result<()> {
+        cursor_stmt(plan).map(drop)
+    }
+
+    /// `SPI_cursor_open`: open `plan` with `params` as SQL cursor `name`,
+    /// which the caller checked is free.
+    pub fn cursor_open(
+        &self,
+        name: &str,
+        plan: &SpiPlan,
+        params: &[Option<Datum>],
+        options: i32,
+    ) -> Result<()> {
+        let (query, planned, perms) = cursor_stmt(plan)?;
+        if self.readonly_func
+            && let Some(what) = query.not_read_only()
+        {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%s is not allowed in a non-volatile function", what
+            ));
+        }
+        let cat = &plan.catalog;
+        let tl = match query.command_type {
+            CmdType::Select => &query.target_list,
+            _ => &query.returning_list,
+        };
+        let columns = tl
+            .iter()
+            .filter(|t| !t.resjunk)
+            .map(|t| {
+                let (typ, typmod) = cat.base_type_and_typmod(t.expr.typ(), t.expr.typmod());
+                crate::Column {
+                    name: t.resname.clone().unwrap_or_else(|| "?column?".into()),
+                    table_oid: t.resorigtbl,
+                    column: t.resorigcol,
+                    type_oid: typ,
+                    type_size: cat.typ(typ).map_or(-1, |t| t.typlen),
+                    type_modifier: typmod,
+                }
+            })
+            .collect();
+        let p = crate::Prepared {
+            query: query.clone(),
+            plan: planned.clone(),
+            perms: perms.clone(),
+            columns: Some(columns),
+            notices: RefCell::new(Vec::new()),
+            plan_error: None,
+            rules: Default::default(),
+            rls_env: None,
+        };
+        self.with_ctx(|ctx| {
+            crate::portalcmds::spi_open(ctx, name, p, params.to_vec(), options, &plan.sql)
+        })
+    }
+
+    /// `SPI_scroll_cursor_fetch` / `SPI_scroll_cursor_move` on cursor
+    /// `name`: its columns, the rows (none for MOVE) and how many passed.
+    pub fn cursor_fetch(
+        &self,
+        name: &str,
+        dir: parser::ast::FetchDirection,
+        count: i64,
+        is_move: bool,
+    ) -> Result<(Vec<SpiColumn>, Vec<Row>, u64)> {
+        self.with_ctx_nosnap(|ctx| crate::portalcmds::spi_fetch(ctx, name, dir, count, is_move))
+    }
+
+    /// `SPI_cursor_find`.
+    pub fn cursor_exists(&self, name: &str) -> Result<bool> {
+        self.with_ctx_nosnap(|ctx| Ok(crate::portalcmds::cursor_exists(ctx, name)))
+    }
+
+    /// `SPI_cursor_close` (cursor "does not exist" if it doesn't).
+    pub fn cursor_close(&self, name: &str) -> Result<()> {
+        let c = parser::ast::ClosePortalStmt {
+            portalname: Some(name.into()),
+        };
+        self.with_ctx_nosnap(|ctx| crate::portalcmds::close(&c, ctx).map(drop))
+    }
+
+    /// `HoldPinnedPortals` for a cursor loop's cursor before COMMIT or
+    /// ROLLBACK: it runs to its end and outlives the transaction.
+    pub fn cursor_hold(&self, name: &str) -> Result<()> {
+        self.with_ctx_nosnap(|ctx| crate::portalcmds::hold(ctx, name))
     }
 
     /// DECLARE CURSOR in a SQL function: `$n` come from `hooks` and `params`.

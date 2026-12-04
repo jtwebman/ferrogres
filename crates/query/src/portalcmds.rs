@@ -27,6 +27,9 @@ use types::Datum;
 /// Where rows go: text values and the WARNINGs raised since the last row.
 pub type Sink<'s> = &'s mut dyn FnMut(Vec<Option<String>>, Vec<PgError>) -> Result<()>;
 
+/// Where rows go as values (procedural code's FETCH; text sinks wrap it).
+type RowSink<'s> = &'s mut dyn FnMut(&ExecCx, Row, Vec<PgError>) -> Result<()>;
+
 /// The table row a scan returned, for `WHERE CURRENT OF`.
 type CurTid = Option<(Oid, Tid)>;
 
@@ -81,10 +84,18 @@ impl Portal {
     ) -> Result<Portal> {
         crate::aclchk::check(ctx, &p.perms)?;
         let mut state = ExecState::default();
+        let mut store = VecDeque::new();
         let node = {
             let mut cx = crate::exec_cx(&p, ctx);
             cx.ext_params = ext;
-            let node = exec::init(&cx, &p.plan.plan)?;
+            // PORTAL_ONE_RETURNING: run to completion, keep the rows
+            let node = if let crate::nodes::Plan::ModifyTable { .. } = p.plan.plan {
+                let (_, rows) = exec::modify::run(&cx, &p.plan.plan)?;
+                store.extend(rows.into_iter().map(|r| (r, None)));
+                None
+            } else {
+                Some(exec::init(&cx, &p.plan.plan)?)
+            };
             cx.swap_state(&mut state);
             node
         };
@@ -93,9 +104,9 @@ impl Portal {
             snapshot: ctx.snapshot.clone(),
             xact_snapshot: ctx.xact_snapshot,
             options,
-            node: Some(node),
+            node,
             state,
-            store: VecDeque::new(),
+            store,
             skip: 0,
             cur: 0,
             cur_tid: None,
@@ -199,11 +210,10 @@ impl Portal {
         ctx: &QueryCtx,
         forward: bool,
         count: u64,
-        mut sink: Option<Sink>,
+        mut sink: Option<RowSink>,
     ) -> Result<u64> {
         self.with_cx(ctx, |this, cx| {
             let p = this.prepared.clone();
-            let cols = p.columns().unwrap_or_default();
             let mut n = 0;
             while count == 0 || n < count {
                 let r = if forward {
@@ -214,10 +224,9 @@ impl Portal {
                 let Some(r) = r else { break };
                 n += 1;
                 if let Some(s) = &mut sink {
-                    let out = crate::output_row(&cx.io, cols, r)?;
                     let mut notes = p.take_notices();
                     notes.extend(cx.notices.take());
-                    s(out, notes)?;
+                    s(cx, r, notes)?;
                 }
             }
             Ok(n)
@@ -225,13 +234,32 @@ impl Portal {
     }
 
     /// `PortalRunSelect`: up to `count` rows (`FETCH_ALL`: all) forward
-    /// or backward; returns how many.
+    /// or backward to `sink` as text; returns how many.
     pub fn run_select(
         &mut self,
         ctx: &QueryCtx,
         forward: bool,
         count: i64,
         sink: Option<Sink>,
+    ) -> Result<u64> {
+        match sink {
+            None => self.select(ctx, forward, count, None),
+            Some(s) => {
+                let p = self.prepared.clone();
+                let cols = p.columns().unwrap_or_default();
+                let mut text = |cx: &ExecCx, r, n| s(crate::output_row(&cx.io, cols, r)?, n);
+                self.select(ctx, forward, count, Some(&mut text))
+            }
+        }
+    }
+
+    /// [`Self::run_select`] with rows as values.
+    fn select(
+        &mut self,
+        ctx: &QueryCtx,
+        forward: bool,
+        count: i64,
+        sink: Option<RowSink>,
     ) -> Result<u64> {
         let all = count == FETCH_ALL;
         let want = if all { 0 } else { count.max(0) as u64 };
@@ -287,12 +315,12 @@ impl Portal {
     }
 
     /// `DoPortalRunFetch`: FETCH (rows to `sink`) or MOVE (`sink` none).
-    pub fn fetch(
+    fn fetch(
         &mut self,
         ctx: &QueryCtx,
         dir: FetchDirection,
         mut count: i64,
-        sink: Option<Sink>,
+        sink: Option<RowSink>,
     ) -> Result<u64> {
         use FetchDirection::*;
         let mut forward = match dir {
@@ -310,38 +338,38 @@ impl Portal {
                     if (count - 1) as u64 <= self.pos / 2 || self.pos >= i64::MAX as u64 {
                         self.rewind()?;
                         if count > 1 {
-                            self.run_select(ctx, true, count - 1, None)?;
+                            self.select(ctx, true, count - 1, None)?;
                         }
                     } else {
                         let pos = self.pos as i64 + self.at_end as i64;
                         if count <= pos {
-                            self.run_select(ctx, false, pos - count + 1, None)?;
+                            self.select(ctx, false, pos - count + 1, None)?;
                         } else if count > pos + 1 {
-                            self.run_select(ctx, true, count - pos - 1, None)?;
+                            self.select(ctx, true, count - pos - 1, None)?;
                         }
                     }
-                    return self.run_select(ctx, true, 1, sink);
+                    return self.select(ctx, true, 1, sink);
                 } else if count < 0 {
-                    self.run_select(ctx, true, FETCH_ALL, None)?;
+                    self.select(ctx, true, FETCH_ALL, None)?;
                     if count < -1 {
-                        self.run_select(ctx, false, -count - 1, None)?;
+                        self.select(ctx, false, -count - 1, None)?;
                     }
-                    return self.run_select(ctx, false, 1, sink);
+                    return self.select(ctx, false, 1, sink);
                 }
                 self.rewind()?;
-                return self.run_select(ctx, true, 0, sink);
+                return self.select(ctx, true, 0, sink);
             }
             Relative => {
                 if count > 0 {
                     if count > 1 {
-                        self.run_select(ctx, true, count - 1, None)?;
+                        self.select(ctx, true, count - 1, None)?;
                     }
-                    return self.run_select(ctx, true, 1, sink);
+                    return self.select(ctx, true, 1, sink);
                 } else if count < 0 {
                     if count < -1 {
-                        self.run_select(ctx, false, -count - 1, None)?;
+                        self.select(ctx, false, -count - 1, None)?;
                     }
-                    return self.run_select(ctx, false, 1, sink);
+                    return self.select(ctx, false, 1, sink);
                 }
                 true
             }
@@ -353,7 +381,7 @@ impl Portal {
             }
             if on_row {
                 // re-fetch the current row: back one, then forward one
-                self.run_select(ctx, false, 1, None)?;
+                self.select(ctx, false, 1, None)?;
                 count = 1;
                 forward = true;
             }
@@ -366,7 +394,7 @@ impl Portal {
             self.rewind()?;
             return Ok(n);
         }
-        self.run_select(ctx, forward, count, sink)
+        self.select(ctx, forward, count, sink)
     }
 
     /// `PersistHoldablePortal`: run the query to its end, keeping the
@@ -750,47 +778,140 @@ fn take(ctx: &QueryCtx, name: &str) -> Result<Cursor> {
         .ok_or_else(|| does_not_exist(name))
 }
 
+/// Run `f` on cursor `name`, out of the session's map meanwhile; a
+/// failure marks it failed (`PORTAL_FAILED`), which it can't be run in.
+fn with_cursor<R>(
+    ctx: &QueryCtx,
+    name: &str,
+    f: impl FnOnce(&mut Cursor) -> Result<R>,
+) -> Result<R> {
+    let mut c = take(ctx, name)?;
+    let r = if c.failed {
+        Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "portal \"%s\" cannot be run", name
+        ))
+    } else {
+        let r = f(&mut c);
+        c.failed |= r.is_err();
+        r
+    };
+    ctx.session.cursors.borrow_mut().insert(name.into(), c);
+    r
+}
+
 /// `PerformPortalFetch`: the result and whether the cursor is BINARY.
 pub fn fetch(f: &FetchStmt, ctx: &QueryCtx) -> Result<(UtilityResult, bool)> {
-    let mut c = take(ctx, &f.portalname)?;
-    let put = |c: Cursor| {
-        ctx.session
-            .cursors
-            .borrow_mut()
-            .insert(f.portalname.clone(), c)
-    };
-    if c.failed {
-        put(c);
-        return Err(error!(
-            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            "portal \"%s\" cannot be run",
-            f.portalname.as_str()
-        ));
-    }
     let mut rows = Vec::new();
     let mut notices = Vec::new();
-    let mut sink = |r, n: Vec<PgError>| {
-        rows.push(r);
-        notices.extend(n);
-        Ok(())
-    };
-    let r = c.portal.fetch(
-        ctx,
-        f.direction,
-        f.how_many,
-        (!f.ismove).then_some(&mut sink as Sink),
-    );
-    c.failed |= r.is_err();
-    let cols = c.portal.columns().map(<[_]>::to_vec);
-    let binary = c.portal.options & CURSOR_OPT_BINARY != 0;
-    put(c);
-    let n = r?;
+    let (n, cols, binary) = with_cursor(ctx, &f.portalname, |c| {
+        let p = c.portal.prepared.clone();
+        let cols = p.columns().unwrap_or_default();
+        let mut sink = |cx: &ExecCx, r, n: Vec<PgError>| {
+            rows.push(crate::output_row(&cx.io, cols, r)?);
+            notices.extend(n);
+            Ok(())
+        };
+        let sink = (!f.ismove).then_some(&mut sink as RowSink);
+        let n = c.portal.fetch(ctx, f.direction, f.how_many, sink)?;
+        let binary = c.portal.options & CURSOR_OPT_BINARY != 0;
+        Ok((n, p.columns().map(<[_]>::to_vec), binary))
+    })?;
     let mut res = done(&format!("{} {n}", if f.ismove { "MOVE" } else { "FETCH" }));
     res.notices = notices;
     if !f.ismove {
         res.rows = cols.map(|c| (c, rows));
     }
     Ok((res, binary))
+}
+
+/// `SPI_cursor_open`: start `p` as cursor `name` with `$n` values `ext`
+/// (`CreatePortal` checked the name is free). `source`: its query text.
+pub(crate) fn spi_open(
+    ctx: &QueryCtx,
+    name: &str,
+    p: crate::Prepared,
+    ext: Vec<Option<Datum>>,
+    mut options: i32,
+    source: &str,
+) -> Result<()> {
+    // matches src/backend/executor/spi.c SPI_cursor_open_internal
+    let marks = &p.query.row_marks;
+    if options & (CURSOR_OPT_SCROLL | CURSOR_OPT_NO_SCROLL) == 0 {
+        options |= if marks.is_empty() && supports_backward(&p.plan.plan) {
+            CURSOR_OPT_SCROLL
+        } else {
+            CURSOR_OPT_NO_SCROLL
+        };
+    }
+    if options & CURSOR_OPT_SCROLL != 0 && !marks.is_empty() {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "DECLARE SCROLL CURSOR ... FOR UPDATE/SHARE is not supported"
+        )
+        .detail("Scrollable cursors must be READ ONLY.", vec![]));
+    }
+    let locks = (!marks.is_empty()).then(|| {
+        (marks.iter())
+            .filter_map(|m| match p.query.rtable[m.rti - 1].kind {
+                crate::nodes::RteKind::Relation { relid, .. } => Some(relid),
+                _ => None,
+            })
+            .collect()
+    });
+    let portal = Portal::start(ctx, Rc::new(p), ext, options)?;
+    ctx.session.cursors.borrow_mut().insert(
+        name.into(),
+        Cursor {
+            portal,
+            source: source.into(),
+            created: ctx.dt.stmt_start,
+            xact_gen: ctx.session.xact_gen.get(),
+            subid: ctx.xact.subid(),
+            held: false,
+            failed: false,
+            locks,
+        },
+    );
+    Ok(())
+}
+
+/// `SPI_scroll_cursor_fetch` / `SPI_scroll_cursor_move`: the columns,
+/// the rows as values (none for MOVE) and how many passed.
+pub(crate) fn spi_fetch(
+    ctx: &QueryCtx,
+    name: &str,
+    dir: FetchDirection,
+    count: i64,
+    is_move: bool,
+) -> Result<(Vec<crate::spi::SpiColumn>, Vec<Row>, u64)> {
+    with_cursor(ctx, name, |c| {
+        let cols = crate::spi::columns_of(&c.portal.prepared.query).unwrap_or_default();
+        let ncols = cols.len();
+        let mut rows = Vec::new();
+        let mut sink = |_: &ExecCx, mut r: Row, n: Vec<PgError>| {
+            r.truncate(ncols);
+            rows.push(r);
+            ctx.session.notices.borrow_mut().extend(n);
+            Ok(())
+        };
+        let sink = (!is_move).then_some(&mut sink as RowSink);
+        let n = c.portal.fetch(ctx, dir, count, sink)?;
+        Ok((cols, rows, n))
+    })
+}
+
+/// `HoldPinnedPortals` for cursor `name` (a procedure's cursor loop
+/// ending the transaction): run it to its end so it outlives it.
+pub(crate) fn hold(ctx: &QueryCtx, name: &str) -> Result<()> {
+    with_cursor(ctx, name, |c| {
+        if !c.held {
+            c.portal.persist(ctx)?;
+            c.portal.options |= CURSOR_OPT_HOLD;
+            c.held = true;
+        }
+        Ok(())
+    })
 }
 
 /// FETCH's result columns (`UtilityTupleDescriptor`): the cursor's, none

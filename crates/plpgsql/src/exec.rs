@@ -10,9 +10,7 @@
 //! the statement that was running (`err_stmt` is not reset on errors).
 //! Notices get the same lines as they pass each level.
 
-use crate::gram::{
-    BOOL, CURSOR_OPT_NO_SCROLL, Compiler, INT4, RECORD, REFCURSOR, TEXT, valid_sqlstate,
-};
+use crate::gram::{BOOL, Compiler, INT4, RECORD, REFCURSOR, TEXT, valid_sqlstate};
 use crate::nodes::{self, *};
 use crate::{VOID, add_context, with_state};
 use catalog::CatalogSnapshot;
@@ -45,16 +43,6 @@ pub struct CachedPlan {
 /// A transition table visible to a trigger function: its name and
 /// (column name, type, typmod) list.
 pub type EnrCols = (String, Vec<(String, Oid, i32)>);
-
-/// An open cursor's rows (a materialized portal).
-#[derive(Debug)]
-pub struct Portal {
-    pub columns: Vec<SpiColumn>,
-    pub rows: Vec<Row>,
-    /// 0: before the first row; `rows.len() + 1`: after the last.
-    pub pos: usize,
-    pub no_scroll: bool,
-}
 
 /// A record value: its columns and, unless NULL, its fields.
 #[derive(Clone, Debug)]
@@ -1284,17 +1272,16 @@ impl<'f, 'a> Estate<'f, 'a> {
                 body,
             } => {
                 let name = self.open_cursor(*curvar, *argquery, None, None, &[], 0)?;
-                let portal = with_state(self.spi.session(), |st| st.portals.remove(&name));
-                let p = portal.expect("opened");
-                let rc = self.for_query(label.as_deref(), *var, p.columns, p.rows, None, body);
+                let rc = self.for_cursor(label.as_deref(), *var, &name, body)?;
                 // The loop closes the cursor; a bound unnamed cursor's
                 // variable goes back to NULL.
+                self.spi.cursor_close(&name)?;
                 if let Val::Scalar { value, .. } = &mut self.vals[*curvar]
                     && self.unnamed_bound.contains(curvar)
                 {
                     *value = None;
                 }
-                rc?
+                rc
             }
             StmtKind::ForeachA {
                 label,
@@ -1410,13 +1397,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             }
             StmtKind::Close { curvar } => {
                 let name = self.cursor_name(*curvar)?;
-                let gone = with_state(self.spi.session(), |st| st.portals.remove(&name).is_none());
-                if gone {
-                    return Err(error!(
-                        sqlstate::UNDEFINED_CURSOR,
-                        "cursor \"%s\" does not exist", name
-                    ));
-                }
+                self.spi.cursor_close(&name)?;
                 Rc_::Ok
             }
             StmtKind::Commit { chain } | StmtKind::Rollback { chain } => {
@@ -1459,6 +1440,9 @@ impl<'f, 'a> Estate<'f, 'a> {
                 sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
                 "cannot perform transaction commands inside a cursor loop that is not read-only"
             ));
+        }
+        for n in with_state(self.spi.session(), |st| st.pinned.clone()) {
+            self.spi.cursor_hold(&n)?;
         }
         self.spi.end_transaction(commit, chain)?;
         self.cat = self.spi.catalog()?;
@@ -2401,6 +2385,20 @@ impl<'f, 'a> Estate<'f, 'a> {
         limit: u64,
         must_return_tuples: bool,
     ) -> Result<SpiResult> {
+        let (sql, vals, hooks) = self.dyn_query(query, params)?;
+        // EXECUTE doesn't allow transaction control in what it runs.
+        let nonatomic = self.spi.nonatomic.replace(false);
+        let r = self.dynamic_run(&sql, &hooks, &vals, limit, must_return_tuples);
+        self.spi.nonatomic.set(nonatomic);
+        r
+    }
+
+    /// EXECUTE's query string and USING values (and their types).
+    fn dyn_query(
+        &mut self,
+        query: ExprId,
+        params: &[ExprId],
+    ) -> Result<(String, Vec<Option<Datum>>, FixedParams)> {
         let (v, t, _) = self.eval_expr(query)?;
         let Some(v) = v else {
             return Err(error!(
@@ -2417,12 +2415,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             types.push(if t == UNKNOWN { TEXT } else { t });
         }
         self.dyn_params = vals.iter().cloned().zip(types.iter().copied()).collect();
-        let hooks = FixedParams { types };
-        // EXECUTE doesn't allow transaction control in what it runs.
-        let nonatomic = self.spi.nonatomic.replace(false);
-        let r = self.dynamic_run(&sql, &hooks, &vals, limit, must_return_tuples);
-        self.spi.nonatomic.set(nonatomic);
-        r
+        Ok((sql, vals, FixedParams { types }))
     }
 
     fn dynamic_run(
@@ -2530,7 +2523,8 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
     }
 
-    /// `exec_stmt_open` (and a cursor FOR loop's open): the portal name.
+    /// `exec_stmt_open` (and a cursor FOR loop's open): open the query as
+    /// a session portal (`SPI_cursor_open`); returns its name.
     fn open_cursor(
         &mut self,
         curvar: Dno,
@@ -2541,17 +2535,10 @@ impl<'f, 'a> Estate<'f, 'a> {
         options: i32,
     ) -> Result<String> {
         let func = self.func;
-        let xact = self.spi.xact.serial() as usize;
-        with_state(self.spi.session(), |st| {
-            if st.portal_xact != xact {
-                st.portals.clear();
-                st.portal_xact = xact;
-            }
-        });
         let name = match &self.vals[curvar] {
             Val::Scalar { value: Some(v), .. } => {
                 let n = types::textout(v.as_bytes());
-                if with_state(self.spi.session(), |st| st.portals.contains_key(&n)) {
+                if self.spi.cursor_exists(&n)? {
                     return Err(error!(
                         sqlstate::DUPLICATE_CURSOR,
                         "cursor \"%s\" already in use", n
@@ -2560,10 +2547,16 @@ impl<'f, 'a> Estate<'f, 'a> {
                 n
             }
             _ => {
-                let n = with_state(self.spi.session(), |st| {
-                    st.unnamed_portals += 1;
-                    format!("<unnamed portal {}>", st.unnamed_portals)
-                });
+                // matches src/backend/utils/mmgr/portalmem.c CreateNewPortal
+                let n = loop {
+                    let n = with_state(self.spi.session(), |st| {
+                        st.unnamed_portals += 1;
+                        format!("<unnamed portal {}>", st.unnamed_portals)
+                    });
+                    if !self.spi.cursor_exists(&n)? {
+                        break n;
+                    }
+                };
                 self.unnamed_bound.push(curvar);
                 n
             }
@@ -2572,22 +2565,16 @@ impl<'f, 'a> Estate<'f, 'a> {
             nodes::Datum::Var(v) => v.cursor.clone(),
             _ => None,
         };
+        let opts = options | decl.as_ref().map_or(0, |c| c.options);
         // the portal exists (PORTAL_NEW/DEFINED) while its query is planned
         self.spi
             .session()
             .setting_up
             .borrow_mut()
             .push(name.clone());
-        let r = self.open_cursor_query(query, dynquery, params, &decl, argquery);
+        let r = self.open_cursor_query(&name, opts, query, dynquery, params, &decl, argquery);
         self.spi.session().setting_up.borrow_mut().pop();
-        let r = r?;
-        let opts = options | decl.as_ref().map_or(0, |c| c.options);
-        let p = Portal {
-            columns: r.columns,
-            rows: r.rows,
-            pos: 0,
-            no_scroll: opts & CURSOR_OPT_NO_SCROLL != 0,
-        };
+        r?;
         if self.unnamed_bound.last() == Some(&curvar)
             && matches!(self.vals[curvar], Val::Scalar { value: None, .. })
             && let Err(e) = self.check_assignable(curvar)
@@ -2595,26 +2582,37 @@ impl<'f, 'a> Estate<'f, 'a> {
             self.unnamed_bound.pop();
             return Err(e);
         }
-        with_state(self.spi.session(), |st| st.portals.insert(name.clone(), p));
         if let Val::Scalar { value, .. } = &mut self.vals[curvar] {
             *value = Some(text_datum(&name));
         }
         Ok(name)
     }
 
-    /// The query of OPEN, run to its rows.
+    /// Open OPEN's query as portal `name`.
+    #[allow(clippy::too_many_arguments)]
     fn open_cursor_query(
         &mut self,
+        name: &str,
+        opts: i32,
         query: Option<ExprId>,
         dynquery: Option<ExprId>,
         params: &[ExprId],
         decl: &Option<nodes::CursorDecl>,
         argquery: Option<ExprId>,
-    ) -> Result<SpiResult> {
-        Ok(if let Some(q) = query {
-            self.run_expr(q, 0)?.0
+    ) -> Result<()> {
+        let q = if let Some(q) = query {
+            q
         } else if let Some(d) = dynquery {
-            self.dynamic(d, params, 0, false)?
+            // exec_dynquery_with_params + SPI_cursor_parse_open
+            let (sql, vals, hooks) = self.dyn_query(d, params)?;
+            let mode = RawParseMode::Default;
+            let plan = self.spi_call(mode, &sql, true, |s| {
+                s.spi.prepare(&sql, mode, Some(&hooks))
+            })?;
+            Spi::check_cursor_plan(&plan)?;
+            return self.spi_call(mode, &sql, true, |s| {
+                s.spi.cursor_open(name, &plan, &vals, opts)
+            });
         } else if let Some(c) = decl {
             if let Some(a) = argquery {
                 // Assign the arguments to the cursor's argument variables.
@@ -2624,9 +2622,17 @@ impl<'f, 'a> Estate<'f, 'a> {
                     self.move_row(ar, &r.columns, row.as_ref())?;
                 }
             }
-            self.run_expr(c.query, 0)?.0
+            c.query
         } else {
             unreachable!("OPEN without a query")
+        };
+        let e = &self.func.exprs[q];
+        let (mode, sql) = (e.mode, e.query.clone());
+        let p = self.spi_call(mode, &sql, true, |s| s.plan(q))?;
+        Spi::check_cursor_plan(&p.plan)?;
+        let vals = self.param_values(&p)?;
+        self.spi_call(mode, &sql, true, |s| {
+            s.spi.cursor_open(name, &p.plan, &vals, opts)
         })
     }
 
@@ -2645,16 +2651,13 @@ impl<'f, 'a> Estate<'f, 'a> {
                 }
             }
         }
-        let res = with_state(self.spi.session(), |st| {
-            let Some(p) = st.portals.get_mut(&name) else {
-                return Err(error!(
-                    sqlstate::UNDEFINED_CURSOR,
-                    "cursor \"%s\" does not exist", name
-                ));
-            };
-            portal_fetch(p, f.direction, how_many, f.is_move)
-        })?;
-        let (cols, rows, n) = res;
+        let dir = match f.direction {
+            FetchDir::Forward => ast::FetchDirection::Forward,
+            FetchDir::Backward => ast::FetchDirection::Backward,
+            FetchDir::Absolute => ast::FetchDirection::Absolute,
+            FetchDir::Relative => ast::FetchDirection::Relative,
+        };
+        let (cols, rows, n) = self.spi.cursor_fetch(&name, dir, how_many, f.is_move)?;
         if f.is_move {
             self.eval_processed = n;
             self.set_found(n != 0);
@@ -2665,6 +2668,47 @@ impl<'f, 'a> Estate<'f, 'a> {
             self.set_found(!rows.is_empty());
         }
         Ok(())
+    }
+
+    /// `exec_for_query` over cursor `name`, a row at a time (the loop body
+    /// may use `WHERE CURRENT OF`); the portal is pinned meanwhile.
+    fn for_cursor(
+        &mut self,
+        label: Option<&str>,
+        var: Dno,
+        name: &str,
+        body: &'f [Stmt],
+    ) -> Result<Rc_> {
+        with_state(self.spi.session(), |st| st.pinned.push(name.into()));
+        let r = self.for_cursor_rows(label, var, name, body);
+        with_state(self.spi.session(), |st| st.pinned.pop());
+        r
+    }
+
+    fn for_cursor_rows(
+        &mut self,
+        label: Option<&str>,
+        var: Dno,
+        name: &str,
+        body: &'f [Stmt],
+    ) -> Result<Rc_> {
+        let fwd = ast::FetchDirection::Forward;
+        let (cols, mut rows, _) = self.spi.cursor_fetch(name, fwd, 1, false)?;
+        let found = !rows.is_empty();
+        if rows.is_empty() {
+            self.move_row(var, &cols, None)?;
+        }
+        while let Some(r) = rows.pop() {
+            self.move_row(var, &cols, Some(&r))?;
+            let x = self.exec_stmts(body)?;
+            if let Some(x) = self.loop_rc(x, label) {
+                self.set_found(found);
+                return Ok(x);
+            }
+            rows = self.spi.cursor_fetch(name, fwd, 1, false)?.1;
+        }
+        self.set_found(found);
+        Ok(Rc_::Ok)
     }
 }
 
@@ -2713,90 +2757,6 @@ fn is_select_into(sql: &str) -> bool {
         parser::raw_parser(sql, Default::default(), &mut Vec::new()).as_deref(),
         Ok([s]) if matches!(&s.stmt, ast::Stmt::Select(sel) if sel.into_clause.is_some())
     )
-}
-
-/// `PortalRunFetch` on materialized rows: the columns, the rows fetched
-/// (none for MOVE) and how many rows were passed.
-fn portal_fetch(
-    p: &mut Portal,
-    dir: FetchDir,
-    count: i64,
-    is_move: bool,
-) -> Result<(Vec<SpiColumn>, Vec<Row>, u64)> {
-    let n = p.rows.len();
-    let backward_err = || {
-        error!(
-            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            "cursor can only scan forward"
-        )
-        .hint(
-            "Declare it with SCROLL option to enable backward scan.",
-            vec![],
-        )
-    };
-    let mut out = Vec::new();
-    let mut moved = 0u64;
-    let row_at = |p: &Portal, i: usize| (i >= 1 && i <= n).then(|| p.rows[i - 1].clone());
-    match dir {
-        FetchDir::Absolute | FetchDir::Relative => {
-            let target = if dir == FetchDir::Absolute {
-                if count >= 0 {
-                    count
-                } else {
-                    n as i64 + 1 + count
-                }
-            } else {
-                p.pos as i64 + count
-            };
-            // (DoPortalRunFetch: FETCH_ABSOLUTE with a negative count runs to
-            // the end, then steps backward)
-            if (target < p.pos as i64 || (dir == FetchDir::Absolute && count < 0)) && p.no_scroll {
-                return Err(backward_err());
-            }
-            let t = target.clamp(0, n as i64 + 1) as usize;
-            p.pos = t;
-            if let Some(r) = row_at(p, t) {
-                moved = 1;
-                if !is_move {
-                    out.push(r);
-                }
-            }
-        }
-        FetchDir::Forward | FetchDir::Backward => {
-            let (fwd, cnt) = match (dir, count) {
-                (FetchDir::Forward, c) if c < 0 => (false, -c),
-                (FetchDir::Backward, c) if c < 0 => (true, -c),
-                (FetchDir::Forward, c) => (true, c),
-                (_, c) => (false, c),
-            };
-            if !fwd && p.no_scroll {
-                return Err(backward_err());
-            }
-            for _ in 0..cnt {
-                if fwd {
-                    if p.pos > n {
-                        break;
-                    }
-                    p.pos += 1;
-                } else {
-                    if p.pos == 0 {
-                        break;
-                    }
-                    p.pos -= 1;
-                }
-                match row_at(p, p.pos) {
-                    Some(r) => {
-                        moved += 1;
-                        if !is_move {
-                            out.push(r);
-                        }
-                    }
-                    None => break,
-                }
-            }
-        }
-    }
-    Ok((p.columns.clone(), out, moved))
 }
 
 fn composite_not_supported() -> PgError {

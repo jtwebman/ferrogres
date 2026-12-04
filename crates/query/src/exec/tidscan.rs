@@ -31,7 +31,7 @@ enum TidArg {
     One(ExprState),
     Array(ExprState),
     /// `CURRENT OF cursor` on table (oid).
-    Current(String, storage::Oid),
+    Current(ExprState, storage::Oid),
 }
 
 pub struct TidNode {
@@ -98,7 +98,10 @@ impl TidNode {
                         args.push(TidArg::One(e));
                     }
                 }
-                Expr::CurrentOf(c) => args.push(TidArg::Current(c.cursor_name.clone(), c.relid)),
+                Expr::CurrentOf(c) => args.push(TidArg::Current(
+                    super::expr::current_of_name(cat, c, &l)?,
+                    c.relid,
+                )),
                 Expr::ScalarArrayOp(s) => args.push(TidArg::Array(compile(cat, &s.args[1], &l)?)),
                 // an OR arm that is an AND: its first usable qual was
                 // chosen by the planner, so the arm is the qual itself
@@ -178,7 +181,11 @@ impl TidNode {
                 // matches execCurrentOf's "some other inheritance child
                 // produced the row": nothing on this member
                 TidArg::Current(name, relid) => {
-                    if let Some((r, t)) = crate::portalcmds::current_of_tid(&cx.io, name, *relid)?
+                    let Some(name) = name.eval(&[], cx, None)? else {
+                        continue;
+                    };
+                    let name = String::from_utf8_lossy(name.as_bytes());
+                    if let Some((r, t)) = crate::portalcmds::current_of_tid(&cx.io, &name, *relid)?
                         && r == self.relid
                     {
                         tids.push(t);

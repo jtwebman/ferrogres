@@ -1145,6 +1145,8 @@ fn alter_table_rec(
                     );
                     return Err(ps.pos(e, def.location));
                 }
+                // matches src/backend/commands/tablecmds.c ATPrepAlterColumnType
+                crate::aclchk::check_type_usage(ctx, cat, t.typid)?;
                 (
                     ALTER_TYPE,
                     Work::AlterType {
@@ -1658,6 +1660,8 @@ fn exec_cmd<'a>(
             let col = crate::utility::column_def(&mut ps, def, &relname, true)?;
             let default_expr = col.1;
             let mut col = col.0;
+            // BuildDescForRelation
+            crate::aclchk::check_type_usage(ctx, &tab.cur, col.typid)?;
             // a domain's default is what the existing rows get (not stored
             // as the column's default)
             let type_default = match (&default_expr, tab.cur.typ(col.typid)) {
@@ -1704,6 +1708,8 @@ fn exec_cmd<'a>(
                 Some(e) => expr_references(&tab.cur, e)?,
                 None => Vec::new(),
             };
+            // AddRelationNewConstraints
+            crate::aclchk::check_usage_on_types(ctx, &tab.cur, &col.default_deps)?;
             col.default = default_expr.as_ref().map(node_to_string);
             // The fast default: a non-volatile default evaluated once.
             let mut missing = None;
@@ -2103,6 +2109,8 @@ fn exec_cmd<'a>(
                 Some(e) => expr_references(&tab.cur, e)?,
                 None => Vec::new(),
             };
+            // AddRelationNewConstraints
+            crate::aclchk::check_usage_on_types(ctx, &tab.cur, &deps)?;
             let adbin = new.as_ref().map(node_to_string);
             tab.cur =
                 tab.cur
@@ -2733,6 +2741,7 @@ fn exec_cmd<'a>(
                 relid,
                 &c,
                 (tab.recurse, tab.recursing),
+                false,
                 &mut verify,
             )?;
             tab.verify.extend(verify);
@@ -3972,6 +3981,10 @@ pub(crate) fn create_table_as(
             sqlstate::SYNTAX_ERROR,
             "too many column names were specified"
         ));
+    }
+    // BuildDescForRelation: USAGE on every column's type
+    for c in &columns {
+        crate::aclchk::check_type_usage(ctx, cat, c.typid)?;
     }
     let def = CreateTable {
         name: rv.relname.clone(),

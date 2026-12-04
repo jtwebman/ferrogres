@@ -493,6 +493,7 @@ pub(super) fn exec(
                 relid,
                 &con,
                 (true, false),
+                true,
                 &mut verify,
             )?;
             tab.verify.extend(verify);
@@ -514,6 +515,7 @@ pub(super) fn exec(
                 (t.typbasetype, t.typtypmod),
                 &con,
                 &t.typname,
+                true,
             )?;
             x.command_counter_increment()?;
             crate::domaincmds::validate_domain(&pcx, &next, ctx, domain, Some(&conbin))?;

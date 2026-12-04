@@ -749,6 +749,7 @@ struct Params {
 
 fn interpret_parameters(
     cx: &Cx,
+    ctx: &QueryCtx,
     params: &[ast::FunctionParameter],
     lang: Oid,
     is_procedure: bool,
@@ -822,6 +823,7 @@ fn interpret_parameters(
                 ));
             }
         };
+        crate::aclchk::check_type_usage(ctx, cx.cat, toid)?;
         if t.setof {
             return Err(invalid(
                 if is_procedure {
@@ -1248,7 +1250,7 @@ fn create_function(
         ));
     }
 
-    let params = interpret_parameters(cx, &s.parameters, lang_oid, s.is_procedure, notices)?;
+    let params = interpret_parameters(cx, ctx, &s.parameters, lang_oid, s.is_procedure, notices)?;
     let (rettype, retset) = if s.is_procedure {
         (
             if params.required != 0 {
@@ -1310,6 +1312,7 @@ fn create_function(
                 oid
             }
         };
+        crate::aclchk::check_type_usage(ctx, cat, t)?;
         if params.required != 0 && t != params.required {
             return Err(error!(
                 sqlstate::INVALID_FUNCTION_DEFINITION,
@@ -1486,14 +1489,17 @@ fn create_function(
     for d in &params.defaults {
         expr_deps.extend(crate::utility::expr_references(cat, d)?);
     }
-    expr_deps.extend(trfoids.iter().map(|&t| (catalog::PG_TRANSFORM, t, 0)));
+    let mut body_deps = Vec::new();
     if let Some((qs, _)) = &body_queries {
         // recordDependencyOnExpr over the body (pg_proc.c ProcedureCreate)
-        expr_deps.extend(crate::view::queries_references(
-            cat,
-            &qs.iter().collect::<Vec<_>>(),
-        )?);
+        body_deps = crate::view::queries_references(cat, &qs.iter().collect::<Vec<_>>())?;
     }
+    // matches src/backend/catalog/pg_proc.c ProcedureCreate: USAGE on the
+    // types the body and the defaults use
+    crate::aclchk::check_usage_on_types(ctx, cat, &body_deps)?;
+    crate::aclchk::check_usage_on_types(ctx, cat, &expr_deps)?;
+    expr_deps.extend(trfoids.iter().map(|&t| (catalog::PG_TRANSFORM, t, 0)));
+    expr_deps.extend(body_deps);
     // matches pg_proc.c ProcedureCreate: warn about a dependency on a temporary object
     // (find_temp_object), unless the function itself is temporary.
     let temp_ns = cat

@@ -25,6 +25,60 @@ use parser::ast::{ObjectType, Stmt};
 use std::collections::BTreeSet;
 use storage::Oid;
 
+/// `object_aclcheck(TypeRelationId, typ, role, ACL_USAGE)` failing with
+/// `aclcheck_error_type` (an array names its element type), the name as
+/// search path `sp` shows it.
+// matches src/backend/catalog/aclchk.c aclcheck_error_type
+pub(crate) fn check_type_usage_in(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    sp: &catalog::SearchPath,
+    typ: Oid,
+) -> Result<()> {
+    if ctx.superuser
+        || cat.object_aclcheck(catalog::PG_TYPE_RELID, typ, ctx.role, catalog::ACL_USAGE)
+    {
+        return Ok(());
+    }
+    let t = match cat.element_type(typ) {
+        0 => typ,
+        e => e,
+    };
+    let name = crate::analyze::format_type_be(cat, sp, t);
+    Err(aclcheck_error(ObjectType::Type, &name))
+}
+
+/// [`check_type_usage_in`] with the current search path.
+pub(crate) fn check_type_usage(ctx: &QueryCtx, cat: &CatalogSnapshot, typ: Oid) -> Result<()> {
+    check_type_usage_in(ctx, cat, ctx.search_path, typ)
+}
+
+/// `check_usage_on_types` (dependency.c `CheckUsageOnTypesInExpr`): USAGE
+/// on each type among an expression's references `refs` (`(classid,
+/// objid, objsubid)`), pinned ones aside.
+pub(crate) fn check_usage_on_types(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    refs: &[(Oid, Oid, i32)],
+) -> Result<()> {
+    check_usage_on_types_in(ctx, cat, ctx.search_path, refs)
+}
+
+pub(crate) fn check_usage_on_types_in(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    sp: &catalog::SearchPath,
+    refs: &[(Oid, Oid, i32)],
+) -> Result<()> {
+    const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
+    for &(class, obj, _) in refs {
+        if class == catalog::PG_TYPE_RELID && obj >= FIRST_UNPINNED_OBJECT_ID {
+            check_type_usage_in(ctx, cat, sp, obj)?;
+        }
+    }
+    Ok(())
+}
+
 /// `aclcheck_error(ACLCHECK_NO_PRIV, objtype, name)`.
 pub fn aclcheck_error(objtype: ObjectType, name: &str) -> PgError {
     use ObjectType as O;

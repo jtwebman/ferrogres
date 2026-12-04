@@ -553,6 +553,8 @@ pub struct SqlValueFunction {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CurrentOfExpr {
     pub cursor_name: String,
+    /// The `PARAM_EXTERN` refcursor naming the cursor instead (0: none).
+    pub cursor_param: usize,
     /// The target table (`cvarno`'s relation).
     pub relid: Oid,
     pub args: Vec<Expr>,
