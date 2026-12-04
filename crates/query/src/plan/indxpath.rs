@@ -1456,10 +1456,7 @@ impl Rel<'_, '_> {
             if var_on_left {
                 Some(op)
             } else {
-                self.cat
-                    .oper(op)
-                    .map(|o| o.oprcom)
-                    .filter(|&c| c != 0)
+                self.cat.oper(op).map(|o| o.oprcom).filter(|&c| c != 0)
             }
         };
         let props = |op: Oid, fam: Oid| {
