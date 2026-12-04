@@ -1157,6 +1157,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-213: our regex engine only knows C-locale ctype. collate.utf8 (and collate.icu/collate.linux.utf8 likely): `~*` with non-ASCII ranges, [[:punct:]], \d etc. under builtin C.UTF-8 / PG_UNICODE_FAST (regc_pg_locale.c pg_wc_isdigit/isalpha/ispunct/toupper... per provider, cached per collation). Thread the collation through compile and cache key.
 - done when: collate.utf8 passes individually; stock 0 diffs.
 
+### P1-216 plpgsql + privileges sweep (179 run)
+- status: doing (agent, branch p1-216)
+- deps: —
+- owns: crates/plpgsql, crates/query (acl checks, rolecmds, trigger transition tables)
+- do: plpgsql.out (174 lines): "transition table \"%s\" cannot be referenced in a persistent object" raised for transition tables used in trigger functions' queries (only views/rules are persistent); "cursor \"%s\" does not exist"; "could not determine polymorphic type"; other hunks. privileges.out (201 lines): "role \"%s\" has already been granted membership in role \"%s\" by role \"%s\"" NOTICE where stock differs; sro_ifun / security-restricted operation cases ("%s called by %s" messages from the test's functions show we run index/maintenance functions as the wrong user: CREATE INDEX / REINDEX / CLUSTER / VACUUM / ANALYZE / REFRESH MV must switch to the table owner with SECURITY_RESTRICTED_OPERATION, SetUserIdAndSecContext); "permission denied for schema reindex_test"; the aborted-transaction cascades after the first error.
+- done when: listed hunks gone (files run individually); stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
