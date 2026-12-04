@@ -2651,6 +2651,8 @@ pub struct ScanCost {
     pub rel_rows: f64,
     /// The table's tuple count (`baserel->tuples`).
     pub tuples: f64,
+    /// A partial (parallel) scan's workers (0: not partial).
+    pub workers: u32,
 }
 
 /// Run-time pruning of a partitioned table's Append (`PartitionPruneInfo`):
@@ -2692,6 +2694,7 @@ impl Plan {
             Plan::SeqScan { parallel, .. }
             | Plan::TidScan { parallel, .. }
             | Plan::Append { parallel, .. } => *parallel,
+            Plan::IndexScan { cost, .. } | Plan::BitmapHeapScan { cost, .. } => cost.workers,
             _ => 0,
         }
     }

@@ -877,7 +877,7 @@ impl Planner<'_, '_> {
             .unwrap_or(0);
         let (pages, _) = super::cost::rel_size(self.cat, c.relid, cur);
         let workers =
-            super::parallel::compute_parallel_worker(self.cat, env, c.relid, pages, -1.0, true);
+            super::parallel::compute_parallel_worker(self.cat, env.par, c.relid, pages, -1.0, true);
         if workers == 0 {
             return Ok(None);
         }
@@ -891,6 +891,8 @@ impl Planner<'_, '_> {
         let ms = self.member_scan(rti, c, cols.clone(), qual.clone());
         let w = super::indxpath::Want {
             partial_workers: workers,
+            parallel: true,
+            member: true,
             ..Default::default()
         };
         super::indxpath::cheapest_partial(self.cat, env, &w, &ms.scanrel(self))

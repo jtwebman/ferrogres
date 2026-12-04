@@ -84,7 +84,7 @@ pub(crate) fn mode_ok(cat: &CatalogSnapshot, env: Option<&Env>, q: &Query) -> bo
 /// minimum size).
 pub(crate) fn compute_parallel_worker(
     cat: &CatalogSnapshot,
-    env: &Env,
+    p: super::indxpath::Parallel,
     relid: Oid,
     pages: f64,
     index_pages: f64,
@@ -94,7 +94,6 @@ pub(crate) fn compute_parallel_worker(
         (r.reloptions.iter().flatten())
             .find_map(|o| o.strip_prefix("parallel_workers=")?.parse::<u32>().ok())
     });
-    let p = env.par;
     let workers = match reloption {
         Some(n) => n,
         None => {
@@ -148,18 +147,15 @@ pub(crate) fn rel_consider_parallel(
 }
 
 impl super::Planner<'_, '_> {
-    /// The workers of table `rti`'s partial scans with `quals`
-    /// (`create_plain_partial_paths`); 0: no partial path.
-    pub(super) fn partial_workers(&self, rti: usize, relid: Oid, quals: &[Expr]) -> u32 {
-        let Some(env) = self.g.env else { return 0 };
-        // ponytail: no parallel index scans yet; with seq scans disabled a
-        // partial seq scan would beat a serial index scan
-        let disabled = !env.enable.seqscan && self.cat.rel(relid).is_some_and(|r| r.relhasindex);
-        if !self.g.parallel_ok
-            || disabled
-            || !rel_consider_parallel(self.cat, self.q.rte(rti), quals)
-        {
-            return 0;
+    /// Whether table `rti` scanned with `quals` may have partial paths
+    /// (`consider_parallel`), and its partial seq scan's workers
+    /// (`create_plain_partial_paths`; 0: none).
+    pub(super) fn partial_workers(&self, rti: usize, relid: Oid, quals: &[Expr]) -> (bool, u32) {
+        let Some(env) = self.g.env else {
+            return (false, 0);
+        };
+        if !self.g.parallel_ok || !rel_consider_parallel(self.cat, self.q.rte(rti), quals) {
+            return (false, 0);
         }
         let cur = self
             .cat
@@ -167,7 +163,10 @@ impl super::Planner<'_, '_> {
             .and_then(|l| env.cluster.nblocks(l))
             .unwrap_or(0);
         let (pages, _) = super::cost::rel_size(self.cat, relid, cur);
-        compute_parallel_worker(self.cat, env, relid, pages, -1.0, false)
+        (
+            true,
+            compute_parallel_worker(self.cat, env.par, relid, pages, -1.0, false),
+        )
     }
 }
 

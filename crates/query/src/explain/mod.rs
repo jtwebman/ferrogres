@@ -1805,7 +1805,11 @@ impl<'a> Ex<'a> {
                 split: AggSplit::Final,
                 ..
             } => format!("Finalize {pname}"),
-            Plan::Hash { .. } | Plan::HashJoin { .. } | Plan::Append { .. }
+            Plan::Hash { .. }
+            | Plan::HashJoin { .. }
+            | Plan::Append { .. }
+            | Plan::IndexScan { .. }
+            | Plan::BitmapHeapScan { .. }
                 if text && p.parallel_aware() =>
             {
                 format!("Parallel {pname}")
@@ -3691,7 +3695,10 @@ impl<'a> Estimator<'a> {
             return e.rows;
         }
         match shown(p, lvl).p {
-            Plan::SeqScan { scanrelid, .. } | Plan::TidScan { scanrelid, .. } => {
+            Plan::SeqScan { scanrelid, .. }
+            | Plan::TidScan { scanrelid, .. }
+            | Plan::IndexScan { scanrelid, .. }
+            | Plan::BitmapHeapScan { scanrelid, .. } => {
                 (self.rels.borrow().get(&(lvl, *scanrelid))).map_or(e.rows, |r| r.1)
             }
             Plan::Hash { child, .. }
