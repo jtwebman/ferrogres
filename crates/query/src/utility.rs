@@ -1046,7 +1046,8 @@ pub(crate) fn column_def(
             inhcount: 0,
             is_local: true,
             compression,
-            storage,
+            storage: 0,
+            storage_clause: storage,
         },
         default,
     ))
@@ -1207,6 +1208,7 @@ pub(crate) fn create_relation_ext(
                     is_local: true,
                     compression: 0,
                     storage: 0,
+                    storage_clause: 0,
                 });
             }
         }

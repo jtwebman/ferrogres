@@ -250,6 +250,7 @@ pub(crate) fn merge_attributes(
                         is_local: false,
                         compression: a.attcompression,
                         storage: a.attstorage,
+                        storage_clause: 0,
                     });
                     defaults.push(None);
                     inh.len() - 1
@@ -435,15 +436,15 @@ pub(crate) fn merge_attributes(
                 errors::args![kind(def.generated), kind(new.generated)],
             ));
         }
-        let own_storage = if def.storage == 0 { new.storage } else { 0 };
+        // The table's own STORAGE clause loses to a parent's (DefineRelation
+        // prefers `entry->storage`).
+        if def.storage == 0 {
+            def.storage_clause = new.storage_clause;
+        }
         merge_storage_compression(
             &mut def.storage,
             &mut def.compression,
-            // ponytail: the table's own STORAGE clause is in `new.storage` too, and
-            // stock ignores it when the parent set one (DefineRelation prefers
-            // `entry->storage`), so only a parent-less value is taken. A LIKE
-            // ... INCLUDING STORAGE conflict with a parent is not reported.
-            own_storage,
+            new.storage,
             new.compression,
             attname,
             false,

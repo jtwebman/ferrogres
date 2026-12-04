@@ -18,9 +18,10 @@ use catalog::{
 };
 use errors::{PgError, Result, error, sqlstate};
 use parser::ast::{
-    self, CREATE_TABLE_LIKE_COMMENTS, CREATE_TABLE_LIKE_CONSTRAINTS, CREATE_TABLE_LIKE_DEFAULTS,
-    CREATE_TABLE_LIKE_COMPRESSION, CREATE_TABLE_LIKE_GENERATED, CREATE_TABLE_LIKE_STORAGE, CREATE_TABLE_LIKE_IDENTITY, CREATE_TABLE_LIKE_INDEXES,
-    CREATE_TABLE_LIKE_STATISTICS, ObjectType, SortByDir, SortByNulls, TableLikeClause,
+    self, CREATE_TABLE_LIKE_COMMENTS, CREATE_TABLE_LIKE_COMPRESSION, CREATE_TABLE_LIKE_CONSTRAINTS,
+    CREATE_TABLE_LIKE_DEFAULTS, CREATE_TABLE_LIKE_GENERATED, CREATE_TABLE_LIKE_IDENTITY,
+    CREATE_TABLE_LIKE_INDEXES, CREATE_TABLE_LIKE_STATISTICS, CREATE_TABLE_LIKE_STORAGE, ObjectType,
+    SortByDir, SortByNulls, TableLikeClause,
 };
 use storage::Oid;
 
@@ -182,6 +183,7 @@ pub(crate) fn transform(cx: &Cx, ctx: &QueryCtx, l: &TableLikeClause) -> Result<
             is_local: true,
             compression: 0,
             storage: 0,
+            storage_clause: 0,
         };
         // expandTableLikeClause: INCLUDING STORAGE / COMPRESSION
         if opts & CREATE_TABLE_LIKE_STORAGE != 0 {

@@ -121,6 +121,7 @@ pub(crate) fn create(
             is_local: true,
             compression: 0,
             storage: 0,
+            storage_clause: 0,
         });
     }
     if names.next().is_some() {

@@ -933,7 +933,11 @@ pub(crate) fn kept_compressed(
             && t.chunk_id.is_none()
             && let Some(m) = t.method
         {
-            let method = if u32::from(m) == TOAST_LZ4_COMPRESSION_ID { b'l' } else { b'p' };
+            let method = if u32::from(m) == TOAST_LZ4_COMPRESSION_ID {
+                b'l'
+            } else {
+                b'p'
+            };
             raw[i] = compress_datum(&t.bytes, method)?;
         }
     }
