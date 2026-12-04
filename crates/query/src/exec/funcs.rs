@@ -1564,6 +1564,42 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
                 6246 | 6002 | 3597 | 3593
             ))))
         }),
+        // regress.c expanded_record_identity / _info / _field_text: a
+        // composite read through its header's row type
+        "expanded_record_identity" => Native::Scalar(|_, a| Ok(a[0].clone())),
+        "expanded_record_info" => Native::Scalar(|cx, a| {
+            let d = a[0].as_ref().unwrap();
+            let (typid, typmod) =
+                catalog::record::type_and_typmod(d).ok_or_else(catalog::record::corrupt)?;
+            let natts = super::record::deform(cx.io.cat, d)?.desc.len();
+            let s = format!(
+                "type {}, typmod is default: {}, natts {natts}",
+                crate::analyze::format_type_be(cx.io.cat, cx.io.sp, typid),
+                // a named type's header holds its attribute version instead
+                if typid != catalog::pseudo::RECORD || typmod == -1 {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+            Ok(Some(text(s.into_bytes())))
+        }),
+        "expanded_record_field_text" => Native::Scalar(|cx, a| {
+            let mut r = super::record::deform(cx.io.cat, a[0].as_ref().unwrap())?;
+            let n = a[1].as_ref().unwrap().as_i32();
+            if n < 1 || n as usize > r.desc.len() {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "field number %d out of range", n
+                ));
+            }
+            let i = n as usize - 1;
+            let Some(v) = r.vals[i].take() else {
+                return Ok(None);
+            };
+            let s = typeio::output(cx.io, r.desc[i].typid, &v)?;
+            Ok(Some(text(s.into_bytes())))
+        }),
         "test_canonicalize_path" => Native::Scalar(|_, a| {
             let Some(d) = &a[0] else { return Ok(None) };
             let p = String::from_utf8_lossy(d.as_bytes());
