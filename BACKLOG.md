@@ -965,7 +965,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone; stock 0 diffs; regress count not lower.
 
 ### P1-195 PL/pgSQL EXECUTE of a multi-statement string analyzes all statements up front
-- status: doing (agent, branch p1-195)
+- status: done
 - deps: —
 - owns: crates/plpgsql (exec_stmt_dynexecute), crates/query (SPI multi-statement execution)
 - do: from P2-12: `EXECUTE 'create table x (a int); insert into x values (1)'` fails with "relation \"x\" does not exist"; upstream (spi.c _SPI_execute_plan with a raw parse list) analyzes each statement right before running it. Same for SPI_execute / multi-statement simple queries if they share the path.
@@ -993,7 +993,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: generated_virtual hunk gone; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
-- status: doing (agent, branch p1-195)
+- status: done
 - deps: —
 - owns: crates/storage (toast write), crates/catalog (ColumnDef storage), crates/query (tablecmds create, inheritance merge)
 - do: from P1-191: values copied by CTAS / INSERT ... SELECT / matviews / partition routing keep their compressed form (Datum::Toasted) instead of being recompressed with the target's method (toast_tuple_init / heap_toast_insert_or_update reuse; compression_lz4 hunks); bug: CREATE TABLE ignores a column's STORAGE clause (attstorage stays type default; ALTER ... SET STORAGE works) — add storage to catalog::ColumnDef; "column \"%s\" has a compression method conflict" on inheritance merge (tablecmds.c MergeAttributes).
@@ -1704,6 +1704,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-192: CREATE TABLE STORAGE clause (ColumnDef storage/storage_clause, shared attribute_storage), LIKE INCLUDING STORAGE/COMPRESSION, inheritance storage/compression merge + conflict errors, inline-compressed values keep their method on copy (recompressed with the stored method, ponytail). compression, compression_lz4 pass individually.
+- P1-195: Spi::execute_oneshot analyzes each statement of an EXECUTE string right before running it (multi-statement create+insert works). Cases in stock plpgsql.
 - P1-194: partition whole-row Var deparsed `(p.*)::parent` (no ConvertRowtypeExpr node; printing-side), JsonExpr simple node in deparse, jsp_is_mutable (index exprs over datetime jsonpath refused), "cannot drop portal ... being set up" for PL/pgSQL cursors during OPEN. Stock near_pass_159b. Whole stock 209/209.
 - P1-193: arbiter inference simplifies COALESCE over NOT NULL cols; EXISTS subplans planned for first row; constant ORDER BY key redundant (not under grouping sets); function RTEs const-folded, constant scalar call pulled up; VIRTUAL NOT NULL checked on rewrite; nested SRF refs in EXPLAIN. insert_conflict, tsearch pass individually. Stock near_pass_159.
 - P2-12: durability: data folder lock taken at startup (a second server refuses), shutdown refuses connections → ends sessions → checkpoint → removes sockets → postmaster.pid last; commits delay online checkpoints (DELAY_CHKPT_START, a commit before the redo point could be lost in recovery). Stock tests durability_restarts (+ ignored _long, DURABILITY_CYCLES). Whole stock 207/207.
