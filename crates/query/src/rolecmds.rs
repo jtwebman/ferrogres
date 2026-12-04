@@ -34,6 +34,8 @@ pub fn handles(stmt: &Stmt) -> bool {
         | Stmt::DropOwned(_)
         | Stmt::ReassignOwned(_) => true,
         Stmt::Rename(r) => r.rename_type == ObjectType::Role,
+        // reached from procedural code only: the server runs a top-level one
+        Stmt::AlterOwner(a) => a.object_type == ObjectType::Database,
         _ => false,
     }
 }
@@ -45,6 +47,7 @@ fn tag(stmt: &Stmt) -> &'static str {
             RoleStmtType::User => "CREATE ROLE",
             RoleStmtType::Group => "CREATE ROLE",
         },
+        Stmt::AlterOwner(_) => "ALTER DATABASE",
         Stmt::AlterRole(_) | Stmt::Rename(_) => "ALTER ROLE",
         Stmt::DropRole(_) => "DROP ROLE",
         Stmt::DropOwned(_) => "DROP OWNED",
@@ -1689,6 +1692,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             "cannot execute %s in a read-only transaction",
             match stmt {
                 Stmt::CreateRole(_) => "CREATE ROLE",
+                Stmt::AlterOwner(_) => "ALTER DATABASE",
                 Stmt::AlterRole(_) | Stmt::Rename(_) => "ALTER ROLE",
                 Stmt::DropRole(_) => "DROP ROLE",
                 Stmt::DropOwned(_) => "DROP OWNED",
@@ -1720,6 +1724,29 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Stmt::DropOwned(d) => st.drop_owned(d)?,
         Stmt::ReassignOwned(r) => st.reassign_owned(r)?,
         Stmt::Rename(r) => st.rename_role(r.subname.as_deref().unwrap_or_default(), &r.newname)?,
+        Stmt::AlterOwner(a) => {
+            // AlterDatabaseOwner
+            let new_owner = st.spec_oid(&a.newowner)?;
+            let dbname = match &a.object {
+                Some(parser::ast::Node::String(s)) => s.as_str(),
+                _ => "",
+            };
+            ctx.catalog.change_database_owner(
+                ctx.xact,
+                dbname,
+                new_owner,
+                ctx.role,
+                ctx.superuser,
+            )?;
+            // pg_database is cached in the snapshot: show the new owner
+            // (pg_database_owner membership follows datdba) at once.
+            // ponytail: the cached datacl keeps the old owner's entries
+            let mut rows = ctx.catalog.rows.clone();
+            if let Some(d) = rows.database.iter_mut().find(|d| d.datname == dbname) {
+                d.datdba = new_owner;
+            }
+            st.cur = Some(catalog::CatalogSnapshot::new(ctx.catalog.db, rows));
+        }
         _ => unreachable!(),
     }
     Ok(UtilityResult {

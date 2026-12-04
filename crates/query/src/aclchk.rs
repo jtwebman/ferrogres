@@ -133,6 +133,12 @@ pub fn relkind_objtype(relkind: u8) -> ObjectType {
 
 /// Whether the current user may act as the owner (`object_ownercheck`,
 /// with superusers always allowed).
+/// `pg_class_aclcheck(relid, GetUserId(), ACL_MAINTAIN) == ACLCHECK_OK`
+/// (`RangeVarCallbackMaintainsTable`).
+pub fn maintains(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> bool {
+    ctx.superuser || cat.pg_class_aclmask(relid, ctx.role, catalog::ACL_MAINTAIN, MaskHow::Any) != 0
+}
+
 pub fn owns(ctx: &QueryCtx, owner: Oid) -> bool {
     ctx.superuser || ctx.catalog.has_privs_of_role(ctx.role, owner)
 }

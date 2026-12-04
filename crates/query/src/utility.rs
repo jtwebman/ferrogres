@@ -157,6 +157,7 @@ pub fn changes_shared_catalogs(stmt: &Stmt) -> bool {
         | Stmt::ReassignOwned(_) => true,
         Stmt::Rename(r) => r.rename_type == ObjectType::Role,
         Stmt::Grant(g) => g.objtype == ObjectType::Database,
+        Stmt::AlterOwner(a) => a.object_type == ObjectType::Database,
         _ => false,
     }
 }

@@ -40,6 +40,17 @@ pub(crate) fn fold_query(cx: &ExecCx, q: &mut Query) -> Result<()> {
     .query(q)
 }
 
+/// `eval_const_expressions` of one expression.
+pub(crate) fn fold_expr(cx: &ExecCx, e: Expr) -> Result<Expr> {
+    Ece {
+        cx,
+        case_val: None,
+        bound: None,
+        notnull: HashSet::new(),
+    }
+    .fold(e)
+}
+
 /// [`fold_query`] with the external Params replaced by the constants
 /// `bound` (a custom plan of a prepared statement: `PARAM_FLAG_CONST`).
 pub(crate) fn fold_query_bound(cx: &ExecCx, q: &mut Query, bound: &[Option<Datum>]) -> Result<()> {

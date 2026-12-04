@@ -2643,7 +2643,7 @@ fn reindex(
     let indexes: Vec<(Oid, Option<Oid>)> = match stmt.kind {
         // ReindexPartitions: the indexes of the leaf partitions
         ReindexObjectType::Index if rel.relkind == b'I' => {
-            if !crate::aclchk::owns(ctx, rel.relowner) {
+            if !heap_maintained(ctx, cat, relid) {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
                     "permission denied for index %s", &rel.relname
@@ -2655,7 +2655,7 @@ fn reindex(
                 .collect()
         }
         ReindexObjectType::Table if rel.relkind == b'p' => {
-            if !crate::aclchk::owns(ctx, rel.relowner) {
+            if !heap_maintained(ctx, cat, relid) {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
                     "permission denied for table %s", &rel.relname
@@ -2676,7 +2676,7 @@ fn reindex(
                     "\"%s\" is not an index", &rv.relname
                 ));
             }
-            if !crate::aclchk::owns(ctx, rel.relowner) {
+            if !heap_maintained(ctx, cat, relid) {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
                     "permission denied for index %s", &rel.relname
@@ -2691,7 +2691,7 @@ fn reindex(
                     "\"%s\" is not a table or materialized view", &rv.relname
                 ));
             }
-            if !crate::aclchk::owns(ctx, rel.relowner) {
+            if !heap_maintained(ctx, cat, relid) {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
                     "permission denied for table %s", &rel.relname
@@ -2721,6 +2721,18 @@ fn reindex(
         }
     };
     reindex_all(ctx, cat, indexes, concurrent)
+}
+
+/// `has_privs_of_role(GetUserId(), ROLE_PG_MAINTAIN)`.
+fn pg_maintain(ctx: &QueryCtx) -> bool {
+    ctx.catalog
+        .has_privs_of_role(ctx.role, catalog::ROLE_PG_MAINTAIN)
+}
+
+/// MAINTAIN on the table of `relid` (an index: its heap).
+fn heap_maintained(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> bool {
+    let heap = cat.index(relid).map_or(relid, |i| i.indrelid);
+    crate::aclchk::maintains(ctx, cat, heap)
 }
 
 /// A table's indexes, then its TOAST table's, which stay where they are
@@ -2759,8 +2771,8 @@ fn reindex_multiple(
                 "schema \"%s\" does not exist", name
             ));
         };
-        if !crate::aclchk::owns(ctx, nsp.nspowner) {
-            return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, name));
+        if !crate::aclchk::owns(ctx, nsp.nspowner) && !pg_maintain(ctx) {
+            return Err(crate::aclchk::not_owner_error(ObjectType::Schema, name));
         }
         Some(nsp.oid)
     } else {
@@ -2771,8 +2783,8 @@ fn reindex_multiple(
                 "can only reindex the currently open database"
             ));
         }
-        if !crate::aclchk::owns(ctx, db.datdba) {
-            return Err(crate::aclchk::aclcheck_error(
+        if !crate::aclchk::owns(ctx, db.datdba) && !pg_maintain(ctx) {
+            return Err(crate::aclchk::not_owner_error(
                 ObjectType::Database,
                 &db.datname,
             ));
@@ -2799,8 +2811,8 @@ fn reindex_multiple(
         {
             continue;
         }
-        // shared catalogs need MAINTAIN on the relation (here: ownership)
-        if !crate::aclchk::owns(ctx, r.relowner) {
+        // RangeVarCallbackMaintainsTable's check, skipping what fails it
+        if !crate::aclchk::maintains(ctx, cat, t) {
             continue;
         }
         if concurrent && catalog_oid(t) {
