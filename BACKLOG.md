@@ -1125,7 +1125,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: predicate nested outer-join hunks gone; join hunk count lower; whole stock 0 diffs; regress count not lower.
 
 ### P1-212 subscriptions (catalog side) + REINDEX TABLESPACE/SYSTEM/DATABASE
-- status: doing (agent, branch p1-212)
+- status: done
+- note: subscription, tablespace pass individually. ponytail: subscription stats keep only reset time; entries for dropped subs stay until restart. REINDEX CONCURRENTLY rebuilds non-concurrently.
 - deps: —
 - owns: crates/query (subscriptioncmds, reindex), crates/catalog (pg_subscription, pg_subscription_rel), crates/server (sysviews pg_stat_subscription(_stats))
 - do: subscription.out (64 lines, 179 run): CREATE/ALTER/DROP SUBSCRIPTION with connect = false / slot_name = NONE (no replication worker: catalog + validation + messages only, subscriptioncmds.c), dependencies on foreign servers (`cannot drop server ... because subscription ... depends on it`, user mapping WARNINGs), pg_stat_subscription_stats + pg_stat_reset_subscription_stats. tablespace.out (95 lines): "REINDEX (TABLESPACE) is not supported yet", "REINDEX SYSTEM and DATABASE is not supported yet" (reindex.c ReindexMultipleTables / ReindexRelationConcurrently not needed — plain REINDEX ... TABLESPACE moves index storage), and other tablespace hunks.
@@ -1843,6 +1844,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-212: REINDEX (TABLESPACE) INDEX/TABLE/SCHEMA with stock errors, REINDEX SYSTEM/DATABASE; partitions inherit parent tablespace, partitioned SET TABLESPACE + deps; ALL IN TABLESPACE; CTAS/matview TABLESPACE; GRANT ON TABLESPACE + CREATE checks; pg_stat_subscription_stats + reset; DROP SERVER blocked by subscriptions. subscription, tablespace pass. Stock subscription_reindex_ts. Whole stock 223/223.
 - P1-210: hash_clauses require both sides non-empty and disjoint (make_restrictinfo_internal can_join): `t1.a = 1` ON clauses were used as Hash Conds; now Join Filters. Stock join_clause_sides. Whole stock 222/222. Regress before merge: 179/243.
 - P1-209: ARRAY(subquery) uses get_promoted_array_type (int2vector[]/oidvector[]); BEGIN ATOMIC bodies allow INSERT ... SELECT and column lists; Query.is_return → `RETURN` in pg_get_functiondef; body deps via queries_references (CASCADE lists, information_schema routine_column/table_usage); "will be effectively temporary" NOTICE. create_function_sql, arrays pass. Stock sqlbody_int2vector. Whole stock 220/220.
 - P1-208: no change: stock also cleans temp schemas after the client disconnects (raced 13/400 against stock).
