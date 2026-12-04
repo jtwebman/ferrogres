@@ -444,6 +444,14 @@ fn prune(session: &Session, x: &Transaction) {
         .retain(|_, c| c.held || c.xact_gen == g && x.subid_live(c.subid));
 }
 
+/// Drop the cursors of ended transactions and rolled-back
+/// subtransactions now, letting go of their buffer pins (the resource
+/// owner release of `AbortTransaction`/`AbortSubTransaction`); run before
+/// each statement.
+pub fn drop_dead_cursors(ctx: &QueryCtx) {
+    prune(ctx.session, ctx.xact);
+}
+
 /// Whether an open cursor's executor holds `relid` open (its portal's
 /// `rd_refcnt` share, for `CheckTableNotInUse`).
 pub(crate) fn holds(ctx: &QueryCtx, relid: Oid) -> bool {

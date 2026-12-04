@@ -946,6 +946,7 @@ impl Session {
         *self.query.catalog.borrow_mut() = Some(self.catalog.clone());
         *self.query.catalog_base.borrow_mut() = Some(self.xact.catalog_base(&self.catalog));
         self.query.xact_gen.set(self.xact.generation);
+        query::portalcmds::drop_dead_cursors(&ctx);
         let r = f(&ctx);
         // Procedural code ended transactions: catch up.
         let restarts = self.query.xact_restarts.take();
