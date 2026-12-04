@@ -1,7 +1,8 @@
 //! Shutdown signals without a handler: block SIGINT/SIGTERM in every thread,
 //! then one thread waits for them with `sigwait`. No async-signal-safety
-//! rules apply, because no code runs inside a signal handler.
-// unsafe-ffi-only: four libc calls on a local sigset; no input data to fuzz.
+//! rules apply, because no code runs inside a signal handler. Also
+//! [`process_alive`] for the lock file.
+// unsafe-ffi-only: libc calls on a local sigset and kill(pid, 0); no input data to fuzz.
 
 use std::io;
 
@@ -24,6 +25,21 @@ unsafe extern "C" {
     fn pthread_sigmask(how: i32, set: *const Signals, old: *mut Signals) -> i32;
     fn sigwait(set: *const Signals, sig: *mut i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Whether process `pid` exists (`kill(pid, 0)`). No permission to signal
+/// it counts as gone: a server runs as our user (miscinit.c CreateLockFile).
+pub fn process_alive(pid: i32) -> bool {
+    const EPERM: i32 = 1;
+    const ESRCH: i32 = 3;
+    // SAFETY: signal 0 only checks the pid; no memory is passed.
+    let rc = unsafe { kill(pid, 0) };
+    rc == 0
+        || !matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(EPERM | ESRCH)
+        )
 }
 
 const SIG_DFL: usize = 0;

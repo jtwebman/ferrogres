@@ -241,6 +241,7 @@ impl Cluster {
     /// Fails if a transaction is still running. Does nothing if we never
     /// wrote. The cluster stays usable (the next write starts over).
     pub fn shutdown(&self) -> Result<()> {
+        let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
         if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
             return Ok(());
         }
@@ -285,6 +286,13 @@ impl Cluster {
         }
         self.buffers
             .with_wal(true, |w, smgr| w.checkpoint_redo(smgr))?;
+        // Wait for commits logged before the redo point to reach pg_xact
+        // (CreateCheckPoint's GetVirtualXIDsDelayingChkpt loop).
+        drop(
+            self.delay_checkpoint
+                .write()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         self.buffers.flush(&self.smgr, self.checksums())?;
         self.clog.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
@@ -1139,9 +1147,12 @@ impl Transaction {
             // Record the outcome before leaving the running set, as
             // `RecordTransactionCommit` precedes `ProcArrayEndTransaction`;
             // a commit is flushed first (synchronous_commit on).
+            let delay =
+                commit.then(|| (c.delay_checkpoint.read()).unwrap_or_else(|e| e.into_inner()));
             let r = pending
                 .and_then(|_| c.log(&end_record(commit, top, &xids[1..], &rels), commit))
                 .and_then(|_| c.clog.set_tree(&c.smgr, &xids, status));
+            drop(delay);
             let mut st = c.transam.lock();
             st.running.retain(|p| p.xid != top);
             for &x in &xids {

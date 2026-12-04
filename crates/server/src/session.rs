@@ -345,6 +345,31 @@ fn run<S: Read + Write>(
         db: db.oid,
         dbname: database.clone(),
     }));
+    // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
+    let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;
+    shared.sessions.lock().unwrap().insert(
+        pid,
+        Handle {
+            key: key.clone(),
+            flags: flags.clone(),
+            wake,
+            db: db.oid,
+            user: user.clone(),
+            superuser,
+        },
+    );
+    // Before `sess`, so dropped after it: a shutdown waiting for the map
+    // to empty then finds no transaction of ours still open.
+    let _registered = Registered(shared, pid);
+    // canAcceptConnections' CAC_SHUTDOWN. Checked after registering: the
+    // shutdown sets the flag before it flags every registered session.
+    if shared.shutting_down.load(Ordering::SeqCst) {
+        return c.report(&report!(
+            Fatal,
+            sqlstate::CANNOT_CONNECT_NOW,
+            "the database system is shutting down"
+        ));
+    }
     let mut sess = Session {
         pid,
         superuser,
@@ -363,7 +388,7 @@ fn run<S: Read + Write>(
         portals: HashMap::new(),
         active_portal: None,
         notices: Vec::new(),
-        flags: flags.clone(),
+        flags,
         query,
         shared: shared.clone(),
         timer: None,
@@ -371,20 +396,6 @@ fn run<S: Read + Write>(
     };
     sess.query.pl = Some(&plpgsql::HANDLER);
     sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
-    // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
-    let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;
-    shared.sessions.lock().unwrap().insert(
-        sess.pid,
-        Handle {
-            key: key.clone(),
-            flags,
-            wake,
-            db: db.oid,
-            user: user.clone(),
-            superuser,
-        },
-    );
-    let _registered = Registered(shared, sess.pid);
     // pgstat_bestart, pgstat_report_connect
     let now = types::datetime::current_timestamp();
     shared.stats.set_backend(sess.pid, |b| {
