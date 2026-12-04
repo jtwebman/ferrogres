@@ -454,7 +454,7 @@ impl<'a> Ex<'a> {
     }
 
     /// `generate_collation_name`.
-    fn collation_name(&self, c: storage::Oid) -> String {
+    pub(super) fn collation_name(&self, c: storage::Oid) -> String {
         crate::ruleutils::generate_collation_name(self.cat, self.sp, c)
     }
 

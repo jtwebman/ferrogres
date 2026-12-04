@@ -1759,7 +1759,10 @@ fn sort_keys(
                     "DISTINCT of a type that cannot be sorted",
                 ));
             }
-            sort_key(cat, sc, sort_group_col(tlist, sc))
+            let col = sort_group_col(tlist, sc);
+            let mut k = sort_key(cat, sc, col)?;
+            k.collation = Some(tlist[col].expr.collation());
+            Ok(k)
         })
         .collect()
 }
@@ -2848,6 +2851,7 @@ pub(crate) fn sort_key(cat: &CatalogSnapshot, sc: &SortGroupClause, col: usize) 
         cmp_proc: cmp.amproc,
         reverse: strategy == 5,
         nulls_first: sc.nulls_first,
+        collation: None,
     })
 }
 
@@ -3026,6 +3030,7 @@ fn tree_disabled(p: &Plan, en: &indxpath::Enable) -> u32 {
 struct SetOpOrder {
     keys: Vec<(usize, SortGroupClause)>,
     col_types: Vec<Oid>,
+    col_collations: Vec<Oid>,
     /// A UNION ALL flattened into an appendrel (`flatten_simple_union_all`).
     appendrel: bool,
 }
@@ -3036,13 +3041,18 @@ impl SetOpOrder {
         SetOpOrder {
             keys: op.group_clauses.iter().cloned().enumerate().collect(),
             col_types: op.col_types.clone(),
+            col_collations: op.col_collations.clone(),
             appendrel: false,
         }
     }
 
     fn sort_keys(&self, cat: &CatalogSnapshot) -> Result<Vec<SortKey>> {
         (self.keys.iter())
-            .map(|(col, sc)| sort_key(cat, sc, *col))
+            .map(|(col, sc)| {
+                let mut k = sort_key(cat, sc, *col)?;
+                k.collation = self.col_collations.get(*col).copied();
+                Ok(k)
+            })
             .collect()
     }
 }
@@ -3554,6 +3564,7 @@ impl Planner<'_, '_> {
                     cmp_proc: 0,
                     reverse: false,
                     nulls_first: false,
+                    collation: None,
                 }
             });
         }
@@ -3722,6 +3733,7 @@ impl Planner<'_, '_> {
                         cmp_proc: 0,
                         reverse: false,
                         nulls_first: false,
+                        collation: None,
                     })
                     .collect::<Vec<_>>();
                 cands.push((self.hashed_distinct(plan.clone(), group, procs), Vec::new()));
@@ -5284,6 +5296,7 @@ impl Planner<'_, '_> {
         let by = SetOpOrder {
             keys,
             col_types: op.col_types.clone(),
+            col_collations: op.col_collations.clone(),
             appendrel: true,
         };
         let mut both = Vec::new();
@@ -5398,6 +5411,7 @@ impl Planner<'_, '_> {
                         cmp_proc: 0,
                         reverse: false,
                         nulls_first: false,
+                        collation: None,
                     })
                     .collect();
                 cands.push(self.hashed_distinct(plan.clone(), group, procs));
@@ -5460,6 +5474,7 @@ impl Planner<'_, '_> {
                     cmp_proc: 0,
                     reverse: false,
                     nulls_first: false,
+                    collation: None,
                 })
                 .collect()
         };

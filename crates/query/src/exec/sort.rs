@@ -773,6 +773,7 @@ mod tests {
                     cmp_proc,
                     reverse,
                     nulls_first,
+                    collation: None,
                 };
                 (k, Support::from(f))
             };

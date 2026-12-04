@@ -48,6 +48,10 @@ pub enum ExprState {
     /// A record-returning function outside FROM: its (single) row.
     RowCall(Box<SetCall>),
     Distinct(types::Support, Box<[ExprState; 2]>),
+    /// A collation-aware text function called with no collation (the
+    /// parser could not resolve a conflict): evaluating it for non-NULL
+    /// arguments is the error of `check_collation_set` (varlena.c, varchar.c).
+    NeedColl(Box<ExprState>),
     /// NULLIF / IS DISTINCT FROM whose operator function is SQL or PL
     /// (`true` = NULLIF); the call's own args are never evaluated.
     SqlCmp(bool, Box<[ExprState; 2]>, Box<super::sqlfunc::SqlFnCall>),
@@ -529,7 +533,14 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
     // case mapping depends on the call's collation
     if matches!(
         p.prosrc.as_str(),
-        "lower" | "upper" | "initcap" | "casefold"
+        "lower"
+            | "upper"
+            | "initcap"
+            | "casefold"
+            | "texticlike"
+            | "texticnlike"
+            | "nameiclike"
+            | "nameicnlike"
     ) && let Some(n) = super::funcs::native(&p.prosrc)
     {
         return Ok((Impl::Native(n), p.proisstrict));
@@ -995,6 +1006,33 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
     st.eval(&[], &ecx, None).map(drop)
 }
 
+/// Functions that call `check_collation_set`: text and bpchar comparisons.
+fn collation_checked(cat: &CatalogSnapshot, funcid: Oid) -> bool {
+    cat.proc(funcid).is_some_and(|p| {
+        p.prolang == catalog::INTERNAL_LANGUAGE_ID
+            && matches!(
+                p.prosrc.as_str(),
+                "texteq"
+                    | "textne"
+                    | "text_lt"
+                    | "text_le"
+                    | "text_gt"
+                    | "text_ge"
+                    | "bttextcmp"
+                    | "text_larger"
+                    | "text_smaller"
+                    | "bpchareq"
+                    | "bpcharne"
+                    | "bpcharlt"
+                    | "bpcharle"
+                    | "bpchargt"
+                    | "bpcharge"
+                    | "bpcharcmp"
+                    | "text_starts_with"
+            )
+    })
+}
+
 pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprState> {
     errors::check_stack_depth()?;
     let c = |e: &Expr| compile(cat, e, layout);
@@ -1008,6 +1046,18 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         })?),
         Expr::Const(k) => ExprState::Const(k.value.clone()),
         Expr::NamedArg(n) => c(&n.arg)?,
+        Expr::Func(f) if f.inputcollid == 0 && collation_checked(cat, f.funcid) => {
+            let mut f = f.clone();
+            f.inputcollid = 100;
+            ExprState::NeedColl(Box::new(c(&Expr::Func(f))?))
+        }
+        Expr::Op(o)
+            if o.inputcollid == 0 && o.kind == OpKind::Op && collation_checked(cat, o.opfuncid) =>
+        {
+            let mut o = o.clone();
+            o.inputcollid = 100;
+            ExprState::NeedColl(Box::new(c(&Expr::Op(o))?))
+        }
         Expr::Func(f) => {
             if f.funcretset {
                 return Err(error!(
@@ -1527,12 +1577,27 @@ fn hashed_keys(
         let Some(col) = sp.param_ids.iter().position(|&i| i == p.paramid) else {
             return Ok(None);
         };
-        keys.push((
-            c(l)?,
-            function_support(cat, lf)?.0,
-            col,
-            function_support(cat, rf)?.0,
-        ));
+        // hashtext, hashbpchar: check_collation_set-like error for "string hashing"
+        let hashfn = |f| {
+            if o.inputcollid == 0
+                && cat
+                    .proc(f)
+                    .is_some_and(|p| matches!(p.prosrc.as_str(), "hashtext" | "hashbpchar"))
+            {
+                return Ok(types::Support::new(|_| {
+                    Err(error!(
+                        sqlstate::INDETERMINATE_COLLATION,
+                        "could not determine which collation to use for string hashing"
+                    )
+                    .hint(
+                        "Use the COLLATE clause to set the collation explicitly.",
+                        vec![],
+                    ))
+                }));
+            }
+            function_support(cat, f).map(|s| s.0)
+        };
+        keys.push((c(l)?, hashfn(lf)?, col, hashfn(rf)?));
     }
     Ok(Some(keys))
 }
@@ -1654,6 +1719,19 @@ impl ExprState {
                             .map(|d| Datum::from_bool(!d.as_bool())),
                     }
                 }
+            }
+            ExprState::NeedColl(inner) => {
+                if ev(inner)?.is_some() {
+                    return Err(error!(
+                        sqlstate::INDETERMINATE_COLLATION,
+                        "could not determine which collation to use for string comparison"
+                    )
+                    .hint(
+                        "Use the COLLATE clause to set the collation explicitly.",
+                        vec![],
+                    ));
+                }
+                None
             }
             ExprState::NullIf(f, ab) => {
                 let a = ev(&ab[0])?;

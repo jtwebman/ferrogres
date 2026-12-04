@@ -294,6 +294,29 @@ impl ParseState<'_> {
                         te.expr.location(),
                     ));
                 }
+                if te.expr.collation() != cols.colls[i] {
+                    let name = |o| {
+                        self.cx
+                            .cat
+                            .collation(o)
+                            .map_or(String::new(), |c| c.collname.clone())
+                    };
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::COLLATION_MISMATCH,
+                            "recursive query \"%s\" column %d has collation \"%s\" in non-recursive term but collation \"%s\" overall",
+                            &item.name,
+                            i as i32 + 1,
+                            name(cols.colls[i]),
+                            name(te.expr.collation())
+                        )
+                        .hint(
+                            "Use the COLLATE clause to set the collation of the non-recursive term.",
+                            vec![],
+                        ),
+                        te.expr.location(),
+                    ));
+                }
             }
         }
         if item.search.is_some() || item.cycle_raw.is_some() {
@@ -337,7 +360,7 @@ impl ParseState<'_> {
         } else {
             -1
         };
-        let collation = super::collate::common_collation(&[&value, &default]);
+        let collation = super::collate::common_collation(self.cx.cat, &[&value, &default]);
         let (_, eq, _) = self.sort_group_operators(t, false, false, -1)?;
         let neop = self.cx.cat.oper(eq).map_or(0, |o| o.oprnegate);
         if neop == 0 {

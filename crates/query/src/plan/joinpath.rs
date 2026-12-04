@@ -4037,6 +4037,7 @@ impl Builder<'_> {
                     .map_or(0, |p| p.amproc),
                 reverse: pk.reverse,
                 nulls_first: pk.nulls_first,
+                collation: None,
             });
         }
         Plan::Sort {
@@ -4084,6 +4085,7 @@ impl Builder<'_> {
                                 cmp_proc: 0,
                                 reverse: false,
                                 nulls_first: false,
+                                collation: None,
                             })
                             .collect(),
                         hashed: Some(h.clone()),
@@ -4104,6 +4106,7 @@ impl Builder<'_> {
                                     .map_or(0, |p| p.amproc),
                                 reverse: false,
                                 nulls_first: false,
+                                collation: None,
                             })
                             .collect();
                         let child = match sort {

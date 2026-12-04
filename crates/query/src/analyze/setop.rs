@@ -342,7 +342,11 @@ impl ParseState<'_> {
             } else {
                 -1
             };
-            let coll = super::collate::common_collation(&[&coerced[0], &coerced[1]]);
+            let coll = super::collate::select_common_collation(
+                self.cx,
+                &[&coerced[0], &coerced[1]],
+                op.op == SetOpKind::Union && op.all,
+            )?;
             op.col_types.push(t);
             op.col_typmods.push(typmod);
             op.col_collations.push(coll);

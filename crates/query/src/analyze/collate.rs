@@ -21,10 +21,10 @@ enum Strength {
     Explicit,
 }
 
-/// The "collation mismatch between explicit collations" error: the two
-/// collations and the position of the second COLLATE.
+/// A collation mismatch error: explicit (thrown at once) or implicit
+/// (thrown where a collation is needed); the two collations and the position.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CollErr(Oid, Oid, i32);
+pub(crate) struct CollErr(Oid, Oid, i32, bool);
 
 impl CollErr {
     pub(crate) fn into_error(self, cx: &crate::analyze::Cx) -> errors::PgError {
@@ -33,15 +33,26 @@ impl CollErr {
                 .collation(o)
                 .map_or(String::new(), |c| c.collname.clone())
         };
-        cx.pos(
+        let e = if self.3 {
+            errors::error!(
+                errors::sqlstate::COLLATION_MISMATCH,
+                "collation mismatch between implicit collations \"%s\" and \"%s\"",
+                name(self.0),
+                name(self.1)
+            )
+            .hint(
+                "You can choose the collation by applying the COLLATE clause to one or both expressions.",
+                vec![],
+            )
+        } else {
             errors::error!(
                 errors::sqlstate::COLLATION_MISMATCH,
                 "collation mismatch between explicit collations \"%s\" and \"%s\"",
                 name(self.0),
                 name(self.1)
-            ),
-            self.2,
-        )
+            )
+        };
+        cx.pos(e, self.2)
     }
 }
 
@@ -51,6 +62,9 @@ struct State {
     collation: Oid,
     strength: Strength,
     loc: i32,
+    /// Valid when `strength == Conflict`: the second collation and where it came from.
+    coll2: Oid,
+    loc2: i32,
     err: Option<CollErr>,
 }
 
@@ -58,11 +72,13 @@ const NONE: State = State {
     collation: 0,
     strength: Strength::None,
     loc: -1,
+    coll2: 0,
+    loc2: -1,
     err: None,
 };
 
 impl State {
-    fn leaf(collation: Oid) -> State {
+    fn leaf(collation: Oid, loc: i32) -> State {
         State {
             collation,
             strength: if collation != 0 {
@@ -70,9 +86,14 @@ impl State {
             } else {
                 Strength::None
             },
-            loc: -1,
-            err: None,
+            loc,
+            ..NONE
         }
+    }
+
+    /// The implicit-collation mismatch of a conflicted state.
+    fn conflict_err(&self) -> CollErr {
+        CollErr(self.collation, self.coll2, self.loc2, true)
     }
 
     /// `merge_collation_state`.
@@ -86,15 +107,18 @@ impl State {
         {
             if self.collation == DEFAULT_COLLATION_OID {
                 self.collation = o.collation;
+                self.loc = o.loc;
             } else if o.collation != DEFAULT_COLLATION_OID {
                 self.strength = Strength::Conflict;
+                self.coll2 = o.collation;
+                self.loc2 = o.loc;
             }
         } else if o.strength == Strength::Explicit
             && o.strength == self.strength
             && o.collation != self.collation
             && err.is_none()
         {
-            self.err = Some(CollErr(self.collation, o.collation, o.loc));
+            self.err = Some(CollErr(self.collation, o.collation, o.loc, false));
             return;
         }
         self.err = err;
@@ -165,6 +189,16 @@ fn set_input_collation(e: &mut Expr, c: Oid) {
     }
 }
 
+/// The `T_TargetEntry` case: a sort/group target with an indeterminate
+/// collation is an error now, where it can point at the expression.
+fn walk_tle(cat: &CatalogSnapshot, t: &mut TargetEntry) -> State {
+    let mut st = walk(cat, &mut t.expr);
+    if st.strength == Strength::Conflict && t.ressortgroupref != 0 {
+        st.err = st.err.or(Some(st.conflict_err()));
+    }
+    st
+}
+
 /// `assign_collations_walker`: set `e`'s collations, return its state.
 fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
     match e {
@@ -173,7 +207,7 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
         | Expr::CaseTest(_)
         | Expr::CoerceToDomainValue(_)
         | Expr::Param(_) => {
-            return State::leaf(e.collation());
+            return State::leaf(e.collation(), e.location());
         }
         _ => {}
     }
@@ -202,12 +236,13 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             strength: Strength::Explicit,
             loc: k.location.0,
             err: a.err,
+            ..NONE
         };
     }
     if let Expr::Case(c) = e {
         // The test expression was done on its own (transformCaseExpr).
         if let Some(a) = &mut c.arg {
-            walk(cat, a);
+            loc.err = loc.err.or(walk(cat, a).err);
         }
         for w in &mut c.args {
             loc.merge(walk(cat, &mut w.expr));
@@ -222,7 +257,7 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             .chain(&mut r.reflowerindexpr)
             .flatten()
         {
-            walk(cat, i);
+            loc.err = loc.err.or(walk(cat, i).err);
         }
         loc.merge(walk(cat, &mut r.refexpr));
         if let Some(a) = &mut r.refassgnexpr {
@@ -238,7 +273,7 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
         {
             loc.merge(State {
                 strength: Strength::Implicit,
-                ..State::leaf(te.expr.collation())
+                ..State::leaf(te.expr.collation(), te.expr.location())
             });
         }
     } else if let Expr::Aggref(a) = e
@@ -253,12 +288,19 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             }
         }
         for (i, t) in a.args.iter_mut().enumerate() {
-            let mut st = walk(cat, &mut t.expr);
+            let mut st = if a.aggkind == b'h' {
+                walk(cat, &mut t.expr)
+            } else {
+                walk_tle(cat, t)
+            };
             if a.aggkind == b'h'
                 && let Some(h) = a.aggdirectargs.get_mut(extra + i)
             {
                 let mut pair = walk(cat, h);
                 pair.merge(st);
+                if pair.strength == Strength::Conflict {
+                    loc.err = loc.err.or(Some(pair.conflict_err()));
+                }
                 if pair.collation != 0
                     && pair.strength != Strength::Conflict
                     && pair.collation != t.expr.collation()
@@ -282,18 +324,20 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             }
         }
         if let Some(f) = &mut a.aggfilter {
-            walk(cat, f);
+            loc.err = loc.err.or(walk(cat, f).err);
         }
     } else if let Expr::Aggref(a) = e {
         // assign_aggregate_collations: junk (ORDER BY) entries on their own.
         for t in &mut a.args {
-            let st = walk(cat, &mut t.expr);
-            if !t.resjunk {
+            let st = walk_tle(cat, t);
+            if t.resjunk {
+                loc.err = loc.err.or(st.err);
+            } else {
                 loc.merge(st);
             }
         }
         if let Some(f) = &mut a.aggfilter {
-            walk(cat, f);
+            loc.err = loc.err.or(walk(cat, f).err);
         }
     } else if let Expr::WindowFunc(w) = e {
         // Only the arguments count; the filter is done on its own.
@@ -301,7 +345,7 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             loc.merge(walk(cat, a));
         }
         if let Some(f) = &mut w.aggfilter {
-            walk(cat, f);
+            loc.err = loc.err.or(walk(cat, f).err);
         }
     } else {
         for c in e.children_mut() {
@@ -316,12 +360,12 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
         if typcoll == DEFAULT_COLLATION_OID {
             loc
         } else {
-            State::leaf(typcoll)
+            State::leaf(typcoll, e.location())
         }
     } else if loc.strength > Strength::None {
         loc
     } else {
-        State::leaf(typcoll)
+        State::leaf(typcoll, e.location())
     };
     let coll = |s: State| {
         if s.strength == Strength::Conflict {
@@ -354,12 +398,38 @@ pub(crate) fn try_assign_expr_collations(
     }
 }
 
-/// `select_common_collation` with `none_ok`: 0 on a conflict.
-pub(crate) fn common_collation(exprs: &[&Expr]) -> Oid {
+/// The merged state of `exprs` (`select_common_collation`'s walk).
+fn common_state(cat: &CatalogSnapshot, exprs: &[&Expr]) -> State {
     let mut st = NONE;
     for e in exprs {
-        st.merge(State::leaf(e.collation()));
+        st.merge(walk(cat, &mut (*e).clone()));
     }
+    st
+}
+
+/// `select_common_collation` with `none_ok`: 0 on a conflict, or with
+/// `!none_ok` the implicit mismatch error.
+pub(crate) fn select_common_collation(
+    cx: &crate::analyze::Cx,
+    exprs: &[&Expr],
+    none_ok: bool,
+) -> errors::Result<Oid> {
+    let st = common_state(cx.cat, exprs);
+    if let Some(err) = st.err {
+        return Err(err.into_error(cx));
+    }
+    if st.strength == Strength::Conflict {
+        if none_ok {
+            return Ok(0);
+        }
+        return Err(st.conflict_err().into_error(cx));
+    }
+    Ok(st.collation)
+}
+
+/// `select_common_collation` with `none_ok`, ignoring an explicit mismatch.
+pub(crate) fn common_collation(cat: &CatalogSnapshot, exprs: &[&Expr]) -> Oid {
+    let st = common_state(cat, exprs);
     if st.strength == Strength::Conflict {
         0
     } else {
@@ -386,6 +456,9 @@ pub(crate) fn try_assign_query_collations(
 
 fn query_collations(cat: &CatalogSnapshot, q: &mut Query) -> Option<CollErr> {
     let mut first: Option<CollErr> = None;
+    for t in q.target_list.iter_mut() {
+        first = first.or(walk_tle(cat, t).err);
+    }
     let mut walk = |cat: &CatalogSnapshot, e: &mut Expr| {
         first = first.or(walk(cat, e).err);
     };
@@ -402,7 +475,7 @@ fn query_collations(cat: &CatalogSnapshot, q: &mut Query) -> Option<CollErr> {
             }
         }
     }
-    for t in q.target_list.iter_mut().chain(&mut q.returning_list) {
+    for t in &mut q.returning_list {
         walk(cat, &mut t.expr);
     }
     for n in &mut q.jointree.fromlist {
