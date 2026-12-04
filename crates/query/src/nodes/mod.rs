@@ -2566,7 +2566,8 @@ pub struct ScanCost {
 
 /// Run-time pruning of a partitioned table's Append (`PartitionPruneInfo`):
 /// its quals use stable functions or Params, so the executor prunes again
-/// when it starts (initial pruning; exec-time pruning isn't done).
+/// when it starts (initial pruning) and, with `PARAM_EXEC` values, at
+/// each (re)scan (exec-time pruning).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppendPrune {
     /// The partitioned table.
@@ -2579,6 +2580,9 @@ pub struct AppendPrune {
     /// Initial pruning can remove children (some quals have stable
     /// functions or external Params), not only exec-time pruning.
     pub initial: bool,
+    /// Some quals compare the key with `PARAM_EXEC` values: the executor
+    /// prunes again at each (re)scan (`execparamids`).
+    pub exec: bool,
 }
 
 /// A member table of an inheritance parent's scan (an `AppendRelInfo`).

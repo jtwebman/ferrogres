@@ -4812,6 +4812,7 @@ impl Planner<'_, '_> {
                         quals: qual,
                         parts,
                         initial: rt.mutable,
+                        exec: rt.exec_param,
                     }));
                 }
                 return Ok((scan, Vec::new()));

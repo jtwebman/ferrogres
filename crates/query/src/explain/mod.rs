@@ -303,7 +303,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     };
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
     let params = Params::from_guc(&ctx.guc.guc());
-    let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext);
+    let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext.clone());
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
     // ExecutorStart checks permissions also for a plain EXPLAIN
@@ -312,6 +312,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         // ExecutorStart..ExecutorFinish: really run the statement.
         let t = std::time::Instant::now();
         let mut cx = crate::exec_cx(&prepared, ctx);
+        cx.ext_params = ext.clone();
         cx.instr = Some(Instrumentation::new(opts.timing));
         if ctas.is_some_and(|(i, _)| i.skip_data) {
             // WITH NO DATA: the plan is never run.

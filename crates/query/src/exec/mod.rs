@@ -1170,7 +1170,10 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             merge,
             ..
         } => {
+            // ExecInitPartitionExecPruning; this executor re-initializes a
+            // rescanned node, so exec-time pruning happens here too
             let keep = match prune {
+                Some(p) if p.exec => crate::plan::partprune::exec_mask(cx, p, *apprelid)?,
                 Some(p) if p.initial => crate::plan::partprune::initial_mask(cx, p, *apprelid)?,
                 _ => vec![true; children.len()],
             };
