@@ -4708,6 +4708,35 @@ fn subxact() {
     assert!(a == b, "subxact.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-207: `sql/temp_oncommit.sql` (ON COMMIT DELETE ROWS / DROP on
+/// partitioned and inherited temp tables through commit, rollback and
+/// savepoints; the ON COMMIT foreign key check; pg_temp skipped by
+/// function-style calls; PREPARE after temp objects) through psql on fresh
+/// stock and ferrogres folders: identical output.
+#[test]
+fn temp_oncommit() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "temp_oncommit.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "temp_oncommit.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    if let Ok(d) = std::env::var("FERRO_DUMP_DIR") {
+        let _ = std::fs::write(format!("{d}/temp_oncommit.stock"), &a);
+        let _ = std::fs::write(format!("{d}/temp_oncommit.ours"), &b);
+    }
+    assert!(
+        a.contains("unsupported ON COMMIT and foreign key combination")
+            && a.contains("cannot PREPARE a transaction"),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "temp_oncommit.sql: {}", first_diff(&a, &b));
+}
+
 /// P2-7: after a mix of RELEASE and ROLLBACK TO (and exception blocks) in
 /// ferrogres and a clean shutdown, stock opens the folder, reads our
 /// `pg_xact` and sees exactly the rows that stand.
