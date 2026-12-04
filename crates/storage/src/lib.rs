@@ -65,6 +65,7 @@ pub mod heap;
 pub mod heapam;
 mod heapam_xlog;
 pub mod lmgr;
+pub mod localbuf;
 pub mod multixact;
 pub mod nbtree;
 pub mod page;
@@ -204,6 +205,16 @@ impl Cluster {
     pub(crate) fn set_target_block(&self, rel: RelFileLocator, blk: u32) {
         let mut m = self.target_blocks.lock().unwrap_or_else(|e| e.into_inner());
         m.insert(rel, blk);
+    }
+
+    /// [`bufmgr::Pool::local_buffers`].
+    pub fn local_buffers(&self, backend: u32, temp_buffers: i32) -> i32 {
+        self.buffers.lock().local_buffers(backend, temp_buffers)
+    }
+
+    /// [`bufmgr::Pool::drop_local`].
+    pub fn drop_local_buffers(&self, backend: u32) {
+        self.buffers.lock().drop_local(backend)
     }
 
     pub fn checksums(&self) -> bool {

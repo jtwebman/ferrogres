@@ -278,6 +278,9 @@ pub struct Guc {
     /// are only validated against it when set.
     share_dir: Option<PathBuf>,
     tzdb: Option<std::sync::Arc<types::datetime::TzDb>>,
+    /// The session's `NLocBuffer` (0 until its local buffers are made),
+    /// kept current by the server for temp_buffers' check hook.
+    pub nloc_buffer: i32,
 }
 
 /// `guc_name_compare`: ASCII-only case folding.
@@ -388,6 +391,7 @@ impl Guc {
             nondef_seq: 0,
             share_dir: None,
             tzdb: None,
+            nloc_buffer: 0,
         };
         for (n, v) in [
             ("transaction_isolation", "read committed"),

@@ -892,6 +892,10 @@ pub struct HeapScan<'a> {
     /// dead tuples that removed since [`Self::take_pruned`].
     prune: Option<crate::vacuumlazy::PruneOpt>,
     pruned: u64,
+    /// A temporary relation's current page stays pinned in its local
+    /// buffer while the scan is on it (`rs_cbuf`), also between a
+    /// cursor's FETCHes.
+    pin: Option<crate::bufmgr::LocalPin>,
 }
 
 impl<'a> HeapScan<'a> {
@@ -923,7 +927,20 @@ impl<'a> HeapScan<'a> {
             notices: Vec::new(),
             prune: None,
             pruned: 0,
+            pin: None,
         })
+    }
+
+    /// `heap_set_tidrange`: only blocks `start..end` are read.
+    pub fn set_block_range(&mut self, start: u32, end: u32) {
+        self.next_block = start;
+        self.nblocks = self.nblocks.min(end);
+    }
+
+    fn release(&mut self) {
+        if let Some(p) = self.pin.take() {
+            self.cluster.buffers.unpin(p);
+        }
     }
 
     /// Prune each page as it's reached (`heap_prepare_pagescan`'s
@@ -933,10 +950,17 @@ impl<'a> HeapScan<'a> {
     }
 
     fn load(&mut self, blkno: u32) -> Result<()> {
+        self.release();
         let c = &*self.cluster;
-        let ours = c
-            .buffers
-            .read(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
+        let (ours, pin) = (c.buffers).read_pinned(
+            &c.smgr,
+            self.rel,
+            Fork::Main,
+            blkno,
+            &mut self.page,
+            true,
+        )?;
+        self.pin = pin;
         if ours {
             self.hits += 1;
         } else {
@@ -992,6 +1016,7 @@ impl<'a> HeapScan<'a> {
         loop {
             if self.off >= self.max_off {
                 if self.next_block >= self.nblocks {
+                    self.release();
                     return Ok(None);
                 }
                 self.next_block += 1;
@@ -1032,6 +1057,12 @@ impl HeapScan<'static> {
     /// cursor's executor); the caller checks `satisfies_mvcc`.
     pub fn shared(cluster: std::sync::Arc<Cluster>, rel: RelFileLocator) -> Result<Self> {
         Self::with(crate::ClusterRef::Shared(cluster), rel, Vis::Raw)
+    }
+}
+
+impl Drop for HeapScan<'_> {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

@@ -167,6 +167,10 @@ impl TidNode {
                 let loc = cx.io.cat.locator(cx.cluster, self.heap.relid())?;
                 let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
                 scan.prune_on_access(cx.prune_opt(self.heap.relid()));
+                // heapam.c heap_set_tidrange: only the blocks in range
+                let lo = self.lo.map_or(0, |(t, _)| t.0);
+                let hi = self.hi.map_or(u32::MAX, |(t, _)| t.0.saturating_add(1));
+                scan.set_block_range(lo, hi);
                 self.scan = Some(scan);
             }
             return Ok(());

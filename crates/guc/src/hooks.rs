@@ -7,7 +7,7 @@
 //! session_authorization (no role lookup), default_text_search_config,
 //! default_table_access_method's catalog part, default_tablespace, temp_tablespaces'
 //! catalog part, transaction_* (no snapshot/subxact state), client_encoding's
-//! conversion check, max_stack_depth's rlimit check, temp_buffers,
+//! conversion check, max_stack_depth's rlimit check,
 //! backtrace_functions, debug_io_direct, log_connections,
 //! createrole_self_grant, restrict_nonsystem_relation_kind,
 //! wal_consistency_checking, synchronous_standby_names,
@@ -352,9 +352,18 @@ const SLRU_BUFFERS: &[&str] = &[
 ];
 
 /// The check hook for `name`; may canonicalize `v`.
-pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, _source: Source) -> Result<(), HookErr> {
+pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<(), HookErr> {
     let linux = cfg!(target_os = "linux");
     match (name, v) {
+        // localbuf.c check_temp_buffers
+        ("temp_buffers", Val::Int(n))
+            if source != Source::Test && g.nloc_buffer != 0 && g.nloc_buffer as i64 != *n as i64 =>
+        {
+            return Err(detail(msg(
+                "\"temp_buffers\" cannot be changed after any temporary tables have been accessed in the session.",
+                vec![],
+            )));
+        }
         ("application_name" | "cluster_name", Val::Str(Some(s))) => *s = clean_ascii(s),
         ("DateStyle", Val::Str(Some(s))) => *s = datestyle(g, s)?,
         ("TimeZone", Val::Str(Some(s))) => {

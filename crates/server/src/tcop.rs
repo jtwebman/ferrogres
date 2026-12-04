@@ -902,6 +902,7 @@ impl Session {
             self.search_path = None;
         }
         self.sync_role();
+        self.sync_local_buffers(false);
         let setting = self.guc.str("search_path");
         let user = self.current_user();
         let role = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
@@ -1487,11 +1488,26 @@ impl Session {
         self.set_value(name, v.as_deref(), action)
     }
 
+    /// localbuf.c: hand temp_buffers to the session's local buffers (sized
+    /// on first use) when it changed, or `force`, and learn whether they
+    /// are made yet (`NLocBuffer`, for the GUC's check hook).
+    fn sync_local_buffers(&mut self, force: bool) {
+        let n = self.guc.int("temp_buffers");
+        if force || n != self.temp_buffers {
+            let c = &self.shared.cluster;
+            self.guc.nloc_buffer = c.local_buffers(self.query.proc_number, n);
+            self.temp_buffers = n;
+        }
+    }
+
     /// `set_config_option` from SQL.
     // ponytail: superuser-ness is the login role's; SET ROLE doesn't change it.
     fn set_value(&mut self, name: &str, v: Option<&str>, action: Action) -> Result<(), PgError> {
         let canon = match v {
             Some(v) => {
+                if name.eq_ignore_ascii_case("temp_buffers") {
+                    self.sync_local_buffers(true);
+                }
                 self.check_transaction_setting(name, v)?;
                 self.check_role_setting(name, v)?;
                 if self.xact.tx().is_ok() {
