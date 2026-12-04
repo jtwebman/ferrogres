@@ -898,6 +898,26 @@ impl<'a> Estimator<'a> {
     }
 }
 
+/// An Agg's input column `i` over `child`: a Finalize Aggregate's group
+/// columns are the Partial Aggregate's input's.
+fn group_col(mut child: &Plan, mut i: usize, lvl: usize) -> Option<deparse::Col<'_>> {
+    loop {
+        match child {
+            Plan::Gather { child: c, .. } | Plan::Sort { child: c, .. } => child = c,
+            Plan::Agg {
+                group,
+                child: c,
+                split: AggSplit::Initial,
+                ..
+            } => {
+                i = group.get(i)?.col;
+                child = c;
+            }
+            _ => return out_col(child, i, lvl),
+        }
+    }
+}
+
 /// A partial plan's workers (its path's `parallel_workers`): a parallel
 /// scan's, a join's outer side's; 0: not partial.
 pub(crate) fn partial_workers(p: &Plan) -> u32 {
@@ -4608,7 +4628,7 @@ impl<'a> Estimator<'a> {
                                     && v.varattno > 0
                                     && v.varattno as usize <= group.len() =>
                             {
-                                out_col(child, v.varattno as usize - 1, lvl)
+                                group_col(child, v.varattno as usize - 1, lvl)
                                     .map_or_else(|| t.clone(), |c| c.expr.into_owned())
                             }
                             _ => t.clone(),
@@ -5083,7 +5103,7 @@ impl<'a> Estimator<'a> {
         cols: impl Iterator<Item = usize>,
         input_rows: f64,
     ) -> f64 {
-        let cs: Vec<_> = cols.filter_map(|c| out_col(child, c, lvl)).collect();
+        let cs: Vec<_> = cols.filter_map(|c| group_col(child, c, lvl)).collect();
         let exprs: Vec<&Expr> = cs.iter().map(|c| &*c.expr).collect();
         let rels = self.rels.borrow();
         cost::num_groups(&exprs, input_rows, &|v| {
