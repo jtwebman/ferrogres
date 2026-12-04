@@ -1167,7 +1167,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let cands = if let Some(op) = &q.set_operations {
         let body = match recursive {
             Some(wt) => p.recursive_union(op, wt)?,
-            None => p.set_op(op)?,
+            None => p.top_set_op(op)?,
         };
         vec![(
             Plan::Result {
@@ -2769,6 +2769,75 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
     }
 }
 
+/// The disabled nodes of a whole plan (`disabled_nodes`), for plans whose
+/// inputs differ too (a Merge Append's sorted children).
+fn tree_disabled(p: &Plan, en: &indxpath::Enable) -> u32 {
+    let own = crate::explain::node_disabled(p, en) as u32
+        + match p {
+            Plan::Agg {
+                hashed: Some(_), ..
+            }
+            | Plan::SetOp {
+                hashed: Some(_), ..
+            } => !en.hashagg as u32,
+            _ => 0,
+        };
+    own + (crate::explain::plan_children(p).into_iter())
+        .map(|c| tree_disabled(c, en))
+        .sum::<u32>()
+}
+
+/// An order on a set operation's columns: (column, clause) keys, and the
+/// set operation's column types.
+struct SetOpOrder {
+    keys: Vec<(usize, SortGroupClause)>,
+    col_types: Vec<Oid>,
+    /// A UNION ALL flattened into an appendrel (`flatten_simple_union_all`).
+    appendrel: bool,
+}
+
+impl SetOpOrder {
+    /// Every column, by the set operation's group clauses.
+    fn of(op: &SetOperationStmt) -> SetOpOrder {
+        SetOpOrder {
+            keys: op.group_clauses.iter().cloned().enumerate().collect(),
+            col_types: op.col_types.clone(),
+            appendrel: false,
+        }
+    }
+
+    fn sort_keys(&self, cat: &CatalogSnapshot) -> Result<Vec<SortKey>> {
+        (self.keys.iter())
+            .map(|(col, sc)| sort_key(cat, sc, *col))
+            .collect()
+    }
+}
+
+/// A set operation leaf that can be planned a second time, sorted, without
+/// side effects (no subplans, WITH queries or upper steps of its own).
+fn simple_setop_leaf(sq: &Query) -> bool {
+    let mut sublink = false;
+    walk_query(sq, 0, &mut |e, _| {
+        sublink |= matches!(e, Expr::SubLink(_));
+        !sublink
+    });
+    !sublink
+        && (sq.rtable.iter())
+            .all(|r| matches!(r.kind, RteKind::Relation { .. } | RteKind::Join { .. }))
+        && sq.cte_list.is_empty()
+        && sq.sort_clause.is_empty()
+        && sq.group_clause.is_empty()
+        && sq.grouping_sets.is_empty()
+        && sq.having_qual.is_none()
+        && !sq.has_aggs
+        && sq.distinct_clause.is_empty()
+        && !sq.has_window_funcs
+        && sq.limit_count.is_none()
+        && sq.limit_offset.is_none()
+        && sq.row_marks.is_empty()
+        && sq.set_operations.is_none()
+}
+
 /// `compare_path_costs_fuzzily`: Some(true) if `a` is better, Some(false)
 /// if `b` is, None if they're different (each better on one cost).
 fn fuzzy_better(a: &Path, b: &Path, fuzz: f64, startup: bool) -> Option<Option<bool>> {
@@ -3684,9 +3753,28 @@ impl Planner<'_, '_> {
     /// sorted or hashed grouping) as stock's `add_path` and `set_cheapest`
     /// pick them: costs compared fuzzily, startup costs too under a
     /// LIMIT, the sorted grouping kept on a tie.
-    fn cheapest_plan(&self, mut cands: Vec<Plan>) -> Plan {
+    fn cheapest_plan(&self, cands: Vec<Plan>) -> Plan {
+        self.cheapest_plan_by(cands, upper_disabled)
+    }
+
+    /// [`Planner::cheapest_plan`], counting disabled nodes with `disabled`.
+    fn cheapest_plan_by(
+        &self,
+        mut cands: Vec<Plan>,
+        disabled: fn(&Plan, &indxpath::Enable) -> u32,
+    ) -> Plan {
+        let best = self.cheapest_index(&cands, disabled);
+        cands.swap_remove(best)
+    }
+
+    /// The position of [`Planner::cheapest_plan_by`]'s choice.
+    fn cheapest_index(
+        &self,
+        cands: &[Plan],
+        disabled: fn(&Plan, &indxpath::Enable) -> u32,
+    ) -> usize {
         let Some(est) = self.estimator() else {
-            return cands.swap_remove(0);
+            return 0;
         };
         let en = self.g.env.unwrap().enable;
         let consider_startup = self.q.limit_count.is_some();
@@ -3694,22 +3782,20 @@ impl Planner<'_, '_> {
         for (i, c) in cands.iter().enumerate() {
             let e = est.est(c, LVL);
             let new = Path {
-                disabled: upper_disabled(c, &en),
+                disabled: disabled(c, &en),
                 startup: e.startup,
                 total: e.total,
                 sorted: has_pathkeys(c),
             };
             add_path(&mut kept, (i, new), consider_startup);
         }
-        let best = kept
-            .iter()
+        kept.iter()
             .min_by(|a, b| {
                 (a.1.disabled, a.1.total, a.1.startup)
                     .partial_cmp(&(b.1.disabled, b.1.total, b.1.startup))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
-            .map_or(0, |k| k.0);
-        cands.swap_remove(best)
+            .map_or(0, |k| k.0)
     }
 
     /// Before the scans are planned: the pushed quals in stock's order
@@ -3783,11 +3869,19 @@ impl Planner<'_, '_> {
         }
         for &r in &rels {
             if let RteKind::Relation { relid, .. } = q.rte(r).kind {
-                let cur = cat
-                    .locator(env.cluster, relid)
-                    .and_then(|l| env.cluster.nblocks(l))
-                    .unwrap_or(0);
-                self.total_table_pages += cost::rel_size(cat, relid, cur).0;
+                // an inheritance parent's pages are its members'
+                // ponytail: before pruning and constraint exclusion
+                let members: Vec<Oid> = match self.inh.get(&r) {
+                    Some(m) => m.iter().map(|c| c.relid).collect(),
+                    None => vec![relid],
+                };
+                for relid in members {
+                    let cur = cat
+                        .locator(env.cluster, relid)
+                        .and_then(|l| env.cluster.nblocks(l))
+                        .unwrap_or(0);
+                    self.total_table_pages += cost::rel_size(cat, relid, cur).0;
+                }
             }
         }
         // a scan's quals compute its PlaceHolderVars themselves (setrefs.c
@@ -3818,7 +3912,7 @@ impl Planner<'_, '_> {
         }
         let simple = q.command_type == CmdType::Select
             && matches!(q.rte(*rti).kind, RteKind::Relation { .. })
-            && !self.inh.contains_key(rti)
+            && !(self.inh.contains_key(rti) && q.has_window_funcs)
             && !q.has_aggs
             && q.group_clause.is_empty()
             && q.having_qual.is_none()
@@ -4161,6 +4255,8 @@ impl Planner<'_, '_> {
             apprelid: rti,
             cols: out.clone(),
             prune: None,
+            merge: Vec::new(),
+            ordered: false,
         }
     }
 
@@ -4219,6 +4315,32 @@ impl Planner<'_, '_> {
             return Ok((self.virtual_scan(rti, plan), params));
         }
         Ok((plan, params))
+    }
+
+    /// An inheritance parent's scan; for a lone parent under an ORDER BY
+    /// its Merge Append (or ordered Append) instead when that is cheaper
+    /// than sorting the plain Append, both as final paths under the LIMIT
+    /// (`self.presorted` then).
+    fn inh_scan(&mut self, rti: usize, qual: Vec<Expr>) -> Result<Plan> {
+        let want = match self.want.take() {
+            Some((r, w)) if r == rti => Some(w),
+            other => {
+                self.want = other;
+                None
+            }
+        };
+        let q = self.q;
+        let mut cands =
+            self.inherited_scans(rti, qual, want.as_ref().map(|w| (w, &q.sort_clause[..])))?;
+        if cands.len() == 1 {
+            return Ok(cands.swap_remove(0));
+        }
+        let best = self.ordered_cheaper(&cands[0], &cands[1..]);
+        if best > 0 {
+            self.presorted = true;
+            self.scan_order = q.sort_clause.clone();
+        }
+        Ok(cands.swap_remove(best))
     }
 
     fn rel_scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
@@ -4316,7 +4438,7 @@ impl Planner<'_, '_> {
             };
             if (rt.mutable || rt.exec_param) && !rt.contradictory {
                 let parts: Vec<Oid> = self.inh[&rti].iter().map(|c| c.relid).collect();
-                let mut scan = self.inherited_scan(rti, qual.clone())?;
+                let mut scan = self.inh_scan(rti, qual.clone())?;
                 if let Plan::Append { prune, .. } = &mut scan {
                     *prune = Some(Box::new(AppendPrune {
                         relid,
@@ -4337,7 +4459,7 @@ impl Planner<'_, '_> {
                     ..
                 } => return Err(crate::foreigncmds::fdw_routine_error(self.cat, *relid)),
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
-                    self.inherited_scan(rti, qual)?
+                    self.inh_scan(rti, qual)?
                 }
                 // A partitioned table without partitions, or with ONLY:
                 // nothing to scan (set_rel_size → set_dummy_rel_pathlist).
@@ -4627,19 +4749,99 @@ impl Planner<'_, '_> {
     /// A set operation child's rows in the parent's column types
     /// (`recurse_set_operations` + `generate_setop_tlist`).
     fn set_op_child(&mut self, c: &SetOpChild, tlist: &[Expr]) -> Result<Plan> {
-        let (child, ncols, level) = match c {
+        match c {
             SetOpChild::Leaf(rti) => {
                 let RteKind::Subquery(sq) = &self.q.rte(*rti).kind else {
                     unreachable!("set operation leaf is not a subquery")
                 };
-                self.g.choose_plan_name("setop", true);
-                let (p, _, level) = plan_child(self.g, sq)?;
-                let n = sq.target_list.iter().filter(|t| !t.resjunk).count();
-                (p, n, Some(level))
+                self.set_op_leaf(sq, tlist)
             }
-            SetOpChild::Op(o) => (self.set_op(o)?, o.col_types.len(), None),
-        };
-        Ok(Plan::Result {
+            SetOpChild::Op(o) => {
+                let p = self.set_op(o)?;
+                Ok(Self::set_op_output(p, o.col_types.len(), None, tlist))
+            }
+        }
+    }
+
+    fn set_op_leaf(&mut self, sq: &Query, tlist: &[Expr]) -> Result<Plan> {
+        self.g.choose_plan_name("setop", true);
+        let (p, _, level) = plan_child(self.g, sq)?;
+        let n = sq.target_list.iter().filter(|t| !t.resjunk).count();
+        Ok(Self::set_op_output(p, n, Some(level), tlist))
+    }
+
+    /// A set operation child's plan sorted on the set operation's columns
+    /// (`build_setop_child_paths` + `get_cheapest_path_for_pathkeys`): a
+    /// simple leaf planned again with them as its ORDER BY (so an index can
+    /// supply the order), else `cheap` sorted. `None` when a leaf's columns
+    /// aren't of the set operation's types (no sorted paths,
+    /// `generate_setop_child_grouplist`).
+    fn sorted_set_op_child(
+        &mut self,
+        c: &SetOpChild,
+        tlist: &[Expr],
+        by: &SetOpOrder,
+        cheap: &Plan,
+    ) -> Result<Option<Plan>> {
+        if let SetOpChild::Leaf(rti) = c {
+            let RteKind::Subquery(sq) = &self.q.rte(*rti).kind else {
+                unreachable!("set operation leaf is not a subquery")
+            };
+            let cols = sq.target_list.iter().filter(|t| !t.resjunk);
+            if cols.zip(&by.col_types).any(|(t, &ty)| t.expr.typ() != ty) {
+                return Ok(None);
+            }
+            let mut sq = (**sq).clone();
+            let mut next = (sq.target_list.iter())
+                .map(|t| t.ressortgroupref)
+                .max()
+                .unwrap_or(0);
+            let mut clauses = Vec::new();
+            for (col, sc) in &by.keys {
+                let Some(t) = sq.target_list.iter_mut().filter(|t| !t.resjunk).nth(*col) else {
+                    return Ok(None);
+                };
+                if t.ressortgroupref == 0 {
+                    next += 1;
+                    t.ressortgroupref = next;
+                }
+                clauses.push(SortGroupClause {
+                    tle_sort_group_ref: t.ressortgroupref,
+                    ..sc.clone()
+                });
+            }
+            // A key the leaf finds redundant (repeated, or equated to a
+            // constant) is missing from its paths' pathkeys, so none
+            // matches the set operation's.
+            let mut quals = Vec::new();
+            if let Some(q) = &sq.jointree.quals {
+                conjuncts(q.clone(), &mut quals);
+            }
+            // An appendrel member (a flattened UNION ALL) is planned
+            // without the order unless it pulls up into a plain scan
+            // (is_safe_append_member: one relation, no WHERE).
+            let member = !by.appendrel
+                || (matches!(sq.jointree.fromlist.as_slice(), [JoinNode::Rel(_)])
+                    && sq.jointree.quals.is_none());
+            let keys = indxpath::sort_pathkeys(self.cat, &sq.target_list, &clauses, &quals);
+            if member && keys.is_none_or(|k| k.len() < clauses.len()) {
+                return Ok(None);
+            }
+            if member && simple_setop_leaf(&sq) {
+                sq.sort_clause = clauses;
+                return Ok(Some(self.set_op_leaf(&sq, tlist)?));
+            }
+        }
+        Ok(Some(Plan::Sort {
+            keys: by.sort_keys(self.cat)?,
+            exprs: Vec::new(),
+            presorted: 0,
+            child: Box::new(cheap.clone()),
+        }))
+    }
+
+    fn set_op_output(child: Plan, ncols: usize, level: Option<usize>, tlist: &[Expr]) -> Plan {
+        Plan::Result {
             tlist: tlist.to_vec(),
             qual: Vec::new(),
             child: Some(Box::new(Plan::SubqueryScan {
@@ -4650,12 +4852,18 @@ impl Planner<'_, '_> {
                 level,
                 projects: false,
             })),
-        })
+        }
     }
 
     /// The children of a UNION, flattening nested UNIONs that can be
     /// (`recurse_union_children`).
-    fn union_children(&mut self, op: &SetOperationStmt, out: &mut Vec<Plan>) -> Result<()> {
+    /// With `sorted`, each child's plan sorted that way too.
+    fn union_children(
+        &mut self,
+        op: &SetOperationStmt,
+        sorted: Option<&SetOpOrder>,
+        out: &mut Vec<(Plan, Option<Plan>)>,
+    ) -> Result<()> {
         for (c, tlist) in [(&op.larg, &op.larg_tlist), (&op.rarg, &op.rarg_tlist)] {
             if let SetOpChild::Op(o) = c
                 && o.op == SetOpKind::Union
@@ -4663,10 +4871,15 @@ impl Planner<'_, '_> {
                 && o.col_types == op.col_types
                 && o.col_collations == op.col_collations
             {
-                self.union_children(o, out)?;
+                self.union_children(o, sorted, out)?;
                 continue;
             }
-            out.push(self.set_op_child(c, tlist)?);
+            let cheap = self.set_op_child(c, tlist)?;
+            let s = match sorted {
+                Some(by) => self.sorted_set_op_child(c, tlist, by, &cheap)?,
+                None => None,
+            };
+            out.push((cheap, s));
         }
         Ok(())
     }
@@ -4688,16 +4901,110 @@ impl Planner<'_, '_> {
             .collect()
     }
 
+    /// The query's set operation; a UNION ALL under an ORDER BY of its
+    /// columns also as a Merge Append of its children's sorted plans
+    /// (an appendrel's `generate_orderedappend_paths`), kept if cheaper
+    /// than sorting the Append (`self.presorted` then).
+    fn top_set_op(&mut self, op: &SetOperationStmt) -> Result<Plan> {
+        let q = self.q;
+        let keys: Option<Vec<(usize, SortGroupClause)>> = (q.sort_clause.iter())
+            .map(
+                |sc| match &q.target_list[sort_group_col(&q.target_list, sc)].expr {
+                    Expr::Var(v) if v.varattno > 0 && sc.sortop != 0 => {
+                        Some((v.varattno as usize - 1, sc.clone()))
+                    }
+                    _ => None,
+                },
+            )
+            .collect();
+        let (Some(keys), true) = (
+            keys,
+            op.op == SetOpKind::Union
+                && op.all
+                && !q.sort_clause.is_empty()
+                && self.g.env.is_some(),
+        ) else {
+            return self.set_op(op);
+        };
+        let by = SetOpOrder {
+            keys,
+            col_types: op.col_types.clone(),
+            appendrel: true,
+        };
+        let mut both = Vec::new();
+        self.union_children(op, Some(&by), &mut both)?;
+        both.retain(|c| !is_dummy_plan(&c.0));
+        if both.is_empty() {
+            return Ok(setop_dummy(op));
+        }
+        let (children, sorted): (Vec<Plan>, Vec<Option<Plan>>) = both.into_iter().unzip();
+        let append = |mut children: Vec<Plan>, merge: Vec<SortKey>| match children.len() {
+            1 => children.pop().unwrap(),
+            _ => Plan::Append {
+                children,
+                apprelid: 0,
+                cols: Vec::new(),
+                prune: None,
+                merge,
+                ordered: false,
+            },
+        };
+        let plain = append(children, Vec::new());
+        let Some(sorted) = sorted.into_iter().collect::<Option<Vec<Plan>>>() else {
+            return Ok(plain);
+        };
+        let merged = append(sorted, by.sort_keys(self.cat)?);
+        if self.ordered_cheaper(&plain, std::slice::from_ref(&merged)) > 0 {
+            self.presorted = true;
+            return Ok(merged);
+        }
+        Ok(plain)
+    }
+
+    /// Which is cheapest as the query's final path under its LIMIT: 0
+    /// for `plain` sorted, else 1 + the position among the `ordered`.
+    fn ordered_cheaper(&self, plain: &Plan, ordered: &[Plan]) -> usize {
+        let q = self.q;
+        let finals: Vec<Plan> = std::iter::once(Plan::Sort {
+            // (a Sort's cost doesn't depend on its keys)
+            keys: Vec::new(),
+            exprs: Vec::new(),
+            presorted: 0,
+            child: Box::new(plain.clone()),
+        })
+        .chain(ordered.iter().cloned())
+        .map(|p| {
+            if q.limit_count.is_none() && q.limit_offset.is_none() {
+                return p;
+            }
+            Plan::Limit {
+                offset: q.limit_offset.clone(),
+                count: q.limit_count.clone(),
+                ties: Vec::new(),
+                child: Box::new(p),
+            }
+        })
+        .collect();
+        self.cheapest_index(&finals, tree_disabled)
+    }
+
     /// A set operation's rows, in its column types.
     fn set_op(&mut self, op: &SetOperationStmt) -> Result<Plan> {
         if op.op == SetOpKind::Union {
-            let mut children = Vec::new();
-            self.union_children(op, &mut children)?;
+            let can_sort = op.group_clauses.iter().all(|c| c.sortop != 0);
+            // generate_union_paths: try_sorted
+            let try_sorted =
+                !op.all && can_sort && !op.group_clauses.is_empty() && self.g.env.is_some();
+            let mut both = Vec::new();
+            let by = SetOpOrder::of(op);
+            self.union_children(op, try_sorted.then_some(&by), &mut both)?;
             // generate_union_paths: empty children add nothing
-            children.retain(|c| !is_dummy_plan(c));
-            if children.is_empty() {
+            both.retain(|c| !is_dummy_plan(&c.0));
+            if both.is_empty() {
                 return Ok(setop_dummy(op));
             }
+            let (mut children, sorted): (Vec<Plan>, Vec<Option<Plan>>) = both.into_iter().unzip();
+            let sorted: Option<Vec<Plan>> = sorted.into_iter().collect();
             // (a single-child Append goes in setrefs.c)
             let plan = if children.len() == 1 {
                 children.pop().unwrap()
@@ -4707,13 +5014,14 @@ impl Planner<'_, '_> {
                     apprelid: 0,
                     cols: Vec::new(),
                     prune: None,
+                    merge: Vec::new(),
+                    ordered: false,
                 }
             };
             if op.all {
                 return Ok(plan);
             }
             // generate_union_paths: hashed and sorted, the cheaper
-            let can_sort = op.group_clauses.iter().all(|c| c.sortop != 0);
             let procs: Option<Vec<(Oid, Oid)>> = op
                 .group_clauses
                 .iter()
@@ -4748,10 +5056,30 @@ impl Planner<'_, '_> {
                     },
                 );
             }
+            // ... and a Merge Append of the children's sorted plans, made
+            // unique
+            if try_sorted && let Some(sorted) = sorted {
+                let keys = self.set_op_keys(op)?;
+                let merged = match <[Plan; 1]>::try_from(sorted) {
+                    Ok([one]) => one,
+                    Err(sorted) => Plan::Append {
+                        children: sorted,
+                        apprelid: 0,
+                        cols: Vec::new(),
+                        prune: None,
+                        merge: keys.clone(),
+                        ordered: false,
+                    },
+                };
+                cands.push(Plan::Unique {
+                    keys,
+                    child: Box::new(merged),
+                });
+            }
             return Ok(if cands.len() == 1 {
                 cands.pop().unwrap()
             } else {
-                self.cheapest_plan(cands)
+                self.cheapest_plan_by(cands, tree_disabled)
             });
         }
         // generate_nonunion_paths
@@ -4775,6 +5103,13 @@ impl Planner<'_, '_> {
         };
         let mut left = self.set_op_child(&op.larg, &op.larg_tlist)?;
         let mut right = self.set_op_child(&op.rarg, &op.rarg_tlist)?;
+        // build_setop_child_paths: the inputs' cheapest sorted plans
+        let (mut sleft, mut sright) = (None, None);
+        if can_sort && self.g.env.is_some() {
+            let by = SetOpOrder::of(op);
+            sleft = self.sorted_set_op_child(&op.larg, &op.larg_tlist, &by, &left)?;
+            sright = self.sorted_set_op_child(&op.rarg, &op.rarg_tlist, &by, &right)?;
+        }
         // generate_nonunion_paths: an empty left input (or either input
         // of an INTERSECT) empties it; EXCEPT ALL of an empty right input
         // is the left one
@@ -4794,6 +5129,7 @@ impl Planner<'_, '_> {
             // INTERSECT puts the input with fewer groups first
             if op.op == SetOpKind::Intersect && gl > gr {
                 std::mem::swap(&mut left, &mut right);
+                std::mem::swap(&mut sleft, &mut sright);
                 gl = gr;
             }
             if let Some(procs) = procs {
@@ -4834,13 +5170,13 @@ impl Planner<'_, '_> {
             });
         }
         if can_sort {
-            let sorted = |child: Plan| {
-                Box::new(Plan::Sort {
+            let sorted = |child: Plan, s: Option<Plan>| {
+                Box::new(s.unwrap_or_else(|| Plan::Sort {
                     keys: keys.clone(),
                     exprs: Vec::new(),
                     presorted: 0,
                     child: Box::new(child),
-                })
+                }))
             };
             cands.insert(
                 0,
@@ -4849,15 +5185,15 @@ impl Planner<'_, '_> {
                     all: op.all,
                     keys: keys.clone(),
                     hashed: None,
-                    left: sorted(left),
-                    right: sorted(right),
+                    left: sorted(left, sleft),
+                    right: sorted(right, sright),
                 },
             );
         }
         Ok(if cands.len() == 1 {
             cands.pop().unwrap()
         } else {
-            self.cheapest_plan(cands)
+            self.cheapest_plan_by(cands, tree_disabled)
         })
     }
 

@@ -13,6 +13,7 @@ use errors::{Result, error, sqlstate};
 use std::collections::HashMap;
 
 const OIDOID: storage::Oid = 26;
+const BOOLOID: storage::Oid = 16;
 
 /// Add the member tables of each inheritance parent to `q`'s range table
 /// (`expand_inherited_rtentry`; `inh` is only kept if `relhassubclass`,
@@ -162,6 +163,14 @@ pub(crate) fn partition_leaves(
         }
     }
     Ok(out)
+}
+
+/// A partition key expression's Vars (varno 1) as `rti`'s.
+fn set_varno(e: &mut Expr, rti: usize) {
+    if let Expr::Var(v) = e {
+        v.varno = rti;
+    }
+    e.children_mut().into_iter().for_each(|c| set_varno(c, rti));
 }
 
 /// `make_inh_translation_list`: per parent column, the child's attnum.
@@ -368,7 +377,11 @@ impl Planner<'_, '_> {
             }
         };
         let Plan::Append {
-            children, prune, ..
+            children,
+            prune,
+            merge,
+            ordered,
+            ..
         } = *c
         else {
             unreachable!()
@@ -400,6 +413,8 @@ impl Planner<'_, '_> {
             apprelid: rti,
             cols: Vec::new(),
             prune,
+            merge,
+            ordered,
         }
     }
 
@@ -408,6 +423,22 @@ impl Planner<'_, '_> {
     /// (`set_append_rel_size` + `create_append_plan`). A scan that reads
     /// columns only for its quals projects them away (a `Result`).
     pub(super) fn inherited_scan(&self, rti: usize, qual: Vec<Expr>) -> Result<Plan> {
+        Ok(self.inherited_scans(rti, qual, None)?.swap_remove(0))
+    }
+
+    /// [`Planner::inherited_scan`] and, with `order` (the ORDER BY's
+    /// pathkeys and sort clauses), its Merge Appends after
+    /// (`generate_orderedappend_paths`): each member's cheapest path
+    /// sorted on them (the cheapest total, then if different the
+    /// cheapest startup), else its cheapest path sorted. ponytail: only
+    /// keys that are the parent's columns; no partial (incremental)
+    /// orders; no ordered plain Append for ordered partitions.
+    pub(super) fn inherited_scans(
+        &self,
+        rti: usize,
+        qual: Vec<Expr>,
+        order: Option<(&super::indxpath::Want, &[SortGroupClause])>,
+    ) -> Result<Vec<Plan>> {
         let cols = self.append_cols(rti, &qual);
         let mut read = cols.clone();
         for &a in self.needed.get(&rti).into_iter().flatten() {
@@ -439,10 +470,55 @@ impl Planner<'_, '_> {
                 "LATERAL references in TABLESAMPLE of an inheritance parent",
             ));
         }
-        let children = self.inh[&rti]
+        // the Merge Append's keys: the ORDER BY's columns among `cols`
+        let mut merge = Vec::new();
+        if let Some((w, clauses)) = order
+            && w.pathkeys.len() == clauses.len()
+        {
+            for (pk, sc) in w.pathkeys.iter().zip(clauses) {
+                let col = match &pk.expr {
+                    Expr::Var(v) if v.varno == rti && v.varlevelsup == 0 => {
+                        cols.iter().position(|&a| a == v.varattno)
+                    }
+                    _ => None,
+                };
+                let Some(col) = col else {
+                    merge.clear();
+                    break;
+                };
+                merge.push(super::sort_key(self.cat, sc, col)?);
+            }
+        }
+        // generate_orderedappend_paths: partitions in key order make a
+        // plain Append ordered (backwards for the descending order)
+        let mut want = order.map(|o| o.0).filter(|w| !w.pathkeys.is_empty());
+        let (mut asc, mut desc) = (false, false);
+        if let Some(w) = want
+            && let Some((pk, partial)) = self.partition_pathkeys(rti, &qual, &w.pathkeys)?
+        {
+            let within = |a: &[super::indxpath::PathKey], b: &[super::indxpath::PathKey]| {
+                a.len() <= b.len() && a == &b[..a.len()]
+            };
+            let fits = |pp: &[super::indxpath::PathKey]| {
+                within(&w.pathkeys, pp) || (!partial && within(pp, &w.pathkeys))
+            };
+            let flipped: Vec<_> = (pk.iter())
+                .map(|k| super::indxpath::PathKey {
+                    reverse: !k.reverse,
+                    nulls_first: !k.nulls_first,
+                    ..k.clone()
+                })
+                .collect();
+            asc = fits(&pk);
+            desc = !asc && fits(&flipped);
+        }
+        if merge.is_empty() && !asc && !desc {
+            want = None;
+        }
+        let members = self.inh[&rti]
             .iter()
             .map(|c| {
-                let scan = Plan::SeqScan {
+                let seq = Plan::SeqScan {
                     scanrelid: c.rti,
                     relid: c.relid,
                     cols: read.iter().map(|&a| child_attno(c, a)).collect(),
@@ -457,10 +533,11 @@ impl Planner<'_, '_> {
                         .collect(),
                     sample: sample.clone(),
                 };
+                let paths = self.member_paths(rti, c, seq, want)?;
                 if read.len() == cols.len() {
-                    return scan;
+                    return Ok(paths);
                 }
-                let tlist = cols
+                let tlist: Vec<Expr> = cols
                     .iter()
                     .map(|&a| {
                         let attno = child_attno(c, a);
@@ -474,18 +551,249 @@ impl Planner<'_, '_> {
                         )
                     })
                     .collect();
-                Plan::Result {
-                    tlist,
-                    qual: Vec::new(),
-                    child: Some(Box::new(scan)),
-                }
+                Ok((paths.into_iter())
+                    .map(|(scan, keys)| {
+                        let p = Plan::Result {
+                            tlist: tlist.clone(),
+                            qual: Vec::new(),
+                            child: Some(Box::new(scan)),
+                        };
+                        (p, keys)
+                    })
+                    .collect())
             })
-            .collect();
-        Ok(Plan::Append {
+            .collect::<Result<Vec<_>>>()?;
+        let append = |children: Vec<Plan>, merge: Vec<SortKey>, ordered| Plan::Append {
             children,
             apprelid: rti,
-            cols,
+            cols: cols.clone(),
             prune: None,
-        })
+            merge,
+            ordered,
+        };
+        let mut out = vec![append(
+            members.iter().map(|m| m[0].0.clone()).collect(),
+            Vec::new(),
+            false,
+        )];
+        let (Some(w), Some(est)) = (want, self.estimator()) else {
+            return Ok(out);
+        };
+        let en = self.g.env.map(|e| e.enable).unwrap_or_default();
+        let (mut total, mut startup) = (Vec::new(), Vec::new());
+        for (c, paths) in self.inh[&rti].iter().zip(&members) {
+            let mut keys = w.pathkeys.clone();
+            keys.iter_mut().for_each(|k| translate(&mut k.expr, rti, c));
+            let sorted: Vec<(&Plan, (u32, f64, f64))> = (paths.iter())
+                .filter(|(_, pk)| pk.len() >= keys.len() && pk[..keys.len()] == keys[..])
+                .map(|(p, _)| {
+                    let e = est.est(p, super::LVL);
+                    (p, (super::tree_disabled(p, &en), e.total, e.startup))
+                })
+                .collect();
+            let by = |i: usize| {
+                let best = (sorted.iter()).min_by(|a, b| {
+                    let (x, y) = (a.1, b.1);
+                    let (x, y) = if i == 0 {
+                        ((x.0, x.1, x.2), (y.0, y.1, y.2))
+                    } else {
+                        ((x.0, x.2, x.1), (y.0, y.2, y.1))
+                    };
+                    x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                match best {
+                    Some(s) => Some(s.0.clone()),
+                    // ponytail: no Sort on expression keys
+                    None if merge.is_empty() => None,
+                    // create_merge_append_plan: an incremental sort when
+                    // the cheapest path has a prefix of the order
+                    None => Some(Plan::Sort {
+                        keys: merge.clone(),
+                        exprs: Vec::new(),
+                        presorted: match en.incremental_sort {
+                            true => (keys.iter().zip(&paths[0].1))
+                                .take_while(|(a, b)| a == b)
+                                .count(),
+                            false => 0,
+                        },
+                        child: Box::new(paths[0].0.clone()),
+                    }),
+                }
+            };
+            let (Some(t), Some(s)) = (by(0), by(1)) else {
+                return Ok(out);
+            };
+            total.push(t);
+            startup.push(s);
+        }
+        let differ = total != startup;
+        let keys = if asc || desc { Vec::new() } else { merge };
+        for mut children in [Some(total), differ.then_some(startup)]
+            .into_iter()
+            .flatten()
+        {
+            if desc {
+                children.reverse();
+            }
+            out.push(append(children, keys.clone(), asc || desc));
+        }
+        Ok(out)
+    }
+
+    /// `build_partition_pathkeys` when the members are a partitioned
+    /// parent's partitions in an order their bounds keep apart
+    /// (`partitions_are_ordered`): the partition key's pathkeys forward,
+    /// up to the first the query doesn't mention (keys `quals` make
+    /// constant skipped), and whether that cut some off (partial).
+    /// ponytail: one partitioning level only.
+    fn partition_pathkeys(
+        &self,
+        rti: usize,
+        quals: &[Expr],
+        wanted: &[super::indxpath::PathKey],
+    ) -> Result<Option<(Vec<super::indxpath::PathKey>, bool)>> {
+        let RteKind::Relation {
+            relid,
+            relkind: b'p',
+            ..
+        } = self.q.rte(rti).kind
+        else {
+            return Ok(None);
+        };
+        let key = crate::partition::part_key(self.cat, relid)?;
+        let desc = crate::partition::part_desc(self.cat, &key, relid)?;
+        let Some(b) = &desc.bounds else {
+            return Ok(None);
+        };
+        if desc.is_leaf.iter().any(|l| !l) {
+            return Ok(None);
+        }
+        let live: Vec<usize> = (self.inh[&rti].iter())
+            .filter_map(|c| desc.oids.iter().position(|&o| o == c.relid))
+            .collect();
+        let ordered = match key.strategy {
+            b'r' => b.default_index < 0 || !live.contains(&(b.default_index as usize)),
+            b'l' => {
+                // create_list_bounds' interleaved_parts
+                let mut inter = Vec::new();
+                let nparts = desc.oids.len();
+                let nulls = b.null_index >= 0;
+                if nparts > 1 {
+                    if b.datums.len() + nulls as usize + (b.default_index >= 0) as usize != nparts {
+                        let mut last = -1;
+                        for &i in &b.indexes {
+                            if i < last || (nulls && i == b.null_index) {
+                                inter.push(i);
+                            }
+                            last = i;
+                        }
+                    }
+                    if b.default_index >= 0 {
+                        inter.push(b.default_index);
+                    }
+                }
+                !live.iter().any(|&l| inter.contains(&(l as i32)))
+            }
+            _ => false,
+        };
+        if !ordered {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for k in &key.cols {
+            let mut expr = match &k.expr {
+                Some(e) => e.clone(),
+                None => var(rti, k.attnum, k.typid, k.typmod, k.typcoll),
+            };
+            set_varno(&mut expr, rti);
+            let pk = super::indxpath::PathKey {
+                expr,
+                opfamily: k.opfamily,
+                collation: k.collation,
+                reverse: false,
+                nulls_first: false,
+            };
+            let flip = super::indxpath::PathKey {
+                reverse: true,
+                nulls_first: true,
+                ..pk.clone()
+            };
+            // partkey_is_bool_constant_for_query: a boolean key a qual
+            // (`b`, `NOT b`) fixes
+            let bool_const = k.typid == BOOLOID
+                && quals.iter().any(|q| match q {
+                    Expr::Bool(b) if b.boolop == parser::ast::BoolExprType::Not => {
+                        b.args.first() == Some(&pk.expr)
+                    }
+                    q => *q == pk.expr,
+                });
+            if bool_const || super::indxpath::const_pathkey(self.cat, quals, &pk) {
+                continue;
+            }
+            if !wanted.contains(&pk) && !wanted.contains(&flip) {
+                return Ok(Some((out, true)));
+            }
+            out.push(pk);
+        }
+        Ok(Some((out, false)))
+    }
+
+    /// A member table's scan chosen by cost among `seq` and its index
+    /// paths, like a plain table's (`set_plain_rel_pathlist` per child);
+    /// with `want` (the parent's ORDER BY) all the paths kept for it,
+    /// cheapest total first, with their pathkeys.
+    fn member_paths(
+        &self,
+        rti: usize,
+        c: &InhChild,
+        seq: Plan,
+        want: Option<&super::indxpath::Want>,
+    ) -> Result<Vec<(Plan, Vec<super::indxpath::PathKey>)>> {
+        let Plan::SeqScan {
+            cols,
+            qual,
+            sample: None,
+            ..
+        } = &seq
+        else {
+            return Ok(vec![(seq, Vec::new())]);
+        };
+        let Some(env) = self.g.env else {
+            return Ok(vec![(seq, Vec::new())]);
+        };
+        let ctid = qual.iter().any(|q| {
+            (q.vars().iter()).any(|v| v.varno == c.rti && v.varattno == -1 && v.varlevelsup == 0)
+        });
+        if c.relid < super::FIRST_NORMAL_OBJECT_ID
+            || !(ctid || self.cat.rel(c.relid).is_some_and(|r| r.relhasindex))
+        {
+            return Ok(vec![(seq, Vec::new())]);
+        }
+        let reltarget = (self.upper_needed.get(&rti).into_iter().flatten())
+            .map(|&a| child_attno(c, a))
+            .collect();
+        let sr = super::indxpath::ScanRel {
+            rti: c.rti,
+            relid: c.relid,
+            cols: cols.clone(),
+            quals: qual.clone(),
+            reltarget: &reltarget,
+            total_table_pages: self.total_table_pages,
+            is_target: rti == self.q.result_relation
+                || self.q.row_marks.iter().any(|m| m.rti == rti),
+            security: &self.q.rte(c.rti).security_quals,
+            qual_level: super::qual_level(&self.q.rtable),
+        };
+        let Some(w) = want else {
+            let plan = super::indxpath::best_scan(self.cat, env, &Default::default(), &sr)?.0;
+            return Ok(vec![(plan, Vec::new())]);
+        };
+        let mut w = w.clone();
+        w.limit = None;
+        w.pathkeys
+            .iter_mut()
+            .for_each(|k| translate(&mut k.expr, rti, c));
+        let paths = super::indxpath::scan_paths(self.cat, env, &w, &sr)?;
+        Ok(paths.into_iter().map(|(p, k, _)| (p, k)).collect())
     }
 }
