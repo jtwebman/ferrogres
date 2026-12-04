@@ -498,7 +498,8 @@ fn inner_rels(p: &Problem) -> BTreeSet<usize> {
 /// join's two sides join the problem as an [`Sj`] when the problem stays
 /// within the collapse limit. A FULL join, and an outer join with a
 /// variable-free inner ON conjunct below it or a LATERAL reference out of
-/// its nullable side, stays one item.
+/// its nullable side to other than its LHS or from a nullable side of
+/// several items, stays one item.
 /// ponytail: no nullingrels: quals keep their place by the relations they
 /// need (PG15's `required_relids`), not by Vars marked as nulled.
 struct Flat<'a> {
@@ -597,9 +598,15 @@ impl Flat<'_> {
             && r.consts.is_empty()
             && size <= COLLAPSE_LIMIT
             && *n + size - 1 <= COLLAPSE_LIMIT
+            // (a LATERAL reference out of the nullable side only into the
+            // LHS, from a nullable side that is one relation: no
+            // parameterized join relations)
             && (syn_r.iter())
                 .filter_map(|x| self.lateral.get(x))
-                .all(|refs| refs.is_subset(&syn_r));
+                .all(|refs| {
+                    refs.is_subset(&syn_r)
+                        || r.items.len() == 1 && refs.iter().all(|x| syn_l.contains(x) || syn_r.contains(x))
+                });
         if !flat {
             out.items.push(Item::Outer(Box::new(OuterJoin {
                 jointype,
