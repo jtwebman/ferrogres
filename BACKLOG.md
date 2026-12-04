@@ -1134,7 +1134,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: subscription and tablespace pass individually (or remaining hunks listed); stock 0 diffs.
 
 ### P1-213 encoding validation, builtin-provider case mapping, conversions
-- status: doing (agent, branch p1-213)
+- status: done
+- note: encoding, conversion pass individually. collate.utf8 left: regex locale ctype (`~*` non-ASCII ranges, [[:punct:]]/\d under PG_UNICODE_FAST) → P1-215. ponytail: text output drops invalid bytes (output is a String; stock sends raw bytes).
 - deps: —
 - owns: crates/types (text functions, encoding conversion, unicode case mapping), crates/query (COMMENT ON CONVERSION)
 - do: encoding.out (179 run): strings with invalid UTF-8 accepted/produced where stock raises "invalid byte sequence for encoding \"UTF8\": 0x%s" (check where the bad bytes enter: convert_from/decode/text input from bytea casts, then length/substring/reverse on them; pg_verifymbstr / pg_encoding_mbcliplen), convert_to with NUL. collate.utf8.out: lower/upper/initcap and case-insensitive matching under the builtin provider collations (C.UTF-8 / PG_C_UTF8, PG_UNICODE_FAST): full Unicode simple/full case mapping incl. titlecase digraphs, final sigma, ß→SS/ẞ (src/common/unicode_case.c, unicode_case_table.h, pg_locale_builtin.c). conversion.out: COMMENT ON CONVERSION; EUC_JIS_2004 combining characters; UTF8↔GB18030 incl. mapping functions and error positions (test_enc_conversion from the regress library?).
@@ -1146,6 +1147,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (plan: equivalence classes, generate_join_implied_equalities, join clause placement)
 - do: correctness: `select count(*) from p4 t1 join p3 t2 on t1.a = t2.a join p1 t3 on t2.a = t3.a, i4 t5 where t1.c = coalesce(t3.c, t5.f1::text) and t3.b = 0` with enable_mergejoin off returns 22 rows (stock 6): the qual `t1.c = COALESCE(t3.c, t5.f1::text)` (an EC whose member spans t3 and t5) never appears in the plan. Full repro: build/scratch/ec_drop_repro.sql (main checkout). Seen in partition_join (expected ~line 921, "bug with duplicate clauses for a parameterized child join, when an EquivalenceClass member references a rel outside the join"): 50 rows vs 10. Upstream: equivclass.c generate_join_implied_equalities / generate_join_implied_equalities_normal (ec members whose relids span both sides), ec_has_volatile, the "ec_broken" path, and createplan join qual collection.
 - done when: repro and the partition_join query return stock's rows; plan shows the clause; whole stock 0 diffs; regress count not lower.
+
+### P1-215 regex: locale-aware character classes and case-insensitive matching
+- status: todo
+- deps: —
+- owns: crates/types (regex: lexer/compiler/color map/cache)
+- do: from P1-213: our regex engine only knows C-locale ctype. collate.utf8 (and collate.icu/collate.linux.utf8 likely): `~*` with non-ASCII ranges, [[:punct:]], \d etc. under builtin C.UTF-8 / PG_UNICODE_FAST (regc_pg_locale.c pg_wc_isdigit/isalpha/ispunct/toupper... per provider, cached per collation). Thread the collation through compile and cache key.
+- done when: collate.utf8 passes individually; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1859,6 +1867,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-213: length/substring/reverse/ascii raise invalid byte sequence on truncated chars, NUL ends counting; test_text_to_wchars/test_wchars_to_text; void plpgsql returns non-null; lower/upper/initcap/casefold per collation (unicode_case.rs, generated tables); EUC_JIS_2004/SHIFT_JIS_2004 combining, GB18030 4-byte ranges, UtfToLocal/LocalToUtf; COMMENT ON CONVERSION. encoding, conversion pass. Stock encoding_case.
 - P1-211: outer-join reordering: LEFT/RIGHT joins flattened into the join search with make_outerjoininfo min sets + join_is_legal/have_join_order_restriction; fixed wrong rows: IS NULL quals made redundant by anti-join reduction now stripped from join quals (remove_redundant_nullability_quals). predicate 7→5, join 238→223 hunks. Stock outer_join_order. Whole stock 224/224.
 - P1-212: REINDEX (TABLESPACE) INDEX/TABLE/SCHEMA with stock errors, REINDEX SYSTEM/DATABASE; partitions inherit parent tablespace, partitioned SET TABLESPACE + deps; ALL IN TABLESPACE; CTAS/matview TABLESPACE; GRANT ON TABLESPACE + CREATE checks; pg_stat_subscription_stats + reset; DROP SERVER blocked by subscriptions. subscription, tablespace pass. Stock subscription_reindex_ts. Whole stock 223/223.
 - P1-210: hash_clauses require both sides non-empty and disjoint (make_restrictinfo_internal can_join): `t1.a = 1` ON clauses were used as Hash Conds; now Join Filters. Stock join_clause_sides. Whole stock 222/222. Regress before merge: 179/243.
