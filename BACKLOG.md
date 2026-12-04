@@ -992,6 +992,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-193: stock expands virtual generated columns into PlaceHolderVars where needed (rewriteHandler.c expand_generated_columns_in_query / ReplaceVarsFromTargetList with nullingrels), so a HAVING `20` literal doesn't match the grouped column: `((20) = 20)` not `((20) = (20))`. Expanding to a bare Const gives the wrong EXPLAIN and risks wrong results when constants are matched to grouping keys.
 - done when: generated_virtual hunk gone; stock 0 diffs.
 
+### P1-199 create_table_like + update sweep (159 run)
+- status: doing (agent, branch p1-199)
+- deps: —
+- owns: crates/query (tablecmds create/LIKE/inheritance merge, exec modifytable returning), crates/catalog (constraints)
+- do: create_table_like: CHECK constraints from LIKE INCLUDING CONSTRAINTS merged with inherited ones ("merging constraint \"%s\" with inherited definition" NOTICE, not "already exists"); NOT NULL NO INHERIT copied by LIKE; "not-null constraints on partitioned tables cannot be NO INHERIT" / "cannot add NO INHERIT constraint to partitioned table"; LIKE of/into foreign tables (no index creation on foreign tables, \d+ output); recheck storage hunks after P1-192. update: "cannot retrieve a system column in this context" for RETURNING system columns (xmin/xmax) on a routed partitioned INSERT/UPDATE (stock: virtual slot after routing); upsert_test `t t` vs `t f` hunk. Leave planner Output-order hunks (P1-196 area).
+- done when: create_table_like passes individually (or remaining hunks listed); update hunks above gone; stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
