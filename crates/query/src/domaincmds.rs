@@ -594,6 +594,7 @@ pub(crate) fn validate_domain(
             tlist,
             qual: Vec::new(),
             child: Some(Box::new(Plan::SeqScan {
+                parallel: 0,
                 scanrelid: 1,
                 relid,
                 cols,

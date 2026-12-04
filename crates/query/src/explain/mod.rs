@@ -354,10 +354,11 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
     let mut trivial = HashSet::new();
-    ex.junk_trivial(&prepared.plan.plan, top, true, CP_EXACT_TLIST, &mut trivial);
+    let root = shown_root(&prepared.plan.plan);
+    ex.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
     ex.trivial = trivial;
     let node_start = ex.out.buf.len();
-    ex.node(&prepared.plan.plan, top, None, None, true, CP_EXACT_TLIST);
+    ex.node(root, top, None, None, true, CP_EXACT_TLIST);
     if opts.format == Format::Text && !opts.analyze {
         // ExplainQuery: every statement the rewriter made, ExplainSeparatePlans
         // (a blank line) between them.
@@ -371,9 +372,10 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                 x.out.begin();
                 let top = p.levels.len().saturating_sub(1);
                 let mut trivial = HashSet::new();
-                x.junk_trivial(&p.plan, top, true, CP_EXACT_TLIST, &mut trivial);
+                let root = shown_root(&p.plan);
+                x.junk_trivial(root, top, true, CP_EXACT_TLIST, &mut trivial);
                 x.trivial = trivial;
-                x.node(&p.plan, top, None, None, true, CP_EXACT_TLIST);
+                x.node(root, top, None, None, true, CP_EXACT_TLIST);
                 x.out.end();
                 std::mem::take(&mut x.out.buf)
             };
@@ -483,6 +485,19 @@ pub(crate) fn node_disabled(p: &Plan, en: &crate::plan::indxpath::Enable) -> boo
         Plan::Material { .. } => !en.material,
         Plan::Memoize { .. } => !en.memoize,
         _ => false,
+    }
+}
+
+/// The top node EXPLAIN shows: not a debug_parallel_query = regress
+/// Gather (explain.c: an `invisible` Gather).
+fn shown_root(p: &Plan) -> &Plan {
+    match p {
+        Plan::Gather {
+            child,
+            invisible: true,
+            ..
+        } => child,
+        _ => p,
     }
 }
 
@@ -1010,6 +1025,14 @@ impl<'a> Ex<'a> {
             ext_params,
         };
         ex.roots.insert(&p.plan as *const Plan);
+        if let Plan::Gather {
+            child,
+            single_copy: true,
+            ..
+        } = &p.plan
+        {
+            ex.roots.insert(&**child as *const Plan);
+        }
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
         // ExplainPreScanNode: the entries scans read.
         let mut used = HashSet::new();
@@ -1623,7 +1646,12 @@ impl<'a> Ex<'a> {
                 Plan::SeqScan {
                     sample: Some(_), ..
                 } => ("Sample Scan".into(), "Sample Scan", None, None),
-                Plan::SeqScan { .. } => ("Seq Scan".into(), "Seq Scan", None, None),
+                Plan::SeqScan { parallel: 0, .. } => ("Seq Scan".into(), "Seq Scan", None, None),
+                Plan::SeqScan { .. } => ("Parallel Seq Scan".into(), "Seq Scan", None, None),
+                Plan::Gather { merge, .. } if !merge.is_empty() => {
+                    ("Gather Merge".into(), "Gather Merge", None, None)
+                }
+                Plan::Gather { .. } => ("Gather".into(), "Gather", None, None),
                 Plan::IndexScan {
                     index_only: false, ..
                 } => ("Index Scan".into(), "Index Scan", None, None),
@@ -1708,6 +1736,17 @@ impl<'a> Ex<'a> {
                     (op.into(), "ModifyTable", None, Some(op))
                 }
             };
+        let pname = match p {
+            Plan::Agg {
+                split: AggSplit::Initial,
+                ..
+            } => format!("Partial {pname}"),
+            Plan::Agg {
+                split: AggSplit::Final,
+                ..
+            } => format!("Finalize {pname}"),
+            _ => pname,
+        };
         self.out
             .open_group("Plan", relationship.is_none().then_some("Plan"), true);
         let save_indent = self.out.indent;
@@ -1730,8 +1769,13 @@ impl<'a> Ex<'a> {
             if let Some(s) = strategy {
                 self.out.text("Strategy", s);
             }
-            if matches!(p, Plan::Agg { .. }) {
-                self.out.text("Partial Mode", "Simple");
+            if let Plan::Agg { split, .. } = p {
+                let mode = match split {
+                    AggSplit::Simple => "Simple",
+                    AggSplit::Initial => "Partial",
+                    AggSplit::Final => "Finalize",
+                };
+                self.out.text("Partial Mode", mode);
             }
             if let Some(o) = operation {
                 self.out.text("Operation", o);
@@ -1742,7 +1786,8 @@ impl<'a> Ex<'a> {
             if let Some(n) = &plan_name {
                 self.out.text("Subplan Name", n);
             }
-            self.out.boolean("Parallel Aware", false);
+            let aware = matches!(p, Plan::SeqScan { parallel, .. } if *parallel > 0);
+            self.out.boolean("Parallel Aware", aware);
             self.out.boolean("Async Capable", false);
         }
         // ExplainIndexScanDetails
@@ -2052,6 +2097,8 @@ impl<'a> Ex<'a> {
                 vec![flags | CP_SMALL_TLIST]
             }
             Plan::Limit { .. } | Plan::LockRows { .. } => vec![flags],
+            // create_gather_plan
+            Plan::Gather { .. } => vec![CP_EXACT_TLIST],
             Plan::Agg { group, child, .. } => {
                 vec![label(child, group)]
             }
@@ -2253,8 +2300,25 @@ impl<'a> Ex<'a> {
                     Plan::ProjectSet { srfs, .. } => srfs.len().min(n),
                     _ => 0,
                 };
-                (n - k..n).chain(0..n - k)
+                // a partial scan returns its reltarget (create_gather_plan's
+                // CP_EXACT_TLIST), not its filter's columns too
+                let rt = match sh.p {
+                    Plan::SeqScan {
+                        parallel: 1..,
+                        scanrelid,
+                        cols,
+                        ..
+                    } => (self.reltargets.get(sh.lvl).copied())
+                        .and_then(|m| m.get(scanrelid))
+                        .map(|s| (cols, s)),
+                    _ => None,
+                };
+                (n - k..n)
+                    .chain(0..n - k)
+                    .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
+                    .collect::<Vec<_>>()
             }
+            .into_iter()
             .filter_map(|i| out_col(sh.p, i, sh.lvl))
             // (a scan also returns the columns only its own quals read)
             .filter(|c| match (&*c.expr, self.reltargets.get(sh.lvl)) {
@@ -2824,6 +2888,25 @@ impl<'a> Ex<'a> {
                 }
             }
             Plan::Hash { .. } => self.show_hash_info(sh),
+            Plan::Gather {
+                workers,
+                single_copy,
+                merge,
+                ..
+            } => {
+                self.show_qual("Filter", &merged, upper);
+                if !merged.is_empty() {
+                    self.show_count("Rows Removed by Filter", 1, sh);
+                }
+                self.out.integer("Workers Planned", None, *workers as i64);
+                if self.opts.analyze {
+                    // ponytail: the leader runs the plan alone (no workers)
+                    self.out.integer("Workers Launched", None, 0);
+                }
+                if merge.is_empty() && (*single_copy || self.out.format != Format::Text) {
+                    self.out.boolean("Single Copy", *single_copy);
+                }
+            }
             Plan::Material { .. } | Plan::RecursiveUnion { .. } => self.show_storage(sh),
             Plan::Memoize { .. } => self.show_memoize_info(p, sh, lvl),
             Plan::Sort {
@@ -2991,6 +3074,7 @@ impl<'a> Ex<'a> {
                         self.out.buf.push_str(op);
                     }
                     let target = Plan::SeqScan {
+                        parallel: 0,
                         scanrelid: c.rti,
                         relid: c.relid,
                         cols: Vec::new(),
@@ -3585,6 +3669,7 @@ impl<'a> Estimator<'a> {
                 cols,
                 qual,
                 sample,
+                parallel,
             } => {
                 let cur = self
                     .cat
@@ -3608,6 +3693,12 @@ impl<'a> Estimator<'a> {
                     .borrow_mut()
                     .insert((lvl, *scanrelid), (tuples, tuples, *relid));
                 let mut e = scan(qual, tuples, 0.0, 0.0);
+                if *parallel > 0 {
+                    // cost_seqscan: the CPU cost and rows are per worker
+                    let div = cp.parallel_divisor(*parallel);
+                    e.total = e.startup + (e.total - e.startup) / div;
+                    e.rows = clamp_row_est(e.rows / div);
+                }
                 e.total += page_cost * pages;
                 self.rels
                     .borrow_mut()
@@ -3834,6 +3925,29 @@ impl<'a> Estimator<'a> {
                 e.startup = e.total;
                 e
             }
+            Plan::Gather {
+                child,
+                workers,
+                merge,
+                single_copy,
+                ..
+            } => {
+                let sub = self.est(child, lvl);
+                if *single_copy {
+                    // standard_planner's debug_parallel_query Gather
+                    Est {
+                        startup: sub.startup + cp.parallel_setup_cost,
+                        total: sub.total
+                            + cp.parallel_setup_cost
+                            + cp.parallel_tuple_cost * sub.rows,
+                        ..sub
+                    }
+                } else if merge.is_empty() {
+                    cp.gather(sub, *workers)
+                } else {
+                    cp.gather_merge(sub, *workers)
+                }
+            }
             Plan::MergeJoin {
                 jointype,
                 outer,
@@ -3956,18 +4070,36 @@ impl<'a> Estimator<'a> {
                 aggs,
                 sets,
                 layout,
+                split,
                 child,
                 ..
             } => {
                 let input = self.est(child, lvl);
                 let mut trans = QualCost::default();
                 let mut fin = QualCost::default();
+                // get_agg_clause_costs by aggsplit
                 for a in aggs {
                     if let Some(ag) = self.cat.aggregate(a.aggfnoid) {
-                        trans.per_tuple += cp.function_cost(self.cat, ag.aggtransfn);
-                        if ag.aggfinalfn != 0 {
-                            fin.per_tuple += cp.function_cost(self.cat, ag.aggfinalfn);
+                        let f = |f: storage::Oid| {
+                            if f != 0 {
+                                cp.function_cost(self.cat, f)
+                            } else {
+                                0.0
+                            }
+                        };
+                        match split {
+                            AggSplit::Final => {
+                                trans.per_tuple += f(ag.aggcombinefn) + f(ag.aggdeserialfn)
+                            }
+                            _ => trans.per_tuple += f(ag.aggtransfn),
                         }
+                        match split {
+                            AggSplit::Initial => fin.per_tuple += f(ag.aggserialfn),
+                            _ => fin.per_tuple += f(ag.aggfinalfn),
+                        }
+                    }
+                    if *split == AggSplit::Final {
+                        continue;
                     }
                     let ac = self.qual_cost(
                         (a.aggdirectargs.iter())

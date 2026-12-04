@@ -573,6 +573,7 @@ impl super::Planner<'_, '_> {
                 None => input.clone(),
             };
             let agg = Plan::Agg {
+                split: crate::nodes::AggSplit::Simple,
                 group: group.clone(),
                 hashed: None,
                 aggs: aggs.clone(),

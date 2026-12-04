@@ -728,6 +728,9 @@ pub struct NestLoop {
     tail: Option<usize>,
 }
 
+/// pg_proc `any_value(anyelement)`.
+const ANY_VALUE: storage::Oid = 6291;
+
 /// `ExecInitNode`.
 pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     cx.start(plan)?;
@@ -913,6 +916,10 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::Hash { child } | Plan::Material { child, .. } | Plan::Memoize { child, .. } => {
             init(cx, child)?
         }
+        // ponytail: no workers yet; the leader runs the parallel plan
+        // alone, a parallel scan there returning every row (and a Gather
+        // Merge's child is sorted already).
+        Plan::Gather { child, .. } => init(cx, child)?,
         Plan::Sort {
             keys,
             presorted,
@@ -979,9 +986,47 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             grouping,
             sets,
             layout,
+            split,
             child,
         } => {
             let width = layout.len() - aggs.len() - grouping.len();
+            // With the Partial Agg below run alone (no workers), it has
+            // finished each aggregate and returns one row per group: the
+            // Finalize Agg passes it on (any_value of its column).
+            let finals;
+            let aggs = if *split == crate::nodes::AggSplit::Final {
+                finals = (aggs.iter().enumerate())
+                    .map(|(j, a)| crate::nodes::Aggref {
+                        aggfnoid: ANY_VALUE,
+                        args: vec![crate::nodes::TargetEntry {
+                            expr: crate::analyze::var(
+                                crate::nodes::PARTIAL_VARNO,
+                                j as i16 + 1,
+                                a.aggtype,
+                                -1,
+                                a.aggcollid,
+                            ),
+                            resno: 1,
+                            resname: None,
+                            ressortgroupref: 0,
+                            resorigtbl: 0,
+                            resorigcol: 0,
+                            resjunk: false,
+                        }],
+                        aggargtypes: vec![a.aggtype],
+                        aggorder: Vec::new(),
+                        aggdistinct: Vec::new(),
+                        aggfilter: None,
+                        aggstar: false,
+                        aggdirectargs: Vec::new(),
+                        aggkind: b'n',
+                        ..a.clone()
+                    })
+                    .collect::<Vec<_>>();
+                &finals
+            } else {
+                aggs
+            };
             let input = layout_of(&layout[..width]);
             let f = |p| Ok(expr::function_support(cat, p)?.0);
             let hash = match hashed {

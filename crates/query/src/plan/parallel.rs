@@ -1,0 +1,454 @@
+//! Parallel query planning: function parallel safety (clauses.c
+//! `max_parallel_hazard`), which relations a partial path may scan
+//! (allpaths.c `set_rel_consider_parallel`) and with how many workers
+//! (`compute_parallel_worker`).
+//!
+//! ponytail: the executor runs a Gather's child in the leader only (a
+//! partial scan there returns every row); real worker threads later.
+
+use super::indxpath::Env;
+use crate::nodes::*;
+use catalog::CatalogSnapshot;
+use storage::Oid;
+
+pub(crate) const SAFE: u8 = b's';
+pub(crate) const RESTRICTED: u8 = b'r';
+pub(crate) const UNSAFE: u8 = b'u';
+
+fn rank(h: u8) -> u8 {
+    match h {
+        SAFE => 0,
+        RESTRICTED => 1,
+        _ => 2,
+    }
+}
+
+fn func_parallel(cat: &CatalogSnapshot, f: Oid) -> u8 {
+    cat.proc(f).map_or(SAFE, |p| p.proparallel)
+}
+
+/// `max_parallel_hazard_walker` over `e` (sublinks' queries included):
+/// the worst of its functions' `proparallel` and its other constructs.
+pub(crate) fn hazard(cat: &CatalogSnapshot, e: &Expr) -> u8 {
+    let mut max = SAFE;
+    walk_expr(e, 0, &mut |e, _| {
+        let h = match e {
+            Expr::Func(f) => func_parallel(cat, f.funcid),
+            Expr::Op(o) => func_parallel(cat, o.opfuncid),
+            Expr::ScalarArrayOp(o) => func_parallel(cat, o.opfuncid),
+            Expr::Aggref(a) => func_parallel(cat, a.aggfnoid),
+            Expr::WindowFunc(w) => rank_max(func_parallel(cat, w.winfnoid), RESTRICTED),
+            Expr::NextValue(_) => UNSAFE,
+            // an InitPlan's value (the leader computes it), an uncorrelated
+            // (hashed) subplan
+            Expr::SubPlan(sp) if sp.par_params.is_empty() => SAFE,
+            Expr::CoerceToDomain(_) | Expr::SubLink(_) | Expr::SubPlan(_) => RESTRICTED,
+            Expr::Param(p) if p.paramkind != ParamKind::Extern => RESTRICTED,
+            _ => SAFE,
+        };
+        max = rank_max(max, h);
+        max != UNSAFE
+    });
+    max
+}
+
+fn rank_max(a: u8, b: u8) -> u8 {
+    if rank(b) > rank(a) { b } else { a }
+}
+
+/// `is_parallel_safe` of a list of expressions.
+pub(crate) fn safe<'e>(cat: &CatalogSnapshot, es: impl IntoIterator<Item = &'e Expr>) -> bool {
+    es.into_iter().all(|e| hazard(cat, e) == SAFE)
+}
+
+/// standard_planner's `parallelModeOK`: a SELECT without FOR UPDATE, data
+/// modifying WITH or parallel-unsafe functions, with workers allowed.
+pub(crate) fn mode_ok(cat: &CatalogSnapshot, env: Option<&Env>, q: &Query) -> bool {
+    if env.is_none_or(|e| e.par.max_workers_per_gather == 0)
+        || q.command_type != CmdType::Select
+        || !q.row_marks.is_empty()
+        || (q.cte_list.iter()).any(|c| c.query.command_type != CmdType::Select)
+    {
+        return false;
+    }
+    let mut ok = true;
+    walk_query(q, 0, &mut |e, _| {
+        ok &= hazard(cat, e) != UNSAFE;
+        ok
+    });
+    ok
+}
+
+/// `compute_parallel_worker` for a table of `pages` heap pages
+/// (`index_pages` < 0: no index), `child`: an inheritance member (no
+/// minimum size).
+pub(crate) fn compute_parallel_worker(
+    cat: &CatalogSnapshot,
+    env: &Env,
+    relid: Oid,
+    pages: f64,
+    index_pages: f64,
+    child: bool,
+) -> u32 {
+    let reloption = cat.rel(relid).and_then(|r| {
+        (r.reloptions.iter().flatten())
+            .find_map(|o| o.strip_prefix("parallel_workers=")?.parse::<u32>().ok())
+    });
+    let p = env.par;
+    let workers = match reloption {
+        Some(n) => n,
+        None => {
+            if !child
+                && ((pages >= 0.0 && pages < p.min_table_pages)
+                    || (index_pages >= 0.0 && index_pages < p.min_index_pages))
+            {
+                return 0;
+            }
+            let log3 = |pages: f64, min: f64| {
+                let mut threshold = min.max(1.0);
+                let mut n = 1;
+                while pages >= threshold * 3.0 {
+                    n += 1;
+                    threshold *= 3.0;
+                    if threshold > (i32::MAX / 3) as f64 {
+                        break;
+                    }
+                }
+                n
+            };
+            let mut w = 0;
+            if pages >= 0.0 {
+                w = log3(pages, p.min_table_pages);
+            }
+            if index_pages >= 0.0 {
+                let iw = log3(index_pages, p.min_index_pages);
+                w = if w > 0 { w.min(iw) } else { iw };
+            }
+            w
+        }
+    };
+    workers.min(p.max_workers_per_gather)
+}
+
+/// `set_rel_consider_parallel` for a plain table scanned with `quals`
+/// (its reltarget is plain Vars).
+pub(crate) fn rel_consider_parallel(
+    cat: &CatalogSnapshot,
+    rte: &RangeTblEntry,
+    quals: &[Expr],
+) -> bool {
+    let RteKind::Relation { relid, relkind, .. } = rte.kind else {
+        return false;
+    };
+    // ponytail: TABLESAMPLE scans stay serial (stock checks the method)
+    relkind != b'f'
+        && rte.tablesample.is_none()
+        && cat.rel(relid).is_some_and(|r| r.relpersistence != b't')
+        && safe(cat, quals)
+}
+
+impl super::Planner<'_, '_> {
+    /// The workers of the lone FROM table `rti`'s partial seq scan with
+    /// `quals` (`create_plain_partial_paths`); 0: no partial path.
+    pub(super) fn partial_workers(&self, rti: usize, relid: Oid, quals: &[Expr]) -> u32 {
+        let Some(env) = self.g.env else { return 0 };
+        // ponytail: no parallel index scans yet; with seq scans disabled a
+        // partial seq scan would beat a serial index scan
+        let disabled = !env.enable.seqscan && self.cat.rel(relid).is_some_and(|r| r.relhasindex);
+        if !self.g.parallel_ok
+            || disabled
+            || !matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
+            || !rel_consider_parallel(self.cat, self.q.rte(rti), quals)
+        {
+            return 0;
+        }
+        let cur = self
+            .cat
+            .locator(env.cluster, relid)
+            .and_then(|l| env.cluster.nblocks(l))
+            .unwrap_or(0);
+        let (pages, _) = super::cost::rel_size(self.cat, relid, cur);
+        compute_parallel_worker(self.cat, env, relid, pages, -1.0, false)
+    }
+}
+
+/// The `internal` pseudo-type.
+const INTERNAL: Oid = 2281;
+
+impl super::Planner<'_, '_> {
+    /// planner.c `can_partial_agg` and the grouped rel's
+    /// `consider_parallel`: no grouping sets, every aggregate has a
+    /// combine function (and serialization functions for an `internal`
+    /// state), no DISTINCT / ORDER BY aggregates, and the target list and
+    /// HAVING are parallel safe.
+    fn can_partial_agg(&self) -> bool {
+        let q = self.q;
+        if !q.grouping_sets.is_empty() || !(q.has_aggs || !q.group_clause.is_empty()) {
+            return false;
+        }
+        let exprs: Vec<&Expr> = (q.target_list.iter().map(|t| &t.expr))
+            .chain(&q.having_qual)
+            .collect();
+        if !safe(self.cat, exprs.iter().copied()) {
+            return false;
+        }
+        let mut ok = true;
+        for e in exprs {
+            walk_expr(e, 0, &mut |e, _| {
+                if let Expr::Aggref(a) = e {
+                    ok &= a.aggkind == b'n'
+                        && a.aggorder.is_empty()
+                        && a.aggdistinct.is_empty()
+                        && self.cat.aggregate(a.aggfnoid).is_some_and(|ag| {
+                            ag.aggcombinefn != 0
+                                && (ag.aggtranstype != INTERNAL
+                                    || (ag.aggserialfn != 0 && ag.aggdeserialfn != 0))
+                        });
+                }
+                ok
+            });
+        }
+        ok
+    }
+
+    /// `create_partial_grouping_paths` + `gather_grouping_paths` + the
+    /// Finalize steps of `add_paths_to_grouping_rel`: Partial Aggs over
+    /// the lone table's partial path, Gathered, then finalized; as
+    /// [`super::Planner::agg`]'s plans.
+    pub(super) fn partial_agg(
+        &self,
+        top_quals: &[Expr],
+    ) -> errors::Result<Vec<(Plan, super::Sorted)>> {
+        let Some(partial) = self.partial.clone() else {
+            return Ok(Vec::new());
+        };
+        let Plan::SeqScan {
+            parallel: workers, ..
+        } = partial
+        else {
+            return Ok(Vec::new());
+        };
+        if !self.can_partial_agg() {
+            return Ok(Vec::new());
+        }
+        let gc = self.group_clause();
+        let can_sort = gc.iter().all(|g| g.sortop != 0);
+        let simple = self.agg_one(&gc, Some(partial), top_quals.to_vec(), (&[], true), true)?;
+        // (partial plan, sorted on the group keys)
+        let mut partials: Vec<(Plan, bool)> = Vec::new();
+        let mut shape = None;
+        for (plan, sorted) in simple {
+            let Plan::Result { tlist, qual, child } = plan else {
+                continue;
+            };
+            let Some(Plan::Agg {
+                group,
+                hashed,
+                aggs,
+                layout,
+                child,
+                ..
+            }) = child.map(|c| *c)
+            else {
+                continue;
+            };
+            let nin = layout.len() - aggs.len();
+            let mut playout = layout[..nin].to_vec();
+            playout.extend((1..=aggs.len() as i16).map(|j| (PARTIAL_VARNO, j)));
+            shape.get_or_insert((tlist, qual, group.clone(), aggs.clone(), layout));
+            partials.push((
+                Plan::Agg {
+                    group,
+                    hashed,
+                    aggs,
+                    grouping: Vec::new(),
+                    sets: None,
+                    layout: playout,
+                    split: AggSplit::Initial,
+                    child,
+                },
+                sorted.is_some(),
+            ));
+        }
+        let Some((tlist, qual, group, aggs, layout)) = shape else {
+            return Ok(Vec::new());
+        };
+        let gather = |child: Plan, merge: Vec<SortKey>| Plan::Gather {
+            child: Box::new(child),
+            workers,
+            single_copy: false,
+            invisible: false,
+            merge,
+        };
+        let sort = |child: Plan| Plan::Sort {
+            keys: group.clone(),
+            exprs: Vec::new(),
+            presorted: 0,
+            child: Box::new(child),
+        };
+        let nin = layout.len() - aggs.len();
+        let mut flayout = layout[..nin].to_vec();
+        flayout.extend((1..=aggs.len() as i16).map(|j| (PARTIAL_VARNO, j)));
+        flayout.extend_from_slice(&layout[nin..]);
+        let finalize = |child: Plan, hashed: Option<AggHash>| Plan::Result {
+            tlist: tlist.clone(),
+            qual: qual.clone(),
+            child: Some(Box::new(Plan::Agg {
+                group: group.clone(),
+                hashed,
+                aggs: aggs.clone(),
+                grouping: Vec::new(),
+                sets: None,
+                layout: flayout.clone(),
+                split: AggSplit::Final,
+                child: Box::new(child),
+            })),
+        };
+        let mut out = Vec::new();
+        if group.is_empty() {
+            for (p, _) in partials {
+                out.push((finalize(gather(p, Vec::new()), None), Some(Vec::new())));
+            }
+            return Ok(out);
+        }
+        // generate_useful_gather_paths: Gather each, Gather Merge the
+        // sorted one and the hashed one sorted
+        let mut unsorted = Vec::new();
+        let mut merged = Vec::new();
+        let mut hash = None;
+        for (p, sorted) in partials {
+            if let Plan::Agg {
+                hashed: Some(h), ..
+            } = &p
+            {
+                hash = Some(h.clone());
+            }
+            unsorted.push(gather(p.clone(), Vec::new()));
+            if sorted {
+                merged.push(gather(p, group.clone()));
+            } else if can_sort {
+                merged.push(gather(sort(p), group.clone()));
+            }
+        }
+        let cheapest = self.cheapest_plan(unsorted);
+        if can_sort {
+            for g in merged {
+                out.push((finalize(g, None), Some(gc.clone())));
+            }
+            out.push((finalize(sort(cheapest.clone()), None), Some(gc.clone())));
+        }
+        if let Some(h) = hash {
+            out.push((finalize(cheapest, Some(h)), None));
+        }
+        Ok(out)
+    }
+}
+
+fn temp(cat: &CatalogSnapshot, relid: Oid) -> bool {
+    cat.rel(relid).is_none_or(|r| r.relpersistence == b't')
+}
+
+/// A plan's `parallel_safe`: every node could run in a worker (no CTE,
+/// temporary table, Gather, row locking or window function), every
+/// expression parallel safe.
+fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
+    let ex = |es: &[Expr]| safe(cat, es);
+    let ps = |p: &Plan| plan_safe(cat, p);
+    match p {
+        Plan::Result { tlist, qual, child } => {
+            ex(tlist) && ex(qual) && child.as_deref().is_none_or(ps)
+        }
+        Plan::SeqScan {
+            relid,
+            qual,
+            sample,
+            ..
+        } => sample.is_none() && !temp(cat, *relid) && ex(qual),
+        Plan::IndexScan {
+            relid, qual, index, ..
+        } => !temp(cat, *relid) && ex(qual) && index.quals.iter().all(|q| safe(cat, [&q.1])),
+        Plan::BitmapHeapScan {
+            relid,
+            qual,
+            recheck,
+            bitmap,
+            ..
+        } => !temp(cat, *relid) && ex(qual) && ex(recheck) && ps(bitmap),
+        Plan::BitmapIndexScan { index, .. } => index.quals.iter().all(|q| safe(cat, [&q.1])),
+        Plan::BitmapAnd { children, .. }
+        | Plan::BitmapOr { children, .. }
+        | Plan::Append { children, .. } => children.iter().all(ps),
+        Plan::TidScan {
+            relid,
+            qual,
+            tidcond,
+            ..
+        } => !temp(cat, *relid) && ex(qual) && safe(cat, [tidcond]),
+        Plan::ValuesScan { lists, qual, .. } => ex(qual) && lists.iter().all(|l| ex(l)),
+        Plan::FunctionScan {
+            functions,
+            qual,
+            child: None,
+            ..
+        } => ex(qual) && functions.iter().all(|f| safe(cat, [&f.funcexpr])),
+        Plan::SubqueryScan { child, qual, .. } => ex(qual) && ps(child),
+        Plan::NestLoop {
+            outer,
+            inner,
+            joinqual,
+            qual,
+            params,
+            ..
+        } => params.is_empty() && ex(joinqual) && ex(qual) && ps(outer) && ps(inner),
+        Plan::HashJoin {
+            outer,
+            inner,
+            hashclauses,
+            joinqual,
+            qual,
+            ..
+        }
+        | Plan::MergeJoin {
+            outer,
+            inner,
+            mergeclauses: hashclauses,
+            joinqual,
+            qual,
+            ..
+        } => ex(hashclauses) && ex(joinqual) && ex(qual) && ps(outer) && ps(inner),
+        Plan::Hash { child } | Plan::Material { child, .. } | Plan::Unique { child, .. } => {
+            ps(child)
+        }
+        Plan::Memoize { child, keys, .. } => ex(keys) && ps(child),
+        Plan::Sort { exprs, child, .. } => ex(exprs) && ps(child),
+        Plan::Limit {
+            offset,
+            count,
+            child,
+            ..
+        } => safe(cat, offset.iter().chain(count)) && ps(child),
+        Plan::Agg { aggs, child, .. } => {
+            aggs.iter()
+                .all(|a| safe(cat, [&Expr::Aggref(Box::new(a.clone()))]))
+                && ps(child)
+        }
+        Plan::SetOp { left, right, .. } => ps(left) && ps(right),
+        Plan::Dummy { .. } => true,
+        _ => false,
+    }
+}
+
+/// standard_planner's `debug_parallel_query`: a single-copy Gather (one
+/// worker) over a parallel-safe plan.
+pub(crate) fn debug_gather(cat: &CatalogSnapshot, env: Option<&Env>, ok: bool, plan: Plan) -> Plan {
+    match env {
+        Some(e) if e.par.debug > 0 && ok && plan_safe(cat, &plan) => Plan::Gather {
+            child: Box::new(plan),
+            workers: 1,
+            single_copy: true,
+            invisible: e.par.debug == 2,
+            merge: Vec::new(),
+        },
+        _ => plan,
+    }
+}

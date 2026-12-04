@@ -35,6 +35,9 @@ pub struct Params {
     /// `effective_cache_size` in pages.
     pub effective_cache_size: f64,
     pub hash_mem_multiplier: f64,
+    pub parallel_setup_cost: f64,
+    pub parallel_tuple_cost: f64,
+    pub parallel_leader_participation: bool,
 }
 
 impl Default for Params {
@@ -49,6 +52,9 @@ impl Default for Params {
             work_mem: 4096.0,
             effective_cache_size: 524288.0,
             hash_mem_multiplier: 2.0,
+            parallel_setup_cost: 1000.0,
+            parallel_tuple_cost: 0.1,
+            parallel_leader_participation: true,
         }
     }
 }
@@ -64,6 +70,52 @@ impl Params {
             work_mem: g.int("work_mem") as f64,
             effective_cache_size: g.int("effective_cache_size") as f64,
             hash_mem_multiplier: g.real("hash_mem_multiplier"),
+            parallel_setup_cost: g.real("parallel_setup_cost"),
+            parallel_tuple_cost: g.real("parallel_tuple_cost"),
+            parallel_leader_participation: g.bool("parallel_leader_participation"),
+        }
+    }
+
+    /// costsize.c `get_parallel_divisor`: the share of a partial path's
+    /// work one process does, for `workers` workers.
+    pub fn parallel_divisor(&self, workers: u32) -> f64 {
+        let mut d = workers as f64;
+        if self.parallel_leader_participation {
+            let leader = 1.0 - 0.3 * workers as f64;
+            if leader > 0.0 {
+                d += leader;
+            }
+        }
+        d
+    }
+
+    /// costsize.c `cost_gather` over a partial path's estimate (rows as
+    /// `compute_gather_rows`).
+    pub fn gather(&self, sub: Est, workers: u32) -> Est {
+        let rows = clamp_row_est(sub.rows * self.parallel_divisor(workers));
+        Est {
+            startup: sub.startup + self.parallel_setup_cost,
+            total: sub.total + self.parallel_setup_cost + self.parallel_tuple_cost * rows,
+            rows,
+            width: sub.width,
+        }
+    }
+
+    /// costsize.c `cost_gather_merge` (its input already sorted).
+    pub fn gather_merge(&self, sub: Est, workers: u32) -> Est {
+        let rows = clamp_row_est(sub.rows * self.parallel_divisor(workers));
+        let n = workers as f64 + 1.0;
+        let logn = n.log2();
+        let cmp = 2.0 * self.cpu_operator_cost;
+        let startup = cmp * n * logn + self.parallel_setup_cost;
+        let run = rows * cmp * logn
+            + self.cpu_operator_cost * rows
+            + self.parallel_tuple_cost * rows * 1.05;
+        Est {
+            startup: sub.startup + startup,
+            total: sub.total + startup + run,
+            rows,
+            width: sub.width,
         }
     }
 }
@@ -2028,6 +2080,7 @@ mod tests {
             work_mem: 4096.0,
             effective_cache_size: 524288.0,
             hash_mem_multiplier: 2.0,
+            ..Params::default()
         };
         let scan = Est {
             startup: 0.0,

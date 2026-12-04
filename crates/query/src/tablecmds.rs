@@ -247,6 +247,7 @@ pub(crate) fn scan_table(
         cols.push(-6);
     }
     let child = Plan::SeqScan {
+        parallel: 0,
         scanrelid: 1,
         relid,
         cols,

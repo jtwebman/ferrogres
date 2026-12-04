@@ -66,6 +66,7 @@ mod joinpath;
 mod likesupport;
 mod merge;
 mod outerjoin;
+mod parallel;
 pub(crate) mod partprune;
 pub(crate) mod planagg;
 mod pullup;
@@ -258,6 +259,8 @@ struct Glob<'a> {
     /// The next query planned is an EXISTS subquery: it needs one row
     /// (make_subplan `tuple_fraction = 1.0`).
     exists: bool,
+    /// `parallelModeOK` ([`parallel::mode_ok`]).
+    parallel_ok: bool,
 }
 
 impl Glob<'_> {
@@ -346,8 +349,10 @@ pub fn plan_with<'a>(
         last_phv_rels: BTreeSet::new(),
         run_conds: Vec::new(),
         exists: false,
+        parallel_ok: parallel::mode_ok(cat, env, q),
     };
     let (plan, _) = plan_query(&mut g, q)?;
+    let plan = parallel::debug_gather(cat, env, g.parallel_ok, plan);
     Ok(Planned {
         plan,
         nparams: g.nparams,
@@ -1248,6 +1253,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         scan_order: Vec::new(),
         join_inputs: Vec::new(),
         group_ecs: Vec::new(),
+        partial: None,
     };
     let cat = p.cat;
 
@@ -1858,6 +1864,9 @@ struct Planner<'a, 'g> {
     /// The top join domain's equivalence classes: their members and
     /// btree opfamilies.
     group_ecs: Vec<(Vec<Expr>, Vec<Oid>)>,
+    /// The lone FROM table's partial path (a parallel seq scan), for
+    /// partial aggregation.
+    partial: Option<Plan>,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their
@@ -3068,10 +3077,11 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
                 hashed,
                 child,
                 layout,
+                split,
                 ..
             } => {
                 n += (hashed.is_some() && !en.hashagg) as u32;
-                if layout.is_empty() {
+                if layout.is_empty() || *split == AggSplit::Final {
                     // hashed DISTINCT
                     child
                 } else {
@@ -3097,6 +3107,11 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
                     n += (matches!(**c, Plan::Sort { .. }) && !en.sort) as u32;
                 }
                 return n;
+            }
+            // the partial plan's disabled nodes but its scan (a partial
+            // seq scan, made only when it's no worse than the others)
+            Plan::Gather { child, .. } => {
+                return n + tree_disabled(child, en).saturating_sub(!en.seqscan as u32);
             }
             _ => return n,
         }
@@ -3435,6 +3450,7 @@ impl Planner<'_, '_> {
                 )?);
             }
         }
+        out.extend(self.partial_agg(&top_quals)?);
         // the sorted ones first (kept on a tie)
         out.sort_by_key(|c| c.1.is_none());
         Ok(out)
@@ -3689,6 +3705,7 @@ impl Planner<'_, '_> {
             };
             out.push((
                 top(Plan::Agg {
+                    split: crate::nodes::AggSplit::Simple,
                     group: group.clone(),
                     hashed: Some(AggHash {
                         procs,
@@ -3741,6 +3758,7 @@ impl Planner<'_, '_> {
                 0,
                 (
                     top(Plan::Agg {
+                        split: crate::nodes::AggSplit::Simple,
                         group,
                         hashed: None,
                         aggs,
@@ -4037,6 +4055,7 @@ impl Planner<'_, '_> {
             None => (200, 0),
         };
         Plan::Agg {
+            split: crate::nodes::AggSplit::Simple,
             group,
             hashed: Some(AggHash {
                 procs,
@@ -4389,6 +4408,7 @@ impl Planner<'_, '_> {
                 unordered: Vec::new(),
                 limit,
                 width,
+                partial_workers: 0,
             },
         ));
     }
@@ -4880,6 +4900,7 @@ impl Planner<'_, '_> {
                 self.inherited_scan(rti, Vec::new())?
             } else {
                 Plan::SeqScan {
+                    parallel: 0,
                     scanrelid: rti,
                     relid,
                     cols: self.scan_cols(rti),
@@ -4982,6 +5003,7 @@ impl Planner<'_, '_> {
                 } => {
                     let cols = self.scan_cols(rti);
                     let scan = Plan::SeqScan {
+                        parallel: 0,
                         scanrelid: rti,
                         relid: *relid,
                         cols,
@@ -4992,10 +5014,12 @@ impl Planner<'_, '_> {
                 }
                 RteKind::Relation { relid, .. } => {
                     let cols = self.scan_cols(rti);
+                    let workers = self.partial_workers(rti, *relid, &qual);
                     match self.g.env {
                         Some(env)
                             if self.q.rte(rti).tablesample.is_none()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
+                                    || workers > 0
                                     // a TID scan is a path too (parameterized
                                     // by a join clause on ctid: tidpath.c)
                                     || (self.join_wants.contains_key(&rti) && cols.contains(&-1))
@@ -5027,11 +5051,18 @@ impl Planner<'_, '_> {
                                 qual_level: qual_level(&self.q.rtable),
                                 phv_quals: self.phv_quals.get(&rti).cloned().unwrap_or_default(),
                             };
-                            let w = want.clone().unwrap_or_default();
+                            let mut w = want.clone().unwrap_or_default();
+                            w.partial_workers = workers;
+                            if workers > 0 {
+                                self.partial =
+                                    Some(indxpath::partial_seqscan(self.cat, &sr, workers));
+                            }
                             if let Some(jw) = self.join_wants.get(&rti)
                                 && want.is_none()
                             {
-                                let paths = indxpath::scan_paths(self.cat, env, jw, &sr)?;
+                                let mut jw = jw.clone();
+                                jw.partial_workers = workers;
+                                let paths = indxpath::scan_paths(self.cat, env, &jw, &sr)?;
                                 let plan = paths[0].0.clone();
                                 self.param_scans
                                     .insert(rti, (sr.relid, sr.cols.clone(), sr.quals.clone()));
@@ -5063,6 +5094,7 @@ impl Planner<'_, '_> {
                                 None => Vec::new(),
                             };
                             let plan = Plan::SeqScan {
+                                parallel: 0,
                                 scanrelid: rti,
                                 relid: *relid,
                                 cols,

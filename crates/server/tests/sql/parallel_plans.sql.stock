@@ -1,0 +1,255 @@
+CREATE TABLE
+INSERT 0 5000
+ANALYZE
+SELECT 5000
+ANALYZE
+CREATE FUNCTION
+      QUERY PLAN      
+----------------------
+ Aggregate
+   ->  Seq Scan on pp
+(2 rows)
+
+SET
+SET
+SET
+SET
+          QUERY PLAN           
+-------------------------------
+ Gather
+   Workers Planned: 4
+   ->  Parallel Seq Scan on pp
+         Filter: (b = 3)
+(4 rows)
+
+ count |   sum   
+-------+---------
+   500 | 1249000
+(1 row)
+
+                QUERY PLAN                 
+-------------------------------------------
+ Finalize Aggregate
+   ->  Gather
+         Workers Planned: 4
+         ->  Partial Aggregate
+               ->  Parallel Seq Scan on pp
+(5 rows)
+
+ count |   sum    |          avg          
+-------+----------+-----------------------
+  5000 | 12502500 | 2500.5000000000000000
+(1 row)
+
+                QUERY PLAN                 
+-------------------------------------------
+ Finalize HashAggregate
+   Group Key: b
+   ->  Gather
+         Workers Planned: 4
+         ->  Partial HashAggregate
+               Group Key: b
+               ->  Parallel Seq Scan on pp
+(7 rows)
+
+ b | count 
+---+-------
+ 0 |   500
+ 1 |   500
+ 2 |   500
+ 3 |   500
+ 4 |   500
+ 5 |   500
+ 6 |   500
+ 7 |   500
+ 8 |   500
+ 9 |   500
+(10 rows)
+
+                   QUERY PLAN                    
+-------------------------------------------------
+ Sort
+   Sort Key: b
+   ->  Finalize HashAggregate
+         Group Key: b
+         Filter: (count(*) > 10)
+         ->  Gather
+               Workers Planned: 4
+               ->  Partial HashAggregate
+                     Group Key: b
+                     ->  Parallel Seq Scan on pp
+(10 rows)
+
+             QUERY PLAN              
+-------------------------------------
+ Gather Merge
+   Workers Planned: 4
+   ->  Sort
+         Sort Key: a
+         ->  Parallel Seq Scan on pp
+               Filter: (b = 3)
+(6 rows)
+
+ a  | b |  c  
+----+---+-----
+  3 | 3 | x3
+ 13 | 3 | x13
+ 23 | 3 | x23
+(3 rows)
+
+             QUERY PLAN              
+-------------------------------------
+ Limit
+   ->  Gather
+         Workers Planned: 4
+         ->  Parallel Seq Scan on pp
+               Filter: (b = 3)
+(5 rows)
+
+              QUERY PLAN              
+--------------------------------------
+ Gather
+   Output: pp_restricted(a)
+   Workers Planned: 4
+   ->  Parallel Seq Scan on public.pp
+         Output: a
+         Filter: (pp.b = 3)
+(6 rows)
+
+             QUERY PLAN              
+-------------------------------------
+ Aggregate
+   ->  Gather
+         Workers Planned: 4
+         ->  Parallel Seq Scan on pp
+(4 rows)
+
+        QUERY PLAN         
+---------------------------
+ Aggregate
+   ->  Seq Scan on pp_temp
+(2 rows)
+
+                QUERY PLAN                 
+-------------------------------------------
+ Finalize Aggregate
+   ->  Gather
+         Workers Planned: 4
+         ->  Partial Aggregate
+               ->  Parallel Seq Scan on pp
+(5 rows)
+
+                QUERY PLAN                 
+-------------------------------------------
+ Aggregate
+   ->  Gather Merge
+         Workers Planned: 4
+         ->  Sort
+               Sort Key: b
+               ->  Parallel Seq Scan on pp
+(6 rows)
+
+SET
+                   QUERY PLAN                    
+-------------------------------------------------
+ Finalize GroupAggregate
+   Group Key: b
+   ->  Gather Merge
+         Workers Planned: 4
+         ->  Partial GroupAggregate
+               Group Key: b
+               ->  Sort
+                     Sort Key: b
+                     ->  Parallel Seq Scan on pp
+(9 rows)
+
+RESET
+ALTER TABLE
+                QUERY PLAN                 
+-------------------------------------------
+ Finalize Aggregate
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial Aggregate
+               ->  Parallel Seq Scan on pp
+(5 rows)
+
+ALTER TABLE
+SET
+      QUERY PLAN      
+----------------------
+ Aggregate
+   ->  Seq Scan on pp
+(2 rows)
+
+RESET
+SET
+                QUERY PLAN                 
+-------------------------------------------
+ Finalize Aggregate
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial Aggregate
+               ->  Parallel Seq Scan on pp
+                     Filter: (b = 1)
+(6 rows)
+
+RESET
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Gather
+   Workers Planned: 2
+   InitPlan expr_1
+     ->  Finalize Aggregate
+           ->  Gather
+                 Workers Planned: 2
+                 ->  Partial Aggregate
+                       ->  Parallel Seq Scan on pp pp_1
+   ->  Parallel Seq Scan on pp
+         Filter: (a = (InitPlan expr_1).col1)
+(10 rows)
+
+RESET
+RESET
+RESET
+SET
+       QUERY PLAN        
+-------------------------
+ Gather
+   Workers Planned: 1
+   Single Copy: true
+   ->  Seq Scan on pp
+         Filter: (b = 3)
+(5 rows)
+
+      QUERY PLAN      
+----------------------
+ Gather
+   Workers Planned: 1
+   Single Copy: true
+   ->  Result
+(4 rows)
+
+     QUERY PLAN      
+---------------------
+ Seq Scan on pp_temp
+(1 row)
+
+ count 
+-------
+  5000
+(1 row)
+
+SET
+      QUERY PLAN      
+----------------------
+ Aggregate
+   ->  Seq Scan on pp
+(2 rows)
+
+ count 
+-------
+  5000
+(1 row)
+
+RESET
