@@ -194,6 +194,23 @@ pub struct SpiPlan {
 }
 
 impl SpiPlan {
+    /// Still good with catalogs `now` after it was found good with `then`
+    /// (first its own): see [`crate::Prepared::catalog_valid`]. Utility
+    /// statements and CALLs replan at any change.
+    pub fn catalog_valid(&self, then: &Arc<CatalogSnapshot>, now: &Arc<CatalogSnapshot>) -> bool {
+        if Arc::ptr_eq(then, now) {
+            return true;
+        }
+        let mut rels = Vec::new();
+        for s in &self.stmts {
+            match s {
+                SpiStmt::Planned { perms, .. } => rels.extend(perms.relids()),
+                _ => return false,
+            }
+        }
+        then.plan_still_valid(now, &rels)
+    }
+
     /// The result columns of the last statement, if it returns rows.
     pub fn columns(&self) -> Option<&[SpiColumn]> {
         match self.stmts.last()? {

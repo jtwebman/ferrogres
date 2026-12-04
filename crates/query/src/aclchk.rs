@@ -221,6 +221,13 @@ pub struct Perms {
     pub funcs: Vec<(Oid, bool)>,
 }
 
+impl Perms {
+    /// The relations checked: those a plan uses (`relationOids`).
+    pub fn relids(&self) -> Vec<Oid> {
+        self.rels.iter().map(|r| r.relid).collect()
+    }
+}
+
 /// The permissions `q` (from statement `stmt`, not rewritten) needs.
 pub fn collect(cat: &CatalogSnapshot, q: &Query, stmt: Option<&Stmt>) -> Perms {
     let mut q = q.clone();

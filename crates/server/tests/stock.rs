@@ -8104,6 +8104,45 @@ fn rowtype_deps() {
     }
 }
 
+/// P1-231: `sql/datum_versions.sql` (composite datums read after an ALTER
+/// of their row type: cached plans that keep them, PL/pgSQL variables'
+/// descriptors, `composite_type_mismatch`) through `difftest` on both
+/// protocols: zero differences.
+#[test]
+fn datum_versions() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/datum_versions.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "datum_versions.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 40, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// P1-203: `sql/row_convert.sql` (ConvertRowtypeExpr: a child's row cast to
 /// an ancestor's row type by column name, record coercions): zero differences.
 #[test]

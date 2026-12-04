@@ -272,7 +272,7 @@ fn multixact_stats(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
 
 /// `record_send` (rowtypes.c): attribute count, then (type oid, length, bytes) per column.
 fn record_send(io: &super::typeio::IoCx, d: &Datum) -> Result<Vec<u8>> {
-    let r = super::record::deform(io.cat, d)?;
+    let r = super::record::deform_io(io, d)?;
     let live: Vec<_> = r
         .desc
         .iter()

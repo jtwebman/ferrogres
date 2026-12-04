@@ -8,7 +8,8 @@
 
 use super::typeio::{self, IoCx};
 pub use catalog::record::{
-    Record, Stamp, attr_of_type, corrupt, deform, form, form_as, named_desc, stamp, type_of,
+    Mismatch, Record, Stamp, attr_of_type, corrupt, deform, form, form_as, named_desc, stamp,
+    type_of,
 };
 use catalog::{CatalogSnapshot, pseudo::RECORD};
 use errors::{Result, error, sqlstate};
@@ -57,7 +58,7 @@ pub fn tupledesc_match(io: &IoCx, expected: &[Oid], got: &[Attr]) -> Result<()> 
 /// as composite type `to` (columns `desc`, dropped ones typid 0), each
 /// column taken from the input column of the same name.
 pub fn convert_by_name(io: &IoCx, d: &Datum, to: Oid, desc: &[Attr], st: &Stamp) -> Result<Datum> {
-    let mut r = deform(io.cat, d)?;
+    let mut r = deform_io(io, d)?;
     let name = |t| crate::analyze::format_type_be(io.cat, io.sp, t);
     let mut vals = Vec::with_capacity(desc.len());
     for out in desc {
@@ -90,6 +91,55 @@ pub fn convert_by_name(io: &IoCx, d: &Datum, to: Oid, desc: &[Attr], st: &Stamp)
     form(st, desc, &vals)
 }
 
+/// `heap_deform_tuple` of a composite datum as stock's typcache sees it:
+/// with the session's newest catalogs (DDL run by a function since the
+/// statement began counts, like an invalidated typcache entry) and under
+/// its `composite_type_mismatch` (a `warn` mismatch becomes a notice).
+pub fn deform_io(io: &IoCx, d: &Datum) -> Result<Record> {
+    let Some(env) = &io.env else {
+        return deform(io.cat, d);
+    };
+    let now = env.session.catalog.borrow().clone();
+    let cat = now.as_deref().unwrap_or(io.cat);
+    let mode = Mismatch::from_guc(env.guc.guc().get("composite_type_mismatch").as_deref());
+    let desc_of = |t, m| catalog::record::lookup_rowtype(cat, t, m);
+    let (r, warning) = catalog::record::deform_mode(d, &desc_of, mode)?;
+    if let Some(w) = warning {
+        env.session.notices.borrow_mut().push(w);
+    }
+    Ok(r)
+}
+
+/// `ExecEvalFieldSelect`'s check of field `n` of composite `d` against
+/// the type the query expects, with the row type as it is now (a cached
+/// plan can outlive an ALTER of it).
+// matches src/backend/executor/execExprInterp.c ExecEvalFieldSelect
+pub fn check_field_type(io: &IoCx, d: &Datum, n: usize, want: Oid) -> Result<()> {
+    let now = io
+        .env
+        .as_ref()
+        .and_then(|e| e.session.catalog.borrow().clone());
+    let cat = now.as_deref().unwrap_or(io.cat);
+    let Some((t, m)) = catalog::record::type_and_typmod(d) else {
+        return Ok(());
+    };
+    let rd = catalog::record::lookup_rowtype(cat, t, m)?;
+    match rd.attrs.get(n.wrapping_sub(1)) {
+        Some(a) if a.typid != 0 && a.typid != want => {
+            let name = |t| crate::analyze::format_type_be(cat, io.sp, t);
+            Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "attribute %d has wrong type", n as i32
+            )
+            .detail(
+                "Table has type %s, but query expects %s.",
+                errors::args![name(a.typid), name(want)],
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `ExecMakeTableFunctionResult` storing a composite result of a FROM
 /// function: its columns (all NULL for a NULL result), checked against
 /// `expected` when known.
@@ -101,7 +151,7 @@ pub fn split_result(
     let Some(d) = v else {
         return Ok(vec![None; expected.map_or(0, <[Oid]>::len)]);
     };
-    let r = deform(io.cat, &d)?;
+    let r = deform_io(io, &d)?;
     if let Some(e) = expected {
         tupledesc_match(io, e, &r.desc)?;
     }
@@ -110,7 +160,7 @@ pub fn split_result(
 
 /// `record_out`.
 pub fn record_out(io: &IoCx, d: &Datum) -> Result<String> {
-    let r = deform(io.cat, d)?;
+    let r = deform_io(io, d)?;
     let mut buf = String::from("(");
     let mut comma = false;
     for (a, v) in r.desc.iter().zip(&r.vals) {
@@ -245,12 +295,21 @@ pub fn compare_cat(
     b: &Datum,
     mode: catalog::typecmp::RecordMode,
 ) -> Result<i32> {
-    let (r1, r2) = (deform(cat, a)?, deform(cat, b)?);
+    compare_records(cat, &deform(cat, a)?, &deform(cat, b)?, mode)
+}
+
+/// [`compare_cat`] of two deformed records.
+fn compare_records(
+    cat: &CatalogSnapshot,
+    r1: &Record,
+    r2: &Record,
+    mode: catalog::typecmp::RecordMode,
+) -> Result<i32> {
     // record_eq looks up the columns' equality operators, record_cmp their
     // comparison functions.
     // ponytail: equality still compares with the btree comparison, so a
     // column type with only a hash opclass is refused.
-    catalog::typecmp::record_compare(&r1, &r2, mode, &|t| {
+    catalog::typecmp::record_compare(r1, r2, mode, &|t| {
         cat.type_cmp(t).map_err(|e| {
             if mode != catalog::typecmp::RecordMode::Eq || e.code != sqlstate::UNDEFINED_FUNCTION {
                 return e;
@@ -272,12 +331,9 @@ pub fn cmp_native(prosrc: &str) -> Option<super::funcs::Native> {
     macro_rules! op {
         ($mode:expr, |$c:ident| $e:expr) => {
             Scalar(|cx, a| {
-                let $c = compare_cat(
-                    cx.io.cat,
-                    a[0].as_ref().unwrap(),
-                    a[1].as_ref().unwrap(),
-                    $mode,
-                )?;
+                let (x, y) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
+                let (x, y) = (deform_io(cx.io, x)?, deform_io(cx.io, y)?);
+                let $c = compare_records(cx.io.cat, &x, &y, $mode)?;
                 Ok(Some($e))
             })
         };

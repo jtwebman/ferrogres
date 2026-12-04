@@ -133,8 +133,8 @@ pub enum ExprState {
         stamp: super::record::Stamp,
         args: Vec<ExprState>,
     },
-    /// `(composite).field` (1-based).
-    Field(Box<ExprState>, usize),
+    /// `(composite).field` (1-based) of type `resulttype`.
+    Field(Box<ExprState>, usize, Oid),
     /// `FieldStore` (`ExecEvalFieldStoreDeForm` / `ExecEvalFieldStoreForm`):
     /// `arg` (NULL: all fields NULL) with fields (1-based) replaced in
     /// order; each new value sees the field's old value as its CaseTest.
@@ -1494,7 +1494,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 args,
             }
         }
-        Expr::FieldSelect(f) => ExprState::Field(Box::new(c(&f.arg)?), f.fieldnum as usize),
+        Expr::FieldSelect(f) => {
+            ExprState::Field(Box::new(c(&f.arg)?), f.fieldnum as usize, f.resulttype)
+        }
         Expr::FieldStore(f) => {
             let desc = super::record::named_desc(cat, f.resulttype)?;
             ExprState::FieldStore {
@@ -1992,10 +1994,11 @@ impl ExprState {
                 let vals = args.iter().map(ev).collect::<Result<Vec<_>>>()?;
                 Some(super::record::form(stamp, desc, &vals)?)
             }
-            ExprState::Field(a, n) => match ev(a)? {
+            ExprState::Field(a, n, rt) => match ev(a)? {
                 None => None,
                 Some(d) => {
-                    let mut r = super::record::deform(io.cat, &d)?;
+                    super::record::check_field_type(io, &d, *n, *rt)?;
+                    let mut r = super::record::deform_io(io, &d)?;
                     if *n == 0 || *n > r.vals.len() {
                         return Err(error!(
                             sqlstate::INTERNAL_ERROR,
@@ -2014,7 +2017,7 @@ impl ExprState {
                 fields,
             } => {
                 let mut vals = match ev(arg)? {
-                    Some(d) => super::record::deform(io.cat, &d)?.vals,
+                    Some(d) => super::record::deform_io(io, &d)?.vals,
                     None => Vec::new(),
                 };
                 vals.resize(desc.len(), None);

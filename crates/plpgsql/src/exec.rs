@@ -33,6 +33,8 @@ const UNKNOWN: Oid = 705;
 /// A prepared expression (`expr->plan`).
 pub struct CachedPlan {
     pub plan: SpiPlan,
+    /// The latest catalogs it was found still good with.
+    pub valid_for: RefCell<Arc<CatalogSnapshot>>,
     pub simple: bool,
     /// The datums it reads, with the types they had when it was planned.
     pub params: Vec<(Dno, Oid)>,
@@ -50,6 +52,10 @@ pub struct RecVal {
     pub typid: Oid,
     pub cols: Rc<Vec<SpiColumn>>,
     pub values: Option<Row>,
+    /// A named row type's descriptor as of when the variable got its
+    /// first value (the expanded record's `er_tupdesc`): its values are
+    /// formed with it, so a later ALTER of the type shows on reading.
+    pub desc: Option<Rc<catalog::record::RowDesc>>,
 }
 
 /// A datum's run-time value.
@@ -89,6 +95,10 @@ struct Estate<'f, 'a> {
     /// Columns of a RETURN expression's row, whose types must match the
     /// result type's at function end.
     ret_expr_cols: Option<Vec<SpiColumn>>,
+    /// A RETURN expression's composite value, deformed into `rettuple`
+    /// once the function is done (`estate->retval`).
+    /// With whether it is a record variable's (an expanded record).
+    ret_datum: Option<(Datum, bool)>,
     tuple_rows: Vec<Row>,
     /// The result row type of a set or composite result.
     result_cols: Option<Vec<(Oid, i32)>>,
@@ -138,6 +148,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             rettuple: None,
             rettuple_cols: None,
             ret_expr_cols: None,
+            ret_datum: None,
             tuple_rows: Vec::new(),
             result_cols: None,
             err_stmt: None,
@@ -429,6 +440,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             ));
         }
         self.err_text = Some("while casting return value to function's return type");
+        self.finish_ret_datum(false)?;
         if let Some(cols) = self.ret_expr_cols.take() {
             self.check_row_types(&cols)?;
         }
@@ -445,6 +457,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                     typid: RECORD,
                     cols: Rc::new(cols),
                     values: Some(row),
+                    desc: None,
                 })?,
                 None => None,
             };
@@ -511,6 +524,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 typid: t.rel.reltype,
                 cols: cols.clone(),
                 values: values.filter(|_| row_level),
+                desc: None,
             }))
         };
         let v = &func.trig_varnos;
@@ -570,6 +584,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 "trigger procedure cannot return a set"
             ));
         }
+        self.finish_ret_datum(true)?;
         let (Some(row), true) = (self.rettuple.take(), row_level) else {
             return Ok(None);
         };
@@ -608,6 +623,29 @@ impl<'f, 'a> Estate<'f, 'a> {
         Ok(Some(row))
     }
 
+    /// The RETURN expression's composite value as the result row
+    /// (`deconstruct_composite_datum` after the function body). A record
+    /// variable's tuple returned as it is (by a trigger, or as the
+    /// function's own type) is read by the caller in stock: its errors get
+    /// no line from this function.
+    fn finish_ret_datum(&mut self, trigger: bool) -> Result<()> {
+        let Some((d, er)) = self.ret_datum.take() else {
+            return Ok(());
+        };
+        let callers = er && (trigger || catalog::record::type_of(&d) == Some(self.func.fn_rettype));
+        let (cols, row) = match self.datum_row(&d) {
+            Err(e) if callers => {
+                self.annotated = true;
+                return Err(e);
+            }
+            r => r?,
+        };
+        self.ret_expr_cols = Some(cols.clone());
+        self.rettuple = Some(self.coerce_row(&cols, row)?);
+        self.rettuple_cols = Some(cols);
+        Ok(())
+    }
+
     /// A record of type `typid`: NULL with that row type, or unassigned
     /// for RECORD.
     fn empty_rec(&self, cat: &CatalogSnapshot, typid: Oid) -> Option<RecVal> {
@@ -629,6 +667,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             typid,
             cols: Rc::new(cols),
             values: None,
+            desc: None,
         })
     }
 
@@ -756,6 +795,18 @@ impl<'f, 'a> Estate<'f, 'a> {
         use query::exec::record;
         let cat = &self.cat;
         let values = r.values.as_deref().unwrap_or_default();
+        if let Some(d) = &r.desc {
+            // expanded_record_get_tuple: formed with the record's own
+            // descriptor and stamped with its version
+            let mut it = values.iter();
+            let vals: Row = (d.attrs.iter())
+                .map(|a| match a.typid {
+                    0 => None,
+                    _ => it.next().cloned().flatten(),
+                })
+                .collect();
+            return record::form(&d.stamp(cat.base_type(r.typid)), &d.attrs, &vals).map(Some);
+        }
         if r.typid != RECORD && cat.typ(r.typid).is_some_and(|t| t.typrelid != 0) {
             let desc = record::named_desc(cat, r.typid)?;
             let mut it = values.iter();
@@ -804,7 +855,26 @@ impl<'f, 'a> Estate<'f, 'a> {
             nodes::Datum::RecField(f) => {
                 let (i, c) = self.recfield(f)?;
                 let v = self.cast(v, typ, typmod, c.typ, c.typmod)?;
+                // instantiate_empty_record_variable: the type as it is now
+                let desc = match &self.vals[f.recparentno] {
+                    Val::Rec(Some(r))
+                        if r.desc.is_none()
+                            && self
+                                .cat
+                                .typ(self.cat.base_type(r.typid))
+                                .is_some_and(|t| t.typrelid != 0) =>
+                    {
+                        Some(Rc::new(catalog::record::row_desc(
+                            &self.cat,
+                            self.cat.base_type(r.typid),
+                        )?))
+                    }
+                    _ => None,
+                };
                 if let Val::Rec(Some(r)) = &mut self.vals[f.recparentno] {
+                    if desc.is_some() {
+                        r.desc = desc;
+                    }
                     let n = r.cols.len();
                     r.values.get_or_insert_with(|| vec![None; n])[i] = v;
                 }
@@ -818,6 +888,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                             sqlstate::DATATYPE_MISMATCH,
                             "cannot assign non-composite value to a record variable"
                         ));
+                    }
+                    if let nodes::Datum::Rec(r) = &func.datums[target]
+                        && self.move_datum_to_er(target, r.rectypeid, d)?
+                    {
+                        return Ok(());
                     }
                     let (cols, row) = self.datum_row(d)?;
                     return self.move_row(target, &cols, Some(&row));
@@ -834,6 +909,88 @@ impl<'f, 'a> Estate<'f, 'a> {
                 self.move_row(target, &[], None)
             }
         }
+    }
+
+    /// `make_expanded_record_from_typeid` for named row type `typid` (or a
+    /// domain over one): its current columns and descriptor, no value yet.
+    fn new_er(&self, typid: Oid) -> Result<RecVal> {
+        let desc = catalog::record::row_desc(&self.cat, self.cat.base_type(typid))?;
+        let mut r = self.empty_rec(&self.cat, typid).unwrap();
+        r.desc = Some(Rc::new(desc));
+        Ok(r)
+    }
+
+    /// The type of the expanded record a variable declared `rectypeid`
+    /// holds for a value of named row type `t` (`er_decltypeid`), if it
+    /// takes one as it is.
+    fn er_type(&self, rectypeid: Oid, t: Oid) -> Option<Oid> {
+        if rectypeid == RECORD {
+            Some(t)
+        } else {
+            (self.cat.base_type(rectypeid) == t).then_some(rectypeid)
+        }
+    }
+
+    /// `target`'s expanded record if it is one of type `typid`, else a new
+    /// one (`rec->erh`, or `make_expanded_record_for_rec`).
+    fn er_for(&self, target: Dno, typid: Oid) -> Result<RecVal> {
+        match &self.vals[target] {
+            Val::Rec(Some(r)) if r.typid == typid && r.desc.is_some() => Ok(r.clone()),
+            _ => self.new_er(typid),
+        }
+    }
+
+    /// exec_move_row_from_datum for a datum of a named row type stored in
+    /// a record variable of that type or of `record`: into the variable's
+    /// expanded record, or a new one, deformed with that record's
+    /// descriptor (`expanded_record_set_tuple`'s `heap_datum_check`).
+    /// False if the datum isn't such a case.
+    fn move_datum_to_er(&mut self, target: Dno, rectypeid: Oid, d: &Datum) -> Result<bool> {
+        let Some(t) = catalog::record::type_of(d) else {
+            return Ok(false);
+        };
+        let named = self.cat.typ(t).is_some_and(|x| x.typrelid != 0);
+        let Some(et) = self.er_type(rectypeid, t).filter(|_| named) else {
+            return Ok(false);
+        };
+        let mut er = self.er_for(target, et)?;
+        let desc = er.desc.clone().unwrap();
+        let rec = catalog::record::deform_with(d, &|_, _| Ok((*desc).clone()))?;
+        let vals = rec.desc.iter().zip(rec.vals);
+        er.values = Some(vals.filter(|(a, _)| a.typid != 0).map(|(_, v)| v).collect());
+        self.vals[target] = Val::Rec(Some(er));
+        Ok(true)
+    }
+
+    /// exec_move_row_from_datum of record variable `src`'s expanded record
+    /// into record variable `target` of the same named type:
+    /// `check_record_tupdescs_match` of their descriptors. False if not
+    /// such a case.
+    fn move_er_to_er(&mut self, target: Dno, rectypeid: Oid, src: Dno) -> Result<bool> {
+        let Val::Rec(Some(s)) = &self.vals[src] else {
+            return Ok(false);
+        };
+        let (Some(sd), Some(vals)) = (s.desc.clone(), s.values.clone()) else {
+            return Ok(false);
+        };
+        let Some(et) = self.er_type(rectypeid, self.cat.base_type(s.typid)) else {
+            return Ok(false);
+        };
+        let mut er = self.er_for(target, et)?;
+        let dd = er.desc.clone().unwrap();
+        if !sd.same_version(&dd) && !sd.compatible_with(&dd) {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "assigned value is incompatible with the variable's type"
+            )
+            .detail(
+                "A variable can retain the type definition established when it was first used.",
+                vec![],
+            ));
+        }
+        er.values = Some(vals);
+        self.vals[target] = Val::Rec(Some(er));
+        Ok(true)
     }
 
     /// A composite value's columns and fields (`expanded_record_...` /
@@ -889,12 +1046,19 @@ impl<'f, 'a> Estate<'f, 'a> {
                             typid: RECORD,
                             cols: Rc::new(cols.to_vec()),
                             values: row.cloned(),
+                            desc: None,
                         })
                     });
                     return Ok(());
                 }
+                let named = self
+                    .cat
+                    .typ(self.cat.base_type(rec.rectypeid))
+                    .is_some_and(|t| t.typrelid != 0);
                 let mut rv = match &self.vals[target] {
-                    Val::Rec(Some(r)) => r.clone(),
+                    Val::Rec(Some(r)) if r.desc.is_some() || row.is_none() || !named => r.clone(),
+                    // make_expanded_record_for_rec: the type as it is now
+                    _ if row.is_some() && named => self.new_er(rec.rectypeid)?,
                     _ => self.empty_rec(&self.cat.clone(), rec.rectypeid).unwrap(),
                 };
                 if !cols.is_empty() {
@@ -962,12 +1126,13 @@ impl<'f, 'a> Estate<'f, 'a> {
         let e = &self.func.exprs[id];
         let cached = e.plan.borrow().clone();
         if let Some(p) = cached {
-            let fresh = Arc::ptr_eq(&p.plan.catalog, &self.cat)
+            let fresh = p.plan.catalog_valid(&p.valid_for.borrow(), &self.cat)
                 && p.enrs == self.enrs
                 && p.params
                     .iter()
                     .all(|&(d, t)| self.datum_type_info(d).map(|x| x.0).unwrap_or(0) == t);
             if fresh {
+                *p.valid_for.borrow_mut() = self.cat.clone();
                 return Ok(p);
             }
         }
@@ -987,6 +1152,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             .collect::<Result<Vec<_>>>()?;
         let simple = plan.is_simple();
         let p = Rc::new(CachedPlan {
+            valid_for: RefCell::new(plan.catalog.clone()),
             plan,
             simple,
             params,
@@ -1109,7 +1275,34 @@ impl<'f, 'a> Estate<'f, 'a> {
     /// `exec_assign_expr`.
     fn assign_expr(&mut self, target: Dno, id: ExprId) -> Result<()> {
         let (v, t, m) = self.eval_expr(id)?;
+        if let (nodes::Datum::Rec(r), Some(d)) = (&self.func.datums[target], &v)
+            && let Some(src) = self.er_source(target, id, d)?
+            && self.move_er_to_er(target, r.rectypeid, src)?
+        {
+            return Ok(());
+        }
         self.assign_value(target, v, t, m)
+    }
+
+    /// The record variable whose expanded record expression `id` passed
+    /// through as its value `d` (stock hands `r2 := r1` the expanded
+    /// record itself): its only parameter but the target, when `d` is that variable's
+    /// value unchanged.
+    fn er_source(&self, target: Dno, id: ExprId, d: &Datum) -> Result<Option<Dno>> {
+        let plan = self.func.exprs[id].plan.borrow().clone();
+        let Some(p) = plan else { return Ok(None) };
+        // an assignment's plan also reads its target
+        let mut srcs = p.params.iter().map(|&(d, _)| d).filter(|&d| d != target);
+        let (Some(src), None) = (srcs.next(), srcs.next()) else {
+            return Ok(None);
+        };
+        if !matches!(&self.vals[src], Val::Rec(Some(r)) if r.desc.is_some()) {
+            return Ok(None);
+        }
+        let same = self
+            .datum_value(src)?
+            .is_some_and(|s| s.as_bytes() == d.as_bytes());
+        Ok(same.then_some(src))
     }
 
     // ---- statements ----
@@ -1858,6 +2051,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                     self.retval = self.datum_value(d)?;
                     self.rettype = self.datum_type_info(d)?.0;
                 }
+                // an expanded record: its tuple, formed with its own
+                // descriptor (read with the type's at function exit)
+                Val::Rec(Some(r)) if r.desc.is_some() && r.values.is_some() => {
+                    self.ret_datum = self.form_record(&r.clone())?.map(|d| (d, true));
+                }
                 _ => {
                     let (cols, vals) = self.row_of(d)?;
                     self.rettuple = match vals {
@@ -1881,10 +2079,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                         "cannot return non-composite value from function returning composite type"
                     ));
                 }
-                let (cols, row) = self.datum_row(d)?;
-                self.ret_expr_cols = Some(cols.clone());
-                self.rettuple = Some(self.coerce_row(&cols, row)?);
-                self.rettuple_cols = Some(cols);
+                self.ret_datum = Some((d.clone(), false));
                 return Ok(Rc_::Return);
             }
             self.retval = v;
