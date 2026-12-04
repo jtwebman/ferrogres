@@ -940,7 +940,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: as many of those files as possible pass run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-189 P1-183 leftovers: PHV quals as index conds, hashable arrays/records, appendrel gaps
-- status: todo
+- status: doing (agent, branch p1-189; slice: PHV index quals, hashable arrays/records, boolean index quals)
 - deps: —
 - owns: crates/query (plan: indxpath, prepunion/allpaths appendrels, minmax; exec hash for arrays/records)
 - do: first check correctness: indxpath matches a PlaceHolderVar qual to an index (exposed when inheritance members got index scans; join diff +17 lines) — make sure no wrong rows, match indxpath.c (PHVs never index quals unless phexpr is a plain Var eval'd at the rel). Then: array/record types hashable for HashAggregate/HashSetOp (hash_array/hash_record, typcache hash support); Merge Append on expression keys (abs(b), 1-id); flatten nested Merge Appends; UNION ALL in FROM subquery pulled up as appendrel (pull_up_simple_union_all); min/max over appendrel (planagg.c); ordered Append for multi-level partitions; merge joins over Merge Append; parent's own vs inherited stats; boolean quals as index conds (match_boolean_index_clause).
