@@ -61,3 +61,20 @@ SELECT * FROM generate_series(1, 3) x,
   JSON_TABLE(jsonb '[1, 2]', '$[*] ? (@ <= $x)' PASSING x AS x COLUMNS (a text FORMAT JSON PATH '$')) jt;
 EXPLAIN SELECT * FROM ps_t, JSON_TABLE(jsonb '[1, 2, 3]', '$[*] ? (@ == $b)' PASSING ps_t.b AS b COLUMNS (v int PATH '$')) jt WHERE ps_t.a < 20;
 EXPLAIN SELECT * FROM ps_t, unnest(ARRAY[ps_t.a, ps_t.b]) u WHERE ps_t.a < 5;
+
+-- query_pathkeys of a grouped query (its group_pathkeys, ORDER BY's
+-- direction taken by GROUP BY) order a merge join's inputs
+-- (select_outer_pathkeys_for_merge, right_merge_direction).
+CREATE TABLE ps_mr (col1 int, col2 int, col12 int);
+INSERT INTO ps_mr SELECT a.i, b.i, a.i * b.i FROM generate_series(1, 500) a(i), generate_series(1, 5) b(i);
+ANALYZE ps_mr;
+SET enable_nestloop = off;
+SET enable_hashjoin = off;
+SET enable_material = off;
+EXPLAIN SELECT col12, count(distinct a.col1), count(*) FROM ps_mr a JOIN ps_mr b USING (col12)
+  GROUP BY 1 HAVING count(*) > 1 ORDER BY 2 DESC, 1 DESC LIMIT 10;
+EXPLAIN SELECT col12, count(*) FROM ps_mr a JOIN ps_mr b USING (col12) GROUP BY 1 ORDER BY 1 DESC;
+EXPLAIN SELECT DISTINCT a.col12, a.col1 FROM ps_mr a JOIN ps_mr b USING (col12) ORDER BY 1 DESC;
+RESET enable_nestloop;
+RESET enable_hashjoin;
+RESET enable_material;

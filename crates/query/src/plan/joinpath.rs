@@ -1212,6 +1212,9 @@ struct Solver<'s, 'a> {
     joinclauses: Vec<usize>,
     /// ORDER BY's pathkeys (`query_pathkeys`), on whole classes.
     query: Vec<Pk>,
+    /// `query_pathkeys`: [`query`](Self::query), else a grouped or
+    /// DISTINCT query's (`standard_qp_callback`), on whole classes.
+    qp: Vec<Pk>,
     /// GROUP BY's and DISTINCT's pathkeys, on whole classes: leading
     /// keys among them in any order are useful (`group_pathkeys`,
     /// `distinct_pathkeys`).
@@ -1396,7 +1399,7 @@ impl<'a> Solver<'_, 'a> {
     /// query pathkeys) for a relation of `rels`.
     fn useful(&self, rels: &BTreeSet<usize>, mut keys: Vec<Pk>) -> Vec<Pk> {
         // pathkeys_useful_for_ordering
-        let order = (keys.iter().zip(&self.query))
+        let order = (keys.iter().zip(&self.qp))
             .take_while(|(k, q)| same_ec(k, q))
             .count();
         if order == keys.len() {
@@ -1431,7 +1434,7 @@ impl<'a> Solver<'_, 'a> {
     /// `right_merge_direction`: ORDER BY's direction for its class, else
     /// ascending.
     fn right_merge_direction(&self, pk: &Pk) -> bool {
-        match (self.query.iter())
+        match (self.qp.iter())
             .find(|q| q.opfamily == pk.opfamily && pk.vars.iter().any(|v| q.vars.contains(v)))
         {
             Some(q) => q.reverse == pk.reverse,
@@ -1514,9 +1517,9 @@ impl<'a> Solver<'_, 'a> {
             ecs.push((pk, score));
         }
         let mut out = Vec::new();
-        if !self.query.is_empty() {
+        if !self.qp.is_empty() {
             // the ORDER BY keys first if they are all merge classes
-            let found: Vec<Option<usize>> = (self.query.iter())
+            let found: Vec<Option<usize>> = (self.qp.iter())
                 .map(|q| {
                     ecs.iter().position(|(e, _)| {
                         e.opfamily == q.opfamily && e.vars.iter().any(|v| q.vars.contains(v))
@@ -1529,13 +1532,13 @@ impl<'a> Solver<'_, 'a> {
                 ..q.clone()
             };
             if matches == found.len() {
-                for (q, j) in self.query.iter().zip(&found) {
+                for (q, j) in self.qp.iter().zip(&found) {
                     let j = j.expect("matched");
                     out.push(as_outer(&ecs, q, j));
                     ecs[j].1 = -1;
                 }
             } else if matches == mcs.len() {
-                return (self.query.iter().zip(&found))
+                return (self.qp.iter().zip(&found))
                     .take(matches)
                     .map(|(q, j)| as_outer(&ecs, q, j.expect("matched")))
                     .collect();
@@ -2943,7 +2946,7 @@ impl<'a> Solver<'_, 'a> {
             new.push(gather(p, Some((p.pathkeys.clone(), false))));
         }
         let ms = &self.members.0;
-        let n = (self.query.iter())
+        let n = (self.qp.iter())
             .take_while(|pk| {
                 pk.vars.iter().any(|&v| {
                     ms[v].relids.is_subset(&rel.relids)
@@ -2951,7 +2954,7 @@ impl<'a> Solver<'_, 'a> {
                 })
             })
             .count();
-        let keys = &self.query[..n];
+        let keys = &self.qp[..n];
         if !keys.is_empty() && !contained_in(keys, &cheapest.pathkeys) {
             new.push(gather(&cheapest, Some((keys.to_vec(), true))));
         }
@@ -4170,7 +4173,16 @@ impl Planner<'_, '_> {
         };
         // a grouped or DISTINCT query: the orders its grouping can use
         let upper = self.upper_sets();
-        for pk in order.iter().chain(upper.iter().flatten()) {
+        // (and its query_pathkeys: standard_qp_callback)
+        let upper_qp = if upper.is_empty() {
+            Vec::new()
+        } else {
+            self.upper_want(&[]).pathkeys
+        };
+        for pk in (order.iter())
+            .chain(upper.iter().flatten())
+            .chain(&upper_qp)
+        {
             members.add(&pk.expr, pk.expr.typ());
         }
         for &r in &srels {
@@ -4298,6 +4310,7 @@ impl Planner<'_, '_> {
                 joinclauses,
                 query: Vec::new(),
                 unordered: Vec::new(),
+                qp: Vec::new(),
                 en: env.enable,
                 env,
                 scanrels,
@@ -4338,9 +4351,15 @@ impl Planner<'_, '_> {
                     })
                     .collect()
             };
-            solver.unordered = (upper.iter())
+            let unordered = (upper.iter())
                 .map(|set| pks(set).unwrap_or_default())
                 .collect();
+            let qp = if solver.query.is_empty() {
+                pks(&upper_qp).unwrap_or_default()
+            } else {
+                solver.query.clone()
+            };
+            (solver.unordered, solver.qp) = (unordered, qp);
             let paths = solver.solve(&top)?;
             partial = (solver.top_partial.take().first()).map(|p| p.shape.clone());
             if upper.is_empty() {
