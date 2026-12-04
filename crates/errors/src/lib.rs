@@ -8,7 +8,7 @@
 use std::fmt;
 
 pub mod stack;
-pub use stack::check_stack_depth;
+pub use stack::{check_stack_depth, check_stack_depth_unwind};
 
 /// A five-character SQLSTATE code.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

@@ -802,6 +802,10 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
 
 /// A caught panic as the ERROR a failed `elog(ERROR, ...)` would send.
 fn panic_error(p: &(dyn std::any::Any + Send)) -> PgError {
+    // `check_stack_depth_unwind`
+    if let Some(e) = p.downcast_ref::<PgError>() {
+        return e.clone();
+    }
     let msg = p
         .downcast_ref::<&str>()
         .map(|s| s.to_string())

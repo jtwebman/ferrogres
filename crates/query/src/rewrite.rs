@@ -194,6 +194,7 @@ fn rewrite_query(
     src: Source,
     events: &mut Vec<(Oid, CmdType)>,
 ) -> Result<Vec<(Query, Source)>> {
+    errors::check_stack_depth()?;
     // data-modifying WITH queries first
     for i in 0..q.cte_list.len() {
         if q.cte_list[i].query.command_type == CmdType::Select {
@@ -851,6 +852,7 @@ fn fire_rir_rules(
     active: &mut Vec<Oid>,
     rls: &mut Rls,
 ) -> Result<()> {
+    errors::check_stack_depth()?;
     // Expand SEARCH and CYCLE (fireRIRrules does it first thing).
     for c in &mut q.cte_list {
         if c.search_clause.is_some() || c.cycle_clause.is_some() {
@@ -1067,6 +1069,7 @@ pub(crate) fn complete(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) ->
 }
 
 fn complete_query(cx: &Cx, q: &mut Query) -> Result<()> {
+    errors::check_stack_depth()?;
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
             complete_query(cx, sq)?;

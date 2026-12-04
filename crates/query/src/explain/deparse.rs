@@ -131,6 +131,7 @@ pub(super) fn result_col(mut ctx: &Plan, attno: i16, lvl: usize) -> Option<Col<'
 
 /// Output column `i` (0-based) of `p`.
 pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
+    errors::check_stack_depth_unwind();
     match p {
         Plan::Result { tlist, child, .. } => Some(Col {
             expr: Cow::Borrowed(tlist.get(i)?),
@@ -176,6 +177,7 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
 impl<'a> Ex<'a> {
     /// What Var `(varno, attno)` evaluated over `ctx` is.
     fn resolve(&self, varno: usize, attno: i16, ctx: &'a Plan, lvl: usize) -> Def<'a> {
+        errors::check_stack_depth_unwind();
         let a = attno as usize;
         // The target of UPDATE/DELETE with a single member (setrefs.c
         // removed the Append): its Vars are the member's.
@@ -926,6 +928,7 @@ impl<'a> Ex<'a> {
         prefix: bool,
         showimplicit: bool,
     ) {
+        errors::check_stack_depth_unwind();
         match e {
             Expr::Var(v) => self.var(buf, v, ctx, lvl, prefix),
             Expr::Const(c) => self.constant(buf, c, 0),

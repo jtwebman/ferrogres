@@ -828,6 +828,7 @@ impl<'a, 'b> Dp<'a, 'b> {
 
     /// `get_rule_expr`.
     fn expr(&mut self, e: &Expr, showimplicit: bool) {
+        errors::check_stack_depth_unwind();
         match e {
             Expr::Var(v) => {
                 self.variable(v, false);

@@ -500,6 +500,7 @@ impl Ece<'_, '_> {
 
     /// `eval_const_expressions_mutator`.
     fn fold(&mut self, e: Expr) -> Result<Expr> {
+        errors::check_stack_depth()?;
         Ok(match e {
             Expr::Var(_)
             | Expr::Const(_)

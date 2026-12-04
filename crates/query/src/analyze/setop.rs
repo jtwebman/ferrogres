@@ -184,6 +184,7 @@ impl ParseState<'_> {
         stmt: &ast::SelectStmt,
         top: bool,
     ) -> Result<(SetOpChild, Vec<Col>)> {
+        errors::check_stack_depth()?;
         // matches src/backend/parser/analyze.c transformSetOperationTree
         if let Some(i) = &stmt.into_clause {
             let e = error!(

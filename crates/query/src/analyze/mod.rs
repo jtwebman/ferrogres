@@ -866,6 +866,7 @@ pub fn analyze(cx: &Cx, stmt: &Stmt) -> Result<Query> {
 /// [`analyze`] in a parse state set up by the caller (a rule action's,
 /// holding OLD and NEW).
 pub(crate) fn analyze_in(ps: ParseState, stmt: &Stmt) -> Result<Query> {
+    errors::check_stack_depth()?;
     let cx = ps.cx;
     match stmt {
         Stmt::Select(s) => transform_select(ps, s),
@@ -970,6 +971,7 @@ pub(crate) fn parse_sub_analyze(
 /// `transformStmt` for a SelectStmt, by shape: set operation, VALUES or
 /// plain SELECT.
 pub(crate) fn transform_select(ps: ParseState, s: &ast::SelectStmt) -> Result<Query> {
+    errors::check_stack_depth()?;
     if s.op != ast::SetOperation::None {
         return setop::transform_set_operation_stmt(ps, s);
     }
@@ -1109,6 +1111,7 @@ fn transform_select_stmt(
     s: &ast::SelectStmt,
     assign: Option<Assign>,
 ) -> Result<Query> {
+    errors::check_stack_depth()?;
     let cx = ps.cx;
     let mut q = empty_query(CmdType::Select);
     if let Some(w) = &s.with_clause {

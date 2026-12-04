@@ -1942,6 +1942,7 @@ fn flatten_join_vars(q: &mut Query) {
 /// Replace the Vars in `e` (at query depth `depth`) that `f` gives a
 /// replacement for, in sublink subqueries too.
 pub(crate) fn map_vars(e: &mut Expr, depth: u32, f: &mut dyn FnMut(&Var, u32) -> Option<Expr>) {
+    errors::check_stack_depth_unwind();
     if let Expr::Var(v) = e
         && let Some(n) = f(v, depth)
     {
