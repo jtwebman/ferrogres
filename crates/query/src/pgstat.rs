@@ -167,6 +167,8 @@ pub struct IoView {
     pub wal_fsyncs: i64,
     pub wal_records: i64,
     pub wal_bytes: i64,
+    /// Temporary-relation I/O: evictions, hits, extends, reads, writes.
+    pub local: [i64; 5],
 }
 
 impl IoView {
@@ -183,6 +185,13 @@ impl IoView {
             wal_fsyncs: wal.fsyncs as i64,
             wal_records: wal.records as i64,
             wal_bytes: wal.bytes as i64,
+            local: [
+                io.local.evictions as i64,
+                io.local.hits as i64,
+                io.local.extends as i64,
+                io.local.reads as i64,
+                io.local.writes as i64,
+            ],
         }
     }
 
@@ -197,6 +206,7 @@ impl IoView {
             wal_fsyncs: self.wal_fsyncs - b.wal_fsyncs,
             wal_records: self.wal_records - b.wal_records,
             wal_bytes: self.wal_bytes - b.wal_bytes,
+            local: std::array::from_fn(|i| self.local[i] - b.local[i]),
         }
     }
 }

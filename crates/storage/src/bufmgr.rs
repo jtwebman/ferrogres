@@ -9,11 +9,15 @@
 //! when the guard drops, as `XLOG_FPI` images (`log_newpages`: up to 32
 //! blocks per record), which stock replays whatever the access method.
 //!
+//! Temporary relations' pages are the owning session's local buffers
+//! ([`crate::localbuf`]), never logged nor checkpointed.
+//!
 //! ponytail: one global lock, no eviction, write-back only at checkpoint;
 //! memory grows with the pages written between checkpoints. Phase 2's
 //! shared buffer pool (clock sweep, per-buffer content locks, WAL-before-data)
 //! replaces this module; callers only see `with_lock`/`read`/`flush`.
 
+use crate::localbuf::{LocalBuffers, LocalCounters};
 use crate::xlog::{self, Lsn, Record, Wal};
 use crate::{BLCKSZ, Fork, RelFileLocator, Result, Smgr, page};
 use errors::{error, sqlstate};
@@ -21,7 +25,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 pub type Page = Box<[u8; BLCKSZ]>;
-type Tag = (RelFileLocator, Fork, u32);
+
+/// A pinned local buffer (`Buffer` < 0), from [`Buffers::read_pinned`].
+#[derive(Clone, Copy, Debug)]
+pub struct LocalPin {
+    tag: Tag,
+    slot: usize,
+}
+pub(crate) type Tag = (RelFileLocator, Fork, u32);
 
 pub struct Buffers {
     inner: Mutex<Pool>,
@@ -56,6 +67,11 @@ pub struct Pool {
     std_pages: HashSet<RelFileLocator>,
     /// Block I/O since startup (`pg_stat_io`).
     counters: IoCounters,
+    /// Each session's local buffers, by proc number.
+    local: HashMap<u32, LocalBuffers>,
+    local_counters: LocalCounters,
+    /// `DataChecksumsEnabled`, for local pages written on eviction.
+    checksums: bool,
 }
 
 /// Relation block I/O done by the pool.
@@ -64,6 +80,8 @@ pub struct IoCounters {
     pub extends: u64,
     pub writes: u64,
     pub fsyncs: u64,
+    /// Temporary relations' (local buffers).
+    pub local: LocalCounters,
 }
 
 /// The locked pool. Dropping it logs the pages changed under it that no
@@ -128,6 +146,10 @@ impl Pool {
         blk: u32,
     ) -> Result<&mut [u8; BLCKSZ]> {
         let tag = (rel, fork, blk);
+        if let Some(b) = rel.backend {
+            let lb = self.local.entry(b).or_default();
+            return lb.page(smgr, self.checksums, &mut self.local_counters, tag);
+        }
         if let std::collections::hash_map::Entry::Vacant(e) = self.pages.entry(tag) {
             let mut p: Page = Box::new([0; BLCKSZ]);
             smgr.read_block(&rel, fork, blk, &mut p)?;
@@ -142,9 +164,7 @@ impl Pool {
             e.insert(p);
         }
         let p = self.pages.get_mut(&tag).unwrap();
-        if rel.backend.is_none() {
-            self.touched.entry(tag).or_insert_with(|| Some(p.clone()));
-        }
+        self.touched.entry(tag).or_insert_with(|| Some(p.clone()));
         Ok(p)
     }
 
@@ -194,7 +214,7 @@ impl Pool {
         blk: u32,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<()> {
-        if let Some(p) = self.pages.get(&(rel, fork, blk)) {
+        if let Some(p) = self.cached(&(rel, fork, blk)) {
             buf.copy_from_slice(&p[..]);
             return Ok(());
         }
@@ -219,13 +239,19 @@ impl Pool {
         init: impl FnOnce(&mut [u8]),
     ) -> Result<(u32, &mut [u8; BLCKSZ])> {
         let blk = self.nblocks(smgr, rel, fork)?;
+        if let Some(b) = rel.backend {
+            let lb = self.local.entry(b).or_default();
+            let tag = (rel, fork, blk);
+            let p = lb.extend(smgr, self.checksums, &mut self.local_counters, tag)?;
+            init(&mut p[..]);
+            self.nblocks.insert((rel, fork), blk + 1);
+            return Ok((blk, p));
+        }
         self.counters.extends += 1;
         self.nblocks.insert((rel, fork), blk + 1);
         let mut p: Page = Box::new([0; BLCKSZ]);
         init(&mut p[..]);
-        if rel.backend.is_none() {
-            self.touched.insert((rel, fork, blk), None);
-        }
+        self.touched.insert((rel, fork, blk), None);
         let slot = self
             .pages
             .entry((rel, fork, blk))
@@ -260,7 +286,39 @@ impl Pool {
     /// Whether block `blk` is in the pool (modified since the last
     /// checkpoint): a "dirty buffer" for hints that don't dirty one.
     pub fn is_cached(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
-        self.pages.contains_key(&(rel, fork, blk))
+        let tag = (rel, fork, blk);
+        match rel.backend {
+            Some(b) => self.local.get(&b).is_some_and(|l| l.is_cached(&tag)),
+            None => self.pages.contains_key(&tag),
+        }
+    }
+
+    /// Our in-memory copy of a block, if any.
+    fn cached(&self, tag: &Tag) -> Option<&Page> {
+        match tag.0.backend {
+            Some(b) => self.local.get(&b)?.lookup(tag),
+            None => self.pages.get(tag),
+        }
+    }
+
+    /// `NLocBuffer` of session `backend` (0 until its local buffers are
+    /// made), after setting its `num_temp_buffers` to `temp_buffers` if
+    /// they aren't made yet.
+    pub fn local_buffers(&mut self, backend: u32, temp_buffers: i32) -> i32 {
+        let lb = self.local.entry(backend).or_default();
+        lb.set_size(temp_buffers.max(1) as usize);
+        lb.nloc_buffer() as i32
+    }
+
+    /// `AtProcExit_LocalBuffers`: the session is gone, and with it its
+    /// temporary relations.
+    pub fn drop_local(&mut self, backend: u32) {
+        self.local.remove(&backend);
+    }
+
+    /// Temporary-relation I/O since startup.
+    pub fn local_counters(&self) -> LocalCounters {
+        self.local_counters
     }
 
     /// Cut one fork to `n` blocks now (`smgrtruncate` after
@@ -276,6 +334,9 @@ impl Pool {
         if n >= old {
             return Ok(());
         }
+        if let Some(l) = rel.backend.and_then(|b| self.local.get_mut(&b)) {
+            l.drop_rel(rel, Some((fork, n)));
+        }
         self.pages
             .retain(|t, _| !(t.0 == rel && t.1 == fork && t.2 >= n));
         self.touched
@@ -289,6 +350,9 @@ impl Pool {
 
     /// Drop a relation's pages without writing them (`DropRelationBuffers`).
     pub fn forget(&mut self, rel: RelFileLocator) {
+        if let Some(l) = rel.backend.and_then(|b| self.local.get_mut(&b)) {
+            l.drop_rel(rel, None);
+        }
         self.pages.retain(|t, _| t.0 != rel);
         self.nblocks.retain(|t, _| t.0 != rel);
         self.touched.retain(|t, _| t.0 != rel);
@@ -312,6 +376,9 @@ impl Pool {
         self.nblocks.retain(|t, _| !ours(&t.0));
         self.touched.retain(|t, _| !ours(&t.0));
         self.logged.retain(|r, _| !ours(r));
+        for l in self.local.values_mut() {
+            l.retain(|r| !ours(r));
+        }
     }
 
     /// Give database `dst` copies of `src`'s modified pages: what a file
@@ -339,7 +406,10 @@ impl Pool {
 impl Buffers {
     pub fn new(smgr: Smgr, control: &crate::ControlFile) -> Buffers {
         Buffers {
-            inner: Default::default(),
+            inner: Mutex::new(Pool {
+                checksums: control.data_checksum_version > 0,
+                ..Default::default()
+            }),
             wal: Default::default(),
             smgr,
             control: control.raw.clone(),
@@ -349,7 +419,13 @@ impl Buffers {
 
     /// The block I/O counts and the WAL's (zeros if it isn't open).
     pub fn io_counters(&self) -> (IoCounters, xlog::WalStats) {
-        let io = self.lock().counters;
+        let io = {
+            let p = self.lock();
+            IoCounters {
+                local: p.local_counters,
+                ..p.counters
+            }
+        };
         let wal = (self.wal.lock().unwrap_or_else(|e| e.into_inner()).as_ref()).map(|w| w.stats);
         (io, wal.unwrap_or_default())
     }
@@ -470,7 +546,8 @@ impl Buffers {
     }
 
     /// Copy a block into `buf` for reading: our modified copy if we have one
-    /// (returns `true`), else the disk block.
+    /// (returns `true`), else the disk block. A temporary relation's block
+    /// is read into a local buffer (checked as it's read).
     pub fn read(
         &self,
         smgr: &Smgr,
@@ -479,7 +556,54 @@ impl Buffers {
         blk: u32,
         buf: &mut [u8; BLCKSZ],
     ) -> Result<bool> {
-        let pool = self.lock();
+        Ok(self.read_pinned(smgr, rel, fork, blk, buf, false)?.0)
+    }
+
+    /// [`Self::read`]; `pin`: a temporary relation's block stays pinned
+    /// in its local buffer until [`Self::unpin`] (a scan's current page).
+    pub fn read_pinned(
+        &self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        buf: &mut [u8; BLCKSZ],
+        pin: bool,
+    ) -> Result<(bool, Option<LocalPin>)> {
+        let mut pool = self.lock();
+        if let Some(b) = rel.backend {
+            let pool = &mut *pool;
+            let lb = pool.local.entry(b).or_default();
+            let tag = (rel, fork, blk);
+            let (hit, slot) = lb.read(
+                smgr,
+                pool.checksums,
+                &mut pool.local_counters,
+                tag,
+                buf,
+                pin,
+            )?;
+            return Ok((hit, slot.map(|slot| LocalPin { tag, slot })));
+        }
+        Ok((Self::read_shared(&pool, smgr, rel, fork, blk, buf)?, None))
+    }
+
+    /// Let go of a pin [`Self::read_pinned`] gave.
+    pub fn unpin(&self, pin: LocalPin) {
+        let mut pool = self.lock();
+        if let Some(l) = pool.local.get_mut(&pin.tag.0.backend.unwrap_or_default()) {
+            l.unpin(pin.slot, pin.tag);
+        }
+    }
+
+    fn read_shared(
+        pool: &Pool,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        buf: &mut [u8; BLCKSZ],
+    ) -> Result<bool> {
         if let Some(p) = pool.pages.get(&(rel, fork, blk)) {
             buf.copy_from_slice(&p[..]);
             return Ok(true);
@@ -489,21 +613,15 @@ impl Buffers {
     }
 
     /// Write every modified page (checksum set first) and fsync the files,
-    /// then forget them (`CheckPointBuffers`). Temporary relations' pages
-    /// are local buffers upstream, never checkpointed: they are left out
-    /// (and stay in memory until their relation goes).
-    // ponytail: temp pages share this one pool (keyed by proc number);
-    // per-session local buffers come with the phase 2 buffer manager.
+    /// then forget them (`CheckPointBuffers`). Local buffers (temporary
+    /// relations) are left alone.
     pub fn flush(&self, smgr: &Smgr, checksums: bool) -> Result<()> {
         let mut pool = self.lock();
         // WAL before data.
         if self.wal_open() {
             self.with_wal(false, |w, smgr| w.flush(smgr))?;
         }
-        let mut tags: Vec<Tag> = (pool.pages.keys())
-            .filter(|t| t.0.backend.is_none())
-            .copied()
-            .collect();
+        let mut tags: Vec<Tag> = pool.pages.keys().copied().collect();
         tags.sort_by_key(|t| (t.0.rel, t.1 as u8, t.2));
         for t in &tags {
             let p = pool.pages.get_mut(t).unwrap();
@@ -518,7 +636,7 @@ impl Buffers {
             smgr.sync_rel(&t.0, t.1)?;
         }
         pool.counters.fsyncs += tags.len() as u64;
-        pool.pages.retain(|t, _| t.0.backend.is_some());
+        pool.pages.clear();
         pool.nblocks.retain(|t, _| t.0.backend.is_some());
         Ok(())
     }

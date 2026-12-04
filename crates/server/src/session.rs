@@ -50,6 +50,8 @@ pub struct Session {
     pub timer: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
     /// The loaded `timezone_abbreviations` set and its name.
     pub abbrevs: Option<(String, Arc<types::datetime::AbbrevTable>)>,
+    /// temp_buffers as last handed to the local buffers.
+    pub temp_buffers: i32,
 }
 
 struct Conn<S> {
@@ -192,6 +194,7 @@ struct ProcSlot<'a>(&'a Shared, u32);
 
 impl Drop for ProcSlot<'_> {
     fn drop(&mut self) {
+        self.0.cluster.drop_local_buffers(self.1);
         self.0.procs.lock().unwrap().push_back(self.1);
     }
 }
@@ -393,6 +396,7 @@ fn run<S: Read + Write>(
         shared: shared.clone(),
         timer: None,
         abbrevs: None,
+        temp_buffers: 0,
     };
     sess.query.pl = Some(&plpgsql::HANDLER);
     sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));

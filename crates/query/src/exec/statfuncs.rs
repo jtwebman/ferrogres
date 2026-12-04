@@ -449,6 +449,12 @@ fn io_count(bk: &str, obj: usize, ctx: usize, op: usize, v: &IoView) -> i64 {
         ("client backend", 2, 3, 1) => v.wal_fsyncs,
         ("checkpointer", 0, 3, 7) => v.writes,
         ("checkpointer", 0, 3, 1) => v.fsyncs,
+        // localbuf.c's pgstat_count_io_op(IOOBJECT_TEMP_RELATION, ...)
+        ("client backend", 1, 3, 0) => v.local[0],
+        ("client backend", 1, 3, 2) => v.local[1],
+        ("client backend", 1, 3, 5) => v.local[2],
+        ("client backend", 1, 3, 6) => v.local[3],
+        ("client backend", 1, 3, 7) => v.local[4],
         _ => 0,
     }
 }
@@ -479,7 +485,7 @@ fn io_rows(bks: &[&str], v: &IoView, reset: i64) -> RowList {
                         r[t] = Some(Datum::from_f64(0.0));
                     }
                     if let Some(b) = b {
-                        r[b] = num(if obj == 0 { n * 8192 } else { 0 });
+                        r[b] = num(if obj != 2 { n * 8192 } else { 0 });
                     }
                 }
                 rows.push(Ok(r));
