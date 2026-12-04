@@ -2011,9 +2011,12 @@ impl<'c> Mt<'c, '_, '_> {
             }
         }
         let wrow = wrow;
+        // matches nodeModifyTable.c ExecUpdateAct: a row leaving its partition
+        // skips the RLS UPDATE check here (ExecInsert does it at the destination)
+        let moves = operation == CmdType::Update && !part_ok(cx, t, &wrow)?;
         // ExecWithCheckOptions(WCO_RLS_INSERT_CHECK / _UPDATE_CHECK), before
         // the constraints
-        if !self.rls.is_empty() {
+        if !self.rls.is_empty() && !moves {
             let kind = match operation {
                 CmdType::Insert => Some(WcoKind::RlsInsertCheck),
                 CmdType::Update => Some(WcoKind::RlsUpdateCheck),
@@ -2027,7 +2030,7 @@ impl<'c> Mt<'c, '_, '_> {
         }
         // ExecUpdate: a row no longer in its partition moves
         // (ExecCrossPartitionUpdate), unless there's nowhere to move it.
-        if operation == CmdType::Update && !part_ok(cx, t, &wrow)? {
+        if moves {
             let (sa, sr) = match &prow {
                 Some(p) => (attrs, p),
                 None => (t.attrs, &wrow),
@@ -2091,6 +2094,12 @@ impl<'c> Mt<'c, '_, '_> {
             }
             compute_stored(cx, &dt, &mut lrow)?;
             let rr = to_root(dt.map.as_deref().unwrap_or(&[]), &lrow);
+            // ExecInsert: WCO_RLS_UPDATE_CHECK on the moved row, after the
+            // destination's BEFORE ROW triggers
+            if !self.rls.is_empty() {
+                let r = with_sys(&rr, INVALID_TID, dt.rel.oid);
+                exec_checks(cx, &self.rls, WcoKind::RlsUpdateCheck, &r)?;
+            }
             if let Some(m) = &main.trigs {
                 self.after.capture(m, UPDATE, None, Some(&rr));
             }

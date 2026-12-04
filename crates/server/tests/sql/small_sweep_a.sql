@@ -8,3 +8,24 @@ CREATE TABLE hard_err(foo widget);
 COPY hard_err FROM STDIN WITH (on_error ignore);
 1
 \.
+-- cross-partition UPDATE: RLS WITH CHECK runs after the destination's BEFORE ROW trigger
+CREATE TABLE rp (a text, c int) PARTITION BY RANGE (a);
+CREATE TABLE rp_a PARTITION OF rp FOR VALUES FROM ('a') TO ('b');
+CREATE TABLE rp_b PARTITION OF rp FOR VALUES FROM ('b') TO ('c');
+ALTER TABLE rp ENABLE ROW LEVEL SECURITY;
+CREATE USER regress_sweep_user;
+GRANT ALL ON rp TO regress_sweep_user;
+CREATE POLICY seeall ON rp AS PERMISSIVE FOR SELECT USING (true);
+CREATE POLICY pol ON rp FOR UPDATE USING (true) WITH CHECK (c % 2 = 0);
+INSERT INTO rp VALUES ('a', 200);
+SET SESSION AUTHORIZATION regress_sweep_user;
+UPDATE rp SET a = 'b', c = 151 WHERE a = 'a';
+RESET SESSION AUTHORIZATION;
+CREATE FUNCTION rp_b_trig() RETURNS trigger AS $$ BEGIN NEW.c = NEW.c + 1; RETURN NEW; END $$ LANGUAGE plpgsql;
+CREATE TRIGGER rp_b_t BEFORE INSERT ON rp_b FOR EACH ROW EXECUTE PROCEDURE rp_b_trig();
+SET SESSION AUTHORIZATION regress_sweep_user;
+UPDATE rp SET a = 'b', c = 151 WHERE a = 'a';
+SELECT tableoid::regclass, * FROM rp;
+UPDATE rp SET a = 'a', c = 150 WHERE a = 'b';
+RESET SESSION AUTHORIZATION;
+SELECT tableoid::regclass, * FROM rp;
