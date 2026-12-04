@@ -62,3 +62,5 @@ create index nic_idx on nic (t);
 alter table nic alter column t set storage external;
 insert into nic select g, repeat('1234567890', 269) from generate_series(1, 30) g;
 vacuum full nic;
+-- P2-17: CTAS extends the file by several pages at once (hio.c RelationAddBlocks)
+create table bx as select g as a, g::text as b from generate_series(1, 10000) g;
