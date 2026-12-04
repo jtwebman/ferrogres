@@ -764,17 +764,19 @@ impl ParseState<'_> {
         let Some(Node::List(items)) = &a.rexpr else {
             unreachable!()
         };
+        // (expression, written as ROW(...))
         let mut rvars = Vec::new();
         let mut rnonvars = Vec::new();
         let mut all = Vec::new();
         for i in items {
             let e = self.transform_expr(i)?;
+            let row = matches!(i, Node::RowExpr(_));
             if super::clause::locate_var_of_level(&e, 0).is_none() {
                 rnonvars.push(e.clone());
             } else {
-                rvars.push(e.clone());
+                rvars.push((e.clone(), row));
             }
-            all.push(e);
+            all.push((e, row));
         }
         let mut result: Option<Expr> = None;
         let mut rest = all;
@@ -813,11 +815,18 @@ impl ParseState<'_> {
                 rest = rvars;
             }
         }
-        for r in rest {
-            let cmp = Expr::Op(
-                self.cx
-                    .make_op(&a.name, Some(lexpr.clone()), r, a.location)?,
-            );
+        let lrow = matches!(a.lexpr, Some(Node::RowExpr(_)));
+        for (r, rrow) in rest {
+            let cmp = match (&lexpr, r) {
+                // ROW() op ROW() compares column by column
+                (Expr::Row(l), Expr::Row(r)) if lrow && rrow => {
+                    self.make_row_comparison_op(&a.name, l.args.clone(), r.args, a.location)?
+                }
+                (_, r) => Expr::Op(
+                    self.cx
+                        .make_op(&a.name, Some(lexpr.clone()), r, a.location)?,
+                ),
+            };
             let cmp = self.cx.coerce_to_boolean(cmp, "IN")?;
             result = Some(match result {
                 None => cmp,
