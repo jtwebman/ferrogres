@@ -80,6 +80,8 @@ pub struct IoCounters {
     pub extends: u64,
     pub writes: u64,
     pub fsyncs: u64,
+    /// Temporary relations' (local buffers).
+    pub local: LocalCounters,
 }
 
 /// The locked pool. Dropping it logs the pages changed under it that no
@@ -417,7 +419,13 @@ impl Buffers {
 
     /// The block I/O counts and the WAL's (zeros if it isn't open).
     pub fn io_counters(&self) -> (IoCounters, xlog::WalStats) {
-        let io = self.lock().counters;
+        let io = {
+            let p = self.lock();
+            IoCounters {
+                local: p.local_counters,
+                ..p.counters
+            }
+        };
         let wal = (self.wal.lock().unwrap_or_else(|e| e.into_inner()).as_ref()).map(|w| w.stats);
         (io, wal.unwrap_or_default())
     }
