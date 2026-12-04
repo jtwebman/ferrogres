@@ -2710,9 +2710,11 @@ fn make_sort_input_target(
 }
 
 /// A sort clause over a constant: its pathkey is redundant
-/// (`get_eclass_for_sort_expr` marks the class `ec_has_const`).
+/// (`get_eclass_for_sort_expr` marks the class `ec_has_const`). Not
+/// under grouping sets, which null the grouped constant (a Var there).
 fn const_sort_key(q: &Query, sc: &SortGroupClause) -> bool {
     q.set_operations.is_none()
+        && q.grouping_sets.is_empty()
         && matches!(
             cost::strip(&q.target_list[sort_group_col(&q.target_list, sc)].expr),
             Expr::Const(_)
