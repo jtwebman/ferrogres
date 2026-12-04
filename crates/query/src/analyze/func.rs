@@ -769,18 +769,15 @@ impl Cx<'_> {
     fn parse_func_or_proc(
         &self,
         fc: &ast::FuncCall,
-        mut fargs: Vec<Expr>,
+        fargs: Vec<Expr>,
         proc_call: bool,
     ) -> Result<Expr> {
-        let location = fc.location;
-        let funcname = &fc.funcname;
-        let pos = |e: PgError| self.pos(e, location);
-        let actual: Vec<Oid> = fargs.iter().map(Expr::typ).collect();
-        // ParseFuncOrColumn: name(composite) is column notation when the
-        // composite has that column.
-        if fargs.len() == 1
+        // ParseFuncOrColumn: name(composite) is column notation when no
+        // function (or no single one) takes it and the composite has that
+        // column.
+        let could_be_projection = fargs.len() == 1
             && !proc_call
-            && funcname.len() == 1
+            && fc.funcname.len() == 1
             && fc.agg_order.is_empty()
             && fc.agg_filter.is_none()
             && !fc.agg_star
@@ -788,16 +785,32 @@ impl Cx<'_> {
             && fc.over.is_none()
             && !fc.func_variadic
             && !matches!(fargs[0], Expr::NamedArg(_))
-            && (actual[0] == catalog::pseudo::RECORD || self.is_complex(actual[0]))
-            && let Ok(e) = super::ParseState::new(self).field_select_ext(
-                fargs[0].clone(),
-                &funcname[0],
-                location,
-                false,
-            )
-        {
-            return Ok(e);
+            && (fargs[0].typ() == catalog::pseudo::RECORD || self.is_complex(fargs[0].typ()));
+        let first = could_be_projection.then(|| fargs[0].clone());
+        match self.parse_func_call(fc, fargs, proc_call) {
+            Err(e)
+                if (e.code == sqlstate::UNDEFINED_FUNCTION
+                    || e.code == sqlstate::AMBIGUOUS_FUNCTION)
+                    && let Some(arg) = first =>
+            {
+                super::ParseState::new(self)
+                    .field_select_ext(arg, &fc.funcname[0], fc.location, false)
+                    .or(Err(e))
+            }
+            r => r,
         }
+    }
+
+    fn parse_func_call(
+        &self,
+        fc: &ast::FuncCall,
+        mut fargs: Vec<Expr>,
+        proc_call: bool,
+    ) -> Result<Expr> {
+        let location = fc.location;
+        let funcname = &fc.funcname;
+        let pos = |e: PgError| self.pos(e, location);
+        let actual: Vec<Oid> = fargs.iter().map(Expr::typ).collect();
         // Named arguments must come last and be distinct.
         let mut argnames: Vec<&str> = Vec::new();
         for a in &fargs {
