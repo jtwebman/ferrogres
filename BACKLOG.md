@@ -926,7 +926,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
 ### P1-186 inet/rangetypes leftovers: network << index quals, range <@ simplification, range subtype USAGE
-- status: doing (agent, branch p1-186)
+- status: done (left: simplify_support costs with default cpu_operator_cost (ponytail); other prosupport simplifications)
 - deps: —
 - owns: crates/query (plan: indxpath special operators / planner support functions), crates/query typecmds
 - do: inet: btree index quals derived from `i << cidr` / `<<=` (network.c network_subset_support / match_network_subset: >= network_scan_first and <= network_scan_last), so inet_idx1 plans match; rangetypes: `elem <@ range` planner support (rangetypes.c elem_contained_by_range_support → plain comparisons with the bounds); CREATE TYPE ... AS RANGE checks USAGE on the subtype ("permission denied for type %s").
@@ -1630,6 +1630,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-186: network_subset_support lossy btree quals for <</<<= (plan/likesupport.rs), elem <@ range / range @> elem simplification at fold time (plan/clauses.rs simplify_support), CREATE TYPE AS RANGE subtype USAGE check. inet and rangetypes pass individually; whole stock binary 204/204. Cases in stock test spgist_inet_range.
 - P1-183b: fixes after P1-183 broke 3 stock tests: (data loss) DELETE ... WHERE CURRENT OF on an inheritance parent — a member's Tid Scan used the cursor's tid without checking the row's table, deleting the same-tid row in a sibling child (execCurrentOf); ordered appends only for orders some child has a sorted path for (all_child_pathkeys), fixing explainanalyze and inherit min/max. Whole stock binary 204/204.
 - P1-183: Merge Append as Plan::Append with merge keys (stock heap order, LIMIT bounds, run-time pruning kept), cost_merge_append, ordered Append; UNION via Unique over Merge Append with leaves planned on the ORDER BY, sorted INTERSECT/EXCEPT; ordered appends for inheritance/partitions; inheritance members get index/bitmap scans by cost; subquery level naming in set_plan_references order. union 467→356, inherit 1396→982, partition_prune 2042→1919, aggregates 1148→1082. Stock test merge_append.
 - P1-188: whole-row Var counts as simple in ruleutils is_simple (WHEN old.* IS DISTINCT FROM new.*); BEFORE STATEMENT triggers fire once per table/event across RI cascades (TransTables.before_done, before_statement_once); deferred AFTER events fire as the role that queued them (ats_rolid). triggers passes individually. Cases in stock test triggers2.
