@@ -1507,6 +1507,7 @@ pub(crate) fn selectivity_with_index_exprs(
                 }
                 super::fold_consts(cat, &mut e);
                 super::indxpath::set_varno(&mut e, v.varno);
+                super::reduce_nulltests(cat, relid, v.varno, &mut e);
                 let unique = ix.indisunique && ix.indnkeyatts == 1 && c == 0;
                 cands.push((
                     strip(&e).clone(),
