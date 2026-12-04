@@ -932,6 +932,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: inet: btree index quals derived from `i << cidr` / `<<=` (network.c network_subset_support / match_network_subset: >= network_scan_first and <= network_scan_last), so inet_idx1 plans match; rangetypes: `elem <@ range` planner support (rangetypes.c elem_contained_by_range_support → plain comparisons with the bounds); CREATE TYPE ... AS RANGE checks USAGE on the subtype ("permission denied for type %s").
 - done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
 
+### P1-189 P1-183 leftovers: PHV quals as index conds, hashable arrays/records, appendrel gaps
+- status: todo
+- deps: —
+- owns: crates/query (plan: indxpath, prepunion/allpaths appendrels, minmax; exec hash for arrays/records)
+- do: first check correctness: indxpath matches a PlaceHolderVar qual to an index (exposed when inheritance members got index scans; join diff +17 lines) — make sure no wrong rows, match indxpath.c (PHVs never index quals unless phexpr is a plain Var eval'd at the rel). Then: array/record types hashable for HashAggregate/HashSetOp (hash_array/hash_record, typcache hash support); Merge Append on expression keys (abs(b), 1-id); flatten nested Merge Appends; UNION ALL in FROM subquery pulled up as appendrel (pull_up_simple_union_all); min/max over appendrel (planagg.c); ordered Append for multi-level partitions; merge joins over Merge Append; parent's own vs inherited stats; boolean quals as index conds (match_boolean_index_clause).
+- done when: the join PHV hunk gone; listed hunks in union/inherit/partition_*/equivclass gone run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-188 triggers leftovers (after trigger_return_old)
 - status: done (left: ON CONFLICT DO UPDATE and INSTEAD OF view path still call before_statement directly (not reachable via RI); RI statements don't run under a recorded role)
 - deps: —
@@ -961,7 +968,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a test drives deep recursion through each major path (deep nested expression/sublink, deep view nesting, deep EXPLAIN VERBOSE nesting, deep plpgsql recursion) and gets "stack depth limit exceeded" with the server still up; stock test 0 diffs where stock output is deterministic; regress count not lower.
 
 ### P1-183 Merge Append; hashable array/record set ops
-- status: doing (agent, branch p1-183; part 1 Merge Append first)
+- status: done for part 1 (left → P1-189: part 2 hashable array/record set ops; Merge Append on expression keys; nested Merge Append flattening; UNION ALL in FROM subquery as appendrel; min/max over appendrel; ordered Append for multi-level partitions; merge joins over Merge Append; inherited vs own stats for parents; ONLY parent index scan cost; EXPLAIN ANALYZE EXECUTE with params shows 0 rows; boolean quals as index conds; indxpath matches a PHV qual to an index (join +17 lines))
 - deps: —
 - owns: crates/query (plan: prepunion/allpaths append paths, cost; exec: MergeAppend node; EXPLAIN)
 - do: (1) MergeAppend plan node (nodeMergeAppend.c: binary heap merge of sorted children), cost_merge_append, EXPLAIN "Merge Append" + Sort Key; generate_union_paths / build_setop_child_paths planning each leaf with the set op's pathkeys so leaves can use index scans; ordered UNION ALL and partitioned/inheritance appends with pathkeys (generate_orderedappend_paths); choose by cost vs Sort over Append vs hash. ~8 union hunks plus partition/inherit plan hunks. (2) array and record types hashable for HashAggregate / HashSetOp (hash_array / hash_record, typcache TYPECACHE_HASH_PROC rules: element/column types all hashable): union @538/@572, subselect t_rec hunks.
@@ -1616,6 +1623,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-183: Merge Append as Plan::Append with merge keys (stock heap order, LIMIT bounds, run-time pruning kept), cost_merge_append, ordered Append; UNION via Unique over Merge Append with leaves planned on the ORDER BY, sorted INTERSECT/EXCEPT; ordered appends for inheritance/partitions; inheritance members get index/bitmap scans by cost; subquery level naming in set_plan_references order. union 467→356, inherit 1396→982, partition_prune 2042→1919, aggregates 1148→1082. Stock test merge_append.
 - P1-188: whole-row Var counts as simple in ruleutils is_simple (WHEN old.* IS DISTINCT FROM new.*); BEFORE STATEMENT triggers fire once per table/event across RI cascades (TransTables.before_done, before_statement_once); deferred AFTER events fire as the role that queued them (ats_rolid). triggers passes individually. Cases in stock test triggers2.
 - (lead) regress.c trigger_return_old stand-in (returns tg_trigtuple): triggers 114→21. Case in stock test regress_cfuncs. Leftovers → P1-188.
 - P1-187: CREATE RULE ... DO [ALSO|INSTEAD] NOTIFY (Query.utility; ev_action byte-identical with stock incl. NOTIFYSTMT), utility actions fired as separate queries, pg_get_ruledef/\d deparse, COPY "must not be a utility command"; also rule SELECT/VALUES action rows now reach the client (were dropped) and FOR UPDATE OF unknown relation error. copydml 8→0, rules 133→103. Stock test rule_notify.
