@@ -251,11 +251,41 @@ fn put(
     }))
 }
 
+/// `BulkInsertState` (heapam.c GetBulkInsertState) plus the statement's
+/// `TABLE_INSERT_SKIP_FSM` option: the page inserts go to, and the pages a
+/// bulk extension left over (hio.c RelationAddBlocks).
+pub struct BulkInsert {
+    current: Option<u32>,
+    next_free: Option<u32>,
+    last_free: u32,
+    already_extended_by: u32,
+    skip_fsm: bool,
+}
+
+impl BulkInsert {
+    /// `skip_fsm`: `TABLE_INSERT_SKIP_FSM` (CTAS, matviews, table rewrites,
+    /// COPY into a relation new in the transaction).
+    pub fn new(skip_fsm: bool) -> Self {
+        BulkInsert {
+            current: None,
+            next_free: None,
+            last_free: 0,
+            already_extended_by: 0,
+            skip_fsm,
+        }
+    }
+}
+
+const MAX_BUFFERS_TO_EXTEND_BY: u32 = 64;
+
 /// `RelationGetBufferForTuple`: the target block if it has room, else
 /// the page the FSM offers (each one too full recorded as such on the
 /// way), else the last page, else a new page. A page takes the tuple if
 /// `save` bytes (`saveFreeSpace`, from fillfactor) stay free after it.
-// ponytail: no bulk-insert state.
+/// With a [`BulkInsert`] the pages left from the last bulk extension come
+/// before the FSM and the relation grows by several pages at once.
+/// `num_pages`: how many pages the caller expects to need (heap_multi_insert).
+#[allow(clippy::too_many_arguments)]
 fn put_anywhere(
     pool: &mut Pool,
     c: &Cluster,
@@ -263,7 +293,10 @@ fn put_anywhere(
     t: &[u8],
     xid: TransactionId,
     save: usize,
+    mut bi: Option<&mut BulkInsert>,
+    num_pages: u32,
 ) -> Result<Placed> {
+    let use_fsm = bi.as_ref().is_none_or(|b| !b.skip_fsm);
     let len = t.len().next_multiple_of(8);
     // nearlyEmptyFreeSpace
     let nearly_empty = MAX_HEAP_TUPLE_SIZE - (page::MAX_HEAP_TUPLES_PER_PAGE as usize / 8 * 4);
@@ -273,8 +306,12 @@ fn put_anywhere(
         len + save
     };
     let n = pool.nblocks(&c.smgr, rel, Fork::Main)?;
-    let mut target = c.target_block(rel).filter(|&b| b < n);
-    if target.is_none() {
+    let mut target = match bi.as_ref().and_then(|b| b.current) {
+        Some(b) => Some(b),
+        None => c.target_block(rel),
+    }
+    .filter(|&b| b < n);
+    if target.is_none() && use_fsm {
         target = crate::freespace::get_page_with_free_space(pool, c, rel, need)?;
     }
     if target.is_none() && n > 0 {
@@ -293,11 +330,49 @@ fn put_anywhere(
             && let Some(placed) = put(pool, c, rel, blk, t, xid)?
         {
             c.set_target_block(rel, blk);
+            if let Some(b) = bi {
+                b.current = Some(blk);
+            }
             return Ok(placed);
+        }
+        if let Some(b) = bi.as_deref_mut()
+            && let Some(nf) = b.next_free
+        {
+            // an ongoing bulk extension
+            if use_fsm {
+                crate::freespace::record(pool, c, rel, blk, free)?;
+            }
+            target = Some(nf);
+            b.next_free = (nf < b.last_free).then_some(nf + 1);
+            continue;
+        }
+        if !use_fsm {
+            break;
         }
         target = crate::freespace::record_and_get(pool, c, rel, blk, free, need)?;
     }
+    // RelationAddBlocks (no extension lock waiters to count: ours is the
+    // only backend extending)
+    let extend_by = match bi.as_deref() {
+        None => 1,
+        Some(b) => num_pages
+            .max(b.already_extended_by)
+            .min(MAX_BUFFERS_TO_EXTEND_BY),
+    };
     let (blk, _) = pool.extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))?;
+    // the other new pages stay zeroed until used
+    for _ in 1..extend_by {
+        pool.extend(&c.smgr, rel, Fork::Main, |_| {})?;
+    }
+    if let Some(b) = bi {
+        (b.next_free, b.last_free) = if extend_by > 1 {
+            (Some(blk + 1), blk + extend_by - 1)
+        } else {
+            (None, 0)
+        };
+        b.already_extended_by += extend_by;
+        b.current = Some(blk);
+    }
     c.set_target_block(rel, blk);
     Ok(put(pool, c, rel, blk, t, xid)?.expect("a tuple fits an empty page"))
 }
@@ -364,7 +439,19 @@ pub fn insert(
     desc: &[Attr],
     values: &[Option<Datum>],
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, false)
+    insert_opts(x, rel, desc, values, false, None, 1)
+}
+
+/// [`insert`] with a [`BulkInsert`] state carried across the statement's
+/// inserts (`heap_insert` with a bistate).
+pub fn insert_bulk(
+    x: &Transaction,
+    rel: RelFileLocator,
+    desc: &[Attr],
+    values: &[Option<Datum>],
+    bi: &mut BulkInsert,
+) -> Result<Tid> {
+    insert_opts(x, rel, desc, values, false, Some(bi), 1)
 }
 
 /// [`insert`] into the new file of a CLUSTER / VACUUM FULL rewrite: values
@@ -376,7 +463,7 @@ pub fn insert_rewrite(
     desc: &[Attr],
     values: &[Option<Datum>],
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, true)
+    insert_opts(x, rel, desc, values, true, None, 1)
 }
 
 fn insert_opts(
@@ -385,12 +472,23 @@ fn insert_opts(
     desc: &[Attr],
     values: &[Option<Datum>],
     rewrite: bool,
+    bi: Option<&mut BulkInsert>,
+    num_pages: u32,
 ) -> Result<Tid> {
     let xid = x.xid()?;
     let t = prepare(x, rel, desc, values, (xid, x.command_id(true)), 0, rewrite)?;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
-    let at = put_anywhere(&mut pool, c, rel, &t, xid, x.target_page_free_space(rel))?;
+    let at = put_anywhere(
+        &mut pool,
+        c,
+        rel,
+        &t,
+        xid,
+        x.target_page_free_space(rel),
+        bi,
+        num_pages,
+    )?;
     log_insert(&mut pool, c, rel, at, &t, xid)?;
     Ok(at.tid)
 }
@@ -995,6 +1093,8 @@ pub fn update_wait(
                 &newtup,
                 xid,
                 x.target_page_free_space(rel),
+                None,
+                1,
             )?,
         };
         let new_tid = new_at.tid;
