@@ -933,7 +933,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-190 near-pass sweep from the 154/243 run (non-planner)
-- status: doing (agent, branch p1-190)
+- status: done (left: compression/strings pg_column_compression needs the stored varlena form through the executor; sysviews Bump "Caller tuples" context; tsrf ProjectSet tlist parens + unneeded Sort under degenerate ORDER BY (planner); portals_inflight needs plpgsql cursors as real portals; ALTER FUNCTION ... SET replaces proconfig instead of merging (bug, stock merges))
 - deps: —
 - owns: whatever each hunk needs, except crates/query/src/plan (P1-186); keep each fix small
 - do: re-run each on current main first: compression + strings (pg_column_compression reports lz4/pglz for values stock stores uncompressed: carry the stored form from deform, or decide from the on-disk varlena header), domain (ALTER TYPE ALTER/DROP ATTRIBUTE on a composite used by a domain CHECK: "cannot alter type \"%s\" because constraint c1 uses it" vs stock), guc ("function already exists with same argument types" + rest), sysviews (Bump memory context row, pg_locks rows), tsrf ("set-returning functions is not supported yet" contexts), portals_inflight (plpgsql OPEN while a portal is being set up: "cannot drop portal \"%s\" while it is being set up"; plpgsql cursors visible as SQL portals).
@@ -1630,6 +1630,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-190: function SET clauses (proconfig) applied at call time at a new GUC nest level (fmgr_security_definer), not inlined; NOTICE/ERROR for bad TS config in SET; domain CHECK not mentioning the type is dropped/re-added on ALTER TYPE ALTER/DROP ATTRIBUTE; own virtualxid in pg_locks; query_id for own backend; set-returning operators planned as function calls. domain 30→0, guc 60→0. Stock test near_pass_154.
 - P1-186: network_subset_support lossy btree quals for <</<<= (plan/likesupport.rs), elem <@ range / range @> elem simplification at fold time (plan/clauses.rs simplify_support), CREATE TYPE AS RANGE subtype USAGE check. inet and rangetypes pass individually; whole stock binary 204/204. Cases in stock test spgist_inet_range.
 - P1-183b: fixes after P1-183 broke 3 stock tests: (data loss) DELETE ... WHERE CURRENT OF on an inheritance parent — a member's Tid Scan used the cursor's tid without checking the row's table, deleting the same-tid row in a sibling child (execCurrentOf); ordered appends only for orders some child has a sorted path for (all_child_pathkeys), fixing explainanalyze and inherit min/max. Whole stock binary 204/204.
 - P1-183: Merge Append as Plan::Append with merge keys (stock heap order, LIMIT bounds, run-time pruning kept), cost_merge_append, ordered Append; UNION via Unique over Merge Append with leaves planned on the ORDER BY, sorted INTERSECT/EXCEPT; ordered appends for inheritance/partitions; inheritance members get index/bitmap scans by cost; subquery level naming in set_plan_references order. union 467→356, inherit 1396→982, partition_prune 2042→1919, aggregates 1148→1082. Stock test merge_append.
