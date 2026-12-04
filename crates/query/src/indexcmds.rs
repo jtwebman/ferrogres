@@ -1993,7 +1993,7 @@ pub(crate) fn insert_entries(
         };
         if let Some(g) = &ix.gin {
             let e = crate::ginutil::entries(g, &values)?;
-            storage::gin::build::insert(cx.cluster, &g.ix, &e, tid)?;
+            crate::ginutil::insert(cx, g, &e, tid)?;
             continue;
         }
         if let Some(s) = &ix.spgist {

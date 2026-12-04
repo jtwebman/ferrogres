@@ -91,29 +91,7 @@ pub fn build(c: &Cluster, ix: &GinIndex, rows: Vec<BuildRow>) -> Result<f64> {
         }
     }
     let nentries = all.len() as f64;
-    let mut err = None;
-    all.sort_by(|a, b| match compare_att_entries(ix, &a.0, &b.0) {
-        Ok(v) => v.cmp(&0),
-        Err(e) => {
-            err.get_or_insert(e);
-            std::cmp::Ordering::Equal
-        }
-    });
-    if let Some(e) = err {
-        return Err(e);
-    }
-    let mut i = 0;
-    while i < all.len() {
-        let mut j = i + 1;
-        while j < all.len() && compare_att_entries(ix, &all[i].0, &all[j].0)? == 0 {
-            j += 1;
-        }
-        let mut tids: Vec<Tid> = all[i..j].iter().map(|e| e.1).collect();
-        tids.sort_unstable();
-        tids.dedup();
-        rel.entry_insert(&all[i].0, &tids)?;
-        i = j;
-    }
+    rel.insert_ba(all)?;
     // ginUpdateStats
     let mut stats = rel.stats.take().unwrap_or_default();
     stats.n_total_pages = rel.pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
@@ -163,6 +141,36 @@ pub fn insert(c: &Cluster, ix: &GinIndex, entries: &[Key], tid: Tid) -> Result<(
 }
 
 impl Rel<'_> {
+    /// `ginGetBAEntry` + `ginEntryInsert`: every key of `all` once, in
+    /// key order, with its TIDs sorted and unique.
+    pub(crate) fn insert_ba(&mut self, mut all: Vec<(Key, Tid)>) -> Result<()> {
+        let ix = self.ix;
+        let mut err = None;
+        all.sort_by(|a, b| match compare_att_entries(ix, &a.0, &b.0) {
+            Ok(v) => v.cmp(&0),
+            Err(e) => {
+                err.get_or_insert(e);
+                std::cmp::Ordering::Equal
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        let mut i = 0;
+        while i < all.len() {
+            let mut j = i + 1;
+            while j < all.len() && compare_att_entries(ix, &all[i].0, &all[j].0)? == 0 {
+                j += 1;
+            }
+            let mut tids: Vec<Tid> = all[i..j].iter().map(|e| e.1).collect();
+            tids.sort_unstable();
+            tids.dedup();
+            self.entry_insert(&all[i].0, &tids)?;
+            i = j;
+        }
+        Ok(())
+    }
+
     /// `ginEntryInsert`: add `items` (sorted, distinct) under `key`.
     pub(crate) fn entry_insert(&mut self, key: &Key, items: &[Tid]) -> Result<()> {
         let t = Tree::Entry(key);
