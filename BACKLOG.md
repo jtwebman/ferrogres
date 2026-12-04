@@ -1108,6 +1108,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-207: temp relations use shared buffers; stock has backend-local buffers capped by temp_buffers (localbuf.c), so temp.sql's test_temp_pin(10, 105) fails with "no empty local buffer available"; cursors keep pins across fetches, pins released on subxact abort. Must keep data files identical.
 - done when: temp passes individually; stock 0 diffs.
 
+### P1-210 predicate: hash/merge clauses must reference both sides; outer-join qual placement
+- status: doing (agent, branch p1-210)
+- deps: —
+- owns: crates/query (plan: join clause classification, hash/merge clause selection)
+- do: predicate.out (167 run): we build `Hash Left Join` with `Hash Cond: (t1.a = 1)` — a clause referencing only the outer rel used as a hash clause (stock: Nested Loop Left Join, Join Filter: (t1.a = 1), Materialize). Stock's hash/merge clauses need clause_sides_match_join (one side only outer rels, other only inner rels, both non-empty) — joinpath.c hash_inner_and_outer / select_mergejoin_clauses, initsplan distribute_qual_to_rels for outer-join quals. Also predicate's IS NOT NULL qual placement over nested outer joins (Join Filter: (t3.b IS NOT NULL) placement, Materialize nodes). Check other files' diffs for the same pattern (grep `Hash Cond: (.* = [0-9]` in regression.diffs).
+- done when: predicate hunks gone (run individually); whole stock 0 diffs; regress count not lower.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
