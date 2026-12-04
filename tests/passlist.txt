@@ -107,6 +107,7 @@ maintain_every
 matview
 md5
 misc
+misc_functions
 misc_sanity
 money
 multirangetypes
@@ -129,6 +130,7 @@ pg_dependencies
 pg_lsn
 pg_ndistinct
 plancache
+planner_est
 point
 polygon
 polymorphism
@@ -149,6 +151,7 @@ regproc
 reloptions
 replica_identity
 roleattributes
+rules
 sanity_check
 security_label
 select
@@ -166,6 +169,7 @@ strings
 subscription
 tablesample
 tablespace
+temp
 test_setup
 text
 tid
