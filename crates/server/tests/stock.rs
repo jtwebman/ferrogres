@@ -2023,6 +2023,34 @@ fn functions_ddl() {
     }
 }
 
+/// P1-206: `sql/srf_inline.sql` (set-returning SQL functions in FROM
+/// inlined as subqueries, and the cases stock keeps as calls; DISTINCT
+/// with keys fixed by the WHERE clause) through `difftest`: zero
+/// differences.
+#[test]
+fn srf_inline() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/srf_inline.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "srf_inline.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 80, "{sum:?}");
+}
+
 /// `sql/roles.sql` (P1-51: roles, membership, GRANT/REVOKE, SET ROLE,
 /// permission checks, `has_*_privilege`) through `difftest`, simple and
 /// extended protocol, each on fresh folders: zero differences.
