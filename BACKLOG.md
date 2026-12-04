@@ -1174,6 +1174,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-216: stock checks USAGE on every type referenced by definitions/expressions (aclchk.c / parse_type.c typenameTypeId with aclcheck, ~17 sites; privileges.out 9 hunks + DROP USER cascade); plpgsql cursors live in plpgsql state, not session portals, so SQL FETCH of a function-opened cursor and WHERE CURRENT OF on it (forc01) fail — open them as real portals (SPI_cursor_open semantics).
 - done when: privileges type-USAGE hunks and plpgsql cursor hunks gone; stock 0 diffs.
 
+### P1-218 collation conflict detection (parse_collate.c) + LIKE/ILIKE ctype
+- status: doing (agent, branch p1-218)
+- deps: —
+- owns: crates/query (analyze/collate.rs, setops collation), crates/types (like.rs)
+- do: collate.out (179 run, ~190 lines): "collation mismatch between implicit collations \"%s\" and \"%s\"" (+ LINE/HINT) not raised for UNION/INTERSECT/EXCEPT columns (transformSetOperationTree select_common_collation), aggregate ORDER BY args, string concatenation feeding a comparison, etc.; "could not determine which collation to use for string comparison" at execution when the collation is indeterminate (C vs POSIX both implicit). Port parse_collate.c assign_collations_walker / merge_collation_state strength rules exactly (explicit > implicit > none, conflict state carried to the point of use). Also LIKE/ILIKE use the collation ctype (P1-215 left).
+- done when: collate passes individually (or remaining hunks listed); stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
