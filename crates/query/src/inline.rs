@@ -5,11 +5,13 @@
 //! strictness, arguments used more than once). Done on the analyzed query
 //! before planning, as `eval_const_expressions` does.
 //!
+//! Set-returning SQL functions in FROM are inlined as subqueries
+//! ([`inline_srfs`], `inline_function_in_from`) at the end of rewriting.
+//!
 //! Not here: constant folding (stock folds the inlined expression, so a
-//! constant error like `1/0` comes from planning), inlining of
-//! set-returning functions in FROM (`inline_function_in_from`), and the
-//! CollateExpr stock adds when the body's collation differs from the
-//! call's (we don't inline those).
+//! constant error like `1/0` comes from planning), and the CollateExpr
+//! stock adds when the body's collation differs from the call's (we don't
+//! inline those).
 
 use crate::analyze::{CoercionContext, Cx, FnParams};
 use crate::exec::sqlfunc::add_context;
@@ -475,6 +477,369 @@ fn substitute(e: &mut Expr, args: &[Expr]) {
     }
     for c in e.children_mut() {
         substitute(c, args);
+    }
+}
+
+/// `preprocess_function_rtes` / `inline_function_in_from` (clauses.c):
+/// each FROM function of `q` (and of the queries nested in it) that can be
+/// inlined becomes its body as a subquery, which the planner then pulls
+/// up. `rir` finishes rewriting a body (views, row security). `user`: who
+/// must have EXECUTE (stock doesn't inline otherwise; `None`: no check).
+/// Stock does this at plan time; we do it at the end of rewriting, after
+/// views are expanded, so the functions views call are inlined too.
+pub(crate) fn inline_srfs(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    dt: &types::DateTimeConfig,
+    user: Option<Oid>,
+    q: &mut Query,
+    rir: &mut dyn FnMut(&mut Query) -> Result<()>,
+) -> Result<()> {
+    inline_srfs_in(cat, sp, dt, user, q, rir, &mut Vec::new())
+}
+
+fn inline_srfs_in(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    dt: &types::DateTimeConfig,
+    user: Option<Oid>,
+    q: &mut Query,
+    rir: &mut dyn FnMut(&mut Query) -> Result<()>,
+    active: &mut Vec<Oid>,
+) -> Result<()> {
+    errors::check_stack_depth()?;
+    for rte in &mut q.rtable {
+        if let Some((funcid, mut sub)) = inline_in_from(cat, sp, dt, user, &rte.kind, active)? {
+            rir(&mut sub)?;
+            // ponytail: a function met again inside its own body stays a
+            // call (stock inlines until the stack depth check fails)
+            active.push(funcid);
+            let r = inline_srfs_in(cat, sp, dt, user, &mut sub, rir, active);
+            active.pop();
+            r?;
+            rte.kind = RteKind::Subquery(Box::new(sub));
+            rte.security_barrier = false;
+        } else if let RteKind::Subquery(sq) = &mut rte.kind {
+            inline_srfs_in(cat, sp, dt, user, sq, rir, active)?;
+        }
+    }
+    for c in &mut q.cte_list {
+        inline_srfs_in(cat, sp, dt, user, &mut c.query, rir, active)?;
+    }
+    let mut res = Ok(());
+    for e in q.exprs_mut() {
+        crate::rewrite::sublinks_mut(e, &mut |s| {
+            if res.is_ok() {
+                res = inline_srfs_in(cat, sp, dt, user, s, rir, active);
+            }
+        });
+    }
+    res
+}
+
+/// `inline_function_in_from` for one range table entry: the function and
+/// the query replacing it (parameters substituted), if it can be inlined.
+fn inline_in_from(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    dt: &types::DateTimeConfig,
+    user: Option<Oid>,
+    kind: &RteKind,
+    active: &[Oid],
+) -> Result<Option<(Oid, Query)>> {
+    let RteKind::Function {
+        functions,
+        ordinality: false,
+    } = kind
+    else {
+        return Ok(None);
+    };
+    let [rtfunc] = &functions[..] else {
+        return Ok(None);
+    };
+    let Expr::Func(fexpr) = &rtfunc.funcexpr else {
+        return Ok(None);
+    };
+    let funcid = fexpr.funcid;
+    if active.contains(&funcid) {
+        return Ok(None);
+    }
+    let args = crate::exec::expr::expand_function_arguments(cat, fexpr)?;
+    // volatile arguments could run more than once; sub-selects would move
+    // down a level
+    let mut sublinks = false;
+    for a in &args {
+        walk_expr(a, 0, &mut |e, _| {
+            sublinks |= matches!(e, Expr::SubLink(_) | Expr::SubPlan(_));
+            true
+        });
+    }
+    if sublinks || args.iter().any(|a| volatility(cat, a) == b'v') {
+        return Ok(None);
+    }
+    // (the call then fails at run time)
+    if let Some(u) = user
+        && !cat.is_superuser(u)
+        && !cat.object_aclcheck(1255, funcid, u, catalog::ACL_EXECUTE)
+    {
+        return Ok(None);
+    }
+    let Some(p) = cat.proc(funcid) else {
+        return Ok(None);
+    };
+    if p.proconfig.is_some() {
+        return Ok(None);
+    }
+    let during = |e: errors::PgError| {
+        add_context(
+            e,
+            Msg {
+                id: "SQL function \"%s\" during inlining",
+                args: vec![Arg::from(&p.proname)],
+            },
+        )
+    };
+    let mut argtypes = p.proargtypes.clone();
+    for (t, a) in argtypes.iter_mut().zip(&args) {
+        if crate::analyze::is_polymorphic(*t) {
+            *t = a.typ();
+        }
+    }
+    let params = FnParams {
+        fname: p.proname.clone(),
+        argtypes,
+        argnames: crate::exec::sqlfunc::input_arg_names(p),
+        collation: fexpr.inputcollid,
+    };
+    let analyze_src = |src: &str| -> Result<Option<Query>> {
+        let raws =
+            parser::raw_parser(src, Default::default(), &mut Vec::new()).map_err(|mut e| {
+                internal_pos(&mut e, src);
+                during(e)
+            })?;
+        if raws.len() != 1 || !crate::handles(&raws[0].stmt) {
+            return Ok(None);
+        }
+        let cx = Cx {
+            cat,
+            sp,
+            dt,
+            sql: src,
+            params: Some(&params),
+            warnings: Default::default(),
+            opened: Default::default(),
+        };
+        let q = crate::analyze::analyze(&cx, &raws[0].stmt).map_err(|mut e| {
+            internal_pos(&mut e, src);
+            during(e)
+        })?;
+        Ok(Some(q))
+    };
+    // SupportRequestInlineInFrom: only regress.c's
+    // test_inline_in_from_support_func (written for foo_from_bar)
+    let support = cat.proc(p.prosupport).is_some_and(|s| {
+        s.prolang == catalog::C_LANGUAGE_ID
+            && s.prosrc == "test_inline_in_from_support_func"
+            && (s.probin.as_deref()).is_some_and(crate::funccmds::is_regress_library)
+    });
+    let mut query = if support {
+        // ponytail: stock's WARNINGs for unexpected arguments left out
+        let text = |e: &Expr| match e {
+            Expr::Const(c) if c.consttype == types::typoid::TEXT => c
+                .value
+                .as_ref()
+                .map(|d| String::from_utf8_lossy(d.as_bytes()).into_owned()),
+            _ => None,
+        };
+        let (Some(col), Some(tab), Some(filter)) = (
+            args.first().and_then(text),
+            args.get(1).and_then(text),
+            args.get(2),
+        ) else {
+            return Ok(None);
+        };
+        let qi = |s: &str| guc::quote_identifier(s, false);
+        let mut sql = format!("SELECT {}::text FROM {}", qi(&col), qi(&tab));
+        if !matches!(filter, Expr::Const(c) if c.value.is_none()) {
+            sql.push_str(&format!(" WHERE {}::text = $3", qi(&col)));
+        }
+        match analyze_src(&sql)? {
+            Some(q) => q,
+            None => return Ok(None),
+        }
+    } else {
+        // inline_sql_function_in_from
+        if !fexpr.funcretset
+            || p.prolang != catalog::SQL_LANGUAGE_ID
+            || p.prokind != b'f'
+            || p.proisstrict
+            || p.provolatile == b'v'
+            || p.prorettype == crate::exec::typeio::oid::VOID
+            || p.prosecdef
+            || !p.proretset
+            || args.len() != p.pronargs as usize
+        {
+            return Ok(None);
+        }
+        match cat.proc_sqlbody(funcid) {
+            Some(Some(b)) => {
+                let mut qs = crate::nodes::read::string_to_body(b).map_err(during)?;
+                if qs.len() != 1 {
+                    return Ok(None);
+                }
+                let mut q = qs.pop().unwrap();
+                crate::rewrite::complete(cat, sp, &mut q)?;
+                q
+            }
+            Some(None) => return Ok(None),
+            None => match analyze_src(&p.prosrc)? {
+                Some(q) => q,
+                None => return Ok(None),
+            },
+        }
+    };
+    if query.command_type != CmdType::Select || query.utility.is_some() {
+        return Ok(None);
+    }
+    crate::analyze::collate::assign_query_collations(cat, &mut query);
+    crate::aclchk::mark(cat, &mut query, None);
+    if !support
+        && !fit_result(cat, sp, dt, p, fexpr.funcresulttype, rtfunc, &mut query).map_err(during)?
+    {
+        return Ok(None);
+    }
+    substitute_query(&mut query, &args, 1);
+    Ok(Some((funcid, query)))
+}
+
+/// `check_sql_fn_retval` for an inlined body: its columns coerced to the
+/// function's result columns (NULLs for dropped ones). False when it
+/// returns one composite value rather than the row's columns.
+fn fit_result(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    dt: &types::DateTimeConfig,
+    p: &catalog::PgProc,
+    rettype: Oid,
+    rtfunc: &RangeTblFunction,
+    q: &mut Query,
+) -> Result<bool> {
+    let cx = Cx {
+        cat,
+        sp,
+        dt,
+        sql: "",
+        params: None,
+        warnings: Default::default(),
+        opened: Default::default(),
+    };
+    let cols: Option<Vec<Option<(Oid, i32)>>> = if rtfunc.coldefs.is_empty() {
+        crate::exec::sqlfunc::result_columns(cat, p, rettype)
+    } else {
+        Some(rtfunc.coldefs.iter().map(|c| Some((c.1, c.2))).collect())
+    };
+    if (cols.iter().flatten().flatten()).any(|c| crate::analyze::is_polymorphic(c.0)) {
+        return Ok(false);
+    }
+    let setops = q.set_operations.is_some();
+    let Some(pr) =
+        crate::exec::sqlfunc::check_retval(&cx, Some(q), rettype, cols.as_deref(), p.prokind)?
+    else {
+        return Ok(false);
+    };
+    if (rettype == catalog::pseudo::RECORD || cx.is_complex(rettype)) && !pr.tuple {
+        return Ok(false);
+    }
+    let slots: Vec<bool> = match (&cols, pr.tuple) {
+        (Some(c), true) => c.iter().map(Option::is_none).collect(),
+        _ => vec![false; pr.exprs.len()],
+    };
+    let (tl, junk): (Vec<TargetEntry>, Vec<TargetEntry>) = std::mem::take(&mut q.target_list)
+        .into_iter()
+        .partition(|t| !t.resjunk);
+    let orig: Vec<Expr> = tl.iter().map(|t| t.expr.clone()).collect();
+    let mut exprs = pr.exprs.into_iter();
+    let mut src = tl.into_iter().enumerate();
+    let mut out = Vec::new();
+    for dropped in slots {
+        if dropped {
+            out.push(TargetEntry {
+                expr: crate::analyze::null_const(types::typoid::INT4),
+                resno: 0,
+                resname: None,
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: false,
+            });
+            continue;
+        }
+        let (Some(mut e), Some((i, mut t))) = (exprs.next(), src.next()) else {
+            return Ok(false);
+        };
+        if !matches!(&e, Expr::Var(v) if v.varattno as usize == i + 1) {
+            // ponytail: stock adds a projection step when the column can't
+            // be changed in place; we keep the call then
+            if setops || t.ressortgroupref != 0 {
+                return Ok(false);
+            }
+            // the coercion reads the body's column i as Var (1, i)
+            put_columns(&mut e, &orig);
+            t.expr = e;
+        }
+        out.push(t);
+    }
+    out.extend(junk);
+    for (i, t) in out.iter_mut().enumerate() {
+        t.resno = i as i16 + 1;
+    }
+    q.target_list = out;
+    Ok(true)
+}
+
+/// Replace the Vars `(1, i)` of a result coercion by column i's expression.
+fn put_columns(e: &mut Expr, cols: &[Expr]) {
+    if let Expr::Var(v) = e
+        && let Some(c) = cols.get((v.varattno as usize).wrapping_sub(1))
+    {
+        *e = c.clone();
+        return;
+    }
+    for c in e.children_mut() {
+        put_columns(c, cols);
+    }
+}
+
+/// `substitute_actual_parameters_in_from`: the parameters of a body
+/// inlined `up` levels below the call become the call's arguments.
+fn substitute_query(q: &mut Query, args: &[Expr], up: u32) {
+    for e in q.exprs_mut() {
+        substitute_up(e, args, up);
+    }
+    for rte in &mut q.rtable {
+        if let RteKind::Subquery(sq) = &mut rte.kind {
+            substitute_query(sq, args, up + 1);
+        }
+    }
+    for c in &mut q.cte_list {
+        substitute_query(&mut c.query, args, up + 1);
+    }
+}
+
+fn substitute_up(e: &mut Expr, args: &[Expr], up: u32) {
+    if let Expr::Param(p) = e
+        && p.paramkind == ParamKind::Extern
+        && let Some(a) = args.get(p.paramid.wrapping_sub(1))
+    {
+        *e = a.clone();
+        adjust_levels(e, up as i32, 0);
+        return;
+    }
+    if let Expr::SubLink(s) = e {
+        substitute_query(&mut s.subselect, args, up + 1);
+    }
+    for c in e.children_mut() {
+        substitute_up(c, args, up);
     }
 }
 

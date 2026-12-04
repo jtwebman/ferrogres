@@ -1,0 +1,96 @@
+create table si (a int, b text, c int);
+insert into si select i, 'v' || i, i % 3 from generate_series(1, 20) i;
+create type si_pair as (x int, y text);
+create function si_all() returns setof si language sql stable as 'select * from si';
+create function si_a(lo int) returns setof int language sql stable as $$ select a from si where a >= lo $$;
+create function si_atomic(lo int) returns setof int language sql stable begin atomic select a from si where a >= lo; end;
+create function si_tab(k int) returns table (x int, y text) language sql stable as 'select a, b from si where c = k';
+create function si_rec() returns setof record language sql stable as 'select a, b from si';
+create function si_pairs() returns setof si_pair language sql stable as 'select a, b from si';
+create function si_cast() returns setof bigint language sql immutable as 'select 1 union all select 2';
+create function si_poly(anyelement) returns setof anyelement language sql stable as 'select $1 union all select $1';
+create function si_vol() returns setof int language sql volatile as 'select a from si';
+create function si_strict(int) returns setof int language sql stable strict as 'select a from si where a = $1';
+create function si_secdef() returns setof int language sql stable security definer as 'select a from si';
+create function si_set() returns setof int language sql stable set work_mem = '2MB' as 'select a from si';
+create function si_two() returns setof int language sql stable as 'select 1; select a from si';
+create function si_agg() returns setof bigint language sql stable as 'select count(*) from si';
+create function si_one() returns int language sql stable as 'select 7';
+-- inlined: the body's scan with the argument in its qual
+explain (costs off) select * from si_a(15);
+select * from si_a(15);
+explain (costs off) select * from si_atomic(18);
+select * from si_atomic(18);
+explain (verbose, costs off) select * from si_tab(1) t where t.x > 5;
+select * from si_tab(1) t where t.x > 5 order by 1;
+explain (costs off) select * from si_all() where a < 3;
+select * from si_all() where a < 3;
+explain (costs off) select * from si_rec() as r(p int, q text) where p = 4;
+select * from si_rec() as r(p int, q text) where p = 4;
+explain (costs off) select * from si_pairs() where x = 2;
+select * from si_pairs() where x = 2;
+select * from si_cast();
+explain (costs off) select * from si_poly(5);
+select * from si_poly(5);
+select * from si_poly('t'::text);
+explain (costs off) select * from si_agg();
+select * from si_agg();
+-- a LATERAL argument
+explain (costs off) select s.a, f from si s, si_a(s.a + 18) f where s.a < 3;
+select s.a, f from si s, si_a(s.a + 18) f where s.a < 3 order by 1, 2;
+-- named and default arguments
+create function si_def(lo int, hi int default 3) returns setof int language sql stable as 'select a from si where a between lo and hi';
+explain (costs off) select * from si_def(hi => 2, lo => 1);
+select * from si_def(hi => 2, lo => 1);
+select * from si_def(2);
+-- not inlined
+explain (costs off) select * from si_vol();
+explain (costs off) select * from si_strict(3);
+select * from si_strict(3);
+explain (costs off) select * from si_secdef();
+explain (costs off) select * from si_set();
+explain (costs off) select * from si_two();
+explain (costs off) select * from si_a(15) with ordinality;
+select * from si_a(19) with ordinality;
+explain (costs off) select * from rows from (si_a(19), si_a(18));
+explain (costs off) select * from si_a((random() * 0)::int + 19);
+explain (costs off) select * from si_a((select 19));
+select * from si_a((select 19));
+explain (costs off) select * from si_one();
+-- in a view
+create view si_v as select * from si_a(19);
+explain (costs off) select * from si_v;
+select * from si_v;
+drop view si_v;
+-- EXECUTE is still checked
+create role si_user;
+grant select on si to si_user;
+revoke execute on function si_a(int) from public;
+set role si_user;
+select * from si_a(19);
+reset role;
+grant execute on function si_a(int) to si_user;
+set role si_user;
+select * from si_a(19);
+reset role;
+revoke select on si from si_user;
+revoke execute on function si_a(int) from si_user;
+drop role si_user;
+-- DISTINCT with keys fixed by the WHERE clause
+explain (costs off) select distinct on (c) c, a from si where c = 0 order by 1;
+select distinct on (c) c, a from si where c = 0 order by 1;
+explain (costs off) select distinct on (c) c, a from si where c = 0 order by 1, 2;
+select distinct on (c) c, a from si where c = 0 order by 1, 2;
+explain (costs off) select distinct on (c, b) c, b, a from si where c = 1 order by 1, 2, 3;
+select distinct on (c, b) c, b, a from si where c = 1 order by 1, 2, 3 limit 3;
+explain (costs off) select distinct c from si where c = 2;
+select distinct c from si where c = 2;
+explain (costs off) select distinct c, 1 from si where c = 2 and a > 100;
+select distinct c, 1 from si where c = 2 and a > 100;
+-- a junk ORDER BY column keeps the subquery scan
+explain (costs off) select a from (select * from si order by c, a) s order by b;
+explain (costs off) select distinct on (c) c, a from (select * from si order by a) s order by c, b;
+select distinct on (c) c, a from (select * from si order by a) s order by c, b;
+drop function si_all, si_a, si_atomic, si_tab, si_rec, si_pairs, si_cast, si_poly, si_vol, si_strict, si_secdef, si_set, si_two, si_agg, si_one, si_def;
+drop type si_pair;
+drop table si;
