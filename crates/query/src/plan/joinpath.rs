@@ -942,6 +942,12 @@ impl<'a> Solver<'_, 'a> {
                 continue;
             };
             let (l, r) = (varnos(&o.args[0]), varnos(&o.args[1]));
+            // matches util/restrictinfo.c make_restrictinfo_internal
+            // can_join: both sides read relations, different ones (else
+            // `t1.a = 1` would pass clause_sides_match_join as a hash clause)
+            if l.is_empty() || r.is_empty() || !l.is_disjoint(&r) {
+                continue;
+            }
             if l.is_subset(outer) && r.is_subset(inner) {
                 out.push((i, false));
             } else if l.is_subset(inner)
