@@ -1009,8 +1009,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: gist: trivial Subquery Scan over a LATERAL Limit not removed (setrefs.c trivial_subqueryscan / set_subqueryscan_references); expression-index Index Cond / Order By printed `((circle(p, '1'::double precision)) @> ...)` — stock parens the index expression only when it's a Var-like index column reference (ruleutils get_rule_expr on index expressions). limit: Result above Sort for a projection with SRF/volatile (expected `->  Result` over Sort with physical Output); extra parens around Agg-output references `((sum(tenthous)))::double precision` in upper Output lines. Run the files individually first; the 167 diffs are build/scratch/diffs167.txt.
 - done when: gist and limit pass individually; whole stock 0 diffs; regress count not lower.
 
-### P2-4f near-pass sweep (167 run): storage vacuum, gin, portals
-- status: doing (agent, branch p2-4f)
+### P2-4g near-pass sweep (167 run): storage vacuum, gin, portals
+- status: doing (agent, branch p2-4g)
 - deps: —
 - owns: crates/storage (nbtree, gin, heapam/FSM, vacuum), crates/query (vacuum command)
 - do: vacuum: "cannot insert oversized tuple of size 2712 on internal page of index \"no_index_cleanup_idx\"" where stock succeeds (nbtsplitloc / _bt_truncate suffix truncation of pivot tuples, _bt_check_third_page limits; from P2-4e) and six `t`/`f` lines (check what they test: relpages/reltuples/visibility after VACUUM options like INDEX_CLEANUP, TRUNCATE, PROCESS_TOAST, SKIP_DATABASE_STATS, BUFFER_USAGE_LIMIT); gin: line 12 `t` vs `f` (pending list / fastupdate?); portals: expected ~1280 `28 | one` vs `18 | one` (heap tuple placement / FSM after UPDATE: where stock puts the new tuple version).
