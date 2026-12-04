@@ -1257,7 +1257,10 @@ fn vacuum_full_concurrent() {
         difftest::diff::render(&o, false, &Default::default()).join("\n")
     };
     let mut a = difftest::Session::connect(config(&ours)).unwrap();
-    run(&mut a, "create table vfc (x int); create table vfc_t (x int)");
+    run(
+        &mut a,
+        "create table vfc (x int); create table vfc_t (x int)",
+    );
     let done = std::sync::atomic::AtomicBool::new(false);
     let errs = std::thread::scope(|s| {
         let reader = s.spawn(|| {

@@ -273,7 +273,10 @@ impl Cluster {
     /// Whether an ended transaction removed `rel`'s files.
     fn file_dropped(&self, rel: RelFileLocator) -> bool {
         let m = self.dropped_files.lock().unwrap_or_else(|e| e.into_inner());
-        m.contains(&RelFileLocator { backend: None, ..rel })
+        m.contains(&RelFileLocator {
+            backend: None,
+            ..rel
+        })
     }
 
     /// Sequential scan of a heap's latest committed tuples (no snapshot;

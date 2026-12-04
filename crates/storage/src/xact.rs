@@ -1071,8 +1071,12 @@ impl Transaction {
         match p {
             Pending::Rel(rel) => {
                 // before the unlink: stale catalog snapshots look here
-                (c.dropped_files.lock().unwrap_or_else(|e| e.into_inner()))
-                    .insert(RelFileLocator { backend: None, ..rel });
+                (c.dropped_files.lock().unwrap_or_else(|e| e.into_inner())).insert(
+                    RelFileLocator {
+                        backend: None,
+                        ..rel
+                    },
+                );
                 c.buffers.lock().forget(rel);
                 c.smgr.unlink(&rel)?;
             }
