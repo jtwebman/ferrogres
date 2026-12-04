@@ -1152,7 +1152,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: repro and the partition_join query return stock's rows; plan shows the clause; whole stock 0 diffs; regress count not lower.
 
 ### P1-215 regex: locale-aware character classes and case-insensitive matching
-- status: doing (agent, branch p1-215)
+- status: done
+- note: collate.utf8, regex pass individually. Left: LIKE/ILIKE (crates/types like.rs) don't use the collation ctype.
 - deps: —
 - owns: crates/types (regex: lexer/compiler/color map/cache)
 - do: from P1-213: our regex engine only knows C-locale ctype. collate.utf8 (and collate.icu/collate.linux.utf8 likely): `~*` with non-ASCII ranges, [[:punct:]], \d etc. under builtin C.UTF-8 / PG_UNICODE_FAST (regc_pg_locale.c pg_wc_isdigit/isalpha/ispunct/toupper... per provider, cached per collation). Thread the collation through compile and cache key.
@@ -1885,6 +1886,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-215: regex Ctype per collation (lexer classes, bracket/range expansion, case-insensitive ranges with REG_ETOOBIG cap, color map, backrefs); builtin C.UTF-8 posix flavour, PG_UNICODE_FAST full; cache keyed by ctype. collate.utf8, regex pass. Stock regex_locale. Whole stock 229/229.
 - P1-216: QueryCtx::restricted_as: index builds, CLUSTER/VACUUM FULL, ANALYZE, REFRESH MV, brin_summarize_range run as the table owner with SECURITY_RESTRICTED_OPERATION (temp tables, WITH HOLD cursors, deferred triggers refused); MAINTAIN for REINDEX/REFRESH; trusted language USAGE; error details hide unreadable columns; transition tables in trigger EXPLAIN; plpgsql polymorphic from ranges; NO SCROLL FETCH LAST. Stock plpgsql_privs_179. Whole stock 228/228.
 - P1-203: ConvertRowtypeExpr (child row → ancestor by column name, extra columns dropped); composite[]→record[] passthrough; all-const ROW folded; record field selection through subqueries/CTEs/joins/consts (real names in EXPLAIN/viewdef); record comparison errors at parse time; function-call syntax prefers functions over same-named columns (bug); ROW IN / ROW IS NULL per field; expanded_record_* built-ins. create_table, typed_table pass. Stock row_convert. Whole stock 227/227.
 - P1-214: WRONG RESULTS fixed: EC members spanning both join sides (e.g. COALESCE(t3.c, t5.f1)) never got their clause; generate_join_implied_equalities_normal new-member chaining ported; parameterized nestloops only drop cross-side EC clauses (ec_split); broken-EC detection over all member pairs. Repro 22→6 rows (stock 6), partition_join 50→10. Stock ec_multirel. Whole stock 225/225.
