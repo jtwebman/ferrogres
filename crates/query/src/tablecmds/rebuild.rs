@@ -48,6 +48,12 @@ pub(super) enum ReAdd {
         con: ast::Constraint,
         comment: Option<String>,
     },
+    /// A CHECK of a domain over the composite type (`AT_ReAddDomainConstraint`).
+    DomainCheck {
+        domain: Oid,
+        con: ast::Constraint,
+        comment: Option<String>,
+    },
     ForeignKey {
         relid: Oid,
         con: ast::Constraint,
@@ -85,7 +91,7 @@ pub(super) fn remember(
         let owner = match class {
             PG_CONSTRAINT => cur
                 .constraint(objid)
-                .filter(|c| c.contype != b'f')
+                .filter(|c| c.contype != b'f' && c.contypid == 0)
                 .map(|c| c.conrelid),
             _ => None,
         };
@@ -164,7 +170,8 @@ fn remember_constraint(io: &IoCx, rem: &mut Remembered, conoid: Oid) -> Result<(
     if con.contype == b'n' {
         return Ok(());
     }
-    let def = get_constraintdef(io, conoid, true, plain())?.unwrap_or_default();
+    // a domain's constraint is re-made from its bare definition
+    let def = get_constraintdef(io, conoid, con.contypid == 0, plain())?.unwrap_or_default();
     rem.cons.push((conoid, def));
     if matches!(con.contype, b'p' | b'u' | b'x') && con.conindid != 0 {
         remember_markings(cat, rem, con.conindid);
@@ -261,6 +268,28 @@ pub(super) fn cleanup(
             continue;
         }
         let comment = cat.get_comment(x, PG_CONSTRAINT, *oid, 0)?;
+        if con.contypid != 0 {
+            // ATPostAlterTypeParse: ALTER DOMAIN ... ADD CONSTRAINT
+            let Stmt::AlterDomain(a) = parse_one(&format!("ALTER DOMAIN d ADD {def}"))? else {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "unexpected statement type"
+                ));
+            };
+            let Some(Node::Constraint(mut c)) = a.def else {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "unexpected statement subtype"
+                ));
+            };
+            c.conname = Some(con.conname.clone());
+            old_constr_pass.push(ReAdd::DomainCheck {
+                domain: con.contypid,
+                con: *c,
+                comment,
+            });
+            continue;
+        }
         let Stmt::AlterTable(a) = parse_one(def)? else {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
@@ -467,6 +496,34 @@ pub(super) fn exec(
             )?;
             tab.verify.extend(verify);
             set_constraint_comment(ctx, tab, relid, &con, comment)?;
+        }
+        ReAdd::DomainCheck {
+            domain,
+            con,
+            comment,
+        } => {
+            let cat = copy(&tab.cur);
+            let pcx = cx.with_cat(&cat);
+            let t = cat.typ(domain).unwrap().clone();
+            let (conbin, next) = crate::domaincmds::add_check(
+                &pcx,
+                ctx,
+                &cat,
+                domain,
+                (t.typbasetype, t.typtypmod),
+                &con,
+                &t.typname,
+            )?;
+            x.command_counter_increment()?;
+            crate::domaincmds::validate_domain(&pcx, &next, ctx, domain, Some(&conbin))?;
+            tab.cur = next;
+            if let (Some(text), Some(name)) = (comment, &con.conname)
+                && let Some(c) = (tab.cur.rows.constraint.iter())
+                    .find(|c| c.contypid == domain && &c.conname == name)
+            {
+                tab.cur
+                    .set_comment(x, PG_CONSTRAINT, c.oid, 0, Some(&text))?;
+            }
         }
         ReAdd::ForeignKey {
             relid: fkrel,

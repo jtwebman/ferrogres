@@ -540,7 +540,24 @@ impl ParseState<'_> {
     fn op(&mut self, name: &[String], l: Option<&Node>, r: &Node, location: i32) -> Result<Expr> {
         let l = l.map(|l| self.transform_expr(l)).transpose()?;
         let r = self.transform_expr(r)?;
-        Ok(Expr::Op(self.cx.make_op(name, l, r, location)?))
+        let o = self.cx.make_op_any(name, l, r, location)?;
+        if !o.opretset {
+            return Ok(Expr::Op(o));
+        }
+        // ponytail: a set-returning operator is planned as a call of its
+        // function (the SRF machinery only knows FuncExpr), so EXPLAIN shows
+        // the function, not the operator.
+        Ok(Expr::Func(FuncExpr {
+            funcid: o.opfuncid,
+            funcresulttype: o.opresulttype,
+            funcretset: true,
+            funcvariadic: false,
+            funcformat: CoercionForm::ExplicitCall,
+            funccollid: o.opcollid,
+            inputcollid: o.inputcollid,
+            args: o.args,
+            location: o.location,
+        }))
     }
 
     fn transform_aexpr(&mut self, a: &ast::AExpr) -> Result<Expr> {

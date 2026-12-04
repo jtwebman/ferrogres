@@ -301,8 +301,8 @@ PgType = 1247; {
     typdefaultbin: Option<String>, typdefault: Option<String>,
 });
 
-catalog_row!(/// `pg_proc`. Reads up to `probin`; `prosqlbody` (often compressed)
-/// is kept apart, see `CatalogSnapshot::proc_sqlbody`.
+catalog_row!(/// `pg_proc`. Reads up to `proconfig`; `prosqlbody` (often compressed)
+/// is also kept apart, see `CatalogSnapshot::proc_sqlbody`.
 /// `proargdefaults` is `nodeToString` text, read by the query crate.
 PgProc = 1255; {
     oid: Oid, proname: String, pronamespace: Oid, proowner: Oid, prolang: Oid,
@@ -312,7 +312,7 @@ PgProc = 1255; {
     prorettype: Oid, proargtypes: Vec<Oid>, proallargtypes: Option<Vec<Oid>>,
     proargmodes: Option<Vec<u8>>, proargnames: Option<Vec<String>>,
     proargdefaults: Option<String>, protrftypes: Option<Vec<Oid>>, prosrc: String,
-    probin: Option<String>,
+    probin: Option<String>, proconfig: Option<Vec<String>>,
 });
 
 catalog_row!(/// `pg_language`.

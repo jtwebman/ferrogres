@@ -680,6 +680,7 @@ fn support(cx: &Cx, ctx: &QueryCtx, d: &DefElem) -> Result<Oid> {
 
 /// `update_proconfig_value`: `name=value` entries.
 fn proconfig(
+    cx: &Cx,
     ctx: &QueryCtx,
     mut cur: Option<Vec<String>>,
     set: &[&ast::VariableSetStmt],
@@ -711,6 +712,18 @@ fn proconfig(
         } else {
             None
         };
+        // validate_option_array_item: a bad text search configuration is a NOTICE here
+        if let Some(val) = &value
+            && crate::varcmds::check_ts_config_setting(cx.cat, cx.sp, &name, val).is_err()
+        {
+            // session notices survive the error that follows
+            ctx.session.notices.borrow_mut().push(report!(
+                Notice,
+                sqlstate::UNDEFINED_OBJECT,
+                "text search configuration \"%s\" does not exist",
+                val.as_str()
+            ));
+        }
         let mut v: Vec<String> = cur.take().unwrap_or_default();
         v.retain(|e| e.split('=').next() != Some(name.as_str()));
         if let Some(val) = value {
@@ -1242,7 +1255,7 @@ fn create_function(
     let leakproof = common.leakproof.is_some_and(bool_arg);
     let volatile = common.volatility.map_or(b'v', volatility);
     let par = common.parallel.map(parallel).transpose()?.unwrap_or(b'u');
-    let config = proconfig(ctx, None, &common.set)?;
+    let config = proconfig(cx, ctx, None, &common.set)?;
     let mut cost = match common.cost {
         Some(d) => {
             let c = num_arg(d)?;
@@ -1588,12 +1601,9 @@ fn create_function(
             } else {
                 guc::Context::Userset
             };
-            for it in items {
-                let (n, v) = it.split_once('=').unwrap_or((it, ""));
-                if let Err(e) = g.set(n, Some(v), sc, guc::Source::Session, guc::Action::Save) {
-                    g.end_nest_level(false, level);
-                    return Err(e);
-                }
+            if let Err(e) = crate::varcmds::set_function_items(&mut g, cx.cat, cx.sp, items, sc) {
+                g.end_nest_level(false, level);
+                return Err(e);
             }
             Some(level)
         }
@@ -2334,7 +2344,7 @@ fn alter_function(cx: &Cx, a: &ast::AlterFunctionStmt, ctx: &QueryCtx) -> Result
     if !c.set.is_empty() {
         // ponytail: proconfig isn't loaded in the snapshot; ALTER ... SET
         // replaces whatever was there.
-        let cfg = proconfig(ctx, None, &c.set)?;
+        let cfg = proconfig(cx, ctx, None, &c.set)?;
         let arr = cfg.map(|v| {
             let e: Vec<Datum> = v.iter().map(|s| Datum::from_bytes(s.as_bytes())).collect();
             catalog::make_array(25, 1, &e, -1, b'i')

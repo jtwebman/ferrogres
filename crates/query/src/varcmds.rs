@@ -162,6 +162,29 @@ pub fn check_ts_config_setting(
     )))
 }
 
+/// `ProcessGUCArray` with `GUC_ACTION_SAVE` for a function's `SET` items
+/// (`name=value`), at the caller's new nest level.
+pub fn set_function_items(
+    g: &mut guc::Guc,
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    items: &[String],
+    context: Context,
+) -> Result<()> {
+    for it in items {
+        let (n, v) = it.split_once('=').unwrap_or((it, ""));
+        let canon = check_ts_config_setting(cat, sp, n, v)?;
+        g.set(
+            n,
+            canon.as_deref().or(Some(v)),
+            context,
+            Source::Session,
+            Action::Save,
+        )?;
+    }
+    Ok(())
+}
+
 /// The catalog part of `check_default_table_access_method` (tableamapi.c,
 /// with `get_table_am_oid(missing_ok)`); the empty and too-long checks
 /// are the GUC crate's hook.

@@ -242,6 +242,7 @@ fn inline_function(
     };
     if p.prolang != catalog::SQL_LANGUAGE_ID
         || p.prosecdef
+        || p.proconfig.is_some()
         || p.proretset
         || p.prokind != b'f'
         || p.prorettype == catalog::pseudo::RECORD

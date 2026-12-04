@@ -357,6 +357,21 @@ impl Cx<'_> {
         rtree: Expr,
         location: i32,
     ) -> Result<OpExpr> {
+        let o = self.make_op_any(op, ltree, rtree, location)?;
+        if o.opretset {
+            return Err(self.pos(not_supported("set-returning functions"), location));
+        }
+        Ok(o)
+    }
+
+    /// [`make_op`](Self::make_op) that also takes a set-returning operator.
+    pub fn make_op_any(
+        &self,
+        op: &[String],
+        ltree: Option<Expr>,
+        rtree: Expr,
+        location: i32,
+    ) -> Result<OpExpr> {
         let rtype = rtree.typ();
         let ltype = ltree.as_ref().map(Expr::typ);
         let o = self.oper(op, ltype, rtype, location)?;
@@ -384,9 +399,6 @@ impl Cx<'_> {
         self.check_internal(&declared, rettype, location)?;
         self.make_fn_arguments(&mut args, &actual, &declared)?;
         let retset = self.cat.proc(o.oprcode).is_some_and(|p| p.proretset);
-        if retset {
-            return Err(self.pos(not_supported("set-returning functions"), location));
-        }
         Ok(OpExpr {
             kind: OpKind::Op,
             opno: o.oid,
