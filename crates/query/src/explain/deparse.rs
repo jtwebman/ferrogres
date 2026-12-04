@@ -823,7 +823,14 @@ impl<'a> Ex<'a> {
             let mut f = c.func.as_ref();
             let mut def = None;
             if let Some(Expr::Var(v)) = f {
-                def = Some(self.resolve(v.varno, v.varattno, ctx, lvl));
+                let mut d = self.resolve(v.varno, v.varattno, ctx, lvl);
+                // Through pass-through columns (a Sort's) to the aggregate.
+                while let Def::Expr(c) = &d
+                    && let Expr::Var(v) = c.expr.as_ref()
+                {
+                    d = self.resolve(v.varno, v.varattno, c.ctx, c.lvl);
+                }
+                def = Some(d);
                 f = None;
             }
             match (f, def) {

@@ -158,3 +158,5 @@ SELECT id, abort_increasing, abort_decreasing, noabort_increasing, noabort_decre
 FROM abbrev_abort_uuids
 ORDER BY ctid DESC LIMIT 5;
 ROLLBACK;
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT i % 2 AS g, JSON_ARRAYAGG(i RETURNING text) || random()::text AS ja FROM generate_series(1, 3) i GROUP BY i % 2 ORDER BY count(*);
