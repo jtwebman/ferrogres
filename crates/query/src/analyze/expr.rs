@@ -1138,49 +1138,11 @@ impl ParseState<'_> {
 
     /// `get_expr_result_tupdesc` / `expandRecordVariable` for a `record`
     /// expression: its columns as (name, type, typmod, collation), when
-    /// known (a ROW(), a function with OUT parameters, a subquery's column
-    /// that is one of those).
+    /// known (a ROW(), a function with OUT parameters, a blessed record
+    /// constant, a subquery's, WITH query's or join's column that is one
+    /// of those).
     fn record_columns(&self, e: &Expr) -> Option<Vec<(String, Oid, i32, Oid)>> {
-        let cat = self.cx.cat;
-        match e {
-            Expr::Row(r) => Some(
-                (r.colnames.iter().zip(&r.args))
-                    .map(|(n, a)| (n.clone(), a.typ(), a.typmod(), a.collation()))
-                    .collect(),
-            ),
-            // build_function_result_tupdesc_t
-            Expr::Func(f) => {
-                let p = cat.proc(f.funcid)?;
-                let (modes, types) = (p.proargmodes.as_ref()?, p.proallargtypes.as_ref()?);
-                let outs = (0..modes.len()).filter(|&i| matches!(modes[i], b'o' | b'b' | b't'));
-                Some(
-                    outs.enumerate()
-                        .map(|(k, i)| {
-                            let name = (p.proargnames.as_ref().and_then(|n| n.get(i)))
-                                .filter(|n| !n.is_empty())
-                                .cloned()
-                                .unwrap_or_else(|| format!("column{}", k + 1));
-                            let t = types[i];
-                            (name, t, -1, cat.typ(t).map_or(0, |t| t.typcollation))
-                        })
-                        .collect(),
-                )
-            }
-            Expr::Var(v) if v.varattno > 0 => {
-                let p = self.up(v.varlevelsup);
-                match &p.rtable.get(v.varno.wrapping_sub(1))?.kind {
-                    RteKind::Subquery(q) => {
-                        let t = q.target_list.get(v.varattno as usize - 1)?;
-                        match &t.expr {
-                            Expr::Row(_) | Expr::Func(_) => self.record_columns(&t.expr),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
+        record_columns_in(self.cx.cat, e, Scope::Ps(self))
     }
 
     /// `ExpandRowReference`: the fields of a composite-valued expression.
@@ -1640,6 +1602,122 @@ fn row_constructor(e: &Expr) -> Option<&RowExpr> {
             Expr::Row(r) => Some(r),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// A query level for [`record_columns_in`]: one being analyzed, or an
+/// analyzed subquery / WITH query below level `.1`.
+#[derive(Clone, Copy)]
+enum Scope<'s, 'a> {
+    Ps(&'s ParseState<'a>),
+    Q(&'s Query, &'s Scope<'s, 'a>),
+}
+
+impl<'s, 'a> Scope<'s, 'a> {
+    fn up(self, n: u32) -> Option<Scope<'s, 'a>> {
+        match self {
+            Scope::Ps(p) => {
+                let mut p = p;
+                for _ in 0..n {
+                    p = p.parent?;
+                }
+                Some(Scope::Ps(p))
+            }
+            Scope::Q(_, parent) if n > 0 => parent.up(n - 1),
+            s => Some(s),
+        }
+    }
+
+    fn rte(self, varno: usize) -> Option<&'s RangeTblEntry> {
+        let rt = match self {
+            Scope::Ps(p) => &p.rtable,
+            Scope::Q(q, _) => &q.rtable,
+        };
+        rt.get(varno.wrapping_sub(1))
+    }
+
+    fn cte_query(self, name: &str) -> Option<Query> {
+        match self {
+            Scope::Ps(p) => p
+                .ctes
+                .iter()
+                .find(|c| c.name == name)?
+                .query
+                .borrow()
+                .clone(),
+            Scope::Q(q, _) => Some(q.cte_list.iter().find(|c| c.ctename == name)?.query.clone()),
+        }
+    }
+}
+
+/// [`ParseState::record_columns`] in query level `sc` (parse_target.c
+/// `expandRecordVariable`, funcapi.c `get_expr_result_tupdesc`).
+fn record_columns_in(
+    cat: &catalog::CatalogSnapshot,
+    e: &Expr,
+    sc: Scope<'_, '_>,
+) -> Option<Vec<(String, Oid, i32, Oid)>> {
+    match e {
+        Expr::Row(r) => Some(
+            (r.colnames.iter().zip(&r.args))
+                .map(|(n, a)| (n.clone(), a.typ(), a.typmod(), a.collation()))
+                .collect(),
+        ),
+        // build_function_result_tupdesc_t
+        Expr::Func(f) => {
+            let p = cat.proc(f.funcid)?;
+            let (modes, types) = (p.proargmodes.as_ref()?, p.proallargtypes.as_ref()?);
+            let outs = (0..modes.len()).filter(|&i| matches!(modes[i], b'o' | b'b' | b't'));
+            Some(
+                outs.enumerate()
+                    .map(|(k, i)| {
+                        let name = (p.proargnames.as_ref().and_then(|n| n.get(i)))
+                            .filter(|n| !n.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| format!("column{}", k + 1));
+                        let t = types[i];
+                        (name, t, -1, cat.typ(t).map_or(0, |t| t.typcollation))
+                    })
+                    .collect(),
+            )
+        }
+        // a blessed record constant: its typmod names the columns
+        Expr::Const(k) if k.consttype == catalog::pseudo::RECORD => {
+            let (_, typmod) = catalog::record::type_and_typmod(k.value.as_ref()?)?;
+            let d = catalog::record::lookup_record(&cat.rows.record_types, typmod).ok()?;
+            Some(
+                d.attrs
+                    .into_iter()
+                    .map(|a| {
+                        let coll = cat.typ(a.typid).map_or(0, |t| t.typcollation);
+                        (a.name, a.typid, -1, coll)
+                    })
+                    .collect(),
+            )
+        }
+        Expr::Var(v) if v.varattno > 0 => {
+            let lvl = sc.up(v.varlevelsup)?;
+            let attno = v.varattno as usize;
+            match &lvl.rte(v.varno)?.kind {
+                RteKind::Subquery(q) => {
+                    let t = q.target_list.get(attno - 1)?;
+                    record_columns_in(cat, &t.expr, Scope::Q(q, &lvl))
+                }
+                RteKind::Join { aliasvars, .. } => {
+                    record_columns_in(cat, aliasvars.get(attno - 1)?, lvl)
+                }
+                RteKind::Cte {
+                    ctename, levelsup, ..
+                } => {
+                    let owner = lvl.up(*levelsup)?;
+                    let q = owner.cte_query(ctename)?;
+                    let t = q.target_list.get(attno - 1)?;
+                    record_columns_in(cat, &t.expr, Scope::Q(&q, &owner))
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

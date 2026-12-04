@@ -175,6 +175,70 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
 }
 
 impl<'a> Ex<'a> {
+    /// ruleutils.c `get_name_for_var_field`: the name of field `fieldno`
+    /// (1-based) of composite `e` evaluated over `ctx`: a named type's
+    /// column, a ROW()'s or blessed record constant's column name, a
+    /// function's OUT parameter; a Var is followed to what it reads (a
+    /// WITH query's column to the WITH query's plan output).
+    fn field_name(&self, e: &Expr, fieldno: usize, ctx: &'a Plan, lvl: usize) -> Option<String> {
+        errors::check_stack_depth_unwind();
+        let t = e.typ();
+        if t != 2249 {
+            let relid = self.cat.typ(self.cat.base_type(t))?.typrelid;
+            return Some(self.cat.attribute(relid, fieldno as i16)?.attname.clone());
+        }
+        match e {
+            Expr::Row(r) => r.colnames.get(fieldno - 1).cloned(),
+            Expr::Const(k) => {
+                let (_, typmod) = catalog::record::type_and_typmod(k.value.as_ref()?)?;
+                let d = catalog::record::lookup_record(&self.cat.rows.record_types, typmod).ok()?;
+                Some(d.attrs.get(fieldno - 1)?.name.clone())
+            }
+            Expr::Func(f) => {
+                let p = self.cat.proc(f.funcid)?;
+                let modes = p.proargmodes.as_ref()?;
+                let i = (0..modes.len())
+                    .filter(|&i| matches!(modes[i], b'o' | b'b' | b't'))
+                    .nth(fieldno - 1)?;
+                Some(match p.proargnames.as_ref().and_then(|n| n.get(i)) {
+                    Some(n) if !n.is_empty() => n.clone(),
+                    _ => format!("column{fieldno}"),
+                })
+            }
+            Expr::Var(v) => match self.resolve(v.varno, v.varattno, ctx, lvl) {
+                Def::Expr(c) => self.field_name(&c.expr, fieldno, c.ctx, c.lvl),
+                Def::Rte(l, n) => {
+                    let attno = usize::try_from(v.varattno).ok()?.checked_sub(1)?;
+                    // a subquery's column: its plan's output
+                    if let Some(Plan::SubqueryScan { child, level, .. }) = find(ctx, &|p| {
+                        matches!(p, Plan::SubqueryScan { .. }) && scanrelid(p) == Some(n)
+                    }) {
+                        let c = out_col(child, attno, level.unwrap_or(l))?;
+                        return self.field_name(&c.expr, fieldno, c.ctx, c.lvl);
+                    }
+                    let name = self
+                        .p
+                        .levels
+                        .get(l)?
+                        .rtes
+                        .get(n.wrapping_sub(1))?
+                        .ctename
+                        .as_ref()?;
+                    // the innermost WITH query of that name at or above level l
+                    let id = (self.p.cte_info.iter().enumerate())
+                        .filter(|(_, (cn, cl))| cn == name && *cl <= l)
+                        .max_by_key(|(_, (_, cl))| *cl)?
+                        .0;
+                    let cl = self.p.cte_info[id].1;
+                    let c = out_col(&self.p.ctes[id], attno, cl)?;
+                    self.field_name(&c.expr, fieldno, c.ctx, c.lvl)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// What Var `(varno, attno)` evaluated over `ctx` is.
     fn resolve(&self, varno: usize, attno: i16, ctx: &'a Plan, lvl: usize) -> Def<'a> {
         errors::check_stack_depth_unwind();
@@ -394,10 +458,20 @@ impl<'a> Ex<'a> {
         crate::ruleutils::generate_collation_name(self.cat, self.sp, c)
     }
 
+    /// ruleutils.c `generate_function_name`: schema-qualified when its
+    /// schema isn't searched.
     fn func_name(&self, f: storage::Oid) -> String {
-        self.cat
-            .proc(f)
-            .map_or_else(|| "???".into(), |p| quote(&p.proname))
+        let Some(p) = self.cat.proc(f) else {
+            return "???".into();
+        };
+        if p.pronamespace == 11 || self.sp.path.contains(&p.pronamespace) {
+            return quote(&p.proname);
+        }
+        let nsp = self
+            .cat
+            .namespace(p.pronamespace)
+            .map_or("???", |n| n.nspname.as_str());
+        format!("{}.{}", quote(nsp), quote(&p.proname))
     }
 
     fn type_name(&self, t: storage::Oid, typmod: i32) -> String {
@@ -1223,45 +1297,7 @@ impl<'a> Ex<'a> {
                 if parens {
                     buf.push(')');
                 }
-                let argt = f.arg.typ();
-                let name = match &f.arg {
-                    Expr::Row(r) if argt == 2249 => {
-                        r.colnames.get(f.fieldnum as usize - 1).cloned()
-                    }
-                    // get_name_for_var_field: a WITH query's record column
-                    // names its fields by the ROW() of its non-recursive
-                    // term; ponytail: only SEARCH BREADTH FIRST's
-                    // "*DEPTH*" is known here, not the other fields.
-                    Expr::Var(v) if argt == 2249 => {
-                        let (mut v, mut ctx, mut lvl) = (v.clone(), ctx, lvl);
-                        loop {
-                            match self.resolve(v.varno, v.varattno, ctx, lvl) {
-                                Def::Expr(c) => match &*c.expr {
-                                    Expr::Row(r) => {
-                                        break r.colnames.get(f.fieldnum as usize - 1).cloned();
-                                    }
-                                    Expr::Var(v2) => (v, ctx, lvl) = (v2.clone(), c.ctx, c.lvl),
-                                    _ => break None,
-                                },
-                                Def::Rte(l, n) if f.fieldnum == 1 => {
-                                    break self
-                                        .p
-                                        .levels
-                                        .get(l)
-                                        .and_then(|l| l.rtes.get(n.wrapping_sub(1)))
-                                        .and_then(|r| r.ctename.as_ref())
-                                        .map(|_| "*DEPTH*".to_string());
-                                }
-                                _ => break None,
-                            }
-                        }
-                    }
-                    _ => self
-                        .cat
-                        .typ(self.cat.base_type(argt))
-                        .and_then(|t| self.cat.attribute(t.typrelid, f.fieldnum))
-                        .map(|a| a.attname.clone()),
-                };
+                let name = self.field_name(&f.arg, f.fieldnum as usize, ctx, lvl);
                 let _ = write!(buf, ".{}", quote(&name.unwrap_or_else(|| "?".into())));
             }
             Expr::RowCompare(r) => {
