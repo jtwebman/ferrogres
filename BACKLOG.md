@@ -1063,7 +1063,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: password passes individually; no plaintext passwords stored; stock 0 diffs.
 
 ### P1-205 index scans on system catalogs
-- status: doing (agent, branch p1-205)
+- status: done
+- note: regex, btree_index pass individually. Known: after psql \c the old session drops temp tables asynchronously; a fast catalog index lookup right after can still see them (stock finishes cleanup first) → P1-208. Our catalogs grow faster than stock's (no HOT/pruning, P2-14), so catalog costs may drift late in a run.
 - deps: —
 - owns: crates/query (plan: catalog relations' paths/stats), crates/catalog (catalog relpages/reltuples)
 - do: the planner always seq-scans system catalogs (plan/mod.rs note: catalog index stats not up to date, P2-4c). Stock plans `Index Scan using pg_proc_proname_args_nsp_index on pg_proc` etc. 36 hunks: btree_index 12, regex 7, join 6, returning 4, with 3, subselect 2, collate 2 (167 run). Needs: catalog indexes complete and maintained (P2-4c done), pg_class relpages/reltuples for catalogs as stock has after initdb (or estimate like stock when relpages=0), and catalog index paths allowed. Correctness first: catalog index scans must see the same rows as seq scans (MVCC, in-progress DDL).
@@ -1083,6 +1084,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (tablecmds ON COMMIT, xact-end actions, namespace lookup), crates/storage (relmap only if the bug is there)
 - do: correctness: temp.sql partitioned temp tables with ON COMMIT DROP / DELETE ROWS give "could not find relation mapping for relation \"temp_parted_oncommit\", OID %u", later "cache lookup failed for relation %u", tables vanish or survive wrongly (tablecmds.c PreCommit_on_commit_actions, heap_truncate over partitions/children, ON COMMIT inherited by partitions? check stock rules). Also: "unsupported ON COMMIT and foreign key combination" (heap_truncate_check_FKs); functions/types-as-functions not looked up in pg_temp (`nonempty('')` → "function nonempty(unknown) does not exist", namespace.c FuncnameGetCandidates skips temp namespace); "cannot PREPARE a transaction that has operated on temporary objects" checked before "prepared transactions are disabled" (xact.c PrepareTransaction / MyXactFlags XACT_FLAGS_ACCESSEDTEMPNAMESPACE).
 - done when: temp passes individually; stock 0 diffs; regress count not lower.
+
+### P1-208 backend exit: temp schema cleanup finishes before the session is gone
+- status: todo
+- deps: —
+- owns: crates/server (session exit), crates/query (temp namespace cleanup)
+- do: from P1-205: after psql `\c`, our old session drops its temp tables asynchronously, so a new session's catalog lookup can still see them. Stock removes temp objects in the exiting backend (ShutdownPostgres → RemoveTempRelationsCallback) before the client sees the connection close? Check what ordering stock guarantees (pg_regress tests rely on it) and match: e.g. do the cleanup before acknowledging Terminate / closing the socket.
+- done when: a stock test reconnecting and immediately querying pg_class for the old temp tables matches stock; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1796,6 +1804,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-205: system catalogs get index paths (ignore_system_indexes honoured); index/index-only/bitmap/hash fetches and CLUSTER follow HOT chains (heap_hot_search_buffer) — catalog lookups returned 0 rows for initdb's HOT-updated tuples; LIKE prefix consts take string_to_const collation; skip-scan uses column n_distinct; relabel-over-relabel collapsed after pull-up. regex, btree_index pass. Stock catalog_indexscan. Whole stock 219/219.
 - P1-206: SQL SRFs in FROM inlined like inline_function_in_from (all stock conditions, EXECUTE checked, LATERAL args, polymorphic/record), regress test_inline_in_from_support_func; DISTINCT ON keys fixed by constants dropped, none left → Limit; Subquery Scan kept when the final tlist has junk columns. select_distinct_on passes; select_distinct -3 hunks. Stock srf_inline. Whole stock 218/218.
 - P1-204: CREATE/ALTER ROLE PASSWORD hashed (SCRAM-SHA-256 secret / md5) per password_encryption, scram_iterations, md5_password_warnings; pre-hashed values validated and kept; empty-password clearing; MD5 cleared on rename. digest: hmac_sha256, pbkdf2_sha256. password passes. Stock password_storage.
 - P1-198: virtual generated columns under grouping sets stay column refs computed by the scan (REPLACE_WRAP_ALL); constant group keys nulled only where they are their own output column (fixed wrong results: `HAVING 20 = 20` under grouping sets dropped rows). generated_virtual passes. Left: EXPLAIN of constant-key cases `(20 = 20)` vs stock `((20) = (20))`.
