@@ -64,7 +64,9 @@ const MAX_SIZE: u64 = u32::MAX as u64 + 1;
 pub struct SimpleHash {
     data: Vec<Option<(u32, usize)>>,
     members: u64,
-    grow_threshold: f64,
+    /// uint32 in stock: truncated, so a table never fills up (`SH_GROW`
+    /// needs an empty bucket to start from).
+    grow_threshold: u64,
 }
 
 impl SimpleHash {
@@ -74,7 +76,7 @@ impl SimpleHash {
         let mut t = SimpleHash {
             data: Vec::new(),
             members: 0,
-            grow_threshold: 0.0,
+            grow_threshold: 0,
         };
         t.resize(size);
         t
@@ -89,7 +91,7 @@ impl SimpleHash {
         } else {
             FILLFACTOR
         };
-        self.grow_threshold = size as f64 * ff;
+        self.grow_threshold = (size as f64 * ff) as u64;
     }
 
     fn mask(&self) -> usize {
@@ -129,7 +131,7 @@ impl SimpleHash {
         mut eq: impl FnMut(usize) -> Result<bool>,
     ) -> Result<(usize, bool)> {
         'restart: loop {
-            if self.members as f64 >= self.grow_threshold {
+            if self.members >= self.grow_threshold {
                 if self.data.len() as u64 == MAX_SIZE {
                     return Err(error!(sqlstate::INTERNAL_ERROR, "hash table size exceeded"));
                 }
@@ -165,7 +167,7 @@ impl SimpleHash {
                         }
                         emptydist += 1;
                         if emptydist > GROW_MAX_MOVE && !sparse {
-                            self.grow_threshold = 0.0;
+                            self.grow_threshold = 0;
                             continue 'restart;
                         }
                     }
@@ -182,7 +184,7 @@ impl SimpleHash {
                 cur = (cur + 1) & mask;
                 insertdist += 1;
                 if insertdist > GROW_MAX_DIB && !sparse {
-                    self.grow_threshold = 0.0;
+                    self.grow_threshold = 0;
                     continue 'restart;
                 }
             }
@@ -214,5 +216,28 @@ impl SimpleHash {
         (0..size)
             .filter_map(|k| self.data[(start + size - k) % size].map(|(_, g)| g))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P1-185: a size-8 table took an 8th member (threshold 7.2 as a
+    /// float, stock's uint32 truncates to 7), so the grow found no empty
+    /// bucket to start from, broke the robin hood order, and a later probe
+    /// for a present key stopped early and added a duplicate group.
+    /// These are the low hash bits of a `SELECT DISTINCT random(-0.5, 0.49)`
+    /// run that returned 101 groups.
+    #[test]
+    fn grow_keeps_every_key_findable() {
+        let hashes = [15u32, 1, 0, 2, 0, 13, 13, 13, 4];
+        let mut t = SimpleHash::new(1);
+        for (k, &h) in hashes.iter().enumerate() {
+            assert_eq!(t.insert(h, k, |g| Ok(g == k)).unwrap(), (k, false));
+        }
+        for (k, &h) in hashes.iter().enumerate() {
+            assert_eq!(t.insert(h, 99, |g| Ok(g == k)).unwrap(), (k, true));
+        }
     }
 }

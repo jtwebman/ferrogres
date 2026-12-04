@@ -104,3 +104,6 @@ select a from ha where false except select a from ha;
 set enable_hashagg = off;
 explain (costs off) select a from ha intersect select d from ha;
 reset enable_hashagg;
+-- P1-185: a hash table grown from a tiny estimate lost a key (101 groups)
+select setseed(130.0/400);
+select min(r), max(r), count(r) from (select distinct random(-0.5, 0.49) r from generate_series(1, 2500));
