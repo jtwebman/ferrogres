@@ -1290,11 +1290,19 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: copy2 passes individually; prune_on_access, bulk_extend, vacuum_files stock tests still pass.
 
 ### P1-230 small-file sweep E: misc_functions, planner_est, rules, attribute_version
-- status: doing (agent, branch p1-230)
+- status: done
+- note: gist_translate_cmptype_common; generate_series numeric rows (f64); MERGE INSERT actions keep user order + DEFAULT, defaults applied in rewrite.rs merge_insert_defaults; session_replication_role replica rule firing (match_locks); held cursor not failed on DATUM_VERSION_MISMATCH, RowDescription before that error. Left → P1-231 (composite_type_mismatch GUC, rowself_def, fresh-cluster rowold_tbl).
 - deps: —
 - owns: crates/query (gist translate, prosupport rows, MERGE deparse/DEFAULT, portal state), crates/guc (composite_type_mismatch)
 - do: 196 run: misc_functions gist_translate_cmptype_common; planner_est remaining generate_series int/numeric estimates; rules MERGE INSERT column order + DEFAULT markers + row order; attribute_version cursors after rolled-back DDL, composite_type_mismatch GUC (warn/disabled).
 - done when: those hunks gone (or leftovers listed); stock 0 diffs.
+
+### P1-231 composite datum row-type versions: rowtypes_alter, attribute_version, composite_type_mismatch
+- status: doing (agent, branch p1-231)
+- deps: —
+- owns: crates/catalog (record.rs deform / datum version), crates/query (where composite datums are deformed: field select, record_out, plpgsql assignment), crates/plpgsql, crates/guc
+- do: 196 run: rowtypes_alter (52 hunks) — 47 missing "row type of datum tuple was altered after the datum's creation" (+ HINT "See server log for additional details.") errors and "assigned value is incompatible with the variable's type" (+ DETAIL "A variable can retain the type definition established when it was first used.") in PL/pgSQL; upstream heaptuple.c checks the datum's recorded row-type version against the type's current attributes. attribute_version leftovers (P1-230 note): composite_type_mismatch GUC (warn/disabled) needs session state in catalog::record::deform (12 callers with only a CatalogSnapshot) — design a way to pass it; rowself_def (`CREATE TABLE t (..., b int DEFAULT ('(5,6)'::t).a)`: table's own row type visible while defaults are analyzed); fresh-cluster rowold_tbl selects differ from stock before any cursor.
+- done when: rowtypes_alter and attribute_version pass individually (or leftovers listed); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2008,6 +2016,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-230: misc_functions/planner_est/rules fixes (MERGE INSERT deparse, replica rules), cursor survives datum version error.
 - P2-18: on-access pruning skips pinned pages; copy2 placement fixed.
 - P1-225: PlaceHolderVars evaluated at joins; join-alias whole rows show ROW(...) like stock.
 - P2-16: local buffers for temp relations; temp passes.
