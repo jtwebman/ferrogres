@@ -352,7 +352,8 @@ fn outer_sides(n: &JoinNode, scope: &BTreeSet<usize>, eval: &mut BTreeSet<usize>
 }
 
 /// Placeholder `i`'s Var `(rti, attno)` is read by a qual, a LATERAL
-/// item or another placeholder (not only above the join search).
+/// item other than a subquery or another placeholder (not only above the
+/// join search or as a parameter of a LATERAL subquery).
 fn reads_below(q: &Query, i: usize, rti: usize, attno: i16) -> bool {
     let mut found = false;
     let mut f = |e: &Expr, d: u32| {
@@ -381,7 +382,6 @@ fn reads_below(q: &Query, i: usize, rti: usize, attno: i16) -> bool {
             walk_expr(e, 0, &mut f);
         }
         match &rte.kind {
-            RteKind::Subquery(sq) => walk_query(sq, 1, &mut f),
             RteKind::Function { functions, .. } => {
                 functions.iter().for_each(|x| walk_expr(&x.funcexpr, 0, &mut f))
             }

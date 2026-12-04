@@ -151,6 +151,21 @@ fn varnos(e: &Expr) -> BTreeSet<usize> {
     e.vars().iter().map(|v| v.varno).collect()
 }
 
+/// [`varnos`] with the Vars of join PlaceHolderVars standing for the
+/// relations they are evaluated at.
+fn phv_varnos(e: &Expr, phvs: &[JoinPhv]) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for v in e.vars() {
+        match phvs.iter().find(|p| (p.0, p.1) == (v.varno, v.varattno)) {
+            Some(p) => out.extend(&p.3),
+            None => {
+                out.insert(v.varno);
+            }
+        }
+    }
+    out
+}
+
 fn item_rels(it: &Item, out: &mut BTreeSet<usize>) {
     match it {
         Item::Rel(r) => {
@@ -1206,6 +1221,7 @@ struct Solver<'s, 'a> {
     lateral: &'s HashMap<usize, BTreeSet<usize>>,
     /// Their scans' parameters.
     lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
+    phvs: &'s [JoinPhv],
     /// The relations `innerrel_is_unique` may prove distinct.
     distinct: &'s HashMap<usize, Distinct<'a>>,
     /// [`JoinSearch::req`].
@@ -2350,7 +2366,7 @@ impl<'a> Solver<'_, 'a> {
             for (_, e) in (s.irels.iter())
                 .filter_map(|r| self.lparams.get(r))
                 .flatten()
-                .filter(|(_, e)| varnos(e).is_subset(s.orels))
+                .filter(|(_, e)| phv_varnos(e, self.phvs).is_subset(s.orels))
             {
                 if !keys.contains(e) {
                     keys.push(e.clone());
@@ -3887,7 +3903,15 @@ impl Planner<'_, '_> {
                         if let Expr::Var(v) = e
                             && v.varlevelsup == depth
                         {
-                            refs.insert(v.varno);
+                            // (a join PlaceHolderVar: where it is computed)
+                            match (q.placeholders.iter()).find(|p| {
+                                !p.eval_at.is_empty() && (p.rti, p.attno) == (v.varno, v.varattno)
+                            }) {
+                                Some(p) => refs.extend(&p.eval_at),
+                                None => {
+                                    refs.insert(v.varno);
+                                }
+                            }
                         }
                         true
                     });
@@ -3969,6 +3993,14 @@ impl Planner<'_, '_> {
             lateral,
             req,
         } = s;
+        let phvs: Vec<JoinPhv> = (self.q.placeholders.iter())
+            .filter(|p| !p.eval_at.is_empty())
+            .map(|p| {
+                let mut e = p.expr.clone();
+                super::fold_consts(cat, &mut e);
+                (p.rti, p.attno, e, p.eval_at.clone())
+            })
+            .collect();
         // the merge-joinable join clauses
         let mut members = Members::default();
         let mut mclause: Vec<Option<MClause>> = clauses
@@ -4182,6 +4214,7 @@ impl Planner<'_, '_> {
                 semi_unique: RefCell::default(),
                 lateral: &lateral,
                 lparams: &lparams,
+                phvs: &phvs,
                 distinct: &distinct,
                 req: &req,
                 top_partial: RefCell::default(),
@@ -4251,14 +4284,6 @@ impl Planner<'_, '_> {
         };
         self.g.nparams = nparams;
         self.presorted = sorted;
-        let phvs: Vec<JoinPhv> = (self.q.placeholders.iter())
-            .filter(|p| !p.eval_at.is_empty())
-            .map(|p| {
-                let mut e = p.expr.clone();
-                super::fold_consts(cat, &mut e);
-                (p.rti, p.attno, e, p.eval_at.clone())
-            })
-            .collect();
         let b = Builder {
             cat,
             plans: &plans,
@@ -4857,7 +4882,7 @@ impl Builder<'_> {
                                 (shape_rels(si).iter())
                                     .filter_map(|r| self.lparams.get(r))
                                     .flatten()
-                                    .filter(|(_, e)| varnos(e).is_subset(&o))
+                                    .filter(|(_, e)| phv_varnos(e, self.phvs).is_subset(&o))
                                     .cloned()
                                     .collect()
                             }
