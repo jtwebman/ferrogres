@@ -933,7 +933,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-187 rule actions that are utility statements (DO INSTEAD NOTIFY)
-- status: doing (agent, branch p1-187)
+- status: done (left in rules: VALUES (..., DEFAULT) in rule actions deparses as nextval; multi-column assignment deparse prints ???; pg_db_role_setting deparse quoting; MERGE in SQL function bodies (commandType 5 read/deparse); a swapped row order)
 - deps: —
 - owns: crates/query (rewrite, stored Query read/write for CMD_UTILITY, ruleutils deparse, copy)
 - do: CREATE RULE ... DO [INSTEAD|ALSO] NOTIFY ch: "this statement is not supported yet" today; stored rule actions with commandType CMD_UTILITY (readfuncs/outfuncs utilityStmt = NotifyStmt), "node field commandType other than 1 to 4 is not supported yet" when reading them, execution in rewriteHandler (utility actions run as separate statements), pg_get_ruledef / \d deparse; COPY (query) where a rule turns it into a utility → "COPY query must not be a utility command" (copydml); the rest of the rules file hunks that come from this.
@@ -1609,6 +1609,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-187: CREATE RULE ... DO [ALSO|INSTEAD] NOTIFY (Query.utility; ev_action byte-identical with stock incl. NOTIFYSTMT), utility actions fired as separate queries, pg_get_ruledef/\d deparse, COPY "must not be a utility command"; also rule SELECT/VALUES action rows now reach the client (were dropped) and FOR UPDATE OF unknown relation error. copydml 8→0, rules 133→103. Stock test rule_notify.
 - P4-4b: SP-GiST inet_ops (types/spgist_inet.rs, network_spgist.c, can_return) and range_ops (types/spgist_range.rs, rangetypes_spgist.c; comparison from the column's range type via query/spgistutil.rs). All SP-GiST statements in inet and rangetypes match; inet+rangetypes 171→132. Stock test spgist_inet_range.
 - P1-184: 30 check_stack_depth sites (analyze, rewrite, plan_query, init_node, fold, plpgsql parser/exec, jsonpath) + errors::check_stack_depth_unwind for no-Result walkers (walk_expr/walk_query/map_vars/ruleutils/EXPLAIN deparse; session panic_error returns the PgError). Real overflows fixed: nested plpgsql blocks, jsonpath parens, 100k-UNION AST clone, 3000+ join chains. Session threads 64MB. Stock test stack_depth extended.
 - P1-185: root cause in exec/tuplehash.rs: grow_threshold was f64 (size*0.9 = 7.2), stock's uint32 truncates to 7, so a size-8 table filled completely, SH_GROW found no empty start bucket and broke robin hood order; lookups stopped early and HashAggregate made duplicate groups (any hashed grouping passing through size 8). Unit test grow_keeps_every_key_findable; seeded case in stock test hashagg.
