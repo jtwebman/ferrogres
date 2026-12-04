@@ -555,6 +555,20 @@ fn computes_over_srf(tlist: &[Expr], c: &Plan) -> bool {
             .any(|e| !matches!(e, Expr::Var(_) | Expr::Const(_)) && over_srf(e))
 }
 
+/// A projection computing expressions over a node that can't project
+/// (the final target over a Sort or Unique, `make_sort_input_target`)
+/// stays its own Result (createplan.c `is_projection_capable_plan`).
+fn computes_over_nonprojecting(tlist: &[Expr], c: &Plan) -> bool {
+    matches!(
+        c,
+        Plan::Sort { .. }
+            | Plan::Unique { .. }
+            | Plan::Limit { .. }
+            | Plan::LockRows { .. }
+            | Plan::Material { .. }
+    ) && tlist.iter().any(|e| !matches!(e, Expr::Var(_)))
+}
+
 fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
     let raw = p;
     let mut proj = None;
@@ -570,7 +584,8 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 child: Some(c),
             } if (qual.iter().all(has_vars) || matches!(**c, Plan::Agg { .. }))
                 && !projects_append(tlist, qual, c)
-                && !computes_over_srf(tlist, c) =>
+                && !computes_over_srf(tlist, c)
+                && !computes_over_nonprojecting(tlist, c) =>
             {
                 proj.get_or_insert((&tlist[..], &**c, lvl));
                 quals.extend(qual.iter().map(|q| (q, &**c, lvl)));
