@@ -892,6 +892,8 @@ pub struct HeapScan<'a> {
     /// dead tuples that removed since [`Self::take_pruned`].
     prune: Option<crate::vacuumlazy::PruneOpt>,
     pruned: u64,
+    /// The block we hold a pin on (the page being read).
+    pinned: Option<u32>,
 }
 
 impl<'a> HeapScan<'a> {
@@ -923,6 +925,7 @@ impl<'a> HeapScan<'a> {
             notices: Vec::new(),
             prune: None,
             pruned: 0,
+            pinned: None,
         })
     }
 
@@ -932,7 +935,15 @@ impl<'a> HeapScan<'a> {
         self.prune = Some(o);
     }
 
+    /// Let go of the page we were on (`ReleaseBuffer`).
+    fn unpin(&mut self) {
+        if let Some(b) = self.pinned.take() {
+            self.cluster.unpin(self.rel, b);
+        }
+    }
+
     fn load(&mut self, blkno: u32) -> Result<()> {
+        self.unpin();
         let c = &*self.cluster;
         let ours = c
             .buffers
@@ -965,6 +976,8 @@ impl<'a> HeapScan<'a> {
             c.buffers
                 .read(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
         }
+        c.pin(self.rel, blkno);
+        self.pinned = Some(blkno);
         self.max_off = if page::is_new(&self.page[..]) {
             0
         } else {
@@ -992,6 +1005,7 @@ impl<'a> HeapScan<'a> {
         loop {
             if self.off >= self.max_off {
                 if self.next_block >= self.nblocks {
+                    self.unpin();
                     return Ok(None);
                 }
                 self.next_block += 1;
@@ -1023,6 +1037,12 @@ impl<'a> HeapScan<'a> {
                 return Ok(Some(t));
             }
         }
+    }
+}
+
+impl Drop for HeapScan<'_> {
+    fn drop(&mut self) {
+        self.unpin();
     }
 }
 

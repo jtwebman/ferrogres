@@ -148,6 +148,10 @@ pub struct Cluster {
     // ponytail: never shrinks (a few bytes per DROP/TRUNCATE/rewrite);
     // prune entries older than every live catalog snapshot if it matters.
     pub(crate) dropped_files: std::sync::Mutex<std::collections::HashSet<RelFileLocator>>,
+    /// Heap pages someone holds on to (buffer pins: a scan's current
+    /// page, a row an AFTER trigger is running for), by pin count: such a
+    /// page can't be pruned (`ConditionalLockBufferForCleanup` fails).
+    pins: std::sync::Mutex<std::collections::HashMap<(RelFileLocator, u32), u32>>,
 }
 
 impl Cluster {
@@ -175,6 +179,7 @@ impl Cluster {
             record_types: Default::default(),
             target_blocks: Default::default(),
             dropped_files: Default::default(),
+            pins: Default::default(),
         })
     }
 
@@ -204,6 +209,28 @@ impl Cluster {
     pub(crate) fn set_target_block(&self, rel: RelFileLocator, blk: u32) {
         let mut m = self.target_blocks.lock().unwrap_or_else(|e| e.into_inner());
         m.insert(rel, blk);
+    }
+
+    /// Pin heap block `blk` of `rel` (`IncrBufferRefCount`): until
+    /// [`Self::unpin`], on-access pruning leaves it alone.
+    pub fn pin(&self, rel: RelFileLocator, blk: u32) {
+        let mut m = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        *m.entry((rel, blk)).or_default() += 1;
+    }
+
+    pub fn unpin(&self, rel: RelFileLocator, blk: u32) {
+        let mut m = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        if let std::collections::hash_map::Entry::Occupied(mut e) = m.entry((rel, blk)) {
+            *e.get_mut() -= 1;
+            if *e.get() == 0 {
+                e.remove();
+            }
+        }
+    }
+
+    pub(crate) fn pinned(&self, rel: RelFileLocator, blk: u32) -> bool {
+        let m = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        m.contains_key(&(rel, blk))
     }
 
     pub fn checksums(&self) -> bool {
