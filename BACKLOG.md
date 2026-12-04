@@ -1322,7 +1322,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: sj hunks gone (report join before/after); stock 0 diffs.
 
 ### P1-234 crash: index out of bounds in FULL JOIN over (inner join) LEFT JOIN (correctness)
-- status: todo
+- status: doing (agent, branch p1-234)
 - deps: —
 - owns: crates/query (plan: join tree / outer join handling)
 - do: found during P1-233 (happens with self-join elimination off): `select * from x full join ((sj a1 join sj a2 on a1.a = a2.a and a1.b > 0) left join x x2 on x2.v = a1.b) on true;` panics "index out of bounds: the len is 2 but the index is 4". Setup in build/scratch/fulljoin_crash.sql. Find and fix the root cause (likely relid/outer-join index bookkeeping when a FULL JOIN contains a LEFT JOIN over an inner join).
