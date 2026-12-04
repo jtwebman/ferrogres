@@ -19,3 +19,44 @@ SELECT * FROM pred_tab WHERE (a < 5 AND b IS NOT NULL AND c IS NOT NULL) IS TRUE
 EXPLAIN (COSTS OFF) SELECT * FROM pred_tab WHERE a < 3 AND b IS NOT NULL AND c IS NOT NULL;
 SELECT * FROM pred_tab WHERE a < 3 AND b IS NOT NULL AND c IS NOT NULL;
 DROP TABLE pred_tab;
+-- plpgsql: RETURN of a row expression needs exact column types
+create type sw_compostype as (x int, y varchar);
+create or replace function sw_compos() returns sw_compostype as $$
+begin
+  return (1, 'hello');
+end;
+$$ language plpgsql;
+select sw_compos();
+create or replace function sw_compos2() returns sw_compostype as $$
+begin
+  return (1, 'hello'::varchar);
+end;
+$$ language plpgsql;
+select sw_compos2();
+create or replace function sw_compos3() returns sw_compostype as $$
+begin
+  return (1, 'hello')::sw_compostype;
+end;
+$$ language plpgsql;
+select sw_compos3();
+drop function sw_compos();
+drop function sw_compos2();
+drop function sw_compos3();
+drop type sw_compostype;
+-- to_json() uses a SQL-language cast function; EXECUTE is checked
+CREATE USER regress_sw_u4;
+CREATE TYPE priv_testenum1 AS ENUM ('a');
+CREATE FUNCTION priv_testenum1_to_json(priv_testenum1) RETURNS json
+  LANGUAGE sql IMMUTABLE AS $$ SELECT to_json($1::text) $$;
+CREATE CAST (priv_testenum1 AS json) WITH FUNCTION priv_testenum1_to_json(priv_testenum1);
+REVOKE ALL ON FUNCTION priv_testenum1_to_json(priv_testenum1) FROM PUBLIC;
+SELECT to_json('a'::priv_testenum1); -- superuser, succeed
+SET SESSION AUTHORIZATION regress_sw_u4;
+SELECT to_json('a'::priv_testenum1); -- other user, fail
+SELECT to_jsonb('a'::priv_testenum1); -- other user, fail
+RESET SESSION AUTHORIZATION;
+SELECT to_jsonb('a'::priv_testenum1);
+DROP CAST (priv_testenum1 AS json);
+DROP FUNCTION priv_testenum1_to_json(priv_testenum1);
+DROP TYPE priv_testenum1;
+DROP USER regress_sw_u4;
