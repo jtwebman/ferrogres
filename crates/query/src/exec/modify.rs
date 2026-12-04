@@ -304,6 +304,13 @@ fn sys_layout(layout: &mut Layout, rti: usize, base: usize) {
     }
 }
 
+/// `convert_tuples_by_name` returns no map: the leaf's columns are the root's.
+fn needs_no_conversion(t: &Target) -> bool {
+    t.map.as_ref().is_none_or(|m| {
+        m.len() == t.attrs.len() && m.iter().enumerate().all(|(i, &a)| a as usize == i + 1)
+    })
+}
+
 /// A row RETURNING's OLD or NEW reads: columns, tid, tableoid.
 type Side<'a> = Option<(&'a [Option<Datum>], Option<Tid>, storage::Oid)>;
 
@@ -987,15 +994,25 @@ fn on_conflict_update(
     check_not_null(cx, t.rel, t.attrs, &new)?;
     check_checks(cx, t.rel, t.attrs, &t.checks, &new)?;
     let keys = crate::indexcmds::keys_updated(&t.indexes, &old, &new);
-    let newtid = match heapam::update_wait(
-        cx.xact,
-        Some(&cx.wait(&t.rel.relname)),
-        t.loc,
-        tid,
-        &t.desc,
-        &new,
-        keys,
-    )? {
+    // matches nodeModifyTable.c ExecOnConflictUpdate: the conflicting row is
+    // locked first (so the new version carries our xmax, visible in RETURNING).
+    let mode = if keys {
+        heapam::LockMode::Exclusive
+    } else {
+        heapam::LockMode::NoKeyExclusive
+    };
+    let w = cx.wait(&t.rel.relname);
+    let policy = storage::lmgr::WaitPolicy::Block;
+    if let Err(f) = heapam::lock_tuple(cx.xact, &w, policy, t.loc, tid, mode, cx.snapshot.curcid)? {
+        if let TmFailure::SelfModified { cmax } = f
+            && t.trigs.is_none()
+            && cmax == cx.xact.command_id(false)
+        {
+            return Ok(None);
+        }
+        return Err(concurrent(cx.xact_snapshot, true, f));
+    }
+    let newtid = match heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &new, keys)? {
         Ok(n) => n,
         // ExecUpdate's TM_SelfModified: already updated by this command
         // (a data-modifying WITH query the SET read), nothing to do.
@@ -1088,6 +1105,9 @@ struct Mt<'c, 'p, 'a> {
     view_checks: Vec<(&'p str, ExprState)>,
     /// INSERT ... ON CONFLICT DO UPDATE: routed partitions must allow UPDATE.
     on_conflict_update: bool,
+    /// The last written row was routed to a partition needing no tuple
+    /// conversion, so stock's slot stays virtual: no system columns.
+    virtual_slot: bool,
 }
 
 /// `CheckValidResultRel`'s replica identity checks of the commands `relid`
@@ -1291,6 +1311,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             rls,
             view_checks,
             on_conflict_update,
+            virtual_slot: false,
         };
         let key = super::instr::key(plan);
         return run_merge(&mut mt, m, returning, child, !children.is_empty(), key);
@@ -1419,6 +1440,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
         rls,
         view_checks: Vec::new(),
         on_conflict_update,
+        virtual_slot: false,
     };
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
@@ -1774,6 +1796,13 @@ impl<'c> Mt<'c, '_, '_> {
         old: Option<(Tid, storage::Oid)>,
         main: (Tid, storage::Oid),
     ) -> Result<()> {
+        if self.virtual_slot {
+            // matches execExprInterp.c ExecEvalSysVar / tuptable.c tts_virtual_getsysattr
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot retrieve a system column in this context"
+            ));
+        }
         for ids in [Some(main), old, new] {
             match ids {
                 Some((tid, toid)) => r.extend(self.sys_values(toid, tid)?),
@@ -1821,6 +1850,9 @@ impl<'c> Mt<'c, '_, '_> {
             None => main.clone(),
         };
         let t: &Target = &tt;
+        // ExecInsert (execPartition.c): a tuple needing no conversion stays in the
+        // plan's virtual slot, which has no system columns.
+        self.virtual_slot = routed.is_some() && needs_no_conversion(t);
         // the updated columns, as the child's attribute numbers
         // (ExecGetUpdatedCols)
         let leaf_updated: Vec<bool>;
@@ -2039,6 +2071,7 @@ impl<'c> Mt<'c, '_, '_> {
             let (leaf, mut lrow) = self.router.as_ref().unwrap().route(cx, &root_row)?;
             ensure_target(cx, &mut self.others, relid, leaf, operation)?;
             let dt = self.others.iter().find(|o| o.0 == leaf).unwrap().1.clone();
+            self.virtual_slot = needs_no_conversion(&dt);
             if let Some(rt) = &dt.trigs
                 && !rt.before_row(cx, BEFORE, INSERT, None, Some(&mut lrow), None)?
             {
