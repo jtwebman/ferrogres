@@ -1926,20 +1926,23 @@ fn copy_from(
                             if o.on_error == OnError::SetNull
                                 && typeio::input_null(&ecx.io, a.atttypid).is_err()
                             {
-                                let tn = ecx
-                                    .io
-                                    .cat
-                                    .typ(a.atttypid)
-                                    .map_or("?", |t| t.typname.as_str());
-                                return Err(error!(
+                                let io = &ecx.io;
+                                let tn = crate::analyze::format_type_be(io.cat, io.sp, a.atttypid);
+                                let mut e = error!(
                                     sqlstate::NOT_NULL_VIOLATION,
                                     "domain %s does not allow null values",
-                                    tn
+                                    &tn
                                 )
                                 .detail(
                                     "ON_ERROR SET_NULL cannot be applied because column \"%s\" (domain %s) does not accept null values.",
                                     errors::args![a.attname.clone(), tn],
-                                ));
+                                );
+                                if let Some(t) = io.cat.typ(a.atttypid) {
+                                    e.schema =
+                                        io.cat.namespace(t.typnamespace).map(|n| n.nspname.clone());
+                                    e.datatype = Some(t.typname.clone());
+                                }
+                                return Err(e);
                             }
                             soft_error(o, &wh, &mut num_errors, &mut row_erroneous, notices);
                             if o.on_error == OnError::Ignore {
