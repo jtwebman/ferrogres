@@ -278,12 +278,11 @@ impl<'a> BtScan<'a> {
             let pass = match (&k.k.arg, v) {
                 (None, v) => v.is_none(),
                 (Some(_), None) => {
-                    // NULLs sort at one end: past them nothing matches.
+                    // NULLs sort at one end: past them nothing matches;
+                    // before them, the scan goes on (it may have started
+                    // at that end of the index).
                     let stop = (k.req_fwd || k.req_bkwd) && (col.nulls_first == self.backward);
-                    if stop {
-                        return Ok((false, false));
-                    }
-                    false
+                    return Ok((false, !stop));
                 }
                 (Some(arg), Some(v)) => {
                     let c = call_cmp(
