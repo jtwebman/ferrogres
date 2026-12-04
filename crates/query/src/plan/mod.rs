@@ -3724,8 +3724,31 @@ impl Planner<'_, '_> {
                 };
             }
             if let Some((tlist, _)) = post {
+                let mut tlist = tlist.clone();
+                // matches pathnode.c create_projection_path: no projection
+                // directly above another (no Sort or Unique came between):
+                // the final target is computed over the lower one's input.
+                if let Plan::Result {
+                    tlist: lower,
+                    qual,
+                    child: Some(c),
+                } = &plan
+                    && qual.is_empty()
+                    && !matches!(**c, Plan::ProjectSet { .. })
+                {
+                    for e in &mut tlist {
+                        crate::nodes::read::map_vars(e, 0, &mut |v, d| {
+                            (v.varno == RESULT_VARNO && v.varlevelsup == 0 && d == 0)
+                                .then(|| lower[v.varattno as usize - 1].clone())
+                        });
+                    }
+                    let Plan::Result { child, .. } = plan else {
+                        unreachable!()
+                    };
+                    plan = *child.unwrap();
+                }
                 let proj = Plan::Result {
-                    tlist: tlist.clone(),
+                    tlist,
                     qual: Vec::new(),
                     child: Some(Box::new(plan)),
                 };

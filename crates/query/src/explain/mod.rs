@@ -342,6 +342,9 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.out.begin();
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
+    let mut trivial = HashSet::new();
+    ex.junk_trivial(&prepared.plan.plan, top, true, CP_EXACT_TLIST, &mut trivial);
+    ex.trivial = trivial;
     ex.node(&prepared.plan.plan, top, None, None, true, CP_EXACT_TLIST);
     if opts.memory {
         // ponytail: no memory contexts; plausible fixed sizes
@@ -555,7 +558,29 @@ fn computes_over_srf(tlist: &[Expr], c: &Plan) -> bool {
             .any(|e| !matches!(e, Expr::Var(_) | Expr::Const(_)) && over_srf(e))
 }
 
-fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
+/// A projection computing expressions over a node that can't project
+/// (the final target over a Sort or Unique, `make_sort_input_target`)
+/// stays its own Result (createplan.c `is_projection_capable_plan`).
+fn computes_over_nonprojecting(tlist: &[Expr], c: &Plan) -> bool {
+    matches!(
+        c,
+        Plan::Sort { .. }
+            | Plan::Unique { .. }
+            | Plan::Limit { .. }
+            | Plan::LockRows { .. }
+            | Plan::Material { .. }
+    ) && tlist.iter().any(|e| !matches!(e, Expr::Var(_)))
+}
+
+fn shown(p: &Plan, lvl: usize) -> Shown<'_> {
+    shown_junk(p, lvl, false)
+}
+
+/// [`shown`]; `junk`: a subquery scan at `p` whose parent takes a physical
+/// target list is trivial though its subquery has resjunk columns
+/// (plancat.c build_physical_tlist keeps them; setrefs.c
+/// trivial_subqueryscan).
+fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool) -> Shown<'_> {
     let raw = p;
     let mut proj = None;
     let mut quals = Vec::new();
@@ -570,7 +595,8 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 child: Some(c),
             } if (qual.iter().all(has_vars) || matches!(**c, Plan::Agg { .. }))
                 && !projects_append(tlist, qual, c)
-                && !computes_over_srf(tlist, c) =>
+                && !computes_over_srf(tlist, c)
+                && !computes_over_nonprojecting(tlist, c) =>
             {
                 proj.get_or_insert((&tlist[..], &**c, lvl));
                 quals.extend(qual.iter().map(|q| (q, &**c, lvl)));
@@ -580,9 +606,9 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 qual,
                 child,
                 level,
-                projects: false,
+                projects,
                 ..
-            } if qual.is_empty() => {
+            } if qual.is_empty() && (!projects || (junk && std::ptr::eq(p, raw))) => {
                 if let Some(l) = level {
                     folded.push((p, lvl));
                     lvl = *l;
@@ -847,6 +873,13 @@ pub(crate) struct Ex<'a> {
     /// function it computes prints bare, one from below parenthesized
     /// (get_variable).
     cur_window: std::cell::Cell<*const Plan>,
+    /// The indexed expressions of the index-only scan's quals being shown:
+    /// stock's INDEX_VAR Vars over a non-Var index column print
+    /// parenthesized (ruleutils.c get_special_variable).
+    index_exprs: RefCell<Vec<*const Expr>>,
+    /// Subquery scans setrefs.c removes though their subquery has resjunk
+    /// columns (`shown_junk`), found by [`Self::junk_trivial`].
+    trivial: HashSet<*const Plan>,
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
@@ -924,6 +957,8 @@ impl<'a> Ex<'a> {
             printed: HashSet::new(),
             minmax_levels: HashSet::new(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
+            index_exprs: RefCell::default(),
+            trivial: HashSet::new(),
             windows: HashMap::new(),
             ctx,
             stats: None,
@@ -1478,8 +1513,19 @@ impl<'a> Ex<'a> {
         top: bool,
         flags: u8,
     ) {
-        let sh = shown(raw, lvl);
-        let est = self.est(raw, lvl);
+        let sh = shown_junk(raw, lvl, self.trivial.contains(&(raw as *const Plan)));
+        let est = match sh.folded.first() {
+            Some((
+                Plan::SubqueryScan {
+                    projects: true,
+                    child,
+                    level: Some(l),
+                    ..
+                },
+                _,
+            )) => self.est(child, *l),
+            _ => self.est(raw, lvl),
+        };
         let top = top || sh.lvl != lvl;
         // a query level's top node returns its exact target list
         let flags = if top || sh.exact {
@@ -1848,6 +1894,35 @@ impl<'a> Ex<'a> {
             self.out.indent = save_indent;
         }
         self.out.close_group("Plan", true);
+    }
+
+    /// The subquery scans under `raw` (shown with `top` and `flags` as
+    /// [`Self::node`] does) whose parent takes a physical target list.
+    /// ponytail: not inside SubPlans and InitPlans.
+    fn junk_trivial(
+        &self,
+        raw: &'a Plan,
+        lvl: usize,
+        top: bool,
+        flags: u8,
+        out: &mut HashSet<*const Plan>,
+    ) {
+        let junk = !top && flags & (CP_EXACT_TLIST | CP_SMALL_TLIST) == 0;
+        let sh = shown_junk(raw, lvl, junk);
+        if let Some((Plan::SubqueryScan { projects: true, .. }, _)) = sh.folded.first() {
+            out.insert(raw);
+        }
+        let top = top || sh.lvl != lvl;
+        let flags = if top || sh.exact {
+            CP_EXACT_TLIST
+        } else {
+            flags
+        };
+        let cf = self.child_flags(sh.p, flags, sh.lvl);
+        for (i, (c, l, _)) in self.children(&sh).into_iter().enumerate() {
+            let f = cf.get(i).copied().unwrap_or(CP_EXACT_TLIST);
+            self.junk_trivial(c, l, l != sh.lvl, f, out);
+        }
     }
 
     /// A Param's referent, prefixed, parenthesized unless atomic.
@@ -2498,8 +2573,30 @@ impl<'a> Ex<'a> {
                     self.show_storage(sh);
                 }
             }
-            Plan::IndexScan { qual, index, .. } => {
+            Plan::IndexScan {
+                qual,
+                index,
+                index_only,
+                ..
+            } => {
                 let prefix = self.opts.verbose;
+                if *index_only {
+                    let mut ix = self.index_exprs.borrow_mut();
+                    for (_, e) in index.quals.iter().chain(&index.orderbys) {
+                        let ops: &[Expr] = match e {
+                            Expr::Op(o) => &o.args[..1],
+                            Expr::ScalarArrayOp(o) => &o.args[..1],
+                            Expr::NullTest(n) => std::slice::from_ref(&*n.arg),
+                            Expr::RowCompare(r) => &r.largs,
+                            _ => &[],
+                        };
+                        ix.extend(
+                            ops.iter()
+                                .filter(|o| !matches!(cost::strip(o), Expr::Var(_)))
+                                .map(|o| o as *const Expr),
+                        );
+                    }
+                }
                 let iq: Vec<At<'a>> = index.quals.iter().map(|(_, e)| (e, p, lvl)).collect();
                 self.show_qual_sorted("Index Cond", &iq, prefix, false);
                 if !iq.is_empty() {

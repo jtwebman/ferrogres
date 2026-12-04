@@ -248,14 +248,18 @@ impl<'a> Ex<'a> {
                     lvl,
                 });
             }
-        } else if let Some(Plan::SubqueryScan {
-            qual,
-            child,
-            level,
-            projects,
-            ..
-        }) = find(ctx, &|p| scanrelid(p) == Some(varno))
-            && ((qual.is_empty() && !projects) || varno == SETOP_VARNO)
+        } else if let Some(
+            scan @ Plan::SubqueryScan {
+                qual,
+                child,
+                level,
+                projects,
+                ..
+            },
+        ) = find(ctx, &|p| scanrelid(p) == Some(varno))
+            && ((qual.is_empty() && !projects)
+                || varno == SETOP_VARNO
+                || self.trivial.contains(&(scan as *const Plan)))
             && a > 0
             && let Some(c) = out_col(child, a - 1, level.unwrap_or(lvl))
         {
@@ -922,6 +926,25 @@ impl<'a> Ex<'a> {
 
     /// `get_rule_expr`.
     fn expr(
+        &self,
+        buf: &mut String,
+        e: &Expr,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+        showimplicit: bool,
+    ) {
+        // an index-only scan's INDEX_VAR over an index expression
+        if self.index_exprs.borrow().contains(&(e as *const Expr)) {
+            buf.push('(');
+            self.expr_node(buf, e, ctx, lvl, prefix, showimplicit);
+            buf.push(')');
+        } else {
+            self.expr_node(buf, e, ctx, lvl, prefix, showimplicit);
+        }
+    }
+
+    fn expr_node(
         &self,
         buf: &mut String,
         e: &Expr,

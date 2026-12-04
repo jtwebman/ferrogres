@@ -8019,6 +8019,19 @@ fn near_pass_159b() {
     );
 }
 
+/// `sql/near_pass_167.sql` (P1-200: trivial subquery scan over a subquery
+/// with resjunk columns, index-only scan index expressions parenthesized,
+/// final projection Result over a Sort, no projection under another);
+/// both protocols.
+#[test]
+fn near_pass_167() {
+    difftest_file(
+        "near_pass_167.sql",
+        include_str!("sql/near_pass_167.sql"),
+        25,
+    );
+}
+
 /// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,
 /// COPY FREEZE after a subtransaction TRUNCATE, whole-row CHECK names,
 /// composite domains in SQL functions, hard CHECK errors in
