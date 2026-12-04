@@ -1110,7 +1110,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: temp passes individually; stock 0 diffs.
 
 ### P1-210 predicate: hash/merge clauses must reference both sides; outer-join qual placement
-- status: doing (agent, branch p1-210)
+- status: done
+- note: predicate 9→7 hunks; left: outer-join reordering (P1-211), partial/expression index use (pred_tab_exprs_idx/pred_tab_pred_idx), IS DISTINCT FROM ROW(...) → <>, lines ~793/812 uninspected.
 - deps: —
 - owns: crates/query (plan: join clause classification, hash/merge clause selection)
 - do: predicate.out (167 run): we build `Hash Left Join` with `Hash Cond: (t1.a = 1)` — a clause referencing only the outer rel used as a hash clause (stock: Nested Loop Left Join, Join Filter: (t1.a = 1), Materialize). Stock's hash/merge clauses need clause_sides_match_join (one side only outer rels, other only inner rels, both non-empty) — joinpath.c hash_inner_and_outer / select_mergejoin_clauses, initsplan distribute_qual_to_rels for outer-join quals. Also predicate's IS NOT NULL qual placement over nested outer joins (Join Filter: (t3.b IS NOT NULL) placement, Materialize nodes). Check other files' diffs for the same pattern (grep `Hash Cond: (.* = [0-9]` in regression.diffs).
@@ -1835,6 +1836,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-210: hash_clauses require both sides non-empty and disjoint (make_restrictinfo_internal can_join): `t1.a = 1` ON clauses were used as Hash Conds; now Join Filters. Stock join_clause_sides. Whole stock 222/222. Regress before merge: 179/243.
 - P1-209: ARRAY(subquery) uses get_promoted_array_type (int2vector[]/oidvector[]); BEGIN ATOMIC bodies allow INSERT ... SELECT and column lists; Query.is_return → `RETURN` in pg_get_functiondef; body deps via queries_references (CASCADE lists, information_schema routine_column/table_usage); "will be effectively temporary" NOTICE. create_function_sql, arrays pass. Stock sqlbody_int2vector. Whole stock 220/220.
 - P1-208: no change: stock also cleans temp schemas after the client disconnects (raced 13/400 against stock).
 - P1-207: ON COMMIT actions like PreCommit_on_commit_actions (truncate DELETE ROWS tables, then one CASCADE drop of ON COMMIT DROP tables; partitioned tables not truncated — was "could not find relation mapping"/"cache lookup failed"); heap_truncate_check_fks shared with TRUNCATE; func-style type cast skips pg_temp; storage Transaction accessed_temp flag → PREPARE refused; current_schema() creates a pending temp namespace. Stock temp_oncommit. Whole stock 219/219.
