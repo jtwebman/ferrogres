@@ -148,8 +148,8 @@ pub(crate) fn rel_consider_parallel(
 }
 
 impl super::Planner<'_, '_> {
-    /// The workers of the lone FROM table `rti`'s partial seq scan with
-    /// `quals` (`create_plain_partial_paths`); 0: no partial path.
+    /// The workers of table `rti`'s partial scans with `quals`
+    /// (`create_plain_partial_paths`); 0: no partial path.
     pub(super) fn partial_workers(&self, rti: usize, relid: Oid, quals: &[Expr]) -> u32 {
         let Some(env) = self.g.env else { return 0 };
         // ponytail: no parallel index scans yet; with seq scans disabled a
@@ -157,7 +157,6 @@ impl super::Planner<'_, '_> {
         let disabled = !env.enable.seqscan && self.cat.rel(relid).is_some_and(|r| r.relhasindex);
         if !self.g.parallel_ok
             || disabled
-            || !matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
             || !rel_consider_parallel(self.cat, self.q.rte(rti), quals)
         {
             return 0;
@@ -222,13 +221,8 @@ impl super::Planner<'_, '_> {
         let Some(partial) = self.partial.clone() else {
             return Ok(Vec::new());
         };
-        let Plan::SeqScan {
-            parallel: workers, ..
-        } = partial
-        else {
-            return Ok(Vec::new());
-        };
-        if !self.can_partial_agg() {
+        let workers = partial.parallel_workers();
+        if workers == 0 || !self.can_partial_agg() {
             return Ok(Vec::new());
         }
         let gc = self.group_clause();

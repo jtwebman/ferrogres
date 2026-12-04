@@ -1660,7 +1660,15 @@ impl<'a> Ex<'a> {
                     ("Bitmap Heap Scan".into(), "Bitmap Heap Scan", None, None)
                 }
                 Plan::TidScan { range: false, .. } => ("Tid Scan".into(), "Tid Scan", None, None),
-                Plan::TidScan { .. } => ("Tid Range Scan".into(), "Tid Range Scan", None, None),
+                Plan::TidScan { parallel: 0, .. } => {
+                    ("Tid Range Scan".into(), "Tid Range Scan", None, None)
+                }
+                Plan::TidScan { .. } => (
+                    "Parallel Tid Range Scan".into(),
+                    "Tid Range Scan",
+                    None,
+                    None,
+                ),
                 Plan::BitmapIndexScan { .. } => {
                     ("Bitmap Index Scan".into(), "Bitmap Index Scan", None, None)
                 }
@@ -1786,7 +1794,7 @@ impl<'a> Ex<'a> {
             if let Some(n) = &plan_name {
                 self.out.text("Subplan Name", n);
             }
-            let aware = matches!(p, Plan::SeqScan { parallel, .. } if *parallel > 0);
+            let aware = p.parallel_workers() > 0;
             self.out.boolean("Parallel Aware", aware);
             self.out.boolean("Async Capable", false);
         }
@@ -3693,6 +3701,7 @@ impl<'a> Estimator<'a> {
                     .borrow_mut()
                     .insert((lvl, *scanrelid), (tuples, tuples, *relid));
                 let mut e = scan(qual, tuples, 0.0, 0.0);
+                let rel_rows = e.rows;
                 if *parallel > 0 {
                     // cost_seqscan: the CPU cost and rows are per worker
                     let div = cp.parallel_divisor(*parallel);
@@ -3702,7 +3711,7 @@ impl<'a> Estimator<'a> {
                 e.total += page_cost * pages;
                 self.rels
                     .borrow_mut()
-                    .insert((lvl, *scanrelid), (tuples, e.rows, *relid));
+                    .insert((lvl, *scanrelid), (tuples, rel_rows, *relid));
                 e.width = self.cols_width(lvl, *scanrelid, *relid, cols);
                 e
             }
@@ -3942,10 +3951,23 @@ impl<'a> Estimator<'a> {
                             + cp.parallel_tuple_cost * sub.rows,
                         ..sub
                     }
-                } else if merge.is_empty() {
-                    cp.gather(sub, *workers)
                 } else {
-                    cp.gather_merge(sub, *workers)
+                    // a base relation's partial scan: the relation's rows
+                    let mut c: &Plan = child;
+                    while let Plan::Sort { child, .. } = c {
+                        c = child;
+                    }
+                    let rows = match c {
+                        Plan::SeqScan { scanrelid, .. } | Plan::TidScan { scanrelid, .. } => {
+                            self.rels.borrow().get(&(lvl, *scanrelid)).map(|r| r.1)
+                        }
+                        _ => None,
+                    };
+                    if merge.is_empty() {
+                        cp.gather(sub, *workers, rows)
+                    } else {
+                        cp.gather_merge(sub, *workers, rows)
+                    }
                 }
             }
             Plan::MergeJoin {
@@ -4477,6 +4499,33 @@ impl<'a> Estimator<'a> {
             e.startup += qc.startup;
             e.total += qc.startup + e.rows * qc.per_tuple;
             e.rows = clamp_row_est(e.rows * self.selectivity(&merged, lvl));
+        }
+        if let Plan::Agg {
+            group,
+            aggs,
+            child,
+            split: AggSplit::Initial,
+            ..
+        } = p
+        {
+            // the partial grouping target: the group columns and the
+            // aggregates' (serialized) transition values
+            let keys: Vec<Expr> = (group.iter())
+                .filter_map(|k| out_col(child, k.col, lvl).map(|c| c.expr.into_owned()))
+                .collect();
+            let aw: i32 = (aggs.iter())
+                .map(|a| {
+                    let t = self.cat.aggregate(a.aggfnoid).map_or(0, |ag| {
+                        if ag.aggtranstype == 2281 && ag.aggserialfn != 0 {
+                            types::typoid::BYTEA
+                        } else {
+                            ag.aggtranstype
+                        }
+                    });
+                    cost::typavgwidth(self.cat, t, -1)
+                })
+                .sum();
+            e.width = self.width(&keys, lvl) + aw;
         }
         if let Some((tl, _, _)) = sh.proj {
             let tc = self.qual_cost(tl.iter());

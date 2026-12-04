@@ -89,10 +89,11 @@ impl Params {
         d
     }
 
-    /// costsize.c `cost_gather` over a partial path's estimate (rows as
-    /// `compute_gather_rows`).
-    pub fn gather(&self, sub: Est, workers: u32) -> Est {
-        let rows = clamp_row_est(sub.rows * self.parallel_divisor(workers));
+    /// costsize.c `cost_gather` over a partial path's estimate; `rows`:
+    /// the relation's (else `compute_gather_rows`, generate_gather_paths'
+    /// `override_rows`).
+    pub fn gather(&self, sub: Est, workers: u32, rows: Option<f64>) -> Est {
+        let rows = rows.unwrap_or_else(|| clamp_row_est(sub.rows * self.parallel_divisor(workers)));
         Est {
             startup: sub.startup + self.parallel_setup_cost,
             total: sub.total + self.parallel_setup_cost + self.parallel_tuple_cost * rows,
@@ -101,9 +102,10 @@ impl Params {
         }
     }
 
-    /// costsize.c `cost_gather_merge` (its input already sorted).
-    pub fn gather_merge(&self, sub: Est, workers: u32) -> Est {
-        let rows = clamp_row_est(sub.rows * self.parallel_divisor(workers));
+    /// costsize.c `cost_gather_merge` (its input already sorted); `rows`
+    /// as for [`Params::gather`].
+    pub fn gather_merge(&self, sub: Est, workers: u32, rows: Option<f64>) -> Est {
+        let rows = rows.unwrap_or_else(|| clamp_row_est(sub.rows * self.parallel_divisor(workers)));
         let n = workers as f64 + 1.0;
         let logn = n.log2();
         let cmp = 2.0 * self.cpu_operator_cost;

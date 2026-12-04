@@ -54,3 +54,25 @@ set debug_parallel_query = regress;
 explain (costs off) select count(*) from pp;
 select count(*) from pp;
 reset debug_parallel_query;
+-- P1-226: parallel TID range scans, Gather of a base relation in a join
+set parallel_setup_cost = 0;
+set parallel_tuple_cost = 0;
+set min_parallel_table_scan_size = 0;
+set max_parallel_workers_per_gather = 4;
+create table ptid (id int, data text) with (fillfactor = 10);
+insert into ptid select i, repeat('x', 100) from generate_series(1, 200) i;
+explain select count(*) from ptid where ctid < '(30,1)';
+select count(*) from ptid where ctid > '(10,0)' and ctid < '(30,1)';
+explain (costs off) select t.ctid, t2.c from ptid t,
+  lateral (select count(*) c from ptid t2 where t2.ctid <= t.ctid) t2
+  where t.ctid < '(1,0)';
+select t.ctid, t2.c from ptid t,
+  lateral (select count(*) c from ptid t2 where t2.ctid <= t.ctid) t2
+  where t.ctid < '(1,0)';
+explain (costs off) select r.lo, (select count(*) from ptid t where t.ctid >= (select r.lo)) c
+  from (values ('(30,0)'::tid), ('(10,0)'), ('(0,0)')) r(lo);
+explain select b, count(*) from pp group by b;
+reset parallel_setup_cost;
+reset parallel_tuple_cost;
+reset min_parallel_table_scan_size;
+reset max_parallel_workers_per_gather;

@@ -162,6 +162,13 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
         | Plan::Unique { child, .. } => out_col(child, i, lvl),
         // hashed DISTINCT
         Plan::Agg { layout, child, .. } if layout.is_empty() => out_col(child, i, lvl),
+        // a Partial Aggregate's group columns
+        Plan::Agg {
+            group,
+            child,
+            split: AggSplit::Initial,
+            ..
+        } if i < group.len() => out_col(child, group[i].col, lvl),
         // An inheritance parent's Append returns the parent's columns
         // (set_dummy_tlist_references keeps them as the parent's Vars).
         Plan::Append {

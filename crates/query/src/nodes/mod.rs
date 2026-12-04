@@ -2258,6 +2258,8 @@ pub enum Plan {
         qual: Vec<Expr>,
         tidcond: Expr,
         range: bool,
+        /// A parallel (partial) TID range scan's workers; 0: not parallel.
+        parallel: u32,
         cost: ScanCost,
     },
     /// The TIDs of `index` entries matching its quals (nodeBitmapIndexscan.c).
@@ -2659,6 +2661,14 @@ pub struct InhChild {
 }
 
 impl Plan {
+    /// A parallel-aware scan's workers (`parallel_workers`); 0: not one.
+    pub fn parallel_workers(&self) -> u32 {
+        match self {
+            Plan::SeqScan { parallel, .. } | Plan::TidScan { parallel, .. } => *parallel,
+            _ => 0,
+        }
+    }
+
     /// The `(rtindex, attnum)` of each output column of a scan or join.
     pub fn layout(&self) -> Vec<(usize, i16)> {
         match self {
