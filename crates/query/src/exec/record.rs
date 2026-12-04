@@ -8,8 +8,8 @@
 
 use super::typeio::{self, IoCx};
 pub use catalog::record::{
-    Mismatch,
-    Record, Stamp, attr_of_type, corrupt, deform, form, form_as, named_desc, stamp, type_of,
+    Mismatch, Record, Stamp, attr_of_type, corrupt, deform, form, form_as, named_desc, stamp,
+    type_of,
 };
 use catalog::{CatalogSnapshot, pseudo::RECORD};
 use errors::{Result, error, sqlstate};
@@ -115,7 +115,10 @@ pub fn deform_io(io: &IoCx, d: &Datum) -> Result<Record> {
 /// plan can outlive an ALTER of it).
 // matches src/backend/executor/execExprInterp.c ExecEvalFieldSelect
 pub fn check_field_type(io: &IoCx, d: &Datum, n: usize, want: Oid) -> Result<()> {
-    let now = io.env.as_ref().and_then(|e| e.session.catalog.borrow().clone());
+    let now = io
+        .env
+        .as_ref()
+        .and_then(|e| e.session.catalog.borrow().clone());
     let cat = now.as_deref().unwrap_or(io.cat);
     let Some((t, m)) = catalog::record::type_and_typmod(d) else {
         return Ok(());
@@ -124,13 +127,14 @@ pub fn check_field_type(io: &IoCx, d: &Datum, n: usize, want: Oid) -> Result<()>
     match rd.attrs.get(n.wrapping_sub(1)) {
         Some(a) if a.typid != 0 && a.typid != want => {
             let name = |t| crate::analyze::format_type_be(cat, io.sp, t);
-            Err(
-                error!(sqlstate::DATATYPE_MISMATCH, "attribute %d has wrong type", n as i32)
-                    .detail(
-                        "Table has type %s, but query expects %s.",
-                        errors::args![name(a.typid), name(want)],
-                    ),
+            Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "attribute %d has wrong type", n as i32
             )
+            .detail(
+                "Table has type %s, but query expects %s.",
+                errors::args![name(a.typid), name(want)],
+            ))
         }
         _ => Ok(()),
     }
@@ -328,7 +332,7 @@ pub fn cmp_native(prosrc: &str) -> Option<super::funcs::Native> {
         ($mode:expr, |$c:ident| $e:expr) => {
             Scalar(|cx, a| {
                 let (x, y) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
-                let (x, y) = (deform_io(&cx.io, x)?, deform_io(&cx.io, y)?);
+                let (x, y) = (deform_io(cx.io, x)?, deform_io(cx.io, y)?);
                 let $c = compare_records(cx.io.cat, &x, &y, $mode)?;
                 Ok(Some($e))
             })

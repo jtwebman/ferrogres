@@ -1129,13 +1129,52 @@ impl CatalogSnapshot {
             ($($f:ident),* $(,)?) => { $(a.$f == b.$f)&&* };
         }
         let rest = same!(
-            database, authid, auth_members, namespace, proc, aggregate, operator, cast,
-            transform, attrdef, constraint, collation, conversion, am, opclass, opfamily,
-            amop, amproc, db_role_setting, language, inherits, partitioned_table, range,
-            enums, ts_parser, ts_template, ts_dict, ts_config, ts_config_map, extension,
-            rewrite, policy, statistic_ext, event_trigger, default_acl, publication,
-            publication_rel, publication_namespace, subscription_rel, fdw, foreign_server,
-            user_mapping, foreign_table, trigger, sqlbody, identity_seqs,
+            database,
+            authid,
+            auth_members,
+            namespace,
+            proc,
+            aggregate,
+            operator,
+            cast,
+            transform,
+            attrdef,
+            constraint,
+            collation,
+            conversion,
+            am,
+            opclass,
+            opfamily,
+            amop,
+            amproc,
+            db_role_setting,
+            language,
+            inherits,
+            partitioned_table,
+            range,
+            enums,
+            ts_parser,
+            ts_template,
+            ts_dict,
+            ts_config,
+            ts_config_map,
+            extension,
+            rewrite,
+            policy,
+            statistic_ext,
+            event_trigger,
+            default_acl,
+            publication,
+            publication_rel,
+            publication_namespace,
+            subscription_rel,
+            fdw,
+            foreign_server,
+            user_mapping,
+            foreign_table,
+            trigger,
+            sqlbody,
+            identity_seqs,
         );
         if !rest {
             return false;
@@ -1155,7 +1194,11 @@ impl CatalogSnapshot {
                 .filter(|k| !new.contains_key(*k))
                 .cloned()
                 .collect();
-            out.extend((new.iter()).filter(|(k, r)| old.get(*k) != Some(*r)).map(|(k, _)| k.clone()));
+            out.extend(
+                (new.iter())
+                    .filter(|(k, r)| old.get(*k) != Some(*r))
+                    .map(|(k, _)| k.clone()),
+            );
             out
         }
         let class_ok = changed(&a.class, &b.class, |c| c.oid)
@@ -1164,20 +1207,26 @@ impl CatalogSnapshot {
         let att_ok = changed(&a.attribute, &b.attribute, |c| (c.attrelid, c.attnum))
             .iter()
             .all(|(r, _)| !deps.contains(r));
-        let typ_ok = changed(&a.typ, &b.typ, |t| t.oid).iter().all(|o| {
-            match (self.typ(*o), now.typ(*o)) {
-                (Some(x), Some(y)) => {
-                    x.typrelid != 0 && x.typrelid == y.typrelid && !deps.contains(&x.typrelid)
-                }
-                (Some(t), None) | (None, Some(t)) => !deps.contains(&t.typrelid),
-                (None, None) => true,
-            }
-        });
+        let typ_ok =
+            changed(&a.typ, &b.typ, |t| t.oid)
+                .iter()
+                .all(|o| match (self.typ(*o), now.typ(*o)) {
+                    (Some(x), Some(y)) => {
+                        x.typrelid != 0 && x.typrelid == y.typrelid && !deps.contains(&x.typrelid)
+                    }
+                    (Some(t), None) | (None, Some(t)) => !deps.contains(&t.typrelid),
+                    (None, None) => true,
+                });
         // (a rewrite's new TOAST index, say)
-        let index_ok = changed(&a.index, &b.index, |i| i.indexrelid).iter().all(|o| {
-            let heap = |c: &CatalogSnapshot| c.index(*o).map(|i| i.indrelid);
-            [heap(self), heap(now)].iter().flatten().all(|h| !deps.contains(h))
-        });
+        let index_ok = changed(&a.index, &b.index, |i| i.indexrelid)
+            .iter()
+            .all(|o| {
+                let heap = |c: &CatalogSnapshot| c.index(*o).map(|i| i.indrelid);
+                [heap(self), heap(now)]
+                    .iter()
+                    .flatten()
+                    .all(|h| !deps.contains(h))
+            });
         class_ok && att_ok && typ_ok && index_ok
     }
 

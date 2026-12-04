@@ -8124,8 +8124,15 @@ fn datum_versions() {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let sum = difftest::compare(&mut a, &mut b, &script, "datum_versions.sql", &opts, &mut out)
-            .unwrap();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "datum_versions.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
         assert!(sum.statements > 40, "{sum:?}");
         assert_eq!(
             sum.differ,

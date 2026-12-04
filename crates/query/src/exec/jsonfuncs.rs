@@ -980,7 +980,7 @@ fn null_row(cx: &FnCx, t: &Target, base: Option<&Datum>) -> Result<Row> {
     match (base, cx.scalar) {
         (Some(b), true) => Ok(vec![Some(b.clone())]),
         (None, true) => Ok(vec![None]),
-        (Some(b), false) => Ok(record::deform_io(&cx.io, b)?.vals),
+        (Some(b), false) => Ok(record::deform_io(cx.io, b)?.vals),
         (None, false) => Ok(vec![None; n]),
     }
 }

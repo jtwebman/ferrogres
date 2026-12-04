@@ -1615,7 +1615,7 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
             let d = a[0].as_ref().unwrap();
             let (typid, typmod) =
                 catalog::record::type_and_typmod(d).ok_or_else(catalog::record::corrupt)?;
-            let natts = super::record::deform_io(&cx.io, d)?.desc.len();
+            let natts = super::record::deform_io(cx.io, d)?.desc.len();
             let s = format!(
                 "type {}, typmod is default: {}, natts {natts}",
                 crate::analyze::format_type_be(cx.io.cat, cx.io.sp, typid),
@@ -1629,7 +1629,7 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
             Ok(Some(text(s.into_bytes())))
         }),
         "expanded_record_field_text" => Native::Scalar(|cx, a| {
-            let mut r = super::record::deform_io(&cx.io, a[0].as_ref().unwrap())?;
+            let mut r = super::record::deform_io(cx.io, a[0].as_ref().unwrap())?;
             let n = a[1].as_ref().unwrap().as_i32();
             if n < 1 || n as usize > r.desc.len() {
                 return Err(error!(
@@ -1672,7 +1672,7 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
         }),
         // regress.c overpaid: GetAttributeByName(tuple, "salary") > 699
         "overpaid" => Native::Scalar(|cx, a| {
-            let r = super::record::deform_io(&cx.io, a[0].as_ref().unwrap())?;
+            let r = super::record::deform_io(cx.io, a[0].as_ref().unwrap())?;
             let Some(i) = r
                 .desc
                 .iter()

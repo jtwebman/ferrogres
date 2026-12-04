@@ -632,8 +632,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         let Some((d, er)) = self.ret_datum.take() else {
             return Ok(());
         };
-        let callers = er
-            && (trigger || catalog::record::type_of(&d) == Some(self.func.fn_rettype));
+        let callers = er && (trigger || catalog::record::type_of(&d) == Some(self.func.fn_rettype));
         let (cols, row) = match self.datum_row(&d) {
             Err(e) if callers => {
                 self.annotated = true;
@@ -860,9 +859,15 @@ impl<'f, 'a> Estate<'f, 'a> {
                 let desc = match &self.vals[f.recparentno] {
                     Val::Rec(Some(r))
                         if r.desc.is_none()
-                            && self.cat.typ(self.cat.base_type(r.typid)).is_some_and(|t| t.typrelid != 0) =>
+                            && self
+                                .cat
+                                .typ(self.cat.base_type(r.typid))
+                                .is_some_and(|t| t.typrelid != 0) =>
                     {
-                        Some(Rc::new(catalog::record::row_desc(&self.cat, self.cat.base_type(r.typid))?))
+                        Some(Rc::new(catalog::record::row_desc(
+                            &self.cat,
+                            self.cat.base_type(r.typid),
+                        )?))
                     }
                     _ => None,
                 };
@@ -1046,7 +1051,10 @@ impl<'f, 'a> Estate<'f, 'a> {
                     });
                     return Ok(());
                 }
-                let named = self.cat.typ(self.cat.base_type(rec.rectypeid)).is_some_and(|t| t.typrelid != 0);
+                let named = self
+                    .cat
+                    .typ(self.cat.base_type(rec.rectypeid))
+                    .is_some_and(|t| t.typrelid != 0);
                 let mut rv = match &self.vals[target] {
                     Val::Rec(Some(r)) if r.desc.is_some() || row.is_none() || !named => r.clone(),
                     // make_expanded_record_for_rec: the type as it is now
@@ -1291,7 +1299,9 @@ impl<'f, 'a> Estate<'f, 'a> {
         if !matches!(&self.vals[src], Val::Rec(Some(r)) if r.desc.is_some()) {
             return Ok(None);
         }
-        let same = self.datum_value(src)?.is_some_and(|s| s.as_bytes() == d.as_bytes());
+        let same = self
+            .datum_value(src)?
+            .is_some_and(|s| s.as_bytes() == d.as_bytes());
         Ok(same.then_some(src))
     }
 
