@@ -86,8 +86,34 @@ impl ToJsonHooks for Hooks<'_, '_> {
                 "no cast from type %u to json", typ
             )
         })?;
-        let (f, _) = super::expr::function(cat, c.castfunc)?;
-        Ok(String::from_utf8_lossy(f(std::slice::from_ref(d))?.as_bytes()).into_owned())
+        // json_categorize_type: the cast function needs EXECUTE
+        if let Some(env) = self.0.env
+            && !env.superuser
+            && !cat.object_aclcheck(
+                catalog::PG_PROC_RELID,
+                c.castfunc,
+                env.role,
+                catalog::ACL_EXECUTE,
+            )
+        {
+            return Err(crate::aclchk::aclcheck_error(
+                parser::ast::ObjectType::Function,
+                cat.proc(c.castfunc).map_or("", |p| p.proname.as_str()),
+            ));
+        }
+        let out = if super::expr::is_sql_impl(cat, c.castfunc) {
+            super::sqlfunc::call_by_oid(self.0, c.castfunc, vec![Some(d.clone())])?
+        } else {
+            let (f, _) = super::expr::function(cat, c.castfunc)?;
+            Some(f(std::slice::from_ref(d))?)
+        };
+        let out = out.ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function %u returned NULL", c.castfunc
+            )
+        })?;
+        Ok(String::from_utf8_lossy(out.as_bytes()).into_owned())
     }
 }
 

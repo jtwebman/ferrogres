@@ -356,7 +356,40 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let mut trivial = HashSet::new();
     ex.junk_trivial(&prepared.plan.plan, top, true, CP_EXACT_TLIST, &mut trivial);
     ex.trivial = trivial;
+    let node_start = ex.out.buf.len();
     ex.node(&prepared.plan.plan, top, None, None, true, CP_EXACT_TLIST);
+    if opts.format == Format::Text && !opts.analyze {
+        // ExplainQuery: every statement the rewriter made, ExplainSeparatePlans
+        // (a blank line) between them.
+        let r = &prepared.rules;
+        if !r.before.is_empty() || !r.after.is_empty() || r.skip_main.is_some() {
+            let mut parts: Vec<String> = Vec::new();
+            let params = || Params::from_guc(&ctx.guc.guc());
+            let one = |p: &Planned| {
+                let mut x = Ex::with_params(ctx, p, &opts, params(), ext.clone());
+                x.enable = ex.enable;
+                x.out.begin();
+                let top = p.levels.len().saturating_sub(1);
+                let mut trivial = HashSet::new();
+                x.junk_trivial(&p.plan, top, true, CP_EXACT_TLIST, &mut trivial);
+                x.trivial = trivial;
+                x.node(&p.plan, top, None, None, true, CP_EXACT_TLIST);
+                x.out.end();
+                std::mem::take(&mut x.out.buf)
+            };
+            for (_, p) in &r.before {
+                parts.push(one(p));
+            }
+            if r.skip_main.is_none() {
+                parts.push(ex.out.buf.split_off(node_start));
+            }
+            for (_, p) in &r.after {
+                parts.push(one(p));
+            }
+            ex.out.buf.truncate(node_start);
+            ex.out.buf.push_str(&parts.join("\n"));
+        }
+    }
     if opts.memory {
         // ponytail: no memory contexts; plausible fixed sizes
         ex.out.open_group("Planning", Some("Planning"), true);
