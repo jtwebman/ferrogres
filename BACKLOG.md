@@ -972,7 +972,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test case passes; stock 0 diffs.
 
 ### P1-196 physical tlist (use_physical_tlist)
-- status: doing (agent, branch p1-196)
+- status: done
+- note: display-only: EXPLAIN derives createplan's CP_* flags and prints physical tlists; plans/execution unchanged. tsrf passes individually. Left (related): Agg input target not deduped (`s2.s2, s1.s1, s2.s2`); unused subquery output `(NULL::integer)` parens; `count(t1)` shows `a, b, c` not `t1.*`; InitPlan EXISTS as scan Filter not Result One-Time Filter; count(nonnull col) → count(*) simplification (int8inc support fn).
 - deps: —
 - owns: crates/query (plan createplan tlists, explain)
 - do: from P1-193: stock emits every table column in a base scan's tlist when the parent doesn't need a projection from it (createplan.c use_physical_tlist / build_physical_tlist: under joins, Agg, ProjectSet, etc.), so EXPLAIN VERBOSE Output lists all columns; we list only needed ones. Last tsrf hunk, part of generated_virtual `on false`, several aggregates hunks; grep regression.diffs for scan Output lines with fewer columns.
@@ -1711,6 +1712,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-196: EXPLAIN prints physical tlists where createplan would (CP_EXACT/SMALL/LABEL_TLIST derived in explain, punts per use_physical_tlist); no physical tlist for rels pulled up under grouping sets; EXISTS subplans simplified (no `Output: 1`). tsrf passes individually; select_parallel 44→10 hunks. Stock physical_tlist. Whole stock 210/210.
 - P1-192: CREATE TABLE STORAGE clause (ColumnDef storage/storage_clause, shared attribute_storage), LIKE INCLUDING STORAGE/COMPRESSION, inheritance storage/compression merge + conflict errors, inline-compressed values keep their method on copy (recompressed with the stored method, ponytail). compression, compression_lz4 pass individually.
 - P1-195: Spi::execute_oneshot analyzes each statement of an EXECUTE string right before running it (multi-statement create+insert works). Cases in stock plpgsql.
 - P1-194: partition whole-row Var deparsed `(p.*)::parent` (no ConvertRowtypeExpr node; printing-side), JsonExpr simple node in deparse, jsp_is_mutable (index exprs over datetime jsonpath refused), "cannot drop portal ... being set up" for PL/pgSQL cursors during OPEN. Stock near_pass_159b. Whole stock 209/209.
