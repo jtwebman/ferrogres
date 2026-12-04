@@ -232,6 +232,10 @@ pub(crate) fn refresh(
         ));
     }
     crate::trigger::check_not_in_use(ctx, relid, "REFRESH MATERIALIZED VIEW")?;
+    // RefreshMatViewByOid: run as the owner in a security-restricted operation
+    // matches src/backend/commands/matview.c RefreshMatViewByOid
+    let (ctx, _restricted) = ctx.restricted_as(rel.relowner);
+    let ctx = &ctx;
     if stmt.concurrent {
         return refresh_concurrently(ctx, cat, relid).map(Some);
     }

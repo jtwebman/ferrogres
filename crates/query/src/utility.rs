@@ -1171,6 +1171,13 @@ pub(crate) fn create_relation_ext(
     let mut made = None;
     let (namespace, persistence) =
         creation_namespace(cx, ctx, rv, &mut made).map_err(|e| cx.pos(e, rv.location))?;
+    // matches src/backend/commands/tablecmds.c DefineRelation
+    if persistence == b't' && ctx.session.in_security_restricted() {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "cannot create temporary table within security-restricted operation"
+        ));
+    }
     let cat = made.as_ref().unwrap_or(cx.cat);
     if stmt.if_not_exists && cat.rel_by_name(&rv.relname, namespace).is_some() {
         notices.push(report!(

@@ -2228,10 +2228,15 @@ pub(crate) fn build_index(
     index: Oid,
     reindex: bool,
 ) -> Result<CatalogSnapshot> {
-    let x = ctx.xact;
-    let c = x.cluster();
     let ind = cat.index(index).unwrap().clone();
     let heap = ind.indrelid;
+    // index_build and friends: index expressions run as the table's owner
+    // in a security-restricted operation.
+    // matches src/backend/catalog/index.c index_build, index_create
+    let (ctx, _restricted) = ctx.restricted_as(cat.rel(heap).map_or(ctx.role, |r| r.relowner));
+    let ctx = &ctx;
+    let x = ctx.xact;
+    let c = x.cluster();
     let layout = heap_layout(cat, heap);
     let info = index_info(cat, c, index, &layout)?;
     let mut ecx = crate::copy::bare_cx(ctx);

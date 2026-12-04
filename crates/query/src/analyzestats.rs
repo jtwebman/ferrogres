@@ -165,6 +165,11 @@ pub(crate) fn analyze_rel(
     relid: Oid,
     va_cols: &[String],
 ) -> Result<Analyzed> {
+    // do_analyze_rel: index expressions run as the owner in a
+    // security-restricted operation
+    // matches src/backend/commands/analyze.c do_analyze_rel
+    let (ctx, _restricted) = ctx.restricted_as(cat.rel(relid).map_or(ctx.role, |r| r.relowner));
+    let ctx = &ctx;
     let default_target = ctx.guc.guc().int("default_statistics_target");
     let mut cols = Vec::new();
     if va_cols.is_empty() {

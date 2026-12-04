@@ -130,6 +130,39 @@ pub(crate) fn creation_namespace(cx: &Cx, names: &[String]) -> Result<(Oid, Stri
     Ok((ns, name.to_string()))
 }
 
+/// [`creation_namespace`] for a new type: `InSecurityRestrictedOperation()
+/// && isAnyTempNamespace(namespace)` is an error (DefineDomain, DefineEnum,
+/// DefineRange).
+// matches src/backend/commands/typecmds.c DefineEnum
+pub(crate) fn type_creation_namespace(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    names: &[String],
+) -> Result<(Oid, String)> {
+    if ctx.session.in_security_restricted() {
+        let n: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (schema, _) = cx.cat.deconstruct_qualified_name(&n)?;
+        let temp = match schema {
+            Some("pg_temp") => true,
+            Some(s) => cx
+                .cat
+                .get_namespace_oid(s, true)?
+                .is_some_and(|o| cx.cat.temp_backend(o).is_some()),
+            None => cx
+                .sp
+                .creation
+                .is_some_and(|o| cx.cat.temp_backend(o).is_some()),
+        };
+        if temp {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "cannot create a type in a temporary schema within security-restricted operation"
+            ));
+        }
+    }
+    creation_namespace(cx, names)
+}
+
 /// What `DefineEnum` and friends do about an existing type of the name:
 /// move an automatic array type out of the way (`moveArrayTypeName`), else
 /// fail. A shell type is left for the caller.
@@ -159,7 +192,7 @@ pub(crate) fn already_exists(name: &str) -> PgError {
 }
 
 fn create_enum(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateEnumStmt) -> Result<CatalogSnapshot> {
-    let (ns, name) = creation_namespace(cx, &s.type_name)?;
+    let (ns, name) = type_creation_namespace(cx, ctx, &s.type_name)?;
     let moved = make_room(cx.cat, ctx, &name, ns)?;
     let cat = moved.as_ref().unwrap_or(cx.cat);
     // an existing shell type is filled in
@@ -249,7 +282,7 @@ pub(crate) fn no_function(cx: &Cx, names: &[String], argtypes: &[Oid]) -> PgErro
 
 /// `DefineRange`.
 fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<CatalogSnapshot> {
-    let (ns, name) = creation_namespace(cx, &s.type_name)?;
+    let (ns, name) = type_creation_namespace(cx, ctx, &s.type_name)?;
     crate::opcmds::check_schema_create(cx.cat, ctx, ns)?;
     let mut moved = make_room(cx.cat, ctx, &name, ns)?;
     let shell = match moved.as_ref().unwrap_or(cx.cat).typ_by_name(&name, ns) {
@@ -301,7 +334,7 @@ fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<Cat
             }
             "multirange_type_name" => {
                 dup(mr.is_some())?;
-                let (mns, mname) = creation_namespace(cx, &qualified_name(d)?)?;
+                let (mns, mname) = type_creation_namespace(cx, ctx, &qualified_name(d)?)?;
                 crate::opcmds::check_schema_create(cat, ctx, mns)?;
                 mr = Some((mname, mns));
             }

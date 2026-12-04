@@ -311,7 +311,11 @@ fn cluster_rel(
     if rel.relkind == b'm' && !rel.relispopulated {
         return Ok(None);
     }
-    rebuild_relation(ctx, cat, relid, index).map(Some)
+    // cluster_rel: index expressions run as the owner in a
+    // security-restricted operation
+    // matches src/backend/commands/cluster.c cluster_rel
+    let (ctx, _restricted) = ctx.restricted_as(rel.relowner);
+    rebuild_relation(&ctx, cat, relid, index).map(Some)
 }
 
 /// The visible rows of the table, in the order of `index` (0: heap order).

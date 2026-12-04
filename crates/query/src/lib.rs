@@ -171,6 +171,7 @@ use storage::{Oid, Snapshot, Transaction};
 use types::OutputConfig;
 
 /// What running a query needs from the session.
+#[derive(Clone, Copy)]
 pub struct QueryCtx<'a> {
     /// The session's transaction: writes go to it, scans read through it.
     pub xact: &'a Transaction,
@@ -269,6 +270,9 @@ impl Session {
 pub struct Session {
     /// `pg_backend_pid()`.
     pub backend_pid: i32,
+    /// Nesting of security-restricted operations (`SecurityRestrictionContext`
+    /// & SECURITY_RESTRICTED_OPERATION): see [`Session::restricted`].
+    pub(crate) sec_restricted: Cell<u32>,
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,
@@ -421,6 +425,65 @@ pub(crate) fn xid_stands(x: &Transaction, xid: storage::TransactionId) -> bool {
     x.is_current(xid) || x.cluster().xid_did_commit(xid).unwrap_or(false)
 }
 
+/// Guard of [`Session::restricted`] and [`QueryCtx::restricted_as`].
+pub(crate) struct SecRestricted<'a> {
+    session: &'a Session,
+    /// The GUC nest level `RestrictSearchPath` opened.
+    guc: Option<(&'a dyn GucCell, u32)>,
+}
+
+impl Drop for SecRestricted<'_> {
+    fn drop(&mut self) {
+        self.session
+            .sec_restricted
+            .set(self.session.sec_restricted.get() - 1);
+        if let Some((g, level)) = self.guc {
+            g.guc().end_nest_level(true, level);
+        }
+    }
+}
+
+impl<'a> QueryCtx<'a> {
+    /// `SetUserIdAndSecContext(owner, SECURITY_RESTRICTED_OPERATION)` and
+    /// `RestrictSearchPath()`: a context running as `owner`; hold the guard
+    /// while it is in use.
+    // matches src/backend/utils/init/usercontext.c, namespace.c RestrictSearchPath
+    pub(crate) fn restricted_as(&self, owner: Oid) -> (QueryCtx<'a>, SecRestricted<'a>) {
+        let mut guard = self.session.restricted();
+        let mut ctx = QueryCtx {
+            role: owner,
+            superuser: self.catalog.is_superuser(owner),
+            ..*self
+        };
+        let level = {
+            let mut g = self.guc.guc();
+            let level = g.new_nest_level();
+            let set = g.set(
+                "search_path",
+                Some("pg_catalog, pg_temp"),
+                guc::Context::Userset,
+                guc::Source::Session,
+                guc::Action::Save,
+            );
+            set.ok().map(|_| level).ok_or(level)
+        };
+        match level {
+            Ok(level) => {
+                guard.guc = Some((self.guc, level));
+                let temp = self.session.temp_namespace(self.xact);
+                if let Ok(sp) = self
+                    .catalog
+                    .search_path("pg_catalog, pg_temp", owner, temp)
+                {
+                    ctx.search_path = self.session.intern_search_path(sp);
+                }
+            }
+            Err(level) => self.guc.guc().end_nest_level(true, level),
+        }
+        (ctx, guard)
+    }
+}
+
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("Session")
@@ -434,6 +497,33 @@ impl Session {
         Session {
             backend_pid,
             ..Default::default()
+        }
+    }
+
+    /// `InSecurityRestrictedOperation`.
+    pub(crate) fn in_security_restricted(&self) -> bool {
+        self.sec_restricted.get() > 0
+    }
+
+    /// Enter a security-restricted operation until the guard drops.
+    pub(crate) fn restricted(&self) -> SecRestricted<'_> {
+        self.sec_restricted.set(self.sec_restricted.get() + 1);
+        SecRestricted {
+            session: self,
+            guc: None,
+        }
+    }
+
+    /// A search path kept for the life of the process (equal ones shared).
+    pub(crate) fn intern_search_path(&self, sp: SearchPath) -> &'static SearchPath {
+        let mut known = self.sp_intern.borrow_mut();
+        match known.iter().find(|k| ***k == sp) {
+            Some(k) => *k,
+            None => {
+                let k: &'static SearchPath = Box::leak(Box::new(sp));
+                known.push(k);
+                k
+            }
         }
     }
 

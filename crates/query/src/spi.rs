@@ -342,15 +342,7 @@ impl<'a> Spi<'a> {
         if sp == *self.sp.get() {
             return;
         }
-        let mut known = s.sp_intern.borrow_mut();
-        let r = match known.iter().find(|k| ***k == sp) {
-            Some(k) => *k,
-            None => {
-                let k: &'static SearchPath = Box::leak(Box::new(sp));
-                known.push(k);
-                k
-            }
-        };
+        let r = s.intern_search_path(sp);
         self.sp.set(r);
     }
 

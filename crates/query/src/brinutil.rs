@@ -1083,9 +1083,25 @@ fn oid_arg(a: &[Option<Datum>]) -> Oid {
 
 /// `brin_summarize_range` (`brin_summarize_new_values`: all ranges).
 fn summarize_fn(cx: &FnCx, oid: Oid, blk: u32) -> Result<Option<Datum>> {
-    let ecx = fn_cx(cx)?;
+    let mut ecx = fn_cx(cx)?;
     let n = match control_index(&ecx, oid)? {
-        Some(d) => d.summarize(&ecx, blk, true)?.0,
+        Some(d) => {
+            // brin_summarize_range: index expressions run as the table's
+            // owner in a security-restricted operation
+            // matches src/backend/access/brin/brin.c brin_summarize_range
+            let owner = ecx
+                .io
+                .cat
+                .index(oid)
+                .and_then(|i| ecx.io.cat.rel(i.indrelid))
+                .map(|r| r.relowner);
+            let _restricted = ecx.io.env.map(|e| e.session.restricted());
+            if let (Some(env), Some(owner)) = (ecx.io.env.as_mut(), owner) {
+                env.role = owner;
+                env.superuser = ecx.io.cat.is_superuser(owner);
+            }
+            d.summarize(&ecx, blk, true)?.0
+        }
         None => 0.0,
     };
     Ok(Some(Datum::from_i32(n as i32)))

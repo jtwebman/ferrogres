@@ -16,7 +16,7 @@ use crate::analyze::{Cx, ParamHooks, ParseState, not_supported};
 use crate::nodes::out::node_to_string;
 use crate::nodes::read::string_to_node;
 use crate::nodes::{CoerceToDomainValue, Expr, Loc, Plan, Var};
-use crate::typecmds::{creation_namespace, make_room, perform_deletion};
+use crate::typecmds::{make_room, perform_deletion};
 use catalog::{CatalogSnapshot, DomainDef};
 use errors::{PgError, Result, error, sqlstate};
 use parser::ast::{self, AlterDomainType, ConstrType, DropBehavior, Node};
@@ -198,7 +198,7 @@ pub(crate) fn create_domain(
     ctx: &QueryCtx,
     s: &ast::CreateDomainStmt,
 ) -> Result<CatalogSnapshot> {
-    let (ns, name) = creation_namespace(cx, &s.domainname)?;
+    let (ns, name) = crate::typecmds::type_creation_namespace(cx, ctx, &s.domainname)?;
     if !ctx.superuser
         && ctx.session.temp_namespace(ctx.xact) != Some(ns)
         && !cx.cat.object_aclcheck(
