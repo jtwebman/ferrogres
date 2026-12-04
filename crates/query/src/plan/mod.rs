@@ -2619,7 +2619,7 @@ fn make_sort_input_target(
             }
         })
         .collect();
-    if q.sort_clause.is_empty()
+    if q.sort_clause.iter().all(|sc| const_sort_key(q, sc))
         || tlist.len() != q.target_list.len()
         || (0..tlist.len()).any(|i| postpone[i] && opaque(&tlist[i]))
         || !postpone.contains(&true)
@@ -2675,6 +2675,16 @@ fn make_sort_input_target(
         child: Some(child),
     };
     (plan, Some((top, entries)))
+}
+
+/// A sort clause over a constant: its pathkey is redundant
+/// (`get_eclass_for_sort_expr` marks the class `ec_has_const`).
+fn const_sort_key(q: &Query, sc: &SortGroupClause) -> bool {
+    q.set_operations.is_none()
+        && matches!(
+            cost::strip(&q.target_list[sort_group_col(&q.target_list, sc)].expr),
+            Expr::Const(_)
+        )
 }
 
 /// The target list position of a sort or group clause's expression.
@@ -3622,6 +3632,10 @@ impl Planner<'_, '_> {
         // equates to a constant are redundant.
         // ponytail: only without grouping, windows, DISTINCT or set operations.
         let mut order: Vec<&SortGroupClause> = q.sort_clause.iter().collect();
+        if q.set_operations.is_none() {
+            // a constant key (EC_MUST_BE_REDUNDANT)
+            order.retain(|sc| !const_sort_key(q, sc));
+        }
         if q.set_operations.is_none()
             && !q.has_aggs
             && !q.has_window_funcs
