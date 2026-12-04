@@ -1235,7 +1235,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tidrangescan + write_parallel pass or nearly; select_parallel/join_hash hunk counts drop (report before/after); whole stock 0 diffs.
 
 ### P1-225 PlaceHolderVars evaluated at joins
-- status: doing (agent, branch p1-225)
+- status: done
+- note: Plan::Project computes join-level PHVs (PlaceHolder.eval_at); wholerow.rs picks join/scan/CASE; eval_at maintained through pullup/merge_level/join removal; outer joins nulling a PHV can't go below its eval join; non-strict multi-rel pullup outputs become join PHVs. CASE/(true) lines 51→2. Left: PHVs read in quals / LATERAL functions/VALUES / nested PHVs / outer refs still CASE form; pullup with outputs in quals stays unpulled; join Output lists quals-only columns; COALESCE full-join merged column placement.
 - deps: —
 - owns: crates/query (plan: placeholder.c equivalents, join tlists, setrefs)
 - do: P1-220 left join-alias whole rows as CASE WHEN (true) ... because PHVs can only be computed at scans; upstream computes a PHV at its ph_eval_at join (placeholder.c, add_placeholders_to_joinrel). EXPLAIN in join.out should show ROW(...) / '()'::record at the join. Also lets subquery-pullup PHVs with multi-rel eval levels match stock.
@@ -1258,7 +1259,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pg_relation_size after CTAS/COPY of 10k and 100k rows matches stock; oracle file tests identical; stock 0 diffs.
 
 ### P1-227 parallel query part 3: Parallel Append, parallel index/bitmap scans, partial merge joins, Gather Merge on joins
-- status: todo
+- status: doing (agent, branch p1-227)
 - deps: P1-226
 - owns: crates/query (plan: append partial paths, indxpath partial paths, create_partial_bitmap_paths, joinpath partial mergejoin, generate_useful_gather_paths for join rels)
 - do: P1-226 left: Parallel Append (first 5 select_parallel hunks + UNION ALL case; allpaths.c add_paths_to_append_rel partial/parallel-aware append), parallel index/index-only/bitmap heap scans (remove the P1-224 skip when enable_seqscan off), partial merge joins, Gather Merge on join rels, Memoize in parallel nestloops; partial join rows ~0.005 cost off for partial agg; join widths for SELECT * / subquery joins differ (78 vs 74, 8 vs 4) — trace. join_hash leftovers: EXPLAIN ANALYZE batch counts (executor batching), extremely_skewed join order (serial plan too), SubPlan placement.
@@ -1281,7 +1282,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone (or leftovers listed); stock 0 diffs.
 
 ### P2-18 copy2 regression: tuple placement after trigger UPDATEs (since P2-14/P2-17)
-- status: doing (agent, branch p2-18)
+- status: done
+- note: cluster pin table (Cluster::pin/unpin); heap scans pin current page; AFTER ROW trigger events pin old/new row pages while firing (not for partitioned parents); prune_opt skips pinned pages after extending the VM. Left: index scans don't keep the last heap page pinned.
 - deps: —
 - owns: crates/storage (pruning / HOT / hio), crates/query (copy.rs if COPY-side)
 - do: 196 run: copy2 (passed at 192) now lists rows 50004/60004/60005/70003 and the 'after trigger fired' rows (AFTER INSERT trigger UPDATEs x) earlier in `select * from x` than stock: tuples land on different line pointers/pages. Diff in build/scratch/diffs196.txt. Find whether on-access pruning (P2-14), HOT update placement, or COPY bulk/multi-insert (P2-17) causes it; match stock.
@@ -2006,6 +2008,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-18: on-access pruning skips pinned pages; copy2 placement fixed.
+- P1-225: PlaceHolderVars evaluated at joins; join-alias whole rows show ROW(...) like stock.
 - P2-16: local buffers for temp relations; temp passes.
 - P1-229: sqljson/psql/tuplesort deparse + CLUSTER sort fixes; empty ACL format.
 - P2-14: on-access pruning + HOT updates; vacuum passes; insert placement after first scan matches stock.
