@@ -1936,6 +1936,60 @@ pub(crate) fn fold_consts(cat: &CatalogSnapshot, e: &mut Expr) {
     });
 }
 
+/// get_relation_info's second eval_const_expressions of index expressions
+/// and predicates, for what the planner's `root` adds: `col IS [NOT] NULL`
+/// of a NOT NULL column of table `rti` is constant, and AND/OR drop the
+/// constants.
+// ponytail: ignores that attnotnull is per-inheritance-level (stock needs
+// !inh or a partitioned table); fine for the indexes of plain tables.
+pub(crate) fn reduce_nulltests(
+    cat: &CatalogSnapshot,
+    relid: storage::Oid,
+    rti: usize,
+    e: &mut Expr,
+) {
+    for c in e.children_mut() {
+        reduce_nulltests(cat, relid, rti, c);
+    }
+    let is_true = |x: &Expr| matches!(x, Expr::Const(k) if k.consttype == types::typoid::BOOL && k.value.as_ref().is_some_and(|d| d.as_bool()));
+    let is_false = |x: &Expr| matches!(x, Expr::Const(k) if k.consttype == types::typoid::BOOL && k.value.as_ref().is_some_and(|d| !d.as_bool()));
+    match e {
+        Expr::NullTest(n) if !n.argisrow => {
+            if let Expr::Var(v) = &*n.arg
+                && v.varlevelsup == 0
+                && v.varno == rti
+                && v.varattno > 0
+                && cat
+                    .attribute(relid, v.varattno)
+                    .is_some_and(|a| cat.att_not_null_valid(a))
+            {
+                *e = clauses::bool_const(Some(
+                    n.nulltesttype == parser::ast::NullTestType::IsNotNull,
+                ));
+            }
+        }
+        Expr::Bool(b) if matches!(b.boolop, BoolExprType::And | BoolExprType::Or) => {
+            let and = b.boolop == BoolExprType::And;
+            let (neutral, absorbing): (&dyn Fn(&Expr) -> bool, &dyn Fn(&Expr) -> bool) = if and {
+                (&is_true, &is_false)
+            } else {
+                (&is_false, &is_true)
+            };
+            if let Some(k) = b.args.iter().find(|a| absorbing(a)) {
+                *e = k.clone();
+                return;
+            }
+            b.args.retain(|a| !neutral(a));
+            match b.args.len() {
+                0 => *e = clauses::bool_const(Some(and)),
+                1 => *e = b.args.pop().expect("one argument"),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A relation's restriction clauses in `baserestrictinfo` order: the
 /// mergejoinable equalities (which become EquivalenceClasses) after the
 /// rest, as `generate_base_implied_equalities` puts them back.

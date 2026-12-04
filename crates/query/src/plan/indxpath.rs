@@ -888,6 +888,47 @@ impl Rel<'_, '_> {
         })
     }
 
+    /// [`selectivity`](Self::selectivity) of index quals, where an index
+    /// expression has the statistics ANALYZE kept for the index column
+    /// (`examine_variable`'s index expression lookup): such an expression
+    /// becomes a Var of the index (`varno` usize::MAX).
+    fn selectivity_ix(&self, ix: &IndexOpt, quals: &[&Expr]) -> f64 {
+        if ix.keys.iter().all(|&k| k != 0) {
+            return self.selectivity(quals);
+        }
+        fn subst(r: &Rel, ix: &IndexOpt, e: &mut Expr) {
+            for col in (0..ix.keys.len()).filter(|&c| ix.keys[c] == 0) {
+                let ie = ix.col_expr(r.r.rti, r.cat, r.r.relid, col);
+                if same_expr(&ie, e) {
+                    *e = crate::analyze::var(usize::MAX, col as i16 + 1, ie.typ(), ie.typmod(), 0);
+                    return;
+                }
+            }
+            for c in e.children_mut() {
+                subst(r, ix, c);
+            }
+        }
+        let owned: Vec<Expr> = quals
+            .iter()
+            .map(|&e| {
+                let mut e = e.clone();
+                subst(self, ix, &mut e);
+                e
+            })
+            .collect();
+        let refs: Vec<&Expr> = owned.iter().collect();
+        cost::clauselist_selectivity_of(self.cat, &refs, &|v| {
+            if v.varno == usize::MAX {
+                Some(ColStat {
+                    pages: ix.pages,
+                    ..ColStat::of(self.cat, ix.oid, v.varattno, self.tuples, false)
+                })
+            } else {
+                self.col_stat(v)
+            }
+        })
+    }
+
     fn selectivity(&self, quals: &[&Expr]) -> f64 {
         cost::clauselist_selectivity_of(self.cat, quals, &|v| self.col_stat(v))
     }
@@ -972,6 +1013,7 @@ impl Rel<'_, '_> {
             for e in &mut exprs {
                 super::fold_consts(cat, e);
                 set_varno(e, self.r.rti);
+                super::reduce_nulltests(cat, self.r.relid, self.r.rti, e);
             }
             let mut pred = match &ind.indpred {
                 Some(s) => ands(crate::nodes::read::string_to_node(s)?),
@@ -979,7 +1021,12 @@ impl Rel<'_, '_> {
             };
             for e in &mut pred {
                 set_varno(e, self.r.rti);
+                super::reduce_nulltests(cat, self.r.relid, self.r.rti, e);
             }
+            // make_ands_implicit: a predicate reduced to true is none
+            pred.retain(
+                |e| !matches!(e, Expr::Const(k) if k.value.as_ref().is_some_and(|d| d.as_bool())),
+            );
             let ipages = cat
                 .locator(env.cluster, id)
                 .and_then(|l| env.cluster.nblocks(l))
@@ -2409,7 +2456,7 @@ impl Rel<'_, '_> {
         } else {
             let mut q = self.pred_extra(ix, &bound);
             q.extend(bound.iter().copied());
-            let sel = self.selectivity(&q);
+            let sel = self.selectivity_ix(ix, &q);
             let n = sel * self.tuples;
             num_sa_scans = num_sa_scans.min((ix.pages * 0.3333333).ceil()).max(1.0);
             (n / num_sa_scans).round_ties_even()
@@ -2522,10 +2569,9 @@ impl Rel<'_, '_> {
     }
 
     /// `btcost_correlation`: the first column's correlation, if analyzed
-    /// with the index's `<`. ponytail: expression columns have none (no
-    /// index expression statistics).
+    /// with the index's `<` (an expression column from the index's statistics).
     fn bt_correlation(&self, ix: &IndexOpt) -> f64 {
-        let Some(&attno) = ix.keys.first().filter(|&&k| k > 0) else {
+        let Some(&key) = ix.keys.first() else {
             return 0.0;
         };
         let opcintype = (self.cat.index(ix.oid))
@@ -2533,7 +2579,13 @@ impl Rel<'_, '_> {
             .map_or(0, |o| o.opcintype);
         let sortop =
             (self.cat.amop(ix.opfamily[0], opcintype, opcintype, 1)).map_or(0, |a| a.amopopr);
-        let Some((op, c)) = super::selfuncs::correlation(self.cat, self.r.relid, attno) else {
+        // an expression column's statistics are the index's own
+        let (rel, attno) = if key > 0 {
+            (self.r.relid, key)
+        } else {
+            (ix.oid, 1)
+        };
+        let Some((op, c)) = super::selfuncs::correlation(self.cat, rel, attno) else {
             return 0.0;
         };
         if sortop == 0 || op != sortop {
