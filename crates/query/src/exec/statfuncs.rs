@@ -168,6 +168,13 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
             continue;
         }
         let mut r: Vec<Option<Datum>> = vec![None; 31];
+        if !b.aux.is_empty() {
+            // an auxiliary process: just its pid and type
+            r[1] = Some(Datum::from_i32(pid));
+            r[17] = t(b.aux);
+            rows.push(Ok(r));
+            continue;
+        }
         r[0] = Some(Datum::from_oid(b.db));
         r[1] = Some(Datum::from_i32(pid));
         r[2] = Some(Datum::from_oid(b.user));
@@ -914,7 +921,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_backend_idset" => Set(|cx, _| {
             let env = cx.env()?;
             let mut ids: Vec<u32> = (env.session.stats_hub.as_ref()).map_or_else(Vec::new, |h| {
-                h.backends().iter().map(|b| b.1.proc_number).collect()
+                h.backends().iter().filter(|b| b.1.aux.is_empty()).map(|b| b.1.proc_number).collect()
             });
             ids.sort();
             Ok(Box::new(

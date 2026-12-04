@@ -512,6 +512,8 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) {
 /// in memory and the WAL crash recovery replays.
 // ponytail: time-driven only; max_wal_size-driven checkpoints come with the buffer manager.
 fn checkpointer(shared: &Shared) {
+    let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+    shared.stats.set_backend(pid, |b| b.aux = "checkpointer");
     let every = Duration::from_secs(shared.guc.int("checkpoint_timeout").max(1) as u64);
     let mut last = Instant::now();
     loop {

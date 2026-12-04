@@ -210,3 +210,6 @@ EXPLAIN (COSTS OFF) SELECT * FROM ts_tenk a JOIN ts_tenk2 b ON a.unique1 = b.uni
 CREATE FUNCTION my_gen_series(int, int) RETURNS SETOF integer LANGUAGE internal STRICT IMMUTABLE PARALLEL SAFE AS $$generate_series_int4$$ SUPPORT test_support_func;
 EXPLAIN (COSTS OFF) SELECT * FROM ts_tenk a JOIN my_gen_series(1,1000) g ON a.unique1 = g;
 EXPLAIN (COSTS OFF) SELECT * FROM ts_tenk a JOIN my_gen_series(1,10) g ON a.unique1 = g;
+-- pg_log_backend_memory_contexts of the checkpointer
+SELECT pg_log_backend_memory_contexts(pid) FROM pg_stat_activity WHERE backend_type = 'checkpointer';
+SELECT backend_type, datid, usename, state FROM pg_stat_activity WHERE backend_type = 'checkpointer';

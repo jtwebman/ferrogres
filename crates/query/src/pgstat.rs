@@ -280,6 +280,9 @@ pub struct Backend {
     pub progress: Option<(ProgressCommand, Oid, [i64; 20])>,
     /// `ProcNumber`, the backend ID of `pg_stat_get_backend_idset`.
     pub proc_number: u32,
+    /// The `backend_type` of an auxiliary process ("checkpointer"); empty
+    /// for a client backend.
+    pub aux: &'static str,
 }
 
 /// `ProgressCommandType`.
