@@ -291,10 +291,12 @@ impl<'a> Ex<'a> {
 
     /// A top-level tlist entry: a bare ProjectSet result is the SRF call
     /// itself (stock puts the final tlist on the ProjectSet), no parens.
+    /// A result of a lower ProjectSet is a reference, `(call)`.
     pub(super) fn deparse_top(&self, e: &Expr, ctx: &'a Plan, lvl: usize, prefix: bool) -> String {
         if let Expr::Var(v) = e
             && v.varno > WINDOW_VARNO
             && v.varno <= PROJSET_VARNO
+            && !matches!(ctx, Plan::ProjectSet { varno, .. } if *varno != v.varno)
             && let Def::Expr(c) = self.resolve(v.varno, v.varattno, ctx, lvl)
         {
             return self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
