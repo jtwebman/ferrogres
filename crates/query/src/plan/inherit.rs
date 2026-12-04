@@ -579,11 +579,25 @@ impl Planner<'_, '_> {
         let (Some(w), Some(est)) = (want, self.estimator()) else {
             return Ok(out);
         };
+        let member_keys = |c| {
+            let mut keys = w.pathkeys.clone();
+            keys.iter_mut().for_each(|k| translate(&mut k.expr, rti, c));
+            keys
+        };
+        // add_paths_to_append_rel's all_child_pathkeys: only orders some
+        // member has a path for (or a prefix of) are tried
+        let some_sorted = self.inh[&rti].iter().zip(&members).any(|(c, paths)| {
+            let keys = member_keys(c);
+            (paths.iter())
+                .any(|(_, pk)| !pk.is_empty() && (pk.starts_with(&keys) || keys.starts_with(pk)))
+        });
+        if !some_sorted {
+            return Ok(out);
+        }
         let en = self.g.env.map(|e| e.enable).unwrap_or_default();
         let (mut total, mut startup) = (Vec::new(), Vec::new());
         for (c, paths) in self.inh[&rti].iter().zip(&members) {
-            let mut keys = w.pathkeys.clone();
-            keys.iter_mut().for_each(|k| translate(&mut k.expr, rti, c));
+            let keys = member_keys(c);
             let sorted: Vec<(&Plan, (u32, f64, f64))> = (paths.iter())
                 .filter(|(_, pk)| pk.len() >= keys.len() && pk[..keys.len()] == keys[..])
                 .map(|(p, _)| {
