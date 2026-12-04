@@ -1332,9 +1332,15 @@ impl<'a> Ex<'a> {
             Expr::NullTest(n) => {
                 buf.push('(');
                 self.expr(buf, &n.arg, ctx, lvl, prefix, true);
-                buf.push_str(match n.nulltesttype {
-                    NullTestType::IsNull => " IS NULL",
-                    NullTestType::IsNotNull => " IS NOT NULL",
+                // ruleutils.c T_NullTest: a scalar test of a composite
+                let t = n.arg.typ();
+                let rowtype = t == 2249
+                    || (self.cat.typ(self.cat.base_type(t))).is_some_and(|t| t.typrelid != 0);
+                buf.push_str(match (n.nulltesttype, n.argisrow || !rowtype) {
+                    (NullTestType::IsNull, true) => " IS NULL",
+                    (NullTestType::IsNotNull, true) => " IS NOT NULL",
+                    (NullTestType::IsNull, false) => " IS NOT DISTINCT FROM NULL",
+                    (NullTestType::IsNotNull, false) => " IS DISTINCT FROM NULL",
                 });
                 buf.push(')');
             }

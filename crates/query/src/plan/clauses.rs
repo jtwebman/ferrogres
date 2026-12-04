@@ -761,6 +761,46 @@ impl Ece<'_, '_> {
             }
             Expr::NullTest(mut n) => {
                 *n.arg = self.fold(*n.arg)?;
+                // clauses.c: ROW(...) IS [NOT] NULL as scalar tests of its
+                // fields (not a table's whole-row reference, a Var upstream)
+                if n.argisrow
+                    && let Expr::Row(r) = &*n.arg
+                    && !(r.row_format == CoercionForm::ImplicitCast
+                        && r.row_typeid != RECORDOID
+                        && r.colnames.is_empty())
+                {
+                    let is_null = n.nulltesttype == NullTestType::IsNull;
+                    let mut tests = Vec::new();
+                    for a in &r.args {
+                        if let Expr::Const(k) = a {
+                            if k.value.is_none() != is_null {
+                                return Ok(bool_const(Some(false)));
+                            }
+                            continue;
+                        }
+                        if self.nonnullable(a) {
+                            if is_null {
+                                return Ok(bool_const(Some(false)));
+                            }
+                            continue;
+                        }
+                        tests.push(Expr::NullTest(NullTest {
+                            arg: Box::new(a.clone()),
+                            nulltesttype: n.nulltesttype,
+                            argisrow: false,
+                            location: n.location,
+                        }));
+                    }
+                    return Ok(match tests.len() {
+                        0 => bool_const(Some(true)),
+                        1 => tests.pop().unwrap(),
+                        _ => Expr::Bool(BoolExpr {
+                            boolop: BoolExprType::And,
+                            args: tests,
+                            location: Loc(-1),
+                        }),
+                    });
+                }
                 match &*n.arg {
                     Expr::Const(k) if !n.argisrow => bool_const(Some(match n.nulltesttype {
                         NullTestType::IsNull => k.value.is_none(),
