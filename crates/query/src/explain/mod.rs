@@ -421,6 +421,24 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
 }
 
 /// The plan nodes below `p`, across query levels.
+/// `plan_is_disabled`: the node's own enable_* setting is off.
+pub(crate) fn node_disabled(p: &Plan, en: &crate::plan::indxpath::Enable) -> bool {
+    match p {
+        Plan::SeqScan { .. } => !en.seqscan,
+        Plan::IndexScan { .. } => !en.indexscan,
+        Plan::BitmapHeapScan { .. } => !en.bitmapscan,
+        Plan::TidScan { .. } => !en.tidscan,
+        // cost_incremental_sort: never disabled itself
+        Plan::Sort { presorted: 0, .. } => !en.sort,
+        Plan::NestLoop { .. } => !en.nestloop,
+        Plan::HashJoin { .. } => !en.hashjoin,
+        Plan::MergeJoin { .. } => !en.mergejoin,
+        Plan::Material { .. } => !en.material,
+        Plan::Memoize { .. } => !en.memoize,
+        _ => false,
+    }
+}
+
 pub(crate) fn plan_children(p: &Plan) -> Vec<&Plan> {
     match p {
         Plan::SubqueryScan { child, .. } => vec![child],
@@ -1494,6 +1512,9 @@ impl<'a> Ex<'a> {
                 Plan::Limit { .. } => ("Limit".into(), "Limit", None, None),
                 Plan::LockRows { .. } => ("LockRows".into(), "LockRows", None, None),
                 Plan::Unique { .. } => ("Unique".into(), "Unique", None, None),
+                Plan::Append { merge, .. } if !merge.is_empty() => {
+                    ("Merge Append".into(), "Merge Append", None, None)
+                }
                 Plan::Append { .. } => ("Append".into(), "Append", None, None),
                 Plan::RecursiveUnion { .. } => {
                     ("Recursive Union".into(), "Recursive Union", None, None)
@@ -1656,22 +1677,7 @@ impl<'a> Ex<'a> {
         if self.opts.analyze {
             self.show_actual(&sh);
         }
-        // plan_is_disabled: the node's own enable_* setting is off
-        let en = self.enable;
-        let disabled = match p {
-            Plan::SeqScan { .. } => !en.seqscan,
-            Plan::IndexScan { .. } => !en.indexscan,
-            Plan::BitmapHeapScan { .. } => !en.bitmapscan,
-            Plan::TidScan { .. } => !en.tidscan,
-            // cost_incremental_sort: never disabled itself
-            Plan::Sort { presorted: 0, .. } => !en.sort,
-            Plan::NestLoop { .. } => !en.nestloop,
-            Plan::HashJoin { .. } => !en.hashjoin,
-            Plan::MergeJoin { .. } => !en.mergejoin,
-            Plan::Material { .. } => !en.material,
-            Plan::Memoize { .. } => !en.memoize,
-            _ => false,
-        };
+        let disabled = node_disabled(p, &self.enable);
         if text {
             self.out.buf.push('\n');
             if disabled {
@@ -2534,8 +2540,12 @@ impl<'a> Ex<'a> {
                 }
                 self.show_storage(sh);
             }
-            // ExplainMissingMembers
-            Plan::Append { .. } => {
+            // show_merge_append_keys, ExplainMissingMembers
+            Plan::Append { merge, .. } => {
+                if !merge.is_empty() {
+                    let k = self.keys(p, lvl, merge.iter().map(|k| (k.col, Some(k))));
+                    self.out.list("Sort Key", &k);
+                }
                 let removed = self
                     .pruned
                     .get(&(p as *const Plan))
@@ -3514,6 +3524,14 @@ impl<'a> Estimator<'a> {
                         self.memo.borrow_mut().insert(&**child as *const Plan, e);
                         e
                     }
+                    (Plan::Append { merge, .. }, Some(Some(n)), None | Some(Some(_)))
+                        if !merge.is_empty() =>
+                    {
+                        let off = offset_arg.flatten().unwrap_or(0.0);
+                        let e = self.est_bounded(child, lvl, Some(n + off));
+                        self.memo.borrow_mut().insert(&**child as *const Plan, e);
+                        e
+                    }
                     _ => self.est(child, lvl),
                 };
                 cp.limit(input, offset_arg, count_arg)
@@ -3713,8 +3731,15 @@ impl<'a> Estimator<'a> {
             Plan::Unique { keys, child } => {
                 let input = self.est(child, lvl);
                 // A UNION's groups are taken to be all its input rows.
-                let union = matches!(shown(child, lvl).p, Plan::Sort { child, .. }
-                    if matches!(shown(child, lvl).p, Plan::Append { children, .. } if children.len() > 1));
+                let union = match shown(child, lvl).p {
+                    Plan::Sort { child, .. } => {
+                        matches!(shown(child, lvl).p, Plan::Append { children, .. } if children.len() > 1)
+                    }
+                    Plan::Append {
+                        children, merge, ..
+                    } => !merge.is_empty() && children.len() > 1,
+                    _ => false,
+                };
                 let ng = if union {
                     input.rows
                 } else {
@@ -3725,6 +3750,39 @@ impl<'a> Estimator<'a> {
                     total: input.total + cp.cpu_operator_cost * input.rows * keys.len() as f64,
                     rows: ng,
                     width: input.width,
+                }
+            }
+            Plan::Append {
+                children, merge, ..
+            } if !merge.is_empty() => {
+                // create_merge_append_path + cost_merge_append; a LIMIT
+                // bounds the children's sorts (limit_tuples)
+                let es: Vec<Est> = (children.iter())
+                    .map(|c| match bound {
+                        Some(_) if matches!(shown(c, lvl).p, Plan::Sort { .. }) => {
+                            let e = self.est_bounded(c, lvl, bound);
+                            self.memo.borrow_mut().insert(c as *const Plan, e);
+                            e
+                        }
+                        _ => self.est(c, lvl),
+                    })
+                    .collect();
+                let rows: f64 = es.iter().map(|e| e.rows).sum();
+                let (mut startup, mut total) = es
+                    .iter()
+                    .fold((0.0, 0.0), |(s, t), e| (s + e.startup, t + e.total));
+                if es.len() > 1 {
+                    let n = es.len() as f64;
+                    let cmp = 2.0 * cp.cpu_operator_cost;
+                    let heap = cmp * n * n.log2();
+                    startup += heap;
+                    total += heap + rows * cmp * n.log2() + cp.cpu_tuple_cost * 0.5 * rows;
+                }
+                Est {
+                    startup,
+                    total,
+                    rows,
+                    width: es.first().map_or(0, |e| e.width),
                 }
             }
             Plan::Append { children, .. } => {

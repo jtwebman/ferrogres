@@ -476,6 +476,7 @@ pub enum Node {
         children: Vec<Node>,
         cur: usize,
     },
+    MergeAppend(Box<MergeAppend>),
     SetOp(Box<SetOp>),
     CteScan {
         cte: usize,
@@ -502,6 +503,16 @@ pub struct SetOp {
     left: Node,
     right: Node,
     out: Option<std::vec::IntoIter<Row>>,
+}
+
+/// `MergeAppendState`: the children's next rows (`slots`) and a binary
+/// heap of the children that have one, the smallest row on top.
+pub struct MergeAppend {
+    children: Vec<Node>,
+    keys: Vec<(SortKey, Support)>,
+    slots: Vec<Option<Row>>,
+    heap: Vec<usize>,
+    initialized: bool,
 }
 
 /// `RecursiveUnionState`.
@@ -1150,20 +1161,29 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             children,
             prune,
             apprelid,
+            merge,
             ..
         } => {
             let keep = match prune {
                 Some(p) if p.initial => crate::plan::partprune::initial_mask(cx, p, *apprelid)?,
                 _ => vec![true; children.len()],
             };
-            Node::Append {
-                children: children
-                    .iter()
-                    .zip(keep)
-                    .filter(|(_, k)| *k)
-                    .map(|(c, _)| init(cx, c))
-                    .collect::<Result<_>>()?,
-                cur: 0,
+            let children = children
+                .iter()
+                .zip(keep)
+                .filter(|(_, k)| *k)
+                .map(|(c, _)| init(cx, c))
+                .collect::<Result<Vec<_>>>()?;
+            if merge.is_empty() {
+                Node::Append { children, cur: 0 }
+            } else {
+                Node::MergeAppend(Box::new(MergeAppend {
+                    slots: vec![None; children.len()],
+                    children,
+                    keys: sort_fns(cat, merge)?,
+                    heap: Vec::new(),
+                    initialized: false,
+                }))
             }
         }
         Plan::SetOp {
@@ -1297,6 +1317,7 @@ impl<'a> Node {
                 c.set_bound(n)
             }
             Node::Append { children, .. } => children.iter_mut().for_each(|c| c.set_bound(n)),
+            Node::MergeAppend(m) => m.children.iter_mut().for_each(|c| c.set_bound(n)),
             _ => {}
         }
     }
@@ -1568,6 +1589,7 @@ impl<'a> Node {
                     None => *cur += 1,
                 }
             },
+            Node::MergeAppend(m) => m.next(cx),
             Node::SetOp(s) => s.next(cx),
             Node::CteScan { cte, pos, qual: q } => loop {
                 let Some(r) = cx.cte_row(*cte, *pos)? else {
@@ -1713,6 +1735,73 @@ impl<'a> Node {
                 Ok(r)
             }
         }
+    }
+}
+
+// matches src/backend/executor/nodeMergeAppend.c ExecMergeAppend and
+// src/common/binaryheap.c (the same heap moves, so rows that compare equal
+// come out in stock's order)
+impl MergeAppend {
+    fn next(&mut self, cx: &ExecCx<'_>) -> Result<Option<Row>> {
+        if !self.initialized {
+            for i in 0..self.children.len() {
+                self.slots[i] = self.children[i].next(cx)?;
+                if self.slots[i].is_some() {
+                    self.heap.push(i);
+                }
+            }
+            // binaryheap_build
+            if self.heap.len() > 1 {
+                for i in (0..=(self.heap.len() - 2) / 2).rev() {
+                    self.sift_down(i)?;
+                }
+            }
+            self.initialized = true;
+        } else if let Some(&i) = self.heap.first() {
+            self.slots[i] = self.children[i].next(cx)?;
+            if self.slots[i].is_some() {
+                // binaryheap_replace_first
+                if self.heap.len() > 1 {
+                    self.sift_down(0)?;
+                }
+            } else {
+                // binaryheap_remove_first
+                let last = self.heap.pop().unwrap();
+                if !self.heap.is_empty() {
+                    self.heap[0] = last;
+                    self.sift_down(0)?;
+                }
+            }
+        }
+        Ok(self.heap.first().and_then(|&i| self.slots[i].clone()))
+    }
+
+    /// `heap_compare_slots`: inverted, so the heap's largest is the
+    /// smallest row.
+    fn cmp(&self, a: usize, b: usize) -> Result<Ordering> {
+        let (Some(x), Some(y)) = (&self.slots[a], &self.slots[b]) else {
+            unreachable!("merge append heap member without a row")
+        };
+        Ok(compare(&self.keys, x, y)?.reverse())
+    }
+
+    fn sift_down(&mut self, mut off: usize) -> Result<()> {
+        let val = self.heap[off];
+        let n = self.heap.len();
+        loop {
+            let (left, right) = (2 * off + 1, 2 * off + 2);
+            let mut swap = left;
+            if right < n && self.cmp(self.heap[left], self.heap[right])? == Ordering::Less {
+                swap = right;
+            }
+            if left >= n || self.cmp(val, self.heap[swap])? != Ordering::Less {
+                break;
+            }
+            self.heap[off] = self.heap[swap];
+            off = swap;
+        }
+        self.heap[off] = val;
+        Ok(())
     }
 }
 

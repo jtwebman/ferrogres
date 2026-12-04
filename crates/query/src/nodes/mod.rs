@@ -2301,12 +2301,15 @@ pub enum Plan {
     },
     /// The children's rows, one child after another (nodeAppend.c). An
     /// inheritance parent's scan (`apprelid` > 0): each child scans one
-    /// member table, translated to the parent's columns `cols`.
+    /// member table, translated to the parent's columns `cols`. With
+    /// `merge` keys a Merge Append (nodeMergeAppend.c): each child sorted
+    /// on them, merged into one sorted stream.
     Append {
         children: Vec<Plan>,
         apprelid: usize,
         cols: Vec<i16>,
         prune: Option<Box<AppendPrune>>,
+        merge: Vec<SortKey>,
     },
     /// A scan or join proven empty by a constant FALSE qual (a dummy rel;
     /// stock's Result of `RESULT_TYPE_SCAN` / `RESULT_TYPE_JOIN`): returns
