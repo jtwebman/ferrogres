@@ -2426,38 +2426,46 @@ impl<'f, 'a> Estate<'f, 'a> {
         must_return_tuples: bool,
     ) -> Result<SpiResult> {
         self.spi_call(RawParseMode::Default, sql, true, |s| {
-            let plan = s.spi.prepare(sql, RawParseMode::Default, Some(hooks))?;
-            for st in &plan.stmts {
-                if let query::spi::SpiStmt::Utility(raw) = st
-                    && matches!(raw.stmt, ast::Stmt::Transaction(_))
-                {
-                    s.skip_spi_ctx = true;
-                    return Err(error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "EXECUTE of transaction commands is not implemented"
-                    ));
-                }
-                if let query::spi::SpiStmt::Planned { .. } = st
-                    && is_select_into(sql)
-                {
-                    return Err(error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "EXECUTE of SELECT ... INTO is not implemented"
-                    )
-                    .hint(
-                        "You might want to use EXECUTE ... INTO or EXECUTE CREATE TABLE ... AS instead.",
-                        vec![],
-                    ));
-                }
-            }
-            if must_return_tuples && !plan.returns_tuples() {
-                return Err(error!(
-                    sqlstate::SYNTAX_ERROR,
-                    "%s query does not return tuples",
-                    command_tag(&plan)
-                ));
-            }
-            s.spi.execute(&plan, vals, limit)
+            s.spi.execute_oneshot(
+                sql,
+                RawParseMode::Default,
+                Some(hooks),
+                vals,
+                limit,
+                &mut |plan, last| {
+                    for st in &plan.stmts {
+                        if let query::spi::SpiStmt::Utility(raw) = st
+                            && matches!(raw.stmt, ast::Stmt::Transaction(_))
+                        {
+                            s.skip_spi_ctx = true;
+                            return Err(error!(
+                                sqlstate::FEATURE_NOT_SUPPORTED,
+                                "EXECUTE of transaction commands is not implemented"
+                            ));
+                        }
+                        if let query::spi::SpiStmt::Planned { .. } = st
+                            && is_select_into(sql)
+                        {
+                            return Err(error!(
+                                sqlstate::FEATURE_NOT_SUPPORTED,
+                                "EXECUTE of SELECT ... INTO is not implemented"
+                            )
+                            .hint(
+                                "You might want to use EXECUTE ... INTO or EXECUTE CREATE TABLE ... AS instead.",
+                                vec![],
+                            ));
+                        }
+                    }
+                    if last && must_return_tuples && !plan.returns_tuples() {
+                        return Err(error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "%s query does not return tuples",
+                            command_tag(plan)
+                        ));
+                    }
+                    Ok(())
+                },
+            )
         })
     }
 

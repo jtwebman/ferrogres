@@ -83,6 +83,12 @@ pub struct ColumnDef {
     pub is_local: bool,
     /// `attcompression`: `p` (pglz), `l` (lz4) or 0 for the default.
     pub compression: u8,
+    /// `attstorage` from a parent or LIKE ... INCLUDING STORAGE (stock's
+    /// `ColumnDef.storage`); 0 if none.
+    pub storage: u8,
+    /// `attstorage` from the column's own STORAGE clause (`storage_name`,
+    /// resolved); used when `storage` is 0.
+    pub storage_clause: u8,
 }
 
 /// CREATE TABLE (heap).
@@ -859,7 +865,10 @@ impl CatalogSnapshot {
                 len: t.typlen,
                 byval: t.typbyval,
                 align: t.typalign,
-                storage: t.typstorage,
+                storage: [col.storage, col.storage_clause, t.typstorage]
+                    .into_iter()
+                    .find(|&s| s != 0)
+                    .unwrap(),
             });
         }
         let typmods: Vec<i32> = def.columns.iter().map(|c| c.typmod).collect();

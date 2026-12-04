@@ -916,6 +916,34 @@ fn save_datum(
     Ok(p)
 }
 
+/// Values that were read from a tuple as stored inline compressed
+/// (`Datum::Toasted`) keep that form when written again, whatever the
+/// target column's compression method (toast_tuple_init leaves an inline
+/// compressed datum alone). Returned as `form_tuple_raw`'s `raw`.
+// ponytail: recompressed with the stored method (deterministic, same bytes)
+// instead of keeping the stored bytes in the Datum; costs a compress per copy.
+pub(crate) fn kept_compressed(
+    desc: &[Attr],
+    values: &[Option<Datum>],
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let mut raw = vec![None; values.len()];
+    for (i, (a, v)) in desc.iter().zip(values).enumerate() {
+        if let Some(Datum::Toasted(t)) = v
+            && a.len == -1
+            && t.chunk_id.is_none()
+            && let Some(m) = t.method
+        {
+            let method = if u32::from(m) == TOAST_LZ4_COMPRESSION_ID {
+                b'l'
+            } else {
+                b'p'
+            };
+            raw[i] = compress_datum(&t.bytes, method)?;
+        }
+    }
+    Ok(raw)
+}
+
 /// `heap_toast_insert_or_update` for a tuple of `rel` whose plain form is
 /// over [`TOAST_TUPLE_THRESHOLD`]: the tuple bytes (as
 /// [`heap::form_tuple`] makes them) with big values compressed and moved
@@ -926,6 +954,7 @@ pub(crate) fn toast_tuple(
     rel: RelFileLocator,
     desc: &[Attr],
     values: &[Option<Datum>],
+    kept: Vec<Option<Vec<u8>>>,
 ) -> Result<Vec<u8>> {
     let tgt = target(x, rel, desc.len())?;
     let has_nulls = values.iter().any(Option::is_none);
@@ -935,7 +964,20 @@ pub(crate) fn toast_tuple(
     let mut cols: Vec<Col> = desc
         .iter()
         .zip(values)
-        .map(|(a, v)| match v {
+        .zip(kept)
+        .map(|((a, v), k)| match v {
+            Some(_) if k.is_some() => {
+                let k = k.unwrap();
+                Col {
+                    flags: if a.storage == b'p' {
+                        TOASTCOL_IGNORE
+                    } else {
+                        0
+                    },
+                    size: k.len(),
+                    cell: Cell::Compressed(k),
+                }
+            }
             Some(v) if a.len == -1 => Col {
                 flags: if a.storage == b'p' {
                     TOASTCOL_IGNORE

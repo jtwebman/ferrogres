@@ -115,3 +115,11 @@ do $$ declare x int[]; begin foreach x slice 1 in array array[[1,2],[3,4]] loop 
 create function rttest() returns setof int language plpgsql as $$ begin return query execute 'select 10 into no_such_table'; end $$;
 select * from rttest();
 do $$ begin perform 1/0; end $$;
+
+-- P1-195: each statement of an EXECUTEd string is analyzed right before it runs
+do $$ begin execute 'create table exec_multi (a int); insert into exec_multi values (1)'; end $$;
+select * from exec_multi;
+drop table exec_multi;
+create table sq_multi(a int); insert into sq_multi values (1);
+select * from sq_multi;
+drop table sq_multi;
