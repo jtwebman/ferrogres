@@ -36,6 +36,8 @@ enum Recipe {
 
 /// Rewrite the whole-row references to relations an outer join nulls, in
 /// `q` and the queries in it.
+// matches src/backend/optimizer/prep/prepjointree.c
+// pullup_replace_vars_callback (a whole-row Var under an outer join)
 pub(crate) fn null_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     // the nested queries' own levels first
     for rte in &mut q.rtable {
@@ -205,7 +207,7 @@ fn recipe(
         RteKind::Subquery(_) if !own(&row) => None,
         RteKind::Subquery(sub)
             if takes_column(sub)
-                && !sub.target_list.iter().any(|t| has_srf(&t.expr))
+                && !sub.target_list.iter().any(|t| super::has_srf(&t.expr))
                 && !super::has_volatile(cat, sub) =>
         {
             // the row of the subquery's outputs
@@ -264,10 +266,6 @@ fn present(q: &mut Query, n: &JoinNode) -> Option<Expr> {
             _ => None,
         },
     }
-}
-
-fn has_srf(e: &Expr) -> bool {
-    matches!(e, Expr::Func(f) if f.funcretset) || e.children().into_iter().any(has_srf)
 }
 
 /// Replace the whole-row ROWs `f` maps (top down) in `e`, at `depth`, and
