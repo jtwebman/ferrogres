@@ -7604,6 +7604,13 @@ fn setop_plans() {
     difftest_file("setop_plans.sql", include_str!("sql/setop_plans.sql"), 20);
 }
 
+/// `sql/merge_append.sql` (P1-183: Merge Append, ordered appends of
+/// inheritance and partitioned tables, ordered UNION ALL).
+#[test]
+fn merge_append() {
+    difftest_file("merge_append.sql", include_str!("sql/merge_append.sql"), 20);
+}
+
 /// P1-168: anycompatiblerange/multirange resolution, defaults of polymorphic
 /// parameters, cstring literals, `array_larger` over row arrays.
 #[test]

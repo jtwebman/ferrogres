@@ -2792,6 +2792,8 @@ fn tree_disabled(p: &Plan, en: &indxpath::Enable) -> u32 {
 struct SetOpOrder {
     keys: Vec<(usize, SortGroupClause)>,
     col_types: Vec<Oid>,
+    /// A UNION ALL flattened into an appendrel (`flatten_simple_union_all`).
+    appendrel: bool,
 }
 
 impl SetOpOrder {
@@ -2800,6 +2802,7 @@ impl SetOpOrder {
         SetOpOrder {
             keys: op.group_clauses.iter().cloned().enumerate().collect(),
             col_types: op.col_types.clone(),
+            appendrel: false,
         }
     }
 
@@ -4253,6 +4256,7 @@ impl Planner<'_, '_> {
             cols: out.clone(),
             prune: None,
             merge: Vec::new(),
+            ordered: false,
         }
     }
 
@@ -4813,11 +4817,17 @@ impl Planner<'_, '_> {
             if let Some(q) = &sq.jointree.quals {
                 conjuncts(q.clone(), &mut quals);
             }
+            // An appendrel member (a flattened UNION ALL) is planned
+            // without the order unless it pulls up into a plain scan
+            // (is_safe_append_member: one relation, no WHERE).
+            let member = !by.appendrel
+                || (matches!(sq.jointree.fromlist.as_slice(), [JoinNode::Rel(_)])
+                    && sq.jointree.quals.is_none());
             let keys = indxpath::sort_pathkeys(self.cat, &sq.target_list, &clauses, &quals);
-            if keys.is_none_or(|k| k.len() < clauses.len()) {
+            if member && keys.is_none_or(|k| k.len() < clauses.len()) {
                 return Ok(None);
             }
-            if simple_setop_leaf(&sq) {
+            if member && simple_setop_leaf(&sq) {
                 sq.sort_clause = clauses;
                 return Ok(Some(self.set_op_leaf(&sq, tlist)?));
             }
@@ -4919,6 +4929,7 @@ impl Planner<'_, '_> {
         let by = SetOpOrder {
             keys,
             col_types: op.col_types.clone(),
+            appendrel: true,
         };
         let mut both = Vec::new();
         self.union_children(op, Some(&by), &mut both)?;
@@ -4935,6 +4946,7 @@ impl Planner<'_, '_> {
                 cols: Vec::new(),
                 prune: None,
                 merge,
+                ordered: false,
             },
         };
         let plain = append(children, Vec::new());
@@ -5003,6 +5015,7 @@ impl Planner<'_, '_> {
                     cols: Vec::new(),
                     prune: None,
                     merge: Vec::new(),
+                    ordered: false,
                 }
             };
             if op.all {
@@ -5055,6 +5068,7 @@ impl Planner<'_, '_> {
                         cols: Vec::new(),
                         prune: None,
                         merge: keys.clone(),
+                        ordered: false,
                     },
                 };
                 cands.push(Plan::Unique {

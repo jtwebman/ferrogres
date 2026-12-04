@@ -3536,8 +3536,8 @@ impl<'a> Estimator<'a> {
                         self.memo.borrow_mut().insert(&**child as *const Plan, e);
                         e
                     }
-                    (Plan::Append { merge, .. }, Some(Some(n)), None | Some(Some(_)))
-                        if !merge.is_empty() =>
+                    (Plan::Append { merge, ordered, .. }, Some(Some(n)), None | Some(Some(_)))
+                        if !merge.is_empty() || *ordered =>
                     {
                         let off = offset_arg.flatten().unwrap_or(0.0);
                         let e = self.est_bounded(child, lvl, Some(n + off));
@@ -3765,10 +3765,14 @@ impl<'a> Estimator<'a> {
                 }
             }
             Plan::Append {
-                children, merge, ..
-            } if !merge.is_empty() => {
-                // create_merge_append_path + cost_merge_append; a LIMIT
-                // bounds the children's sorts (limit_tuples)
+                children,
+                merge,
+                ordered,
+                ..
+            } if !merge.is_empty() || *ordered => {
+                // create_merge_append_path + cost_merge_append, or
+                // cost_append's ordered case (startup is the children's
+                // sum); a LIMIT bounds the children's sorts (limit_tuples)
                 let es: Vec<Est> = (children.iter())
                     .map(|c| match bound {
                         Some(_) if matches!(shown(c, lvl).p, Plan::Sort { .. }) => {
@@ -3783,7 +3787,9 @@ impl<'a> Estimator<'a> {
                 let (mut startup, mut total) = es
                     .iter()
                     .fold((0.0, 0.0), |(s, t), e| (s + e.startup, t + e.total));
-                if es.len() > 1 {
+                if *ordered {
+                    total += cp.cpu_tuple_cost * 0.5 * rows;
+                } else if es.len() > 1 {
                     let n = es.len() as f64;
                     let cmp = 2.0 * cp.cpu_operator_cost;
                     let heap = cmp * n * n.log2();

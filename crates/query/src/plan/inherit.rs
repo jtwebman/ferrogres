@@ -380,6 +380,7 @@ impl Planner<'_, '_> {
             children,
             prune,
             merge,
+            ordered,
             ..
         } = *c
         else {
@@ -413,6 +414,7 @@ impl Planner<'_, '_> {
             cols: Vec::new(),
             prune,
             merge,
+            ordered,
         }
     }
 
@@ -561,16 +563,18 @@ impl Planner<'_, '_> {
                     .collect())
             })
             .collect::<Result<Vec<_>>>()?;
-        let append = |children: Vec<Plan>, merge: Vec<SortKey>| Plan::Append {
+        let append = |children: Vec<Plan>, merge: Vec<SortKey>, ordered| Plan::Append {
             children,
             apprelid: rti,
             cols: cols.clone(),
             prune: None,
             merge,
+            ordered,
         };
         let mut out = vec![append(
             members.iter().map(|m| m[0].0.clone()).collect(),
             Vec::new(),
+            false,
         )];
         let (Some(w), Some(est)) = (want, self.estimator()) else {
             return Ok(out);
@@ -631,7 +635,7 @@ impl Planner<'_, '_> {
             if desc {
                 children.reverse();
             }
-            out.push(append(children, keys.clone()));
+            out.push(append(children, keys.clone(), asc || desc));
         }
         Ok(out)
     }
