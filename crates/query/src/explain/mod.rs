@@ -5166,7 +5166,8 @@ impl<'a> Estimator<'a> {
             };
             let (s, e) = (s.as_i64(), e.as_i64());
             let st = types::datetime::Interval::from_bytes(st.as_bytes());
-            let dstep = (st.month as f64 * 30.0 + st.day as f64) * 86_400_000_000.0 + st.time as f64;
+            let dstep =
+                (st.month as f64 * 30.0 + st.day as f64) * 86_400_000_000.0 + st.time as f64;
             if s != i64::MIN && s != i64::MAX && e != i64::MIN && e != i64::MAX && dstep != 0.0 {
                 if let Some(d) = e.checked_sub(s) {
                     return clamp_row_est((d as f64 / dstep + 1.0).floor());

@@ -255,7 +255,9 @@ impl ParseState<'_> {
                     Localtimestamp | LocaltimestampN => 1114,
                     _ => types::typoid::NAME,
                 };
-                use types::datetime::{date::anytime_typmod_check, timestamp::anytimestamp_typmod_check};
+                use types::datetime::{
+                    date::anytime_typmod_check, timestamp::anytimestamp_typmod_check,
+                };
                 let chk = match f.op {
                     CurrentTimeN => Some(anytime_typmod_check(true, f.typmod)),
                     LocaltimeN => Some(anytime_typmod_check(false, f.typmod)),

@@ -582,8 +582,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_log_backend_memory_contexts" => Scalar(|cx, a| {
             let pid = a[0].as_ref().unwrap().as_i32();
             // (the checkpointer is the one auxiliary process we list)
-            let aux = (cx.env()?.session.stats_hub.as_ref())
-                .is_some_and(|h| h.backends().iter().any(|(p, b)| *p == pid && !b.aux.is_empty()));
+            let aux = (cx.env()?.session.stats_hub.as_ref()).is_some_and(|h| {
+                h.backends()
+                    .iter()
+                    .any(|(p, b)| *p == pid && !b.aux.is_empty())
+            });
             if pid == cx.env()?.session.backend_pid || aux {
                 return Ok(Some(Datum::from_bool(true)));
             }

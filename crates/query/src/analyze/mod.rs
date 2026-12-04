@@ -1736,7 +1736,11 @@ impl ParseState<'_> {
                     if !single
                         && let Some(a) = a
                         && a.attgenerated == 0
-                        && self.cx.cat.rel(a.attrelid).is_some_and(|r| r.relkind != b'v')
+                        && self
+                            .cx
+                            .cat
+                            .rel(a.attrelid)
+                            .is_some_and(|r| r.relkind != b'v')
                     {
                         out.push(Expr::NextValue(crate::nodes::NextValueExpr {
                             seqid: 0,

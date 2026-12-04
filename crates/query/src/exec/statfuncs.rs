@@ -921,7 +921,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_backend_idset" => Set(|cx, _| {
             let env = cx.env()?;
             let mut ids: Vec<u32> = (env.session.stats_hub.as_ref()).map_or_else(Vec::new, |h| {
-                h.backends().iter().filter(|b| b.1.aux.is_empty()).map(|b| b.1.proc_number).collect()
+                h.backends()
+                    .iter()
+                    .filter(|b| b.1.aux.is_empty())
+                    .map(|b| b.1.proc_number)
+                    .collect()
             });
             ids.sort();
             Ok(Box::new(

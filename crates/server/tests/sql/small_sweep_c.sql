@@ -213,3 +213,74 @@ EXPLAIN (COSTS OFF) SELECT * FROM ts_tenk a JOIN my_gen_series(1,10) g ON a.uniq
 -- pg_log_backend_memory_contexts of the checkpointer
 SELECT pg_log_backend_memory_contexts(pid) FROM pg_stat_activity WHERE backend_type = 'checkpointer';
 SELECT backend_type, datid, usename, state FROM pg_stat_activity WHERE backend_type = 'checkpointer';
+-- MERGE in a BEGIN ATOMIC body (stored tree round trip, deparse)
+CREATE TABLE rule_merge1 (a int, b text);
+CREATE TABLE sf_target(id int, data text, filling int[]);
+CREATE FUNCTION merge_sf_test()
+ RETURNS TABLE(action text, a int, b text,
+               id int, data text, filling int[],
+               old_id int, old_data text, old_filling int[],
+               new_id int, new_data text, new_filling int[])
+ LANGUAGE sql
+BEGIN ATOMIC
+ MERGE INTO sf_target t
+   USING rule_merge1 s
+   ON (s.a = t.id)
+WHEN MATCHED
+   AND (s.a + t.id) = 42
+   THEN UPDATE SET data = repeat(t.data, s.a) || s.b, id = length(s.b)
+WHEN NOT MATCHED
+   AND (s.b IS NOT NULL)
+   THEN INSERT (data, id)
+   VALUES (s.b, s.a)
+WHEN MATCHED
+   AND length(s.b || t.data) > 10
+   THEN UPDATE SET data = s.b
+WHEN MATCHED
+   AND s.a > 200
+   THEN UPDATE SET filling[s.a] = t.id
+WHEN MATCHED
+   AND s.a > 100
+   THEN DELETE
+WHEN MATCHED
+   THEN DO NOTHING
+WHEN NOT MATCHED
+   AND s.a > 200
+   THEN INSERT DEFAULT VALUES
+WHEN NOT MATCHED
+   AND s.a > 100
+   THEN INSERT (id, data) OVERRIDING USER VALUE
+   VALUES (s.a, DEFAULT)
+WHEN NOT MATCHED
+   AND s.a > 0
+   THEN INSERT
+   VALUES (s.a, s.b, DEFAULT)
+WHEN NOT MATCHED
+   THEN INSERT (filling[1], id)
+   VALUES (s.a, s.a)
+RETURNING
+   WITH (OLD AS o, NEW AS n)
+   merge_action() AS action, *, o.*, n.*;
+END;
+CREATE FUNCTION merge_sf_test2()
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ MERGE INTO sf_target t
+   USING rule_merge1 s
+   ON (s.a = t.id)
+WHEN NOT MATCHED
+   THEN INSERT (data, id)
+   VALUES (s.a, s.a)
+WHEN MATCHED
+   THEN UPDATE SET data = s.b
+WHEN NOT MATCHED BY SOURCE
+SELECT pg_get_functiondef('merge_sf_test'::regproc);
+insert into rule_merge1 values (1,'a'),(2,'bb'),(300,'c');
+select * from merge_sf_test();
+CREATE FUNCTION merge_sf_test2() RETURNS void LANGUAGE sql BEGIN ATOMIC MERGE INTO sf_target t USING rule_merge1 s ON (s.a = t.id) WHEN NOT MATCHED THEN INSERT (data, id) VALUES (s.a, s.a) WHEN MATCHED THEN UPDATE SET data = s.b WHEN NOT MATCHED BY SOURCE THEN DELETE; END;
+SELECT pg_get_functiondef('merge_sf_test2'::regproc);
+DROP FUNCTION merge_sf_test;
+DROP FUNCTION merge_sf_test2;
+DROP TABLE sf_target;
+DROP TABLE rule_merge1;

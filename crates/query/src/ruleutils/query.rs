@@ -274,8 +274,10 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.result_desc = None;
                 self.delete_query_def(q)
             }
-            // ponytail: MERGE isn't deparsed (no rule action can be one).
-            CmdType::Merge => self.buf.push_str("???"),
+            CmdType::Merge => {
+                self.result_desc = None;
+                self.merge_query_def(q)
+            }
         }
         self.ns.pop();
         (
@@ -494,10 +496,21 @@ impl<'a, 'b> Dp<'a, 'b> {
         let _ = write!(self.buf, "UPDATE {only}{name}");
         self.target_alias(q);
         self.buf.push_str(" SET ");
+        self.update_targetlist(&q.target_list, relid);
+        self.clause_from(q, " FROM ");
+        if let Some(w) = &q.jointree.quals {
+            self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            self.expr(w, false);
+        }
+        self.returning_clause(q);
+    }
+
+    /// `get_update_query_targetlist_def`: `tl` (an UPDATE's or a MERGE
+    /// action's) of target `relid`.
+    fn update_targetlist(&mut self, tl: &[TargetEntry], relid: Oid) {
         let mut sep = "";
         // MULTIEXPR sublinks, in ID order, from the resjunk entries
-        let mut ma: Vec<&SubLink> = q
-            .target_list
+        let mut ma: Vec<&SubLink> = tl
             .iter()
             .filter(|t| t.resjunk)
             .filter_map(|t| match &t.expr {
@@ -507,7 +520,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             .collect();
         ma.reverse();
         let mut cur: Option<(&SubLink, usize)> = None;
-        for t in q.target_list.iter().filter(|t| !t.resjunk) {
+        for t in tl.iter().filter(|t| !t.resjunk) {
             self.buf.push_str(sep);
             sep = ", ";
             // the Param may sit under FieldStore / SubscriptingRef /
@@ -557,10 +570,94 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.buf.push_str(" = ");
             self.expr(e, false);
         }
-        self.clause_from(q, " FROM ");
-        if let Some(w) = &q.jointree.quals {
-            self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
-            self.expr(w, false);
+    }
+
+    /// `get_merge_query_def`.
+    fn merge_query_def(&mut self, q: &Query) {
+        use parser::ast::{CmdType as C, MergeMatchKind as M};
+        self.with_clause(q);
+        let RteKind::Relation { relid, inh, .. } = q.rtable[q.result_relation - 1].kind else {
+            return;
+        };
+        if self.indent() {
+            self.buf.push(' ');
+            self.indent_level += PRETTYINDENT_STD;
+        }
+        let only = if inh { "" } else { "ONLY " };
+        let name = self.relation_name(relid);
+        let _ = write!(self.buf, "MERGE INTO {only}{name}");
+        self.target_alias(q);
+        self.clause_from(q, " USING ");
+        self.keyword(" ON ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+        if let Some(c) = &q.merge_join_condition {
+            self.expr(c, false);
+        }
+        // "WHEN NOT MATCHED" unless a NOT MATCHED BY SOURCE action exists
+        let by_source = q
+            .merge_action_list
+            .iter()
+            .any(|a| a.match_kind == M::NotMatchedBySource);
+        for a in &q.merge_action_list {
+            self.keyword(" WHEN ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+            self.buf.push_str(match a.match_kind {
+                M::Matched => "MATCHED",
+                M::NotMatchedBySource => "NOT MATCHED BY SOURCE",
+                M::NotMatchedByTarget if by_source => "NOT MATCHED BY TARGET",
+                M::NotMatchedByTarget => "NOT MATCHED",
+            });
+            if let Some(c) = &a.qual {
+                self.keyword(" AND ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 3);
+                self.expr(c, false);
+            }
+            self.keyword(" THEN ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 3);
+            match a.command {
+                C::Insert => {
+                    self.buf.push_str("INSERT");
+                    if !a.target_list.is_empty() {
+                        self.buf.push_str(" (");
+                    }
+                    let mut stripped = Vec::new();
+                    for (i, t) in a.target_list.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.push_str(", ");
+                        }
+                        let col = (self.io.cat.attribute(relid, t.resno))
+                            .map_or(String::new(), |a| a.attname.clone());
+                        self.buf.push_str(&quote(&col));
+                        stripped.push(self.process_indirection(&t.expr));
+                    }
+                    if !a.target_list.is_empty() {
+                        self.buf.push(')');
+                    }
+                    match a.override_ {
+                        parser::ast::OverridingKind::SystemValue => {
+                            self.buf.push_str(" OVERRIDING SYSTEM VALUE")
+                        }
+                        parser::ast::OverridingKind::UserValue => {
+                            self.buf.push_str(" OVERRIDING USER VALUE")
+                        }
+                        _ => {}
+                    }
+                    if stripped.is_empty() {
+                        self.buf.push_str(" DEFAULT VALUES");
+                    } else {
+                        self.keyword(" VALUES (", -PRETTYINDENT_STD, PRETTYINDENT_STD, 4);
+                        for (i, e) in stripped.iter().enumerate() {
+                            if i > 0 {
+                                self.buf.push_str(", ");
+                            }
+                            self.expr(e, false);
+                        }
+                        self.buf.push(')');
+                    }
+                }
+                C::Update => {
+                    self.buf.push_str("UPDATE SET ");
+                    self.update_targetlist(&a.target_list, relid);
+                }
+                C::Delete => self.buf.push_str("DELETE"),
+                _ => self.buf.push_str("DO NOTHING"),
+            }
         }
         self.returning_clause(q);
     }

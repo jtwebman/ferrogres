@@ -858,6 +858,11 @@ impl<'a> Reader<'a> {
                     location: self.location()?,
                 })
             }
+            "MERGESUPPORTFUNC" => Expr::MergeSupportFunc(MergeSupportFunc {
+                msftype: self.oid("msftype")?,
+                msfcollid: self.oid("msfcollid")?,
+                location: Loc(self.int("location")?),
+            }),
             "NEXTVALUEEXPR" => Expr::NextValue(NextValueExpr {
                 seqid: self.oid("seqid")?,
                 type_id: self.oid("typeId")?,
@@ -1568,6 +1573,42 @@ impl Reader<'_> {
         })))
     }
 
+    fn merge_action(&mut self) -> Result<MergeAction> {
+        use parser::ast::{MergeMatchKind as M, OverridingKind as O};
+        self.expect("{")?;
+        self.expect("MERGEACTION")?;
+        let match_kind = match self.int("matchKind")? {
+            0 => M::Matched,
+            1 => M::NotMatchedBySource,
+            2 => M::NotMatchedByTarget,
+            _ => return Err(self.bad()),
+        };
+        let command = match self.int("commandType")? {
+            2 => parser::ast::CmdType::Update,
+            3 => parser::ast::CmdType::Insert,
+            4 => parser::ast::CmdType::Delete,
+            7 => parser::ast::CmdType::Nothing,
+            _ => return Err(self.bad()),
+        };
+        let override_ = match self.int("override")? {
+            0 => O::NotSet,
+            1 => O::UserValue,
+            2 => O::SystemValue,
+            _ => return Err(self.bad()),
+        };
+        let qual = self.node_field("qual")?;
+        let target_list = self.list_field("targetList", Reader::target_entry)?;
+        self.skip_field("updateColnos")?;
+        self.expect("}")?;
+        Ok(MergeAction {
+            match_kind,
+            command,
+            override_,
+            qual,
+            target_list,
+        })
+    }
+
     fn target_entry(&mut self) -> Result<TargetEntry> {
         self.expect("{")?;
         self.expect("TARGETENTRY")?;
@@ -1795,6 +1836,7 @@ impl Reader<'_> {
             2 => CmdType::Update,
             3 => CmdType::Insert,
             4 => CmdType::Delete,
+            5 => CmdType::Merge,
             // CMD_UTILITY: only NOTIFY, as a rule action
             6 => {
                 utility = true;
@@ -1875,9 +1917,9 @@ impl Reader<'_> {
         if !no_close {
             self.expect("}")?;
         }
-        self.fixed("mergeActionList", "<>")?;
-        self.fixed("mergeTargetRelation", "0")?;
-        self.fixed("mergeJoinCondition", "<>")?;
+        q.merge_action_list = self.list_field("mergeActionList", Reader::merge_action)?;
+        q.merge_target_relation = self.num("mergeTargetRelation")?;
+        q.merge_join_condition = self.node_field("mergeJoinCondition")?;
         q.target_list = self.list_field("targetList", Reader::target_entry)?;
         self.fixed("override", "0")?;
         q.on_conflict = self.on_conflict()?;
@@ -2085,10 +2127,10 @@ mod tests {
 
     #[test]
     fn errors() {
-        let e = string_to_node("{MERGESUPPORTFUNC :args <>}").unwrap_err();
+        let e = string_to_node("{WINDOWFUNCRUN :args <>}").unwrap_err();
         assert_eq!(
             e.message.render(),
-            "node type MERGESUPPORTFUNC is not supported yet"
+            "node type WINDOWFUNCRUN is not supported yet"
         );
         let e = string_to_node("{CONST :consttype}").unwrap_err();
         assert!(
