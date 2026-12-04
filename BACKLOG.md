@@ -1107,7 +1107,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: create_function_sql and arrays hunks above gone (run individually); stock 0 diffs.
 
 ### P2-16 local buffer manager for temp relations
-- status: todo
+- status: doing (agent, branch p2-16)
 - deps: —
 - owns: crates/storage (buffers: local buffers), crates/query (cursor pins)
 - do: from P1-207: temp relations use shared buffers; stock has backend-local buffers capped by temp_buffers (localbuf.c), so temp.sql's test_temp_pin(10, 105) fails with "no empty local buffer available"; cursors keep pins across fetches, pins released on subxact abort. Must keep data files identical.
@@ -1272,7 +1272,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone (or leftovers listed); stock 0 diffs.
 
 ### P1-229 small-file sweep D: sqljson, psql, tuplesort
-- status: doing (agent, branch p1-229)
+- status: done
+- note: JsonConstructorExpr keeps orig_query/format for deparse; IS JSON under NOT unparenthesized; window input tlist dup fixed; JSON agg under Sort deparses; SQL-function bodies qualify columns; COPY open errors without position; empty ACL = 1-D zero-length array (catalog/acl.rs); CLUSTER with enable_indexscan off uses heap scan + pg_qsort (catalogs too). Left: tuplesort incremental-sort DESC hunks (preprocess_groupclause adopting ORDER BY direction, merge join query pathkeys); plan_cluster_use_sort cost choice not modelled.
 - deps: —
 - owns: crates/query (ruleutils deparse, JSON_ARRAY(query) transform, window tlist), crates/query exec/sort (tie order), crates/server or query (COPY error position)
 - do: 192 run: sqljson — JSON_ARRAY(SELECT …) deparses as its COALESCE(JSON_ARRAYAGG) expansion (upstream keeps the JsonConstructorExpr with the original query for ruleutils, parse_expr.c transformJsonArrayQueryConstructor), `NOT ('[]'::text IS JSON ARRAY)` extra parens, window Output lists `i` twice; psql — \sf / view deparse of SQL-function bodies qualifies columns (`(ss.a).n`, `ts_debug.alias`) where stock doesn't and vice versa, COPY no_such_table error LINE/position missing in stock; tuplesort — equal-key row order differs from stock (port of pg qsort / tuplesort abbreviated keys + tiebreak order must match exactly), incremental sort DESC hunks (planner; list if large).
@@ -1990,6 +1991,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-229: sqljson/psql/tuplesort deparse + CLUSTER sort fixes; empty ACL format.
 - P2-14: on-access pruning + HOT updates; vacuum passes; insert placement after first scan matches stock.
 - P1-228: planner_est/expressions/rules/misc_functions fixes (prosupport rows/selectivity, DEFAULT in rule VALUES, MERGE deparse).
 - P2-17: bulk relation extension + COPY multi-insert; file sizes after CTAS/COPY/matview/rewrite match stock.
