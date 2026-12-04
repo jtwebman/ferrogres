@@ -406,13 +406,15 @@ impl Rel<'_> {
     }
 
     /// The heap tuple at `tid` (or in its HOT chain) visible to a dirty
-    /// snapshot (`table_index_fetch_tuple_check` with `SnapshotDirty`).
+    /// snapshot (`table_index_fetch_tuple_check` with `SnapshotDirty`):
+    /// its running inserter and deleter, and its own tid.
+    #[allow(clippy::type_complexity)]
     fn fetch_dirty(
         &mut self,
         x: &Transaction,
         heap: RelFileLocator,
         (blk, off): Tid,
-    ) -> Result<Option<(Option<TransactionId>, Option<TransactionId>)>> {
+    ) -> Result<Option<((Option<TransactionId>, Option<TransactionId>), Tid)>> {
         let c = self.c;
         if blk >= self.pool.nblocks(&c.smgr, heap, Fork::Main)? {
             return Ok(None);
@@ -450,7 +452,7 @@ impl Rel<'_> {
                 break;
             }
             if let Some(v) = heap::satisfies_dirty(&t, x)? {
-                return Ok(Some(v));
+                return Ok(Some((v, (blk, off))));
             }
             if t.infomask2 & HEAP_HOT_UPDATED == 0 || t.ctid.0 != blk {
                 break;
@@ -503,16 +505,18 @@ impl Rel<'_> {
                         posting_tid(&curitup, curposti)
                     };
                     if Some(htid) != st.own
-                        && let Some((xmin, xmax)) = self.fetch_dirty(x, heap, htid)?
+                        && let Some(((xmin, xmax), at)) = self.fetch_dirty(x, heap, htid)?
+                        && Some(at) != st.own
                     {
+                        // (the live member of a HOT chain: ON CONFLICT
+                        // locks and updates that one)
+                        st.conflict = Some(at);
                         if let Some(xwait) = xmin.or(xmax) {
                             // The caller waits for it and starts over.
-                            st.conflict = Some(htid);
                             return Ok(Some(xwait));
                         }
                         // ponytail: no SnapshotSelf recheck of our own new
                         // row (only a trigger could have deleted it).
-                        st.conflict = Some(htid);
                         return Err(dup());
                     }
                     // ponytail: dead entries aren't marked LP_DEAD.
