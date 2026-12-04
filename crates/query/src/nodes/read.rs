@@ -754,6 +754,7 @@ impl<'a> Reader<'a> {
                     row_typeid,
                     row_format,
                     colnames,
+                    wholerow: Syn::default(),
                     location: self.location()?,
                 })
             }

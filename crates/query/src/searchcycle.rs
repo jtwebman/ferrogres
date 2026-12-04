@@ -50,6 +50,7 @@ fn path_row(cte: &CommonTableExpr, cols: &[String]) -> RowExpr {
         row_typeid: RECORD,
         row_format: parser::ast::CoercionForm::ImplicitCast,
         colnames: Vec::new(),
+        wholerow: Default::default(),
         location: Loc(-1),
     };
     for c in cols {

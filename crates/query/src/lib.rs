@@ -879,6 +879,8 @@ pub(crate) fn prepare_full(
         perms.rels.extend(std::mem::take(&mut query.rls_perms));
         rls_used |= query.has_row_security;
         let mut folded = query.clone();
+        // (before folding makes a zero-column whole row a constant)
+        plan::null_whole_rows(ctx.catalog, &mut folded);
         plan::prune_subquery_outputs(ctx.catalog, &mut folded);
         let folded_ok = match bound {
             Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), &mut folded, b),

@@ -71,6 +71,8 @@ pub(crate) mod planagg;
 mod pullup;
 pub(crate) mod selfuncs;
 mod sublinks;
+mod wholerow;
+pub(crate) use wholerow::null_whole_rows;
 mod wincond;
 
 use inherit::expand_inherited_tables;
@@ -956,6 +958,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let run_conds = std::mem::take(&mut g.run_conds);
     let exists = std::mem::take(&mut g.exists);
     let mut q = q.clone();
+    wholerow::null_whole_rows(g.cat, &mut q);
     plan_ctes(g, &q)?;
     if g.env.is_some() {
         sublinks::pull_up_sublinks(g.cat, &mut q);
@@ -4554,10 +4557,15 @@ impl Planner<'_, '_> {
                 }
             }
             if !exprs.is_empty() {
-                // the reltarget: the columns, then the PlaceHolderVars
+                // the reltarget: the whole-row Vars (attno 0), the
+                // columns, then the PlaceHolderVars
                 // (add_placeholders_to_base_rels)
                 let mut out = out;
-                out.sort_by_key(|a| exprs.iter().any(|e| e.0 == *a));
+                out.sort_by_key(|a| match exprs.iter().find(|e| e.0 == *a) {
+                    Some((_, Expr::Row(r))) if r.table_whole_row().is_some() => 0,
+                    Some(_) => 2,
+                    None => 1,
+                });
                 self.virt.insert(rti, (out, exprs));
             }
         }

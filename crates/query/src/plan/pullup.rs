@@ -212,7 +212,7 @@ fn full_join_quals(n: &mut JoinNode) -> Vec<&mut Expr> {
 
 /// A table whose scan can compute PlaceHolderVars
 /// ([`super::Planner::virtual_scan`]).
-fn plain_table(rte: &RangeTblEntry) -> bool {
+pub(super) fn plain_table(rte: &RangeTblEntry) -> bool {
     matches!(
         rte.kind,
         RteKind::Relation {
