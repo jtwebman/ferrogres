@@ -51,3 +51,21 @@ copy b8 from program 'awk ''BEGIN{for(i=1;i<=5000;i++) print i "\tx"}''';
 select pg_relation_size('b8')/8192 as pages, pg_relation_size('b8_pkey')/8192 as ipages;
 checkpoint;
 select pg_relation_size('b5', 'fsm') as fsm5, pg_relation_size('b4', 'fsm') as fsm4;
+-- errors raised while a batch is flushed name the line of the failing row
+create table b10 (a int primary key, b text);
+insert into b10 values (1, 'x');
+copy b10 from stdin;
+1	dup
+\.
+copy b10 from stdin;
+2	ok
+3	ok
+1	dup
+4	ok
+\.
+copy b10 from stdin;
+5	ok
+6	ok
+6	dup
+\.
+select count(*) from b10;

@@ -1751,6 +1751,7 @@ fn copy_from(
         && trigs.as_ref().is_none_or(|t| !t.has_insert_before_row());
     let mut pend: Vec<Row> = Vec::new();
     let mut pend_bytes = 0usize;
+    let mut pend_lines: Vec<u64> = Vec::new();
     if let Some(rt) = &trigs {
         rt.before_statement(&ecx, INSERT, None)?;
     }
@@ -1788,7 +1789,9 @@ fn copy_from(
             () => {{
                 if !pend.is_empty() {
                     let tids = heapam::insert_multi(ctx.xact, loc.unwrap(), &desc, &pend, &mut bi)?;
-                    for (row, tid) in pend.drain(..).zip(tids) {
+                    // CopyMultiInsertBufferFlush: cur_lineno = linenos[i]
+                    for ((row, tid), ln) in pend.drain(..).zip(tids).zip(pend_lines.drain(..)) {
+                        wh.lineno = ln;
                         after_insert!(row, tid);
                     }
                     pend_bytes = 0;
@@ -2143,6 +2146,7 @@ fn copy_from(
                 // CopyMultiInsertInfoStore: bufferedBytes counts the input line
                 pend_bytes += if binary { 0 } else { inp.line.len() };
                 pend.push(row);
+                pend_lines.push(inp.lineno);
                 if pend.len() >= 1000 || pend_bytes >= 65535 {
                     flush!();
                 }
@@ -2151,6 +2155,7 @@ fn copy_from(
             let tid = heapam::insert_bulk(ctx.xact, loc, &desc, &row, &mut bi)?;
             after_insert!(row, tid);
         }
+        wh.line = None;
         flush!();
         Ok(())
     })();
