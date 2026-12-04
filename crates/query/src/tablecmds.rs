@@ -3035,7 +3035,9 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             }
         }
         let rows = scan_table(tab.old, ctx, relid, tlist)?;
-        if let Some((name, _)) = (virt_nn.iter()).find(|(_, i)| rows.iter().any(|r| r[*i].is_none())) {
+        if let Some((name, _)) =
+            (virt_nn.iter()).find(|(_, i)| rows.iter().any(|r| r[*i].is_none()))
+        {
             return Err(null_values(&tab.cur, relid, name, &tab.relname));
         }
         let (st, next) = tab.cur.rewrite_table(x, relid)?;

@@ -2465,7 +2465,13 @@ fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
         ..
     } = p
         && *apprelid > 0
-        && let [Plan::Result { tlist, child: Some(c), .. }] = children.as_slice()
+        && let [
+            Plan::Result {
+                tlist,
+                child: Some(c),
+                ..
+            },
+        ] = children.as_slice()
         && relids.len() == 1
     {
         return Plan::Append {
