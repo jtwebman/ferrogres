@@ -284,3 +284,18 @@ DROP FUNCTION merge_sf_test;
 DROP FUNCTION merge_sf_test2;
 DROP TABLE sf_target;
 DROP TABLE rule_merge1;
+-- multi-row VALUES DEFAULT through views and generated columns
+create table d (a int default 5, b int default 9);
+create view dv as select * from d;
+insert into dv values (default, 1), (2, default);
+alter view dv alter a set default 100;
+insert into dv values (default, 1), (2, default);
+select * from d order by a, b;
+create table gt1 (a int, b int generated always as (a*2) stored);
+create view gt1v as select * from gt1;
+insert into gt1v values (6, default), (7, default);
+insert into gt1v values (6, default), (7, 7);
+insert into gt1 values (8, default), (9, default);
+select * from gt1 order by a;
+drop view gt1v, dv;
+drop table gt1, d;

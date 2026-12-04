@@ -366,9 +366,13 @@ fn values_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Res
     if q.command_type != CmdType::Insert || q.result_relation == 0 {
         return Ok(());
     }
-    let RteKind::Relation { relid, .. } = q.rtable[q.result_relation - 1].kind else {
+    let RteKind::Relation { relid, relkind, .. } = q.rtable[q.result_relation - 1].kind else {
         return Ok(());
     };
+    // a view's markers are resolved against its base table (rewrite_target_view)
+    if relkind == b'v' {
+        return Ok(());
+    }
     let is_marker = |e: &Expr| matches!(e, Expr::NextValue(n) if n.seqid == 0);
     let cx = Cx {
         cat,
@@ -402,6 +406,10 @@ fn values_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Res
             let Some(a) = at.and_then(|t| cat.attribute(relid, t.resno)) else {
                 continue;
             };
+            // a generated column's marker stays (its value is computed later)
+            if a.attgenerated != 0 {
+                continue;
+            }
             repl[c] = Some(
                 cx.column_default_or_domain_null(a)?
                     .unwrap_or_else(|| crate::analyze::null_const(a.atttypid)),
