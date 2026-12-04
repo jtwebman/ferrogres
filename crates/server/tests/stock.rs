@@ -3880,6 +3880,34 @@ fn gin() {
     assert!(sum.statements > 100, "{sum:?}");
 }
 
+/// `sql/gin_pending.sql` (P2-15: the GIN fast-update pending list: scans
+/// before and after `gin_clean_pending_list`, VACUUM, `fastupdate = off`,
+/// `gin_pending_list_limit`, index sizes) through `difftest`: zero
+/// differences.
+#[test]
+fn gin_pending() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/gin_pending.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "gin_pending.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 50, "{sum:?}");
+}
+
 /// `sql/hashjoin.sql` (P1-26 slice 1: joins chosen by cost among nested
 /// loops and hash joins; plans with and without costs, and results)
 /// through `difftest`, simple protocol: zero differences.
