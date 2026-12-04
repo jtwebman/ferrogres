@@ -730,6 +730,15 @@ fn recurse_referencing(
     }
     for part in partitions(&cat, fk.relid)? {
         crate::trigger::check_not_in_use(ctx, part, "ALTER TABLE")?;
+        // the referenced table is open here (refcount 2 for its own partition)
+        if part == fk.pkrel {
+            return Err(error!(
+                sqlstate::OBJECT_IN_USE,
+                "cannot %s \"%s\" because it is being used by active queries in this session",
+                "ALTER TABLE",
+                cat.rel(part).map_or("", |r| r.relname.as_str())
+            ));
+        }
         let fkattnum = map_attnums(&cat, fk.relid, part, &fk.fkattnum);
         let mut attached = None;
         for pf in fks_of(&cat, part) {
