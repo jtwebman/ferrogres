@@ -342,7 +342,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.out.begin();
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
-    ex.node(&prepared.plan.plan, top, None, None, true);
+    ex.node(&prepared.plan.plan, top, None, None, true, CP_EXACT_TLIST);
     if opts.memory {
         // ponytail: no memory contexts; plausible fixed sizes
         ex.out.open_group("Planning", Some("Planning"), true);
@@ -487,6 +487,17 @@ fn subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
     }
 }
 
+/// createplan.c's `create_plan_recurse` flags: the plan node must return
+/// exactly the path's target list, prefers a narrow one, must label
+/// its sort/group columns.
+const CP_EXACT_TLIST: u8 = 1;
+const CP_SMALL_TLIST: u8 = 2;
+const CP_LABEL_TLIST: u8 = 4;
+
+/// A child node to show: plan, level, relationship, plan name, whether
+/// it is its level's top node, and the flags it was planned with.
+type Kid<'a> = (&'a Plan, usize, &'static str, Option<String>, bool, u8);
+
 /// An expression with the node (and level) it is evaluated over.
 type At<'a> = (&'a Expr, &'a Plan, usize);
 
@@ -505,6 +516,8 @@ struct Shown<'a> {
     /// The folded Subquery Scans of other query levels, with the level
     /// each is in.
     folded: Vec<(&'a Plan, usize)>,
+    /// A folded Append's member: stock planned it with `CP_EXACT_TLIST`.
+    exact: bool,
 }
 
 fn has_vars(e: &Expr) -> bool {
@@ -548,6 +561,7 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
     let mut quals = Vec::new();
     let mut top = None;
     let mut folded = Vec::new();
+    let mut exact = false;
     loop {
         match p {
             Plan::Result {
@@ -582,7 +596,10 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 children,
                 prune: None,
                 ..
-            } if *apprelid > 0 && children.len() == 1 => p = &children[0],
+            } if *apprelid > 0 && children.len() == 1 => {
+                exact = true;
+                p = &children[0]
+            }
             _ => break,
         }
     }
@@ -594,6 +611,7 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
         quals,
         top,
         folded,
+        exact,
     }
 }
 
@@ -1458,10 +1476,17 @@ impl<'a> Ex<'a> {
         relationship: Option<&str>,
         plan_name: Option<String>,
         top: bool,
+        flags: u8,
     ) {
         let sh = shown(raw, lvl);
         let est = self.est(raw, lvl);
         let top = top || sh.lvl != lvl;
+        // a query level's top node returns its exact target list
+        let flags = if top || sh.exact {
+            CP_EXACT_TLIST
+        } else {
+            flags
+        };
         let (p, lvl) = (sh.p, sh.lvl);
         self.cur_window.set(match p {
             Plan::WindowAgg { child, .. } => &**child,
@@ -1714,7 +1739,7 @@ impl<'a> Ex<'a> {
             }
         }
         if self.opts.verbose {
-            self.show_tlist(&sh);
+            self.show_tlist(&sh, flags);
         }
         if let Plan::NestLoop {
             jointype,
@@ -1746,7 +1771,7 @@ impl<'a> Ex<'a> {
         }
         // Children: InitPlans (WITH queries first), lefttree, righttree,
         // members, then SubPlans.
-        let mut kids: Vec<(&'a Plan, usize, &str, Option<String>, bool)> = Vec::new();
+        let mut kids: Vec<Kid<'a>> = Vec::new();
         if top {
             for &id in &self.p.levels[lvl].ctes {
                 if self.printed.insert(usize::MAX - id) {
@@ -1757,6 +1782,7 @@ impl<'a> Ex<'a> {
                         "InitPlan",
                         Some(format!("CTE {name}")),
                         true,
+                        CP_EXACT_TLIST,
                     ));
                 }
             }
@@ -1771,12 +1797,15 @@ impl<'a> Ex<'a> {
                         "InitPlan",
                         Some(format!("InitPlan {}", sp.plan_name)),
                         true,
+                        CP_EXACT_TLIST,
                     ));
                 }
             }
         }
-        for (c, l, rel) in self.children(&sh) {
-            kids.push((c, l, rel, None, l != lvl));
+        let child_flags = self.child_flags(p, flags, lvl);
+        for (i, (c, l, rel)) in self.children(&sh).into_iter().enumerate() {
+            let f = child_flags.get(i).copied().unwrap_or(CP_EXACT_TLIST);
+            kids.push((c, l, rel, None, l != lvl, f));
         }
         for sp in sps {
             if !is_init_plan(sp) && self.printed.insert(sp.plan_id) {
@@ -1786,6 +1815,7 @@ impl<'a> Ex<'a> {
                     "SubPlan",
                     Some(format!("SubPlan {}", sp.plan_name)),
                     true,
+                    CP_EXACT_TLIST,
                 ));
             }
         }
@@ -1803,13 +1833,13 @@ impl<'a> Ex<'a> {
                     .map(|i| i.ntuples),
                 _ => None,
             };
-            for (c, l, rel, name, top) in kids {
+            for (c, l, rel, name, top, flags) in kids {
                 self.mult = match rel {
                     _ if matches!(p, Plan::Material { .. }) => 1.0,
                     "Inner" => rescan.map_or(saved, |r| r * saved),
                     _ => saved,
                 };
-                self.node(c, l, Some(rel), name, top);
+                self.node(c, l, Some(rel), name, top, flags);
             }
             self.mult = saved;
             self.out.close_group("Plans", false);
@@ -1829,14 +1859,208 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// The `create_plan_recurse` flags createplan.c plans each child of
+    /// `p` (planned with `flags`) with, in [`Self::children`] order.
+    fn child_flags(&self, p: &'a Plan, flags: u8, lvl: usize) -> Vec<u8> {
+        // use_physical_tlist's CP_LABEL_TLIST test: the sort/group columns
+        // must be distinct plain Vars (else no physical tlist below)
+        let label = |child: &'a Plan, cols: &[SortKey]| {
+            let mut seen = Vec::new();
+            let ok =
+                cols.iter().all(
+                    |k| match out_col(child, k.col, lvl).as_ref().map(|c| &*c.expr) {
+                        Some(Expr::Var(v)) if v.varno < RESULT_VARNO && v.varlevelsup == 0 => {
+                            let k = (v.varno, v.varattno);
+                            !seen.contains(&k) && {
+                                seen.push(k);
+                                true
+                            }
+                        }
+                        _ => false,
+                    },
+                );
+            if ok { CP_LABEL_TLIST } else { CP_EXACT_TLIST }
+        };
+        match p {
+            // create_nestloop_plan
+            Plan::NestLoop { .. } => vec![0, 0],
+            // create_hashjoin_plan: a small outer tlist if it batches
+            Plan::HashJoin { inner, .. } => {
+                let i = self.est(inner, lvl);
+                let batches = self.cp.hash_table_size(i.rows, i.width).1;
+                vec![
+                    if batches > 1.0 { CP_SMALL_TLIST } else { 0 },
+                    CP_SMALL_TLIST,
+                ]
+            }
+            // create_mergejoin_plan (its Sorts ask for small tlists below)
+            Plan::MergeJoin { .. } => vec![0, 0],
+            // the Hash and Material a join makes take the join's flags
+            Plan::Hash { .. }
+            | Plan::Material {
+                for_merge: true, ..
+            } => vec![flags],
+            Plan::Material { .. } | Plan::Memoize { .. } | Plan::Sort { .. } => {
+                vec![flags | CP_SMALL_TLIST]
+            }
+            Plan::Limit { .. } | Plan::LockRows { .. } => vec![flags],
+            Plan::Agg { group, child, .. } => {
+                vec![label(child, group)]
+            }
+            Plan::Unique { keys, child } => {
+                vec![flags | label(child, keys)]
+            }
+            Plan::SetOp {
+                keys, left, right, ..
+            } => vec![flags | label(left, keys), flags | label(right, keys)],
+            Plan::WindowAgg { .. } => vec![CP_LABEL_TLIST | CP_SMALL_TLIST],
+            // a gating Result (`create_scan_plan` resets the flags) or one
+            // over a ProjectSet (`create_projection_plan`)
+            Plan::Result { .. }
+            | Plan::ProjectSet { .. }
+            | Plan::FunctionScan { .. }
+            | Plan::TableFuncScan { .. } => vec![0],
+            _ => Vec::new(),
+        }
+    }
+
+    /// `use_physical_tlist` and `build_physical_tlist`: a base relation
+    /// scan whose parent doesn't need an exact or small target list
+    /// (`flags`) returns all its columns, in order.
+    fn physical_tlist(&self, sh: &Shown<'a>, flags: u8) -> Option<Vec<Expr>> {
+        if flags & (CP_EXACT_TLIST | CP_SMALL_TLIST) != 0 {
+            return None;
+        }
+        // (a projection computing expressions stays: ours computes them
+        // below the node that reads them)
+        if let Some((tl, ..)) = sh.proj
+            && !tl.iter().all(|e| matches!(e, Expr::Var(_)))
+        {
+            return None;
+        }
+        let lvl = sh.lvl;
+        let var = |rti: usize, a: i16| crate::analyze::var(rti, a, 0, -1, 0);
+        let (rti, relid) = match sh.p {
+            Plan::SeqScan {
+                scanrelid, relid, ..
+            }
+            | Plan::IndexScan {
+                scanrelid,
+                relid,
+                index_only: false,
+                ..
+            }
+            | Plan::BitmapHeapScan {
+                scanrelid, relid, ..
+            }
+            | Plan::TidScan {
+                scanrelid, relid, ..
+            } => (*scanrelid, *relid),
+            Plan::IndexScan {
+                scanrelid, index, ..
+            } => (*scanrelid, index.indexid),
+            Plan::ValuesScan {
+                scanrelid, lists, ..
+            } => return self.physical_cols(lvl, *scanrelid, lists.first()?.len()),
+            Plan::FunctionScan {
+                scanrelid,
+                functions,
+                ordinality,
+                child: None,
+                ..
+            } => {
+                // ponytail: a composite result type's dropped columns don't punt
+                let n = functions.iter().map(|f| f.colcount).sum::<usize>() + *ordinality as usize;
+                return self.physical_cols(lvl, *scanrelid, n);
+            }
+            Plan::TableFuncScan {
+                scanrelid,
+                tf,
+                child: None,
+                ..
+            } => return self.physical_cols(lvl, *scanrelid, tf.colnames.len()),
+            Plan::SubqueryScan {
+                scanrelid, ncols, ..
+            }
+            | Plan::CteScan {
+                scanrelid, ncols, ..
+            }
+            | Plan::WorkTableScan {
+                scanrelid, ncols, ..
+            } => return self.physical_cols(lvl, *scanrelid, *ncols),
+            _ => return None,
+        };
+        let needed = self.reltargets.get(lvl).and_then(|r| r.get(&rti));
+        // a bitmap scan returning nothing stays so
+        if matches!(sh.p, Plan::BitmapHeapScan { .. }) && needed.is_none_or(|n| n.is_empty()) {
+            return None;
+        }
+        let mut out = self.physical_cols(lvl, rti, 0)?;
+        if let Plan::IndexScan {
+            index_only: true, ..
+        } = sh.p
+        {
+            // an index-only scan's: the index's columns (btree returns all)
+            let ind = self.cat.index(relid)?;
+            if self.cat.rel_am(relid) != catalog::typecmp::BTREE_AM || ind.indkey.contains(&0) {
+                return None;
+            }
+            out.extend(ind.indkey.iter().map(|&a| var(rti, a)));
+            return Some(out);
+        }
+        // build_physical_tlist punts on dropped and missing columns;
+        // VIRTUAL columns read above the scan are PlaceHolderVars in stock
+        for a in self.cat.columns(relid) {
+            if a.attisdropped
+                || a.atthasmissing
+                || (a.attgenerated == b'v' && needed.is_some_and(|n| n.contains(&a.attnum)))
+            {
+                return None;
+            }
+            out.push(var(rti, a.attnum));
+        }
+        Some(out)
+    }
+
+    /// The first `n` columns of range table entry `rti` as Vars, unless
+    /// system columns, whole-row Vars or PlaceHolderVars evaluated at the
+    /// scan are needed above it.
+    fn physical_cols(&self, lvl: usize, rti: usize, n: usize) -> Option<Vec<Expr>> {
+        let needed = self.reltargets.get(lvl).and_then(|r| r.get(&rti));
+        let phv = self
+            .p
+            .levels
+            .get(lvl)
+            .is_some_and(|l| l.phv_rels.contains(&rti));
+        if needed
+            .is_some_and(|s| !s.is_empty() && phv || s.iter().any(|&a| a <= 0 || a >= PHV_ATTNO))
+        {
+            return None;
+        }
+        Some(
+            (1..=n as i16)
+                .map(|a| crate::analyze::var(rti, a, 0, -1, 0))
+                .collect(),
+        )
+    }
+
     /// `show_plan_tlist`.
-    fn show_tlist(&mut self, sh: &Shown<'a>) {
+    fn show_tlist(&mut self, sh: &Shown<'a>, flags: u8) {
         if matches!(sh.p, Plan::Append { .. } | Plan::RecursiveUnion { .. })
             || matches!(sh.p, Plan::ModifyTable { returning, .. } if returning.is_empty())
         {
             return;
         }
         let prefix = self.rtable_size > 1;
+        if let Some(tl) = self.physical_tlist(sh, flags) {
+            let items: Vec<String> = (tl.iter())
+                .map(|e| self.deparse(e, sh.p, sh.lvl, prefix, false))
+                .collect();
+            if !items.is_empty() {
+                self.out.list("Output", &items);
+            }
+            return;
+        }
         let items: Vec<String> = match sh.proj {
             Some((tl, ctx, l)) => tl
                 .iter()

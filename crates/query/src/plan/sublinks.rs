@@ -151,7 +151,7 @@ pub(super) fn query_level_varnos(q: &Query, level: u32) -> BTreeSet<usize> {
 
 /// `simplify_EXISTS_query`: drop what can't change whether rows come
 /// back; false if the target list can't be dropped.
-fn simplify_exists(q: &mut Query) -> bool {
+pub(super) fn simplify_exists(q: &mut Query) -> bool {
     if q.command_type != CmdType::Select
         || q.set_operations.is_some()
         || q.has_aggs
