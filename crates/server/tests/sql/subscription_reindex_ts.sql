@@ -93,5 +93,22 @@ SELECT subname, stats_reset IS NULL AS never_reset FROM pg_stat_subscription_sta
 ALTER SUBSCRIPTION sr_sub SET (slot_name = NONE);
 DROP SUBSCRIPTION sr_sub;
 
+-- GRANT on tablespaces
+CREATE ROLE sr_ts_user LOGIN;
+CREATE TABLESPACE sr_ts2 LOCATION '';
+SET SESSION AUTHORIZATION sr_ts_user;
+CREATE TABLE sr_u (i int) TABLESPACE sr_ts2;
+RESET SESSION AUTHORIZATION;
+GRANT CREATE ON TABLESPACE sr_ts2 TO sr_ts_user;
+SELECT spcacl FROM pg_tablespace WHERE spcname = 'sr_ts2';
+SET SESSION AUTHORIZATION sr_ts_user;
+CREATE TABLE sr_u (i int) TABLESPACE sr_ts2;
+DROP TABLE sr_u;
+RESET SESSION AUTHORIZATION;
+DROP ROLE sr_ts_user;
+REVOKE ALL ON TABLESPACE sr_ts2 FROM sr_ts_user;
+DROP TABLESPACE sr_ts2;
+DROP ROLE sr_ts_user;
+
 RESET SESSION AUTHORIZATION;
 DROP ROLE sr_sub_user;

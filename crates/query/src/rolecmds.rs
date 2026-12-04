@@ -926,6 +926,10 @@ impl St<'_, '_> {
                     cat.server_by_oid(u.umserver)?.srvname
                 )
             }
+            1213 => format!(
+                "tablespace {}",
+                cat.tablespace_by_oid(self.ctx.xact, objid).ok()??.spcname
+            ),
             2612 => format!(
                 "language {}",
                 cat.rows.language.iter().find(|l| l.oid == objid)?.lanname
