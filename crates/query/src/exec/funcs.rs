@@ -146,6 +146,11 @@ pub fn regex_native(prosrc: &str) -> Option<Native> {
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
     Some(match prosrc {
+        // formatting.c str_tolower etc. under a builtin collation's ctype (pg_locale_builtin.c)
+        "lower" => Scalar(|cx, a| case_map(cx, a, types::unicode_case::Kind::Lower)),
+        "upper" => Scalar(|cx, a| case_map(cx, a, types::unicode_case::Kind::Upper)),
+        "initcap" => Scalar(|cx, a| case_map(cx, a, types::unicode_case::Kind::Title)),
+        "casefold" => Scalar(|cx, a| case_map(cx, a, types::unicode_case::Kind::Fold)),
         // varlena.c, misc.c: NULL-aware and variadic "any"
         "text_concat" => Scalar(concat),
         "text_concat_ws" => Scalar(concat_ws),
@@ -1916,7 +1921,30 @@ fn atof(s: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-const INT4_ELEM: types::array::Elem = types::array::Elem {
+/// lower/upper/initcap/casefold: Unicode case mapping under the builtin provider's
+/// C.UTF-8 (simple) and PG_UNICODE_FAST (full) locales, ASCII-only otherwise.
+fn case_map(cx: &FnCx, a: &[Option<Datum>], kind: types::unicode_case::Kind) -> Result<Option<Datum>> {
+    use types::unicode_case::{Kind, convert};
+    let Some(d) = &a[0] else { return Ok(None) };
+    let s = d.as_bytes();
+    let locale = cx
+        .io
+        .cat
+        .collation(cx.collation)
+        .filter(|c| c.collprovider == b'b')
+        .and_then(|c| c.colllocale.as_deref());
+    Ok(Some(text(match locale {
+        Some("C.UTF-8") => convert(s, kind, false),
+        Some("PG_UNICODE_FAST") => convert(s, kind, true),
+        _ => match kind {
+            Kind::Upper => types::upper(s),
+            Kind::Title => types::initcap(s),
+            _ => types::lower(s),
+        },
+    })))
+}
+
+const INT4_ELEM:types::array::Elem = types::array::Elem {
     typ: types::typoid::INT4,
     len: 4,
     byval: true,
