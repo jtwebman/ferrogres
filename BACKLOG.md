@@ -1182,6 +1182,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: collate.out (179 run, ~190 lines): "collation mismatch between implicit collations \"%s\" and \"%s\"" (+ LINE/HINT) not raised for UNION/INTERSECT/EXCEPT columns (transformSetOperationTree select_common_collation), aggregate ORDER BY args, string concatenation feeding a comparison, etc.; "could not determine which collation to use for string comparison" at execution when the collation is indeterminate (C vs POSIX both implicit). Port parse_collate.c assign_collations_walker / merge_collation_state strength rules exactly (explicit > implicit > none, conflict state carried to the point of use). Also LIKE/ILIKE use the collation ctype (P1-215 left).
 - done when: collate passes individually (or remaining hunks listed); stock 0 diffs.
 
+### P1-219 index paths on partitions / inheritance children
+- status: doing (agent, branch p1-219)
+- deps: —
+- owns: crates/query (plan: append/inheritance path building, indxpath for child rels, parameterized Append, MergeAppend from ordered children)
+- do: 179 run: Append members are always Seq Scans where stock picks per-child index / index-only / bitmap scans; partition_prune (`Index Scan using ab_a1_b1_a_idx ... Index Cond: (a = a.a)` under nested loops = parameterized Append, "(never executed)" + "Index Searches: N" EXPLAIN ANALYZE lines), inherit (mcrparted Merge Append over index scans `mcrparted1_a_abs_c_idx`), partition_join/partition_aggregate likely. Port allpaths.c set_append_rel_pathlist / add_paths_to_append_rel (cheapest per-child paths, parameterized append paths via get_cheapest_parameterized_child_path, ordered append / generate_orderedappend_paths with child pathkeys), child index matching with translated quals (adjust_appendrel_attrs). Run-time pruning output with index children ("never executed").
+- done when: partition_prune and inherit hunk counts drop substantially (report before/after); whole stock 0 diffs; regress count not lower.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
