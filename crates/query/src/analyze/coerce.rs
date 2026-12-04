@@ -149,7 +149,10 @@ impl Cx<'_> {
 
     /// `typeIsOfTypedTable`: `reltype` is the row type of a typed table of
     /// type `reloftype` (or a domain over it).
-    /// `typeInheritsFrom` for a child whose first columns are the parent's.
+    /// `typeInheritsFrom` for a child whose columns are exactly the parent's.
+    // ponytail: stock converts with ConvertRowtypeExpr (dropping the child's
+    // extra columns); relabeling a child that has more columns would keep
+    // them in the value, so those casts stay refused.
     fn child_row_is_parent_row(&self, child: Oid, parent: Oid) -> bool {
         let rel = |t: Oid| {
             self.cat
@@ -161,7 +164,7 @@ impl Cx<'_> {
             return false;
         }
         let (ca, pa) = (self.cat.columns(c), self.cat.columns(p));
-        pa.len() <= ca.len()
+        pa.len() == ca.len()
             && pa.iter().zip(ca).all(|(x, y)| {
                 !x.attisdropped
                     && !y.attisdropped
@@ -354,8 +357,7 @@ impl Cx<'_> {
             return Ok(relabel(node, target, -1, cformat, location));
         }
         if self.child_row_is_parent_row(input, target) {
-            // ponytail: a ConvertRowtypeExpr in stock; relabeling is right
-            // while the child's leading columns are the parent's, in place.
+            // same columns in the same places: relabeling is ConvertRowtypeExpr
             return Ok(relabel(node, target, -1, cformat, location));
         }
         if target == RECORDARRAY {
