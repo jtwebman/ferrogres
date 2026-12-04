@@ -95,6 +95,14 @@ impl<'a, 'b> Dp<'a, 'b> {
                 .collect(),
             ret_old: q.returning_old_alias.clone(),
             ret_new: q.returning_new_alias.clone(),
+            reltypes: q
+                .rtable
+                .iter()
+                .map(|r| match &r.kind {
+                    RteKind::Relation { relid, .. } => self.cat().rel(*relid).map_or(0, |r| r.reltype),
+                    _ => 0,
+                })
+                .collect(),
         }
     }
 

@@ -174,6 +174,123 @@ pub struct JsonPath {
     pub expr: Item,
 }
 
+/// `JsonPathDatatypeStatus`.
+#[derive(Clone, Copy, PartialEq)]
+enum Dts {
+    NonDateTime,
+    Unknown,
+    Zoned,
+    NonZoned,
+}
+
+struct MutCx<'a> {
+    /// Passed variables: name and the type's zone status.
+    vars: &'a [(String, Option<bool>)],
+    current: Dts,
+    lax: bool,
+    mutable: bool,
+}
+
+/// `jspIsMutable`: whether the path's result can depend on the session's
+/// time zone. `vars`: each PASSING variable's name and, for a datetime
+/// type, whether it is zoned.
+pub fn jsp_is_mutable(p: &JsonPath, vars: &[(String, Option<bool>)]) -> bool {
+    let mut cx = MutCx {
+        vars,
+        current: Dts::NonDateTime,
+        lax: p.lax,
+        mutable: false,
+    };
+    mut_walk(Some(&p.expr), &mut cx);
+    cx.mutable
+}
+
+// matches src/backend/utils/adt/jsonpath.c jspIsMutableWalker
+fn mut_walk(mut jpi: Option<&Item>, cx: &mut MutCx) -> Dts {
+    let mut status = Dts::NonDateTime;
+    while let Some(i) = jpi {
+        if cx.mutable {
+            break;
+        }
+        match i.t {
+            jpi::Current => status = cx.current,
+            jpi::Filter => {
+                let prev = cx.current;
+                cx.current = status;
+                mut_walk(i.arg(), cx);
+                cx.current = prev;
+            }
+            jpi::Variable => {
+                if let Some((_, z)) = cx.vars.iter().find(|(n, _)| n == i.str()) {
+                    status = match z {
+                        Some(true) => Dts::Zoned,
+                        Some(false) => Dts::NonZoned,
+                        None => Dts::NonDateTime,
+                    };
+                }
+            }
+            jpi::Equal | jpi::NotEqual | jpi::Less | jpi::Greater | jpi::LessOrEqual
+            | jpi::GreaterOrEqual => {
+                let l = mut_walk(i.left(), cx);
+                let r = mut_walk(i.right(), cx);
+                if l != Dts::NonDateTime
+                    && r != Dts::NonDateTime
+                    && (l == Dts::Unknown || r == Dts::Unknown || l != r)
+                {
+                    cx.mutable = true;
+                }
+            }
+            jpi::Not | jpi::IsUnknown | jpi::Exists | jpi::Plus | jpi::Minus | jpi::LikeRegex => {
+                mut_walk(i.arg(), cx);
+            }
+            jpi::And | jpi::Or | jpi::Add | jpi::Sub | jpi::Mul | jpi::Div | jpi::Mod
+            | jpi::StartsWith => {
+                mut_walk(i.left(), cx);
+                mut_walk(i.right(), cx);
+            }
+            jpi::IndexArray | jpi::AnyArray => {
+                if let Val::Array(a) = &i.v {
+                    for (from, to) in a {
+                        if let Some(t) = to {
+                            mut_walk(Some(t), cx);
+                        }
+                        mut_walk(Some(from), cx);
+                    }
+                }
+                if !cx.lax {
+                    status = Dts::NonDateTime;
+                }
+            }
+            jpi::Any => {
+                if matches!(i.v, Val::Any(first, _) if first > 0) {
+                    status = Dts::NonDateTime;
+                }
+            }
+            jpi::Datetime => {
+                status = match i.arg() {
+                    None => Dts::Unknown,
+                    Some(a) if a.t != jpi::String => Dts::NonDateTime,
+                    Some(a) => {
+                        if crate::formatting::datetime_format_has_tz(a.str()) {
+                            Dts::Zoned
+                        } else {
+                            Dts::NonZoned
+                        }
+                    }
+                };
+            }
+            jpi::Time | jpi::Date | jpi::Timestamp | jpi::TimeTz | jpi::TimestampTz => {
+                status = Dts::NonZoned;
+                cx.mutable = true;
+            }
+            jpi::Root | jpi::Null | jpi::String | jpi::Numeric | jpi::Bool => {}
+            _ => status = Dts::NonDateTime,
+        }
+        jpi = i.next();
+    }
+    status
+}
+
 // ---- scanner (jsonpath_scan.l) -------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]

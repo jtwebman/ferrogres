@@ -337,6 +337,9 @@ pub struct Session {
     pub prepared: RefCell<std::collections::BTreeMap<String, preparecmds::PreparedStmt>>,
     /// The SQL cursors (portalmem.c `PortalHashTable`'s visible ones).
     pub(crate) cursors: RefCell<std::collections::BTreeMap<String, portalcmds::Cursor>>,
+    /// Names of PL/pgSQL cursors being opened (portals in `PORTAL_NEW` /
+    /// `PORTAL_DEFINED`): visible in pg_cursors, not droppable.
+    pub setting_up: RefCell<Vec<String>>,
     /// Which top-level transaction this is (the server bumps it at each
     /// transaction end): cursors from an ended one are gone.
     pub xact_gen: Cell<u64>,

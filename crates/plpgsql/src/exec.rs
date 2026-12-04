@@ -2556,23 +2556,11 @@ impl<'f, 'a> Estate<'f, 'a> {
             nodes::Datum::Var(v) => v.cursor.clone(),
             _ => None,
         };
-        let r = if let Some(q) = query {
-            self.run_expr(q, 0)?.0
-        } else if let Some(d) = dynquery {
-            self.dynamic(d, params, 0, false)?
-        } else if let Some(c) = &decl {
-            if let Some(a) = argquery {
-                // Assign the arguments to the cursor's argument variables.
-                let (r, _) = self.run_expr(a, 0)?;
-                let row = r.rows.first().cloned();
-                if let Some(ar) = c.argrow {
-                    self.move_row(ar, &r.columns, row.as_ref())?;
-                }
-            }
-            self.run_expr(c.query, 0)?.0
-        } else {
-            unreachable!("OPEN without a query")
-        };
+        // the portal exists (PORTAL_NEW/DEFINED) while its query is planned
+        self.spi.session().setting_up.borrow_mut().push(name.clone());
+        let r = self.open_cursor_query(query, dynquery, params, &decl, argquery);
+        self.spi.session().setting_up.borrow_mut().pop();
+        let r = r?;
         let opts = options | decl.as_ref().map_or(0, |c| c.options);
         let p = Portal {
             columns: r.columns,
@@ -2592,6 +2580,34 @@ impl<'f, 'a> Estate<'f, 'a> {
             *value = Some(text_datum(&name));
         }
         Ok(name)
+    }
+
+    /// The query of OPEN, run to its rows.
+    fn open_cursor_query(
+        &mut self,
+        query: Option<ExprId>,
+        dynquery: Option<ExprId>,
+        params: &[ExprId],
+        decl: &Option<nodes::CursorDecl>,
+        argquery: Option<ExprId>,
+    ) -> Result<SpiResult> {
+        Ok(if let Some(q) = query {
+            self.run_expr(q, 0)?.0
+        } else if let Some(d) = dynquery {
+            self.dynamic(d, params, 0, false)?
+        } else if let Some(c) = decl {
+            if let Some(a) = argquery {
+                // Assign the arguments to the cursor's argument variables.
+                let (r, _) = self.run_expr(a, 0)?;
+                let row = r.rows.first().cloned();
+                if let Some(ar) = c.argrow {
+                    self.move_row(ar, &r.columns, row.as_ref())?;
+                }
+            }
+            self.run_expr(c.query, 0)?.0
+        } else {
+            unreachable!("OPEN without a query")
+        })
     }
 
     /// `exec_stmt_fetch` (FETCH and MOVE).

@@ -807,6 +807,13 @@ pub fn close(c: &ClosePortalStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             Ok(done("CLOSE CURSOR ALL"))
         }
         Some(n) => {
+            // matches portalmem.c PortalDrop
+            if ctx.session.setting_up.borrow().contains(n) {
+                return Err(error!(
+                    sqlstate::INVALID_CURSOR_STATE,
+                    "cannot drop portal \"%s\" while it is being set up", n
+                ));
+            }
             map.remove(n).ok_or_else(|| does_not_exist(n))?;
             Ok(done("CLOSE CURSOR"))
         }
@@ -865,5 +872,18 @@ pub(crate) fn cursors(session: &Session, x: &Transaction) -> exec::funcs::Rows {
             ])
         })
         .collect();
-    Box::new(rows.into_iter())
+    // ponytail: a cursor being set up has no statement text or options here
+    let setup: Vec<_> = (session.setting_up.borrow().iter())
+        .map(|n| {
+            Ok(vec![
+                Some(Datum::from_bytes(n.as_bytes())),
+                Some(Datum::from_bytes(*b"")),
+                Some(Datum::from_bool(false)),
+                Some(Datum::from_bool(false)),
+                Some(Datum::from_bool(false)),
+                Some(Datum::from_i64(0)),
+            ])
+        })
+        .collect();
+    Box::new(rows.into_iter().chain(setup))
 }
