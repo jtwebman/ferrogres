@@ -2097,6 +2097,8 @@ impl<'a> Ex<'a> {
                 vec![flags | CP_SMALL_TLIST]
             }
             Plan::Limit { .. } | Plan::LockRows { .. } => vec![flags],
+            // create_gather_plan
+            Plan::Gather { .. } => vec![CP_EXACT_TLIST],
             Plan::Agg { group, child, .. } => {
                 vec![label(child, group)]
             }
@@ -2298,8 +2300,25 @@ impl<'a> Ex<'a> {
                     Plan::ProjectSet { srfs, .. } => srfs.len().min(n),
                     _ => 0,
                 };
-                (n - k..n).chain(0..n - k)
+                // a partial scan returns its reltarget (create_gather_plan's
+                // CP_EXACT_TLIST), not its filter's columns too
+                let rt = match sh.p {
+                    Plan::SeqScan {
+                        parallel: 1..,
+                        scanrelid,
+                        cols,
+                        ..
+                    } => (self.reltargets.get(sh.lvl).copied())
+                        .and_then(|m| m.get(scanrelid))
+                        .map(|s| (cols, s)),
+                    _ => None,
+                };
+                (n - k..n)
+                    .chain(0..n - k)
+                    .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
+                    .collect::<Vec<_>>()
             }
+            .into_iter()
             .filter_map(|i| out_col(sh.p, i, sh.lvl))
             // (a scan also returns the columns only its own quals read)
             .filter(|c| match (&*c.expr, self.reltargets.get(sh.lvl)) {
