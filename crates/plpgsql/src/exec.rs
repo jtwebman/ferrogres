@@ -95,6 +95,9 @@ struct Estate<'f, 'a> {
     /// Columns of a RETURN expression's row, whose types must match the
     /// result type's at function end.
     ret_expr_cols: Option<Vec<SpiColumn>>,
+    /// A RETURN expression's composite value, deformed into `rettuple`
+    /// once the function is done (`estate->retval`).
+    ret_datum: Option<Datum>,
     tuple_rows: Vec<Row>,
     /// The result row type of a set or composite result.
     result_cols: Option<Vec<(Oid, i32)>>,
@@ -144,6 +147,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             rettuple: None,
             rettuple_cols: None,
             ret_expr_cols: None,
+            ret_datum: None,
             tuple_rows: Vec::new(),
             result_cols: None,
             err_stmt: None,
@@ -435,6 +439,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             ));
         }
         self.err_text = Some("while casting return value to function's return type");
+        self.finish_ret_datum()?;
         if let Some(cols) = self.ret_expr_cols.take() {
             self.check_row_types(&cols)?;
         }
@@ -578,6 +583,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 "trigger procedure cannot return a set"
             ));
         }
+        self.finish_ret_datum()?;
         let (Some(row), true) = (self.rettuple.take(), row_level) else {
             return Ok(None);
         };
@@ -614,6 +620,19 @@ impl<'f, 'a> Estate<'f, 'a> {
             ));
         }
         Ok(Some(row))
+    }
+
+    /// The RETURN expression's composite value as the result row
+    /// (`deconstruct_composite_datum` after the function body).
+    fn finish_ret_datum(&mut self) -> Result<()> {
+        let Some(d) = self.ret_datum.take() else {
+            return Ok(());
+        };
+        let (cols, row) = self.datum_row(&d)?;
+        self.ret_expr_cols = Some(cols.clone());
+        self.rettuple = Some(self.coerce_row(&cols, row)?);
+        self.rettuple_cols = Some(cols);
+        Ok(())
     }
 
     /// A record of type `typid`: NULL with that row type, or unassigned
@@ -2029,10 +2048,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                         "cannot return non-composite value from function returning composite type"
                     ));
                 }
-                let (cols, row) = self.datum_row(d)?;
-                self.ret_expr_cols = Some(cols.clone());
-                self.rettuple = Some(self.coerce_row(&cols, row)?);
-                self.rettuple_cols = Some(cols);
+                self.ret_datum = Some(d.clone());
                 return Ok(Rc_::Return);
             }
             self.retval = v;
