@@ -453,3 +453,88 @@ mod tests {
         assert_eq!(n("\u{24d1}", "NFKC"), b"b");
     }
 }
+
+/// `pg_encoding_mb2wchar_with_len` for the server encodings: UTF8, the EUC family
+/// and single-byte ones. Stops at NUL or a character cut short by the end
+/// (matches src/common/wchar.c pg_*2wchar_with_len, MB2CHAR_NEED_AT_LEAST).
+pub fn mb2wchar(enc: &str, s: &[u8]) -> Vec<u32> {
+    let need = |c: u8| -> usize {
+        if enc == "UTF8" {
+            return match c {
+                _ if c & 0x80 == 0 => 1,
+                _ if c & 0xe0 == 0xc0 => 2,
+                _ if c & 0xf0 == 0xe0 => 3,
+                _ if c & 0xf8 == 0xf0 => 4,
+                _ => 1,
+            };
+        }
+        if !enc.starts_with("EUC") {
+            return 1;
+        }
+        match (enc, c) {
+            ("EUC_TW", 0x8e) => 4,
+            ("EUC_TW", 0x8f) | ("EUC_CN", 0x8e | 0x8f) | (_, 0x8f) => 3,
+            (_, 0x8e) => 2,
+            (_, c) if c >= 0x80 => 2,
+            _ => 1,
+        }
+    };
+    let (mut p, mut out) = (0, Vec::new());
+    while p < s.len() && s[p] != 0 {
+        let n = need(s[p]);
+        if s.len() - p < n {
+            break;
+        }
+        let b = &s[p..p + n];
+        let c = |i: usize, m: u8| (b[i] & m) as u32;
+        out.push(if enc == "UTF8" {
+            match n {
+                2 => c(0, 0x1f) << 6 | c(1, 0x3f),
+                3 => c(0, 0x0f) << 12 | c(1, 0x3f) << 6 | c(2, 0x3f),
+                4 => c(0, 0x07) << 18 | c(1, 0x3f) << 12 | c(2, 0x3f) << 6 | c(3, 0x3f),
+                _ => b[0] as u32,
+            }
+        } else {
+            code_of(b)
+        });
+        p += n;
+    }
+    out
+}
+
+/// `pg_encoding_wchar2mb_with_len` (wchar.c pg_wchar2utf_with_len, pg_wchar2euc_with_len,
+/// pg_wchar2single_with_len): stops at a zero wchar.
+pub fn wchar2mb(enc: &str, w: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &c in w.iter().take_while(|&&c| c != 0) {
+        if enc == "UTF8" {
+            // unicode_to_utf8
+            match c {
+                0..=0x7f => out.push(c as u8),
+                0x80..=0x7ff => out.extend([0xc0 | (c >> 6) as u8, 0x80 | (c & 0x3f) as u8]),
+                0x800..=0xffff => out.extend([
+                    0xe0 | (c >> 12) as u8,
+                    0x80 | ((c >> 6) & 0x3f) as u8,
+                    0x80 | (c & 0x3f) as u8,
+                ]),
+                _ => out.extend([
+                    0xf0 | (c >> 18) as u8,
+                    0x80 | ((c >> 12) & 0x3f) as u8,
+                    0x80 | ((c >> 6) & 0x3f) as u8,
+                    0x80 | (c & 0x3f) as u8,
+                ]),
+            }
+        } else if enc.starts_with("EUC") {
+            let n = match c {
+                0x100_0000.. => 4,
+                0x1_0000.. => 3,
+                0x100.. => 2,
+                _ => 1,
+            };
+            out.extend(&c.to_be_bytes()[4 - n..]);
+        } else {
+            out.push(c as u8);
+        }
+    }
+    out
+}

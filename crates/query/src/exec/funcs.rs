@@ -1852,6 +1852,31 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
             }
             Ok(Some(Datum::from_i32(l as i32)))
         }),
+        // regress.c test_text_to_wchars
+        "test_text_to_wchars" => Native::Scalar(|_, a| {
+            let enc = wchar_encoding(&a[0])?;
+            let w = types::mb::mb2wchar(enc, bytes(&a[1]));
+            let items = w
+                .into_iter()
+                .map(|c| Some(Datum::from_i32(c as i32)))
+                .collect();
+            Ok(Some(
+                types::array::Array::from_items(types::typoid::INT4, items).encode(&INT4_ELEM),
+            ))
+        }),
+        // regress.c test_wchars_to_text
+        "test_wchars_to_text" => Native::Scalar(|_, a| {
+            let enc = wchar_encoding(&a[0])?;
+            let items = types::array::Array::decode(bytes(&a[1]), &INT4_ELEM)?.items;
+            let mut w = Vec::new();
+            for i in items {
+                let Some(i) = i else {
+                    return Err(error!(sqlstate::INTERNAL_ERROR, "unexpected NULL in array"));
+                };
+                w.push(i.as_i32() as u32);
+            }
+            Ok(Some(text(types::mb::wchar2mb(enc, &w))))
+        }),
         "test_valid_server_encoding" => Native::Scalar(|_, a| {
             let id = catalog::encoding_by_name(&String::from_utf8_lossy(bytes(&a[0])));
             Ok(Some(Datum::from_bool(catalog::valid_server_encoding(id))))
@@ -1889,6 +1914,27 @@ fn atof(s: &str) -> f64 {
             p.parse::<f64>().ok().filter(|_| !p.ends_with(['e', 'E']))
         })
         .unwrap_or(0.0)
+}
+
+const INT4_ELEM: types::array::Elem = types::array::Elem {
+    typ: types::typoid::INT4,
+    len: 4,
+    byval: true,
+    align: b'i',
+    delim: b',',
+};
+
+/// The canonical encoding named by a text argument (regress.c's pg_char_to_encoding use).
+fn wchar_encoding(d: &Option<Datum>) -> Result<&'static str> {
+    let name = String::from_utf8_lossy(bytes(d)).into_owned();
+    let id = catalog::encoding_by_name(&name);
+    if id < 0 {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "unknown encoding name: %s", &name
+        ));
+    }
+    Ok(catalog::encoding_name(id))
 }
 
 /// A `name` argument as a string (up to the NUL padding).

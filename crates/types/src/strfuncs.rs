@@ -159,12 +159,34 @@ pub fn translate(s: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>> {
     Ok(r)
 }
 
-/// `ascii`: the first character's code point, 0 for empty.
-pub fn ascii(s: &[u8]) -> i32 {
-    match std::str::from_utf8(s).ok().and_then(|s| s.chars().next()) {
-        Some(c) => c as i32,
-        None => 0,
+/// `ascii` (oracle_compat.c): the first character's code point, 0 for empty.
+pub fn ascii(s: &[u8]) -> Result<i32> {
+    let bad = || {
+        error!(
+            sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
+            "invalid byte sequence for encoding \"%s\"", "UTF8"
+        )
+    };
+    let Some(&c) = s.first() else { return Ok(0) };
+    if c <= 127 {
+        return Ok(c as i32);
     }
+    let (mut r, tbytes) = match c {
+        0xf0.. => (c as i32 & 7, 3),
+        0xe0.. => (c as i32 & 0xf, 2),
+        0xc1.. => (c as i32 & 0x1f, 1),
+        _ => return Err(bad()),
+    };
+    if tbytes >= s.len() {
+        return Err(bad());
+    }
+    for &b in &s[1..=tbytes] {
+        if b & 0xc0 != 0x80 {
+            return Err(bad());
+        }
+        r = (r << 6) + (b & 0x3f) as i32;
+    }
+    Ok(r)
 }
 
 pub fn chr(arg: i32) -> Result<Vec<u8>> {
@@ -224,15 +246,38 @@ pub(crate) fn substring(s: &[u8], start: i32, len: Option<i32>, utf8: bool) -> R
             Some(e) => Some(e as i64),
         },
     };
-    let clip = |n: i64| {
-        if utf8 {
-            char_clip(s, n)
-        } else {
-            n.clamp(0, s.len() as i64) as usize
+    if !utf8 {
+        let clip = |n: i64| n.clamp(0, s.len() as i64) as usize;
+        let from = clip(s1 - 1);
+        let to = end.map_or(s.len(), |e| clip(e - 1)).max(from);
+        return Ok(&s[from..to]);
+    }
+    // matches varlena.c text_substring (multibyte): count the slice's characters
+    // up to the end position (a NUL ends them, a truncated character errors), then
+    // walk by lead byte.
+    let slice_strlen = match end {
+        None => crate::text::mbstrlen_with_len(s)? as i64,
+        Some(e) => {
+            let (mut p, mut n) = (0, 0);
+            while p < s.len() && s[p] != 0 && n < e - 1 {
+                p += crate::text::mblen_with_len(&s[p..])?;
+                n += 1;
+            }
+            n
         }
     };
-    let from = clip(s1 - 1);
-    let to = end.map_or(s.len(), |e| clip(e - 1)).max(from);
+    if s1 > slice_strlen {
+        return Ok(&[]);
+    }
+    let e1 = end.map_or(1 + slice_strlen, |e| e.min(1 + slice_strlen));
+    let skip = |mut p: usize, n: i64| {
+        for _ in 0..n {
+            p = (p + crate::mb::encoding_mblen("UTF8", &s[p.min(s.len())..])).min(s.len());
+        }
+        p
+    };
+    let from = skip(0, s1 - 1);
+    let to = skip(from, e1 - s1);
     Ok(&s[from..to])
 }
 
@@ -353,8 +398,14 @@ pub fn text_right(s: &[u8], n: i32) -> &[u8] {
     &s[char_clip(s, skip)..]
 }
 
-pub fn text_reverse(s: &[u8]) -> Vec<u8> {
-    chars(s).into_iter().rev().flatten().copied().collect()
+pub fn text_reverse(s: &[u8]) -> Result<Vec<u8>> {
+    let (mut p, mut pieces) = (0, Vec::new());
+    while p < s.len() {
+        let l = crate::text::mblen_with_len(&s[p..])?;
+        pieces.push(&s[p..p + l]);
+        p += l;
+    }
+    Ok(pieces.into_iter().rev().flatten().copied().collect())
 }
 
 pub fn text_starts_with(s: &[u8], prefix: &[u8]) -> bool {
@@ -776,7 +827,7 @@ mod tests {
         assert_eq!(text_left(b"abcde", -2).unwrap(), b"abc");
         assert_eq!(text_right(b"abcde", 2), b"de");
         assert_eq!(text_right(b"abcde", -2), b"cde");
-        assert_eq!(text_reverse("aé".as_bytes()), "éa".as_bytes());
+        assert_eq!(text_reverse("aé".as_bytes()).unwrap(), "éa".as_bytes());
         assert_eq!(to_hex32(-1), b"ffffffff");
         assert_eq!(quote_ident(b"select"), b"\"select\"");
         assert_eq!(quote_ident(b"abort"), b"abort");

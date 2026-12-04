@@ -465,6 +465,8 @@ impl<'f, 'a> Estate<'f, 'a> {
                 let (rt, rm) = (self.rettype, -1);
                 self.cast(Some(v), rt, rm, func.fn_rettype, -1)?
             }
+            // exec_stmt_return: a VOID function returns a non-null void, a procedure NULL
+            _ if func.fn_rettype == VOID && func.fn_prokind != b'p' => Some(Datum::ByVal(0)),
             _ => None,
         };
         self.err_text = Some("during function exit");
