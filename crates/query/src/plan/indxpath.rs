@@ -593,6 +593,12 @@ pub(crate) fn sort_pathkeys(
     Some(out)
 }
 
+/// A qual equates `pk`'s expression to a constant (its pathkey is
+/// redundant).
+pub(crate) fn const_pathkey(cat: &CatalogSnapshot, quals: &[Expr], pk: &PathKey) -> bool {
+    redundant(&const_exprs(cat, quals), &[], pk)
+}
+
 /// `pathkey_is_redundant`: an earlier key on the same expression, or one
 /// a qual makes constant.
 fn redundant(consts: &[(Expr, Vec<Oid>)], so_far: &[PathKey], pk: &PathKey) -> bool {

@@ -3737,8 +3737,18 @@ impl Planner<'_, '_> {
         mut cands: Vec<Plan>,
         disabled: fn(&Plan, &indxpath::Enable) -> u32,
     ) -> Plan {
+        let best = self.cheapest_index(&cands, disabled);
+        cands.swap_remove(best)
+    }
+
+    /// The position of [`Planner::cheapest_plan_by`]'s choice.
+    fn cheapest_index(
+        &self,
+        cands: &[Plan],
+        disabled: fn(&Plan, &indxpath::Enable) -> u32,
+    ) -> usize {
         let Some(est) = self.estimator() else {
-            return cands.swap_remove(0);
+            return 0;
         };
         let en = self.g.env.unwrap().enable;
         let consider_startup = self.q.limit_count.is_some();
@@ -3753,15 +3763,13 @@ impl Planner<'_, '_> {
             };
             add_path(&mut kept, (i, new), consider_startup);
         }
-        let best = kept
-            .iter()
+        kept.iter()
             .min_by(|a, b| {
                 (a.1.disabled, a.1.total, a.1.startup)
                     .partial_cmp(&(b.1.disabled, b.1.total, b.1.startup))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
-            .map_or(0, |k| k.0);
-        cands.swap_remove(best)
+            .map_or(0, |k| k.0)
     }
 
     /// Before the scans are planned: the pushed quals in stock's order
@@ -3878,7 +3886,7 @@ impl Planner<'_, '_> {
         }
         let simple = q.command_type == CmdType::Select
             && matches!(q.rte(*rti).kind, RteKind::Relation { .. })
-            && !self.inh.contains_key(rti)
+            && !(self.inh.contains_key(rti) && q.has_window_funcs)
             && !q.has_aggs
             && q.group_clause.is_empty()
             && q.having_qual.is_none()
@@ -4282,6 +4290,56 @@ impl Planner<'_, '_> {
         Ok((plan, params))
     }
 
+    /// An inheritance parent's scan; for a lone parent under an ORDER BY
+    /// its Merge Append (or ordered Append) instead when that is cheaper
+    /// than sorting the plain Append, both as final paths under the LIMIT
+    /// (`self.presorted` then).
+    fn inh_scan(&mut self, rti: usize, qual: Vec<Expr>) -> Result<Plan> {
+        let want = match self.want.take() {
+            Some((r, w)) if r == rti => Some(w),
+            other => {
+                self.want = other;
+                None
+            }
+        };
+        let q = self.q;
+        let mut cands =
+            self.inherited_scans(rti, qual, want.as_ref().map(|w| (w, &q.sort_clause[..])))?;
+        if cands.len() == 1 {
+            return Ok(cands.swap_remove(0));
+        }
+        let finals: Vec<Plan> = (cands.iter().enumerate())
+            .map(|(i, c)| {
+                // (a Sort's cost doesn't depend on its keys)
+                let p = if i == 0 {
+                    Plan::Sort {
+                        keys: Vec::new(),
+                        exprs: Vec::new(),
+                        presorted: 0,
+                        child: Box::new(c.clone()),
+                    }
+                } else {
+                    c.clone()
+                };
+                if q.limit_count.is_none() && q.limit_offset.is_none() {
+                    return p;
+                }
+                Plan::Limit {
+                    offset: q.limit_offset.clone(),
+                    count: q.limit_count.clone(),
+                    ties: Vec::new(),
+                    child: Box::new(p),
+                }
+            })
+            .collect();
+        let best = self.cheapest_index(&finals, tree_disabled);
+        if best > 0 {
+            self.presorted = true;
+            self.scan_order = q.sort_clause.clone();
+        }
+        Ok(cands.swap_remove(best))
+    }
+
     fn rel_scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
         // a constant FALSE restriction (a row-level security default deny)
@@ -4377,7 +4435,7 @@ impl Planner<'_, '_> {
             };
             if (rt.mutable || rt.exec_param) && !rt.contradictory {
                 let parts: Vec<Oid> = self.inh[&rti].iter().map(|c| c.relid).collect();
-                let mut scan = self.inherited_scan(rti, qual.clone())?;
+                let mut scan = self.inh_scan(rti, qual.clone())?;
                 if let Plan::Append { prune, .. } = &mut scan {
                     *prune = Some(Box::new(AppendPrune {
                         relid,
@@ -4398,7 +4456,7 @@ impl Planner<'_, '_> {
                     ..
                 } => return Err(crate::foreigncmds::fdw_routine_error(self.cat, *relid)),
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
-                    self.inherited_scan(rti, qual)?
+                    self.inh_scan(rti, qual)?
                 }
                 // A partitioned table without partitions, or with ONLY:
                 // nothing to scan (set_rel_size → set_dummy_rel_pathlist).
