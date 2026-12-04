@@ -683,6 +683,9 @@ pub(crate) struct ParseState<'a> {
     /// target list as written, without what the rewriter adds
     /// (`rewriteTargetListIU`: defaults, unchanged columns, row identity).
     pub rule_action: bool,
+    /// A MERGE INSERT action's single-row DEFAULT stays a marker until the
+    /// rewriter (rewrite.rs `values_defaults`), so the stored query deparses it.
+    pub keep_default_marker: bool,
     /// The UPDATE/DELETE/MERGE target's range table index
     /// (`p_target_nsitem`), for check_lateral_ref_ok's hint.
     pub target_rti: Option<usize>,
@@ -824,6 +827,7 @@ impl<'a> ParseState<'a> {
             windowdefs: Vec::new(),
             has_window_funcs: false,
             rule_action: false,
+            keep_default_marker: false,
             target_rti: None,
         }
     }
@@ -1733,7 +1737,7 @@ impl ParseState<'_> {
                         .and_then(|c| attrs.iter().find(|a| a.attnum == c.1));
                     // A multi-row VALUES keeps DEFAULT as a marker until
                     // rewriteValuesRTE (rewrite.rs), so rule actions deparse it.
-                    if !single
+                    if (!single || self.keep_default_marker)
                         && let Some(a) = a
                         && a.attgenerated == 0
                         && self

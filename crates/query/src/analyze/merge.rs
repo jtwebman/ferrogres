@@ -6,7 +6,7 @@
 //!
 //! Not here: views as the target, RETURNING `old`/`new`.
 
-use super::{ExprKind, ParseState, collate, empty_query, identity, modify, null_const};
+use super::{ExprKind, ParseState, collate, empty_query, modify, null_const};
 use crate::exec::typeio::oid::UNKNOWN;
 use crate::nodes::{CmdType, FromExpr, MergeAction, Query, RteKind, TargetEntry};
 use errors::{Result, error, sqlstate};
@@ -124,9 +124,13 @@ pub(crate) fn transform_merge_stmt(mut ps: ParseState, stmt: &ast::MergeStmt) ->
                 let exprs = if w.values.is_empty() {
                     Vec::new()
                 } else {
-                    let l = ps.insert_values(&w.values, true, &icolumns, &w.target_list, &attrs)?;
-                    ps.transform_insert_row(l, &w.target_list, &icolumns, &attrs, false)?
+                    ps.keep_default_marker = true;
+                    let l = ps.insert_values(&w.values, true, &icolumns, &w.target_list, &attrs);
+                    ps.keep_default_marker = false;
+                    ps.transform_insert_row(l?, &w.target_list, &icolumns, &attrs, false)?
                 };
+                // As written: rewrite.rs `merge_insert_defaults` does what
+                // rewriteTargetListIU does (defaults, identity, attribute order).
                 for (e, (name, attnum, _)) in exprs.into_iter().zip(&icolumns) {
                     // process_matched_tle
                     if let Some(t) = tl.iter_mut().find(|t| t.resno == *attnum) {
@@ -136,19 +140,6 @@ pub(crate) fn transform_merge_stmt(mut ps: ParseState, stmt: &ast::MergeStmt) ->
                     }
                     tl.push(te(e, *attnum, name));
                 }
-                // rewriteTargetListIU
-                let mut tq = empty_query(CmdType::Insert);
-                tq.target_list = tl;
-                identity::apply_insert(cx.cat, &mut tq, &attrs, w.override_)?;
-                tl = tq.target_list;
-                for a in attrs.iter().filter(|a| !a.attisdropped) {
-                    if !tl.iter().any(|t| t.resno == a.attnum)
-                        && let Some(e) = cx.column_default_or_domain_null(a)?
-                    {
-                        tl.push(te(e, a.attnum, &a.attname));
-                    }
-                }
-                tl.sort_by_key(|t| t.resno);
             }
             Cmd::Update => {
                 let (set, junk) = ps.transform_update_set(

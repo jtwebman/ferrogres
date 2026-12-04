@@ -16,14 +16,19 @@ use storage::Oid;
 pub struct RlsEnv {
     pub user: Oid,
     pub row_security: bool,
+    /// `session_replication_role` is replica (which rules fire).
+    pub replica: bool,
 }
 
 impl RlsEnv {
     /// For `user` with the session's settings.
     pub(crate) fn of(guc: &dyn crate::GucCell, user: Oid) -> RlsEnv {
+        let row_security = guc.guc().bool("row_security");
+        let replica = guc.guc().get("session_replication_role").as_deref() == Some("replica");
         RlsEnv {
             user,
-            row_security: guc.guc().bool("row_security"),
+            row_security,
+            replica,
         }
     }
 

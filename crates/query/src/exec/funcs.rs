@@ -539,6 +539,21 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_event_trigger_table_rewrite_reason" => {
             Scalar(|cx, _| Ok(Some(crate::evtrig::rewrite_info(cx.env()?.session, true)?)))
         }
+        // access/gist/gistutil.c gist_translate_cmptype_common
+        "gist_translate_cmptype_common" => Scalar(|_, a| {
+            Ok(Some(Datum::from_i16(
+                match a[0].as_ref().unwrap().as_i32() {
+                    3 => 18,
+                    1 => 20,
+                    2 => 21,
+                    5 => 22,
+                    4 => 23,
+                    7 => 3,
+                    8 => 8,
+                    _ => 0,
+                },
+            )))
+        }),
         "pg_my_temp_schema" => Scalar(|cx, _| {
             let t = cx.env()?.session.temp.get();
             Ok(Some(Datum::from_oid(t.map_or(0, |t| t.nsp))))

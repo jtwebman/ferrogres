@@ -5200,6 +5200,41 @@ impl<'a> Estimator<'a> {
                 return clamp_row_est((d as f64 / dstep + 1.0).floor());
             }
         }
+        if p.proname == "generate_series"
+            && matches!(f.args.len(), 2 | 3)
+            && f.args
+                .iter()
+                .all(|a| matches!(a, Expr::Const(c) if c.consttype == types::typoid::NUMERIC))
+        {
+            // matches numeric.c generate_series_numeric_support
+            // (ponytail: f64 arithmetic instead of NumericVar, differs only past 2^53)
+            let vals: Vec<Option<f64>> = f
+                .args
+                .iter()
+                .map(|a| match a {
+                    Expr::Const(c) => c
+                        .value
+                        .as_ref()
+                        .map(|d| types::numeric_float8_no_overflow(d.as_bytes())),
+                    _ => None,
+                })
+                .collect();
+            if vals.iter().any(|v| v.is_none()) {
+                return clamp_row_est(0.0);
+            }
+            let v: Vec<f64> = vals.into_iter().flatten().collect();
+            if v.iter().any(|x| !x.is_finite()) {
+                return p.prorows as f64;
+            }
+            let step = v.get(2).copied().unwrap_or(1.0);
+            if step != 0.0 {
+                let d = v[1] - v[0];
+                if (step < 0.0) != (d < 0.0) {
+                    return clamp_row_est(0.0);
+                }
+                return clamp_row_est((d / step).trunc() + 1.0);
+            }
+        }
         if p.proname == "generate_series" {
             let ints: Option<Vec<f64>> = f
                 .args

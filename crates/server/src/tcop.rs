@@ -683,7 +683,22 @@ impl Session {
             } else if let Stmt::Copy(c) = &raw.stmt {
                 self.copy_stmt(sql, c, out, io)?
             } else {
-                self.execute(sql, &raw.stmt)?
+                match self.execute(sql, &raw.stmt) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        // FETCH's receiver starts up (RowDescription) before the
+                        // row whose output fails the datum version check.
+                        if let Stmt::Fetch(f) = &raw.stmt
+                            && e.code == sqlstate::DATUM_VERSION_MISMATCH
+                            && let Some(cols) = self.with_query_ctx(|ctx| {
+                                Ok(query::portalcmds::fetch_columns(f, ctx))
+                            })?
+                        {
+                            row_description(&cols, &[]).encode(out);
+                        }
+                        return Err(e);
+                    }
+                }
             };
             self.send_notices(out);
             if let Some((cols, rows)) = done.rows {
