@@ -153,7 +153,7 @@ fn varnos(e: &Expr) -> BTreeSet<usize> {
 
 /// [`varnos`] with the Vars of join PlaceHolderVars standing for the
 /// relations they are evaluated at.
-fn phv_varnos(e: &Expr, phvs: &[JoinPhv]) -> BTreeSet<usize> {
+pub(super) fn phv_varnos(e: &Expr, phvs: &[JoinPhv]) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     for v in e.vars() {
         match phvs.iter().find(|p| (p.0, p.1) == (v.varno, v.varattno)) {
@@ -524,6 +524,8 @@ struct Flat<'a> {
     clauses: &'a [Expr],
     lateral: &'a HashMap<usize, BTreeSet<usize>>,
     req: HashMap<usize, BTreeSet<usize>>,
+    /// The join PlaceHolderVars' `ph_eval_at`.
+    phvs: Vec<&'a BTreeSet<usize>>,
 }
 
 impl Flat<'_> {
@@ -666,6 +668,13 @@ impl Flat<'_> {
                 || lo.delay_upper
             {
                 min_r.extend(&lo.syn_l | &lo.syn_r);
+            }
+        }
+        // a PlaceHolderVar it nulls is computed in its RHS (nullingrels
+        // keep stock from commuting the join below its evaluation)
+        for e in &self.phvs {
+            if e.is_subset(&syn_r) {
+                min_r.extend(e.iter());
             }
         }
         if min_l.is_empty() {
@@ -3969,6 +3978,10 @@ impl Planner<'_, '_> {
             clauses: &b.clauses,
             lateral: &lateral,
             req: HashMap::new(),
+            phvs: (q.placeholders.iter())
+                .filter(|p| p.eval_at.len() > 1)
+                .map(|p| &p.eval_at)
+                .collect(),
         };
         let top = f.problem(top);
         let req = f.req;
@@ -3993,14 +4006,7 @@ impl Planner<'_, '_> {
             lateral,
             req,
         } = s;
-        let phvs: Vec<JoinPhv> = (self.q.placeholders.iter())
-            .filter(|p| !p.eval_at.is_empty())
-            .map(|p| {
-                let mut e = p.expr.clone();
-                super::fold_consts(cat, &mut e);
-                (p.rti, p.attno, e, p.eval_at.clone())
-            })
-            .collect();
+        let phvs = self.join_phvs();
         // the merge-joinable join clauses
         let mut members = Members::default();
         let mut mclause: Vec<Option<MClause>> = clauses
@@ -4293,7 +4299,7 @@ impl Planner<'_, '_> {
             lparams: &lparams,
             phvs: &phvs,
             phv_only: &self.phv_only,
-            upper: &self.upper_needed,
+            scan_only: &self.scan_only,
         };
         self.join_inputs = (alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
@@ -4543,13 +4549,54 @@ struct Builder<'b> {
     phvs: &'b [JoinPhv],
     /// The columns only `phvs` read above the scans.
     phv_only: &'b std::collections::HashSet<(usize, i16)>,
-    /// The columns read above the scans (`reltarget`).
-    upper: &'b HashMap<usize, super::AttSet>,
+    /// The columns only their scans' quals read.
+    scan_only: &'b std::collections::HashSet<(usize, i16)>,
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
 /// expression and `ph_eval_at`.
-type JoinPhv = (usize, i16, Expr, BTreeSet<usize>);
+pub(super) type JoinPhv = (usize, i16, Expr, BTreeSet<usize>);
+
+/// [`Builder::with_phvs`].
+pub(super) fn with_phvs(
+    join: Plan,
+    o: &BTreeSet<usize>,
+    i: &BTreeSet<usize>,
+    phvs: &[JoinPhv],
+    phv_only: &std::collections::HashSet<(usize, i16)>,
+    scan_only: &std::collections::HashSet<(usize, i16)>,
+) -> Plan {
+    let rels = o | i;
+    let here: Vec<&JoinPhv> = (phvs.iter())
+        .filter(|p| p.3.is_subset(&rels) && !p.3.is_subset(o) && !p.3.is_subset(i))
+        .collect();
+    if here.is_empty() {
+        return join;
+    }
+    let mut layout = Vec::new();
+    let mut tlist = Vec::new();
+    for (r, a) in join.layout() {
+        let reads = |e: &Expr| e.vars().iter().any(|v| (v.varno, v.varattno) == (r, a));
+        // (another join PlaceHolderVar's, computed above, stays)
+        if scan_only.contains(&(r, a))
+            || phv_only.contains(&(r, a))
+                && (phvs.iter()).all(|p| !reads(&p.2) || p.3.is_subset(&rels))
+        {
+            continue;
+        }
+        layout.push((r, a));
+        tlist.push(crate::analyze::var(r, a, 0, -1, 0));
+    }
+    for p in here {
+        layout.push((p.0, p.1));
+        tlist.push(p.2.clone());
+    }
+    Plan::Project {
+        tlist,
+        layout,
+        child: Box::new(join),
+    }
+}
 
 impl Builder<'_> {
     fn exprs(&self, ids: &[usize]) -> Vec<Expr> {
@@ -4593,35 +4640,7 @@ impl Builder<'_> {
     /// only PlaceHolderVars computed at or below it read
     /// (`build_joinrel_tlist`).
     fn with_phvs(&self, join: Plan, o: &BTreeSet<usize>, i: &BTreeSet<usize>) -> Plan {
-        let rels = o | i;
-        let here: Vec<&JoinPhv> = (self.phvs.iter())
-            .filter(|p| p.3.is_subset(&rels) && !p.3.is_subset(o) && !p.3.is_subset(i))
-            .collect();
-        if here.is_empty() {
-            return join;
-        }
-        let mut layout = Vec::new();
-        let mut tlist = Vec::new();
-        for (r, a) in join.layout() {
-            let reads = |e: &Expr| e.vars().iter().any(|v| (v.varno, v.varattno) == (r, a));
-            if !self.upper.get(&r).is_some_and(|s| s.contains(&a))
-                || self.phv_only.contains(&(r, a))
-                    && (self.phvs.iter()).all(|p| !reads(&p.2) || p.3.is_subset(&rels))
-            {
-                continue;
-            }
-            layout.push((r, a));
-            tlist.push(crate::analyze::var(r, a, 0, -1, 0));
-        }
-        for p in here {
-            layout.push((p.0, p.1));
-            tlist.push(p.2.clone());
-        }
-        Plan::Project {
-            tlist,
-            layout,
-            child: Box::new(join),
-        }
+        with_phvs(join, o, i, self.phvs, self.phv_only, self.scan_only)
     }
 
     fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {

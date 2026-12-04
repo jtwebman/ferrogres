@@ -1242,6 +1242,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         inh,
         upper_needed: HashMap::new(),
         phv_only: HashSet::new(),
+        scan_only: HashSet::new(),
         want: None,
         presorted: false,
         total_table_pages: 0.0,
@@ -1343,6 +1344,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         if let Some(s) = search {
             child = Some(p.plan_join_search(s)?);
         }
+        // (the relations joined so far)
+        let mut done = BTreeSet::new();
         for n in q.jointree.fromlist.iter().filter(|_| !searched) {
             // A function reading earlier FROM items (LATERAL) runs per row of
             // the join so far.
@@ -1381,6 +1384,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 continue;
             }
             let (sub, params) = p.join_node(n)?;
+            let mut rrels = BTreeSet::new();
+            rels_of(n, &mut rrels);
+            let lrels = done.clone();
+            done.extend(rrels.iter().copied());
             child = Some(match child {
                 None if params.is_empty() => sub,
                 None => {
@@ -1389,16 +1396,20 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                         "LATERAL reference with nothing to its left"
                     ));
                 }
-                Some(outer) => Plan::NestLoop {
-                    jointype: JoinType::Inner,
-                    outer: Box::new(outer),
-                    inner: Box::new(sub),
-                    joinqual: Vec::new(),
-                    qual: Vec::new(),
-                    params,
-                    rows: None,
-                    inner_unique: None,
-                },
+                Some(outer) => p.with_phvs(
+                    Plan::NestLoop {
+                        jointype: JoinType::Inner,
+                        outer: Box::new(outer),
+                        inner: Box::new(sub),
+                        joinqual: Vec::new(),
+                        qual: Vec::new(),
+                        params,
+                        rows: None,
+                        inner_unique: None,
+                    },
+                    &lrels,
+                    &rrels,
+                ),
             });
         }
         // A constant FALSE (or NULL) WHERE empties the whole FROM list
@@ -1832,9 +1843,11 @@ struct Planner<'a, 'g> {
     inh: HashMap<usize, Vec<InhChild>>,
     /// Attnums used above each relation's scan (`reltarget`).
     upper_needed: HashMap<usize, AttSet>,
-    /// The columns of `upper_needed` only join PlaceHolderVars read: the
+    /// The columns only join PlaceHolderVars read above the scans: the
     /// join computing them doesn't return them.
     phv_only: HashSet<(usize, i16)>,
+    /// The columns only their scans' own quals read.
+    scan_only: HashSet<(usize, i16)>,
     /// The ORDER BY / LIMIT a lone table's scan may satisfy.
     want: Option<(usize, indxpath::Want)>,
     /// That scan returns the rows in ORDER BY order.
@@ -4311,10 +4324,21 @@ impl Planner<'_, '_> {
                 }
             }
         }
-        // the columns only join PlaceHolderVars read above the scan
-        for (k, &all) in &skip {
-            let below = all - count[k];
-            if count[k] > 0 && non_phv.get(k).copied().unwrap_or(0) - below <= 0 {
+        // the columns only join PlaceHolderVars read above the scan (a
+        // qual pushed into another relation's scan reads it as a parameter)
+        let mut own: HashMap<(usize, i16), i64> = HashMap::new();
+        for (&r, qs) in &self.pushed {
+            for v in qs.iter().flat_map(|e| e.vars()) {
+                if v.varno == r {
+                    *own.entry((r, v.varattno)).or_default() += 1;
+                }
+            }
+        }
+        for (k, all) in &skip {
+            let own = own.get(k).copied().unwrap_or(0);
+            if all - own <= 0 {
+                self.scan_only.insert(*k);
+            } else if non_phv.get(k).copied().unwrap_or(0) - own <= 0 {
                 self.phv_only.insert(*k);
             }
         }
@@ -4598,6 +4622,28 @@ impl Planner<'_, '_> {
         (self.q.placeholders.iter()).any(|p| p.eval_at.is_empty() && std::ptr::eq(&p.expr, e))
     }
 
+    /// The PlaceHolderVars joins compute (expressions folded).
+    fn join_phvs(&self) -> Vec<joinpath::JoinPhv> {
+        (self.q.placeholders.iter())
+            .filter(|p| !p.eval_at.is_empty())
+            .map(|p| {
+                let mut e = p.expr.clone();
+                fold_consts(self.cat, &mut e);
+                (p.rti, p.attno, e, p.eval_at.clone())
+            })
+            .collect()
+    }
+
+    /// `join` of `o` and `i` computing the PlaceHolderVars first
+    /// computable there ([`joinpath::with_phvs`]).
+    fn with_phvs(&self, join: Plan, o: &BTreeSet<usize>, i: &BTreeSet<usize>) -> Plan {
+        if self.q.placeholders.iter().all(|p| p.eval_at.is_empty()) {
+            return join;
+        }
+        let phvs = self.join_phvs();
+        joinpath::with_phvs(join, o, i, &phvs, &self.phv_only, &self.scan_only)
+    }
+
     /// `e` is the expression of a PlaceHolderVar a join computes.
     fn join_placeholder_expr(&self, e: &Expr) -> bool {
         (self.q.placeholders.iter()).any(|p| !p.eval_at.is_empty() && std::ptr::eq(&p.expr, e))
@@ -4819,8 +4865,9 @@ impl Planner<'_, '_> {
                 let mut lrels = BTreeSet::new();
                 rels_of(&j.larg, &mut lrels);
                 let mut params = Vec::new();
+                let phvs = self.join_phvs();
                 for (id, e) in iparams {
-                    if e.vars().iter().all(|v| lrels.contains(&v.varno)) {
+                    if joinpath::phv_varnos(&e, &phvs).is_subset(&lrels) {
                         params.push((id, e));
                     } else {
                         up.push((id, e));
@@ -4841,12 +4888,13 @@ impl Planner<'_, '_> {
                     rows: None,
                     inner_unique: None,
                 };
+                let mut rrels = BTreeSet::new();
+                rels_of(&j.rarg, &mut rrels);
                 if empty {
-                    let mut relids = BTreeSet::new();
-                    rels_of(n, &mut relids);
+                    let relids = &lrels | &rrels;
                     return Ok((dummy(&join, relids), up));
                 }
-                Ok((join, up))
+                Ok((self.with_phvs(join, &lrels, &rrels), up))
             }
         }
     }

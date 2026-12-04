@@ -196,6 +196,17 @@ pub(super) fn expand_placeholders(q: &Query, rti: usize, e: &mut Expr) {
     });
 }
 
+/// Output `a` of subquery `s` is read above the outer join nulling it by
+/// a qual, a LATERAL item other than a subquery or a placeholder (a join
+/// PlaceHolderVar can't be, [`super::wholerow::place_join_placeholders`]).
+fn reads_below(q: &mut Query, s: &Slot, a: i16) -> bool {
+    let Some(n) = &s.nulling else { return false };
+    let inside = std::mem::replace(node_at(q, n), JoinNode::Rel(usize::MAX));
+    let r = super::wholerow::reads_below(q, usize::MAX, s.rti, a);
+    *node_at(q, n) = inside;
+    r
+}
+
 /// The quals of the FULL JOINs at and under `n`.
 fn full_join_quals(n: &mut JoinNode) -> Vec<&mut Expr> {
     let JoinNode::Join(j) = n else {
@@ -338,12 +349,12 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     // the outputs read above the outer join nulling it that need
     // PlaceHolderVars
     let mut phv_cols = Vec::new();
+    let mut full = BTreeSet::new();
     if let Some(nulling) = &s.nulling {
         let Some(outside) = reads_outside(q, s.rti, Some(nulling)) else {
             return;
         };
         // and in FULL JOIN quals below it (`REPLACE_WRAP_VARFREE`)
-        let mut full = BTreeSet::new();
         for e in full_join_quals(node_at(q, nulling)) {
             walk_expr(e, 0, &mut |e, d| {
                 if let Expr::Var(v) = e
@@ -399,19 +410,21 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             return;
         }
         let r = match sibling {
-            Some(Some(r)) => plain_table(q.rte(r)).then_some(r),
+            Some(Some(r)) => plain_table(q.rte(r)).then_some(Some(r)),
             Some(None) => None,
             None => {
                 let used = &level_varnos(e, 0) & &subrels;
                 let at = if used.is_empty() { &subrels } else { &used };
                 match at.iter().collect::<Vec<_>>().as_slice() {
-                    [r] if plain_table(sub.rte(**r)) => Some(**r + q.rtable.len()),
+                    [r] if plain_table(sub.rte(**r)) => Some(Some(**r + q.rtable.len())),
+                    // a join's, read only above the join search
+                    [_, _, ..] if !full.contains(&a) && !reads_below(q, s, a) => Some(None),
                     _ => None,
                 }
             }
         };
-        // ponytail: one table evaluates it; stock also evaluates them at
-        // joins and RTE_RESULTs
+        // ponytail: one table or a join evaluates it; stock also evaluates
+        // them at RTE_RESULTs, and reads them in quals
         let Some(r) = r else { return };
         eval_at.push((a, r));
     }
@@ -465,6 +478,11 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     let mut phvs = Vec::new();
     for (a, r) in eval_at {
         let e = tlist.iter().find(|t| t.resno == a).unwrap().expr.clone();
+        // a join's: the Var of the subquery's entry, no scan reads it
+        let (r, scope) = match r {
+            Some(r) => (r, BTreeSet::new()),
+            None => (rti, subrels.iter().map(|r| r + off).collect()),
+        };
         let attno = PHV_ATTNO + q.placeholders.iter().filter(|p| p.rti == r).count() as i16;
         phvs.push((
             a,
@@ -474,7 +492,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             rti: r,
             attno,
             expr: e,
-            eval_at: BTreeSet::new(),
+            eval_at: scope,
         });
     }
     if let Some(n) = s.nulling.as_ref().filter(|_| !phvs.is_empty()) {

@@ -146,6 +146,21 @@ fn find_node(n: &JoinNode, rti: usize) -> Option<&JoinNode> {
     }
 }
 
+/// The join tree node at or under `n` whose relations are `rels`.
+fn node_of<'a>(n: &'a JoinNode, rels: &BTreeSet<usize>) -> Option<&'a JoinNode> {
+    let mut mine = BTreeSet::new();
+    super::rels_of(n, &mut mine);
+    if mine == *rels {
+        return Some(n);
+    }
+    match n {
+        JoinNode::Join(j) if rels.is_subset(&mine) => {
+            node_of(&j.larg, rels).or_else(|| node_of(&j.rarg, rels))
+        }
+        _ => None,
+    }
+}
+
 /// A placeholder of `expr` computed at table `rti`'s scan: its Var.
 fn placeholder(q: &mut Query, rti: usize, expr: Expr) -> Expr {
     let attno = PHV_ATTNO + q.placeholders.iter().filter(|p| p.rti == rti).count() as i16;
@@ -306,7 +321,10 @@ pub(super) fn place_join_placeholders(q: &mut Query, joins: bool) {
             q.placeholders[i].eval_at = eval;
         } else {
             let p = q.placeholders.remove(i);
-            let n = q.jointree.fromlist.iter().find_map(|n| find_node(n, rti)).cloned();
+            // (a join alias's node, else the one of the scope's relations)
+            let n = (q.jointree.fromlist.iter())
+                .find_map(|n| find_node(n, rti).or_else(|| node_of(n, &scope)))
+                .cloned();
             let e = match n.and_then(|n| present(q, &n)) {
                 Some(present) => Expr::Case(CaseExpr {
                     casetype: p.expr.typ(),
@@ -354,7 +372,7 @@ fn outer_sides(n: &JoinNode, scope: &BTreeSet<usize>, eval: &mut BTreeSet<usize>
 /// Placeholder `i`'s Var `(rti, attno)` is read by a qual, a LATERAL
 /// item other than a subquery or another placeholder (not only above the
 /// join search or as a parameter of a LATERAL subquery).
-fn reads_below(q: &Query, i: usize, rti: usize, attno: i16) -> bool {
+pub(super) fn reads_below(q: &Query, i: usize, rti: usize, attno: i16) -> bool {
     let mut found = false;
     let mut f = |e: &Expr, d: u32| {
         if let Expr::Var(v) = e
