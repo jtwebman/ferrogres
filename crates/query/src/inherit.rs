@@ -454,6 +454,9 @@ pub(crate) fn merge_attributes(
             defaults[i] = None;
         }
         def.not_null |= new.not_null;
+        if new.not_null_name.is_some() {
+            def.not_null_name = new.not_null_name;
+        }
         if new.default.is_some() {
             def.default = new.default;
             def.default_deps = new.default_deps;

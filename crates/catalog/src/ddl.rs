@@ -949,10 +949,8 @@ impl CatalogSnapshot {
         for (i, col) in def.columns.iter().enumerate().filter(|(_, c)| c.not_null) {
             let attnum = i as i16 + 1;
             let inh = old.iter().filter(|o| o.0 == attnum).count() as i16;
-            // an unnamed own NOT NULL merges into the first inherited one, keeping its name
-            let inherited = old.iter().find(|o| o.0 == attnum).map(|o| o.1.clone());
             old.retain(|o| o.0 != attnum);
-            let conname = match col.not_null_name.as_ref().or(inherited.as_ref()) {
+            let conname = match &col.not_null_name {
                 Some(n) if !nn_names.contains(n) => n.clone(),
                 _ => self.choose_constraint_name(
                     relname,
