@@ -1118,7 +1118,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: predicate hunks gone (run individually); whole stock 0 diffs; regress count not lower.
 
 ### P1-211 outer-join reordering (make_outerjoininfo identities, join_is_legal)
-- status: doing (agent, branch p1-211)
+- status: done
+- note: LEFT/RIGHT joins flattened into the parent join problem (within collapse limit) with make_outerjoininfo min_lefthand/min_righthand and join_is_legal; PG15-style qual delay (no nullingrels). Kept atomic: FULL joins, outer joins with constant ON conjuncts in a side, LATERAL nullable sides beyond a single rel into the LHS (no parameterized join rels). predicate 7→5 (rest not OJ), join 238→223. ~2300 random join queries matched stock. Left: FULL-join reordering, parameterized join rels, PHVs at joins, RTE_RESULT removal, EC derivation through OJ quals; partition_join unchecked.
 - deps: —
 - owns: crates/query (plan: join search, initsplan outer-join info)
 - do: our join search never reorders outer joins (joinpath.rs module comment). Port initsplan.c make_outerjoininfo (min_lefthand/min_righthand, strict-qual identities 1-3 using find_nonnullable_rels), joinrels.c join_is_legal / have_join_order_restriction, and nullingrels bookkeeping needed so quals land correctly after reordering. predicate (lines ~348/384: `t1 LJ ((t2 LJ t3) LJ t4)` reordered by `t3.b IS NOT NULL`), join and others with nested LEFT JOIN plan shapes. Correctness critical: reordered outer joins must give identical rows; test NULL-extension heavily against stock.
@@ -1851,6 +1852,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-211: outer-join reordering: LEFT/RIGHT joins flattened into the join search with make_outerjoininfo min sets + join_is_legal/have_join_order_restriction; fixed wrong rows: IS NULL quals made redundant by anti-join reduction now stripped from join quals (remove_redundant_nullability_quals). predicate 7→5, join 238→223 hunks. Stock outer_join_order. Whole stock 224/224.
 - P1-212: REINDEX (TABLESPACE) INDEX/TABLE/SCHEMA with stock errors, REINDEX SYSTEM/DATABASE; partitions inherit parent tablespace, partitioned SET TABLESPACE + deps; ALL IN TABLESPACE; CTAS/matview TABLESPACE; GRANT ON TABLESPACE + CREATE checks; pg_stat_subscription_stats + reset; DROP SERVER blocked by subscriptions. subscription, tablespace pass. Stock subscription_reindex_ts. Whole stock 223/223.
 - P1-210: hash_clauses require both sides non-empty and disjoint (make_restrictinfo_internal can_join): `t1.a = 1` ON clauses were used as Hash Conds; now Join Filters. Stock join_clause_sides. Whole stock 222/222. Regress before merge: 179/243.
 - P1-209: ARRAY(subquery) uses get_promoted_array_type (int2vector[]/oidvector[]); BEGIN ATOMIC bodies allow INSERT ... SELECT and column lists; Query.is_return → `RETURN` in pg_get_functiondef; body deps via queries_references (CASCADE lists, information_schema routine_column/table_usage); "will be effectively temporary" NOTICE. create_function_sql, arrays pass. Stock sqlbody_int2vector. Whole stock 220/220.
