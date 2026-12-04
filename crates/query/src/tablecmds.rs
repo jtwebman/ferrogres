@@ -2750,9 +2750,9 @@ fn exec_cmd<'a>(
                 dt: cx.dt,
             };
             let build = !tab.rewrite;
-            if let Some(next) =
-                crate::indexcmds::define_index_with(&pcx, &stmt, ctx, notices, true, None, build)?
-            {
+            if let Some(next) = crate::indexcmds::define_index_with(
+                &pcx, &stmt, ctx, notices, true, None, build, true,
+            )? {
                 tab.cur = next;
             }
         }
@@ -2967,6 +2967,11 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
     // partitions were altered and checked themselves, but the CHECK
     // constraints added through it are checked here).
     if tab.old.rel(relid).is_some_and(|r| r.relkind == b'p') {
+        // ATExecSetTableSpaceNoStorage
+        if let Some(spc) = tab.new_tablespace {
+            x.command_counter_increment()?;
+            altertable::set_tablespace(ctx, tab, spc)?;
+        }
         verify_new_checks(ctx, tab)?;
         return verify_new_fks(ctx, tab);
     }
@@ -3066,7 +3071,7 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         let mut ixs: Vec<Oid> = (tab.cur.indexes_of(relid)).map(|i| i.indexrelid).collect();
         ixs.sort_unstable();
         for ix in ixs {
-            let next = tab.cur.reindex_new_file(x, ix)?;
+            let next = tab.cur.reindex_new_file(x, ix, None)?;
             x.command_counter_increment()?;
             tab.cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
         }
@@ -3976,7 +3981,12 @@ pub(crate) fn create_table_as(
         persistence,
         options: crate::utility::reloptions_create(&into.options)?,
         toast_options: crate::utility::toast_reloptions(&[], &into.options, false)?,
-        tablespace: 0,
+        tablespace: crate::utility::relation_tablespace(
+            cx,
+            ctx,
+            into.table_space_name.as_deref(),
+            persistence,
+        )?,
         parents: Vec::new(),
         inherited_not_nulls: Vec::new(),
         reserved_constraint_names: Vec::new(),

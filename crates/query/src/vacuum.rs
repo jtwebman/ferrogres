@@ -30,7 +30,11 @@ const MAX_PARALLEL_WORKER_LIMIT: i32 = 1024;
 pub(crate) fn handles(stmt: &Stmt) -> bool {
     matches!(
         stmt,
-        Stmt::Vacuum(_) | Stmt::CreateTableSpace(_) | Stmt::DropTableSpace(_) | Stmt::CheckPoint(_)
+        Stmt::Vacuum(_)
+            | Stmt::CreateTableSpace(_)
+            | Stmt::DropTableSpace(_)
+            | Stmt::CheckPoint(_)
+            | Stmt::AlterTableMoveAll(_)
     )
 }
 
@@ -55,6 +59,11 @@ pub(crate) fn tag(stmt: &Stmt) -> &'static str {
         Stmt::Vacuum(_) => "ANALYZE",
         Stmt::CreateTableSpace(_) => "CREATE TABLESPACE",
         Stmt::CheckPoint(_) => "CHECKPOINT",
+        Stmt::AlterTableMoveAll(a) => match a.objtype {
+            ast::ObjectType::Index => "ALTER INDEX",
+            ast::ObjectType::Matview => "ALTER MATERIALIZED VIEW",
+            _ => "ALTER TABLE",
+        },
         _ => "DROP TABLESPACE",
     }
 }
@@ -70,6 +79,7 @@ pub(crate) fn run(
         Stmt::CreateTableSpace(c) => create_tablespace(cx, c, ctx, notices).map(|()| None),
         Stmt::DropTableSpace(d) => drop_tablespace(cx, d, ctx, notices).map(|()| None),
         Stmt::CheckPoint(c) => checkpoint(cx, &c.options, ctx).map(|()| None),
+        Stmt::AlterTableMoveAll(a) => alter_table_move_all(cx, a, ctx, notices),
         _ => unreachable!(),
     }
 }
@@ -1015,6 +1025,118 @@ fn create_tablespace(
     Ok(())
 }
 
+/// `AlterTableMoveAll`: ALTER TABLE/INDEX/MATERIALIZED VIEW ALL IN TABLESPACE.
+fn alter_table_move_all(
+    cx: &Cx,
+    stmt: &ast::AlterTableMoveAllStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    use ast::ObjectType as O;
+    let cat = cx.cat;
+    let roles = (stmt.roles.iter())
+        .map(|r| crate::tablecmds::role_oid(cat, ctx, r))
+        .collect::<Result<Vec<_>>>()?;
+    if !matches!(stmt.objtype, O::Table | O::Index | O::Matview) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "only tables, indexes, and materialized views exist in tablespaces"
+        ));
+    }
+    let find = |n: &str| {
+        cat.tablespace_by_name(ctx.xact, n)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "tablespace \"%s\" does not exist", n
+            )
+        })
+    };
+    let orig = find(&stmt.orig_tablespacename)?;
+    let new = find(&stmt.new_tablespacename)?;
+    if orig.oid == storage::smgr::GLOBAL_TABLESPACE || new.oid == storage::smgr::GLOBAL_TABLESPACE {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "cannot move relations in to or out of pg_global tablespace"
+        ));
+    }
+    if new.oid != cat.db.tablespace && !cat.tablespace_create_ok(&new, ctx.role) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied for tablespace %s", &new.spcname
+        ));
+    }
+    let norm = |o: Oid| if o == cat.db.tablespace { 0 } else { o };
+    let (orig_oid, new_oid) = (norm(orig.oid), norm(new.oid));
+    if orig_oid == new_oid {
+        return Ok(None);
+    }
+    let mut rels: Vec<&catalog::PgClass> = (cat.rows.class.iter())
+        .filter(|r| r.reltablespace == orig_oid)
+        .filter(|r| {
+            // not the catalogs, shared or temporary relations, nor TOAST
+            r.relnamespace != catalog::PG_CATALOG_NAMESPACE
+                && !r.relisshared
+                && r.relpersistence != b't'
+                && r.relnamespace != 99
+        })
+        .filter(|r| match stmt.objtype {
+            O::Table => matches!(r.relkind, b'r' | b'p'),
+            O::Index => matches!(r.relkind, b'i' | b'I'),
+            _ => r.relkind == b'm',
+        })
+        .filter(|r| roles.is_empty() || roles.contains(&r.relowner))
+        .collect();
+    rels.sort_by_key(|r| r.oid);
+    for r in &rels {
+        if !crate::aclchk::owns(ctx, r.relowner) {
+            return Err(crate::aclchk::not_owner_error(
+                crate::aclchk::relkind_objtype(r.relkind),
+                &r.relname,
+            ));
+        }
+    }
+    if rels.is_empty() {
+        notices.push(report!(
+            Notice,
+            sqlstate::NO_DATA_FOUND,
+            "no matching relations in tablespace \"%s\" found",
+            if orig_oid == 0 {
+                "(database default)"
+            } else {
+                orig.spcname.as_str()
+            }
+        ));
+        return Ok(None);
+    }
+    let mut cur: Option<CatalogSnapshot> = None;
+    for r in rels {
+        let at = ast::AlterTableStmt {
+            relation: ast::RangeVar {
+                catalogname: None,
+                schemaname: cat.namespace(r.relnamespace).map(|n| n.nspname.clone()),
+                relname: r.relname.clone(),
+                inh: true,
+                relpersistence: b'p',
+                alias: None,
+                location: -1,
+            },
+            cmds: vec![ast::AlterTableCmd {
+                subtype: ast::AlterTableType::SetTableSpace,
+                name: Some(stmt.new_tablespacename.clone()),
+                ..Default::default()
+            }],
+            objtype: stmt.objtype,
+            missing_ok: false,
+        };
+        let inner = cx.with_cat(cur.as_ref().unwrap_or(cat));
+        if let Some(next) = crate::tablecmds::alter_table(&inner, &at, ctx, notices)? {
+            cur = Some(next);
+        }
+        ctx.xact.command_counter_increment()?;
+    }
+    Ok(cur)
+}
+
 fn drop_tablespace(
     cx: &Cx,
     stmt: &ast::DropTableSpaceStmt,
@@ -1049,6 +1171,33 @@ fn drop_tablespace(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied for tablespace %s", name
         ));
+    }
+    // checkSharedDependencies: relations without files in the tablespace
+    let q = |s: &str| guc::quote_identifier(s, false);
+    let mut lines: Vec<String> = Vec::new();
+    let mut deps = cx.cat.tablespace_dependents(ctx.xact, spc.oid)?;
+    deps.sort_by_key(|d| (d.1, d.0));
+    for (_, id) in deps {
+        let Some(r) = cx.cat.rel(id) else { continue };
+        let kind = if matches!(r.relkind, b'i' | b'I') {
+            "index"
+        } else {
+            "table"
+        };
+        let nsp = (!cx.cat.relation_is_visible(ctx.search_path, id))
+            .then(|| cx.cat.namespace(r.relnamespace).map(|n| n.nspname.clone()))
+            .flatten();
+        lines.push(match nsp {
+            Some(n) => format!("tablespace for {kind} {}.{}", q(&n), q(&r.relname)),
+            None => format!("tablespace for {kind} {}", q(&r.relname)),
+        });
+    }
+    if !lines.is_empty() {
+        return Err(error!(
+            sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+            "tablespace \"%s\" cannot be dropped because some objects depend on it", name
+        )
+        .detail("%s", args![lines.join("\n")]));
     }
     cx.cat.drop_tablespace(ctx.xact, &spc)
 }

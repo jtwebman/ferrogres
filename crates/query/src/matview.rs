@@ -139,7 +139,12 @@ pub(crate) fn create(
         persistence,
         options: crate::utility::reloptions(&[], &into.options, false)?,
         toast_options: crate::utility::toast_reloptions(&[], &into.options, false)?,
-        tablespace: 0,
+        tablespace: crate::utility::relation_tablespace(
+            cx,
+            ctx,
+            into.table_space_name.as_deref(),
+            persistence,
+        )?,
         parents: Vec::new(),
         inherited_not_nulls: Vec::new(),
         reserved_constraint_names: Vec::new(),
@@ -321,7 +326,7 @@ fn refresh_data(
     crate::tablecmds::note_created(ctx, relid)?;
     let indexes: Vec<Oid> = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
     for index in indexes {
-        let next = cur.reindex_new_file(x, index)?;
+        let next = cur.reindex_new_file(x, index, None)?;
         x.command_counter_increment()?;
         cur = crate::indexcmds::build_index(ctx, &next, index, true)?;
     }

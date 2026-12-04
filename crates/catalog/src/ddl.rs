@@ -1157,6 +1157,9 @@ impl CatalogSnapshot {
                 ],
             )?;
         }
+        if kind == b'p' {
+            self.change_tablespace_dep(x, relid, def.tablespace)?;
+        }
         for (i, col) in def.columns.iter().enumerate() {
             let att = (PG_CLASS, relid, i as i32 + 1);
             w.depend(att, (PG_TYPE, col.typid, 0), b'n')?;

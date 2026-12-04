@@ -147,6 +147,10 @@ pub struct Store {
     pub tabs: HashMap<(Oid, Oid), TabEntry>,
     pub funcs: HashMap<(Oid, Oid), FuncEntry>,
     pub dbs: HashMap<Oid, DbEntry>,
+    /// Subscription stats: only the reset time (no apply worker counts
+    /// anything), 0 when never reset.
+    // ponytail: entries of dropped subscriptions stay until restart
+    pub subs: HashMap<Oid, i64>,
     pub fixed: Fixed,
 }
 
@@ -467,6 +471,11 @@ impl StatsHub {
                 ..Default::default()
             },
         );
+    }
+
+    /// `pgstat_reset` of a subscription's counters.
+    pub fn reset_sub(&self, sub: Oid) {
+        self.store().subs.insert(sub, now());
     }
 
     /// `pgstat_reset` of one relation or function (and the database's

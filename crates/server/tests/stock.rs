@@ -5526,6 +5526,17 @@ fn cluster() {
     difftest_file("cluster.sql", include_str!("sql/cluster.sql"), 150);
 }
 
+/// `sql/subscription_reindex_ts.sql` (P1-212: REINDEX (TABLESPACE) / SYSTEM /
+/// DATABASE, partitioned tablespaces, ALL IN TABLESPACE, subscription stats).
+#[test]
+fn subscription_reindex_ts() {
+    difftest_file(
+        "subscription_reindex_ts.sql",
+        include_str!("sql/subscription_reindex_ts.sql"),
+        70,
+    );
+}
+
 /// `sql/tid_reg.sql` (P1-114: tid, TID Scan and TID Range Scan, the reg*
 /// types and `to_reg*`, `pg_get_function_*`), both protocols.
 #[test]

@@ -345,7 +345,7 @@ pub(crate) fn define_index(
     notices: &mut Vec<PgError>,
     alter: bool,
 ) -> Result<Option<CatalogSnapshot>> {
-    define_index_with(cx, stmt, ctx, notices, alter, None, true)
+    define_index_with(cx, stmt, ctx, notices, alter, None, true, true)
 }
 
 /// Already-cooked index expressions and predicate (a cloned index of
@@ -356,6 +356,7 @@ pub(crate) struct CookedIndex {
     pub pred: Option<Expr>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn define_index_with(
     cx: &Cx,
     stmt: &ast::IndexStmt,
@@ -364,6 +365,8 @@ pub(crate) fn define_index_with(
     alter: bool,
     cooked: Option<&CookedIndex>,
     build: bool,
+    // false for an index re-made by ALTER TYPE: no CREATE check on its tablespace
+    check_rights: bool,
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let rv = stmt.relation.as_ref().expect("CREATE INDEX relation");
@@ -442,11 +445,14 @@ pub(crate) fn define_index_with(
     let tablespace = if stmt.reset_default_tblspc && stmt.table_space.is_none() {
         0
     } else {
-        crate::utility::relation_tablespace(
+        crate::utility::relation_tablespace_for(
             cx,
             ctx,
             stmt.table_space.as_deref(),
             rel.relpersistence,
+            rel.relkind == b'p',
+            None,
+            check_rights,
         )?
     };
     let colnames = index_column_names(&all);
@@ -2578,10 +2584,16 @@ fn reindex(
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
+    // ExecReindex: option list
+    let mut concurrent = false;
+    let mut tsname = None;
     for p in &stmt.params {
         match p.defname.as_str() {
-            "concurrently" | "verbose" => {}
-            "tablespace" => return Err(not_supported("REINDEX (TABLESPACE)")),
+            "verbose" => {
+                crate::basetype::def_get_boolean(p)?;
+            }
+            "concurrently" => concurrent = crate::basetype::def_get_boolean(p)?,
+            "tablespace" => tsname = Some(crate::basetype::def_get_string(p)?),
             n => {
                 return Err(error!(
                     sqlstate::SYNTAX_ERROR,
@@ -2590,35 +2602,28 @@ fn reindex(
             }
         }
     }
+    // params.tablespaceOid (0: the database's default); the owner may move there.
+    let spc = match tsname {
+        None => None,
+        Some(n) => {
+            let t = cat.tablespace_by_name(ctx.xact, &n)?.ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "tablespace \"%s\" does not exist", &n
+                )
+            })?;
+            if t.oid != cat.db.tablespace && !cat.tablespace_create_ok(&t, ctx.role) {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied for tablespace %s", &t.spcname
+                ));
+            }
+            Some(if t.oid == cat.db.tablespace { 0 } else { t.oid })
+        }
+    };
     let rv = match (&stmt.kind, &stmt.relation) {
         (ReindexObjectType::Index | ReindexObjectType::Table, Some(rv)) => rv,
-        (ReindexObjectType::Schema, _) => {
-            // ReindexMultipleTables
-            let name = stmt.name.as_deref().unwrap_or_default();
-            let Some(nsp) = cat.namespace_by_name(name) else {
-                return Err(error!(
-                    sqlstate::UNDEFINED_SCHEMA,
-                    "schema \"%s\" does not exist", name
-                ));
-            };
-            if !crate::aclchk::owns(ctx, nsp.nspowner) {
-                return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, name));
-            }
-            let mut idxs = Vec::new();
-            for t in schema_tables(cat, nsp.oid) {
-                let r = cat.rel(t).unwrap();
-                if !crate::aclchk::owns(ctx, r.relowner) {
-                    continue;
-                }
-                idxs.extend(cat.indexes_of(t).map(|i| i.indexrelid));
-                if r.reltoastrelid != 0 {
-                    idxs.extend(cat.indexes_of(r.reltoastrelid).map(|i| i.indexrelid));
-                }
-            }
-            let concurrent = stmt.params.iter().any(|p| p.defname == "concurrently");
-            return reindex_all(ctx, cat, idxs, concurrent);
-        }
-        _ => return Err(not_supported("REINDEX SYSTEM and DATABASE")),
+        _ => return reindex_multiple(cx, stmt, ctx, notices, spc, concurrent),
     };
     let relid = cat
         .range_var_get_relid(
@@ -2630,7 +2635,7 @@ fn reindex(
         )?
         .unwrap();
     let rel = cat.rel(relid).unwrap().clone();
-    let indexes: Vec<Oid> = match stmt.kind {
+    let indexes: Vec<(Oid, Option<Oid>)> = match stmt.kind {
         // ReindexPartitions: the indexes of the leaf partitions
         ReindexObjectType::Index if rel.relkind == b'I' => {
             if !crate::aclchk::owns(ctx, rel.relowner) {
@@ -2641,6 +2646,7 @@ fn reindex(
             }
             (cat.find_all_inheritors(relid).into_iter())
                 .filter(|&i| cat.rel(i).is_some_and(|r| r.relkind == b'i'))
+                .map(|i| (i, spc))
                 .collect()
         }
         ReindexObjectType::Table if rel.relkind == b'p' => {
@@ -2652,12 +2658,8 @@ fn reindex(
             }
             let mut v = Vec::new();
             for t in cat.find_all_inheritors(relid) {
-                let Some(r) = cat.rel(t) else { continue };
-                if matches!(r.relkind, b'r' | b'm') {
-                    v.extend(cat.indexes_of(t).map(|i| i.indexrelid));
-                    if r.reltoastrelid != 0 {
-                        v.extend(cat.indexes_of(r.reltoastrelid).map(|i| i.indexrelid));
-                    }
+                if cat.rel(t).is_some_and(|r| matches!(r.relkind, b'r' | b'm')) {
+                    v.extend(table_indexes(cat, t, spc));
                 }
             }
             v
@@ -2675,7 +2677,7 @@ fn reindex(
                     "permission denied for index %s", &rel.relname
                 ));
             }
-            vec![relid]
+            vec![(relid, spc)]
         }
         _ => {
             if !matches!(rel.relkind, b'r' | b'm' | b't') {
@@ -2690,13 +2692,9 @@ fn reindex(
                     "permission denied for table %s", &rel.relname
                 ));
             }
-            let mut v: Vec<Oid> = cat.indexes_of(relid).map(|i| i.indexrelid).collect();
-            if rel.reltoastrelid != 0 {
-                v.extend(cat.indexes_of(rel.reltoastrelid).map(|i| i.indexrelid));
-            }
+            let v = table_indexes(cat, relid, spc);
             if v.is_empty() {
-                let conc = stmt.params.iter().any(|p| p.defname == "concurrently")
-                    && rel.relpersistence != b't';
+                let conc = concurrent && rel.relpersistence != b't';
                 notices.push(if conc {
                     report!(
                         Notice,
@@ -2717,8 +2715,114 @@ fn reindex(
             v
         }
     };
-    let concurrent = stmt.params.iter().any(|p| p.defname == "concurrently");
     reindex_all(ctx, cat, indexes, concurrent)
+}
+
+/// A table's indexes, then its TOAST table's, which stay where they are
+/// (`reindex_relation` clears tablespaceOid for the TOAST table).
+fn table_indexes(cat: &CatalogSnapshot, t: Oid, spc: Option<Oid>) -> Vec<(Oid, Option<Oid>)> {
+    let mut v: Vec<_> = cat.indexes_of(t).map(|i| (i.indexrelid, spc)).collect();
+    if let Some(toast) = cat.rel(t).map(|r| r.reltoastrelid).filter(|&o| o != 0) {
+        v.extend(cat.indexes_of(toast).map(|i| (i.indexrelid, None)));
+    }
+    v
+}
+
+/// `ReindexMultipleTables`: REINDEX SCHEMA / SYSTEM / DATABASE.
+fn reindex_multiple(
+    cx: &Cx,
+    stmt: &ast::ReindexStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+    spc: Option<Oid>,
+    concurrent: bool,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let kind = stmt.kind;
+    let name = stmt.name.as_deref();
+    if kind == ReindexObjectType::System && concurrent {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot reindex system catalogs concurrently"
+        ));
+    }
+    let nsp = if kind == ReindexObjectType::Schema {
+        let name = name.unwrap_or_default();
+        let Some(nsp) = cat.namespace_by_name(name) else {
+            return Err(error!(
+                sqlstate::UNDEFINED_SCHEMA,
+                "schema \"%s\" does not exist", name
+            ));
+        };
+        if !crate::aclchk::owns(ctx, nsp.nspowner) {
+            return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, name));
+        }
+        Some(nsp.oid)
+    } else {
+        let db = cat.database(cat.db.oid).unwrap();
+        if name.is_some_and(|n| n != db.datname) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "can only reindex the currently open database"
+            ));
+        }
+        if !crate::aclchk::owns(ctx, db.datdba) {
+            return Err(crate::aclchk::aclcheck_error(
+                ObjectType::Database,
+                &db.datname,
+            ));
+        }
+        None
+    };
+    let catalog_oid = |o: Oid| o < storage::xact::FIRST_NORMAL_OBJECT_ID;
+    let mut rels: Vec<Oid> = (cat.rows.class.iter())
+        .filter(|c| matches!(c.relkind, b'r' | b'm') && nsp.is_none_or(|n| c.relnamespace == n))
+        .map(|c| c.oid)
+        .collect();
+    rels.sort_unstable();
+    // pg_class first: reindexing itself updates it.
+    rels.sort_by_key(|&o| o != 1259);
+    let mut idxs = Vec::new();
+    let (mut concurrent_warning, mut tablespace_warning) = (false, false);
+    for t in rels {
+        let r = cat.rel(t).unwrap();
+        if r.relpersistence == b't' && crate::tablecmds::others_temp(cat, ctx, t) {
+            continue;
+        }
+        if (kind == ReindexObjectType::System && !catalog_oid(t))
+            || (kind == ReindexObjectType::Database && catalog_oid(t))
+        {
+            continue;
+        }
+        // shared catalogs need MAINTAIN on the relation (here: ownership)
+        if !crate::aclchk::owns(ctx, r.relowner) {
+            continue;
+        }
+        if concurrent && catalog_oid(t) {
+            if !concurrent_warning {
+                notices.push(report!(
+                    Warning,
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot reindex system catalogs concurrently, skipping all"
+                ));
+            }
+            concurrent_warning = true;
+            continue;
+        }
+        if spc.is_some() && (r.relfilenode == 0 || crate::tablecmds::is_system_class(cat, t)) {
+            if !tablespace_warning {
+                notices.push(report!(
+                    Warning,
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "cannot move system relations, skipping all"
+                ));
+            }
+            tablespace_warning = true;
+            continue;
+        }
+        idxs.extend(table_indexes(cat, t, spc));
+    }
+    reindex_all(ctx, cat, idxs, concurrent)
 }
 
 /// The ordinary tables and materialized views of schema `nsp`, other
@@ -2735,29 +2839,90 @@ pub(crate) fn schema_tables(cat: &CatalogSnapshot, nsp: Oid) -> Vec<Oid> {
 /// Rebuild each of `indexes` in turn. `concurrent`: the tables and
 /// indexes stay open throughout (indexcmds.c `ReindexPinRelations`), else
 /// each index and its table while it is rebuilt (index.c `reindex_index`).
+/// Each index comes with the tablespace to move it to (0: the database's default).
 fn reindex_all(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
-    indexes: Vec<Oid>,
+    indexes: Vec<(Oid, Option<Oid>)>,
     concurrent: bool,
 ) -> Result<Option<CatalogSnapshot>> {
     let x = ctx.xact;
     let heap = |i: Oid| cat.index(i).map_or(0, |i| i.indrelid);
+    // IsSystemRelation: catalogs and TOAST (pg_toast is namespace 99)
+    let system = |o: Oid| {
+        o < storage::xact::FIRST_NORMAL_OBJECT_ID
+            || cat.rel(o).is_some_and(|r| {
+                r.relnamespace == catalog::PG_CATALOG_NAMESPACE || r.relnamespace == 99
+            })
+    };
+    let move_err = |o: Oid| {
+        error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot move system relation \"%s\"",
+            cat.rel(o).map_or("", |r| r.relname.as_str())
+        )
+    };
+    if concurrent {
+        // ReindexRelationConcurrently
+        for &(i, spc) in &indexes {
+            if heap(i) < storage::xact::FIRST_NORMAL_OBJECT_ID {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot reindex system catalogs concurrently"
+                ));
+            }
+            if spc.is_some() && system(i) {
+                return Err(move_err(i));
+            }
+        }
+        if indexes
+            .iter()
+            .any(|x| x.1 == Some(storage::smgr::GLOBAL_TABLESPACE))
+        {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot move non-shared relation to tablespace \"%s\"", "pg_global"
+            ));
+        }
+    }
     let _pinned = concurrent.then(|| {
-        let mut v: Vec<Oid> = indexes.iter().map(|&i| heap(i)).collect();
+        let mut v: Vec<Oid> = indexes.iter().map(|&(i, _)| heap(i)).collect();
         v.sort_unstable();
         v.dedup();
-        v.extend(&indexes);
+        v.extend(indexes.iter().map(|x| x.0));
         ctx.session.hold_rels(v)
     });
     let mut snap: Option<CatalogSnapshot> = None;
-    for index in indexes {
+    for (index, spc) in indexes {
+        // reindex_index: CheckRelationTableSpaceMove
+        let mut new_spc = None;
+        if let Some(s) = spc {
+            if system(index) && !concurrent {
+                return Err(move_err(index));
+            }
+            let r = cat.rel(index).unwrap();
+            if s != r.reltablespace {
+                if s == storage::smgr::GLOBAL_TABLESPACE {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "only shared relations can be placed in pg_global tablespace"
+                    ));
+                }
+                if crate::tablecmds::others_temp(cat, ctx, index) {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot move temporary tables of other sessions"
+                    ));
+                }
+                new_spc = Some(s);
+            }
+        }
         if !concurrent {
             crate::trigger::check_not_in_use(ctx, index, "REINDEX INDEX")?;
         }
         let _open = (!concurrent).then(|| ctx.session.hold_rels(vec![heap(index), index]));
         let cur = snap.as_ref().unwrap_or(cat);
-        let next = cur.reindex_new_file(x, index)?;
+        let next = cur.reindex_new_file(x, index, new_spc)?;
         x.command_counter_increment()?;
         snap = Some(build_index(ctx, &next, index, true)?);
     }

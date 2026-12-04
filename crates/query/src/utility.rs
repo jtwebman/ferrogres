@@ -175,7 +175,8 @@ fn command_name(stmt: &Stmt) -> &'static str {
         Stmt::Vacuum(_)
         | Stmt::CreateTableSpace(_)
         | Stmt::DropTableSpace(_)
-        | Stmt::CheckPoint(_) => crate::vacuum::tag(stmt),
+        | Stmt::CheckPoint(_)
+        | Stmt::AlterTableMoveAll(_) => crate::vacuum::tag(stmt),
         Stmt::Create(_) => "CREATE TABLE",
         Stmt::CreateForeignTable(_) => "CREATE FOREIGN TABLE",
         Stmt::View(_) => "CREATE VIEW",
@@ -422,7 +423,8 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
         Stmt::Vacuum(_)
         | Stmt::CreateTableSpace(_)
         | Stmt::DropTableSpace(_)
-        | Stmt::CheckPoint(_) => (tag.to_string(), crate::vacuum::run(&cx, stmt, ctx, n)?),
+        | Stmt::CheckPoint(_)
+        | Stmt::AlterTableMoveAll(_) => (tag.to_string(), crate::vacuum::run(&cx, stmt, ctx, n)?),
         _ => unreachable!(),
     };
     // Typmod WARNINGs; CREATE TABLE resolves each column type twice
@@ -1288,11 +1290,6 @@ pub(crate) fn create_relation_ext(
             vec![],
         ));
     }
-    let tablespace = if kind == b'f' {
-        0
-    } else {
-        relation_tablespace(cx, ctx, stmt.tablespacename.as_deref(), persistence)?
-    };
     let mut m = crate::inherit::merge_attributes(
         cx,
         ctx,
@@ -1301,6 +1298,24 @@ pub(crate) fn create_relation_ext(
         persistence,
         stmt.partbound.is_some(),
     )?;
+    // a partition without TABLESPACE goes where its parent is
+    let parent_spc = (stmt.partbound.is_some())
+        .then(|| m.parents.first().and_then(|&p| cx.cat.rel(p)))
+        .flatten()
+        .map(|p| p.reltablespace);
+    let tablespace = if kind == b'f' {
+        0
+    } else {
+        relation_tablespace_for(
+            cx,
+            ctx,
+            stmt.tablespacename.as_deref(),
+            persistence,
+            kind == b'p',
+            parent_spc,
+            true,
+        )?
+    };
     // MergeAttributes: a partition's column options.
     for (i, o) in part_opts.iter().enumerate() {
         if part_opts[i + 1..].iter().any(|r| r.colname == o.colname) {
@@ -1670,29 +1685,61 @@ pub(crate) fn relation_tablespace(
     name: Option<&str>,
     persistence: u8,
 ) -> Result<Oid> {
+    relation_tablespace_for(cx, ctx, name, persistence, false, None, true)
+}
+
+/// [`relation_tablespace`] for a `partitioned` relation, which may not name
+/// the default tablespace, and `parent_spc`, a partition's parent's
+/// `reltablespace` (used when `name` is absent and it is not 0).
+pub(crate) fn relation_tablespace_for(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    name: Option<&str>,
+    persistence: u8,
+    partitioned: bool,
+    parent_spc: Option<Oid>,
+    check_rights: bool,
+) -> Result<Oid> {
     let db_spc = cx.cat.db.tablespace;
-    let found = match name {
-        Some(n) => Some(cx.cat.tablespace_by_name(ctx.xact, n)?.ok_or_else(|| {
-            error!(
-                sqlstate::UNDEFINED_OBJECT,
-                "tablespace \"%s\" does not exist", n
-            )
-        })?),
-        None => {
-            let d = ctx.guc.guc().get("default_tablespace").unwrap_or_default();
-            if d.is_empty() || persistence == b't' {
-                None
-            } else {
-                cx.cat.tablespace_by_name(ctx.xact, &d)?
+    let no_default = || {
+        error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot specify default tablespace for partitioned relations"
+        )
+    };
+    let by_oid = |o: Oid| cx.cat.tablespace_by_oid(ctx.xact, o);
+    let mut found = match name {
+        Some(n) => {
+            let t = cx.cat.tablespace_by_name(ctx.xact, n)?.ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "tablespace \"%s\" does not exist", n
+                )
+            })?;
+            if partitioned && t.oid == db_spc {
+                return Err(no_default());
+            }
+            Some(t)
+        }
+        None => match parent_spc.filter(|&o| o != 0) {
+            Some(o) => by_oid(o)?,
+            None => None,
+        },
+    };
+    if found.is_none() && persistence != b't' {
+        let d = ctx.guc.guc().get("default_tablespace").unwrap_or_default();
+        if !d.is_empty() {
+            found = cx.cat.tablespace_by_name(ctx.xact, &d)?;
+            if partitioned && found.as_ref().is_some_and(|t| t.oid == db_spc) {
+                return Err(no_default());
             }
         }
-    };
+    }
     let Some(t) = found else { return Ok(0) };
     if t.oid == db_spc {
         return Ok(0);
     }
-    // pg_tablespace_aclcheck(ACL_CREATE): superusers and the owner.
-    if !crate::aclchk::owns(ctx, t.spcowner) {
+    if check_rights && !cx.cat.tablespace_create_ok(&t, ctx.role) {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied for tablespace %s", &t.spcname

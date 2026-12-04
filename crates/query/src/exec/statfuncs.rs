@@ -119,6 +119,40 @@ fn reset_one(cx: &FnCx, a: &[Option<Datum>], func: bool) -> Result<Option<Datum>
     void()
 }
 
+/// `pg_stat_get_subscription_stats`: all counts are 0, no apply worker
+/// runs; a never-reset subscription has no `stats_reset`.
+fn sub_stats(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
+    let sub = oid0(a);
+    let reset = cx
+        .env()?
+        .session
+        .stats_hub
+        .as_ref()
+        .and_then(|h| h.store().subs.get(&sub).copied())
+        .unwrap_or(0);
+    let mut r = vec![Some(Datum::from_oid(sub))];
+    r.extend((0..11).map(|_| i8d(0)));
+    r.push(ts(reset));
+    one(r)
+}
+
+/// `pg_stat_reset_subscription_stats`: NULL resets every subscription.
+fn reset_subs(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    if let Some(h) = &cx.env()?.session.stats_hub {
+        match a.first().and_then(|d| d.as_ref()) {
+            Some(d) => h.reset_sub(d.as_oid()),
+            None => cx
+                .io
+                .cat
+                .rows
+                .subscription
+                .iter()
+                .for_each(|s| h.reset_sub(s.oid)),
+        }
+    }
+    void()
+}
+
 /// `pg_stat_get_activity`: one row per session (`pid` NULL: all).
 fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     let env = cx.env()?;
@@ -836,6 +870,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
             };
             Ok(Some(Datum::from_bool(have)))
         }),
+        "pg_stat_get_subscription_stats" => Set(sub_stats),
+        "pg_stat_reset_subscription_stats" => Scalar(reset_subs),
         "pg_stat_get_activity" => Set(activity),
         "pg_stat_get_io" => Set(stat_io),
         "pg_stat_get_backend_io" => Set(backend_io),
@@ -849,7 +885,6 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_wal_receiver"
         | "pg_stat_get_recovery"
         | "pg_stat_get_replication_slot"
-        | "pg_stat_get_subscription_stats"
         | "pg_stat_get_subscription"
         | "pg_stat_get_wal_senders" => Set(|_, _| empty()),
         "pg_stat_get_bgwriter_buf_written_clean"

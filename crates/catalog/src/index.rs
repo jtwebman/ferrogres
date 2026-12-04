@@ -173,6 +173,9 @@ impl CatalogSnapshot {
             options: text_array(&def.options),
             tablespace: def.tablespace,
         }))?);
+        if def.partitioned {
+            self.change_tablespace_dep(x, ioid, def.tablespace)?;
+        }
         for (i, c) in def.columns.iter().enumerate() {
             rows.attribute.push(w.insert_row(attribute_vals(
                 ioid,
@@ -740,6 +743,9 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_INDEX, 1, |v| o(v, 0) == index)?;
         self.delete_where(x, PG_STATISTIC, 1, |v| o(v, 0) == index)?;
         self.delete_where(x, PG_DEPEND, 5, |v| me(v, 0) || me(v, 3))?;
+        self.delete_where(x, PG_SHDEPEND, 3, |v| {
+            o(v, 0) == self.db.oid && o(v, 1) == PG_CLASS && o(v, 2) == index
+        })?;
         self.delete_where(x, PG_DESCRIPTION, 2, |v| {
             o(v, 0) == index && o(v, 1) == PG_CLASS
         })?;
@@ -762,9 +768,15 @@ impl CatalogSnapshot {
 
     /// REINDEX's catalog part (`RelationSetNewRelfilenumber` on an index):
     /// a new, empty file; the caller builds into it and updates the stats.
-    pub fn reindex_new_file(&self, x: &Transaction, index: Oid) -> Result<CatalogSnapshot> {
+    /// `spc`: also move the index there (0: the database's default).
+    pub fn reindex_new_file(
+        &self,
+        x: &Transaction,
+        index: Oid,
+        spc: Option<Oid>,
+    ) -> Result<CatalogSnapshot> {
         let mut rows = self.rows.clone();
-        self.set_new_relfilenode(x, &mut rows, index)?;
+        self.set_new_relfilenode_in(x, &mut rows, index, spc)?;
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }

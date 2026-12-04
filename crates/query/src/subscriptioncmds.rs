@@ -1001,7 +1001,7 @@ fn create_subscription(
             ));
         }
         if let Some(w) = user_mapping_missing(cat, owner, serverid, true) {
-            notices.push(w);
+            ctx.session.notices.borrow_mut().push(w);
         }
         if o.connect {
             let c = server_connection_string(cat, owner, serverid)?;
