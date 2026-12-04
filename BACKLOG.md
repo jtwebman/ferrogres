@@ -1192,7 +1192,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partition_prune and inherit hunk counts drop substantially (report before/after); whole stock 0 diffs; regress count not lower.
 
 ### P1-220 join.sql wrong results: nulled whole-row Vars, UPDATE FROM scoping, FOR UPDATE of join
-- status: doing (agent, branch p1-220)
+- status: done
+- note: ROW() from t.* carries a whole-row marker; plan/wholerow.rs rewrites it above nulling outer joins (PHV at scan for tables, extra subquery column, CASE WHEN present for join aliases). Results and errors match stock. Left: join-alias EXPLAIN shows CASE/(true) instead of ROW(...) (needs PHVs evaluated at joins, P1-225); UPDATE/DELETE/MERGE RETURNING/WHERE nulled whole rows still (,); function/VALUES/setop whole rows and stored view definitions unchanged; f_field_select extra t1.unique1 in join output.
 - deps: —
 - owns: crates/query (analyze: FROM-clause scoping, locking clause; plan/exec: whole-row Var evaluation)
 - do: 185 run join.out: (1) a whole-row Var (`t2.*`, `t23`, join alias) on the nullable side of an outer join evaluates to ROW(NULL,...) instead of NULL: count(t2.*) wrong, `(,,)` printed, rollup group `(,)` (bug #5025 tests, "nulled whole-row Var" tests ~10 hunks). Upstream builds the whole-row datum at the scan / subquery / join that owns it and null-extends it as one column. (2) `update xx1 set x2 = f1 from (select * from int4_tbl where f1 = x1) ss` must fail: "column \"%s\" does not exist" + DETAIL "There is a column named ... cannot be referenced from this part of the query." / "invalid reference to FROM-clause entry for table" — the target rel must not be visible inside non-LATERAL FROM subqueries (parse_relation.c errorMissingColumn / scanNameSpaceForRelid, transformUpdateStmt namespace setup). (3) `for update of foo` naming a join alias → "FOR UPDATE cannot be applied to a join" (parse_clause/analyze.c transformLockingClause).
@@ -1215,11 +1216,25 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone (parallel Gather hunks excepted); stock 0 diffs.
 
 ### P1-223 ordered reltarget (EXPLAIN VERBOSE Output column order)
-- status: todo
+- status: doing (agent, branch p1-223)
 - deps: —
 - owns: crates/query (plan/mod.rs reltarget, build_physical_tlist users)
 - do: reltarget is a BTreeSet sorted by attno, so scan Output lists ctid first and orders columns by attno; upstream adds Vars in order of appearance (build_base_rel_tlists / add_vars_to_targetlist, then quals) — e.g. update.out `Output: t.a, t.ctid`, many join.out/union/with Output lines. Also don't emit columns only referenced by quals evaluated at the scan (extra `t.c`). Make reltarget an insertion-ordered set; check EXPLAIN VERBOSE across stock tests.
 - done when: update.out hunk at ~185 gone; Output-line hunks in join/union/with drop (report counts); stock 0 diffs.
+
+### P1-224 parallel query plans (Gather, partial paths), executed by the leader
+- status: doing (agent, branch p1-224)
+- deps: —
+- owns: crates/query (plan: consider_parallel, partial paths, gather/gather merge paths, partial/finalize aggregation, parallel append/hash; exec: Gather/Gather Merge nodes; explain: Workers Planned/Launched, Single Copy)
+- do: 185 run: 17 files miss parallel plans (select_parallel 189 lines, join_hash 72, partition_prune 68, partition_aggregate 49, incremental_sort 48, aggregates 23, tidrangescan 15, write_parallel 12, select_distinct 12, explain, subselect, join, eager_aggregate, plpgsql debug_parallel_query). Port allpaths.c set_rel_consider_parallel / create_plain_partial_paths / generate_gather_paths / generate_useful_gather_paths, costsize.c cost_gather/parallel divisor, planner.c partial grouping (create_partial_grouping_paths, Finalize/Partial Aggregate), max_parallel_workers_per_gather / parallel_setup_cost / parallel_tuple_cost / min_parallel_table_scan_size GUCs, function parallel safety (proparallel), debug_parallel_query (Single Copy Gather). Executor: first cut runs the partial plan in the leader only (results correct, costs-off EXPLAIN matches); real worker threads later (ponytail note). EXPLAIN ANALYZE "Workers Launched" will differ until then.
+- done when: tidrangescan + write_parallel pass or nearly; select_parallel/join_hash hunk counts drop (report before/after); whole stock 0 diffs.
+
+### P1-225 PlaceHolderVars evaluated at joins
+- status: todo
+- deps: —
+- owns: crates/query (plan: placeholder.c equivalents, join tlists, setrefs)
+- do: P1-220 left join-alias whole rows as CASE WHEN (true) ... because PHVs can only be computed at scans; upstream computes a PHV at its ph_eval_at join (placeholder.c, add_placeholders_to_joinrel). EXPLAIN in join.out should show ROW(...) / '()'::record at the join. Also lets subquery-pullup PHVs with multi-rel eval levels match stock.
+- done when: join-alias whole-row EXPLAIN hunks in join.out gone; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1933,6 +1948,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-220: nulled whole-row Vars are NULL, UPDATE FROM target scoping errors, FOR UPDATE of a join error.
 - P1-222: rule-action EXPLAIN, ATTACH in-use, index NullTest reduction, plpgsql RETURN row check, to_json cast functions.
 - P1-221: COPY on_error hard errors, cross-partition UPDATE RLS order, TRUNCATE child privs; regress statement_timeout default off.
 - P1-219: index paths on partition/inheritance members, parameterized Append, exec-time pruning; partition_prune 43→23 hunks.
