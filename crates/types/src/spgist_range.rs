@@ -20,7 +20,7 @@ const AFTER: u16 = 5;
 const CONTAINS: u16 = 7;
 const CONTAINED_BY: u16 = 8;
 const CONTAINS_ELEM: u16 = 16;
-const ADJACENT: u16 = 17;
+const ADJACENT: u16 = 6;
 const EQ: u16 = 18;
 
 const ANYRANGE: SpgType = SpgType {
@@ -218,7 +218,8 @@ impl RangeQuad {
                         Some(p) => Some(dec(p, i)?),
                         None => None,
                     };
-                    let cmp = adjacent_inner_consistent(i, &lower, cu, prev.as_ref().map(|p| &p.upper))?;
+                    let cmp =
+                        adjacent_inner_consistent(i, &lower, cu, prev.as_ref().map(|p| &p.upper))?;
                     let which1 = if cmp > 0 {
                         0b10010
                     } else if cmp < 0 {
@@ -226,7 +227,8 @@ impl RangeQuad {
                     } else {
                         0
                     };
-                    let cmp = adjacent_inner_consistent(i, &upper, cl, prev.as_ref().map(|p| &p.lower))?;
+                    let cmp =
+                        adjacent_inner_consistent(i, &upper, cl, prev.as_ref().map(|p| &p.lower))?;
                     let which2 = if cmp > 0 {
                         0b00110
                     } else if cmp < 0 {
@@ -316,7 +318,9 @@ impl SpgOpclass for RangeQuad {
         let Some(p) = i.prefix else {
             return Ok(m(usize::from(!is_empty(i.datum)), 1));
         };
-        let q = self.t.with(|t| quadrant(t, &dec(p, t)?, &dec(i.datum, t)?))?;
+        let q = self
+            .t
+            .with(|t| quadrant(t, &dec(p, t)?, &dec(i.datum, t)?))?;
         Ok(m(q - 1, 1))
     }
 
