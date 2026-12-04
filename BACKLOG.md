@@ -1092,6 +1092,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-205: after psql `\c`, our old session drops its temp tables asynchronously, so a new session's catalog lookup can still see them. Stock removes temp objects in the exiting backend (ShutdownPostgres → RemoveTempRelationsCallback) before the client sees the connection close? Check what ordering stock guarantees (pg_regress tests rely on it) and match: e.g. do the cleanup before acknowledging Terminate / closing the socket.
 - done when: a stock test reconnecting and immediately querying pg_class for the old temp tables matches stock; stock 0 diffs.
 
+### P1-209 SQL function bodies (BEGIN ATOMIC) + int2vector arrays sweep
+- status: doing (agent, branch p1-209)
+- deps: —
+- owns: crates/query (functioncmds / SQL-standard function bodies, ruleutils pg_get_functiondef, dependencies, information_schema views), crates/types (int2vector/oidvector arrays)
+- do: create_function_sql: "SQL function bodies with INSERT other than one VALUES row for every column are not supported yet" (INSERT ... SELECT, column lists in BEGIN ATOMIC); pg_get_functiondef prints `RETURN false` (we print `SELECT false`); body dependencies recorded (drop cascades lists functions depending via bodies: "drop cascades to function functest_s_16(...)"); "function \"%s\" will be effectively temporary" NOTICE with DETAIL; information_schema routine_column_usage / routine_table_usage from body deps. arrays: int2vector[] typing (`pg_typeof` int2vector[] vs int2vector), "array is not a valid int2vector", unnest of int2vector[] (subscripting int2vector as an array of int2 only at the top level, like stock).
+- done when: create_function_sql and arrays hunks above gone (run individually); stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
