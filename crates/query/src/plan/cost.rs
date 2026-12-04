@@ -222,7 +222,8 @@ impl Params {
         match e {
             Expr::Func(f) => c.per_tuple += self.function_cost(cat, f.funcid),
             Expr::Op(o) => c.per_tuple += self.function_cost(cat, o.opfuncid),
-            // conservatively assume all the columns are checked
+            // matches costsize.c cost_qual_eval_walker: assume all the
+            // columns are checked
             Expr::RowCompare(r) => {
                 for op in &r.opnos {
                     let f = cat.oper(*op).map_or(0, |o| o.oprcode);
@@ -1163,7 +1164,7 @@ pub fn clause_selectivity(cat: &CatalogSnapshot, e: &Expr, col: ColInfo) -> f64 
             1.0 - op_selectivity(cat, o.opno, &o.args, col)
         }
         Expr::ScalarArrayOp(s) => scalararraysel(cat, s, col),
-        // rowcomparesel: the first column's operator alone
+        // matches selfuncs.c rowcomparesel: the first column's operator
         Expr::RowCompare(r) => op_selectivity(
             cat,
             r.opnos[0],

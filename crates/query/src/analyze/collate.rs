@@ -177,7 +177,8 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
         }
         _ => {}
     }
-    // RowCompare: each column pair's common collation (0 on a conflict);
+    // matches parse_collate.c assign_collations_walker T_RowCompareExpr:
+    // each column pair's common collation (0 on a conflict);
     // the boolean result has none.
     if let Expr::RowCompare(r) = e {
         let mut err = None;
