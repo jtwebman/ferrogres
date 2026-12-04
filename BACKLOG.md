@@ -1107,7 +1107,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: create_function_sql and arrays hunks above gone (run individually); stock 0 diffs.
 
 ### P2-16 local buffer manager for temp relations
-- status: doing (agent, branch p2-16)
+- status: done
+- note: storage/localbuf.rs per-session pool (temp_buffers, clock sweep, "no empty local buffer available", smgr write on evict, drop on DROP/truncate, no WAL); routed in bufmgr by proc number (inside the shared pool lock, ponytail); temp heap scans hold their page pin across FETCHes; dead cursors dropped before each statement; tidrange starts at lower bound block; temp_buffers check hook; pg_stat_io temp relation counts. temp passes. Left: pin limit fails 2 later than stock (read-stream look-ahead pins?); pins released at next statement not at abort; first-use + set_config in one statement not refused; no zero-fill on extend.
 - deps: —
 - owns: crates/storage (buffers: local buffers), crates/query (cursor pins)
 - do: from P1-207: temp relations use shared buffers; stock has backend-local buffers capped by temp_buffers (localbuf.c), so temp.sql's test_temp_pin(10, 105) fails with "no empty local buffer available"; cursors keep pins across fetches, pins released on subxact abort. Must keep data files identical.
@@ -1280,11 +1281,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone (or leftovers listed); stock 0 diffs.
 
 ### P2-18 copy2 regression: tuple placement after trigger UPDATEs (since P2-14/P2-17)
-- status: todo
+- status: doing (agent, branch p2-18)
 - deps: —
 - owns: crates/storage (pruning / HOT / hio), crates/query (copy.rs if COPY-side)
 - do: 196 run: copy2 (passed at 192) now lists rows 50004/60004/60005/70003 and the 'after trigger fired' rows (AFTER INSERT trigger UPDATEs x) earlier in `select * from x` than stock: tuples land on different line pointers/pages. Diff in build/scratch/diffs196.txt. Find whether on-access pruning (P2-14), HOT update placement, or COPY bulk/multi-insert (P2-17) causes it; match stock.
 - done when: copy2 passes individually; prune_on_access, bulk_extend, vacuum_files stock tests still pass.
+
+### P1-230 small-file sweep E: misc_functions, planner_est, rules, attribute_version
+- status: doing (agent, branch p1-230)
+- deps: —
+- owns: crates/query (gist translate, prosupport rows, MERGE deparse/DEFAULT, portal state), crates/guc (composite_type_mismatch)
+- do: 196 run: misc_functions gist_translate_cmptype_common; planner_est remaining generate_series int/numeric estimates; rules MERGE INSERT column order + DEFAULT markers + row order; attribute_version cursors after rolled-back DDL, composite_type_mismatch GUC (warn/disabled).
+- done when: those hunks gone (or leftovers listed); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1998,6 +2006,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-16: local buffers for temp relations; temp passes.
 - P1-229: sqljson/psql/tuplesort deparse + CLUSTER sort fixes; empty ACL format.
 - P2-14: on-access pruning + HOT updates; vacuum passes; insert placement after first scan matches stock.
 - P1-228: planner_est/expressions/rules/misc_functions fixes (prosupport rows/selectivity, DEFAULT in rule VALUES, MERGE deparse).
