@@ -29,3 +29,12 @@ SELECT tableoid::regclass, * FROM rp;
 UPDATE rp SET a = 'a', c = 150 WHERE a = 'b';
 RESET SESSION AUTHORIZATION;
 SELECT tableoid::regclass, * FROM rp;
+-- TRUNCATE checks privileges only on the named table, not its inheritance children
+CREATE USER regress_sweep_u2;
+CREATE TABLE tp1 (f1 int);
+CREATE TABLE tc1 (fz int) INHERITS (tp1);
+GRANT TRUNCATE ON tp1 TO regress_sweep_u2;
+SET SESSION AUTHORIZATION regress_sweep_u2;
+TRUNCATE tp1;
+TRUNCATE tc1;
+RESET SESSION AUTHORIZATION;

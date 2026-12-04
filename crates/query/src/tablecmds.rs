@@ -3692,7 +3692,8 @@ pub(crate) fn truncate(
     let cat = cx.cat;
     let mut relids: Vec<Oid> = Vec::new();
     // truncate_check_rel, truncate_check_perms, truncate_check_activity
-    let check = |relid: Oid| -> Result<()> {
+    // (inheritance children skip truncate_check_perms: ExecuteTruncate)
+    let check = |relid: Oid, perms: bool| -> Result<()> {
         let rel = cat.rel(relid).unwrap();
         if !matches!(rel.relkind, b'r' | b'p' | b'f') {
             return Err(error!(
@@ -3705,7 +3706,9 @@ pub(crate) fn truncate(
             // GetFdwRoutineByServerId: no wrapper supports TRUNCATE
             return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
         }
-        crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRUNCATE)?;
+        if perms {
+            crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRUNCATE)?;
+        }
         if is_system_class(cat, relid) {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -3753,7 +3756,7 @@ pub(crate) fn truncate(
             if relid != root && others_temp(cat, ctx, relid) {
                 continue;
             }
-            check(relid)?;
+            check(relid, relid == root)?;
             crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
             crate::trigger::check_not_in_use(ctx, relid, "TRUNCATE")?;
             relids.push(relid);
@@ -3772,7 +3775,7 @@ pub(crate) fn truncate(
                     "truncate cascades to table \"%s\"",
                     cat.rel(relid).map_or("", |r| r.relname.as_str())
                 ));
-                check(relid)?;
+                check(relid, true)?;
                 relids.push(relid);
             }
         }
