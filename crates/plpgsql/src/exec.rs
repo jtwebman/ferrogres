@@ -1858,6 +1858,12 @@ impl<'f, 'a> Estate<'f, 'a> {
                         }
                     }
                 }
+                // a record variable where a scalar is expected: its value
+                // is cast like any other (exec_stmt_return's generic path)
+                _ if !func.fn_retistuple => {
+                    self.retval = self.datum_value(d)?;
+                    self.rettype = self.datum_type_info(d)?.0;
+                }
                 _ => {
                     let (cols, vals) = self.row_of(d)?;
                     self.rettuple = match vals {

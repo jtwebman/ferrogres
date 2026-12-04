@@ -893,10 +893,10 @@ impl<'a> Spi<'a> {
         // A transition table named in a persistent object: statements
         // analyzed here can't see it, which stock reports specially.
         // (find_expr_references_walker: only objects that store the query)
-        let persistent = matches!(
-            raw.stmt,
-            Stmt::View(_) | Stmt::Rule(_) | Stmt::CreateFunction(_)
-        );
+        // (stock sees the table in a materialized view's query, then fails
+        // recording its dependencies; a view's query doesn't see it at all)
+        let persistent = matches!(&raw.stmt,
+            Stmt::CreateTableAs(c) if c.objtype == parser::ast::ObjectType::Matview);
         let r = r.map_err(|e| {
             if !persistent {
                 return e;

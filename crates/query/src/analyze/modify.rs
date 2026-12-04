@@ -116,17 +116,23 @@ impl super::Cx<'_> {
 }
 
 impl ParseState<'_> {
-    /// `setTargetTable` (with `alsoSource`): the target is the first range
-    /// table entry, in the join tree and visible to name lookup.
-    fn set_target_table(&mut self, rv: &ast::RangeVar) -> Result<NsItem> {
-        // a transition table is found before any relation of the name
-        // matches src/backend/parser/parse_clause.c setTargetTable
+    /// A transition table is found before any relation of the name, and
+    /// can't be modified.
+    // matches src/backend/parser/parse_clause.c setTargetTable
+    pub(crate) fn check_not_enr_target(&self, rv: &ast::RangeVar) -> Result<()> {
         if rv.schemaname.is_none() && self.cx.params.and_then(|p| p.enr(&rv.relname)).is_some() {
             return Err(error!(
-                sqlstate::WRONG_OBJECT_TYPE,
+                sqlstate::FEATURE_NOT_SUPPORTED,
                 "relation \"%s\" cannot be the target of a modifying statement", &rv.relname
             ));
         }
+        Ok(())
+    }
+
+    /// `setTargetTable` (with `alsoSource`): the target is the first range
+    /// table entry, in the join tree and visible to name lookup.
+    fn set_target_table(&mut self, rv: &ast::RangeVar) -> Result<NsItem> {
+        self.check_not_enr_target(rv)?;
         let ns = self.add_relation(rv)?;
         self.joinlist.push(JoinNode::Rel(ns.rtindex));
         self.namespace.push(ns.clone());

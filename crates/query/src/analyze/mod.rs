@@ -1374,6 +1374,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
         ps.transform_with_clause(w)?;
     }
     let rel = &stmt.relation;
+    ps.check_not_enr_target(rel)?;
     let relid = ps.range_var_relid(rel)?;
     let relname = rel.relname.clone();
     let attrs = cx.cat.columns(relid).to_vec();
