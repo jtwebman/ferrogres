@@ -4276,17 +4276,19 @@ impl Planner<'_, '_> {
                 }
             }
         }
-        // the uses removed above are taken to be the earliest ones
+        // the uses removed above are taken to be the latest ones (the target list comes first)
         for (k, s) in skip.iter_mut() {
             *s -= count[k].max(0);
         }
-        for k in occ {
+        let mut kept = Vec::new();
+        for k in occ.into_iter().rev() {
             match skip.get_mut(&k) {
                 Some(s) if *s > 0 => *s -= 1,
-                _ => {
-                    self.upper_needed.entry(k.0).or_default().insert(k.1);
-                }
+                _ => kept.push(k),
             }
+        }
+        for k in kept.into_iter().rev() {
+            self.upper_needed.entry(k.0).or_default().insert(k.1);
         }
         let mut rels = BTreeSet::new();
         for n in &q.jointree.fromlist {
