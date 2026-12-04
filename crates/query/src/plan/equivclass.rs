@@ -287,12 +287,13 @@ impl Ecs {
                     None => prev.push((r, i)),
                 }
             }
-            // every pair of members of different relations needs an
-            // operator for its join clause
+            // every pair of members but two of one relation needs an
+            // operator for its join clause (a member reading two relations
+            // is equated at a join with any other)
             let ms = &ec.members;
             broken |= (0..ms.len()).any(|i| {
                 (i + 1..ms.len()).any(|j| {
-                    ms[i].relids.is_disjoint(&ms[j].relids)
+                    !(ms[i].relids.len() == 1 && ms[i].relids == ms[j].relids)
                         && eq_op(cat, &ec.families, ms[i].typ, ms[j].typ).is_none()
                 })
             });

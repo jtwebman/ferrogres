@@ -1296,6 +1296,16 @@ impl<'a> Solver<'_, 'a> {
         &self.members.0[v].relids
     }
 
+    /// Class-made clause `c` equates a member of one side with one of the
+    /// other: redundant with any other such clause of its class (stock's
+    /// `parent_ec`), unlike a new member's clause.
+    fn ec_split(&self, c: usize, a: &BTreeSet<usize>, b: &BTreeSet<usize>) -> bool {
+        self.ec.ems.get(&c).is_some_and(|&(x, y)| {
+            let (x, y) = (self.member_rels(x), self.member_rels(y));
+            x.is_subset(a) && y.is_subset(b) || x.is_subset(b) && y.is_subset(a)
+        })
+    }
+
     /// The outer and inner Var of merge clause `c`.
     fn sides(&self, c: usize, outer_is_left: bool) -> (MClause, VarKey, VarKey) {
         let m = self.mclause[c].expect("a merge clause");
@@ -2287,7 +2297,8 @@ impl<'a> Solver<'_, 'a> {
                         let rest: Vec<usize> = (s.quals.iter().copied())
                             .filter(|c| {
                                 !pp.clauses.contains(c)
-                                    && !self.ec.of.get(c).is_some_and(|k| pp.ecs.contains(k))
+                                    && !(self.ec.of.get(c).is_some_and(|k| pp.ecs.contains(k))
+                                        && self.ec_split(*c, s.orels, s.irels))
                             })
                             .collect();
                         let s2 = JoinSides { quals: &rest, ..*s };
@@ -2971,6 +2982,12 @@ impl<'a> Solver<'_, 'a> {
             if let Some(c) = pick(true).or_else(|| pick(false)) {
                 restrict.push(c);
             }
+            restrict.extend(self.ec.new_member_clauses(
+                self.members,
+                k,
+                &rels[r1].relids,
+                &rels[r2].relids,
+            ));
         }
         let j = match by_mask.get(&m) {
             Some(&j) => j,
@@ -3444,7 +3461,7 @@ impl Planner<'_, '_> {
         let (mut inner, mut on) = (Vec::new(), Vec::new());
         join_clauses(&top, &mut inner, &mut on);
         // the join clauses equivalence classes can make: one for each
-        // two members of different relations
+        // two members, but two of one relation (a restriction already)
         let mut info = EcInfo::default();
         // the top join domain's classes: GROUP BY keys equal to an
         // earlier one's are redundant (processed_groupClause)
@@ -3462,7 +3479,8 @@ impl Planner<'_, '_> {
             let ms = &ec.members;
             for i in 0..ms.len() {
                 for j in i + 1..ms.len() {
-                    if !ms[i].relids.is_disjoint(&ms[j].relids) {
+                    let disjoint = ms[i].relids.is_disjoint(&ms[j].relids);
+                    if !disjoint && ms[i].relids.len() == 1 && ms[i].relids == ms[j].relids {
                         continue;
                     }
                     let Some(op) = equivclass::eq_op(cat, &ec.families, ms[i].typ, ms[j].typ)
@@ -3482,7 +3500,10 @@ impl Planner<'_, '_> {
                     info.pair.insert((k, keys[i], keys[j]), c);
                     info.pair.insert((k, keys[j], keys[i]), c);
                     info.of.insert(c, k);
-                    inner.push(c);
+                    info.ems.insert(c, (keys[i], keys[j]));
+                    if disjoint {
+                        inner.push(c);
+                    }
                 }
             }
             info.keys.push(keys);
@@ -3820,6 +3841,8 @@ struct EcInfo {
     pair: HashMap<(usize, VarKey, VarKey), usize>,
     /// The class of a made join clause.
     of: HashMap<usize, usize>,
+    /// The two members a made join clause equates.
+    ems: HashMap<usize, (VarKey, VarKey)>,
 }
 
 impl EcInfo {
@@ -3850,6 +3873,38 @@ impl EcInfo {
             }
         }
         out
+    }
+
+    /// `generate_join_implied_equalities_normal`'s new members: the
+    /// members of class `k` computable only at the join of `outer` and
+    /// `inner` (reading both), each equal to the next and the last to
+    /// the first old member. These clauses are not redundant: none of
+    /// them is made by a lower join or scan.
+    fn new_member_clauses(
+        &self,
+        members: &Members,
+        k: usize,
+        outer: &BTreeSet<usize>,
+        inner: &BTreeSet<usize>,
+    ) -> Vec<usize> {
+        let rels = |m: VarKey| &members.0[m].relids;
+        let joined = |m: VarKey| rels(m).iter().all(|r| outer.contains(r) || inner.contains(r));
+        let keys = &self.keys[k];
+        let mut chain: Vec<VarKey> = (keys.iter().copied())
+            .filter(|&m| joined(m) && !rels(m).is_subset(outer) && !rels(m).is_subset(inner))
+            .collect();
+        if chain.is_empty() {
+            return Vec::new();
+        }
+        // matches equivclass.c generate_join_implied_equalities_normal:
+        // the first outer member, else the first inner one
+        let old = (keys.iter().find(|&&m| rels(m).is_subset(outer)))
+            .or_else(|| keys.iter().find(|&&m| rels(m).is_subset(inner)));
+        chain.extend(old);
+        // (base_clauses made the class broken if a pair has no operator)
+        (chain.windows(2))
+            .filter_map(|w| self.pair.get(&(k, w[0], w[1])).copied())
+            .collect()
     }
 
     /// `generate_join_implied_equalities_normal`: the join clause of class
