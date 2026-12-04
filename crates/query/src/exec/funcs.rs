@@ -76,6 +76,17 @@ pub enum Native {
     Set(SetFn),
 }
 
+/// The regex ctype of the call's collation (`pg_set_regex_collation`).
+fn regex_ctype(cx: &FnCx) -> types::regexp::Ctype {
+    types::regexp::builtin_ctype(
+        cx.io
+            .cat
+            .collation(cx.collation)
+            .filter(|c| c.collprovider == b'b')
+            .and_then(|c| c.colllocale.as_deref()),
+    )
+}
+
 /// Runs regexp.c function `name` against the session's regex cache.
 fn regex_call(cx: &FnCx, name: &str, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let Some(args) = a.iter().cloned().collect::<Option<Vec<_>>>() else {
@@ -83,6 +94,7 @@ fn regex_call(cx: &FnCx, name: &str, a: &[Option<Datum>]) -> Result<Option<Datum
     };
     let env = cx.env()?;
     let mut cache = env.session.regex.borrow_mut();
+    cache.set_ctype(regex_ctype(cx));
     types::regexp_call(name, &mut cache, &args).expect("regexp function name")
 }
 
@@ -93,6 +105,7 @@ fn regex_rows(cx: &FnCx, a: &[Option<Datum>], split: bool) -> Result<Rows> {
     let flags = a.get(2).map(bytes);
     let env = cx.env()?;
     let cache = &mut env.session.regex.borrow_mut();
+    cache.set_ctype(regex_ctype(cx));
     let rows: Vec<Row> = if split {
         re::regexp_split(cache, s, p, flags, "regexp_split_to_table()")?
             .into_iter()

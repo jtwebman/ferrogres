@@ -114,10 +114,10 @@ impl Compiler<'_> {
         if self.cflags & REG_ADVANCED != REG_ADVANCED {
             return Ok(());
         }
-        if self.have(3) && self.next2(b'(', b'?') && locale::isalpha(self.at(2)) {
+        if self.have(3) && self.next2(b'(', b'?') && self.ct.isalpha(self.at(2)) {
             self.note(REG_UNONPOSIX);
             self.now += 2;
-            while !self.ateos() && locale::isalpha(self.at(0)) {
+            while !self.ateos() && self.ct.isalpha(self.at(0)) {
                 match self.at(0) as u8 {
                     b'b' => self.cflags &= !(REG_ADVANCED | REG_QUOTE),
                     b'c' => self.cflags &= !REG_ICASE,
@@ -304,7 +304,7 @@ impl Compiler<'_> {
                     if self.cflags & REG_EXPANDED != 0 {
                         self.skip();
                     }
-                    if self.ateos() || !locale::isdigit(self.at(0)) {
+                    if self.ateos() || !self.ct.isdigit(self.at(0)) {
                         self.note(REG_UBRACES);
                         self.note(REG_UUNSPEC);
                         return self.retv(PLAIN, c);
@@ -391,7 +391,7 @@ impl Compiler<'_> {
 
             // ERE/ARE backslash; backslash already eaten.
             if self.cflags & REG_ADVF == 0 {
-                if locale::isalnum(self.at(0)) {
+                if self.ct.isalnum(self.at(0)) {
                     self.note(REG_UBSALNUM);
                     self.note(REG_UUNSPEC);
                 }
@@ -642,7 +642,7 @@ impl Compiler<'_> {
                 self.retv(BACKREF, c - ch(b'0'))
             }
             _ => {
-                if locale::isalnum(c) {
+                if self.ct.isalnum(c) {
                     self.note(REG_UBSALNUM);
                     self.note(REG_UUNSPEC);
                 }
@@ -655,7 +655,7 @@ impl Compiler<'_> {
     fn skip(&mut self) {
         let start = self.now;
         loop {
-            while !self.ateos() && locale::isspace(self.at(0)) {
+            while !self.ateos() && self.ct.isspace(self.at(0)) {
                 self.now += 1;
             }
             if self.ateos() || self.at(0) != ch(b'#') {

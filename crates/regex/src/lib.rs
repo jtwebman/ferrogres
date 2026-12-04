@@ -32,7 +32,8 @@ mod comp;
 mod dfa;
 mod exec;
 mod lex;
-mod locale;
+pub mod locale;
+pub use locale::Ctype;
 mod nfa;
 mod prefix;
 
@@ -151,6 +152,7 @@ pub struct Regex {
     pub(crate) nsub: usize,
     pub(crate) info: i64,
     pub(crate) cflags: i32,
+    pub(crate) ct: locale::Ctype,
     pub(crate) tree: Vec<comp::Subre>,
     pub(crate) root: usize,
     pub(crate) search: nfa::Cnfa,
@@ -185,10 +187,15 @@ fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 impl Regex {
     /// `pg_regcomp`: compile `pattern` with `REG_*` compile flags.
     pub fn new(pattern: &[Chr], cflags: i32) -> Result<Regex, Error> {
+        Regex::with_ctype(pattern, cflags, Ctype::C)
+    }
+
+    /// `pg_regcomp` under a collation's character classification.
+    pub fn with_ctype(pattern: &[Chr], cflags: i32, ct: Ctype) -> Result<Regex, Error> {
         if pattern.len() > LONG_PATTERN {
-            on_big_stack(|| comp::compile(pattern, cflags))
+            on_big_stack(|| comp::compile(pattern, cflags, ct))
         } else {
-            comp::compile(pattern, cflags)
+            comp::compile(pattern, cflags, ct)
         }
     }
 

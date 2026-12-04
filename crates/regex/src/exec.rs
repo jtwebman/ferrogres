@@ -31,7 +31,7 @@ impl Vars<'_> {
     pub fn compare(&self, a: usize, b: usize, len: usize) -> bool {
         let (x, y) = (&self.s[a..a + len], &self.s[b..b + len]);
         if self.re.cflags & REG_ICASE != 0 {
-            locale::caseeq(x, y)
+            locale::caseeq(&self.re.ct, x, y)
         } else {
             x == y
         }
