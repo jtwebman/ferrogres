@@ -14,7 +14,7 @@
 
 use crate::analyze::{Cx, ExprKind, FnParams, ParseState};
 use crate::exec::sqlfunc::{add_context, check_retval, result_columns};
-use crate::nodes::{Expr, FuncExpr, Query, RteKind, walk_expr};
+use crate::nodes::{Expr, FuncExpr, Query};
 use crate::utility::UtilityResult;
 use crate::{Column, QueryCtx};
 use catalog::{CatalogSnapshot, PgProc, ProcDef, SQL_LANGUAGE_ID};
@@ -27,9 +27,7 @@ use storage::Oid;
 const FUNC_MAX_ARGS: usize = 100;
 const INTERNAL_LANGUAGE_ID: Oid = 12;
 const C_LANGUAGE_ID: Oid = 13;
-const PG_TYPE: Oid = 1247;
 const PG_PROC: Oid = 1255;
-const PG_CLASS: Oid = 1259;
 const VOID: Oid = 2278;
 const RECORD: Oid = catalog::pseudo::RECORD;
 const RECORDARRAY: Oid = catalog::pseudo::RECORDARRAY;
@@ -1024,53 +1022,6 @@ fn check_signature(cx: &Cx, ret: Oid, args: &[Oid]) -> Result<()> {
     Ok(())
 }
 
-/// The objects a SQL body's queries use (`collectDependenciesOfExpr`).
-fn query_deps(cat: &CatalogSnapshot, qs: &[Query], out: &mut Vec<(Oid, Oid, i32)>) -> Result<()> {
-    for q in qs {
-        for rte in &q.rtable {
-            if let RteKind::Relation { relid, .. } = rte.kind {
-                out.push((PG_CLASS, relid, 0));
-            }
-        }
-        // INSERT: each target column.
-        if q.command_type == crate::nodes::CmdType::Insert
-            && let Some(RteKind::Relation { relid, .. }) = q
-                .rtable
-                .get(q.result_relation.wrapping_sub(1))
-                .map(|r| &r.kind)
-        {
-            for t in q.target_list.iter().filter(|t| !t.resjunk) {
-                out.push((PG_CLASS, *relid, t.resno as i32));
-            }
-        }
-        let mut err = None;
-        for e in q.exprs() {
-            walk_expr(e, 0, &mut |e, depth| {
-                match e {
-                    Expr::Var(v) if v.varlevelsup == depth && depth == 0 => {
-                        if let Some(RteKind::Relation { relid, .. }) =
-                            q.rtable.get(v.varno - 1).map(|r| &r.kind)
-                        {
-                            out.push((PG_CLASS, *relid, v.varattno as i32));
-                        }
-                    }
-                    Expr::Param(p) => out.push((PG_TYPE, p.paramtype, 0)),
-                    _ => {}
-                }
-                true
-            });
-            match crate::utility::expr_references(cat, e) {
-                Ok(v) => out.extend(v),
-                Err(x) => err = Some(x),
-            }
-        }
-        if let Some(e) = err {
-            return Err(e);
-        }
-    }
-    Ok(())
-}
-
 /// `function_parse_error_transpose` + `match_prosrc_to_query`: an error
 /// position in `prosrc` as one in the CREATE statement `sql`, or none.
 pub fn transpose(sql: &str, prosrc: &str, pos: u32) -> Option<u32> {
@@ -1449,15 +1400,6 @@ fn create_function(
                 ));
             }
             let q = crate::analyze::analyze(&bcx, st)?;
-            if let Stmt::Insert(i) = st
-                && !insert_storable(cat, i, &q)
-            {
-                return Err(error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "SQL function bodies with %s are not supported yet",
-                    "INSERT other than one VALUES row for every column"
-                ));
-            }
             qs.push(q);
         }
         (String::new(), None, Some((qs, is_list)))
@@ -1531,7 +1473,45 @@ fn create_function(
     }
     expr_deps.extend(trfoids.iter().map(|&t| (catalog::PG_TRANSFORM, t, 0)));
     if let Some((qs, _)) = &body_queries {
-        query_deps(cat, qs, &mut expr_deps)?;
+        // recordDependencyOnExpr over the body (pg_proc.c ProcedureCreate)
+        expr_deps.extend(crate::view::queries_references(
+            cat,
+            &qs.iter().collect::<Vec<_>>(),
+        )?);
+    }
+    // matches pg_proc.c ProcedureCreate: warn about a dependency on a temporary object
+    // (find_temp_object), unless the function itself is temporary.
+    let temp_ns = cat
+        .namespace(namespace)
+        .is_some_and(|n| n.nspname.starts_with("pg_temp_"));
+    let temp = expr_deps.iter().find_map(|&(c, o, _)| {
+        (c == 1259 /* pg_class */
+            && cat
+                .rel(o)
+                .is_some_and(|r| r.relpersistence == b't' && !temp_ns))
+        .then_some(o)
+    });
+    if let Some(t) = temp {
+        let kind = match cat.rel(t).map(|r| r.relkind) {
+            Some(b'v') => "view %s",
+            Some(b'S') => "sequence %s",
+            _ => "table %s",
+        };
+        ctx.session.notices.borrow_mut().push(
+            report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "function \"%s\" will be effectively temporary",
+                funcname
+            )
+            .detail(
+                "It depends on temporary %s.",
+                vec![Arg::Msg(Msg {
+                    id: kind,
+                    args: vec![Arg::from(cat.rel(t).map_or("", |r| r.relname.as_str()))],
+                })],
+            ),
+        );
     }
     let def = ProcDef {
         name: funcname.to_string(),
@@ -1603,39 +1583,6 @@ fn create_function(
     }
     r?;
     Ok(snap)
-}
-
-/// Whether an INSERT in a SQL-standard body analyzed to what stock stores:
-/// one VALUES row (no DEFAULT) for every column, in column order, so our
-/// analysis filled in no defaults (which stock leaves to the rewriter).
-fn insert_storable(cat: &CatalogSnapshot, i: &ast::InsertStmt, q: &Query) -> bool {
-    let Some(sel) = &i.select_stmt else {
-        return false;
-    };
-    let [row] = sel.values_lists.as_slice() else {
-        return false;
-    };
-    if row.iter().any(|n| matches!(n, Node::SetToDefault(_)))
-        || i.on_conflict_clause.is_some()
-        || i.with_clause.is_some()
-    {
-        return false;
-    }
-    let Some(RteKind::Relation { relid, .. }) = q.rtable.first().map(|r| &r.kind) else {
-        return false;
-    };
-    let live: Vec<&str> = cat
-        .columns(*relid)
-        .iter()
-        .filter(|a| !a.attisdropped)
-        .map(|a| a.attname.as_str())
-        .collect();
-    let given: Vec<&str> = if i.cols.is_empty() {
-        live.clone()
-    } else {
-        i.cols.iter().filter_map(|c| c.name.as_deref()).collect()
-    };
-    given == live && q.target_list.len() == live.len()
 }
 
 /// ProcedureCreate's checks before replacing `old` with `new`.

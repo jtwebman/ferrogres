@@ -218,13 +218,7 @@ fn print_function_sqlbody(io: &IoCx, buf: &mut String, p: &PgProc, body: &str) -
         };
         let mut d = Dp::new(io, pretty);
         d.funcargs = funcargs;
-        // (the reader drops Query.isReturn)
-        if body.contains(":isReturn true") {
-            d.buf.push_str("RETURN ");
-            d.expr(&queries[0].target_list[0].expr, false);
-        } else {
-            d.query_def(&queries[0], None, false, 0);
-        }
+        d.query_def(&queries[0], None, false, 0);
         buf.push_str(&d.buf);
     }
     Ok(())

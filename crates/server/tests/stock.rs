@@ -2051,6 +2051,33 @@ fn srf_inline() {
     assert!(sum.statements > 80, "{sum:?}");
 }
 
+/// P1-209: `sql/sqlbody_int2vector.sql` (BEGIN ATOMIC INSERT ... SELECT and column
+/// lists, RETURN in bodies, body dependencies, int2vector[] from ARRAY(subquery))
+/// through `difftest`: zero differences.
+#[test]
+fn sqlbody_int2vector() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/sqlbody_int2vector.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "sqlbody_int2vector.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 20, "{sum:?}");
+}
+
 /// `sql/roles.sql` (P1-51: roles, membership, GRANT/REVOKE, SET ROLE,
 /// permission checks, `has_*_privilege`) through `difftest`, simple and
 /// extended protocol, each on fresh folders: zero differences.
