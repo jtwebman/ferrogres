@@ -949,14 +949,16 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: root cause found and fixed; stress test (in-repo, deterministic enough to run in check.sh or as an ignored long test) shows no lost acknowledged commits over many cycles of SIGINT and SIGKILL restarts.
 
 ### P1-193 near-pass sweep (159 run): planner/EXPLAIN
-- status: doing (agent, branch p1-193)
+- status: done
+- note: landed insert_conflict, tsearch (pass individually), most of tsrf/generated_virtual. Skipped → P1-196 (physical tlist), P1-197 (RowCompare index quals), P1-198 (virtual column PHVs).
 - deps: —
 - owns: crates/query (plan, explain)
 - do: small hunks keeping files from passing: tsrf (SRF arg already computed below shows bare `generate_series(2, 4)` not `(…)`; constant tlist entry `'foo'::text` sorted/projected below ProjectSet instead of staying in the top tlist); generated_virtual (virtual generated columns not expanded in EXPLAIN tlists of the nullable side `(20)`, `(COALESCE(t2.f, 100))`; `((20) = (20))` vs `((20) = 20)`; missing "column \"x\" of relation \"gtest27\" contains null values" on SET NOT NULL over a virtual column); index_including (row comparison `ROW(c1,c2) <= ROW(2,5)` as btree index cond, RowCompareExpr indexquals); tsearch (`FROM test_tsquery, to_tsquery('new') q` — function RTE with a constant immutable call not pulled up/inlined to a const, so no Seq Scan Filter); insert_conflict (Index Only Scan for ON CONFLICT DO UPDATE subquery; arbiter inference for an expression index `nn_expr_key` fails with "there is no unique or exclusion constraint matching…").
 - done when: those hunks gone (files run individually); whole stock binary 0 diffs; regress count not lower.
 
 ### P1-194 near-pass sweep (159 run): deparse / misc
-- status: doing (agent, branch p1-194)
+- status: done
+- note: create_table, portals_inflight pass individually; sqljson_queryfuncs hunks gone but other hunks remain (`DEFAULT (SELECT ...)::somechild::someparent`, PASSING custom type, RETURNING compcoalesce). sysviews skipped (pg_backend_memory_contexts is canned). psql_pipeline is a harness artifact: ferro-regress.sh exports PGOPTIONS statement_timeout=5s.
 - deps: —
 - owns: crates/query (ruleutils deparse, portalcmds), crates/server (sysviews)
 - do: create_table (ConvertRowtypeExpr / whole-row Var of a partition deparsed `(partitioned.*)::partitioned`); sqljson_queryfuncs (JSON_VALUE/JSON_QUERY in CHECK deparsed with extra parens; "functions in index expression must be marked IMMUTABLE" for JSON_QUERY with datetime jsonpath — contain_mutable_functions over JsonExpr jsonpath mutability, jsonpath_exec jspIsMutable); portals_inflight ("cannot drop portal \"c\" while it is being set up"); sysviews (pg_backend_memory_contexts lacks a Bump "Caller tuples" context during a sort); psql_pipeline (`0` vs `5s` statement_timeout — harness artifact? check).
@@ -968,6 +970,27 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/plpgsql (exec_stmt_dynexecute), crates/query (SPI multi-statement execution)
 - do: from P2-12: `EXECUTE 'create table x (a int); insert into x values (1)'` fails with "relation \"x\" does not exist"; upstream (spi.c _SPI_execute_plan with a raw parse list) analyzes each statement right before running it. Same for SPI_execute / multi-statement simple queries if they share the path.
 - done when: stock test case passes; stock 0 diffs.
+
+### P1-196 physical tlist (use_physical_tlist)
+- status: todo
+- deps: —
+- owns: crates/query (plan createplan tlists, explain)
+- do: from P1-193: stock emits every table column in a base scan's tlist when the parent doesn't need a projection from it (createplan.c use_physical_tlist / build_physical_tlist: under joins, Agg, ProjectSet, etc.), so EXPLAIN VERBOSE Output lists all columns; we list only needed ones. Last tsrf hunk, part of generated_virtual `on false`, several aggregates hunks; grep regression.diffs for scan Output lines with fewer columns.
+- done when: those hunks gone; whole stock 0 diffs; regress count not lower.
+
+### P1-197 RowCompare index quals
+- status: todo
+- deps: —
+- owns: crates/query (plan indxpath, exec index scan keys)
+- do: from P1-193: `ROW(c1, c2) <= ROW(2, 5)` as a btree index cond (indxpath.c match_rowcompare_to_indexcol, expand_indexqual_rowcompare incl. `<`→`<=` when truncated to a prefix), costing, executor row-compare scan keys (nbtree SK_ROW_HEADER). index_including hunks; also check create_index / btree_index for row-compare plans.
+- done when: index_including passes individually; stock 0 diffs; regress count not lower.
+
+### P1-198 virtual generated columns wrapped in PlaceHolderVars under grouping sets / outer joins
+- status: todo
+- deps: —
+- owns: crates/query (analyze/rewrite of virtual columns, plan)
+- do: from P1-193: stock expands virtual generated columns into PlaceHolderVars where needed (rewriteHandler.c expand_generated_columns_in_query / ReplaceVarsFromTargetList with nullingrels), so a HAVING `20` literal doesn't match the grouped column: `((20) = 20)` not `((20) = (20))`. Expanding to a bare Const gives the wrong EXPLAIN and risks wrong results when constants are matched to grouping keys.
+- done when: generated_virtual hunk gone; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: todo
@@ -1681,6 +1704,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-194: partition whole-row Var deparsed `(p.*)::parent` (no ConvertRowtypeExpr node; printing-side), JsonExpr simple node in deparse, jsp_is_mutable (index exprs over datetime jsonpath refused), "cannot drop portal ... being set up" for PL/pgSQL cursors during OPEN. Stock near_pass_159b. Whole stock 209/209.
+- P1-193: arbiter inference simplifies COALESCE over NOT NULL cols; EXISTS subplans planned for first row; constant ORDER BY key redundant (not under grouping sets); function RTEs const-folded, constant scalar call pulled up; VIRTUAL NOT NULL checked on rewrite; nested SRF refs in EXPLAIN. insert_conflict, tsearch pass individually. Stock near_pass_159.
 - P2-12: durability: data folder lock taken at startup (a second server refuses), shutdown refuses connections → ends sessions → checkpoint → removes sockets → postmaster.pid last; commits delay online checkpoints (DELAY_CHKPT_START, a commit before the redo point could be lost in recovery). Stock tests durability_restarts (+ ignored _long, DURABILITY_CYCLES). Whole stock 207/207.
 - P2-13: concurrent VACUUM FULL/CLUSTER/TRUNCATE of a catalog or table no longer makes other sessions open the dropped file: removed files recorded on Cluster before unlink, `Cluster::locator` re-reads the committed pg_class row for them. create_am passes in parallel with vacuum. Stock test vacuum_full_concurrent.
 - P1-189 (slice): quals with expanded PHVs never index/TID conds; PHVs evaluable at inheritance/partitioned parents (pull-up allowed, members compute them); arrays/composites/ranges hashable per typcache rules (HashAgg/HashSetOp/hashed SubPlan/hash join/semi-join unique), hash_array over composites; boolean keys fixed by a qual kept in sort keys when the query sorts on them. union 223→170, subselect 1229→1166, inherit bool_rp gone. Whole stock 205/205 after merge with P1-191.
