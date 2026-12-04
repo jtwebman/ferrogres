@@ -9,8 +9,7 @@
 //! (`remove_redundant_nullability_quals`).
 //!
 //! ponytail: a RIGHT join reduced to an anti join isn't (stock swaps RIGHT
-//! joins to LEFT first); the `IS NULL` quals are removed from WHERE only;
-//! SubPlans in quals prove nothing.
+//! joins to LEFT first); SubPlans in quals prove nothing.
 
 use super::rels_of;
 use crate::nodes::*;
@@ -98,6 +97,20 @@ fn nonnullable_of(cat: &CatalogSnapshot, q: &Query, e: Option<&Expr>) -> Vec<Var
     out
 }
 
+/// `find_nonnullable_rels` (top-level semantics) of an implicit-AND
+/// list of quals: the level-0 relations they can't be true for when all
+/// of a relation's columns are NULL.
+pub(super) fn nonnullable_rels(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    quals: &[Expr],
+) -> BTreeSet<usize> {
+    (quals.iter())
+        .flat_map(|e| nonnullable_of(cat, q, Some(e)))
+        .map(|v| v.0)
+        .collect()
+}
+
 /// `find_forced_null_var`: the Var a top-level `x IS NULL` tests.
 fn forced_null_var(e: &Expr) -> Option<VarId> {
     let arg = match e {
@@ -140,22 +153,47 @@ pub(super) fn reduce_outer_joins(cat: &CatalogSnapshot, q: &mut Query) {
     for n in &mut fromlist {
         pass2(cat, q, n, &nonnull, &forced, &mut anti);
     }
+    if !anti.is_empty() {
+        for n in &mut fromlist {
+            strip_redundant(n);
+        }
+        q.jointree.quals = strip_quals(q.jointree.quals.take(), &anti);
+    }
     q.jointree.fromlist = fromlist;
-    if !anti.is_empty()
-        && let Some(w) = q.jointree.quals.take()
-    {
-        let mut cs = Vec::new();
-        super::conjuncts(w, &mut cs);
-        cs.retain(|c| !forced_null_var(c).is_some_and(|v| anti.contains(&v.0)));
-        q.jointree.quals = match cs.len() {
-            0 => None,
-            1 => cs.pop(),
-            _ => Some(Expr::Bool(BoolExpr {
-                boolop: BoolExprType::And,
-                args: cs,
-                location: Loc(-1),
-            })),
-        };
+}
+
+/// matches prepjointree.c `remove_redundant_nullability_quals`: an
+/// `x IS NULL` above an anti join on a Var of its nullable side is true
+/// (and, kept, would filter that side's scan); returns the nullable
+/// relations of the anti joins in `n`.
+fn strip_redundant(n: &mut JoinNode) -> BTreeSet<usize> {
+    let JoinNode::Join(j) = n else {
+        return BTreeSet::new();
+    };
+    let mut below = strip_redundant(&mut j.larg);
+    below.extend(strip_redundant(&mut j.rarg));
+    if !below.is_empty() {
+        j.quals = strip_quals(j.quals.take(), &below);
+    }
+    if j.jointype == JoinType::Anti {
+        rels_of(&j.rarg, &mut below);
+    }
+    below
+}
+
+/// `strip_redundant_nullability_quals`.
+fn strip_quals(quals: Option<Expr>, anti: &BTreeSet<usize>) -> Option<Expr> {
+    let mut cs = Vec::new();
+    super::conjuncts(quals?, &mut cs);
+    cs.retain(|c| !forced_null_var(c).is_some_and(|v| anti.contains(&v.0)));
+    match cs.len() {
+        0 => None,
+        1 => cs.pop(),
+        _ => Some(Expr::Bool(BoolExpr {
+            boolop: BoolExprType::And,
+            args: cs,
+            location: Loc(-1),
+        })),
     }
 }
 

@@ -12,10 +12,13 @@
 //! Inner joins and the FROM list are flattened into one join problem
 //! whose items are joined in any order; each WHERE or inner ON conjunct
 //! goes to the scan of the one relation it reads, else to the lowest join
-//! that has all its relations. An outer join is one item: its two sides
-//! are join problems of their own, an ON conjunct on its nullable side
-//! alone filters that side, and a WHERE conjunct that can't go below it
-//! filters its result. A semi or anti join (a pulled-up sublink) joins
+//! that has all its relations. An outer join is built as one item: its
+//! two sides are join problems of their own, an ON conjunct on its
+//! nullable side alone filters that side, and a WHERE conjunct that can't
+//! go below it filters its result; then [`Flat`] makes a LEFT or RIGHT
+//! join's sides items of the problem holding it, with `min_lefthand` /
+//! `min_righthand` (`make_outerjoininfo`), so `join_is_legal` lets it
+//! commute by the outer-join identities. A semi or anti join (a pulled-up sublink) joins
 //! its LHS into the problem and is an item for its RHS, which joins only
 //! a relation holding its `min_lefthand`, or, for a semi join made unique
 //! (`create_unique_paths`: HashAggregate or Sort + Unique), any relation
@@ -29,11 +32,10 @@
 //! (`generate_join_implied_equalities`), and a path's pathkey has the class
 //! members of its relation.
 //!
-//! ponytail: outer joins are never reordered with other joins, no
-//! parameterized (inner index scan) or memoized nested loops, no
-//! `innerrel_is_unique`, no `have_join_order_restriction` (a clauseless
-//! join a semi or anti join needs is tried only when a level has no other
-//! join), no incremental sort, ORDER BY's order is used only without
+//! ponytail: FULL joins are never reordered with other joins, no
+//! parameterized join relations, no `have_join_order_restriction` for
+//! semi and anti joins (a clauseless join one needs is tried only when a
+//! level has no other join), no incremental sort, ORDER BY's order is used only without
 //! LIMIT, and problems of more than eight items (or with LATERAL
 //! references) keep the FROM order of nested loops.
 
@@ -94,6 +96,27 @@ struct OuterJoin {
     on: Vec<usize>,
     /// Conjuncts filtering the join's result.
     filter: Vec<usize>,
+    /// The relations all its ON conjuncts read, and those they are
+    /// strict for (`find_nonnullable_rels`).
+    clause_rels: BTreeSet<usize>,
+    strict_rels: BTreeSet<usize>,
+}
+
+/// A LEFT join whose sides are items of the problem (`SpecialJoinInfo`;
+/// a RIGHT join is turned around), see [`Flat`].
+struct Sj {
+    syn_l: BTreeSet<usize>,
+    syn_r: BTreeSet<usize>,
+    min_l: BTreeSet<usize>,
+    min_r: BTreeSet<usize>,
+    /// The ON conjuncts are strict for an LHS relation.
+    lhs_strict: bool,
+    /// A qual above it and below an upper outer join reads its nullable
+    /// side: the upper join can't commute with it (PG15's
+    /// `delay_upper_joins`).
+    delay_upper: bool,
+    /// ON conjuncts evaluated at the join.
+    on: Vec<usize>,
 }
 
 /// Items joined in any order, and the clauses between them.
@@ -103,6 +126,8 @@ struct Problem {
     clauses: Vec<usize>,
     /// Variable-free ON conjuncts of its inner joins.
     consts: Vec<usize>,
+    /// Its LEFT joins (after [`Flat`]).
+    ojs: Vec<Sj>,
 }
 
 /// A query level's join problem and its clauses.
@@ -116,6 +141,9 @@ pub(super) struct JoinSearch {
     /// The relations reading other relations of the level (LATERAL), and
     /// those they read (`lateral_relids`).
     lateral: HashMap<usize, BTreeSet<usize>>,
+    /// The relations a clause needs when they aren't the ones it reads
+    /// (`required_relids`, see [`Flat::delay`]).
+    req: HashMap<usize, BTreeSet<usize>>,
 }
 
 fn varnos(e: &Expr) -> BTreeSet<usize> {
@@ -142,6 +170,7 @@ fn problem_rels(p: &Problem, out: &mut BTreeSet<usize>) {
 /// `deconstruct_jointree`'s state.
 struct Build<'c> {
     cat: &'c catalog::CatalogSnapshot,
+    q: &'c Query,
     clauses: Vec<Expr>,
     pushed: HashMap<usize, Vec<Expr>>,
     too_big: bool,
@@ -347,6 +376,8 @@ impl Build<'_> {
                 if let Some(q) = j.quals.clone() {
                     conjuncts(q, &mut qs);
                 }
+                let clause_rels = qs.iter().flat_map(varnos).collect();
+                let strict_rels = super::outerjoin::nonnullable_rels(self.cat, self.q, &qs);
                 for c in qs {
                     let r = varnos(&c);
                     match j.jointype {
@@ -366,6 +397,8 @@ impl Build<'_> {
                     right,
                     on,
                     filter: Vec::new(),
+                    clause_rels,
+                    strict_rels,
                 })));
             }
         }
@@ -444,6 +477,284 @@ fn collect_rels(p: &Problem, out: &mut Vec<usize>) {
             Item::Semi(s) => collect_rels(&s.right, out),
         }
     }
+}
+
+/// `inner_join_rels` of a problem as [`Build`] makes it (before
+/// [`Flat`]): the relations an inner join joins in it.
+fn inner_rels(p: &Problem) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    match p.items.as_slice() {
+        [Item::Rel(_)] => {}
+        [Item::Outer(o)] => {
+            out.extend(inner_rels(&o.left));
+            out.extend(inner_rels(&o.right));
+        }
+        _ => problem_rels(p, &mut out),
+    }
+    out
+}
+
+/// Outer joins made items of the problem holding them, so they can be
+/// reordered (initsplan.c `deconstruct_recurse`, PG15's
+/// `make_outerjoininfo` and `check_outerjoin_delay`): a LEFT or RIGHT
+/// join's two sides join the problem as an [`Sj`] when the problem stays
+/// within the collapse limit. A FULL join, and an outer join with a
+/// variable-free inner ON conjunct below it or a LATERAL reference out of
+/// its nullable side to other than its LHS or from a nullable side of
+/// several items, stays one item.
+/// ponytail: no nullingrels: quals keep their place by the relations they
+/// need (PG15's `required_relids`), not by Vars marked as nulled.
+struct Flat<'a> {
+    clauses: &'a [Expr],
+    lateral: &'a HashMap<usize, BTreeSet<usize>>,
+    req: HashMap<usize, BTreeSet<usize>>,
+}
+
+impl Flat<'_> {
+    fn problem(&mut self, p: Problem) -> Problem {
+        let Problem {
+            items,
+            clauses,
+            consts,
+            ..
+        } = p;
+        let mut n = items.len();
+        let mut out = Problem {
+            consts,
+            ..Problem::default()
+        };
+        let mut semi_quals = Vec::new();
+        for it in items {
+            match it {
+                Item::Outer(o) => self.outer(*o, &mut out, &mut n),
+                Item::Semi(mut sj) => {
+                    sj.right = self.problem(std::mem::take(&mut sj.right));
+                    semi_quals.extend(&sj.uniq);
+                    out.items.push(Item::Semi(sj));
+                }
+                Item::Rel(r) => out.items.push(Item::Rel(r)),
+            }
+        }
+        // its own quals (and its semi joins') are above its outer joins
+        for c in semi_quals {
+            self.delay(c, &mut out.ojs, true);
+        }
+        for c in clauses {
+            self.delay(c, &mut out.ojs, true);
+            out.clauses.push(c);
+        }
+        out
+    }
+
+    /// `check_outerjoin_delay`: a clause reading a nullable side of an
+    /// outer join below it needs that join's relations (repeatedly);
+    /// `pushed`: a pushed-down qual, which keeps the join from commuting
+    /// with an upper one.
+    fn delay(&mut self, c: usize, ojs: &mut [Sj], pushed: bool) {
+        let read = varnos(&self.clauses[c]);
+        let mut rels = read.clone();
+        loop {
+            let mut more = false;
+            for sj in ojs.iter_mut() {
+                if rels.is_disjoint(&sj.min_r) {
+                    continue;
+                }
+                if !sj.min_l.is_subset(&rels) || !sj.min_r.is_subset(&rels) {
+                    rels.extend(&sj.min_l | &sj.min_r);
+                    more = true;
+                }
+                sj.delay_upper |= pushed;
+            }
+            if !more {
+                break;
+            }
+        }
+        if rels != read {
+            self.req.insert(c, rels);
+        }
+    }
+
+    fn outer(&mut self, o: OuterJoin, out: &mut Problem, n: &mut usize) {
+        let OuterJoin {
+            jointype,
+            left,
+            right,
+            on,
+            filter,
+            clause_rels,
+            strict_rels,
+        } = o;
+        // a RIGHT join is a LEFT join turned around
+        let (left, right, jointype) = match jointype {
+            JoinType::Right => (right, left, JoinType::Left),
+            jt => (left, right, jt),
+        };
+        let inner_r = inner_rels(&right);
+        let (l, r) = (self.problem(left), self.problem(right));
+        let (mut syn_l, mut syn_r) = (BTreeSet::new(), BTreeSet::new());
+        problem_rels(&l, &mut syn_l);
+        problem_rels(&r, &mut syn_r);
+        let size = l.items.len() + r.items.len();
+        let flat = jointype == JoinType::Left
+            && l.consts.is_empty()
+            && r.consts.is_empty()
+            && size <= COLLAPSE_LIMIT
+            && *n + size - 1 <= COLLAPSE_LIMIT
+            // (a LATERAL reference out of the nullable side only into the
+            // LHS, from a nullable side that is one relation: no
+            // parameterized join relations)
+            && (syn_r.iter())
+                .filter_map(|x| self.lateral.get(x))
+                .all(|refs| {
+                    refs.is_subset(&syn_r)
+                        || r.items.len() == 1 && refs.iter().all(|x| syn_l.contains(x) || syn_r.contains(x))
+                });
+        if !flat {
+            out.items.push(Item::Outer(Box::new(OuterJoin {
+                jointype,
+                left: l,
+                right: r,
+                on,
+                filter,
+                clause_rels,
+                strict_rels,
+            })));
+            return;
+        }
+        *n += size - 1;
+        // make_outerjoininfo
+        let mut min_l: BTreeSet<usize> = &clause_rels & &syn_l;
+        let mut min_r: BTreeSet<usize> = &(&clause_rels | &inner_r) & &syn_r;
+        // an outer join kept one item is a barrier (a FULL join's way)
+        for (side, min) in [(&l, &mut min_l), (&r, &mut min_r)] {
+            for it in &side.items {
+                if let Item::Outer(_) = it {
+                    item_rels(it, min);
+                }
+            }
+        }
+        // a lower one in our LHS whose RHS our ON conjuncts read and
+        // aren't strict for can't commute with us (identity 3 needs it)
+        for lo in &l.ojs {
+            if !clause_rels.is_disjoint(&lo.syn_r) && strict_rels.is_disjoint(&lo.min_r) {
+                min_l.extend(&lo.syn_l | &lo.syn_r);
+            }
+        }
+        // one in our RHS commutes out of it only if its ON conjuncts are
+        // strict for its LHS, ours read its LHS but not its RHS, and no qual
+        // between us reads its RHS
+        for lo in &r.ojs {
+            if !clause_rels.is_disjoint(&lo.syn_r)
+                || clause_rels.is_disjoint(&lo.min_l)
+                || !lo.lhs_strict
+                || lo.delay_upper
+            {
+                min_r.extend(&lo.syn_l | &lo.syn_r);
+            }
+        }
+        if min_l.is_empty() {
+            min_l = syn_l.clone();
+        }
+        if min_r.is_empty() {
+            min_r = syn_r.clone();
+        }
+        let sj = Sj {
+            lhs_strict: !strict_rels.is_disjoint(&syn_l),
+            syn_l,
+            syn_r,
+            min_l,
+            min_r,
+            delay_upper: false,
+            on,
+        };
+        for p in [l, r] {
+            out.items.extend(p.items);
+            out.clauses.extend(p.clauses);
+            out.ojs.extend(p.ojs);
+        }
+        out.ojs.push(sj);
+        // quals from above it on its nullable side
+        for &c in &filter {
+            self.delay(c, &mut out.ojs, true);
+        }
+        out.clauses.extend(filter);
+    }
+}
+
+/// An [`Sj`] in items of its problem (bitmasks).
+struct SjMask {
+    min_l: u32,
+    min_r: u32,
+    lhs_strict: bool,
+}
+
+/// joinrels.c `join_is_legal` for the LEFT joins: `Err` if joining `m1`
+/// and `m2` breaks one, else the one it does, with whether `m2` holds its
+/// LHS. (Semi and anti joins: see `make_join_rel`.)
+fn join_is_legal(
+    ojs: &[SjMask],
+    m1: u32,
+    m2: u32,
+) -> std::result::Result<Option<(usize, bool)>, ()> {
+    let j = m1 | m2;
+    let mut found = None;
+    let mut must_be_left = false;
+    for (k, sj) in ojs.iter().enumerate() {
+        // not relevant unless the join overlaps its RHS without being
+        // within it, and it isn't done in an input already
+        if sj.min_r & j == 0 || j & !sj.min_r == 0 {
+            continue;
+        }
+        let done = |m: u32| (sj.min_l | sj.min_r) & !m == 0;
+        if done(m1) || done(m2) {
+            continue;
+        }
+        let side = if sj.min_l & !m1 == 0 && sj.min_r & !m2 == 0 {
+            Some(false)
+        } else if sj.min_l & !m2 == 0 && sj.min_r & !m1 == 0 {
+            Some(true)
+        } else {
+            None
+        };
+        match side {
+            Some(rev) => {
+                if found.is_some() {
+                    return Err(());
+                }
+                found = Some((k, rev));
+            }
+            // both inputs overlap its RHS: an earlier allowed violation
+            None if m1 & sj.min_r != 0 && m2 & sj.min_r != 0 => {}
+            // associating into its RHS: must not touch its LHS, and must
+            // be a strict LEFT join itself (identity 3)
+            None if j & sj.min_l != 0 => return Err(()),
+            None => must_be_left = true,
+        }
+    }
+    if must_be_left && !found.is_some_and(|(k, _)| ojs[k].lhs_strict) {
+        return Err(());
+    }
+    Ok(found)
+}
+
+/// joinrels.c `has_join_restriction` (outer joins): `m` overlaps an outer
+/// join's sides without holding it.
+fn has_join_restriction(ojs: &[SjMask], m: u32) -> bool {
+    ojs.iter()
+        .any(|sj| (sj.min_l | sj.min_r) & !m != 0 && (sj.min_l & m != 0 || sj.min_r & m != 0))
+}
+
+/// joinrels.c `have_join_order_restriction` (outer joins; the caller
+/// checks `has_legal_joinclause`): the two do an outer join, or both
+/// hold part of its LHS or RHS.
+fn have_join_order_restriction(ojs: &[SjMask], a: u32, b: u32) -> bool {
+    ojs.iter().any(|sj| {
+        let within = |x: u32, y: u32| sj.min_l & !x == 0 && sj.min_r & !y == 0;
+        within(a, b)
+            || within(b, a)
+            || sj.min_r & a != 0 && sj.min_r & b != 0
+            || sj.min_l & a != 0 && sj.min_l & b != 0
+    })
 }
 
 /// An equivalence class member: an index into [`Members`].
@@ -853,6 +1164,8 @@ struct Solver<'s, 'a> {
     lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
     /// The relations `innerrel_is_unique` may prove distinct.
     distinct: &'s HashMap<usize, Distinct<'a>>,
+    /// [`JoinSearch::req`].
+    req: &'s HashMap<usize, BTreeSet<usize>>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -865,6 +1178,11 @@ impl<'a> Solver<'_, 'a> {
             .filter(|r| !rels.contains(r))
             .copied()
             .collect()
+    }
+
+    /// The relations clause `c` needs (`required_relids`).
+    fn req_rels(&self, c: usize) -> BTreeSet<usize> {
+        (self.req.get(&c).cloned()).unwrap_or_else(|| varnos(&self.clauses[c]))
     }
 
     fn exprs(&self, ids: &[usize]) -> Vec<&'a Expr> {
@@ -2162,30 +2480,35 @@ impl<'a> Solver<'_, 'a> {
             LVL,
         );
         let mut list = Vec::new();
-        let swapped = if jt == JoinType::Left {
-            JoinType::Right
-        } else {
-            jt
-        };
-        for (jointype, outer, orels, inner, irels) in [
-            (jt, &a, &arels, &b, &brels),
-            (swapped, &b, &brels, &a, &arels),
-        ] {
-            let s = JoinSides {
-                jointype,
-                outer,
-                orels,
-                inner,
-                irels,
-                jrels: &jrels,
-                quals: &oj.on,
-                filter: &oj.filter,
+        if jt == JoinType::Left {
+            self.left_paths(
+                &mut list,
+                (&a, &arels),
+                (&b, &brels),
+                &jrels,
+                &oj.on,
+                &oj.filter,
                 rows,
-                factors: None,
-                unique: false,
-            };
-            let s = self.with_unique(s, &brels, cb.est.rows);
-            self.add_paths(&mut list, &s);
+            );
+        } else {
+            for (outer, orels, inner, irels) in [(&a, &arels, &b, &brels), (&b, &brels, &a, &arels)]
+            {
+                let s = JoinSides {
+                    jointype: jt,
+                    outer,
+                    orels,
+                    inner,
+                    irels,
+                    jrels: &jrels,
+                    quals: &oj.on,
+                    filter: &oj.filter,
+                    rows,
+                    factors: None,
+                    unique: false,
+                };
+                let s = self.with_unique(s, &brels, cb.est.rows);
+                self.add_paths(&mut list, &s);
+            }
         }
         if list.is_empty() {
             let merge = oj.on.iter().all(|&c| {
@@ -2223,6 +2546,41 @@ impl<'a> Solver<'_, 'a> {
             });
         }
         Ok(list)
+    }
+
+    /// The paths of LEFT join `a` ⟕ `b` (and `b` RIGHT JOIN `a`).
+    #[allow(clippy::too_many_arguments)]
+    fn left_paths(
+        &self,
+        list: &mut Vec<Path>,
+        (a, arels): (&[Path], &BTreeSet<usize>),
+        (b, brels): (&[Path], &BTreeSet<usize>),
+        jrels: &BTreeSet<usize>,
+        on: &[usize],
+        filter: &[usize],
+        rows: f64,
+    ) {
+        let cb = cheapest(b);
+        for (jointype, outer, orels, inner, irels) in [
+            (JoinType::Left, a, arels, b, brels),
+            (JoinType::Right, b, brels, a, arels),
+        ] {
+            let s = JoinSides {
+                jointype,
+                outer,
+                orels,
+                inner,
+                irels,
+                jrels,
+                quals: on,
+                filter,
+                rows,
+                factors: None,
+                unique: false,
+            };
+            let s = self.with_unique(s, brels, cb.est.rows);
+            self.add_paths(list, &s);
+        }
     }
 
     fn side(&self, p: &Problem) -> Result<(Vec<Path>, BTreeSet<usize>)> {
@@ -2296,7 +2654,14 @@ impl<'a> Solver<'_, 'a> {
         let masks: Vec<(usize, u32)> = p
             .clauses
             .iter()
-            .map(|&c| (c, item_mask(&varnos(&self.clauses[c]))))
+            .map(|&c| (c, item_mask(&self.req_rels(c))))
+            .collect();
+        let ojs: Vec<SjMask> = (p.ojs.iter())
+            .map(|sj| SjMask {
+                min_l: item_mask(&sj.min_l),
+                min_r: item_mask(&sj.min_r),
+                lhs_strict: sj.lhs_strict,
+            })
             .collect();
         // the semi and anti joins: item, join, items of min_lefthand; their
         // quals count as join clauses for choosing pairs to join
@@ -2309,7 +2674,14 @@ impl<'a> Solver<'_, 'a> {
         let mut pairing = masks.clone();
         for &(k, sj, _) in &semis {
             for &c in &sj.on {
-                pairing.push((c, item_mask(&varnos(&self.clauses[c])) | 1 << k));
+                pairing.push((c, item_mask(&self.req_rels(c)) | 1 << k));
+            }
+        }
+        // an outer join's ON conjuncts need its min_lefthand and
+        // min_righthand (they go to its join only)
+        for (sj, m) in p.ojs.iter().zip(&ojs) {
+            if !sj.on.is_empty() {
+                pairing.push((NO_CLAUSE, m.min_l | m.min_r));
             }
         }
         // the equivalence classes join the items holding their members
@@ -2332,11 +2704,26 @@ impl<'a> Solver<'_, 'a> {
         problem_rels(p, &mut prels);
         let ext = self.req(&prels);
         let n = rels.len();
-        let has_joininfo = |m: u32| pairing.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0);
-        let relevant = |a: u32, b: u32| {
+        let joinclause = |a: u32, b: u32| {
             pairing
                 .iter()
                 .any(|&(_, cm)| cm & a != 0 && cm & !a != 0 && cm & b != 0)
+        };
+        // has_legal_joinclause
+        let legal_joinclause = |m: u32| {
+            (0..n).any(|k| {
+                m & 1 << k == 0 && joinclause(m, 1 << k) && join_is_legal(&ojs, m, 1 << k).is_ok()
+            })
+        };
+        let has_joininfo = |m: u32| {
+            pairing.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0)
+                || has_join_restriction(&ojs, m)
+        };
+        let relevant = |a: u32, b: u32| {
+            joinclause(a, b)
+                || have_join_order_restriction(&ojs, a, b)
+                    && !legal_joinclause(a)
+                    && !legal_joinclause(b)
         };
         for level in 2..=n {
             levels.push(Vec::new());
@@ -2392,6 +2779,7 @@ impl<'a> Solver<'_, 'a> {
                     &pairing,
                     &semis,
                     &ext,
+                    (&p.ojs, &ojs),
                     r1,
                     r2,
                 );
@@ -2412,6 +2800,7 @@ impl<'a> Solver<'_, 'a> {
                                 &pairing,
                                 &semis,
                                 &ext,
+                                (&p.ojs, &ojs),
                                 old,
                                 o,
                             );
@@ -2455,14 +2844,27 @@ impl<'a> Solver<'_, 'a> {
                     unique,
                 } = &*best.shape
                 {
+                    // (an outer join's result is filtered, not its ON)
+                    let on = !matches!(
+                        jointype,
+                        JoinType::Left
+                            | JoinType::Right
+                            | JoinType::Full
+                            | JoinType::Anti
+                            | JoinType::RightAnti
+                    );
+                    let add = |l: &Vec<usize>, here: bool| -> Vec<usize> {
+                        let extra = if here { &p.consts[..] } else { &[] };
+                        l.iter().chain(extra).copied().collect()
+                    };
                     best.shape = Rc::new(Shape::Join {
                         method: method.clone(),
                         jointype: *jointype,
                         outer: outer.clone(),
                         inner: inner.clone(),
                         conds: conds.clone(),
-                        joinqual: joinqual.iter().chain(&p.consts).copied().collect(),
-                        qual: qual.clone(),
+                        joinqual: add(joinqual, on),
+                        qual: add(qual, !on),
                         unique: *unique,
                     });
                 }
@@ -2484,6 +2886,7 @@ impl<'a> Solver<'_, 'a> {
         masks: &[(usize, u32)],
         semis: &[(usize, &SemiJoin, u32)],
         ext: &BTreeSet<usize>,
+        (sjs, ojs): (&[Sj], &[SjMask]),
         r1: usize,
         r2: usize,
     ) {
@@ -2511,6 +2914,20 @@ impl<'a> Solver<'_, 'a> {
                     special = Some((a, b, sj, full));
                 }
             }
+        }
+        // the LEFT join this pair does, as (LHS, RHS, join)
+        let lj = match join_is_legal(ojs, m1, m2) {
+            Err(()) => return,
+            Ok(None) => None,
+            Ok(Some(_)) if special.is_some() => return,
+            Ok(Some((k, false))) => Some((r1, r2, &sjs[k])),
+            Ok(Some((k, true))) => Some((r2, r1, &sjs[k])),
+        };
+        // (its LHS can't read its RHS)
+        if let Some((a, b, _)) = lj
+            && !self.req(&rels[a].relids).is_disjoint(&rels[b].relids)
+        {
+            return;
         }
         let unique = match special {
             Some((_, b, sj, full)) => {
@@ -2559,6 +2976,16 @@ impl<'a> Solver<'_, 'a> {
             Some(&j) => j,
             None => {
                 let rows = match special {
+                    None if let Some((a, b, sj)) = lj => self.est.join_rows(
+                        JoinType::Left,
+                        rels[a].rows,
+                        rels[b].rows,
+                        &self.exprs(&sj.on),
+                        &self.exprs(&restrict),
+                        &BTreeSet::new(),
+                        0.0,
+                        LVL,
+                    ),
                     Some((a, b, sj, _)) => self.est.join_rows(
                         sj.jointype,
                         rels[a].rows,
@@ -2601,6 +3028,7 @@ impl<'a> Solver<'_, 'a> {
             return;
         }
         let empty = match special {
+            None if let Some((a, ..)) = lj => self.is_dummy(&rels[a].paths),
             None => self.is_dummy(&rels[r1].paths) || self.is_dummy(&rels[r2].paths),
             Some((a, b, sj, _)) if sj.jointype == JoinType::Semi => {
                 self.is_dummy(&rels[a].paths)
@@ -2612,6 +3040,7 @@ impl<'a> Solver<'_, 'a> {
         if empty || self.const_false(&restrict) {
             let (a, b, jt) = match special {
                 Some((a, b, sj, _)) => (a, b, sj.jointype),
+                None if let Some((a, b, _)) = lj => (a, b, JoinType::Left),
                 None => (r1, r2, JoinType::Inner),
             };
             rels[j].paths = dummy_join(&rels[a].paths, &rels[b].paths, jt, &rels[j].relids);
@@ -2628,6 +3057,24 @@ impl<'a> Solver<'_, 'a> {
         }
         let rows = rels[j].rows;
         let mut list = std::mem::take(&mut rels[j].paths);
+        if let Some((a, b, sj)) = lj {
+            // a constant FALSE ON conjunct empties its nullable side
+            let bpaths = match self.const_false(&sj.on) && !self.is_dummy(&rels[b].paths) {
+                true => dummy_paths(&rels[b].paths, &rels[b].relids),
+                false => rels[b].paths.clone(),
+            };
+            self.left_paths(
+                &mut list,
+                (&rels[a].paths, &rels[a].relids),
+                (&bpaths, &rels[b].relids),
+                &rels[j].relids,
+                &sj.on,
+                &restrict,
+                rows,
+            );
+            rels[j].paths = list;
+            return;
+        }
         let Some((a, b, sj, full)) = special else {
             for (a, b) in [(r1, r2), (r2, r1)] {
                 let s = JoinSides {
@@ -2933,6 +3380,7 @@ impl Planner<'_, '_> {
         }
         let mut b = Build {
             cat: self.cat,
+            q,
             clauses: Vec::new(),
             pushed: HashMap::new(),
             too_big: false,
@@ -2959,12 +3407,20 @@ impl Planner<'_, '_> {
         top_quals.extend(consts);
         let mut rels = Vec::new();
         collect_rels(&top, &mut rels);
+        let mut f = Flat {
+            clauses: &b.clauses,
+            lateral: &lateral,
+            req: HashMap::new(),
+        };
+        let top = f.problem(top);
+        let req = f.req;
         Some(JoinSearch {
             top,
             clauses: b.clauses,
             rels,
             ecs: b.ecs.0,
             lateral,
+            req,
         })
     }
 
@@ -2977,6 +3433,7 @@ impl Planner<'_, '_> {
             rels: srels,
             ecs,
             lateral,
+            req,
         } = s;
         // the merge-joinable join clauses
         let mut members = Members::default();
@@ -3166,6 +3623,7 @@ impl Planner<'_, '_> {
                 lateral: &lateral,
                 lparams: &lparams,
                 distinct: &distinct,
+                req: &req,
             };
             solver.query = (order.iter())
                 .map(|pk| {
@@ -3249,6 +3707,9 @@ impl Planner<'_, '_> {
 /// The inner join clauses and outer joins' ON clauses of a problem.
 fn join_clauses(p: &Problem, inner: &mut Vec<usize>, on: &mut Vec<usize>) {
     inner.extend(&p.clauses);
+    for sj in &p.ojs {
+        on.extend(&sj.on);
+    }
     for it in &p.items {
         match it {
             Item::Outer(o) => {
