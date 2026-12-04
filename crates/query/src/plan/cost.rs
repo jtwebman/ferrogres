@@ -89,6 +89,14 @@ impl Params {
         d
     }
 
+    /// The rows of a Gather Merge over a sorted partial path of `rows`
+    /// with `workers`, of a relation of `rel_rows`: create_ordered_paths'
+    /// (`compute_gather_rows`) beats generate_useful_gather_paths' (the
+    /// relation's) when fewer.
+    pub fn sorted_gather_rows(&self, rows: f64, workers: u32, rel_rows: f64) -> f64 {
+        rel_rows.min(clamp_row_est(rows * self.parallel_divisor(workers)))
+    }
+
     /// costsize.c `cost_gather` over a partial path's estimate; `rows`:
     /// the relation's (else `compute_gather_rows`, generate_gather_paths'
     /// `override_rows`).

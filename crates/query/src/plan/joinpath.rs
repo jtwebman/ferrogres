@@ -2917,7 +2917,11 @@ impl<'a> Solver<'_, 'a> {
                     k.clone(),
                 ),
                 Some((k, true)) => (
-                    cp.gather_merge(cp.sort(p.est, None), w, Some(rel.rows)),
+                    cp.gather_merge(
+                        cp.sort(p.est, None),
+                        w,
+                        Some(cp.sorted_gather_rows(p.est.rows, w, rel.rows)),
+                    ),
                     p.disabled + !self.en.sort as u32,
                     k.clone(),
                 ),

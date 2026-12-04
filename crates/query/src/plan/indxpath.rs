@@ -1356,7 +1356,8 @@ impl Rel<'_, '_> {
         let Some(cheapest) = partial.first() else {
             return;
         };
-        let gather = |sub: &Path, keys: Vec<PathKey>, sort: bool| {
+        // `sort`: sorted first, incrementally with that many presorted keys
+        let gather = |sub: &Path, keys: Vec<PathKey>, sort: Option<usize>| {
             let est = |p: &Path| cost::Est {
                 startup: p.startup,
                 total: p.total,
@@ -1368,10 +1369,20 @@ impl Rel<'_, '_> {
                     self.cp.gather(est(sub), sub.workers, Some(self.rows)),
                     sub.disabled,
                 )
-            } else if sort {
-                let sorted = self.cp.sort(est(sub), None);
+            } else if let Some(n) = sort {
+                let sorted = if n > 0 {
+                    let exprs: Vec<&Expr> = keys[..n].iter().map(|k| &k.expr).collect();
+                    let groups = self.num_groups(&exprs, sub.rows.max(2.0));
+                    self.cp.incremental_sort(est(sub), Some(groups), None)
+                } else {
+                    self.cp.sort(est(sub), None)
+                };
                 (
-                    self.cp.gather_merge(sorted, sub.workers, Some(self.rows)),
+                    self.cp.gather_merge(
+                        sorted,
+                        sub.workers,
+                        Some(self.cp.sorted_gather_rows(sub.rows, sub.workers, self.rows)),
+                    ),
                     sub.disabled + !self.en.sort as u32,
                 )
             } else {
@@ -1395,10 +1406,10 @@ impl Rel<'_, '_> {
                 workers: 0,
             }
         };
-        self.add_path(paths, gather(cheapest, Vec::new(), false));
+        self.add_path(paths, gather(cheapest, Vec::new(), None));
         // generate_gather_paths: the sorted partial paths
         for p in partial.iter().filter(|p| !p.pathkeys.is_empty()) {
-            self.add_path(paths, gather(p, p.pathkeys.clone(), false));
+            self.add_path(paths, gather(p, p.pathkeys.clone(), None));
         }
         let keys = &self.want.pathkeys;
         let rti = self.r.rti;
@@ -1407,11 +1418,29 @@ impl Rel<'_, '_> {
             vs.iter().all(|v| v.varno == rti && v.varlevelsup == 0)
                 && super::parallel::safe(self.cat, [&k.expr])
         });
-        if keys.is_empty() || !ok || contained_in(keys, &cheapest.pathkeys) {
+        if keys.is_empty() || !ok {
             return;
         }
-        // ponytail: no Incremental Sort below a Gather Merge
-        self.add_path(paths, gather(cheapest, keys.clone(), true));
+        // the cheapest partial path sorted, and any partially sorted one
+        // incrementally sorted
+        for (i, p) in partial.iter().enumerate() {
+            if contained_in(keys, &p.pathkeys) {
+                continue;
+            }
+            let n = self.presorted(keys, &p.pathkeys);
+            if i == 0 || n > 0 {
+                self.add_path(paths, gather(p, keys.clone(), Some(n)));
+            }
+        }
+    }
+
+    /// The leading `keys` that `have` already gives, when an incremental
+    /// sort is allowed.
+    fn presorted(&self, keys: &[PathKey], have: &[PathKey]) -> usize {
+        match self.en.incremental_sort {
+            true => keys.iter().zip(have).take_while(|(a, b)| a == b).count(),
+            false => 0,
+        }
     }
 
     /// A Sort of `child` (this table's scan) on `keys`.
@@ -3622,7 +3651,17 @@ impl Rel<'_, '_> {
             Kind::GatherMerge(sub) => {
                 let mut child = self.create_plan(sub);
                 if !contained_in(&p.pathkeys, &sub.pathkeys) {
-                    child = self.sort_on(child, &p.pathkeys);
+                    child = match self.sort_on(child, &p.pathkeys) {
+                        Plan::Sort {
+                            keys, exprs, child, ..
+                        } => Plan::Sort {
+                            keys,
+                            exprs,
+                            presorted: self.presorted(&p.pathkeys, &sub.pathkeys),
+                            child,
+                        },
+                        c => c,
+                    };
                 }
                 let merge = match &child {
                     Plan::Sort { keys, .. } => keys.clone(),
