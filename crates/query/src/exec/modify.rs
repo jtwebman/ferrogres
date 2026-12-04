@@ -53,9 +53,10 @@ pub(crate) fn catalog_written(cx: &ExecCx, relid: storage::Oid) -> Result<()> {
     if relid >= storage::xact::FIRST_NORMAL_OBJECT_ID {
         return Ok(());
     }
-    if let Some(env) = cx.io.env
-        && let Some(new) = cx.io.cat.reread(cx.xact, relid)?
-    {
+    let Some(env) = cx.io.env else { return Ok(()) };
+    // the session's newest catalogs: a cached plan may predate them
+    let now = env.session.catalog.borrow().clone();
+    if let Some(new) = now.as_deref().unwrap_or(cx.io.cat).reread(cx.xact, relid)? {
         env.session.set_catalog(std::sync::Arc::new(new));
     }
     Ok(())
