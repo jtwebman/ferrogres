@@ -956,7 +956,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone (files run individually); whole stock binary 0 diffs; regress count not lower.
 
 ### P1-194 near-pass sweep (159 run): deparse / misc
-- status: todo
+- status: doing (agent, branch p1-194)
 - deps: —
 - owns: crates/query (ruleutils deparse, portalcmds), crates/server (sysviews)
 - do: create_table (ConvertRowtypeExpr / whole-row Var of a partition deparsed `(partitioned.*)::partitioned`); sqljson_queryfuncs (JSON_VALUE/JSON_QUERY in CHECK deparsed with extra parens; "functions in index expression must be marked IMMUTABLE" for JSON_QUERY with datetime jsonpath — contain_mutable_functions over JsonExpr jsonpath mutability, jsonpath_exec jspIsMutable); portals_inflight ("cannot drop portal \"c\" while it is being set up"); sysviews (pg_backend_memory_contexts lacks a Bump "Caller tuples" context during a sort); psql_pipeline (`0` vs `5s` statement_timeout — harness artifact? check).
