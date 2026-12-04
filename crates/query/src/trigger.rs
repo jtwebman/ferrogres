@@ -1226,6 +1226,22 @@ impl RelTriggers {
         }))
     }
 
+    /// `ExecBS*Triggers`' `before_stmt_triggers_fired` check: statements
+    /// that share a queue (RI cascades) fire them once per table and event.
+    pub(crate) fn before_statement_once(
+        &self,
+        cx: &ExecCx,
+        after: &AfterQueue,
+        event: i16,
+        updated: Option<&[bool]>,
+    ) -> Result<()> {
+        let tt = after.trans_for(self.rel.oid, event);
+        if tt.before_done.replace(true) {
+            return Ok(());
+        }
+        self.before_statement(cx, event, updated)
+    }
+
     /// `ExecBS*Triggers`: the BEFORE STATEMENT triggers of `event`.
     pub(crate) fn before_statement(
         &self,
@@ -1325,6 +1341,8 @@ pub(crate) struct AfterEvent {
     trans: Option<Rc<TransTables>>,
     /// The subtransaction that queued it: rolling that back drops it.
     subid: storage::SubTransactionId,
+    /// The user that queued it: it fires as that user (`ats_rolid`).
+    role: Option<Oid>,
 }
 
 impl AfterEvent {
@@ -1450,6 +1468,8 @@ pub(crate) struct TransTables {
     new: std::cell::RefCell<Vec<Row>>,
     /// A trigger has seen these: more rows go to new tables.
     closed: std::cell::Cell<bool>,
+    /// The BEFORE STATEMENT triggers already ran (`before_trig_done`).
+    before_done: std::cell::Cell<bool>,
 }
 
 /// The AFTER trigger events of one statement, fired when it ends
@@ -1613,6 +1633,7 @@ impl AfterQueue {
                 trans: (t.row.tgoldtable.is_some() || t.row.tgnewtable.is_some())
                     .then(|| self.trans_for(rt.rel.oid, event)),
                 subid: cx.xact.subid(),
+                role: cx.io.env.map(|e| e.role),
             };
             if t.row.tgdeferrable
                 && let Some(env) = cx.io.env
@@ -1692,14 +1713,20 @@ impl AfterQueue {
                 q.extend(new);
                 continue;
             }
-            e.rt.call(
-                cx,
-                t,
-                e.event,
-                e.old.as_ref(),
-                e.new.as_ref(),
-                e.trans.as_deref(),
-            )?;
+            let call = |cx: &ExecCx| {
+                e.rt.call(
+                    cx,
+                    t,
+                    e.event,
+                    e.old.as_ref(),
+                    e.new.as_ref(),
+                    e.trans.as_deref(),
+                )
+            };
+            match e.role {
+                Some(r) => crate::exec::sqlfunc::as_role(cx, r, call)?,
+                None => call(cx)?,
+            };
         }
         Ok(())
     }
