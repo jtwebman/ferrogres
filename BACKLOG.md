@@ -1245,6 +1245,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: P1-224 left these (see its note). join_hash (31 hunks, Parallel Hash Join / Parallel Hash), select_parallel join + append cases, tidrangescan (Parallel Tid Range Scan, 3 hunks), partition_prune/partition_aggregate parallel hunks. Port joinpath.c consider_parallel_nestloop / consider_parallel_mergejoin / hash_inner_and_outer partial paths (parallel_hash), allpaths.c add_paths_to_append_rel partial + parallel-aware append, create_partial_bitmap_paths, indxpath partial index paths (compute_parallel_worker with index pages), tidpath parallel range scan. Executor stays leader-only.
 - done when: tidrangescan passes; join_hash / select_parallel counts drop (report); whole stock 0 diffs.
 
+### P2-17 bulk relation extension (hio.c RelationAddBlocks with BulkInsertState)
+- status: todo
+- deps: —
+- owns: crates/storage (heap insert / hio, smgr extend), crates/query (CTAS/COPY/matview/rewrite bulk insert state)
+- do: CTAS of 10000 (int, text) rows: same 54 pages of tuples as stock, but stock's file is 64 pages — with a BulkInsertState, RelationGetBufferForTuple extends by several pages at once (hio.c RelationAddBlocks: extend_by_pages grows with bistate->already_extended_by, capped at MAX_BUFFERS_TO_EXTEND_BY; unused pages go to the FSM / bistate next_free..last_free). Affects pg_relation_size, relpages and costs-on EXPLAIN after CTAS/COPY/CREATE MATERIALIZED VIEW/ALTER rewrite. Plain INSERT (no bistate) already matches. Also check COPY FROM (multi-insert, heap_multi_insert) page counts.
+- done when: pg_relation_size after CTAS/COPY of 10k and 100k rows matches stock; oracle file tests identical; stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
