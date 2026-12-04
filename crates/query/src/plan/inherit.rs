@@ -13,6 +13,7 @@ use errors::{Result, error, sqlstate};
 use std::collections::HashMap;
 
 const OIDOID: storage::Oid = 26;
+const BOOLOID: storage::Oid = 16;
 
 /// Add the member tables of each inheritance parent to `q`'s range table
 /// (`expand_inherited_rtentry`; `inh` is only kept if `relhassubclass`,
@@ -600,10 +601,17 @@ impl Planner<'_, '_> {
                     Some(s) => Some(s.0.clone()),
                     // ponytail: no Sort on expression keys
                     None if merge.is_empty() => None,
+                    // create_merge_append_plan: an incremental sort when
+                    // the cheapest path has a prefix of the order
                     None => Some(Plan::Sort {
                         keys: merge.clone(),
                         exprs: Vec::new(),
-                        presorted: 0,
+                        presorted: match en.incremental_sort {
+                            true => (keys.iter().zip(&paths[0].1))
+                                .take_while(|(a, b)| a == b)
+                                .count(),
+                            false => 0,
+                        },
                         child: Box::new(paths[0].0.clone()),
                     }),
                 }
@@ -706,7 +714,16 @@ impl Planner<'_, '_> {
                 nulls_first: true,
                 ..pk.clone()
             };
-            if super::indxpath::const_pathkey(self.cat, quals, &pk) {
+            // partkey_is_bool_constant_for_query: a boolean key a qual
+            // (`b`, `NOT b`) fixes
+            let bool_const = k.typid == BOOLOID
+                && quals.iter().any(|q| match q {
+                    Expr::Bool(b) if b.boolop == parser::ast::BoolExprType::Not => {
+                        b.args.first() == Some(&pk.expr)
+                    }
+                    q => *q == pk.expr,
+                });
+            if bool_const || super::indxpath::const_pathkey(self.cat, quals, &pk) {
                 continue;
             }
             if !wanted.contains(&pk) && !wanted.contains(&flip) {

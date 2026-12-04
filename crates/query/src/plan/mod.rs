@@ -1167,7 +1167,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let cands = if let Some(op) = &q.set_operations {
         let body = match recursive {
             Some(wt) => p.recursive_union(op, wt)?,
-            None => p.set_op(op)?,
+            None => p.top_set_op(op)?,
         };
         vec![(
             Plan::Result {
@@ -2787,6 +2787,29 @@ fn tree_disabled(p: &Plan, en: &indxpath::Enable) -> u32 {
         .sum::<u32>()
 }
 
+/// An order on a set operation's columns: (column, clause) keys, and the
+/// set operation's column types.
+struct SetOpOrder {
+    keys: Vec<(usize, SortGroupClause)>,
+    col_types: Vec<Oid>,
+}
+
+impl SetOpOrder {
+    /// Every column, by the set operation's group clauses.
+    fn of(op: &SetOperationStmt) -> SetOpOrder {
+        SetOpOrder {
+            keys: op.group_clauses.iter().cloned().enumerate().collect(),
+            col_types: op.col_types.clone(),
+        }
+    }
+
+    fn sort_keys(&self, cat: &CatalogSnapshot) -> Result<Vec<SortKey>> {
+        (self.keys.iter())
+            .map(|(col, sc)| sort_key(cat, sc, *col))
+            .collect()
+    }
+}
+
 /// A set operation leaf that can be planned a second time, sorted, without
 /// side effects (no subplans, WITH queries or upper steps of its own).
 fn simple_setop_leaf(sq: &Query) -> bool {
@@ -4308,31 +4331,7 @@ impl Planner<'_, '_> {
         if cands.len() == 1 {
             return Ok(cands.swap_remove(0));
         }
-        let finals: Vec<Plan> = (cands.iter().enumerate())
-            .map(|(i, c)| {
-                // (a Sort's cost doesn't depend on its keys)
-                let p = if i == 0 {
-                    Plan::Sort {
-                        keys: Vec::new(),
-                        exprs: Vec::new(),
-                        presorted: 0,
-                        child: Box::new(c.clone()),
-                    }
-                } else {
-                    c.clone()
-                };
-                if q.limit_count.is_none() && q.limit_offset.is_none() {
-                    return p;
-                }
-                Plan::Limit {
-                    offset: q.limit_offset.clone(),
-                    count: q.limit_count.clone(),
-                    ties: Vec::new(),
-                    child: Box::new(p),
-                }
-            })
-            .collect();
-        let best = self.cheapest_index(&finals, tree_disabled);
+        let best = self.ordered_cheaper(&cands[0], &cands[1..]);
         if best > 0 {
             self.presorted = true;
             self.scan_order = q.sort_clause.clone();
@@ -4777,7 +4776,7 @@ impl Planner<'_, '_> {
         &mut self,
         c: &SetOpChild,
         tlist: &[Expr],
-        op: &SetOperationStmt,
+        by: &SetOpOrder,
         cheap: &Plan,
     ) -> Result<Option<Plan>> {
         if let SetOpChild::Leaf(rti) = c {
@@ -4785,7 +4784,7 @@ impl Planner<'_, '_> {
                 unreachable!("set operation leaf is not a subquery")
             };
             let cols = sq.target_list.iter().filter(|t| !t.resjunk);
-            if cols.zip(&op.col_types).any(|(t, &ty)| t.expr.typ() != ty) {
+            if cols.zip(&by.col_types).any(|(t, &ty)| t.expr.typ() != ty) {
                 return Ok(None);
             }
             let mut sq = (**sq).clone();
@@ -4794,8 +4793,10 @@ impl Planner<'_, '_> {
                 .max()
                 .unwrap_or(0);
             let mut clauses = Vec::new();
-            for (t, sc) in (sq.target_list.iter_mut().filter(|t| !t.resjunk)).zip(&op.group_clauses)
-            {
+            for (col, sc) in &by.keys {
+                let Some(t) = sq.target_list.iter_mut().filter(|t| !t.resjunk).nth(*col) else {
+                    return Ok(None);
+                };
                 if t.ressortgroupref == 0 {
                     next += 1;
                     t.ressortgroupref = next;
@@ -4822,7 +4823,7 @@ impl Planner<'_, '_> {
             }
         }
         Ok(Some(Plan::Sort {
-            keys: self.set_op_keys(op)?,
+            keys: by.sort_keys(self.cat)?,
             exprs: Vec::new(),
             presorted: 0,
             child: Box::new(cheap.clone()),
@@ -4846,11 +4847,11 @@ impl Planner<'_, '_> {
 
     /// The children of a UNION, flattening nested UNIONs that can be
     /// (`recurse_union_children`).
-    /// With `sorted` (the UNION's), each child's sorted plan too.
+    /// With `sorted`, each child's plan sorted that way too.
     fn union_children(
         &mut self,
         op: &SetOperationStmt,
-        sorted: Option<&SetOperationStmt>,
+        sorted: Option<&SetOpOrder>,
         out: &mut Vec<(Plan, Option<Plan>)>,
     ) -> Result<()> {
         for (c, tlist) in [(&op.larg, &op.larg_tlist), (&op.rarg, &op.rarg_tlist)] {
@@ -4865,7 +4866,7 @@ impl Planner<'_, '_> {
             }
             let cheap = self.set_op_child(c, tlist)?;
             let s = match sorted {
-                Some(top) => self.sorted_set_op_child(c, tlist, top, &cheap)?,
+                Some(by) => self.sorted_set_op_child(c, tlist, by, &cheap)?,
                 None => None,
             };
             out.push((cheap, s));
@@ -4890,6 +4891,91 @@ impl Planner<'_, '_> {
             .collect()
     }
 
+    /// The query's set operation; a UNION ALL under an ORDER BY of its
+    /// columns also as a Merge Append of its children's sorted plans
+    /// (an appendrel's `generate_orderedappend_paths`), kept if cheaper
+    /// than sorting the Append (`self.presorted` then).
+    fn top_set_op(&mut self, op: &SetOperationStmt) -> Result<Plan> {
+        let q = self.q;
+        let keys: Option<Vec<(usize, SortGroupClause)>> = (q.sort_clause.iter())
+            .map(
+                |sc| match &q.target_list[sort_group_col(&q.target_list, sc)].expr {
+                    Expr::Var(v) if v.varattno > 0 && sc.sortop != 0 => {
+                        Some((v.varattno as usize - 1, sc.clone()))
+                    }
+                    _ => None,
+                },
+            )
+            .collect();
+        let (Some(keys), true) = (
+            keys,
+            op.op == SetOpKind::Union
+                && op.all
+                && !q.sort_clause.is_empty()
+                && self.g.env.is_some(),
+        ) else {
+            return self.set_op(op);
+        };
+        let by = SetOpOrder {
+            keys,
+            col_types: op.col_types.clone(),
+        };
+        let mut both = Vec::new();
+        self.union_children(op, Some(&by), &mut both)?;
+        both.retain(|c| !is_dummy_plan(&c.0));
+        if both.is_empty() {
+            return Ok(setop_dummy(op));
+        }
+        let (children, sorted): (Vec<Plan>, Vec<Option<Plan>>) = both.into_iter().unzip();
+        let append = |mut children: Vec<Plan>, merge: Vec<SortKey>| match children.len() {
+            1 => children.pop().unwrap(),
+            _ => Plan::Append {
+                children,
+                apprelid: 0,
+                cols: Vec::new(),
+                prune: None,
+                merge,
+            },
+        };
+        let plain = append(children, Vec::new());
+        let Some(sorted) = sorted.into_iter().collect::<Option<Vec<Plan>>>() else {
+            return Ok(plain);
+        };
+        let merged = append(sorted, by.sort_keys(self.cat)?);
+        if self.ordered_cheaper(&plain, std::slice::from_ref(&merged)) > 0 {
+            self.presorted = true;
+            return Ok(merged);
+        }
+        Ok(plain)
+    }
+
+    /// Which is cheapest as the query's final path under its LIMIT: 0
+    /// for `plain` sorted, else 1 + the position among the `ordered`.
+    fn ordered_cheaper(&self, plain: &Plan, ordered: &[Plan]) -> usize {
+        let q = self.q;
+        let finals: Vec<Plan> = std::iter::once(Plan::Sort {
+            // (a Sort's cost doesn't depend on its keys)
+            keys: Vec::new(),
+            exprs: Vec::new(),
+            presorted: 0,
+            child: Box::new(plain.clone()),
+        })
+        .chain(ordered.iter().cloned())
+        .map(|p| {
+            if q.limit_count.is_none() && q.limit_offset.is_none() {
+                return p;
+            }
+            Plan::Limit {
+                offset: q.limit_offset.clone(),
+                count: q.limit_count.clone(),
+                ties: Vec::new(),
+                child: Box::new(p),
+            }
+        })
+        .collect();
+        self.cheapest_index(&finals, tree_disabled)
+    }
+
     /// A set operation's rows, in its column types.
     fn set_op(&mut self, op: &SetOperationStmt) -> Result<Plan> {
         if op.op == SetOpKind::Union {
@@ -4898,7 +4984,8 @@ impl Planner<'_, '_> {
             let try_sorted =
                 !op.all && can_sort && !op.group_clauses.is_empty() && self.g.env.is_some();
             let mut both = Vec::new();
-            self.union_children(op, try_sorted.then_some(op), &mut both)?;
+            let by = SetOpOrder::of(op);
+            self.union_children(op, try_sorted.then_some(&by), &mut both)?;
             // generate_union_paths: empty children add nothing
             both.retain(|c| !is_dummy_plan(&c.0));
             if both.is_empty() {
@@ -5005,8 +5092,9 @@ impl Planner<'_, '_> {
         // build_setop_child_paths: the inputs' cheapest sorted plans
         let (mut sleft, mut sright) = (None, None);
         if can_sort && self.g.env.is_some() {
-            sleft = self.sorted_set_op_child(&op.larg, &op.larg_tlist, op, &left)?;
-            sright = self.sorted_set_op_child(&op.rarg, &op.rarg_tlist, op, &right)?;
+            let by = SetOpOrder::of(op);
+            sleft = self.sorted_set_op_child(&op.larg, &op.larg_tlist, &by, &left)?;
+            sright = self.sorted_set_op_child(&op.rarg, &op.rarg_tlist, &by, &right)?;
         }
         // generate_nonunion_paths: an empty left input (or either input
         // of an INTERSECT) empties it; EXCEPT ALL of an empty right input
