@@ -27,8 +27,10 @@ const STANUMBERS1: usize = 21;
 const STAVALUES1: usize = 26;
 
 /// The (stanullfrac, stadistinct) of a column of `relid`, if analyzed
-/// (`examine_simple_variable`'s statsTuple). Parents of inheritance
-/// trees would need the `stainherit` rows, which ANALYZE doesn't make.
+/// (`examine_simple_variable`'s statsTuple): the table's own rows
+/// (`stainherit` false). Estimation only looks up scanned relations, and
+/// an inheritance parent is scanned as a member of its own (`rte->inh`
+/// false there); its whole tree's `stainherit` rows ANALYZE doesn't make.
 pub(crate) fn col_stats(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> Option<(f64, f64)> {
     let t = stats_tuple(cat, relid, attno)?;
     let f = |i: usize| t[i].as_ref().map_or(0.0, |d| d.as_f32() as f64);
@@ -36,7 +38,7 @@ pub(crate) fn col_stats(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> Option
 }
 
 fn stats_tuple(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> Option<&Tuple> {
-    if relid == 0 || attno <= 0 || cat.rel(relid).is_none_or(|r| r.relhassubclass) {
+    if relid == 0 || attno <= 0 {
         return None;
     }
     cat.statistic(relid, attno, false)

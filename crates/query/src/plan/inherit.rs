@@ -10,7 +10,7 @@ use crate::analyze::var;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 const OIDOID: storage::Oid = 26;
 const BOOLOID: storage::Oid = 16;
@@ -289,7 +289,82 @@ pub(super) fn translate(e: &mut Expr, rti: usize, c: &InhChild) {
     }
 }
 
+/// A member table's scan as a parameterized Append needs it: its
+/// `ScanRel` parts.
+pub(super) struct MemberScan {
+    pub c: InhChild,
+    pub cols: Vec<i16>,
+    pub quals: Vec<Expr>,
+    pub reltarget: BTreeSet<i16>,
+    pub phv_quals: Vec<Expr>,
+    pub is_target: bool,
+}
+
+impl MemberScan {
+    pub(super) fn scanrel<'q>(&'q self, p: &'q Planner) -> super::indxpath::ScanRel<'q> {
+        super::indxpath::ScanRel {
+            rti: self.c.rti,
+            relid: self.c.relid,
+            cols: self.cols.clone(),
+            quals: self.quals.clone(),
+            reltarget: &self.reltarget,
+            total_table_pages: p.total_table_pages,
+            is_target: self.is_target,
+            security: &p.q.rte(self.c.rti).security_quals,
+            qual_level: super::qual_level(&p.q.rtable),
+            phv_quals: self.phv_quals.clone(),
+        }
+    }
+}
+
 impl Planner<'_, '_> {
+    /// A member's scan parts: `cols` and `qual` over its columns
+    /// (`set_append_rel_size`'s translated `baserestrictinfo`).
+    fn member_scan(
+        &self,
+        rti: usize,
+        c: &InhChild,
+        cols: Vec<i16>,
+        quals: Vec<Expr>,
+    ) -> MemberScan {
+        // (a PlaceHolderVar computed over the Append: the columns it reads)
+        let reltarget = (self.upper_needed.get(&rti).into_iter().flatten())
+            .flat_map(|&a| {
+                match self
+                    .q
+                    .placeholders
+                    .iter()
+                    .find(|p| p.rti == rti && p.attno == a)
+                {
+                    Some(p) => p
+                        .expr
+                        .vars()
+                        .iter()
+                        .filter(|v| v.varno == rti)
+                        .map(|v| v.varattno)
+                        .collect(),
+                    None => vec![a],
+                }
+            })
+            .map(|a| child_attno(c, a))
+            .collect();
+        MemberScan {
+            c: c.clone(),
+            cols,
+            quals,
+            reltarget,
+            phv_quals: (self.phv_quals.get(&rti).into_iter().flatten())
+                .map(|e| {
+                    let mut e = e.clone();
+                    translate(&mut e, rti, c);
+                    e
+                })
+                .collect(),
+            is_target: rti == self.q.result_relation
+                || self.q.row_marks.iter().any(|m| m.rti == rti),
+        }
+    }
+
     /// The parent's columns the Append outputs, in the order stock's
     /// reltarget has them (`build_base_rel_tlists`: target list first,
     /// then the other expressions), without those only `qual` (pushed
@@ -425,7 +500,7 @@ impl Planner<'_, '_> {
     /// (`set_append_rel_size` + `create_append_plan`). A scan that reads
     /// columns only for its quals projects them away (a `Result`).
     pub(super) fn inherited_scan(&self, rti: usize, qual: Vec<Expr>) -> Result<Plan> {
-        Ok(self.inherited_scans(rti, qual, None)?.swap_remove(0))
+        Ok(self.inherited_scans(rti, qual, None, None)?.swap_remove(0))
     }
 
     /// [`Planner::inherited_scan`] and, with `order` (the ORDER BY's
@@ -440,6 +515,7 @@ impl Planner<'_, '_> {
         rti: usize,
         qual: Vec<Expr>,
         order: Option<(&super::indxpath::Want, &[SortGroupClause])>,
+        mut scans: Option<&mut Vec<MemberScan>>,
     ) -> Result<Vec<Plan>> {
         let cols = self.append_cols(rti, &qual);
         let mut read = cols.clone();
@@ -535,6 +611,18 @@ impl Planner<'_, '_> {
                         .collect(),
                     sample: sample.clone(),
                 };
+                if let (
+                    Some(out),
+                    Plan::SeqScan {
+                        cols,
+                        qual,
+                        sample: None,
+                        ..
+                    },
+                ) = (scans.as_deref_mut(), &seq)
+                {
+                    out.push(self.member_scan(rti, c, cols.clone(), qual.clone()));
+                }
                 let paths = self.member_paths(rti, c, seq, want)?;
                 if read.len() == cols.len() {
                     return Ok(paths);
@@ -787,46 +875,8 @@ impl Planner<'_, '_> {
         {
             return Ok(vec![(seq, Vec::new())]);
         }
-        // (a PlaceHolderVar computed over the Append: the columns it reads)
-        let reltarget = (self.upper_needed.get(&rti).into_iter().flatten())
-            .flat_map(|&a| {
-                match self
-                    .q
-                    .placeholders
-                    .iter()
-                    .find(|p| p.rti == rti && p.attno == a)
-                {
-                    Some(p) => p
-                        .expr
-                        .vars()
-                        .iter()
-                        .filter(|v| v.varno == rti)
-                        .map(|v| v.varattno)
-                        .collect(),
-                    None => vec![a],
-                }
-            })
-            .map(|a| child_attno(c, a))
-            .collect();
-        let sr = super::indxpath::ScanRel {
-            rti: c.rti,
-            relid: c.relid,
-            cols: cols.clone(),
-            quals: qual.clone(),
-            reltarget: &reltarget,
-            total_table_pages: self.total_table_pages,
-            is_target: rti == self.q.result_relation
-                || self.q.row_marks.iter().any(|m| m.rti == rti),
-            security: &self.q.rte(c.rti).security_quals,
-            qual_level: super::qual_level(&self.q.rtable),
-            phv_quals: (self.phv_quals.get(&rti).into_iter().flatten())
-                .map(|e| {
-                    let mut e = e.clone();
-                    translate(&mut e, rti, c);
-                    e
-                })
-                .collect(),
-        };
+        let ms = self.member_scan(rti, c, cols.clone(), qual.clone());
+        let sr = ms.scanrel(self);
         let Some(w) = want else {
             let plan = super::indxpath::best_scan(self.cat, env, &Default::default(), &sr)?.0;
             return Ok(vec![(plan, Vec::new())]);
