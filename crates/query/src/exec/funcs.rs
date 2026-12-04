@@ -454,10 +454,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
             if !cat.index(relid).is_some_and(|i| i.indisvalid) {
                 return Ok(Some(Datum::from_i64(0)));
             }
-            let limits = crate::ginutil::trgm_limits(Some(&cx.io));
+            let limits = crate::ginutil::trgm_limits(Some(cx.io));
             let c = env.xact.cluster();
             let g = crate::ginutil::gin_info(cat, c, relid, limits)?;
-            let mwm = crate::ginutil::mem_kb(&cx.io, "maintenance_work_mem");
+            let mwm = crate::ginutil::mem_kb(cx.io, "maintenance_work_mem");
             let n = storage::gin::fast::clean_pending_list(c, &g.ix, mwm)?;
             Ok(Some(Datum::from_i64(n as i64)))
         }),

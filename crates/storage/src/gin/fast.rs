@@ -73,15 +73,14 @@ pub fn insert(
         m.tail_free_size = tail_free;
     } else {
         let mut tp = rel.read(m.tail)?;
-        let mut off = page::max_offset(&tp[..]) + 1;
+        let first = page::max_offset(&tp[..]) + 1;
         let n = opaque_maxoff(&tp[..]) + 1;
         set_opaque_maxoff(&mut tp[..], n);
         m.n_pending_heap_tuples += 1;
-        for t in &tuples {
+        for (off, t) in (first..).zip(&tuples) {
             if !nbtree::add_item(&mut tp[..], t, t.len(), off) {
                 return Err(add_failed(ix));
             }
-            off += 1;
         }
         m.tail_free_size = exact_free(&tp[..]);
         rel.write(m.tail, &tp[..])?;
@@ -184,7 +183,7 @@ impl Accum {
             } else {
                 // ginAllocEntryAccumulator: DEF_NENTRY (2048) 64-byte
                 // accumulators at a time
-                if (out.len() + old.len() - at) % 2048 == 0 {
+                if (out.len() + old.len() - at).is_multiple_of(2048) {
                     self.mem += chunk_space(2048 * 64);
                 }
                 if let Some(Datum::ByRef(b)) = &k.datum {
