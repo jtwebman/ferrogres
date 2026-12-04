@@ -57,6 +57,9 @@ pub(crate) fn query_rewrite(
     for (i, (mut q, src)) in list.into_iter().enumerate() {
         let mut r = Rls::new(rls);
         fire_rir_rules(cat, sp, &mut q, &mut Vec::new(), &mut r)?;
+        crate::inline::inline_srfs(cat, sp, dt, rls.map(|e| e.user), &mut q, &mut |body| {
+            fire_rir_rules(cat, sp, body, &mut Vec::new(), &mut r)
+        })?;
         q.has_row_security = r.used;
         q.rls_perms = r.perms;
         crate::generated::expand_virtual(cat, &mut q);
