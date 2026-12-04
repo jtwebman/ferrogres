@@ -154,4 +154,30 @@ select ef('explain (analyze, costs off, timing off, summary off, buffers off) se
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from mje join mj4 on mj4.e = mje.a');
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from mje right join mj4 on mj4.e = mje.a');
 reset enable_hashjoin;
+-- P1-234: a merge join reads its inner side past the end only once
+-- (Material's eof_underlying): a FULL JOIN ... ON true over a join
+-- restores to its mark and runs off the kept rows again, and must not
+-- read the (finished) inner join a second time.
+create table mjf (a int unique, b int, c int unique) with (autovacuum_enabled = off);
+insert into mjf values (1, null, 2), (null, 2, null), (2, 1, 1);
+create table mjx (v int) with (autovacuum_enabled = off);
+insert into mjx values (1), (5);
+explain (costs off) select * from mjx full join (mjf a1 left join mjx x2 on x2.v = a1.b) on true;
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from mjx full join (mjf a1 left join mjx x2 on x2.v = a1.b) on true');
+select * from mjx full join (mjf a1 left join mjx x2 on x2.v = a1.b) on true order by 1, 2, 3, 4, 5;
+select * from (mjf a1 left join mjx x2 on x2.v = a1.b) full join mjx on true order by 1, 2, 3, 4, 5;
+select * from mjx full join (mjf a1 join mjx x2 on x2.v = a1.b) on true order by 1, 2, 3, 4, 5;
+select * from mjx full join (mjf a1 right join mjx x2 on x2.v = a1.b) on true order by 1, 2, 3, 4, 5;
+select * from mjx full join (mjf a1 full join mjx x2 on x2.v = a1.b) on true order by 1, 2, 3, 4, 5;
+select * from mjx full join (mjf a1 left join mjx x2 on x2.v = a1.b) on mjx.v = a1.a order by 1, 2, 3, 4, 5;
+select * from mjx full join (mjf a1 left join mjx x2 on x2.v = a1.b) on mjx.v = x2.v order by 1, 2, 3, 4, 5;
+select * from mjx full join (select * from mjf a1 where not exists (select 1 from mjx x2 where x2.v = a1.b)) s on true order by 1, 2, 3, 4;
+select * from mjx right join (mjf a1 left join mjx x2 on x2.v = a1.b) on true order by 1, 2, 3, 4, 5;
+select * from mjx full join (mjx y full join (mjf a1 left join mjx x2 on x2.v = a1.b) on true) on true order by 1, 2, 3, 4, 5, 6;
+select * from mjx full join ((mjf a1 join mjf a2 on a1.a = a2.a and a1.b > 0) left join mjx x2 on x2.v = a1.b) on true order by 1, 2, 3, 4, 5, 6, 7, 8;
+set enable_self_join_elimination = off;
+select * from mjx full join ((mjf a1 join mjf a2 on a1.a = a2.a and a1.b > 0) left join mjx x2 on x2.v = a1.b) on true order by 1, 2, 3, 4, 5, 6, 7, 8;
+select * from mjx full join ((mjf a1 join mjf a2 on a1.a = a2.a) left join mjx x2 on x2.v = a1.b) on true order by 1, 2, 3, 4, 5, 6, 7, 8;
+select * from mjx full join ((mjf a1 join mjf a2 on a1.a = a2.a) left join mjx x2 on x2.v = a2.b) on mjx.v = a2.c order by 1, 2, 3, 4, 5, 6, 7, 8;
+reset enable_self_join_elimination;
 drop function ef(text);

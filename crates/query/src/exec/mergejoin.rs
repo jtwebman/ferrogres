@@ -82,6 +82,10 @@ pub struct MergeJoin {
     /// the next one to read again; rows are kept once something is marked.
     buf: Vec<Row>,
     pos: usize,
+    /// The inner node returned its last row (`eof_underlying`): after a
+    /// restore runs off the kept rows, don't read it again (a node read
+    /// past its end may start over or return garbage).
+    inner_eof: bool,
 }
 
 impl<'a> MergeJoin {
@@ -179,6 +183,7 @@ impl<'a> MergeJoin {
                 }),
             buf: Vec::new(),
             pos: 0,
+            inner_eof: false,
         })
     }
 
@@ -193,7 +198,12 @@ impl<'a> MergeJoin {
             }
             return Ok(Some(r));
         }
+        // matches src/backend/executor/nodeMaterial.c ExecMaterial eof_underlying
+        if self.inner_eof {
+            return Ok(None);
+        }
         let r = self.inner.next(cx)?;
+        self.inner_eof = r.is_none();
         if !self.buf.is_empty()
             && let Some(r) = &r
         {
