@@ -36,3 +36,28 @@ EXPLAIN SELECT * FROM ps_ix WHERE abs(a) < 50;
 RESET ROLE;
 DROP TABLE ps_ix;
 DROP ROLE ps_user;
+
+-- LATERAL functions and JSON_TABLE in the cost-based join search
+-- (create_lateral_join_info): the inner side of a nested loop supplying
+-- them; JsonExpr costs one operator (cost_qual_eval_walker) and a table
+-- function scan rescans at full cost (cost_rescan).
+create function ps_rw(int) returns int[] language plpgsql as $$
+  declare r int[]; begin r := array[$1, $1]; return r; end; $$ stable;
+create function ps_cons(int[]) returns int language plpgsql as $$
+  begin return $1[1]; end; $$ stable;
+explain (verbose, costs off)
+select i, a from (select ps_rw(1) as a offset 0) ss, lateral ps_cons(a) i;
+select i, a from (select ps_rw(1) as a offset 0) ss, lateral ps_cons(a) i;
+CREATE TABLE ps_t (a int, b int);
+INSERT INTO ps_t SELECT g, g % 10 FROM generate_series(1, 1000) g;
+ANALYZE ps_t;
+EXPLAIN SELECT * FROM ps_t, generate_series(1, ps_t.b) g;
+EXPLAIN SELECT * FROM ps_t t1 JOIN ps_t t2 ON t1.a = t2.a, generate_series(1, t2.b) g;
+EXPLAIN SELECT * FROM JSON_TABLE(jsonb '[1]', '$[*]' COLUMNS (a int PATH '$')) jt;
+EXPLAIN SELECT * FROM JSON_TABLE(jsonb '[1]', '$[*]' COLUMNS (o FOR ORDINALITY, a int PATH '$', b text FORMAT JSON PATH '$')) jt;
+EXPLAIN SELECT * FROM generate_series(1, 3) x,
+  JSON_TABLE(jsonb '[1, 2]', '$[*] ? (@ <= $x)' PASSING x AS x COLUMNS (a text FORMAT JSON PATH '$')) jt;
+SELECT * FROM generate_series(1, 3) x,
+  JSON_TABLE(jsonb '[1, 2]', '$[*] ? (@ <= $x)' PASSING x AS x COLUMNS (a text FORMAT JSON PATH '$')) jt;
+EXPLAIN SELECT * FROM ps_t, JSON_TABLE(jsonb '[1, 2, 3]', '$[*] ? (@ == $b)' PASSING ps_t.b AS b COLUMNS (v int PATH '$')) jt WHERE ps_t.a < 20;
+EXPLAIN SELECT * FROM ps_t, unnest(ARRAY[ps_t.a, ps_t.b]) u WHERE ps_t.a < 5;

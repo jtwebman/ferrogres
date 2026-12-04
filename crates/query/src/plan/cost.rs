@@ -312,6 +312,8 @@ impl Params {
             }
             Expr::MinMax(_)
             | Expr::SqlValueFunction(_)
+            | Expr::XmlExpr(_)
+            | Expr::JsonExpr(_)
             | Expr::CoerceToDomain(_)
             | Expr::NextValue(_) => c.per_tuple += self.cpu_operator_cost,
             Expr::SubPlan(sp) => {
@@ -420,7 +422,7 @@ impl Params {
     /// ([`Params::rescan_of`]).
     pub fn rescan(&self, p: &Plan, e: Est) -> (f64, f64) {
         let kind = match p {
-            Plan::FunctionScan { .. } | Plan::TableFuncScan { .. } => Rescan::Function,
+            Plan::FunctionScan { .. } => Rescan::Function,
             Plan::CteScan { .. } | Plan::WorkTableScan { .. } => Rescan::Tuplestore,
             Plan::Sort { presorted: 0, .. } | Plan::Material { .. } => Rescan::Materialized,
             Plan::Memoize {

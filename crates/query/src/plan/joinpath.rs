@@ -3970,17 +3970,19 @@ impl Planner<'_, '_> {
         // lateral_relids (initsplan.c create_lateral_join_info): VALUES and
         // subqueries reading other FROM items run as the inner side of
         // nested loops supplying them.
-        // ponytail: LATERAL functions keep the FROM-order plan.
         let mut lateral = HashMap::new();
         for &r in &all {
             let refs: BTreeSet<usize> = match &q.rte(r).kind {
-                RteKind::Function { functions, .. }
-                    if (functions.iter())
-                        .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != r)) =>
-                {
-                    return None;
-                }
-                RteKind::TableFunc(tf) if tf.is_lateral() => return None,
+                RteKind::Function { functions, .. } => (functions.iter())
+                    .flat_map(|f| f.funcexpr.vars())
+                    .filter(|v| v.varlevelsup == 0 && v.varno != r)
+                    .map(|v| v.varno)
+                    .collect(),
+                RteKind::TableFunc(tf) if tf.is_lateral() => (tf.exprs())
+                    .flat_map(|e| e.vars())
+                    .filter(|v| v.varlevelsup == 0 && v.varno != r)
+                    .map(|v| v.varno)
+                    .collect(),
                 RteKind::Relation { .. } if let Some(ts) = &q.rte(r).tablesample => (ts.exprs())
                     .flat_map(|e| e.vars())
                     .filter(|v| v.varlevelsup == 0 && v.varno != r)
