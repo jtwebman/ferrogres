@@ -601,6 +601,18 @@ impl Params {
     /// `ExecChooseHashTableSize` (nodeHash.c, no parallelism, skew
     /// buckets assumed): (buckets, batches) for `ntuples` of `width`.
     pub fn hash_table_size(&self, ntuples: f64, width: i32) -> (f64, f64) {
+        self.hash_table_size_ex(ntuples, width, None)
+    }
+
+    /// [`Params::hash_table_size`]; `combined`: a Parallel Hash's outer
+    /// workers (`try_combined_hash_mem`: first the hash_mem of every
+    /// participant together).
+    pub fn hash_table_size_ex(
+        &self,
+        ntuples: f64,
+        width: i32,
+        combined: Option<u32>,
+    ) -> (f64, f64) {
         // HJTUPLE_OVERHEAD + MAXALIGN(SizeofMinimalTupleHeader) + MAXALIGN(width)
         const MAX_ALLOC: usize = 0x3fff_ffff;
         const PTR: usize = 8;
@@ -608,6 +620,10 @@ impl Params {
         let tupsize = 16 + 16 + ((width.max(0) as usize + 7) & !7);
         let inner_rel_bytes = ntuples * tupsize as f64;
         let mut hash_table_bytes = self.hash_mem() as usize;
+        if let Some(w) = combined {
+            hash_table_bytes =
+                (hash_table_bytes as f64 * (w as f64 + 1.0)).min(usize::MAX as f64) as usize;
+        }
         let mut space_allowed = hash_table_bytes;
         // skew: tupsize + 8 bucket pointers + an int + SKEW_BUCKET_OVERHEAD,
         // SKEW_HASH_MEM_PERCENT of the memory
@@ -628,6 +644,9 @@ impl Params {
         let mut nbatch: usize = 1;
         let bucket_bytes = PTR * nbuckets;
         if inner_rel_bytes + bucket_bytes as f64 > hash_table_bytes as f64 {
+            if combined.is_some() {
+                return self.hash_table_size_ex(ntuples, width, None);
+            }
             let bucket_size = tupsize + PTR;
             let sbuckets = if hash_table_bytes <= bucket_size {
                 1
@@ -706,7 +725,12 @@ impl Params {
         let mut run = outer.total - outer.startup;
         startup += (self.cpu_operator_cost * n + self.cpu_tuple_cost) * inner.rows;
         run += self.cpu_operator_cost * n * outer.rows;
-        let (nbuckets, nbatch) = self.hash_table_size(inner.rows, inner.width);
+        // a Parallel Hash's shared table holds every participant's rows
+        let (inner_total, combined) = match sc.parallel {
+            Some((rows, w)) => (rows, Some(w)),
+            None => (inner.rows, None),
+        };
+        let (nbuckets, nbatch) = self.hash_table_size_ex(inner_total, inner.width, combined);
         if nbatch > 1.0 {
             let pages =
                 |rows: f64, w: i32| (relation_byte_size(rows, w) / storage::BLCKSZ as f64).ceil();
@@ -720,7 +744,7 @@ impl Params {
         let virtualbuckets = nbuckets * nbatch;
         // a unique-ified inner side hashes well (RELATION_WAS_MADE_UNIQUE)
         let (bucket, mcvfreq) = if sc.unique_inner_rel {
-            (1.0 / virtualbuckets, 1.0 / inner.rows)
+            (1.0 / virtualbuckets, 1.0 / inner_total)
         } else {
             // (the most common value's frequency is 1.0 if unknown)
             bucketsize(virtualbuckets)
@@ -970,6 +994,9 @@ pub struct SemiCost {
     pub anti: bool,
     /// The inner side is a unique-ified semi join RHS.
     pub unique_inner_rel: bool,
+    /// A Parallel Hash: the inner side's total rows (all participants')
+    /// and the outer side's workers.
+    pub parallel: Option<(f64, u32)>,
 }
 
 /// What running a path again costs (`cost_rescan`'s cases).

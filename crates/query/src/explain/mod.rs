@@ -858,6 +858,8 @@ pub struct Estimator<'a> {
     /// Per query level: the WITH queries it materializes.
     pub(crate) level_ctes: Vec<&'a [usize]>,
     memo: RefCell<HashMap<*const Plan, Est>>,
+    /// Partial joins' relation rows (their estimate is per worker).
+    rel_rows: RefCell<HashMap<*const Plan, f64>>,
     /// (level, rti) → (tuples, rows, relid) of costed table scans
     /// (relid 0: function, subquery and CTE scans).
     rels: RefCell<HashMap<(usize, usize), RelStat>>,
@@ -884,6 +886,7 @@ impl<'a> Estimator<'a> {
             ctes: Vec::new(),
             level_ctes: Vec::new(),
             memo: RefCell::default(),
+            rel_rows: RefCell::default(),
             rels: RefCell::default(),
             subqs: RefCell::default(),
             worktables: RefCell::default(),
@@ -892,6 +895,25 @@ impl<'a> Estimator<'a> {
             reltargets: Vec::new(),
             reltarget_cur: None,
         }
+    }
+}
+
+/// A partial plan's workers (its path's `parallel_workers`): a parallel
+/// scan's, a join's outer side's; 0: not partial.
+pub(crate) fn partial_workers(p: &Plan) -> u32 {
+    match p {
+        Plan::NestLoop { outer, .. }
+        | Plan::HashJoin { outer, .. }
+        | Plan::MergeJoin { outer, .. } => partial_workers(outer),
+        Plan::Hash { child, .. }
+        | Plan::Sort { child, .. }
+        | Plan::Material { child, .. }
+        | Plan::Memoize { child, .. }
+        | Plan::Agg { child, .. }
+        | Plan::Result {
+            child: Some(child), ..
+        } => partial_workers(child),
+        p => p.parallel_workers(),
     }
 }
 
@@ -1753,6 +1775,9 @@ impl<'a> Ex<'a> {
                 split: AggSplit::Final,
                 ..
             } => format!("Finalize {pname}"),
+            Plan::Hash { .. } | Plan::HashJoin { .. } if text && p.parallel_aware() => {
+                format!("Parallel {pname}")
+            }
             _ => pname,
         };
         self.out
@@ -1794,7 +1819,7 @@ impl<'a> Ex<'a> {
             if let Some(n) = &plan_name {
                 self.out.text("Subplan Name", n);
             }
-            let aware = p.parallel_workers() > 0;
+            let aware = p.parallel_aware();
             self.out.boolean("Parallel Aware", aware);
             self.out.boolean("Async Capable", false);
         }
@@ -3623,6 +3648,35 @@ impl<'a> Estimator<'a> {
             .1
     }
 
+    /// The rows of `p`'s relation: a partial plan's estimate is per
+    /// worker (costsize.c divides by `get_parallel_divisor`).
+    pub(crate) fn rel_rows(&self, p: &'a Plan, lvl: usize) -> f64 {
+        let e = self.est(p, lvl);
+        if partial_workers(p) == 0 {
+            return e.rows;
+        }
+        match shown(p, lvl).p {
+            Plan::SeqScan { scanrelid, .. } | Plan::TidScan { scanrelid, .. } => {
+                (self.rels.borrow().get(&(lvl, *scanrelid))).map_or(e.rows, |r| r.1)
+            }
+            Plan::Hash { child, .. }
+            | Plan::Sort { child, .. }
+            | Plan::Material { child, .. }
+            | Plan::Memoize { child, .. } => self.rel_rows(child, lvl),
+            _ => (self.rel_rows.borrow().get(&(p as *const Plan)).copied()).unwrap_or(e.rows),
+        }
+    }
+
+    /// A partial join's estimate from its relation's `rows`.
+    fn partial_join_rows(&self, raw: &Plan, outer: &Plan, rows: f64) -> f64 {
+        let w = partial_workers(outer);
+        if w == 0 {
+            return rows;
+        }
+        self.rel_rows.borrow_mut().insert(raw as *const Plan, rows);
+        clamp_row_est(rows / self.cp.parallel_divisor(w))
+    }
+
     /// The estimates of `raw` as shown (memoized).
     pub(crate) fn est(&self, raw: &'a Plan, lvl: usize) -> Est {
         if let Some(e) = self.memo.borrow().get(&(raw as *const Plan)) {
@@ -3879,9 +3933,11 @@ impl<'a> Estimator<'a> {
                     fq.extend(merged.iter().copied());
                 }
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner, o, i, lvl);
+                let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner, lvl));
                 let rows = planned.unwrap_or_else(|| {
-                    self.join_rows(*jointype, o.rows, i.rows, &all_jq, &fq, &rhs, rhs_rows, lvl)
+                    self.join_rows(*jointype, orows, irows, &all_jq, &fq, &rhs, rhs_rows, lvl)
                 });
+                let rows = self.partial_join_rows(raw, outer, rows);
                 let qc = self.qual_cost(all_jq.iter().chain(&fq).copied());
                 let f = inner_unique.or_else(|| {
                     self.join_factors(*jointype, &all_jq, &fq, &rhs, rhs_rows, i.rows, lvl)
@@ -3913,7 +3969,13 @@ impl<'a> Estimator<'a> {
                     fq.extend(merged.iter().copied());
                 }
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner, o, i, lvl);
-                let rows = self.join_rows(*jointype, o.rows, i.rows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner, lvl));
+                let rows = self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let rows = self.partial_join_rows(raw, outer, rows);
+                let parallel = inner.parallel_aware().then(|| {
+                    let iw = partial_workers(inner);
+                    (i.rows * cp.parallel_divisor(iw), partial_workers(outer))
+                });
                 let others: Vec<&Expr> = jq[hc.len()..].iter().chain(&fq).copied().collect();
                 let keys: Vec<&Expr> = hc.iter().map(|c| inner_key(c)).collect();
                 let sc = cost::SemiCost {
@@ -3925,11 +3987,12 @@ impl<'a> Estimator<'a> {
                         jointype,
                         JoinType::UniqueInner | JoinType::UniqueInnerPartial
                     ),
+                    parallel,
                 };
                 self.hashjoin_est(o, i, &hc, &others, &keys, rows, sc, lvl)
                     .0
             }
-            Plan::Hash { child } => {
+            Plan::Hash { child, .. } => {
                 let mut e = self.est(child, lvl);
                 e.startup = e.total;
                 e
@@ -3952,16 +4015,15 @@ impl<'a> Estimator<'a> {
                         ..sub
                     }
                 } else {
-                    // a base relation's partial scan: the relation's rows
+                    // a scan or join relation's partial path: the relation's
+                    // rows (a partial aggregate's: compute_gather_rows)
                     let mut c: &Plan = child;
                     while let Plan::Sort { child, .. } = c {
                         c = child;
                     }
                     let rows = match c {
-                        Plan::SeqScan { scanrelid, .. } | Plan::TidScan { scanrelid, .. } => {
-                            self.rels.borrow().get(&(lvl, *scanrelid)).map(|r| r.1)
-                        }
-                        _ => None,
+                        Plan::Agg { .. } => None,
+                        c => Some(self.rel_rows(c, lvl)),
                     };
                     if merge.is_empty() {
                         cp.gather(sub, *workers, rows)
@@ -4004,7 +4066,9 @@ impl<'a> Estimator<'a> {
                     p => p,
                 };
                 let (rhs, rhs_rows) = self.semi_rhs(*jointype, outer, inner_plan, o, i, lvl);
-                let rows = self.join_rows(*jointype, o.rows, i.rows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let (orows, irows) = (self.rel_rows(outer, lvl), self.rel_rows(inner_plan, lvl));
+                let rows = self.join_rows(*jointype, orows, irows, &jq, &fq, &rhs, rhs_rows, lvl);
+                let rows = self.partial_join_rows(raw, outer, rows);
                 let others: Vec<&Expr> = jq[mc.len()..].iter().chain(&fq).copied().collect();
                 let f = inner_unique.or_else(|| {
                     self.join_factors(*jointype, &jq, &fq, &rhs, rhs_rows, i.rows, lvl)
@@ -4656,7 +4720,7 @@ impl<'a> Estimator<'a> {
                 let mut p = side;
                 loop {
                     match shown(p, lvl).p {
-                        Plan::Hash { child }
+                        Plan::Hash { child, .. }
                         | Plan::Material { child, .. }
                         | Plan::Memoize { child, .. }
                         | Plan::Sort { child, .. } => p = child,

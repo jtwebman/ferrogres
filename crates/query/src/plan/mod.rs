@@ -4434,6 +4434,7 @@ impl Planner<'_, '_> {
                 && child.as_ref() == Some(&paths[0].0)
             {
                 return (paths.into_iter())
+                    .filter(|p| crate::explain::partial_workers(&p.0) == 0)
                     .map(|(plan, keys, _)| (Some(plan), keys))
                     .collect();
             }

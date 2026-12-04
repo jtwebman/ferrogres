@@ -2343,9 +2343,11 @@ pub enum Plan {
         /// As for [`Plan::NestLoop`].
         inner_unique: Option<(f64, f64)>,
     },
-    /// The inner side of a [`Plan::HashJoin`] (nodeHash.c).
+    /// The inner side of a [`Plan::HashJoin`] (nodeHash.c); `parallel`:
+    /// a Parallel Hash (a shared table built from a partial `child`).
     Hash {
         child: Box<Plan>,
+        parallel: bool,
     },
     /// `child`'s rows, kept for rescans (nodeMaterial.c). A nested loop
     /// reads its inner side once anyway and a merge join keeps the rows
@@ -2669,6 +2671,15 @@ impl Plan {
         }
     }
 
+    /// `parallel_aware`: a parallel scan, a Parallel Hash or its join.
+    pub fn parallel_aware(&self) -> bool {
+        match self {
+            Plan::Hash { parallel, .. } => *parallel,
+            Plan::HashJoin { inner, .. } => inner.parallel_aware(),
+            p => p.parallel_workers() > 0,
+        }
+    }
+
     /// The `(rtindex, attnum)` of each output column of a scan or join.
     pub fn layout(&self) -> Vec<(usize, i16)> {
         match self {
@@ -2705,7 +2716,7 @@ impl Plan {
                 l.extend(inner.layout());
                 l
             }
-            Plan::Hash { child }
+            Plan::Hash { child, .. }
             | Plan::Gather { child, .. }
             | Plan::Material { child, .. }
             | Plan::Memoize { child, .. }

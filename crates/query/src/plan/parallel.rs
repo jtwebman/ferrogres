@@ -221,7 +221,7 @@ impl super::Planner<'_, '_> {
         let Some(partial) = self.partial.clone() else {
             return Ok(Vec::new());
         };
-        let workers = partial.parallel_workers();
+        let workers = crate::explain::partial_workers(&partial);
         if workers == 0 || !self.can_partial_agg() {
             return Ok(Vec::new());
         }
@@ -345,7 +345,7 @@ fn temp(cat: &CatalogSnapshot, relid: Oid) -> bool {
 /// A plan's `parallel_safe`: every node could run in a worker (no CTE,
 /// temporary table, Gather, row locking or window function), every
 /// expression parallel safe.
-fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
+pub(crate) fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
     let ex = |es: &[Expr]| safe(cat, es);
     let ps = |p: &Plan| plan_safe(cat, p);
     match p {
@@ -410,7 +410,7 @@ fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
             qual,
             ..
         } => ex(hashclauses) && ex(joinqual) && ex(qual) && ps(outer) && ps(inner),
-        Plan::Hash { child } | Plan::Material { child, .. } | Plan::Unique { child, .. } => {
+        Plan::Hash { child, .. } | Plan::Material { child, .. } | Plan::Unique { child, .. } => {
             ps(child)
         }
         Plan::Memoize { child, keys, .. } => ex(keys) && ps(child),

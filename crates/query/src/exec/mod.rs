@@ -913,7 +913,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::MergeJoin { .. } => Node::MergeJoin(Box::new(mergejoin::MergeJoin::new(cx, plan)?)),
         // A nested loop keeps its inner rows anyway, a merge join those
         // back to its mark.
-        Plan::Hash { child } | Plan::Material { child, .. } | Plan::Memoize { child, .. } => {
+        Plan::Hash { child, .. } | Plan::Material { child, .. } | Plan::Memoize { child, .. } => {
             init(cx, child)?
         }
         // ponytail: no workers yet; the leader runs the parallel plan

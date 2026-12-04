@@ -462,8 +462,10 @@ pub(crate) fn scan_paths(
 ) -> Result<ScanPaths> {
     rel_paths(cat, env, want, r, |rel, mut paths| {
         let best = paths.remove(cheapest(&paths));
+        // then the partial paths (the join search tells them apart)
         std::iter::once(best)
             .chain(paths)
+            .chain(rel.partial_paths())
             .map(|p| (rel.create_plan(&p), p.pathkeys.clone(), p.disabled))
             .collect()
     })
