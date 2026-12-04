@@ -196,6 +196,17 @@ def gen_maps():
         for enc in index:
             f.write(f'        "{enc}" => include_bytes!("mb/{enc}.bin"),\n')
         f.write("        _ => return None,\n    })\n}\n")
+        # combined characters (one local code <-> two UTF8 characters), sorted by local code
+        f.write("\n/// `LUmap*_combined`: (local code, first UTF8 char, second UTF8 char).\n")
+        f.write("pub fn combined(name: &str) -> &'static [(u32, u32, u32)] {\n    match name {\n")
+        for stem, enc in (("euc_jis_2004", "EUC_JIS_2004"), ("shift_jis_2004", "SHIFT_JIS_2004")):
+            t = read(f"{d}{stem}_to_utf8.map")
+            rows = re.findall(r"\{(0x[0-9a-fA-F]+), (0x[0-9a-fA-F]+), (0x[0-9a-fA-F]+)\}", body(t, r"pg_local_to_utf_combined LUmap\w+_combined\[\d+\]"))
+            f.write(f'        "{enc}" => &[\n')
+            for r in sorted(rows, key=lambda r: int(r[0], 16)):
+                f.write("            (%s, %s, %s),\n" % r)
+            f.write("        ],\n")
+        f.write("        _ => &[],\n    }\n}\n")
 
 
 # ---------------------------------------------------------------- case mapping

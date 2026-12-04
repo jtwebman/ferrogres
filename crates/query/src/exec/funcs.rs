@@ -1993,23 +1993,7 @@ fn enc_conversion(src: &str, dst: &str, s: &[u8], no_error: bool) -> Result<(usi
             "default conversion function for encoding \"%s\" to \"%s\" does not exist", src, dst
         ));
     }
-    let (mut p, mut out) = (0, Vec::new());
-    while p < s.len() {
-        let l = mb::encoding_mblen(src, &s[p..]).max(1);
-        let ch = &s[p..(p + l).min(s.len())];
-        let r = if ch[0] == 0 {
-            Err(mb::invalid_encoding(src, ch))
-        } else {
-            mb::convert(src, dst, ch)
-        };
-        match r {
-            Ok(v) => out.extend(v),
-            Err(_) if no_error => break,
-            Err(e) => return Err(e),
-        }
-        p += l;
-    }
-    Ok((p, out))
+    mb::convert_buf(src, dst, s, no_error)
 }
 
 /// src/port/path.c `canonicalize_path` (Unix): no repeated or trailing
