@@ -396,6 +396,15 @@ fn node(s: &mut Out, e: &Expr) {
                 c.coerceformat as i32
             );
         }
+        Expr::ConvertRowtype(c) => {
+            s.push_str("{CONVERTROWTYPEEXPR :arg ");
+            node(s, &c.arg);
+            w!(
+                " :resulttype {} :convertformat {} :location -1}}",
+                c.resulttype,
+                c.convertformat as i32
+            );
+        }
         Expr::ArrayCoerce(c) => {
             s.push_str("{ARRAYCOERCEEXPR :arg ");
             node(s, &c.arg);

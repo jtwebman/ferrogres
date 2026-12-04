@@ -62,6 +62,7 @@ fn nonnullable(cat: &CatalogSnapshot, e: &Expr, top: bool, out: &mut Vec<VarId>)
         },
         Expr::Relabel(r) => nonnullable(cat, &r.arg, top, out),
         Expr::CoerceViaIO(r) => nonnullable(cat, &r.arg, top, out),
+        Expr::ConvertRowtype(r) => nonnullable(cat, &r.arg, top, out),
         Expr::ArrayCoerce(r) => nonnullable(cat, &r.arg, top, out),
         Expr::Collate(r) => nonnullable(cat, &r.arg, top, out),
         Expr::NullTest(n) if top && n.nulltesttype == NullTestType::IsNotNull && !n.argisrow => {

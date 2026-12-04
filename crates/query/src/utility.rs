@@ -1850,6 +1850,7 @@ pub(crate) fn expr_references(cat: &CatalogSnapshot, e: &Expr) -> Result<Vec<(Oi
             Expr::ScalarArrayOp(o) => add(PG_OPERATOR, o.opno),
             Expr::Relabel(r) => typ_coll(r.resulttype, r.resultcollid),
             Expr::CoerceViaIO(r) => typ_coll(r.resulttype, r.resultcollid),
+            Expr::ConvertRowtype(r) => add(PG_TYPE, r.resulttype),
             Expr::ArrayCoerce(r) => typ_coll(r.resulttype, r.resultcollid),
             Expr::CoerceToDomain(d) => add(PG_TYPE, d.resulttype),
             // an implicit RowExpr of a row type is an expanded whole-row Var,

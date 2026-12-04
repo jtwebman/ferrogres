@@ -1093,6 +1093,13 @@ impl<'a> Ex<'a> {
                     self.coercion(buf, &c.arg, c.resulttype, -1, ctx, lvl, prefix);
                 }
             }
+            Expr::ConvertRowtype(c) => {
+                if c.convertformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr(buf, &c.arg, ctx, lvl, prefix, false);
+                } else {
+                    self.coercion(buf, &c.arg, c.resulttype, -1, ctx, lvl, prefix);
+                }
+            }
             Expr::ArrayCoerce(c) => {
                 self.coercion(buf, &c.arg, c.resulttype, c.resulttypmod, ctx, lvl, prefix)
             }

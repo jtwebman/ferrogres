@@ -49,6 +49,8 @@ pub enum Expr {
     /// `expr COLLATE name`.
     Collate(CollateExpr),
     CoerceViaIO(CoerceViaIO),
+    /// A child table's row type converted to an ancestor's, by column name.
+    ConvertRowtype(Box<ConvertRowtypeExpr>),
     ArrayCoerce(ArrayCoerceExpr),
     Case(CaseExpr),
     CaseTest(CaseTestExpr),
@@ -379,6 +381,16 @@ pub struct CoerceViaIO {
     pub resulttype: Oid,
     pub resultcollid: Oid,
     pub coerceformat: CoercionForm,
+    pub location: Loc,
+}
+
+/// `ConvertRowtypeExpr`: `arg` (a regular composite) as composite type
+/// `resulttype`, columns matched by name (extra ones dropped).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertRowtypeExpr {
+    pub arg: Expr,
+    pub resulttype: Oid,
+    pub convertformat: CoercionForm,
     pub location: Loc,
 }
 
@@ -777,6 +789,7 @@ impl Expr {
             Expr::Collate(c) => c.arg.typ(),
             Expr::Returning(r) => r.retexpr.typ(),
             Expr::CoerceViaIO(c) => c.resulttype,
+            Expr::ConvertRowtype(c) => c.resulttype,
             Expr::ArrayCoerce(c) => c.resulttype,
             Expr::Case(c) => c.casetype,
             Expr::CaseTest(c) => c.type_id,
@@ -900,6 +913,7 @@ impl Expr {
             Expr::Collate(c) => c.coll_oid,
             Expr::Returning(r) => r.retexpr.collation(),
             Expr::CoerceViaIO(c) => c.resultcollid,
+            Expr::ConvertRowtype(_) => 0,
             Expr::ArrayCoerce(c) => c.resultcollid,
             Expr::Case(c) => c.casecollid,
             Expr::CaseTest(c) => c.collation,
@@ -955,6 +969,7 @@ impl Expr {
             Expr::Collate(c) => leftmost(c.location.0, c.arg.location()),
             Expr::Returning(r) => r.retexpr.location(),
             Expr::CoerceViaIO(c) => leftmost(c.location.0, c.arg.location()),
+            Expr::ConvertRowtype(c) => leftmost(c.location.0, c.arg.location()),
             Expr::ArrayCoerce(c) => leftmost(c.location.0, c.arg.location()),
             Expr::Case(c) => c.location.0,
             Expr::CaseTest(_) | Expr::NextValue(_) => -1,
@@ -1013,6 +1028,7 @@ impl Expr {
             Expr::Collate(c) => vec![&c.arg],
             Expr::Returning(r) => vec![&r.retexpr],
             Expr::CoerceViaIO(c) => vec![&c.arg],
+            Expr::ConvertRowtype(c) => vec![&c.arg],
             Expr::ArrayCoerce(c) => vec![&c.arg, &c.elemexpr],
             Expr::Case(c) => {
                 let mut v: Vec<&Expr> = c.arg.iter().map(|a| &**a).collect();
@@ -1088,6 +1104,7 @@ impl Expr {
             Expr::Collate(c) => vec![&mut c.arg],
             Expr::Returning(r) => vec![&mut r.retexpr],
             Expr::CoerceViaIO(c) => vec![&mut c.arg],
+            Expr::ConvertRowtype(c) => vec![&mut c.arg],
             Expr::ArrayCoerce(c) => vec![&mut c.arg, &mut c.elemexpr],
             Expr::Case(c) => {
                 let mut v: Vec<&mut Expr> = c.arg.iter_mut().map(|a| &mut **a).collect();

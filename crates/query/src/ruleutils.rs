@@ -926,6 +926,13 @@ impl<'a, 'b> Dp<'a, 'b> {
                     self.coercion(&c.arg, c.resulttype, -1, e);
                 }
             }
+            Expr::ConvertRowtype(c) => {
+                if c.convertformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr_paren(&c.arg, false, e);
+                } else {
+                    self.coercion(&c.arg, c.resulttype, -1, e);
+                }
+            }
             Expr::ArrayCoerce(c) => {
                 if c.coerceformat == CoercionForm::ImplicitCast && !showimplicit {
                     self.expr_paren(&c.arg, false, e);

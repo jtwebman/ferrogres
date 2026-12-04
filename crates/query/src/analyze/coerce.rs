@@ -147,32 +147,25 @@ impl Cx<'_> {
         }
     }
 
-    /// `typeIsOfTypedTable`: `reltype` is the row type of a typed table of
-    /// type `reloftype` (or a domain over it).
-    /// `typeInheritsFrom` for a child whose columns are exactly the parent's.
-    // ponytail: stock converts with ConvertRowtypeExpr (dropping the child's
-    // extra columns); relabeling a child that has more columns would keep
-    // them in the value, so those casts stay refused.
-    fn child_row_is_parent_row(&self, child: Oid, parent: Oid) -> bool {
-        let rel = |t: Oid| {
-            self.cat
-                .typ(self.cat.base_type(t))
-                .map_or(0, |t| t.typrelid)
-        };
-        let (c, p) = (rel(child), rel(parent));
-        if c == 0 || p == 0 || !self.cat.find_all_inheritors(p).contains(&c) {
-            return false;
-        }
-        let (ca, pa) = (self.cat.columns(c), self.cat.columns(p));
-        pa.len() == ca.len()
-            && pa.iter().zip(ca).all(|(x, y)| {
-                !x.attisdropped
-                    && !y.attisdropped
-                    && x.attname == y.attname
-                    && x.atttypid == y.atttypid
-            })
+    /// `typeInheritsFrom` (pg_inherits.c): `sub` (or a domain over it) is
+    /// the row type of a table inheriting from row type `sup`'s table.
+    fn type_inherits_from(&self, sub: Oid, sup: Oid) -> bool {
+        let c = self
+            .cat
+            .typ(self.cat.base_type(sub))
+            .map_or(0, |t| t.typrelid);
+        let p = self.cat.typ(sup).map_or(0, |t| t.typrelid);
+        c != 0 && p != 0 && c != p && self.cat.find_all_inheritors(p).contains(&c)
     }
 
+    /// `is_complex_array`: an array of a composite type.
+    fn is_complex_array(&self, t: Oid) -> bool {
+        let e = self.cat.element_type(t);
+        e != 0 && self.is_complex(e)
+    }
+
+    /// `typeIsOfTypedTable`: `reltype` is the row type of a typed table of
+    /// type `reloftype` (or a domain over it).
     fn type_is_of_typed_table(&self, reltype: Oid, reloftype: Oid) -> bool {
         let relid = self
             .cat
@@ -214,13 +207,11 @@ impl Cx<'_> {
             if target == RECORD && self.is_complex(input) {
                 continue;
             }
-            if target == RECORDARRAY && self.is_complex(self.cat.element_type(input)) {
+            if target == RECORDARRAY && self.is_complex_array(input) {
                 continue;
             }
-            if self.type_is_of_typed_table(input, target) {
-                continue;
-            }
-            if self.child_row_is_parent_row(input, target) {
+            if self.type_inherits_from(input, target) || self.type_is_of_typed_table(input, target)
+            {
                 continue;
             }
             return false;
@@ -351,17 +342,25 @@ impl Cx<'_> {
         if target == RECORD && self.is_complex(input) {
             return Ok(node);
         }
-        if self.type_is_of_typed_table(input, target) {
-            // ponytail: a ConvertRowtypeExpr in stock; a typed table's columns
-            // are the type's, so relabeling is enough.
-            return Ok(relabel(node, target, -1, cformat, location));
+        if target == RECORDARRAY && self.is_complex_array(input) {
+            // no RelabelType here
+            return Ok(node);
         }
-        if self.child_row_is_parent_row(input, target) {
-            // same columns in the same places: relabeling is ConvertRowtypeExpr
-            return Ok(relabel(node, target, -1, cformat, location));
-        }
-        if target == RECORDARRAY {
-            return Err(super::not_supported("row type coercion"));
+        if self.type_inherits_from(input, target) || self.type_is_of_typed_table(input, target) {
+            // a run-time conversion by column name; a domain input is
+            // relabeled to its base type first
+            let base = self.cat.base_type(input);
+            let arg = if base != input {
+                relabel(node, base, -1, CoercionForm::ImplicitCast, location)
+            } else {
+                node
+            };
+            return Ok(Expr::ConvertRowtype(Box::new(ConvertRowtypeExpr {
+                arg,
+                resulttype: target,
+                convertformat: cformat,
+                location: Loc(location),
+            })));
         }
         Err(error!(
             sqlstate::INTERNAL_ERROR,

@@ -682,6 +682,22 @@ impl Ece<'_, '_> {
                     _ => Expr::CoerceViaIO(c),
                 }
             }
+            // clauses.c T_ConvertRowtypeExpr: nested conversions go straight
+            // from the leaf row to the topmost type
+            Expr::ConvertRowtype(mut c) => {
+                c.arg = self.fold(c.arg)?;
+                if let Expr::ConvertRowtype(inner) = c.arg {
+                    if c.convertformat == CoercionForm::ImplicitCast {
+                        c.convertformat = inner.convertformat;
+                    }
+                    c.arg = inner.arg;
+                }
+                if is_const(&c.arg) {
+                    self.evaluate(Expr::ConvertRowtype(c))?
+                } else {
+                    Expr::ConvertRowtype(c)
+                }
+            }
             Expr::ArrayCoerce(mut a) => {
                 *a.arg = self.fold(*a.arg)?;
                 let saved = self.case_val.take();
@@ -732,7 +748,7 @@ impl Ece<'_, '_> {
                     _ => Expr::Coalesce(CoalesceExpr { args, ..c }),
                 }
             }
-            e @ (Expr::Array(_) | Expr::MinMax(_) | Expr::SubscriptingRef(_)) => {
+            e @ (Expr::Array(_) | Expr::Row(_) | Expr::MinMax(_) | Expr::SubscriptingRef(_)) => {
                 let mut e = e;
                 for c in e.children_mut() {
                     self.fold_mut(c)?;
@@ -811,12 +827,6 @@ impl Ece<'_, '_> {
                     self.fold_mut(f)?;
                 }
                 Expr::Aggref(a)
-            }
-            // ponytail: folds the argument only; stock also folds a FieldSelect of a
-            // constant ROW/record (needs record deform here).
-            Expr::Row(mut r) => {
-                r.args = self.fold_all(std::mem::take(&mut r.args))?;
-                Expr::Row(r)
             }
             Expr::RowCompare(mut r) => {
                 r.largs = self.fold_all(std::mem::take(&mut r.largs))?;
@@ -1137,6 +1147,7 @@ pub(crate) fn contain_leaked_vars(cat: &CatalogSnapshot, e: &Expr) -> bool {
         | Expr::NamedArg(_)
         | Expr::Bool(_)
         | Expr::Relabel(_)
+        | Expr::ConvertRowtype(_)
         | Expr::Collate(_)
         | Expr::Returning(_)
         | Expr::Case(_)
