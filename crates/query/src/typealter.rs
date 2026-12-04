@@ -15,6 +15,7 @@ const PG_TYPE: Oid = 1247;
 const PG_PROC: Oid = 1255;
 const PG_OPERATOR: Oid = 2617;
 const PG_CAST: Oid = 2605;
+const PG_CONSTRAINT: Oid = 2606;
 
 /// The type name of an ALTER TYPE/DOMAIN statement's object.
 fn type_names(obj: &Option<Node>) -> Result<Vec<String>> {
@@ -310,6 +311,21 @@ fn recurse(
                             return Err(report_expr(cx, dep, orig_rel));
                         }
                     }
+                }
+            }
+            // A CHECK constraint on a domain over the type only blocks the
+            // change if its expression refers to the type itself.
+            PG_CONSTRAINT => {
+                let Some(c) = cat.constraint(dep.1) else {
+                    continue;
+                };
+                let uses = c.contypid != typ
+                    || c.conbin.as_ref().is_some_and(|s| {
+                        crate::nodes::read::string_to_node(s)
+                            .is_ok_and(|e| expr_uses_type(&e, typ))
+                    });
+                if uses {
+                    return Err(report_expr(cx, dep, orig_rel));
                 }
             }
             _ => return Err(report_expr(cx, dep, orig_rel)),

@@ -97,7 +97,7 @@ fn cook_domain_default(
 /// `domainAddCheckConstraint`: the new CHECK constraint; returns its
 /// `conbin` and the catalog.
 #[allow(clippy::too_many_arguments)]
-fn add_check(
+pub(crate) fn add_check(
     cx: &Cx,
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
@@ -544,7 +544,7 @@ fn subst_value(e: &mut Expr, v: &Var) {
 
 /// `validateDomainNotNullConstraint` and `validateDomainCheckConstraint`
 /// (`conbin`: `None` for NOT NULL) over every table holding the domain.
-fn validate_domain(
+pub(crate) fn validate_domain(
     cx: &Cx,
     cat: &CatalogSnapshot,
     ctx: &QueryCtx,

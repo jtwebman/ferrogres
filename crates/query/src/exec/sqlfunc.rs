@@ -461,16 +461,43 @@ impl Body {
 }
 
 /// Run `f` (a call of function `funcid`) as the function's owner if it is
-/// SECURITY DEFINER (`fmgr_security_definer`), else as is.
+/// SECURITY DEFINER, with its `SET` items applied for the call
+/// (`fmgr_security_definer`), else as is.
 pub(crate) fn as_definer<T>(
     cx: &ExecCx,
     funcid: Oid,
     f: impl FnOnce(&ExecCx) -> Result<T>,
 ) -> Result<T> {
-    match cx.io.cat.proc(funcid).filter(|p| p.prosecdef) {
-        Some(p) => as_role(cx, p.proowner, f),
-        None => f(cx),
-    }
+    let Some(p) = cx.io.cat.proc(funcid) else {
+        return f(cx);
+    };
+    let run = |cx: &ExecCx| match p.prosecdef {
+        true => as_role(cx, p.proowner, f),
+        false => f(cx),
+    };
+    let (Some(items), Some(env)) = (&p.proconfig, cx.io.env) else {
+        return run(cx);
+    };
+    // ProcessGUCArray at a new nest level; the owner's privileges decide
+    // what the items may set.
+    let owner = if p.prosecdef { p.proowner } else { env.role };
+    let sc = if cx.io.cat.is_superuser(owner) {
+        guc::Context::Suset
+    } else {
+        guc::Context::Userset
+    };
+    let level = {
+        let mut g = env.guc.guc();
+        let level = g.new_nest_level();
+        if let Err(e) = crate::varcmds::set_function_items(&mut g, cx.io.cat, cx.io.sp, items, sc) {
+            g.end_nest_level(true, level);
+            return Err(e);
+        }
+        level
+    };
+    let r = run(cx);
+    env.guc.guc().end_nest_level(true, level);
+    r
 }
 
 /// Run `f` with `role` as the current user (`SetUserIdAndSecContext`).

@@ -2419,7 +2419,11 @@ fn exec_cmd<'a>(
                     .cur
                     .column_dependents(x, relid, a.attnum)?
                     .iter()
-                    .any(|d| d.0 == 2618)
+                    .any(|d| {
+                        d.0 == 2618
+                            || (d.0 == 2606
+                                && tab.cur.constraint(d.1).is_some_and(|c| c.contypid != 0))
+                    })
                 || (tab.cur.rows.publication_rel.iter()).any(|r| r.prrelid == relid)
             {
                 let cur = copy(&tab.cur);

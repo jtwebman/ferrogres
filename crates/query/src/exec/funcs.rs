@@ -275,6 +275,27 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     ])
                 })
                 .collect();
+            // lock.c GetLockStatusData: every backend holds its own virtualxid lock
+            let rows: Vec<_> = std::iter::once(Ok(vec![
+                Some(text(b"virtualxid".to_vec())),
+                None,
+                None,
+                None,
+                None,
+                Some(text(b"1/1".to_vec())),
+                None,
+                None,
+                None,
+                None,
+                Some(text(b"1/1".to_vec())),
+                Some(Datum::from_i32(s.backend_pid)),
+                Some(text(b"ExclusiveLock".to_vec())),
+                Some(Datum::from_bool(true)),
+                Some(Datum::from_bool(true)),
+                None,
+            ]))
+            .chain(rows)
+            .collect();
             // advisory locks: the transaction's and the session's, once each
             let mut adv = env_advisory(s, cx.env()?.xact);
             adv.sort();

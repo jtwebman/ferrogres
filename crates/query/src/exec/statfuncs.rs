@@ -162,6 +162,17 @@ fn activity(cx: &FnCx, a: &[Option<Datum>]) -> Result<super::funcs::Rows> {
             r[25] = Some(Datum::from_bool(false));
             r[27] = Some(Datum::from_bool(false));
             r[28] = Some(Datum::from_bool(false));
+            // Only our own settings are known: compute_query_id on and
+            // track_activities (else the id isn't reported).
+            if pid == env.session.backend_pid && !b.query.is_empty() {
+                let g = env.guc.guc();
+                if g.bool("track_activities") && g.show_opt("compute_query_id").is_some_and(|v| v == "on") {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    b.query.hash(&mut h);
+                    r[30] = Some(Datum::from_i64((h.finish() as i64) | 1));
+                }
+            }
         } else {
             r[5] = t("<insufficient privilege>");
         }
