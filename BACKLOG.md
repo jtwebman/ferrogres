@@ -1132,6 +1132,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: subscription.out (64 lines, 179 run): CREATE/ALTER/DROP SUBSCRIPTION with connect = false / slot_name = NONE (no replication worker: catalog + validation + messages only, subscriptioncmds.c), dependencies on foreign servers (`cannot drop server ... because subscription ... depends on it`, user mapping WARNINGs), pg_stat_subscription_stats + pg_stat_reset_subscription_stats. tablespace.out (95 lines): "REINDEX (TABLESPACE) is not supported yet", "REINDEX SYSTEM and DATABASE is not supported yet" (reindex.c ReindexMultipleTables / ReindexRelationConcurrently not needed — plain REINDEX ... TABLESPACE moves index storage), and other tablespace hunks.
 - done when: subscription and tablespace pass individually (or remaining hunks listed); stock 0 diffs.
 
+### P1-213 encoding validation, builtin-provider case mapping, conversions
+- status: doing (agent, branch p1-213)
+- deps: —
+- owns: crates/types (text functions, encoding conversion, unicode case mapping), crates/query (COMMENT ON CONVERSION)
+- do: encoding.out (179 run): strings with invalid UTF-8 accepted/produced where stock raises "invalid byte sequence for encoding \"UTF8\": 0x%s" (check where the bad bytes enter: convert_from/decode/text input from bytea casts, then length/substring/reverse on them; pg_verifymbstr / pg_encoding_mbcliplen), convert_to with NUL. collate.utf8.out: lower/upper/initcap and case-insensitive matching under the builtin provider collations (C.UTF-8 / PG_C_UTF8, PG_UNICODE_FAST): full Unicode simple/full case mapping incl. titlecase digraphs, final sigma, ß→SS/ẞ (src/common/unicode_case.c, unicode_case_table.h, pg_locale_builtin.c). conversion.out: COMMENT ON CONVERSION; EUC_JIS_2004 combining characters; UTF8↔GB18030 incl. mapping functions and error positions (test_enc_conversion from the regress library?).
+- done when: encoding, collate.utf8, conversion pass individually (or remaining hunks listed); stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
