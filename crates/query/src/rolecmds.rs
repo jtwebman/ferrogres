@@ -4,11 +4,11 @@
 //! `AddRoleMems`, `DelRoleMems`; catalog/pg_shdepend.c
 //! `checkSharedDependencies`).
 //!
-//! ponytail: passwords are stored as given (no SCRAM hashing); DROP OWNED
-//! and REASSIGN OWNED are not here.
+//! ponytail: DROP OWNED and REASSIGN OWNED are not here.
 
 use crate::QueryCtx;
 use crate::analyze::Cx;
+use crate::crypt::{PasswordType, encrypt_password, get_password_type, verifies_empty};
 use crate::grantcmds::{rolespec_oid, session_user_oid};
 use crate::utility::UtilityResult;
 use catalog::{CatalogSnapshot, NewRole, ROLE_PG_DATABASE_OWNER};
@@ -68,6 +68,17 @@ impl St<'_, '_> {
     }
     fn me(&self) -> Oid {
         self.ctx.role
+    }
+    /// user.c: `encrypt_password(Password_encryption, role, password)`.
+    fn hash_password(&mut self, role: &str, p: &str) -> Result<String> {
+        let g = self.ctx.guc.guc();
+        let target = if g.get("password_encryption").as_deref() == Some("md5") {
+            PasswordType::Md5
+        } else {
+            PasswordType::Scram
+        };
+        let (iters, warn) = (g.int("scram_iterations"), g.bool("md5_password_warnings"));
+        encrypt_password(target, role, p, iters, warn, &mut self.notices)
     }
     fn superuser(&self) -> bool {
         self.cat().is_superuser(self.me())
@@ -317,7 +328,7 @@ impl St<'_, '_> {
             _ => None,
         };
         let password = match password {
-            Some(p) if p.is_empty() => {
+            Some(p) if p.is_empty() || verifies_empty(&s.role, &p) => {
                 self.notices.push(report!(
                     Notice,
                     sqlstate::SUCCESSFUL_COMPLETION,
@@ -325,7 +336,8 @@ impl St<'_, '_> {
                 ));
                 None
             }
-            p => p,
+            Some(p) => Some(self.hash_password(&s.role, &p)?),
+            None => None,
         };
         let new = NewRole {
             name: s.role.clone(),
@@ -559,9 +571,15 @@ impl St<'_, '_> {
             sets.push(("rolconnlimit", Some(Datum::from_i32(l))));
         }
         if let Some(d) = o.password {
+            let rolename = self
+                .cat()
+                .authid(roleid)
+                .map(|a| a.rolname.clone())
+                .unwrap_or_default();
             match &d.arg {
-                Some(Node::String(p)) if !p.is_empty() => {
-                    sets.push(("rolpassword", Some(Datum::from_bytes(p.as_bytes()))))
+                Some(Node::String(p)) if !p.is_empty() && !verifies_empty(&rolename, p) => {
+                    let h = self.hash_password(&rolename, p)?;
+                    sets.push(("rolpassword", Some(Datum::from_bytes(h.as_bytes()))))
                 }
                 Some(Node::String(_)) => {
                     self.notices.push(report!(
@@ -665,11 +683,22 @@ impl St<'_, '_> {
                 args!["CREATEROLE", "ADMIN", old],
             ));
         }
-        let snap = self.cat().alter_authid(
-            self.ctx.xact,
-            roleid,
-            vec![("rolname", Some(Datum::from_bytes(types::namein(new))))],
-        )?;
+        let mut sets = vec![("rolname", Some(Datum::from_bytes(types::namein(new))))];
+        // MD5 uses the user name as salt, so clear it on a rename.
+        let md5 = self
+            .cat()
+            .authid(roleid)
+            .and_then(|a| a.rolpassword.as_deref())
+            .is_some_and(|p| get_password_type(p) == PasswordType::Md5);
+        if md5 {
+            sets.push(("rolpassword", None));
+            self.notices.push(report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "MD5 password cleared because of role rename"
+            ));
+        }
+        let snap = self.cat().alter_authid(self.ctx.xact, roleid, sets)?;
         self.cur = Some(snap);
         Ok(())
     }

@@ -319,6 +319,31 @@ pub fn crc32c(data: &[u8]) -> i64 {
     crc(0x82F63B78, data) as i64
 }
 
+/// HMAC-SHA-256 (RFC 2104); matches src/common/hmac.c with PG_SHA256.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut k = if key.len() > 64 { sha256(key) } else { key.to_vec() };
+    k.resize(64, 0);
+    let mut inner: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(msg);
+    let mut outer: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&sha256(&inner));
+    sha256(&outer)
+}
+
+/// PBKDF2-HMAC-SHA-256 producing one 32-byte block (SCRAM's `Hi()`, RFC 7677);
+/// matches src/common/scram-common.c scram_SaltedPassword.
+pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
+    let mut s = salt.to_vec();
+    s.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &s);
+    let mut out = u.clone();
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        out.iter_mut().zip(&u).for_each(|(a, b)| *a ^= b);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +372,27 @@ mod tests {
         assert_eq!(&hex(&sha384(b"abc"))[..16], "cb00753f45a35e8b");
         assert_eq!(crc32(b"123456789"), 0xCBF43926);
         assert_eq!(crc32c(b"123456789"), 0xE3069283);
+    }
+
+    #[test]
+    fn hmac_pbkdf2_vectors() {
+        // RFC 4231 test cases 1 and 2
+        assert_eq!(
+            hex(&hmac_sha256(&[0x0b; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 7914 section 11 (PBKDF2-HMAC-SHA-256)
+        assert_eq!(
+            hex(&pbkdf2_sha256(b"passwd", b"salt", 1)),
+            "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+        );
+        assert_eq!(
+            hex(&pbkdf2_sha256(b"password", b"salt", 4096)),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
     }
 }
