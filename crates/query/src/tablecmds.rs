@@ -3579,6 +3579,96 @@ pub(crate) fn set_schema(
 
 // --- TRUNCATE ---
 
+/// `heap_truncate_find_FKs`: the tables with foreign keys to `of` that
+/// aren't in `of`, by OID.
+/// A partition's copy stands for its topmost constraint: the tables
+/// referencing that one's table count too.
+// matches src/backend/catalog/heap.c heap_truncate_find_FKs
+fn heap_truncate_find_fks(cat: &CatalogSnapshot, of: &[Oid]) -> Vec<Oid> {
+    let mut oids = of.to_vec();
+    loop {
+        let mut v = Vec::new();
+        let mut parents: Vec<Oid> = Vec::new();
+        for c in (cat.rows.constraint.iter())
+            .filter(|c| c.contype == b'f' && oids.contains(&c.confrelid))
+        {
+            if c.conparentid != 0 && !parents.contains(&c.conparentid) {
+                parents.push(c.conparentid);
+            }
+            if !of.contains(&c.conrelid) {
+                v.push(c.conrelid);
+            }
+        }
+        let mut restart = false;
+        let mut i = 0;
+        while i < parents.len() {
+            if let Some(p) = cat.constraint(parents[i]) {
+                if p.conparentid != 0 {
+                    if !parents.contains(&p.conparentid) {
+                        parents.push(p.conparentid);
+                    }
+                } else if !oids.contains(&p.confrelid) {
+                    oids.push(p.confrelid);
+                    restart = true;
+                }
+            }
+            i += 1;
+        }
+        if !restart {
+            v.sort_unstable();
+            v.dedup();
+            return v;
+        }
+    }
+}
+
+/// `heap_truncate_check_FKs`: no table outside `relids` may have a
+/// foreign key to one in it (`temp`: for ON COMMIT DELETE ROWS).
+// matches src/backend/catalog/heap.c heap_truncate_check_FKs
+pub(crate) fn heap_truncate_check_fks(
+    cat: &CatalogSnapshot,
+    relids: &[Oid],
+    temp: bool,
+) -> Result<()> {
+    let oids: Vec<Oid> = (relids.iter().copied())
+        .filter(|&r| {
+            cat.rel(r)
+                .is_some_and(|r| r.relhastriggers || r.relkind == b'p')
+        })
+        .collect();
+    for &relid in &oids {
+        if let Some(&other) = heap_truncate_find_fks(cat, &[relid])
+            .iter()
+            .find(|o| !oids.contains(o))
+        {
+            let name = |r: Oid| cat.rel(r).map_or(String::new(), |r| r.relname.clone());
+            if temp {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "unsupported ON COMMIT and foreign key combination"
+                )
+                .detail(
+                    "Table \"%s\" references \"%s\", but they do not have the same ON COMMIT setting.",
+                    errors::args![name(other), name(relid)],
+                ));
+            }
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot truncate a table referenced in a foreign key constraint"
+            )
+            .detail(
+                "Table \"%s\" references \"%s\".",
+                errors::args![name(other), name(relid)],
+            )
+            .hint(
+                "Truncate table \"%s\" at the same time, or use TRUNCATE ... CASCADE.",
+                errors::args![name(other)],
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn truncate(
     cx: &Cx,
     stmt: &ast::TruncateStmt,
@@ -3655,50 +3745,9 @@ pub(crate) fn truncate(
             relids.push(relid);
         }
     }
-    // heap_truncate_find_FKs: the tables with foreign keys to `of` that
-    // aren't in `of`, by OID.
-    // A partition's copy stands for its topmost constraint: the tables
-    // referencing that one's table count too.
-    let referencing = |of: &[Oid]| -> Vec<Oid> {
-        let mut oids = of.to_vec();
-        loop {
-            let mut v = Vec::new();
-            let mut parents: Vec<Oid> = Vec::new();
-            for c in (cat.rows.constraint.iter())
-                .filter(|c| c.contype == b'f' && oids.contains(&c.confrelid))
-            {
-                if c.conparentid != 0 && !parents.contains(&c.conparentid) {
-                    parents.push(c.conparentid);
-                }
-                if !of.contains(&c.conrelid) {
-                    v.push(c.conrelid);
-                }
-            }
-            let mut restart = false;
-            let mut i = 0;
-            while i < parents.len() {
-                if let Some(p) = cat.constraint(parents[i]) {
-                    if p.conparentid != 0 {
-                        if !parents.contains(&p.conparentid) {
-                            parents.push(p.conparentid);
-                        }
-                    } else if !oids.contains(&p.confrelid) {
-                        oids.push(p.confrelid);
-                        restart = true;
-                    }
-                }
-                i += 1;
-            }
-            if !restart {
-                v.sort_unstable();
-                v.dedup();
-                return v;
-            }
-        }
-    };
     if stmt.behavior == ast::DropBehavior::Cascade {
         loop {
-            let more = referencing(&relids);
+            let more = heap_truncate_find_fks(cat, &relids);
             if more.is_empty() {
                 break;
             }
@@ -3714,30 +3763,7 @@ pub(crate) fn truncate(
             }
         }
     } else {
-        // heap_truncate_check_FKs
-        let oids: Vec<Oid> = (relids.iter().copied())
-            .filter(|&r| {
-                cat.rel(r)
-                    .is_some_and(|r| r.relhastriggers || r.relkind == b'p')
-            })
-            .collect();
-        for &relid in &oids {
-            if let Some(&other) = referencing(&[relid]).iter().find(|o| !oids.contains(o)) {
-                let name = |r: Oid| cat.rel(r).map_or(String::new(), |r| r.relname.clone());
-                return Err(error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "cannot truncate a table referenced in a foreign key constraint"
-                )
-                .detail(
-                    "Table \"%s\" references \"%s\".",
-                    errors::args![name(other), name(relid)],
-                )
-                .hint(
-                    "Truncate table \"%s\" at the same time, or use TRUNCATE ... CASCADE.",
-                    errors::args![name(other)],
-                ));
-            }
-        }
+        heap_truncate_check_fks(cat, &relids, false)?;
     }
     // RESTART IDENTITY: the owned sequences, which we must own
     let mut seqs = Vec::new();
@@ -4050,20 +4076,36 @@ pub fn pre_commit(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
         v.retain(|i| crate::xid_stands(x, i.xid) && ctx.catalog.rel(i.relid).is_some());
         v.clone()
     };
-    let mut cur: Option<CatalogSnapshot> = None;
-    for i in &items {
-        let cat = cur.as_ref().unwrap_or(ctx.catalog);
-        if i.drop {
-            cur = Some(cat.drop_table(x, i.relid)?);
-        } else {
-            cat.truncate_in_place(x, i.relid)?;
+    // matches src/backend/commands/tablecmds.c PreCommit_on_commit_actions:
+    // latest registration first; truncate everything (heap_truncate), then
+    // drop the ON COMMIT DROP tables together, cascading quietly.
+    let truncate: Vec<Oid> = items
+        .iter()
+        .rev()
+        .filter(|i| !i.drop)
+        .map(|i| i.relid)
+        .collect();
+    let drop: Vec<_> = (items.iter().rev())
+        .filter(|i| i.drop)
+        .map(|i| (1259, i.relid, 0))
+        .collect();
+    if !truncate.is_empty() {
+        for &relid in &truncate {
+            crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
+        }
+        heap_truncate_check_fks(ctx.catalog, &truncate, true)?;
+        for &relid in &truncate {
+            ctx.catalog.truncate_in_place(x, relid)?;
         }
         x.command_counter_increment()?;
     }
-    if cur.is_some() {
-        ctx.session.on_commit.borrow_mut().retain(|i| !i.drop);
+    if drop.is_empty() {
+        return Ok(None);
     }
-    Ok(cur)
+    let cx = crate::preparecmds::cx(ctx, "");
+    let cat = crate::typecmds::perform_deletion(&cx, ctx, &drop, true, &mut Vec::new())?;
+    ctx.session.on_commit.borrow_mut().retain(|i| !i.drop);
+    Ok(Some(cat))
 }
 
 /// `RemoveTempRelations` at session end: drop the session's temp tables.

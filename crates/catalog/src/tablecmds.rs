@@ -1505,6 +1505,11 @@ impl CatalogSnapshot {
     /// an ON COMMIT DELETE ROWS one) in place, with its TOAST table; the
     /// TOAST index gets its empty btree back.
     pub fn truncate_in_place(&self, x: &Transaction, relid: Oid) -> Result<()> {
+        // matches src/backend/catalog/heap.c heap_truncate_one_rel:
+        // partitioned tables have no storage
+        if self.rel_row(relid)?.relkind == b'p' {
+            return Ok(());
+        }
         let c = x.cluster();
         x.truncate_storage(self.locator(c, relid)?)?;
         let toast = self.rel_row(relid)?.reltoastrelid;
