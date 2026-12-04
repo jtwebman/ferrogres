@@ -1178,7 +1178,19 @@ fn run_rows(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u64, Ve
     let Plan::ModifyTable { attnums, .. } = plan else {
         unreachable!("not a ModifyTable")
     };
-    let saved = cx.modified_cols.replace(attnums.clone());
+    // an INSERT's own columns were set from the statement's permissions
+    let keep = matches!(
+        plan,
+        Plan::ModifyTable {
+            operation: CmdType::Insert,
+            ..
+        }
+    ) && !cx.modified_cols.borrow().is_empty();
+    let saved = if keep {
+        cx.modified_cols.borrow().clone()
+    } else {
+        cx.modified_cols.replace(attnums.clone())
+    };
     let r = run_rows_inner(cx, plan, after);
     cx.modified_cols.replace(saved);
     r

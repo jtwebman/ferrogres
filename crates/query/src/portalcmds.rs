@@ -506,6 +506,13 @@ pub(crate) fn declare_with(
         )
     };
     let opts = d.options;
+    // matches src/backend/commands/portalcmds.c PerformCursorOpen
+    if opts & CURSOR_OPT_HOLD != 0 && ctx.session.in_security_restricted() {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "cannot create a cursor WITH HOLD within security-restricted operation"
+        ));
+    }
     if opts & CURSOR_OPT_SCROLL != 0 && opts & CURSOR_OPT_NO_SCROLL != 0 {
         return Err(both("SCROLL", "NO SCROLL"));
     }

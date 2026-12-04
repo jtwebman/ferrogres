@@ -1858,6 +1858,12 @@ impl<'f, 'a> Estate<'f, 'a> {
                         }
                     }
                 }
+                // a record variable where a scalar is expected: its value
+                // is cast like any other (exec_stmt_return's generic path)
+                _ if !func.fn_retistuple => {
+                    self.retval = self.datum_value(d)?;
+                    self.rettype = self.datum_type_info(d)?.0;
+                }
                 _ => {
                     let (cols, vals) = self.row_of(d)?;
                     self.rettuple = match vals {
@@ -2742,7 +2748,9 @@ fn portal_fetch(
             } else {
                 p.pos as i64 + count
             };
-            if target < p.pos as i64 && p.no_scroll {
+            // (DoPortalRunFetch: FETCH_ABSOLUTE with a negative count runs to
+            // the end, then steps backward)
+            if (target < p.pos as i64 || (dir == FetchDir::Absolute && count < 0)) && p.no_scroll {
                 return Err(backward_err());
             }
             let t = target.clamp(0, n as i64 + 1) as usize;

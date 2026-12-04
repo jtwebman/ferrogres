@@ -189,7 +189,7 @@ pub(crate) fn refresh(
             "\"%s\" is not a table or materialized view", &rel.relname
         ));
     }
-    if !crate::aclchk::owns(ctx, rel.relowner) {
+    if !crate::aclchk::maintains(ctx, cat, relid) {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied for materialized view %s", &rel.relname
@@ -216,7 +216,11 @@ pub(crate) fn refresh(
             "WITH NO DATA"
         ));
     }
-    if stmt.concurrent && unique_indexes(cat, relid).is_empty() {
+    // RefreshMatViewByOid: run as the owner in a security-restricted operation
+    // matches src/backend/commands/matview.c RefreshMatViewByOid
+    let (ctx, _restricted) = ctx.restricted_as(rel.relowner);
+    let ctx = &ctx;
+    if stmt.concurrent && unique_indexes(ctx, cat, relid)?.is_empty() {
         return Err(error!(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "cannot refresh materialized view \"%s\" concurrently",
@@ -252,18 +256,33 @@ fn quote_ident(s: &str) -> String {
 
 /// The indexes `is_usable_unique_index` accepts: unique, immediate,
 /// valid, not partial, over plain columns only. Each: its key columns.
-fn unique_indexes(cat: &CatalogSnapshot, relid: Oid) -> Vec<Vec<i16>> {
-    cat.indexes_of(relid)
-        .filter(|i| {
-            i.indisunique
-                && i.indimmediate
-                && i.indisvalid
-                && i.indpred.is_none()
-                && i.indnatts > 0
-                && i.indkey.iter().all(|&a| a > 0)
-        })
-        .map(|i| i.indkey[..i.indnkeyatts as usize].to_vec())
-        .collect()
+fn unique_indexes(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Vec<i16>>> {
+    let mut out = Vec::new();
+    for i in cat.indexes_of(relid) {
+        if !(i.indisunique
+            && i.indimmediate
+            && i.indisvalid
+            && i.indnatts > 0
+            && i.indkey.iter().all(|&a| a > 0))
+        {
+            continue;
+        }
+        // is_usable_unique_index: RelationGetIndexPredicate simplifies the
+        // predicate (running immutable functions), `true` is no predicate
+        if let Some(p) = &i.indpred {
+            let mut ecx = crate::copy::bare_cx(ctx);
+            ecx.io.cat = cat;
+            let e = crate::nodes::read::string_to_node(p)?;
+            let folded = crate::plan::clauses::fold_expr(&ecx, e)?;
+            let is_true = matches!(&folded, crate::nodes::Expr::Const(c)
+                if c.value.as_ref().is_some_and(|d| d.as_bool()));
+            if !is_true {
+                continue;
+            }
+        }
+        out.push(i.indkey[..i.indnkeyatts as usize].to_vec());
+    }
+    Ok(out)
 }
 
 /// Run the stored query of matview `relid` (`refresh_matview_datafill`).
@@ -346,7 +365,9 @@ fn refresh_concurrently(
     let new = run_query(ctx, cat, relid)?;
     // the query may have dropped the index (refresh_by_match_merge looks again)
     let after = ctx.session.catalog.borrow().clone();
-    if after.is_some_and(|a| unique_indexes(&a, relid).is_empty()) {
+    if let Some(a) = after
+        && unique_indexes(ctx, &a, relid)?.is_empty()
+    {
         return Err(error!(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "could not find suitable unique index on materialized view \"%s\"", &relname
@@ -382,7 +403,7 @@ fn refresh_concurrently(
     }
     // The key columns of the usable unique indexes: a row only matches
     // itself when none of them is NULL.
-    let mut keys: Vec<usize> = unique_indexes(cat, relid)
+    let mut keys: Vec<usize> = unique_indexes(ctx, cat, relid)?
         .into_iter()
         .flatten()
         .map(|a| a as usize - 1)

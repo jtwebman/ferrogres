@@ -2165,6 +2165,45 @@ fn plpgsql() {
     }
 }
 
+/// `sql/plpgsql_privs_179.sql` (P1-216: security-restricted maintenance
+/// operations, MAINTAIN checks, error detail column visibility, plpgsql
+/// polymorphic ranges and transition tables) through `difftest`, simple and
+/// extended protocol: zero differences.
+#[test]
+fn plpgsql_privs_179() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/plpgsql_privs_179.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "plpgsql_privs_179.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/plpgsql_xact.sql` (P1-66: COMMIT/ROLLBACK in procedures and DO, SET
 /// through SPI, composite values) through `difftest`, simple and extended
 /// protocol: zero differences.

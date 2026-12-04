@@ -342,15 +342,7 @@ impl<'a> Spi<'a> {
         if sp == *self.sp.get() {
             return;
         }
-        let mut known = s.sp_intern.borrow_mut();
-        let r = match known.iter().find(|k| ***k == sp) {
-            Some(k) => *k,
-            None => {
-                let k: &'static SearchPath = Box::leak(Box::new(sp));
-                known.push(k);
-                k
-            }
-        };
+        let r = s.intern_search_path(sp);
         self.sp.set(r);
     }
 
@@ -900,7 +892,15 @@ impl<'a> Spi<'a> {
         self.session().nonatomic.set(nonatomic);
         // A transition table named in a persistent object: statements
         // analyzed here can't see it, which stock reports specially.
+        // (find_expr_references_walker: only objects that store the query)
+        // (stock sees the table in a materialized view's query, then fails
+        // recording its dependencies; a view's query doesn't see it at all)
+        let persistent = matches!(&raw.stmt,
+            Stmt::CreateTableAs(c) if c.objtype == parser::ast::ObjectType::Matview);
         let r = r.map_err(|e| {
+            if !persistent {
+                return e;
+            }
             let name = match &e.message.args[..] {
                 [errors::Arg::Str(n)]
                     if e.code == sqlstate::UNDEFINED_TABLE

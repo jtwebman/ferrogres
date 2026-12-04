@@ -52,6 +52,14 @@ pub struct Opts {
 }
 
 /// define.c `defGetString`.
+/// A scan of a transition table: the planner's FunctionScan whose call is
+/// the table's name (`NamedTuplestoreScan` upstream).
+fn is_enr_scan(p: &Plan) -> bool {
+    matches!(p, Plan::FunctionScan { functions, .. }
+        if matches!(functions.as_slice(), [f]
+            if matches!(&f.funcexpr, Expr::Const(c) if c.consttype == 25) && !f.coldefs.is_empty()))
+}
+
 fn def_string(d: &DefElem) -> Result<String> {
     Ok(match &d.arg {
         None => {
@@ -275,7 +283,8 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             stmt_location: 0,
             stmt_len: 0,
         };
-        let mut p = crate::prepare(sql, &raw, ctx)?;
+        let hooks = crate::EnrHooks(ctx.session);
+        let mut p = crate::prepare_full(sql, &raw, ctx, false, None, None, Some(&hooks))?;
         if scroll && !crate::portalcmds::supports_backward(&p.plan.plan) {
             let child = std::mem::replace(
                 &mut p.plan.plan,
@@ -1392,6 +1401,10 @@ impl<'a> Ex<'a> {
 
     /// `ExplainTargetRel`.
     fn target_rel(&mut self, p: &Plan, lvl: usize) {
+        // (ExplainNode shows no target for a NamedTuplestoreScan)
+        if is_enr_scan(p) {
+            return;
+        }
         let (rti, objectname, tag): (usize, Option<String>, &str) = match p {
             Plan::SeqScan {
                 scanrelid, relid, ..
@@ -1572,6 +1585,12 @@ impl<'a> Ex<'a> {
                 Plan::BitmapAnd { .. } => ("BitmapAnd".into(), "BitmapAnd", None, None),
                 Plan::BitmapOr { .. } => ("BitmapOr".into(), "BitmapOr", None, None),
                 Plan::ValuesScan { .. } => ("Values Scan".into(), "Values Scan", None, None),
+                Plan::FunctionScan { .. } if is_enr_scan(p) => (
+                    "Named Tuplestore Scan".into(),
+                    "Named Tuplestore Scan",
+                    None,
+                    None,
+                ),
                 Plan::FunctionScan { .. } => ("Function Scan".into(), "Function Scan", None, None),
                 Plan::TableFuncScan { .. } => (
                     "Table Function Scan".into(),
@@ -2555,6 +2574,7 @@ impl<'a> Ex<'a> {
                 }
                 if let Plan::FunctionScan { functions, .. } = p
                     && self.opts.verbose
+                    && !is_enr_scan(p)
                 {
                     let fs: Vec<String> = functions
                         .iter()

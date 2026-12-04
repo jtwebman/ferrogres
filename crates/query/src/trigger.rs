@@ -1202,7 +1202,14 @@ impl RelTriggers {
             for (name, rows) in [(&t.row.tgoldtable, &tt.old), (&t.row.tgnewtable, &tt.new)] {
                 if let Some(n) = name {
                     let rows = rows.borrow().iter().map(pick).collect();
-                    enrs.push((n.clone(), Rc::new(rows)));
+                    enrs.push((
+                        n.clone(),
+                        Rc::new(rows),
+                        self.cols
+                            .iter()
+                            .map(|c| (c.name.clone(), c.typ, c.typmod))
+                            .collect(),
+                    ));
                     registered += 1;
                 }
             }
@@ -1640,6 +1647,14 @@ impl AfterQueue {
             {
                 let mut d = deferred_state(env.session, cx.xact);
                 if d.deferred(ev.key(), t.row.tginitdeferred) {
+                    // afterTriggerMarkEvents: deferred events can't wait for
+                    // the end of the operation.
+                    if env.session.in_security_restricted() {
+                        return Err(error!(
+                            sqlstate::INSUFFICIENT_PRIVILEGE,
+                            "cannot fire deferred trigger within security-restricted operation"
+                        ));
+                    }
                     d.events.push(ev);
                     continue;
                 }
