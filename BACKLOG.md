@@ -980,7 +980,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone; whole stock 0 diffs; regress count not lower.
 
 ### P1-197 RowCompare index quals
-- status: todo
+- status: doing (agent, branch p1-197)
 - deps: —
 - owns: crates/query (plan indxpath, exec index scan keys)
 - do: from P1-193: `ROW(c1, c2) <= ROW(2, 5)` as a btree index cond (indxpath.c match_rowcompare_to_indexcol, expand_indexqual_rowcompare incl. `<`→`<=` when truncated to a prefix), costing, executor row-compare scan keys (nbtree SK_ROW_HEADER). index_including hunks; also check create_index / btree_index for row-compare plans.
