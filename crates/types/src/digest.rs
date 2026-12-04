@@ -321,7 +321,11 @@ pub fn crc32c(data: &[u8]) -> i64 {
 
 /// HMAC-SHA-256 (RFC 2104); matches src/common/hmac.c with PG_SHA256.
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
-    let mut k = if key.len() > 64 { sha256(key) } else { key.to_vec() };
+    let mut k = if key.len() > 64 {
+        sha256(key)
+    } else {
+        key.to_vec()
+    };
     k.resize(64, 0);
     let mut inner: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
     inner.extend_from_slice(msg);

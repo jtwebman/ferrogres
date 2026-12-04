@@ -40,7 +40,11 @@ fn parse_scram_secret(secret: &str) -> Option<(i32, Vec<u8>, Vec<u8>)> {
     let (iters, rest) = rest.split_once(':')?;
     let (salt, rest) = rest.split_once('$')?;
     let (stored, server) = rest.split_once(':')?;
-    let key = |k: &str| binary_decode(k.as_bytes(), b"base64").ok().filter(|v| v.len() == 32);
+    let key = |k: &str| {
+        binary_decode(k.as_bytes(), b"base64")
+            .ok()
+            .filter(|v| v.len() == 32)
+    };
     let salt = binary_decode(salt.as_bytes(), b"base64").ok()?;
     let (stored, _) = (key(stored)?, key(server)?);
     (scheme == "SCRAM-SHA-256" && strtol_all(iters))
@@ -64,7 +68,9 @@ pub fn verifies_empty(role: &str, secret: &str) -> bool {
 pub fn get_password_type(p: &str) -> PasswordType {
     if p.len() == MD5_PASSWD_LEN
         && p.starts_with("md5")
-        && p[3..].bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        && p[3..]
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     {
         PasswordType::Md5
     } else if parse_scram_secret(p).is_some() {
@@ -154,11 +160,17 @@ mod tests {
     #[test]
     fn types() {
         assert!(get_password_type("md5cd3578025fe2c3d7ed1b9a9b26238b70") == PasswordType::Md5);
-        assert!(get_password_type("md5CD3578025fe2c3d7ed1b9a9b26238b70") == PasswordType::Plaintext);
+        assert!(
+            get_password_type("md5CD3578025fe2c3d7ed1b9a9b26238b70") == PasswordType::Plaintext
+        );
         assert!(get_password_type("SCRAM-SHA-256$1234") == PasswordType::Plaintext);
         let s = scram_secret("foo", 4096).unwrap();
         assert!(get_password_type(&s) == PasswordType::Scram);
-        assert!(get_password_type("SCRAM-SHA-256$4096:VLK4RMaQLCvNtQ==$6YtlR4t69SguDiwFvbVgVZtuz6gpJQQqUMZ7IQJK5yI=:ps75jrHeYU4lXCcXI4O8oIdJ3eO8o2jirjruw9phBTo=") == PasswordType::Scram);
+        assert!(
+            get_password_type(
+                "SCRAM-SHA-256$4096:VLK4RMaQLCvNtQ==$6YtlR4t69SguDiwFvbVgVZtuz6gpJQQqUMZ7IQJK5yI=:ps75jrHeYU4lXCcXI4O8oIdJ3eO8o2jirjruw9phBTo="
+            ) == PasswordType::Scram
+        );
         let mut n = Vec::new();
         let e = encrypt_password(PasswordType::Md5, "u", "p", 4096, false, &mut n).unwrap();
         assert_eq!(e, "md5".to_string() + &hex(&md5(b"pu")));
