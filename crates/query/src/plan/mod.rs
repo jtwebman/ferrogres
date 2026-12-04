@@ -1951,8 +1951,10 @@ pub(crate) fn reduce_nulltests(
     for c in e.children_mut() {
         reduce_nulltests(cat, relid, rti, c);
     }
-    let is_true = |x: &Expr| matches!(x, Expr::Const(k) if k.consttype == types::typoid::BOOL && k.value.as_ref().is_some_and(|d| d.as_bool()));
-    let is_false = |x: &Expr| matches!(x, Expr::Const(k) if k.consttype == types::typoid::BOOL && k.value.as_ref().is_some_and(|d| !d.as_bool()));
+    let is_const_bool = |x: &Expr, v: bool| {
+        matches!(x, Expr::Const(k) if k.consttype == types::typoid::BOOL
+            && k.value.as_ref().is_some_and(|d| d.as_bool() == v))
+    };
     match e {
         Expr::NullTest(n) if !n.argisrow => {
             if let Expr::Var(v) = &*n.arg
@@ -1970,16 +1972,12 @@ pub(crate) fn reduce_nulltests(
         }
         Expr::Bool(b) if matches!(b.boolop, BoolExprType::And | BoolExprType::Or) => {
             let and = b.boolop == BoolExprType::And;
-            let (neutral, absorbing): (&dyn Fn(&Expr) -> bool, &dyn Fn(&Expr) -> bool) = if and {
-                (&is_true, &is_false)
-            } else {
-                (&is_false, &is_true)
-            };
-            if let Some(k) = b.args.iter().find(|a| absorbing(a)) {
+            let (neutral, absorbing) = (and, !and);
+            if let Some(k) = b.args.iter().find(|a| is_const_bool(a, absorbing)) {
                 *e = k.clone();
                 return;
             }
-            b.args.retain(|a| !neutral(a));
+            b.args.retain(|a| !is_const_bool(a, neutral));
             match b.args.len() {
                 0 => *e = clauses::bool_const(Some(and)),
                 1 => *e = b.args.pop().expect("one argument"),

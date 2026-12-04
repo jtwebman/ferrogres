@@ -367,7 +367,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             let params = || Params::from_guc(&ctx.guc.guc());
             let one = |p: &Planned| {
                 let mut x = Ex::with_params(ctx, p, &opts, params(), ext.clone());
-                x.enable = ex.enable.clone();
+                x.enable = ex.enable;
                 x.out.begin();
                 let top = p.levels.len().saturating_sub(1);
                 let mut trivial = HashSet::new();
