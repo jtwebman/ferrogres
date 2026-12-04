@@ -1446,7 +1446,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             }
             let (mut plan, post) = make_sort_input_target(cat, q, plan);
             if q.command_type == CmdType::Select {
-                mark_projecting_scan(&mut plan);
+                // the top target list's junk columns (create_plan's
+                // apply_tlist_labeling reaches the scan through the Sort,
+                // Unique and Limit sharing its target list)
+                let junk = post.is_none() && q.target_list.iter().any(|t| t.resjunk);
+                mark_projecting_scan(&mut plan, junk);
             }
             out.push((p.push_target(project_set(cat, plan)?), hashed, post));
         }
@@ -2351,8 +2355,9 @@ fn push_into_subquery(
 
 /// A projection `Result` right over a Subquery Scan that returns other
 /// columns than the subquery's (in order) makes the scan non-trivial
-/// (`trivial_subqueryscan`: stock's scan would do the projection).
-fn mark_projecting_scan(p: &mut Plan) {
+/// (`trivial_subqueryscan`: stock's scan would do the projection), as do
+/// `junk` columns in it (their resjunk differs from the subquery's).
+fn mark_projecting_scan(p: &mut Plan, junk: bool) {
     if let Plan::Result {
         tlist,
         child: Some(c),
@@ -2371,7 +2376,8 @@ fn mark_projecting_scan(p: &mut Plan) {
         let union = matches!(&**child, Plan::Result { child: Some(c), .. }
             if matches!(**c, Plan::SubqueryScan { level: None, .. }));
         let exact = union
-            || tlist.len() == *ncols
+            || !junk
+            && tlist.len() == *ncols
             && (tlist.iter().enumerate()).all(|(i, e)| {
                 matches!(e, Expr::Var(v) if v.varno == *scanrelid && v.varattno as usize == i + 1)
             });
@@ -3665,20 +3671,51 @@ impl Planner<'_, '_> {
         if q.set_operations.is_none() {
             sorted = by.iter().flatten().collect();
         }
+        // make_pathkeys_for_sortclauses: keys that are constant, or that a
+        // WHERE clause equates to a constant, are redundant.
+        // ponytail: the WHERE clause only without grouping or windows.
+        let mut quals = Vec::new();
+        if q.set_operations.is_none()
+            && !q.has_aggs
+            && !q.has_window_funcs
+            && q.group_clause.is_empty()
+            && q.grouping_sets.is_empty()
+            && let Some(w) = &q.jointree.quals
+        {
+            conjuncts(w.clone(), &mut quals);
+        }
+        let redundant = |sc: &SortGroupClause| {
+            q.set_operations.is_none()
+                && (const_sort_key(q, sc)
+                    || (!quals.is_empty()
+                        && indxpath::sort_pathkeys(
+                            cat,
+                            &q.target_list,
+                            std::slice::from_ref(sc),
+                            &quals,
+                        )
+                        .is_some_and(|k| k.is_empty())))
+        };
+        sorted.retain(|sc| !redundant(sc));
+        let order: Vec<&SortGroupClause> =
+            q.sort_clause.iter().filter(|sc| !redundant(sc)).collect();
         let mut cands = Vec::new();
         if q.distinct_clause.is_empty() {
             cands.push((plan, sorted));
         } else {
-            let dclauses: Vec<&SortGroupClause> = q.distinct_clause.iter().collect();
-            let can_sort = dclauses.iter().all(|c| c.sortop != 0);
-            let procs: Option<Vec<(Oid, Oid)>> = dclauses
+            let all: Vec<&SortGroupClause> = q.distinct_clause.iter().collect();
+            // distinct_pathkeys
+            let dclauses: Vec<&SortGroupClause> =
+                all.iter().copied().filter(|sc| !redundant(sc)).collect();
+            let can_sort = all.iter().all(|c| c.sortop != 0);
+            let procs: Option<Vec<(Oid, Oid)>> = all
                 .iter()
                 .map(|c| group_hash_procs(cat, c.eqop, sgc_type(q, c)))
                 .collect();
             let allow_hash =
                 !can_sort || (!q.has_distinct_on && self.g.env.is_some_and(|e| e.enable.hashagg));
             if let Some(procs) = procs.filter(|_| allow_hash && cheapest) {
-                let group = dclauses
+                let group = all
                     .iter()
                     .map(|c| SortKey {
                         col: sort_group_col(tl, c),
@@ -3698,12 +3735,12 @@ impl Planner<'_, '_> {
             }
             if can_sort {
                 // DISTINCT ON sorts by the ORDER BY if that is longer.
-                let by: Vec<&SortGroupClause> =
-                    if q.has_distinct_on && q.sort_clause.len() > q.distinct_clause.len() {
-                        q.sort_clause.iter().collect()
-                    } else {
-                        dclauses.clone()
-                    };
+                let by: Vec<&SortGroupClause> = if q.has_distinct_on && order.len() > dclauses.len()
+                {
+                    order.clone()
+                } else {
+                    dclauses.clone()
+                };
                 let dkeys = sort_keys(cat, tl, &dclauses)?;
                 // get_useful_pathkeys_for_distinct: also the input's
                 // leading keys first, then the rest
@@ -3749,36 +3786,31 @@ impl Planner<'_, '_> {
                             child: Box::new(plan.clone()),
                         }
                     };
-                    let unique = Plan::Unique {
-                        keys: dkeys.clone(),
-                        child: Box::new(child),
+                    // all keys redundant: every row is the same, take
+                    // the first
+                    let unique = if dkeys.is_empty() {
+                        Plan::Limit {
+                            offset: None,
+                            count: Some(Expr::Const(Const {
+                                consttype: types::typoid::INT8,
+                                consttypmod: -1,
+                                constcollid: 0,
+                                constlen: 8,
+                                value: Some(types::Datum::from_i64(1)),
+                                location: Loc(-1),
+                            })),
+                            ties: Vec::new(),
+                            child: Box::new(child),
+                        }
+                    } else {
+                        Plan::Unique {
+                            keys: dkeys.clone(),
+                            child: Box::new(child),
+                        }
                     };
                     cands.insert(0, (unique, by));
                 }
             }
-        }
-        // make_pathkeys_for_sortclauses: ORDER BY keys a WHERE clause
-        // equates to a constant are redundant.
-        // ponytail: only without grouping, windows, DISTINCT or set operations.
-        let mut order: Vec<&SortGroupClause> = q.sort_clause.iter().collect();
-        if q.set_operations.is_none() {
-            // a constant key (EC_MUST_BE_REDUNDANT)
-            order.retain(|sc| !const_sort_key(q, sc));
-        }
-        if q.set_operations.is_none()
-            && !q.has_aggs
-            && !q.has_window_funcs
-            && q.group_clause.is_empty()
-            && q.grouping_sets.is_empty()
-            && q.distinct_clause.is_empty()
-            && let Some(w) = &q.jointree.quals
-        {
-            let mut quals = Vec::new();
-            conjuncts(w.clone(), &mut quals);
-            order.retain(|sc| {
-                indxpath::sort_pathkeys(cat, &q.target_list, std::slice::from_ref(*sc), &quals)
-                    .is_none_or(|k| !k.is_empty())
-            });
         }
         let mut out = Vec::new();
         for (mut plan, sorted) in cands {
@@ -5811,7 +5843,7 @@ impl Planner<'_, '_> {
             qual,
             child,
         };
-        mark_projecting_scan(&mut plan);
+        mark_projecting_scan(&mut plan, false);
         let nactive = active.len();
         let mut top_qual = Vec::new();
         // make_pathkeys_for_window: keys a WHERE clause equates to a
