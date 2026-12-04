@@ -1207,11 +1207,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those files pass individually (or leftovers listed); stock 0 diffs.
 
 ### P1-222 small-file sweep B: foreign_key, predicate, plpgsql, privileges
-- status: todo
+- status: doing (agent, branch p1-222)
 - deps: —
 - owns: crates/query (rules on DELETE in EXPLAIN, ATTACH busy check, predtest, index matching IS TRUE), crates/plpgsql (record return check)
 - do: 185 run: foreign_key — EXPLAIN of a DELETE with a DO ALSO rule shows only the original plan (rule action plans missing); ATTACH PARTITION must raise "cannot ALTER TABLE \"%s\" because it is being used by active queries in this session"; predicate — index on `(a < 5 AND …)` expression used for `IS TRUE` (Index Cond `= true`), partial index predicate implied with IS NOT NULL clauses; plpgsql — RETURN of a row with an unknown-typed column into compostype must error "returned record type does not match expected record type"; privileges — C-language cast function priv_testenum1_to_json "not implemented", nestloop vs hash with leaky operator `<<<`.
 - done when: those hunks gone (parallel Gather hunks excepted); stock 0 diffs.
+
+### P1-223 ordered reltarget (EXPLAIN VERBOSE Output column order)
+- status: todo
+- deps: —
+- owns: crates/query (plan/mod.rs reltarget, build_physical_tlist users)
+- do: reltarget is a BTreeSet sorted by attno, so scan Output lists ctid first and orders columns by attno; upstream adds Vars in order of appearance (build_base_rel_tlists / add_vars_to_targetlist, then quals) — e.g. update.out `Output: t.a, t.ctid`, many join.out/union/with Output lines. Also don't emit columns only referenced by quals evaluated at the scan (extra `t.c`). Make reltarget an insertion-ordered set; check EXPLAIN VERBOSE across stock tests.
+- done when: update.out hunk at ~185 gone; Output-line hunks in join/union/with drop (report counts); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
