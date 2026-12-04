@@ -1113,7 +1113,7 @@ fn complete_expr(cx: &Cx, e: &mut Expr, res: &mut Result<()>) {
             *res = complete_query(cx, &mut s.subselect);
         }
         // get_promoted_array_type
-        if s.sub_link_type == SubLinkType::Array && cx.cat.element_type(s.typ) == 0 {
+        if s.sub_link_type == SubLinkType::Array && cx.array_type(s.typ) != 0 {
             s.typ = cx.array_type(s.typ);
         }
     }

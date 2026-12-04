@@ -166,10 +166,9 @@ impl ParseState<'_> {
                 collid = e.collation();
                 if kind == SubLinkType::Array {
                     // get_promoted_array_type
-                    let t = if self.cx.cat.element_type(typ) != 0 {
-                        typ
-                    } else {
-                        self.cx.array_type(typ)
+                    let t = match self.cx.array_type(typ) {
+                        0 if self.cx.cat.element_type(typ) != 0 => typ,
+                        t => t,
                     };
                     if t == 0 {
                         return Err(error!(
