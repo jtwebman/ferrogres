@@ -933,7 +933,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-188 triggers leftovers (after trigger_return_old)
-- status: doing (agent, branch p1-188)
+- status: done (left: ON CONFLICT DO UPDATE and INSTEAD OF view path still call before_statement directly (not reachable via RI); RI statements don't run under a recorded role)
 - deps: —
 - owns: crates/query (trigger.rs, fkeys RI actions, ruleutils whole-row deparse, security definer in triggers)
 - do: triggers regress, 21 diff lines left: pg_get_triggerdef deparses `(old.*) IS DISTINCT FROM (new.*)` with extra parens (ruleutils: whole-row Var in WHEN); BEFORE STATEMENT DELETE triggers fire again for each FK cascade level on self_ref/trig_table (stock fires statement triggers for RI cascades once per query level as AfterTriggerBeginQuery…); SECURITY DEFINER trigger function / current_user inside triggers ("I am regress_caller"/"I am regress_fn_owner": triggers run as the function owner when SECURITY DEFINER, else the invoking role, not the session user).
@@ -1616,6 +1616,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-188: whole-row Var counts as simple in ruleutils is_simple (WHEN old.* IS DISTINCT FROM new.*); BEFORE STATEMENT triggers fire once per table/event across RI cascades (TransTables.before_done, before_statement_once); deferred AFTER events fire as the role that queued them (ats_rolid). triggers passes individually. Cases in stock test triggers2.
 - (lead) regress.c trigger_return_old stand-in (returns tg_trigtuple): triggers 114→21. Case in stock test regress_cfuncs. Leftovers → P1-188.
 - P1-187: CREATE RULE ... DO [ALSO|INSTEAD] NOTIFY (Query.utility; ev_action byte-identical with stock incl. NOTIFYSTMT), utility actions fired as separate queries, pg_get_ruledef/\d deparse, COPY "must not be a utility command"; also rule SELECT/VALUES action rows now reach the client (were dropped) and FOR UPDATE OF unknown relation error. copydml 8→0, rules 133→103. Stock test rule_notify.
 - P4-4b: SP-GiST inet_ops (types/spgist_inet.rs, network_spgist.c, can_return) and range_ops (types/spgist_range.rs, rangetypes_spgist.c; comparison from the column's range type via query/spgistutil.rs). All SP-GiST statements in inet and rangetypes match; inet+rangetypes 171→132. Stock test spgist_inet_range.
