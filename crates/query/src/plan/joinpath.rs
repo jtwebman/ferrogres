@@ -4251,6 +4251,14 @@ impl Planner<'_, '_> {
         };
         self.g.nparams = nparams;
         self.presorted = sorted;
+        let phvs: Vec<JoinPhv> = (self.q.placeholders.iter())
+            .filter(|p| !p.eval_at.is_empty())
+            .map(|p| {
+                let mut e = p.expr.clone();
+                super::fold_consts(cat, &mut e);
+                (p.rti, p.attno, e, p.eval_at.clone())
+            })
+            .collect();
         let b = Builder {
             cat,
             plans: &plans,
@@ -4258,6 +4266,9 @@ impl Planner<'_, '_> {
             members: &members,
             ec: &info,
             lparams: &lparams,
+            phvs: &phvs,
+            phv_only: &self.phv_only,
+            upper: &self.upper_needed,
         };
         self.join_inputs = (alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
@@ -4504,7 +4515,16 @@ struct Builder<'b> {
     ec: &'b EcInfo,
     /// The parameters of the LATERAL relations' scans.
     lparams: &'b HashMap<usize, Vec<(usize, Expr)>>,
+    phvs: &'b [JoinPhv],
+    /// The columns only `phvs` read above the scans.
+    phv_only: &'b std::collections::HashSet<(usize, i16)>,
+    /// The columns read above the scans (`reltarget`).
+    upper: &'b HashMap<usize, super::AttSet>,
 }
+
+/// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
+/// expression and `ph_eval_at`.
+type JoinPhv = (usize, i16, Expr, BTreeSet<usize>);
 
 impl Builder<'_> {
     fn exprs(&self, ids: &[usize]) -> Vec<Expr> {
@@ -4540,6 +4560,43 @@ impl Builder<'_> {
                 }
             })
             .collect()
+    }
+
+    /// `join` of `o` and `i` computing the PlaceHolderVars first computable
+    /// there (placeholder.c `add_placeholders_to_joinrel`; above it
+    /// setrefs.c `fix_join_expr` matches them as Vars), without the columns
+    /// only PlaceHolderVars computed at or below it read
+    /// (`build_joinrel_tlist`).
+    fn with_phvs(&self, join: Plan, o: &BTreeSet<usize>, i: &BTreeSet<usize>) -> Plan {
+        let rels = o | i;
+        let here: Vec<&JoinPhv> = (self.phvs.iter())
+            .filter(|p| p.3.is_subset(&rels) && !p.3.is_subset(o) && !p.3.is_subset(i))
+            .collect();
+        if here.is_empty() {
+            return join;
+        }
+        let mut layout = Vec::new();
+        let mut tlist = Vec::new();
+        for (r, a) in join.layout() {
+            let reads = |e: &Expr| e.vars().iter().any(|v| (v.varno, v.varattno) == (r, a));
+            if !self.upper.get(&r).is_some_and(|s| s.contains(&a))
+                || self.phv_only.contains(&(r, a))
+                    && (self.phvs.iter()).all(|p| !reads(&p.2) || p.3.is_subset(&rels))
+            {
+                continue;
+            }
+            layout.push((r, a));
+            tlist.push(crate::analyze::var(r, a, 0, -1, 0));
+        }
+        for p in here {
+            layout.push((p.0, p.1));
+            tlist.push(p.2.clone());
+        }
+        Plan::Project {
+            tlist,
+            layout,
+            child: Box::new(join),
+        }
     }
 
     fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {
@@ -4614,7 +4671,19 @@ impl Builder<'_> {
                 hit_ratio: m.hit_ratio,
                 mem_limit: m.mem_limit,
             },
-            Shape::Dummy(inner, relids) => dummy(&self.build(inner), relids.clone()),
+            // (the PlaceHolderVars stay computed above it, for EXPLAIN)
+            Shape::Dummy(inner, relids) => match self.build(inner) {
+                Plan::Project {
+                    tlist,
+                    layout,
+                    child,
+                } => Plan::Project {
+                    tlist,
+                    layout,
+                    child: Box::new(dummy(&child, relids.clone())),
+                },
+                p => dummy(&p, relids.clone()),
+            },
             Shape::Unique {
                 child,
                 keys,
@@ -4712,7 +4781,7 @@ impl Builder<'_> {
                     joinqual = self.joined(joinqual_ids, &o, &i, false);
                     qual = self.joined(qual_ids, &o, &i, false);
                 }
-                match method {
+                let join = match method {
                     Method::Hash { parallel, .. } => Plan::HashJoin {
                         jointype: *jointype,
                         outer: Box::new(outer),
@@ -4799,7 +4868,8 @@ impl Builder<'_> {
                         },
                         inner_unique: *unique,
                     },
-                }
+                };
+                self.with_phvs(join, &shape_rels(so), &shape_rels(si))
             }
         }
     }

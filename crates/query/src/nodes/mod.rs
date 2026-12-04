@@ -1681,14 +1681,19 @@ pub struct Query {
     pub utility: Option<Box<parser::ast::NotifyStmt>>,
 }
 
-/// `PlaceHolderVar` + `PlaceHolderInfo` of a single evaluation relation:
-/// `expr` computed at the scan of `rti` and read above it as the Var
-/// `(rti, attno)` (`attno` >= [`PHV_ATTNO`]), so outer joins above null it.
+/// `PlaceHolderVar` + `PlaceHolderInfo`: `expr` read above where it is
+/// evaluated as the Var `(rti, attno)` (`attno` >= [`PHV_ATTNO`]), so outer
+/// joins above null it. With `eval_at` empty it is computed at the scan of
+/// table `rti`; else `rti` is a range table entry no scan reads (a join's,
+/// a pulled-up subquery's) and `eval_at` the relations of the join that
+/// computes it: their syntactic scope (`phrels`) until the planner
+/// narrows it to `ph_eval_at`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaceHolder {
     pub rti: usize,
     pub attno: i16,
     pub expr: Expr,
+    pub eval_at: std::collections::BTreeSet<usize>,
 }
 
 /// The first attnum of [`PlaceHolder`] columns.
@@ -2209,6 +2214,15 @@ pub enum Plan {
         tlist: Vec<Expr>,
         qual: Vec<Expr>,
         child: Option<Box<Plan>>,
+    },
+    /// A join that computes PlaceHolderVars (placeholder.c
+    /// `add_placeholders_to_joinrel`: stock evaluates them in the join's
+    /// target list): `tlist` over `child`, returned labeled `layout`.
+    /// EXPLAIN shows it as `child` with `tlist` as its output.
+    Project {
+        tlist: Vec<Expr>,
+        layout: Vec<(usize, i16)>,
+        child: Box<Plan>,
     },
     SeqScan {
         scanrelid: usize,
@@ -2772,7 +2786,7 @@ impl Plan {
             Plan::Append { apprelid, cols, .. } if *apprelid > 0 => {
                 cols.iter().map(|&a| (*apprelid, a)).collect()
             }
-            Plan::Dummy { layout, .. } => layout.clone(),
+            Plan::Dummy { layout, .. } | Plan::Project { layout, .. } => layout.clone(),
             Plan::Result { tlist, .. } => (1..=tlist.len() as i16)
                 .map(|a| (RESULT_VARNO, a))
                 .collect(),

@@ -805,6 +805,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             .collect::<Result<Vec<_>>>()
     };
     Ok(match plan {
+        Plan::Project { tlist, child, .. } => Node::Result {
+            tlist: quals(tlist, &layout_of(&child.layout()))?,
+            qual: Vec::new(),
+            child: Some(Box::new(init(cx, child)?)),
+            done: false,
+        },
         Plan::Result { tlist, qual, child } => {
             let l = child
                 .as_ref()

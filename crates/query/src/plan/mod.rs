@@ -85,7 +85,7 @@ use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use indxpath::ConstraintExclusion;
 use parser::ast::{BoolExprType, JoinType};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use storage::Oid;
 
 const BTORDER_PROC: i16 = 1;
@@ -1228,6 +1228,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         outerjoin::reduce_outer_joins(g.cat, &mut q);
         analyzejoins::remove_useless_joins(g.cat, &mut q);
     }
+    wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
     let inh = expand_inherited_tables(g.cat, &mut q)?;
     let q = &q;
@@ -1240,6 +1241,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         phv_quals: HashMap::new(),
         inh,
         upper_needed: HashMap::new(),
+        phv_only: HashSet::new(),
         want: None,
         presorted: false,
         total_table_pages: 0.0,
@@ -1830,6 +1832,9 @@ struct Planner<'a, 'g> {
     inh: HashMap<usize, Vec<InhChild>>,
     /// Attnums used above each relation's scan (`reltarget`).
     upper_needed: HashMap<usize, AttSet>,
+    /// The columns of `upper_needed` only join PlaceHolderVars read: the
+    /// join computing them doesn't return them.
+    phv_only: HashSet<(usize, i16)>,
     /// The ORDER BY / LIMIT a lone table's scan may satisfy.
     want: Option<(usize, indxpath::Want)>,
     /// That scan returns the rows in ORDER BY order.
@@ -2590,6 +2595,7 @@ fn is_dummy_plan(p: &Plan) -> bool {
             child: Some(child), ..
         }
         | Plan::Sort { child, .. }
+        | Plan::Project { child, .. }
         | Plan::Limit { child, .. } => is_dummy_plan(child),
         _ => false,
     }
@@ -3044,7 +3050,9 @@ fn has_pathkeys(mut p: &Plan) -> bool {
             Plan::Limit { child, .. }
             | Plan::LockRows { child, .. }
             | Plan::Unique { child, .. } => child,
-            Plan::Result { child: Some(c), .. } | Plan::ProjectSet { child: Some(c), .. } => c,
+            Plan::Result { child: Some(c), .. }
+            | Plan::ProjectSet { child: Some(c), .. }
+            | Plan::Project { child: c, .. } => c,
             _ => return false,
         }
     }
@@ -3093,7 +3101,9 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
             | Plan::LockRows { child, .. }
             | Plan::Unique { child, .. }
             | Plan::WindowAgg { child, .. } => child,
-            Plan::Result { child: Some(c), .. } | Plan::ProjectSet { child: Some(c), .. } => c,
+            Plan::Result { child: Some(c), .. }
+            | Plan::ProjectSet { child: Some(c), .. }
+            | Plan::Project { child: c, .. } => c,
             Plan::SetOp {
                 hashed,
                 left,
@@ -4248,15 +4258,21 @@ impl Planner<'_, '_> {
         // list's Vars first, then those of the quals needed above the scan)
         let mut count: HashMap<(usize, i16), i64> = HashMap::new();
         let mut occ: Vec<(usize, i16)> = Vec::new();
+        // (the uses outside the join PlaceHolderVars)
+        let mut non_phv: HashMap<(usize, i16), i64> = HashMap::new();
         for e in q.exprs() {
             if self.placeholder_expr(e) {
                 continue;
             }
             let ret = self.target_returning(e);
+            let phv = self.join_placeholder_expr(e);
             for v in e.vars() {
                 if !(ret && v.varno == q.result_relation) {
                     *count.entry((v.varno, v.varattno)).or_default() += 1;
                     occ.push((v.varno, v.varattno));
+                    if !phv {
+                        *non_phv.entry((v.varno, v.varattno)).or_default() += 1;
+                    }
                 }
             }
         }
@@ -4293,6 +4309,13 @@ impl Planner<'_, '_> {
                 for v in rte.security_quals.iter().flat_map(|e| e.vars()) {
                     *count.entry((v.varno, v.varattno)).or_default() -= 1;
                 }
+            }
+        }
+        // the columns only join PlaceHolderVars read above the scan
+        for (k, &all) in &skip {
+            let below = all - count[k];
+            if count[k] > 0 && non_phv.get(k).copied().unwrap_or(0) - below <= 0 {
+                self.phv_only.insert(*k);
             }
         }
         // the uses removed above are taken to be the latest ones (the target list comes first)
@@ -4569,10 +4592,15 @@ impl Planner<'_, '_> {
                 .any(|t| std::ptr::eq(&t.expr, e))
     }
 
-    /// `e` is a PlaceHolderVar's expression (read only where it is
-    /// evaluated).
+    /// `e` is the expression of a PlaceHolderVar a scan computes (read
+    /// only there).
     fn placeholder_expr(&self, e: &Expr) -> bool {
-        self.q.placeholders.iter().any(|p| std::ptr::eq(&p.expr, e))
+        (self.q.placeholders.iter()).any(|p| p.eval_at.is_empty() && std::ptr::eq(&p.expr, e))
+    }
+
+    /// `e` is the expression of a PlaceHolderVar a join computes.
+    fn join_placeholder_expr(&self, e: &Expr) -> bool {
+        (self.q.placeholders.iter()).any(|p| !p.eval_at.is_empty() && std::ptr::eq(&p.expr, e))
     }
 
     /// A scan's columns: the reltarget's, in its order, then those only the

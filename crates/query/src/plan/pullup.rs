@@ -452,7 +452,13 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         dead.jointree = FromExpr::default();
         dead.target_list.clear();
     }
-    merge_level(q, &mut sub);
+    let off = merge_level(q, &mut sub);
+    // the join PlaceHolderVars' scopes have its relations now
+    for p in &mut q.placeholders {
+        if p.eval_at.remove(&s.rti) {
+            p.eval_at.extend(subrels.iter().map(|r| r + off));
+        }
+    }
     let tlist = std::mem::take(&mut sub.target_list);
     let rti = s.rti;
     // the reads above the nulling outer join read the PlaceHolderVars
@@ -468,6 +474,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             rti: r,
             attno,
             expr: e,
+            eval_at: BTreeSet::new(),
         });
     }
     if let Some(n) = s.nulling.as_ref().filter(|_| !phvs.is_empty()) {

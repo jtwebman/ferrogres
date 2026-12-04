@@ -203,6 +203,7 @@ pub(super) fn merge_level(q: &mut Query, sub: &mut Query) -> usize {
     q.rtable.append(&mut sub.rtable);
     for p in &mut sub.placeholders {
         p.rti += off;
+        p.eval_at = p.eval_at.iter().map(|r| r + off).collect();
     }
     q.placeholders.append(&mut sub.placeholders);
     off

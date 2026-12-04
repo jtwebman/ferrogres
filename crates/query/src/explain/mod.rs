@@ -675,6 +675,11 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool) -> Shown<'_> {
                 }
                 p = child;
             }
+            // a join computing PlaceHolderVars
+            Plan::Project { tlist, child, .. } => {
+                proj.get_or_insert((&tlist[..], &**child, lvl));
+                p = child;
+            }
             // setrefs.c removes an Append of one partition.
             Plan::Append {
                 apprelid,
@@ -930,6 +935,7 @@ pub(crate) fn partial_workers(p: &Plan) -> u32 {
         | Plan::Material { child, .. }
         | Plan::Memoize { child, .. }
         | Plan::Agg { child, .. }
+        | Plan::Project { child, .. }
         | Plan::Result {
             child: Some(child), ..
         } => partial_workers(child),
@@ -1685,7 +1691,9 @@ impl<'a> Ex<'a> {
         let text = self.out.format == Format::Text;
         let (pname, sname, strategy, operation): (String, &str, Option<&str>, Option<&str>) =
             match p {
-                Plan::Result { .. } | Plan::Dummy { .. } => ("Result".into(), "Result", None, None),
+                Plan::Result { .. } | Plan::Dummy { .. } | Plan::Project { .. } => {
+                    ("Result".into(), "Result", None, None)
+                }
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
                 Plan::SeqScan {
                     sample: Some(_), ..
@@ -4526,6 +4534,17 @@ impl<'a> Estimator<'a> {
                         + (rows - input.rows) * cp.cpu_tuple_cost / 2.0,
                     rows,
                     width: input.width + self.width(srfs, lvl),
+                }
+            }
+            // (the PlaceHolderVars' cost is the join target's)
+            Plan::Project { tlist, child, .. } => {
+                let i = self.est(child, lvl);
+                let tc = self.qual_cost(tlist.iter().filter(|e| !matches!(e, Expr::Var(_))));
+                Est {
+                    startup: i.startup + tc.startup,
+                    total: i.total + tc.startup + tc.per_tuple * i.rows,
+                    rows: i.rows,
+                    width: self.width(tlist, lvl),
                 }
             }
             Plan::Result { tlist, qual, child } => {
