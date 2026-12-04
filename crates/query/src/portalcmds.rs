@@ -52,7 +52,7 @@ pub struct Portal {
     cur: usize,
     cur_tid: CurTid,
     /// The rows FOR UPDATE/SHARE locked for the current row.
-    cur_locked: Vec<(Oid, Tid)>,
+    cur_locked: Vec<(Oid, Oid, Tid)>,
     at_start: bool,
     at_end: bool,
     /// `portalPos`.
@@ -698,8 +698,8 @@ pub(crate) fn current_of_tid(
             "cursor \"%s\" is not positioned on a row", n
         ));
     }
-    let cur = match c.portal.cur_locked.iter().find(|(r, _)| *r == relid) {
-        Some(&l) => Some(l),
+    let cur = match c.portal.cur_locked.iter().find(|(m, ..)| *m == relid) {
+        Some(&(_, r, t)) => Some((r, t)),
         None => c.portal.cur_tid,
     };
     let Some((rel, tid)) = cur else {

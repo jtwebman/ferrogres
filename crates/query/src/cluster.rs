@@ -435,7 +435,7 @@ fn rebuild_relation(
     cur.rows.pending_reindex = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
     let desc = cur.tuple_desc(relid);
     for r in &rows {
-        heapam::insert(x, st.new, &desc, r)?;
+        heapam::insert_rewrite(x, st.new, &desc, r)?;
     }
     x.command_counter_increment()?;
     crate::tablecmds::note_created(ctx, relid)?;

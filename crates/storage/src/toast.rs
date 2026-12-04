@@ -866,12 +866,15 @@ fn chunk_desc() -> [Attr; 3] {
 /// `toast_save_datum`: store a value in chunks of the TOAST table and
 /// return the external pointer. `data` is the payload, or (`compressed`)
 /// a compressed varlena's bytes after its 4-byte header (`va_tcinfo` and
-/// the compressed data).
+/// the compressed data). In a rewrite, `old` is the value ID the value had
+/// in the old file: it is reused, and not written again if an earlier
+/// version of the row already stored it.
 fn save_datum(
     x: &Transaction,
     t: &ToastRelAndIndex,
     data: &[u8],
     compressed: bool,
+    old: Option<Oid>,
 ) -> Result<Vec<u8>> {
     let c = x.cluster();
     let (rawsize, extinfo) = if compressed {
@@ -884,13 +887,21 @@ fn save_datum(
     } else {
         (data.len() as i32 + 4, data.len() as u32)
     };
-    // GetNewOidWithIndex
-    let valueid = loop {
-        let id = c.new_oid()?;
+    let exists = |id: Oid| -> Result<bool> {
         let mut scan = BtScan::new(c, &t.index, vec![chunk_id_key(id)], false);
-        if scan.next().transpose()?.is_none() {
-            break id;
-        }
+        Ok(scan.next().transpose()?.is_some())
+    };
+    // GetNewOidWithIndex, or the rewrite case's reused ID
+    // (toastrel_valueid_exists: already stored, so write no chunks).
+    let (valueid, data) = match old {
+        Some(id) if exists(id)? => (id, &[][..]),
+        Some(id) => (id, data),
+        None => loop {
+            let id = c.new_oid()?;
+            if !exists(id)? {
+                break (id, data);
+            }
+        },
     };
     let desc = chunk_desc();
     for (seq, chunk) in data.chunks(TOAST_MAX_CHUNK_SIZE as usize).enumerate() {
@@ -955,6 +966,7 @@ pub(crate) fn toast_tuple(
     desc: &[Attr],
     values: &[Option<Datum>],
     kept: Vec<Option<Vec<u8>>>,
+    rewrite: bool,
 ) -> Result<Vec<u8>> {
     let tgt = target(x, rel, desc.len())?;
     let has_nulls = values.iter().any(Option::is_none);
@@ -1040,9 +1052,14 @@ pub(crate) fn toast_tuple(
     let externalize = |cols: &mut [Col], i: usize| -> Result<()> {
         let t = &tgt.as_ref().expect("checked by the caller").t;
         cols[i].flags |= TOASTCOL_IGNORE;
+        // tai_oldexternal: the value ID it had in the table being rewritten
+        let old = match values[i].as_ref() {
+            Some(Datum::Toasted(v)) if rewrite => v.chunk_id,
+            _ => None,
+        };
         let ptr = match &cols[i].cell {
-            Cell::Compressed(v) => save_datum(x, t, &v[4..], true)?,
-            _ => save_datum(x, t, values[i].as_ref().unwrap().as_bytes(), false)?,
+            Cell::Compressed(v) => save_datum(x, t, &v[4..], true, old)?,
+            _ => save_datum(x, t, values[i].as_ref().unwrap().as_bytes(), false, old)?,
         };
         cols[i].size = ptr.len();
         cols[i].cell = Cell::External(ptr);

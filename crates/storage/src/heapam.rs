@@ -43,12 +43,13 @@ fn prepare(
     xid: TransactionId,
     cid: CommandId,
     infomask: u16,
+    rewrite: bool,
 ) -> Result<Vec<u8>> {
     let kept = crate::toast::kept_compressed(desc, values)?;
     let mut t = heap::form_tuple_raw(desc, values, &kept)?;
     if t.len() > crate::toast::TOAST_TUPLE_THRESHOLD {
         // heap_prepare_insert: heap_toast_insert_or_update
-        t = crate::toast::toast_tuple(x, rel, desc, values, kept)?;
+        t = crate::toast::toast_tuple(x, rel, desc, values, kept, rewrite)?;
     }
     if t.len() > MAX_HEAP_TUPLE_SIZE {
         return Err(error!(
@@ -303,8 +304,30 @@ pub fn insert(
     desc: &[Attr],
     values: &[Option<Datum>],
 ) -> Result<Tid> {
+    insert_opts(x, rel, desc, values, false)
+}
+
+/// [`insert`] into the new file of a CLUSTER / VACUUM FULL rewrite: values
+/// that were out of line keep their TOAST value IDs (`rd_toastoid` set in
+/// cluster.c copy_table_data; see toast_internals.c toast_save_datum).
+pub fn insert_rewrite(
+    x: &Transaction,
+    rel: RelFileLocator,
+    desc: &[Attr],
+    values: &[Option<Datum>],
+) -> Result<Tid> {
+    insert_opts(x, rel, desc, values, true)
+}
+
+fn insert_opts(
+    x: &Transaction,
+    rel: RelFileLocator,
+    desc: &[Attr],
+    values: &[Option<Datum>],
+    rewrite: bool,
+) -> Result<Tid> {
     let xid = x.xid()?;
-    let t = prepare(x, rel, desc, values, xid, x.command_id(true), 0)?;
+    let t = prepare(x, rel, desc, values, xid, x.command_id(true), 0, rewrite)?;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
     let at = put_anywhere(&mut pool, c, rel, &t, xid, x.target_page_free_space(rel))?;
@@ -872,7 +895,7 @@ pub fn update_wait(
 ) -> Result<Result<Tid, TmFailure>> {
     let xid = x.xid()?;
     let cid = x.command_id(true);
-    let mut newtup = prepare(x, rel, desc, values, xid, cid, HEAP_UPDATED)?;
+    let mut newtup = prepare(x, rel, desc, values, xid, cid, HEAP_UPDATED, false)?;
     let c = x.cluster();
     let mode = if keys_updated {
         LockMode::Exclusive

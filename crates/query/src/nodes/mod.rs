@@ -1671,11 +1671,13 @@ pub struct RowMark {
 }
 
 /// A LockRows plan's row mark (`PlanRowMark` + `ExecAuxRowMark`): the
-/// ctid of the row to lock is input column `col`.
+/// ctid of the row to lock is input column `col`; for an inheritance
+/// parent (`isParent`) the member it came from is input column `tableoid`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LockMark {
     pub relid: Oid,
     pub col: usize,
+    pub tableoid: Option<usize>,
     pub strength: parser::ast::LockClauseStrength,
     pub wait: parser::ast::LockWaitPolicy,
 }

@@ -54,3 +54,11 @@ insert into ff select g, md5(g::text) from generate_series(1, 2000) g;
 delete from ff where id % 5 = 0 or id between 300 and 500;
 vacuum ff;
 insert into ff select g, md5(g::text) from generate_series(2001, 2600) g;
+-- P2-4g: VACUUM FULL's sorted build puts pivots with a heap TID (2712
+-- bytes) on internal pages (BTMaxItemSizeNoHeapTid); EXTERNAL also stops
+-- the index from compressing the keys (ALTER ... SET STORAGE reaches it)
+create table nic (i int4 primary key, t text) with (autovacuum_enabled = off);
+create index nic_idx on nic (t);
+alter table nic alter column t set storage external;
+insert into nic select g, repeat('1234567890', 269) from generate_series(1, 30) g;
+vacuum full nic;
