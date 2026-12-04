@@ -2281,7 +2281,7 @@ impl Rel<'_, '_> {
                 eq_here = false;
                 while indexcol < ic.col {
                     found_array = true;
-                    let (mut nd, isdefault) = self.indexcol_numdistinct();
+                    let (mut nd, isdefault) = self.indexcol_numdistinct(ix, indexcol);
                     if isdefault {
                         num_sa_scans = prev;
                         break;
@@ -2779,13 +2779,27 @@ impl Rel<'_, '_> {
 
     /// `get_variable_numdistinct` of an index column: (estimate, is it
     /// the default).
-    fn indexcol_numdistinct(&self) -> (f64, bool) {
-        // examine_indexcol_variable fills in neither the type nor
-        // uniqueness: without statistics only the table size counts
-        if self.tuples <= 0.0 || self.tuples >= cost::DEFAULT_NUM_DISTINCT {
-            (cost::DEFAULT_NUM_DISTINCT, true)
+    fn indexcol_numdistinct(&self, ix: &IndexOpt, col: usize) -> (f64, bool) {
+        // examine_indexcol_variable: the table column's statistics for a
+        // plain key column, the index's own for an expression; it fills
+        // in neither the type nor uniqueness (selfuncs.c
+        // get_variable_numdistinct)
+        let stats = if ix.keys[col] != 0 {
+            super::selfuncs::col_stats(self.cat, self.r.relid, ix.keys[col])
         } else {
+            super::selfuncs::col_stats(self.cat, ix.oid, col as i16 + 1)
+        };
+        let stadistinct = stats.map_or(0.0, |s| s.1);
+        if stadistinct > 0.0 {
+            (clamp_row_est(stadistinct), false)
+        } else if self.tuples <= 0.0 {
+            (cost::DEFAULT_NUM_DISTINCT, true)
+        } else if stadistinct < 0.0 {
+            (clamp_row_est(-stadistinct * self.tuples), false)
+        } else if self.tuples < cost::DEFAULT_NUM_DISTINCT {
             (clamp_row_est(self.tuples), false)
+        } else {
+            (cost::DEFAULT_NUM_DISTINCT, true)
         }
     }
 
@@ -3234,7 +3248,10 @@ impl Rel<'_, '_> {
             quals: ip
                 .clauses
                 .iter()
-                .flat_map(|c| c.quals.iter().map(|q| (c.col + 1, q.clone())))
+                .flat_map(|c| {
+                    let ix = &self.indexes[ip.index];
+                    (c.quals.iter()).map(|q| (c.col + 1, self.fix_indexqual(ix, c.col, q)))
+                })
                 .collect(),
             orderbys: ip
                 .orderbys
@@ -3242,6 +3259,25 @@ impl Rel<'_, '_> {
                 .map(|(c, e)| (c + 1, e.clone()))
                 .collect(),
         }
+    }
+
+    /// `fix_indexqual_clause` (createplan.c): the index side of an index
+    /// condition on a plain column loses its binary-compatible relabeling
+    /// (`fix_indexqual_operand`), as EXPLAIN shows the index column.
+    fn fix_indexqual(&self, ix: &IndexOpt, col: usize, q: &Expr) -> Expr {
+        let fix = |e: &mut Expr| {
+            if ix.keys[col] != 0 && matches!(e, Expr::Relabel(_)) && self.matches_col(ix, col, e) {
+                *e = strip(e).clone();
+            }
+        };
+        let mut q = q.clone();
+        match &mut q {
+            Expr::Op(o) if o.args.len() == 2 => fix(&mut o.args[0]),
+            Expr::ScalarArrayOp(s) => fix(&mut s.args[0]),
+            Expr::NullTest(n) => fix(&mut n.arg),
+            _ => {}
+        }
+        q
     }
 
     /// `create_bitmap_subplan`: the plan, its `bitmapqualorig` and
