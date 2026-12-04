@@ -211,6 +211,9 @@ struct Glob<'a> {
     /// For the next query planned: run conditions on its window
     /// functions, by output column.
     run_conds: Vec<(usize, wincond::RunCond)>,
+    /// The next query planned is an EXISTS subquery: it needs one row
+    /// (make_subplan `tuple_fraction = 1.0`).
+    exists: bool,
 }
 
 impl Glob<'_> {
@@ -297,6 +300,7 @@ pub fn plan_with<'a>(
         multiexpr: HashMap::new(),
         last_reltarget: HashMap::new(),
         run_conds: Vec::new(),
+        exists: false,
     };
     let (plan, _) = plan_query(&mut g, q)?;
     Ok(Planned {
@@ -595,6 +599,7 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
     }
     let ctes_start = g.ctes.len();
     let plan_name = g.choose_plan_name(sublink_type_name(s.sub_link_type), true);
+    g.exists = s.sub_link_type == SubLinkType::Exists;
     let (plan, pp, level) = plan_child(g, &s.subselect)?;
     g.nsubplans += 1;
     let ctes = ctes_start..g.ctes.len();
@@ -934,6 +939,7 @@ fn inline_ctes(g: &Glob, q: &mut Query) -> Result<()> {
 fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let recursive = g.recursive.take();
     let run_conds = std::mem::take(&mut g.run_conds);
+    let exists = std::mem::take(&mut g.exists);
     let mut q = q.clone();
     plan_ctes(g, &q)?;
     if g.env.is_some() {
@@ -1157,6 +1163,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         param_scans: HashMap::new(),
         virt: HashMap::new(),
         run_conds,
+        exists,
         scan_order: Vec::new(),
         join_inputs: Vec::new(),
         group_ecs: Vec::new(),
@@ -1747,6 +1754,8 @@ struct Planner<'a, 'g> {
     virt: HashMap<usize, VirtScan>,
     /// Run conditions on the window functions of output columns.
     run_conds: Vec<(usize, wincond::RunCond)>,
+    /// An EXISTS subquery: plan for its first row, just like a LIMIT 1.
+    exists: bool,
     /// The ORDER BY / window clauses the lone FROM item's rows come
     /// sorted on (its path's pathkeys, `convert_subquery_pathkeys` for a
     /// subquery).
@@ -4034,7 +4043,8 @@ impl Planner<'_, '_> {
             return;
         };
         let limit = (!q.has_window_funcs && (q.limit_count.is_some() || q.limit_offset.is_some()))
-            .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()));
+            .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()))
+            .or(self.exists.then_some((None, Some(Some(1.0)))));
         let width = q
             .target_list
             .iter()
