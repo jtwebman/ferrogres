@@ -68,6 +68,8 @@ pub struct Shared {
     pub procs: Mutex<std::collections::VecDeque<u32>>,
     /// Held by a checkpoint; `true` once shut down (no more checkpoints).
     pub checkpointing: Mutex<bool>,
+    /// A shutdown began: new connections are refused.
+    pub shutting_down: AtomicBool,
     /// LISTEN/NOTIFY inboxes.
     pub hub: Arc<query::NotifyHub>,
     /// The cumulative statistics and `pg_stat_activity`.
@@ -216,6 +218,9 @@ fn start() -> Result<(), PgError> {
         e.severity = Severity::Fatal;
         e
     };
+    // Before anything reads or writes the folder (postmaster.c
+    // CreateDataDirLockFile after checkDataDir).
+    let lock = LockFile::create(&data_dir, &guc)?;
     let cluster = Arc::new(Cluster::startup(&data_dir, &mut |m| log(&m)).map_err(fatal)?);
     runtime_gucs(&mut guc, &data_dir, &cluster);
     let port = guc.int("port") as u16;
@@ -232,6 +237,7 @@ fn start() -> Result<(), PgError> {
         }),
         cluster,
         checkpointing: Mutex::new(false),
+        shutting_down: AtomicBool::new(false),
         hub: Arc::new(query::NotifyHub::default()),
         stats: Arc::new(query::pgstat::StatsHub::default()),
     });
@@ -303,59 +309,183 @@ fn start() -> Result<(), PgError> {
         ));
     }
 
-    // postmaster.pid (miscinit.c CreateLockFile): pid, data dir, start time,
-    // port, socket dir, listen address, shared memory key, status.
-    let pid_file = data_dir.join("postmaster.pid");
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let pid_body = format!(
-        "{}\n{}\n{started}\n{port}\n{}\n{}\n{:>10}\t{:>10}\nready   \n",
-        std::process::id(),
-        data_dir.display(),
-        list(shared.guc.str("unix_socket_directories"))
-            .next()
-            .unwrap_or(""),
-        list(shared.guc.str("listen_addresses"))
-            .next()
-            .unwrap_or(""),
-        0,
-        0
-    );
-    if std::fs::write(&pid_file, pid_body).is_ok() {
-        socket_files.push(pid_file);
-    }
+    lock.set_status("ready   ");
     log(&report!(
         Log,
         sqlstate::SUCCESSFUL_COMPLETION,
         "database system is ready to accept connections"
     ));
     if signals.wait().is_ok() {
-        shutdown(&shared, &socket_files);
+        shutdown(&shared, &socket_files, lock);
     }
     Ok(())
 }
 
-/// Fast shutdown: end every session with a FATAL, remove the sockets.
+/// `postmaster.pid` (miscinit.c CreateLockFile, AddToDataDirLockFile):
+/// pid, data dir, start time, port, socket dir, listen address, shared
+/// memory key, status. Taken before the folder is touched and removed
+/// only after the last write, so two servers never use a folder at once.
+struct LockFile {
+    path: PathBuf,
+    /// The lines before the status.
+    head: String,
+}
+
+impl LockFile {
+    fn create(data_dir: &Path, guc: &Guc) -> Result<LockFile, PgError> {
+        const NAME: &str = "postmaster.pid";
+        let path = data_dir.join(NAME);
+        let io_err = |msg: &'static str, e: &io::Error| {
+            let (code, m) = storage::smgr::file_error(e);
+            PgError::new(Severity::Fatal, code, msg, errors::args![NAME, m])
+        };
+        let me = std::process::id() as i32;
+        let mut tries = 0;
+        let file = loop {
+            tries += 1;
+            let e = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(f) => break f,
+                Err(e) => e,
+            };
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ) || tries > 100
+            {
+                return Err(io_err("could not create lock file \"%s\": %m", &e));
+            }
+            let body = match std::fs::read_to_string(&path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err("could not read lock file \"%s\": %m", &e)),
+            };
+            if body.is_empty() {
+                return Err(report!(
+                    Fatal,
+                    sqlstate::LOCK_FILE_EXISTS,
+                    "lock file \"%s\" is empty",
+                    NAME
+                )
+                .hint(
+                    "Either another server is starting, or the lock file is the remnant of a previous server startup crash.",
+                    vec![],
+                ));
+            }
+            // A negative pid is a standalone backend's.
+            let Some(other) = (body.lines().next())
+                .and_then(|l| l.trim().parse::<i32>().ok())
+                .map(i32::abs)
+                .filter(|&p| p > 0)
+            else {
+                return Err(report!(
+                    Fatal,
+                    sqlstate::INTERNAL_ERROR,
+                    "bogus data in lock file \"%s\": \"%s\"",
+                    NAME,
+                    body
+                ));
+            };
+            // Our own pid or our parent's: a leftover from before a
+            // reboot, its pid now reused.
+            if other != me
+                && other as u32 != std::os::unix::process::parent_id()
+                && signals::process_alive(other)
+            {
+                return Err(report!(
+                    Fatal,
+                    sqlstate::LOCK_FILE_EXISTS,
+                    "lock file \"%s\" already exists",
+                    NAME
+                )
+                .hint(
+                    "Is another postmaster (PID %d) running in data directory \"%s\"?",
+                    errors::args![other, data_dir.display().to_string()],
+                ));
+            }
+            if let Err(e) = std::fs::remove_file(&path) {
+                return Err(io_err("could not remove old lock file \"%s\": %m", &e).hint(
+                    "The file seems accidentally left over, but it could not be removed. Please remove the file by hand and try again.",
+                    vec![],
+                ));
+            }
+        };
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let head = format!(
+            "{me}\n{}\n{started}\n{}\n{}\n{}\n{:>10}\t{:>10}\n",
+            data_dir.display(),
+            guc.int("port"),
+            list(guc.str("unix_socket_directories"))
+                .next()
+                .unwrap_or(""),
+            list(guc.str("listen_addresses")).next().unwrap_or(""),
+            0,
+            0
+        );
+        let lock = LockFile { path, head };
+        lock.write(file, "starting");
+        Ok(lock)
+    }
+
+    /// The status line (`PM_STATUS_*`, all 8 bytes long).
+    fn set_status(&self, status: &str) {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+            self.write(f, status);
+        }
+    }
+
+    /// Overwrite in place, never truncating: a server killed mid-update
+    /// must not leave an empty lock file, which blocks every later start.
+    fn write(&self, mut f: std::fs::File, status: &str) {
+        use std::io::Write;
+        let _ = f.write_all(format!("{}{status}\n", self.head).as_bytes());
+    }
+}
+
+/// Removed however we exit (`UnlinkLockFiles` at `proc_exit`), a FATAL
+/// at startup included.
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Fast shutdown (postmaster.c pmdie SIGINT, then PM_WAIT_BACKENDS and
+/// the checkpointer's ShutdownXLOG): refuse new connections, end every
+/// session with a FATAL and wait for them, write the shutdown checkpoint,
+/// then remove the sockets and, last (on drop), the lock file. If a
+/// session didn't end, the lock file stays: the process is gone once we
+/// return, and the next server finds the file stale.
 // ponytail: SIGTERM is treated as fast shutdown too; add smart shutdown
 // (wait for clients) if anyone needs it.
-fn shutdown(shared: &Shared, socket_files: &[PathBuf]) {
+fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) {
     log(&report!(
         Log,
         sqlstate::SUCCESSFUL_COMPLETION,
         "received fast shutdown request"
     ));
+    lock.set_status("stopping");
+    // Set before the sweep: a session registering now either is in the
+    // map we sweep or sees the flag (session.rs).
+    shared.shutting_down.store(true, Ordering::SeqCst);
     for h in shared.sessions.lock().unwrap().values() {
         h.flags.terminate.store(true, Ordering::SeqCst);
         h.flags.cancel.store(true, Ordering::SeqCst);
         (h.wake)();
     }
+    // ponytail: stock waits for its backends without a limit.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !shared.sessions.lock().unwrap().is_empty() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    for f in socket_files {
-        let _ = std::fs::remove_file(f);
+    let mut ended = false;
+    while !ended && Instant::now() < deadline {
+        ended = shared.sessions.lock().unwrap().is_empty();
+        if !ended {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     // The shutdown checkpoint, so stock can open the folder.
     let mut stopped = shared.checkpointing.lock().unwrap();
@@ -369,6 +499,12 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf]) {
         sqlstate::SUCCESSFUL_COMPLETION,
         "database system is shut down"
     ));
+    for f in socket_files {
+        let _ = std::fs::remove_file(f);
+    }
+    if !ended {
+        std::mem::forget(lock);
+    }
 }
 
 /// The checkpointer (checkpointer.c `CheckpointerMain`): an online

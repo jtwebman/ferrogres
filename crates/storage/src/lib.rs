@@ -124,6 +124,11 @@ pub struct Cluster {
     pub(crate) multixact: multixact::MultiXact,
     /// One checkpoint at a time (the checkpointer's and SQL CHECKPOINT's).
     pub(crate) checkpointing: std::sync::Mutex<()>,
+    /// Held shared by a commit from its commit record until `pg_xact`
+    /// says committed (`DELAY_CHKPT_START`); a checkpoint takes it
+    /// exclusively once its redo point is set, so a commit whose record
+    /// precedes the redo point is in the `pg_xact` it writes.
+    pub(crate) delay_checkpoint: std::sync::RwLock<()>,
     /// Relation map changes of running transactions ([`relmap`]).
     pub(crate) relmap_pending: std::sync::Mutex<Vec<relmap::Pending>>,
     /// One map file writer at a time (`RelationMappingLock`).
@@ -162,6 +167,7 @@ impl Cluster {
             transam,
             multixact,
             checkpointing: Default::default(),
+            delay_checkpoint: Default::default(),
             relmap_pending: Default::default(),
             relmap_write: Default::default(),
             toast_rels: Default::default(),

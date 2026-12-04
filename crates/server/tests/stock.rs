@@ -5351,6 +5351,291 @@ fn restart(bin: &Path, s: &mut Server, stock: bool) {
     }
 }
 
+/// Runs `sql`; its messages if the server acknowledged it (ReadyForQuery,
+/// no error). A shutdown's FATAL or a lost connection is no ack; any
+/// other error is a harness bug.
+fn acked(c: &mut difftest::client::Client, sql: &str) -> Option<Vec<B>> {
+    let o = c.run(sql, None, false, false);
+    if let Some(e) = o.msgs.iter().find_map(|m| field(m, b'C')) {
+        assert!(e.starts_with("57"), "{sql}: {:?}", o.msgs);
+        return None;
+    }
+    (o.lost.is_none() && matches!(o.msgs.last(), Some(B::ReadyForQuery(_)))).then_some(o.msgs)
+}
+
+/// The first column of the first row.
+fn first_value(msgs: &[B]) -> String {
+    msgs.iter()
+        .find_map(|m| match m {
+            B::DataRow(r) => Some(
+                r[0].as_deref()
+                    .map_or("NULL".into(), |v| String::from_utf8_lossy(v).into_owned()),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Our server on `s`'s folder, its log appended to `dir/ferro.log`.
+fn spawn_ours(s: &Server) -> Child {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(s.dir.join("ferro.log"))
+        .unwrap();
+    Command::new(env!("CARGO_BIN_EXE_ferrogres"))
+        .arg("-D")
+        .arg(s.dir.join("data"))
+        .args(["-p", &s.port.to_string(), "-c", "listen_addresses=", "-k"])
+        .arg(&s.dir)
+        .stderr(log)
+        .spawn()
+        .unwrap()
+}
+
+/// P2-12: every acknowledged commit survives a fast shutdown (SIGINT) or
+/// a crash (SIGKILL) followed by an immediate restart on the same folder.
+/// Each cycle a DDL thread (CREATE TYPE/TABLE/INDEX/FUNCTION, DML, DROP,
+/// committed and rolled-back blocks, CHECKPOINT) and a writer thread (one-row
+/// INSERTs) run until the server is signalled after a random delay; a
+/// statement counts once its ReadyForQuery arrives without an error.
+/// Restart modes rotate: SIGINT and wait for the exit; a second server
+/// started on the live folder (must refuse), then SIGINT and start at once
+/// (retried while the old one lives); SIGKILL; SIGINT then SIGKILL
+/// mid-shutdown. After each restart, the effects of the cycle's
+/// acknowledged statements are checked; every 10th cycle and the last,
+/// those of all cycles so far. `DURABILITY_SEED` replays
+/// a failing run's delays.
+fn durability(cycles: usize) {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, false, next_tag());
+    let cfg = config(&s);
+    let mut seed = std::env::var("DURABILITY_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(std::process::id() as u64 | 1);
+    let start_seed = seed;
+    let mut rand = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut c = difftest::client::Client::connect(&cfg).unwrap();
+    acked(&mut c, "create table wlog (c int, i int)").unwrap();
+    drop(c);
+    // (check query, expected value) for every acknowledged statement.
+    let mut checks: Vec<(String, String)> = Vec::new();
+    for n in 0..cycles {
+        let writer = {
+            let cfg = cfg.clone();
+            std::thread::spawn(move || {
+                let Ok(mut c) = difftest::client::Client::connect(&cfg) else {
+                    return 0;
+                };
+                let mut i = 0;
+                while acked(&mut c, &format!("insert into wlog values ({n}, {i})")).is_some() {
+                    i += 1;
+                }
+                i
+            })
+        };
+        let ddl = {
+            let cfg = cfg.clone();
+            std::thread::spawn(move || {
+                let steps: Vec<(String, Option<(String, String)>)> = [
+                    (
+                        format!("create type ty_{n} as (a int, b text)"),
+                        Some((format!("select count(*) from pg_type where typname = 'ty_{n}'"), "1".into())),
+                    ),
+                    (
+                        format!("create table tb_{n} (id int primary key, v text, t ty_{n})"),
+                        Some((format!("select count(*) from pg_class where relname = 'tb_{n}'"), "1".into())),
+                    ),
+                    (
+                        format!("insert into tb_{n} select g, 'x' || g, row(g, 'y')::ty_{n} from generate_series(1, 200) g"),
+                        Some((format!("select count(*) from tb_{n} where id <= 100 and (t).b = 'y'"), "100".into())),
+                    ),
+                    (
+                        format!("create index ix_{n} on tb_{n} (v)"),
+                        Some((
+                            format!("select (select count(*) from pg_class where relname = 'ix_{n}') || '/' || (select count(*) from tb_{n} where v = 'x99')"),
+                            "1/1".into(),
+                        )),
+                    ),
+                    (
+                        format!("create function fn_{n}() returns int language sql as 'select {n}'"),
+                        Some((format!("select fn_{n}()"), n.to_string())),
+                    ),
+                    (
+                        format!("update tb_{n} set v = v || 'u' where id <= 50"),
+                        Some((format!("select count(*) from tb_{n} where v like '%u'"), "50".into())),
+                    ),
+                    (
+                        format!("delete from tb_{n} where id > 150"),
+                        Some((format!("select count(*) from tb_{n} where id between 151 and 200"), "0".into())),
+                    ),
+                    // Crash recovery then starts at this redo point, with
+                    // the writer's commits racing it.
+                    ("checkpoint".into(), None),
+                    (format!("create type en_{n} as enum ('a', 'b')"), None),
+                    (
+                        format!("drop type en_{n}"),
+                        Some((format!("select count(*) from pg_type where typname = 'en_{n}'"), "0".into())),
+                    ),
+                    (
+                        format!("alter table tb_{n} add column w int default 7"),
+                        Some((format!("select sum(w) from tb_{n} where id <= 10"), "70".into())),
+                    ),
+                    (
+                        format!("begin; insert into tb_{n} values (1000, 'z'); commit"),
+                        Some((format!("select count(*) from tb_{n} where id = 1000"), "1".into())),
+                    ),
+                    (
+                        format!("begin; insert into tb_{n} values (2000, 'r'); rollback"),
+                        Some((format!("select count(*) from tb_{n} where id = 2000"), "0".into())),
+                    ),
+                    // Many files for the shutdown checkpoint to write and fsync.
+                    (
+                        format!("do $$ begin for i in 1..100 loop execute format('create table m_{n}_%s (a int)', i); execute format('insert into m_{n}_%s values (%s)', i, i); end loop; end $$"),
+                        Some((format!("select count(*) from pg_class where relname like 'm\\_{n}\\_%'"), "100".into())),
+                    ),
+                ]
+                .into();
+                let mut done = Vec::new();
+                let Ok(mut c) = difftest::client::Client::connect(&cfg) else {
+                    return done;
+                };
+                for (sql, check) in steps {
+                    if acked(&mut c, &sql).is_none() {
+                        break;
+                    }
+                    done.extend(check);
+                }
+                done
+            })
+        };
+        let mode = n % 4;
+        // Mode 1 restarts during the shutdown checkpoint: give it work.
+        let ddl = if mode == 1 {
+            let done = ddl.join().unwrap();
+            // A second server on the live folder refuses to start (and
+            // must not touch the folder: the checks would see it).
+            let st = spawn_ours(&s).wait().unwrap();
+            assert!(!st.success(), "a second server started");
+            std::thread::spawn(move || done)
+        } else {
+            std::thread::sleep(Duration::from_millis(rand(300)));
+            ddl
+        };
+        let mut old = s.child.take().unwrap();
+        let pid = old.id().to_string();
+        match mode {
+            1 => {
+                let _ = Command::new("kill").args(["-INT", &pid]).status();
+            }
+            2 => {
+                old.kill().unwrap();
+            }
+            _ => {
+                let _ = Command::new("kill").args(["-INT", &pid]).status();
+                if mode == 3 {
+                    std::thread::sleep(Duration::from_millis(rand(100)));
+                    old.kill().unwrap();
+                }
+                old.wait().unwrap();
+            }
+        }
+        let wrote = writer.join().unwrap();
+        let first_new = checks.len();
+        checks.extend(ddl.join().unwrap());
+        checks.push((
+            format!("select count(distinct i) from wlog where c = {n} and i < {wrote}"),
+            wrote.to_string(),
+        ));
+        // Restart at once; a refusal (the old server still alive) is retried.
+        let mut old = Some(old);
+        let mut new = spawn_ours(&s);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut c = loop {
+            assert!(
+                Instant::now() < deadline,
+                "cycle {n} (mode {mode}, seed {start_seed}): no restart, old alive: {}, pid file: {:?}\nlog:\n{}",
+                old.is_some(),
+                std::fs::read_to_string(s.dir.join("data/postmaster.pid")),
+                std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default()
+            );
+            if old
+                .as_mut()
+                .is_some_and(|o| o.try_wait().unwrap().is_some())
+            {
+                old = None;
+            }
+            if new.try_wait().unwrap().is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+                new = spawn_ours(&s);
+                continue;
+            }
+            let pidfile =
+                std::fs::read_to_string(s.dir.join("data/postmaster.pid")).unwrap_or_default();
+            if pidfile.lines().next() == Some(&new.id().to_string())
+                && let Ok(c) = difftest::client::Client::connect(&cfg)
+            {
+                break c;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        if let Some(mut o) = old {
+            o.wait().unwrap();
+        }
+        s.child = Some(new);
+        acked(&mut c, "set enable_seqscan = off").unwrap();
+        // This cycle's checks; every 10 cycles and at the end, all of them.
+        let from = if n % 10 == 9 || n + 1 == cycles {
+            0
+        } else {
+            first_new
+        };
+        for (q, want) in &checks[from..] {
+            let got = acked(&mut c, q).map(|m| first_value(&m));
+            assert!(
+                got.as_deref() == Some(want.as_str()),
+                "cycle {n} (mode {mode}, seed {start_seed}): {q}: got {got:?}, want {want}\nlog:\n{}",
+                std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default()
+            );
+        }
+    }
+    // What the restarts went through, for whoever runs the long variant.
+    let log = std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default();
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for l in log.lines() {
+        let key: String = l.chars().filter(|c| !c.is_ascii_digit()).collect();
+        *seen.entry(key).or_default() += 1;
+    }
+    eprintln!("durability: {cycles} cycles, seed {start_seed}, server log:");
+    for (l, k) in seen {
+        eprintln!("{k:6} {l}");
+    }
+}
+
+#[test]
+fn durability_restarts() {
+    durability(8);
+}
+
+/// [`durability`] for `DURABILITY_CYCLES` cycles (default 100).
+#[test]
+#[ignore]
+fn durability_restarts_long() {
+    let n = std::env::var("DURABILITY_CYCLES")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    durability(n.unwrap_or(100));
+}
+
 /// P2-2: `sql/wal.sql` (DDL, heap writes, savepoints, btree/GIN/GiST
 /// indexes, TOAST, TRUNCATE, unlogged and temp tables, databases) on stock
 /// and on ferrogres, which is then killed with SIGKILL: no shutdown

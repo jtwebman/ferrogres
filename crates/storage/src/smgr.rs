@@ -82,7 +82,7 @@ pub fn db_path(spc: Oid, db: Oid) -> String {
 }
 
 /// Upstream `errcode_for_file_access()` plus the `%m` text.
-pub(crate) fn file_error(e: &io::Error) -> (errors::SqlState, String) {
+pub fn file_error(e: &io::Error) -> (errors::SqlState, String) {
     let code = match e.kind() {
         io::ErrorKind::NotFound => sqlstate::UNDEFINED_FILE,
         io::ErrorKind::PermissionDenied => sqlstate::INSUFFICIENT_PRIVILEGE,
