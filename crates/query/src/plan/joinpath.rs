@@ -12,10 +12,13 @@
 //! Inner joins and the FROM list are flattened into one join problem
 //! whose items are joined in any order; each WHERE or inner ON conjunct
 //! goes to the scan of the one relation it reads, else to the lowest join
-//! that has all its relations. An outer join is one item: its two sides
-//! are join problems of their own, an ON conjunct on its nullable side
-//! alone filters that side, and a WHERE conjunct that can't go below it
-//! filters its result. A semi or anti join (a pulled-up sublink) joins
+//! that has all its relations. An outer join is built as one item: its
+//! two sides are join problems of their own, an ON conjunct on its
+//! nullable side alone filters that side, and a WHERE conjunct that can't
+//! go below it filters its result; then [`Flat`] makes a LEFT or RIGHT
+//! join's sides items of the problem holding it, with `min_lefthand` /
+//! `min_righthand` (`make_outerjoininfo`), so `join_is_legal` lets it
+//! commute by the outer-join identities. A semi or anti join (a pulled-up sublink) joins
 //! its LHS into the problem and is an item for its RHS, which joins only
 //! a relation holding its `min_lefthand`, or, for a semi join made unique
 //! (`create_unique_paths`: HashAggregate or Sort + Unique), any relation
@@ -29,11 +32,10 @@
 //! (`generate_join_implied_equalities`), and a path's pathkey has the class
 //! members of its relation.
 //!
-//! ponytail: outer joins are never reordered with other joins, no
-//! parameterized (inner index scan) or memoized nested loops, no
-//! `innerrel_is_unique`, no `have_join_order_restriction` (a clauseless
-//! join a semi or anti join needs is tried only when a level has no other
-//! join), no incremental sort, ORDER BY's order is used only without
+//! ponytail: FULL joins are never reordered with other joins, no
+//! parameterized join relations, no `have_join_order_restriction` for
+//! semi and anti joins (a clauseless join one needs is tried only when a
+//! level has no other join), no incremental sort, ORDER BY's order is used only without
 //! LIMIT, and problems of more than eight items (or with LATERAL
 //! references) keep the FROM order of nested loops.
 
@@ -689,7 +691,11 @@ struct SjMask {
 /// joinrels.c `join_is_legal` for the LEFT joins: `Err` if joining `m1`
 /// and `m2` breaks one, else the one it does, with whether `m2` holds its
 /// LHS. (Semi and anti joins: see `make_join_rel`.)
-fn join_is_legal(ojs: &[SjMask], m1: u32, m2: u32) -> std::result::Result<Option<(usize, bool)>, ()> {
+fn join_is_legal(
+    ojs: &[SjMask],
+    m1: u32,
+    m2: u32,
+) -> std::result::Result<Option<(usize, bool)>, ()> {
     let j = m1 | m2;
     let mut found = None;
     let mut must_be_left = false;
@@ -734,9 +740,8 @@ fn join_is_legal(ojs: &[SjMask], m1: u32, m2: u32) -> std::result::Result<Option
 /// joinrels.c `has_join_restriction` (outer joins): `m` overlaps an outer
 /// join's sides without holding it.
 fn has_join_restriction(ojs: &[SjMask], m: u32) -> bool {
-    ojs.iter().any(|sj| {
-        (sj.min_l | sj.min_r) & !m != 0 && (sj.min_l & m != 0 || sj.min_r & m != 0)
-    })
+    ojs.iter()
+        .any(|sj| (sj.min_l | sj.min_r) & !m != 0 && (sj.min_l & m != 0 || sj.min_r & m != 0))
 }
 
 /// joinrels.c `have_join_order_restriction` (outer joins; the caller
@@ -2706,7 +2711,9 @@ impl<'a> Solver<'_, 'a> {
         };
         // has_legal_joinclause
         let legal_joinclause = |m: u32| {
-            (0..n).any(|k| m & 1 << k == 0 && joinclause(m, 1 << k) && join_is_legal(&ojs, m, 1 << k).is_ok())
+            (0..n).any(|k| {
+                m & 1 << k == 0 && joinclause(m, 1 << k) && join_is_legal(&ojs, m, 1 << k).is_ok()
+            })
         };
         let has_joininfo = |m: u32| {
             pairing.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0)
