@@ -1003,7 +1003,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: create_table_like passes individually (or remaining hunks listed); update hunks above gone; stock 0 diffs.
 
 ### P1-200 near-pass sweep (167 run): planner/EXPLAIN gist, limit
-- status: doing (agent, branch p1-200)
+- status: done
+- note: gist, limit pass individually. ponytail: trivial-subquery-scan pass skips SubPlans/InitPlans; planner costs still count the scan (only the displayed node changes).
 - deps: —
 - owns: crates/query (plan, explain)
 - do: gist: trivial Subquery Scan over a LATERAL Limit not removed (setrefs.c trivial_subqueryscan / set_subqueryscan_references); expression-index Index Cond / Order By printed `((circle(p, '1'::double precision)) @> ...)` — stock parens the index expression only when it's a Var-like index column reference (ruleutils get_rule_expr on index expressions). limit: Result above Sort for a projection with SRF/volatile (expected `->  Result` over Sort with physical Output); extra parens around Agg-output references `((sum(tenthous)))::double precision` in upper Output lines. Run the files individually first; the 167 diffs are build/scratch/diffs167.txt.
@@ -1728,6 +1729,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-200: final projection merged into the sort-input one (no stacked projections); EXPLAIN keeps a computing Result over Sort/Unique/Limit; index-only scan Index Cond/Order By parenthesize index expressions; trivial subquery scans (resjunk-only difference, physical-tlist parent) hidden. gist, limit pass individually. Stock near_pass_167. Whole stock 213/213.
 - P1-197: RowCompare btree index conds (match_rowcompare_to_indexcol / expand_indexqual_rowcompare, `<`→`<=` on prefix), rowcomparesel costing, executor first-column key + recheck; RowExpr comparison collations; btree scans on DESC/NULLS FIRST indexes no longer stop at leading NULLs (wrong results). index_including passes. Stock rowcompare_index. Whole stock 212/212. Regress before merge: 167/243.
 - P1-199: LIKE INCLUDING CONSTRAINTS merges with inherited checks (NOTICE), NO INHERIT not-null copied (partitioned errors), LIKE-copied not-null names kept on merge, foreign-table LIKE skips indexes/storage; RETURNING system columns on unconverted routed rows error; ON CONFLICT DO UPDATE locks the row first (xmax). create_table_like passes individually. Whole stock 211/211.
 - P1-196: EXPLAIN prints physical tlists where createplan would (CP_EXACT/SMALL/LABEL_TLIST derived in explain, punts per use_physical_tlist); no physical tlist for rels pulled up under grouping sets; EXISTS subplans simplified (no `Output: 1`). tsrf passes individually; select_parallel 44→10 hunks. Stock physical_tlist. Whole stock 210/210.
