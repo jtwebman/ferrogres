@@ -413,7 +413,6 @@ impl LockFile {
                 ));
             }
         };
-        drop(file);
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -429,13 +428,22 @@ impl LockFile {
             0
         );
         let lock = LockFile { path, head };
-        lock.set_status("starting");
+        lock.write(file, "starting");
         Ok(lock)
     }
 
-    /// The status line (`PM_STATUS_*`).
+    /// The status line (`PM_STATUS_*`, all 8 bytes long).
     fn set_status(&self, status: &str) {
-        let _ = std::fs::write(&self.path, format!("{}{status}\n", self.head));
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+            self.write(f, status);
+        }
+    }
+
+    /// Overwrite in place, never truncating: a server killed mid-update
+    /// must not leave an empty lock file, which blocks every later start.
+    fn write(&self, mut f: std::fs::File, status: &str) {
+        use std::io::Write;
+        let _ = f.write_all(format!("{}{status}\n", self.head).as_bytes());
     }
 }
 

@@ -5482,7 +5482,13 @@ fn durability(cycles: usize) {
         let mut new = spawn_ours(&s);
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut c = loop {
-            assert!(Instant::now() < deadline, "no restart (seed {start_seed})");
+            assert!(
+                Instant::now() < deadline,
+                "cycle {n} (mode {mode}, seed {start_seed}): no restart, old alive: {}, pid file: {:?}\nlog:\n{}",
+                old.is_some(),
+                std::fs::read_to_string(s.dir.join("data/postmaster.pid")),
+                std::fs::read_to_string(s.dir.join("ferro.log")).unwrap_or_default()
+            );
             if old
                 .as_mut()
                 .is_some_and(|o| o.try_wait().unwrap().is_some())
