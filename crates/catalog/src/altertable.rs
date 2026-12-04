@@ -207,6 +207,15 @@ impl CatalogSnapshot {
         if rel.reltablespace == spc {
             return Ok(CatalogSnapshot::new(self.db, self.rows.clone()));
         }
+        if matches!(rel.relkind, b'p' | b'I') {
+            // ATExecSetTableSpaceNoStorage
+            let mut rows = self.rows.clone();
+            self.update_class(x, &mut rows, relid, |_, e| {
+                e.set("reltablespace", oid(spc));
+            })?;
+            self.change_tablespace_dep(x, relid, spc)?;
+            return Ok(CatalogSnapshot::new(self.db, rows));
+        }
         let c = x.cluster();
         let old = self.locator(c, relid)?;
         let phys = if spc == 0 { self.db.tablespace } else { spc };

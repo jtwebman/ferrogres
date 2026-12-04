@@ -883,6 +883,22 @@ pub(crate) fn perform_deletion(
             .hint("You can drop %s instead.", vec![Arg::Msg(describe(cx, *o))]));
         }
     }
+    // matches src/backend/catalog/dependency.c findDependentObjects: doDeletion
+    // can't remove a dependent in a shared catalog (only subscriptions have
+    // pg_depend dependents there)
+    for (o, from, _) in &plan.objects {
+        if o.0 == catalog::PG_SUBSCRIPTION
+            && let Some(f) = from
+        {
+            return Err(error!(
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop %s because %s depends on it",
+                Arg::Msg(describe(cx, *f)),
+                Arg::Msg(describe(cx, *o))
+            )
+            .hint("Drop %s first.", vec![Arg::Msg(describe(cx, *o))]));
+        }
+    }
     // a sub-object (a column) goes unreported with its whole object
     // (DEPFLAG_SUBOBJECT in reportDependentObjects)
     let blocked: Vec<_> = blocked

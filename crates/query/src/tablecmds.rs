@@ -3976,7 +3976,7 @@ pub(crate) fn create_table_as(
         persistence,
         options: crate::utility::reloptions_create(&into.options)?,
         toast_options: crate::utility::toast_reloptions(&[], &into.options, false)?,
-        tablespace: 0,
+        tablespace: crate::utility::relation_tablespace(cx, ctx, into.table_space_name.as_deref(), persistence)?,
         parents: Vec::new(),
         inherited_not_nulls: Vec::new(),
         reserved_constraint_names: Vec::new(),

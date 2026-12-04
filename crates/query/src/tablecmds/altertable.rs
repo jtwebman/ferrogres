@@ -954,9 +954,6 @@ pub(super) fn set_tablespace(ctx: &QueryCtx, tab: &mut Altered, spc: Oid) -> Res
             "cannot move temporary tables of other sessions"
         ));
     }
-    if matches!(rel.relkind, b'p' | b'I') {
-        return Err(not_supported("SET TABLESPACE of a partitioned relation"));
-    }
     tab.cur = tab.cur.set_tablespace(ctx.xact, relid, spc)?;
     Ok(())
 }

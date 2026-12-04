@@ -442,11 +442,13 @@ pub(crate) fn define_index_with(
     let tablespace = if stmt.reset_default_tblspc && stmt.table_space.is_none() {
         0
     } else {
-        crate::utility::relation_tablespace(
+        crate::utility::relation_tablespace_for(
             cx,
             ctx,
             stmt.table_space.as_deref(),
             rel.relpersistence,
+            rel.relkind == b'p',
+            None,
         )?
     };
     let colnames = index_column_names(&all);

@@ -30,6 +30,55 @@ impl CatalogSnapshot {
             .find(|t| t.spcname == spc))
     }
 
+    /// `changeDependencyOnTablespace` (also `recordDependencyOnTablespace`):
+    /// relation `relid` has no files, so its tablespace is protected by a
+    /// pg_shdepend row instead. `spc` 0: the database's default, no row.
+    pub fn change_tablespace_dep(&self, x: &Transaction, relid: Oid, spc: Oid) -> Result<()> {
+        let o = |v: &[Option<types::Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_SHDEPEND, 7, |v| {
+            o(v, 0) == self.db.oid
+                && o(v, 1) == crate::ddl::PG_CLASS
+                && o(v, 2) == relid
+                && v[6].as_ref().is_some_and(|d| d.as_char() == b't')
+        })?;
+        if spc == 0 || spc == self.db.tablespace {
+            return Ok(());
+        }
+        let w = crate::ddl::Writer { snap: self, x };
+        w.insert(
+            PG_SHDEPEND,
+            vec![
+                ("dbid", crate::ddl::oid(self.db.oid)),
+                ("classid", crate::ddl::oid(crate::ddl::PG_CLASS)),
+                ("objid", crate::ddl::oid(relid)),
+                ("objsubid", crate::ddl::int4(0)),
+                ("refclassid", crate::ddl::oid(PG_TABLESPACE)),
+                ("refobjid", crate::ddl::oid(spc)),
+                ("deptype", crate::ddl::ch(b't')),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The pg_shdepend rows that make tablespace `spc` busy: `(classid,
+    /// objid)` of relations without files that live there.
+    pub fn tablespace_dependents(&self, x: &Transaction, spc: Oid) -> Result<Vec<(Oid, Oid)>> {
+        let o = |v: &[Option<types::Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        Ok(self
+            .scan_raw(x, PG_SHDEPEND, 7)?
+            .into_iter()
+            .filter(|v| o(v, 4) == PG_TABLESPACE && o(v, 5) == spc)
+            .map(|v| (o(&v, 1), o(&v, 2)))
+            .collect())
+    }
+
+    /// The `pg_tablespace` row with OID `spc`.
+    pub fn tablespace_by_oid(&self, x: &Transaction, spc: Oid) -> Result<Option<PgTablespace>> {
+        Ok((self.scan_rows::<PgTablespace>(x)?.into_iter())
+            .map(|r| r.1)
+            .find(|t| t.oid == spc))
+    }
+
     /// `get_tablespace_name`.
     pub fn tablespace_name(&self, x: &Transaction, spc: Oid) -> Result<Option<String>> {
         Ok((self.scan_rows::<PgTablespace>(x)?.into_iter())
