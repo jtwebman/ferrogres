@@ -1048,7 +1048,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tidscan passes individually; stock 0 diffs; regress count not lower.
 
 ### P1-203 ConvertRowtypeExpr: child row → ancestor row casts
-- status: doing (agent, branch p1-203)
+- status: done
+- note: create_table, typed_table pass individually; rowtypes 4 hunks left (WITH-query whole-row `r.*` needs whole-row Vars kept in the analyzer; nested sublink plan shape; dummy-rel `(a).f1` output; a row_to_json row order). ponytail: record equality uses btree comparison (hash-only column types refused).
 - deps: —
 - owns: crates/query (analyze coerce, exec expr)
 - do: from P1-201: `('(1,x,5)'::child)::parent` where the child has extra (or reordered/dropped) columns must convert by attribute mapping (parse_coerce.c coerce_type → ConvertRowtypeExpr, execExprInterp ExecEvalConvertRowtype with convert_tuples_by_name); today refused with "cannot cast type %s to %s" unless the columns are identical (relabel). Also deparse `(x.*)::parent` (P1-194 printing-side approximation) could then come from the real node.
@@ -1158,11 +1159,19 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: collate.utf8 passes individually; stock 0 diffs.
 
 ### P1-216 plpgsql + privileges sweep (179 run)
-- status: doing (agent, branch p1-216)
+- status: done
+- note: left → P1-217 (type USAGE checks, ~17 sites; plpgsql cursors as real portals for SQL FETCH / WHERE CURRENT OF). Restricted-op gaps: CREATE INDEX analyzes expressions/predicate before switching to the owner (stock switches first); brin_summarize_range doesn't restrict search_path. privileges also: TRUNCATE atestp1 error, priv_testenum1_to_json cast fn.
 - deps: —
 - owns: crates/plpgsql, crates/query (acl checks, rolecmds, trigger transition tables)
 - do: plpgsql.out (174 lines): "transition table \"%s\" cannot be referenced in a persistent object" raised for transition tables used in trigger functions' queries (only views/rules are persistent); "cursor \"%s\" does not exist"; "could not determine polymorphic type"; other hunks. privileges.out (201 lines): "role \"%s\" has already been granted membership in role \"%s\" by role \"%s\"" NOTICE where stock differs; sro_ifun / security-restricted operation cases ("%s called by %s" messages from the test's functions show we run index/maintenance functions as the wrong user: CREATE INDEX / REINDEX / CLUSTER / VACUUM / ANALYZE / REFRESH MV must switch to the table owner with SECURITY_RESTRICTED_OPERATION, SetUserIdAndSecContext); "permission denied for schema reindex_test"; the aborted-transaction cascades after the first error.
 - done when: listed hunks gone (files run individually); stock 0 diffs.
+
+### P1-217 type USAGE checks; plpgsql cursors as portals
+- status: todo
+- deps: —
+- owns: crates/query (aclchk on types: aggregate, domain, function args/result, ALTER TABLE, index exprs, views, policies, casts…), crates/plpgsql (cursor storage)
+- do: from P1-216: stock checks USAGE on every type referenced by definitions/expressions (aclchk.c / parse_type.c typenameTypeId with aclcheck, ~17 sites; privileges.out 9 hunks + DROP USER cascade); plpgsql cursors live in plpgsql state, not session portals, so SQL FETCH of a function-opened cursor and WHERE CURRENT OF on it (forc01) fail — open them as real portals (SPI_cursor_open semantics).
+- done when: privileges type-USAGE hunks and plpgsql cursor hunks gone; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1876,6 +1885,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-216: QueryCtx::restricted_as: index builds, CLUSTER/VACUUM FULL, ANALYZE, REFRESH MV, brin_summarize_range run as the table owner with SECURITY_RESTRICTED_OPERATION (temp tables, WITH HOLD cursors, deferred triggers refused); MAINTAIN for REINDEX/REFRESH; trusted language USAGE; error details hide unreadable columns; transition tables in trigger EXPLAIN; plpgsql polymorphic from ranges; NO SCROLL FETCH LAST. Stock plpgsql_privs_179. Whole stock 228/228.
+- P1-203: ConvertRowtypeExpr (child row → ancestor by column name, extra columns dropped); composite[]→record[] passthrough; all-const ROW folded; record field selection through subqueries/CTEs/joins/consts (real names in EXPLAIN/viewdef); record comparison errors at parse time; function-call syntax prefers functions over same-named columns (bug); ROW IN / ROW IS NULL per field; expanded_record_* built-ins. create_table, typed_table pass. Stock row_convert. Whole stock 227/227.
 - P1-214: WRONG RESULTS fixed: EC members spanning both join sides (e.g. COALESCE(t3.c, t5.f1)) never got their clause; generate_join_implied_equalities_normal new-member chaining ported; parameterized nestloops only drop cross-side EC clauses (ec_split); broken-EC detection over all member pairs. Repro 22→6 rows (stock 6), partition_join 50→10. Stock ec_multirel. Whole stock 225/225.
 - P1-213: length/substring/reverse/ascii raise invalid byte sequence on truncated chars, NUL ends counting; test_text_to_wchars/test_wchars_to_text; void plpgsql returns non-null; lower/upper/initcap/casefold per collation (unicode_case.rs, generated tables); EUC_JIS_2004/SHIFT_JIS_2004 combining, GB18030 4-byte ranges, UtfToLocal/LocalToUtf; COMMENT ON CONVERSION. encoding, conversion pass. Stock encoding_case.
 - P1-211: outer-join reordering: LEFT/RIGHT joins flattened into the join search with make_outerjoininfo min sets + join_is_legal/have_join_order_restriction; fixed wrong rows: IS NULL quals made redundant by anti-join reduction now stripped from join quals (remove_redundant_nullability_quals). predicate 7→5, join 238→223 hunks. Stock outer_join_order. Whole stock 224/224.
