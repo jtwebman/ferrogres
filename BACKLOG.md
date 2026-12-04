@@ -1079,14 +1079,15 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: listed hunks gone (files run individually); whole stock 0 diffs; regress count not lower.
 
 ### P1-207 temp tables: ON COMMIT on partitioned/inherited tables (internal errors), pg_temp lookup rules
-- status: doing (agent, branch p1-207)
+- status: done
+- note: temp left: test_temp_pin "no empty local buffer available" (no local buffer manager) → P2-16.
 - deps: —
 - owns: crates/query (tablecmds ON COMMIT, xact-end actions, namespace lookup), crates/storage (relmap only if the bug is there)
 - do: correctness: temp.sql partitioned temp tables with ON COMMIT DROP / DELETE ROWS give "could not find relation mapping for relation \"temp_parted_oncommit\", OID %u", later "cache lookup failed for relation %u", tables vanish or survive wrongly (tablecmds.c PreCommit_on_commit_actions, heap_truncate over partitions/children, ON COMMIT inherited by partitions? check stock rules). Also: "unsupported ON COMMIT and foreign key combination" (heap_truncate_check_FKs); functions/types-as-functions not looked up in pg_temp (`nonempty('')` → "function nonempty(unknown) does not exist", namespace.c FuncnameGetCandidates skips temp namespace); "cannot PREPARE a transaction that has operated on temporary objects" checked before "prepared transactions are disabled" (xact.c PrepareTransaction / MyXactFlags XACT_FLAGS_ACCESSEDTEMPNAMESPACE).
 - done when: temp passes individually; stock 0 diffs; regress count not lower.
 
 ### P1-208 backend exit: temp schema cleanup finishes before the session is gone
-- status: todo
+- status: doing (agent, branch p1-208)
 - deps: —
 - owns: crates/server (session exit), crates/query (temp namespace cleanup)
 - do: from P1-205: after psql `\c`, our old session drops its temp tables asynchronously, so a new session's catalog lookup can still see them. Stock removes temp objects in the exiting backend (ShutdownPostgres → RemoveTempRelationsCallback) before the client sees the connection close? Check what ordering stock guarantees (pg_regress tests rely on it) and match: e.g. do the cleanup before acknowledging Terminate / closing the socket.
@@ -1098,6 +1099,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (functioncmds / SQL-standard function bodies, ruleutils pg_get_functiondef, dependencies, information_schema views), crates/types (int2vector/oidvector arrays)
 - do: create_function_sql: "SQL function bodies with INSERT other than one VALUES row for every column are not supported yet" (INSERT ... SELECT, column lists in BEGIN ATOMIC); pg_get_functiondef prints `RETURN false` (we print `SELECT false`); body dependencies recorded (drop cascades lists functions depending via bodies: "drop cascades to function functest_s_16(...)"); "function \"%s\" will be effectively temporary" NOTICE with DETAIL; information_schema routine_column_usage / routine_table_usage from body deps. arrays: int2vector[] typing (`pg_typeof` int2vector[] vs int2vector), "array is not a valid int2vector", unnest of int2vector[] (subscripting int2vector as an array of int2 only at the top level, like stock).
 - done when: create_function_sql and arrays hunks above gone (run individually); stock 0 diffs.
+
+### P2-16 local buffer manager for temp relations
+- status: todo
+- deps: —
+- owns: crates/storage (buffers: local buffers), crates/query (cursor pins)
+- do: from P1-207: temp relations use shared buffers; stock has backend-local buffers capped by temp_buffers (localbuf.c), so temp.sql's test_temp_pin(10, 105) fails with "no empty local buffer available"; cursors keep pins across fetches, pins released on subxact abort. Must keep data files identical.
+- done when: temp passes individually; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1811,6 +1819,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-207: ON COMMIT actions like PreCommit_on_commit_actions (truncate DELETE ROWS tables, then one CASCADE drop of ON COMMIT DROP tables; partitioned tables not truncated — was "could not find relation mapping"/"cache lookup failed"); heap_truncate_check_fks shared with TRUNCATE; func-style type cast skips pg_temp; storage Transaction accessed_temp flag → PREPARE refused; current_schema() creates a pending temp namespace. Stock temp_oncommit. Whole stock 219/219.
 - P1-205: system catalogs get index paths (ignore_system_indexes honoured); index/index-only/bitmap/hash fetches and CLUSTER follow HOT chains (heap_hot_search_buffer) — catalog lookups returned 0 rows for initdb's HOT-updated tuples; LIKE prefix consts take string_to_const collation; skip-scan uses column n_distinct; relabel-over-relabel collapsed after pull-up. regex, btree_index pass. Stock catalog_indexscan. Whole stock 219/219.
 - P1-206: SQL SRFs in FROM inlined like inline_function_in_from (all stock conditions, EXECUTE checked, LATERAL args, polymorphic/record), regress test_inline_in_from_support_func; DISTINCT ON keys fixed by constants dropped, none left → Limit; Subquery Scan kept when the final tlist has junk columns. select_distinct_on passes; select_distinct -3 hunks. Stock srf_inline. Whole stock 218/218.
 - P1-204: CREATE/ALTER ROLE PASSWORD hashed (SCRAM-SHA-256 secret / md5) per password_encryption, scram_iterations, md5_password_warnings; pre-hashed values validated and kept; empty-password clearing; MD5 cleared on rename. digest: hmac_sha256, pbkdf2_sha256. password passes. Stock password_storage.
