@@ -1148,6 +1148,8 @@ impl<'a, 'b> Dp<'a, 'b> {
                     _ => write!(self.buf, "CURRENT_SCHEMA"),
                 };
             }
+            // the DEFAULT marker (SetToDefault) of a multi-row VALUES
+            Expr::NextValue(n) if n.seqid == 0 => self.buf.push_str("DEFAULT"),
             Expr::NextValue(n) => {
                 let cat = self.cat();
                 let name = cat.rel(n.seqid).map_or_else(

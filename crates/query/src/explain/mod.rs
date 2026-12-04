@@ -5144,6 +5144,40 @@ impl<'a> Estimator<'a> {
         if !p.proretset {
             return 1.0;
         }
+        // SupportRequestRows of regress.c test_support_func (generate_series_int4)
+        if crate::funccmds::is_test_support_func(self.cat, f.funcid)
+            && let [Expr::Const(a), Expr::Const(b)] = &f.args[..]
+            && let (Some(x), Some(y)) = (&a.value, &b.value)
+        {
+            return clamp_row_est((y.as_i32() as f64) - (x.as_i32() as f64) + 1.0);
+        }
+        if p.proname == "generate_series"
+            && matches!(f.args.len(), 3 | 4)
+            && let (Expr::Const(a1), Expr::Const(a2), Expr::Const(a3)) =
+                (&f.args[0], &f.args[1], &f.args[2])
+            && matches!(
+                a1.consttype,
+                types::typoid::TIMESTAMP | types::typoid::TIMESTAMPTZ
+            )
+        {
+            // matches timestamp.c generate_series_timestamp_support
+            let (Some(s), Some(e), Some(st)) = (&a1.value, &a2.value, &a3.value) else {
+                return clamp_row_est(0.0);
+            };
+            let (s, e) = (s.as_i64(), e.as_i64());
+            let st = types::datetime::Interval::from_bytes(st.as_bytes());
+            let dstep =
+                (st.month as f64 * 30.0 + st.day as f64) * 86_400_000_000.0 + st.time as f64;
+            if s != i64::MIN
+                && s != i64::MAX
+                && e != i64::MIN
+                && e != i64::MAX
+                && dstep != 0.0
+                && let Some(d) = e.checked_sub(s)
+            {
+                return clamp_row_est((d as f64 / dstep + 1.0).floor());
+            }
+        }
         if p.proname == "generate_series" {
             let ints: Option<Vec<f64>> = f
                 .args

@@ -581,7 +581,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
         // to dump. ponytail: only checks that the PID is this session's.
         "pg_log_backend_memory_contexts" => Scalar(|cx, a| {
             let pid = a[0].as_ref().unwrap().as_i32();
-            if pid == cx.env()?.session.backend_pid {
+            // (the checkpointer is the one auxiliary process we list)
+            let aux = (cx.env()?.session.stats_hub.as_ref()).is_some_and(|h| {
+                h.backends()
+                    .iter()
+                    .any(|(p, b)| *p == pid && !b.aux.is_empty())
+            });
+            if pid == cx.env()?.session.backend_pid || aux {
                 return Ok(Some(Datum::from_bool(true)));
             }
             cx.env()?.session.notices.borrow_mut().push(errors::report!(

@@ -61,6 +61,8 @@ pub enum ExprState {
         /// Set instead of `f` for a function that reads DateStyle/TimeZone
         /// (`timestamp = ANY(timestamptz[])`).
         fcx: Option<BuiltinCx>,
+        /// The operator function when it's SQL or PL (its own args unused).
+        sql: Option<Box<super::sqlfunc::SqlFnCall>>,
         strict: bool,
         use_or: bool,
         scalar: Box<ExprState>,
@@ -1206,12 +1208,31 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             }
         }
         Expr::ScalarArrayOp(o) => {
+            let mut sql = None;
             let (func, strict, fcx) = match implementation(cat, o.opfuncid) {
                 Ok((Impl::Cx(f), strict)) => (
                     types::Support::from(types::builtin("int4eq").unwrap()),
                     strict,
                     Some(f),
                 ),
+                Ok((Impl::Sql, strict)) => {
+                    sql = Some(Box::new(super::sqlfunc::SqlFnCall::new(
+                        o.opfuncid,
+                        types::typoid::BOOL,
+                        o.inputcollid,
+                        strict,
+                        Vec::new(),
+                        vec![
+                            o.args[0].typ(),
+                            cat.element_type(cat.base_type(o.args[1].typ())),
+                        ],
+                    )));
+                    (
+                        types::Support::from(types::builtin("int4eq").unwrap()),
+                        strict,
+                        None,
+                    )
+                }
                 _ => {
                     let (f, s) = function_support(cat, o.opfuncid)?;
                     (f, s, None)
@@ -1221,6 +1242,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             ExprState::ScalarArrayOp {
                 f: func,
                 fcx,
+                sql,
                 strict,
                 use_or: o.use_or,
                 scalar: Box::new(c(&o.args[0])?),
@@ -1746,6 +1768,7 @@ impl ExprState {
             ExprState::ScalarArrayOp {
                 f,
                 fcx,
+                sql,
                 strict,
                 use_or,
                 scalar,
@@ -1766,15 +1789,29 @@ impl ExprState {
                 }
                 let mut have_null = false;
                 for x in arr.items {
+                    if let Some(call) = sql {
+                        // Non-strict operator functions see NULLs too.
+                        if *strict && (s.is_none() || x.is_none()) {
+                            have_null = true;
+                            continue;
+                        }
+                        match call.eval_vals(vec![s.clone(), x], cx)? {
+                            Some(d) if d.as_bool() == *use_or => {
+                                return Ok(Some(Datum::from_bool(*use_or)));
+                            }
+                            Some(_) => {}
+                            None => have_null = true,
+                        }
+                        continue;
+                    }
                     let (Some(sv), Some(x)) = (&s, x) else {
                         have_null = true;
                         continue;
                     };
                     let r = match fcx {
-                        Some(g) => g(&[sv.clone(), x], io.dt)?,
-                        None => f.call(&[sv.clone(), x])?,
-                    }
-                    .as_bool();
+                        Some(g) => g(&[sv.clone(), x], io.dt)?.as_bool(),
+                        None => f.call(&[sv.clone(), x])?.as_bool(),
+                    };
                     if r == *use_or {
                         return Ok(Some(Datum::from_bool(r)));
                     }

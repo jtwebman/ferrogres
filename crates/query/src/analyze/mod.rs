@@ -1731,6 +1731,23 @@ impl ParseState<'_> {
                     let a = icolumns
                         .get(i)
                         .and_then(|c| attrs.iter().find(|a| a.attnum == c.1));
+                    // A multi-row VALUES keeps DEFAULT as a marker until
+                    // rewriteValuesRTE (rewrite.rs), so rule actions deparse it.
+                    if !single
+                        && let Some(a) = a
+                        && a.attgenerated == 0
+                        && self
+                            .cx
+                            .cat
+                            .rel(a.attrelid)
+                            .is_some_and(|r| r.relkind != b'v')
+                    {
+                        out.push(Expr::NextValue(crate::nodes::NextValueExpr {
+                            seqid: 0,
+                            type_id: a.atttypid,
+                        }));
+                        continue;
+                    }
                     let mut e = match a {
                         Some(a) => self.cx.default_keyword(a)?,
                         None => None,

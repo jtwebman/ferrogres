@@ -1593,15 +1593,43 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     *s.levels.last_mut().unwrap() = top.clone();
     if utility.is_some() {
         // (a utility query has no jointree)
-        s.push_str(" :jointree <> :mergeActionList");
+        s.push_str(" :jointree <> :mergeActionList ");
     } else {
         s.push_str(" :jointree {FROMEXPR :fromlist ");
         list(s, &q.jointree.fromlist, |s, n| join_node(s, n, q, &at));
         s.push_str(" :quals ");
         opt(s, q.jointree.quals.as_ref());
-        s.push_str("} :mergeActionList");
+        s.push_str("} :mergeActionList ");
     }
-    s.push_str(" <> :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ");
+    list(s, &q.merge_action_list, |s, a| {
+        let kind = match a.match_kind {
+            parser::ast::MergeMatchKind::Matched => 0,
+            parser::ast::MergeMatchKind::NotMatchedBySource => 1,
+            parser::ast::MergeMatchKind::NotMatchedByTarget => 2,
+        };
+        let cmd = match a.command {
+            parser::ast::CmdType::Update => 2,
+            parser::ast::CmdType::Insert => 3,
+            parser::ast::CmdType::Delete => 4,
+            _ => 7,
+        };
+        let _ = write!(
+            s,
+            "{{MERGEACTION :matchKind {kind} :commandType {cmd} :override {} :qual ",
+            a.override_ as u8
+        );
+        opt(s, a.qual.as_ref());
+        s.push_str(" :targetList ");
+        list(s, &a.target_list, target_entry);
+        s.push_str(" :updateColnos <>}");
+    });
+    let _ = write!(
+        s,
+        " :mergeTargetRelation {} :mergeJoinCondition ",
+        q.merge_target_relation
+    );
+    opt(s, q.merge_join_condition.as_ref());
+    s.push_str(" :targetList ");
     let sets = crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, None)
         .unwrap_or_default();
     let nulled: Vec<i16> = (q.group_clause.iter().enumerate())

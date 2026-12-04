@@ -83,6 +83,19 @@ pub(crate) fn is_regress_library(lib: &str) -> bool {
     library_stem(lib) == "regress"
 }
 
+/// Whether function `funcid`'s support function is regress.c's
+/// `test_support_func`.
+pub(crate) fn is_test_support_func(cat: &CatalogSnapshot, funcid: Oid) -> bool {
+    cat.proc(funcid)
+        .filter(|p| p.prosupport != 0)
+        .and_then(|p| cat.proc(p.prosupport))
+        .is_some_and(|s| {
+            s.prolang == catalog::C_LANGUAGE_ID
+                && s.prosrc == "test_support_func"
+                && s.probin.as_deref().is_some_and(is_regress_library)
+        })
+}
+
 /// Whether `LOAD` has a library by this name: the ones we build in.
 pub fn library_loadable(lib: &str) -> bool {
     let stem = library_stem(lib);
@@ -722,10 +735,17 @@ fn proconfig(
                 val.as_str()
             ));
         }
+        // GUCArrayAdd / GUCArrayDelete: canonical name, replaced in place
+        let name = guc::Guc::definition(&name).map_or(name.as_str(), |d| d.name);
         let mut v: Vec<String> = cur.take().unwrap_or_default();
-        v.retain(|e| e.split('=').next() != Some(name.as_str()));
-        if let Some(val) = value {
-            v.push(format!("{name}={val}"));
+        let at = v.iter().position(|e| e.split('=').next() == Some(name));
+        match (value, at) {
+            (Some(val), Some(i)) => v[i] = format!("{name}={val}"),
+            (Some(val), None) => v.push(format!("{name}={val}")),
+            (None, Some(i)) => {
+                v.remove(i);
+            }
+            (None, None) => {}
         }
         cur = (!v.is_empty()).then_some(v);
     }
