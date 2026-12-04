@@ -2923,6 +2923,45 @@ fn spgist() {
     }
 }
 
+/// `sql/spgist_inet_range.sql` (P4-4b: SP-GiST inet_ops and range_ops, every
+/// strategy compared with seq scans, plans, index-only scans, VACUUM,
+/// REINDEX) through `difftest`, simple and extended protocol: zero
+/// differences.
+#[test]
+fn spgist_inet_range() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/spgist_inet_range.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "spgist_inet_range.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 50, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// P1-135: `sql/like_index.sql` (index conditions from LIKE, regex,
 /// `starts_with` and `^@`: btree range quals, `=` for exact patterns,
 /// SP-GiST `^@`) through `difftest`: zero differences.

@@ -159,6 +159,7 @@ pub fn opclass(prosrc: &str) -> Option<Box<dyn SpgOpclass>> {
         "spg_text_config" => Box::new(crate::spgist_text::TextOps),
         "spg_box_quad_config" => Box::new(crate::spgist_box::BoxQuad { poly: false }),
         "spg_bbox_quad_config" => Box::new(crate::spgist_box::BoxQuad { poly: true }),
+        "inet_spg_config" => Box::new(crate::spgist_inet::InetOps),
         _ => return None,
     })
 }

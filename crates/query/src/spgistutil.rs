@@ -35,10 +35,16 @@ pub(crate) fn spgist_index(
         .amproc(fam, t, t, 1)
         .and_then(|p| cat.proc(p.amproc))
         .ok_or_else(|| unsupported(&o.opcname))?;
-    let ops: Arc<dyn types::spgist::SpgOpclass> = types::spgist::opclass(&config.prosrc)
-        .ok_or_else(|| unsupported(&o.opcname))?
-        .into();
     let vt = crate::gistutil::value_types(cat, index)?;
+    let ops: Arc<dyn types::spgist::SpgOpclass> = if config.prosrc == "spg_range_quad_config" {
+        Arc::new(types::spgist_range::RangeQuad {
+            t: crate::gistutil::range_type(cat, cat.base_type(vt[0]))?,
+        })
+    } else {
+        types::spgist::opclass(&config.prosrc)
+            .ok_or_else(|| unsupported(&o.opcname))?
+            .into()
+    };
     let key_varlena = cat
         .typ(cat.base_type(vt[0]))
         .is_some_and(|t| t.typlen == -1);
