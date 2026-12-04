@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-185 wrong result: SELECT DISTINCT random(-0.5, 0.49) occasionally returns 101 groups
+- status: doing (agent, branch p1-185)
+- deps: —
+- owns: whatever the root cause needs (likely crates/query exec Agg/hash table, numeric random/hash/eq in crates/types)
+- do: correctness. regress `random`: `SELECT min(r), max(r), count(r) FROM (SELECT DISTINCT random(-0.5, 0.49) r FROM generate_series(1, 2500));` gives count 101 about 1 run in 40 (stock can never exceed 100: scale-2 values in [-0.50, 0.49]). Plan: Aggregate → HashAggregate (Group Key random(..)) → Function Scan (random computed at the scan). Lead ruled out: stored or unstored values hashing differently from their text-normalized form (hash_numeric(r) = hash_numeric(r::text::numeric) for 300k values), -0.00 values, duplicate text groups in GROUP BY r over 300k in-flight values, odd numeric_send forms. Suspects left: volatile group key evaluated more than once per row somewhere in HashAggregate (hash vs. stored representative vs. equality), hash table growth/collision handling, a rare random numeric with extra scale/digits (e.g. 0.4950 rounding), or Aggregate above reading the column vs re-evaluating.
+- done when: root cause named; the query never exceeds 100 in many runs; a stock or unit test that would catch it; regress count not lower.
+
 ### P1-184 check_stack_depth at upstream's recursion points (one session's overflow aborts the server)
 - status: doing (agent, branch p1-184)
 - deps: —
