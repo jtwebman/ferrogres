@@ -1116,6 +1116,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: predicate.out (167 run): we build `Hash Left Join` with `Hash Cond: (t1.a = 1)` — a clause referencing only the outer rel used as a hash clause (stock: Nested Loop Left Join, Join Filter: (t1.a = 1), Materialize). Stock's hash/merge clauses need clause_sides_match_join (one side only outer rels, other only inner rels, both non-empty) — joinpath.c hash_inner_and_outer / select_mergejoin_clauses, initsplan distribute_qual_to_rels for outer-join quals. Also predicate's IS NOT NULL qual placement over nested outer joins (Join Filter: (t3.b IS NOT NULL) placement, Materialize nodes). Check other files' diffs for the same pattern (grep `Hash Cond: (.* = [0-9]` in regression.diffs).
 - done when: predicate hunks gone (run individually); whole stock 0 diffs; regress count not lower.
 
+### P1-211 outer-join reordering (make_outerjoininfo identities, join_is_legal)
+- status: todo
+- deps: —
+- owns: crates/query (plan: join search, initsplan outer-join info)
+- do: our join search never reorders outer joins (joinpath.rs module comment). Port initsplan.c make_outerjoininfo (min_lefthand/min_righthand, strict-qual identities 1-3 using find_nonnullable_rels), joinrels.c join_is_legal / have_join_order_restriction, and nullingrels bookkeeping needed so quals land correctly after reordering. predicate (lines ~348/384: `t1 LJ ((t2 LJ t3) LJ t4)` reordered by `t3.b IS NOT NULL`), join and others with nested LEFT JOIN plan shapes. Correctness critical: reordered outer joins must give identical rows; test NULL-extension heavily against stock.
+- done when: predicate nested outer-join hunks gone; join hunk count lower; whole stock 0 diffs; regress count not lower.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
