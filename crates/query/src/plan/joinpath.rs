@@ -3888,10 +3888,12 @@ impl EcInfo {
         inner: &BTreeSet<usize>,
     ) -> Vec<usize> {
         let rels = |m: VarKey| &members.0[m].relids;
-        let joined = |m: VarKey| rels(m).iter().all(|r| outer.contains(r) || inner.contains(r));
+        let join = outer | inner;
         let keys = &self.keys[k];
         let mut chain: Vec<VarKey> = (keys.iter().copied())
-            .filter(|&m| joined(m) && !rels(m).is_subset(outer) && !rels(m).is_subset(inner))
+            .filter(|&m| {
+                rels(m).is_subset(&join) && !rels(m).is_subset(outer) && !rels(m).is_subset(inner)
+            })
             .collect();
         if chain.is_empty() {
             return Vec::new();
