@@ -52,7 +52,14 @@ pub(crate) fn query_rewrite(
     q: Query,
 ) -> Result<(Vec<Query>, Option<usize>)> {
     let orig_cmd = q.command_type;
-    let list = rewrite_query(cat, sp, q, Source::Original, &mut Vec::new())?;
+    let list = rewrite_query(
+        cat,
+        sp,
+        q,
+        Source::Original,
+        &mut Vec::new(),
+        rls.is_some_and(|e| e.replica),
+    )?;
     let (mut out, mut tag, mut last_instead) = (Vec::new(), None, None);
     for (i, (mut q, src)) in list.into_iter().enumerate() {
         let mut r = Rls::new(rls);
@@ -80,7 +87,7 @@ pub(crate) fn query_rewrite(
 
 /// BeginCopy's check of what `COPY (INSERT/UPDATE/DELETE ...)` rewrites to.
 pub(crate) fn copy_rule_check(cat: &CatalogSnapshot, sp: &SearchPath, q: Query) -> Result<()> {
-    let list = rewrite_query(cat, sp, q, Source::Original, &mut Vec::new())?;
+    let list = rewrite_query(cat, sp, q, Source::Original, &mut Vec::new(), false)?;
     if list.is_empty() {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -144,6 +151,7 @@ fn match_locks(
     sp: &SearchPath,
     relid: Oid,
     q: &Query,
+    replica: bool,
 ) -> Result<(Vec<Rule>, bool)> {
     let ev = match q.command_type {
         CmdType::Update => b'2',
@@ -155,9 +163,16 @@ fn match_locks(
     let mut has_update = false;
     for r in cat.rules(relid) {
         has_update |= r.ev_type == b'2';
-        // session_replication_role is origin: replica-only and disabled
-        // rules don't fire
-        if r.ev_type == b'1' || matches!(r.ev_enabled, b'R' | b'D') {
+        // matches rewriteHandler.c matchLocks: ENABLE RULE (origin) rules
+        // don't fire in a replica session, ENABLE REPLICA ones only there
+        if r.ev_type == b'1'
+            || match r.ev_enabled {
+                b'D' => true,
+                b'R' => !replica,
+                b'A' => false,
+                _ => replica,
+            }
+        {
             continue;
         }
         if q.command_type == CmdType::Merge {
@@ -205,6 +220,7 @@ fn rewrite_query(
     mut q: Query,
     src: Source,
     events: &mut Vec<(Oid, CmdType)>,
+    replica: bool,
 ) -> Result<Vec<(Query, Source)>> {
     errors::check_stack_depth()?;
     // data-modifying WITH queries first
@@ -216,7 +232,7 @@ fn rewrite_query(
             &mut q.cte_list[i].query,
             crate::analyze::empty_query(CmdType::Select),
         );
-        let mut stuff = rewrite_query(cat, sp, cq, Source::Original, events)?;
+        let mut stuff = rewrite_query(cat, sp, cq, Source::Original, events, replica)?;
         let msg = match stuff.len() {
             1 => {
                 q.cte_list[i].query = stuff.pop().unwrap().0;
@@ -257,7 +273,7 @@ fn rewrite_query(
         let relname = cat.rel(relid).map_or("", |r| &r.relname).to_string();
         let has_returning = !q.returning_list.is_empty();
         let has_on_conflict = q.on_conflict.is_some();
-        let (locks, has_update) = match_locks(cat, sp, relid, &q)?;
+        let (locks, has_update) = match_locks(cat, sp, relid, &q, replica)?;
         let mut returning = false;
         let mut updatable_view = false;
         let mut products = fire_rules(
@@ -300,7 +316,7 @@ fn rewrite_query(
             }
             events.push((relid, event));
             for (pt, s) in products {
-                let r = rewrite_query(cat, sp, pt, s, events);
+                let r = rewrite_query(cat, sp, pt, s, events, replica);
                 match r {
                     Ok(r) => rewritten.extend(r),
                     Err(e) => {
@@ -360,9 +376,58 @@ fn rewrite_query(
     Ok(rewritten)
 }
 
+/// `rewriteTargetListIU` for the INSERT actions of a MERGE on a table:
+/// DEFAULT markers, identity columns, defaults for the columns not given,
+/// attribute order (the analyzer leaves the list as written).
+fn merge_insert_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Result<()> {
+    let RteKind::Relation { relid, relkind, .. } = q.rtable[q.result_relation - 1].kind else {
+        return Ok(());
+    };
+    // a view's actions are rewritten against its base table (rewrite_target_view)
+    if relkind == b'v' {
+        return Ok(());
+    }
+    let cx = Cx {
+        cat,
+        sp,
+        sql: "",
+        dt: crate::exec::typeio::default_dt(),
+        params: None,
+        warnings: Default::default(),
+        opened: Default::default(),
+    };
+    let attrs = cat.columns(relid).to_vec();
+    for a in &mut q.merge_action_list {
+        if a.command != parser::ast::CmdType::Insert {
+            continue;
+        }
+        let mut tq = crate::analyze::empty_query(CmdType::Insert);
+        tq.override_ = a.override_;
+        tq.target_list = std::mem::take(&mut a.target_list);
+        for t in &mut tq.target_list {
+            let at = attrs.iter().find(|x| x.attnum == t.resno);
+            if let Some(at) = at
+                && at.attgenerated == 0
+                && at.attidentity == 0
+                && matches!(&t.expr, Expr::NextValue(n) if n.seqid == 0)
+            {
+                t.expr = cx
+                    .column_default_or_domain_null(at)?
+                    .unwrap_or_else(|| crate::analyze::null_const(at.atttypid));
+            }
+        }
+        crate::analyze::complete_insert(&cx, &mut tq, &attrs)?;
+        a.target_list = tq.target_list;
+    }
+    Ok(())
+}
+
 /// `rewriteValuesRTE`: DEFAULT markers of an INSERT's multi-row VALUES
 /// become the target column's default (or NULL).
 fn values_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Result<()> {
+    if q.command_type == CmdType::Merge && q.result_relation > 0 {
+        return merge_insert_defaults(cat, sp, q);
+    }
     if q.command_type != CmdType::Insert || q.result_relation == 0 {
         return Ok(());
     }
