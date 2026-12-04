@@ -54,7 +54,7 @@ use storage::Oid;
 /// `join_collapse_limit` / `from_collapse_limit` (their defaults).
 const COLLAPSE_LIMIT: usize = 8;
 /// Equality operators whose hashability depends on the input type
-/// (`op_hashjoinable`'s typcache cases): never hashed here.
+/// (`op_hashjoinable`'s typcache cases, see `type_hashable`).
 pub(super) const POLYMORPHIC_EQ: [storage::Oid; 4] = [1070, 2988, 3882, 2860];
 /// The estimator's key for this query level (not a planned level).
 pub(super) const LVL: usize = usize::MAX;
@@ -2752,7 +2752,7 @@ impl<'a> Solver<'_, 'a> {
             };
             let procs = eqop
                 .filter(|_| self.hashop[c])
-                .and_then(|eq| super::group_hash_procs(cat, eq, 0));
+                .and_then(|eq| super::group_hash_procs(cat, eq, v.vartype));
             all_hash &= procs.is_some();
             if !(all_btree || all_hash) {
                 return None;
@@ -3319,7 +3319,7 @@ fn hashable_op(cat: &catalog::CatalogSnapshot, c: &Expr) -> bool {
     let Expr::Op(o) = c else { return false };
     o.kind == OpKind::Op
         && o.args.len() == 2
-        && !POLYMORPHIC_EQ.contains(&o.opno)
+        && (!POLYMORPHIC_EQ.contains(&o.opno) || super::type_hashable(cat, o.args[0].typ()))
         && crate::exec::hashjoin::hash_procs(cat, o.opno).is_some_and(|(l, r)| {
             crate::exec::expr::function_support(cat, l).is_ok()
                 && crate::exec::expr::function_support(cat, r).is_ok()

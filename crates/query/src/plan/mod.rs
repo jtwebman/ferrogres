@@ -2697,7 +2697,7 @@ fn group_hash_procs(cat: &CatalogSnapshot, eqop: Oid, typ: Oid) -> Option<(Oid, 
 /// hashable, a composite's if all its columns are (never plain RECORD),
 /// a range's if its subtype is. ponytail: multiranges never.
 // matches src/backend/utils/cache/typcache.c lookup_type_cache
-fn type_hashable(cat: &CatalogSnapshot, typ: Oid) -> bool {
+pub(super) fn type_hashable(cat: &CatalogSnapshot, typ: Oid) -> bool {
     const HASH_AM: Oid = 405;
     let t = cat.base_type(typ);
     let Some(opc) = (cat.default_opclass(t, HASH_AM).ok().flatten()).and_then(|o| cat.opclass(o))

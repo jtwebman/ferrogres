@@ -90,6 +90,11 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
                 return Ok(Some(Datum::from_i32(arr::hash_array(x)? as i32)));
             }
             let cat = cx.io.cat;
+            // arrays of rows: hash_record per element
+            let dir = cat.record_dir();
+            if dir.row_elem(x).is_some() {
+                return Ok(Some(Datum::from_i32(dir.hash_row_array(x)? as i32)));
+            }
             let Some(s) = cat.type_hash(t) else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FUNCTION,
