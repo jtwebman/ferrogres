@@ -1199,7 +1199,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those join hunks gone; stock test with the cases; whole stock 0 diffs.
 
 ### P1-221 small-file sweep A: copy2, psql_pipeline, sqljson_jsontable, vacuum, update, privileges TRUNCATE
-- status: doing (agent, branch p1-221)
+- status: done
+- note: landed copy2 (C input functions raise hard errors under ON_ERROR ignore), update (a) (RLS WITH CHECK after destination BEFORE triggers on partition move), privileges TRUNCATE (no per-child check). psql_pipeline was ferro-regress.sh's 5s statement_timeout (lead set default 0). Left: sqljson_jsontable (lateral table-function join order: stock puts y outer, nested loop x × JSON_TABLE inside); vacuum reltuples_unknown needs on-access pruning setting all-visible (P2-14); update (b) Output order needs an ordered reltarget (BTreeSet sorts ctid first, also extra t.c column).
 - deps: —
 - owns: crates/query (copy on_error, truncate perms, jsontable plan order, update RLS order), crates/server (pipeline GUC reset), crates/storage/vacuum (reltuples)
 - do: 185 run, each file 1–3 hunks: copy2 — ON_ERROR ignore must still raise a hard (non-soft) input error ("invalid input syntax for type widget") with COPY CONTEXT; psql_pipeline — statement_timeout shows 5s instead of 0 after a pipeline (SET LOCAL/transaction-end reset inside pipeline?); sqljson_jsontable — nested PLAN rows ordered wrong (outer-first nesting); vacuum — reltuples stays -1 ("reltuples_unknown" t) after the VACUUM cases in vacuum.out ~744/777; update — RLS WITH CHECK on cross-partition move checked before the destination BEFORE trigger (error lands on the wrong statement) and Seq Scan Output column order `t.a, t.ctid`; privileges — TRUNCATE of a parent checks children's privileges (stock: only named rels).
@@ -1924,6 +1925,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-221: COPY on_error hard errors, cross-partition UPDATE RLS order, TRUNCATE child privs; regress statement_timeout default off.
 - P1-219: index paths on partition/inheritance members, parameterized Append, exec-time pruning; partition_prune 43→23 hunks.
 - P1-218: collation conflict detection (parse_collate.c strength rules), ILIKE ctype; collate passes.
 - P1-217: plpgsql OPEN creates session portals (named/unnamed), FETCH/MOVE/CLOSE via the portal; SQL FETCH on function-opened cursors, WHERE CURRENT OF via refcursor variable value, pg_cursors; type USAGE checks (aggregate, domain, function args/defaults/bodies, table/column types/defaults/checks, LIKE, CTAS/matview, views/rules, index exprs, partition keys, policies). Stock plpgsql_portals_typeacl. Whole stock 230/230.

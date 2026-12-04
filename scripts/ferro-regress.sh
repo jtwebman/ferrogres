@@ -15,9 +15,9 @@ rm -rf "$data" "$sock/.s.PGSQL.$port" && mkdir -p "$sock"
 pid=$!
 trap 'kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null || true' EXIT
 i=0; until [ -S "$sock/.s.PGSQL.$port" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "ferrogres did not start"; cat "$data.log"; exit 1; }; sleep 0.1; done
-# Our executor is slow on some catalog joins (P1-26); a per-statement timeout keeps
-# one such query from stalling the whole run. pg_regress appends its own -c options.
-export PGOPTIONS="${PGOPTIONS:-} -c statement_timeout=${FERRO_STATEMENT_TIMEOUT:-5s}"
+# Optional per-statement timeout (off by default: psql_pipeline SHOWs statement_timeout;
+# the watchdog below catches hangs). pg_regress appends its own -c options.
+export PGOPTIONS="${PGOPTIONS:-} -c statement_timeout=${FERRO_STATEMENT_TIMEOUT:-0}"
 # Watchdog: a protocol deadlock (e.g. psql pipeline mode) isn't stopped by statement_timeout.
 # Kill any psql talking to this socket that has run longer than FERRO_TEST_TIMEOUT seconds.
 limit=${FERRO_TEST_TIMEOUT:-120}
