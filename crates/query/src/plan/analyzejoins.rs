@@ -741,7 +741,8 @@ fn self_join_removable(cat: &CatalogSnapshot, q: &Query, s: &SjeInfo, r: usize, 
     };
     let none = Vec::new();
     let kquals = s.restrict.get(&k).unwrap_or(&none);
-    if restrictlist.is_empty() || cols.is_empty() {
+    // (with no `x = x` quals the restrictions alone may prove it)
+    if restrictlist.is_empty() {
         return false;
     }
     let Some(uclauses) = unique_index_extra(cat, k, relid, kquals, &cols) else {

@@ -49,6 +49,10 @@ SELECT * FROM sje j1, sje j2 WHERE j1.b = j2.b AND j1.a = 2 AND j2.a = 2;
 SELECT * FROM sje j1, sje j2 WHERE j1.b = j2.b AND j1.a = 2 AND j2.a = 2;
 EXPLAIN (COSTS OFF)
 SELECT * FROM sje j1, sje j2 WHERE j1.b = j2.b AND 1 = j1.a AND j2.a = 1;
+-- no `x = x` join qual at all: the restrictions alone prove it
+EXPLAIN (COSTS OFF)
+SELECT * FROM sje j1, sje j2 WHERE j1.b = j2.c AND j1.a = 1 AND j2.a = 1;
+SELECT * FROM sje j1, sje j2 WHERE j1.b = j2.c AND j1.a = 2 AND j2.a = 2;
 -- an expression index
 CREATE UNIQUE INDEX sje_fn_idx ON sje ((a * a));
 EXPLAIN (COSTS OFF)
