@@ -337,7 +337,7 @@ impl ParseState<'_> {
         } else {
             -1
         };
-        let collation = super::collate::common_collation(&[&value, &default]);
+        let collation = super::collate::common_collation(self.cx.cat, &[&value, &default]);
         let (_, eq, _) = self.sort_group_operators(t, false, false, -1)?;
         let neop = self.cx.cat.oper(eq).map_or(0, |o| o.oprnegate);
         if neop == 0 {
