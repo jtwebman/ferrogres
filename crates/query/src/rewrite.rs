@@ -243,6 +243,7 @@ fn rewrite_query(
     if q.result_relation > 0 && q.result_select.is_none() {
         q.result_select = Some(crate::rowsecurity::reads_result(&q));
     }
+    values_defaults(cat, sp, &mut q)?;
     let event = q.command_type;
     let has_ctes = !q.cte_list.is_empty();
     let mut instead = false;
@@ -357,6 +358,69 @@ fn rewrite_query(
         ));
     }
     Ok(rewritten)
+}
+
+/// `rewriteValuesRTE`: DEFAULT markers of an INSERT's multi-row VALUES
+/// become the target column's default (or NULL).
+fn values_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Result<()> {
+    if q.command_type != CmdType::Insert || q.result_relation == 0 {
+        return Ok(());
+    }
+    let RteKind::Relation { relid, .. } = q.rtable[q.result_relation - 1].kind else {
+        return Ok(());
+    };
+    let is_marker = |e: &Expr| matches!(e, Expr::NextValue(n) if n.seqid == 0);
+    let cx = Cx {
+        cat,
+        sp,
+        sql: "",
+        dt: crate::exec::typeio::default_dt(),
+        params: None,
+        warnings: Default::default(),
+        opened: Default::default(),
+    };
+    for r in 0..q.rtable.len() {
+        let RteKind::Values { lists, .. } = &q.rtable[r].kind else {
+            continue;
+        };
+        if !lists.iter().flatten().any(is_marker) {
+            continue;
+        }
+        let ncols = lists[0].len();
+        let mut repl: Vec<Option<Expr>> = vec![None; ncols];
+        for c in 0..ncols {
+            if !lists.iter().any(|l| is_marker(&l[c])) {
+                continue;
+            }
+            // the target column fed by this VALUES column
+            let at = q.target_list.iter().find(|t| {
+                t.expr
+                    .vars()
+                    .iter()
+                    .any(|v| v.varlevelsup == 0 && v.varno == r + 1 && v.varattno as usize == c + 1)
+            });
+            let Some(a) = at.and_then(|t| cat.attribute(relid, t.resno)) else {
+                continue;
+            };
+            repl[c] = Some(
+                cx.column_default_or_domain_null(a)?
+                    .unwrap_or_else(|| crate::analyze::null_const(a.atttypid)),
+            );
+        }
+        let RteKind::Values { lists, .. } = &mut q.rtable[r].kind else {
+            unreachable!()
+        };
+        for l in lists {
+            for (e, rep) in l.iter_mut().zip(&repl) {
+                if let Some(rep) = rep
+                    && is_marker(e)
+                {
+                    *e = rep.clone();
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `fireRules`: the actions of `locks` adjusted for `q` (whose target is

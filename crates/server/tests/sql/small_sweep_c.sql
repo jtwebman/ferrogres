@@ -165,3 +165,14 @@ from inttest;
 
 
 rollback;
+-- DEFAULT kept in multi-row VALUES of a rule action
+create temp table rules_log (f1 int, f2 int, tag text, id serial, t2 bigint default 7);
+create temp table rules_src(f1 int, f2 int default 0);
+create rule r1 as on update to rules_src do also insert into rules_log values (old.f1, old.f2, 'old', default, default), (new.f1, new.f2, 'new', default, 3);
+insert into rules_src values (1, 2);
+update rules_src set f2 = f2 + 1;
+select * from rules_log;
+insert into rules_log values (1,1,'x',default,default), (2,2,'y',5,default);
+insert into rules_log (tag, id) values ('a', default), ('b', default);
+select * from rules_log order by id;
+select definition from pg_rules where tablename = 'rules_src';
