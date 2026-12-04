@@ -1216,7 +1216,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone (parallel Gather hunks excepted); stock 0 diffs.
 
 ### P1-223 ordered reltarget (EXPLAIN VERBOSE Output column order)
-- status: doing (agent, branch p1-223)
+- status: done
+- note: AttSet (insertion-ordered) for reltarget/upper_needed; tlist order first, pushed-qual uses dropped; EXPLAIN hides quals-only scan columns. update.out ~185 fixed; other Output hunks unchanged — they're PHV handling (P1-225), merge/returning plan shape, union extra parens around ::numeric, not ordering.
 - deps: —
 - owns: crates/query (plan/mod.rs reltarget, build_physical_tlist users)
 - do: reltarget is a BTreeSet sorted by attno, so scan Output lists ctid first and orders columns by attno; upstream adds Vars in order of appearance (build_base_rel_tlists / add_vars_to_targetlist, then quals) — e.g. update.out `Output: t.a, t.ctid`, many join.out/union/with Output lines. Also don't emit columns only referenced by quals evaluated at the scan (extra `t.c`). Make reltarget an insertion-ordered set; check EXPLAIN VERBOSE across stock tests.
@@ -1948,6 +1949,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-223: insertion-ordered reltarget; scan Output order matches stock.
 - P1-220: nulled whole-row Vars are NULL, UPDATE FROM target scoping errors, FOR UPDATE of a join error.
 - P1-222: rule-action EXPLAIN, ATTACH in-use, index NullTest reduction, plpgsql RETURN row check, to_json cast functions.
 - P1-221: COPY on_error hard errors, cross-partition UPDATE RLS order, TRUNCATE child privs; regress statement_timeout default off.
