@@ -531,9 +531,10 @@ pub(crate) fn param_path(
 /// (`get_cheapest_parameterized_child_path`): the cheapest of its
 /// parameterized index scans ([`param_path`]) and its seq scan
 /// reparameterized (`reparameterize_path`: the join clauses as filters),
-/// by total cost: the plan, its startup and total costs and rows, and
-/// its disabled nodes. ponytail: unparameterized index scans aren't
-/// reparameterized.
+/// by total cost: the plan, its startup and total costs and rows, its
+/// disabled nodes, and whether it has a parameterized path of its own
+/// (add_paths_to_append_rel's `all_child_outers`). ponytail:
+/// unparameterized index scans aren't reparameterized.
 pub(crate) fn child_param_path(
     cat: &CatalogSnapshot,
     env: &Env,
@@ -541,7 +542,7 @@ pub(crate) fn child_param_path(
     ppi: &[Expr],
     ecs: &[(Expr, usize)],
     loop_count: f64,
-) -> Result<(Plan, [f64; 3], u32)> {
+) -> Result<(Plan, [f64; 3], u32, bool)> {
     let pr = ScanRel {
         rti: r.rti,
         relid: r.relid,
@@ -562,12 +563,14 @@ pub(crate) fn child_param_path(
         &pr,
         Some((ppi.len(), loop_count, ecs)),
         |rel, mut paths| {
+            let own = !paths.is_empty();
             paths.push(rel.seqscan());
             let best = &paths[cheapest(&paths)];
             (
                 rel.create_plan(best),
                 [best.startup, best.total, best.rows],
                 best.disabled,
+                own,
             )
         },
     )

@@ -1904,7 +1904,7 @@ impl<'a> Solver<'_, 'a> {
     /// `loop_count` as for [`super::indxpath::param_path`], over the
     /// parent's columns): each member's cheapest scan with the join
     /// clauses (`get_cheapest_parameterized_child_path`), when some member
-    /// has a parameterized index scan (add_paths_to_append_rel's
+    /// has a parameterized path (add_paths_to_append_rel's
     /// `all_child_outers`); costed as `cost_append`. With run-time
     /// pruning the join clauses prune too (create_append_plan's
     /// `prmquals`). ponytail: one partitioning level of Append (members
@@ -1933,7 +1933,7 @@ impl<'a> Solver<'_, 'a> {
         }
         let mut out = Vec::new();
         let (mut startup, mut total, mut rows, mut disabled) = (0.0, 0.0, 0.0, 0);
-        let mut any_index = false;
+        let mut any_param = false;
         for (i, (child, (ic, sr))) in children.iter().zip(&ir.members).enumerate() {
             let tr = |e: &Expr| {
                 let mut e = e.clone();
@@ -1942,7 +1942,7 @@ impl<'a> Solver<'_, 'a> {
             };
             let cppi: Vec<Expr> = ppi.iter().map(tr).collect();
             let cecs: Vec<(Expr, usize)> = ecs.iter().map(|(e, k)| (tr(e), *k)).collect();
-            let (plan, c, d) = super::indxpath::child_param_path(
+            let (plan, c, d, own) = super::indxpath::child_param_path(
                 self.est.cat,
                 self.env,
                 sr,
@@ -1951,7 +1951,7 @@ impl<'a> Solver<'_, 'a> {
                 loop_count,
             )
             .ok()?;
-            any_index |= !matches!(plan, Plan::SeqScan { .. });
+            any_param |= own;
             if i == 0 {
                 startup = c[0];
             }
@@ -1971,7 +1971,7 @@ impl<'a> Solver<'_, 'a> {
                 _ => plan,
             });
         }
-        if !any_index {
+        if !any_param {
             return None;
         }
         total += self.est.cp.cpu_tuple_cost * 0.5 * rows;
