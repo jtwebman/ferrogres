@@ -28,7 +28,8 @@
 //! whose sort order a merge join or ORDER BY can use). Mergejoinable
 //! equalities of WHERE, inner ON and semi join quals go into equivalence
 //! classes ([`super::equivclass`]) while the problem is built; each join
-//! gets one clause per class between its sides
+//! gets one clause per class between its sides, plus one per member that
+//! first becomes computable there (reading both sides)
 //! (`generate_join_implied_equalities`), and a path's pathkey has the class
 //! members of its relation.
 //!
