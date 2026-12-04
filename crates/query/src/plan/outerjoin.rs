@@ -98,6 +98,20 @@ fn nonnullable_of(cat: &CatalogSnapshot, q: &Query, e: Option<&Expr>) -> Vec<Var
     out
 }
 
+/// `find_nonnullable_rels` (top-level semantics) of an implicit-AND
+/// list of quals: the level-0 relations they can't be true for when all
+/// of a relation's columns are NULL.
+pub(super) fn nonnullable_rels(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    quals: &[Expr],
+) -> BTreeSet<usize> {
+    (quals.iter())
+        .flat_map(|e| nonnullable_of(cat, q, Some(e)))
+        .map(|v| v.0)
+        .collect()
+}
+
 /// `find_forced_null_var`: the Var a top-level `x IS NULL` tests.
 fn forced_null_var(e: &Expr) -> Option<VarId> {
     let arg = match e {
