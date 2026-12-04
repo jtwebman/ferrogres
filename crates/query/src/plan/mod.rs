@@ -600,7 +600,14 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
     let ctes_start = g.ctes.len();
     let plan_name = g.choose_plan_name(sublink_type_name(s.sub_link_type), true);
     g.exists = s.sub_link_type == SubLinkType::Exists;
-    let (plan, pp, level) = plan_child(g, &s.subselect)?;
+    // make_subplan: an EXISTS subquery returns no columns
+    let (plan, pp, level) = if g.exists {
+        let mut sub = (*s.subselect).clone();
+        sublinks::simplify_exists(&mut sub);
+        plan_child(g, &sub)?
+    } else {
+        plan_child(g, &s.subselect)?
+    };
     g.nsubplans += 1;
     let ctes = ctes_start..g.ctes.len();
     let mut ids = HashMap::new();
