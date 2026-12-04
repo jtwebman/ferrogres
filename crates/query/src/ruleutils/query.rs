@@ -99,7 +99,9 @@ impl<'a, 'b> Dp<'a, 'b> {
                 .rtable
                 .iter()
                 .map(|r| match &r.kind {
-                    RteKind::Relation { relid, .. } => self.cat().rel(*relid).map_or(0, |r| r.reltype),
+                    RteKind::Relation { relid, .. } => {
+                        self.cat().rel(*relid).map_or(0, |r| r.reltype)
+                    }
                     _ => 0,
                 })
                 .collect(),

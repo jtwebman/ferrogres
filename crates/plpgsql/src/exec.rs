@@ -2557,7 +2557,11 @@ impl<'f, 'a> Estate<'f, 'a> {
             _ => None,
         };
         // the portal exists (PORTAL_NEW/DEFINED) while its query is planned
-        self.spi.session().setting_up.borrow_mut().push(name.clone());
+        self.spi
+            .session()
+            .setting_up
+            .borrow_mut()
+            .push(name.clone());
         let r = self.open_cursor_query(query, dynquery, params, &decl, argquery);
         self.spi.session().setting_up.borrow_mut().pop();
         let r = r?;

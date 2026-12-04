@@ -229,7 +229,11 @@ fn mut_walk(mut jpi: Option<&Item>, cx: &mut MutCx) -> Dts {
                     };
                 }
             }
-            jpi::Equal | jpi::NotEqual | jpi::Less | jpi::Greater | jpi::LessOrEqual
+            jpi::Equal
+            | jpi::NotEqual
+            | jpi::Less
+            | jpi::Greater
+            | jpi::LessOrEqual
             | jpi::GreaterOrEqual => {
                 let l = mut_walk(i.left(), cx);
                 let r = mut_walk(i.right(), cx);
@@ -243,7 +247,13 @@ fn mut_walk(mut jpi: Option<&Item>, cx: &mut MutCx) -> Dts {
             jpi::Not | jpi::IsUnknown | jpi::Exists | jpi::Plus | jpi::Minus | jpi::LikeRegex => {
                 mut_walk(i.arg(), cx);
             }
-            jpi::And | jpi::Or | jpi::Add | jpi::Sub | jpi::Mul | jpi::Div | jpi::Mod
+            jpi::And
+            | jpi::Or
+            | jpi::Add
+            | jpi::Sub
+            | jpi::Mul
+            | jpi::Div
+            | jpi::Mod
             | jpi::StartsWith => {
                 mut_walk(i.left(), cx);
                 mut_walk(i.right(), cx);
