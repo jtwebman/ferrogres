@@ -74,6 +74,15 @@ pub fn check_stack_depth() -> Result<()> {
     ))
 }
 
+/// `check_stack_depth` for recursive functions that return no `Result`:
+/// the error unwinds as a panic payload (no panic message) up to the
+/// session loop, which reports it as the ERROR (`panic_error`).
+pub fn check_stack_depth_unwind() {
+    if let Err(e) = check_stack_depth() {
+        std::panic::resume_unwind(Box::new(e));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

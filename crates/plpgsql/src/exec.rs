@@ -1125,6 +1125,7 @@ impl<'f, 'a> Estate<'f, 'a> {
     }
 
     fn exec_stmt(&mut self, s: &'f Stmt) -> Result<Rc_> {
+        errors::check_stack_depth()?;
         let save = self.err_stmt;
         self.err_stmt = Some(s);
         if self.spi.cancel.load(std::sync::atomic::Ordering::Relaxed) {

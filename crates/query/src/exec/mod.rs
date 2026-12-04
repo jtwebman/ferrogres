@@ -708,6 +708,7 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
 }
 
 fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
+    errors::check_stack_depth()?;
     let cat = cx.io.cat;
     // ExecOpenScanRelation, and index_open of a scan's index
     match plan {

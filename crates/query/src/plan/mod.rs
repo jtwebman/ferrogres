@@ -316,6 +316,7 @@ pub fn plan_with<'a>(
 /// Plan `q` as a new query level: its plan and its index in
 /// [`Planned::levels`].
 fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
+    errors::check_stack_depth()?;
     g.levels.push(Vec::new());
     g.cte_levels.push(Vec::new());
     g.level_ctes.push(Vec::new());

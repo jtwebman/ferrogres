@@ -974,6 +974,7 @@ impl<'a> Parser<'a> {
 
     /// An expr or predicate whose operators bind tighter than `min`.
     fn expr_or_pred(&mut self, min: u8) -> Result<(Item, Kind)> {
+        errors::check_stack_depth()?;
         let (mut left, mut kind) = self.prefix()?;
         loop {
             let t = self.peek()?.clone();

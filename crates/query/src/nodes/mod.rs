@@ -1896,6 +1896,7 @@ impl Query {
 /// the query depth relative to where `e` is; `f` returns whether to go
 /// below the node (`expression_tree_walker` + `query_tree_walker`).
 pub fn walk_expr(e: &Expr, depth: u32, f: &mut dyn FnMut(&Expr, u32) -> bool) {
+    errors::check_stack_depth_unwind();
     if !f(e, depth) {
         return;
     }
@@ -1910,6 +1911,7 @@ pub fn walk_expr(e: &Expr, depth: u32, f: &mut dyn FnMut(&Expr, u32) -> bool) {
 /// [`walk_expr`] over every expression of `q` (at `depth`) and of the
 /// queries nested in it (deeper).
 pub fn walk_query(q: &Query, depth: u32, f: &mut dyn FnMut(&Expr, u32) -> bool) {
+    errors::check_stack_depth_unwind();
     for e in q.exprs() {
         walk_expr(e, depth, f);
     }
@@ -1926,6 +1928,7 @@ pub fn walk_query(q: &Query, depth: u32, f: &mut dyn FnMut(&Expr, u32) -> bool) 
 /// `IncrementVarSublevelsUp`: add `delta` to the level of every Var,
 /// aggregate and CTE reference pointing `min` or more levels out of `e`.
 pub fn adjust_levels(e: &mut Expr, delta: i32, min: u32) {
+    errors::check_stack_depth_unwind();
     let bump = |l: &mut u32| {
         if *l >= min {
             *l = (*l as i32 + delta) as u32;
@@ -1996,6 +1999,7 @@ impl Query {
 
 // matches src/backend/optimizer/util/var.c flatten_group_exprs_mutator
 fn flatten_group(e: &mut Expr, depth: u32, rti: usize, exprs: &[Expr]) {
+    errors::check_stack_depth_unwind();
     fn query(q: &mut Query, depth: u32, rti: usize, exprs: &[Expr]) {
         for e in q.exprs_mut() {
             flatten_group(e, depth, rti, exprs);

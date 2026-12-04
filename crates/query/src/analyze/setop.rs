@@ -59,14 +59,9 @@ pub(super) fn transform_set_operation_stmt(
         return Err(cx.pos(e, i.rel.location));
     }
     // The top node: ORDER BY, LIMIT and WITH belong to the whole query.
-    let top = ast::SelectStmt {
-        sort_clause: Vec::new(),
-        limit_offset: None,
-        limit_count: None,
-        with_clause: None,
-        ..stmt.clone()
-    };
-    let (tree, _) = ps.transform_set_operation_tree(&top, true)?;
+    // (not a clone of `stmt` without them: a chain of 100000 UNIONs is
+    // as deep a tree, and cloning it overflowed the stack)
+    let (tree, _) = ps.transform_set_operation_tree(stmt, true)?;
     let SetOpChild::Op(op) = tree else {
         unreachable!("set operation tree without an operation")
     };
@@ -184,6 +179,7 @@ impl ParseState<'_> {
         stmt: &ast::SelectStmt,
         top: bool,
     ) -> Result<(SetOpChild, Vec<Col>)> {
+        errors::check_stack_depth()?;
         // matches src/backend/parser/analyze.c transformSetOperationTree
         if let Some(i) = &stmt.into_clause {
             let e = error!(
@@ -194,10 +190,11 @@ impl ParseState<'_> {
         }
         locking_not_allowed(&stmt.locking_clause)?;
         let leaf = stmt.op == SetOperation::None
-            || !stmt.sort_clause.is_empty()
-            || stmt.limit_offset.is_some()
-            || stmt.limit_count.is_some()
-            || stmt.with_clause.is_some();
+            || (!top
+                && (!stmt.sort_clause.is_empty()
+                    || stmt.limit_offset.is_some()
+                    || stmt.limit_count.is_some()
+                    || stmt.with_clause.is_some()));
         if leaf {
             // Unknown-type outputs stay unknown so select_common_type can
             // resolve them.

@@ -35,6 +35,7 @@ impl ParseState<'_> {
     /// `transformFromClauseItem`: the join tree node, its own namespace
     /// item, and the items it adds to the namespace.
     fn transform_from_item(&mut self, item: &TableRef) -> Result<(JoinNode, NsItem, Vec<NsItem>)> {
+        errors::check_stack_depth()?;
         match item {
             TableRef::RangeVar(rv) => {
                 let ns = match self.cte_reference(rv)? {
@@ -225,6 +226,7 @@ impl ParseState<'_> {
     }
 
     fn transform_join(&mut self, j: &ast::JoinExpr) -> Result<(JoinNode, NsItem, Vec<NsItem>)> {
+        errors::check_stack_depth()?;
         let (larg, l_ns, mut l_namespace) = self.transform_from_item(&j.larg)?;
         // The left side is visible to LATERAL items on the right (an
         // error to reference unless INNER or LEFT).
