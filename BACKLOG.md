@@ -1140,6 +1140,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: encoding.out (179 run): strings with invalid UTF-8 accepted/produced where stock raises "invalid byte sequence for encoding \"UTF8\": 0x%s" (check where the bad bytes enter: convert_from/decode/text input from bytea casts, then length/substring/reverse on them; pg_verifymbstr / pg_encoding_mbcliplen), convert_to with NUL. collate.utf8.out: lower/upper/initcap and case-insensitive matching under the builtin provider collations (C.UTF-8 / PG_C_UTF8, PG_UNICODE_FAST): full Unicode simple/full case mapping incl. titlecase digraphs, final sigma, ß→SS/ẞ (src/common/unicode_case.c, unicode_case_table.h, pg_locale_builtin.c). conversion.out: COMMENT ON CONVERSION; EUC_JIS_2004 combining characters; UTF8↔GB18030 incl. mapping functions and error positions (test_enc_conversion from the regress library?).
 - done when: encoding, collate.utf8, conversion pass individually (or remaining hunks listed); stock 0 diffs.
 
+### P1-214 WRONG RESULTS: EC-derived join clause with a multi-rel member dropped
+- status: doing (agent, branch p1-214)
+- deps: —
+- owns: crates/query (plan: equivalence classes, generate_join_implied_equalities, join clause placement)
+- do: correctness: `select count(*) from p4 t1 join p3 t2 on t1.a = t2.a join p1 t3 on t2.a = t3.a, i4 t5 where t1.c = coalesce(t3.c, t5.f1::text) and t3.b = 0` with enable_mergejoin off returns 22 rows (stock 6): the qual `t1.c = COALESCE(t3.c, t5.f1::text)` (an EC whose member spans t3 and t5) never appears in the plan. Full repro: build/scratch/ec_drop_repro.sql (main checkout). Seen in partition_join (expected ~line 921, "bug with duplicate clauses for a parameterized child join, when an EquivalenceClass member references a rel outside the join"): 50 rows vs 10. Upstream: equivclass.c generate_join_implied_equalities / generate_join_implied_equalities_normal (ec members whose relids span both sides), ec_has_volatile, the "ec_broken" path, and createplan join qual collection.
+- done when: repro and the partition_join query return stock's rows; plan shows the clause; whole stock 0 diffs; regress count not lower.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
