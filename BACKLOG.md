@@ -1280,7 +1280,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone (or leftovers listed); stock 0 diffs.
 
 ### P2-18 copy2 regression: tuple placement after trigger UPDATEs (since P2-14/P2-17)
-- status: doing (agent, branch p2-18)
+- status: todo
 - deps: —
 - owns: crates/storage (pruning / HOT / hio), crates/query (copy.rs if COPY-side)
 - do: 196 run: copy2 (passed at 192) now lists rows 50004/60004/60005/70003 and the 'after trigger fired' rows (AFTER INSERT trigger UPDATEs x) earlier in `select * from x` than stock: tuples land on different line pointers/pages. Diff in build/scratch/diffs196.txt. Find whether on-access pruning (P2-14), HOT update placement, or COPY bulk/multi-insert (P2-17) causes it; match stock.
