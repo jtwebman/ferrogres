@@ -1070,7 +1070,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: regex passes individually, btree_index catalog hunks gone; whole stock 0 diffs; regress count not lower.
 
 ### P1-206 inline set-returning SQL functions; DISTINCT ON planning
-- status: doing (agent, branch p1-206)
+- status: done
+- note: inlining runs at the end of rewrite (views get it too). ponytail: no extra projection for UNION/ORDER BY result type changes (call kept); recursive SRF stays a call. Left: create_function_sql (INSERT ... SELECT in BEGIN ATOMIC, RETURN deparsed as SELECT, body deps, temp-dependency NOTICE, information_schema routine usage), misc_functions (pg_log_backend_memory_contexts checkpointer, my_int_eq/my_gen_series support-fn join choice, gist_translate_cmptype_common).
 - deps: —
 - owns: crates/query (plan: inline SRF in FROM, distinct planning)
 - do: clauses.c inline_set_returning_function: `SELECT * FROM foo_from_bar()` where the SQL function is a single SELECT becomes a subquery (misc_functions `Seq Scan on text_tbl`, create_function_sql functest_sri1/2 `Seq Scan on functest3`); conditions per stock (LANGUAGE sql, not SECURITY DEFINER, no SET, STABLE/IMMUTABLE or volatile rules, RETURNS SETOF/TABLE, single SELECT, no polymorphic issues). select_distinct_on: DISTINCT ON keys all fixed by equality to constants → `Limit` (planner.c create_final_distinct_paths / pathkeys redundant → limit 1), DISTINCT ON subquery pulled up / sort key naming (`s.y` vs base rel), presorted keys.
@@ -1788,6 +1789,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-206: SQL SRFs in FROM inlined like inline_function_in_from (all stock conditions, EXECUTE checked, LATERAL args, polymorphic/record), regress test_inline_in_from_support_func; DISTINCT ON keys fixed by constants dropped, none left → Limit; Subquery Scan kept when the final tlist has junk columns. select_distinct_on passes; select_distinct -3 hunks. Stock srf_inline. Whole stock 218/218.
 - P1-204: CREATE/ALTER ROLE PASSWORD hashed (SCRAM-SHA-256 secret / md5) per password_encryption, scram_iterations, md5_password_warnings; pre-hashed values validated and kept; empty-password clearing; MD5 cleared on rename. digest: hmac_sha256, pbkdf2_sha256. password passes. Stock password_storage.
 - P1-198: virtual generated columns under grouping sets stay column refs computed by the scan (REPLACE_WRAP_ALL); constant group keys nulled only where they are their own output column (fixed wrong results: `HAVING 20 = 20` under grouping sets dropped rows). generated_virtual passes. Left: EXPLAIN of constant-key cases `(20 = 20)` vs stock `((20) = (20))`.
 - P1-202: parameterized TID scans as nested-loop inner paths (BuildParameterizedTidPaths, cost_tidscan); tidscan left: SIReadLock hunk (no SSI/predicate locks). Stock tidscan_join. Whole stock 216/216.
