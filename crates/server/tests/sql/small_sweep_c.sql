@@ -176,3 +176,10 @@ insert into rules_log values (1,1,'x',default,default), (2,2,'y',5,default);
 insert into rules_log (tag, id) values ('a', default), ('b', default);
 select * from rules_log order by id;
 select definition from pg_rules where tablename = 'rules_src';
+-- multiple-column SET with indirection deparsed
+create temp table rule_t1(f1 int, f2 int);
+create temp table rule_dest(f1 int, f2 int[], tag text);
+create rule rr as on update to rule_t1 do instead UPDATE rule_dest trgt
+  SET (f2[1], f1, tag) = (SELECT new.f2, new.f1, 'updated'::varchar)
+  WHERE trgt.f1 = new.f1 RETURNING new.*;
+select definition from pg_rules where tablename = 'rule_t1';

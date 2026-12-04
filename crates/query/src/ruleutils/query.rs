@@ -510,8 +510,23 @@ impl<'a, 'b> Dp<'a, 'b> {
         for t in q.target_list.iter().filter(|t| !t.resjunk) {
             self.buf.push_str(sep);
             sep = ", ";
+            // the Param may sit under FieldStore / SubscriptingRef /
+            // implicit CoerceToDomain (processIndirection's nodes)
+            let mut inner = &t.expr;
+            loop {
+                match inner {
+                    Expr::FieldStore(f) if !f.newvals.is_empty() => inner = &f.newvals[0],
+                    Expr::SubscriptingRef(r) if r.refassgnexpr.is_some() => {
+                        inner = r.refassgnexpr.as_ref().unwrap()
+                    }
+                    Expr::CoerceToDomain(d) if d.coercionformat == CoercionForm::ImplicitCast => {
+                        inner = &d.arg
+                    }
+                    _ => break,
+                }
+            }
             if cur.is_none()
-                && let Expr::Param(p) = super::strip_implicit(&t.expr)
+                && let Expr::Param(p) = super::strip_implicit(inner)
                 && p.paramkind == ParamKind::MultiExpr
                 && let Some(s) = ma.pop()
             {
@@ -527,6 +542,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             let col = (self.io.cat.attribute(relid, t.resno))
                 .map_or(String::new(), |a| a.attname.clone());
             self.buf.push_str(&quote(&col));
+            let e = self.process_indirection(&t.expr);
             if let Some((s, n)) = &mut cur {
                 *n -= 1;
                 if *n > 0 {
@@ -538,7 +554,6 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.sublink(&Expr::SubLink(Box::new(s.clone())), s);
                 continue;
             }
-            let e = self.process_indirection(&t.expr);
             self.buf.push_str(" = ");
             self.expr(e, false);
         }
