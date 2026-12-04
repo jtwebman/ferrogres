@@ -3784,6 +3784,33 @@ fn mergejoin() {
     assert!(sum.statements > 100, "{sum:?}");
 }
 
+/// `sql/join_clause_sides.sql` (P1-210: hash and merge clauses read both
+/// sides; one-sided outer join ON clauses are join filters that still
+/// null-extend) through `difftest`: zero differences.
+#[test]
+fn join_clause_sides() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/join_clause_sides.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "join_clause_sides.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 20, "{sum:?}");
+}
+
 /// `sql/hashagg.sql` (P1-37 slice 1: grouping chosen by cost between
 /// sorted and hashed; plans, and results without ORDER BY in stock's hash
 /// table order) through `difftest`, simple protocol: zero differences.
