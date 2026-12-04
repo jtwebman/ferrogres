@@ -494,6 +494,10 @@ const CP_EXACT_TLIST: u8 = 1;
 const CP_SMALL_TLIST: u8 = 2;
 const CP_LABEL_TLIST: u8 = 4;
 
+/// A child node to show: plan, level, relationship, plan name, whether
+/// it is its level's top node, and the flags it was planned with.
+type Kid<'a> = (&'a Plan, usize, &'static str, Option<String>, bool, u8);
+
 /// An expression with the node (and level) it is evaluated over.
 type At<'a> = (&'a Expr, &'a Plan, usize);
 
@@ -1767,7 +1771,7 @@ impl<'a> Ex<'a> {
         }
         // Children: InitPlans (WITH queries first), lefttree, righttree,
         // members, then SubPlans.
-        let mut kids: Vec<(&'a Plan, usize, &str, Option<String>, bool, u8)> = Vec::new();
+        let mut kids: Vec<Kid<'a>> = Vec::new();
         if top {
             for &id in &self.p.levels[lvl].ctes {
                 if self.printed.insert(usize::MAX - id) {
