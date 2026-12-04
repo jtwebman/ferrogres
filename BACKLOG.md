@@ -1062,6 +1062,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: security: CREATE/ALTER ROLE ... PASSWORD stores the plaintext. Port crypt.c encrypt_password / get_password_type / plain_crypt_verify storage side, scram-common.c scram_SaltedPassword (PBKDF2-HMAC-SHA-256), scram_build_secret (SCRAM-SHA-256$<iter>:<salt>$<storedkey>:<serverkey>, base64), md5 "md5"+hex(md5(pwd+user)); already-hashed inputs stored as-is (md5 hash / SCRAM secret recognized, with stock's validity checks: length, chars, iteration count parse); "empty string is not a valid password, clearing password" NOTICE; MD5 deprecation WARNING/DETAIL/HINT; password_encryption GUC values; scram_iterations GUC. Random salt from the OS (/dev/urandom via std::fs, no new deps). Auth on the wire stays trust (later task). password.sql expected output decides details (incl. "password encryption failed: unsupported" — check which expected variant stock uses here and why).
 - done when: password passes individually; no plaintext passwords stored; stock 0 diffs.
 
+### P1-205 index scans on system catalogs
+- status: doing (agent, branch p1-205)
+- deps: —
+- owns: crates/query (plan: catalog relations' paths/stats), crates/catalog (catalog relpages/reltuples)
+- do: the planner always seq-scans system catalogs (plan/mod.rs note: catalog index stats not up to date, P2-4c). Stock plans `Index Scan using pg_proc_proname_args_nsp_index on pg_proc` etc. 36 hunks: btree_index 12, regex 7, join 6, returning 4, with 3, subselect 2, collate 2 (167 run). Needs: catalog indexes complete and maintained (P2-4c done), pg_class relpages/reltuples for catalogs as stock has after initdb (or estimate like stock when relpages=0), and catalog index paths allowed. Correctness first: catalog index scans must see the same rows as seq scans (MVCC, in-progress DDL).
+- done when: regex passes individually, btree_index catalog hunks gone; whole stock 0 diffs; regress count not lower.
+
+### P1-206 inline set-returning SQL functions; DISTINCT ON planning
+- status: doing (agent, branch p1-206)
+- deps: —
+- owns: crates/query (plan: inline SRF in FROM, distinct planning)
+- do: clauses.c inline_set_returning_function: `SELECT * FROM foo_from_bar()` where the SQL function is a single SELECT becomes a subquery (misc_functions `Seq Scan on text_tbl`, create_function_sql functest_sri1/2 `Seq Scan on functest3`); conditions per stock (LANGUAGE sql, not SECURITY DEFINER, no SET, STABLE/IMMUTABLE or volatile rules, RETURNS SETOF/TABLE, single SELECT, no polymorphic issues). select_distinct_on: DISTINCT ON keys all fixed by equality to constants → `Limit` (planner.c create_final_distinct_paths / pathkeys redundant → limit 1), DISTINCT ON subquery pulled up / sort key naming (`s.y` vs base rel), presorted keys.
+- done when: listed hunks gone (files run individually); whole stock 0 diffs; regress count not lower.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
