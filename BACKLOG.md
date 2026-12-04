@@ -1279,6 +1279,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: 192 run: sqljson — JSON_ARRAY(SELECT …) deparses as its COALESCE(JSON_ARRAYAGG) expansion (upstream keeps the JsonConstructorExpr with the original query for ruleutils, parse_expr.c transformJsonArrayQueryConstructor), `NOT ('[]'::text IS JSON ARRAY)` extra parens, window Output lists `i` twice; psql — \sf / view deparse of SQL-function bodies qualifies columns (`(ss.a).n`, `ts_debug.alias`) where stock doesn't and vice versa, COPY no_such_table error LINE/position missing in stock; tuplesort — equal-key row order differs from stock (port of pg qsort / tuplesort abbreviated keys + tiebreak order must match exactly), incremental sort DESC hunks (planner; list if large).
 - done when: those hunks gone (or leftovers listed); stock 0 diffs.
 
+### P2-18 copy2 regression: tuple placement after trigger UPDATEs (since P2-14/P2-17)
+- status: doing (agent, branch p2-18)
+- deps: —
+- owns: crates/storage (pruning / HOT / hio), crates/query (copy.rs if COPY-side)
+- do: 196 run: copy2 (passed at 192) now lists rows 50004/60004/60005/70003 and the 'after trigger fired' rows (AFTER INSERT trigger UPDATEs x) earlier in `select * from x` than stock: tuples land on different line pointers/pages. Diff in build/scratch/diffs196.txt. Find whether on-access pruning (P2-14), HOT update placement, or COPY bulk/multi-insert (P2-17) causes it; match stock.
+- done when: copy2 passes individually; prune_on_access, bulk_extend, vacuum_files stock tests still pass.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —

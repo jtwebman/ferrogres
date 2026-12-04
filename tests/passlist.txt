@@ -60,6 +60,7 @@ errors
 euc_kr
 event_trigger
 event_trigger_login
+expressions
 fast_default
 float4
 float8
@@ -137,6 +138,7 @@ portals_p2
 predicate
 prepare
 prepared_xacts
+psql
 psql_crosstab
 psql_pipeline
 publication
@@ -157,6 +159,7 @@ select_into
 select_views
 sequence
 spgist
+sqljson
 sqljson_queryfuncs
 stats_rewrite
 strings
@@ -166,6 +169,7 @@ tablespace
 test_setup
 text
 tid
+tidrangescan
 time
 timestamp
 timestamptz
@@ -183,6 +187,7 @@ typed_table
 unicode
 update
 uuid
+vacuum
 vacuum_parallel
 varchar
 without_overlaps
