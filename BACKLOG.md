@@ -933,7 +933,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: inet and rangetypes pass run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-191 pg_column_compression / pg_column_size from the stored form
-- status: doing (agent, branch p1-191)
+- status: done (left: copied compressed values recompressed instead of kept (CTAS/INSERT SELECT/matview/partitions; compression_lz4) → P1-192; CREATE TABLE ignores column STORAGE clause (bug) → P1-192; compression method conflict on inheritance merge; pg_column_size 1-byte header assumption for PLAIN (ponytail))
 - deps: —
 - owns: crates/query (exec: deform / Var evaluation, pg_column_compression, pg_column_size, pg_column_toast_chunk_id), crates/storage toast only for read helpers
 - do: compression and strings are each 1 line from passing: pg_column_compression reports pglz/lz4 for values stock stores uncompressed (storage EXTERNAL/PLAIN, or inline below the threshold), because we detoast at deform and guess from the size (stored_form). Upstream varlena.c pg_column_compression / pg_column_size / pg_column_toast_chunk_id inspect the datum as stored (VARATT_IS_COMPRESSED / VARATT_IS_EXTERNAL_ONDISK, toast_get_compression_id). Give these functions the stored bytes: e.g. a toasted-pointer / compressed Datum variant kept until first use, or a narrow path where these functions' Var argument fetches the raw attribute. Pick the smallest design that stays correct for all callers (row comparison, hashing, output must still see detoasted values).
@@ -1637,6 +1637,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-191: Datum::Toasted (detoasted bytes + stored size, compression method, chunk id; eq/hash/accessors see plain bytes) from deform for compressed/external values; pg_column_compression/size/toast_chunk_id read the stored form, stored_form guess removed; catalog rows.rs ByRef matches fixed. compression and strings pass individually; whole stock 205/205. Cases in stock test toast.
 - P1-190: function SET clauses (proconfig) applied at call time at a new GUC nest level (fmgr_security_definer), not inlined; NOTICE/ERROR for bad TS config in SET; domain CHECK not mentioning the type is dropped/re-added on ALTER TYPE ALTER/DROP ATTRIBUTE; own virtualxid in pg_locks; query_id for own backend; set-returning operators planned as function calls. domain 30→0, guc 60→0. Stock test near_pass_154.
 - P1-186: network_subset_support lossy btree quals for <</<<= (plan/likesupport.rs), elem <@ range / range @> elem simplification at fold time (plan/clauses.rs simplify_support), CREATE TYPE AS RANGE subtype USAGE check. inet and rangetypes pass individually; whole stock binary 204/204. Cases in stock test spgist_inet_range.
 - P1-183b: fixes after P1-183 broke 3 stock tests: (data loss) DELETE ... WHERE CURRENT OF on an inheritance parent — a member's Tid Scan used the cursor's tid without checking the row's table, deleting the same-tid row in a sibling child (execCurrentOf); ordered appends only for orders some child has a sorted path for (all_child_pathkeys), fixing explainanalyze and inherit min/max. Whole stock binary 204/204.
