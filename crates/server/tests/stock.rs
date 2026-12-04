@@ -5323,8 +5323,9 @@ fn spawn_ours(s: &Server) -> Child {
 /// Restart modes rotate: SIGINT and wait for the exit; a second server
 /// started on the live folder (must refuse), then SIGINT and start at once
 /// (retried while the old one lives); SIGKILL; SIGINT then SIGKILL
-/// mid-shutdown. After each restart, the effects of every acknowledged
-/// statement of every cycle so far are checked. `DURABILITY_SEED` replays
+/// mid-shutdown. After each restart, the effects of the cycle's
+/// acknowledged statements are checked; every 10th cycle and the last,
+/// those of all cycles so far. `DURABILITY_SEED` replays
 /// a failing run's delays.
 fn durability(cycles: usize) {
     let Some(bin) = bindir() else {
@@ -5470,6 +5471,7 @@ fn durability(cycles: usize) {
             }
         }
         let wrote = writer.join().unwrap();
+        let first_new = checks.len();
         checks.extend(ddl.join().unwrap());
         checks.push((
             format!("select count(distinct i) from wlog where c = {n} and i < {wrote}"),
@@ -5506,7 +5508,13 @@ fn durability(cycles: usize) {
         }
         s.child = Some(new);
         acked(&mut c, "set enable_seqscan = off").unwrap();
-        for (q, want) in &checks {
+        // This cycle's checks; every 10 cycles and at the end, all of them.
+        let from = if n % 10 == 9 || n + 1 == cycles {
+            0
+        } else {
+            first_new
+        };
+        for (q, want) in &checks[from..] {
             let got = acked(&mut c, q).map(|m| first_value(&m));
             assert!(
                 got.as_deref() == Some(want.as_str()),

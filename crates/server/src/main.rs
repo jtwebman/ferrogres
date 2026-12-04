@@ -450,9 +450,9 @@ impl Drop for LockFile {
 /// Fast shutdown (postmaster.c pmdie SIGINT, then PM_WAIT_BACKENDS and
 /// the checkpointer's ShutdownXLOG): refuse new connections, end every
 /// session with a FATAL and wait for them, write the shutdown checkpoint,
-/// then remove the sockets and, last (on drop), the lock file. If a session didn't
-/// end, the lock file stays: the process is gone once we return, and the
-/// next server finds the file stale.
+/// then remove the sockets and, last (on drop), the lock file. If a
+/// session didn't end, the lock file stays: the process is gone once we
+/// return, and the next server finds the file stale.
 // ponytail: SIGTERM is treated as fast shutdown too; add smart shutdown
 // (wait for clients) if anyone needs it.
 fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) {
