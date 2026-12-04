@@ -1233,14 +1233,42 @@ fn transform_select_stmt(
             .fromlist
             .iter()
             .for_each(|n| in_from(n, &mut visible));
+        // A join's USING alias is visible as a relation name.
+        fn using_alias(n: &JoinNode, rti: usize) -> Option<&str> {
+            match n {
+                JoinNode::Rel(_) => None,
+                JoinNode::Join(j) if j.rtindex == rti => {
+                    j.info.using_alias.as_ref().map(|a| a.aliasname.as_str())
+                }
+                JoinNode::Join(j) => using_alias(&j.larg, rti).or(using_alias(&j.rarg, rti)),
+            }
+        }
         for rv in &l.locked_rels {
-            let found = visible.iter().any(|&i| {
+            let found = visible.iter().copied().find(|&i| {
                 let rte = &q.rtable[i - 1];
-                rte.eref.aliasname == rv.relname
-                    && (rte.alias.is_some()
-                        || !matches!(rte.kind, RteKind::Join { .. } | RteKind::Subquery(_)))
+                let name = match (&rte.alias, &rte.kind) {
+                    (None, RteKind::Join { .. }) => {
+                        q.jointree.fromlist.iter().find_map(|n| using_alias(n, i))
+                    }
+                    (None, RteKind::Subquery(_) | RteKind::Values { .. }) => None,
+                    _ => Some(rte.eref.aliasname.as_str()),
+                };
+                name == Some(rv.relname.as_str())
             });
-            if !found {
+            if let Some(i) = found
+                && matches!(q.rtable[i - 1].kind, RteKind::Join { .. })
+            {
+                return Err(cx.pos(
+                    PgError::new(
+                        errors::Severity::Error,
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "%s cannot be applied to a join",
+                        errors::args![setop::lcs_as_string(l.strength)],
+                    ),
+                    rv.location,
+                ));
+            }
+            if found.is_none() {
                 return Err(cx.pos(
                     PgError::new(
                         errors::Severity::Error,
