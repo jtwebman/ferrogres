@@ -913,6 +913,8 @@ pub(crate) fn partial_workers(p: &Plan) -> u32 {
         | Plan::Result {
             child: Some(child), ..
         } => partial_workers(child),
+        // a scan computing PlaceHolderVars (the planner's virtual_scan)
+        Plan::Append { children, .. } if children.len() == 1 => partial_workers(&children[0]),
         p => p.parallel_workers(),
     }
 }
