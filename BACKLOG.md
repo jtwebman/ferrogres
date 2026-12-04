@@ -1623,6 +1623,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-183b: fixes after P1-183 broke 3 stock tests: (data loss) DELETE ... WHERE CURRENT OF on an inheritance parent — a member's Tid Scan used the cursor's tid without checking the row's table, deleting the same-tid row in a sibling child (execCurrentOf); ordered appends only for orders some child has a sorted path for (all_child_pathkeys), fixing explainanalyze and inherit min/max. Whole stock binary 204/204.
 - P1-183: Merge Append as Plan::Append with merge keys (stock heap order, LIMIT bounds, run-time pruning kept), cost_merge_append, ordered Append; UNION via Unique over Merge Append with leaves planned on the ORDER BY, sorted INTERSECT/EXCEPT; ordered appends for inheritance/partitions; inheritance members get index/bitmap scans by cost; subquery level naming in set_plan_references order. union 467→356, inherit 1396→982, partition_prune 2042→1919, aggregates 1148→1082. Stock test merge_append.
 - P1-188: whole-row Var counts as simple in ruleutils is_simple (WHEN old.* IS DISTINCT FROM new.*); BEFORE STATEMENT triggers fire once per table/event across RI cascades (TransTables.before_done, before_statement_once); deferred AFTER events fire as the role that queued them (ats_rolid). triggers passes individually. Cases in stock test triggers2.
 - (lead) regress.c trigger_return_old stand-in (returns tg_trigtuple): triggers 114→21. Case in stock test regress_cfuncs. Leftovers → P1-188.
