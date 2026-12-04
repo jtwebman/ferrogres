@@ -575,8 +575,14 @@ impl Buffers {
             let pool = &mut *pool;
             let lb = pool.local.entry(b).or_default();
             let tag = (rel, fork, blk);
-            let (hit, slot) =
-                lb.read(smgr, pool.checksums, &mut pool.local_counters, tag, buf, pin)?;
+            let (hit, slot) = lb.read(
+                smgr,
+                pool.checksums,
+                &mut pool.local_counters,
+                tag,
+                buf,
+                pin,
+            )?;
             return Ok((hit, slot.map(|slot| LocalPin { tag, slot })));
         }
         Ok((Self::read_shared(&pool, smgr, rel, fork, blk, buf)?, None))

@@ -130,12 +130,7 @@ impl LocalBuffers {
 
     /// `GetLocalVictimBuffer`: clock sweep for an unpinned slot with no
     /// usage left; writes it out if dirty and forgets its old page.
-    fn victim(
-        &mut self,
-        smgr: &Smgr,
-        checksums: bool,
-        stats: &mut LocalCounters,
-    ) -> Result<usize> {
+    fn victim(&mut self, smgr: &Smgr, checksums: bool, stats: &mut LocalCounters) -> Result<usize> {
         let n = self.bufs.len();
         let mut tries = n;
         let i = loop {
@@ -251,9 +246,7 @@ impl LocalBuffers {
     /// `DropRelationLocalBuffers`: forget the pages of `rel` (of `fork`
     /// from block `from` on, if given) without writing them.
     pub(crate) fn drop_rel(&mut self, rel: RelFileLocator, fork: Option<(Fork, u32)>) {
-        let hit = |t: &Tag| {
-            t.0 == rel && fork.is_none_or(|(f, from)| t.1 == f && t.2 >= from)
-        };
+        let hit = |t: &Tag| t.0 == rel && fork.is_none_or(|(f, from)| t.1 == f && t.2 >= from);
         for b in &mut self.bufs {
             if b.tag.as_ref().is_some_and(hit) {
                 // stock refuses a still-pinned page ("block %u of %s is
@@ -307,7 +300,9 @@ mod tests {
         let mut st = LocalCounters::default();
         let tag = |b| (rel(), Fork::Main, b);
         for b in 0..5 {
-            lb.extend(&smgr, false, &mut st, tag(b)).unwrap()[100] = b as u8 + 1;
+            let p = lb.extend(&smgr, false, &mut st, tag(b)).unwrap();
+            page::init(&mut p[..], 0);
+            p[100] = b as u8 + 1;
         }
         assert_eq!(lb.nloc_buffer(), 3);
         lb.set_size(50); // too late
@@ -316,15 +311,20 @@ mod tests {
         let mut buf = Box::new([0u8; BLCKSZ]);
         let mut pins = Vec::new();
         for b in 0..3 {
-            let (_, pin) = lb.read(&smgr, false, &mut st, tag(b), &mut buf, true).unwrap();
+            let (_, pin) = lb
+                .read(&smgr, false, &mut st, tag(b), &mut buf, true)
+                .unwrap();
             assert_eq!(buf[100], b as u8 + 1);
             pins.push((pin.unwrap(), tag(b)));
         }
-        let e = lb.read(&smgr, false, &mut st, tag(4), &mut buf, false).unwrap_err();
+        let e = lb
+            .read(&smgr, false, &mut st, tag(4), &mut buf, false)
+            .unwrap_err();
         assert_eq!(e.message.id, "no empty local buffer available");
         let (i, t) = pins.pop().unwrap();
         lb.unpin(i, t);
-        lb.read(&smgr, false, &mut st, tag(4), &mut buf, false).unwrap();
+        lb.read(&smgr, false, &mut st, tag(4), &mut buf, false)
+            .unwrap();
         assert_eq!(buf[100], 5);
         lb.drop_rel(rel(), None);
         assert!(!lb.is_cached(&tag(0)));

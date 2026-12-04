@@ -952,14 +952,8 @@ impl<'a> HeapScan<'a> {
     fn load(&mut self, blkno: u32) -> Result<()> {
         self.release();
         let c = &*self.cluster;
-        let (ours, pin) = (c.buffers).read_pinned(
-            &c.smgr,
-            self.rel,
-            Fork::Main,
-            blkno,
-            &mut self.page,
-            true,
-        )?;
+        let (ours, pin) =
+            (c.buffers).read_pinned(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page, true)?;
         self.pin = pin;
         if ours {
             self.hits += 1;

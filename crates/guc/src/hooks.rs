@@ -357,7 +357,9 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
     match (name, v) {
         // localbuf.c check_temp_buffers
         ("temp_buffers", Val::Int(n))
-            if source != Source::Test && g.nloc_buffer != 0 && g.nloc_buffer as i64 != *n as i64 =>
+            if source != Source::Test
+                && g.nloc_buffer != 0
+                && g.nloc_buffer as i64 != *n as i64 =>
         {
             return Err(detail(msg(
                 "\"temp_buffers\" cannot be changed after any temporary tables have been accessed in the session.",
