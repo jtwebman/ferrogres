@@ -18,6 +18,10 @@
 //!   Varlenas are always plain here; detoasting and decompression happen
 //!   before a value becomes a `Datum` (see [`varlena`]). The bytes sit in an
 //!   `Arc<[u8]>`, so copying a datum around the executor is a refcount bump.
+//! - [`Datum::Toasted`] is a `ByRef` read from a tuple where it was stored
+//!   compressed or out of line: the same plain bytes plus how it was stored
+//!   ([`Toasted`]), which only `pg_column_compression`, `pg_column_size` and
+//!   `pg_column_toast_chunk_id` look at. It compares and hashes as its bytes.
 //!
 //! The enum is untyped like Postgres' `Datum`: the type OID lives in the tuple
 //! descriptor, not in each value. That keeps `Datum` 24 bytes, lets storage
@@ -216,10 +220,48 @@ impl std::fmt::Debug for Support {
 }
 
 /// A value; see the crate docs.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub enum Datum {
     ByVal(u64),
     ByRef(Arc<[u8]>),
+    Toasted(Arc<Toasted>),
+}
+
+/// A varlena as read from a tuple that stored it compressed or in its TOAST
+/// table: the detoasted payload and what upstream's `pg_column_*` functions
+/// read from the stored datum (varlena.c `pg_column_compression`).
+#[derive(Debug)]
+pub struct Toasted {
+    pub bytes: Arc<[u8]>,
+    /// `toast_datum_size`: the external value's stored size (no header), or
+    /// the inline compressed varlena's `VARSIZE`.
+    pub size: u32,
+    /// `toast_get_compression_id`: `TOAST_PGLZ_COMPRESSION_ID` (0) or
+    /// `TOAST_LZ4_COMPRESSION_ID` (1); `None` if stored uncompressed.
+    pub method: Option<u8>,
+    /// `va_valueid` of an out-of-line value (its TOAST `chunk_id`).
+    pub chunk_id: Option<Oid>,
+}
+
+impl PartialEq for Datum {
+    fn eq(&self, other: &Datum) -> bool {
+        match (self, other) {
+            (Datum::ByVal(a), Datum::ByVal(b)) => a == b,
+            (Datum::ByVal(_), _) | (_, Datum::ByVal(_)) => false,
+            _ => self.as_bytes() == other.as_bytes(),
+        }
+    }
+}
+
+impl Eq for Datum {}
+
+impl std::hash::Hash for Datum {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        match self {
+            Datum::ByVal(v) => (0u8, v).hash(h),
+            _ => (1u8, self.as_bytes()).hash(h),
+        }
+    }
 }
 
 impl Datum {
@@ -256,7 +298,7 @@ impl Datum {
     pub fn word(&self) -> u64 {
         match self {
             Datum::ByVal(v) => *v,
-            Datum::ByRef(_) => panic!("by-reference Datum used as by-value"),
+            _ => panic!("by-reference Datum used as by-value"),
         }
     }
     pub fn as_bool(&self) -> bool {
@@ -285,9 +327,14 @@ impl Datum {
     }
     /// The bytes of a by-reference datum. Panics on a by-value datum.
     pub fn as_bytes(&self) -> &[u8] {
+        self.as_arc().expect("by-value Datum used as by-reference")
+    }
+    /// The bytes of a by-reference datum (`Toasted` included), shared.
+    pub fn as_arc(&self) -> Option<&Arc<[u8]>> {
         match self {
-            Datum::ByRef(b) => b,
-            Datum::ByVal(_) => panic!("by-value Datum used as by-reference"),
+            Datum::ByRef(b) => Some(b),
+            Datum::Toasted(t) => Some(&t.bytes),
+            Datum::ByVal(_) => None,
         }
     }
 }

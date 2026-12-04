@@ -204,23 +204,24 @@ fn datum(s: &mut Out, c: &Const, d: &Datum) {
         Datum::ByVal(w) => byval_word(c.consttype, c.constlen, *w)
             .to_le_bytes()
             .to_vec(),
-        Datum::ByRef(p) => match c.constlen {
+        p => match c.constlen {
             -1 => {
+                let p = p.as_bytes();
                 let mut v = ((p.len() as u32 + 4) << 2).to_le_bytes().to_vec();
                 v.extend_from_slice(p);
                 v
             }
             -2 => {
-                let mut v = p.to_vec();
+                let mut v = p.as_bytes().to_vec();
                 v.push(0);
                 v
             }
-            _ => p.to_vec(),
+            _ => p.as_bytes().to_vec(),
         },
     };
     let len = match d {
         Datum::ByVal(_) => c.constlen as usize,
-        Datum::ByRef(_) => bytes.len(),
+        _ => bytes.len(),
     };
     let _ = write!(s, "{len} [ ");
     for x in bytes {

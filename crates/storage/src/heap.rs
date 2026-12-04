@@ -204,7 +204,8 @@ pub(crate) fn fill_data(
                     assert!(a.byval, "by-value datum for by-reference column {}", a.name);
                     t.extend_from_slice(&w.to_le_bytes()[..a.len as usize]);
                 }
-                Datum::ByRef(b) => {
+                Datum::ByRef(_) | Datum::Toasted(_) => {
+                    let b = v.as_bytes();
                     assert_eq!(
                         b.len(),
                         a.len as usize,
@@ -300,7 +301,8 @@ impl HeapTuple {
     ///
     /// Values come out plain, like `heap_deform_tuple` + `detoast_attr` on
     /// every varlena: compressed ones are decompressed and external ones
-    /// fetched from their TOAST table through `c` (see [`crate::toast`]).
+    /// fetched from their TOAST table through `c` (see [`crate::toast`]),
+    /// as `Datum::Toasted` (plain bytes plus the stored form).
     /// That needs to know where the tuple came from (`self.rel`, set by
     /// scans and fetches); a tuple without it errors on external values.
     pub fn deform(&self, c: &Cluster, desc: &[Attr]) -> Result<Vec<Option<Datum>>> {
@@ -355,12 +357,31 @@ impl HeapTuple {
                 let n = types::varlena::total_size(rest).ok_or_else(corrupt)?;
                 let (v, _) = types::varlena::parse(rest)?;
                 off += n;
+                // Detoasted, but remembering the stored form (Datum::Toasted)
+                // for varlena.c pg_column_compression / pg_column_size.
+                let toasted = |bytes: Vec<u8>, size, method, chunk_id| {
+                    Datum::Toasted(std::sync::Arc::new(types::Toasted {
+                        bytes: bytes.into(),
+                        size: size as u32,
+                        method,
+                        chunk_id,
+                    }))
+                };
+                let method = |info: u32| Some((info >> types::varlena::EXTSIZE_BITS) as u8);
                 match v {
                     Varlena::Plain(p) => Datum::from_bytes(p),
-                    Varlena::Compressed { tcinfo, data } => {
-                        Datum::from_bytes(types::varlena::decompress(tcinfo, data)?)
-                    }
-                    Varlena::External(ptr) => Datum::from_bytes(detoast(&ptr)?),
+                    Varlena::Compressed { tcinfo, data } => toasted(
+                        types::varlena::decompress(tcinfo, data)?,
+                        n,
+                        method(tcinfo),
+                        None,
+                    ),
+                    Varlena::External(ptr) => toasted(
+                        detoast(&ptr)?,
+                        ptr.extsize(),
+                        ptr.is_compressed().then(|| method(ptr.extinfo)).flatten(),
+                        Some(ptr.valueid),
+                    ),
                 }
             } else if a.len == -2 {
                 off = off.next_multiple_of(alignby(a.align));

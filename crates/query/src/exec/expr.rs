@@ -2125,7 +2125,7 @@ impl SubscriptState {
         let at = *i as usize * elen;
         match &v {
             Datum::ByVal(w) => out[at..at + elen].copy_from_slice(&w.to_le_bytes()[..elen]),
-            Datum::ByRef(b) => out[at..at + elen].copy_from_slice(&b[..elen]),
+            b => out[at..at + elen].copy_from_slice(&b.as_bytes()[..elen]),
         }
         Ok(Some(Datum::from_bytes(out)))
     }
