@@ -1299,11 +1299,26 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone (or leftovers listed); stock 0 diffs.
 
 ### P1-231 composite datum row-type versions: rowtypes_alter, attribute_version, composite_type_mismatch
-- status: doing (agent, branch p1-231)
+- status: done
+- note: rowtypes_alter 52→4, attribute_version 9→8 (3 in 201 run). catalog::record Mismatch mode; query::exec::record::deform_io reads composite_type_mismatch from session; CatalogSnapshot::plan_still_valid keeps generic/plpgsql plans across unrelated catalog changes (other rels' rows, composite types, type create/drop); kept plans' catalog UPDATE rereads newest catalogs; field select type check; plpgsql record vars keep first descriptor + incompatible-assignment error. Left: SQL functions don't cache plans across statements; array-of-rowtype range comparison unsupported; expanded_record_identity old descriptor; snapshot-only deform callers (index scan compare); EXPLAIN ::text vs ::cstring; rowself_def; fresh-cluster rowold_tbl (reread after catalog DML misses same-command writes?); RowDescription before datum error in plain SELECT/EXECUTE; kept plpgsql plans run on their planning snapshot.
 - deps: —
 - owns: crates/catalog (record.rs deform / datum version), crates/query (where composite datums are deformed: field select, record_out, plpgsql assignment), crates/plpgsql, crates/guc
 - do: 196 run: rowtypes_alter (52 hunks) — 47 missing "row type of datum tuple was altered after the datum's creation" (+ HINT "See server log for additional details.") errors and "assigned value is incompatible with the variable's type" (+ DETAIL "A variable can retain the type definition established when it was first used.") in PL/pgSQL; upstream heaptuple.c checks the datum's recorded row-type version against the type's current attributes. attribute_version leftovers (P1-230 note): composite_type_mismatch GUC (warn/disabled) needs session state in catalog::record::deform (12 callers with only a CatalogSnapshot) — design a way to pass it; rowself_def (`CREATE TABLE t (..., b int DEFAULT ('(5,6)'::t).a)`: table's own row type visible while defaults are analyzed); fresh-cluster rowold_tbl selects differ from stock before any cursor.
 - done when: rowtypes_alter and attribute_version pass individually (or leftovers listed); stock 0 diffs.
+
+### P1-232 planner sweep: privileges, plpgsql, sqljson_jsontable, incremental_sort, tuplesort DESC, select_distinct, window
+- status: doing (agent, branch p1-232)
+- deps: —
+- owns: crates/query (plan: selfuncs expression-index stats, pull-up of OFFSET 0 subqueries, lateral table function placement, group/distinct/window paths)
+- do: 201 run: privileges (expression-index stats in restriction selectivity: abs(a) <<< 5), plpgsql (OFFSET 0 lateral function subquery folded), sqljson_jsontable (lateral JSON_TABLE join order), incremental_sort (4), tuplesort DESC (preprocess_groupclause, merge join query pathkeys), select_distinct (7), window (5: run condition parens/InitPlan placement, WindowAgg over join pathkeys).
+- done when: 1-hunk files pass; others drop (report); stock 0 diffs.
+
+### P1-233 self-join elimination (analyzejoins.c remove_useless_self_joins)
+- status: doing (agent, branch p1-233)
+- deps: —
+- owns: crates/query (plan: join removal)
+- do: 201 run: ~29 join.out hunks on sj/sk/sl/emp1 tables — stock removes inner self-joins on unique keys (enable_self_join_elimination). Port remove_useless_self_joins with qual transfer, EC/PHV/rowmark updates and upstream's restrictions.
+- done when: sj hunks gone (report join before/after); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2017,6 +2032,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-231: composite datum row-type version checks + composite_type_mismatch; plans kept across unrelated catalog changes; rowtypes_alter 52→4.
 - P1-227: Parallel Append, parallel index/bitmap scans, partial merge joins; select_parallel 32→13 hunks.
 - P1-230: misc_functions/planner_est/rules fixes (MERGE INSERT deparse, replica rules), cursor survives datum version error.
 - P2-18: on-access pruning skips pinned pages; copy2 placement fixed.
