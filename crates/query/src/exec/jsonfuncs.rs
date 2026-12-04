@@ -108,7 +108,10 @@ impl ToJsonHooks for Hooks<'_, '_> {
             Some(f(std::slice::from_ref(d))?)
         };
         let out = out.ok_or_else(|| {
-            error!(sqlstate::NULL_VALUE_NOT_ALLOWED, "cast function returned NULL")
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function %u returned NULL", c.castfunc
+            )
         })?;
         Ok(String::from_utf8_lossy(out.as_bytes()).into_owned())
     }
