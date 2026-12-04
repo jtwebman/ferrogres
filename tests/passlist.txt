@@ -20,6 +20,7 @@ collate.windows.win1252
 combocid
 comments
 compression
+compression_lz4
 compression_pglz
 constraints
 copy
@@ -36,6 +37,8 @@ create_operator
 create_procedure
 create_role
 create_schema
+create_table
+create_table_like
 database
 date
 dbsize
@@ -68,6 +71,7 @@ inet
 infinite_recurse
 init_privs
 insert
+insert_conflict
 int2
 int4
 int8
@@ -112,6 +116,7 @@ plancache
 point
 polygon
 polymorphism
+portals_inflight
 portals_p2
 prepare
 prepared_xacts
@@ -146,6 +151,8 @@ transactions
 triggers
 truncate
 tsdicts
+tsearch
+tsrf
 tstypes
 txid
 type_sanity
