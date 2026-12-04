@@ -119,3 +119,17 @@ alter table qp alter column b set not null;
 select conrelid::regclass, conname, conislocal, coninhcount from pg_constraint where contype = 'n' and conrelid::regclass::text like 'qp%' order by 1, 2;
 select attrelid::regclass, attnotnull from pg_attribute where attname = 'b' and attrelid::regclass::text like 'qp%' order by 1;
 drop table qp;
+-- P1-198: VIRTUAL columns under grouping sets are computed at the scan
+-- (PlaceHolderVars); a variable-free group key read elsewhere is not nulled.
+create table gvs (a int, b int generated always as (a * 2) virtual, c int generated always as (20) virtual, f int);
+insert into gvs (a, f) values (1, 1), (2, 2);
+explain (verbose, costs off) select * from gvs t group by grouping sets (a, b, c, f) having c = 20;
+select * from gvs t group by grouping sets (a, b, c, f) having c = 20 order by 1, 2, 3, 4;
+select a, b, c from gvs group by grouping sets (a, b, c) having c = 20 or 20 = 20 order by 1, 2, 3;
+select b + 1, c * 2 from gvs group by grouping sets (b, c) order by 1, 2;
+explain (verbose, costs off) select b + 1, c * 2 from gvs group by grouping sets (b, c);
+select a, b from gvs where b > 2 group by grouping sets (a, b) order by 1, 2;
+select g1.a, g2.c from gvs g1 left join gvs g2 on g1.a = g2.a + 5 group by grouping sets (g1.a, g2.c) order by 1, 2;
+select x, 20 as y from (values (1), (2)) v(x) group by grouping sets (x, y) having 20 = 20 order by 1, 2;
+select x, 20 as y from (values (1), (2)) v(x) group by grouping sets ((x), (20 + 0)) order by 1, 2;
+drop table gvs;

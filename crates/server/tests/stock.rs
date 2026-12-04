@@ -5367,6 +5367,13 @@ fn tid_reg() {
     difftest_file("tid_reg.sql", include_str!("sql/tid_reg.sql"), 200);
 }
 
+/// `sql/tidscan_join.sql` (P1-202: parameterized TID scans inside nested
+/// loops, inner and left joins, EXPLAIN with costs).
+#[test]
+fn tidscan_join() {
+    difftest_file("tidscan_join.sql", include_str!("sql/tidscan_join.sql"), 15);
+}
+
 /// `sql/functions_psql.sql` (P1-114): `\df`, `\sf` and `pg_get_functiondef`.
 #[test]
 fn functions_psql() {

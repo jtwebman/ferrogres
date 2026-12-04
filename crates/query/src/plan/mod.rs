@@ -2494,6 +2494,48 @@ fn fully_sorted_on_top(p: &Plan) -> bool {
     }
 }
 
+/// A projection (`tlist`, `qual`) over `p`: if `p` is a scan computing
+/// VIRTUAL columns ([`Planner::virtual_scan`]), the projection reads the
+/// scan with those columns' expressions in place (a scan can project,
+/// createplan.c `is_projection_capable_plan`), and the scan is returned.
+fn unwrap_virtual(p: Plan, tlist: &mut [Expr], qual: &mut [Expr]) -> Plan {
+    // (an inheritance parent's members compute them: their Vars differ)
+    let is_virt = matches!(&p, Plan::Append { apprelid, children, prune: None, .. }
+        if *apprelid > 0 && matches!(children.as_slice(),
+            [Plan::Result { tlist: vt, child: Some(_), .. }]
+                if vt.iter().all(|e| e.vars().iter().all(|v| v.varno == *apprelid))));
+    if !is_virt {
+        return p;
+    }
+    let Plan::Append {
+        apprelid,
+        cols,
+        mut children,
+        ..
+    } = p
+    else {
+        unreachable!()
+    };
+    let Some(Plan::Result {
+        tlist: vt,
+        child: Some(scan),
+        ..
+    }) = children.pop()
+    else {
+        unreachable!()
+    };
+    for e in tlist.iter_mut().chain(qual.iter_mut()) {
+        crate::nodes::read::map_vars(e, 0, &mut |v, d| {
+            if v.varno != apprelid || v.varlevelsup != d {
+                return None;
+            }
+            let i = cols.iter().position(|&a| a == v.varattno)?;
+            Some(crate::nodes::read::level_copy(&vt[i], d))
+        });
+    }
+    *scan
+}
+
 /// The empty stand-in for `p`, which reads `relids`.
 fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
     // a scan computing VIRTUAL columns ([`Planner::virtual_scan`]): the
@@ -3122,8 +3164,13 @@ fn upper_expr(
     groups: &[&Expr],
     aggs: &mut Vec<Aggref>,
     gfs: &mut Vec<GroupingFunc>,
+    gsets: bool,
 ) -> Expr {
-    if let Some(i) = groups.iter().position(|g| *g == e) {
+    // Under grouping sets a variable-free group key read anywhere but as
+    // its own output column is a separate PlaceHolderVar, never nulled by
+    // the grouping step (matches optimizer/util/var.c
+    // mark_nullable_by_grouping: each one gets a new phid).
+    if let Some(i) = (groups.iter()).position(|g| *g == e && !(gsets && g.vars().is_empty())) {
         return agg_var(i + 1, e);
     }
     if let Expr::Aggref(a) = e {
@@ -3142,7 +3189,7 @@ fn upper_expr(
     }
     let mut out = e.clone();
     for c in out.children_mut() {
-        *c = upper_expr(c, groups, aggs, gfs);
+        *c = upper_expr(c, groups, aggs, gfs, gsets);
     }
     out
 }
@@ -3343,12 +3390,13 @@ impl Planner<'_, '_> {
             .map(|t| &t.expr)
             .chain(&q.having_qual)
             .collect();
+        let gsets = !q.grouping_sets.is_empty();
         // The columns read above the Agg other than through group keys,
         // and the aggregates' arguments.
         let mut found = Vec::new();
         let mut computed: Vec<Expr> = Vec::new();
         for e in &upper {
-            computed.push(upper_expr(e, &groups, &mut found, &mut Vec::new()));
+            computed.push(upper_expr(e, &groups, &mut found, &mut Vec::new(), gsets));
         }
         computed.extend(found.into_iter().map(|a| Expr::Aggref(Box::new(a))));
         let mut vars: Vec<Var> = Vec::new();
@@ -3375,13 +3423,16 @@ impl Planner<'_, '_> {
                     t.ressortgroupref > 0 && g.tle_sort_group_ref == t.ressortgroupref
                 }) {
                     Some(i) => agg_var(i + 1, &t.expr),
-                    None => upper_expr(&t.expr, &groups, &mut aggs, &mut gfs),
+                    None => upper_expr(&t.expr, &groups, &mut aggs, &mut gfs, gsets),
                 }
             })
             .collect();
         let mut qual = Vec::new();
         if let Some(h) = &q.having_qual {
-            conjuncts(upper_expr(h, &groups, &mut aggs, &mut gfs), &mut qual);
+            conjuncts(
+                upper_expr(h, &groups, &mut aggs, &mut gfs, gsets),
+                &mut qual,
+            );
         }
         let k = groups.len();
         let grouping: Vec<Vec<usize>> = gfs
@@ -3408,6 +3459,10 @@ impl Planner<'_, '_> {
             .iter()
             .any(|a| a.aggkind != b'n' || !a.aggorder.is_empty() || !a.aggdistinct.is_empty());
         if !q.grouping_sets.is_empty() {
+            // the scan computes the VIRTUAL columns (PlaceHolderVars under
+            // grouping sets) and projects the input directly
+            let (mut input_tlist, mut top_quals) = (input_tlist, top_quals);
+            let child = child.map(|c| unwrap_virtual(c, &mut input_tlist, &mut top_quals));
             // SRFs in GROUP BY run under the aggregation (ProjectSet)
             let input = project_set(
                 self.cat,
@@ -4305,7 +4360,7 @@ impl Planner<'_, '_> {
         let n = gk.len();
         let mut aggs = Vec::new();
         for e in q.target_list.iter().map(|t| &t.expr).chain(&q.having_qual) {
-            upper_expr(e, &groups, &mut aggs, &mut Vec::new());
+            upper_expr(e, &groups, &mut aggs, &mut Vec::new(), false);
         }
         let ordered = aggs
             .iter()
@@ -4761,7 +4816,9 @@ impl Planner<'_, '_> {
                             if *relid >= FIRST_NORMAL_OBJECT_ID
                                 && self.q.rte(rti).tablesample.is_none()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
-                                    // a TID scan is a path too
+                                    // a TID scan is a path too (parameterized
+                                    // by a join clause on ctid: tidpath.c)
+                                    || (self.join_wants.contains_key(&rti) && cols.contains(&-1))
                                     || qual.iter().any(|q| {
                                         q.vars().iter().any(|v| {
                                             v.varno == rti && v.varattno == -1 && v.varlevelsup == 0
