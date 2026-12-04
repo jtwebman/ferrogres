@@ -1184,11 +1184,33 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: collate passes individually (or remaining hunks listed); stock 0 diffs.
 
 ### P1-219 index paths on partitions / inheritance children
-- status: doing (agent, branch p1-219)
+- status: done
+- note: partition_prune 43→23 hunks, inherit 31→26. Exec-time pruning with nestloop params/initplans; EXPLAIN ANALYZE EXECUTE passes params; parameterized Appends (per-member index scans, seq scan + filter fallback); initplans evaluated once per query; one-member Appends fold; ordered Append fixes. selfuncs now uses a parent's own-row stats (no stainherit rows from ANALYZE yet). Left: Merge Append on expression keys (mcrparted default, matest 1-id), nested Merge Append for multi-leaf sub-partitions, index-scan fallback in parameterized Append, redundant IS NOT NULL in partition_join index conds; parallel append, UNION ALL pruning, stable timestamptz pruning, UPDATE/MERGE pruned result rels, min/max over appendrel.
 - deps: —
 - owns: crates/query (plan: append/inheritance path building, indxpath for child rels, parameterized Append, MergeAppend from ordered children)
 - do: 179 run: Append members are always Seq Scans where stock picks per-child index / index-only / bitmap scans; partition_prune (`Index Scan using ab_a1_b1_a_idx ... Index Cond: (a = a.a)` under nested loops = parameterized Append, "(never executed)" + "Index Searches: N" EXPLAIN ANALYZE lines), inherit (mcrparted Merge Append over index scans `mcrparted1_a_abs_c_idx`), partition_join/partition_aggregate likely. Port allpaths.c set_append_rel_pathlist / add_paths_to_append_rel (cheapest per-child paths, parameterized append paths via get_cheapest_parameterized_child_path, ordered append / generate_orderedappend_paths with child pathkeys), child index matching with translated quals (adjust_appendrel_attrs). Run-time pruning output with index children ("never executed").
 - done when: partition_prune and inherit hunk counts drop substantially (report before/after); whole stock 0 diffs; regress count not lower.
+
+### P1-220 join.sql wrong results: nulled whole-row Vars, UPDATE FROM scoping, FOR UPDATE of join
+- status: doing (agent, branch p1-220)
+- deps: —
+- owns: crates/query (analyze: FROM-clause scoping, locking clause; plan/exec: whole-row Var evaluation)
+- do: 185 run join.out: (1) a whole-row Var (`t2.*`, `t23`, join alias) on the nullable side of an outer join evaluates to ROW(NULL,...) instead of NULL: count(t2.*) wrong, `(,,)` printed, rollup group `(,)` (bug #5025 tests, "nulled whole-row Var" tests ~10 hunks). Upstream builds the whole-row datum at the scan / subquery / join that owns it and null-extends it as one column. (2) `update xx1 set x2 = f1 from (select * from int4_tbl where f1 = x1) ss` must fail: "column \"%s\" does not exist" + DETAIL "There is a column named ... cannot be referenced from this part of the query." / "invalid reference to FROM-clause entry for table" — the target rel must not be visible inside non-LATERAL FROM subqueries (parse_relation.c errorMissingColumn / scanNameSpaceForRelid, transformUpdateStmt namespace setup). (3) `for update of foo` naming a join alias → "FOR UPDATE cannot be applied to a join" (parse_clause/analyze.c transformLockingClause).
+- done when: those join hunks gone; stock test with the cases; whole stock 0 diffs.
+
+### P1-221 small-file sweep A: copy2, psql_pipeline, sqljson_jsontable, vacuum, update, privileges TRUNCATE
+- status: todo
+- deps: —
+- owns: crates/query (copy on_error, truncate perms, jsontable plan order, update RLS order), crates/server (pipeline GUC reset), crates/storage/vacuum (reltuples)
+- do: 185 run, each file 1–3 hunks: copy2 — ON_ERROR ignore must still raise a hard (non-soft) input error ("invalid input syntax for type widget") with COPY CONTEXT; psql_pipeline — statement_timeout shows 5s instead of 0 after a pipeline (SET LOCAL/transaction-end reset inside pipeline?); sqljson_jsontable — nested PLAN rows ordered wrong (outer-first nesting); vacuum — reltuples stays -1 ("reltuples_unknown" t) after the VACUUM cases in vacuum.out ~744/777; update — RLS WITH CHECK on cross-partition move checked before the destination BEFORE trigger (error lands on the wrong statement) and Seq Scan Output column order `t.a, t.ctid`; privileges — TRUNCATE of a parent checks children's privileges (stock: only named rels).
+- done when: those files pass individually (or leftovers listed); stock 0 diffs.
+
+### P1-222 small-file sweep B: foreign_key, predicate, plpgsql, privileges
+- status: todo
+- deps: —
+- owns: crates/query (rules on DELETE in EXPLAIN, ATTACH busy check, predtest, index matching IS TRUE), crates/plpgsql (record return check)
+- do: 185 run: foreign_key — EXPLAIN of a DELETE with a DO ALSO rule shows only the original plan (rule action plans missing); ATTACH PARTITION must raise "cannot ALTER TABLE \"%s\" because it is being used by active queries in this session"; predicate — index on `(a < 5 AND …)` expression used for `IS TRUE` (Index Cond `= true`), partial index predicate implied with IS NOT NULL clauses; plpgsql — RETURN of a row with an unknown-typed column into compostype must error "returned record type does not match expected record type"; privileges — C-language cast function priv_testenum1_to_json "not implemented", nestloop vs hash with leaky operator `<<<`.
+- done when: those hunks gone (parallel Gather hunks excepted); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -1902,6 +1924,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-219: index paths on partition/inheritance members, parameterized Append, exec-time pruning; partition_prune 43→23 hunks.
 - P1-218: collation conflict detection (parse_collate.c strength rules), ILIKE ctype; collate passes.
 - P1-217: plpgsql OPEN creates session portals (named/unnamed), FETCH/MOVE/CLOSE via the portal; SQL FETCH on function-opened cursors, WHERE CURRENT OF via refcursor variable value, pg_cursors; type USAGE checks (aggregate, domain, function args/defaults/bodies, table/column types/defaults/checks, LIKE, CTAS/matview, views/rules, index exprs, partition keys, policies). Stock plpgsql_portals_typeacl. Whole stock 230/230.
 - P1-215: regex Ctype per collation (lexer classes, bracket/range expansion, case-insensitive ranges with REG_ETOOBIG cap, color map, backrefs); builtin C.UTF-8 posix flavour, PG_UNICODE_FAST full; cache keyed by ctype. collate.utf8, regex pass. Stock regex_locale. Whole stock 229/229.
