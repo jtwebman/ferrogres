@@ -505,6 +505,24 @@ pub fn format_type_be(cat: &CatalogSnapshot, sp: &SearchPath, typ: Oid) -> Strin
 /// `character varying(3)`.
 // ponytail: interval's fields and arrays of typmod'd types aren't spelled out.
 pub fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
+    // A user-defined type's typmodout (possibly borrowed from a built-in one).
+    if typmod >= 0 && t >= 16384 {
+        let out = cx
+            .cat
+            .typ(t)
+            .and_then(|ty| cx.cat.proc(ty.typmodout))
+            .map_or("", |p| p.prosrc.as_str());
+        let suffix = match out {
+            "numerictypmodout" => {
+                let m = typmod - 4;
+                format!("({},{})", (m >> 16) & 0xffff, ((m & 0x7ff) ^ 1024) - 1024)
+            }
+            "varchartypmodout" | "bpchartypmodout" => format!("({})", typmod - 4),
+            "bittypmodout" | "varbittypmodout" => format!("({typmod})"),
+            _ => String::new(),
+        };
+        return cx.format_type(t) + &suffix;
+    }
     match (t, typmod) {
         (typoid::BPCHAR, m) if m < 0 => "bpchar".into(),
         // and so is an array of it (the typmod applies to the element)

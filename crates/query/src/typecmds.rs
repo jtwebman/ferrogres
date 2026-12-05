@@ -87,20 +87,33 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         ));
     }
     let mut notices = Vec::new();
-    let catalog = match stmt {
-        Stmt::CreateEnum(e) => Some(create_enum(&cx, ctx, e)?),
-        Stmt::CreateRange(r) => Some(create_range(&cx, ctx, r)?),
-        Stmt::CompositeType(c) => crate::utility::create_composite(&cx, ctx, c, &mut notices)?,
-        Stmt::AlterEnum(a) => alter_enum(&cx, ctx, a, &mut notices)?,
-        Stmt::AlterType(a) => Some(crate::basetype::alter_type(&cx, ctx, a)?),
-        Stmt::AlterOwner(a) => Some(crate::typealter::alter_owner(&cx, ctx, a)?),
-        Stmt::AlterObjectSchema(a) => crate::typealter::alter_schema(&cx, ctx, a)?,
-        Stmt::CreateDomain(d) => Some(crate::domaincmds::create_domain(&cx, ctx, d)?),
-        Stmt::Rename(r) => Some(crate::domaincmds::rename(&cx, ctx, r)?),
-        Stmt::AlterDomain(a) => crate::domaincmds::alter_domain(&cx, ctx, a, &mut notices)?,
-        Stmt::Define(d) => Some(define_type(&cx, ctx, d)?),
-        Stmt::Drop(d) => drop_types(&cx, ctx, d, &mut notices)?,
-        _ => unreachable!(),
+    let res = (|| -> Result<Option<CatalogSnapshot>> {
+        Ok(match stmt {
+            Stmt::CreateEnum(e) => Some(create_enum(&cx, ctx, e)?),
+            Stmt::CreateRange(r) => Some(create_range(&cx, ctx, r)?),
+            Stmt::CompositeType(c) => {
+                crate::utility::create_composite(&cx, ctx, c, &mut notices)?
+            }
+            Stmt::AlterEnum(a) => alter_enum(&cx, ctx, a, &mut notices)?,
+            Stmt::AlterType(a) => Some(crate::basetype::alter_type(&cx, ctx, a)?),
+            Stmt::AlterOwner(a) => Some(crate::typealter::alter_owner(&cx, ctx, a)?),
+            Stmt::AlterObjectSchema(a) => crate::typealter::alter_schema(&cx, ctx, a)?,
+            Stmt::CreateDomain(d) => Some(crate::domaincmds::create_domain(&cx, ctx, d)?),
+            Stmt::Rename(r) => Some(crate::domaincmds::rename(&cx, ctx, r)?),
+            Stmt::AlterDomain(a) => crate::domaincmds::alter_domain(&cx, ctx, a, &mut notices)?,
+            Stmt::Define(d) => Some(define_type(&cx, ctx, d)?),
+            Stmt::Drop(d) => drop_types(&cx, ctx, d, &mut notices)?,
+            _ => unreachable!(),
+        })
+    })();
+    // WARNINGs raised before an error still go out (DefineType's unrecognized
+    // attributes).
+    let catalog = match res {
+        Ok(c) => c,
+        Err(e) => {
+            ctx.session.notices.borrow_mut().extend(cx.take_warnings());
+            return Err(e);
+        }
     };
     notices.extend(cx.take_warnings());
     Ok(UtilityResult {

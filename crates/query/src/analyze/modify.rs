@@ -40,10 +40,21 @@ impl super::Cx<'_> {
                 .typ(a.atttypid)
                 .and_then(|t| t.typdefaultbin.clone()),
         };
-        let Some(adbin) = adbin else {
-            return Ok(None);
+        let e = match adbin {
+            Some(adbin) => crate::nodes::read::string_to_node(&adbin)?,
+            // a base type's DEFAULT (typdefault text): an unknown literal
+            None => match self.cat.typ(a.atttypid).and_then(|t| t.typdefault.as_ref()) {
+                Some(s) => Expr::Const(Const {
+                    consttype: UNKNOWN,
+                    consttypmod: -1,
+                    constcollid: 0,
+                    constlen: -2,
+                    value: Some(types::Datum::from_bytes(s.as_bytes())),
+                    location: Loc(-1),
+                }),
+                None => return Ok(None),
+            },
         };
-        let e = crate::nodes::read::string_to_node(&adbin)?;
         let t = e.typ();
         match self.coerce_to_target_type(
             e,
