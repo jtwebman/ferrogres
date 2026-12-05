@@ -1693,6 +1693,26 @@ fn record_columns_in(
             let p = cat.proc(f.funcid)?;
             let (modes, types) = (p.proargmodes.as_ref()?, p.proallargtypes.as_ref()?);
             let outs = (0..modes.len()).filter(|&i| matches!(modes[i], b'o' | b'b' | b't'));
+            // resolve_polymorphic_tupdesc: from the actual arguments
+            let mut types = types.clone();
+            if outs
+                .clone()
+                .any(|i| super::coerce::is_polymorphic(types[i]))
+            {
+                let actual: Vec<Oid> = crate::exec::expr::expand_function_arguments(cat, f)
+                    .ok()?
+                    .iter()
+                    .map(Expr::typ)
+                    .collect();
+                let idx: Vec<usize> = outs.clone().collect();
+                let cols = idx.iter().map(|&i| types[i]).collect();
+                let cols =
+                    crate::exec::expr::resolve_polymorphic(cat, &actual, &p.proargtypes, cols)
+                        .ok()?;
+                for (&i, t) in idx.iter().zip(cols) {
+                    types[i] = t;
+                }
+            }
             Some(
                 outs.enumerate()
                     .map(|(k, i)| {
