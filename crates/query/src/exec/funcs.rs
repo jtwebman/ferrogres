@@ -1743,9 +1743,7 @@ fn signal_backend(cx: &FnCx, pid: i32, sig: crate::Sig) -> Result<Signal> {
     let env = cx.env()?;
     let cancel = sig == crate::Sig::Cancel;
     let target = (env.session.stats_hub.as_ref())
-        .and_then(|h| {
-            (h.backends().into_iter()).find(|(p, b)| *p == pid && b.aux.is_empty())
-        })
+        .and_then(|h| (h.backends().into_iter()).find(|(p, b)| *p == pid && b.aux.is_empty()))
         .map(|(_, b)| b.user);
     let Some(target) = target else {
         env.session.notices.borrow_mut().push(errors::report!(

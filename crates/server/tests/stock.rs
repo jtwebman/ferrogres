@@ -8676,6 +8676,82 @@ fn lock_wait_introspection() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-34: pg_cancel_backend ends another session's running statement
+/// (pg_sleep, a lock wait) and keeps the session; pg_terminate_backend
+/// (with and without a timeout) ends the session. Pids are never printed.
+#[test]
+fn signal_backends() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table sg (k int primary key, pid int)")),
+        (0, Run("insert into sg values (0, pg_backend_pid())")),
+        (1, Run("insert into sg values (1, pg_backend_pid())")),
+        (2, Run("insert into sg values (2, pg_backend_pid())")),
+        (3, Run("insert into sg values (3, pg_backend_pid())")),
+        // a running pg_sleep is cancelled; the session lives on
+        (1, Blocks("select pg_sleep(60)")),
+        (0, Run("select pg_cancel_backend(pid) from sg where k = 1")),
+        (1, Await),
+        (1, Run("select 1")),
+        // so is a lock wait
+        (0, Run("begin")),
+        (0, Run("lock table sg in access exclusive mode")),
+        (2, Blocks("select count(*) from sg")),
+        (0, Run("select pg_cancel_backend(pid) from sg where k = 2")),
+        (2, Await),
+        (0, Run("rollback")),
+        (2, Run("select 2")),
+        // a negative timeout is an error
+        (
+            0,
+            Run("select pg_terminate_backend(pid, -1) from sg where k = 3"),
+        ),
+        // terminate an idle session, waiting for it to go
+        (
+            0,
+            Run("select pg_terminate_backend(pid, 10000) from sg where k = 3"),
+        ),
+        // terminate a session sleeping in a statement, without waiting
+        (1, Blocks("select pg_sleep(60)")),
+        (
+            0,
+            Run("select pg_terminate_backend(pid) from sg where k = 1"),
+        ),
+        (1, Await),
+        (
+            0,
+            Run("select pg_terminate_backend(pid, 10000) from sg where k = 1"),
+        ),
+    ];
+    let (stock, ours) = both(&bin);
+    // the "PID n is not a PostgreSQL backend process" warning names a pid
+    let mask = |v: Vec<String>| -> Vec<String> {
+        v.into_iter()
+            .map(|l| match l.find("PID ") {
+                Some(i) if l[i + 4..].starts_with(|c: char| c.is_ascii_digit()) => {
+                    let n = l[i + 4..].chars().take_while(char::is_ascii_digit).count();
+                    format!("{}PID N{}", &l[..i], &l[i + 4 + n..])
+                }
+                _ => l,
+            })
+            .collect()
+    };
+    let (a, b) = (
+        mask(lock_steps(&stock, 4, steps)),
+        mask(lock_steps(&ours, 4, steps)),
+    );
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P1-122: one session creating tables while another runs VACUUM FULL
 /// pg_class keeps every committed table (the rewrite used to copy
 /// pg_class without the rows committed meanwhile).
