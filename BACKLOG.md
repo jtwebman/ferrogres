@@ -1504,6 +1504,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - deps: —
 - owns: various (see list)
 - do: async-notify (NOTIFY messages are delivered to the notifier session itself / wrong ordering: `> notifier: NOTIFY "c1" with payload "rpayload" from notifier` extra lines; commands/async.c), drop-index-concurrently-1 (plan after DROP INDEX CONCURRENTLY: expected index scan under Sort with enable_* settings; ours differs), multixact-stats (`is_members_increased_ge1|f`: pg_stat_multixact / multixact member counting), cluster-conflict-partition + truncate-conflict + vacuum-conflict (`role "regress_..." does not exist`: CREATE ROLE in setup then SET ROLE / OWNER TO in another session, likely role visibility across sessions or setup ordering; also check privilege checks for CLUSTER/TRUNCATE/VACUUM on partitions), reindex-concurrently-toast (`permission denied: "pg_toast_N" is a system catalog` on setup; allow ALTER/REINDEX on toast tables as upstream allow_system_table_mods rules).
+- note (lead): `nowait` is flaky — passed in the P2-19 baseline, failed in a rerun from main (build/isolation/56072); recheck after P2-22/P2-23.
 - done when: the listed specs pass (some may need re-triage once P2-22 lands).
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
