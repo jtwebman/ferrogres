@@ -4359,9 +4359,18 @@ impl<'a> Estimator<'a> {
                     let total = startup + fin.per_tuple * ng + cp.cpu_tuple_cost * ng;
                     let entry = self.hash_entry_size(aggs, input.width);
                     let (s, t) = cp.hashagg_spill(entry, ng, input.rows, input.width);
+                    // a DISTINCT's: create_agg_path charges its input's
+                    // target (evaluated again per group)
+                    let mut tc = QualCost::default();
+                    if layout.is_empty() && aggs.is_empty() {
+                        let cols: Vec<Expr> = (0..ncols(child))
+                            .filter_map(|i| out_col(child, i, lvl).map(|c| c.expr.into_owned()))
+                            .collect();
+                        tc = self.qual_cost(cols.iter());
+                    }
                     Est {
-                        startup: startup + s,
-                        total: total + t,
+                        startup: startup + s + tc.startup,
+                        total: total + t + tc.startup + tc.per_tuple * ng,
                         rows: ng,
                         width: input.width,
                     }
@@ -5152,7 +5161,7 @@ impl<'a> Estimator<'a> {
     /// (`cost_agg` `AGG_HASHED`) or a Unique (`create_unique_path`).
     pub(crate) fn unique_est(&self, input: Est, keys: &[&Expr], hashed: bool, lvl: usize) -> Est {
         let rels = self.rels.borrow();
-        let ng = cost::num_groups(keys, input.rows, &|v| {
+        let ng = cost::num_groups(self.cat, keys, input.rows, &|v| {
             let r = rels.get(&(lvl, v.varno))?;
             Some((v.varno, r.0, r.1, self.col_stat(&rels, lvl, v)?))
         });
@@ -5189,7 +5198,7 @@ impl<'a> Estimator<'a> {
         let default = (exprs.iter())
             .flat_map(|e| e.vars())
             .any(|v| cost::numdistinct_ex(v, info(v).map(|i| i.3)).1);
-        (cost::num_groups(exprs, input_rows, &info), default)
+        (cost::num_groups(self.cat, exprs, input_rows, &info), default)
     }
 
     /// costsize.c `get_windowclause_startup_tuples`: the input rows a
@@ -5267,7 +5276,7 @@ impl<'a> Estimator<'a> {
         let cs: Vec<_> = cols.filter_map(|c| group_col(child, c, lvl)).collect();
         let exprs: Vec<&Expr> = cs.iter().map(|c| &*c.expr).collect();
         let rels = self.rels.borrow();
-        cost::num_groups(&exprs, input_rows, &|v| {
+        cost::num_groups(self.cat, &exprs, input_rows, &|v| {
             let r = rels.get(&(lvl, v.varno))?;
             Some((v.varno, r.0, r.1, self.col_stat(&rels, lvl, v)?))
         })
