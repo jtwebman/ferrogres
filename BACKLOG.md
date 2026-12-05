@@ -1331,25 +1331,35 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: query returns stock's result; case in a stock test; stock 0 diffs.
 
 ### P1-235 planner: window/distinct/incremental sort paths
-- status: doing (agent, branch p1-235)
+- status: done
+- note: window 5→2, select_distinct 7→2. Window query pathkeys (standard_qp_callback), all input paths to window step; WindowAgg startup tuples cost; join search weighs startup cost under LIMIT (consider_startup / fractional), EXISTS as LIMIT 1; frame offset collations; volatile var-free DISTINCT key → each row a group; hashed DISTINCT re-eval cost; parallel DISTINCT (create_partial_distinct_paths); repeated DISTINCT keys dropped. Left: run condition parens/InitPlan placement (needs const folding after pull-up of FROM-less subquery); mergejoin selectivity 0.01 cost off on tenk1; DISTINCT y,x LIMIT needs sorted parallel paths; HashAggregate VERBOSE Output dropped columns; incremental_sort 4 (partial GroupAgg + incremental sort under Gather Merge, Gather Merge below lateral NL, incremental sort over UNION order); tuplesort CLUSTER equal-key order; projection under Gather.
 - deps: —
 - owns: crates/query (plan: upper_sets window/distinct pathkeys, incremental sort, run conditions)
 - do: P1-232 left: window (5 hunks: upper_sets skips query pathkeys for window queries → Sort + Hash Join where stock uses Nested Loop / Merge Join; frame offset collation error; run condition `ntile(((InitPlan expr_1).col1))` parens + InitPlan printed under the wrong node), select_distinct (7: Unique over Sort vs HashAggregate choice, distinct over Gather Merge, distinct_func), incremental_sort (4), tuplesort ORDER BY ctid DESC row order.
 - done when: window/select_distinct/incremental_sort counts drop (report); stock 0 diffs.
 
 ### P1-236 extended statistics in selectivity (stats_ext)
-- status: doing (agent, branch p1-236)
+- status: done
+- note: stats_ext 47→11. pg_statistic_ext_data cached in catalog snapshot; plan/extstats.rs (choose_best_statistics, MCV AND/OR, dependencies, expression stats, multivariate ndistinct in estimate_num_groups + hash bucket sizes). ANALYZE data already byte-identical. Left: inherited ext stats (stxdinherit; ANALYZE doesn't build inherited rows), virtual generated columns in stats exprs, array element stats (= ANY), Hash Cond duplicate clause order, ALTER TYPE schema permission error, range-type expression stats; HashAggregate cost slightly low with expression keys; MCV compare without collation.
 - deps: —
 - owns: crates/query (plan: selfuncs/clausesel extended stats), crates/query or storage (ANALYZE building stxd data)
 - do: 201 run: stats_ext 47 hunks, nearly all estimated-vs-actual row counts (check_estimated_rows). Port extended_stats.c statext_clauselist_selectivity: functional dependencies (dependencies.c), MCV lists (mcv.c), ndistinct for GROUP BY estimates (mvdistinct.c estimate_num_groups), expression statistics; check ANALYZE builds pg_statistic_ext_data identical to stock first.
 - done when: stats_ext hunk count drops substantially (report); stock 0 diffs.
 
 ### P1-237 regressions from P1-231: plpgsql trigger row check (bpchar vs char(n)), field select on anyelement (correctness)
-- status: doing (agent, branch p1-237)
+- status: done
+- note: plpgsql datum_row re-read uses catalog typmods for named row types; check_field_type skips polymorphic stored column types (ponytail) — root cause P1-238.
 - deps: —
 - owns: crates/plpgsql (trigger/RETURN row checks), crates/query (exec/record.rs field select type check)
 - do: 201b run (build/scratch/diffs201b.txt): plpgsql — trigger functions now fail "returned row structure does not match the structure of the triggering table" / "Returned type bpchar does not match expected type character(20)" (typmod/base type comparison wrong); create_function_sql (passed before) — information_schema.parameters query fails "attribute 1 has wrong type" / "Table has type anyelement, but query expects oid." (field select type check vs polymorphic/pseudo types).
 - done when: both diffs gone; plpgsql stock tests pass; stock 0 diffs.
+
+### P1-238 polymorphic SQL SRF in select list stores declared (anyelement) result types
+- status: todo
+- deps: —
+- owns: crates/query (SRF result typing for polymorphic SQL functions)
+- do: from P1-237: `SELECT information_schema._pg_expandarray(ARRAY[5::oid,6])` fails "output of type anyelement is not supported yet"; the composite result of a polymorphic SQL function used as an SRF in the target list keeps declared OUT types instead of resolved ones (funcapi.c resolve_polymorphic_tupdesc). Then make exec/record.rs check_field_type exact again (remove the ponytail skip).
+- done when: the query matches stock; field-select check exact; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2063,6 +2073,9 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-237: fixed P1-231 regressions (plpgsql trigger row typmods, field select on anyelement).
+- P1-236: extended statistics in selectivity; stats_ext 47→11.
+- P1-235: window pathkeys, LIMIT-aware join search, parallel DISTINCT; window 5→2, select_distinct 7→2.
 - P1-234: merge join no longer reads inner past EOF (crash / garbage row under FULL JOIN).
 - P1-232: expression-index stats in selectivity, lateral functions in join search, query pathkeys for merge joins; privileges, plpgsql pass.
 - P1-233: self-join elimination; join.out 205→178 hunks.
