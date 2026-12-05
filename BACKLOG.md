@@ -1307,7 +1307,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: rowtypes_alter and attribute_version pass individually (or leftovers listed); stock 0 diffs.
 
 ### P1-232 planner sweep: privileges, plpgsql, sqljson_jsontable, incremental_sort, tuplesort DESC, select_distinct, window
-- status: doing (agent, branch p1-232)
+- status: done
+- note: privileges + plpgsql pass; tuplesort 4→2; rangefuncs 18→15. plan/cost.rs selectivity_with_index_exprs (restriction + join; ColStat::acl_denied + leakproof-only per upstream; Env carries role); LATERAL functions/JSON_TABLE in cost-based join search; JsonExpr/XmlExpr cost, TFS rescan cost, unnest rows via array length; Solver::qp query pathkeys drive merge join order/direction, kept sort orders, Gather Merge. Left: sqljson_jsontable needs parameterized join rels; window (upper_sets skips query pathkeys for window; frame offset collation error; run condition parens/InitPlan placement); select_distinct, incremental_sort; tuplesort ORDER BY ctid DESC row order; ACL check per table not per RTE, security quals don't deny stats, children don't inherit parent privileges.
 - deps: —
 - owns: crates/query (plan: selfuncs expression-index stats, pull-up of OFFSET 0 subqueries, lateral table function placement, group/distinct/window paths)
 - do: 201 run: privileges (expression-index stats in restriction selectivity: abs(a) <<< 5), plpgsql (OFFSET 0 lateral function subquery folded), sqljson_jsontable (lateral JSON_TABLE join order), incremental_sort (4), tuplesort DESC (preprocess_groupclause, merge join query pathkeys), select_distinct (7), window (5: run condition parens/InitPlan placement, WindowAgg over join pathkeys).
@@ -1322,7 +1323,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: sj hunks gone (report join before/after); stock 0 diffs.
 
 ### P1-234 crash: index out of bounds in FULL JOIN over (inner join) LEFT JOIN (correctness)
-- status: doing (agent, branch p1-234)
+- status: done
+- note: executor bug, not planner: merge join's fetch_inner re-called next() on an inner node after EOF (no Material eof_underlying), an inner merge join restarted and returned a 1-column garbage row → Project index panic (or wrong rows). inner_eof flag in exec/mergejoin.rs. Cases in mergejoin.sql.
 - deps: —
 - owns: crates/query (plan: join tree / outer join handling)
 - do: found during P1-233 (happens with self-join elimination off): `select * from x full join ((sj a1 join sj a2 on a1.a = a2.a and a1.b > 0) left join x x2 on x2.v = a1.b) on true;` panics "index out of bounds: the len is 2 but the index is 4". Setup in build/scratch/fulljoin_crash.sql. Find and fix the root cause (likely relid/outer-join index bookkeeping when a FULL JOIN contains a LEFT JOIN over an inner join).
@@ -2040,6 +2042,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-234: merge join no longer reads inner past EOF (crash / garbage row under FULL JOIN).
+- P1-232: expression-index stats in selectivity, lateral functions in join search, query pathkeys for merge joins; privileges, plpgsql pass.
 - P1-233: self-join elimination; join.out 205→178 hunks.
 - P1-231: composite datum row-type version checks + composite_type_mismatch; plans kept across unrelated catalog changes; rowtypes_alter 52→4.
 - P1-227: Parallel Append, parallel index/bitmap scans, partial merge joins; select_parallel 32→13 hunks.
