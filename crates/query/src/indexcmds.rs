@@ -1289,7 +1289,7 @@ pub(crate) fn create_index_tree(
         if !build {
             return Ok((snap, index));
         }
-        return match build_index(ctx, &snap, index, false) {
+        return match build_index(ctx, &snap, index, false, ctx.session.cic.get()) {
             Ok(s) => Ok((s, index)),
             Err(e) => {
                 // CREATE INDEX CONCURRENTLY committed the catalog entry before
@@ -2232,7 +2232,7 @@ fn exclusion_conflict(
         // per row (O(n) each); scan the btree with the = keys if it matters.
         None => {
             let mut v = Vec::new();
-            nbtree::build::heap_scan(cx.xact, heap, &ix.bt.heap_name, |root, t, _| {
+            nbtree::build::heap_scan(cx.xact, heap, &ix.bt.heap_name, false, |root, t, _| {
                 v.push((root, t.tid, true));
                 Ok(())
             })?;
@@ -2407,6 +2407,7 @@ pub(crate) fn build_index(
     cat: &CatalogSnapshot,
     index: Oid,
     reindex: bool,
+    concurrent: bool,
 ) -> Result<CatalogSnapshot> {
     let ind = cat.index(index).unwrap().clone();
     let heap = ind.indrelid;
@@ -2434,7 +2435,7 @@ pub(crate) fn build_index(
     let mut live = Vec::new();
     // heapam_index_build_range_scan's heap scan counts as a seq scan
     ctx.session.stats.borrow_mut().count_scan(heap, 1);
-    let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, |tid, t, alive| {
+    let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, concurrent, |tid, t, alive| {
         ctx_check_cancel(ctx)?;
         ctx.session.stats.borrow_mut().count_returned(heap, 1);
         let row = t.deform(c, &desc)?;
@@ -2562,7 +2563,7 @@ pub(crate) fn index_rows(cx: &ExecCx, index: Oid) -> Result<Vec<(Tid, Vec<Option
     let heap_loc = cat.locator(c, heap)?;
     let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
     let mut out = Vec::new();
-    nbtree::build::heap_scan(cx.xact, heap_loc, &heap_name, |tid, t, _| {
+    nbtree::build::heap_scan(cx.xact, heap_loc, &heap_name, false, |tid, t, _| {
         cx.check_cancel()?;
         let row = t.deform(c, &desc)?;
         let row: Row = (row.into_iter().enumerate())
@@ -3243,7 +3244,7 @@ fn reindex_all(
         let cur = snap.as_ref().unwrap_or(cat);
         let next = cur.reindex_new_file(x, index, new_spc)?;
         x.command_counter_increment()?;
-        let mut built = build_index(ctx, &next, index, true)?;
+        let mut built = build_index(ctx, &next, index, true, concurrent)?;
         // reindex_index: a rebuilt invalid index becomes valid
         if cat.index(index).is_some_and(|i| !i.indisvalid) {
             built = built.set_index_valid(x, index, true)?;

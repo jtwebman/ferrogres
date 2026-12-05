@@ -3228,6 +3228,67 @@ fn ddl_sweep() {
     }
 }
 
+/// P1-246: REINDEX / CREATE INDEX CONCURRENTLY build from an MVCC snapshot, so
+/// a deleted row another session's snapshot still holds is never evaluated
+/// (`1/b` with b = 0); the non-concurrent build indexes it, as stock does.
+#[test]
+fn concurrent_build_snapshot() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let mut outs = Vec::new();
+    for cfg in [config(&stock), config(&ours)] {
+        let mut holder = difftest::Session::connect(cfg.clone()).unwrap();
+        let mut s = difftest::Session::connect(cfg).unwrap();
+        let mut out = String::new();
+        for sql in [
+            "create table cbs (a int, b int)",
+            "insert into cbs values (1, 1)",
+            "insert into cbs values (1, 0)",
+            "create index concurrently cbs_expr_idx on cbs ((a/b))",
+        ] {
+            s.run(sql, None, false, false);
+        }
+        // the holder's snapshot keeps the deleted row recently dead
+        holder.run("begin isolation level repeatable read", None, false, false);
+        holder.run("select 1", None, false, false);
+        // stock's concurrent builds wait for older snapshots: end the holder's
+        // transaction once they've had time to start waiting
+        let o = s.run("delete from cbs where b = 0", None, false, false);
+        out += &format!(
+            "{:?}\n",
+            difftest::diff::render(&o, true, &Default::default())
+        );
+        // non-concurrent builds index the recently dead row, expression and all
+        let o = s.run("reindex index cbs_expr_idx", None, false, false);
+        out += &format!(
+            "{:?}\n",
+            difftest::diff::render(&o, true, &Default::default())
+        );
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(Duration::from_secs(2));
+                holder.run("commit", None, false, false);
+            });
+            for sql in [
+                "reindex index concurrently cbs_expr_idx",
+                "create index concurrently cbs_expr2_idx on cbs ((a/b))",
+                "select count(*) from cbs",
+            ] {
+                let o = s.run(sql, None, false, false);
+                out += &format!(
+                    "{sql}: {:?}\n",
+                    difftest::diff::render(&o, true, &Default::default())
+                );
+            }
+        });
+        outs.push(out);
+    }
+    assert_eq!(outs[0], outs[1]);
+}
+
 /// `sql/ddl_sweep_g.sql` (P1-241: system-class checks, array type rename,
 /// partition DROP COLUMN ONLY, concurrent detach, view updatability) through
 /// `difftest`, simple and extended protocol: zero differences.
