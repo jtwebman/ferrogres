@@ -29,6 +29,25 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
     ) -> Result<Option<Datum>> {
         let (x, y) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
         let t = arr::elemtype(x.as_bytes());
+        // elements of a collatable type compare under the call's ICU
+        // collation (array_eq / array_cmp pass it to the element functions)
+        let icu = cx.io.cat.icu_locale(cx.collation).is_some()
+            && cx.io.cat.typ(t).is_some_and(|ty| ty.typcollation != 0)
+            && t == arr::elemtype(y.as_bytes());
+        if icu && contain.is_none() {
+            let s = super::expr::type_cmp(cx.io.cat, t, cx.collation)?;
+            let e = cx.io.cat.elem_of(t)?;
+            let (p, q) = (
+                Array::decode(x.as_bytes(), &e)?,
+                Array::decode(y.as_bytes(), &e)?,
+            );
+            let cmp = |u: &Datum, v: &Datum| s.compare(u, v);
+            return Ok(Some(if eq {
+                Datum::from_bool(arr::eq_items(&p, &q, &cmp)?)
+            } else {
+                f(arr::cmp_items(&p, &q, &cmp)?)
+            }));
+        }
         if arr::elem_ops(t).is_some() {
             if let Some((swap, all)) = contain {
                 let (p, q) = if swap { (y, x) } else { (x, y) };
@@ -86,6 +105,28 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
         "hash_array" => Scalar(|cx, a| {
             let x = a[0].as_ref().unwrap();
             let t = arr::elemtype(x.as_bytes());
+            // strings under a nondeterministic collation hash by sort key
+            let cat = cx.io.cat;
+            let hash_proc = |name| cat.procs_named(name).next().map(|p| p.oid);
+            let nondet = cat.icu_locale(cx.collation).is_some_and(|l| !l.2);
+            let elem_hash = match t {
+                types::typoid::TEXT | types::typoid::VARCHAR if nondet => hash_proc("hashtext"),
+                types::typoid::BPCHAR if nondet => hash_proc("hashbpchar"),
+                _ => None,
+            }
+            .and_then(|p| cat.collated_builtin(p, cx.collation));
+            if let Some(s) = elem_hash {
+                let e = cat.elem_of(t)?;
+                let mut r: u32 = 1;
+                for it in Array::decode(x.as_bytes(), &e)?.items {
+                    let eh = match it {
+                        None => 0,
+                        Some(v) => s.call(&[v])?.as_i32() as u32,
+                    };
+                    r = (r << 5).wrapping_sub(r).wrapping_add(eh);
+                }
+                return Ok(Some(Datum::from_i32(r as i32)));
+            }
             if arr::elem_ops(t).is_some_and(|o| o.hash.is_some()) {
                 return Ok(Some(Datum::from_i32(arr::hash_array(x)? as i32)));
             }
