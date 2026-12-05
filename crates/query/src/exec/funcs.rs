@@ -77,18 +77,25 @@ pub enum Native {
 }
 
 /// The regex ctype of the call's collation (`pg_set_regex_collation`).
-fn regex_ctype(cx: &FnCx) -> types::regexp::Ctype {
+fn regex_ctype(cx: &FnCx) -> Result<types::regexp::Ctype> {
     // ICU's u_isalpha etc. (pg_locale_icu.c) are the Unicode properties
-    if cx.io.cat.icu_locale(cx.collation).is_some() {
-        return types::regexp::builtin_ctype(Some("PG_UNICODE_FAST"));
+    if let Some((_, _, det)) = cx.io.cat.icu_locale(cx.collation) {
+        if !det {
+            // matches src/backend/regex/regc_pg_locale.c pg_set_regex_collation
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "nondeterministic collations are not supported for regular expressions"
+            ));
+        }
+        return Ok(types::regexp::builtin_ctype(Some("PG_UNICODE_FAST")));
     }
-    types::regexp::builtin_ctype(
+    Ok(types::regexp::builtin_ctype(
         cx.io
             .cat
             .collation(cx.collation)
             .filter(|c| c.collprovider == b'b')
             .and_then(|c| c.colllocale.as_deref()),
-    )
+    ))
 }
 
 /// Runs regexp.c function `name` against the session's regex cache.
@@ -98,7 +105,7 @@ fn regex_call(cx: &FnCx, name: &str, a: &[Option<Datum>]) -> Result<Option<Datum
     };
     let env = cx.env()?;
     let mut cache = env.session.regex.borrow_mut();
-    cache.set_ctype(regex_ctype(cx));
+    cache.set_ctype(regex_ctype(cx)?);
     types::regexp_call(name, &mut cache, &args).expect("regexp function name")
 }
 
@@ -109,7 +116,7 @@ fn regex_rows(cx: &FnCx, a: &[Option<Datum>], split: bool) -> Result<Rows> {
     let flags = a.get(2).map(bytes);
     let env = cx.env()?;
     let cache = &mut env.session.regex.borrow_mut();
-    cache.set_ctype(regex_ctype(cx));
+    cache.set_ctype(regex_ctype(cx)?);
     let rows: Vec<Row> = if split {
         re::regexp_split(cache, s, p, flags, "regexp_split_to_table()")?
             .into_iter()
@@ -2082,6 +2089,12 @@ fn ilike(cx: &FnCx, a: &[Option<Datum>], negate: bool) -> Result<Option<Datum>> 
     let (Some(s), Some(p)) = (&a[0], &a[1]) else {
         return Ok(None);
     };
+    if cx.io.cat.icu_locale(cx.collation).is_some_and(|l| !l.2) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "nondeterministic collations are not supported for ILIKE"
+        ));
+    }
     let lo = |d: &Datum| {
         map_case(
             cx,

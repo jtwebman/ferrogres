@@ -34,7 +34,23 @@ fn next_char(t: &[u8], utf8: bool) -> &[u8] {
 /// `lower` folds ASCII case per byte (`C_IMatchText`).
 // ponytail: recursion depth = number of `%` runs in the pattern; upstream's
 // check_stack_depth error is not reproduced (add a depth limit if it matters).
-fn match_text(mut t: &[u8], mut p: &[u8], utf8: bool, lower: bool) -> Result<Like> {
+fn match_text(t: &[u8], p: &[u8], utf8: bool, lower: bool) -> Result<Like> {
+    match_nd(t, p, utf8, lower, None)
+}
+
+/// Equality of two strings under a nondeterministic collation.
+pub type CollEq<'a> = &'a dyn Fn(&[u8], &[u8]) -> bool;
+
+/// `MatchText` with `nd` the equality of a nondeterministic collation: the
+/// pattern's literal runs (between wildcards) match text substrings the
+/// collation finds equal.
+fn match_nd(
+    mut t: &[u8],
+    mut p: &[u8],
+    utf8: bool,
+    lower: bool,
+    nd: Option<CollEq>,
+) -> Result<Like> {
     let g = |c: u8| if lower { c.to_ascii_lowercase() } else { c };
     if p == b"%" {
         return Ok(Like::True);
@@ -68,8 +84,8 @@ fn match_text(mut t: &[u8], mut p: &[u8], utf8: bool, lower: bool) -> Result<Lik
                     g(p[0])
                 };
                 while !t.is_empty() {
-                    if g(t[0]) == first {
-                        let m = match_text(t, p, utf8, lower)?;
+                    if g(t[0]) == first || nd.is_some() {
+                        let m = match_nd(t, p, utf8, lower, nd)?;
                         if m != Like::False {
                             return Ok(m);
                         }
@@ -82,6 +98,36 @@ fn match_text(mut t: &[u8], mut p: &[u8], utf8: bool, lower: bool) -> Result<Lik
                 t = next_char(t, utf8);
                 p = &p[1..];
                 continue;
+            }
+            _ if let Some(eq) = nd => {
+                // the literal run up to the next wildcard, de-escaped
+                let (mut sub, mut i) = (Vec::new(), 0);
+                while i < p.len() && p[i] != b'_' && p[i] != b'%' {
+                    if p[i] == b'\\' {
+                        i += 1;
+                        if i == p.len() {
+                            return Err(ends_with_escape());
+                        }
+                    }
+                    sub.push(p[i]);
+                    i += 1;
+                }
+                let rest = &p[i..];
+                if rest.is_empty() {
+                    return Ok(if eq(&sub, t) { Like::True } else { Like::False });
+                }
+                // each successively longer text substring, from empty
+                let mut n = 0;
+                loop {
+                    if eq(&sub, &t[..n]) && match_nd(&t[n..], rest, utf8, lower, nd)? == Like::True
+                    {
+                        return Ok(Like::True);
+                    }
+                    if n == t.len() {
+                        return Ok(Like::False);
+                    }
+                    n = t.len() - next_char(&t[n..], utf8).len();
+                }
             }
             b'\\' => {
                 p = &p[1..];
@@ -117,6 +163,11 @@ fn match_text(mut t: &[u8], mut p: &[u8], utf8: bool, lower: bool) -> Result<Lik
 /// `textlike` (also `bpcharlike`): `s LIKE pat` in UTF8.
 pub fn textlike(s: &[u8], pat: &[u8]) -> Result<bool> {
     Ok(match_text(s, pat, true, false)? == Like::True)
+}
+
+/// `textlike` under a nondeterministic collation with equality `eq`.
+pub fn textlike_nd(s: &[u8], pat: &[u8], eq: CollEq) -> Result<bool> {
+    Ok(match_nd(s, pat, true, false, Some(eq))? == Like::True)
 }
 
 /// `bytealike`: byte-wise.

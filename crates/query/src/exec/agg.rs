@@ -1121,7 +1121,7 @@ pub struct SetsRun {
 
 impl SetsRun {
     pub(super) fn new(cat: &CatalogSnapshot, s: &AggSets, ngroup: usize) -> Result<SetsRun> {
-        let f = |p| Ok(super::expr::function_support(cat, p)?.0);
+        let f = |p, c: Option<Oid>| super::expr::collated_support(cat, p, c.unwrap_or(0));
         let mut run = SetsRun {
             sorted: Vec::new(),
             hashed: Vec::new(),
@@ -1132,7 +1132,9 @@ impl SetsRun {
                 Some(h) => run.hashed.push((
                     Keys(
                         (r.keys.iter().zip(&h.procs))
-                            .map(|(k, &(hf, eq))| Ok((k.col, f(hf)?, f(eq)?)))
+                            .map(|(k, &(hf, eq))| {
+                                Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
+                            })
                             .collect::<Result<_>>()?,
                     ),
                     h.nbuckets,

@@ -132,7 +132,7 @@ impl<'a> HashJoin {
                     "could not find hash function for hash operator %u", op.opno
                 )
             })?;
-            let f = |p: Oid| super::expr::function_support(cat, p).map(|f| f.0);
+            let f = |p: Oid| super::expr::collated_support(cat, p, op.inputcollid);
             outer_keys.push((compile(cat, &op.args[0], &ol)?, f(lf)?));
             inner_keys.push((compile(cat, &op.args[1], &il)?, f(rf)?));
         }

@@ -217,6 +217,41 @@ pub fn icu_builtin(
         &a[..bpchartruelen(a)]
     }
     let nm: Part = name_str;
+    // hashtext/hashbpchar under a nondeterministic collation hash the sort key
+    let hash: Option<Part> = match prosrc {
+        "hashtext" | "hashtextextended" => Some(tx),
+        "hashbpchar" | "hashbpcharextended" => Some(bp),
+        _ => None,
+    };
+    if let Some(part) = hash.filter(|_| !deterministic) {
+        let ext = prosrc.ends_with("extended");
+        return Some(Support::new(move |d: &[Datum]| {
+            let k = coll.sort_key(&String::from_utf8_lossy(part(Arg::get(&d[0]))));
+            if ext {
+                let seed: i64 = Arg::get(&d[1]);
+                (hashfn::hash_bytes_extended(&k, seed as u64) as i64).ret()
+            } else {
+                (hashfn::hash_bytes(&k) as i32).ret()
+            }
+        }));
+    }
+    // like_match.c MatchText for a nondeterministic collation
+    if !deterministic
+        && matches!(
+            prosrc,
+            "textlike" | "textnlike" | "bpcharlike" | "bpcharnlike"
+        )
+    {
+        let neg = prosrc.contains("nlike");
+        return Some(Support::new(move |d: &[Datum]| {
+            let eq = |a: &[u8], b: &[u8]| {
+                coll.compare(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
+                    .is_eq()
+            };
+            let m = crate::like::textlike_nd(Arg::get(&d[0]), Arg::get(&d[1]), &eq)?;
+            (m != neg).ret()
+        }));
+    }
     #[derive(Clone, Copy)]
     enum Op {
         Lt,

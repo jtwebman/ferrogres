@@ -1068,12 +1068,14 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 aggs
             };
             let input = layout_of(&layout[..width]);
-            let f = |p| Ok(expr::function_support(cat, p)?.0);
+            let f = |p, c: Option<Oid>| expr::collated_support(cat, p, c.unwrap_or(0));
             let hash = match hashed {
                 Some(h) => Some((
                     tuplehash::Keys(
                         (group.iter().zip(&h.procs))
-                            .map(|(k, &(hf, eq))| Ok((k.col, f(hf)?, f(eq)?)))
+                            .map(|(k, &(hf, eq))| {
+                                Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
+                            })
                             .collect::<Result<_>>()?,
                     ),
                     h.nbuckets,
@@ -1310,11 +1312,13 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             },
             hash: match hashed {
                 Some(h) => {
-                    let f = |p| Ok(expr::function_support(cat, p)?.0);
+                    let f = |p, c: Option<Oid>| expr::collated_support(cat, p, c.unwrap_or(0));
                     Some((
                         tuplehash::Keys(
                             (keys.iter().zip(&h.procs))
-                                .map(|(k, &(hf, eq))| Ok((k.col, f(hf)?, f(eq)?)))
+                                .map(|(k, &(hf, eq))| {
+                                    Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
+                                })
                                 .collect::<Result<_>>()?,
                         ),
                         h.nbuckets,

@@ -616,6 +616,15 @@ pub fn sort_function(cat: &CatalogSnapshot, funcid: Oid, coll: Oid) -> Result<ty
     Ok(function_support(cat, funcid)?.0)
 }
 
+/// [`function_support`] under collation `coll`: ICU string comparisons,
+/// equality and hashing as the collation has them (`collated_builtin`).
+pub fn collated_support(cat: &CatalogSnapshot, funcid: Oid, coll: Oid) -> Result<types::Support> {
+    match cat.collated_builtin(funcid, coll) {
+        Some(f) => Ok(f),
+        None => Ok(function_support(cat, funcid)?.0),
+    }
+}
+
 /// [`function`], with the comparison and hash functions of records (and
 /// arrays of them) resolved against the catalog's record directory.
 pub fn function_support(cat: &CatalogSnapshot, funcid: Oid) -> Result<(types::Support, bool)> {
@@ -1255,7 +1264,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     ExprState::SqlCmp(o.kind == OpKind::NullIf, Box::new([a, b]), Box::new(call))
                 }
                 OpKind::Distinct | OpKind::NullIf => {
-                    let func = function_support(cat, o.opfuncid)?.0;
+                    let func = collated_support(cat, o.opfuncid, o.inputcollid)?;
                     let [a, b]: [ExprState; 2] = args.try_into().ok().unwrap();
                     if o.kind == OpKind::Distinct {
                         ExprState::Distinct(func, Box::new([a, b]))
@@ -1293,6 +1302,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 }
                 _ => {
                     let (f, s) = function_support(cat, o.opfuncid)?;
+                    let f = cat.collated_builtin(o.opfuncid, o.inputcollid).unwrap_or(f);
                     (f, s, None)
                 }
             };
@@ -1679,7 +1689,7 @@ fn hashed_keys(
                     ))
                 }));
             }
-            function_support(cat, f).map(|s| s.0)
+            collated_support(cat, f, o.inputcollid)
         };
         keys.push((c(l)?, hashfn(lf)?, col, hashfn(rf)?));
     }
