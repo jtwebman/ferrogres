@@ -1539,15 +1539,26 @@ pub fn array_fill(
 /// NULL `sep` splits into characters, an empty one gives `str` whole; an
 /// empty `str` gives an empty array. Elements equal to `null` are NULL.
 pub fn string_to_array(s: &[u8], sep: Option<&[u8]>, null: Option<&[u8]>) -> Array {
+    string_to_array_coll(s, sep, null, None)
+}
+
+/// [`string_to_array`] under a collation's equality (separator and NULL
+/// string matched as varlena.c text_position / text_isequal do).
+pub fn string_to_array_coll(
+    s: &[u8],
+    sep: Option<&[u8]>,
+    null: Option<&[u8]>,
+    eq: Option<crate::CollEq>,
+) -> Array {
     let mut fields: Vec<&[u8]> = Vec::new();
     if !s.is_empty() {
         match sep {
             Some([]) => fields.push(s),
             Some(sep) => {
                 let mut start = 0;
-                while let Some(p) = s[start..].windows(sep.len()).position(|w| w == sep) {
-                    fields.push(&s[start..start + p]);
-                    start += p + sep.len();
+                while let Some((p, n)) = crate::strfuncs::find_coll(s, sep, start, eq, true) {
+                    fields.push(&s[start..p]);
+                    start = p + n;
                 }
                 fields.push(&s[start..]);
             }
@@ -1563,7 +1574,13 @@ pub fn string_to_array(s: &[u8], sep: Option<&[u8]>, null: Option<&[u8]>) -> Arr
     }
     let items = fields
         .into_iter()
-        .map(|f| (null != Some(f)).then(|| Datum::from_bytes(f)))
+        .map(|f| {
+            let is_null = null.is_some_and(|n| match eq {
+                Some(eq) => eq(n, f),
+                None => n == f,
+            });
+            (!is_null).then(|| Datum::from_bytes(f))
+        })
         .collect();
     Array::from_items(typoid::TEXT, items)
 }

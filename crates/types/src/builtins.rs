@@ -252,6 +252,35 @@ pub fn icu_builtin(
             (m != neg).ret()
         }));
     }
+    // varlena.c substring searches under a nondeterministic collation
+    if !deterministic
+        && matches!(
+            prosrc,
+            "textpos" | "replace_text" | "split_part" | "text_starts_with"
+        )
+    {
+        let name = prosrc.to_string();
+        return Some(Support::new(move |d: &[Datum]| {
+            let eq = |a: &[u8], b: &[u8]| {
+                coll.compare(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
+                    .is_eq()
+            };
+            let (s, x): (&[u8], &[u8]) = (Arg::get(&d[0]), Arg::get(&d[1]));
+            match name.as_str() {
+                "textpos" => crate::strfuncs::textpos_coll(s, x, Some(&eq)).ret(),
+                "replace_text" => {
+                    crate::strfuncs::replace_text_coll(s, x, Arg::get(&d[2]), Some(&eq)).ret()
+                }
+                "split_part" => {
+                    crate::strfuncs::split_part_coll(s, x, Arg::get(&d[2]), Some(&eq)).ret()
+                }
+                _ => Err(errors::error!(
+                    errors::sqlstate::FEATURE_NOT_SUPPORTED,
+                    "nondeterministic collations are not supported for substring searches"
+                )),
+            }
+        }));
+    }
     #[derive(Clone, Copy)]
     enum Op {
         Lt,

@@ -325,33 +325,98 @@ pub(crate) fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|i| i + from)
 }
 
+/// The byte length of the UTF8 character at `s[i]`.
+fn char_len(s: &[u8], i: usize) -> usize {
+    1 + s[i + 1..].iter().take_while(|&&b| b & 0xC0 == 0x80).count()
+}
+
+/// `text_position_next` (varlena.c): the first match of `needle` in `hay`
+/// at or after `from`, as (offset, length). Under a nondeterministic
+/// collation (`eq`) a match is any substring the collation finds equal to
+/// the needle; `greedy` takes the longest at the first offset with one.
+pub fn find_coll(
+    hay: &[u8],
+    needle: &[u8],
+    from: usize,
+    eq: Option<crate::CollEq>,
+    greedy: bool,
+) -> Option<(usize, usize)> {
+    let Some(eq) = eq else {
+        return find(hay, needle, from).map(|i| (i, needle.len()));
+    };
+    if needle.is_empty() {
+        return None;
+    }
+    let mut h = from;
+    while h < hay.len() {
+        if !greedy && hay.len() - h >= needle.len() && eq(&hay[h..h + needle.len()], needle) {
+            return Some((h, needle.len()));
+        }
+        let (mut best, mut e) = (None, h);
+        while e < hay.len() {
+            e += char_len(hay, e);
+            if eq(&hay[h..e], needle) {
+                best = Some((h, e - h));
+                if !greedy {
+                    break;
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+        h += char_len(hay, h);
+    }
+    None
+}
+
 /// `position(needle in s)`: 1-based character position, 0 if absent.
 pub fn textpos(s: &[u8], needle: &[u8]) -> i32 {
+    textpos_coll(s, needle, None)
+}
+
+/// [`textpos`] under a collation's equality.
+pub fn textpos_coll(s: &[u8], needle: &[u8], eq: Option<crate::CollEq>) -> i32 {
     if needle.is_empty() {
         return 1;
     }
-    match find(s, needle, 0) {
-        Some(i) => mbstrlen(&s[..i]) as i32 + 1,
+    match find_coll(s, needle, 0, eq, false) {
+        Some((i, _)) => mbstrlen(&s[..i]) as i32 + 1,
         None => 0,
     }
 }
 
 pub fn replace_text(s: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    replace_text_coll(s, from, to, None)
+}
+
+/// [`replace_text`] under a collation's equality.
+pub fn replace_text_coll(s: &[u8], from: &[u8], to: &[u8], eq: Option<crate::CollEq>) -> Vec<u8> {
     if from.is_empty() {
         return s.to_vec();
     }
     let mut r = Vec::with_capacity(s.len());
     let mut at = 0;
-    while let Some(i) = find(s, from, at) {
+    while let Some((i, n)) = find_coll(s, from, at, eq, true) {
         r.extend_from_slice(&s[at..i]);
         r.extend_from_slice(to);
-        at = i + from.len();
+        at = i + n;
     }
     r.extend_from_slice(&s[at..]);
     r
 }
 
 pub fn split_part<'a>(s: &'a [u8], sep: &[u8], n: i32) -> Result<&'a [u8]> {
+    split_part_coll(s, sep, n, None)
+}
+
+/// [`split_part`] under a collation's equality.
+pub fn split_part_coll<'a>(
+    s: &'a [u8],
+    sep: &[u8],
+    n: i32,
+    eq: Option<crate::CollEq>,
+) -> Result<&'a [u8]> {
     if n == 0 {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
@@ -365,9 +430,9 @@ pub fn split_part<'a>(s: &'a [u8], sep: &[u8], n: i32) -> Result<&'a [u8]> {
     let mut fields = Vec::new();
     let mut at = 0;
     if !sep.is_empty() {
-        while let Some(i) = find(s, sep, at) {
+        while let Some((i, len)) = find_coll(s, sep, at, eq, true) {
             fields.push(&s[at..i]);
-            at = i + sep.len();
+            at = i + len;
         }
     }
     fields.push(&s[at..]);

@@ -229,7 +229,16 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let Some(s) = &a[0] else { return Ok(None) };
             let sep = a[1].as_ref().map(Datum::as_bytes);
             let null = a.get(2).and_then(|n| n.as_ref()).map(Datum::as_bytes);
-            let r = arr::string_to_array(s.as_bytes(), sep, null);
+            let coll = cx.io.cat.icu_collator(cx.collation).filter(|c| !c.1);
+            let eq = |a: &[u8], b: &[u8]| {
+                coll.as_ref()
+                    .unwrap()
+                    .0
+                    .compare(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
+                    == std::cmp::Ordering::Equal
+            };
+            let eq: Option<types::CollEq> = coll.is_some().then_some(&eq);
+            let r = arr::string_to_array_coll(s.as_bytes(), sep, null, eq);
             out(r, &elem_info(cx.io.cat, TEXT)?)
         }),
         "array_fill" | "array_fill_with_lower_bounds" => Scalar(array_fill),
@@ -477,7 +486,11 @@ fn array_sort(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let desc = a.get(1).is_some_and(|d| d.as_ref().unwrap().as_bool());
     let nulls_first = a.get(2).map_or(desc, |d| d.as_ref().unwrap().as_bool());
     let t = x.elemtype;
-    let found = cx.io.cat.type_cmp(t);
+    // strings sort under the call's ICU collation
+    let found = match cx.io.cat.icu_locale(cx.collation) {
+        Some(_) => super::expr::type_cmp(cx.io.cat, t, cx.collation),
+        None => cx.io.cat.type_cmp(t),
+    };
     let cmp = |a: &Datum, b: &Datum| match &found {
         Ok(s) => s.compare(a, b),
         Err(_) => Err(error!(
