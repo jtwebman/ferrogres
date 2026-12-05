@@ -8423,7 +8423,9 @@ fn speculative_insertion() {
         (0, Run(spec_locks)),
         (0, Run("select * from up order by k")),
     ];
-    let (stock, ours) = both(&bin);
+    let (stock, mut ours) = both(&bin);
+    let data = ours.dir.join("data");
+    let start = controldata(&bin, &data, "Latest checkpoint location");
     let (a, b) = (lock_steps(&stock, 3, steps), lock_steps(&ours, 3, steps));
     assert!(
         a.iter().any(|l| l.contains("spectoken")),
@@ -8431,6 +8433,40 @@ fn speculative_insertion() {
         a.join("\n")
     );
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+    // SIGKILL mid speculative insertion (a later commit flushes its
+    // record): the records are stock's, stock recovers the folder
+    let mut ctl = difftest::Session::connect(config(&ours)).unwrap();
+    ctl.run("select pg_advisory_lock(1)", None, false, false);
+    let mut s1 = difftest::Session::connect(config(&ours)).unwrap();
+    let blocked = std::thread::spawn(move || {
+        s1.run(
+            "set t.s = 1; insert into up values (9, 'x') on conflict do nothing",
+            None,
+            false,
+            false,
+        );
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    ctl.run("create table flushed ()", None, false, false);
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    blocked.join().unwrap();
+    let wal = waldump(&bin, &data, &start);
+    for want in ["desc: HEAP_CONFIRM", "flags: 0x08", "flags: 0x04"] {
+        assert!(wal.contains(want), "no {want} in\n{wal}");
+    }
+    start_stock_on(&bin, &ours);
+    let q = [
+        "-c",
+        "create extension amcheck",
+        "-c",
+        "select * from verify_heapam('up')",
+        "-c",
+        "select * from up order by k",
+    ];
+    let (want, got) = (stock.psql(&q), ours.psql(&q));
+    assert!(want == got, "{}", first_diff(&want, &got));
 }
 
 /// P2-25: an FK insert's check (FOR KEY SHARE on the referenced row)
