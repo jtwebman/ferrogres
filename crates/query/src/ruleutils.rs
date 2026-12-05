@@ -1310,10 +1310,18 @@ pub(crate) fn deparse_expression(io: &IoCx, e: &Expr, rel: Oid, pretty: Pretty) 
 /// `looks_like_function`.
 fn looks_like_function(e: &Expr) -> bool {
     match e {
-        Expr::Func(f) => matches!(
-            f.funcformat,
-            CoercionForm::ExplicitCall | CoercionForm::SqlSyntax
-        ),
+        Expr::Func(f) => match f.funcformat {
+            CoercionForm::ExplicitCall => true,
+            // get_func_sql_syntax prints AT TIME ZONE, AT LOCAL, OVERLAPS and
+            // IS NORMALIZED in forms func_expr_windowless doesn't accept
+            CoercionForm::SqlSyntax => !matches!(
+                f.funcid,
+                1026 | 1159 | 6334 | 2037 | 2038 | 6336 | 2069 | 2070 | 6335 // timezone
+                    | 1271 | 1304..=1311 | 2041..=2044 // overlaps
+                    | 4351 // is_normalized
+            ),
+            _ => false,
+        },
         Expr::Coalesce(_)
         | Expr::JsonConstructor(_)
         | Expr::MinMax(_)
@@ -2052,6 +2060,7 @@ fn reply(r: Result<Option<String>>) -> Result<Option<Datum>> {
 mod field;
 mod funcdef;
 mod names;
+pub(crate) use names::suffixed;
 mod query;
 
 pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
