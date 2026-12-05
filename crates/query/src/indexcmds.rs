@@ -1643,6 +1643,11 @@ pub(crate) struct IndexInfo {
     attnums: Vec<i16>,
     pub(crate) exprs: Vec<ExprState>,
     pred: Option<ExprState>,
+    /// `indnkeyatts`.
+    nkey: usize,
+    /// Could a foreign key reference it (relcache.c `isKey`: unique, no
+    /// expressions or predicate; WITHOUT OVERLAPS keys too)?
+    fk_key: bool,
     /// `(a, b)` of the error detail.
     key_cols: String,
     /// Output types of the key columns (`rd_opcintype`).
@@ -1865,6 +1870,8 @@ fn index_info(
             .iter()
             .map(|e| compile(cat, e, layout))
             .collect::<Result<_>>()?,
+        fk_key: ind.indisunique && ind.indexprs.is_none() && ind.indpred.is_none(),
+        nkey,
         pred,
         key_cols: cols.join(", "),
         key_types,
@@ -2433,7 +2440,7 @@ pub(crate) fn keys_updated(
 ) -> bool {
     indexes.iter().any(|ix| {
         ix.is_fk_key()
-            && ix.attnums[..ix.bt.keys.len().min(ix.attnums.len())]
+            && ix.attnums[..ix.nkey.min(ix.attnums.len())]
                 .iter()
                 .any(|&a| old.get(a as usize - 1) != new.get(a as usize - 1))
     })
@@ -2443,13 +2450,16 @@ pub(crate) fn keys_updated(
 /// key column (one a foreign key could reference).
 pub(crate) fn key_cols_in(indexes: &[IndexInfo], cols: &[bool]) -> bool {
     (indexes.iter().filter(|ix| ix.is_fk_key()))
-        .any(|ix| (ix.attnums.iter()).any(|&a| a > 0 && cols.get(a as usize - 1) == Some(&true)))
+        .any(|ix| {
+            (ix.attnums[..ix.nkey.min(ix.attnums.len())].iter())
+                .any(|&a| a > 0 && cols.get(a as usize - 1) == Some(&true))
+        })
 }
 
 impl IndexInfo {
     /// Could a foreign key reference this index (`isKey`)?
     pub(crate) fn is_fk_key(&self) -> bool {
-        self.bt.unique && self.pred.is_none() && self.excl.is_none() && !self.attnums.contains(&0)
+        self.fk_key
     }
 }
 
