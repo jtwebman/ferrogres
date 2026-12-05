@@ -108,3 +108,10 @@ SELECT * FROM rowself_def251;
 \d rowself_def251
 DROP TABLE rowself_def251;
 CREATE TABLE rowself_def251 (a int, b int DEFAULT ('(5,6)'::nosuch251).a);
+
+-- P1-251: a dead subquery's RTEs are not in the flat range table (no
+-- prefix), and an unresolvable record field is f<N>
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT (ss.a).x, (ss.a).n FROM
+  (SELECT information_schema._pg_expandarray(array[1,2]) AS a) ss
+WHERE false;

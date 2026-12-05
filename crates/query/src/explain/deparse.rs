@@ -50,7 +50,7 @@ enum Def<'a> {
 }
 
 /// The plan's children at the same query level.
-pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
+pub(crate) fn same_level_children(p: &Plan) -> Vec<&Plan> {
     match p {
         Plan::Result { child, .. }
         | Plan::ProjectSet { child, .. }
@@ -1444,8 +1444,10 @@ impl<'a> Ex<'a> {
                 if parens {
                     buf.push(')');
                 }
+                // (get_name_for_var_field's dummy name when nothing resolves)
                 let name = self.field_name(&f.arg, f.fieldnum as usize, ctx, lvl);
-                let _ = write!(buf, ".{}", quote(&name.unwrap_or_else(|| "?".into())));
+                let name = name.unwrap_or_else(|| format!("f{}", f.fieldnum));
+                let _ = write!(buf, ".{}", quote(&name));
             }
             Expr::RowCompare(r) => {
                 buf.push_str("(ROW(");

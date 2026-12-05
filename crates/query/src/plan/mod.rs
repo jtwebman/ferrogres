@@ -167,6 +167,10 @@ pub struct Level {
     /// away: stock made them first (`SS_process_sublinks`), so they stay
     /// attached to the level's top node, unused.
     pub dead_init: Vec<SubPlan>,
+    /// A subquery that no SubqueryScan in its parent's plan reads (never
+    /// planned or dummy): its range table is not in stock's flat one,
+    /// except for the relations (`add_rtes_to_flat_rtable(recursing)`).
+    pub dead: bool,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -262,6 +266,8 @@ struct Glob<'a> {
     last_phv_rels: BTreeSet<usize>,
     /// Per level being planned: its [`Level::dead_init`].
     level_dead: Vec<Vec<SubPlan>>,
+    /// Per level being planned: the levels of its subquery RTEs.
+    level_subs: Vec<Vec<usize>>,
     /// For the next query planned: run conditions on its window
     /// functions, by output column.
     run_conds: Vec<(usize, wincond::RunCond)>,
@@ -397,6 +403,7 @@ fn plan_inner<'a>(
         last_reltarget: HashMap::new(),
         last_phv_rels: BTreeSet::new(),
         level_dead: Vec::new(),
+        level_subs: Vec::new(),
         run_conds: Vec::new(),
         exists: false,
         parallel_ok: parallel::mode_ok(cat, env, q),
@@ -418,6 +425,16 @@ fn plan_inner<'a>(
     })
 }
 
+/// The query levels of the SubqueryScans in `p`'s level.
+fn live_levels(p: &Plan, out: &mut BTreeSet<usize>) {
+    if let Plan::SubqueryScan { level: Some(l), .. } = p {
+        out.insert(*l);
+    }
+    for c in crate::explain::same_level_children(p) {
+        live_levels(c, out);
+    }
+}
+
 /// Plan `q` as a new query level: its plan and its index in
 /// [`Planned::levels`].
 fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
@@ -426,12 +443,22 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     g.cte_levels.push(Vec::new());
     g.level_ctes.push(Vec::new());
     g.level_dead.push(Vec::new());
+    g.level_subs.push(Vec::new());
     let r = plan_level(g, q);
     let dead_init = g.level_dead.pop().unwrap_or_default();
+    let subs = g.level_subs.pop().unwrap_or_default();
     g.cte_levels.pop();
     g.levels.pop();
     let ctes = g.level_ctes.pop().unwrap_or_default();
     let (plan, rtable) = r?;
+    // the subqueries the final plan no longer reads
+    let mut live = BTreeSet::new();
+    live_levels(&plan, &mut live);
+    for l in subs {
+        if !live.contains(&l) {
+            g.done_levels[l].dead = true;
+        }
+    }
     let reltarget = std::mem::take(&mut g.last_reltarget);
     let phv_rels = std::mem::take(&mut g.last_phv_rels);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
@@ -455,6 +482,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         reltarget,
         phv_rels,
         dead_init,
+        dead: false,
     });
     Ok((plan, g.done_levels.len() - 1))
 }
@@ -5695,6 +5723,7 @@ impl Planner<'_, '_> {
                     );
                     self.g.run_conds = run_conds;
                     let (child, pp, level) = plan_child(self.g, &sub)?;
+                    self.g.level_subs.last_mut().expect("level").push(level);
                     let mut pp: Vec<(usize, Expr)> =
                         pp.into_iter().map(|(e, id)| (id, e)).collect();
                     // join clauses kept above it read the other relations
