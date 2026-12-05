@@ -901,6 +901,15 @@ pub(crate) fn clone_fks(
             continue;
         }
         let pc = cat.constraint(pc.oid).unwrap().clone();
+        // Need to prevent concurrent deletions: lock the referenced table,
+        // all its partitions if partitioned.
+        let share_row_x = storage::lmgr::SHARE_ROW_EXCLUSIVE;
+        crate::lockcmds::lock_rel(ctx, pc.confrelid, share_row_x)?;
+        if cat.rel(pc.confrelid).is_some_and(|r| r.relkind == b'p') {
+            for c in cat.find_all_inheritors(pc.confrelid) {
+                crate::lockcmds::lock_rel(ctx, c, share_row_x)?;
+            }
+        }
         let base = NewForeignKey::from_row(&pc);
         let conkey = map_attnums(&cat, parent, part, &base.fkattnum);
         let trigs = match pc.conenforced {

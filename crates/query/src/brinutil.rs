@@ -1030,6 +1030,7 @@ fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         root: std::ptr::null(),
         scan_read_only: false,
         epq: Default::default(),
+        crosscheck: None,
         cte_plans: &[],
         ctes: Vec::new(),
         worktables: Default::default(),
