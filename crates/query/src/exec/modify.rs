@@ -2319,7 +2319,14 @@ impl<'c> Mt<'c, '_, '_> {
             if let (Some(m), Some(o)) = (&main.trigs, &old_full) {
                 self.after.capture(m, UPDATE, Some(&in_main(t, o)), None);
             }
-            match heapam::delete_wait(cx.xact, Some(&cx.wait(&t.rel.relname)), t.loc, otid, true)? {
+            match heapam::delete_wait(
+                cx.xact,
+                Some(&cx.wait(&t.rel.relname)),
+                t.loc,
+                otid,
+                true,
+                Some(&t.desc),
+            )? {
                 Ok(_) => cx.stat(|s, n| s.count_delete(t.rel.oid, n)),
                 Err(TmFailure::SelfModified { .. }) if self.mine.contains(&(t.rel.oid, otid)) => {
                     if self.merge {
@@ -2596,7 +2603,8 @@ impl<'c> Mt<'c, '_, '_> {
             }
             (_, Some(tid)) => {
                 let w = cx.wait(&t.rel.relname);
-                heapam::delete_wait(cx.xact, Some(&w), t.loc, tid, false)?.map(|_| tid)
+                heapam::delete_wait(cx.xact, Some(&w), t.loc, tid, false, Some(&t.desc))?
+                    .map(|_| tid)
             }
             _ => unreachable!(),
         };

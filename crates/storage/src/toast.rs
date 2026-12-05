@@ -163,6 +163,31 @@ fn find_class(
     Ok(found)
 }
 
+/// The index of TOAST table `toast` by `pg_index`, for a TOAST table whose
+/// name was changed (allow_system_table_mods): its index isn't then
+/// `<name>_index`. The first two `pg_index` columns are `indexrelid` and
+/// `indrelid`.
+fn toast_index_oid(c: &Cluster, db: Db, toast: Oid) -> Result<Option<Oid>> {
+    const PG_INDEX: Oid = 2610;
+    let att = |name: &str| Attr {
+        name: name.into(),
+        typid: 26,
+        len: 4,
+        byval: true,
+        align: b'i',
+        storage: b'p',
+    };
+    let desc = [att("indexrelid"), att("indrelid")];
+    let loc = c.locator(Some(db), PG_INDEX, "pg_index", PG_INDEX, 0)?;
+    for t in HeapScan::new(c, loc, Vis::Toast)? {
+        let v = t?.deform_with(&desc, &mut |_| Ok(Vec::new()))?;
+        if v[1].as_ref().ok_or_else(nested)?.as_oid() == toast {
+            return Ok(Some(v[0].as_ref().ok_or_else(nested)?.as_oid()));
+        }
+    }
+    Ok(None)
+}
+
 /// The file (`relfilenode`, `reltablespace`) of relation `relid` in
 /// database `db` by its latest committed `pg_class` row, if it has one.
 pub(crate) fn committed_file(c: &Cluster, db: Db, relid: Oid) -> Result<Option<(Oid, Oid)>> {
@@ -214,9 +239,14 @@ fn open(c: &Cluster, heap: RelFileLocator, toastrelid: Oid) -> Result<ToastRel> 
                 ));
             };
             let iname = format!("{}_index", toast.name);
-            let index = find_class(c, &locs, &cd, &|r| {
+            let mut index = find_class(c, &locs, &cd, &|r| {
                 r.namespace == toast.namespace && r.name == iname
             })?;
+            if index.is_none()
+                && let Some(ioid) = toast_index_oid(c, db, toastrelid)?
+            {
+                index = find_class(c, &locs, &cd, &|r| r.oid == ioid)?;
+            }
             if let Some((itid, _)) = &index
                 && pending.is_empty()
             {
@@ -606,10 +636,14 @@ fn toast_and_index(
     backend: Option<u32>,
 ) -> Result<Option<ToastRelAndIndex>> {
     let index_name = format!("{}_index", toast.name);
-    let Some(index) = rows
+    let by_name = rows
         .iter()
-        .find(|r| r.namespace == toast.namespace && r.name == index_name)
-    else {
+        .find(|r| r.namespace == toast.namespace && r.name == index_name);
+    let by_oid = || {
+        let ioid = toast_index_oid(x.cluster(), db, toast.oid).ok()??;
+        rows.iter().find(|r| r.oid == ioid)
+    };
+    let Some(index) = by_name.or_else(by_oid) else {
         return Ok(None);
     };
     toast_index(x.cluster(), my_xid(x), db, toast, index, backend).map(Some)
@@ -877,6 +911,9 @@ fn save_datum(
     old: Option<Oid>,
 ) -> Result<Vec<u8>> {
     let c = x.cluster();
+    // table_open(toastrel, RowExclusiveLock): a REINDEX CONCURRENTLY of the
+    // TOAST table waits for us.
+    x.lock_relation(t.toast.db, t.toastrelid, crate::lmgr::ROW_EXCLUSIVE)?;
     let (rawsize, extinfo) = if compressed {
         let tcinfo = u32::from_le_bytes(data[..4].try_into().unwrap());
         let extsize = tcinfo & types::varlena::EXTSIZE_MASK;
@@ -1152,6 +1189,8 @@ pub(crate) fn delete_values(
         let Some(t) = toast_and_index(x, db, &rows, toast, rel.backend)? else {
             continue;
         };
+        // table_open(toast, RowExclusiveLock)
+        x.lock_relation(t.toast.db, t.toastrelid, crate::lmgr::ROW_EXCLUSIVE)?;
         let tids: Vec<Tid> = BtScan::new(c, &t.index, vec![chunk_id_key(p.valueid)], false)
             .map(|r| r.map(|(tid, _)| tid))
             .collect::<Result<_>>()?;

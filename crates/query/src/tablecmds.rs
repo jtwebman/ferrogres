@@ -133,7 +133,7 @@ fn alter_target_of(
     if !crate::aclchk::owns(ctx, rel.relowner) {
         return Err(not_owner(rel.relkind, &rv.relname));
     }
-    if is_system_class(cat, relid) {
+    if is_system_class(cat, relid) && !ctx.guc.guc().bool("allow_system_table_mods") {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied: \"%s\" is a system catalog", &rv.relname
@@ -3414,7 +3414,7 @@ pub(crate) fn rename(
     if !crate::aclchk::owns(ctx, rel.relowner) {
         return Err(not_owner(rel.relkind, &rel.relname));
     }
-    if is_system_class(cat, relid) {
+    if is_system_class(cat, relid) && !ctx.guc.guc().bool("allow_system_table_mods") {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied: \"%s\" is a system catalog", &rel.relname
@@ -3721,7 +3721,7 @@ pub(crate) fn truncate(
         if perms {
             crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRUNCATE)?;
         }
-        if is_system_class(cat, relid) {
+        if is_system_class(cat, relid) && !ctx.guc.guc().bool("allow_system_table_mods") {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,
                 "permission denied: \"%s\" is a system catalog", &rel.relname
