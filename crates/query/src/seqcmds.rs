@@ -601,6 +601,8 @@ pub(crate) fn alter_sequence(
         return Ok(None);
     };
     own_sequence(cx, ctx, relid)?;
+    // matches sequence.c AlterSequence: conflicts with nextval's lock
+    crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::SHARE_ROW_EXCLUSIVE)?;
     alter_sequence_rel(cx, ctx, relid, &stmt.options, stmt.for_identity)
 }
 

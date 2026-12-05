@@ -383,7 +383,12 @@ pub(crate) fn define_index_with(
     // DefineIndex: ShareLock keeps writers out while the index is built.
     // CONCURRENTLY too: it builds the plain way in one transaction, so with
     // stock's ShareUpdateExclusiveLock rows other sessions write meanwhile
-    // would be missing from the index (P2-20 crashtest).
+    // would be missing from the index (P2-20 crashtest). It first waits
+    // out the writers there are (DefineIndex's WaitForLockers), so newcomers
+    // don't queue behind it meanwhile.
+    if stmt.concurrent {
+        crate::lockcmds::wait_for_lockers(ctx, relid, storage::lmgr::SHARE)?;
+    }
     crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::SHARE)?;
     let rel = cat.rel(relid).unwrap().clone();
     if !crate::aclchk::owns(ctx, rel.relowner) {
@@ -1643,6 +1648,11 @@ pub(crate) struct IndexInfo {
     attnums: Vec<i16>,
     pub(crate) exprs: Vec<ExprState>,
     pred: Option<ExprState>,
+    /// `indnkeyatts`.
+    nkey: usize,
+    /// Could a foreign key reference it (relcache.c `isKey`: unique, no
+    /// expressions or predicate; WITHOUT OVERLAPS keys too)?
+    fk_key: bool,
     /// `(a, b)` of the error detail.
     key_cols: String,
     /// Output types of the key columns (`rd_opcintype`).
@@ -1865,6 +1875,8 @@ fn index_info(
             .iter()
             .map(|e| compile(cat, e, layout))
             .collect::<Result<_>>()?,
+        fk_key: ind.indisunique && ind.indexprs.is_none() && ind.indpred.is_none(),
+        nkey,
         pred,
         key_cols: cols.join(", "),
         key_types,
@@ -2433,7 +2445,7 @@ pub(crate) fn keys_updated(
 ) -> bool {
     indexes.iter().any(|ix| {
         ix.is_fk_key()
-            && ix.attnums[..ix.bt.keys.len().min(ix.attnums.len())]
+            && ix.attnums[..ix.nkey.min(ix.attnums.len())]
                 .iter()
                 .any(|&a| old.get(a as usize - 1) != new.get(a as usize - 1))
     })
@@ -2442,14 +2454,16 @@ pub(crate) fn keys_updated(
 /// `ExecUpdateLockMode`: whether the columns flagged in `cols` include a
 /// key column (one a foreign key could reference).
 pub(crate) fn key_cols_in(indexes: &[IndexInfo], cols: &[bool]) -> bool {
-    (indexes.iter().filter(|ix| ix.is_fk_key()))
-        .any(|ix| (ix.attnums.iter()).any(|&a| a > 0 && cols.get(a as usize - 1) == Some(&true)))
+    (indexes.iter().filter(|ix| ix.is_fk_key())).any(|ix| {
+        (ix.attnums[..ix.nkey.min(ix.attnums.len())].iter())
+            .any(|&a| a > 0 && cols.get(a as usize - 1) == Some(&true))
+    })
 }
 
 impl IndexInfo {
     /// Could a foreign key reference this index (`isKey`)?
     pub(crate) fn is_fk_key(&self) -> bool {
-        self.bt.unique && self.pred.is_none() && self.excl.is_none() && !self.attnums.contains(&0)
+        self.fk_key
     }
 }
 
@@ -2508,10 +2522,16 @@ pub(crate) fn build_index(
     let x = ctx.xact;
     let c = x.cluster();
     let layout = heap_layout(cat, heap);
-    let info = index_info(cat, c, index, &layout)?;
+    let mut info = index_info(cat, c, index, &layout)?;
     let mut ecx = crate::copy::bare_cx(ctx);
     // the new index is in `cat` (error details name its columns)
     ecx.io.cat = cat;
+    // relcache.c RelationGetIndexPredicate: the predicate is folded once,
+    // so a constant call in it runs even on an empty table
+    if let Some(p) = &ind.indpred {
+        let folded = crate::plan::clauses::fold_expr(&ecx, crate::nodes::read::string_to_node(p)?)?;
+        info.pred = Some(compile(cat, &folded, &layout)?);
+    }
     let desc = cat.tuple_desc(heap);
     let heap_loc = cat.locator(c, heap)?;
     let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
@@ -2791,6 +2811,11 @@ fn drop_index(
         // index's file (P2-20 crashtest).
         let mode = storage::lmgr::ACCESS_EXCLUSIVE;
         if let Some(i) = cat.index(relid) {
+            // index_drop's WaitForLockers, before queueing
+            if stmt.concurrent {
+                crate::lockcmds::wait_for_lockers(ctx, i.indrelid, mode)?;
+                crate::lockcmds::wait_for_lockers(ctx, relid, mode)?;
+            }
             crate::lockcmds::lock_rel(ctx, i.indrelid, mode)?;
         }
         crate::lockcmds::lock_rel(ctx, relid, mode)?;
@@ -2799,6 +2824,18 @@ fn drop_index(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "cannot drop partitioned index \"%s\" concurrently", &relname
             ));
+        }
+        // RemoveRelations: every partition of the table before the index
+        // partitions (the deletion locks those), the order queries use
+        if rel.relkind == b'I'
+            && let Some(i) = cat.index(relid)
+        {
+            for t in cat.find_all_inheritors(i.indrelid) {
+                crate::lockcmds::lock_rel(ctx, t, mode)?;
+            }
+            for x in cat.find_all_inheritors(relid) {
+                crate::lockcmds::lock_rel(ctx, x, mode)?;
+            }
         }
         // An index partition goes with its parent only (DEPENDENCY_PARTITION_PRI).
         if rel.relispartition
@@ -3300,6 +3337,15 @@ fn reindex_all(
         v.extend(indexes.iter().map(|x| x.0));
         ctx.session.hold_rels(v)
     });
+    // ReindexRelationConcurrently's WaitForLockersMultiple: wait out the
+    // writers of the tables and the users of the old indexes first, so
+    // the plain locks below don't queue in front of newcomers meanwhile
+    if concurrent {
+        for &(index, _) in &indexes {
+            crate::lockcmds::wait_for_lockers(ctx, heap(index), storage::lmgr::SHARE)?;
+            crate::lockcmds::wait_for_lockers(ctx, index, storage::lmgr::ACCESS_EXCLUSIVE)?;
+        }
+    }
     let mut snap: Option<CatalogSnapshot> = None;
     for (index, spc) in indexes {
         // reindex_index: CheckRelationTableSpaceMove

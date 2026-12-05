@@ -67,9 +67,45 @@ fn xid_waits(c: &Cluster, procs: &Procs) -> XidWaits {
     out
 }
 
-fn graph(procs: &Procs, map: &HashMap<RelTag, Entry>, xids: &XidWaits) -> Graph {
+fn graph(
+    procs: &Procs,
+    map: &HashMap<RelTag, Entry>,
+    xids: &XidWaits,
+    lockers: &LockersWaits,
+) -> Graph {
     let pid_of = |o: &u64| procs.get(o).map(|p| p.0);
     let mut g = Graph::default();
+    // [`Transaction::wait_for_lockers`]: hard edges to the awaited holders
+    // still holding a conflicting mode
+    // ponytail: shown as a wait for the relation lock; stock waits for
+    // each holder's virtual xid
+    for (&o, &(tag, mode, ref holders)) in lockers {
+        let Some(pid) = pid_of(&o) else { continue };
+        let c = CONFLICTS[mode as usize];
+        let Some(e) = map.get(&tag) else { continue };
+        for &(h, m) in &e.granted {
+            if m & c != 0
+                && holders.contains(&h)
+                && let Some(to) = pid_of(&h).filter(|&p| p != pid)
+            {
+                let edge = Edge {
+                    to,
+                    to_owner: h,
+                    hard: true,
+                };
+                g.edges.entry(pid).or_default().push(edge);
+            }
+        }
+        let tag = LockTag::Rel(tag);
+        g.waits.insert(
+            pid,
+            Waiting {
+                owner: o,
+                tag,
+                mode,
+            },
+        );
+    }
     for (tag, e) in map {
         for (pos, &(o, mode)) in e.waiting.iter().enumerate() {
             let Some(pid) = pid_of(&o) else { continue };
@@ -181,8 +217,9 @@ impl Cluster {
             return Ok(());
         };
         let xids = xid_waits(self, &procs);
+        let lockers = self.locks.lockers_waits().clone();
         let mut map = self.locks.lock();
-        let g = graph(&procs, &map, &xids);
+        let g = graph(&procs, &map, &xids, &lockers);
         if let Some(c) = g.cycle(me, false) {
             return Err(g.report(&c));
         }
@@ -198,7 +235,10 @@ impl Cluster {
             let item = q.remove(q.iter().position(|x| x.0 == w.owner).unwrap());
             let to = q.iter().position(|x| x.0 == e.to_owner).unwrap();
             q.insert(to, item);
-            if graph(&procs, &map, &xids).cycle(me, true).is_none() {
+            if graph(&procs, &map, &xids, &lockers)
+                .cycle(me, true)
+                .is_none()
+            {
                 drop(map);
                 self.locks.changed.notify_all();
                 return Ok(());
@@ -212,7 +252,8 @@ impl Cluster {
     pub(super) fn waits_for(&self) -> Graph {
         let procs = self.locks.procs().clone();
         let xids = xid_waits(self, &procs);
-        graph(&procs, &self.locks.lock(), &xids)
+        let lockers = self.locks.lockers_waits().clone();
+        graph(&procs, &self.locks.lock(), &xids, &lockers)
     }
 }
 
