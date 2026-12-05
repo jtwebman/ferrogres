@@ -1602,7 +1602,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: deadlock-parallel passes under scripts/isolation.sh.
 
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
-- status: todo
+- status: doing (agent, branch p2-36)
 - deps: —
 - owns: crates/server/src/tcop.rs (notice delivery), crates/query session notice queue, crates/storage/src/lmgr.rs (a hook before sleeping in a lock wait)
 - do: found by P2-23: RAISE NOTICE output is queued on the session and sent with the statement's result, so isolationtester prints a blocked step's notices after the other session's COMMIT instead of before `<waiting ...>`. Stock's elog.c send_message_to_frontend + pq_flush sends each notice right away. Minimal fix: flush queued notices to the socket before a lock wait sleeps (Wait gets an optional callback set from the session) and in stream_rows as they arrive. Specs differing only in notice order: eval-plan-qual (wnested2 permutations), eval-plan-qual-trigger, likely more with noisy functions.
