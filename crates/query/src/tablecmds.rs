@@ -1270,7 +1270,7 @@ fn alter_table_rec(
                 _ => return Err(not_supported("this ALTER TABLE subcommand")),
             },
             T::AttachPartition | T::DetachPartition => match &cmd.def {
-                Some(Node::PartitionCmd(pc)) if !pc.concurrent => {
+                Some(Node::PartitionCmd(pc)) => {
                     (MISC, Work::Partition(pc, cmd.subtype == T::AttachPartition))
                 }
                 _ => return Err(not_supported("DETACH PARTITION CONCURRENTLY")),
