@@ -52,9 +52,9 @@ pub(super) fn expand_inherited_tables(
             if let Some(mine) = temp_nsp {
                 m.retain(|&c| {
                     c == relid
-                        || cat
-                            .rel(c)
-                            .is_none_or(|r| r.relpersistence != b't' || Some(r.relnamespace) == mine)
+                        || cat.rel(c).is_none_or(|r| {
+                            r.relpersistence != b't' || Some(r.relnamespace) == mine
+                        })
                 });
             }
             m
