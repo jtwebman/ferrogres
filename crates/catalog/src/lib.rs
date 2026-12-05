@@ -1349,9 +1349,9 @@ impl CatalogSnapshot {
         self.collation(coll).is_some_and(|c| c.collprovider == b'i')
     }
 
-    /// The ICU collator of collation `coll` (the database's for the default
-    /// collation) and whether it is deterministic; `None` unless ICU.
-    pub fn icu_collator(&self, coll: Oid) -> Option<(std::sync::Arc<uca::Collator>, bool)> {
+    /// The ICU locale, rules and deterministic flag of collation `coll` (the
+    /// database's for the default collation); `None` unless ICU.
+    pub fn icu_locale(&self, coll: Oid) -> Option<(String, Option<String>, bool)> {
         let (loc, rules, det) = if coll == 100 {
             let d = self
                 .database(self.db.oid)
@@ -1365,7 +1365,13 @@ impl CatalogSnapshot {
                 c.collisdeterministic,
             )
         };
-        let loc = loc.unwrap_or_default();
+        Some((loc.unwrap_or_default(), rules, det))
+    }
+
+    /// The ICU collator of collation `coll` (the database's for the default
+    /// collation) and whether it is deterministic; `None` unless ICU.
+    pub fn icu_collator(&self, coll: Oid) -> Option<(std::sync::Arc<uca::Collator>, bool)> {
+        let (loc, rules, det) = self.icu_locale(coll)?;
         // CREATE COLLATION checked that it opens
         let c = match rules {
             Some(r) => uca::Collator::with_rules(&loc, &r),

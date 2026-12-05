@@ -78,6 +78,10 @@ pub enum Native {
 
 /// The regex ctype of the call's collation (`pg_set_regex_collation`).
 fn regex_ctype(cx: &FnCx) -> types::regexp::Ctype {
+    // ICU's u_isalpha etc. (pg_locale_icu.c) are the Unicode properties
+    if cx.io.cat.icu_locale(cx.collation).is_some() {
+        return types::regexp::builtin_ctype(Some("PG_UNICODE_FAST"));
+    }
     types::regexp::builtin_ctype(
         cx.io
             .cat
@@ -2037,6 +2041,25 @@ fn case_map(
 
 fn map_case(cx: &FnCx, s: &[u8], kind: types::unicode_case::Kind) -> Vec<u8> {
     use types::unicode_case::{Kind, convert};
+    // ICU (pg_locale_icu.c u_strToLower etc.): full Unicode case mapping;
+    // Turkish and Azeri map i/I to dotted/dotless forms (and casefold with
+    // U_FOLD_CASE_EXCLUDE_SPECIAL_I, foldcase_options)
+    if let Some((loc, _, _)) = cx.io.cat.icu_locale(cx.collation) {
+        let turkic = matches!(uca::language_of(&loc).as_str(), "tr" | "az");
+        if !turkic {
+            return convert(s, kind, true);
+        }
+        // ponytail: initcap keeps a word-initial i undotted
+        let s = String::from_utf8_lossy(s);
+        let pre: String = match kind {
+            Kind::Upper => s.replace('i', "\u{130}"),
+            _ => s
+                .replace("I\u{307}", "i")
+                .replace('I', "\u{131}")
+                .replace('\u{130}', "i"),
+        };
+        return convert(pre.as_bytes(), kind, true);
+    }
     let locale = cx
         .io
         .cat
