@@ -4624,6 +4624,25 @@ fn append_index_paths() {
     assert!(a == b, "append_index_paths.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-247: `sql/partitionwise_join.sql` (enable_partitionwise_join: Appends
+/// of per-partition inner, left, semi and anti joins, pruned partitions,
+/// three tables; EC-redundant ORDER BY keys) through psql: identical output.
+#[test]
+fn partitionwise_join() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "partitionwise_join.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "partitionwise_join.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("Seq Scan on prt2_p3 t2_3"), "stock:\n{a}");
+    assert!(a == b, "partitionwise_join.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-73 slice 2: `sql/viewdef.sql` (`pg_get_viewdef` in all forms,
 /// `pg_get_ruledef`, `pg_views` over user views and every system view, and
 /// psql's `\d+` on views) through psql on fresh stock and ferrogres folders:
