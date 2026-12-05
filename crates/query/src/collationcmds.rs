@@ -200,6 +200,96 @@ fn libc_locale_exists(cat: &CatalogSnapshot, name: &str) -> bool {
             .any(|c| c.collprovider == b'c' && c.collcollate.as_deref() == Some(name))
 }
 
+/// A report at `icu_validation_level` (`None` when disabled or below what
+/// a client sees).
+fn icu_report(level: Option<&str>, e: PgError) -> Result<Option<PgError>> {
+    match level.unwrap_or("warning") {
+        "error" => Err(e),
+        "warning" => Ok(Some(PgError {
+            severity: errors::Severity::Warning,
+            ..e
+        })),
+        "notice" => Ok(Some(PgError {
+            severity: errors::Severity::Notice,
+            ..e
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// `icu_language_tag` (pg_locale.c): the BCP 47 form of an ICU locale,
+/// with a notice when it differs; the locale as given when it can't be
+/// converted (reported at `icu_validation_level`).
+pub(crate) fn icu_language_tag(
+    l: &str,
+    level: Option<&str>,
+    notices: &mut Vec<PgError>,
+) -> Result<String> {
+    match uca::language_tag(l) {
+        Ok(tag) => {
+            if tag != l {
+                notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "using standard form \"%s\" for ICU locale \"%s\"",
+                    tag.as_str(),
+                    l
+                ));
+            }
+            Ok(tag)
+        }
+        Err(e) => {
+            let err = error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "could not convert locale name \"%s\" to language tag: %s", l, e
+            );
+            notices.extend(icu_report(level, err)?);
+            Ok(l.to_string())
+        }
+    }
+}
+
+/// `icu_validate_locale` (pg_locale.c): a known language (one of the ICU
+/// locales initdb imported), and a collator that opens.
+pub(crate) fn icu_validate_locale(
+    cat: &CatalogSnapshot,
+    l: &str,
+    level: Option<&str>,
+    notices: &mut Vec<PgError>,
+) -> Result<()> {
+    if level == Some("disabled") {
+        return Ok(());
+    }
+    let lang = uca::language_of(l);
+    let known = matches!(lang.as_str(), "" | "root" | "und")
+        || cat.rows.collation.iter().any(|c| {
+            c.collprovider == b'i'
+                && c.colllocale
+                    .as_deref()
+                    .is_some_and(|o| uca::language_of(o) == lang)
+        });
+    if !known {
+        let err = error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "ICU locale \"%s\" has unknown language \"%s\"",
+            l,
+            lang.as_str()
+        )
+        .hint(
+            "To disable ICU locale validation, set the parameter \"%s\" to \"%s\".",
+            args!["icu_validation_level", "disabled"],
+        );
+        notices.extend(icu_report(level, err)?);
+    }
+    if let Err(e) = uca::Collator::open(l) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "could not open collator for locale \"%s\": %s", l, e
+        ));
+    }
+    Ok(())
+}
+
 /// `DefineCollation`.
 fn define(
     cx: &Cx,
@@ -378,19 +468,12 @@ fn define(
             }
             _ => {
                 let l = loc.clone().ok_or_else(|| must("locale"))?;
-                // canonicalize to a language tag
-                // ponytail: no ICU; only `_` -> `-` is done
-                let tag = l.replace('_', "-");
-                if tag != l {
-                    notices.push(report!(
-                        Notice,
-                        sqlstate::SUCCESSFUL_COMPLETION,
-                        "using standard form \"%s\" for ICU locale \"%s\"",
-                        tag.as_str(),
-                        l.as_str()
-                    ));
-                    loc = Some(tag);
-                }
+                let level = ctx.guc.guc().get("icu_validation_level");
+                // sent even when the statement fails later
+                let mut sent = ctx.session.notices.borrow_mut();
+                let l = icu_language_tag(&l, level.as_deref(), &mut sent)?;
+                icu_validate_locale(cat, &l, level.as_deref(), &mut sent)?;
+                loc = Some(l);
             }
         }
         if !deterministic && prov != b'i' {
@@ -460,6 +543,19 @@ fn define(
                 );
             }
             _ => {}
+        }
+    }
+    // pg_newlocale_from_collation after the insert upstream: rules must parse
+    if let (Some(r), b'i') = (&icurules, prov) {
+        let l = loc.as_deref().unwrap_or_default();
+        if let Err(e) = uca::Collator::with_rules(l, r) {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "could not open collator for locale \"%s\" with rules \"%s\": %s",
+                l,
+                r.as_str(),
+                e
+            ));
         }
     }
     // CollationCreate: duplicates

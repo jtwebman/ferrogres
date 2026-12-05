@@ -3,6 +3,51 @@
 
 pub const UCA_VERSION: &str = "18.0.0";
 
+/// The last primary weight of the variable elements (spaces and punctuation:
+/// CLDR root's maxVariable=punct); variable ones are above 0x200.
+pub const VARIABLE_TOP: u32 = 0x04E4;
+
+/// CLDR tailorings (language, type, ICU rules), sorted.
+pub static TAILORINGS: &[(&str, &str, &str)] = &[
+    (
+        "da",
+        "standard",
+        "[caseFirst upper] &D<<đ<<<Đ<<ð<<<Ð &th<<<þ &TH<<<Þ &Y<<ü<<<Ü<<ű<<<Ű &[before 1]ǀ<æ<<<Æ<<ä<<<Ä<ø<<<Ø<<ö<<<Ö<<ő<<<Ő<å<<<Å<<<aa<<<Aa<<<AA &oe<<œ<<<Œ",
+    ),
+    ("de", "phonebook", "&AE<<ä<<<Ä &OE<<ö<<<Ö &UE<<ü<<<Ü"),
+    ("es", "standard", "&N<ñ<<<Ñ"),
+    (
+        "es",
+        "traditional",
+        "&N<ñ<<<Ñ &C<ch<<<Ch<<<CH &l<ll<<<Ll<<<LL",
+    ),
+    (
+        "fi",
+        "standard",
+        "&D\\u0335<<đ<<<Đ &G\\u0335<<ǥ<<<Ǥ &N\\u0335<<ŋ<<<Ŋ &T\\u0335<<ŧ<<<Ŧ &Y<<ü<<<Ü &Z\\u0335<<ʒ<<<Ʒ &[before 1]ǀ<å<<<Å<ä<<<Ä<<æ<<<Æ<ö<<<Ö<<ø<<<Ø",
+    ),
+    (
+        "fi",
+        "traditional",
+        "&D<<ð<<<Ð<<đ<<<Đ &N<<ŋ<<<Ŋ &T<<þ/h<<<Þ/h &V<<w<<<W &Y<<ü<<<Ü<<ű<<<Ű &[before 1]ǀ<å<<<Å<ä<<<Ä<<æ<<<Æ<ö<<<Ö<<ø<<<Ø<<ő<<<Ő<<õ<<<Õ<<œ<<<Œ",
+    ),
+    (
+        "sv",
+        "standard",
+        "&D<<đ<<<Đ<<ð<<<Ð &t<<<þ/h &T<<<Þ/H &Y<<ü<<<Ü<<ű<<<Ű &[before 1]ǀ<å<<<Å<ä<<<Ä<<æ<<<Æ<<ę<<<Ę<ö<<<Ö<<ø<<<Ø<<ő<<<Ő<<œ<<<Œ<<ô<<<Ô",
+    ),
+    (
+        "sv",
+        "traditional",
+        "&D<<đ<<<Đ<<ð<<<Ð &t<<<þ/h &T<<<Þ/H &v<<<V<<w<<<W &Y<<ü<<<Ü<<ű<<<Ű &[before 1]ǀ<å<<<Å<ä<<<Ä<<æ<<<Æ<<ę<<<Ę<ö<<<Ö<<ø<<<Ø<<ő<<<Ő<<œ<<<Œ<<ô<<<Ô",
+    ),
+    (
+        "tr",
+        "standard",
+        "&C<ç<<<Ç &G<ğ<<<Ğ &[before 1]i<ı<<<I &i<<<İ &O<ö<<<Ö &S<ş<<<Ş &U<ü<<<Ü",
+    ),
+];
+
 /// Collation elements: primary << 16 | secondary << 5 | tertiary.
 pub static CES: &[u32] = &[
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,

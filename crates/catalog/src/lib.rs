@@ -1349,14 +1349,41 @@ impl CatalogSnapshot {
         self.collation(coll).is_some_and(|c| c.collprovider == b'i')
     }
 
+    /// The ICU collator of collation `coll` (the database's for the default
+    /// collation) and whether it is deterministic; `None` unless ICU.
+    pub fn icu_collator(&self, coll: Oid) -> Option<(std::sync::Arc<uca::Collator>, bool)> {
+        let (loc, rules, det) = if coll == 100 {
+            let d = self
+                .database(self.db.oid)
+                .filter(|d| d.datlocprovider == b'i')?;
+            (d.datlocale.clone(), d.daticurules.clone(), true)
+        } else {
+            let c = self.collation(coll).filter(|c| c.collprovider == b'i')?;
+            (
+                c.colllocale.clone(),
+                c.collicurules.clone(),
+                c.collisdeterministic,
+            )
+        };
+        let loc = loc.unwrap_or_default();
+        // CREATE COLLATION checked that it opens
+        let c = match rules {
+            Some(r) => uca::Collator::with_rules(&loc, &r),
+            None => uca::Collator::open(&loc),
+        };
+        Some((std::sync::Arc::new(c.unwrap_or_default()), det))
+    }
+
     /// The string comparison `proc` as it runs under collation `coll` when
     /// that is an ICU collation (`types::icu_builtin`); `None` when `proc`
     /// runs as [`builtin`](Self::builtin) says.
-    pub fn collated_builtin(&self, proc: Oid, coll: Oid) -> Option<Builtin> {
-        if coll == 0 || !self.is_icu_collation(coll) {
+    pub fn collated_builtin(&self, proc: Oid, coll: Oid) -> Option<types::Support> {
+        if coll == 0 {
             return None;
         }
-        self.proc(proc).and_then(|p| types::icu_builtin(&p.prosrc))
+        let p = self.proc(proc)?;
+        let (c, det) = self.icu_collator(coll)?;
+        types::icu_builtin(&p.prosrc, c, det)
     }
 
     /// A type's I/O functions, if `types::type_io` implements the

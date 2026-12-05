@@ -25,6 +25,12 @@ pub enum ExprState {
         strict: bool,
         args: Vec<ExprState>,
     },
+    /// A string comparison under an ICU collation (`collated_builtin`).
+    Collated {
+        f: types::Support,
+        strict: bool,
+        args: Vec<ExprState>,
+    },
     /// A function that reads DateStyle/TimeZone/the statement clock.
     FuncCx {
         f: BuiltinCx,
@@ -1130,12 +1136,13 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     args,
                     argtypes,
                 ))),
-                Impl::Builtin(func) => ExprState::Func {
-                    f: cat
-                        .collated_builtin(f.funcid, f.inputcollid)
-                        .unwrap_or(func),
-                    strict,
-                    args,
+                Impl::Builtin(func) => match cat.collated_builtin(f.funcid, f.inputcollid) {
+                    Some(c) => ExprState::Collated { f: c, strict, args },
+                    None => ExprState::Func {
+                        f: func,
+                        strict,
+                        args,
+                    },
                 },
                 Impl::Cx(f) => ExprState::FuncCx { f, strict, args },
                 Impl::Full(f) => ExprState::FuncFull { f, strict, args },
@@ -1223,12 +1230,13 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             match o.kind {
                 OpKind::Op => {
                     let (func, strict) = function(cat, o.opfuncid)?;
-                    ExprState::Func {
-                        f: cat
-                            .collated_builtin(o.opfuncid, o.inputcollid)
-                            .unwrap_or(func),
-                        strict,
-                        args,
+                    match cat.collated_builtin(o.opfuncid, o.inputcollid) {
+                        Some(c) => ExprState::Collated { f: c, strict, args },
+                        None => ExprState::Func {
+                            f: func,
+                            strict,
+                            args,
+                        },
                     }
                 }
                 OpKind::Distinct | OpKind::NullIf
@@ -1702,6 +1710,17 @@ impl ExprState {
                     }
                 }
                 Some(f(&vals)?)
+            }
+            ExprState::Collated { f, strict, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    match ev(a)? {
+                        Some(v) => vals.push(v),
+                        None if *strict => return Ok(None),
+                        None => return Err(crate::analyze::not_supported("non-strict functions")),
+                    }
+                }
+                Some(f.call(&vals)?)
             }
             ExprState::FuncCx { f, strict, args } => {
                 let mut vals = Vec::with_capacity(args.len());

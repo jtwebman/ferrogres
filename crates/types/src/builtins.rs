@@ -197,64 +197,131 @@ macro_rules! c3 {
     };
 }
 
-/// The string comparisons of `prosrc` as they run under a deterministic ICU
-/// collation (varlena.c varstr_cmp, pg_locale_icu.c strncoll_icu; bpchar and
-/// name compare their unpadded parts the same way). Equality stays bytewise:
-/// a deterministic collation breaks ties with strcmp. `None` for any other
+/// The string comparisons of `prosrc` as they run under an ICU collation
+/// (varlena.c varstr_cmp / texteq, pg_locale_icu.c strncoll_icu; bpchar and
+/// name compare their unpadded parts the same way). A deterministic collation
+/// breaks ties bytewise and keeps equality bytewise; a nondeterministic one
+/// compares with the collator alone, equality included. `None` for any other
 /// function, which doesn't depend on the collation.
-pub fn icu_builtin(prosrc: &str) -> Option<Builtin> {
+pub fn icu_builtin(
+    prosrc: &str,
+    coll: std::sync::Arc<uca::Collator>,
+    deterministic: bool,
+) -> Option<Support> {
     use crate::text::{bpchartruelen, name_str};
-    fn t(a: &[u8], b: &[u8]) -> Ordering {
-        uca::compare_bytes(a, b)
+    type Part = fn(&[u8]) -> &[u8];
+    fn tx(a: &[u8]) -> &[u8] {
+        a
     }
-    fn bp(a: &[u8], b: &[u8]) -> Ordering {
-        t(&a[..bpchartruelen(a)], &b[..bpchartruelen(b)])
+    fn bp(a: &[u8]) -> &[u8] {
+        &a[..bpchartruelen(a)]
     }
-    fn nm(a: &[u8], b: &[u8]) -> Ordering {
-        t(name_str(a), name_str(b))
+    let nm: Part = name_str;
+    #[derive(Clone, Copy)]
+    enum Op {
+        Lt,
+        Le,
+        Gt,
+        Ge,
+        Cmp,
+        Eq,
+        Ne,
+        Larger,
+        Smaller,
     }
-    fn nt(a: &[u8], b: &[u8]) -> Ordering {
-        t(name_str(a), b)
-    }
-    fn tn(a: &[u8], b: &[u8]) -> Ordering {
-        t(a, name_str(b))
-    }
-    macro_rules! ops {
-        ($c:ident, $lt:literal $le:literal $gt:literal $ge:literal $bt:literal) => {
-            match prosrc {
-                $lt => return Some(f2!(|x: &[u8], y: &[u8]| $c(x, y).is_lt())),
-                $le => return Some(f2!(|x: &[u8], y: &[u8]| $c(x, y).is_le())),
-                $gt => return Some(f2!(|x: &[u8], y: &[u8]| $c(x, y).is_gt())),
-                $ge => return Some(f2!(|x: &[u8], y: &[u8]| $c(x, y).is_ge())),
-                $bt => return Some(f2!(|x: &[u8], y: &[u8]| $c(x, y))),
-                _ => {}
-            }
-        };
-    }
-    ops!(t, "text_lt" "text_le" "text_gt" "text_ge" "bttextcmp");
-    ops!(bp, "bpcharlt" "bpcharle" "bpchargt" "bpcharge" "bpcharcmp");
-    ops!(nm, "namelt" "namele" "namegt" "namege" "btnamecmp");
-    ops!(nt, "namelttext" "nameletext" "namegttext" "namegetext" "btnametextcmp");
-    ops!(tn, "textltname" "textlename" "textgtname" "textgename" "bttextnamecmp");
-    fn tl<'a>(x: &'a [u8], y: &'a [u8]) -> &'a [u8] {
-        if t(x, y).is_gt() { x } else { y }
-    }
-    fn ts<'a>(x: &'a [u8], y: &'a [u8]) -> &'a [u8] {
-        if t(x, y).is_lt() { x } else { y }
-    }
-    fn bl<'a>(x: &'a [u8], y: &'a [u8]) -> &'a [u8] {
-        if bp(x, y).is_ge() { x } else { y }
-    }
-    fn bs<'a>(x: &'a [u8], y: &'a [u8]) -> &'a [u8] {
-        if bp(x, y).is_le() { x } else { y }
-    }
-    Some(match prosrc {
-        "text_larger" => f2!(tl),
-        "text_smaller" => f2!(ts),
-        "bpchar_larger" => f2!(bl),
-        "bpchar_smaller" => f2!(bs),
-        _ => return None,
+    use Op::*;
+    let ops = |names: [&str; 5], l: Part, r: Part| {
+        names
+            .iter()
+            .zip([Lt, Le, Gt, Ge, Cmp])
+            .find(|e| *e.0 == prosrc)
+            .map(|e| (l, r, e.1))
+    };
+    let (l, r, op) = ops(
+        ["text_lt", "text_le", "text_gt", "text_ge", "bttextcmp"],
+        tx,
+        tx,
+    )
+    .or_else(|| {
+        ops(
+            ["bpcharlt", "bpcharle", "bpchargt", "bpcharge", "bpcharcmp"],
+            bp,
+            bp,
+        )
     })
+    .or_else(|| {
+        ops(
+            ["namelt", "namele", "namegt", "namege", "btnamecmp"],
+            nm,
+            nm,
+        )
+    })
+    .or_else(|| {
+        let n = [
+            "namelttext",
+            "nameletext",
+            "namegttext",
+            "namegetext",
+            "btnametextcmp",
+        ];
+        ops(n, nm, tx)
+    })
+    .or_else(|| {
+        let n = [
+            "textltname",
+            "textlename",
+            "textgtname",
+            "textgename",
+            "bttextnamecmp",
+        ];
+        ops(n, tx, nm)
+    })
+    .or(match prosrc {
+        "text_larger" => Some((tx, tx, Larger)),
+        "text_smaller" => Some((tx, tx, Smaller)),
+        "bpchar_larger" => Some((bp, bp, Larger)),
+        "bpchar_smaller" => Some((bp, bp, Smaller)),
+        "texteq" if !deterministic => Some((tx, tx, Eq)),
+        "textne" if !deterministic => Some((tx, tx, Ne)),
+        "bpchareq" if !deterministic => Some((bp, bp, Eq)),
+        "bpcharne" if !deterministic => Some((bp, bp, Ne)),
+        _ => None,
+    })?;
+    let tie_first = prosrc.starts_with("bpchar");
+    let cmp = move |a: &[u8], b: &[u8]| {
+        let (a, b) = (l(a), r(b));
+        if deterministic {
+            coll.compare_bytes(a, b)
+        } else {
+            coll.compare(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
+        }
+    };
+    Some(Support::new(move |d: &[Datum]| {
+        let (x, y): (&[u8], &[u8]) = (Arg::get(&d[0]), Arg::get(&d[1]));
+        let o = cmp(x, y);
+        match op {
+            Lt => o.is_lt().ret(),
+            Le => o.is_le().ret(),
+            Gt => o.is_gt().ret(),
+            Ge => o.is_ge().ret(),
+            Eq => o.is_eq().ret(),
+            Ne => o.is_ne().ret(),
+            Cmp => o.ret(),
+            // text_larger keeps the second on ties, bpchar_larger the first
+            Larger => (if o.is_gt() || (o.is_eq() && tie_first) {
+                x
+            } else {
+                y
+            })
+            .ret(),
+            Smaller => (if o.is_lt() || (o.is_eq() && tie_first) {
+                x
+            } else {
+                y
+            })
+            .ret(),
+        }
+    }))
 }
 
 static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {

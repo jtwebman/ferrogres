@@ -456,13 +456,13 @@ impl AggRun {
                 }
                 let builtin = cat
                     .collated_builtin(transfn, a.inputcollid)
-                    .or(plain_builtin(cat, transfn));
+                    .or(plain_builtin(cat, transfn).map(Support::from));
                 let strict = cat.proc(transfn).is_some_and(|p| p.proisstrict);
                 // max/min of an enum order by pg_enum.enumsortorder
                 let f = match proc_src(cat, transfn) {
                     "enum_larger" => Some(cat.enum_minmax_support(true)),
                     "enum_smaller" => Some(cat.enum_minmax_support(false)),
-                    _ => builtin.map(Support::from),
+                    _ => builtin,
                 };
                 let call = if f.is_none() || !strict {
                     let mut types = vec![transtype];
