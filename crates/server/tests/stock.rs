@@ -8655,8 +8655,9 @@ fn serializable_write_skew() {
 /// of `a` (VACUUM FULL, CLUSTER, ALTER TYPE), a REINDEX or DROP INDEX
 /// moves T1's locks to `a`'s heap, so T2's insert
 /// into `a` fails with 40001; so do T2's TRUNCATE and DROP TABLE of `a`.
-/// A procedure's transaction after COMMIT is serializable too. Same
-/// replies as stock.
+/// A procedure's transaction after COMMIT is serializable too. A
+/// transaction overlapping more than are kept still fails as a pivot.
+/// Same replies as stock.
 #[test]
 fn serializable_ddl() {
     let Some(bin) = bindir() else {
@@ -8730,6 +8731,22 @@ fn serializable_ddl() {
         (1, Run("commit")),
         (0, Run("select * from a order by id")),
         (0, Run("select * from b")),
+        // T0 overlaps more serializable transactions than are kept (some
+        // get summarized); reading their writes, then a write of what T3
+        // read, makes T0 a pivot
+        (
+            0,
+            Run("create procedure many(n int) language plpgsql as $$ begin for i in 1..n loop commit; insert into b values (i); end loop; end $$"),
+        ),
+        (1, Run("begin isolation level serializable")),
+        (1, Run("select * from a where id = 2")),
+        (2, Run("call many(1200)")),
+        (1, Run("select count(*) from b")),
+        (0, Run("begin isolation level serializable")),
+        (0, Run("select * from a where id = 2")),
+        (1, Run("update a set v = 9 where id = 2")),
+        (1, Run("rollback")),
+        (0, Run("commit")),
     ]);
     let (stock, ours) = both(&bin);
     let (a, b) = (lock_steps(&stock, 3, &steps), lock_steps(&ours, 3, &steps));
@@ -8737,7 +8754,7 @@ fn serializable_ddl() {
         a.iter()
             .filter(|l| l.contains("could not serialize"))
             .count()
-            >= 10,
+            >= 11,
         "{}",
         a.join("\n")
     );
