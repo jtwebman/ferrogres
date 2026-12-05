@@ -15,10 +15,9 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 Decisions that need a human. Agents: add here, then work on something else.
 
-Q3. **ICU collations (wrong results today).** collate.icu.utf8 (1,328 diff lines) sorts and compares ICU-collated text by raw bytes: wrong ORDER BY and WHERE results, not just output format. Options: (a) link the system ICU C library via FFI (needs ICU at build time, unsafe FFI + fuzz target, breaks the "few dependencies"/WASM goals unless optional), (b) implement the Unicode Collation Algorithm in Rust with generated DUCET/CLDR root tables (no dependency, works in WASM, big job; tailorings like `und-u-kf-upper` and nondeterministic collations on top), (c) leave ICU as a documented deviation for now. Lead's recommendation: (b), root collation first, behind the existing collation provider code.
-
 
 Answered:
+- Q3. ICU collations: (b) implement the Unicode Collation Algorithm in Rust with generated CLDR root tables (no ICU dependency, WASM-friendly), root first, then attributes/tailorings. Tasks P1-244, P1-245.
 - Q1. Push finished tasks straight to `main`. No GitHub Actions CI until a beta (CPU credits); all checks run locally via `scripts/check.sh`.
 - Q2. Use official TPC-H `dbgen` locally; never commit it.
 
@@ -1387,11 +1386,33 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: counts drop substantially (report); stock 0 diffs.
 
 ### P1-242 create_view: restrict_nonsystem_relation_kind, ruleutils deparse
-- status: doing (agent, branch p1-242)
+- status: done
+- note: create_view passes. restrict_nonsystem_relation_kind check hook + non-system view error (RlsEnv.restrict_view); whole-row t.*::type casts (get_rule_expr_toplevel), RowCompare always ROW(...), LATERAL recorded in stored rules, CAST(...) for unparseable SQL-syntax funcs, _N alias suffix clipped to 63, FuncExpr.syn (:joinsyn) for coerced JOIN USING columns. Left: non-system foreign table error (no FDW path); relabel-coerced USING columns still prefixed+cast.
 - deps: —
 - owns: crates/guc (check hook), crates/query (rewrite non-system view check, ruleutils deparse)
 - do: 203 run create_view (10): restrict_nonsystem_relation_kind GUC check hook + "access to non-system view \"%s\" is restricted" / foreign-table variant; ruleutils whole-row ::type casts, LATERAL/CAST deparse, _1 column name truncation.
 - done when: create_view passes (or leftovers listed); stock 0 diffs.
+
+### P1-244 ICU collations part 1: Rust UCA with CLDR root tables (Q3 decision)
+- status: doing (agent, branch p1-244)
+- deps: —
+- owns: new crate for collation (e.g. crates/uca) or the existing collation provider module, scripts/gen-uca.*, generated table file, crates/types / query call sites of the ICU provider
+- do: stock links ICU 79.1 (Unicode 18.0, collversion 153.144). Generate CLDR root collation element tables (allkeys_CLDR.txt of the CLDR release matching ICU 79) into a committed Rust table file via a generator script (no runtime dependency, like the unicode_norm tables). Implement UCA: NFD, CE lookup incl. contractions/expansions, implicit weights (CJK, unassigned), non-ignorable variable weighting (ICU root default), tertiary strength, level comparison; deterministic collations break ties bytewise like varstr_cmp. Wire every ICU-provider comparison (ORDER BY, comparisons, btree indexes, sorting, min/max, DISTINCT/GROUP BY sort paths) to it; pg_collation_actual_version / collversion 153.144. Oracle test: ORDER BY over a large varied string set (accents, case, punctuation, digits, CJK, emoji, Hangul, combining marks) identical to stock for und-x-icu / en-x-icu.
+- done when: oracle test identical; collate.icu.utf8 ordering hunks gone (report hunks before/after); stock 0 diffs.
+
+### P1-245 ICU collations part 2: locale attributes, nondeterministic collations, tailorings
+- status: todo
+- deps: P1-244
+- owns: the UCA crate/module, crates/query (nondeterministic equality/hash/LIKE), crates/catalog (CREATE COLLATION icu options)
+- do: BCP 47 -u- keywords (kf caseFirst upper/lower, ks strength level1..identical, ka shifted, kn numeric, kb backwards), CREATE COLLATION ... (provider = icu, deterministic = false, rules = '&a < b' tailoring syntax), nondeterministic collations (equality via collator, hashing via sort keys, LIKE/regex restrictions and errors, DISTINCT/GROUP BY/unique indexes), locale tailorings used by collate.icu.utf8 (find which: tr, sv, da, de phonebook ...), ICU case mapping for lower/upper/initcap per locale. Errors/warnings with upstream msgids.
+- done when: collate.icu.utf8 passes or leftovers listed; stock 0 diffs.
+
+### P1-243 planner: constant folding after pull-up, whole rows computed at scans
+- status: doing (agent, branch p1-243)
+- deps: —
+- owns: crates/query (plan: preprocess order / eval_const_expressions after pull_up_subqueries, scan whole-row Vars)
+- do: from P1-235/P1-240: folding runs before pull-up (ROW(1) vs '(1)'::record, unfolded (1 + 1), window run condition parens/InitPlan placement); scans don't compute whole rows (stock `Output: t.*, t.a`).
+- done when: those hunks drop (report); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2105,6 +2126,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-242: create_view passes (restrict_nonsystem_relation_kind, deparse fixes).
 - P1-240: DML plan sweep (whole rows, RLS InitPlans, hash join unmatched order, row marks); 25→10 hunks in returning/rowsecurity/merge/rowtypes.
 - P1-241: alter_table/updatable_views fixes (system catalogs, DETACH CONCURRENTLY, array type renames, view column updatability).
 - P1-239: DDL sweep; create_type and indexing pass, create_index 15→3.
