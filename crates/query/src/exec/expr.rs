@@ -1578,7 +1578,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         }
         Expr::RowCompare(r) => {
             let mut cmps = Vec::new();
-            for (op, fam) in r.opnos.iter().zip(&r.opfamilies) {
+            // (each column compared under its own collation)
+            let colls = r.inputcollids.iter().copied().chain(std::iter::repeat(0));
+            for ((op, fam), coll) in r.opnos.iter().zip(&r.opfamilies).zip(colls) {
                 let o = cat.oper(*op).ok_or_else(|| {
                     error!(
                         sqlstate::INTERNAL_ERROR,
@@ -1595,7 +1597,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                         *fam
                     )
                 })?;
-                cmps.push(function_support(cat, p.amproc)?.0);
+                cmps.push(collated_support(cat, p.amproc, coll)?);
             }
             ExprState::RowCompare {
                 strategy: r.rctype,

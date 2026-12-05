@@ -2067,6 +2067,13 @@ impl Query {
             flatten_group(h, 0, rti, &exprs);
         }
     }
+
+    /// `flatten_group_exprs` of one expression of this query.
+    pub fn flatten_group_expr(&self, e: &mut Expr) {
+        if let Some((rti, exprs)) = self.group_rte() {
+            flatten_group(e, 0, rti, exprs);
+        }
+    }
 }
 
 // matches src/backend/optimizer/util/var.c flatten_group_exprs_mutator
