@@ -8071,6 +8071,76 @@ fn row_lock_waits() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-31: two sessions waiting for each other's rows or tables: the one
+/// with the shorter deadlock_timeout fails with `deadlock detected` and
+/// the other goes ahead; lock upgrades that wait for each other fail at
+/// once. Same replies as stock (pids, xids, oids masked).
+#[test]
+fn deadlocks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table dl (id int primary key, v int)")),
+        (0, Run("create table dl2 ()")),
+        (0, Run("insert into dl values (1, 0), (2, 0)")),
+        (1, Run("set deadlock_timeout = '10ms'")),
+        // rows: both wait for the other's xid
+        (0, Run("begin")),
+        (1, Run("begin")),
+        (0, Run("update dl set v = 1 where id = 1")),
+        (1, Run("update dl set v = 2 where id = 2")),
+        (0, Blocks("update dl set v = 1 where id = 2")),
+        (1, Run("update dl set v = 2 where id = 1")),
+        (0, Await),
+        (1, Run("rollback")),
+        (0, Run("commit")),
+        // tables
+        (0, Run("begin")),
+        (1, Run("begin")),
+        (0, Run("lock table dl")),
+        (1, Run("lock table dl2")),
+        (0, Blocks("lock table dl2")),
+        (1, Run("lock table dl")),
+        (0, Await),
+        (1, Run("rollback")),
+        (0, Run("commit")),
+        // upgrades: the second one fails at once
+        (0, Run("begin")),
+        (1, Run("begin")),
+        (0, Run("lock table dl in access share mode")),
+        (1, Run("lock table dl in access share mode")),
+        (0, Blocks("lock table dl in access exclusive mode")),
+        (1, Run("reset deadlock_timeout")),
+        (1, Run("lock table dl in access exclusive mode")),
+        (0, Await),
+        (1, Run("rollback")),
+        (0, Run("commit")),
+        (0, Run("select * from dl order by id")),
+    ];
+    let mask = |v: Vec<String>| -> Vec<String> {
+        v.into_iter()
+            .map(|l| match l.strip_prefix("  detail: ") {
+                Some(d) => format!("  detail: {}", d.replace(|c: char| c.is_ascii_digit(), "")),
+                None => l,
+            })
+            .collect()
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = (
+        mask(lock_steps(&stock, 2, steps)),
+        mask(lock_steps(&ours, 2, steps)),
+    );
+    assert!(
+        a.iter().any(|l| l.contains("deadlock detected")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-23: concurrent writers wait, then READ COMMITTED rechecks the newest
 /// row version (EvalPlanQual): UPDATE recomputes from it and skips a row
 /// that no longer qualifies, DELETE and SELECT FOR UPDATE follow it, MERGE

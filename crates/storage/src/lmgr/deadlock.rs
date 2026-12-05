@@ -76,7 +76,10 @@ fn graph(procs: &Procs, map: &HashMap<RelTag, Entry>, xids: &XidWaits) -> Graph 
             let c = CONFLICTS[mode as usize];
             let mut add = |to_owner: u64, hard: bool| {
                 if let Some(to) = pid_of(&to_owner).filter(|&p| p != pid) {
-                    g.edges.entry(pid).or_default().push(Edge { to, to_owner, hard });
+                    g.edges
+                        .entry(pid)
+                        .or_default()
+                        .push(Edge { to, to_owner, hard });
                 }
             };
             for &(h, m) in &e.granted {
@@ -94,7 +97,14 @@ fn graph(procs: &Procs, map: &HashMap<RelTag, Entry>, xids: &XidWaits) -> Graph 
                 }
             }
             let tag = LockTag::Rel(*tag);
-            g.waits.insert(pid, Waiting { owner: o, tag, mode });
+            g.waits.insert(
+                pid,
+                Waiting {
+                    owner: o,
+                    tag,
+                    mode,
+                },
+            );
         }
     }
     for &(pid, w, e) in xids {
@@ -155,10 +165,8 @@ pub(super) fn deadlock_report(lines: impl Iterator<Item = (i32, LockTag, i32, i3
             id: "%s\n%s",
             args: errors::args![a, b],
         });
-    let mut e = error!(sqlstate::T_R_DEADLOCK_DETECTED, "deadlock detected").hint(
-        "See server log for query details.",
-        vec![],
-    );
+    let mut e = error!(sqlstate::T_R_DEADLOCK_DETECTED, "deadlock detected")
+        .hint("See server log for query details.", vec![]);
     e.detail = detail;
     e
 }
