@@ -156,3 +156,14 @@ SELECT routine_name, ordinal_position, parameter_name, parameter_default
   ORDER BY 1, 2;
 DROP FUNCTION dv_poly(int, int, text);
 DROP FUNCTION dv_exec(text);
+-- P1-238: polymorphic OUT columns of a SQL SRF resolve from the arguments
+CREATE FUNCTION dv_pf(anyelement, OUT a anyelement, OUT b int) RETURNS SETOF record
+  LANGUAGE sql AS 'select $1, 1 union all select $1, 2';
+SELECT dv_pf(5);
+SELECT (dv_pf('x'::text)).a, (dv_pf('x'::text)).b;
+SELECT pg_typeof((dv_pf(5::int8)).a);
+SELECT * FROM dv_pf(1.5::numeric);
+SELECT information_schema._pg_expandarray(ARRAY[5::oid,6]);
+SELECT (information_schema._pg_expandarray(ARRAY[5::oid,6])).x;
+SELECT * FROM information_schema._pg_expandarray(ARRAY['a','b']);
+DROP FUNCTION dv_pf(anyelement);

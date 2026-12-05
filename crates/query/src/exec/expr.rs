@@ -280,11 +280,22 @@ impl SetCall {
             let (Some(modes), Some(types)) = (&p.proargmodes, &p.proallargtypes) else {
                 return Ok(());
             };
-            modes
-                .iter()
-                .zip(types)
+            let outs: Vec<Oid> = (modes.iter().zip(types))
                 .filter(|(m, _)| matches!(m, b'o' | b'b' | b't'))
-                .map(|(_, &t)| record::attr_of_type(cat, t))
+                .map(|(_, &t)| t)
+                .collect();
+            // resolve_polymorphic_tupdesc: from the actual arguments
+            let outs = if outs.iter().any(|&t| crate::analyze::is_polymorphic(t)) {
+                let actual: Vec<Oid> = expand_function_arguments(cat, f)?
+                    .iter()
+                    .map(Expr::typ)
+                    .collect();
+                resolve_polymorphic(cat, &actual, &p.proargtypes, outs)?
+            } else {
+                outs
+            };
+            outs.into_iter()
+                .map(|t| record::attr_of_type(cat, t))
                 .collect()
         } else {
             return Ok(());
@@ -826,25 +837,52 @@ fn recheck_cast_function_args(
     {
         return Ok(());
     }
-    let sp = catalog::SearchPath {
+    let sp = bare_search_path();
+    let cx = bare_cx(cat, &sp);
+    let actual: Vec<Oid> = args.iter().map(Expr::typ).collect();
+    cx.enforce_generic_type_consistency(&actual, &mut declared, p.prorettype)?;
+    cx.make_fn_arguments(args, &actual, &declared)
+}
+
+fn bare_search_path() -> catalog::SearchPath {
+    catalog::SearchPath {
         path: vec![],
         creation: None,
         temp_creation_pending: false,
         temp: None,
         role: 0,
-    };
-    let cx = crate::analyze::Cx {
+    }
+}
+
+fn bare_cx<'a>(cat: &'a CatalogSnapshot, sp: &'a catalog::SearchPath) -> crate::analyze::Cx<'a> {
+    crate::analyze::Cx {
         cat,
-        sp: &sp,
+        sp,
         sql: "",
         dt: crate::exec::typeio::default_dt(),
         params: None,
         warnings: Default::default(),
         opened: Default::default(),
-    };
-    let actual: Vec<Oid> = args.iter().map(Expr::typ).collect();
-    cx.enforce_generic_type_consistency(&actual, &mut declared, p.prorettype)?;
-    cx.make_fn_arguments(args, &actual, &declared)
+    }
+}
+
+/// `resolve_polymorphic_tupdesc`: the polymorphic column types in `cols`
+/// resolved from the call's actual argument types.
+pub(crate) fn resolve_polymorphic(
+    cat: &CatalogSnapshot,
+    actual: &[Oid],
+    declared: &[Oid],
+    mut cols: Vec<Oid>,
+) -> Result<Vec<Oid>> {
+    let sp = bare_search_path();
+    let cx = bare_cx(cat, &sp);
+    for t in cols
+        .iter_mut()
+        .filter(|t| crate::analyze::is_polymorphic(**t))
+    {
+        *t = cx.enforce_generic_type_consistency(actual, &mut declared.to_vec(), *t)?;
+    }
+    Ok(cols)
 }
 
 /// `ExecInitExpr`.
