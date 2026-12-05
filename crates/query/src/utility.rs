@@ -1207,6 +1207,7 @@ pub(crate) fn create_relation_ext(
     let mut ps = ParseState::new(cx);
     let mut columns = Vec::new();
     let mut raw_default_deps: Vec<Vec<(Oid, Oid, i32)>> = Vec::new();
+    let mut late_defaults: Vec<(String, &ast::Node)> = Vec::new();
     let mut tcons = crate::constraints::TableConstraints::default();
     // A partition's `col WITH OPTIONS ...` (MergeAttributes' saved_columns).
     let mut part_opts: Vec<&ast::ColumnDef> = Vec::new();
@@ -1293,7 +1294,32 @@ pub(crate) fn create_relation_ext(
         };
         let folded = crate::constraints::constraint_attrs(cx, &col.constraints)?;
         crate::constraints::collect_column(cx, &col.colname, &folded, &mut tcons)?;
-        let (mut c, default) = column_def(&mut ps, col, &rv.relname, false)?;
+        let (mut c, default) = match column_def(&mut ps, col, &rv.relname, false) {
+            // A default naming the table's own rowtype can only be cooked
+            // once the table exists (heap_create_with_catalog makes the
+            // type first): retry without it, cook it below.
+            Err(e)
+                if e.code == sqlstate::UNDEFINED_OBJECT
+                    && col
+                        .constraints
+                        .iter()
+                        .any(|k| k.contype == ConstrType::Default) =>
+            {
+                let mut bare = col.clone();
+                bare.constraints
+                    .retain(|k| k.contype != ConstrType::Default);
+                let r = column_def(&mut ps, &bare, &rv.relname, false).map_err(|_| e)?;
+                late_defaults.extend(
+                    col.constraints
+                        .iter()
+                        .filter(|k| k.contype == ConstrType::Default)
+                        .filter_map(|k| k.raw_expr.as_ref())
+                        .map(|raw| (col.colname.clone(), raw)),
+                );
+                r
+            }
+            r => r?,
+        };
         c.default_deps = match &default {
             Some(e) => expr_references(cx.cat, e)?,
             None => Vec::new(),
@@ -1493,6 +1519,30 @@ pub(crate) fn create_relation_ext(
         if let Some(con) = snap.not_null_constraint(relid, attnum).map(|c| c.oid) {
             ctx.xact.command_counter_increment()?;
             snap = snap.set_constraint_state(ctx.xact, con, (true, 0, true), None)?;
+        }
+    }
+    for (name, raw) in &late_defaults {
+        ctx.xact.command_counter_increment()?;
+        let a = snap.attribute_by_name(relid, name).unwrap().clone();
+        let pcx = Cx {
+            cat: &snap,
+            sp: cx.sp,
+            sql: cx.sql,
+            params: None,
+            warnings: Default::default(),
+            opened: Default::default(),
+            dt: cx.dt,
+        };
+        let mut ps = ParseState::new(&pcx);
+        if let Some(e) = cook_default(&mut ps, raw, name, a.atttypid, a.atttypmod)? {
+            let deps = expr_references(&snap, &e)?;
+            snap = snap.set_default_gen(
+                ctx.xact,
+                relid,
+                a.attnum,
+                Some((&node_to_string(&e), &deps)),
+                0,
+            )?;
         }
     }
     // The generation expressions need the table to exist.

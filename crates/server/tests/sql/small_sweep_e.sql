@@ -100,3 +100,11 @@ CREATE FUNCTION ins_ord_f() RETURNS void LANGUAGE sql BEGIN ATOMIC
 \sf ins_ord_f
 SELECT ins_ord_f();
 SELECT * FROM ins_ord;
+
+-- P1-251: a column default naming the table's own rowtype
+CREATE TABLE rowself_def251 (a int, b int DEFAULT ('(5,6)'::rowself_def251).a);
+INSERT INTO rowself_def251 (a) VALUES (1);
+SELECT * FROM rowself_def251;
+\d rowself_def251
+DROP TABLE rowself_def251;
+CREATE TABLE rowself_def251 (a int, b int DEFAULT ('(5,6)'::nosuch251).a);
