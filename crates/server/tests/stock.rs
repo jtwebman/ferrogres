@@ -8293,6 +8293,92 @@ fn concurrent_rechecks() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-25: an FK insert's check (FOR KEY SHARE on the referenced row)
+/// waits for a concurrent delete, also of a version newer than the one
+/// it sees (a non-key update then a delete), then fails or, after a
+/// rollback, succeeds; a non-key update alone doesn't block it. Under
+/// REPEATABLE READ a check against a partitioned key sees rows committed
+/// since, and a cascade reaching a row the transaction snapshot doesn't
+/// see fails with a serialization error. Same replies as stock.
+#[test]
+fn concurrent_fk_checks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table pk (id int primary key, note text)")),
+        (0, Run("create table fk (id int references pk)")),
+        (
+            0,
+            Run("insert into pk values (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')"),
+        ),
+        // delete commits: the insert fails
+        (0, Run("begin")),
+        (0, Run("delete from pk where id = 1")),
+        (1, Blocks("insert into fk values (1)")),
+        (0, Run("commit")),
+        (1, Await),
+        // non-key update, then delete of the new version
+        (0, Run("begin")),
+        (0, Run("update pk set note = 'x' where id = 2")),
+        (0, Run("delete from pk where id = 2")),
+        (1, Blocks("insert into fk values (2)")),
+        (0, Run("rollback")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("update pk set note = 'y' where id = 4")),
+        (0, Run("delete from pk where id = 4")),
+        (1, Blocks("insert into fk values (4)")),
+        (0, Run("commit")),
+        (1, Await),
+        // a non-key update alone doesn't block
+        (0, Run("begin")),
+        (0, Run("update pk set note = 'z' where id = 3")),
+        (1, Run("insert into fk values (3)")),
+        (0, Run("commit")),
+        (0, Run("select * from fk order by id")),
+        // REPEATABLE READ against a partitioned key
+        (
+            0,
+            Run("create table ppk (id int primary key) partition by list (id)"),
+        ),
+        (
+            0,
+            Run("create table ppk1 partition of ppk for values in (1, 2)"),
+        ),
+        (0, Run("create table pfk (id int references ppk)")),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select count(*) from ppk")),
+        (0, Run("insert into ppk values (1)")),
+        (1, Run("insert into pfk values (1)")),
+        (1, Run("commit")),
+        // cascade reaching a row the transaction snapshot doesn't see
+        (0, Run("create table root (id int primary key)")),
+        (0, Run("insert into root values (5)")),
+        (
+            0,
+            Run("create table leafr (id int references root on delete cascade)"),
+        ),
+        (0, Run("begin isolation level repeatable read")),
+        (0, Run("insert into leafr values (5)")),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Blocks("delete from root where id = 5")),
+        (0, Run("commit")),
+        (1, Await),
+        (1, Run("rollback")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-21: SERIALIZABLE is SSI. Write skew (each reads what the other
 /// writes) fails one COMMIT with 40001, whether the reads are seq scans
 /// (relation SIREAD locks) or index scans (btree page and tuple locks,
