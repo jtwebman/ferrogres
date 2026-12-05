@@ -1363,7 +1363,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the query matches stock; field-select check exact; stock 0 diffs.
 
 ### P1-239 DDL sweep: create_type, create_index, indexing
-- status: doing (agent, branch p1-239)
+- status: done
+- note: create_type 14→0, indexing 16→0, create_index 15→3. typmodin/typmodout chosen by function (user types borrowing numeric/varchar typmodin), shell-type typmod error, base type DEFAULT applied, INSERT/COPY of C-I/O user types, pg_input_is_valid hard errors for C input fns; CIC/DIC/REINDEX SCHEMA|SYSTEM|DATABASE/partitioned transaction-block checks (session block_state), REINDEX VERBOSE, REINDEX CONCURRENTLY skips invalid/exclusion; failed CIC commits invalid index then raises (session cic/leftover); VACUUM FULL keeps invalid unique index invalid; partitioned PK duplicate errors, connoinherit kept on attach, DROP COLUMN drops dependent partitioned indexes, exclusion ops in index comparison. Left: REINDEX CONCURRENTLY failure should name _ccnew and leave it invalid; plpgsql CONTEXT shows schema-qualified function name in one case.
 - deps: —
 - owns: crates/query (typecmds typmod in/out, indexcmds CONCURRENTLY/REINDEX checks, partitioned index naming/attach, DROP COLUMN dependents), crates/catalog
 - do: 203 run: create_type (14 hunks: user type typmod_in/typmod_out → "type modifier is not allowed for type \"%s\"" / "type modifier cannot be specified for shell type \"%s\"", widget input syntax error, follow-on mytab/myvarchar_lower errors); create_index (15: CREATE INDEX CONCURRENTLY / REINDEX TABLE|SCHEMA CONCURRENTLY "cannot run inside a transaction block", REINDEX CONCURRENTLY warnings for invalid / exclusion indexes, concur_reindex_ind5 follow-ons); indexing (16: partitioned expression index child names idxpart1_expr_idx, "multiple primary keys for table \"%s\" are not allowed", "DROP COLUMN of a column with dependent objects in catalog 1259 is not supported yet").
@@ -1375,6 +1376,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (plan: ModifyTable result rel naming/aliasing, row marks/junk columns, whole-row Var r.*, RLS InitPlans with join removal, MERGE join order/outputs)
 - do: 203 run: returning (9: `Update on pg_temp.foo foo_1` alias/naming, junk ctid/tableoid columns, scan alias), merge (6: trigger/action row order (2,20) DELETE before UPDATE, MERGE join side/outputs with SubPlan join filter), rowsecurity (6: unused InitPlan from a removed rel's RLS qual kept in stock; Result over Append for `SELECT *, t1`), rowtypes (4: `r.*` whole-row Var kept as one Var instead of ROW(r.a, r.b) expansion in a CTE scan; IS NULL on a whole row; subquery pull-up of FROM-less select feeding a SubPlan).
 - done when: counts drop (report); stock 0 diffs.
+
+### P1-241 sweep G: alter_table, updatable_views, create_view
+- status: doing (agent, branch p1-241)
+- deps: —
+- owns: crates/query (tablecmds: allow_system_table_mods / system catalog rename, DETACH PARTITION CONCURRENTLY, array type rename, view updatability column checks, restrict_nonsystem_relation_kind)
+- do: 203 run: alter_table (31 hunks: "permission denied: \"%s\" is a system catalog" for ALTER TABLE on a table moved into pg_catalog / allow_system_table_mods, follow-on old_system_table; DETACH PARTITION CONCURRENTLY not supported; list_parted2 column b follow-ons; _attmp_array implicit array type rename/collision (makeArrayTypeName, RenameTypeInternal moving the array type)); updatable_views (18: "cannot update column \"%s\" of view \"%s\"" + DETAIL "View columns that are not columns of their base relation are not updatable." for UPDATE/INSERT of non-updatable view columns, plus others); create_view (10: restrict_nonsystem_relation_kind "access to non-system view \"%s\" is restricted", others).
+- done when: counts drop substantially (report); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2088,6 +2096,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-239: DDL sweep; create_type and indexing pass, create_index 15→3.
 - P1-238: polymorphic SQL SRF result types resolved outside FROM.
 - P1-237: fixed P1-231 regressions (plpgsql trigger row typmods, field select on anyelement).
 - P1-236: extended statistics in selectivity; stats_ext 47→11.
