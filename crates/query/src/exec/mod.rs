@@ -785,8 +785,11 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     cx.start(plan)?;
     let n = init_node(cx, plan)?;
     Ok(match &cx.instr {
-        Some(i) => Node::Instr(Box::new(instr::InstrNode::new(i.resolve(plan), n))),
-        None => n,
+        // (EvalPlanQual's run of the plan isn't counted)
+        Some(i) if cx.epq.scans.borrow().is_none() => {
+            Node::Instr(Box::new(instr::InstrNode::new(i.resolve(plan), n)))
+        }
+        _ => n,
     })
 }
 
