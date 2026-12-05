@@ -1579,7 +1579,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the 7 specs pass under scripts/isolation.sh.
 
 ### P2-34 pg_cancel_backend / pg_terminate_backend — 3 specs
-- status: doing (agent, branch p2-34)
+- status: done
+- note: funcs.rs pg_cancel_backend / pg_terminate_backend(pid, timeout) per signalfuncs.c; Session.signal (SignalHook, Sig::{Exists,Cancel,Terminate}) set by server/session.rs over the session registry. Cancel = CancelRequest flag; terminate sets terminate + wakes the read → 57P01 FATAL, temp cleanup. Stock test signal_backends. temp-schema-cleanup passes; detach-partition-concurrently-3/4 get past the cancel (rest P2-35). Gaps: no autovacuum-worker codes, aux processes are 'not a backend', singular msgid only for timeout warning.
 - deps: —
 - owns: crates/query/src/exec/funcs.rs (signal functions), crates/server (session registry flags)
 - do: `function pg_cancel_backend is not implemented yet` (detach-partition-concurrently-3, -4) and `function pg_terminate_backend is not implemented yet` (temp-schema-cleanup; stock prints `FATAL:  terminating connection due to administrator command` and the temp schema gets cleaned). The server already has per-session cancel/terminate flags (server/src/dbcommands.rs terminate_others, DROP DATABASE ... FORCE); expose them to the query crate. Upstream: src/backend/storage/ipc/signalfuncs.c pg_signal_backend (permission checks and msgids, `PID %d is not a PostgreSQL backend process`), pg_terminate_backend's timeout argument.
@@ -2340,6 +2341,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-34 pg_cancel_backend / pg_terminate_backend
 - P2-25 RI checks under concurrency: fresh/crosscheck snapshots, FOR KEY SHARE follows updates (4 specs)
 - P1-251 small-hunk sweep E: RLS in SQL functions, own-rowtype defaults, CLUSTER tuplesort, EXPLAIN prefixes
 - P2-21 slice (a) SSI core: predicate locks heap/btree, write skew now fails with 40001
