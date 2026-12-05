@@ -465,9 +465,9 @@ impl Pool {
             return Err(invalid_page(&rel, fork, blk));
         };
         f.descs[i].dirty = true;
-        if !self.touched.contains_key(&tag) {
-            self.touched.insert(tag, Some(copy_page(f.frame(i))));
-        }
+        (self.touched)
+            .entry(tag)
+            .or_insert_with(|| Some(copy_page(f.frame(i))));
         Ok(self.frames.get_mut().frame_mut(i))
     }
 
