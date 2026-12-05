@@ -438,13 +438,16 @@ fn tracks_io_op(bk: &str, obj: usize, ctx: usize, op: usize) -> bool {
     !(strategy && op == FSYNC)
 }
 
-/// The count of an I/O cell: the client backend's hits, reads and extends
-/// and WAL writes; the checkpointer's relation writes and fsyncs.
+/// The count of an I/O cell: the client backend's hits, reads, extends,
+/// evictions (and the writes they took) and WAL writes; the checkpointer's
+/// relation writes and fsyncs.
 fn io_count(bk: &str, obj: usize, ctx: usize, op: usize, v: &IoView) -> i64 {
     match (bk, obj, ctx, op) {
         ("client backend", 0, 3, 2) => v.hits,
         ("client backend", 0, 3, 6) => v.reads,
         ("client backend", 0, 3, 5) => v.extends,
+        ("client backend", 0, 3, 0) => v.evictions,
+        ("client backend", 0, 3, 7) => v.evict_writes,
         ("client backend", 2, 3, 7) => v.wal_writes,
         ("client backend", 2, 3, 1) => v.wal_fsyncs,
         ("checkpointer", 0, 3, 7) => v.writes,

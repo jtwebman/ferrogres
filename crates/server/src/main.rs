@@ -230,6 +230,7 @@ fn start() -> Result<(), PgError> {
     };
     let cluster = Arc::new(Cluster::startup(&data_dir, wal, &mut |m| log(&m)).map_err(fatal)?);
     runtime_gucs(&mut guc, &data_dir, &cluster);
+    cluster.set_shared_buffers(guc.int("shared_buffers").max(16) as usize);
     let port = guc.int("port") as u16;
     let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);
     let procs = (0..guc.int("max_connections").max(1) as u32).collect();

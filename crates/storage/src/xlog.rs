@@ -683,6 +683,15 @@ impl Wal {
         Ok(())
     }
 
+    /// `XLogFlush(lsn)`: make WAL durable at least up to `lsn` (all of it
+    /// if that's past the end: an unlogged page's fake LSN never fails).
+    pub fn flush_to(&mut self, smgr: &Smgr, lsn: Lsn) -> Result<()> {
+        if self.failed.is_none() && self.flushed >= lsn {
+            return Ok(());
+        }
+        self.flush(smgr)
+    }
+
     /// Insert a record with no block references.
     pub fn insert_simple(&mut self, smgr: &Smgr, rec: &Record) -> Result<Lsn> {
         let bytes = assemble(rec, &[], self.redo);
