@@ -456,8 +456,16 @@ fn values_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Res
     let RteKind::Relation { relid, relkind, .. } = q.rtable[q.result_relation - 1].kind else {
         return Ok(());
     };
-    // a view's markers are resolved against its base table (rewrite_target_view)
-    if relkind == b'v' {
+    // an auto-updatable view's markers are resolved against its base table
+    // (rewrite_target_view); one with an INSTEAD OF trigger or an
+    // unconditional INSTEAD rule gets its own default, else NULL
+    if relkind == b'v'
+        && !view_has_instead_trigger(cat, relid, CmdType::Insert)
+        && !cat
+            .rules(relid)
+            .iter()
+            .any(|r| r.ev_type == b'3' && r.is_instead && &*r.ev_qual == "<>")
+    {
         return Ok(());
     }
     let is_marker = |e: &Expr| matches!(e, Expr::NextValue(n) if n.seqid == 0);
