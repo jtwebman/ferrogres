@@ -2350,13 +2350,24 @@ impl<'a> Ex<'a> {
             None if let Plan::ModifyTable {
                 returning,
                 operation,
+                rti,
+                children,
                 ..
             } = sh.p =>
             {
                 // (stock names the table of an INSERT's columns always)
                 let prefix = prefix || *operation == CmdType::Insert;
+                // the first result relation's list (set_plan_refs): an
+                // inheritance tree's first member's
                 (returning.iter())
-                    .map(|e| self.deparse_top(e, sh.p, sh.lvl, prefix))
+                    .map(|e| match children.first() {
+                        Some(c) if c.rti != *rti => {
+                            let mut e = e.clone();
+                            crate::plan::inherit::translate(&mut e, *rti, c);
+                            self.deparse_top(&e, sh.p, sh.lvl, prefix)
+                        }
+                        _ => self.deparse_top(e, sh.p, sh.lvl, prefix),
+                    })
                     .collect()
             }
             None if let Plan::Result {

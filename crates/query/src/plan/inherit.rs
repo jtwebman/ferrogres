@@ -142,16 +142,10 @@ pub(super) fn expand_inherited_tables(
                 resjunk: true,
             },
         );
-        // after the other tables' row marks (add_row_identity_columns
-        // runs at the expansion, after preprocess_targetlist)
-        let marks = (q.target_list[at + 2..].iter())
-            .take_while(|t| {
-                matches!(&t.expr, Expr::Var(v) if v.varno != q.result_relation)
-                    && matches!(t.resname.as_deref(), Some("ctid" | "tableoid"))
-                    || t.resname.as_deref() == Some("wholerow")
-            })
-            .count();
-        q.target_list[at..at + 2 + marks].rotate_left(2);
+        // last, after the other tables' row marks and RETURNING's columns
+        // (add_row_identity_columns runs at the expansion, after
+        // preprocess_targetlist)
+        q.target_list[at..].rotate_left(2);
         super::renumber_junk(&mut q.target_list);
     }
     Ok(out)
@@ -286,7 +280,7 @@ pub(super) fn member_qual_const(
     walk(cat, c, &q)
 }
 
-pub(super) fn translate(e: &mut Expr, rti: usize, c: &InhChild) {
+pub(crate) fn translate(e: &mut Expr, rti: usize, c: &InhChild) {
     if let Expr::Var(v) = e
         && v.varno == rti
         && v.varlevelsup == 0

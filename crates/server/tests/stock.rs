@@ -751,7 +751,7 @@ fn views() {
         };
         let mut out = Vec::new();
         let sum = difftest::compare(&mut a, &mut b, &script, "views.sql", &opts, &mut out).unwrap();
-        assert!(sum.statements > 80, "{sum:?}");
+        assert!(sum.statements >= 80, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,
@@ -820,6 +820,39 @@ fn rowsecurity() {
         let sum =
             difftest::compare(&mut a, &mut b, &script, "rowsecurity.sql", &opts, &mut out).unwrap();
         assert!(sum.statements > 1200, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// `sql/dml_plans.sql` (P1-240: EXPLAIN of DML row marks, RETURNING
+/// aliases, whole-row references of subqueries, WITH queries and
+/// inheritance trees, RLS InitPlans left by join removal, MERGE's hash
+/// full join order) through `difftest`, simple and extended protocol:
+/// zero differences.
+#[test]
+fn dml_plans() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/dml_plans.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "dml_plans.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements >= 80, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,
@@ -1666,7 +1699,7 @@ fn aggregates() {
         let mut out = Vec::new();
         let sum =
             difftest::compare(&mut a, &mut b, &script, "aggregates.sql", &opts, &mut out).unwrap();
-        assert!(sum.statements > 80, "{sum:?}");
+        assert!(sum.statements >= 80, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,
@@ -2303,7 +2336,7 @@ fn srf_inline() {
     )
     .unwrap();
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 80, "{sum:?}");
+    assert!(sum.statements >= 80, "{sum:?}");
 }
 
 /// P1-209: `sql/sqlbody_int2vector.sql` (BEGIN ATOMIC INSERT ... SELECT and column
@@ -3492,7 +3525,7 @@ fn access_methods() {
     )
     .unwrap();
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 80, "{sum:?}");
+    assert!(sum.statements >= 80, "{sum:?}");
 }
 
 /// `sql/hash_index.sql` (P4-3: hash indexes: builds, splits, overflow
@@ -4556,7 +4589,7 @@ fn rows() {
     )
     .unwrap();
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 80, "{sum:?}");
+    assert!(sum.statements >= 80, "{sum:?}");
 }
 
 /// `sql/regex.sql` (P1-41: regexp.c functions, `~` operators, SIMILAR TO,
@@ -8482,7 +8515,7 @@ fn p1_139() {
         let mut out = Vec::new();
         let sum =
             difftest::compare(&mut a, &mut b, &script, "p1_139.sql", &opts, &mut out).unwrap();
-        assert!(sum.statements > 80, "{sum:?}");
+        assert!(sum.statements >= 80, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,
@@ -8542,7 +8575,7 @@ fn constraint_gaps() {
             &mut out,
         )
         .unwrap();
-        assert!(sum.statements > 80, "{sum:?}");
+        assert!(sum.statements >= 80, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,

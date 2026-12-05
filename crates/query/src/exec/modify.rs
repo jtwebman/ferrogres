@@ -1474,20 +1474,20 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             }
             _ => {
                 let mut row = input;
+                // the row identity: ctid before the other tables' marks and
+                // RETURNING's columns; an inheritance tree's tableoid and
+                // ctid last
+                let inherited = (!children.is_empty())
+                    .then(|| (row.pop().flatten(), row.pop().flatten()));
                 extra_row = row.split_off(row.len() - extras.len());
-                // the row identity: ctid before the other tables' marks,
-                // an inheritance tree's tableoid and ctid after them
-                if children.is_empty() {
-                    row.truncate(row.len() - nmarks);
-                }
-                let ctid = row.pop().flatten().expect("ctid");
-                let tableoid = match children.is_empty() {
-                    true => *relid,
-                    false => row.pop().flatten().expect("tableoid").as_oid(),
+                row.truncate(row.len() - nmarks);
+                let (ctid, tableoid) = match inherited {
+                    Some((ctid, tableoid)) => (
+                        ctid.expect("ctid"),
+                        tableoid.expect("tableoid").as_oid(),
+                    ),
+                    None => (row.pop().flatten().expect("ctid"), *relid),
                 };
-                if !children.is_empty() {
-                    row.truncate(row.len() - nmarks);
-                }
                 let tid = tid_of(&ctid);
                 // The old row, with the new values over it (UPDATE), or
                 // for RETURNING (DELETE).
