@@ -1738,6 +1738,8 @@ pub struct RowMark {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LockMark {
     pub relid: Oid,
+    /// The range table entry locked (EvalPlanQual's test tuple goes there).
+    pub rti: usize,
     pub col: usize,
     pub tableoid: Option<usize>,
     pub strength: parser::ast::LockClauseStrength,

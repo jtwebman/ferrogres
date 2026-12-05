@@ -104,6 +104,19 @@ pub struct ExecCx<'a> {
     /// (`ScanRelIsReadOnly`, statement-wide: no UPDATE/DELETE/MERGE, no
     /// FOR UPDATE/SHARE).
     pub(crate) scan_read_only: bool,
+    /// EvalPlanQual's re-run of a plan (`es_epq_active`).
+    pub(crate) epq: Epq,
+}
+
+/// `EPQState`, as far as scans see it: while `scans` is set, a scan of a
+/// range table entry in it returns just that row version, if any
+/// (execScan.h `ExecScanFetch`); `latest` is the row version an UPDATE or
+/// DELETE goes on with after the recheck, readable whatever the snapshot
+/// says (`table_tuple_fetch_row_version` with `SnapshotAny`).
+#[derive(Default)]
+pub(crate) struct Epq {
+    pub scans: RefCell<Option<EpqScans>>,
+    pub latest: std::cell::Cell<Option<(Oid, storage::Tid)>>,
 }
 
 /// A computed initplan: its parameter generation, value, and plan (kept
@@ -176,6 +189,7 @@ impl<'a> ExecCx<'a> {
             param_gen: Default::default(),
             initplans: Default::default(),
             scan_read_only: !plan_writes(&p.plan) && !p.ctes.iter().any(plan_writes),
+            epq: Default::default(),
         }
     }
 
@@ -391,15 +405,17 @@ impl ExecCx<'_> {
 }
 
 /// nodeLockRows.c `ExecLockRows` for one mark: lock `row`'s row of the
-/// mark's table; `false` drops the row (deleted meanwhile under READ
-/// COMMITTED, locked with SKIP LOCKED, or changed by this command).
+/// mark's table, under READ COMMITTED its newest version
+/// (`TUPLE_LOCK_FLAG_FIND_LAST_VERSION`); the tid locked, or `None` to drop
+/// the row (deleted meanwhile under READ COMMITTED, locked with SKIP
+/// LOCKED, or changed by this command).
 fn lock_row(
     cx: &ExecCx,
     m: &crate::nodes::LockMark,
     loc: storage::RelFileLocator,
     rel: &str,
     row: &Row,
-) -> Result<bool> {
+) -> Result<Option<storage::Tid>> {
     use parser::ast::{LockClauseStrength as S, LockWaitPolicy as W};
     use storage::TmFailure;
     use storage::heapam::LockMode;
@@ -420,11 +436,15 @@ fn lock_row(
         W::Error => WaitPolicy::Error,
     };
     let w = cx.wait(rel);
-    match storage::heapam::lock_tuple(cx.xact, &w, policy, loc, tid, mode, cx.snapshot.curcid)? {
-        Ok(()) => Ok(true),
-        Err(TmFailure::WouldBlock | TmFailure::SelfModified { .. }) => Ok(false),
-        Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => Ok(false),
-        Err(TmFailure::Deleted { .. }) => Err(error!(
+    let (x, cid) = (cx.xact, cx.snapshot.curcid);
+    let r = if cx.xact_snapshot {
+        storage::heapam::lock_tuple(x, &w, policy, loc, tid, mode, cid)?.map(|_| tid)
+    } else {
+        storage::heapam::lock_latest(x, &w, policy, loc, tid, mode, cid)?
+    };
+    match r {
+        Ok(t) => Ok(Some(t)),
+        Err(TmFailure::Deleted { .. }) if cx.xact_snapshot => Err(error!(
             sqlstate::T_R_SERIALIZATION_FAILURE,
             "could not serialize access due to concurrent delete"
         )),
@@ -432,12 +452,7 @@ fn lock_row(
             sqlstate::T_R_SERIALIZATION_FAILURE,
             "could not serialize access due to concurrent update"
         )),
-        // Our own msgid: stock locks the newest version and rechecks the
-        // query's quals on it (EvalPlanQual).
-        Err(_) => Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "could not lock a row updated by a concurrent transaction: READ COMMITTED rechecks are not supported yet"
-        )),
+        Err(_) => Ok(None),
     }
 }
 
@@ -501,6 +516,8 @@ pub enum Node {
         /// reads the row mark's ctid, execCurrent.c `execCurrentOf`): the
         /// mark's table, the member the row is in, its tid.
         last: Vec<(Oid, Oid, storage::Tid)>,
+        /// The child's plan, for EvalPlanQual.
+        plan: Box<Plan>,
     },
     Limit {
         child: Box<Node>,
@@ -773,6 +790,123 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     })
 }
 
+/// execScan.h `ExecScanFetch` under EvalPlanQual: a scan of a relation
+/// with a test tuple returns that tuple if it passes the scan's quals (the
+/// index conditions rechecked too, `ExecIndexRecheck`); a result relation
+/// without one returns nothing (`relsubs_blocked`).
+fn epq_scan(cx: &ExecCx, plan: &Plan) -> Result<Option<Node>> {
+    let scans = cx.epq.scans.borrow();
+    let Some(map) = scans.as_ref() else {
+        return Ok(None);
+    };
+    let mut tidcond = None;
+    let (scanrelid, relid, cols, quals): (_, _, _, Vec<&crate::nodes::Expr>) = match plan {
+        Plan::SeqScan {
+            scanrelid,
+            relid,
+            cols,
+            qual,
+            ..
+        } => (scanrelid, relid, cols, qual.iter().collect()),
+        Plan::TidScan {
+            scanrelid,
+            relid,
+            cols,
+            qual,
+            tidcond: c,
+            ..
+        } => {
+            // TidRecheck / TidRangeRecheck: the version's ctid must still
+            // be one asked for (WHERE CURRENT OF: whatever it is now)
+            if !matches!(c, crate::nodes::Expr::CurrentOf(_)) {
+                tidcond = Some(c);
+            }
+            (scanrelid, relid, cols, qual.iter().collect())
+        }
+        Plan::IndexScan {
+            scanrelid,
+            relid,
+            cols,
+            qual,
+            index,
+            ..
+        } => (
+            scanrelid,
+            relid,
+            cols,
+            (qual.iter())
+                .chain(index.quals.iter().map(|(_, e)| e))
+                .collect(),
+        ),
+        Plan::BitmapHeapScan {
+            scanrelid,
+            relid,
+            cols,
+            qual,
+            recheck,
+            ..
+        } => (scanrelid, relid, cols, qual.iter().chain(recheck).collect()),
+        _ => return Ok(None),
+    };
+    let Some(slot) = (map.by_rti.get(scanrelid)).or_else(|| map.by_rel.get(relid)) else {
+        return Ok(None);
+    };
+    let mut rows = Vec::new();
+    let l = layout_of(&plan.layout());
+    if let Some(tid) = slot {
+        let h = indexscan::HeapCols::new(cx, *relid, cols)?;
+        let loc = cx.io.cat.locator(cx.cluster, *relid)?;
+        if let Some(t) = storage::heapam::read_tuple(cx.cluster, loc, *tid)? {
+            let row = h.row(cx, &t)?;
+            let keep = match tidcond {
+                Some(c) => {
+                    let mut l2 = l.clone();
+                    l2.insert((*scanrelid, -1), row.len());
+                    let mut r2 = row.clone();
+                    r2.push(Some(modify::tid_datum(t.tid)));
+                    let v = compile(cx.io.cat, c, &l2)?.eval(&r2, cx, None)?;
+                    v.is_some_and(|v| v.as_bool())
+                }
+                None => true,
+            };
+            if keep {
+                rows.push(row);
+            }
+        }
+    }
+    Ok(Some(Node::WorkTableScan {
+        rows: Rc::new(rows),
+        pos: 0,
+        qual: (quals.into_iter())
+            .map(|e| compile(cx.io.cat, e, &l))
+            .collect::<Result<_>>()?,
+    }))
+}
+
+/// EvalPlanQual's test tuples (`relsubs_slot`; `None`: `relsubs_blocked`):
+/// by range table entry, or (an inheritance parent's members under
+/// LockRows) by table.
+#[derive(Default)]
+pub(crate) struct EpqScans {
+    pub by_rti: HashMap<usize, Option<storage::Tid>>,
+    pub by_rel: HashMap<Oid, Option<storage::Tid>>,
+}
+
+/// EvalPlanQual's test tuples set aside until dropped.
+pub(crate) struct EpqOff<'c>(&'c Epq, Option<EpqScans>);
+
+impl<'c> EpqOff<'c> {
+    pub fn new(cx: &'c ExecCx) -> Self {
+        EpqOff(&cx.epq, cx.epq.scans.take())
+    }
+}
+
+impl Drop for EpqOff<'_> {
+    fn drop(&mut self) {
+        *self.0.scans.borrow_mut() = self.1.take();
+    }
+}
+
 fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     errors::check_stack_depth()?;
     let cat = cx.io.cat;
@@ -798,6 +932,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         && !r.relispopulated
     {
         return Err(crate::matview::not_populated(cat, r.oid));
+    }
+    if let Some(n) = epq_scan(cx, plan)? {
+        return Ok(n);
     }
     let quals = |q: &[crate::nodes::Expr], l: &Layout| {
         q.iter()
@@ -981,6 +1118,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         },
         Plan::LockRows { marks, child } => Node::LockRows {
             last: Vec::new(),
+            plan: child.clone(),
             child: Box::new(init(cx, child)?),
             marks: marks
                 .iter()
@@ -1796,11 +1934,17 @@ impl<'a> Node {
                 }
                 Ok(rows.as_mut().unwrap().next())
             }
-            Node::LockRows { child, marks, last } => 'row: loop {
-                let Some(row) = child.next(cx)? else {
+            Node::LockRows {
+                child,
+                marks,
+                last,
+                plan,
+            } => 'row: loop {
+                let Some(mut row) = child.next(cx)? else {
                     break Ok(None);
                 };
                 let mut locked = Vec::new();
+                let mut traversed = false;
                 for (m, loc, name) in marks.iter() {
                     // an inheritance parent: lock in the row's member
                     let member;
@@ -1817,11 +1961,35 @@ impl<'a> Node {
                         }
                         (None, None) => unreachable!(),
                     };
-                    if !lock_row(cx, m, loc, name, &row)? {
+                    let Some(tid) = lock_row(cx, m, loc, name, &row)? else {
                         continue 'row;
-                    }
+                    };
                     if let Some(d) = row[m.col].as_ref() {
-                        locked.push((m.relid, rel, types::tid::tid_parts(d.as_bytes())));
+                        traversed |= types::tid::tid_parts(d.as_bytes()) != tid;
+                    }
+                    locked.push((m.relid, rel, tid));
+                }
+                if traversed {
+                    // EvalPlanQual: the row again from the locked versions.
+                    // ponytail: an inheritance parent's members are found
+                    // by table, not by their range table entries (unknown
+                    // here), so a self-join of such a tree may misread.
+                    let mut map = EpqScans::default();
+                    for ((m, ..), l) in marks.iter().zip(&locked) {
+                        if m.tableoid.is_some() {
+                            for r in cx.io.cat.find_all_inheritors(m.relid) {
+                                map.by_rel.insert(r, (r == l.1).then_some(l.2));
+                            }
+                        } else {
+                            map.by_rti.insert(m.rti, Some(l.2));
+                        }
+                    }
+                    let saved = cx.epq.scans.replace(Some(map));
+                    let r = init(cx, plan).and_then(|mut n| n.next(cx));
+                    cx.epq.scans.replace(saved);
+                    match r? {
+                        Some(r) => row = r,
+                        None => continue 'row,
                     }
                 }
                 *last = locked;

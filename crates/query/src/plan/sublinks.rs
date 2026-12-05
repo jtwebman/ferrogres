@@ -161,6 +161,7 @@ pub(super) fn simplify_exists(q: &mut Query) -> bool {
         || q.having_qual.is_some()
         || q.limit_offset.is_some()
         || !q.locked.is_empty()
+        || !q.row_marks.is_empty()
         // ponytail: the GROUP entry isn't turned into a RESULT one
         || q.group_rte().is_some()
     {

@@ -705,9 +705,18 @@ pub(crate) fn compute_generated(
     Ok(())
 }
 
+/// The tuple at `tid` if the statement sees it, or it is the version
+/// EvalPlanQual locked and rechecked (fetched with `SnapshotAny`).
+fn fetch_tuple(cx: &ExecCx, t: &Target, tid: Tid) -> Result<Option<storage::heap::HeapTuple>> {
+    if cx.epq.latest.get() == Some((t.rel.oid, tid)) {
+        return heapam::read_tuple(cx.cluster, t.loc, tid);
+    }
+    cx.xact.fetch(t.loc, tid, cx.snapshot)
+}
+
 /// `GetTupleForTrigger`: the row at `tid` as the statement sees it.
 fn fetch_row(cx: &ExecCx, t: &Target, tid: Tid) -> Result<Option<Row>> {
-    let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
+    let Some(tup) = fetch_tuple(cx, t, tid)? else {
         return Ok(None);
     };
     let natts = tup.natts();
@@ -1113,6 +1122,9 @@ struct Mt<'c, 'p, 'a> {
     /// The last written row was routed to a partition needing no tuple
     /// conversion, so stock's slot stays virtual: no system columns.
     virtual_slot: bool,
+    /// Set when `write` returned `None` because a concurrent transaction
+    /// updated the row: the newest version, locked, for EvalPlanQual.
+    epq_tid: Option<Tid>,
 }
 
 /// `CheckValidResultRel`'s replica identity checks of the commands `relid`
@@ -1329,6 +1341,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             view_checks,
             on_conflict_update,
             virtual_slot: false,
+            epq_tid: None,
         };
         let key = super::instr::key(plan);
         return run_merge(&mut mt, m, returning, child, !children.is_empty(), key);
@@ -1458,57 +1471,79 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
         view_checks: Vec::new(),
         on_conflict_update,
         virtual_slot: false,
+        epq_tid: None,
     };
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
-    while let Some(input) = node.next(cx)? {
+    // EvalPlanQual's result relations (`relsubs_blocked`) by table.
+    let result_rtis: Vec<(storage::Oid, usize)> = std::iter::once((*relid, *rti))
+        .chain(children.iter().map(|c| (c.relid, c.rti)))
+        .collect();
+    'rows: while let Some(mut input) = node.next(cx)? {
         cx.check_cancel()?;
-        let mut extra_row = Row::new();
-        let (row, old, tableoid) = match operation {
-            CmdType::Insert => {
-                let mut row: Row = vec![None; attrs.len()];
-                for (v, &n) in input.into_iter().zip(attnums) {
-                    row[n as usize - 1] = v;
+        cx.epq.latest.set(None);
+        let written = loop {
+            let mut extra_row = Row::new();
+            let (row, old, tableoid) = match operation {
+                CmdType::Insert => {
+                    let mut row: Row = vec![None; attrs.len()];
+                    for (v, &n) in input.into_iter().zip(attnums) {
+                        row[n as usize - 1] = v;
+                    }
+                    (row, None, *relid)
                 }
-                (row, None, *relid)
-            }
-            _ => {
-                let mut row = input;
-                // the row identity: ctid before the other tables' marks and
-                // RETURNING's columns; an inheritance tree's tableoid and
-                // ctid last
-                let inherited =
-                    (!children.is_empty()).then(|| (row.pop().flatten(), row.pop().flatten()));
-                extra_row = row.split_off(row.len() - extras.len());
-                row.truncate(row.len() - nmarks);
-                let (ctid, tableoid) = match inherited {
-                    Some((ctid, tableoid)) => {
-                        (ctid.expect("ctid"), tableoid.expect("tableoid").as_oid())
-                    }
-                    None => (row.pop().flatten().expect("ctid"), *relid),
-                };
-                let tid = tid_of(&ctid);
-                // The old row, with the new values over it (UPDATE), or
-                // for RETURNING (DELETE).
-                let row = if *operation == CmdType::Update || !ret.is_empty() {
-                    let Some(mut old) = mt.old_row(tableoid, tid)? else {
-                        continue;
+                _ => {
+                    let mut row = input;
+                    // the row identity: ctid before the other tables' marks and
+                    // RETURNING's columns; an inheritance tree's tableoid and
+                    // ctid last
+                    let inherited =
+                        (!children.is_empty()).then(|| (row.pop().flatten(), row.pop().flatten()));
+                    extra_row = row.split_off(row.len() - extras.len());
+                    row.truncate(row.len() - nmarks);
+                    let (ctid, tableoid) = match inherited {
+                        Some((ctid, tableoid)) => {
+                            (ctid.expect("ctid"), tableoid.expect("tableoid").as_oid())
+                        }
+                        None => (row.pop().flatten().expect("ctid"), *relid),
                     };
-                    for (v, &a) in row.into_iter().zip(attnums) {
-                        old[a as usize - 1] = v;
-                    }
-                    old
-                } else {
-                    row
-                };
-                (row, Some(tid), tableoid)
+                    let tid = tid_of(&ctid);
+                    // The old row, with the new values over it (UPDATE), or
+                    // for RETURNING (DELETE).
+                    let row = if *operation == CmdType::Update || !ret.is_empty() {
+                        let Some(mut old) = mt.old_row(tableoid, tid)? else {
+                            continue 'rows;
+                        };
+                        for (v, &a) in row.into_iter().zip(attnums) {
+                            old[a as usize - 1] = v;
+                        }
+                        old
+                    } else {
+                        row
+                    };
+                    (row, Some(tid), tableoid)
+                }
+            };
+            if let Some(w) = mt.write(*operation, row, old, tableoid, &assigned, &updated)? {
+                break (w, extra_row);
             }
+            let Some(ntid) = mt.epq_tid.take() else {
+                continue 'rows;
+            };
+            // EvalPlanQual (execMain.c): the plan's row again, with the newest
+            // version of the target row in place of the old one; none if it
+            // no longer qualifies.
+            let target_rti = (result_rtis.iter().rev())
+                .find(|r| r.0 == tableoid)
+                .map_or(*rti, |r| r.1);
+            let Some(r) = epq_row(cx, child, &result_rtis, target_rti, ntid)? else {
+                continue 'rows;
+            };
+            cx.epq.latest.set(Some((tableoid, ntid)));
+            input = r;
         };
-        let Some((mut r, tid, toid)) =
-            mt.write(*operation, row, old, tableoid, &assigned, &updated)?
-        else {
-            continue;
-        };
+        cx.epq.latest.set(None);
+        let ((mut r, tid, toid), extra_row) = written;
         count += 1;
         if *operation != CmdType::Delete {
             check_options(cx, &checks, attrs, &mut r, tid, toid)?;
@@ -1549,6 +1584,28 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             .add(cx, rt, 0, event, None, None, upd, (None, None))?;
     }
     Ok((count, out))
+}
+
+/// `EvalPlanQual`: the first row of `plan` run again with the scans of the
+/// result relations `rtis` returning only `tid` (for `target`) or nothing
+/// (`EvalPlanQualBegin`, `EvalPlanQualNext`).
+fn epq_row(
+    cx: &ExecCx,
+    plan: &Plan,
+    rtis: &[(storage::Oid, usize)],
+    target: usize,
+    tid: Tid,
+) -> Result<Option<Row>> {
+    let map = super::EpqScans {
+        by_rti: (rtis.iter())
+            .map(|&(_, r)| (r, (r == target).then_some(tid)))
+            .collect(),
+        by_rel: Default::default(),
+    };
+    let saved = cx.epq.scans.replace(Some(map));
+    let r = init(cx, plan).and_then(|mut n| n.next(cx));
+    cx.epq.scans.replace(saved);
+    r
 }
 
 /// One MERGE action, ready to run (`MergeActionState`).
@@ -1835,6 +1892,50 @@ impl<'c> Mt<'c, '_, '_> {
         Ok(())
     }
 
+    /// `table_tuple_lock(..., TUPLE_LOCK_FLAG_FIND_LAST_VERSION)` of the
+    /// row at `tid` a committed transaction changed: `None` to skip it
+    /// (deleted, or changed by this command), else `epq_tid` set to the
+    /// newest version for the caller's EvalPlanQual.
+    fn epq_lock<T>(
+        &mut self,
+        t: &Target,
+        tid: Tid,
+        mode: heapam::LockMode,
+        update: bool,
+    ) -> Result<Option<T>> {
+        if let Some(ntid) = self.lock_for_trigger(t, tid, mode, update)? {
+            self.epq_tid = Some(ntid);
+        }
+        Ok(None)
+    }
+
+    /// GetTupleForTrigger's lock: the tid of the version locked (the
+    /// newest under READ COMMITTED), `None` if the row is gone or this
+    /// command changed it.
+    fn lock_for_trigger(
+        &mut self,
+        t: &Target,
+        tid: Tid,
+        mode: heapam::LockMode,
+        update: bool,
+    ) -> Result<Option<Tid>> {
+        let cx = self.cx;
+        let w = cx.wait(&t.rel.relname);
+        let policy = storage::lmgr::WaitPolicy::Block;
+        let cid = cx.snapshot.curcid;
+        let r = if cx.xact_snapshot {
+            heapam::lock_tuple(cx.xact, &w, policy, t.loc, tid, mode, cid)?.map(|_| tid)
+        } else {
+            heapam::lock_latest(cx.xact, &w, policy, t.loc, tid, mode, cid)?
+        };
+        match r {
+            Ok(ntid) => Ok(Some(ntid)),
+            Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => Ok(None),
+            Err(TmFailure::SelfModified { cmax }) if cmax == cx.xact.command_id(false) => Ok(None),
+            Err(f) => Err(concurrent(cx.xact_snapshot, update, f)),
+        }
+    }
+
     fn write(
         &mut self,
         operation: CmdType,
@@ -1919,7 +2020,7 @@ impl<'c> Mt<'c, '_, '_> {
         // parent's columns replaced.
         let child_row = match (&t.map, operation, old) {
             (Some(map), CmdType::Update, Some(tid)) => {
-                let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
+                let Some(tup) = fetch_tuple(cx, t, tid)? else {
                     return Ok(None);
                 };
                 let natts = tup.natts();
@@ -1944,6 +2045,31 @@ impl<'c> Mt<'c, '_, '_> {
         };
         // Row triggers see the old row (GetTupleForTrigger).
         let trig = t.trigs.as_ref();
+        // GetTupleForTrigger: BEFORE ROW triggers get the row locked
+        // first, under READ COMMITTED its newest version (rechecked by
+        // EvalPlanQual before the triggers run).
+        if let (Some(rt), Some(tid)) = (trig, old)
+            && operation != CmdType::Insert
+            && rt.has_before_row(event)
+            && !self.merge
+            && !self.mine.contains(&(t.rel.oid, tid))
+        {
+            let key_cols = operation == CmdType::Delete
+                || crate::indexcmds::key_cols_in(&t.indexes, upd.unwrap_or(&[]));
+            let mode = if key_cols {
+                heapam::LockMode::Exclusive
+            } else {
+                heapam::LockMode::NoKeyExclusive
+            };
+            match self.lock_for_trigger(t, tid, mode, operation == CmdType::Update)? {
+                Some(ntid) if ntid == tid => {}
+                Some(ntid) => {
+                    self.epq_tid = Some(ntid);
+                    return Ok(None);
+                }
+                None => return Ok(None),
+            }
+        }
         let capturing = main
             .trigs
             .as_ref()
@@ -2068,7 +2194,7 @@ impl<'c> Mt<'c, '_, '_> {
             if let (Some(m), Some(o)) = (&main.trigs, &old_full) {
                 self.after.capture(m, UPDATE, Some(&in_main(t, o)), None);
             }
-            match heapam::delete_wait(cx.xact, Some(&cx.wait(&t.rel.relname)), t.loc, otid)? {
+            match heapam::delete_wait(cx.xact, Some(&cx.wait(&t.rel.relname)), t.loc, otid, true)? {
                 Ok(_) => cx.stat(|s, n| s.count_delete(t.rel.oid, n)),
                 Err(TmFailure::SelfModified { .. }) if self.mine.contains(&(t.rel.oid, otid)) => {
                     if self.merge {
@@ -2076,6 +2202,10 @@ impl<'c> Mt<'c, '_, '_> {
                     }
                     return Ok(None);
                 }
+                Err(TmFailure::Updated { .. }) if !cx.xact_snapshot && !self.merge => {
+                    return self.epq_lock(t, otid, heapam::LockMode::Exclusive, true);
+                }
+                Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => return Ok(None),
                 Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
             }
             self.mine.insert((t.rel.oid, otid));
@@ -2253,6 +2383,7 @@ impl<'c> Mt<'c, '_, '_> {
             ));
         }
         let mut hot = (false, false);
+        let mut mode = heapam::LockMode::Exclusive;
         let done = match (operation, old) {
             (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, &wrow)?),
             (CmdType::Update, Some(tid)) => {
@@ -2272,11 +2403,14 @@ impl<'c> Mt<'c, '_, '_> {
                 hot = o.map_or((true, false), |o| {
                     crate::indexcmds::hot_update(&t.indexes, o, &wrow)
                 });
+                if !keys {
+                    mode = heapam::LockMode::NoKeyExclusive;
+                }
                 heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &wrow, keys, hot.0)?
             }
             (_, Some(tid)) => {
                 let w = cx.wait(&t.rel.relname);
-                heapam::delete_wait(cx.xact, Some(&w), t.loc, tid)?.map(|_| tid)
+                heapam::delete_wait(cx.xact, Some(&w), t.loc, tid, false)?.map(|_| tid)
             }
             _ => unreachable!(),
         };
@@ -2295,6 +2429,11 @@ impl<'c> Mt<'c, '_, '_> {
                 return Ok(None);
             }
             Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => return Ok(None),
+            // ExecUpdate/ExecDelete's TM_Updated under READ COMMITTED: lock
+            // the newest version for EvalPlanQual.
+            Err(TmFailure::Updated { .. }) if !cx.xact_snapshot && !self.merge => {
+                return self.epq_lock(t, old.unwrap(), mode, operation == CmdType::Update);
+            }
             Err(f) => {
                 return Err(concurrent(
                     cx.xact_snapshot,

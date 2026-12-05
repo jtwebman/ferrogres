@@ -1051,6 +1051,12 @@ impl RelTriggers {
     }
 
     /// Any row trigger for `event` (BEFORE, AFTER or INSTEAD OF)?
+    /// A BEFORE ROW trigger for `event` (GetTupleForTrigger locks the row).
+    pub(crate) fn has_before_row(&self, event: i16) -> bool {
+        (self.trigs.iter())
+            .any(|t| t.row.tgtype & (ROW | BEFORE) == ROW | BEFORE && t.row.tgtype & event != 0)
+    }
+
     pub(crate) fn has_row(&self, event: i16) -> bool {
         self.trigs
             .iter()

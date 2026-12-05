@@ -1312,6 +1312,9 @@ fn transform_select_stmt(
             }
         }
     }
+    // the row marks of a subquery too (a top-level SELECT's are set again
+    // with its locked views, aclchk::mark)
+    q.row_marks = crate::rowsecurity::row_marks(&q, &s.locking_clause);
     Ok(q)
 }
 

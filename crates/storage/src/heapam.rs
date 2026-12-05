@@ -927,16 +927,18 @@ fn lock_for_change<'c>(
 /// `heap_delete`. `Ok(Err(_))` when someone (maybe this transaction)
 /// already deleted or updated the row; nothing changed then.
 pub fn delete(x: &Transaction, rel: RelFileLocator, tid: Tid) -> Result<Result<(), TmFailure>> {
-    delete_wait(x, None, rel, tid)
+    delete_wait(x, None, rel, tid, false)
 }
 
 /// [`delete`], waiting with `w` for a transaction changing or locking the
-/// row.
+/// row. `changing_part`: an UPDATE moving the row to another partition
+/// (the ctid says so, `HeapTupleHeaderSetMovedPartitions`).
 pub fn delete_wait(
     x: &Transaction,
     w: Option<&Wait>,
     rel: RelFileLocator,
     tid: Tid,
+    changing_part: bool,
 ) -> Result<Result<(), TmFailure>> {
     let xid = x.xid()?;
     let cid = x.command_id(true);
@@ -946,18 +948,21 @@ pub fn delete_wait(
         Ok(v) => v,
         Err(f) => return Ok(Err(f)),
     };
-    set_xmax(x, &mut t, xid, cid, mode, tid)?;
+    let ctid = if changing_part { MOVED_PARTITIONS } else { tid };
+    set_xmax(x, &mut t, xid, cid, mode, ctid)?;
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     store_header(&mut p[..], &t);
     page::set_prunable(&mut p[..], xid);
     let (cleared, vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
+    // XLH_DELETE_ALL_VISIBLE_CLEARED, XLH_DELETE_IS_PARTITION_MOVE
+    let flags = cleared as u8 | (changing_part as u8) << 4;
     let mut r = Record::new(xlog::RM_HEAP_ID, XLOG_HEAP_DELETE, xid);
     // xl_heap_delete: xmax, offnum, infobits_set, flags
     (r.main)
         .u32(t.xmax)
         .u16(tid.1)
         .u8(infobits(t.infomask, t.infomask2))
-        .u8(cleared as u8);
+        .u8(flags);
     r.block(0, rel, Fork::Main, tid.0, xlog::REGBUF_STANDARD);
     if let Some(vm) = vm {
         r.block(1, rel, Fork::Vm, vm, 0);
@@ -1103,6 +1108,52 @@ pub fn lock_tuple(
         }
         c.buffers.log(&mut pool, &r)?;
         return Ok(Ok(()));
+    }
+}
+
+/// `MovedPartitionsBlockNumber`, `MovedPartitionsOffsetNumber`: the ctid of
+/// a row an UPDATE moved to another partition (itemptr.h).
+pub const MOVED_PARTITIONS: Tid = (u32::MAX, 0xfffd);
+
+/// [`lock_tuple`] with `TUPLE_LOCK_FLAG_FIND_LAST_VERSION`: a row a
+/// committed transaction updated is followed along its update chain and
+/// the newest version locked (heapam_handler.c `heapam_tuple_lock`). The
+/// locked version's tid.
+#[allow(clippy::too_many_arguments)]
+pub fn lock_latest(
+    x: &Transaction,
+    w: &Wait,
+    policy: WaitPolicy,
+    rel: RelFileLocator,
+    mut tid: Tid,
+    mode: LockMode,
+    cid: CommandId,
+) -> Result<Result<Tid, TmFailure>> {
+    let c = x.cluster();
+    loop {
+        let (ctid, prior) = match lock_tuple(x, w, policy, rel, tid, mode, cid)? {
+            Ok(()) => return Ok(Ok(tid)),
+            Err(TmFailure::Updated { ctid, xmax }) if ctid != tid => (ctid, xmax),
+            Err(f) => return Ok(Err(f)),
+        };
+        if ctid == MOVED_PARTITIONS {
+            return Err(error!(
+                sqlstate::T_R_SERIALIZATION_FAILURE,
+                "tuple to be locked was already moved to another partition due to concurrent update"
+            ));
+        }
+        // The next version must be the updater's (else the slot was
+        // reused: the row's newest version was deleted and pruned).
+        let Some(t) = read_tuple(c, rel, ctid)? else {
+            return Ok(Err(TmFailure::Deleted { xmax: prior }));
+        };
+        if t.xmin != prior {
+            return Ok(Err(TmFailure::Deleted { xmax: prior }));
+        }
+        if x.is_current(prior) && t.cmin(x) >= cid {
+            return Ok(Err(TmFailure::SelfModified { cmax: t.cmin(x) }));
+        }
+        tid = ctid;
     }
 }
 
