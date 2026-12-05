@@ -1448,6 +1448,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-245 (collate.icu.utf8 remaining 26 planner hunks): semijoin RHS deduplicated under the wrong collation — one query returns count 4 instead of stock's 3 (wrong result); HAVING clauses pushed into WHERE despite a collation conflict (9 hunks; upstream subquery_planner checks the clause's collation vs grouping collation before moving); quals pushed past DISTINCT/UNION under conflicting collations (qual_is_pushdown_safe / subquery_is_pushdown_safe collation checks); stock's `(x)::text` relabel around hash-join operands (7); partitionwise agg/join with partition-key collations (6); eager aggregation choice (2). Correctness cases first.
 - done when: the wrong-count case matches stock; hunk count drops; stock 0 diffs.
 
+### P2-1a shared buffer pool: fixed size, clock-sweep eviction, pins, WAL-before-data write-back (production memory bound)
+- status: doing (agent, branch p2-1a)
+- deps: —
+- owns: crates/storage (bufmgr.rs and its callers' read/with_lock/flush API), crates/guc (shared_buffers wiring)
+- do: storage::bufmgr is still the P1-9 stand-in (module doc "ponytail: one global lock, no eviction, write-back only at checkpoint"): every dirty page stays in a HashMap until the next checkpoint and pages only read aren't cached, so memory grows with write volume (P2-20 soak: RSS 0.2→2.6 GB) and every read goes to smgr. Replace with upstream's model (buf_init.c, bufmgr.c, freelist.c): shared_buffers fixed array of frames (+ buffer descriptors: tag, state with refcount/usage_count/dirty/valid), a buffer mapping table, ReadBuffer that caches read pages too, pins (refcount) so pinned frames are never evicted, clock-sweep victim selection with usage_count, write-back of dirty victims with WAL flushed up to the page LSN first (XLogFlush before FlushBuffer), checkpoint flushes all dirty buffers (BufferSync), pg_buffercache-like counters / pg_stat_io read/hit/write/eviction if they exist. Keep the global pool lock for now (per-buffer content locks + partitioned mapping lock = P2-1b; background writer = P2-1c), but design the API for them. Keep data files byte-identical and the WAL/full-page-image rules unchanged; local buffers (localbuf.rs) stay as they are.
+- done when: stock tests 0 diffs; crashtest kill cycles pass; a 30-min `scripts/crashtest.sh --soak` keeps memory about flat after warm-up (≈ shared_buffers + per-connection) — then P2-29 can close; pg_stat_io hits/reads plausible.
+
 ### P2-19 isolation suite: harness, baseline, triage (concurrency correctness — priority, human request 2026-12-04)
 - status: done
 - note: scripts/isolation.sh [--check|--save] [port]: one pg_isolation_regress call per spec on a fresh database, 90 s watchdog limited to this run's isolationtester descendants (lead fix), ISOLATION_STOCK=1 for stock; check.sh --isolation. Stock 139/139; ferrogres baseline 14/139 (tests/isolation-passcount.txt). Triage P2-21..26: P2-22 (pg_isolation_test_session_is_blocked/pg_blocking_pids) unblocks 76 specs — do first, then re-triage; P2-23 lost-update class (concurrent writers error 'waiting for it is not supported yet' instead of waiting, no READ COMMITTED recheck); P2-21 SSI missing.
@@ -1465,7 +1472,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: N≥50 kill cycles pass (or failures filed as tasks with repro); soak mode runs 30+ min clean (or failures filed).
 
 ### P2-27 WAL segments are never removed or recycled: pg_wal grows without bound
-- status: doing (agent, branch p2-27)
+- status: done
+- note: every checkpoint (online/shutdown/end-of-recovery) updates CheckPointDistanceEstimate, keeps from redo segment minus wal_keep_size, recycles older segments into future names up to XLOGfileslop or removes them, fsyncs pg_wal; online checkpoints preallocate next segment at 75%; WAL writer flags volume-triggered checkpoints (checkpointer polls 1 s, counted as requested); Cluster::startup takes WAL settings; smgr list_dir/rename_file/remove_file close cached fds. Soak 30 min: pg_wal 32→112 MB (was 976 MB at 6 min), fds 167-196; 30 kill cycles pass. Stock test wal_segments_recycled. Left: removal errors not logged (no logger in storage); no log_checkpoints lines, timed checkpoints not counted; sparse new segments (du only); no slots/summarizer limits.
 - deps: —
 - owns: crates/storage (xlog.rs checkpoint end, segment preallocation), crates/guc if new GUCs are needed
 - do: found by the P2-20 soak (`scripts/crashtest.sh --soak`): pg_wal kept every segment from 000000010000000000000001 on (~150 MB/min under the soak workload, 976 MB after 6 min, frequent CHECKPOINTs); nothing in crates/storage deletes or renames a segment. Upstream xlog.c `CreateCheckPoint` → `RemoveOldXlogFiles` (segments before the prior checkpoint's redo, minus `wal_keep_size`, replication slots' restart_lsn), `RemoveXlogFile` recycling into future names via `InstallXLogFileSegment` up to `XLOGfileslop` (max_wal_size / min_wal_size), `KeepLogSeg`; also checkpoints requested by WAL volume (`CheckPointSegments`, max_wal_size), which were deferred to P2-1. Recovery must still find its records (keep everything from the redo pointer); stock must still open the folder. Also close the smgr fd of a removed segment (the Smgr VFD cache keeps every WAL segment it touched open until the 1000-file LRU limit).
@@ -1480,7 +1488,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 ### P2-29 soak: server RSS grows from 0.2 GB to 2.2-2.6 GB in 30 minutes
 - status: todo
-- deps: P2-1
+- deps: P2-1a
 - owns: crates/storage (bufmgr.rs), whatever the profile points at
 - do: P2-20 soak (seed 30000, 11 clients, 4.7M ops, ~10M rows in `log`): RSS 217 MB at 1 min, 0.8-2.6 GB from 10 min on (rises and falls with checkpoints). Throughput fell from 290k to 170k ops/min (the table grew). At 6 min vmmap showed 113 MB of live malloc data in a 712 MB malloc zone (83% fragmentation), physical footprint 156-513 MB. Likely the stand-in buffer pool (bufmgr.rs: every dirty page in a Box until the next checkpoint, no eviction) plus page copies churning malloc. After P2-1's fixed shared-buffer pool, run `scripts/crashtest.sh --soak` again (soak.txt now logs rss, physical footprint, fds and pg_wal size). If footprint still grows, profile it (e.g. `leaks`/`heap` on macOS, or dhat).
 - done when: a 30-min soak keeps footprint about flat after warm-up (shared_buffers + small per-connection overhead).
@@ -2289,6 +2297,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-27: WAL segments recycled/removed at checkpoints; pg_wal bounded in soak.
 - P2-22: lock-wait introspection; isolation 14→28/139; re-triage P2-30..35.
 - P2-20: crash/soak harness; 141/141 kill cycles + 30-min soak pass; fixed CIC/DIC/REINDEX locking.
 - P2-19: isolation suite harness; baseline 14/139 (stock 139/139); triage P2-21..26.
