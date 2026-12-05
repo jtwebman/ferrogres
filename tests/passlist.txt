@@ -140,6 +140,7 @@ portals_p2
 predicate
 prepare
 prepared_xacts
+privileges
 psql
 psql_crosstab
 psql_pipeline

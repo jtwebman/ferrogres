@@ -1344,6 +1344,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: 201 run: stats_ext 47 hunks, nearly all estimated-vs-actual row counts (check_estimated_rows). Port extended_stats.c statext_clauselist_selectivity: functional dependencies (dependencies.c), MCV lists (mcv.c), ndistinct for GROUP BY estimates (mvdistinct.c estimate_num_groups), expression statistics; check ANALYZE builds pg_statistic_ext_data identical to stock first.
 - done when: stats_ext hunk count drops substantially (report); stock 0 diffs.
 
+### P1-237 regressions from P1-231: plpgsql trigger row check (bpchar vs char(n)), field select on anyelement (correctness)
+- status: doing (agent, branch p1-237)
+- deps: —
+- owns: crates/plpgsql (trigger/RETURN row checks), crates/query (exec/record.rs field select type check)
+- do: 201b run (build/scratch/diffs201b.txt): plpgsql — trigger functions now fail "returned row structure does not match the structure of the triggering table" / "Returned type bpchar does not match expected type character(20)" (typmod/base type comparison wrong); create_function_sql (passed before) — information_schema.parameters query fails "attribute 1 has wrong type" / "Table has type anyelement, but query expects oid." (field select type check vs polymorphic/pseudo types).
+- done when: both diffs gone; plpgsql stock tests pass; stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
