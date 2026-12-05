@@ -1407,7 +1407,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
-    let inh = expand_inherited_tables(g.cat, &mut q, g.env.map(|e| e.temp_nsp))?;
+    let inh = expand_inherited_tables(g.cat, &mut q, g.env)?;
     let q = &q;
     let mut p = Planner {
         cat: g.cat,

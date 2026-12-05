@@ -1210,6 +1210,8 @@ pub(crate) fn validate_constraint(
                     "constraint must be validated on child tables too"
                 ));
             }
+            // find_all_inheritors(..., lockmode)
+            crate::lockcmds::lock_rel(ctx, child, storage::lmgr::SHARE_UPDATE_EXCLUSIVE)?;
             cat = validate_constraint(ctx, &cat, child, name, (false, true))?;
         }
     }
@@ -1251,6 +1253,7 @@ fn validate_not_null(
                     "constraint must be validated on child tables too"
                 ));
             }
+            crate::lockcmds::lock_rel(ctx, child, storage::lmgr::SHARE_UPDATE_EXCLUSIVE)?;
             let cc = (cat.attribute_by_name(child, &colname))
                 .and_then(|a| cat.not_null_constraint(child, a.attnum))
                 .filter(|c| !c.convalidated)

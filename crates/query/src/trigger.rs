@@ -920,6 +920,8 @@ pub(crate) fn enable_disable(
         let t = cat.trigger(hit[i]).unwrap();
         if recurse && t.tgtype & ROW != 0 && cat.rel(t.tgrelid).is_some_and(|r| r.relkind == b'p') {
             for part in cat.inheritance_children(t.tgrelid) {
+                // EnableDisableTrigger: relation_open(partition, lockmode)
+                crate::lockcmds::lock_rel(ctx, part, storage::lmgr::SHARE_ROW_EXCLUSIVE)?;
                 let copies = cat.triggers(part).into_iter();
                 hit.extend(copies.filter(|c| c.tgparentid == t.oid).map(|c| c.oid));
             }

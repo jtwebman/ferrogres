@@ -22,8 +22,11 @@ const BOOLOID: storage::Oid = 16;
 pub(super) fn expand_inherited_tables(
     cat: &CatalogSnapshot,
     q: &mut Query,
-    temp_nsp: Option<Option<storage::Oid>>,
+    env: Option<&super::indxpath::Env>,
 ) -> Result<HashMap<usize, Vec<InhChild>>> {
+    let temp_nsp = env.map(|e| e.temp_nsp);
+    let no_pins = HashMap::new();
+    let pins = env.map_or(&no_pins, |e| &e.inh_pins);
     let mut out = HashMap::new();
     for rti in 1..=q.rtable.len() {
         let RteKind::Relation {
@@ -34,7 +37,7 @@ pub(super) fn expand_inherited_tables(
         else {
             continue;
         };
-        if !cat.rel(relid).is_some_and(|r| r.relhassubclass) {
+        if !cat.rel(relid).is_some_and(|r| r.relhassubclass) && !pins.contains_key(&relid) {
             continue;
         }
         let members = if relkind == b'p' {
@@ -48,7 +51,8 @@ pub(super) fn expand_inherited_tables(
         } else {
             // RELATION_IS_OTHER_TEMP children are skipped (inherit.c
             // expand_inherited_rtentry); the parent itself never is.
-            let mut m = cat.find_all_inheritors(relid);
+            // (the children found before a lock wait: lockcmds lock_rel_inh)
+            let mut m = crate::lockcmds::inh_members(cat, relid, pins);
             if let Some(mine) = temp_nsp {
                 m.retain(|&c| {
                     c == relid

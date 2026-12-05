@@ -135,6 +135,9 @@ pub struct Env<'a> {
     /// The session's temp namespace (`isTempNamespace`), to skip other
     /// sessions' temp inheritance children.
     pub temp_nsp: Option<Oid>,
+    /// Inheritance children lists kept from before a lock wait
+    /// (`lockcmds::inh_members`).
+    pub inh_pins: std::collections::HashMap<Oid, Vec<Oid>>,
 }
 
 /// The parallel query GUCs the planner reads.
@@ -200,6 +203,7 @@ impl<'a> Env<'a> {
             expr_stats_denied: Vec::new(),
             fold: None,
             temp_nsp: None,
+            inh_pins: Default::default(),
         }
     }
 }

@@ -572,7 +572,29 @@ impl Transaction {
     /// still wrote nothing); disarms.
     pub fn take_lock_retry(&self) -> bool {
         let mark = self.retry_mark.take();
-        self.retry_wanted.replace(false) && mark == Some(self.write_mark())
+        let retry = self.retry_wanted.replace(false) && mark == Some(self.write_mark());
+        if !retry {
+            self.inh_pins.borrow_mut().clear();
+        }
+        retry
+    }
+
+    /// Keep inheritance children lists (parent, children) a statement
+    /// read before a lock wait that asked for a retry: the retry expands
+    /// those parents to the same children (stock expands inheritance once,
+    /// before waiting on the children). Kept until the statement ends.
+    pub fn pin_inh_for_retry(&self, read: Vec<(Oid, Vec<Oid>)>) {
+        if self.retry_wanted.get() {
+            let mut m = self.inh_pins.borrow_mut();
+            for (p, kids) in read {
+                m.entry(p).or_insert(kids);
+            }
+        }
+    }
+
+    /// The lists [`Transaction::pin_inh_for_retry`] kept.
+    pub fn inh_pins(&self) -> HashMap<Oid, Vec<Oid>> {
+        self.inh_pins.borrow().clone()
     }
 
     fn acquire(&self, tag: RelTag, mode: i32, wait: bool, peer: u64) -> Result<Got> {

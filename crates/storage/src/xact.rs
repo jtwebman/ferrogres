@@ -494,6 +494,9 @@ pub struct Transaction {
     /// [`Transaction::arm_lock_retry`]'s mark, and whether a wait asked.
     pub(crate) retry_mark: Cell<Option<crate::lmgr::WriteMark>>,
     pub(crate) retry_wanted: Cell<bool>,
+    /// Inheritance children lists read before a wait asked for a retry
+    /// ([`Transaction::pin_inh_for_retry`]).
+    pub(crate) inh_pins: RefCell<HashMap<Oid, Vec<Oid>>>,
     /// `XACT_FLAGS_ACCESSEDTEMPNAMESPACE`: temp objects were used.
     accessed_temp: Cell<bool>,
     /// `MySerializableXact`: our id in the predicate lock manager, once a
@@ -557,6 +560,7 @@ impl Transaction {
             lock_wait: RefCell::default(),
             retry_mark: Cell::new(None),
             retry_wanted: Cell::new(false),
+            inh_pins: RefCell::default(),
             accessed_temp: Cell::new(false),
             sxact: Cell::new(None),
         }

@@ -48,6 +48,23 @@ pub(crate) fn lock_rel(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
     Ok(())
 }
 
+/// `ConditionalLockRelationOid`: [`lock_rel`] if `mode` is free now;
+/// false (and no lock) otherwise.
+pub(crate) fn try_lock_rel(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<bool> {
+    let got = ctx
+        .xact
+        .try_lock_relation(lock_db(ctx, relid), relid, mode)?;
+    if got != Got::No
+        && ctx
+            .catalog
+            .rel(relid)
+            .is_some_and(|r| r.relpersistence == b't')
+    {
+        ctx.xact.note_temp_access();
+    }
+    Ok(got != Got::No)
+}
+
 /// `WaitForLockers`: wait for the transactions holding a lock on `relid`
 /// that conflicts with `mode` to end, without queueing for it.
 pub(crate) fn wait_for_lockers(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
@@ -70,17 +87,84 @@ fn lock_rel_indexes(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
 /// [`lock_rel_indexes`] on `relid` and, if `inh`, its inheritance children
 /// (the planner's `expand_inherited_rtentry` locks them with the parent's
 /// mode).
+///
+/// A plain inheritance parent's children are the ones its list showed
+/// before a child's lock wait (inherit.c `find_all_inheritors` locks the
+/// children it read): the retry after the wait keeps those lists
+/// ([`inh_members`]), minus children dropped meanwhile.
 fn lock_rel_inh(ctx: &QueryCtx, relid: Oid, inh: bool, mode: i32) -> Result<()> {
     lock_rel_indexes(ctx, relid, mode)?;
-    if inh && ctx.catalog.rel(relid).is_some_and(|r| r.relhassubclass) {
-        for c in ctx.catalog.find_all_inheritors(relid) {
-            if c == relid || crate::tablecmds::others_temp(ctx.catalog, ctx, c) {
-                continue;
+    let cat = ctx.catalog;
+    let Some(rel) = cat.rel(relid) else {
+        return Ok(());
+    };
+    if rel.relkind == b'p' {
+        // partitions come from the fresh partition descriptor
+        if inh && rel.relhassubclass {
+            for c in cat.find_all_inheritors(relid).into_iter().skip(1) {
+                if !crate::tablecmds::others_temp(cat, ctx, c) {
+                    lock_rel_indexes(ctx, c, mode)?;
+                }
             }
-            lock_rel_indexes(ctx, c, mode)?;
         }
+        return Ok(());
+    }
+    let pins = ctx.xact.inh_pins();
+    if !inh || !(rel.relhassubclass || pins.contains_key(&relid)) {
+        return Ok(());
+    }
+    // (parent, children) read so far, each after the parent's lock
+    let mut read: Vec<(Oid, Vec<Oid>)> = Vec::new();
+    let mut v = vec![relid];
+    let mut i = 0;
+    while i < v.len() {
+        let p = v[i];
+        if i > 0
+            && !crate::tablecmds::others_temp(cat, ctx, p)
+            && let Err(e) = lock_rel_indexes(ctx, p, mode)
+        {
+            ctx.xact.pin_inh_for_retry(read);
+            return Err(e);
+        }
+        let kids = pins
+            .get(&p)
+            .cloned()
+            .unwrap_or_else(|| cat.inheritance_children(p));
+        for &c in &kids {
+            if !v.contains(&c) && cat.rel(c).is_some() {
+                v.push(c);
+            }
+        }
+        read.push((p, kids));
+        i += 1;
     }
     Ok(())
+}
+
+/// A plain inheritance parent and its descendants, breadth first
+/// (`find_all_inheritors`), with the children lists `pins` kept from
+/// before a lock wait ([`lock_rel_inh`]); children gone since are left
+/// out.
+pub(crate) fn inh_members(
+    cat: &catalog::CatalogSnapshot,
+    relid: Oid,
+    pins: &std::collections::HashMap<Oid, Vec<Oid>>,
+) -> Vec<Oid> {
+    let mut v = vec![relid];
+    let mut i = 0;
+    while i < v.len() {
+        let kids = match pins.get(&v[i]) {
+            Some(k) => k.clone(),
+            None => cat.inheritance_children(v[i]),
+        };
+        for c in kids {
+            if !v.contains(&c) && cat.rel(c).is_some() {
+                v.push(c);
+            }
+        }
+        i += 1;
+    }
+    v
 }
 
 /// The locks parse analysis and the rewriter take on the relations a
