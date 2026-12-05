@@ -479,10 +479,8 @@ impl Session {
         self.send_notices(out);
         // Rows go through `shadow` so a notice sent from a lock wait
         // follows what was produced before it; what's in `out` goes first.
-        if self.sock.is_some() {
-            let _ = io.flush_out(out);
-        }
         let shadow = self.shadow.clone();
+        shadow.borrow_mut().append(out);
         let min = self.min_messages();
         let dt = self.datetime_config();
         let cat = self.catalog.clone();
@@ -958,12 +956,15 @@ impl Session {
                 );
                 Rc::new(move || {
                     let mut b = shadow.borrow_mut();
+                    let had = b.len();
                     for n in notices.take() {
                         if n.severity >= min || n.severity == Severity::Info {
                             B::from_error(&n).encode(&mut b);
                         }
                     }
-                    if !b.is_empty() {
+                    // like pq_flush after a notice: only then does the
+                    // buffered output go out
+                    if b.len() > had {
                         let mut s = sock.borrow_mut();
                         let _ = s.write_all(&b).and_then(|()| s.flush());
                         b.clear();
