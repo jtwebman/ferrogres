@@ -4177,7 +4177,7 @@ impl Planner<'_, '_> {
             .filter(|ec| ec.domain == 1)
             .map(|ec| {
                 let es = ec.members.iter().map(|m| m.expr.clone()).collect();
-                (es, ec.families.clone())
+                (es, ec.families.clone(), ec.coll)
             })
             .collect();
         for (k, ec) in ecs.into_iter().enumerate() {
