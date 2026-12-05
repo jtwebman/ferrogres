@@ -1434,7 +1434,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partition_join hunk count drops substantially (report); stock 0 diffs.
 
 ### P1-248 partition-wise join part 2: FULL joins, multi-level, unequal bounds, ordered/parallel appends
-- status: doing (agent, branch p1-248)
+- status: done
+- note: partition_join 91→55 (no result changes in remaining diffs). FULL partitionwise joins (also unflattened LEFT/RIGHT); partition_bounds_merge port (list/range, default/NULL, all join types), per-merged-position child solvers. Left (plan-only, low priority per plan.md 2026-12-04): sub-partitioned tables (needs middle-partition rel + stats), merged bounds not kept on join (3-way _adv), Merge/parallel Append of child joins, constraint-excluded as empty, redundant Join Filter, child join widths; LATERAL/PHV/whole-row over parent disable partitionwise; FULL join subqueries with WHERE not pulled up.
 - deps: P1-247
 - owns: crates/query (plan/joinpath/partwise.rs, partbounds merge)
 - do: P1-247 left: FULL joins (built through ferrogres' own outer-join path), sub-partitioned tables (recursive child join rels), partition_bounds_merge for unequal range/list bounds incl. default/NULL partitions, LATERAL refs / join PHVs / whole-row columns over the parent, Merge Append and parallel appends of child joins, child join widths counting qual-only columns (12 vs 8), redundant Join Filter stock keeps in 3-way NL over index scan, constraint-excluded tables as empty (not pruned). Then partition_aggregate (partition-wise aggregation) as a follow-up task.
@@ -1455,7 +1456,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: script runs end to end on stock (all pass) and ferrogres (baseline recorded); triage tasks added.
 
 ### P2-20 crash/soak harness: kill -9 under load, verify durability and integrity (priority, human request 2026-12-04)
-- status: todo
+- status: doing (agent, branch p2-20)
 - deps: —
 - owns: scripts/crashtest.sh (new) + a small driver (Rust bin under crates/ or a script using build/pg-install/bin/pgbench + psql), tests/crashtest notes
 - do: repeated cycle: start ferrogres on a data dir (fsync on), run a concurrent workload (pgbench with a custom script on a ledger: transfers between accounts keeping the total constant, an append-only log table with client-recorded committed ids, some UPDATE-heavy HOT churn, inserts into a btree+GIN indexed table, occasional CREATE INDEX / VACUUM / CHECKPOINT), kill -9 the server at a random moment, restart (crash recovery), then verify: server starts; every transaction whose COMMIT was acknowledged is present and none that wasn't acknowledged-and-rolled-back is half-applied; ledger total unchanged; indexes consistent (bt_index_check / heap-vs-index counts via enable_seqscan off vs on); no duplicate/missing log ids; stock postgres (build/pg-install) can also start on the recovered data dir and agrees (pg_amcheck from stock). Configurable iterations/duration; logs + data dir kept on failure under build/crashtest/. Also a soak mode: long run without kills, checking invariants periodically and watching memory/fd growth. Report any failure as a backlog task with a reproducible seed.
@@ -2173,6 +2174,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-248: partition-wise FULL joins + advanced partition matching; partition_join 91→55.
 - P1-245: ICU tailorings, keywords, rules, nondeterministic collations, case mapping; collate.icu.utf8 112→30.
 - P1-247: partition-wise join (equal bounds); partition_join 105→91.
 - P1-243: constant folding after pull-up; whole rows at scans.
