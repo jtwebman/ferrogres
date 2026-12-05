@@ -2508,10 +2508,16 @@ pub(crate) fn build_index(
     let x = ctx.xact;
     let c = x.cluster();
     let layout = heap_layout(cat, heap);
-    let info = index_info(cat, c, index, &layout)?;
+    let mut info = index_info(cat, c, index, &layout)?;
     let mut ecx = crate::copy::bare_cx(ctx);
     // the new index is in `cat` (error details name its columns)
     ecx.io.cat = cat;
+    // relcache.c RelationGetIndexPredicate: the predicate is folded once,
+    // so a constant call in it runs even on an empty table
+    if let Some(p) = &ind.indpred {
+        let folded = crate::plan::clauses::fold_expr(&ecx, crate::nodes::read::string_to_node(p)?)?;
+        info.pred = Some(compile(cat, &folded, &layout)?);
+    }
     let desc = cat.tuple_desc(heap);
     let heap_loc = cat.locator(c, heap)?;
     let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
