@@ -997,16 +997,22 @@ impl<'f, 'a> Estate<'f, 'a> {
     /// `heap_deform_tuple` of a `HeapTupleHeader` result).
     fn datum_row(&self, d: &Datum) -> Result<(Vec<SpiColumn>, Row)> {
         let rec = query::exec::record::deform(&self.cat, d)?;
+        // a named row type's descriptor carries its columns' typmods
+        let relid = self.cat.typ(rec.typid).map_or(0, |t| t.typrelid);
+        let atts = self.cat.columns(relid);
         let mut cols = Vec::new();
         let mut row = Vec::new();
-        for (a, v) in rec.desc.iter().zip(rec.vals) {
+        for (i, (a, v)) in rec.desc.iter().zip(rec.vals).enumerate() {
             if a.typid == 0 {
                 continue;
             }
+            let typmod = (atts.get(i))
+                .filter(|c| c.atttypid == a.typid)
+                .map_or(-1, |c| c.atttypmod);
             cols.push(SpiColumn {
                 name: a.name.clone(),
                 typ: a.typid,
-                typmod: -1,
+                typmod,
             });
             row.push(v);
         }
