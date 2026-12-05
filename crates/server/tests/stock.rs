@@ -8156,6 +8156,69 @@ fn row_lock_waits() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-33: object locks. Recording a dependency locks the referenced
+/// object (AccessShareLock), DROP locks what it deletes
+/// (AccessExclusiveLock): a DROP waits for the creator of a dependent and
+/// then refuses, a CREATE waits for a DROP and then finds the object gone;
+/// DROP ROLE waits for an owner change; `pg_locks` shows `object` locks.
+/// Same replies as stock.
+#[test]
+fn object_lock_waits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create domain dom as int")),
+        (0, Run("create domain dom2 as int")),
+        (0, Run("create schema s")),
+        (0, Run("create role regress_objlock")),
+        (0, Run("begin")),
+        (0, Run("create table t (a dom)")),
+        (1, Blocks("drop domain dom")),
+        (0, Run("commit")),
+        (1, Await),
+        (1, Run("begin")),
+        (1, Run("drop domain dom2")),
+        (0, Blocks("create table t2 (a dom2)")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("begin")),
+        (
+            0,
+            Run("create function s.f() returns int language sql return 1"),
+        ),
+        (1, Blocks("drop schema s")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("alter function s.f() owner to regress_objlock")),
+        (1, Blocks("drop role regress_objlock")),
+        (
+            2,
+            Run(
+                "select mode, granted from pg_locks where locktype = 'object' \
+                 and classid = 'pg_authid'::regclass and objid = 'regress_objlock'::regrole \
+                 order by granted desc, mode",
+            ),
+        ),
+        (0, Run("rollback")),
+        (1, Await),
+        (0, Run("drop schema s cascade")),
+        (0, Run("drop table t")),
+        (0, Run("drop domain dom")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 3, steps), lock_steps(&ours, 3, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-31: two sessions waiting for each other's rows or tables: the one
 /// with the shorter deadlock_timeout fails with `deadlock detected` and
 /// the other goes ahead; lock upgrades that wait for each other fail at

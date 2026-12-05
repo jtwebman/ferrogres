@@ -74,6 +74,8 @@ fn tablespace(stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Stmt::Rename(r) => {
             let old = r.subname.as_deref().unwrap_or_default();
             let spc = find(old)?;
+            // Lock the tablespace before updating its catalog tuple.
+            cat.shdep_lock_and_check(x, 1213, spc.oid)?;
             if !cat.has_privs_of_role(ctx.role, spc.spcowner) {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -107,6 +109,7 @@ fn tablespace(stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             };
             let new_owner = crate::tablecmds::role_oid(cat, ctx, &a.newowner)?;
             let spc = find(name)?;
+            cat.shdep_lock_and_check(x, 1213, spc.oid)?;
             if spc.spcowner != new_owner {
                 if !ctx.superuser {
                     if !cat.has_privs_of_role(ctx.role, spc.spcowner) {
@@ -119,6 +122,7 @@ fn tablespace(stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         }
         Stmt::AlterTableSpaceOptions(o) => {
             let spc = find(&o.tablespacename)?;
+            cat.shdep_lock_and_check(x, 1213, spc.oid)?;
             if !cat.has_privs_of_role(ctx.role, spc.spcowner) {
                 return Err(not_owner(&o.tablespacename));
             }

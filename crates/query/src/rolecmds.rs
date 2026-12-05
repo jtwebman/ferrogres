@@ -18,6 +18,7 @@ use parser::ast::{
     RoleStmtType, Stmt,
 };
 use storage::Oid;
+use storage::lmgr::ACCESS_SHARE;
 use types::Datum;
 
 const BOOTSTRAP: Oid = catalog::BOOTSTRAP_SUPERUSERID;
@@ -771,6 +772,9 @@ impl St<'_, '_> {
                     args!["CREATEROLE", "ADMIN", name.as_str()],
                 ));
             }
+            // Lock the role, so nobody can add dependencies to it while we
+            // drop it (user.c DropRole, LockSharedObject).
+            (self.cat()).lock_object(self.ctx.xact, 1260, id, storage::lmgr::ACCESS_EXCLUSIVE)?;
             // Memberships go first (stock deletes them before the check).
             let gone: Vec<Oid> = self
                 .cat()
@@ -1374,11 +1378,18 @@ impl St<'_, '_> {
             for d in self.local_deps(r)? {
                 match (d.6, d.1) {
                     (_, 1261) => {
+                        // shdepDropOwned: AcquireDeletionLock, then recheck
+                        // (ours: a wait retries the statement)
+                        (self.cat()).acquire_deletion_lock(self.ctx.xact, (1261, d.2, 0))?;
                         if !members.contains(&d.2) {
                             members.push(d.2);
                         }
                     }
                     (b'a', c) => {
+                        // Lock tablespaces before updating their catalog tuple.
+                        if c == 1213 {
+                            (self.cat()).lock_object(self.ctx.xact, c, d.2, ACCESS_SHARE)?;
+                        }
                         if !targets.contains(&(c, d.2)) {
                             targets.push((c, d.2));
                         }
@@ -1585,6 +1596,16 @@ impl St<'_, '_> {
                         self.cat()
                             .change_database_owner(self.ctx.xact, &name, newrole, me, su)?;
                         self.cci()?;
+                    }
+                    continue;
+                }
+                // Lock tablespaces before updating their catalog tuple.
+                if d.1 == 1213 {
+                    self.cat()
+                        .lock_object(self.ctx.xact, 1213, d.2, ACCESS_SHARE)?;
+                    if let Some(spc) = self.cat().tablespace_by_oid(self.ctx.xact, d.2)? {
+                        self.cat()
+                            .change_tablespace_owner(self.ctx.xact, &spc, newrole)?;
                     }
                     continue;
                 }

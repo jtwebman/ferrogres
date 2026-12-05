@@ -362,6 +362,23 @@ pub fn native(prosrc: &str) -> Option<Native> {
                         None,
                     ])
                 }))
+                .chain(
+                    cx.env()?
+                        .xact
+                        .object_locks()
+                        .into_iter()
+                        .map(|(tag, mode)| {
+                            let mut r: Row = vec![None; 16];
+                            object_lock_cols(&mut r, tag);
+                            r[10] = Some(text(b"1/1".to_vec()));
+                            r[11] = Some(Datum::from_i32(s.backend_pid));
+                            r[12] =
+                                Some(text(crate::lockcmds::mode_name(mode).as_bytes().to_vec()));
+                            r[13] = Some(Datum::from_bool(true));
+                            r[14] = Some(Datum::from_bool(false));
+                            Ok(r)
+                        }),
+                )
                 .chain(other_backend_locks(cx.env()?.xact, s.backend_pid))
                 .chain(predicate_locks(cx, cx.env()?.xact))
                 .collect();
@@ -1586,6 +1603,16 @@ fn int4_array(v: Vec<i32>) -> Datum {
     types::array::Array::from_items(INT4, items).encode(&INT4_ELEM)
 }
 
+/// The `locktype`, `database`, `classid`, `objid` and `objsubid` columns
+/// of an object lock's `pg_lock_status` row.
+fn object_lock_cols(r: &mut Row, t: storage::lmgr::RelTag) {
+    r[0] = Some(text(b"object".to_vec()));
+    r[1] = Some(Datum::from_oid(t.0));
+    r[7] = Some(Datum::from_oid(t.1));
+    r[8] = Some(Datum::from_oid(t.2));
+    r[9] = Some(Datum::from_i16(0));
+}
+
 /// `pg_lock_status` rows of the other backends' locks (lock.c
 /// `GetLockStatusData`); ours come from the session.
 fn other_backend_locks(x: &storage::Transaction, me: i32) -> Vec<Result<Row>> {
@@ -1607,6 +1634,9 @@ fn other_backend_locks(x: &storage::Transaction, me: i32) -> Vec<Result<Row>> {
                     r[0] = text("spectoken");
                     r[6] = Some(Datum::from_oid(t.0));
                     r[8] = Some(Datum::from_oid(t.1));
+                }
+                LockTag::Rel(t) if t.3 == storage::lmgr::OBJECT => {
+                    object_lock_cols(&mut r, t);
                 }
                 LockTag::Rel(t) => {
                     r[0] = text("advisory");

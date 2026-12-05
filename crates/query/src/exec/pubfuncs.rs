@@ -86,8 +86,17 @@ fn publication_tables(cx: &FnCx, a: &[Option<Datum>], target: Option<Oid>) -> Re
         });
     }
     let mut rows: Vec<Vec<Option<Datum>>> = Vec::new();
+    let x = cx.env()?.xact;
     for (relid, pubid) in infos {
         let Some(rel) = cat.rel(relid) else { continue };
+        // try_table_open: a table dropped while we waited for its lock is
+        // left out
+        let got = x.lock_relation(cat.db.oid, relid, storage::lmgr::ACCESS_SHARE)?;
+        if got == storage::lmgr::Got::Waited
+            && !cat.object_exists_now(x, catalog::PG_CLASS_RELID, relid)?
+        {
+            continue;
+        }
         let p = cat.publication_by_oid(pubid).unwrap();
         let pr = if !p.puballtables && cat.publication_namespace(rel.relnamespace, pubid).is_none()
         {

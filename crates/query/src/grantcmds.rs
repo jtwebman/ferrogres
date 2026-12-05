@@ -1124,6 +1124,7 @@ pub(crate) fn revoke_role_from_objects(
             catalog::PG_FDW_RELID | catalog::PG_FOREIGN_SERVER_RELID => {
                 gr.common(class, obj, ACL_USAGE)?
             }
+            catalog::PG_TABLESPACE_RELID => gr.tablespace(obj)?,
             _ => {}
         }
     }

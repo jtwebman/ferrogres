@@ -129,8 +129,11 @@ impl CatalogSnapshot {
     ) -> Result<Vec<R>> {
         let desc = self.tuple_desc(R::RELID);
         let loc = self.write_locator(x, R::RELID)?;
+        let relname = self.rel(R::RELID).map_or("", |r| r.relname.as_str());
         let mut out = Vec::new();
-        for (tid, row, mut vals) in self.scan_rows::<R>(x)? {
+        // systable_inplace_update_begin: after a wait, the rows again
+        let mut rows = self.scan_rows::<R>(x)?.into_iter();
+        while let Some((tid, row, mut vals)) = rows.next() {
             if !pred(&row) {
                 continue;
             }
@@ -141,9 +144,21 @@ impl CatalogSnapshot {
                     vals: &mut vals,
                 },
             );
-            if !(inplace && heapam::inplace_update(x, loc, tid, &desc, &vals)?) {
-                self.tuple_update(x, R::RELID, loc, tid, &desc, &vals)?
-                    .map_err(tuple_failed)?;
+            let how = match inplace {
+                true => heapam::inplace_update(x, loc, relname, tid, &desc, &vals)?,
+                false => heapam::Inplace::LengthDiffers,
+            };
+            match how {
+                heapam::Inplace::Done => {}
+                heapam::Inplace::LengthDiffers => {
+                    self.tuple_update(x, R::RELID, loc, tid, &desc, &vals)?
+                        .map_err(tuple_failed)?;
+                }
+                heapam::Inplace::Retry => {
+                    out.clear();
+                    rows = self.scan_rows::<R>(x)?.into_iter();
+                    continue;
+                }
             }
             out.push(typed(&desc, &vals));
         }
@@ -577,6 +592,7 @@ impl CatalogSnapshot {
             ));
         }
         self.check_not_member_of_itself(rel.reltype, col.typid)?;
+        self.lock_column_type(x, col.typid)?;
         let collation = col.collation.unwrap_or(t.typcollation);
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();

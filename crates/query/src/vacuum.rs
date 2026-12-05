@@ -1210,20 +1210,30 @@ fn drop_tablespace(
             "permission denied for tablespace %s", name
         ));
     }
+    // Prevent new shared dependencies while we drop the tablespace (no
+    // retry: stock keeps the OID it looked up, even if renamed meanwhile).
+    let got =
+        (cx.cat).lock_object_here(ctx.xact, 1213, spc.oid, storage::lmgr::ACCESS_EXCLUSIVE)?;
+    // the relations the holder made there
+    let fresh = match got {
+        storage::lmgr::Got::Waited => cx.cat.reread(ctx.xact, catalog::PG_CLASS_RELID)?,
+        _ => None,
+    };
+    let cat = fresh.as_ref().unwrap_or(cx.cat);
     // checkSharedDependencies: relations without files in the tablespace
     let q = |s: &str| guc::quote_identifier(s, false);
     let mut lines: Vec<String> = Vec::new();
-    let mut deps = cx.cat.tablespace_dependents(ctx.xact, spc.oid)?;
+    let mut deps = cat.tablespace_dependents(ctx.xact, spc.oid)?;
     deps.sort_by_key(|d| (d.1, d.0));
     for (_, id) in deps {
-        let Some(r) = cx.cat.rel(id) else { continue };
+        let Some(r) = cat.rel(id) else { continue };
         let kind = if matches!(r.relkind, b'i' | b'I') {
             "index"
         } else {
             "table"
         };
-        let nsp = (!cx.cat.relation_is_visible(ctx.search_path, id))
-            .then(|| cx.cat.namespace(r.relnamespace).map(|n| n.nspname.clone()))
+        let nsp = (!cat.relation_is_visible(ctx.search_path, id))
+            .then(|| cat.namespace(r.relnamespace).map(|n| n.nspname.clone()))
             .flatten();
         lines.push(match nsp {
             Some(n) => format!("tablespace for {kind} {}.{}", q(&n), q(&r.relname)),
