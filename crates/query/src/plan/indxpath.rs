@@ -108,11 +108,20 @@ impl Default for Enable {
 }
 
 /// What cost-based planning needs besides the catalog.
+#[derive(Clone)]
 pub struct Env<'a> {
     pub cluster: &'a storage::Cluster,
     pub cp: Params,
     pub enable: Enable,
     pub par: Parallel,
+    /// The user planning (0: none, no privilege checks) and whether a
+    /// superuser.
+    pub role: Oid,
+    pub superuser: bool,
+    /// Tables whose expression index statistics the query's user may not
+    /// see (no table-wide SELECT: `all_rows_selectable`); set by
+    /// `plan_with`.
+    pub expr_stats_denied: Vec<Oid>,
 }
 
 /// The parallel query GUCs the planner reads.
@@ -172,6 +181,9 @@ impl<'a> Env<'a> {
                 append: g.bool("enable_parallel_append"),
                 hash: g.bool("enable_parallel_hash"),
             },
+            role: 0,
+            superuser: true,
+            expr_stats_denied: Vec::new(),
         }
     }
 }
@@ -423,6 +435,8 @@ struct Rel<'a, 'q> {
     /// `ppi_clauses` are index conditions only).
     ec_clauses: Vec<(Expr, usize)>,
     par: Parallel,
+    /// Its expression index statistics are usable (`Env::expr_stats_denied`).
+    expr_stats: bool,
     /// The partial index and bitmap heap paths `index_paths` made.
     partial_ix: std::cell::RefCell<Vec<Path>>,
 }
@@ -544,6 +558,7 @@ fn rel_paths_ex<T>(
         nppi: param.map_or(0, |p| p.0),
         ec_clauses: param.map_or(Vec::new(), |p| p.2.to_vec()),
         par: env.par,
+        expr_stats: !env.expr_stats_denied.contains(&r.relid),
         partial_ix: Default::default(),
     };
     rel.indexes = rel.relation_info(env)?;
@@ -965,7 +980,7 @@ fn ands(e: Expr) -> Vec<Expr> {
 }
 
 /// `ChangeVarNodes(e, 1, rti, 0)`.
-fn set_varno(e: &mut Expr, rti: usize) {
+pub(super) fn set_varno(e: &mut Expr, rti: usize) {
     if let Expr::Var(v) = e
         && v.varlevelsup == 0
         && v.varno == 1
@@ -1026,49 +1041,14 @@ impl Rel<'_, '_> {
         })
     }
 
-    /// [`selectivity`](Self::selectivity) of index quals, where an index
-    /// expression has the statistics ANALYZE kept for the index column
-    /// (`examine_variable`'s index expression lookup): such an expression
-    /// becomes a Var of the index (`varno` usize::MAX).
-    fn selectivity_ix(&self, ix: &IndexOpt, quals: &[&Expr]) -> f64 {
-        if ix.keys.iter().all(|&k| k != 0) {
-            return self.selectivity(quals);
-        }
-        fn subst(r: &Rel, ix: &IndexOpt, e: &mut Expr) {
-            for col in (0..ix.keys.len()).filter(|&c| ix.keys[c] == 0) {
-                let ie = ix.col_expr(r.r.rti, r.cat, r.r.relid, col);
-                if same_expr(&ie, e) {
-                    *e = crate::analyze::var(usize::MAX, col as i16 + 1, ie.typ(), ie.typmod(), 0);
-                    return;
-                }
-            }
-            for c in e.children_mut() {
-                subst(r, ix, c);
-            }
-        }
-        let owned: Vec<Expr> = quals
-            .iter()
-            .map(|&e| {
-                let mut e = e.clone();
-                subst(self, ix, &mut e);
-                e
-            })
-            .collect();
-        let refs: Vec<&Expr> = owned.iter().collect();
-        cost::clauselist_selectivity_of(self.cat, &refs, &|v| {
-            if v.varno == usize::MAX {
-                Some(ColStat {
-                    pages: ix.pages,
-                    ..ColStat::of(self.cat, ix.oid, v.varattno, self.tuples, false)
-                })
-            } else {
-                self.col_stat(v)
-            }
-        })
-    }
-
     fn selectivity(&self, quals: &[&Expr]) -> f64 {
-        cost::clauselist_selectivity_of(self.cat, quals, &|v| self.col_stat(v))
+        let (rti, rel) = (self.r.rti, (self.r.relid, self.tuples, !self.expr_stats));
+        cost::selectivity_with_index_exprs(
+            self.cat,
+            quals,
+            &|varno| (varno == rti).then_some(rel),
+            &|v| self.col_stat(v),
+        )
     }
 
     fn qual_cost<'e>(&self, es: impl IntoIterator<Item = &'e Expr>) -> QualCost {
@@ -2836,7 +2816,7 @@ impl Rel<'_, '_> {
         } else {
             let mut q = self.pred_extra(ix, &bound);
             q.extend(bound.iter().copied());
-            let sel = self.selectivity_ix(ix, &q);
+            let sel = self.selectivity(&q);
             let n = sel * self.tuples;
             num_sa_scans = num_sa_scans.min((ix.pages * 0.3333333).ceil()).max(1.0);
             (n / num_sa_scans).round_ties_even()

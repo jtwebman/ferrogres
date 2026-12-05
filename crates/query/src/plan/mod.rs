@@ -108,6 +108,8 @@ pub struct Planned {
     /// What EXPLAIN shows of each query level, in the order the levels
     /// were planned (the statement's own level is last).
     pub levels: Vec<Level>,
+    /// The planner's `Env::expr_stats_denied` (for EXPLAIN's costs).
+    pub expr_stats_denied: Vec<Oid>,
 }
 
 /// Attnums in the order they were first added (`reltarget->exprs`).
@@ -324,7 +326,47 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Planned> {
 
 /// Plan an analyzed statement; with `env`, scans of tables with indexes
 /// are chosen by cost (`indxpath`).
-pub fn plan_with<'a>(
+pub fn plan_with(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    env: Option<&indxpath::Env<'_>>,
+) -> Result<Planned> {
+    let env = env.map(|e| indxpath::Env {
+        expr_stats_denied: expr_stats_denied(cat, q, e),
+        ..e.clone()
+    });
+    let mut planned = plan_inner(cat, q, env.as_ref())?;
+    planned.expr_stats_denied = env.map_or(Vec::new(), |e| e.expr_stats_denied);
+    Ok(planned)
+}
+
+/// The tables of `q` whose expression index statistics its user may not
+/// use: no table-wide SELECT for the user checking it (matches
+/// selfuncs.c all_rows_selectable with no columns).
+// ponytail: by table, not range table entry; no securityQuals test, and
+// inheritance children aren't mapped to their parent's privileges.
+fn expr_stats_denied(cat: &CatalogSnapshot, q: &Query, env: &indxpath::Env) -> Vec<Oid> {
+    if env.role == 0 || env.superuser {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for r in crate::aclchk::perms_of(q).rels {
+        let user = if r.check_as == 0 {
+            env.role
+        } else {
+            r.check_as
+        };
+        let ok = cat.is_superuser(user)
+            || cat.pg_class_aclmask(r.relid, user, catalog::ACL_SELECT, catalog::MaskHow::All)
+                == catalog::ACL_SELECT;
+        if !ok && !out.contains(&r.relid) {
+            out.push(r.relid);
+        }
+    }
+    out
+}
+
+fn plan_inner<'a>(
     cat: &'a CatalogSnapshot,
     q: &Query,
     env: Option<&'a indxpath::Env<'a>>,
@@ -364,6 +406,7 @@ pub fn plan_with<'a>(
         nworktables: g.nworktables,
         cte_info: g.cte_info,
         levels: g.done_levels,
+        expr_stats_denied: Vec::new(),
     })
 }
 
@@ -749,6 +792,7 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
 fn subplan_is_hashable(g: &Glob, plan: &Plan, level: usize) -> bool {
     let Some(env) = g.env else { return false };
     let mut est = crate::explain::Estimator::new(g.cat, env.cluster, env.cp);
+    est.expr_stats_denied = &env.expr_stats_denied;
     est.ctes = (g.ctes.iter().enumerate())
         .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
         .collect();
@@ -4198,6 +4242,7 @@ impl Planner<'_, '_> {
         let env = self.g.env?;
         let g = &*self.g;
         let mut est = crate::explain::Estimator::new(self.cat, env.cluster, env.cp);
+        est.expr_stats_denied = &env.expr_stats_denied;
         est.ctes = (g.ctes.iter().enumerate())
             .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
             .collect();

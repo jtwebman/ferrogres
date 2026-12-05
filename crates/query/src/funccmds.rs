@@ -2647,6 +2647,7 @@ pub(crate) fn run_call(
         nworktables: 0,
         cte_info: Vec::new(),
         levels: Vec::new(),
+        expr_stats_denied: Vec::new(),
     };
     let io = IoCx {
         cat,

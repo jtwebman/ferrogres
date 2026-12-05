@@ -312,6 +312,8 @@ impl Params {
             }
             Expr::MinMax(_)
             | Expr::SqlValueFunction(_)
+            | Expr::XmlExpr(_)
+            | Expr::JsonExpr(_)
             | Expr::CoerceToDomain(_)
             | Expr::NextValue(_) => c.per_tuple += self.cpu_operator_cost,
             Expr::SubPlan(sp) => {
@@ -420,7 +422,7 @@ impl Params {
     /// ([`Params::rescan_of`]).
     pub fn rescan(&self, p: &Plan, e: Est) -> (f64, f64) {
         let kind = match p {
-            Plan::FunctionScan { .. } | Plan::TableFuncScan { .. } => Rescan::Function,
+            Plan::FunctionScan { .. } => Rescan::Function,
             Plan::CteScan { .. } | Plan::WorkTableScan { .. } => Rescan::Tuplestore,
             Plan::Sort { presorted: 0, .. } | Plan::Material { .. } => Rescan::Materialized,
             Plan::Memoize {
@@ -1075,6 +1077,10 @@ pub struct ColStat {
     pub attno: i16,
     /// The column's (stanullfrac, stadistinct), if analyzed.
     pub stats: Option<(f64, f64)>,
+    /// The user may not read all rows the statistics come from (not
+    /// `acl_ok`): only leakproof operators see the values in them
+    /// (`statistic_proc_security_check`).
+    pub acl_denied: bool,
 }
 
 impl ColStat {
@@ -1087,6 +1093,7 @@ impl ColStat {
             relid,
             attno,
             stats: super::selfuncs::col_stats(cat, relid, attno),
+            acl_denied: false,
         }
     }
 
@@ -1456,6 +1463,99 @@ pub fn clauselist_selectivity_of(cat: &CatalogSnapshot, es: &[&Expr], col: ColIn
         };
     }
     s1
+}
+
+/// [`clauselist_selectivity_of`] where an expression over one table
+/// matching a column of a non-partial index has the statistics ANALYZE
+/// kept for that index column (matches selfuncs.c examine_variable's
+/// index expression search: the first such index of `indexlist`, which
+/// is in descending OID order). `table` gives a Var's table, its tuple
+/// count and whether the user may not read all its rows (not
+/// `all_rows_selectable`); a matched expression becomes a Var
+/// `usize::MAX - k` of the k-th candidate.
+pub(crate) fn selectivity_with_index_exprs(
+    cat: &CatalogSnapshot,
+    es: &[&Expr],
+    table: &dyn Fn(usize) -> Option<(Oid, f64, bool)>,
+    col: ColInfo,
+) -> f64 {
+    // (expression, index, column, unique, tuples, acl_denied)
+    let mut cands: Vec<(Expr, Oid, i16, bool, f64, bool)> = Vec::new();
+    let mut seen: Vec<usize> = Vec::new();
+    for v in es.iter().flat_map(|e| e.vars()) {
+        if v.varlevelsup != 0 || seen.contains(&v.varno) {
+            continue;
+        }
+        seen.push(v.varno);
+        let Some((relid, tuples, denied)) = table(v.varno) else {
+            continue;
+        };
+        let mut ixs: Vec<_> = cat.indexes_of(relid).collect();
+        ixs.reverse();
+        for ix in ixs {
+            let (Some(s), None) = (&ix.indexprs, &ix.indpred) else {
+                continue;
+            };
+            let Ok(exprs) = crate::nodes::read::string_to_list(s) else {
+                continue;
+            };
+            let mut exprs = exprs.into_iter();
+            for (c, _) in ix.indkey.iter().enumerate().filter(|(_, k)| **k == 0) {
+                let Some(mut e) = exprs.next() else { break };
+                if cat.statistic(ix.indexrelid, c as i16 + 1, false).is_none() {
+                    continue;
+                }
+                super::fold_consts(cat, &mut e);
+                super::indxpath::set_varno(&mut e, v.varno);
+                super::reduce_nulltests(cat, relid, v.varno, &mut e);
+                let unique = ix.indisunique && ix.indnkeyatts == 1 && c == 0;
+                cands.push((
+                    strip(&e).clone(),
+                    ix.indexrelid,
+                    c as i16 + 1,
+                    unique,
+                    tuples,
+                    denied,
+                ));
+            }
+        }
+    }
+    if cands.is_empty() {
+        return clauselist_selectivity_of(cat, es, col);
+    }
+    fn subst(cands: &[(Expr, Oid, i16, bool, f64, bool)], e: &mut Expr) {
+        if !matches!(e, Expr::Var(_))
+            && let Some(k) = cands.iter().position(|c| c.0 == *strip(e))
+        {
+            let (typ, typmod) = (e.typ(), e.typmod());
+            *e = crate::analyze::var(usize::MAX - k, cands[k].2, typ, typmod, 0);
+            return;
+        }
+        for ch in e.children_mut() {
+            subst(cands, ch);
+        }
+    }
+    let owned: Vec<Expr> = es
+        .iter()
+        .map(|&e| {
+            let mut e = e.clone();
+            subst(&cands, &mut e);
+            e
+        })
+        .collect();
+    let refs: Vec<&Expr> = owned.iter().collect();
+    let n = cands.len();
+    clauselist_selectivity_of(cat, &refs, &|v| {
+        if v.varno > usize::MAX - n {
+            let (_, ix, attno, unique, tuples, acl_denied) = cands[usize::MAX - v.varno];
+            Some(ColStat {
+                acl_denied,
+                ..ColStat::of(cat, ix, attno, tuples, unique)
+            })
+        } else {
+            col(v)
+        }
+    })
 }
 
 /// A `<`/`>`-style clause on one relation against a pseudo-constant:

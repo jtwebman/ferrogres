@@ -83,6 +83,15 @@ pub(crate) fn op_fn(cat: &CatalogSnapshot, opno: Oid) -> Option<Builtin> {
     cat.oper(opno).and_then(|o| cat.builtin(o.oprcode))
 }
 
+/// `statistic_proc_security_check`: `opno`'s function may see the values
+/// in `s`'s statistics.
+fn proc_ok(cat: &CatalogSnapshot, s: &ColStat, opno: Oid) -> bool {
+    !s.acl_denied
+        || (cat.oper(opno))
+            .and_then(|o| cat.proc(o.oprcode))
+            .is_some_and(|p| p.proleakproof)
+}
+
 fn call(f: Builtin, a: &Datum, b: &Datum) -> bool {
     f(&[a.clone(), b.clone()]).is_ok_and(|d| d.as_bool())
 }
@@ -108,11 +117,13 @@ pub(crate) fn var_eq_const(
         1.0 / s.tuples
     } else {
         let f = op_fn(cat, opno)?;
-        let mcv = slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV).unwrap_or(Slot {
-            values: Vec::new(),
-            numbers: Vec::new(),
-            op: 0,
-        });
+        let mcv = (slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV))
+            .filter(|_| proc_ok(cat, &s, opno))
+            .unwrap_or(Slot {
+                values: Vec::new(),
+                numbers: Vec::new(),
+                op: 0,
+            });
         let hit = mcv.values.iter().position(|m| {
             if varonleft {
                 call(f, m, c)
@@ -191,7 +202,9 @@ pub(crate) fn scalarineqsel(
     let f = op_fn(cat, opno)?;
     // mcv_selectivity
     let (mut mcv_selec, mut sumcommon): (f64, f64) = (0.0, 0.0);
-    if let Some(m) = slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV) {
+    if let Some(m) =
+        slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV).filter(|_| proc_ok(cat, &s, opno))
+    {
         for (val, n) in m.values.iter().zip(&m.numbers) {
             if call(f, val, cv) {
                 mcv_selec += n;
@@ -227,7 +240,9 @@ fn ineq_histogram_selectivity(
     iseq: bool,
     c: &Const,
 ) -> f64 {
-    let Some(h) = slot(cat, s.relid, s.attno, STATISTIC_KIND_HISTOGRAM) else {
+    let Some(h) =
+        slot(cat, s.relid, s.attno, STATISTIC_KIND_HISTOGRAM).filter(|_| proc_ok(cat, s, opno))
+    else {
         return -1.0;
     };
     let cv = c.value.as_ref().unwrap();
@@ -504,9 +519,11 @@ pub(crate) fn eqjoinsel_inner(
         s1.filter(|s| s.stats.is_some()),
         s2.filter(|s| s.stats.is_some()),
     ) {
-        (Some(a), Some(b)) => slot(cat, a.relid, a.attno, STATISTIC_KIND_MCV)
-            .zip(slot(cat, b.relid, b.attno, STATISTIC_KIND_MCV))
-            .zip(op_fn(cat, opno)),
+        (Some(a), Some(b)) if proc_ok(cat, &a, opno) && proc_ok(cat, &b, opno) => {
+            slot(cat, a.relid, a.attno, STATISTIC_KIND_MCV)
+                .zip(slot(cat, b.relid, b.attno, STATISTIC_KIND_MCV))
+                .zip(op_fn(cat, opno))
+        }
         _ => None,
     };
     let Some(((m1, m2), f)) = mcvs else {
@@ -569,9 +586,11 @@ pub(crate) fn eqjoinsel_semi(
     let (a1, a2) = (analyzed(side1), analyzed(side2));
     let nullfrac1 = a1.map_or(0.0, |(_, s)| nullfrac(Some(s)));
     let mcvs = match (a1, a2) {
-        (Some((_, s1)), Some((_, s2))) => slot(cat, s1.relid, s1.attno, STATISTIC_KIND_MCV)
-            .zip(slot(cat, s2.relid, s2.attno, STATISTIC_KIND_MCV))
-            .zip(op_fn(cat, opno)),
+        (Some((_, s1)), Some((_, s2))) if proc_ok(cat, &s1, opno) && proc_ok(cat, &s2, opno) => {
+            slot(cat, s1.relid, s1.attno, STATISTIC_KIND_MCV)
+                .zip(slot(cat, s2.relid, s2.attno, STATISTIC_KIND_MCV))
+                .zip(op_fn(cat, opno))
+        }
         _ => None,
     };
     let Some(((m1, mut m2), f)) = mcvs else {
@@ -680,7 +699,8 @@ pub(crate) fn patternsel(
     } else {
         let f = op_fn(cat, opno)?;
         // histogram_selectivity(min_hist_size 10, n_skip 1)
-        let hist = slot(cat, s.relid, s.attno, STATISTIC_KIND_HISTOGRAM);
+        let hist = slot(cat, s.relid, s.attno, STATISTIC_KIND_HISTOGRAM)
+            .filter(|_| proc_ok(cat, &s, opno));
         let hist_size = hist.as_ref().map_or(0, |h| h.values.len());
         let mut selec = match &hist {
             Some(h) if h.values.len() >= 10 => {
@@ -732,7 +752,9 @@ pub(crate) fn patternsel(
         }
         selec = selec.clamp(0.0001, 0.9999);
         let (mut mcv_selec, mut sumcommon) = (0.0, 0.0);
-        if let Some(m) = slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV) {
+        if let Some(m) =
+            slot(cat, s.relid, s.attno, STATISTIC_KIND_MCV).filter(|_| proc_ok(cat, &s, opno))
+        {
             for (val, n) in m.values.iter().zip(&m.numbers) {
                 if call(f, val, pattern) {
                     mcv_selec += n;
