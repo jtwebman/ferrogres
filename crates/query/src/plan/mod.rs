@@ -631,8 +631,9 @@ fn having_to_where(cat: &CatalogSnapshot, q: &mut Query, conflicts: &[Expr]) {
         });
         found
     };
-    let (stay, moved): (Vec<Expr>, Vec<Expr>) =
-        cs.into_iter().partition(|c| keep(cat, c) || grouped(c) || conflicts.contains(c));
+    let (stay, moved): (Vec<Expr>, Vec<Expr>) = cs
+        .into_iter()
+        .partition(|c| keep(cat, c) || grouped(c) || conflicts.contains(c));
     let and = |mut v: Vec<Expr>| match v.len() {
         0 => None,
         1 => v.pop(),

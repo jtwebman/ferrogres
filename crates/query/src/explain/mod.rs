@@ -1508,7 +1508,10 @@ impl<'a> Ex<'a> {
                 if let Some(coll) = k.collation.filter(|&c| c != 0)
                     && let Some(c) = out_col(child, col, lvl).or_else(|| out_col(sh.p, col, sh.lvl))
                     && let Some(t) = match c.expr.typ() {
-                        0 => self.cat.proc(k.cmp_proc).and_then(|p| p.proargtypes.first().copied()),
+                        0 => self
+                            .cat
+                            .proc(k.cmp_proc)
+                            .and_then(|p| p.proargtypes.first().copied()),
                         t => Some(t),
                     }
                     && self.cat.typ(t).is_some_and(|t| t.typcollation != coll)

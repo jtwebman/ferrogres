@@ -124,7 +124,14 @@ pub(super) fn make_eq(cat: &CatalogSnapshot, opno: Oid, coll: Oid, l: Expr, r: E
         true => e,
         false => {
             let (t, m) = (e.typ(), e.typmod());
-            super::clauses::relabel(e, t, m, coll, parser::ast::CoercionForm::ImplicitCast, Loc(-1))
+            super::clauses::relabel(
+                e,
+                t,
+                m,
+                coll,
+                parser::ast::CoercionForm::ImplicitCast,
+                Loc(-1),
+            )
         }
     };
     let (l, r) = (canon(l), canon(r));

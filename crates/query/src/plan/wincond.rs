@@ -132,7 +132,9 @@ fn walk(
         // (the CaseTestExpr in coercion is the JSON result)
         Expr::JsonConstructor(j) => {
             (j.args.iter().chain(&j.func)).any(|e| walk(cat, e, eqop_of, case_var))
-                || j.coercion.as_ref().is_some_and(|e| walk(cat, e, eqop_of, None))
+                || j.coercion
+                    .as_ref()
+                    .is_some_and(|e| walk(cat, e, eqop_of, None))
         }
         Expr::Case(c) if c.arg.is_some() => {
             let arg = cost::strip(c.arg.as_deref().expect("simple CASE"));

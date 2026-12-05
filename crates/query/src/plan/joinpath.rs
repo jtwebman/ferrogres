@@ -1472,13 +1472,11 @@ impl<'a> Solver<'_, 'a> {
     /// `right_merge_direction`: ORDER BY's direction for its class, else
     /// ascending.
     fn right_merge_direction(&self, pk: &Pk) -> bool {
-        match (self.qp.iter())
-            .find(|q| {
+        match (self.qp.iter()).find(|q| {
             q.opfamily == pk.opfamily
                 && q.coll == pk.coll
                 && pk.vars.iter().any(|v| q.vars.contains(v))
-        })
-        {
+        }) {
             Some(q) => q.reverse == pk.reverse,
             None => !pk.reverse,
         }
@@ -3990,7 +3988,9 @@ impl<'a> Solver<'_, 'a> {
                     let family = f.expect("btree");
                     let m = self.members.find(&Expr::Var(v.clone()));
                     Pk {
-                        vars: m.map_or(Vec::new(), |m| self.closure(&[m], Some(&x.relids), family, *c)),
+                        vars: m.map_or(Vec::new(), |m| {
+                            self.closure(&[m], Some(&x.relids), family, *c)
+                        }),
                         opfamily: family,
                         coll: *c,
                         reverse: false,
