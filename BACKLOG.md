@@ -1449,7 +1449,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the wrong-count case matches stock; hunk count drops; stock 0 diffs.
 
 ### P2-1a shared buffer pool: fixed size, clock-sweep eviction, pins, WAL-before-data write-back (production memory bound)
-- status: doing (agent, branch p2-1a)
+- status: done
+- note: bufmgr.rs is now a fixed pool of `shared_buffers` frames (clock sweep, usage counts ≤5, read caching). A dirty victim is written only after `Wal::flush_to(page LSN)`, and evicted files are fsynced at the checkpoint. Caller API (lock/read/flush) is unchanged; frames sit in a RefCell inside the locked pool. A guard that pins every frame (index build) gets temporary overflow frames (ponytail: a build bigger than the pool stays in memory until the guard drops; stock bypasses via bulk_write.c). CREATE DATABASE flushes the source database and copies its files (`flush_db`). New stock test buffer_eviction (1MB pool, crash, stock opens our folder); crashtest has `--shared-buffers`. Left for later: Cluster::pin is still a separate table (P2-1b), content locks and a partitioned mapping lock (P2-1b), bgwriter (P2-1c), ring buffers, and recovery keeping replayed pages in memory (P2-3).
 - deps: —
 - owns: crates/storage (bufmgr.rs and its callers' read/with_lock/flush API), crates/guc (shared_buffers wiring)
 - do: storage::bufmgr is still the P1-9 stand-in (module doc "ponytail: one global lock, no eviction, write-back only at checkpoint"): every dirty page stays in a HashMap until the next checkpoint and pages only read aren't cached, so memory grows with write volume (P2-20 soak: RSS 0.2→2.6 GB) and every read goes to smgr. Replace with upstream's model (buf_init.c, bufmgr.c, freelist.c): shared_buffers fixed array of frames (+ buffer descriptors: tag, state with refcount/usage_count/dirty/valid), a buffer mapping table, ReadBuffer that caches read pages too, pins (refcount) so pinned frames are never evicted, clock-sweep victim selection with usage_count, write-back of dirty victims with WAL flushed up to the page LSN first (XLogFlush before FlushBuffer), checkpoint flushes all dirty buffers (BufferSync), pg_buffercache-like counters / pg_stat_io read/hit/write/eviction if they exist. Keep the global pool lock for now (per-buffer content locks + partitioned mapping lock = P2-1b; background writer = P2-1c), but design the API for them. Keep data files byte-identical and the WAL/full-page-image rules unchanged; local buffers (localbuf.rs) stay as they are.
@@ -1487,7 +1488,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those isolation specs match under scripts/isolation.sh; `scripts/crashtest.sh -n 50` passes (its DDL worker runs all three CONCURRENTLY forms against busy tables).
 
 ### P2-29 soak: server RSS grows from 0.2 GB to 2.2-2.6 GB in 30 minutes
-- status: todo
+- status: done
+- note: after P2-1a, the 30-min soaks (128MB and 16MB pools) keep physical footprint at 220-253 MB (128MB pool) and 136-171 MB (16MB pool) after warm-up; live malloc is steady. Spikes to 330-810 MB come from the soak's own per-minute check query (sorting ~3M ids), not the pool. RSS still climbs to ~850 MB (macOS keeps freed malloc pages resident). Revisit only if a real workload shows growth.
 - deps: P2-1a
 - owns: crates/storage (bufmgr.rs), whatever the profile points at
 - do: P2-20 soak (seed 30000, 11 clients, 4.7M ops, ~10M rows in `log`): RSS 217 MB at 1 min, 0.8-2.6 GB from 10 min on (rises and falls with checkpoints). Throughput fell from 290k to 170k ops/min (the table grew). At 6 min vmmap showed 113 MB of live malloc data in a 712 MB malloc zone (83% fragmentation), physical footprint 156-513 MB. Likely the stand-in buffer pool (bufmgr.rs: every dirty page in a Box until the next checkpoint, no eviction) plus page copies churning malloc. After P2-1's fixed shared-buffer pool, run `scripts/crashtest.sh --soak` again (soak.txt now logs rss, physical footprint, fds and pg_wal size). If footprint still grows, profile it (e.g. `leaks`/`heap` on macOS, or dhat).
@@ -2297,6 +2299,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-29 soak footprint flat after the buffer pool (query-memory spikes remain)
+- P2-1a fixed-size shared buffer pool: clock sweep, read caching, WAL-before-data eviction
 - P2-27: WAL segments recycled/removed at checkpoints; pg_wal bounded in soak.
 - P2-22: lock-wait introspection; isolation 14→28/139; re-triage P2-30..35.
 - P2-20: crash/soak harness; 141/141 kill cycles + 30-min soak pass; fixed CIC/DIC/REINDEX locking.
