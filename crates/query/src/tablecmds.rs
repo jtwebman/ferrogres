@@ -78,8 +78,7 @@ pub(crate) fn is_system_class(cat: &CatalogSnapshot, relid: Oid) -> bool {
     let Some(r) = cat.rel(relid) else {
         return false;
     };
-    relid < storage::xact::FIRST_NORMAL_OBJECT_ID
-        || r.relkind == b't'
+    relid < storage::xact::FIRST_NORMAL_OBJECT_ID || r.relkind == b't'
 }
 
 /// The session's own temp namespace and its TOAST twin.

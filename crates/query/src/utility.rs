@@ -1180,11 +1180,12 @@ pub(crate) fn create_relation_ext(
     {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
-            "permission denied to create \"%s.%s\"",
-            "pg_catalog",
-            &rv.relname
+            "permission denied to create \"%s.%s\"", "pg_catalog", &rv.relname
         )
-        .detail("System catalog modifications are currently disallowed.", errors::args![]));
+        .detail(
+            "System catalog modifications are currently disallowed.",
+            errors::args![],
+        ));
     }
     // matches src/backend/commands/tablecmds.c DefineRelation
     if persistence == b't' && ctx.session.in_security_restricted() {
