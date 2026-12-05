@@ -1617,6 +1617,12 @@ fn rewrite_target_view(
             .collect(),
         _ => Vec::new(),
     };
+    // `SET col = col` leaves no target entry to tell it from an unchanged
+    // column, but the view's updatedCols has it.
+    let updated_cols: Vec<i16> = match (q.command_type, q.rtable[rti - 1].perm.as_deref()) {
+        (CmdType::Update, Some(vp)) => vp.updated.iter().copied().filter(|&a| a > 0).collect(),
+        _ => Vec::new(),
+    };
     let conflict_set: Vec<i16> = (q.on_conflict.iter())
         .filter(|oc| oc.action == OnConflictKind::Update)
         .flat_map(|oc| oc.set.iter().map(|s| s.0))
@@ -1624,6 +1630,7 @@ fn rewrite_target_view(
     for attno in assigned
         .iter()
         .map(|a| a.0)
+        .chain(updated_cols.iter().copied())
         .chain(conflict_set.iter().copied())
     {
         let attno = &attno;
