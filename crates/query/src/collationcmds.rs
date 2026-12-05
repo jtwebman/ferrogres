@@ -22,7 +22,7 @@ const UTF8: i32 = 6;
 pub fn handles(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Define(d) => d.kind == ObjectType::Collation,
-        Stmt::AlterCollation(_) => true,
+        Stmt::AlterCollation(_) | Stmt::AlterDatabaseRefreshColl(_) => true,
         Stmt::Drop(d) => d.remove_type == ObjectType::Collation,
         _ => false,
     }
@@ -32,6 +32,7 @@ fn tag(stmt: &Stmt) -> &'static str {
     match stmt {
         Stmt::Define(_) => "CREATE COLLATION",
         Stmt::AlterCollation(_) => "ALTER COLLATION",
+        Stmt::AlterDatabaseRefreshColl(_) => "ALTER DATABASE",
         _ => "DROP COLLATION",
     }
 }
@@ -57,6 +58,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let catalog = match stmt {
         Stmt::Define(d) => define(&cx, ctx, d, &mut notices)?,
         Stmt::AlterCollation(a) => Some(refresh_version(&cx, ctx, a, &mut notices)?),
+        Stmt::AlterDatabaseRefreshColl(a) => refresh_db_version(ctx, &a.dbname, &mut notices)?,
         Stmt::Drop(d) => drop_objects(&cx, ctx, d, &mut notices)?,
         _ => unreachable!(),
     };
@@ -621,6 +623,52 @@ fn define(
     )?;
     notices.extend(warning);
     Ok(Some(snap))
+}
+
+/// `AlterDatabaseRefreshColl` (dbcommands.c).
+// ponytail: a changed version isn't written back (datcollversion never
+// differs here: the provider versions are fixed)
+fn refresh_db_version(
+    ctx: &QueryCtx,
+    dbname: &str,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = ctx.catalog;
+    let d = cat.database_by_name(dbname).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_DATABASE,
+            "database \"%s\" does not exist", dbname
+        )
+    })?;
+    if !crate::aclchk::owns(ctx, d.datdba) {
+        return Err(crate::aclchk::not_owner_error(
+            ObjectType::Database,
+            dbname,
+        ));
+    }
+    let loc = if d.datlocprovider == b'c' {
+        d.datcollate.clone()
+    } else {
+        d.datlocale.clone().unwrap_or_default()
+    };
+    let new = actual_version(cat, d.datlocprovider, &loc)?;
+    match (&d.datcollversion, &new) {
+        (Some(o), Some(n)) if o != n => Err(crate::analyze::not_supported(
+            "changing a database's collation version",
+        )),
+        (None, Some(_)) | (Some(_), None) => Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "invalid collation version change"
+        )),
+        _ => {
+            notices.push(report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "version has not changed"
+            ));
+            Ok(None)
+        }
+    }
 }
 
 /// `AlterCollation`: ALTER COLLATION ... REFRESH VERSION.

@@ -198,6 +198,34 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
         // extended hashing of any element type with a hash opclass
         "hash_array_extended" | "hashenumextended" => Scalar(|cx, a| {
             let t = cx.argtypes[0];
+            // strings under a nondeterministic collation (hash_array_extended)
+            let cat = cx.io.cat;
+            let et = cat.element_type(cat.base_type(t));
+            let nondet = cat.icu_locale(cx.collation).is_some_and(|l| !l.2);
+            let name = match et {
+                types::typoid::TEXT | types::typoid::VARCHAR => "hashtextextended",
+                _ => "hashbpcharextended",
+            };
+            let elem_hash = (nondet
+                && matches!(
+                    et,
+                    types::typoid::TEXT | types::typoid::VARCHAR | types::typoid::BPCHAR
+                ))
+            .then(|| cat.procs_named(name).next().map(|p| p.oid))
+            .flatten()
+            .and_then(|p| cat.collated_builtin(p, cx.collation));
+            if let (Some(s), Some(x)) = (elem_hash, &a[0]) {
+                let seed = a[1].clone().unwrap();
+                let mut r: u64 = 1;
+                for it in Array::decode(x.as_bytes(), &cat.elem_of(et)?)?.items {
+                    let eh = match it {
+                        None => 0,
+                        Some(v) => s.call(&[v, seed.clone()])?.as_i64() as u64,
+                    };
+                    r = (r << 5).wrapping_sub(r).wrapping_add(eh);
+                }
+                return Ok(Some(Datum::from_i64(r as i64)));
+            }
             let h = cx.io.cat.type_hash_extended(t).map_err(|_| {
                 let et = match cx.io.cat.element_type(t) {
                     0 => t,
