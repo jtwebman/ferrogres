@@ -428,6 +428,9 @@ pub trait XactEnd {
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
         start_time: i64,
     ) -> Result<Arc<CatalogSnapshot>>;
+
+    /// The latest committed catalogs.
+    fn committed(&self) -> Result<Arc<CatalogSnapshot>>;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -632,6 +635,27 @@ impl Session {
     pub fn set_catalog(&self, c: Arc<CatalogSnapshot>) {
         *self.catalog.borrow_mut() = Some(c);
         self.catalog_changed.set(true);
+    }
+
+    /// `AcceptInvalidationMessages` after a relation lock waited: unless
+    /// the transaction changed the catalogs itself, the rest of the
+    /// statement sees the ones committed meanwhile (typcache lookups,
+    /// procedural code's next statements).
+    // matches src/backend/storage/lmgr/lmgr.c LockRelationOid
+    pub(crate) fn accept_invalidations(&self) -> Result<()> {
+        let Some(end) = &self.xact_end else {
+            return Ok(());
+        };
+        let own = self.catalog_changed.get()
+            || !matches!((&*self.catalog.borrow(), &*self.catalog_base.borrow()),
+                (Some(c), Some(b)) if Arc::ptr_eq(c, b));
+        if own {
+            return Ok(());
+        }
+        let latest = end.committed()?;
+        *self.catalog.borrow_mut() = Some(latest.clone());
+        *self.catalog_base.borrow_mut() = Some(latest);
+        Ok(())
     }
 
     /// The catalogs procedural code changed to during the last statement.

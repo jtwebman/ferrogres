@@ -2612,6 +2612,9 @@ pub enum Plan {
         /// UPDATE/DELETE: how many ctids of the other tables (row marks)
         /// the child row has, before RETURNING's columns of them.
         nmarks: usize,
+        /// The marks that are whole rows of other relations
+        /// (`ROW_MARK_COPY`): (range table index, position among the marks).
+        copy_marks: Vec<(usize, usize)>,
         child: Box<Plan>,
         /// UPDATE/DELETE through an inheritance parent: the member tables
         /// (the parent first); the child row ends with `tableoid` after

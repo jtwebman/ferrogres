@@ -1196,6 +1196,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // columns RETURNING reads of them. Not for INSTEAD OF triggers on a
     // view, which get the old row whole.
     let mut nmarks = 0;
+    let mut copy_marks = Vec::new();
     // expand_insert_targetlist: NULL for the columns INSERT doesn't give.
     if q.command_type == CmdType::Insert
         && let RteKind::Relation {
@@ -1287,6 +1288,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             resorigcol: 0,
             resjunk: true,
         };
+        copy_marks = (marked.iter().enumerate())
+            .filter(|(_, m)| m.1.is_some())
+            .map(|(i, m)| (m.0, i))
+            .collect();
         let marks: Vec<TargetEntry> = (marked.into_iter())
             .map(|(r, copy)| match copy {
                 None => junk(r, -1, crate::exec::typeio::oid::TID, "ctid"),
@@ -1750,6 +1755,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     .collect(),
             },
             nmarks,
+            copy_marks,
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
             children: p.inh.remove(&q.result_relation).unwrap_or_default(),
@@ -6776,9 +6782,42 @@ impl Planner<'_, '_> {
 /// The whole-row Var of a relation in an UPDATE/DELETE that isn't a
 /// table (`ROW_MARK_COPY`), for one stock keeps as its own relation: a
 /// WITH query it doesn't inline, a subquery it doesn't pull up.
-// ponytail: not for functions, VALUES and the like
+// ponytail: functions only when one returns a named composite; not VALUES
+// and the like
 fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
     let rte = q.rte(r);
+    // a function returning a named composite: the row as that type,
+    // stamped with its version now, which EvalPlanQual's scan checks
+    // (execMain.c EvalPlanQualFetchRowMark, ExecStoreHeapTupleDatum)
+    if let RteKind::Function {
+        functions,
+        ordinality: false,
+    } = &rte.kind
+        && let [f] = &functions[..]
+        && let t = cat.base_type(f.funcexpr.typ())
+        && let Some(relid) = cat.typ(t).map(|t| t.typrelid).filter(|&r| r != 0)
+    {
+        let cols = cat.columns(relid);
+        if cols.len() != f.colcount {
+            return None;
+        }
+        return Some(Expr::Row(RowExpr {
+            args: (cols.iter().enumerate())
+                .map(|(i, a)| {
+                    if a.attisdropped {
+                        crate::analyze::null_const(types::typoid::INT4)
+                    } else {
+                        crate::analyze::var(r, i as i16 + 1, a.atttypid, a.atttypmod, a.attcollation)
+                    }
+                })
+                .collect(),
+            row_typeid: t,
+            row_format: parser::ast::CoercionForm::ImplicitCast,
+            colnames: Vec::new(),
+            wholerow: Syn(r, 0, 0),
+            location: Loc(-1),
+        }));
+    }
     let cols: Vec<(Oid, i32, Oid)> = match &rte.kind {
         RteKind::Subquery(sq) if !sublinks::is_simple(cat, sq) => (sq.target_list.iter())
             .filter(|t| !t.resjunk)
