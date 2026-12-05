@@ -1355,7 +1355,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: both diffs gone; plpgsql stock tests pass; stock 0 diffs.
 
 ### P1-238 polymorphic SQL SRF in select list stores declared (anyelement) result types
-- status: todo
+- status: doing (agent, branch p1-238)
 - deps: —
 - owns: crates/query (SRF result typing for polymorphic SQL functions)
 - do: from P1-237: `SELECT information_schema._pg_expandarray(ARRAY[5::oid,6])` fails "output of type anyelement is not supported yet"; the composite result of a polymorphic SQL function used as an SRF in the target list keeps declared OUT types instead of resolved ones (funcapi.c resolve_polymorphic_tupdesc). Then make exec/record.rs check_field_type exact again (remove the ponytail skip).
