@@ -349,6 +349,10 @@ pub fn icu_builtin(
         "textne" if !deterministic => Some((tx, tx, Ne)),
         "bpchareq" if !deterministic => Some((bp, bp, Eq)),
         "bpcharne" if !deterministic => Some((bp, bp, Ne)),
+        "nameeqtext" if !deterministic => Some((nm, tx, Eq)),
+        "namenetext" if !deterministic => Some((nm, tx, Ne)),
+        "texteqname" if !deterministic => Some((tx, nm, Eq)),
+        "textnename" if !deterministic => Some((tx, nm, Ne)),
         _ => None,
     })?;
     let tie_first = prosrc.starts_with("bpchar");

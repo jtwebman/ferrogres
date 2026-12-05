@@ -191,7 +191,8 @@ pub fn build(
                 }
                 let hasnull = t.values[..ix.nkeyatts()].iter().any(Option::is_none);
                 if equal && (ix.nulls_not_distinct || !hasnull) {
-                    return Err(dup(&t.values));
+                    // comparetup_index_btree reports its first tuple: the earlier
+                    return Err(dup(&p.values));
                 }
             }
             prev = Some(t);

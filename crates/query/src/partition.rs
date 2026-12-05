@@ -111,9 +111,11 @@ pub(crate) fn part_key(cat: &CatalogSnapshot, relid: Oid) -> Result<PartKey> {
         let mut user_hash = None;
         let sup = match cat.amproc(opc.opcfamily, opc.opcintype, opc.opcintype, procnum) {
             Some(f) => {
-                let s = match procnum {
-                    2 => cat.hash_support(f.amproc, typid)?,
-                    _ => cat.cmp_support(f.amproc, typid)?,
+                // FunctionCall2Coll with partcollation: ICU string support
+                let s = match cat.collated_builtin(f.amproc, p.partcollation[i]) {
+                    Some(c) => Some(c),
+                    None if procnum == 2 => cat.hash_support(f.amproc, typid)?,
+                    None => cat.cmp_support(f.amproc, typid)?,
                 };
                 match s {
                     Some(s) => Some(s),
