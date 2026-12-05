@@ -1471,7 +1471,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the listed specs pass under scripts/isolation.sh; stock test 0 diffs.
 
 ### P2-22 lock-wait introspection functions: unblock 76 specs (pg_isolation_test_session_is_blocked, pg_blocking_pids, pg_safe_snapshot_blocking_pids)
-- status: todo
+- status: doing (agent, branch p2-22)
 - deps: —
 - owns: crates/query (builtin functions), crates/storage lmgr (read-only introspection of waiters/holders), crates/catalog pg_proc entries
 - do: isolationtester polls `SELECT pg_catalog.pg_isolation_test_session_is_blocked($pid, '{pids}')` to decide a step is "<waiting ...>". We return `ERROR:  function pg_isolation_test_session_is_blocked is not implemented yet`, which aborts 76 of 139 specs at their first blocking step (`lock wait query failed`) and skips teardown. Implement per upstream src/backend/utils/adt/lockfuncs.c: pg_blocking_pids (hard + soft blockers from the lock manager's wait queues, incl. parallel-group leaders), pg_safe_snapshot_blocking_pids, pg_isolation_test_session_is_blocked (also true when blocked on a safe-snapshot / advisory-lock / injection wait). Needs per-backend pid + a way to read each backend's current wait (lmgr wait queue, xid-wait, tuple-lock wait). Also make pg_locks complete enough for specs that join it (partition-drop-index-locking, ...). After landing: rerun scripts/isolation.sh --save and re-triage the newly visible failures (expect most of the 76 to show real diffs: DDL-vs-DML locking, deadlock detection, row-lock modes, EvalPlanQual).
