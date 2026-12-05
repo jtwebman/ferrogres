@@ -3123,6 +3123,23 @@ struct Path {
     sorted: bool,
 }
 
+/// Sort clauses without those repeating an earlier one's expression and
+/// order (`pathkey_is_redundant`: already in the list).
+fn drop_repeated<'c>(q: &Query, l: Vec<&'c SortGroupClause>) -> Vec<&'c SortGroupClause> {
+    let expr =
+        |c: &SortGroupClause| cost::strip(&q.target_list[sort_group_col(&q.target_list, c)].expr);
+    let mut out: Vec<&SortGroupClause> = Vec::new();
+    for c in l {
+        if !out
+            .iter()
+            .any(|o| o.sortop == c.sortop && o.nulls_first == c.nulls_first && expr(o) == expr(c))
+        {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Whether `p` returns its rows in some order (has pathkeys): it ends in
 /// a Sort or a sorted grouping.
 fn has_pathkeys(mut p: &Plan) -> bool {
@@ -3930,7 +3947,7 @@ impl Planner<'_, '_> {
             let all: Vec<&SortGroupClause> = q.distinct_clause.iter().collect();
             // distinct_pathkeys
             let dclauses: Vec<&SortGroupClause> =
-                all.iter().copied().filter(|sc| !redundant(sc)).collect();
+                drop_repeated(q, all.iter().copied().filter(|sc| !redundant(sc)).collect());
             let can_sort = all.iter().all(|c| c.sortop != 0);
             let procs: Option<Vec<(Oid, Oid)>> = all
                 .iter()
@@ -4187,14 +4204,17 @@ impl Planner<'_, '_> {
         {
             conjuncts(w.clone(), &mut quals);
         }
-        let dclauses: Vec<&SortGroupClause> = (all.iter().copied())
-            .filter(|sc| {
-                !(const_sort_key(q, sc)
-                    || (!quals.is_empty()
-                        && indxpath::sort_pathkeys(cat, tl, std::slice::from_ref(*sc), &quals)
-                            .is_some_and(|k| k.is_empty())))
-            })
-            .collect();
+        let dclauses: Vec<&SortGroupClause> = drop_repeated(
+            q,
+            (all.iter().copied())
+                .filter(|sc| {
+                    !(const_sort_key(q, sc)
+                        || (!quals.is_empty()
+                            && indxpath::sort_pathkeys(cat, tl, std::slice::from_ref(*sc), &quals)
+                                .is_some_and(|k| k.is_empty())))
+                })
+                .collect(),
+        );
         let can_sort = all.iter().all(|c| c.sortop != 0);
         let input = Plan::Result {
             tlist: tlist.to_vec(),
@@ -4239,9 +4259,9 @@ impl Planner<'_, '_> {
             .iter()
             .map(|c| group_hash_procs(cat, c.eqop, sgc_type(q, c)))
             .collect();
-        if let Some(procs) = procs.filter(|_| {
-            !dclauses.is_empty() && self.g.env.is_some_and(|e| e.enable.hashagg)
-        }) {
+        if let Some(procs) =
+            procs.filter(|_| !dclauses.is_empty() && self.g.env.is_some_and(|e| e.enable.hashagg))
+        {
             let group = (dclauses.iter())
                 .map(|c| SortKey {
                     col: sort_group_col(tl, c),
@@ -4774,7 +4794,10 @@ impl Planner<'_, '_> {
         if q.has_window_funcs {
             // the first window's sort (window_pathkeys)
             return match grouped {
-                false => vec![self.window_pathkeys()].into_iter().filter(|k| !k.is_empty()).collect(),
+                false => vec![self.window_pathkeys()]
+                    .into_iter()
+                    .filter(|k| !k.is_empty())
+                    .collect(),
                 true => Vec::new(),
             };
         }
@@ -4790,7 +4813,9 @@ impl Planner<'_, '_> {
         let (q, cat) = (self.q, self.cat);
         let tlist: Vec<Expr> = q.target_list.iter().map(|t| t.expr.clone()).collect();
         match active_windows(cat, q, &tlist).2.into_iter().next() {
-            Some((_, keys)) => indxpath::sort_pathkeys(cat, &q.target_list, &keys, &[]).unwrap_or_default(),
+            Some((_, keys)) => {
+                indxpath::sort_pathkeys(cat, &q.target_list, &keys, &[]).unwrap_or_default()
+            }
             None => Vec::new(),
         }
     }

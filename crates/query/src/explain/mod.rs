@@ -4422,7 +4422,8 @@ impl<'a> Estimator<'a> {
                     + cp.cpu_tuple_cost;
                 let startup = input.startup + per.startup;
                 let total = input.total + per.startup + per.per_tuple * input.rows;
-                let st = self.window_startup_tuples(clause, partition, order, child, lvl, input.rows);
+                let st =
+                    self.window_startup_tuples(clause, partition, order, child, lvl, input.rows);
                 Est {
                     startup: if st > 1.0 {
                         startup + (total - startup) / input.rows * (st - 1.0)
@@ -5199,7 +5200,10 @@ impl<'a> Estimator<'a> {
         let default = (exprs.iter())
             .flat_map(|e| e.vars())
             .any(|v| cost::numdistinct_ex(v, info(v).map(|i| i.3)).1);
-        (cost::num_groups(self.cat, exprs, input_rows, &info), default)
+        (
+            cost::num_groups(self.cat, exprs, input_rows, &info),
+            default,
+        )
     }
 
     /// costsize.c `get_windowclause_startup_tuples`: the input rows a

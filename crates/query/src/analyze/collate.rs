@@ -494,7 +494,10 @@ fn query_collations(cat: &CatalogSnapshot, q: &mut Query) -> Option<CollErr> {
     }
     // (nodeFuncs.c query_tree_walker: window frame offsets too)
     for wc in &mut q.window_clause {
-        for e in [&mut wc.start_offset, &mut wc.end_offset].into_iter().flatten() {
+        for e in [&mut wc.start_offset, &mut wc.end_offset]
+            .into_iter()
+            .flatten()
+        {
             walk(cat, e);
         }
     }
