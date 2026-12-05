@@ -8844,6 +8844,80 @@ fn alter_table_lock_levels() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-40: an INSERT through a partitioned parent locks each partition a
+/// row reaches (RowExclusiveLock), so TRUNCATE of that leaf waits for it
+/// while other leaves stay free; ATTACH PARTITION takes only
+/// ShareUpdateExclusiveLock on the parent, and an INSERT that waited for
+/// the default partition rechecks its narrowed constraint. ALTER INDEX
+/// ... ATTACH PARTITION locks the tables and the index. Same replies as
+/// stock.
+#[test]
+fn partition_routing_locks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (
+            0,
+            Run("create table pt (a int, b text) partition by range (a)"),
+        ),
+        (
+            0,
+            Run("create table pt1 partition of pt for values from (0) to (10)"),
+        ),
+        (0, Run("create table pdef partition of pt default")),
+        (0, Run("create table pt2 (a int, b text)")),
+        (0, Run("begin")),
+        (0, Run("insert into pt values (1, 'x')")),
+        (1, Blocks("truncate pt1")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("select count(*) from pt1")),
+        (0, Run("begin")),
+        (0, Run("insert into pt values (50, 'y')")),
+        (1, Run("truncate pt1")),
+        (0, Run("commit")),
+        (1, Run("begin")),
+        (
+            1,
+            Run("alter table pt attach partition pt2 for values from (10) to (20)"),
+        ),
+        (0, Run("insert into pt values (2, 'w')")),
+        (0, Blocks("insert into pt values (15, 'z')")),
+        (1, Run("commit")),
+        (0, Await),
+        (1, Run("begin")),
+        (1, Run("lock table pdef")),
+        (0, Blocks("insert into pt values (70, 'v')")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select tableoid::regclass, * from pt order by a")),
+        (0, Run("create index pti on only pt (a)")),
+        (0, Run("create index pt1i on pt1 (a)")),
+        (1, Run("begin")),
+        (1, Run("lock table pt1")),
+        (0, Blocks("alter index pti attach partition pt1i")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("create index pt2i on pt2 (a)")),
+        (0, Run("begin")),
+        (0, Run("alter index pti attach partition pt2i")),
+        (1, Blocks("insert into pt2 values (12, 'u')")),
+        (0, Run("commit")),
+        (1, Await),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-21: SERIALIZABLE is SSI. Write skew (each reads what the other
 /// writes) fails one COMMIT with 40001, whether the reads are seq scans
 /// (relation SIREAD locks) or index scans (btree page and tuple locks,

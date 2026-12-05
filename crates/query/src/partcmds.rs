@@ -431,6 +431,9 @@ pub(crate) fn alter_index_attach(
             "\"%s\" is not an index", &prel.relname
         ));
     }
+    // AlterTableLookupRelation (AlterTableGetLockLevel: AT_AttachPartition)
+    use storage::lmgr::{ACCESS_EXCLUSIVE, ACCESS_SHARE, SHARE_UPDATE_EXCLUSIVE};
+    crate::lockcmds::lock_rel(ctx, pidx, SHARE_UPDATE_EXCLUSIVE)?;
     if prel.relkind != b'I' {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
@@ -457,6 +460,10 @@ pub(crate) fn alter_index_attach(
         else {
             unreachable!("missing_ok is false");
         };
+        // RangeVarCallbackForAttachIndex: the parent's table, then the
+        // index's table, then the index
+        let pind = snap.index(pidx).unwrap().clone();
+        crate::lockcmds::lock_rel(ctx, pind.indrelid, ACCESS_SHARE)?;
         let crel = snap.rel(cidx).unwrap().clone();
         if !matches!(crel.relkind, b'i' | b'I') {
             return Err(error!(
@@ -464,8 +471,9 @@ pub(crate) fn alter_index_attach(
                 "\"%s\" is not an index", &rv.relname
             ));
         }
-        let pind = snap.index(pidx).unwrap().clone();
         let cind = snap.index(cidx).unwrap().clone();
+        crate::lockcmds::lock_rel(ctx, cind.indrelid, ACCESS_SHARE)?;
+        crate::lockcmds::lock_rel(ctx, cidx, ACCESS_EXCLUSIVE)?;
         let (ptbl, ctbl) = (pind.indrelid, cind.indrelid);
         let fail = |detail: &'static str, args: Vec<errors::Arg>, code| {
             error!(
