@@ -1483,7 +1483,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a 30-min `scripts/crashtest.sh --soak` keeps pg_wal bounded (about max_wal_size, logged in soak.txt); crashtest kill cycles still pass (stock recovers our crash every 4th cycle); stock tests for WAL/recovery 0 diffs.
 
 ### P2-28 CREATE/DROP INDEX CONCURRENTLY and REINDEX CONCURRENTLY: real non-blocking builds
-- status: todo
+- status: doing (p2-28)
 - deps: P2-24
 - owns: crates/query (indexcmds.rs), crates/catalog (indisready/indisvalid/indislive updates), crates/storage (validate_index scan)
 - do: since P2-20 these run the plain way under the plain locks (ShareLock / AccessExclusiveLock): before, with ShareUpdateExclusiveLock and a one-transaction build, concurrent writers' rows were missing from the new index (crashtest seed 2000: `docs_k: heap says 520, index says 512`) and DROP INDEX CONCURRENTLY / REINDEX unlinked the file under concurrent INSERTs (`could not open file "base/5/16417"`). Correct now, but they block writers, unlike stock. Upstream indexcmds.c DefineIndex concurrent path: catalog entry committed with indisready=false, WaitForLockers, index_concurrently_build, indisready, validate_index (second heap scan merging missing TIDs), WaitForOlderSnapshots, indisvalid; index_concurrently_create_copy / swap for REINDEX; index_concurrently_set_dead for DROP. Isolation specs reindex-concurrently, reindex-concurrently-toast, multiple-cic, drop-index-concurrently-1 should show stock's non-blocking behaviour.
@@ -1615,7 +1615,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a recovery that touches more pages than shared_buffers succeeds with memory bounded by the pool (crashtest with --shared-buffers 1MB and a big workload; check RSS in the log), stock still opens our recovered folder, and crashtest -n 20 passes.
 
 ### P2-40 INSERT through a partitioned parent doesn't lock the leaf partition it routes to (correctness)
-- status: todo
+- status: doing (p2-40)
 - deps: P2-32
 - owns: crates/query (partition routing / ExecFindPartition, modify.rs insert), lock acquisition
 - do: found by P2-32. Routing an INSERT/COPY row into a partition takes no lock on that leaf (stock: ExecInitPartitionInfo opens the partition with RowExclusiveLock), so a concurrent TRUNCATE, ADD FOREIGN KEY or other DDL on that partition alone doesn't block the insert: rows can be lost or skip a new check. Lock each leaf on first routing; after a lock wait, recheck against fresh catalogs (the default partition's constraint after ATTACH, upstream ExecPartitionCheck on the default partition). Then ATTACH PARTITION can drop to stock's ShareUpdateExclusiveLock on the parent (tablecmds.rs; P2-32 kept AccessExclusive because rows broke the default partition's new constraint), which should make partition-concurrent-attach pass. Also ALTER INDEX ... ATTACH PARTITION takes no locks.
