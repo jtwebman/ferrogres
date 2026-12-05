@@ -2800,6 +2800,18 @@ fn drop_index(
                 "cannot drop partitioned index \"%s\" concurrently", &relname
             ));
         }
+        // RemoveRelations: every partition of the table before the index
+        // partitions (the deletion locks those), the order queries use
+        if rel.relkind == b'I'
+            && let Some(i) = cat.index(relid)
+        {
+            for t in cat.find_all_inheritors(i.indrelid) {
+                crate::lockcmds::lock_rel(ctx, t, mode)?;
+            }
+            for x in cat.find_all_inheritors(relid) {
+                crate::lockcmds::lock_rel(ctx, x, mode)?;
+            }
+        }
         // An index partition goes with its parent only (DEPENDENCY_PARTITION_PRI).
         if rel.relispartition
             && let Some(&p) = cat.inheritance_parents(relid).first()

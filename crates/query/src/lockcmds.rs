@@ -48,16 +48,30 @@ pub(crate) fn lock_rel(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
     Ok(())
 }
 
-/// [`lock_rel`] on `relid` and, if `inh`, its inheritance children (the
-/// planner's `expand_inherited_rtentry` locks them with the parent's mode).
-fn lock_rel_inh(ctx: &QueryCtx, relid: Oid, inh: bool, mode: i32) -> Result<()> {
+/// [`lock_rel`] on `relid` and its indexes: the planner locks each index
+/// in the table's mode (plancat.c get_relation_info), the executor the
+/// result relation's (execIndexing.c ExecOpenIndices).
+fn lock_rel_indexes(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
     lock_rel(ctx, relid, mode)?;
+    if ctx.catalog.rel(relid).is_some_and(|r| r.relhasindex) {
+        for i in ctx.catalog.indexes_of(relid) {
+            lock_rel(ctx, i.indexrelid, mode)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`lock_rel_indexes`] on `relid` and, if `inh`, its inheritance children
+/// (the planner's `expand_inherited_rtentry` locks them with the parent's
+/// mode).
+fn lock_rel_inh(ctx: &QueryCtx, relid: Oid, inh: bool, mode: i32) -> Result<()> {
+    lock_rel_indexes(ctx, relid, mode)?;
     if inh && ctx.catalog.rel(relid).is_some_and(|r| r.relhassubclass) {
         for c in ctx.catalog.find_all_inheritors(relid) {
-            if c != relid && crate::tablecmds::others_temp(ctx.catalog, ctx, c) {
+            if c == relid || crate::tablecmds::others_temp(ctx.catalog, ctx, c) {
                 continue;
             }
-            lock_rel(ctx, c, mode)?;
+            lock_rel_indexes(ctx, c, mode)?;
         }
     }
     Ok(())
