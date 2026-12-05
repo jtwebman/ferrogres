@@ -1497,7 +1497,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a 30-min soak keeps footprint about flat after warm-up (shared_buffers + small per-connection overhead).
 
 ### P2-21 SSI: serializable snapshot isolation (predicate locks, rw-conflict detection) — 20 specs, write skew is allowed today
-- status: doing (agent, branch p2-21d: slice (d)); (b), (c) left
+- status: todo (slices (a), (d) done; (b) GIN/GiST/hash page locks + index-only, (c) READ ONLY DEFERRABLE left)
+- note (slice d): predicate::transfer_to_heap on rewrite (VACUUM FULL, CLUSTER, ALTER rewrite, TRUNCATE, SET TABLESPACE, REFRESH) and index drop/REINDEX (hooks in crates/catalog: set_new_relfilenode_in, rewrite_table, set_tablespace, drop_index, drop_table_with); old-file locks kept for rollback, hidden in pg_locks. check_table_conflict_in for TRUNCATE/DROP TABLE. Procedure COMMIT/ROLLBACK: next snapshot registers for SSI (spi.rs next_snapshot). Summarization above 1000 sxacts (constant): xid→earliest-conflict map + dummy holder; summarized locks still conflict on later writes (conservative, differs from upstream's invalid finishedBefore). Stock test serializable_ddl. Gaps: summarized locks freed all at once; no total SIREAD cap; limit not derived from max_connections.
 - note (slice a): crates/storage/src/predicate.rs on Cluster (one mutex): SIREAD relation/page/tuple locks (promote after 3 tuples/page, 32 per relation), rw-conflicts, conflict-in/out, dangerous structure, PreCommit check, cleanup when no overlapping serializable xact; read-only opt-out. Heap hooks (insert/update/delete check-in under page lock; fetch/fetch_hot lock + conflict-out, re-read after locking). Btree: leaf page locks in scans, check-in on insert, split copies locks, page deletion moves to right sibling. Seq/sample/TID-range scans lock the relation; GiST/hash/GIN/BRIN scans lock the whole relation (conservative). pg_locks SIReadLock rows. Stock test serializable_write_skew. Isolation: all target specs + matview-write-skew, index-only-scan, serializable-parallel, read-only-anomaly-2. Slice (d) (correctness gaps): index drop/reindex doesn't transfer locks to the heap, TRUNCATE/DROP TABLE don't flag conflicts (TransferPredicateLocksToHeapRelation / CheckTableForSerializableConflictIn), locks keyed by relfilenode so a table rewrite loses them, transactions after a procedure's COMMIT/ROLLBACK skip SSI, no SLRU summarization of old committed xacts (memory grows with a long overlapping serializable xact).
 - deps: —
 - owns: crates/storage (new predicate-lock manager, like predicate.c), crates/query (hooks in scans/insert/update/delete/commit), crates/txn if present
@@ -1602,7 +1603,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: deadlock-parallel passes under scripts/isolation.sh.
 
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
-- status: doing (agent, branch p2-36)
+- status: done
+- note: LockWait.before_wait runs once before sleeping (xact_wait, acquire_as incl. spec tokens; lock-table mutex released). Session keeps a cloned socket; stream_rows writes into a shared per-session buffer; the hook flushes buffered output + queued PL notices only when there are notices. query::Session::notices is Rc<RefCell<Vec>>. Stock test notice_before_lock_wait (psql). eval-plan-qual-trigger, insert-conflict-specconflict pass; eval-plan-qual differs only in a plan shape. Gaps: only PL notices (query.notices) are sent at a wait; client_min_messages captured at statement start; fastpath notices during a wait bypass its capture buffer.
 - deps: —
 - owns: crates/server/src/tcop.rs (notice delivery), crates/query session notice queue, crates/storage/src/lmgr.rs (a hook before sleeping in a lock wait)
 - do: found by P2-23: RAISE NOTICE output is queued on the session and sent with the statement's result, so isolationtester prints a blocked step's notices after the other session's COMMIT instead of before `<waiting ...>`. Stock's elog.c send_message_to_frontend + pq_flush sends each notice right away. Minimal fix: flush queued notices to the socket before a lock wait sleeps (Wait gets an optional callback set from the session) and in stream_rows as they arrive. Specs differing only in notice order: eval-plan-qual (wnested2 permutations), eval-plan-qual-trigger, likely more with noisy functions.
@@ -2343,6 +2345,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-36 notices sent before a lock wait (eval-plan-qual-trigger, insert-conflict-specconflict)
+- P2-21 slice (d) SSI gaps: locks follow rewrites/index drops, TRUNCATE/DROP conflicts, procedures, summarization
 - P2-37 speculative insertion: racing upserts no longer hit unique violations
 - P2-30 ALTER DOMAIN validation waits for inserters; other sessions' temp children skipped
 - P2-34 pg_cancel_backend / pg_terminate_backend
