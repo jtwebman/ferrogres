@@ -1,4 +1,5 @@
 aborted-keyrevoke
+alter-domain-validate
 classroom-scheduling
 deadlock-hard
 deadlock-simple
@@ -7,17 +8,21 @@ deadlock-soft-2
 delete-abort-savept
 delete-abort-savept-2
 eval-plan-qual-partition-prune
+eval-plan-qual-trigger
 fk-concurrent-pk-upd
 fk-contention
 fk-crosstype-recheck
 fk-deadlock
 fk-deadlock2
 fk-fastpath-null-key
+fk-partitioned-1
 fk-partitioned-2
+fk-snapshot
 fk-snapshot-2
 freeze-the-dead
 index-only-bitmapscan
 index-only-scan
+inherit-temp
 inplace-inval
 insert-conflict-do-nothing
 insert-conflict-do-nothing-2
@@ -27,9 +32,12 @@ insert-conflict-do-update-2
 insert-conflict-do-update-3
 insert-conflict-do-update-4
 insert-conflict-serializable
+insert-conflict-specconflict
 lock-committed-keyupdate
 lock-committed-update
 lock-nowait
+lock-update-delete
+lock-update-traversal
 matview-write-skew
 merge-delete
 merge-insert-update
@@ -44,6 +52,7 @@ nowait-3
 nowait-4
 nowait-5
 partial-index
+partition-key-update-1
 partition-key-update-2
 partition-key-update-3
 partition-key-update-4
@@ -70,6 +79,7 @@ skip-locked-2
 skip-locked-3
 skip-locked-4
 subxid-overflow
+temp-schema-cleanup
 temporal-range-integrity
 timeouts
 total-cash
