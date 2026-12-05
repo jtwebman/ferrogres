@@ -104,8 +104,7 @@ pub fn insert_wait(
             rel: &ix.name,
             ..*w
         };
-        x.cluster()
-            .xact_wait(xwait, &w, crate::lmgr::Oper::InsertIndex, htid)?;
+        x.xact_wait(xwait, &w, crate::lmgr::Oper::InsertIndex, htid)?;
     }
 }
 

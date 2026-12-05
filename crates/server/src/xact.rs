@@ -90,6 +90,8 @@ pub struct Storage {
     pub catalogs: Arc<Catalogs>,
     pub db: Oid,
     pub dbname: String,
+    /// The backend's pid (named on its transactions' locks).
+    pub pid: i32,
 }
 
 /// The session's transaction state (upstream's `CurrentTransactionState`).
@@ -727,7 +729,8 @@ impl Xact {
             .storage
             .as_ref()
             .map(|s| Transaction::start_at(&s.cluster, self.stmt_start));
-        if let Some(tx) = &self.tx {
+        if let (Some(tx), Some(s)) = (&self.tx, &self.storage) {
+            tx.set_pid(s.pid);
             // default_toast_compression: pglz or lz4 (the boot value)
             let lz4 = guc
                 .get("default_toast_compression")
