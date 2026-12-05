@@ -4000,9 +4000,33 @@ impl Planner<'_, '_> {
         {
             conjuncts(w.clone(), &mut quals);
         }
+        // pathkey_is_redundant: a key an equivalence class makes equal to
+        // an earlier one
+        let mut ec_dup = HashSet::new();
+        if q.set_operations.is_none() {
+            let mut seen: Vec<(Oid, usize)> = Vec::new();
+            for sc in &q.sort_clause {
+                let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
+                let Some((pk, _, _)) = keyed(cat, &q.target_list, sc, e) else {
+                    continue;
+                };
+                let Some(c) = (self.group_ecs.iter()).position(|(ms, fams)| {
+                    fams.contains(&pk.opfamily)
+                        && ms.iter().any(|m| cost::strip(m) == cost::strip(&pk.expr))
+                }) else {
+                    continue;
+                };
+                if seen.contains(&(pk.opfamily, c)) {
+                    ec_dup.insert(sc.tle_sort_group_ref);
+                } else {
+                    seen.push((pk.opfamily, c));
+                }
+            }
+        }
         let redundant = |sc: &SortGroupClause| {
             q.set_operations.is_none()
                 && (const_sort_key(q, sc)
+                    || ec_dup.contains(&sc.tle_sort_group_ref)
                     || (!quals.is_empty()
                         && indxpath::sort_pathkeys(
                             cat,

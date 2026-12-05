@@ -1205,6 +1205,15 @@ impl<'a> Ex<'a> {
                 }
             }
             Plan::Dummy { relids, .. } => used.extend(relids.iter().map(|&r| (lvl, r))),
+            // a partitionwise join's Append: its parents
+            Plan::Append {
+                apprelid: 0,
+                cols,
+                children,
+                ..
+            } if matches!(children.first(), Some(Plan::Project { .. })) => {
+                used.extend(cols.iter().map(|&r| (lvl, r as usize)));
+            }
             Plan::WindowAgg { clause, .. } => {
                 if let Some(n) = &clause.name {
                     self.windows.insert(clause.winref, n.clone());

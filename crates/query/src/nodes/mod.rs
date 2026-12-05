@@ -2412,7 +2412,9 @@ pub enum Plan {
     /// cost_append's ordered case). `parallel`: a partial Append's
     /// workers (0: not partial); `aware`: a parallel-aware one ("Parallel
     /// Append") with its first partial child (`first_partial_path`; the
-    /// children before it are non-partial).
+    /// children before it are non-partial). A partitionwise join's
+    /// (`apprelid` 0, each child a [`Plan::Project`] to the parent join's
+    /// columns): `cols` are the join's relations (`apprelids`).
     Append {
         children: Vec<Plan>,
         apprelid: usize,
@@ -2802,6 +2804,13 @@ impl Plan {
             }
             Plan::Append { apprelid, cols, .. } if *apprelid > 0 => {
                 cols.iter().map(|&a| (*apprelid, a)).collect()
+            }
+            // a partitionwise join's: each child projected to the parent
+            // join's columns
+            Plan::Append { children, .. }
+                if matches!(children.first(), Some(Plan::Project { .. })) =>
+            {
+                children[0].layout()
             }
             Plan::Dummy { layout, .. } | Plan::Project { layout, .. } => layout.clone(),
             Plan::Result { tlist, .. } => (1..=tlist.len() as i16)

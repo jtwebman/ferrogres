@@ -170,7 +170,7 @@ pub(crate) fn partition_leaves(
 }
 
 /// A partition key expression's Vars (varno 1) as `rti`'s.
-fn set_varno(e: &mut Expr, rti: usize) {
+pub(super) fn set_varno(e: &mut Expr, rti: usize) {
     if let Expr::Var(v) = e {
         v.varno = rti;
     }
