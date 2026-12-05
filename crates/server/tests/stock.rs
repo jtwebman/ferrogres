@@ -2148,6 +2148,17 @@ fn ext_stats_build() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
+/// `sql/extstats_estimates.sql` (P1-236: extended statistics in row
+/// estimates: dependencies, MCV lists, ndistinct, expressions).
+#[test]
+fn extstats_estimates() {
+    difftest_file(
+        "extstats_estimates.sql",
+        include_str!("sql/extstats_estimates.sql"),
+        40,
+    );
+}
+
 /// `sql/stats_import.sql` (P1-115: upstream's stats_import.sql, the
 /// statements that don't need a real ANALYZE) through `difftest`, simple
 /// and extended protocol, each on fresh folders: zero differences.
