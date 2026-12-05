@@ -86,6 +86,12 @@ struct Frames {
     /// `BufferBlocks`: frame `i` is `blocks[i * BLCKSZ..][..BLCKSZ]`.
     /// Zeroed lazily by the OS, so untouched frames cost no memory.
     blocks: Vec<u8>,
+    /// Frames past `NBuffers`, made while every frame is pinned (an index
+    /// build changes all its pages under one guard) and gone when the
+    /// guard drops ([`Frames::shrink`]).
+    // ponytail: stock's builds bypass shared buffers (bulk_write.c);
+    // until ours do, a build bigger than the pool holds it all in memory.
+    extra: Vec<Page>,
     /// The buffer mapping table (buf_table.c).
     map: HashMap<Tag, usize>,
     /// Frames holding nothing (freelist.c's free list).
@@ -215,6 +221,11 @@ impl Drop for PoolGuard<'_> {
         // A failed WAL write sticks in `Wal` and fails the next flush
         // (commit); nothing else can go wrong here.
         let _ = self.b.log_touched(&mut self.pool);
+        let f = self.pool.frames.get_mut();
+        if f.descs.len() > f.nbuffers() {
+            // A failed write leaves the frame for the next guard.
+            let _ = f.shrink(&self.b.smgr);
+        }
     }
 }
 
@@ -237,6 +248,7 @@ impl Frames {
         Frames {
             descs: vec![Desc::default(); n],
             blocks: vec![0; n * BLCKSZ],
+            extra: Vec::new(),
             map: HashMap::with_capacity(n),
             free: (0..n).rev().collect(),
             next_victim: 0,
@@ -247,14 +259,46 @@ impl Frames {
         }
     }
 
+    /// `NBuffers`.
+    fn nbuffers(&self) -> usize {
+        self.blocks.len() / BLCKSZ
+    }
+
     fn frame(&self, i: usize) -> &[u8; BLCKSZ] {
-        self.blocks[i * BLCKSZ..][..BLCKSZ].try_into().unwrap()
+        match i.checked_sub(self.nbuffers()) {
+            Some(x) => &self.extra[x],
+            None => self.blocks[i * BLCKSZ..][..BLCKSZ].try_into().unwrap(),
+        }
     }
 
     fn frame_mut(&mut self, i: usize) -> &mut [u8; BLCKSZ] {
-        (&mut self.blocks[i * BLCKSZ..][..BLCKSZ])
-            .try_into()
-            .unwrap()
+        match i.checked_sub(self.nbuffers()) {
+            Some(x) => &mut self.extra[x],
+            None => (&mut self.blocks[i * BLCKSZ..][..BLCKSZ])
+                .try_into()
+                .unwrap(),
+        }
+    }
+
+    /// Write out and drop the overflow frames, none pinned now.
+    fn shrink(&mut self, smgr: &Smgr) -> Result<()> {
+        while self.descs.len() > self.nbuffers() {
+            let i = self.descs.len() - 1;
+            if self.descs[i].dirty {
+                self.write_buffer(smgr, i)?;
+                self.counters.evict_writes += 1;
+            }
+            if let Some(t) = self.descs[i].tag {
+                self.map.remove(&t);
+                self.counters.evictions += 1;
+            }
+            self.descs.pop();
+            self.extra.pop();
+        }
+        let n = self.descs.len();
+        self.free.retain(|&i| i < n);
+        self.next_victim %= n;
+        Ok(())
     }
 
     /// `FlushBuffer`: WAL up to the page's LSN first, then the page with
@@ -286,25 +330,24 @@ impl Frames {
             return Ok(i);
         }
         let n = self.descs.len();
-        let mut tries = n;
+        // Every pinned page is in a frame of its own: all pinned, where
+        // stock fails with "no unpinned buffers available", we grow.
+        if pinned.len() >= n {
+            self.extra.push(Box::new([0; BLCKSZ]));
+            self.descs.push(Desc::default());
+            return Ok(n);
+        }
         let i = loop {
             let i = self.next_victim;
             self.next_victim = (i + 1) % n;
             let d = &mut self.descs[i];
             if d.tag.is_some_and(|t| pinned.contains_key(&t)) {
-                tries -= 1;
-                if tries == 0 {
-                    return Err(error!(
-                        sqlstate::INTERNAL_ERROR,
-                        "no unpinned buffers available"
-                    ));
-                }
-            } else if d.usage > 0 {
-                d.usage -= 1;
-                tries = n;
-            } else {
+                continue;
+            }
+            if d.usage == 0 {
                 break i;
             }
+            d.usage -= 1;
         };
         if self.descs[i].dirty {
             self.write_buffer(smgr, i)?;
@@ -916,7 +959,7 @@ mod tests {
 
     /// Blocks go through a 16-frame pool: dirty victims are written
     /// before their frame is reused and read back as written; pages
-    /// changed under the guard are pinned.
+    /// changed under the guard are pinned, the pool growing past them.
     #[test]
     fn sweep_evicts_and_writes_back() {
         let dir = std::env::temp_dir().join(format!("bufmgr-sweep-{}", std::process::id()));
@@ -946,10 +989,15 @@ mod tests {
         for b in 0..16u32 {
             pool.page(&smgr, false, rel(1), Fork::Main, b).unwrap();
         }
-        let e = pool.page(&smgr, false, rel(1), Fork::Main, 20).unwrap_err();
-        assert!(format!("{e:?}").contains("no unpinned buffers"), "{e:?}");
+        // All 16 pinned: the pool grows, and shrinks back once unpinned.
+        pool.page(&smgr, false, rel(1), Fork::Main, 20).unwrap()[202] = 9;
+        assert_eq!(pool.frames.borrow().descs.len(), 17);
         pool.touched.clear();
-        pool.page(&smgr, false, rel(1), Fork::Main, 20).unwrap();
+        pool.frames.get_mut().shrink(&smgr).unwrap();
+        assert_eq!(pool.frames.borrow().descs.len(), 16);
+        pool.get(&smgr, false, rel(1), Fork::Main, 20, &mut buf)
+            .unwrap();
+        assert_eq!(buf[202], 9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

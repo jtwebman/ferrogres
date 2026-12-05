@@ -52,6 +52,8 @@ struct Opts {
     soak: Option<u64>,
     /// Longest workload before the kill.
     max_run_ms: u64,
+    /// ferrogres' `shared_buffers` (e.g. `16MB`), if not the default.
+    shared_buffers: Option<String>,
 }
 
 type Rows = Vec<Vec<Option<String>>>;
@@ -543,6 +545,10 @@ fn start_ferro(o: &Opts, run: &Path) -> Result<(Ferro, Client), String> {
         .arg(run)
         .args(["-c", "listen_addresses=", "-c", "fsync=on"])
         .args(["-c", "synchronous_commit=on"])
+        .args(
+            (o.shared_buffers.iter())
+                .flat_map(|v| ["-c".to_string(), format!("shared_buffers={v}")]),
+        )
         .stdout(Stdio::null())
         .stderr(log)
         .spawn()
@@ -815,7 +821,7 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
 }
 
 const USAGE: &str = "usage: crashtest [-n N] [--seed S] [--max-run-ms MS] [--soak] [--minutes M] \
-    [--ferrogres BIN] [--pg-bin DIR] [--dir DIR] [--port P]";
+    [--shared-buffers SIZE] [--ferrogres BIN] [--pg-bin DIR] [--dir DIR] [--port P]";
 
 fn main() {
     let mut o = Opts {
@@ -829,6 +835,7 @@ fn main() {
             .map_or(1, |d| d.as_secs()),
         soak: None,
         max_run_ms: 8000,
+        shared_buffers: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -854,6 +861,7 @@ fn main() {
             "--max-run-ms" => o.max_run_ms = num(val()),
             "--soak" => o.soak = o.soak.or(Some(30)),
             "--minutes" => o.soak = Some(num(val())),
+            "--shared-buffers" => o.shared_buffers = Some(val()),
             _ => {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
