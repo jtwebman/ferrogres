@@ -164,9 +164,9 @@ impl Planner<'_, '_> {
         let Some(env) = self.g.env else {
             return Ok(None);
         };
-        let mut schemes: Vec<&PartKey> = Vec::new();
-        let mut rels: HashMap<usize, (PartKey, Bounds, Vec<Expr>, Vec<Option<InhChild>>)> =
-            HashMap::new();
+        // (a representative table of each scheme)
+        let mut schemes: Vec<usize> = Vec::new();
+        let mut rels: HashMap<usize, Base> = HashMap::new();
         for &r in srels {
             let RteKind::Relation {
                 relid,
@@ -233,7 +233,14 @@ impl Planner<'_, '_> {
                 plans.insert(m.c.rti, paths);
                 scanrels.insert(m.c.rti, sr);
             }
-            rels.insert(r, (key, bounds, keys, kids));
+            let b = Base {
+                scheme: 0,
+                key,
+                bounds,
+                keys,
+                kids,
+            };
+            rels.insert(r, b);
         }
         if rels.is_empty() {
             return Ok(None);
@@ -248,33 +255,22 @@ impl Planner<'_, '_> {
                         && x.collation == y.collation
                 })
         };
-        let mut ids = HashMap::new();
-        let mut order: Vec<&usize> = rels.keys().collect();
+        let mut order: Vec<usize> = rels.keys().copied().collect();
         order.sort();
         for r in order {
-            let k = &rels[r].0;
-            let id = match schemes.iter().position(|s| same(s, k)) {
+            let id = match schemes
+                .iter()
+                .position(|&s| same(&rels[&s].key, &rels[&r].key))
+            {
                 Some(id) => id,
                 None => {
-                    schemes.push(k);
+                    schemes.push(r);
                     schemes.len() - 1
                 }
             };
-            ids.insert(*r, id);
+            rels.get_mut(&r).unwrap().scheme = id;
         }
-        let nparts = rels.values().map(|v| v.3.len()).max().unwrap_or(0);
-        let rels = (rels.into_iter())
-            .map(|(r, (key, bounds, keys, kids))| {
-                let b = Base {
-                    scheme: ids[&r],
-                    key,
-                    bounds,
-                    keys,
-                    kids,
-                };
-                (r, b)
-            })
-            .collect();
+        let nparts = rels.values().map(|b| b.kids.len()).max().unwrap_or(0);
         Ok(Some(Setup { rels, nparts }))
     }
 }
@@ -379,7 +375,7 @@ impl<'s, 'a> Solver<'s, 'a> {
                 jointype,
                 JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti
             )
-            || !self.partkey_equi_join(a, b, jointype, quals)
+            || !self.partkey_equi_join(a, b, quals)
         {
             return None;
         }
@@ -418,14 +414,8 @@ impl<'s, 'a> Solver<'s, 'a> {
         }))
     }
 
-    /// `have_partkey_equi_join`.
-    fn partkey_equi_join(
-        &self,
-        a: &JoinRel,
-        b: &JoinRel,
-        jointype: JoinType,
-        quals: &[usize],
-    ) -> bool {
+    /// `have_partkey_equi_join` (`quals`: an outer join's own clauses).
+    fn partkey_equi_join(&self, a: &JoinRel, b: &JoinRel, quals: &[usize]) -> bool {
         let (pa, pb) = (a.pw.as_deref().unwrap(), b.pw.as_deref().unwrap());
         let key = &self.base(pa).key;
         let n = key.cols.len();
@@ -442,7 +432,6 @@ impl<'s, 'a> Solver<'s, 'a> {
                     || strict && p.nkeys[k].iter().any(|x| same_member(x, e))
             })
         };
-        let _ = jointype;
         for &c in quals {
             if self.mclause[c].is_none() && !self.hashop[c] {
                 continue;
@@ -489,8 +478,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             }
         }
         // keys equivalence classes know equal (exprs_known_equal)
-        for k in 0..n {
-            if known[k] {
+        for (k, kn) in known.iter_mut().enumerate() {
+            if *kn {
                 continue;
             }
             let fam = key.cols[k].opfamily;
@@ -506,7 +495,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             if !eq || key.cols[k].collation != pa.keys[k][0].collation() {
                 return false;
             }
-            known[k] = true;
+            *kn = true;
         }
         true
     }
