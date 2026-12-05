@@ -517,8 +517,8 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) {
 
 /// The checkpointer (checkpointer.c `CheckpointerMain`): an online
 /// checkpoint every `checkpoint_timeout`, or sooner when WAL volume asks
-/// for one (`max_wal_size`), which also bounds the pages kept in memory,
-/// the WAL crash recovery replays and the segments kept in `pg_wal`.
+/// for one (`max_wal_size`), which bounds the WAL crash recovery replays
+/// and the segments kept in `pg_wal`.
 // ponytail: polls for WAL-volume requests once a second (upstream sets a latch).
 fn checkpointer(shared: &Shared) {
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
