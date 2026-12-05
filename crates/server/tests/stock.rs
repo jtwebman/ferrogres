@@ -8293,6 +8293,52 @@ fn concurrent_rechecks() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-30: ALTER DOMAIN ... VALIDATE CONSTRAINT takes ShareLock on the
+/// tables using the domain, so it waits for an in-progress INSERT of a
+/// violating value and then fails; an inheritance parent's SELECT, UPDATE
+/// and DELETE skip other sessions' temp children. Same replies as stock.
+#[test]
+fn domain_validate_and_other_temp_children() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create domain dv as int")),
+        (0, Run("create table dt (a dv)")),
+        (0, Run("begin")),
+        (0, Run("insert into dt values (-1)")),
+        (
+            1,
+            Run("alter domain dv add constraint dv_pos check (value > 0) not valid"),
+        ),
+        (1, Blocks("alter domain dv validate constraint dv_pos")),
+        (0, Run("commit")),
+        (1, Await),
+        (
+            0,
+            Run("select convalidated from pg_constraint where conname = 'dv_pos'"),
+        ),
+        (0, Run("create table ip (a int)")),
+        (0, Run("create temp table ic () inherits (ip)")),
+        (0, Run("insert into ip values (1), (2)")),
+        (0, Run("insert into ic values (3), (4)")),
+        (1, Run("select a from ip order by a")),
+        (1, Run("update ip set a = a + 10 returning a")),
+        (1, Run("delete from ip returning a")),
+        (0, Run("select a from ip order by a")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-25: an FK insert's check (FOR KEY SHARE on the referenced row)
 /// waits for a concurrent delete, also of a version newer than the one
 /// it sees (a non-key update then a delete), then fails or, after a

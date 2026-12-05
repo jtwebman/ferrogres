@@ -54,6 +54,9 @@ fn lock_rel_inh(ctx: &QueryCtx, relid: Oid, inh: bool, mode: i32) -> Result<()> 
     lock_rel(ctx, relid, mode)?;
     if inh && ctx.catalog.rel(relid).is_some_and(|r| r.relhassubclass) {
         for c in ctx.catalog.find_all_inheritors(relid) {
+            if c != relid && crate::tablecmds::others_temp(ctx.catalog, ctx, c) {
+                continue;
+            }
             lock_rel(ctx, c, mode)?;
         }
     }

@@ -675,6 +675,7 @@ impl<'a> Spi<'a> {
         let mut env =
             crate::plan::indxpath::Env::from_guc(self.xact.cluster(), &self.env.guc.guc());
         (env.role, env.superuser) = (self.env.role, self.env.superuser);
+        env.temp_nsp = self.session().temp_namespace(self.xact);
         let planned = crate::plan::plan_with(cat, &query, Some(&env))?;
         let columns = columns_of(&query);
         Ok(SpiStmt::Planned {

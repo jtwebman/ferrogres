@@ -895,6 +895,7 @@ pub(crate) fn prepare_full(
     }
     let mut env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
     (env.role, env.superuser) = (ctx.role, ctx.superuser);
+    env.temp_nsp = ctx.session.temp_namespace(ctx.xact);
     let fold_cx = copy::bare_cx(ctx);
     let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
     env.fold = Some(&refold);
