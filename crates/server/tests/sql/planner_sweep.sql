@@ -146,3 +146,16 @@ CREATE TABLE ps_pk (a int PRIMARY KEY, b int);
 INSERT INTO ps_pk VALUES (1, 2), (3, 4);
 SELECT * FROM ps_pk t1 WHERE t1 = ANY (SELECT t2 FROM ps_pk t2 WHERE t2.a > 1);
 SELECT t1 FROM ps_pk t1 WHERE t1 IN (SELECT t2 FROM ps_pk t2);
+-- an inheritance parent's members compute its whole row under a join
+CREATE TABLE ps_p (a int, b int) PARTITION BY RANGE (a);
+CREATE TABLE ps_p1 PARTITION OF ps_p FOR VALUES FROM (0) TO (10);
+CREATE TABLE ps_p2 PARTITION OF ps_p FOR VALUES FROM (10) TO (20);
+CREATE TABLE ps_ih (a int, b int);
+CREATE TABLE ps_ihc () INHERITS (ps_ih);
+INSERT INTO ps_ih VALUES (1, 1); INSERT INTO ps_ihc VALUES (2, 1);
+INSERT INTO ps_u VALUES (1, 1), (2, 2);
+EXPLAIN (VERBOSE, COSTS OFF) SELECT p FROM ps_p p JOIN ps_u u ON p.a = u.x;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT ih, ih.b FROM ps_ih ih JOIN ps_u u ON ih.a = u.x;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT ih FROM ps_u u LEFT JOIN ps_ih ih ON ih.a = u.x;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT ih, u FROM ps_ih ih, ps_u u WHERE ih.a = u.x AND ih.b = 1;
+SELECT ih, u FROM ps_ih ih, ps_u u WHERE ih.a = u.x AND ih.b = 1 ORDER BY 1;

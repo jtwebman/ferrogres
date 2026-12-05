@@ -79,8 +79,7 @@ pub(crate) fn scan_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     if rels.len() < 2 {
         return;
     }
-    // (an inheritance parent's members compute it: P1-240's Append path)
-    rels.retain(|&r| plain_table(q.rte(r)) && !super::is_inh_parent(cat, &q.rte(r).kind));
+    rels.retain(|&r| plain_table(q.rte(r)));
     replace_rows(cat, q, &rels);
 }
 

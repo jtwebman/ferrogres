@@ -5200,10 +5200,14 @@ impl Planner<'_, '_> {
             && let Some(members) = self.inh.get(&rti)
             && members.len() == children.len()
         {
+            // (the columns only the members' own quals read stay below)
+            let keep: Vec<usize> = (0..out.len())
+                .filter(|&i| !self.scan_only.contains(&(rti, out[i])))
+                .collect();
             let children = (children.iter().zip(members))
                 .map(|(c, ic)| (c, self.member(rti, c).unwrap_or(ic)))
                 .map(|(c, ic)| Plan::Result {
-                    tlist: (tlist.iter())
+                    tlist: (keep.iter().map(|&i| &tlist[i]))
                         .map(|e| {
                             let mut e = e.clone();
                             inherit::translate(&mut e, rti, ic);
@@ -5220,7 +5224,7 @@ impl Planner<'_, '_> {
             return Plan::Append {
                 children,
                 apprelid: rti,
-                cols: out.clone(),
+                cols: keep.iter().map(|&i| out[i]).collect(),
                 prune: prune.clone(),
                 merge: Vec::new(),
                 ordered: *ordered,
