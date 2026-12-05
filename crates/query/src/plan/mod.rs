@@ -6807,7 +6807,13 @@ fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
                     if a.attisdropped {
                         crate::analyze::null_const(types::typoid::INT4)
                     } else {
-                        crate::analyze::var(r, i as i16 + 1, a.atttypid, a.atttypmod, a.attcollation)
+                        crate::analyze::var(
+                            r,
+                            i as i16 + 1,
+                            a.atttypid,
+                            a.atttypmod,
+                            a.attcollation,
+                        )
                     }
                 })
                 .collect(),
