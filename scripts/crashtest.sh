@@ -4,7 +4,7 @@
 # stock postgres (plus pg_amcheck) on the recovered folder. See
 # crates/crashtest/src/main.rs.
 # Usage: scripts/crashtest.sh [-n 50] [--seed S] [--max-run-ms 8000]
-#        scripts/crashtest.sh --soak [--minutes 30]
+#        scripts/crashtest.sh --soak [--minutes 30] [--shared-buffers 16MB]
 # Failures stay in build/crashtest/fail-<seed>/ (data, ferro.log, stock.log,
 # tally.txt, failure.txt); passing iterations are deleted.
 set -eu

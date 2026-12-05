@@ -1531,6 +1531,74 @@ fn bulk_extend() {
     }
 }
 
+/// P2-1a: with `shared_buffers = 1MB`, `sql/buffer_eviction.sql` works a
+/// table and indexes several times the pool (dirty pages evicted between
+/// checkpoints, WAL flushed first); `sql/buffer_eviction_check.sql` shows
+/// what stock shows, after the workload, after a crash and recovery (ours
+/// SIGKILLed, stock stopped immediate), and with stock on our folder.
+#[test]
+fn buffer_eviction() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c.push_str("shared_buffers = 1MB\n");
+        std::fs::write(&conf, c).unwrap();
+        stop(&bin, s);
+        restart(&bin, s, is_stock);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !stock.psql(&["-c", "select 1"]).contains("(1 row)") {
+        assert!(Instant::now() < deadline, "stock did not restart");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "buffer_eviction.sql"]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    let io = ours.psql(&[
+        "-tA",
+        "-c",
+        "select current_setting('shared_buffers'), evictions > 0, writes > 0, extends > 0 \
+         from pg_stat_io where backend_type = 'client backend' \
+         and object = 'relation' and context = 'normal'",
+    ]);
+    assert_eq!(io.trim(), "1MB|t|t|t");
+    let check = |s: &Server| s.psql(&["-f", "buffer_eviction_check.sql"]);
+    let want = check(&stock);
+    assert!(
+        want.contains("(5 rows)") && !want.contains("ERROR"),
+        "{want}"
+    );
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // crash both, recover
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    restart(&bin, &mut stock, true);
+    restart(&bin, &mut ours, false);
+    let got = check(&ours);
+    assert!(want == got, "after recovery: {}", first_diff(&want, &got));
+    assert!(want == check(&stock), "stock after recovery");
+    // stock on our folder (checksums verified as it reads)
+    stop(&bin, &mut stock);
+    stock_on_our_folder(&bin, &mut ours);
+    let got = check(&ours);
+    assert!(want == got, "stock on ours: {}", first_diff(&want, &got));
+}
+
 /// `sql/vacuum.sql` (VACUUM, ANALYZE, tablespaces, P1-60) through
 /// `difftest`, simple protocol: zero differences.
 #[test]

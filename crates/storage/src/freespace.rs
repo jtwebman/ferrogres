@@ -485,7 +485,7 @@ fn vacuum_page(
     let max = node(&p, 0);
     // Reset the next slot pointer (a hint; stock doesn't dirty a clean
     // page for it, so neither do we).
-    if next_slot(&p) != 0 && pool.is_cached(rel, Fork::Fsm, physical(a)) {
+    if next_slot(&p) != 0 && pool.is_dirty(rel, Fork::Fsm, physical(a)) {
         modify(pool, c, rel, a, false, |p| set_next_slot(p, 0))?;
     }
     Ok(Some(max))

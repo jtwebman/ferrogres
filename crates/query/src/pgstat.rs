@@ -163,6 +163,10 @@ pub struct IoView {
     pub extends: i64,
     pub writes: i64,
     pub fsyncs: i64,
+    /// Shared buffers reused for another block, and the dirty ones of
+    /// those written by the backend first.
+    pub evictions: i64,
+    pub evict_writes: i64,
     pub wal_writes: i64,
     pub wal_fsyncs: i64,
     pub wal_records: i64,
@@ -181,6 +185,8 @@ impl IoView {
             extends: io.extends as i64,
             writes: io.writes as i64,
             fsyncs: io.fsyncs as i64,
+            evictions: io.evictions as i64,
+            evict_writes: io.evict_writes as i64,
             wal_writes: wal.writes as i64,
             wal_fsyncs: wal.fsyncs as i64,
             wal_records: wal.records as i64,
@@ -202,6 +208,8 @@ impl IoView {
             extends: self.extends - b.extends,
             writes: self.writes - b.writes,
             fsyncs: self.fsyncs - b.fsyncs,
+            evictions: self.evictions - b.evictions,
+            evict_writes: self.evict_writes - b.evict_writes,
             wal_writes: self.wal_writes - b.wal_writes,
             wal_fsyncs: self.wal_fsyncs - b.wal_fsyncs,
             wal_records: self.wal_records - b.wal_records,

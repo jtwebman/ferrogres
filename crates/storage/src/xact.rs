@@ -1114,7 +1114,7 @@ impl Transaction {
     }
 
     /// CREATE DATABASE's copy (file-copy strategy): `dst`'s directory gets
-    /// `src`'s files plus `src`'s modified pages (see `Pool::copy_db`);
+    /// `src`'s files, its dirty pages written first (`PoolGuard::flush_db`);
     /// removed again if we abort. Only the default tablespace: a database
     /// with relations in other tablespaces isn't copied whole.
     // ponytail: no pg_tblspc walk (remove_dbtablespaces/CreateDatabaseUsingFileCopy
@@ -1130,8 +1130,8 @@ impl Transaction {
         // Hold the pool so nobody changes src's pages mid-copy (stock has
         // no connection to src instead: CountOtherDBBackends + its lock).
         let mut pool = c.buffers.lock();
+        pool.flush_db(&c.smgr, src)?;
         c.smgr.copy_dir(&from, &to)?;
-        pool.copy_db(src, dst);
         // XLOG_DBASE_CREATE_FILE_COPY: replay copies src as it is then,
         // which is what we copied.
         let mut r = Record::new(

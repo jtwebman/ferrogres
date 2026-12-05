@@ -225,6 +225,12 @@ impl Cluster {
         m.insert(rel, blk);
     }
 
+    /// Size the shared buffer pool to `n` blocks (`shared_buffers`); only
+    /// before the first page is read ([`bufmgr::Buffers::set_size`]).
+    pub fn set_shared_buffers(&self, n: usize) {
+        self.buffers.set_size(n)
+    }
+
     /// [`bufmgr::Pool::local_buffers`].
     pub fn local_buffers(&self, backend: u32, temp_buffers: i32) -> i32 {
         self.buffers.lock().local_buffers(backend, temp_buffers)
