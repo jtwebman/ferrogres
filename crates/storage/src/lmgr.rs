@@ -264,7 +264,12 @@ pub(crate) struct LockTable {
     /// Lock owners' backend pids (`PGPROC.pid`) and the xid each waits
     /// for in [`Transaction::xact_wait`], if any.
     procs: Mutex<HashMap<u64, (i32, Option<TransactionId>)>>,
+    /// The owners in [`Transaction::wait_for_lockers`].
+    lockers_waits: Mutex<LockersWaits>,
 }
+
+/// Per waiting owner: the relation tag, the mode, the holders awaited.
+type LockersWaits = HashMap<u64, (RelTag, i32, Vec<u64>)>;
 
 /// One lockable relation: who holds which modes (bit masks) and who
 /// waits for what, in arrival order.
@@ -323,6 +328,12 @@ impl LockTable {
 
     fn procs(&self) -> MutexGuard<'_, HashMap<u64, (i32, Option<TransactionId>)>> {
         self.procs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lockers_waits(&self) -> MutexGuard<'_, LockersWaits> {
+        self.lockers_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set_pid(&self, owner: u64, pid: i32) {
@@ -659,6 +670,72 @@ impl Transaction {
         };
         drop(m);
         Ok(got)
+    }
+
+    /// `WaitForLockers`: wait until the transactions holding a lock on
+    /// relation `relid` that conflicts with `mode` now have released it
+    /// (at their end), without queueing for the lock, so that newcomers
+    /// don't wait behind us.
+    // matches src/backend/storage/lmgr/lmgr.c WaitForLockers
+    pub fn wait_for_lockers(&self, db: Oid, relid: Oid, mode: i32) -> Result<()> {
+        let tag = (db, relid, 0, 0);
+        let owner = self.lock_owner;
+        let lt = &self.cluster().locks;
+        let c = CONFLICTS[mode as usize];
+        let holding = |m: &HashMap<RelTag, Entry>, among: Option<&[u64]>| -> Vec<u64> {
+            let Some(e) = m.get(&tag) else { return Vec::new() };
+            (e.granted.iter())
+                .filter(|&&(o, mk)| o != owner && mk & c != 0 && among.is_none_or(|a| a.contains(&o)))
+                .map(|g| g.0)
+                .collect()
+        };
+        let mut left = holding(&lt.lock(), None);
+        if left.is_empty() {
+            return Ok(());
+        }
+        struct Registered<'a>(&'a LockTable, u64);
+        impl Drop for Registered<'_> {
+            fn drop(&mut self) {
+                self.0.lockers_waits().remove(&self.1);
+            }
+        }
+        lt.lockers_waits().insert(owner, (tag, mode, left.clone()));
+        let _registered = Registered(lt, owner);
+        let w = self.lock_wait.borrow().clone();
+        w.before_wait();
+        let mut check_at = Some(w.check_at());
+        let deadline = (w.lock_timeout > 0)
+            .then(|| Instant::now() + Duration::from_millis(w.lock_timeout.into()));
+        loop {
+            let m = lt.lock();
+            left = holding(&m, Some(&left));
+            if left.is_empty() {
+                return Ok(());
+            }
+            if w.cancel.as_ref().is_some_and(|c| c()) {
+                return Err(error!(
+                    sqlstate::QUERY_CANCELED,
+                    "canceling statement due to user request"
+                ));
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(error!(
+                    sqlstate::LOCK_NOT_AVAILABLE,
+                    "canceling statement due to lock timeout"
+                ));
+            }
+            if check_at.take_if(|t| Instant::now() >= *t).is_some() {
+                drop(m);
+                self.cluster().check_deadlock(owner)?;
+                continue;
+            }
+            // wake now and then for the cancel flag
+            drop(
+                lt.changed
+                    .wait_timeout(m, Duration::from_millis(10))
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
     }
 
     /// Release the relation locks taken at nest level `depth` or deeper:

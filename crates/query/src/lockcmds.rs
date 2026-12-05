@@ -48,6 +48,12 @@ pub(crate) fn lock_rel(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
     Ok(())
 }
 
+/// `WaitForLockers`: wait for the transactions holding a lock on `relid`
+/// that conflicts with `mode` to end, without queueing for it.
+pub(crate) fn wait_for_lockers(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
+    ctx.xact.wait_for_lockers(lock_db(ctx, relid), relid, mode)
+}
+
 /// [`lock_rel`] on `relid` and its indexes: the planner locks each index
 /// in the table's mode (plancat.c get_relation_info), the executor the
 /// result relation's (execIndexing.c ExecOpenIndices).

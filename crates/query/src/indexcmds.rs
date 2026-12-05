@@ -383,7 +383,12 @@ pub(crate) fn define_index_with(
     // DefineIndex: ShareLock keeps writers out while the index is built.
     // CONCURRENTLY too: it builds the plain way in one transaction, so with
     // stock's ShareUpdateExclusiveLock rows other sessions write meanwhile
-    // would be missing from the index (P2-20 crashtest).
+    // would be missing from the index (P2-20 crashtest). It first waits
+    // out the writers there are (DefineIndex's WaitForLockers), so newcomers
+    // don't queue behind it meanwhile.
+    if stmt.concurrent {
+        crate::lockcmds::wait_for_lockers(ctx, relid, storage::lmgr::SHARE)?;
+    }
     crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::SHARE)?;
     let rel = cat.rel(relid).unwrap().clone();
     if !crate::aclchk::owns(ctx, rel.relowner) {
@@ -2807,6 +2812,11 @@ fn drop_index(
         // index's file (P2-20 crashtest).
         let mode = storage::lmgr::ACCESS_EXCLUSIVE;
         if let Some(i) = cat.index(relid) {
+            // index_drop's WaitForLockers, before queueing
+            if stmt.concurrent {
+                crate::lockcmds::wait_for_lockers(ctx, i.indrelid, mode)?;
+                crate::lockcmds::wait_for_lockers(ctx, relid, mode)?;
+            }
             crate::lockcmds::lock_rel(ctx, i.indrelid, mode)?;
         }
         crate::lockcmds::lock_rel(ctx, relid, mode)?;
@@ -3328,6 +3338,15 @@ fn reindex_all(
         v.extend(indexes.iter().map(|x| x.0));
         ctx.session.hold_rels(v)
     });
+    // ReindexRelationConcurrently's WaitForLockersMultiple: wait out the
+    // writers of the tables and the users of the old indexes first, so
+    // the plain locks below don't queue in front of newcomers meanwhile
+    if concurrent {
+        for &(index, _) in &indexes {
+            crate::lockcmds::wait_for_lockers(ctx, heap(index), storage::lmgr::SHARE)?;
+            crate::lockcmds::wait_for_lockers(ctx, index, storage::lmgr::ACCESS_EXCLUSIVE)?;
+        }
+    }
     let mut snap: Option<CatalogSnapshot> = None;
     for (index, spc) in indexes {
         // reindex_index: CheckRelationTableSpaceMove
