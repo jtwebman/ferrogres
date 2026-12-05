@@ -106,6 +106,10 @@ pub struct ExecCx<'a> {
     pub(crate) scan_read_only: bool,
     /// EvalPlanQual's re-run of a plan (`es_epq_active`).
     pub(crate) epq: Epq,
+    /// `es_crosscheck_snapshot`: an UPDATE or DELETE of a row this
+    /// snapshot doesn't see fails as a concurrent update (RI actions under
+    /// REPEATABLE READ, ri_triggers.c ri_PerformCheck).
+    pub(crate) crosscheck: Option<Snapshot>,
 }
 
 /// `EPQState`, as far as scans see it: while `scans` is set, a scan of a
@@ -173,6 +177,7 @@ impl<'a> ExecCx<'a> {
             snapshot,
             xact_snapshot: false,
             read_only: false,
+            crosscheck: None,
             io,
             cancel,
             notices: Default::default(),

@@ -442,6 +442,13 @@ fn execute(
     };
     let mut ecx = ExecCx::new(cx.cluster, cx.xact, &snap, io, cx.cancel, &planned);
     ecx.xact_snapshot = cx.xact_snapshot;
+    // transaction-snapshot mode with a fresh snapshot: error out on rows
+    // the transaction snapshot wouldn't see
+    if fresh && cx.xact_snapshot {
+        let mut cs = cx.snapshot.clone();
+        cs.curcid = snap.curcid;
+        ecx.crosscheck = Some(cs);
+    }
     ecx.ext_params = vals;
     let out = if let crate::nodes::Plan::ModifyTable { .. } = planned.plan {
         let (n, _) = exec::modify::run_into(&ecx, &planned.plan, spill)?;
@@ -787,7 +794,11 @@ fn check(
                 .is_some_and(|o| cat.is_binary_coercible(ft, o.oprright))
         });
     let who = Who::Owner(pk_rel, fast);
-    let (n, _) = run(cx, &sql, (&types, key_vals(new, &i.fk)), false, who, spill)?;
+    // detectNewRows must be true when a partitioned table is on the
+    // referenced side (a fresh snapshot for find_inheritance_children)
+    let parted = cat.rel(pk_rel).is_some_and(|r| r.relkind == b'p');
+    let vals = key_vals(new, &i.fk);
+    let (n, _) = run(cx, &sql, (&types, vals), parted, who, spill)?;
     if n == 0 {
         return Err(violation(
             cx,

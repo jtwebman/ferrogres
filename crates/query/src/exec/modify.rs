@@ -2525,6 +2525,19 @@ impl<'c> Mt<'c, '_, '_> {
                 TmFailure::SelfModified { cmax },
             ));
         }
+        // heap_update/heap_delete's crosscheck: a row the transaction
+        // snapshot doesn't see was changed concurrently. (Checked before
+        // the change, not after the wait: the row's xmin can't change.)
+        if let (Some(cs), Some(tid)) = (&cx.crosscheck, old)
+            && operation != CmdType::Insert
+            && let Some(raw) = heapam::read_tuple(cx.cluster, t.loc, tid)?
+            && !storage::heap::satisfies_mvcc(&raw, cs, cx.xact)?
+        {
+            return Err(error!(
+                sqlstate::T_R_SERIALIZATION_FAILURE,
+                "could not serialize access due to concurrent %s", "update"
+            ));
+        }
         let mut hot = (false, false);
         let mut mode = heapam::LockMode::Exclusive;
         let done = match (operation, old) {
