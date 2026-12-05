@@ -36,9 +36,9 @@ i=0; until [ -S "$sock/.s.PGSQL.$port" ]; do i=$((i+1)); [ $i -gt 100 ] && { ech
 # Watchdog: kill an isolationtester started by this run (a descendant of this script; never other runs') once it has
 # run longer than the limit; the spec then fails (connection lost) and the run continues. etime is [[dd-]hh:]mm:ss.
 limit=${ISOLATION_TIMEOUT:-90}
-root=$$
+me=$$
 ( while :; do
-    ps -eo pid=,ppid=,etime=,command= | awk -v l="$limit" -v root="$root" '
+    ps -eo pid=,ppid=,etime=,command= | awk -v l="$limit" -v root="$me" '
       { pid[NR] = $1; ppid[$1] = $2; et[$1] = $3; cmd[$1] = $4 }
       END {
         for (i = 1; i <= NR; i++) {
