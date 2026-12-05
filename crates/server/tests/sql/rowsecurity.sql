@@ -2623,3 +2623,34 @@ CREATE POLICY p1 ON rls_tbl_force USING (c1 = 5) WITH CHECK (c1 < 5);
 CREATE POLICY p2 ON rls_tbl_force FOR SELECT USING (c1 = 8);
 CREATE POLICY p3 ON rls_tbl_force FOR UPDATE USING (c1 = 8) WITH CHECK (c1 >= 5);
 CREATE POLICY p4 ON rls_tbl_force FOR DELETE USING (c1 = 8);
+
+-- SQL function plans are invalidated by row_security changes (P1-251)
+RESET SESSION AUTHORIZATION;
+RESET ROLE;
+CREATE ROLE rls_fn_user;
+CREATE TABLE rls_fn_t (c text);
+CREATE TABLE rls_fn_src (c text);
+INSERT INTO rls_fn_t VALUES ('a'), ('b'), ('c');
+INSERT INTO rls_fn_src VALUES ('a'), ('b');
+ALTER TABLE rls_fn_t ENABLE ROW LEVEL SECURITY;
+GRANT SELECT ON rls_fn_t, rls_fn_src TO rls_fn_user;
+CREATE POLICY p1 ON rls_fn_t FOR SELECT TO rls_fn_user
+  USING (c = current_setting('rls_test.blah'));
+CREATE FUNCTION rls_fn_f(text) RETURNS text
+BEGIN ATOMIC
+ SELECT set_config('rls_test.blah', $1, true) || set_config('row_security', 'false', true) || string_agg(c, ',' ORDER BY c) FROM rls_fn_t;
+END;
+SET plan_cache_mode TO force_custom_plan;
+SELECT rls_fn_f(c) FROM rls_fn_src ORDER BY 1;
+SET ROLE rls_fn_user;
+SELECT rls_fn_f(c) FROM rls_fn_src ORDER BY 1;
+RESET ROLE;
+SET plan_cache_mode TO force_generic_plan;
+SELECT rls_fn_f(c) FROM rls_fn_src ORDER BY 1;
+SET ROLE rls_fn_user;
+SELECT rls_fn_f(c) FROM rls_fn_src ORDER BY 1;
+RESET ROLE;
+RESET plan_cache_mode;
+DROP FUNCTION rls_fn_f(text);
+DROP TABLE rls_fn_t, rls_fn_src;
+DROP ROLE rls_fn_user;
