@@ -620,7 +620,11 @@ fn io_error(path: &str, e: &std::io::Error) -> PgError {
 
 /// Recover the folder if `pg_control` says it wasn't shut down cleanly:
 /// LOG messages go to `log`. Afterwards it reads as cleanly shut down.
-pub fn recover(smgr: &Smgr, log: &mut dyn FnMut(PgError)) -> Result<()> {
+pub fn recover(
+    smgr: &Smgr,
+    settings: xlog::WalSettings,
+    log: &mut dyn FnMut(PgError),
+) -> Result<()> {
     let control = ControlFile::read(smgr)?;
     if control.state == crate::control::DbState::Shutdowned {
         return Ok(());
@@ -739,6 +743,7 @@ pub fn recover(smgr: &Smgr, log: &mut dyn FnMut(PgError)) -> Result<()> {
         pos
     };
     let mut wal = wal.at(smgr, end, last)?;
+    wal.settings = settings;
     let (next_xid, next_oid) = (redo.next_xid, redo.next_oid);
     wal.set_multi(redo.multi);
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)

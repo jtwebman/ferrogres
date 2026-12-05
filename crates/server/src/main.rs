@@ -221,7 +221,14 @@ fn start() -> Result<(), PgError> {
     // Before anything reads or writes the folder (postmaster.c
     // CreateDataDirLockFile after checkDataDir).
     let lock = LockFile::create(&data_dir, &guc)?;
-    let cluster = Arc::new(Cluster::startup(&data_dir, &mut |m| log(&m)).map_err(fatal)?);
+    let wal = storage::xlog::WalSettings {
+        max_wal_size_mb: guc.int("max_wal_size") as u64,
+        min_wal_size_mb: guc.int("min_wal_size") as u64,
+        wal_keep_size_mb: guc.int("wal_keep_size") as u64,
+        completion_target: guc.real("checkpoint_completion_target"),
+        recycle: guc.bool("wal_recycle"),
+    };
+    let cluster = Arc::new(Cluster::startup(&data_dir, wal, &mut |m| log(&m)).map_err(fatal)?);
     runtime_gucs(&mut guc, &data_dir, &cluster);
     let port = guc.int("port") as u16;
     let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);
@@ -508,9 +515,10 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf], lock: LockFile) {
 }
 
 /// The checkpointer (checkpointer.c `CheckpointerMain`): an online
-/// checkpoint every `checkpoint_timeout`, which also bounds the pages kept
-/// in memory and the WAL crash recovery replays.
-// ponytail: time-driven only; max_wal_size-driven checkpoints come with the buffer manager.
+/// checkpoint every `checkpoint_timeout`, or sooner when WAL volume asks
+/// for one (`max_wal_size`), which also bounds the pages kept in memory,
+/// the WAL crash recovery replays and the segments kept in `pg_wal`.
+// ponytail: polls for WAL-volume requests once a second (upstream sets a latch).
 fn checkpointer(shared: &Shared) {
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     shared.stats.set_backend(pid, |b| b.aux = "checkpointer");
@@ -518,7 +526,8 @@ fn checkpointer(shared: &Shared) {
     let mut last = Instant::now();
     loop {
         thread::sleep(Duration::from_secs(1));
-        if last.elapsed() < every {
+        let requested = shared.cluster.take_checkpoint_request();
+        if !requested && last.elapsed() < every {
             continue;
         }
         last = Instant::now();
@@ -526,9 +535,13 @@ fn checkpointer(shared: &Shared) {
         if *stopped {
             return;
         }
-        if let Err(mut e) = shared.cluster.checkpoint() {
-            e.severity = Severity::Log;
-            log(&e);
+        match shared.cluster.checkpoint() {
+            Ok(()) if requested => shared.stats.count_checkpoint(),
+            Ok(()) => {}
+            Err(mut e) => {
+                e.severity = Severity::Log;
+                log(&e);
+            }
         }
     }
 }

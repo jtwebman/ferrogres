@@ -186,10 +186,23 @@ impl Cluster {
 
     /// Open a folder to run a server on (`StartupXLOG`): crash recovery
     /// first if it wasn't shut down cleanly, its LOG messages to `log`.
-    pub fn startup(datadir: impl Into<PathBuf>, log: &mut dyn FnMut(PgError)) -> Result<Cluster> {
+    /// `wal`: the settings checkpoints recycle segments and are requested by.
+    pub fn startup(
+        datadir: impl Into<PathBuf>,
+        wal: xlog::WalSettings,
+        log: &mut dyn FnMut(PgError),
+    ) -> Result<Cluster> {
         let datadir = datadir.into();
-        xlogrecovery::recover(&Smgr::new(&datadir), log)?;
-        Cluster::open(datadir)
+        xlogrecovery::recover(&Smgr::new(&datadir), wal, log)?;
+        let mut c = Cluster::open(datadir)?;
+        c.buffers.wal_settings = wal;
+        Ok(c)
+    }
+
+    /// Whether WAL volume calls for a checkpoint (`CHECKPOINT_CAUSE_XLOG`):
+    /// answers yes once per request.
+    pub fn take_checkpoint_request(&self) -> bool {
+        self.buffers.take_checkpoint_request()
     }
 
     /// Whether pages carry checksums to verify.
