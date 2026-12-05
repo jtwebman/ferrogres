@@ -1483,7 +1483,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a 30-min `scripts/crashtest.sh --soak` keeps pg_wal bounded (about max_wal_size, logged in soak.txt); crashtest kill cycles still pass (stock recovers our crash every 4th cycle); stock tests for WAL/recovery 0 diffs.
 
 ### P2-28 CREATE/DROP INDEX CONCURRENTLY and REINDEX CONCURRENTLY: real non-blocking builds
-- status: todo (slice 1 done: btree CIC; left: REINDEX CONCURRENTLY, DROP INDEX CONCURRENTLY, non-btree CIC, prepared-transactions-cic needs max_prepared_transactions in the isolation harness)
+- status: doing (p2-28b: REINDEX/DROP CONCURRENTLY) (slice 1 done: btree CIC; left: REINDEX CONCURRENTLY, DROP INDEX CONCURRENTLY, non-btree CIC, prepared-transactions-cic needs max_prepared_transactions in the isolation harness)
 - note (slice 1): indexcmds.rs DefineIndex concurrent phases (session ShareUpdateExclusive lock across phases, released on error; indisready/indisvalid commits; WaitForLockers; validate_index second heap scan merging missing TIDs; WaitForOlderSnapshots; failure leaves INVALID index). Not-ready indexes block HOT on their columns. Mid-statement commit cancels the after-lock-wait statement retry (also fixes procedures that COMMIT). lmgr: session lock with xact lock held jumps the queue; WaitForLockers skips own session lock. Stock test cic_concurrent_writers; crashtest 50/50. Gaps: WaitForOlderSnapshots polls 10ms, not in pg_locks, waits on VACUUM/safe CIC and idle RC xacts (xmin never advances); statement that read catalogs before phase 1 but locks after phase 2 misses the index (→ P2-42).
 - deps: P2-24
 - owns: crates/query (indexcmds.rs), crates/catalog (indisready/indisvalid/indislive updates), crates/storage (validate_index scan)
@@ -1596,7 +1596,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: temp-schema-cleanup passes; detach-3/4 get past the cancel (rest is P2-35); a stock test cancelling/terminating another session.
 
 ### P2-35 ALTER TABLE ... DETACH PARTITION CONCURRENTLY two-phase protocol — 4 specs
-- status: todo
+- status: doing (p2-35)
 - deps: P2-34 (detach-3/4 cancel the detach)
 - owns: crates/query/src/tablecmds.rs (detach), crates/catalog pg_inherits inhdetachpending
 - do: our DETACH CONCURRENTLY is a plain detach under AccessExclusiveLock (other sessions' SELECTs wait behind it; detach-partition-concurrently-1 hangs). Stock: ShareUpdateExclusiveLock on the parent, a first transaction marks pg_inherits.inhdetachpending and commits, WaitForLockersMultiple, a second transaction finishes; queries with a newer snapshot skip the partition; DETACH ... FINALIZE after a cancel. Upstream: tablecmds.c ATExecDetachPartition / DetachPartitionFinalize, partdesc.c (omit detach-pending partitions per snapshot), pg_inherits.c. Specs: detach-partition-concurrently-1..4.
@@ -1634,14 +1634,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: ISOLATION_SPECS="eval-plan-qual-rowtype-alter" scripts/isolation.sh passes.
 
 ### P2-42 relation lock acquisition picks up committed catalog changes (AcceptInvalidationMessages)
-- status: todo
+- status: doing (p2-42)
 - deps: —
 - owns: crates/query (catalog snapshot per statement, lock helpers), crates/server/src/session.rs + tcop.rs (catalog refresh), crates/storage/src/lmgr.rs (hook after a wait)
 - do: stock's LockRelationOid calls AcceptInvalidationMessages after getting a lock, so a statement sees DDL committed while it waited. We keep the statement's starting catalogs; three narrow stand-ins exist: P2-40's query::Session latest_catalog (default-partition recheck), P2-41's LOCK-command refresh (EndXact committed()), and the parse/plan-time restart after a lock wait. Unify them: after any relation lock that waited (or whose relation changed since the statement's snapshot), refresh the session catalog unless the xact did its own DDL; plan-time → replan; execution-time before anything is written → restart the statement (simple and extended protocol). Fixes: insert routed to a leaf that waited behind TRUNCATE fails 40001 (P2-40, DEVIATIONS.md entry to remove); CIC race where a statement locks after phase 2 with a pre-phase-1 catalog and misses the index (P2-28); only LOCK refreshes (P2-41).
 - done when: the P2-40 TRUNCATE case succeeds like stock (stock test partition_routing_locks updated, DEVIATIONS entry gone); a stock test where a statement waiting on a table lock sees an index/column added by the lock holder; the three stand-ins replaced by the one path.
 
 ### P2-43 heavyweight tuple locks (LOCKTAG_TUPLE) and inplace-update tuple lock (intra-grant-inplace)
-- status: todo
+- status: doing (p2-43)
 - deps: P2-33
 - owns: crates/storage (heapam.rs row locking / inplace update, lmgr.rs tuple tag), crates/query grant
 - do: from P2-33. intra-grant-inplace perms 7-10 need stock's heavyweight tuple locks: heap_lock_tuple / heap_update queue on LOCKTAG_TUPLE before waiting on the xmax (heapam.c heap_acquire_tuplock), heap_inplace_lock taking it, GRANT/REVOKE waiting for and re-reading a concurrently updated catalog row instead of `tuple concurrently updated`, FOR UPDATE queuing behind it, tuple-lock deadlocks. Also intra-grant-inplace-db: age(xid) and VACUUM updating pg_database.datfrozenxid (vac_update_datfrozenxid).
