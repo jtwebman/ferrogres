@@ -477,23 +477,27 @@ impl Session {
         ) -> Result<(String, Vec<PgError>), PgError>,
     ) -> Result<(Done, usize), PgError> {
         self.send_notices(out);
+        // Rows go through `shadow` so a notice sent from a lock wait
+        // follows what was produced before it; what's in `out` goes first.
+        let shadow = self.shadow.clone();
+        shadow.borrow_mut().append(out);
         let min = self.min_messages();
         let dt = self.datetime_config();
         let cat = self.catalog.clone();
         let cols = p.columns().map(<[Column]>::to_vec);
         let mut desc = desc;
         let mut count = 0;
-        let (tag, rest) = self.with_query_ctx(|ctx| {
+        let r = self.with_query_ctx(|ctx| {
             run(ctx, &mut |row, notices| {
                 // RAISE in PL code queues on the session.
                 for n in notices.into_iter().chain(ctx.session.notices.take()) {
                     if n.severity >= min || n.severity == Severity::Info {
-                        B::from_error(&n).encode(out);
+                        B::from_error(&n).encode(&mut shadow.borrow_mut());
                     }
                 }
                 if desc {
                     if let Some(c) = &cols {
-                        row_description(c, formats).encode(out);
+                        row_description(c, formats).encode(&mut shadow.borrow_mut());
                     }
                     desc = false;
                 }
@@ -510,10 +514,11 @@ impl Session {
                         }
                     }
                 }
-                B::DataRow(row).encode(out);
+                B::DataRow(row).encode(&mut shadow.borrow_mut());
                 count += 1;
-                if out.len() >= 8192 {
-                    io.flush_out(out).map_err(|_| {
+                let full = shadow.borrow().len() >= 8192;
+                if full {
+                    io.flush_out(&mut shadow.borrow_mut()).map_err(|_| {
                         error!(
                             sqlstate::CONNECTION_FAILURE,
                             "could not send data to client"
@@ -522,7 +527,9 @@ impl Session {
                 }
                 Ok(())
             })
-        })?;
+        });
+        out.append(&mut shadow.borrow_mut());
+        let (tag, rest) = r?;
         self.notices.extend(rest);
         if desc && let Some(c) = &cols {
             row_description(c, formats).encode(out);
@@ -941,6 +948,29 @@ impl Session {
             })),
             lock_timeout: self.guc.int("lock_timeout").max(0) as u32,
             deadlock_timeout: self.guc.int("deadlock_timeout").max(0) as u32,
+            before_wait: self.sock.clone().map(|sock| {
+                let (shadow, notices, min) = (
+                    self.shadow.clone(),
+                    self.query.notices.clone(),
+                    self.min_messages(),
+                );
+                Rc::new(move || {
+                    let mut b = shadow.borrow_mut();
+                    let had = b.len();
+                    for n in notices.take() {
+                        if n.severity >= min || n.severity == Severity::Info {
+                            B::from_error(&n).encode(&mut b);
+                        }
+                    }
+                    // like pq_flush after a notice: only then does the
+                    // buffered output go out
+                    if b.len() > had {
+                        let mut s = sock.borrow_mut();
+                        let _ = s.write_all(&b).and_then(|()| s.flush());
+                        b.clear();
+                    }
+                }) as Rc<dyn Fn()>
+            }),
         });
         let read_only = self.guc.bool("transaction_read_only");
         let output = query::output_config(&self.guc);

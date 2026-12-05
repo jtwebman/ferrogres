@@ -110,9 +110,13 @@ impl Transaction {
             });
             Err(e)
         };
+        let mut told = false;
         loop {
             if !c.xid_in_progress(xid) {
                 return Ok(());
+            }
+            if !std::mem::replace(&mut told, true) {
+                self.lock_wait.borrow().before_wait();
             }
             if w.cancel.load(Ordering::Relaxed) {
                 return fail(error!(
@@ -360,10 +364,19 @@ pub struct LockWait {
     pub cancel: Option<std::rc::Rc<dyn Fn() -> bool>>,
     pub lock_timeout: u32,
     pub deadlock_timeout: u32,
+    /// Runs before a wait sleeps: the session sends its queued notices
+    /// (elog.c sends each one at once; ours are queued).
+    pub before_wait: Option<std::rc::Rc<dyn Fn()>>,
 }
 
 impl LockWait {
     /// When a wait that starts now runs its deadlock check.
+    fn before_wait(&self) {
+        if let Some(f) = &self.before_wait {
+            f();
+        }
+    }
+
     fn check_at(&self) -> Instant {
         let ms = match self.deadlock_timeout {
             0 => 1000,
@@ -581,6 +594,10 @@ impl Transaction {
         } else {
             e.waiting.push((owner, mode));
             let w = self.lock_wait.borrow().clone();
+            // the hook writes to the client: not under the table's mutex
+            drop(m);
+            w.before_wait();
+            m = lt.lock();
             let mut check_at = Some(w.check_at());
             let deadline = (w.lock_timeout > 0)
                 .then(|| Instant::now() + Duration::from_millis(w.lock_timeout.into()));

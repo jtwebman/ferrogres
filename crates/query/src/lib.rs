@@ -318,7 +318,7 @@ pub struct Session {
     pub pl_state: RefCell<Option<Box<dyn std::any::Any>>>,
     /// Notices raised by procedural code (RAISE), to send to the client
     /// when the statement ends, also if it fails.
-    pub notices: RefCell<Vec<PgError>>,
+    pub notices: std::rc::Rc<RefCell<Vec<PgError>>>,
     /// The session's catalogs: set by the server before each statement;
     /// DDL run by procedural code replaces them (and sets
     /// `catalog_changed`).

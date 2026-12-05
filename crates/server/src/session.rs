@@ -9,8 +9,10 @@ use crate::{Flags, Handle, Shared, tcop};
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Severity, error, report, sqlstate};
 use guc::Guc;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wire::{
@@ -52,6 +54,12 @@ pub struct Session {
     pub abbrevs: Option<(String, Arc<types::datetime::AbbrevTable>)>,
     /// temp_buffers as last handed to the local buffers.
     pub temp_buffers: i32,
+    /// A second handle on the client socket, for notices sent while a
+    /// statement blocks (elog.c `send_message_to_frontend` + `pq_flush`).
+    pub sock: Option<Rc<RefCell<Box<dyn Write>>>>,
+    /// Output a running statement has produced but not sent: what the
+    /// socket must get before a notice does.
+    pub shadow: Rc<RefCell<Vec<u8>>>,
 }
 
 struct Conn<S> {
@@ -59,6 +67,7 @@ struct Conn<S> {
     out: Vec<u8>,
     /// `FrontendProtocol`: decides the error format and cancel key length.
     proto: u32,
+    sock: Option<Rc<RefCell<Box<dyn Write>>>>,
 }
 
 impl<S: Read + Write> Conn<S> {
@@ -91,11 +100,17 @@ pub fn log(e: &PgError) {
 }
 
 /// Serves one connection until it ends. `wake` unblocks a pending read.
-pub fn serve<S: Read + Write>(stream: S, wake: Box<dyn Fn() + Send + Sync>, shared: Arc<Shared>) {
+pub fn serve<S: Read + Write>(
+    stream: S,
+    sock: Box<dyn Write>,
+    wake: Box<dyn Fn() + Send + Sync>,
+    shared: Arc<Shared>,
+) {
     let mut c = Conn {
         r: BufReader::new(stream),
         out: Vec::new(),
         proto: PROTOCOL_LATEST,
+        sock: Some(Rc::new(RefCell::new(sock))),
     };
     let Some((version, params)) = startup(&mut c, &shared) else {
         return;
@@ -413,6 +428,8 @@ fn run<S: Read + Write>(
         timer: None,
         abbrevs: None,
         temp_buffers: 0,
+        sock: c.sock.clone(),
+        shadow: Default::default(),
     };
     sess.query.pl = Some(&plpgsql::HANDLER);
     sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
