@@ -8896,7 +8896,10 @@ fn notice_before_lock_wait() {
         psql.wait().unwrap();
         let line = line.expect("no notice while the statement waits");
         assert!(line.contains("before the wait"), "{line}");
-        assert!(still_waiting, "statement ended before the lock was released");
+        assert!(
+            still_waiting,
+            "statement ended before the lock was released"
+        );
     }
 }
 
