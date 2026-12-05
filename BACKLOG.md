@@ -1449,7 +1449,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the wrong-count case matches stock; hunk count drops; stock 0 diffs.
 
 ### P2-19 isolation suite: harness, baseline, triage (concurrency correctness — priority, human request 2026-12-04)
-- status: doing (agent, branch p2-19)
+- status: done
+- note: scripts/isolation.sh [--check|--save] [port]: one pg_isolation_regress call per spec on a fresh database, 90 s watchdog limited to this run's isolationtester descendants (lead fix), ISOLATION_STOCK=1 for stock; check.sh --isolation. Stock 139/139; ferrogres baseline 14/139 (tests/isolation-passcount.txt). Triage P2-21..26: P2-22 (pg_isolation_test_session_is_blocked/pg_blocking_pids) unblocks 76 specs — do first, then re-triage; P2-23 lost-update class (concurrent writers error 'waiting for it is not supported yet' instead of waiting, no READ COMMITTED recheck); P2-21 SSI missing.
 - deps: —
 - owns: scripts/isolation.sh (new), tests/isolation-passcount.txt + tests/isolation-passlist.txt (new), BACKLOG.md triage section only
 - do: upstream src/test/isolation (141 specs, isolation_schedule) has never run against ferrogres. Write scripts/isolation.sh [--check|--save] [port] modelled on scripts/ferro-regress.sh + regress.sh: start ferrogres (release build), run build/pg/src/test/isolation/pg_isolation_regress --schedule=upstream/src/test/isolation/isolation_schedule (with --use-existing/--host/--port like regress.sh, isolationtester from build/pg/src/test/isolation), print passed/total, save results/diffs under build/isolation/<port>/. First run it against the stock server to confirm stock passes all (note any that need special setup). Then run against ferrogres, record the baseline, and group failing specs by root cause (hang/timeout, wrong blocking, missing lock mode, missing error like "could not serialize access", deadlock detection, SKIP LOCKED/NOWAIT, advisory locks, SSI predicate locks, DDL vs DML locking, etc.). Add a watchdog per spec (a hung spec must not stall the run). Write the grouped triage as new backlog tasks P2-21.. (one per root cause, with spec names and the first diff lines), ordered by number of specs fixed; correctness (wrong results/lost updates) first. Wire `scripts/check.sh --isolation` (optional flag, like --regress).
@@ -2217,6 +2218,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-19: isolation suite harness; baseline 14/139 (stock 139/139); triage P2-21..26.
 - P1-248: partition-wise FULL joins + advanced partition matching; partition_join 91→55.
 - P1-245: ICU tailorings, keywords, rules, nondeterministic collations, case mapping; collate.icu.utf8 112→30.
 - P1-247: partition-wise join (equal bounds); partition_join 105→91.
