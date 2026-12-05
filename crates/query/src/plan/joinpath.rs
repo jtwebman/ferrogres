@@ -3048,8 +3048,23 @@ impl<'a> Solver<'_, 'a> {
     }
 
     fn outer_join(&self, oj: &OuterJoin) -> Result<(Vec<Path>, Vec<Path>)> {
-        let (l, lp, lrels) = self.side(&oj.left)?;
-        let (r, rp, rrels) = self.side(&oj.right)?;
+        let l = self.side(&oj.left)?;
+        let r = self.side(&oj.right)?;
+        let (mut list, plist) = self.outer_join_paths(oj, l, r)?;
+        if self.pw.is_some() {
+            self.outer_partitionwise(oj, &mut list)?;
+        }
+        Ok((list, plist))
+    }
+
+    /// [`Self::outer_join`] of these sides (paths, partial paths, relations).
+    #[allow(clippy::type_complexity)]
+    fn outer_join_paths(
+        &self,
+        oj: &OuterJoin,
+        (l, lp, lrels): (Vec<Path>, Vec<Path>, BTreeSet<usize>),
+        (r, rp, rrels): (Vec<Path>, Vec<Path>, BTreeSet<usize>),
+    ) -> Result<(Vec<Path>, Vec<Path>)> {
         // a RIGHT join is a LEFT join the other way around
         let ((a, ap, arels), (mut b, bp, brels), jt) = match oj.jointype {
             JoinType::Right => ((r, rp, rrels), (l, lp, lrels), JoinType::Left),
@@ -4354,6 +4369,10 @@ impl Planner<'_, '_> {
             if let Some(setup) = &pw {
                 kids = (0..setup.nparts)
                     .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req))
+                    .chain(
+                        (setup.extra.iter())
+                            .map(|m| partwise::Kid::with_map(m.clone(), &clauses, &members, &req)),
+                    )
                     .collect();
             }
             let pruning = env.enable.partition_pruning;
