@@ -46,7 +46,11 @@ pub(crate) fn fold_query(cx: &ExecCx, q: &mut Query) -> Result<()> {
 /// follows `pull_up_subqueries`). Each WHERE / ON conjunct folds on its
 /// own: in stock a pulled-up subquery's WHERE is still its own FromExpr
 /// then, so a constant FALSE there doesn't swallow the other quals.
-pub(crate) fn refold_query(cx: &ExecCx, q: &mut Query, bound: Option<&[Option<Datum>]>) -> Result<()> {
+pub(crate) fn refold_query(
+    cx: &ExecCx,
+    q: &mut Query,
+    bound: Option<&[Option<Datum>]>,
+) -> Result<()> {
     Ece {
         cx,
         case_val: None,
@@ -486,7 +490,6 @@ impl Ece<'_, '_> {
                     .copied()
                     .collect();
                 ece.fold_qual(&mut j.quals)
-
             }
             for n in &mut q.jointree.fromlist {
                 on_quals(self, n, &base)?;
@@ -524,7 +527,10 @@ impl Ece<'_, '_> {
             self.fold_mut(e)?;
         }
         if split {
-            qual_slots(q).into_iter().zip(held).for_each(|(s, w)| *s = w);
+            qual_slots(q)
+                .into_iter()
+                .zip(held)
+                .for_each(|(s, w)| *s = w);
         }
         self.notnull = saved_nn;
         if let Some(oc) = &mut q.on_conflict {

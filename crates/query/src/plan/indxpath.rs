@@ -107,6 +107,9 @@ impl Default for Enable {
     }
 }
 
+/// [`Env::fold`].
+pub type Refold<'a> = dyn Fn(&mut Query) -> Result<()> + 'a;
+
 /// What cost-based planning needs besides the catalog.
 #[derive(Clone)]
 pub struct Env<'a> {
@@ -125,7 +128,7 @@ pub struct Env<'a> {
     /// `eval_const_expressions` of a query level, rerun after its
     /// subqueries are pulled up (`preprocess_expression` follows
     /// `pull_up_subqueries` in subquery_planner).
-    pub fold: Option<&'a dyn Fn(&mut Query) -> Result<()>>,
+    pub fold: Option<&'a Refold<'a>>,
 }
 
 /// The parallel query GUCs the planner reads.
