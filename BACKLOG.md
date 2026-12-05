@@ -1644,6 +1644,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from the 206/243 run (build/scratch/diffs206b.txt). rowsecurity (2, security): with row_security = off a SQL function reading an RLS table must raise `query would be affected by row-level security policy for table "%s"` (we return the rows). attribute_version (2): CREATE TABLE with a column DEFAULT casting to the table's own rowtype `'(5,6)'::rowself_def` fails `type "rowself_def" does not exist`. sqljson_jsontable (1): row order of a JSON_TABLE join differs. tuplesort (2): order of tied rows in two queries. rowtypes (1): EXPLAIN VERBOSE prints `(ss.a)."?"` for fields of a subquery's composite column, stock `(a).f1`. sysviews (1): pg_backend_memory_contexts has no Bump "Caller tuples" context. Skip: tidscan SIReadLock (P2-21), window/select_distinct plan shapes.
 - done when: those files' hunks match stock (or are explained); stock 0 diffs.
 
+### P1-252 stock test binary sometimes hangs (idle servers, zombie children)
+- status: todo
+- deps: —
+- owns: crates/server/tests/stock.rs (Server harness)
+- do: 2026-12-05: two agents' whole-stock runs (4 threads each, at the same time) hung for 10-35 min at 0% CPU. Each hung test had an idle ferrogres server with no client sessions plus a `<defunct>` child of the test binary (pid = server pid + 1). The stock servers come from `pg_ctl -w` (reaped), so the zombie is something spawned directly. Killing the binaries freed them. Cause unknown. Next time: `sample <stock binary pid> 3` to find the stuck threads, then add a timeout or try_wait so the test fails instead of hanging (UnixStream reads already have a 60 s timeout; look at psql/child pipes and socket waits).
+- done when: the cause is found and a hang turns into a test failure.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
