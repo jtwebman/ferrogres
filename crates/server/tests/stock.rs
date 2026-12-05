@@ -8911,7 +8911,8 @@ fn planner_costs() {
 }
 
 /// `sql/planner_sweep.sql` (P1-232: expression index statistics in
-/// selectivity, with the privilege and leakproof checks); plans with
+/// selectivity, with the privilege and leakproof checks; P1-235: window
+/// and LIMIT join plans, volatile and partial DISTINCT); plans with
 /// costs, both protocols.
 #[test]
 fn planner_sweep() {

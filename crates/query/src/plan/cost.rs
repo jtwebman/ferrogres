@@ -2149,9 +2149,14 @@ pub type RelInfo<'a> = &'a dyn Fn(&Var) -> Option<(usize, f64, f64, ColStat)>;
 /// `estimate_num_groups` without statistics: the Vars of the grouping
 /// expressions, per relation (`rel` gives its tuples and rows), each
 /// `DEFAULT_NUM_DISTINCT` or the relation's size, clamped to the input.
-pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
+pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
     let mut vars: Vec<&Var> = Vec::new();
     for e in exprs {
+        // a variable-free volatile item: each row its own group
+        // (selfuncs.c estimate_num_groups)
+        if e.vars().is_empty() && func_volatility(cat, e, b'v') {
+            return input_rows;
+        }
         for v in e.vars() {
             if !vars
                 .iter()

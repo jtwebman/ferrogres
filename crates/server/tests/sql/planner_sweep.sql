@@ -78,3 +78,40 @@ EXPLAIN SELECT DISTINCT a.col12, a.col1 FROM ps_mr a JOIN ps_mr b USING (col12) 
 RESET enable_nestloop;
 RESET enable_hashjoin;
 RESET enable_material;
+-- P1-235: window queries ask the join search for the first window's
+-- order (standard_qp_callback window_pathkeys), WindowAgg startup cost
+-- (get_windowclause_startup_tuples), consider_startup + the fractional
+-- cheapest path under a LIMIT in the join search.
+CREATE TABLE ps_w AS
+  SELECT x AS u1, (x * 7) % 10000 AS u2, x % 100 AS h FROM generate_series(0, 9999) x;
+CREATE UNIQUE INDEX ON ps_w (u1);
+CREATE INDEX ON ps_w (h, u2);
+ANALYZE ps_w;
+EXPLAIN (COSTS OFF) SELECT count(*) OVER (ORDER BY a.u1)
+  FROM ps_w a JOIN ps_w b ON a.u1 = b.u2 LIMIT 1;
+EXPLAIN (COSTS OFF) SELECT count(*) OVER (ORDER BY a.u1 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+  FROM ps_w a JOIN ps_w b ON a.u1 = b.u2 LIMIT 1;
+EXPLAIN (COSTS OFF) SELECT count(*) OVER (ORDER BY a.u1 ROWS BETWEEN UNBOUNDED PRECEDING AND 10000 FOLLOWING)
+  FROM ps_w a JOIN ps_w b ON a.u1 = b.u2 LIMIT 1;
+EXPLAIN SELECT count(*) OVER (PARTITION BY h ORDER BY u2 RANGE BETWEEN UNBOUNDED PRECEDING AND 5 FOLLOWING)
+  FROM ps_w LIMIT 1;
+EXPLAIN (COSTS OFF) SELECT * FROM ps_w a JOIN ps_w b ON a.u1 = b.u2 LIMIT 1;
+EXPLAIN (COSTS OFF) SELECT a.u1 FROM ps_w a JOIN ps_w b ON a.u1 = b.u2 ORDER BY a.u1 LIMIT 1;
+SELECT array_agg(i) OVER w FROM generate_series(1,5) i
+  WINDOW w AS (ORDER BY i ROWS BETWEEN (('foo' < 'foobar')::integer) PRECEDING AND CURRENT ROW);
+-- DISTINCT: a volatile variable-free item makes every row a group, the
+-- hashed DISTINCT charges its target again; partial DISTINCT in workers
+CREATE FUNCTION ps_vol(a int) RETURNS int AS $$ BEGIN RETURN a; END; $$ LANGUAGE plpgsql VOLATILE PARALLEL SAFE;
+EXPLAIN SELECT DISTINCT ps_vol(1) FROM ps_w;
+SET parallel_tuple_cost = 0;
+SET parallel_setup_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_workers_per_gather = 2;
+EXPLAIN SELECT DISTINCT h FROM ps_w;
+EXPLAIN SELECT DISTINCT ps_vol(1) FROM ps_w;
+EXPLAIN SELECT DISTINCT h FROM ps_w WHERE h = 1000;
+EXPLAIN (COSTS OFF) SELECT DISTINCT h, u2, h FROM ps_w;
+RESET parallel_tuple_cost;
+RESET parallel_setup_cost;
+RESET min_parallel_table_scan_size;
+RESET max_parallel_workers_per_gather;
