@@ -880,10 +880,7 @@ pub(crate) fn prepare_full(
     let mut env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
     (env.role, env.superuser) = (ctx.role, ctx.superuser);
     let fold_cx = copy::bare_cx(ctx);
-    let refold = |q: &mut Query| match bound {
-        Some(b) => plan::clauses::fold_query_bound(&fold_cx, q, b),
-        None => plan::clauses::fold_query(&fold_cx, q),
-    };
+    let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
     env.fold = Some(&refold);
     let mut plan_error = None;
     let mut rls_used = false;

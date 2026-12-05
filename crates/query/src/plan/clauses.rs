@@ -36,6 +36,23 @@ pub(crate) fn fold_query(cx: &ExecCx, q: &mut Query) -> Result<()> {
         case_val: None,
         bound: None,
         notnull: HashSet::new(),
+        split: false,
+    }
+    .query(q)
+}
+
+/// [`fold_query`] (or [`fold_query_bound`]) again after the planner pulled
+/// up subqueries into `q` (subquery_planner's `preprocess_expression`
+/// follows `pull_up_subqueries`). Each WHERE / ON conjunct folds on its
+/// own: in stock a pulled-up subquery's WHERE is still its own FromExpr
+/// then, so a constant FALSE there doesn't swallow the other quals.
+pub(crate) fn refold_query(cx: &ExecCx, q: &mut Query, bound: Option<&[Option<Datum>]>) -> Result<()> {
+    Ece {
+        cx,
+        case_val: None,
+        bound,
+        notnull: HashSet::new(),
+        split: true,
     }
     .query(q)
 }
@@ -47,6 +64,7 @@ pub(crate) fn fold_expr(cx: &ExecCx, e: Expr) -> Result<Expr> {
         case_val: None,
         bound: None,
         notnull: HashSet::new(),
+        split: false,
     }
     .fold(e)
 }
@@ -59,6 +77,7 @@ pub(crate) fn fold_query_bound(cx: &ExecCx, q: &mut Query, bound: &[Option<Datum
         case_val: None,
         bound: Some(bound),
         notnull: HashSet::new(),
+        split: false,
     }
     .query(q)
 }
@@ -72,6 +91,8 @@ struct Ece<'a, 'b> {
     /// The NOT NULL columns (range table index, attnum) of this query
     /// level no outer join nulls where the expression being folded is.
     notnull: HashSet<(usize, i16)>,
+    /// Fold WHERE / ON quals conjunct by conjunct ([`refold_query`]).
+    split: bool,
 }
 
 fn is_const(e: &Expr) -> bool {
@@ -159,6 +180,23 @@ pub(crate) fn expand_whole_row_null_tests(q: &mut Query, depth: u32, rti: usize)
     for c in &mut q.cte_list {
         expand_whole_row_null_tests(&mut c.query, depth + 1, rti);
     }
+}
+
+/// The WHERE and every ON clause of `q`.
+fn qual_slots(q: &mut Query) -> Vec<&mut Option<Expr>> {
+    fn join<'a>(n: &'a mut JoinNode, out: &mut Vec<&'a mut Option<Expr>>) {
+        if let JoinNode::Join(j) = n {
+            let j = &mut **j;
+            join(&mut j.larg, out);
+            join(&mut j.rarg, out);
+            out.push(&mut j.quals);
+        }
+    }
+    let mut out = vec![&mut q.jointree.quals];
+    for n in &mut q.jointree.fromlist {
+        join(n, &mut out);
+    }
+    out
 }
 
 /// A `make_andclause` / `make_orclause`.
@@ -447,10 +485,8 @@ impl Ece<'_, '_> {
                     .filter(|(r, _)| !nulled.contains(r))
                     .copied()
                     .collect();
-                if let Some(e) = &mut j.quals {
-                    ece.fold_mut(e)?;
-                }
-                Ok(())
+                ece.fold_qual(&mut j.quals)
+
             }
             for n in &mut q.jointree.fromlist {
                 on_quals(self, n, &base)?;
@@ -461,9 +497,7 @@ impl Ece<'_, '_> {
                 .filter(|(r, _)| !nulled.contains(r))
                 .copied()
                 .collect();
-            if let Some(w) = &mut q.jointree.quals {
-                self.fold_mut(w)?;
-            }
+            self.fold_qual(&mut q.jointree.quals)?;
             // grouping sets null the grouped columns above them; else a
             // grouped column is its expression
             if q.grouping_sets.is_empty() {
@@ -480,8 +514,17 @@ impl Ece<'_, '_> {
                 self.notnull.clear();
             }
         }
+        // (split: the quals are folded already, conjunct by conjunct)
+        let split = self.split && q.command_type == CmdType::Select;
+        let held: Vec<Option<Expr>> = match split {
+            true => qual_slots(q).into_iter().map(Option::take).collect(),
+            false => Vec::new(),
+        };
         for e in q.exprs_mut() {
             self.fold_mut(e)?;
+        }
+        if split {
+            qual_slots(q).into_iter().zip(held).for_each(|(s, w)| *s = w);
         }
         self.notnull = saved_nn;
         if let Some(oc) = &mut q.on_conflict {
@@ -500,8 +543,10 @@ impl Ece<'_, '_> {
                 qual(&mut j.quals);
             }
         }
-        q.jointree.fromlist.iter_mut().for_each(join_quals);
-        qual(&mut q.jointree.quals);
+        if !split {
+            q.jointree.fromlist.iter_mut().for_each(join_quals);
+            qual(&mut q.jointree.quals);
+        }
         qual(&mut q.having_qual);
         for rte in &mut q.rtable {
             match &mut rte.kind {
@@ -538,6 +583,27 @@ impl Ece<'_, '_> {
             Expr::Relabel(r) => self.nonnullable(&r.arg),
             _ => false,
         }
+    }
+
+    /// A WHERE / ON qual; split: each conjunct folded and canonicalized
+    /// on its own, TRUE ones dropped ([`refold_query`]).
+    fn fold_qual(&mut self, w: &mut Option<Expr>) -> Result<()> {
+        if !self.split {
+            return w.as_mut().map_or(Ok(()), |e| self.fold_mut(e));
+        }
+        let Some(e) = w.take() else { return Ok(()) };
+        let mut cs = Vec::new();
+        super::conjuncts(e, &mut cs);
+        let mut out = Vec::new();
+        for c in cs {
+            let mut c = Some(self.fold(c)?);
+            qual(&mut c);
+            if let Some(c) = c {
+                super::conjuncts(c, &mut out);
+            }
+        }
+        *w = (!out.is_empty()).then(|| super::sublinks::and_of(out));
+        Ok(())
     }
 
     fn fold_mut(&mut self, e: &mut Expr) -> Result<()> {
