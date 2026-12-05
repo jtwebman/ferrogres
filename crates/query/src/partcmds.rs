@@ -612,7 +612,17 @@ pub(crate) fn attach_partition(
     let key = part::part_key(cat, parent)?;
     let spec = part::transform_bound(&mut ps, ctx, parent, &key, cmd.bound.as_ref().unwrap())?;
     let desc = part::part_desc(cat, &key, parent)?;
+    // The default partition (and its partitions, which get scanned) is
+    // locked first, then the table being attached.
+    let ax = storage::lmgr::ACCESS_EXCLUSIVE;
+    if let Some(def) = desc.default_oid() {
+        crate::lockcmds::lock_rel(ctx, def, ax)?;
+        for l in cat.find_all_inheritors(def) {
+            crate::lockcmds::lock_rel(ctx, l, ax)?;
+        }
+    }
     let child = named_rel(cx, cat, &cmd.name)?;
+    crate::lockcmds::lock_rel(ctx, child, ax)?;
     let p = cat.rel(parent).unwrap();
     let c = cat.rel(child).unwrap();
     if !matches!(c.relkind, b'r' | b'p' | b'f') {
