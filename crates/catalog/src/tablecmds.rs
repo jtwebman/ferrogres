@@ -577,6 +577,7 @@ impl CatalogSnapshot {
             ));
         }
         self.check_not_member_of_itself(rel.reltype, col.typid)?;
+        self.lock_column_type(x, col.typid)?;
         let collation = col.collation.unwrap_or(t.typcollation);
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();

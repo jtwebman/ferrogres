@@ -185,8 +185,31 @@ impl Writer<'_> {
             })
             .collect();
         assert_eq!(vals.len(), desc.len(), "extra values for catalog {relid}");
+        if relid == PG_DEPEND || relid == PG_SHDEPEND {
+            self.lock_referenced(relid, &desc, &values)?;
+        }
         (self.snap).tuple_insert(self.x, relid, self.loc(relid)?, &desc, &values)?;
         Ok((desc, values))
+    }
+
+    /// A new `pg_depend` / `pg_shdepend` row's referenced object is locked
+    /// first, so a concurrent DROP waits for us or we see it gone
+    /// (pg_depend.c `recordMultipleDependencies`, pg_shdepend.c
+    /// `shdepAddDependency` / `shdepChangeDep`).
+    fn lock_referenced(&self, relid: Oid, desc: &[Attr], values: &[Option<Datum>]) -> Result<()> {
+        let col = |n: &str| {
+            let i = desc.iter().position(|a| a.name == n).unwrap();
+            values[i].as_ref().map_or(0, |d| d.as_oid())
+        };
+        let (class, obj) = (col("refclassid"), col("refobjid"));
+        if is_pinned(class, obj) {
+            return Ok(());
+        }
+        if relid == PG_DEPEND {
+            self.snap.dependency_lock_and_check(self.x, class, obj)
+        } else {
+            self.snap.shdep_lock_and_check(self.x, class, obj)
+        }
     }
 
     /// Insert and return the snapshot's typed row.
@@ -1162,6 +1185,7 @@ impl CatalogSnapshot {
         }
         for (i, col) in def.columns.iter().enumerate() {
             let att = (PG_CLASS, relid, i as i32 + 1);
+            self.lock_column_type(x, col.typid)?;
             w.depend(att, (PG_TYPE, col.typid, 0), b'n')?;
             if let Some(coll) = col
                 .collation

@@ -236,6 +236,10 @@ fn describe(tag: LockTag) -> Msg {
             id: "speculative token %u of transaction %u",
             args: errors::args![t.1, t.0],
         },
+        LockTag::Rel(t) if t.3 == OBJECT => Msg {
+            id: "object %u of class %u of database %u",
+            args: errors::args![t.2, t.1, t.0],
+        },
         LockTag::Rel(t) => Msg {
             id: "advisory lock [%u,%u,%u,%u]",
             args: errors::args![t.0, t.1, t.2, t.3 as u32],
@@ -252,6 +256,12 @@ pub type RelTag = (Oid, Oid, Oid, u8);
 /// The `key4` of a speculative insertion token's [`RelTag`]
 /// (`SET_LOCKTAG_SPECULATIVE_INSERTION`).
 pub const SPEC_TOKEN: u8 = 3;
+
+/// The `key4` of an object lock's [`RelTag`] `(database, classid, objid,
+/// OBJECT)` (`SET_LOCKTAG_OBJECT`; database 0 for a shared object).
+// ponytail: objsubid is always 0 (every stock caller we port locks the whole
+// object); widen RelTag if a sub-object lock is ever needed.
+pub const OBJECT: u8 = 4;
 
 /// The shared lock table (`LockMethodLockHash` for relation tags).
 #[derive(Default, Debug)]
@@ -553,7 +563,7 @@ impl Transaction {
     /// The advisory locks this transaction holds.
     pub fn advisory_locks(&self) -> Vec<(RelTag, i32)> {
         (self.rel_locks.borrow().iter())
-            .filter(|l| l.0.3 != 0 && l.0.3 != SPEC_TOKEN)
+            .filter(|l| l.0.3 != 0 && l.0.3 != SPEC_TOKEN && l.0.3 != OBJECT)
             .map(|l| (l.0, l.1))
             .collect()
     }
@@ -836,6 +846,56 @@ impl Transaction {
             .locks
             .release(self.lock_owner, &[(tag, SHARE)]);
         Ok(())
+    }
+
+    /// lmgr.c `LockDatabaseObject` (`db` = this database) and
+    /// `LockSharedObject` (`db` 0): lock object `objid` of catalog
+    /// `classid` in `mode` until the transaction ends. A wait asks for a
+    /// retry as in [`Transaction::lock_relation`] (stock's
+    /// `AcceptInvalidationMessages` after the lock) if `retry` is set;
+    /// otherwise the caller rereads what it needs.
+    pub fn lock_object(
+        &self,
+        db: Oid,
+        classid: Oid,
+        objid: Oid,
+        mode: i32,
+        retry: bool,
+    ) -> Result<Got> {
+        let got = self.acquire((db, classid, objid, OBJECT), mode, true, 0)?;
+        if retry {
+            self.retry_after(got)
+        } else {
+            Ok(got)
+        }
+    }
+
+    /// lmgr.c `UnlockDatabaseObject` / `UnlockSharedObject`.
+    pub fn unlock_object(&self, db: Oid, classid: Oid, objid: Oid, mode: i32) {
+        let tag = (db, classid, objid, OBJECT);
+        let mut held = self.rel_locks.borrow_mut();
+        if let Some(i) = held.iter().position(|l| (l.0, l.1) == (tag, mode)) {
+            held.remove(i);
+            drop(held);
+            self.cluster()
+                .locks
+                .release(self.lock_owner, &[(tag, mode)]);
+        }
+    }
+
+    /// Whether this transaction holds an object lock at least as strong as
+    /// `mode` (lock.c `LockHeldByMe` with `orstronger`).
+    pub fn holds_object_lock(&self, db: Oid, classid: Oid, objid: Oid, mode: i32) -> bool {
+        let tag = (db, classid, objid, OBJECT);
+        (self.rel_locks.borrow().iter()).any(|l| l.0 == tag && l.1 >= mode)
+    }
+
+    /// The object locks this transaction holds, for `pg_locks`.
+    pub fn object_locks(&self) -> Vec<(RelTag, i32)> {
+        (self.rel_locks.borrow().iter())
+            .filter(|l| l.0.3 == OBJECT)
+            .map(|l| (l.0, l.1))
+            .collect()
     }
 
     /// Whether this transaction holds relation `relid` of `db` in `mode`.

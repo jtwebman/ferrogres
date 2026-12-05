@@ -46,6 +46,7 @@ mod indexing;
 mod largeobject;
 mod misccmds;
 mod namespace;
+mod objlock;
 mod opcmds;
 mod partition;
 mod policy;

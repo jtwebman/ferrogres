@@ -211,13 +211,26 @@ pub(crate) fn find_composite_type_dependencies(
     typ: Oid,
     orig: Oid,
 ) -> Result<()> {
+    // the row type is locked before pg_depend is read (see recurse)
+    lock_type(cx, ctx, typ)?;
     let deps = cx.cat.all_deps(ctx.xact)?;
     let mut visited = Vec::new();
-    recurse(cx, &deps, typ, orig, &mut visited)
+    recurse(cx, ctx, &deps, typ, orig, &mut visited)
+}
+
+/// tablecmds.c find_composite_type_dependencies: lock the ALTERed
+/// relation's rowtype and the types that depend on it, so a concurrent
+/// command adding a new dependency on any of them is seen (ours: a wait
+/// before the statement wrote anything retries it).
+fn lock_type(cx: &Cx, ctx: &QueryCtx, typ: Oid) -> Result<()> {
+    cx.cat
+        .lock_object(ctx.xact, PG_TYPE, typ, storage::lmgr::ACCESS_EXCLUSIVE)
+        .map(drop)
 }
 
 fn recurse(
     cx: &Cx,
+    ctx: &QueryCtx,
     deps: &[(ObjAddr, ObjAddr, u8)],
     typ: Oid,
     orig: Oid,
@@ -227,6 +240,7 @@ fn recurse(
         return Ok(());
     }
     visited.push(typ);
+    lock_type(cx, ctx, typ)?;
     let cat = cx.cat;
     let orig_rel = cat.rel(orig).unwrap();
     for &(dep, refd, _) in deps {
@@ -254,7 +268,7 @@ fn recurse(
                 }
             }
             PG_TYPE => {
-                recurse(cx, deps, dep.1, orig, visited)?;
+                recurse(cx, ctx, deps, dep.1, orig, visited)?;
                 // a domain's default expression
                 if let Some(s) = cat.typ(dep.1).and_then(|t| t.typdefaultbin.as_ref())
                     && expr_uses_type(&crate::nodes::read::string_to_node(s)?, typ)
@@ -289,7 +303,7 @@ fn recurse(
                         ));
                     }
                     if rel.reltype != 0 && rel.reltype != typ {
-                        recurse(cx, deps, rel.reltype, orig, visited)?;
+                        recurse(cx, ctx, deps, rel.reltype, orig, visited)?;
                     }
                 }
                 // A use as a whole (not a column): an index or partition key

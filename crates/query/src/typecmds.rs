@@ -909,7 +909,18 @@ pub(crate) fn perform_deletion(
     if temp.is_some() && (roots.iter()).any(|&r| crate::objaddr::object_namespace(cat, r) == temp) {
         ctx.xact.note_temp_access();
     }
+    // dependency.c performMultipleDeletions / findDependentObjects:
+    // AcquireDeletionLock on each object to delete. A wait before the
+    // statement wrote anything retries it on the catalogs the holder
+    // committed (stock rechecks the pg_depend tuple). Relations named
+    // were locked by the caller (in the mode DROP ... CONCURRENTLY wants).
+    for &r in roots.iter().filter(|r| r.0 != catalog::PG_CLASS_RELID) {
+        cat.acquire_deletion_lock(ctx.xact, r)?;
+    }
     let (plan, blocked) = cat.find_dependent_objects(ctx.xact, roots, cascade)?;
+    for (o, _, _) in plan.objects.iter().filter(|p| !roots.contains(&p.0)) {
+        cat.acquire_deletion_lock(ctx.xact, *o)?;
+    }
     // An object that is internally part of another can't be dropped alone.
     for (o, from, k) in &plan.objects {
         if *k == b'I'
