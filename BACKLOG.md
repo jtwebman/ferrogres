@@ -4,12 +4,14 @@ The source of truth for what's done and what's next. How to claim and finish a
 task: see `CLAUDE.md`. Status is one of `todo`, `doing (<who>)`, `done`, `blocked (<why>)`.
 Later phases are coarse on purpose; split them into tasks when we get there.
 
-## Resume here (paused 2026-12-03)
+## Resume here (lead handoff 2026-12-05)
 
-- main = regress **134/243** (tests/passcount.txt; was 126: +compression_pglz, create_aggregate, functional_deps, indirect_toast, lock, nls, object_address, without_overlaps, nothing lost). Last regress diffs: `build/scratch/diffs134.txt` (main checkout).
-- Next candidates by regress impact (from diffs134): P1-167 identity on partitioned tables, toast. reloptions (reloptions, vacuum, alter_table), create_am SET ACCESS METHOD (7), P1-158/P1-159 planner, P1-123 PHV leftovers (join, subselect).
-- 134 run had 5 new 5 s statement timeouts (tsearch websearch_to_tsquery, btree_index DO loop, foreign_key, join, aggregates) while an agent was also building; websearch_to_tsquery is instant alone, so likely load or a lock wait. Recheck on the next run with no agents busy.
-- Stale stock `postgres` servers from old test runs are still up (PIDs 2967, 14862, 14877, 14907, 46319, 73705, 83440, 89701, 89854, 99590); the human hasn't OK'd killing them. All ferrogres servers were stopped at pause.
+- main: regress **210/243** (tests/passcount.txt; privileges regressed in that run and is fixed by cba8b718, so expect 211 next run), isolation **92/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- In flight when paused (agents in `.claude/worktrees/agent-*`, branches named after the task; both had finished coding and were in their final whole-stock run): **P2-32** (branch p2-32, ALTER TABLE per-subcommand lock levels, alter-table-4 child list, VACUUM SKIP_LOCKED) and **P2-26** (branch p2-26, misc isolation specs incl. cross-session role visibility). Resume: `git log main..p2-32` / `main..p2-26`, check the branch builds, merge per CLAUDE.md (fmt+clippy, whole stock binary if main moved, then the task's specs via `ISOLATION_SPECS=... scripts/isolation.sh`).
+- After those merge: `scripts/isolation.sh --save` to record the new baseline.
+- Next priorities (user: correctness, concurrency, durability first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
+- Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
+- One stray stock `postgres` (PID 73705, data dir build/stock-5) from an old run is still up; the human hasn't OK'd killing it. ~75 old agent worktrees exist under .claude/worktrees (merged; only their target/ dirs were removed).
 
 ## Questions
 

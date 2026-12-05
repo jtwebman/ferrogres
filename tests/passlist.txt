@@ -5,6 +5,7 @@ alter_operator
 amutils
 arrays
 async
+attribute_version
 bit
 bitmapops
 boolean
@@ -156,6 +157,8 @@ regproc
 reloptions
 replica_identity
 roleattributes
+rowsecurity
+rowtypes
 rules
 sanity_check
 security_label
@@ -179,6 +182,7 @@ test_setup
 text
 tid
 tidrangescan
+tidscan
 time
 timestamp
 timestamptz
@@ -190,6 +194,7 @@ tsdicts
 tsearch
 tsrf
 tstypes
+tuplesort
 txid
 type_sanity
 typed_table
