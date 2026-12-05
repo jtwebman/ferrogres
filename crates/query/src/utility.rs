@@ -1173,6 +1173,19 @@ pub(crate) fn create_relation_ext(
     let mut made = None;
     let (namespace, persistence) =
         creation_namespace(cx, ctx, rv, &mut made).map_err(|e| cx.pos(e, rv.location))?;
+    // matches src/backend/catalog/heap.c heap_create
+    if namespace == catalog::PG_CATALOG_NAMESPACE
+        && kind != b'c'
+        && !ctx.guc.guc().bool("allow_system_table_mods")
+    {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied to create \"%s.%s\"",
+            "pg_catalog",
+            &rv.relname
+        )
+        .detail("System catalog modifications are currently disallowed.", errors::args![]));
+    }
     // matches src/backend/commands/tablecmds.c DefineRelation
     if persistence == b't' && ctx.session.in_security_restricted() {
         return Err(error!(

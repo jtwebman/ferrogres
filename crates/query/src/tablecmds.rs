@@ -79,7 +79,6 @@ pub(crate) fn is_system_class(cat: &CatalogSnapshot, relid: Oid) -> bool {
         return false;
     };
     relid < storage::xact::FIRST_NORMAL_OBJECT_ID
-        || r.relnamespace == catalog::PG_CATALOG_NAMESPACE
         || r.relkind == b't'
 }
 
