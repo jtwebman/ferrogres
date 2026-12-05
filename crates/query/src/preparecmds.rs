@@ -163,9 +163,7 @@ pub fn prepare_stmt(sql: &str, s: &PrepareStmt, ctx: &QueryCtx) -> Result<Utilit
     );
     e.from_sql = true;
     e.prepare_time = ctx.dt.stmt_start;
-    if let Some(cat) = catalog_arc(ctx) {
-        *e.cache.generic.borrow_mut() = Some((cat, ctx.search_path.clone(), p));
-    }
+    // (the plan is made at the first EXECUTE, with the settings then)
     let mut map = ctx.session.prepared.borrow_mut();
     if map.contains_key(&s.name) {
         return Err(error!(

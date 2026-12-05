@@ -1,11 +1,60 @@
 //! LISTEN/NOTIFY delivery between sessions (matches src/backend/commands/async.c,
 //! with the shared queue replaced by one inbox per listening session).
-//! ponytail: LISTEN takes effect at once (not at commit), subtransaction
-//! rollback keeps its notifications, and an idle session gets them at its
-//! next command, not when they arrive.
+//! LISTEN/UNLISTEN and NOTIFY wait for commit and follow subtransactions
+//! (`pendingActions`, `pendingNotifies`). ponytail: an idle session gets
+//! its notifications at its next command, not when they arrive.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
+
+/// A LISTEN or UNLISTEN waiting for commit (`ListenActionKind`).
+pub(crate) enum Action {
+    Listen(String),
+    Unlisten(String),
+    UnlistenAll,
+}
+
+/// What the running transaction queued, with the subtransaction level it
+/// was queued at (`GlobalChannelTable` aside: `pendingActions`,
+/// `pendingNotifies`, `AtSubCommit_Notify`, `AtSubAbort_Notify`).
+#[derive(Default)]
+pub struct NotifyState {
+    level: u32,
+    pending: Vec<(String, String, u32)>,
+    actions: Vec<(Action, u32)>,
+    /// The channels LISTEN names (`listenChannels`).
+    pub(crate) listen: BTreeSet<String>,
+}
+
+impl NotifyState {
+    /// A subtransaction started.
+    pub fn sub_start(&mut self) {
+        self.level += 1;
+    }
+
+    /// A subtransaction ended: a commit merges its entries into the
+    /// parent's, an abort discards them.
+    pub fn sub_end(&mut self, commit: bool) {
+        let l = self.level;
+        if commit {
+            let up = |n: &mut u32| *n = (*n).min(l.saturating_sub(1));
+            self.pending.iter_mut().for_each(|e| up(&mut e.2));
+            self.actions.iter_mut().for_each(|e| up(&mut e.1));
+        } else {
+            self.pending.retain(|e| e.2 < l);
+            self.actions.retain(|e| e.1 < l);
+        }
+        self.level = l.saturating_sub(1);
+    }
+}
+
+/// Size of a queue entry (`AsyncQueueEntryEmptySize` + the strings, padded).
+fn entry_size(chan: &str, payload: &str) -> usize {
+    (18 + chan.len() + 1 + payload.len() + 1).next_multiple_of(4)
+}
+
+/// `QUEUE_MAX_PAGE`.
+const QUEUE_MAX_PAGE: f64 = 2_097_120.0;
 
 pub type Notification = (i32, String, String);
 
@@ -44,6 +93,22 @@ impl NotifyHub {
         }
     }
 
+    /// `asyncQueueUsage`: the pages between the head of the queue and the
+    /// oldest entry a listener hasn't read, over the most the queue holds.
+    pub fn usage(&self) -> f64 {
+        let m = self.l.lock().unwrap();
+        let lag = (m.values())
+            .map(|e| {
+                e.inbox
+                    .iter()
+                    .map(|n| entry_size(&n.1, &n.2))
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+        (lag / 8192) as f64 / QUEUE_MAX_PAGE
+    }
+
     /// `ProcessCompletedNotifies`: deliver the committed notifications.
     pub fn send(&self, pid: i32, db: u32, items: Vec<(String, String)>) {
         let mut m = self.l.lock().unwrap();
@@ -68,29 +133,57 @@ impl NotifyHub {
 /// `Async_Notify` after the argument checks: queue for commit, once per
 /// distinct (channel, payload).
 pub(crate) fn queue(s: &crate::Session, chan: &str, payload: &str) {
-    let mut p = s.pending_notify.borrow_mut();
-    let n = (chan.to_string(), payload.to_string());
-    if !p.contains(&n) {
-        p.push(n);
+    let mut st = s.notify.borrow_mut();
+    if !st.pending.iter().any(|e| e.0 == chan && e.1 == payload) {
+        let l = st.level;
+        st.pending.push((chan.to_string(), payload.to_string(), l));
     }
 }
 
-impl crate::Session {
-    /// The transaction committed: hand its notifications to the listeners.
-    pub fn commit_notifies(&self, db: u32) {
-        let items = self.pending_notify.take();
-        if let Some(h) = &self.hub
-            && !items.is_empty()
-        {
-            h.send(self.backend_pid, db, items);
+/// `Async_Listen`, `Async_Unlisten`, `Async_UnlistenAll`: queue for commit.
+pub(crate) fn queue_action(s: &crate::Session, a: Action) {
+    let mut st = s.notify.borrow_mut();
+    let l = st.level;
+    st.actions.push((a, l));
+}
+
+impl NotifyState {
+    /// The transaction committed: apply its LISTENs and UNLISTENs, then
+    /// hand its notifications to the listeners (`PreCommit_Notify`,
+    /// `ProcessCompletedNotifies`).
+    pub fn commit(&mut self, hub: &NotifyHub, pid: i32, db: u32) {
+        self.level = 0;
+        for (a, _) in std::mem::take(&mut self.actions) {
+            match a {
+                Action::Listen(c) => {
+                    hub.listen(pid, db, &c);
+                    self.listen.insert(c);
+                }
+                Action::Unlisten(c) => {
+                    hub.unlisten(pid, Some(&c));
+                    self.listen.remove(&c);
+                }
+                Action::UnlistenAll => {
+                    hub.unlisten(pid, None);
+                    self.listen.clear();
+                }
+            }
+        }
+        let items = std::mem::take(&mut self.pending);
+        if !items.is_empty() {
+            hub.send(pid, db, items.into_iter().map(|e| (e.0, e.1)).collect());
         }
     }
 
     /// The transaction aborted.
-    pub fn abort_notifies(&self) {
-        self.pending_notify.borrow_mut().clear();
+    pub fn abort(&mut self) {
+        self.level = 0;
+        self.pending.clear();
+        self.actions.clear();
     }
+}
 
+impl crate::Session {
     /// Notifications for this session to send to its client.
     pub fn take_notifies(&self) -> Vec<Notification> {
         self.hub

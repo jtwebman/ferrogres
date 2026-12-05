@@ -258,15 +258,15 @@ fn multixact_stats(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
     if !env.superuser && !cx.io.cat.has_privs_of_role(env.role, ROLE_PG_MONITOR) {
         return rows(vec![vec![None; 4]]);
     }
-    let c = &env.xact.cluster().control;
-    let mxids = c.next_multi.wrapping_sub(c.oldest_multi) as i64;
+    let c = env.xact.cluster().multixact_counters();
+    let mxids = c.next.wrapping_sub(c.oldest) as i64;
     // ponytail: the oldest member offset isn't tracked; counts from offset 0.
-    let members = c.next_multi_offset as i64;
+    let members = c.next_offset as i64;
     rows(vec![vec![
         Some(Datum::from_i64(mxids)),
         Some(Datum::from_i64(members)),
         Some(Datum::from_i64(members * 5)),
-        Some(Datum::from_oid(c.oldest_multi)),
+        Some(Datum::from_oid(c.oldest)),
     ]])
 }
 

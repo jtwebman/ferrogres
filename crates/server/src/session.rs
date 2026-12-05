@@ -433,6 +433,11 @@ fn run<S: Read + Write>(
     };
     sess.query.pl = Some(&plpgsql::HANDLER);
     sess.xact.stats = Some((sess.query.stats.clone(), shared.stats.clone()));
+    sess.xact.notify = Some((
+        sess.query.notify.clone(),
+        shared.hub.clone(),
+        sess.query.backend_pid,
+    ));
     // pgstat_bestart, pgstat_report_connect
     let now = types::datetime::current_timestamp();
     shared.stats.set_backend(sess.pid, |b| {
@@ -698,12 +703,9 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 });
             }
             // ProcessCompletedNotifies / ProcessNotifyInterrupt
-            if std::mem::take(&mut sess.xact.aborted) {
-                sess.query.abort_notifies();
-            }
+            sess.xact.aborted = false;
             let status = sess.xact.status();
             if status == wire::TransactionStatus::Idle {
-                sess.query.commit_notifies(sess.catalog.db.oid);
                 // pgstat_report_stat(false)
                 (sess.query.stats.borrow_mut()).report(&sess.shared.stats, false);
             }

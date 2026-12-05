@@ -1021,15 +1021,20 @@ pub fn native(prosrc: &str) -> Option<Native> {
             })?;
             let rows: Vec<_> = env
                 .session
-                .listen
+                .notify
                 .borrow()
+                .listen
                 .iter()
                 .map(|c| Ok(vec![Some(Datum::from_bytes(c.as_bytes()))]))
                 .collect();
             Ok(Box::new(rows.into_iter()))
         }),
-        // the queue is never more than a few entries long
-        "pg_notification_queue_usage" => Scalar(|_, _| Ok(Some(Datum::from_f64(0.0)))),
+        "pg_notification_queue_usage" => Scalar(|cx, _| {
+            let usage = (cx.io.env)
+                .and_then(|e| e.session.hub.as_ref())
+                .map_or(0.0, |h| h.usage());
+            Ok(Some(Datum::from_f64(usage)))
+        }),
         _ => return None,
     })
 }

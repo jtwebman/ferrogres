@@ -2146,6 +2146,10 @@ fn drop_table(
             });
         }
         crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
+        // heap_drop_with_catalog: the TOAST table too
+        if rel.reltoastrelid != 0 {
+            crate::lockcmds::lock_rel(ctx, rel.reltoastrelid, storage::lmgr::ACCESS_EXCLUSIVE)?;
+        }
         crate::trigger::check_not_in_use(ctx, relid, "DROP TABLE")?;
         relids.push(relid);
     }

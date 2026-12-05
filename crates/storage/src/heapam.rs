@@ -1033,18 +1033,21 @@ fn lock_for_change<'c>(
 /// `heap_delete`. `Ok(Err(_))` when someone (maybe this transaction)
 /// already deleted or updated the row; nothing changed then.
 pub fn delete(x: &Transaction, rel: RelFileLocator, tid: Tid) -> Result<Result<(), TmFailure>> {
-    delete_wait(x, None, rel, tid, false)
+    delete_wait(x, None, rel, tid, false, None)
 }
 
 /// [`delete`], waiting with `w` for a transaction changing or locking the
 /// row. `changing_part`: an UPDATE moving the row to another partition
-/// (the ctid says so, `HeapTupleHeaderSetMovedPartitions`).
+/// (the ctid says so, `HeapTupleHeaderSetMovedPartitions`). `desc`: the
+/// table's layout if it may have TOASTed columns (`heap_toast_delete`:
+/// the row's out-of-line values go with it).
 pub fn delete_wait(
     x: &Transaction,
     w: Option<&Wait>,
     rel: RelFileLocator,
     tid: Tid,
     changing_part: bool,
+    desc: Option<&[Attr]>,
 ) -> Result<Result<(), TmFailure>> {
     let xid = x.xid()?;
     let cid = x.command_id(true);
@@ -1075,6 +1078,13 @@ pub fn delete_wait(
         r.block(1, rel, Fork::Vm, vm, 0);
     }
     c.buffers.log(&mut pool, &r)?;
+    drop(pool);
+    if let Some(desc) = desc
+        && let Some(t) = read_tuple(c, rel, tid)?
+        && t.infomask & HEAP_HASEXTERNAL != 0
+    {
+        crate::toast::delete_values(x, rel, &crate::toast::external_pointers(&t, desc)?, false)?;
+    }
     Ok(Ok(()))
 }
 

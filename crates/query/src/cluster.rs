@@ -616,6 +616,8 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             ));
         }
         if rel.relkind == b'p' {
+            // RepackLockLevel: the parent is locked up front, like any table.
+            crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
             partitioned = Some(relid);
         } else {
             let index =

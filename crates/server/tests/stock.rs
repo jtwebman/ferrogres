@@ -2841,6 +2841,25 @@ fn two_sessions() {
         (0, "drop table ts2"),
         (0, "rollback"),
         (1, "select * from ts2"),
+        // a role created by the other session is visible to SET ROLE
+        (0, "create role ts_role"),
+        (1, "set role ts_role"),
+        (1, "select current_user"),
+        (1, "reset role"),
+        (0, "drop role ts_role"),
+        // a multixact made by two row lockers shows in pg_get_multixact_stats
+        (0, "create table mxq (id int primary key, v int)"),
+        (0, "insert into mxq values (1, 42)"),
+        (0, "begin"),
+        (0, "select 1 from mxq where id = 1 for key share"),
+        (1, "begin"),
+        (1, "select 1 from mxq where id = 1 for key share"),
+        (
+            1,
+            "select num_mxids >= 1, num_members >= 2 from pg_get_multixact_stats()",
+        ),
+        (1, "commit"),
+        (0, "commit"),
     ];
     let run = |srv: &Server| {
         let mut s = [
@@ -8321,6 +8340,87 @@ fn concurrent_rechecks() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-26: a TOAST table renamed under allow_system_table_mods still works
+/// (its index is found through pg_index); writing or deleting an
+/// out-of-line value takes RowExclusiveLock on the TOAST table, so a
+/// REINDEX CONCURRENTLY of it waits; DROP TABLE locks it exclusively; a
+/// cross-partition UPDATE of a big row keeps the value. Same replies as stock.
+#[test]
+fn toast_table_locks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table tw (id int primary key, data text)")),
+        (
+            0,
+            Run(
+                "insert into tw select 1, string_agg(g::text || random()::text, '') from generate_series(1, 500) g",
+            ),
+        ),
+        (0, Run("set allow_system_table_mods to true")),
+        (
+            0,
+            Run(
+                "do $$ declare r record; begin select into r reltoastrelid::regclass::text as t from pg_class where oid = 'tw'::regclass; execute 'alter table ' || r.t || ' rename to tw_toast'; select into r indexrelid::regclass::text as i from pg_index where indrelid = (select oid from pg_class where relname = 'tw_toast'); execute 'alter index ' || r.i || ' rename to tw_toast_idx'; end $$",
+            ),
+        ),
+        (0, Run("begin")),
+        (
+            0,
+            Run(
+                "insert into tw select 2, string_agg(g::text || random()::text, '') from generate_series(1, 500) g",
+            ),
+        ),
+        (1, Blocks("reindex table concurrently pg_toast.tw_toast")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("select id, length(data) > 5000 from tw order by id")),
+        (0, Run("begin")),
+        (0, Run("delete from tw where id = 2")),
+        (
+            1,
+            Blocks("reindex index concurrently pg_toast.tw_toast_idx"),
+        ),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("select id, length(data) > 5000 from tw order by id")),
+        (0, Run("begin")),
+        (0, Run("drop table tw")),
+        (1, Blocks("reindex table concurrently pg_toast.tw_toast")),
+        (0, Run("commit")),
+        (1, Await),
+        // a big row moved between partitions
+        (
+            0,
+            Run("create table tp (k int, data text) partition by list (k)"),
+        ),
+        (0, Run("create table tp1 partition of tp for values in (1)")),
+        (0, Run("create table tp2 partition of tp for values in (2)")),
+        (
+            0,
+            Run(
+                "insert into tp select 1, string_agg(g::text || random()::text, '') from generate_series(1, 500) g",
+            ),
+        ),
+        (0, Run("update tp set k = 2")),
+        (
+            0,
+            Run("select k, length(data) > 5000, tableoid::regclass from tp"),
+        ),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-30: ALTER DOMAIN ... VALIDATE CONSTRAINT takes ShareLock on the
 /// tables using the domain, so it waits for an in-progress INSERT of a
 /// violating value and then fails; an inheritance parent's SELECT, UPDATE
@@ -9636,6 +9736,32 @@ fn notify_two_sessions() {
         step(&mut a, &mut ra, "notify c1; notify c2, 'last'");
         step(&mut b, &mut rb, "select 4");
         step(&mut a, &mut ra, "select pg_notify('', 'x')");
+        // P2-26: subtransactions and deferred LISTEN
+        step(&mut b, &mut rb, "listen c1");
+        step(
+            &mut a,
+            &mut ra,
+            "begin; notify c1, 'kept'; savepoint s; notify c1, 'dropped'; \
+             savepoint t; notify c1, 'merged'; release t; rollback to s; \
+             notify c1, 'dropped'; commit",
+        );
+        step(&mut b, &mut rb, "select 5");
+        step(
+            &mut b,
+            &mut rb,
+            "begin; savepoint s; listen c2; rollback to s; commit; \
+             select * from pg_listening_channels() order by 1",
+        );
+        step(&mut a, &mut ra, "notify c2, 'nobody'");
+        step(&mut b, &mut rb, "select 6");
+        step(
+            &mut b,
+            &mut rb,
+            "begin; listen c2; select count(*) from pg_listening_channels(); commit; \
+             begin; listen c3; unlisten *; commit; \
+             select count(*) from pg_listening_channels()",
+        );
+        step(&mut a, &mut ra, "select pg_notification_queue_usage()");
         out
     };
     let (sa, oa) = (run(&stock), run(&ours));
