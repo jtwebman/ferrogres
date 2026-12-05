@@ -85,6 +85,13 @@ fn init_sequence<'a>(io: &IoCx<'a>, relid: Oid) -> Result<Seq<'a>> {
             "\"%s\" is not a sequence", &rel.relname
         ));
     }
+    // matches sequence.c lock_and_open_sequence: RowExclusiveLock until
+    // the transaction ends, so ALTER SEQUENCE waits for us and we for it
+    if rel.relpersistence == b't' {
+        env.xact.note_temp_access();
+    }
+    env.xact
+        .lock_relation(cat.db.oid, relid, storage::lmgr::ROW_EXCLUSIVE)?;
     let loc = cat.locator(env.xact.cluster(), relid)?;
     let mut st = env.session.seqs.borrow_mut();
     let e = st.elms.entry(relid).or_default();

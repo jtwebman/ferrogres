@@ -106,6 +106,8 @@ fn wrong_type(what: &'static str, name: &str, detail: &'static str) -> PgError {
 fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<CatalogSnapshot> {
     let cat = cx.cat;
     let relid = relid_of(cx, &s.relation, false)?.unwrap();
+    // trigger.c CreateTriggerFiringOn: table_openrv(ShareRowExclusiveLock)
+    crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::SHARE_ROW_EXCLUSIVE)?;
     let rel = cat.rel(relid).unwrap();
     let rname = rel.relname.as_str();
     let not_before_after = s.timing != BEFORE && s.timing != AFTER;
@@ -176,7 +178,11 @@ fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<Ca
         ));
     }
     let constrrelid = match (&s.constrrel, s.isconstraint) {
-        (Some(rv), true) => relid_of(cx, rv, false)?.unwrap(),
+        (Some(rv), true) => {
+            let r = relid_of(cx, rv, false)?.unwrap();
+            crate::lockcmds::lock_rel(ctx, r, storage::lmgr::ACCESS_SHARE)?;
+            r
+        }
         _ => 0,
     };
     crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRIGGER)?;
@@ -339,6 +345,7 @@ fn clone_to_partitions(
     replace: bool,
 ) -> Result<CatalogSnapshot> {
     for part in snap.inheritance_children(parent) {
+        crate::lockcmds::lock_rel(ctx, part, storage::lmgr::SHARE_ROW_EXCLUSIVE)?;
         snap = clone_to_partition(ctx, snap, parent, t, part, replace)?;
     }
     Ok(snap)
@@ -740,6 +747,8 @@ fn drop_triggers(
             ));
             continue;
         };
+        // get_object_address_relobject: AccessExclusiveLock on the table
+        crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
         let rel = cat.rel(relid).unwrap();
         let Some(t) = cat.triggers(relid).into_iter().find(|t| t.tgname == *trig) else {
             if d.missing_ok {
@@ -811,6 +820,8 @@ fn rename_trigger(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Catalo
             rv.relname.as_str()
         ));
     }
+    // renametrig: AccessExclusiveLock
+    crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
     let sub = r.subname.as_deref().unwrap_or_default();
     let trigs = cat.triggers(relid);
     let Some(t) = trigs.iter().find(|t| t.tgname == sub) else {
