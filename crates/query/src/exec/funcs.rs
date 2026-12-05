@@ -363,6 +363,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     ])
                 }))
                 .chain(other_backend_locks(cx.env()?.xact, s.backend_pid))
+                .chain(predicate_locks(cx, cx.env()?.xact))
                 .collect();
             Ok(Box::new(rows.into_iter()))
         }),
@@ -1581,6 +1582,42 @@ fn other_backend_locks(x: &storage::Transaction, me: i32) -> Vec<Result<Row>> {
             r[11] = Some(Datum::from_i32(l.pid));
             r[12] = text(crate::lockcmds::mode_name(l.mode));
             r[13] = Some(Datum::from_bool(l.granted));
+            r[14] = Some(Datum::from_bool(false));
+            Ok(r)
+        })
+        .collect()
+}
+
+/// `pg_lock_status`'s SIREAD rows (predicate.c `GetPredicateLockStatusData`),
+/// after the others as in stock. Locks name relfilenodes: those of this
+/// database's relations are shown as the relation's OID.
+fn predicate_locks(cx: &FnCx, x: &storage::Transaction) -> Vec<Result<Row>> {
+    let cat = cx.io.cat;
+    let by_node: std::collections::HashMap<Oid, Oid> = (cat.rows.class.iter())
+        .filter(|r| r.relfilenode != 0)
+        .map(|r| (r.relfilenode, r.oid))
+        .collect();
+    let text = |s: &str| Some(text(s.as_bytes().to_vec()));
+    (x.cluster().predicate_lock_status().into_iter())
+        .map(|(pid, t)| {
+            let rel = match by_node.get(&t.rel) {
+                Some(&oid) if t.db == cat.db.oid => oid,
+                _ => t.rel,
+            };
+            let mut r: Row = vec![None; 16];
+            r[0] = text(t.kind());
+            r[1] = Some(Datum::from_oid(t.db));
+            r[2] = Some(Datum::from_oid(rel));
+            if t.kind() != "relation" {
+                r[3] = Some(Datum::from_i32(t.page as i32));
+            }
+            if t.off != 0 {
+                r[4] = Some(Datum::from_i16(t.off as i16));
+            }
+            r[10] = text("1/1");
+            r[11] = Some(Datum::from_i32(pid));
+            r[12] = text("SIReadLock");
+            r[13] = Some(Datum::from_bool(true));
             r[14] = Some(Datum::from_bool(false));
             Ok(r)
         })

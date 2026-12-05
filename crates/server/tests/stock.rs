@@ -8293,6 +8293,101 @@ fn concurrent_rechecks() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-21: SERIALIZABLE is SSI. Write skew (each reads what the other
+/// writes) fails one COMMIT with 40001, whether the reads are seq scans
+/// (relation SIREAD locks) or index scans (btree page and tuple locks,
+/// also for a phantom insert); disjoint rows read through an index don't
+/// conflict; SIREAD rows in pg_locks. Same replies as stock.
+#[test]
+fn serializable_write_skew() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let siread = "select locktype, relation::regclass, page, tuple, mode from pg_locks where mode = 'SIReadLock' order by 1, 2, 3, 4";
+    let steps: &[(usize, Lk)] = &[
+        (
+            0,
+            Run("create table doc (name text primary key, on_call bool)"),
+        ),
+        (
+            0,
+            Run("insert into doc values ('alice', true), ('bob', true)"),
+        ),
+        // seq scans
+        (0, Run("begin isolation level serializable")),
+        (1, Run("begin isolation level serializable")),
+        (0, Run("select count(*) from doc where on_call")),
+        (1, Run("select count(*) from doc where on_call")),
+        (0, Run(siread)),
+        (
+            0,
+            Run("update doc set on_call = false where name = 'alice'"),
+        ),
+        (1, Run("update doc set on_call = false where name = 'bob'")),
+        (0, Run("commit")),
+        (1, Run("commit")),
+        (0, Run("select * from doc order by name")),
+        // index scans: a phantom (both check, both insert)
+        (0, Run("create table shift (day int, who text)")),
+        (0, Run("create index on shift (day)")),
+        (0, Run("set enable_seqscan = off")),
+        (1, Run("set enable_seqscan = off")),
+        (0, Run("begin isolation level serializable")),
+        (1, Run("begin isolation level serializable")),
+        (0, Run("select count(*) from shift where day = 1")),
+        (1, Run("select count(*) from shift where day = 1")),
+        (0, Run("insert into shift values (1, 'alice')")),
+        (1, Run("insert into shift values (1, 'bob')")),
+        (1, Run("commit")),
+        (0, Run("commit")),
+        // disjoint rows by primary key: no conflict
+        (0, Run("update doc set on_call = true")),
+        (0, Run("begin isolation level serializable")),
+        (1, Run("begin isolation level serializable")),
+        (0, Run("select * from doc where name = 'alice'")),
+        (1, Run("select * from doc where name = 'bob'")),
+        (1, Run(siread)),
+        (
+            0,
+            Run("update doc set on_call = false where name = 'alice'"),
+        ),
+        (1, Run("update doc set on_call = false where name = 'bob'")),
+        (0, Run("commit")),
+        (1, Run("commit")),
+        // the same rows: write skew through the index
+        (0, Run("update doc set on_call = true")),
+        (0, Run("begin isolation level serializable")),
+        (1, Run("begin isolation level serializable")),
+        (
+            0,
+            Run("select * from doc where name in ('alice', 'bob') order by name"),
+        ),
+        (
+            1,
+            Run("select * from doc where name in ('alice', 'bob') order by name"),
+        ),
+        (
+            0,
+            Run("update doc set on_call = false where name = 'alice'"),
+        ),
+        (1, Run("update doc set on_call = false where name = 'bob'")),
+        (0, Run("commit")),
+        (1, Run("commit")),
+        (0, Run("select * from doc order by name")),
+        (0, Run("select * from shift order by who")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("could not serialize")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P1-122: relation locks. LOCK TABLE waits for conflicting holders and
 /// NOWAIT fails; DROP TABLE waits for a reader's transaction; SELECT
 /// waits behind ALTER TABLE / TRUNCATE and then sees what committed;
