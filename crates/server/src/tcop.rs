@@ -1024,6 +1024,11 @@ impl Session {
             self.xact.prevent_in_block(n)?;
         }
         // ProcessUtility's isAtomicContext
+        self.query.block_state.set(if self.xact.is_block() {
+            1
+        } else {
+            2 * u8::from(self.xact.is_sub())
+        });
         self.query
             .nonatomic
             .set(matches!(stmt, Stmt::Call(_) | Stmt::Do(_)) && self.xact.not_in_block());

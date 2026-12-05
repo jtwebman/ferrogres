@@ -166,6 +166,7 @@ pub fn changes_shared_catalogs(stmt: &Stmt) -> bool {
 /// in a transaction block or a function (VACUUM, CREATE/DROP TABLESPACE).
 pub fn top_level_only(stmt: &Stmt, cat: &CatalogSnapshot) -> Option<&'static str> {
     crate::vacuum::top_level_only(stmt)
+        .or_else(|| crate::indexcmds::top_level_only(stmt))
         .or_else(|| crate::cluster::top_level_only(stmt, cat))
         .or_else(|| crate::subscriptioncmds::top_level_only(stmt, cat))
 }

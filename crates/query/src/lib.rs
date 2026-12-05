@@ -358,6 +358,10 @@ pub struct Session {
     /// server for a top-level CALL or DO outside a transaction block, and
     /// by procedural code for the CALL/DO it runs when it is not atomic.
     pub nonatomic: Cell<bool>,
+    /// The top-level utility statement's transaction block state, for
+    /// checks that come late (`PreventInTransactionBlock` in
+    /// ReindexPartitions): 0 none, 1 in a block, 2 in a subtransaction.
+    pub block_state: Cell<u8>,
     /// How many times procedural code ended and restarted the transaction
     /// during the running statement (the server catches up afterwards).
     pub xact_restarts: Cell<u32>,
