@@ -268,6 +268,9 @@ struct Prepared {
     /// A utility statement or CALL, run through SPI (`ProcessUtility` in
     /// `postquel_getnext`); `planned` is then empty.
     special: Option<crate::spi::SpiStmt>,
+    /// Row-level security was considered: the plan is only good for this
+    /// user and `row_security` setting (`planUserId`, `hasRowSecurity`).
+    rls_env: Option<crate::rowsecurity::RlsEnv>,
 }
 
 /// A function's body for one set of argument types (`SQLFunctionCache`).
@@ -299,8 +302,15 @@ impl Body {
     /// Statement `i` (0-based), analyzed and planned on first use
     /// (`prepare_next_query`).
     fn prepare(&self, i: usize, io: &IoCx) -> Result<Rc<Prepared>> {
-        if let Some(p) = self.stmts.borrow().get(i) {
-            return Ok(p.clone());
+        let cached = self.stmts.borrow().get(i).cloned();
+        if let Some(p) = cached {
+            if p.rls_env
+                .is_none_or(|e| Some(e) == crate::rowsecurity::RlsEnv::of_env(&io.env))
+            {
+                return Ok(p);
+            }
+            // plan invalidated: replan (and so recheck RLS) from here on
+            self.stmts.borrow_mut().truncate(i);
         }
         let cat = io.cat;
         let sql = match &self.src {
@@ -355,6 +365,7 @@ impl Body {
                         command: CmdType::Select,
                         result: None,
                         special: Some(special),
+                        rls_env: None,
                     });
                     self.stmts.borrow_mut().push(p.clone());
                     return Ok(p);
@@ -443,6 +454,7 @@ impl Body {
             command: query.command_type,
             result,
             special: None,
+            rls_env: query.has_row_security.then_some(rls).flatten(),
         });
         self.stmts.borrow_mut().push(p.clone());
         Ok(p)

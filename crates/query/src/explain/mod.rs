@@ -26,7 +26,8 @@ use crate::plan::cost::{self, Est, Params, QualCost, clamp_row_est};
 use crate::utility::UtilityResult;
 use crate::{Column, QueryCtx};
 use catalog::{CatalogSnapshot, SearchPath};
-use deparse::{out_col, result_col, same_level_children};
+pub(crate) use deparse::same_level_children;
+use deparse::{out_col, result_col};
 use errors::{Result, error, sqlstate};
 use format::{Format, Out};
 use parser::ast::{DefElem, ExplainStmt, JoinType, Node, RawStmt};
@@ -1067,7 +1068,14 @@ impl<'a> Ex<'a> {
                 _ => ["old".into(), "new".into()],
             },
             // ExplainPrintPlan: the first GROUP entry doesn't count.
-            rtable_size: p.levels.iter().map(|l| l.rtes.len()).sum::<usize>()
+            rtable_size: p
+                .levels
+                .iter()
+                .map(|l| match l.dead {
+                    true => l.rtes.iter().filter(|r| r.relid != 0).count(),
+                    false => l.rtes.len(),
+                })
+                .sum::<usize>()
                 - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
             params: RefCell::default(),
             param_refs: RefCell::default(),

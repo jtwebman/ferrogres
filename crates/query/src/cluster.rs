@@ -388,25 +388,35 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
         }
         if index != 0 {
             let bt = cat.btree(c, index)?;
-            let cols = &cat.index(index).unwrap().indkey;
-            let mut err = None;
-            // tuplesort's qsort: equal keys come out in its order
-            types::tsearch::pg_qsort(&mut rows, &mut |a: &Row, b: &Row| {
-                for (k, &col) in bt.keys.iter().zip(cols) {
-                    let i = col as usize - 1;
-                    match storage::nbtree::sort_cmp(k, a[i].as_ref(), b[i].as_ref()) {
-                        Ok(0) => {}
-                        Ok(r) => return r,
-                        Err(e) => {
-                            err.get_or_insert(e);
-                        }
-                    }
-                }
-                0
-            });
-            if let Some(e) = err {
-                return Err(e);
-            }
+            let ind = cat.index(index).unwrap();
+            // tuplesort_begin_cluster: the index's keys, sorted as stock's
+            // tuplesort does (radix sort, abbreviated keys): equal keys
+            // come out in its order
+            let keys = bt
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let coll = ind.indcollation.get(i).copied().unwrap_or(0);
+                    let proc = cat
+                        .opclass(ind.indclass[i])
+                        .and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1))
+                        .map_or(0, |p| p.amproc);
+                    let sk = crate::nodes::SortKey {
+                        col: ind.indkey[i] as usize - 1,
+                        cmp_proc: if cat.collated_builtin(proc, coll).is_some() {
+                            0
+                        } else {
+                            proc
+                        },
+                        reverse: k.desc,
+                        nulls_first: k.nulls_first,
+                        collation: Some(coll),
+                    };
+                    (sk, k.cmp.clone())
+                })
+                .collect::<Vec<_>>();
+            rows = crate::exec::sort::sort_rows(rows, &keys)?;
         }
     } else {
         let bt = cat.btree(c, index)?;
