@@ -2835,6 +2835,12 @@ fn two_sessions() {
         (0, "drop table ts2"),
         (0, "rollback"),
         (1, "select * from ts2"),
+        // a role created by the other session is visible to SET ROLE
+        (0, "create role ts_role"),
+        (1, "set role ts_role"),
+        (1, "select current_user"),
+        (1, "reset role"),
+        (0, "drop role ts_role"),
     ];
     let run = |srv: &Server| {
         let mut s = [

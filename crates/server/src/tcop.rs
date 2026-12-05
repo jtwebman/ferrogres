@@ -1573,6 +1573,13 @@ impl Session {
                     self.sync_local_buffers(true);
                 }
                 self.check_transaction_setting(name, v)?;
+                // A role created by another session since our last statement.
+                if let Some(c) = self.xact.catalog()?
+                    && !Arc::ptr_eq(&c, &self.catalog)
+                {
+                    self.catalog = c;
+                    self.search_path = None;
+                }
                 self.check_role_setting(name, v)?;
                 if self.xact.tx().is_ok() {
                     query::varcmds::check_table_am_setting(&self.catalog, name, v)?;
