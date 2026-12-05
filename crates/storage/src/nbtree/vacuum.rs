@@ -51,6 +51,28 @@ pub fn bulk_delete(
     vacuum_scan(x, ix, Some(dead), prior.unwrap_or_default())
 }
 
+/// The heap TIDs of every leaf entry, as `validate_index`'s bulk delete
+/// (index.c `validate_index_callback`, which keeps them all) collects
+/// them. Under the pool lock throughout, like [`bulk_delete`]: no split
+/// moves entries past the scan.
+pub fn all_heap_tids(x: &Transaction, ix: &BtIndex) -> Result<HashSet<Tid>> {
+    let c = x.cluster();
+    let mut pool = c.buffers.lock();
+    let mut out = HashSet::new();
+    let n = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
+    let mut p = new_page();
+    for blk in BTREE_METAPAGE + 1..n {
+        pool.get(&c.smgr, c.checksums(), ix.loc, Fork::Main, blk, &mut p)?;
+        if page::is_new(&p[..]) || ignore(&p[..]) || !is_leaf(&p[..]) {
+            continue;
+        }
+        for off in first_data_key(&p[..])..=page::max_offset(&p[..]) {
+            out.extend(heap_tids(item(&p[..], off)));
+        }
+    }
+    Ok(out)
+}
+
 /// `btvacuumcleanup`: `stats` from the bulk deletes, if any (else a
 /// cleanup-only scan when `_bt_vacuum_needs_cleanup` says so: `None` when
 /// skipped). Keeps the metapage's count of deleted pages not yet

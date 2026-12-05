@@ -33,18 +33,17 @@ pub struct ScanStats {
 }
 
 /// The heap tuples an index build indexes, with the TID index entries
-/// point at (a HOT chain's root) and whether they're alive.
+/// point at (a HOT chain's root) and whether they're alive. With `snap`
+/// (a concurrent build, `validate_index`) only the rows it sees, else
+/// those not dead to everyone (SnapshotAny + HeapTupleSatisfiesVacuum).
 pub fn heap_scan(
     x: &Transaction,
     rel: RelFileLocator,
     relname: &str,
-    mvcc: bool,
+    snap: Option<&crate::Snapshot>,
     mut each: impl FnMut(Tid, &HeapTuple, bool) -> Result<()>,
 ) -> Result<ScanStats> {
     let c = x.cluster();
-    // a concurrent build scans with an MVCC snapshot, not SnapshotAny: only
-    // visible rows are indexed (heapam_index_build_range_scan, ii_Concurrent)
-    let snap = mvcc.then(|| x.snapshot());
     let oldest: TransactionId = c.removable_horizon(rel, x.top_xid_if_any().unwrap_or(0));
     let nblocks = c.buffers.lock().nblocks(&c.smgr, rel, Fork::Main)?;
     let mut stats = ScanStats::default();
@@ -66,7 +65,7 @@ pub fn heap_scan(
             let mut t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
             t.rel = Some(rel);
             let hot = t.infomask2 & HEAP_HOT_UPDATED != 0;
-            if let Some(snap) = &snap {
+            if let Some(snap) = snap {
                 if !heap::satisfies_mvcc(&t, snap, x)? {
                     continue;
                 }

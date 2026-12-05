@@ -3404,6 +3404,79 @@ fn concurrent_build_snapshot() {
     assert_eq!(outs[0], outs[1]);
 }
 
+/// P2-28: CREATE INDEX CONCURRENTLY waits for the writers there are but
+/// blocks no writer: a transaction that writes while the index is built
+/// (its build stalls on an advisory lock in the expression) is waited for
+/// before validation, and its rows, written before and after the index is
+/// ready, are in the index afterwards (index scans count every row).
+/// Same replies as stock.
+#[test]
+fn cic_concurrent_writers() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table ci (id int, v text)")),
+        (
+            0,
+            Run("insert into ci select g, 'x' from generate_series(1, 10) g"),
+        ),
+        (
+            0,
+            Run(
+                "create function lck(int) returns int immutable language plpgsql as $$ \
+                 begin perform pg_advisory_lock_shared(7); perform pg_advisory_unlock_shared(7); \
+                 return $1; end $$",
+            ),
+        ),
+        (3, Run("select pg_advisory_lock(7)")),
+        (1, Run("begin")),
+        (1, Run("insert into ci values (1000, 'a')")),
+        (
+            2,
+            Blocks("create index concurrently ci_lck on ci (lck(id))"),
+        ),
+        (0, Run("insert into ci values (11, 'b')")),
+        (0, Run("update ci set v = 'c' where id = 1")),
+        (1, Run("commit")),
+        (2, Pending),
+        (0, Run("begin")),
+        (0, Run("insert into ci values (2000, 'd')")),
+        (3, Run("select pg_advisory_unlock(7)")),
+        (2, Pending),
+        (0, Run("insert into ci values (3000, 'e')")),
+        (0, Run("update ci set v = 'f' where id = 2")),
+        (0, Run("commit")),
+        (2, Await),
+        (
+            0,
+            Run(
+                "select indisready, indisvalid from pg_index where indexrelid = 'ci_lck'::regclass",
+            ),
+        ),
+        (0, Run("set enable_seqscan = off")),
+        (0, Run("set enable_bitmapscan = off")),
+        (
+            0,
+            Run("select count(*), sum(id) from ci where lck(id) >= 0"),
+        ),
+        (0, Run("select count(*) from ci where lck(id) = 2000")),
+        (0, Run("select count(*) from ci where lck(id) = 3000")),
+    ];
+    let (stock, ours) = both(&bin);
+    let a = lock_steps(&stock, 4, steps);
+    eprintln!("STOCK OK");
+    let b = lock_steps(&ours, 4, steps);
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// `sql/ddl_sweep_g.sql` (P1-241: system-class checks, array type rename,
 /// partition DROP COLUMN ONLY, concurrent detach, view updatability) through
 /// `difftest`, simple and extended protocol: zero differences.
@@ -8035,6 +8108,7 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
             .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|_| panic!("no reply from session {i}"))
     };
+    let dbg = std::env::var("LK_DEBUG").is_ok();
     for &(i, step) in steps {
         match step {
             Lk::Run(sql) => {
@@ -8053,12 +8127,22 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
                 std::thread::sleep(Duration::from_millis(300));
                 let early = rx[i].try_recv().ok();
                 out.push(format!("{i}: (pending: {})", early.is_none()));
+                if dbg && early.is_some() {
+                    eprintln!(
+                        "LOG: {}",
+                        std::fs::read_to_string(srv.dir.join("log")).unwrap_or_default()
+                    );
+                }
                 out.extend(early.unwrap_or_default());
             }
             Lk::Await => {
                 out.push(format!("{i}: (done)"));
                 out.extend(reply(i));
             }
+        }
+        if dbg {
+            eprintln!("{}", out.join("\n"));
+            out.clear();
         }
     }
     drop(tx);

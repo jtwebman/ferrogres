@@ -291,7 +291,9 @@ impl Entry {
     /// conflicting mode, or (lock.c's `waitMask` test) one of the first
     /// `ahead` waiters wants one. An owner already holding a lock here
     /// goes ahead of the queue (ProcSleep puts it before the waiters its
-    /// locks block).
+    /// locks block); so does one whose `peer` holds one (the same backend:
+    /// a session lock taken while the transaction holds the mode, as
+    /// `LockRelationIdForSession` in DefineIndex).
     /// `peer` is another owner of the same backend (a session's advisory
     /// locks and its transaction's), which never conflicts with `owner`.
     fn blocked(&self, owner: u64, peer: u64, mode: i32, ahead: usize) -> bool {
@@ -300,6 +302,7 @@ impl Entry {
             .iter()
             .any(|&(o, m)| o != owner && o != peer && m & c != 0)
             || (self.held_by(owner) == 0
+                && self.held_by(peer) == 0
                 && self.waiting[..ahead]
                     .iter()
                     .any(|&(o, m)| o != owner && o != peer && bit(m) & c != 0))
@@ -704,13 +707,15 @@ impl Transaction {
     /// (at their end), without queueing for the lock, so that newcomers
     /// don't wait behind us. A wait asks for a retry as in
     /// [`Transaction::lock_relation`].
+    /// `peer`: the backend's session lock owner (0: none), whose locks
+    /// don't count (GetLockConflicts skips the own backend's).
     // matches src/backend/storage/lmgr/lmgr.c WaitForLockers
-    pub fn wait_for_lockers(&self, db: Oid, relid: Oid, mode: i32) -> Result<()> {
-        let got = self.wait_for_lockers_inner(db, relid, mode)?;
+    pub fn wait_for_lockers(&self, db: Oid, relid: Oid, mode: i32, peer: u64) -> Result<()> {
+        let got = self.wait_for_lockers_inner(db, relid, mode, peer)?;
         self.retry_after(got).map(drop)
     }
 
-    fn wait_for_lockers_inner(&self, db: Oid, relid: Oid, mode: i32) -> Result<Got> {
+    fn wait_for_lockers_inner(&self, db: Oid, relid: Oid, mode: i32, peer: u64) -> Result<Got> {
         let tag = (db, relid, 0, 0);
         let owner = self.lock_owner;
         let lt = &self.cluster().locks;
@@ -721,7 +726,7 @@ impl Transaction {
             };
             (e.granted.iter())
                 .filter(|&&(o, mk)| {
-                    o != owner && mk & c != 0 && among.is_none_or(|a| a.contains(&o))
+                    o != owner && o != peer && mk & c != 0 && among.is_none_or(|a| a.contains(&o))
                 })
                 .map(|g| g.0)
                 .collect()
@@ -772,6 +777,44 @@ impl Transaction {
                     .wait_timeout(m, Duration::from_millis(10))
                     .unwrap_or_else(PoisonError::into_inner),
             );
+        }
+    }
+
+    /// `WaitForOlderSnapshots`: wait until each other transaction that may
+    /// hold a snapshot older than `limit` (its xmin precedes or equals it)
+    /// has ended (`VirtualXactLock` on each); honours cancel and
+    /// `lock_timeout` like a lock wait.
+    // matches src/backend/commands/indexcmds.c WaitForOlderSnapshots
+    // ponytail: polls, and isn't shown in pg_locks / pg_blocking_pids.
+    pub fn wait_for_older_snapshots(&self, limit: TransactionId) -> Result<()> {
+        let c = self.cluster();
+        let mut left = c.snapshot_holders(limit, self.lock_owner);
+        if left.is_empty() {
+            return Ok(());
+        }
+        let w = self.lock_wait.borrow().clone();
+        w.before_wait();
+        let deadline = (w.lock_timeout > 0)
+            .then(|| Instant::now() + Duration::from_millis(w.lock_timeout.into()));
+        loop {
+            let now = c.snapshot_holders(limit, self.lock_owner);
+            left.retain(|v| now.contains(v));
+            if left.is_empty() {
+                return Ok(());
+            }
+            if w.cancel.as_ref().is_some_and(|c| c()) {
+                return Err(error!(
+                    sqlstate::QUERY_CANCELED,
+                    "canceling statement due to user request"
+                ));
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(error!(
+                    sqlstate::LOCK_NOT_AVAILABLE,
+                    "canceling statement due to lock timeout"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
