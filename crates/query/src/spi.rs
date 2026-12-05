@@ -699,7 +699,8 @@ impl<'a> Spi<'a> {
                 let g = self.env.guc.guc();
                 *snap = if g.get("transaction_isolation").as_deref() == Some("serializable") {
                     let ro = g.get("transaction_read_only").as_deref() == Some("on");
-                    self.xact.serializable_snapshot(ro)
+                    let deferrable = g.get("transaction_deferrable").as_deref() == Some("on");
+                    self.xact.serializable_snapshot(ro, deferrable)?
                 } else {
                     self.xact.snapshot()
                 };

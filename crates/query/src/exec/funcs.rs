@@ -373,11 +373,14 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let pids = cx.env()?.xact.cluster().blocking_pids(pid);
             Ok(Some(int4_array(pids)))
         }),
-        // lockfuncs.c pg_safe_snapshot_blocking_pids: no DEFERRABLE
-        // safe-snapshot waits yet (predicate.c GetSafeSnapshotBlockingPids)
-        "pg_safe_snapshot_blocking_pids" => Scalar(|_, _| Ok(Some(int4_array(Vec::new())))),
+        // lockfuncs.c pg_safe_snapshot_blocking_pids
+        "pg_safe_snapshot_blocking_pids" => Scalar(|cx, a| {
+            let pid = a[0].as_ref().unwrap().as_i32();
+            let pids = cx.env()?.xact.cluster().safe_snapshot_blocking_pids(pid);
+            Ok(Some(int4_array(pids)))
+        }),
         // waitfuncs.c pg_isolation_test_session_is_blocked (no injection
-        // points or safe-snapshot waits here)
+        // points here)
         "pg_isolation_test_session_is_blocked" => Scalar(|cx, a| {
             let pid = a[0].as_ref().unwrap().as_i32();
             let arr = a[1].as_ref().unwrap();
@@ -388,9 +391,12 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     "array must not contain nulls"
                 ));
             }
-            let blocking = cx.env()?.xact.cluster().blocking_pids(pid);
+            let c = cx.env()?.xact.cluster();
+            let blocking = c.blocking_pids(pid);
             let hit = (items.iter().flatten()).any(|d| blocking.contains(&d.as_i32()));
-            Ok(Some(Datum::from_bool(hit)))
+            Ok(Some(Datum::from_bool(
+                hit || !c.safe_snapshot_blocking_pids(pid).is_empty(),
+            )))
         }),
         // misc.c pg_get_catalog_foreign_keys
         "pg_get_catalog_foreign_keys" => Set(|cx, _| {
