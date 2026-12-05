@@ -1457,14 +1457,15 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: script runs end to end on stock (all pass) and ferrogres (baseline recorded); triage tasks added.
 
 ### P2-20 crash/soak harness: kill -9 under load, verify durability and integrity (priority, human request 2026-12-04)
-- status: doing (agent, branch p2-20)
+- status: done
+- note: scripts/crashtest.sh + crates/crashtest (difftest client, no new deps): 11 workload threads (ledger, acked-id log batches, HOT churn, btree+GIN+TOAST, DDL side thread), random kill -9, ferrogres recovery (every 4th: stock recovers our WAL), invariant + index checks, stock re-check incl. pg_amcheck heapallindexed/gin_index_check; --soak with RSS/fd/pg_wal log. 141/141 kill cycles, 30-min soak clean. Fixed: CIC missed concurrent rows, DIC unlinked under writers, REINDEX took no locks (CONCURRENTLY forms now block writers → P2-28). READ COMMITTED update-conflict errors allowed until P2-23 (remove allowance then). Filed P2-27 (WAL never recycled), P2-28, P2-29 (soak RSS growth).
 - deps: —
 - owns: scripts/crashtest.sh (new) + a small driver (Rust bin under crates/ or a script using build/pg-install/bin/pgbench + psql), tests/crashtest notes
 - do: repeated cycle: start ferrogres on a data dir (fsync on), run a concurrent workload (pgbench with a custom script on a ledger: transfers between accounts keeping the total constant, an append-only log table with client-recorded committed ids, some UPDATE-heavy HOT churn, inserts into a btree+GIN indexed table, occasional CREATE INDEX / VACUUM / CHECKPOINT), kill -9 the server at a random moment, restart (crash recovery), then verify: server starts; every transaction whose COMMIT was acknowledged is present and none that wasn't acknowledged-and-rolled-back is half-applied; ledger total unchanged; indexes consistent (bt_index_check / heap-vs-index counts via enable_seqscan off vs on); no duplicate/missing log ids; stock postgres (build/pg-install) can also start on the recovered data dir and agrees (pg_amcheck from stock). Configurable iterations/duration; logs + data dir kept on failure under build/crashtest/. Also a soak mode: long run without kills, checking invariants periodically and watching memory/fd growth. Report any failure as a backlog task with a reproducible seed.
 - done when: N≥50 kill cycles pass (or failures filed as tasks with repro); soak mode runs 30+ min clean (or failures filed).
 
 ### P2-27 WAL segments are never removed or recycled: pg_wal grows without bound
-- status: todo
+- status: doing (agent, branch p2-27)
 - deps: —
 - owns: crates/storage (xlog.rs checkpoint end, segment preallocation), crates/guc if new GUCs are needed
 - do: found by the P2-20 soak (`scripts/crashtest.sh --soak`): pg_wal kept every segment from 000000010000000000000001 on (~150 MB/min under the soak workload, 976 MB after 6 min, frequent CHECKPOINTs); nothing in crates/storage deletes or renames a segment. Upstream xlog.c `CreateCheckPoint` → `RemoveOldXlogFiles` (segments before the prior checkpoint's redo, minus `wal_keep_size`, replication slots' restart_lsn), `RemoveXlogFile` recycling into future names via `InstallXLogFileSegment` up to `XLOGfileslop` (max_wal_size / min_wal_size), `KeepLogSeg`; also checkpoints requested by WAL volume (`CheckPointSegments`, max_wal_size), which were deferred to P2-1. Recovery must still find its records (keep everything from the redo pointer); stock must still open the folder. Also close the smgr fd of a removed segment (the Smgr VFD cache keeps every WAL segment it touched open until the 1000-file LRU limit).
@@ -2240,6 +2241,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-20: crash/soak harness; 141/141 kill cycles + 30-min soak pass; fixed CIC/DIC/REINDEX locking.
 - P2-19: isolation suite harness; baseline 14/139 (stock 139/139); triage P2-21..26.
 - P1-248: partition-wise FULL joins + advanced partition matching; partition_join 91→55.
 - P1-245: ICU tailorings, keywords, rules, nondeterministic collations, case mapping; collate.icu.utf8 112→30.
