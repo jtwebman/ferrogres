@@ -1099,6 +1099,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     {
         f(&mut q)?;
     }
+    wholerow::scan_whole_rows(g.cat, &mut q);
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
     }
@@ -5152,6 +5153,20 @@ impl Planner<'_, '_> {
         let RteKind::Relation { relid, .. } = self.q.rte(rti).kind else {
             return scan;
         };
+        // the reltarget: Vars (whole-row ones too) in order of appearance
+        // (build_base_rel_tlists), then the PlaceHolderVars
+        // (add_placeholders_to_base_rels)
+        let mut out = out.clone();
+        if let Some(up) = self.upper_needed.get(&rti) {
+            out.sort_by_key(|a| {
+                let phv = match exprs.iter().find(|e| e.0 == *a) {
+                    Some((_, Expr::Row(r))) => r.table_whole_row().is_none(),
+                    Some(_) => true,
+                    None => false,
+                };
+                (phv, up.iter().position(|b| b == a).unwrap_or(usize::MAX))
+            });
+        }
         let tlist = out
             .iter()
             .map(|&a| match exprs.iter().find(|e| e.0 == a) {

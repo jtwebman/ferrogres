@@ -59,6 +59,34 @@ pub(crate) fn null_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     for n in &q.jointree.fromlist {
         nullable_items(n, false, &mut nulls);
     }
+    replace_rows(cat, q, &nulls);
+}
+
+/// Whole-row references to the plain tables of a level that joins (after
+/// pull-up): a PlaceHolderVar the table's scan computes, as stock's
+/// whole-row Var is in the scan's reltarget (`build_base_rel_tlists`; no
+/// physical tlist then, createplan.c `use_physical_tlist`).
+// ponytail: single-table levels keep the ROW (the scan computes the final
+// target list there anyway)
+pub(crate) fn scan_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
+    if q.command_type != CmdType::Select {
+        return;
+    }
+    let mut rels = BTreeSet::new();
+    for n in &q.jointree.fromlist {
+        super::rels_of(n, &mut rels);
+    }
+    if rels.len() < 2 {
+        return;
+    }
+    // (an inheritance parent's members compute it: P1-240's Append path)
+    rels.retain(|&r| plain_table(q.rte(r)) && !super::is_inh_parent(cat, &q.rte(r).kind));
+    replace_rows(cat, q, &rels);
+}
+
+/// Replace the whole-row ROWs of relations `targets` by their recipes.
+fn replace_rows(cat: &catalog::CatalogSnapshot, q: &mut Query, targets: &BTreeSet<usize>) {
+    let nulls = targets;
     if nulls.is_empty() {
         return;
     }
