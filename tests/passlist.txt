@@ -46,6 +46,8 @@ create_role
 create_schema
 create_table
 create_table_like
+create_type
+create_view
 database
 date
 dbsize
