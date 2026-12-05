@@ -693,8 +693,7 @@ fn alter_table_lock_level(cmds: &[ast::AlterTableCmd]) -> i32 {
         | T::DropCluster
         | T::SetOptions
         | T::ResetOptions
-        | T::ValidateConstraint
-        | T::AttachPartition => SHARE_UPDATE_EXCLUSIVE,
+        | T::ValidateConstraint => SHARE_UPDATE_EXCLUSIVE,
         // AlterTableGetRelOptionsLockLevel (reloptions.c relOpts lockmode)
         T::SetRelOptions | T::ResetRelOptions => match &cmd.def {
             Some(Node::List(l)) if !l.is_empty() => {
@@ -720,8 +719,13 @@ fn alter_table_lock_level(cmds: &[ast::AlterTableCmd]) -> i32 {
             }
             _ => ACCESS_EXCLUSIVE,
         },
-        // ponytail: DETACH ... CONCURRENTLY and FINALIZE are a plain detach
-        // here (P2-35), so they keep AccessExclusiveLock.
+        // Kept stronger than stock: ATTACH PARTITION (stock's
+        // ShareUpdateExclusiveLock lets an INSERT through the parent route
+        // with its old partition descriptor; ours doesn't lock the leaf it
+        // routes to nor recheck the default partition's constraint after
+        // waiting, so it could write rows the attach already validated
+        // against), and DETACH ... CONCURRENTLY / FINALIZE (a plain detach
+        // here, P2-35).
         _ => ACCESS_EXCLUSIVE,
     };
     cmds.iter()
