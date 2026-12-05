@@ -1477,6 +1477,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: since P2-20 these run the plain way under the plain locks (ShareLock / AccessExclusiveLock): before, with ShareUpdateExclusiveLock and a one-transaction build, concurrent writers' rows were missing from the new index (crashtest seed 2000: `docs_k: heap says 520, index says 512`) and DROP INDEX CONCURRENTLY / REINDEX unlinked the file under concurrent INSERTs (`could not open file "base/5/16417"`). Correct now, but they block writers, unlike stock. Upstream indexcmds.c DefineIndex concurrent path: catalog entry committed with indisready=false, WaitForLockers, index_concurrently_build, indisready, validate_index (second heap scan merging missing TIDs), WaitForOlderSnapshots, indisvalid; index_concurrently_create_copy / swap for REINDEX; index_concurrently_set_dead for DROP. Isolation specs reindex-concurrently, reindex-concurrently-toast, multiple-cic, drop-index-concurrently-1 should show stock's non-blocking behaviour.
 - done when: those isolation specs match under scripts/isolation.sh; `scripts/crashtest.sh -n 50` passes (its DDL worker runs all three CONCURRENTLY forms against busy tables).
 
+### P2-29 soak: server RSS grows from 0.2 GB to 2.2-2.6 GB in 30 minutes
+- status: todo
+- deps: P2-1
+- owns: crates/storage (bufmgr.rs), whatever the profile points at
+- do: P2-20 soak (seed 30000, 11 clients, 4.7M ops, ~10M rows in `log`): RSS 217 MB at 1 min, 0.8-2.6 GB from 10 min on (rises and falls with checkpoints). Throughput fell from 290k to 170k ops/min (the table grew). At 6 min vmmap showed 113 MB of live malloc data in a 712 MB malloc zone (83% fragmentation), physical footprint 156-513 MB. Likely the stand-in buffer pool (bufmgr.rs: every dirty page in a Box until the next checkpoint, no eviction) plus page copies churning malloc. After P2-1's fixed shared-buffer pool, run `scripts/crashtest.sh --soak` again (soak.txt now logs rss, physical footprint, fds and pg_wal size). If footprint still grows, profile it (e.g. `leaks`/`heap` on macOS, or dhat).
+- done when: a 30-min soak keeps footprint about flat after warm-up (shared_buffers + small per-connection overhead).
+
 ### P2-21 SSI: serializable snapshot isolation (predicate locks, rw-conflict detection) — 20 specs, write skew is allowed today
 - status: todo
 - deps: —
