@@ -1532,7 +1532,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the listed specs pass under scripts/isolation.sh.
 
 ### P2-25 RI checks and MERGE/ALTER TABLE under concurrent changes give wrong errors — 5 specs
-- status: todo
+- status: doing (agent, branch p2-25)
 - deps: P2-23
 - owns: crates/query RI trigger code (ri_triggers), merge executor, tablecmds validation
 - do: ri-trigger (`ERROR:  child row exists` where upstream succeeds/waits), fk-snapshot (`insert or update on table "fk_parted_pk_2" violates foreign key constraint "fk_parted_pk_a_fkey"`: RI check must use a fresh snapshot under READ COMMITTED / crosscheck snapshot under RR, ri_triggers.c ri_PerformCheck), fk-partitioned-1 (`... "pfk1" violates foreign key constraint "pfk_a_fkey"`), alter-table-3 (`duplicate key value violates unique constraint "a_pkey"` during concurrent ADD PRIMARY KEY / ALTER), merge-update (`MERGE command cannot affect row a second time` raised where upstream re-evaluates after the concurrent update, nodeModifyTable.c ExecMergeMatched). Check each spec's diff in build/isolation/<port>/regression.diffs.
