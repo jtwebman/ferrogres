@@ -1674,6 +1674,8 @@ impl<'a> Node {
                 if !*counted {
                     *counted = true;
                     cx.stat(|s, _| s.count_scan(*relid, 1));
+                    // heap_beginscan: a seq (or sample) scan reads it all
+                    storage::predicate::lock_relation(cx.xact, &scan.rel());
                 }
                 let t = scan.next().transpose();
                 cx.notices.borrow_mut().append(&mut scan.notices);
@@ -1700,7 +1702,9 @@ impl<'a> Node {
                 };
                 // The scan outlives its borrows (a portal resumes it), so
                 // visibility is checked here.
-                if !storage::heap::satisfies_mvcc(&t, cx.snapshot, cx.xact)? {
+                let visible = storage::heap::satisfies_mvcc(&t, cx.snapshot, cx.xact)?;
+                storage::predicate::check_conflict_out(cx.xact, visible, &t)?;
+                if !visible {
                     continue;
                 }
                 cx.stat(|s, _| s.count_returned(*relid, 1));

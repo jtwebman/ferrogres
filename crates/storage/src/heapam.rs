@@ -489,6 +489,9 @@ fn insert_opts(
     let t = prepare(x, rel, desc, values, (xid, x.command_id(true)), 0, rewrite)?;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
+    // Only relation-level SIREAD locks matter to a new tuple; checked with
+    // the pages locked, so no scan slips in between.
+    crate::predicate::check_conflict_in(x, &rel, None, None)?;
     let at = put_anywhere(
         &mut pool,
         c,
@@ -534,6 +537,7 @@ pub fn insert_multi(
         .collect::<Result<Vec<_>>>()?;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
+    crate::predicate::check_conflict_in(x, &rel, None, None)?;
     let save = x.target_page_free_space(rel);
     let mut out = Vec::with_capacity(tups.len());
     let (mut npages, mut npages_used, mut starting_empty) = (0, 0, false);
@@ -948,6 +952,7 @@ pub fn delete_wait(
         Ok(v) => v,
         Err(f) => return Ok(Err(f)),
     };
+    crate::predicate::check_conflict_in(x, &rel, Some(tid), Some(tid.0))?;
     let ctid = if changing_part { MOVED_PARTITIONS } else { tid };
     set_xmax(x, &mut t, xid, cid, mode, ctid)?;
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
@@ -1204,6 +1209,7 @@ pub fn update_wait(
             Ok(v) => v,
             Err(f) => return Ok(Err(f)),
         };
+        crate::predicate::check_conflict_in(x, &rel, Some(tid), Some(tid.0))?;
         // The new version keeps the old one's surviving (key-share)
         // lockers. ponytail: a finished locker whose xmax stock would
         // have hinted invalid while checking isn't carried on.

@@ -311,6 +311,11 @@ impl LockTable {
         self.procs().insert(owner, (pid, None));
     }
 
+    /// The pid `owner` runs in (0 if not named).
+    pub(crate) fn pid_of(&self, owner: u64) -> i32 {
+        self.procs().get(&owner).map_or(0, |p| p.0)
+    }
+
     /// The owner is gone: its pid is no longer shown.
     pub(crate) fn forget_owner(&self, owner: u64) {
         self.procs().remove(&owner);

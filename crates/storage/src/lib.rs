@@ -69,6 +69,7 @@ pub mod localbuf;
 pub mod multixact;
 pub mod nbtree;
 pub mod page;
+pub mod predicate;
 pub mod relmap;
 pub mod sequence;
 pub mod smgr;
@@ -138,6 +139,9 @@ pub struct Cluster {
     pub(crate) toast_rels: toast::RelCache,
     /// The relation lock table ([`lmgr`]).
     pub(crate) locks: lmgr::LockTable,
+    /// Serializable transactions' SIREAD locks and rw-conflicts
+    /// ([`predicate`]).
+    pub(crate) predicate: predicate::PredicateLocks,
     /// The blessed anonymous row types ([`heap::RecordTypes`]).
     pub record_types: std::sync::Arc<heap::RecordTypes>,
     /// `smgr_targblock` by relation: where the last insert went
@@ -177,6 +181,7 @@ impl Cluster {
             relmap_write: Default::default(),
             toast_rels: Default::default(),
             locks: Default::default(),
+            predicate: Default::default(),
             record_types: Default::default(),
             target_blocks: Default::default(),
             dropped_files: Default::default(),

@@ -171,6 +171,9 @@ impl TidNode {
                 let lo = self.lo.map_or(0, |(t, _)| t.0);
                 let hi = self.hi.map_or(u32::MAX, |(t, _)| t.0.saturating_add(1));
                 scan.set_block_range(lo, hi);
+                // ponytail: SSI locks the whole relation (stock takes no
+                // SIREAD lock for a TID range scan at all)
+                storage::predicate::lock_relation(cx.xact, &loc);
                 self.scan = Some(scan);
             }
             return Ok(());
@@ -229,8 +232,12 @@ impl TidNode {
                 };
                 if self.lo.is_some_and(|(b, s)| t.tid < b || (s && t.tid == b))
                     || self.hi.is_some_and(|(b, s)| t.tid > b || (s && t.tid == b))
-                    || !storage::heap::satisfies_mvcc(&t, cx.snapshot, cx.xact)?
                 {
+                    continue;
+                }
+                let visible = storage::heap::satisfies_mvcc(&t, cx.snapshot, cx.xact)?;
+                storage::predicate::check_conflict_out(cx.xact, visible, &t)?;
+                if !visible {
                     continue;
                 }
                 let row = self.heap.row(cx, &t)?;

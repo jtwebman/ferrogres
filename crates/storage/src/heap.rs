@@ -934,6 +934,11 @@ impl<'a> HeapScan<'a> {
         })
     }
 
+    /// The relation scanned.
+    pub fn rel(&self) -> RelFileLocator {
+        self.rel
+    }
+
     /// `heap_set_tidrange`: only blocks `start..end` are read.
     pub fn set_block_range(&mut self, start: u32, end: u32) {
         self.next_block = start;

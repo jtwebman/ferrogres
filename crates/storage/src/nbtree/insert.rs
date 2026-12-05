@@ -58,6 +58,9 @@ struct InsertState {
     conflict: Option<Tid>,
     /// `UNIQUE_CHECK_EXISTING`: the entry being rechecked (not a conflict).
     own: Option<Tid>,
+    /// A real insert (not an ON CONFLICT probe): a unique violation is
+    /// checked for SSI conflicts first, as a write would be.
+    writing: bool,
 }
 
 /// `_bt_doinsert`: add `values` pointing at heap tuple `htid` of `heap`.
@@ -155,6 +158,7 @@ fn insert_once(
         postingoff: 0,
         conflict: None,
         own: None,
+        writing: true,
     };
     if checkingunique {
         if let Some(xwait) = r.check_unique(&mut st, x, heap, dup)? {
@@ -162,6 +166,8 @@ fn insert_once(
         }
         st.key.scantid = Some(htid);
     }
+    // The first page the key could go on (only index page locks matter).
+    crate::predicate::check_conflict_in(x, &ix.loc, None, Some(st.blk))?;
     let newitemoff = r.findinsertloc(&mut st, checkingunique)?;
     let InsertState {
         blk,
@@ -265,6 +271,7 @@ fn find_once(
         postingoff: 0,
         conflict: None,
         own,
+        writing: false,
     };
     match r.check_unique(&mut st, x, heap, &|| {
         error!(sqlstate::UNIQUE_VIOLATION, "conflict")
@@ -547,6 +554,15 @@ impl Rel<'_> {
                         }
                         // ponytail: no SnapshotSelf recheck of our own new
                         // row (only a trigger could have deleted it).
+                        // SSI conflicts this violation would mask come first.
+                        if st.writing {
+                            crate::predicate::check_conflict_in(
+                                x,
+                                &self.ix.loc,
+                                None,
+                                Some(st.blk),
+                            )?;
+                        }
                         return Err(dup());
                     }
                     // ponytail: dead entries aren't marked LP_DEAD.
@@ -738,6 +754,7 @@ impl Rel<'_> {
                 origitup.as_deref().map(|o| (o, postingoff)),
                 nposting.as_deref(),
             )?;
+            crate::predicate::page_split(self.c, &self.ix.loc, blk, rblk);
             return self.insert_parent(blk, rblk, stack, isroot, isonly);
         }
         let force = self.unlogged(blk);
