@@ -38,7 +38,7 @@ fn nfd(s: &str, out: &mut Vec<u32>) {
             let i = c - SBASE;
             out.push(LBASE + i / NCOUNT);
             out.push(VBASE + i % NCOUNT / TCOUNT);
-            if i % TCOUNT != 0 {
+            if !i.is_multiple_of(TCOUNT) {
                 out.push(TBASE + i % TCOUNT);
             }
         } else if let Ok(i) = tables::DECOMP.binary_search_by_key(&c, |e| e.0) {
