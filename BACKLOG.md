@@ -7,7 +7,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 ## Resume here (lead handoff 2026-12-05)
 
 - main: regress **210/243** (tests/passcount.txt; privileges regressed in that run and is fixed by cba8b718, so expect 211 next run), isolation **92/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
-- In flight when paused (agents in `.claude/worktrees/agent-*`, branches named after the task; both had finished coding and were in their final whole-stock run): **P2-32** (branch p2-32, ALTER TABLE per-subcommand lock levels, alter-table-4 child list, VACUUM SKIP_LOCKED) and **P2-26** (branch p2-26, misc isolation specs incl. cross-session role visibility). Resume: `git log main..p2-32` / `main..p2-26`, check the branch builds, merge per CLAUDE.md (fmt+clippy, whole stock binary if main moved, then the task's specs via `ISOLATION_SPECS=... scripts/isolation.sh`).
+- In flight when paused (agents in `.claude/worktrees/agent-*`, branches named after the task; both had finished coding and were in their final whole-stock run): **P2-26** (branch p2-26, misc isolation specs incl. cross-session role visibility). Resume: `git log main..p2-32` / `main..p2-26`, check the branch builds, merge per CLAUDE.md (fmt+clippy, whole stock binary if main moved, then the task's specs via `ISOLATION_SPECS=... scripts/isolation.sh`).
 - After those merge: `scripts/isolation.sh --save` to record the new baseline.
 - Next priorities (user: correctness, concurrency, durability first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -1570,7 +1570,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the 5 deadlock-* specs pass; a stock test with a two-session deadlock (pids masked).
 
 ### P2-32 DDL takes too strong a lock / ignores SKIP_LOCKED — 5 specs
-- status: doing (agent, branch p2-32)
+- status: done
+- note: tablecmds.rs alter_table_lock_level: ShareUpdateExclusive (VALIDATE, SET STATISTICS, column options, CLUSTER ON / SET WITHOUT CLUSTER, most reloptions; 9 reloptions kept AccessExclusive), ShareRowExclusive (ENABLE/DISABLE TRIGGER, ADD FOREIGN KEY, now also on the referenced table + partitions), else AccessExclusive. VALIDATE locks children (SUE) and the FK's referenced table (RowShare). Lock-wait restarts keep the inheritance child lists read before the wait (field in storage xact.rs; partitioned tables still re-read). SKIP_LOCKED via lockcmds try_lock_rel; ANALYZE of a parent locks its children. Stock test alter_table_lock_levels. alter-table-1..4, vacuum-skip-locked pass. Kept stronger: ATTACH PARTITION (AccessExclusive, see P2-40), DETACH CONCURRENTLY (P2-35). Gaps: ALTER INDEX ATTACH PARTITION takes no locks; VALIDATE child locks always SUE; ANALYZE lock order differs.
 - deps: —
 - owns: crates/query/src/tablecmds.rs lock acquisition (AlterTableGetLockLevel), vacuum relation locking
 - do: ALTER TABLE always takes AccessExclusiveLock (tablecmds.rs `AlterTableGetLockLevel` comment); stock: VALIDATE CONSTRAINT ShareUpdateExclusiveLock, ADD FOREIGN KEY ShareRowExclusiveLock on both tables, others lower too. alter-table-1, alter-table-2, alter-table-3 hang (a reader waits behind ALTER where stock's doesn't, then the same session's next step can't run). alter-table-4: after waiting behind ALTER TABLE c1 NO INHERIT p / DROP TABLE c1, stock still scans the children it found before the wait (SUM 11), ours re-plans on fresh catalogs (1 / 101): stock locks the parent, reads the child list, then waits on each child (inherit.c expand_inherited_rtentry). vacuum-skip-locked: VACUUM/ANALYZE (SKIP_LOCKED) waits instead of `WARNING:  skipping vacuum of "%s" --- lock not available` (vacuum.c vacuum_open_relation, expand_vacuum_rel).
@@ -1612,6 +1613,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/storage/src/xlogrecovery.rs (Redo page store), crates/storage/src/bufmgr.rs (recovery entry points)
 - do: split from P2-3b. xlogrecovery.rs keeps every replayed page in `pages: HashMap<Tag, Page>` until the end of redo, so recovering a large stretch of WAL (up to max_wal_size between checkpoints, more after a long checkpoint_timeout) needs that much memory, and the server can OOM where stock recovers (stock replays through shared buffers: XLogReadBufferForRedo, eviction writes pages back once WAL... is already durable). Replay into the P2-1a pool instead: redo reads blocks via the pool, marks them dirty with the record's LSN, eviction writes them out (no WAL flush needed during redo: the records are already on disk), the end-of-recovery checkpoint flushes the rest. Keep invalid-page / restored-FPI behaviour and the existing redo callers' API (rmgr redo fns get a page from Redo).
 - done when: a recovery that touches more pages than shared_buffers succeeds with memory bounded by the pool (crashtest with --shared-buffers 1MB and a big workload; check RSS in the log), stock still opens our recovered folder, and crashtest -n 20 passes.
+
+### P2-40 INSERT through a partitioned parent doesn't lock the leaf partition it routes to (correctness)
+- status: todo
+- deps: P2-32
+- owns: crates/query (partition routing / ExecFindPartition, modify.rs insert), lock acquisition
+- do: found by P2-32. Routing an INSERT/COPY row into a partition takes no lock on that leaf (stock: ExecInitPartitionInfo opens the partition with RowExclusiveLock), so a concurrent TRUNCATE, ADD FOREIGN KEY or other DDL on that partition alone doesn't block the insert: rows can be lost or skip a new check. Lock each leaf on first routing; after a lock wait, recheck against fresh catalogs (the default partition's constraint after ATTACH, upstream ExecPartitionCheck on the default partition). Then ATTACH PARTITION can drop to stock's ShareUpdateExclusiveLock on the parent (tablecmds.rs; P2-32 kept AccessExclusive because rows broke the default partition's new constraint), which should make partition-concurrent-attach pass. Also ALTER INDEX ... ATTACH PARTITION takes no locks.
+- done when: partition-concurrent-attach passes; a stock test where TRUNCATE of a leaf waits for an insert routed through the parent.
 
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
@@ -2363,6 +2371,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-32 ALTER TABLE per-subcommand lock levels, SKIP_LOCKED, child lists across restarts (5 specs)
 - P2-24 missing lock waits: triggers, sequences, index locks, wait_for_lockers (9 specs)
 - P2-39 crash recovery replays through a bounded buffer pool
 - P2-36 notices sent before a lock wait (eval-plan-qual-trigger, insert-conflict-specconflict)
