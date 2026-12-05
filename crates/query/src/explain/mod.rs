@@ -1504,12 +1504,17 @@ impl<'a> Ex<'a> {
             };
             if let Some(k) = sk {
                 // show_sortorder_options: COLLATE if not the type's default
+                // (a scan column's type: its comparison function's input)
                 if let Some(coll) = k.collation.filter(|&c| c != 0)
                     && let Some(c) = out_col(child, col, lvl).or_else(|| out_col(sh.p, col, sh.lvl))
-                    && self
-                        .cat
-                        .typ(c.expr.typ())
-                        .is_some_and(|t| t.typcollation != coll)
+                    && let Some(t) = match c.expr.typ() {
+                        0 => self
+                            .cat
+                            .proc(k.cmp_proc)
+                            .and_then(|p| p.proargtypes.first().copied()),
+                        t => Some(t),
+                    }
+                    && self.cat.typ(t).is_some_and(|t| t.typcollation != coll)
                 {
                     s.push_str(&format!(" COLLATE {}", self.collation_name(coll)));
                 }

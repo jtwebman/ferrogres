@@ -829,13 +829,14 @@ fn same_member(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-/// A path's sort order (`PathKey`): by btree `opfamily`, ascending
-/// unless `reverse`, on each of `vars` (all equal in the path's
-/// relation: the members of its equivalence class there).
+/// A path's sort order (`PathKey`): by btree `opfamily` under collation
+/// `coll`, ascending unless `reverse`, on each of `vars` (all equal in the
+/// path's relation: the members of its equivalence class there).
 #[derive(Clone, Debug, PartialEq)]
 struct Pk {
     vars: Vec<VarKey>,
     opfamily: Oid,
+    coll: Oid,
     reverse: bool,
     nulls_first: bool,
 }
@@ -847,6 +848,8 @@ struct MClause {
     l: VarKey,
     r: VarKey,
     family: Oid,
+    /// The operator's input collation (`ec_collation`).
+    coll: Oid,
 }
 
 /// How a join is done.
@@ -913,11 +916,12 @@ enum Shape {
         merge: Option<(Vec<Pk>, bool)>,
     },
     /// A semi join RHS made unique on `keys` (each with its btree
-    /// opfamily): a hashed Agg, else a Unique over the child (sorted on
-    /// `sort` first if given).
+    /// opfamily and the join operator's collation): a hashed Agg, else a
+    /// Unique over the child (sorted on `sort` first if given; on `keys`
+    /// if that is empty: pathkeys carry no collation).
     Unique {
         child: Rc<Shape>,
-        keys: Vec<(Var, Oid)>,
+        keys: Vec<(Var, Oid, Oid)>,
         sort: Option<Vec<Pk>>,
         hash: Option<AggHash>,
     },
@@ -1011,6 +1015,7 @@ fn compare(a: &Path, b: &Path, fuzz: f64, startup: bool) -> Option<std::cmp::Ord
 /// relation, `b` on the whole class).
 fn same_ec(a: &Pk, b: &Pk) -> bool {
     a.opfamily == b.opfamily
+        && a.coll == b.coll
         && a.reverse == b.reverse
         && a.nulls_first == b.nulls_first
         && a.vars.iter().any(|v| b.vars.contains(v))
@@ -1388,8 +1393,14 @@ impl<'a> Solver<'_, 'a> {
 
     /// The Vars equal to `seed` in a relation of `rels` by `family`: the
     /// equivalence class members there, in class order.
-    fn closure(&self, seed: &[VarKey], rels: Option<&BTreeSet<usize>>, family: Oid) -> Vec<VarKey> {
-        self.ec.closure(self.members, seed, rels, family)
+    fn closure(
+        &self,
+        seed: &[VarKey],
+        rels: Option<&BTreeSet<usize>>,
+        family: Oid,
+        coll: Oid,
+    ) -> Vec<VarKey> {
+        self.ec.closure(self.members, seed, rels, family, coll)
     }
 
     /// The relations a merge clause reads.
@@ -1461,9 +1472,11 @@ impl<'a> Solver<'_, 'a> {
     /// `right_merge_direction`: ORDER BY's direction for its class, else
     /// ascending.
     fn right_merge_direction(&self, pk: &Pk) -> bool {
-        match (self.qp.iter())
-            .find(|q| q.opfamily == pk.opfamily && pk.vars.iter().any(|v| q.vars.contains(v)))
-        {
+        match (self.qp.iter()).find(|q| {
+            q.opfamily == pk.opfamily
+                && q.coll == pk.coll
+                && pk.vars.iter().any(|v| q.vars.contains(v))
+        }) {
             Some(q) => q.reverse == pk.reverse,
             None => !pk.reverse,
         }
@@ -1480,7 +1493,7 @@ impl<'a> Solver<'_, 'a> {
         let keys = outer
             .iter()
             .map(|pk| Pk {
-                vars: self.closure(&pk.vars, Some(s.jrels), pk.opfamily),
+                vars: self.closure(&pk.vars, Some(s.jrels), pk.opfamily, pk.coll),
                 ..pk.clone()
             })
             .collect();
@@ -1530,15 +1543,16 @@ impl<'a> Solver<'_, 'a> {
         for &(c, left) in mcs {
             let (m, o, _) = self.sides(c, left);
             let pk = Pk {
-                vars: self.closure(&[o], Some(s.orels), m.family),
+                vars: self.closure(&[o], Some(s.orels), m.family, m.coll),
                 opfamily: m.family,
+                coll: m.coll,
                 reverse: false,
                 nulls_first: false,
             };
             if ecs.iter().any(|(e, _)| *e == pk) {
                 continue;
             }
-            let score = (self.closure(&[o], None, m.family).iter())
+            let score = (self.closure(&[o], None, m.family, m.coll).iter())
                 .filter(|&&v| self.member_rels(v).is_disjoint(s.jrels))
                 .count() as i64;
             ecs.push((pk, score));
@@ -1549,7 +1563,9 @@ impl<'a> Solver<'_, 'a> {
             let found: Vec<Option<usize>> = (self.qp.iter())
                 .map(|q| {
                     ecs.iter().position(|(e, _)| {
-                        e.opfamily == q.opfamily && e.vars.iter().any(|v| q.vars.contains(v))
+                        e.opfamily == q.opfamily
+                            && e.coll == q.coll
+                            && e.vars.iter().any(|v| q.vars.contains(v))
                     })
                 })
                 .collect();
@@ -1591,7 +1607,7 @@ impl<'a> Solver<'_, 'a> {
                 .copied()
                 .filter(|&(c, left)| {
                     let (m, o, _) = self.sides(c, left);
-                    m.family == pk.opfamily && pk.vars.contains(&o)
+                    m.family == pk.opfamily && m.coll == pk.coll && pk.vars.contains(&o)
                 })
                 .collect();
             if matched.is_empty() {
@@ -1614,8 +1630,9 @@ impl<'a> Solver<'_, 'a> {
             }
             let Some(op) = opk else { break };
             let pk = Pk {
-                vars: self.closure(&[i], Some(s.irels), m.family),
+                vars: self.closure(&[i], Some(s.irels), m.family, m.coll),
                 opfamily: op.opfamily,
+                coll: op.coll,
                 reverse: op.reverse,
                 nulls_first: op.nulls_first,
             };
@@ -3005,6 +3022,7 @@ impl<'a> Solver<'_, 'a> {
                                 Some(Pk {
                                     vars: vec![self.members.find(&pk.expr)?],
                                     opfamily: pk.opfamily,
+                                    coll: pk.collation,
                                     reverse: pk.reverse,
                                     nulls_first: pk.nulls_first,
                                 })
@@ -3885,8 +3903,9 @@ impl<'a> Solver<'_, 'a> {
             return None;
         }
         let cat = self.est.cat;
-        // (RHS column, btree family, hash and equality functions)
-        type Key = (Var, Option<Oid>, Option<(Oid, Oid)>);
+        // (RHS column, btree family, hash and equality functions, the
+        // operator's input collation: canonicalize_ec_expression)
+        type Key = (Var, Option<Oid>, Option<(Oid, Oid)>, Oid);
         let mut keys: Vec<Key> = Vec::new();
         let (mut all_btree, mut all_hash) = (true, self.en.hashagg);
         for &c in &sj.uniq {
@@ -3915,7 +3934,18 @@ impl<'a> Solver<'_, 'a> {
             let Expr::Var(v) = cost::strip(rhs_arg) else {
                 return None;
             };
-            let family = self.mclause[c].map(|m| m.family);
+            // (a clause whose collation differs from its sides' isn't a
+            // merge clause here: its operator's own btree family)
+            let family = self.mclause[c].map(|m| m.family).or_else(|| {
+                (op.oprcanmerge && o.inputcollid != v.varcollid)
+                    .then(|| {
+                        cat.amops_of(o.opno)
+                            .filter(|a| a.amopmethod == BTREE_AM_OID && a.amopstrategy == BT_EQUAL)
+                            .map(|a| a.amopfamily)
+                            .min()
+                    })
+                    .flatten()
+            });
             all_btree &= family.is_some();
             // matches planner.c create_unique_paths: a cross-type IN
             // operator groups by its hash family's equality of the RHS type
@@ -3935,37 +3965,46 @@ impl<'a> Solver<'_, 'a> {
             if !(all_btree || all_hash) {
                 return None;
             }
-            keys.push((v.clone(), family, procs));
+            keys.push((v.clone(), family, procs, o.inputcollid));
         }
         if keys.is_empty() {
             return None;
         }
+        // matches initsplan.c compute_semijoin_info: the RHS exposes the
+        // join's collation, so input sorted under the column's own
+        // collation is not grouped compatibly
+        let relabeled = keys.iter().any(|k| k.3 != k.0.varcollid);
         let key_exprs: Vec<Expr> = keys.iter().map(|k| Expr::Var(k.0.clone())).collect();
         let key_refs: Vec<&Expr> = key_exprs.iter().collect();
         let ci = cheapest_of(&x.paths, false);
         let mut list = Vec::new();
         let mut rows = 0.0;
         if all_btree {
+            // (relabeled: none, the Unique's own keys are sorted on)
             let sort_pks: Vec<Pk> = keys
                 .iter()
-                .map(|(v, f, _)| {
+                .filter(|_| !relabeled)
+                .map(|(v, f, _, c)| {
                     let family = f.expect("btree");
                     let m = self.members.find(&Expr::Var(v.clone()));
                     Pk {
-                        vars: m.map_or(Vec::new(), |m| self.closure(&[m], Some(&x.relids), family)),
+                        vars: m.map_or(Vec::new(), |m| {
+                            self.closure(&[m], Some(&x.relids), family, *c)
+                        }),
                         opfamily: family,
+                        coll: *c,
                         reverse: false,
                         nulls_first: false,
                     }
                 })
                 .collect();
-            if sort_pks.iter().all(|pk| !pk.vars.is_empty()) {
-                let fams: Vec<(Var, Oid)> = keys
+            if relabeled || sort_pks.iter().all(|pk| !pk.vars.is_empty()) {
+                let fams: Vec<(Var, Oid, Oid)> = keys
                     .iter()
-                    .map(|(v, f, _)| (v.clone(), f.expect("btree")))
+                    .map(|(v, f, _, c)| (v.clone(), f.expect("btree"), *c))
                     .collect();
                 for (k, p) in x.paths.iter().enumerate() {
-                    let sorted = contained_in(&sort_pks, &p.pathkeys);
+                    let sorted = !relabeled && contained_in(&sort_pks, &p.pathkeys);
                     if !sorted && k != ci {
                         continue;
                     }
@@ -4020,7 +4059,7 @@ impl<'a> Solver<'_, 'a> {
                         child: p.shape.clone(),
                         keys: keys
                             .iter()
-                            .map(|(v, f, _)| (v.clone(), f.unwrap_or(0)))
+                            .map(|(v, f, _, c)| (v.clone(), f.unwrap_or(0), *c))
                             .collect(),
                         sort: None,
                         hash: Some(hash),
@@ -4444,8 +4483,9 @@ impl Planner<'_, '_> {
                 .map(|pk| {
                     let k = members.find(&pk.expr)?;
                     Some(Pk {
-                        vars: solver.closure(&[k], None, pk.opfamily),
+                        vars: solver.closure(&[k], None, pk.opfamily, pk.collation),
                         opfamily: pk.opfamily,
+                        coll: pk.collation,
                         reverse: pk.reverse,
                         nulls_first: pk.nulls_first,
                     })
@@ -4457,8 +4497,9 @@ impl Planner<'_, '_> {
                     .map(|pk| {
                         let k = members.find(&pk.expr)?;
                         Some(Pk {
-                            vars: solver.closure(&[k], None, pk.opfamily),
+                            vars: solver.closure(&[k], None, pk.opfamily, pk.collation),
                             opfamily: pk.opfamily,
+                            coll: pk.collation,
                             reverse: pk.reverse,
                             nulls_first: pk.nulls_first,
                         })
@@ -4495,6 +4536,7 @@ impl Planner<'_, '_> {
                                 .iter()
                                 .find(|w| {
                                     w.opfamily == pk.opfamily
+                                        && w.collation == pk.coll
                                         && w.reverse == pk.reverse
                                         && w.nulls_first == pk.nulls_first
                                         && members
@@ -4589,13 +4631,7 @@ fn merge_clause(
     if !l.is_disjoint(&r) {
         return None;
     }
-    // ponytail: our join pathkeys don't carry a collation, so the inputs get
-    // sorted by their own; an ICU clause collation that differs can't merge
-    // (keep the collation in Pk to lift this)
     let coll = o.inputcollid;
-    if coll != 0 && cat.is_icu_collation(coll) && o.args.iter().any(|a| a.collation() != coll) {
-        return None;
-    }
     let family = cat
         .amops_of(o.opno)
         .filter(|a| a.amopmethod == BTREE_AM_OID && a.amopstrategy == BT_EQUAL)
@@ -4615,6 +4651,7 @@ fn merge_clause(
         l: members.add(&o.args[0], op.oprleft),
         r: members.add(&o.args[1], op.oprright),
         family,
+        coll,
     })
 }
 
@@ -4669,11 +4706,15 @@ impl EcInfo {
         seed: &[VarKey],
         rels: Option<&BTreeSet<usize>>,
         family: Oid,
+        coll: Oid,
     ) -> Vec<VarKey> {
         let mut out: Vec<VarKey> = Vec::new();
         for &v in seed {
-            let class = (0..self.ecs.len())
-                .find(|&k| self.ecs[k].family() == family && self.keys[k].contains(&v));
+            let class = (0..self.ecs.len()).find(|&k| {
+                self.ecs[k].family() == family
+                    && self.ecs[k].coll == coll
+                    && self.keys[k].contains(&v)
+            });
             match class {
                 Some(k) => {
                     for &m in &self.keys[k] {
@@ -4917,7 +4958,7 @@ impl Builder<'_> {
                     .map_or(0, |p| p.amproc),
                 reverse: pk.reverse,
                 nulls_first: pk.nulls_first,
-                collation: None,
+                collation: Some(pk.coll),
             });
         }
         Plan::Sort {
@@ -5004,12 +5045,12 @@ impl Builder<'_> {
                         split: crate::nodes::AggSplit::Simple,
                         group: keys
                             .iter()
-                            .map(|(v, _)| SortKey {
+                            .map(|(v, _, c)| SortKey {
                                 col: col(v),
                                 cmp_proc: 0,
                                 reverse: false,
                                 nulls_first: false,
-                                collation: None,
+                                collation: Some(*c),
                             })
                             .collect(),
                         hashed: Some(h.clone()),
@@ -5022,7 +5063,7 @@ impl Builder<'_> {
                     None => {
                         let ukeys = keys
                             .iter()
-                            .map(|(v, family)| SortKey {
+                            .map(|(v, family, c)| SortKey {
                                 col: col(v),
                                 cmp_proc: self
                                     .cat
@@ -5030,10 +5071,16 @@ impl Builder<'_> {
                                     .map_or(0, |p| p.amproc),
                                 reverse: false,
                                 nulls_first: false,
-                                collation: None,
+                                collation: Some(*c),
                             })
-                            .collect();
+                            .collect::<Vec<_>>();
                         let child = match sort {
+                            Some(k) if k.is_empty() => Plan::Sort {
+                                keys: ukeys.clone(),
+                                exprs: Vec::new(),
+                                presorted: 0,
+                                child: Box::new(child),
+                            },
                             Some(k) => self.sort(child, k),
                             None => child,
                         };

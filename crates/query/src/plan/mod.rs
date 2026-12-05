@@ -560,10 +560,42 @@ fn preprocess_groupclause(q: &Query) -> Vec<SortGroupClause> {
     out
 }
 
-/// `subquery_planner`'s HAVING clauses without aggregates, volatile
-/// functions or subqueries are WHERE clauses (also kept in HAVING if there
-/// is no GROUP BY).
+/// `find_having_conflicts` (planner.c): the HAVING conjuncts that tell
+/// apart values GROUP BY treats as equal (another collation or equality),
+/// flattened. Before `flatten_group_vars`, while GROUP Vars carry the
+/// grouping collation.
+fn having_conflicts(cat: &CatalogSnapshot, q: &Query) -> Vec<Expr> {
+    let (Some(h), Some((rti, _))) = (&q.having_qual, q.group_rte()) else {
+        return Vec::new();
+    };
+    // group_var_eqop: GROUP Var attno counts the GROUP BY items in the
+    // target list
+    let eqops: Vec<Oid> = (q.group_clause.iter())
+        .filter(|g| (q.target_list.iter()).any(|t| t.ressortgroupref == g.tle_sort_group_ref))
+        .map(|g| g.eqop)
+        .collect();
+    let eqop_of = |v: &Var| match v.varno == rti && v.varlevelsup == 0 && v.varattno > 0 {
+        true => eqops.get(v.varattno as usize - 1).copied().unwrap_or(0),
+        false => 0,
+    };
+    let mut cs = Vec::new();
+    conjuncts(h.clone(), &mut cs);
+    cs.into_iter()
+        .filter(|c| wincond::grouping_conflict(cat, c, &eqop_of))
+        .map(|mut c| {
+            q.flatten_group_expr(&mut c);
+            c
+        })
+        .collect()
+}
+
+/// `flatten_group_exprs`, then `subquery_planner`'s HAVING clauses
+/// without aggregates, volatile functions, subqueries or grouping
+/// conflicts are WHERE clauses (also kept in HAVING if there is no GROUP
+/// BY).
 fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
+    let conflicts = having_conflicts(cat, q);
+    q.flatten_group_vars();
     fn keep(cat: &CatalogSnapshot, e: &Expr) -> bool {
         let volatile = |f: storage::Oid| cat.proc(f).is_some_and(|p| p.provolatile == b'v');
         match e {
@@ -602,8 +634,9 @@ fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
         });
         found
     };
-    let (stay, moved): (Vec<Expr>, Vec<Expr>) =
-        cs.into_iter().partition(|c| keep(cat, c) || grouped(c));
+    let (stay, moved): (Vec<Expr>, Vec<Expr>) = cs
+        .into_iter()
+        .partition(|c| keep(cat, c) || grouped(c) || conflicts.contains(c));
     let and = |mut v: Vec<Expr>| match v.len() {
         0 => None,
         1 => v.pop(),
@@ -1125,7 +1158,6 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // After preprocessing, so the GROUP BY expressions' subplans are made
     // once (subquery_planner); then the projection above the grouping
     // matches them again (setrefs.c).
-    q.flatten_group_vars();
     having_to_where(g.cat, &mut q);
     if q.grouping_sets.is_empty() {
         q.group_clause = preprocess_groupclause(&q);

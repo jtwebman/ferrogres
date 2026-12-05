@@ -616,6 +616,29 @@ pub fn sort_function(cat: &CatalogSnapshot, funcid: Oid, coll: Oid) -> Result<ty
     Ok(function_support(cat, funcid)?.0)
 }
 
+/// `ExecInitExprRec`'s RowCompareExpr: each column's btree comparison
+/// function, under its own collation (out of [`compile`]'s stack frame).
+fn row_compare_procs(cat: &CatalogSnapshot, r: &RowCompareExpr) -> Result<Vec<types::Support>> {
+    let mut cmps = Vec::new();
+    let colls = r.inputcollids.iter().copied().chain(std::iter::repeat(0));
+    for ((op, fam), coll) in r.opnos.iter().zip(&r.opfamilies).zip(colls) {
+        let o = cat.oper(*op).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for operator %u", *op
+            )
+        })?;
+        let p = cat.amproc(*fam, o.oprleft, o.oprright, 1).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "missing support function %d(%u,%u) in opfamily %u", 1, o.oprleft, o.oprright, *fam
+            )
+        })?;
+        cmps.push(collated_support(cat, p.amproc, coll)?);
+    }
+    Ok(cmps)
+}
+
 /// [`function_support`] under collation `coll`: ICU string comparisons,
 /// equality and hashing as the collation has them (`collated_builtin`).
 pub fn collated_support(cat: &CatalogSnapshot, funcid: Oid, coll: Oid) -> Result<types::Support> {
@@ -1576,34 +1599,12 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     .collect::<Result<_>>()?,
             }
         }
-        Expr::RowCompare(r) => {
-            let mut cmps = Vec::new();
-            for (op, fam) in r.opnos.iter().zip(&r.opfamilies) {
-                let o = cat.oper(*op).ok_or_else(|| {
-                    error!(
-                        sqlstate::INTERNAL_ERROR,
-                        "cache lookup failed for operator %u", *op
-                    )
-                })?;
-                let p = cat.amproc(*fam, o.oprleft, o.oprright, 1).ok_or_else(|| {
-                    error!(
-                        sqlstate::INTERNAL_ERROR,
-                        "missing support function %d(%u,%u) in opfamily %u",
-                        1,
-                        o.oprleft,
-                        o.oprright,
-                        *fam
-                    )
-                })?;
-                cmps.push(function_support(cat, p.amproc)?.0);
-            }
-            ExprState::RowCompare {
-                strategy: r.rctype,
-                cmps,
-                l: all(&r.largs)?,
-                r: all(&r.rargs)?,
-            }
-        }
+        Expr::RowCompare(r) => ExprState::RowCompare {
+            strategy: r.rctype,
+            cmps: row_compare_procs(cat, r)?,
+            l: all(&r.largs)?,
+            r: all(&r.rargs)?,
+        },
         Expr::NullTest(n) => {
             ExprState::NullTest(Box::new(c(&n.arg)?), n.nulltesttype == NullTestType::IsNull)
         }

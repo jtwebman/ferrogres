@@ -349,7 +349,14 @@ fn process_duplicate_ors(mut orlist: Vec<Expr>) -> Expr {
 }
 
 /// `applyRelabelType` (nodeFuncs.c).
-fn relabel(arg: Expr, typ: Oid, typmod: i32, coll: Oid, form: CoercionForm, loc: Loc) -> Expr {
+pub(super) fn relabel(
+    arg: Expr,
+    typ: Oid,
+    typmod: i32,
+    coll: Oid,
+    form: CoercionForm,
+    loc: Loc,
+) -> Expr {
     let mut arg = arg;
     while let Expr::Relabel(r) = arg {
         arg = *r.arg;
