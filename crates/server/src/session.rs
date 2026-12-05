@@ -341,6 +341,21 @@ fn run<S: Read + Write>(
     query.proc_number = proc;
     query.hub = Some(shared.hub.clone());
     query.stats_hub = Some(shared.stats.clone());
+    let sh = shared.clone();
+    query.signal = Some(Arc::new(move |pid, sig| {
+        let s = sh.sessions.lock().unwrap();
+        let Some(h) = s.get(&pid) else { return false };
+        if sig != query::Sig::Exists {
+            if sig == query::Sig::Terminate {
+                h.flags.terminate.store(true, Ordering::SeqCst);
+            }
+            h.flags.cancel.store(true, Ordering::SeqCst);
+            if sig == query::Sig::Terminate {
+                (h.wake)();
+            }
+        }
+        true
+    }));
     query.stats.borrow_mut().db = db.oid;
     let _listener = Unlisten(shared, pid);
     query.xact_end = Some(Box::new(crate::EndHook {

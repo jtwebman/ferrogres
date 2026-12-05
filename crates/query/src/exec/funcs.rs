@@ -651,6 +651,37 @@ pub fn native(prosrc: &str) -> Option<Native> {
             ));
             Ok(Some(Datum::from_bool(false)))
         }),
+        // signalfuncs.c
+        "pg_cancel_backend" => Scalar(|cx, a| {
+            let pid = a[0].as_ref().unwrap().as_i32();
+            match signal_backend(cx, pid, crate::Sig::Cancel)? {
+                Signal::Denied(msg, args) => Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to cancel query"
+                )
+                .detail(msg, args)),
+                r => Ok(Some(Datum::from_bool(matches!(r, Signal::Sent)))),
+            }
+        }),
+        "pg_terminate_backend" => Scalar(|cx, a| {
+            let pid = a[0].as_ref().unwrap().as_i32();
+            let timeout = a.get(1).and_then(|d| d.as_ref()).map_or(0, |d| d.as_i64());
+            if timeout < 0 {
+                return Err(error!(
+                    sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+                    "\"timeout\" must not be negative"
+                ));
+            }
+            match signal_backend(cx, pid, crate::Sig::Terminate)? {
+                Signal::Denied(msg, args) => Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to terminate process"
+                )
+                .detail(msg, args)),
+                Signal::Sent if timeout > 0 => wait_until_termination(cx, pid, timeout),
+                r => Ok(Some(Datum::from_bool(matches!(r, Signal::Sent)))),
+            }
+        }),
         // lockfuncs.c advisory locks
         "pg_advisory_lock_int8" | "pg_advisory_lock_int4" => adv!(Adv::Lock, false, false),
         "pg_advisory_lock_shared_int8" | "pg_advisory_lock_shared_int4" => {
@@ -1695,6 +1726,116 @@ fn advisory(
     } else {
         Datum::ByVal(0)
     }))
+}
+
+enum Signal {
+    Sent,
+    Failed,
+    /// The permission error's detail (msgid, args), which differs per caller.
+    Denied(&'static str, Vec<errors::Arg>),
+}
+
+/// pg_authid.dat ROLE_PG_SIGNAL_BACKEND.
+const ROLE_PG_SIGNAL_BACKEND: Oid = 4200;
+
+/// signalfuncs.c `pg_signal_backend`; the refusal's msgids depend on `sig`.
+fn signal_backend(cx: &FnCx, pid: i32, sig: crate::Sig) -> Result<Signal> {
+    let env = cx.env()?;
+    let cancel = sig == crate::Sig::Cancel;
+    let target = (env.session.stats_hub.as_ref())
+        .and_then(|h| (h.backends().into_iter()).find(|(p, b)| *p == pid && b.aux.is_empty()))
+        .map(|(_, b)| b.user);
+    let Some(target) = target else {
+        env.session.notices.borrow_mut().push(errors::report!(
+            Warning,
+            sqlstate::WARNING,
+            "PID %d is not a PostgreSQL backend process",
+            pid
+        ));
+        return Ok(Signal::Failed);
+    };
+    let cat = cx.io.cat;
+    if target == 0 || cat.is_superuser(target) {
+        if !env.superuser {
+            return Ok(if cancel {
+                Signal::Denied(
+                    "Only roles with the %s attribute may cancel queries of roles with the %s attribute.",
+                    errors::args!["SUPERUSER", "SUPERUSER"],
+                )
+            } else {
+                Signal::Denied(
+                    "Only roles with the %s attribute may terminate processes of roles with the %s attribute.",
+                    errors::args!["SUPERUSER", "SUPERUSER"],
+                )
+            });
+        }
+    } else if !cat.has_privs_of_role(env.role, target)
+        && !cat.has_privs_of_role(env.role, ROLE_PG_SIGNAL_BACKEND)
+    {
+        return Ok(if cancel {
+            Signal::Denied(
+                "Only roles with privileges of the role whose query is being canceled or with privileges of the \"%s\" role may cancel this query.",
+                errors::args!["pg_signal_backend"],
+            )
+        } else {
+            Signal::Denied(
+                "Only roles with privileges of the role whose process is being terminated or with privileges of the \"%s\" role may terminate this process.",
+                errors::args!["pg_signal_backend"],
+            )
+        });
+    }
+    if env.session.signal.as_ref().is_some_and(|f| f(pid, sig)) {
+        return Ok(Signal::Sent);
+    }
+    env.session.notices.borrow_mut().push(errors::report!(
+        Warning,
+        sqlstate::WARNING,
+        "could not send signal to process %d: %m",
+        pid,
+        "No such process"
+    ));
+    Ok(Signal::Failed)
+}
+
+/// signalfuncs.c `pg_wait_until_termination`.
+fn wait_until_termination(cx: &FnCx, pid: i32, timeout: i64) -> Result<Option<Datum>> {
+    let env = cx.env()?;
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64);
+    loop {
+        if !(env.session.signal.as_ref()).is_some_and(|f| f(pid, crate::Sig::Exists)) {
+            return Ok(Some(Datum::from_bool(true)));
+        }
+        if env.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(error!(
+                sqlstate::QUERY_CANCELED,
+                "canceling statement due to user request"
+            ));
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
+    }
+    let w = if timeout == 1 {
+        errors::report!(
+            Warning,
+            sqlstate::WARNING,
+            "backend with PID %d did not terminate within %lld millisecond",
+            pid,
+            timeout
+        )
+    } else {
+        errors::report!(
+            Warning,
+            sqlstate::WARNING,
+            "backend with PID %d did not terminate within %lld milliseconds",
+            pid,
+            timeout
+        )
+    };
+    env.session.notices.borrow_mut().push(w);
+    Ok(Some(Datum::from_bool(false)))
 }
 
 fn pg_sleep(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
