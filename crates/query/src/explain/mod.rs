@@ -4395,22 +4395,31 @@ impl<'a> Estimator<'a> {
                 funcs,
                 partition,
                 order,
+                clause,
                 child,
                 ..
             } => {
+                // matches costsize.c cost_windowagg
                 let input = self.est(child, lvl);
                 let mut per = QualCost::default();
                 for f in funcs {
                     per.per_tuple += cp.function_cost(self.cat, f.winfnoid);
-                    let ac = self.qual_cost(f.args.iter());
+                    let ac = self.qual_cost(f.args.iter().chain(&f.aggfilter));
                     per.startup += ac.startup;
                     per.per_tuple += ac.per_tuple;
                 }
                 per.per_tuple += cp.cpu_operator_cost * (partition.len() + order.len()) as f64
                     + cp.cpu_tuple_cost;
+                let startup = input.startup + per.startup;
+                let total = input.total + per.startup + per.per_tuple * input.rows;
+                let st = self.window_startup_tuples(clause, partition, order, child, lvl, input.rows);
                 Est {
-                    startup: input.startup + per.startup,
-                    total: input.total + per.startup + per.per_tuple * input.rows,
+                    startup: if st > 1.0 {
+                        startup + (total - startup) / input.rows * (st - 1.0)
+                    } else {
+                        startup
+                    },
+                    total,
                     rows: input.rows,
                     width: input.width,
                 }
@@ -5181,6 +5190,70 @@ impl<'a> Estimator<'a> {
             .flat_map(|e| e.vars())
             .any(|v| cost::numdistinct_ex(v, info(v).map(|i| i.3)).1);
         (cost::num_groups(exprs, input_rows, &info), default)
+    }
+
+    /// costsize.c `get_windowclause_startup_tuples`: the input rows a
+    /// WindowAgg reads before its first output row.
+    fn window_startup_tuples(
+        &self,
+        wc: &WindowClause,
+        partition: &[SortKey],
+        order: &[SortKey],
+        child: &'a Plan,
+        lvl: usize,
+        input_rows: f64,
+    ) -> f64 {
+        use parser::ast::*;
+        let fo = wc.frame_options;
+        let partition_tuples = if partition.is_empty() {
+            input_rows
+        } else {
+            input_rows / self.groups(child, lvl, partition.iter().map(|k| k.col), input_rows)
+        };
+        let peer_tuples = if order.is_empty() {
+            1.0
+        } else {
+            partition_tuples
+                / self.groups(child, lvl, order.iter().map(|k| k.col), partition_tuples)
+        };
+        let ret = if fo & FRAMEOPTION_END_UNBOUNDED_FOLLOWING != 0 {
+            partition_tuples
+        } else if fo & FRAMEOPTION_END_CURRENT_ROW != 0 {
+            if fo & FRAMEOPTION_ROWS != 0 {
+                1.0
+            } else if order.is_empty() {
+                partition_tuples
+            } else {
+                peer_tuples
+            }
+        } else if fo & FRAMEOPTION_END_OFFSET_FOLLOWING != 0 {
+            let guess = partition_tuples / peer_tuples * cost::DEFAULT_INEQ_SEL;
+            let n = match &wc.end_offset {
+                Some(Expr::Const(c)) => match &c.value {
+                    None => 1.0,
+                    Some(v) => match c.consttype {
+                        types::typoid::INT2 => v.as_i16() as f64,
+                        types::typoid::INT4 => v.as_i32() as f64,
+                        types::typoid::INT8 => v.as_i64() as f64,
+                        _ => guess,
+                    },
+                },
+                _ => guess,
+            };
+            if fo & FRAMEOPTION_ROWS != 0 {
+                n + 1.0
+            } else {
+                peer_tuples * (n + 1.0)
+            }
+        } else {
+            1.0
+        };
+        let ret = if partition.is_empty() && order.is_empty() {
+            ret.min(partition_tuples)
+        } else {
+            (ret + 1.0).min(partition_tuples)
+        };
+        clamp_row_est(ret)
     }
 
     /// `estimate_num_groups` over output columns `cols` of `child`.

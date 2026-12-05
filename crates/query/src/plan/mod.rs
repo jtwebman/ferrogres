@@ -1532,6 +1532,26 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     cheap.push(i == 0);
                 }
                 cands
+            } else if q.has_window_funcs {
+                // create_window_paths: from the cheapest total path and
+                // those sorted (partly) for the first window
+                let tlist: Vec<Expr> = q.target_list.iter().map(|t| t.expr.clone()).collect();
+                let mut cands = Vec::new();
+                for (i, (child, keys)) in p.input_paths(child, searched).into_iter().enumerate() {
+                    let order = if i == 0 && keys.is_empty() {
+                        p.scan_order.clone()
+                    } else {
+                        p.clauses_of(&keys)
+                    };
+                    let plan = Plan::Result {
+                        tlist: tlist.clone(),
+                        qual: top_quals.clone(),
+                        child: child.map(Box::new),
+                    };
+                    cands.push((plan, Some(order)));
+                    cheap.push(i == 0);
+                }
+                cands
             } else {
                 vec![(
                     Plan::Result {
@@ -4579,14 +4599,31 @@ impl Planner<'_, '_> {
     fn upper_sets(&self) -> Vec<Vec<indxpath::PathKey>> {
         let q = self.q;
         let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
-        if q.command_type != CmdType::Select
-            || !q.grouping_sets.is_empty()
-            || q.has_window_funcs
-            || !(grouped || !q.distinct_clause.is_empty())
-        {
+        if q.command_type != CmdType::Select || !q.grouping_sets.is_empty() {
+            return Vec::new();
+        }
+        if q.has_window_funcs {
+            // the first window's sort (window_pathkeys)
+            return match grouped {
+                false => vec![self.window_pathkeys()].into_iter().filter(|k| !k.is_empty()).collect(),
+                true => Vec::new(),
+            };
+        }
+        if !(grouped || !q.distinct_clause.is_empty()) {
             return Vec::new();
         }
         self.upper_want(&[]).unordered
+    }
+
+    /// `make_pathkeys_for_window` of the first active window (empty if
+    /// none or some key isn't sortable).
+    fn window_pathkeys(&self) -> Vec<indxpath::PathKey> {
+        let (q, cat) = (self.q, self.cat);
+        let tlist: Vec<Expr> = q.target_list.iter().map(|t| t.expr.clone()).collect();
+        match active_windows(cat, q, &tlist).2.into_iter().next() {
+            Some((_, keys)) => indxpath::sort_pathkeys(cat, &q.target_list, &keys, &[]).unwrap_or_default(),
+            None => Vec::new(),
+        }
     }
 
     /// `standard_qp_callback` for a grouped or DISTINCT query: the
@@ -4599,8 +4636,14 @@ impl Planner<'_, '_> {
         let group = self.group_pathkeys().0;
         let distinct = sort(&q.distinct_clause);
         let order = sort(&q.sort_clause);
+        let window = match q.has_window_funcs {
+            true => self.window_pathkeys(),
+            false => Vec::new(),
+        };
         let pathkeys = if !group.is_empty() {
             group.clone()
+        } else if !window.is_empty() {
+            window.clone()
         } else if distinct.len() > order.len() {
             distinct.clone()
         } else {

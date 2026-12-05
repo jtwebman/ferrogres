@@ -975,16 +975,23 @@ struct Path {
     pathkeys: Vec<Pk>,
 }
 
-/// `compare_path_costs_fuzzily` (no `consider_startup`).
-fn compare(a: &Path, b: &Path, fuzz: f64) -> std::cmp::Ordering {
+/// `compare_path_costs_fuzzily`; `None` = different (one cheaper in
+/// total, the other at startup, with `startup`: `consider_startup`).
+fn compare(a: &Path, b: &Path, fuzz: f64, startup: bool) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering::*;
     if a.disabled != b.disabled {
-        return a.disabled.cmp(&b.disabled);
+        return Some(a.disabled.cmp(&b.disabled));
     }
     let (a, b) = (a.est, b.est);
-    if a.total > b.total * fuzz {
+    Some(if a.total > b.total * fuzz {
+        if startup && b.startup > a.startup * fuzz {
+            return None;
+        }
         Greater
     } else if b.total > a.total * fuzz {
+        if startup && a.startup > b.startup * fuzz {
+            return None;
+        }
         Less
     } else if a.startup > b.startup * fuzz {
         Greater
@@ -992,7 +999,7 @@ fn compare(a: &Path, b: &Path, fuzz: f64) -> std::cmp::Ordering {
         Less
     } else {
         Equal
-    }
+    })
 }
 
 /// Pathkeys of the same equivalence class and order (`a` of some
@@ -1016,16 +1023,18 @@ fn contained_in(want: &[Pk], have: &[Pk]) -> bool {
 }
 
 /// `add_path` among paths of one relation (same rows, no
-/// parameterization).
-fn add_path(list: &mut Vec<Path>, new: Path) {
+/// parameterization); `startup`: the relation's `consider_startup`.
+fn add_path(list: &mut Vec<Path>, new: Path, startup: bool) {
     use std::cmp::Ordering::*;
     let mut insert_at = 0;
     let mut i = 0;
     while i < list.len() {
         let old = &list[i];
         let mut remove_old = false;
-        let costcmp = compare(&new, old, FUZZ);
-        if let Some(keyscmp) = compare_pathkeys(&new.pathkeys, &old.pathkeys) {
+        let costcmp = compare(&new, old, FUZZ, startup);
+        if let (Some(costcmp), Some(keyscmp)) =
+            (costcmp, compare_pathkeys(&new.pathkeys, &old.pathkeys))
+        {
             match (costcmp, keyscmp) {
                 // (a parallel-safe path goes only to a parallel-safe one)
                 (Equal, Less) => remove_old = new.par_unsafe <= old.par_unsafe,
@@ -1037,7 +1046,7 @@ fn add_path(list: &mut Vec<Path>, new: Path) {
                     remove_old = true;
                 }
                 (Equal, Equal) => {
-                    if compare(&new, old, 1.0000000001) == Less {
+                    if compare(&new, old, 1.0000000001, startup) == Some(Less) {
                         remove_old = true;
                     } else {
                         return;
@@ -1245,9 +1254,17 @@ struct Solver<'s, 'a> {
     req: &'s HashMap<usize, BTreeSet<usize>>,
     /// The top join relation's partial paths (for partial aggregation).
     top_partial: RefCell<Vec<Path>>,
+    /// The query's LIMIT with a row count (or an EXISTS subquery's one
+    /// row): `tuple_fraction > 0`, so relations `consider_startup`.
+    limit: Option<super::cost::LimitArgs>,
 }
 
 impl<'a> Solver<'_, 'a> {
+    /// [`add_path`] into a relation's (not partial) path list.
+    fn add_path(&self, list: &mut Vec<Path>, new: Path) {
+        add_path(list, new, self.limit.is_some())
+    }
+
     /// The relations outside `rels` that LATERAL references in them read
     /// (a path's `required_outer`).
     fn req(&self, rels: &BTreeSet<usize>) -> BTreeSet<usize> {
@@ -2261,7 +2278,7 @@ impl<'a> Solver<'_, 'a> {
             strategies,
         };
         let est = if mat { matest } else { bare };
-        add_path(
+        self.add_path(
             list,
             self.join_path(s, method, o, i, commuted, est, disabled, pathkeys),
         );
@@ -2415,7 +2432,7 @@ impl<'a> Solver<'_, 'a> {
                     off,
                     pathkeys.clone(),
                 );
-                add_path(list, p);
+                self.add_path(list, p);
                 // (a unique inner side needs a parameterized path)
                 if !s.unique
                     && let Some(mp) = self.memoize_path(s, o, &ci, keys.clone(), true)
@@ -2430,7 +2447,7 @@ impl<'a> Solver<'_, 'a> {
                         false,
                     );
                     let p = self.join_path(s, Method::Nest, o, &mp, Vec::new(), e, off, pathkeys);
-                    add_path(list, p);
+                    self.add_path(list, p);
                 }
             }
             return;
@@ -2490,7 +2507,7 @@ impl<'a> Solver<'_, 'a> {
                         !self.en.nestloop as u32,
                         pathkeys.clone(),
                     );
-                    add_path(list, p);
+                    self.add_path(list, p);
                     if let Some(m) = matpath {
                         let e = cp.nestloop_ex(
                             o.est,
@@ -2511,7 +2528,7 @@ impl<'a> Solver<'_, 'a> {
                             0,
                             pathkeys.clone(),
                         );
-                        add_path(list, p);
+                        self.add_path(list, p);
                     }
                     for (r, pp) in &pps {
                         let ip = Path {
@@ -2557,7 +2574,7 @@ impl<'a> Solver<'_, 'a> {
                             !self.en.nestloop as u32,
                             pathkeys.clone(),
                         );
-                        add_path(list, p);
+                        self.add_path(list, p);
                         // get_memoize_path: with a unique inner side, every
                         // qual of the join must be the scan's
                         let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
@@ -2584,7 +2601,7 @@ impl<'a> Solver<'_, 'a> {
                                 !self.en.nestloop as u32,
                                 pathkeys.clone(),
                             );
-                            add_path(list, p);
+                            self.add_path(list, p);
                         }
                     }
                 }
@@ -2601,7 +2618,7 @@ impl<'a> Solver<'_, 'a> {
             let outers = if so == to { vec![so] } else { vec![so, to] };
             for k in outers {
                 let p = self.hash_path(s, &h, &s.outer[k], &ci, false);
-                add_path(list, p);
+                self.add_path(list, p);
             }
         }
     }
@@ -2785,7 +2802,7 @@ impl<'a> Solver<'_, 'a> {
                         off,
                         pathkeys.clone(),
                     );
-                    add_path(plist, p);
+                    add_path(plist, p, false);
                 }
                 for (r, pp) in &pps {
                     let ip = Path {
@@ -2829,7 +2846,7 @@ impl<'a> Solver<'_, 'a> {
                         off,
                         pathkeys.clone(),
                     );
-                    add_path(plist, p);
+                    add_path(plist, p, false);
                 }
                 if let Some(m) = matpath {
                     let e = cp.nestloop_ex(
@@ -2842,7 +2859,7 @@ impl<'a> Solver<'_, 'a> {
                         false,
                     );
                     let p = self.join_path(s, Method::NestMat, o, &ci, Vec::new(), e, 0, pathkeys);
-                    add_path(plist, p);
+                    add_path(plist, p, false);
                 }
             }
         }
@@ -2886,7 +2903,7 @@ impl<'a> Solver<'_, 'a> {
                 && self.env.par.hash
             {
                 let p = self.hash_path(s, &h, co, pi, true);
-                add_path(plist, p);
+                add_path(plist, p, false);
             }
             if !matches!(
                 s.jointype,
@@ -2894,7 +2911,7 @@ impl<'a> Solver<'_, 'a> {
             ) && let Some(si) = safe_inner
             {
                 let p = self.hash_path(s, &h, co, si, false);
-                add_path(plist, p);
+                add_path(plist, p, false);
             }
         }
     }
@@ -2959,7 +2976,7 @@ impl<'a> Solver<'_, 'a> {
             new.push(gather(&cheapest, Some((keys.to_vec(), true))));
         }
         for g in new {
-            add_path(&mut rel.paths, g);
+            self.add_path(&mut rel.paths, g);
         }
     }
 
@@ -2999,7 +3016,7 @@ impl<'a> Solver<'_, 'a> {
         let (partial, paths): (Vec<Path>, Vec<Path>) =
             paths.into_iter().partition(|p| self.workers(&p.shape) > 0);
         for p in partial {
-            add_path(&mut plist, p);
+            add_path(&mut plist, p, false);
         }
         Ok((paths, plist, rels))
     }
@@ -3196,9 +3213,16 @@ impl<'a> Solver<'_, 'a> {
     /// sorted already; the final width is `width`.
     fn ordered(&self, paths: &[Path], width: i32) -> (Path, bool) {
         let ci = cheapest_of(paths, false);
-        if self.query.is_empty() {
+        if self.query.is_empty() && self.limit.is_none() {
             return (paths[ci].clone(), false);
         }
+        // a LIMIT bounds the sort (`limit_tuples`)
+        let limit_tuples = match self.limit {
+            Some((off, Some(Some(n)))) if !matches!(off, Some(None)) => {
+                Some(n + off.flatten().unwrap_or(0.0))
+            }
+            _ => None,
+        };
         let mut fl: Vec<Path> = Vec::new();
         let mut sorted: Vec<(*const Shape, bool)> = Vec::new();
         for (i, p) in paths.iter().enumerate() {
@@ -3213,17 +3237,27 @@ impl<'a> Solver<'_, 'a> {
             }
             let mut cand = p.clone();
             if !is_sorted {
-                cand.est = self.est.cp.sort(Est { width, ..p.est }, None);
+                cand.est = self.est.cp.sort(Est { width, ..p.est }, limit_tuples);
                 cand.disabled += !self.en.sort as u32;
             }
             cand.pathkeys = self.query.clone();
+            // the final relation's LIMIT paths (get_cheapest_fractional_path)
+            if let Some((off, cnt)) = self.limit {
+                cand.est = self.est.cp.limit(cand.est, off, cnt);
+            }
             sorted.push((Rc::as_ptr(&p.shape), is_sorted));
-            add_path(&mut fl, cand);
+            add_path(&mut fl, cand, self.limit.is_some());
         }
         let best = cheapest(&fl);
         let is_sorted = sorted
             .iter()
-            .any(|&(s, y)| y && s == Rc::as_ptr(&best.shape));
+            .any(|&(s, y)| y && s == Rc::as_ptr(&best.shape))
+            && !self.query.is_empty();
+        // the chosen path itself, not its LIMIT
+        let best = (paths.iter())
+            .find(|p| Rc::ptr_eq(&p.shape, &best.shape))
+            .cloned()
+            .unwrap_or(best);
         (best, is_sorted)
     }
 
@@ -3902,7 +3936,7 @@ impl<'a> Solver<'_, 'a> {
                     };
                     let est = self.est.unique_est(input, &key_refs, false, LVL);
                     rows = est.rows;
-                    add_path(
+                    self.add_path(
                         &mut list,
                         Path {
                             par_unsafe: false,
@@ -3931,7 +3965,7 @@ impl<'a> Solver<'_, 'a> {
                 nbuckets: cp.hashagg_buckets(entry, est.rows, 0),
                 partitions: cp.hash_agg_set_limits(entry, est.rows).2,
             };
-            add_path(
+            self.add_path(
                 &mut list,
                 Path {
                     par_unsafe: false,
@@ -4325,6 +4359,13 @@ impl Planner<'_, '_> {
                 distinct: &distinct,
                 req: &req,
                 top_partial: RefCell::default(),
+                limit: match (q.limit_count.is_some() || q.limit_offset.is_some())
+                    .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()))
+                {
+                    Some(l) if l.1.is_some() => Some(l),
+                    Some(_) => None,
+                    None => self.exists.then_some((None, Some(Some(1.0)))),
+                },
             };
             solver.query = (order.iter())
                 .map(|pk| {
