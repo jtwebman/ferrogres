@@ -3867,7 +3867,8 @@ impl Planner<'_, '_> {
                     cmp_proc: 0,
                     reverse: false,
                     nulls_first: false,
-                    collation: None,
+                    // hashing under a nondeterministic collation needs it
+                    collation: Some(groups[i].collation()),
                 }
             });
         }
@@ -4072,7 +4073,7 @@ impl Planner<'_, '_> {
                         cmp_proc: 0,
                         reverse: false,
                         nulls_first: false,
-                        collation: None,
+                        collation: Some(tl[sort_group_col(tl, c)].expr.collation()),
                     })
                     .collect::<Vec<_>>();
                 cands.push((self.hashed_distinct(plan.clone(), group, procs), Vec::new()));
@@ -4367,7 +4368,7 @@ impl Planner<'_, '_> {
                     cmp_proc: 0,
                     reverse: false,
                     nulls_first: false,
-                    collation: None,
+                    collation: Some(tl[sort_group_col(tl, c)].expr.collation()),
                 })
                 .collect();
             partials.push((self.hashed_distinct(input, group, procs), false));
@@ -6103,7 +6104,7 @@ impl Planner<'_, '_> {
                         cmp_proc: 0,
                         reverse: false,
                         nulls_first: false,
-                        collation: None,
+                        collation: op.col_collations.get(col).copied(),
                     })
                     .collect();
                 cands.push(self.hashed_distinct(plan.clone(), group, procs));
@@ -6168,7 +6169,7 @@ impl Planner<'_, '_> {
                     cmp_proc: 0,
                     reverse: false,
                     nulls_first: false,
-                    collation: None,
+                    collation: op.col_collations.get(col).copied(),
                 })
                 .collect()
         };
