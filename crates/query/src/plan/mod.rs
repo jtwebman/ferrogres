@@ -589,10 +589,13 @@ fn having_conflicts(cat: &CatalogSnapshot, q: &Query) -> Vec<Expr> {
         .collect()
 }
 
-/// `subquery_planner`'s HAVING clauses without aggregates, volatile
-/// functions, subqueries or grouping `conflicts` are WHERE clauses (also
-/// kept in HAVING if there is no GROUP BY).
-fn having_to_where(cat: &CatalogSnapshot, q: &mut Query, conflicts: &[Expr]) {
+/// `flatten_group_exprs`, then `subquery_planner`'s HAVING clauses
+/// without aggregates, volatile functions, subqueries or grouping
+/// conflicts are WHERE clauses (also kept in HAVING if there is no GROUP
+/// BY).
+fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
+    let conflicts = having_conflicts(cat, q);
+    q.flatten_group_vars();
     fn keep(cat: &CatalogSnapshot, e: &Expr) -> bool {
         let volatile = |f: storage::Oid| cat.proc(f).is_some_and(|p| p.provolatile == b'v');
         match e {
@@ -1155,9 +1158,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // After preprocessing, so the GROUP BY expressions' subplans are made
     // once (subquery_planner); then the projection above the grouping
     // matches them again (setrefs.c).
-    let conflicts = having_conflicts(g.cat, &q);
-    q.flatten_group_vars();
-    having_to_where(g.cat, &mut q, &conflicts);
+    having_to_where(g.cat, &mut q);
     if q.grouping_sets.is_empty() {
         q.group_clause = preprocess_groupclause(&q);
     }
