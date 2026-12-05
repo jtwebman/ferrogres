@@ -471,10 +471,11 @@ impl State {
         for r in ins {
             self.release_conflict(r, id);
         }
-        if !partial && let Some(s) = self.sxacts.remove(&id) {
-            if let Some(x) = s.top_xid {
-                self.by_xid.remove(&x);
-            }
+        if !partial
+            && let Some(s) = self.sxacts.remove(&id)
+            && let Some(x) = s.top_xid
+        {
+            self.by_xid.remove(&x);
         }
     }
 

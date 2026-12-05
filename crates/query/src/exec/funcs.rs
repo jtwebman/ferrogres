@@ -373,8 +373,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let pids = cx.env()?.xact.cluster().blocking_pids(pid);
             Ok(Some(int4_array(pids)))
         }),
-        // lockfuncs.c pg_safe_snapshot_blocking_pids: no SSI yet, so no
-        // safe-snapshot waits (predicate.c GetSafeSnapshotBlockingPids)
+        // lockfuncs.c pg_safe_snapshot_blocking_pids: no DEFERRABLE
+        // safe-snapshot waits yet (predicate.c GetSafeSnapshotBlockingPids)
         "pg_safe_snapshot_blocking_pids" => Scalar(|_, _| Ok(Some(int4_array(Vec::new())))),
         // waitfuncs.c pg_isolation_test_session_is_blocked (no injection
         // points or safe-snapshot waits here)
@@ -1615,7 +1615,7 @@ fn predicate_locks(cx: &FnCx, x: &storage::Transaction) -> Vec<Result<Row>> {
                 r[4] = Some(Datum::from_i16(t.off as i16));
             }
             r[10] = text("1/1");
-            r[11] = Some(Datum::from_i32(pid));
+            r[11] = (pid != 0).then(|| Datum::from_i32(pid));
             r[12] = text("SIReadLock");
             r[13] = Some(Datum::from_bool(true));
             r[14] = Some(Datum::from_bool(false));
