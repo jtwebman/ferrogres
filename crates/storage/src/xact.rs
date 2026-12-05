@@ -1359,6 +1359,9 @@ impl Transaction {
         *self.combos.borrow_mut() = Combos::default();
         self.done.set(false);
         self.start_time.set(start_time);
+        // what the statement did is committed: a later lock wait can't
+        // start it over
+        self.retry_mark.set(None);
         r
     }
 

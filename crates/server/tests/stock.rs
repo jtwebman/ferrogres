@@ -3460,15 +3460,17 @@ fn cic_concurrent_writers() {
         (0, Run("set enable_bitmapscan = off")),
         (
             0,
+            Run("explain (costs off) select sum(id) from ci where lck(id) >= 0"),
+        ),
+        (
+            0,
             Run("select count(*), sum(id) from ci where lck(id) >= 0"),
         ),
         (0, Run("select count(*) from ci where lck(id) = 2000")),
         (0, Run("select count(*) from ci where lck(id) = 3000")),
     ];
     let (stock, ours) = both(&bin);
-    let a = lock_steps(&stock, 4, steps);
-    eprintln!("STOCK OK");
-    let b = lock_steps(&ours, 4, steps);
+    let (a, b) = (lock_steps(&stock, 4, steps), lock_steps(&ours, 4, steps));
     assert!(
         a.iter().any(|l| l.contains("blocks: true")),
         "{}",
@@ -8108,7 +8110,6 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
             .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|_| panic!("no reply from session {i}"))
     };
-    let dbg = std::env::var("LK_DEBUG").is_ok();
     for &(i, step) in steps {
         match step {
             Lk::Run(sql) => {
@@ -8127,22 +8128,12 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
                 std::thread::sleep(Duration::from_millis(300));
                 let early = rx[i].try_recv().ok();
                 out.push(format!("{i}: (pending: {})", early.is_none()));
-                if dbg && early.is_some() {
-                    eprintln!(
-                        "LOG: {}",
-                        std::fs::read_to_string(srv.dir.join("log")).unwrap_or_default()
-                    );
-                }
                 out.extend(early.unwrap_or_default());
             }
             Lk::Await => {
                 out.push(format!("{i}: (done)"));
                 out.extend(reply(i));
             }
-        }
-        if dbg {
-            eprintln!("{}", out.join("\n"));
-            out.clear();
         }
     }
     drop(tx);
