@@ -1425,11 +1425,19 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: repro matches stock with a concurrent old snapshot; case in a stock test (two sessions); stock 0 diffs.
 
 ### P1-247 partition-wise join (enable_partitionwise_join)
-- status: doing (agent, branch p1-247)
+- status: done
+- note: partition_join 105→91. plan/joinpath/partwise.rs (try_partitionwise_join, build_joinrel_partition_info, have_partkey_equi_join, generate_partitionwise_join_paths): per-partition solvers with translated clauses/ECs, Append of cheapest child joins competing at every level; equal bounds only; inner/left/semi/anti incl. empty/pruned rules; Enable.enable_partitionwise_join; EC-redundant ORDER BY keys dropped (also non-partitioned). Left → P1-248.
 - deps: —
 - owns: crates/query (plan: joinrels partition-wise join, partition bounds matching, child join rels, append of child joins)
 - do: 205 run: partition_join (105 hunks) — stock joins matching partitions pairwise when enable_partitionwise_join is on (joinrels.c try_partitionwise_join, partition_bounds_merge / partition_bounds_equal, build_child_join_rel, adjust_child_relids, generate_partitionwise_join_paths), incl. outer joins, multi-level partitioning, default/null partitions, unequal bounds merging (PG13+ advanced partition matching), and plans appending child joins. Then partition_aggregate (36 hunks) needs partition-wise aggregation (separate task).
 - done when: partition_join hunk count drops substantially (report); stock 0 diffs.
+
+### P1-248 partition-wise join part 2: FULL joins, multi-level, unequal bounds, ordered/parallel appends
+- status: doing (agent, branch p1-248)
+- deps: P1-247
+- owns: crates/query (plan/joinpath/partwise.rs, partbounds merge)
+- do: P1-247 left: FULL joins (built through ferrogres' own outer-join path), sub-partitioned tables (recursive child join rels), partition_bounds_merge for unequal range/list bounds incl. default/NULL partitions, LATERAL refs / join PHVs / whole-row columns over the parent, Merge Append and parallel appends of child joins, child join widths counting qual-only columns (12 vs 8), redundant Join Filter stock keeps in 3-way NL over index scan, constraint-excluded tables as empty (not pruned). Then partition_aggregate (partition-wise aggregation) as a follow-up task.
+- done when: partition_join count drops substantially (report); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2143,6 +2151,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-247: partition-wise join (equal bounds); partition_join 105→91.
 - P1-243: constant folding after pull-up; whole rows at scans.
 - P1-246: concurrent index builds use an MVCC snapshot (indexing in full schedule).
 - P1-244: ICU collations sort like stock (Rust UCA, CLDR 49 root); oracle test identical.
