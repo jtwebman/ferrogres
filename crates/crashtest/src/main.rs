@@ -251,7 +251,10 @@ fn worker(kind: Kind, me: usize, cfg: Config, seed: u64, sh: Arc<Shared>) {
                 let first = sh.next_id.fetch_add(k, Relaxed);
                 let ids: Vec<i64> = (first..first + k).collect();
                 let ins = |id: i64| format!("INSERT INTO log VALUES ({id}, {me}, md5('{id}'))");
-                let sql = if k == 1 {
+                let sql = if k == 1 && first % 2 == 0 {
+                    // a speculative insertion (new id: always goes ahead)
+                    format!("{} ON CONFLICT (id) DO NOTHING", ins(first))
+                } else if k == 1 {
                     ins(first)
                 } else {
                     let body: Vec<String> = ids.iter().map(|&i| ins(i)).collect();

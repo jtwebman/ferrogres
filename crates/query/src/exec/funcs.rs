@@ -1597,6 +1597,11 @@ fn other_backend_locks(x: &storage::Transaction, me: i32) -> Vec<Result<Row>> {
                     r[1] = Some(Datum::from_oid(t.0));
                     r[2] = Some(Datum::from_oid(t.1));
                 }
+                LockTag::Rel(t) if t.3 == storage::lmgr::SPEC_TOKEN => {
+                    r[0] = text("spectoken");
+                    r[6] = Some(Datum::from_oid(t.0));
+                    r[8] = Some(Datum::from_oid(t.1));
+                }
                 LockTag::Rel(t) => {
                     r[0] = text("advisory");
                     r[1] = Some(Datum::from_oid(t.0));

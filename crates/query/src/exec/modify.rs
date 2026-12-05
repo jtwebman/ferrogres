@@ -2459,9 +2459,12 @@ impl<'c> Mt<'c, '_, '_> {
         let leaf_conflict = (self.leaf_conflicts.iter())
             .find(|l| l.0 == tableoid)
             .map(|l| &l.1);
+        // the new row, inserted speculatively
+        let mut spec = None;
         if let Some(c) = self.conflict.as_ref().or(leaf_conflict) {
             // (`vlock:` in ExecInsert: start over when the conflicting row
-            // changed before it could be locked)
+            // changed before it could be locked, or another transaction's
+            // equal key came in while ours was inserted)
             loop {
                 cx.check_cancel()?;
                 let mut hit = None;
@@ -2474,6 +2477,30 @@ impl<'c> Mt<'c, '_, '_> {
                     }
                 }
                 let Some(h) = hit else {
+                    if t.indexes.is_empty() {
+                        break;
+                    }
+                    // ExecInsert's speculative insertion: others meeting
+                    // the new row wait for our token, not our transaction
+                    let token = cx.xact.spec_lock_acquire()?;
+                    let tid = heapam::insert_speculative(cx.xact, t.loc, &t.desc, &wrow, token)?;
+                    cx.stat(|s, n| s.count_insert(t.rel.oid, n, 1));
+                    let arbiters: Vec<storage::Oid> =
+                        c.arbiters.iter().map(|&i| t.indexes[i].oid).collect();
+                    let conflict = crate::indexcmds::insert_entries_spec(
+                        cx, t.loc, &t.indexes, &wrow, tid, &arbiters,
+                    )?;
+                    if conflict {
+                        heapam::abort_speculative(cx.xact, t.loc, tid, &t.desc)?;
+                        cx.stat(|s, n| s.count_delete(t.rel.oid, n));
+                    } else {
+                        heapam::finish_speculative(cx.xact, t.loc, tid)?;
+                    }
+                    cx.xact.spec_lock_release(token)?;
+                    if conflict {
+                        continue;
+                    }
+                    spec = Some(tid);
                     break;
                 };
                 if c.plan.action == OnConflictKind::Nothing {
@@ -2541,7 +2568,10 @@ impl<'c> Mt<'c, '_, '_> {
         let mut hot = (false, false);
         let mut mode = heapam::LockMode::Exclusive;
         let done = match (operation, old) {
-            (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, &wrow)?),
+            (CmdType::Insert, _) => Ok(match spec {
+                Some(tid) => tid,
+                None => heapam::insert(cx.xact, t.loc, &t.desc, &wrow)?,
+            }),
             (CmdType::Update, Some(tid)) => {
                 let w = cx.wait(&t.rel.relname);
                 let fetched;
@@ -2614,6 +2644,7 @@ impl<'c> Mt<'c, '_, '_> {
             hot.0 &= o.0 == tid.0;
         }
         cx.stat(|s, n| match (operation, old) {
+            (CmdType::Insert, _) if spec.is_some() => {}
             (CmdType::Insert, _) => s.count_insert(t.rel.oid, n, 1),
             (CmdType::Update, Some(o)) => s.count_update(t.rel.oid, n, hot.0, o.0 != tid.0),
             _ => s.count_delete(t.rel.oid, n),
@@ -2621,7 +2652,7 @@ impl<'c> Mt<'c, '_, '_> {
         if let Some(o) = old {
             self.mine.insert((t.rel.oid, o));
         }
-        if operation != CmdType::Delete {
+        if operation != CmdType::Delete && spec.is_none() {
             crate::indexcmds::update_entries(cx, t.loc, &t.indexes, &wrow, tid, hot)?;
         }
         if let Some(rt) = trig {

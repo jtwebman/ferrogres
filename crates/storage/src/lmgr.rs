@@ -16,6 +16,9 @@
 //!
 //! Deadlock detection: [`deadlock`].
 //!
+//! Speculative insertion tokens (`SpeculativeInsertionLockAcquire`) are
+//! lock tags of the same table.
+//!
 //! Not here yet: tuple locks that queue waiters fairly, other lock tags.
 
 mod deadlock;
@@ -23,7 +26,7 @@ mod deadlock;
 use crate::{Cluster, Oid, Result, Tid, Transaction, TransactionId};
 use errors::{Msg, PgError, error, sqlstate};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -225,6 +228,10 @@ fn describe(tag: LockTag) -> Msg {
             id: "relation %u of database %u",
             args: errors::args![t.1, t.0],
         },
+        LockTag::Rel(t) if t.3 == SPEC_TOKEN => Msg {
+            id: "speculative token %u of transaction %u",
+            args: errors::args![t.1, t.0],
+        },
         LockTag::Rel(t) => Msg {
             id: "advisory lock [%u,%u,%u,%u]",
             args: errors::args![t.0, t.1, t.2, t.3 as u32],
@@ -234,8 +241,13 @@ fn describe(tag: LockTag) -> Msg {
 
 /// A lock tag: `(database, relation, 0, 0)` (`SET_LOCKTAG_RELATION`; database
 /// 0 for a shared relation) or an advisory lock `(database, key1, key2,
-/// key4)` with `key4` 1 or 2 (`SET_LOCKTAG_ADVISORY`).
+/// key4)` with `key4` 1 or 2 (`SET_LOCKTAG_ADVISORY`), or a speculative
+/// insertion token `(xid, token, 0, SPEC_TOKEN)`.
 pub type RelTag = (Oid, Oid, Oid, u8);
+
+/// The `key4` of a speculative insertion token's [`RelTag`]
+/// (`SET_LOCKTAG_SPECULATIVE_INSERTION`).
+pub const SPEC_TOKEN: u8 = 3;
 
 /// The shared lock table (`LockMethodLockHash` for relation tags).
 #[derive(Default, Debug)]
@@ -243,6 +255,8 @@ pub(crate) struct LockTable {
     map: Mutex<HashMap<RelTag, Entry>>,
     changed: Condvar,
     next_owner: AtomicU64,
+    /// The last speculative insertion token handed out.
+    spec_token: AtomicU32,
     /// Lock owners' backend pids (`PGPROC.pid`) and the xid each waits
     /// for in [`Transaction::xact_wait`], if any.
     procs: Mutex<HashMap<u64, (i32, Option<TransactionId>)>>,
@@ -510,7 +524,7 @@ impl Transaction {
     /// The advisory locks this transaction holds.
     pub fn advisory_locks(&self) -> Vec<(RelTag, i32)> {
         (self.rel_locks.borrow().iter())
-            .filter(|l| l.0.3 != 0)
+            .filter(|l| l.0.3 != 0 && l.0.3 != SPEC_TOKEN)
             .map(|l| (l.0, l.1))
             .collect()
     }
@@ -654,6 +668,43 @@ impl Transaction {
                 l.2 = depth - 1;
             }
         }
+    }
+
+    /// `SpeculativeInsertionLockAcquire`: a new token (never 0) of this
+    /// transaction's current xid, held in ExclusiveLock until
+    /// [`Transaction::spec_lock_release`] (or the (sub)transaction ends).
+    pub fn spec_lock_acquire(&self) -> Result<u32> {
+        let xid = self.xid()?;
+        let next = &self.cluster().locks.spec_token;
+        let token = loop {
+            let t = next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if t != 0 {
+                break t;
+            }
+        };
+        self.acquire((xid, token, 0, SPEC_TOKEN), EXCLUSIVE, true, 0)?;
+        Ok(token)
+    }
+
+    /// `SpeculativeInsertionLockRelease`: wake those waiting for `token`.
+    pub fn spec_lock_release(&self, token: u32) -> Result<()> {
+        let tag = (self.xid()?, token, 0, SPEC_TOKEN);
+        (self.rel_locks.borrow_mut()).retain(|l| (l.0, l.1) != (tag, EXCLUSIVE));
+        self.cluster()
+            .locks
+            .release(self.lock_owner, &[(tag, EXCLUSIVE)]);
+        Ok(())
+    }
+
+    /// `SpeculativeInsertionWait`: wait until transaction `xid` has
+    /// finished or abandoned the speculative insertion of `token`.
+    pub fn spec_wait(&self, xid: TransactionId, token: u32) -> Result<()> {
+        let tag = (xid, token, 0, SPEC_TOKEN);
+        self.acquire_as(self.lock_owner, 0, tag, SHARE, true)?;
+        self.cluster()
+            .locks
+            .release(self.lock_owner, &[(tag, SHARE)]);
+        Ok(())
     }
 
     /// Whether this transaction holds relation `relid` of `db` in `mode`.

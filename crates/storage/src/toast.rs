@@ -1131,8 +1131,14 @@ pub(crate) fn external_pointers(t: &HeapTuple, desc: &[Attr]) -> Result<Vec<Exte
 }
 
 /// `toast_delete_datum` for each pointer: delete the value's chunk rows
-/// (the TOAST table is found from the pointer, in `rel`'s database).
-pub(crate) fn delete_values(x: &Transaction, rel: RelFileLocator, ptrs: &[External]) -> Result<()> {
+/// (the TOAST table is found from the pointer, in `rel`'s database);
+/// `speculative`: super-delete them (`heap_abort_speculative`).
+pub(crate) fn delete_values(
+    x: &Transaction,
+    rel: RelFileLocator,
+    ptrs: &[External],
+    speculative: bool,
+) -> Result<()> {
     if ptrs.is_empty() {
         return Ok(());
     }
@@ -1150,6 +1156,10 @@ pub(crate) fn delete_values(x: &Transaction, rel: RelFileLocator, ptrs: &[Extern
             .map(|r| r.map(|(tid, _)| tid))
             .collect::<Result<_>>()?;
         for tid in tids {
+            if speculative {
+                crate::heapam::abort_speculative(x, t.toast, tid, &[])?;
+                continue;
+            }
             // A chunk that is already dead (a TmFailure) is left alone.
             let _ = crate::heapam::delete(x, t.toast, tid)?;
         }

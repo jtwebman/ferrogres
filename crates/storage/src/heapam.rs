@@ -392,8 +392,15 @@ const XLOG_HEAP_DELETE: u8 = 0x10;
 const XLOG_HEAP_UPDATE: u8 = 0x20;
 const XLOG_HEAP_HOT_UPDATE: u8 = 0x40;
 const XLOG_HEAP_LOCK: u8 = 0x60;
+const XLOG_HEAP_CONFIRM: u8 = 0x50;
 const XLOG_HEAP_INPLACE: u8 = 0x70;
 const XLOG_HEAP_INIT_PAGE: u8 = 0x80;
+const XLH_INSERT_IS_SPECULATIVE: u8 = 1 << 2;
+const XLH_DELETE_IS_SUPER: u8 = 1 << 3;
+
+/// The ctid offset of a speculatively inserted tuple, whose block number
+/// is the inserter's token (`SpecTokenOffsetNumber`).
+pub const SPEC_TOKEN_OFFSET: u16 = 0xfffe;
 
 /// `compute_infobits`.
 fn infobits(infomask: u16, infomask2: u16) -> u8 {
@@ -423,6 +430,7 @@ fn log_insert(
     at: Placed,
     t: &[u8],
     xid: TransactionId,
+    speculative: bool,
 ) -> Result<()> {
     let (mut info, mut flags) = (XLOG_HEAP_INSERT, xlog::REGBUF_STANDARD);
     if only_tuple(pool, c, rel, at.tid)? {
@@ -430,8 +438,14 @@ fn log_insert(
         flags |= xlog::REGBUF_WILL_INIT;
     }
     let mut r = Record::new(xlog::RM_HEAP_ID, info, xid);
-    // xl_heap_insert: offnum, flags (XLH_INSERT_ALL_VISIBLE_CLEARED)
-    r.main.u16(at.tid.1).u8(at.cleared as u8);
+    // xl_heap_insert: offnum, flags (XLH_INSERT_ALL_VISIBLE_CLEARED,
+    // XLH_INSERT_IS_SPECULATIVE)
+    let spec = if speculative {
+        XLH_INSERT_IS_SPECULATIVE
+    } else {
+        0
+    };
+    r.main.u16(at.tid.1).u8(at.cleared as u8 | spec);
     // xl_heap_header (t_infomask2, t_infomask, t_hoff), then bitmap and data
     let d = r.block(0, rel, Fork::Main, at.tid.0, flags);
     d.extend_from_slice(&t[18..]);
@@ -449,7 +463,7 @@ pub fn insert(
     desc: &[Attr],
     values: &[Option<Datum>],
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, false, None, 1)
+    insert_opts(x, rel, desc, values, false, None, 0)
 }
 
 /// [`insert`] with a [`BulkInsert`] state carried across the statement's
@@ -461,7 +475,7 @@ pub fn insert_bulk(
     values: &[Option<Datum>],
     bi: &mut BulkInsert,
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, false, Some(bi), 1)
+    insert_opts(x, rel, desc, values, false, Some(bi), 0)
 }
 
 /// [`insert`] into the new file of a CLUSTER / VACUUM FULL rewrite: values
@@ -473,9 +487,24 @@ pub fn insert_rewrite(
     desc: &[Attr],
     values: &[Option<Datum>],
 ) -> Result<Tid> {
-    insert_opts(x, rel, desc, values, true, None, 1)
+    insert_opts(x, rel, desc, values, true, None, 0)
 }
 
+/// `heap_insert` with `HEAP_INSERT_SPECULATIVE`: the new tuple's ctid
+/// holds speculative insertion `token` (from
+/// [`Transaction::spec_lock_acquire`]) until [`finish_speculative`] or
+/// [`abort_speculative`].
+pub fn insert_speculative(
+    x: &Transaction,
+    rel: RelFileLocator,
+    desc: &[Attr],
+    values: &[Option<Datum>],
+    token: u32,
+) -> Result<Tid> {
+    insert_opts(x, rel, desc, values, false, None, token)
+}
+
+/// `token`: 0, or a speculative insertion's.
 fn insert_opts(
     x: &Transaction,
     rel: RelFileLocator,
@@ -483,7 +512,7 @@ fn insert_opts(
     values: &[Option<Datum>],
     rewrite: bool,
     bi: Option<&mut BulkInsert>,
-    num_pages: u32,
+    token: u32,
 ) -> Result<Tid> {
     let xid = x.xid()?;
     let t = prepare(x, rel, desc, values, (xid, x.command_id(true)), 0, rewrite)?;
@@ -500,10 +529,83 @@ fn insert_opts(
         xid,
         x.target_page_free_space(rel),
         bi,
-        num_pages,
+        1,
     )?;
-    log_insert(&mut pool, c, rel, at, &t, xid)?;
+    if token != 0 {
+        // RelationPutHeapTuple leaves the token in place
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, at.tid.0)?;
+        let off = page::item_id(&p[..], at.tid.1).off as usize;
+        put_ctid(&mut p[off..], (token, SPEC_TOKEN_OFFSET));
+    }
+    log_insert(&mut pool, c, rel, at, &t, xid, token != 0)?;
     Ok(at.tid)
+}
+
+/// `heap_finish_speculative`: the speculative insertion at `tid` went
+/// ahead; its ctid points at itself like any new tuple's
+/// (`XLOG_HEAP_CONFIRM`).
+pub fn finish_speculative(x: &Transaction, rel: RelFileLocator, tid: Tid) -> Result<()> {
+    let xid = x.xid()?;
+    let c = x.cluster();
+    let mut pool = c.buffers.lock();
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    tuple_on(&p[..], tid)?;
+    let at = page::item_id(&p[..], tid.1).off as usize;
+    put_ctid(&mut p[at..], tid);
+    let mut r = Record::new(xlog::RM_HEAP_ID, XLOG_HEAP_CONFIRM, xid);
+    // xl_heap_confirm: offnum
+    r.main.u16(tid.1);
+    r.block(0, rel, Fork::Main, tid.0, xlog::REGBUF_STANDARD);
+    c.buffers.log(&mut pool, &r).map(drop)
+}
+
+/// `heap_abort_speculative`: kill this transaction's speculatively
+/// inserted tuple at `tid` (or a TOAST chunk of one): with xmin invalid
+/// it is dead to everyone at once, so nobody waits for this transaction
+/// over it (`XLOG_HEAP_DELETE` with `XLH_DELETE_IS_SUPER`). Its
+/// out-of-line values (`desc` is its layout) go the same way.
+pub fn abort_speculative(
+    x: &Transaction,
+    rel: RelFileLocator,
+    tid: Tid,
+    desc: &[Attr],
+) -> Result<()> {
+    let xid = x.xid()?;
+    let c = x.cluster();
+    let mut pool = c.buffers.lock();
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    let mut t = tuple_on(&p[..], tid)?;
+    if t.xmin != xid {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "attempted to kill a tuple inserted by another transaction"
+        ));
+    }
+    let ptrs = if t.infomask & HEAP_HASEXTERNAL != 0 {
+        crate::toast::external_pointers(&t, desc)?
+    } else {
+        Vec::new()
+    };
+    // ponytail: prunable from our xid on, not TransactionXmin (pruned a
+    // little later than stock's)
+    page::set_prunable(&mut p[..], xid);
+    t.infomask &= !(HEAP_XMAX_BITS | HEAP_MOVED);
+    t.infomask2 &= !HEAP_KEYS_UPDATED;
+    t.ctid = tid;
+    store_header(&mut p[..], &t);
+    let at = page::item_id(&p[..], tid.1).off as usize;
+    p[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+    let mut r = Record::new(xlog::RM_HEAP_ID, XLOG_HEAP_DELETE, xid);
+    // xl_heap_delete: xmax, offnum, infobits_set, flags
+    (r.main)
+        .u32(xid)
+        .u16(tid.1)
+        .u8(infobits(t.infomask, t.infomask2))
+        .u8(XLH_DELETE_IS_SUPER);
+    r.block(0, rel, Fork::Main, tid.0, xlog::REGBUF_STANDARD);
+    c.buffers.log(&mut pool, &r)?;
+    drop(pool);
+    crate::toast::delete_values(x, rel, &ptrs, true)
 }
 
 /// `heap_multi_insert_pages`: whole pages the tuples from `done` on need.
@@ -561,7 +663,7 @@ pub fn insert_multi(
         )?;
         starting_empty = at.tid.1 == 1;
         let blk = at.tid.0;
-        log_insert(&mut pool, c, rel, at, &tups[i], xid)?;
+        log_insert(&mut pool, c, rel, at, &tups[i], xid, false)?;
         out.push(at.tid);
         i += 1;
         // as many more as the page takes
@@ -571,7 +673,7 @@ pub fn insert_multi(
                 break;
             }
             let at = put(&mut pool, c, rel, blk, &tups[i], xid)?.expect("free space was checked");
-            log_insert(&mut pool, c, rel, at, &tups[i], xid)?;
+            log_insert(&mut pool, c, rel, at, &tups[i], xid, false)?;
             out.push(at.tid);
             i += 1;
         }
@@ -1397,7 +1499,7 @@ pub fn update_wait(
         };
         (new_tid, ptrs)
     };
-    crate::toast::delete_values(x, rel, &old_ptrs)?;
+    crate::toast::delete_values(x, rel, &old_ptrs, false)?;
     Ok(Ok(new_tid))
 }
 
@@ -1548,7 +1650,7 @@ pub fn delete_toasted(
     };
     let r = delete(x, rel, tid)?;
     if r.is_ok() {
-        crate::toast::delete_values(x, rel, &ptrs)?;
+        crate::toast::delete_values(x, rel, &ptrs, false)?;
     }
     Ok(r)
 }

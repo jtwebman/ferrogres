@@ -2045,8 +2045,34 @@ pub(crate) fn find_conflict(
         return Ok(None);
     };
     let w = cx.wait(&ix.bt.heap_name);
-    let hit = nbtree::insert::find_conflict(cx.xact, Some(&w), &ix.bt, heap, &values)?;
+    // check_exclusion_or_unique_constraint: FormIndexDatum of each row
+    // found (an expression index runs its expressions on it again)
+    let relid = cx.io.cat.index(ix.oid).map(|i| i.indrelid);
+    let mut found = |tid: Tid| -> Result<()> {
+        if let (false, Some(relid)) = (ix.exprs.is_empty(), relid)
+            && let Some(t) = storage::heapam::read_tuple(cx.cluster, heap, tid)?
+        {
+            let row = heap_row(cx, relid, &t)?;
+            for e in &ix.exprs {
+                e.eval(&row, cx, None)?;
+            }
+        }
+        Ok(())
+    };
+    let hit = nbtree::insert::find_conflict(cx.xact, Some(&w), &ix.bt, heap, &values, &mut found)?;
     ssi_read_conflict(cx, heap, hit)
+}
+
+/// Heap tuple `t` of table `relid` as a row (missing columns filled in).
+fn heap_row(cx: &ExecCx, relid: Oid, t: &storage::HeapTuple) -> Result<Row> {
+    let cat = cx.io.cat;
+    let (desc, cols) = (cat.tuple_desc(relid), cat.columns(relid));
+    Ok((t.deform(cx.cluster, &desc)?.into_iter().enumerate())
+        .map(|(i, v)| match v {
+            None if i >= t.natts() => cols[i].missing_value(),
+            v => v,
+        })
+        .collect())
 }
 
 /// check_exclusion_or_unique_constraint: the conflicting row decides what
@@ -2124,7 +2150,21 @@ pub(crate) fn insert_entries(
     row: &Row,
     tid: Tid,
 ) -> Result<()> {
-    insert_entries_of(cx, heap, indexes.iter(), row, tid)
+    insert_entries_of(cx, heap, indexes.iter(), row, tid, None).map(drop)
+}
+
+/// `ExecInsertIndexTuples` with `EIIT_NO_DUPE_ERROR` (a speculative
+/// insertion): the `arbiters` (index OIDs) report a possible conflict
+/// instead of waiting or failing; true if one did (`specConflict`).
+pub(crate) fn insert_entries_spec(
+    cx: &ExecCx,
+    heap: RelFileLocator,
+    indexes: &[IndexInfo],
+    row: &Row,
+    tid: Tid,
+    arbiters: &[Oid],
+) -> Result<bool> {
+    insert_entries_of(cx, heap, indexes.iter(), row, tid, Some(arbiters))
 }
 
 /// The index entries of an updated row's new version `tid`: none if the
@@ -2142,7 +2182,7 @@ pub(crate) fn update_entries(
     let ixs = indexes
         .iter()
         .filter(|ix| all || summarized && ix.brin.is_some());
-    insert_entries_of(cx, heap, ixs, row, tid)
+    insert_entries_of(cx, heap, ixs, row, tid, None).map(drop)
 }
 
 fn insert_entries_of<'i>(
@@ -2151,10 +2191,20 @@ fn insert_entries_of<'i>(
     indexes: impl Iterator<Item = &'i IndexInfo>,
     row: &Row,
     tid: Tid,
-) -> Result<()> {
+    arbiters: Option<&[Oid]>,
+) -> Result<bool> {
+    let mut spec_conflict = false;
     for ix in indexes {
         let Some(values) = ix.values(cx, row)? else {
             continue;
+        };
+        let no_dup = arbiters.is_some_and(|a| a.contains(&ix.oid));
+        // ponytail: an exclusion arbiter reports what it sees, without
+        // CEOUC_LIVELOCK_PREVENTING_WAIT's wait for an older inserter.
+        let excl_mode = if no_dup {
+            Conflict::Report
+        } else {
+            Conflict::Error
         };
         if let Some(g) = &ix.gin {
             let e = crate::ginutil::entries(g, &values)?;
@@ -2180,29 +2230,36 @@ fn insert_entries_of<'i>(
         if let Some(g) = &ix.gist {
             storage::gist::insert::insert(cx.cluster, g, &values, tid)?;
             if !ix.deferred {
-                exclusion_conflict(cx, heap, ix, &values, Some(tid), Conflict::Error)?;
+                let hit = exclusion_conflict(cx, heap, ix, &values, Some(tid), excl_mode)?;
+                spec_conflict |= hit.is_some();
             }
             continue;
         }
         let dup = || ix.dup_error(cx, &values);
         let w = cx.wait("");
-        // UNIQUE_CHECK_PARTIAL: a DEFERRABLE constraint is checked by its
-        // unique_key_recheck trigger
-        nbtree::insert::insert_wait(
-            cx.xact,
-            Some(&w),
-            &ix.bt,
-            heap,
-            &values,
-            tid,
-            ix.bt.unique && !ix.deferred,
-            &dup,
-        )?;
+        if no_dup && ix.bt.unique {
+            // UNIQUE_CHECK_PARTIAL
+            spec_conflict |= !nbtree::insert::insert_partial(cx.xact, &ix.bt, heap, &values, tid)?;
+        } else {
+            // UNIQUE_CHECK_PARTIAL: a DEFERRABLE constraint is checked by
+            // its unique_key_recheck trigger
+            nbtree::insert::insert_wait(
+                cx.xact,
+                Some(&w),
+                &ix.bt,
+                heap,
+                &values,
+                tid,
+                ix.bt.unique && !ix.deferred,
+                &dup,
+            )?;
+        }
         if ix.excl.is_some() && !ix.deferred {
-            exclusion_conflict(cx, heap, ix, &values, Some(tid), Conflict::Error)?;
+            let hit = exclusion_conflict(cx, heap, ix, &values, Some(tid), excl_mode)?;
+            spec_conflict |= hit.is_some();
         }
     }
-    Ok(())
+    Ok(spec_conflict)
 }
 
 /// `check_exclusion_or_unique_constraint` for an exclusion constraint:
@@ -2222,7 +2279,6 @@ fn exclusion_conflict(
         return Ok(None);
     };
     let new_index = mode == Conflict::NewIndex;
-    let cat = cx.io.cat;
     let nkey = ex.ops.len();
     if let Some((attname, typtype)) = &ex.period
         && let Some(v) = &values[nkey - 1]
@@ -2272,8 +2328,6 @@ fn exclusion_conflict(
             v
         }
     };
-    let desc = cat.tuple_desc(ex.heap);
-    let cols = cat.columns(ex.heap);
     for (root, at, recheck) in hits {
         if Some(root) == tid || Some(at) == tid {
             continue;
@@ -2296,12 +2350,7 @@ fn exclusion_conflict(
         if Some(at) == tid {
             continue;
         }
-        let row: Row = (t.deform(cx.cluster, &desc)?.into_iter().enumerate())
-            .map(|(i, v)| match v {
-                None if i >= t.natts() => cols[i].missing_value(),
-                v => v,
-            })
-            .collect();
+        let row = heap_row(cx, ex.heap, &t)?;
         let Some(existing) = ix.values(cx, &row)? else {
             continue;
         };
