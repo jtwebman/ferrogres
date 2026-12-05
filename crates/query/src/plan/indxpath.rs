@@ -3598,11 +3598,11 @@ impl Rel<'_, '_> {
     /// `estimate_num_groups` of expressions over this relation.
     fn num_groups(&self, exprs: &[&Expr], rows: f64) -> f64 {
         let (rti, relid) = (self.r.rti, self.r.relid);
-        cost::num_groups(exprs, rows, &|v| {
+        cost::num_groups(self.cat, exprs, rows, &|v| {
             (v.varno == rti && v.varlevelsup == 0).then(|| {
                 let unique = cost::has_unique_index(self.cat, relid, v.varattno);
                 let st = cost::ColStat::of(self.cat, relid, v.varattno, self.tuples, unique);
-                (rti, self.tuples, self.base_rows, st)
+                (rti, self.tuples, self.base_rows, st, relid)
             })
         })
     }

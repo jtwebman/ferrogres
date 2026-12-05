@@ -2200,52 +2200,79 @@ fn semi_clause_selectivity(
 }
 
 /// A column's relation: (key, tuples, rows after its restrictions, the
-/// column).
-pub type RelInfo<'a> = &'a dyn Fn(&Var) -> Option<(usize, f64, f64, ColStat)>;
+/// column, the table scanned (0: not a table, no extended statistics)).
+pub type RelInfo<'a> = &'a dyn Fn(&Var) -> Option<(usize, f64, f64, ColStat, Oid)>;
 
-/// `estimate_num_groups` without statistics: the Vars of the grouping
-/// expressions, per relation (`rel` gives its tuples and rows), each
-/// `DEFAULT_NUM_DISTINCT` or the relation's size, clamped to the input.
-pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
-    let mut vars: Vec<&Var> = Vec::new();
-    for e in exprs {
+type GroupRel = Option<(usize, f64, f64, ColStat, Oid)>;
+
+/// One `GroupVarInfo`: a Var, or an expression with statistics.
+enum GroupItem<'e> {
+    Var(&'e Var),
+    Expr(&'e Expr),
+}
+
+/// `estimate_num_groups`: the Vars of the grouping expressions (an
+/// expression an extended statistics object has statistics on counts as
+/// one), per relation (`rel` gives its tuples and rows), each
+/// `DEFAULT_NUM_DISTINCT` or the relation's size unless analyzed, a
+/// relation's several taken together where an extended statistics
+/// object has their ndistinct (`estimate_multivariate_ndistinct`),
+/// clamped to the input.
+pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
+    // (item, its relation, ndistinct)
+    let mut vars: Vec<(GroupItem, GroupRel, f64)> = Vec::new();
+    for &e in exprs {
+        if let Some((info, nd)) = expr_numdistinct(cat, e, rel) {
+            if !vars.iter().any(|x| matches!(x.0, GroupItem::Expr(y) if y == e)) {
+                vars.push((GroupItem::Expr(e), Some(info), nd));
+            }
+            continue;
+        }
         for v in e.vars() {
-            if !vars
-                .iter()
-                .any(|x| x.varno == v.varno && x.varattno == v.varattno)
-            {
-                vars.push(v);
+            let same = |x: &(GroupItem, GroupRel, f64)| {
+                matches!(x.0, GroupItem::Var(y) if y.varno == v.varno && y.varattno == v.varattno)
+            };
+            if !vars.iter().any(same) {
+                let info = rel(v);
+                vars.push((GroupItem::Var(v), info, numdistinct(v, info.map(|i| i.3))));
             }
         }
     }
     if vars.is_empty() {
         return 1.0;
     }
-    // group by relation: (key, tuples, rows, product, count, max)
-    let mut rels: Vec<(Option<usize>, f64, f64, f64, usize, f64)> = Vec::new();
-    for v in vars {
-        let info = rel(v);
-        let nd = numdistinct(v, info.map(|i| i.3));
-        let key = info.map(|i| i.0);
-        match rels.iter_mut().find(|r| r.0.is_some() && r.0 == key) {
-            Some(r) => {
-                r.3 *= nd;
-                r.4 += 1;
-                r.5 = r.5.max(nd);
-            }
-            None => rels.push((
-                key,
-                info.map_or(0.0, |i| i.1),
-                info.map_or(0.0, |i| i.2),
-                nd,
-                1,
-                nd,
-            )),
+    // group by relation, in order of appearance
+    let mut rels: Vec<Vec<usize>> = Vec::new();
+    for (i, x) in vars.iter().enumerate() {
+        let key = x.1.map(|i| i.0);
+        match (rels.iter_mut()).find(|r| key.is_some() && vars[r[0]].1.map(|i| i.0) == key) {
+            Some(r) => r.push(i),
+            None => rels.push(vec![i]),
         }
     }
     let mut n = 1.0;
-    for (key, tuples, rows, mut d, cnt, max) in rels {
-        if key.is_some() && tuples > 0.0 {
+    for members in rels {
+        let info = vars[members[0]].1;
+        let (mut d, mut max, mut cnt) = (1.0f64, 1.0f64, 0);
+        let mut rest = members;
+        while !rest.is_empty() {
+            if let Some((mv, left)) = multivariate_ndistinct(cat, &vars, &rest) {
+                d *= mv;
+                max = max.max(mv);
+                cnt += 1;
+                rest = left;
+            } else {
+                for i in rest {
+                    d *= vars[i].2;
+                    max = max.max(vars[i].2);
+                    cnt += 1;
+                }
+                break;
+            }
+        }
+        if let Some((_, tuples, rows, _, _)) = info
+            && tuples > 0.0
+        {
             let clamp = if cnt > 1 {
                 let c = tuples * 0.1;
                 if c < max { max.min(tuples) } else { c }
@@ -2261,6 +2288,103 @@ pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
         n *= d;
     }
     n.ceil().min(input_rows).max(1.0)
+}
+
+/// `examine_variable` of a grouping expression over one table that an
+/// extended statistics object has statistics on: its relation and
+/// `get_variable_numdistinct`.
+fn expr_numdistinct(
+    cat: &CatalogSnapshot,
+    e: &Expr,
+    rel: RelInfo,
+) -> Option<((usize, f64, f64, ColStat, Oid), f64)> {
+    let e = strip(e);
+    if matches!(e, Expr::Var(_)) {
+        return None;
+    }
+    let vars = e.vars();
+    let v = *vars.first()?;
+    if vars.iter().any(|x| x.varlevelsup != 0 || x.varno != v.varno) {
+        return None;
+    }
+    let info = rel(v)?;
+    if info.4 == 0 {
+        return None;
+    }
+    let stats = super::extstats::statlist(cat, info.4, v.varno);
+    let (oid, pos) = (stats.iter())
+        .filter(|s| s.kind == super::extstats::EXPRESSIONS)
+        .find_map(|s| Some((s.oid, s.exprs.iter().position(|x| strip(x) == e)?)))?;
+    let st = ColStat::of(cat, oid, pos as i16 + 1, info.1, false);
+    st.stats?;
+    let Expr::Var(dummy) = crate::analyze::var(0, 0, e.typ(), e.typmod(), 0) else {
+        return None;
+    };
+    Some((info, numdistinct(&dummy, Some(st))))
+}
+
+/// `estimate_multivariate_ndistinct`: the ndistinct of the extended
+/// statistics object over most of the items `rest` (of one relation),
+/// and the items it doesn't cover.
+fn multivariate_ndistinct(
+    cat: &CatalogSnapshot,
+    vars: &[(GroupItem, GroupRel, f64)],
+    rest: &[usize],
+) -> Option<(f64, Vec<usize>)> {
+    use super::extstats::{NDISTINCT, StatInfo};
+    let (varno, _, _, _, relid) = vars[rest[0]].1?;
+    if relid == 0 {
+        return None;
+    }
+    let stats = super::extstats::statlist(cat, relid, varno);
+    let in_keys = |st: &StatInfo, i: usize| match vars[i].0 {
+        GroupItem::Var(v) => v.varattno > 0 && st.keys.contains(&v.varattno),
+        GroupItem::Expr(_) => false,
+    };
+    let expr_pos = |st: &StatInfo, i: usize| match vars[i].0 {
+        GroupItem::Expr(e) => st.exprs.iter().position(|x| x == e),
+        GroupItem::Var(_) => None,
+    };
+    let (mut best, mut nv, mut ne) = (None, 0, 0);
+    for st in stats.iter().filter(|s| s.kind == NDISTINCT) {
+        let sv = rest.iter().filter(|&&i| in_keys(st, i)).count();
+        let se = rest.iter().filter(|&&i| expr_pos(st, i).is_some()).count();
+        if sv + se < 2 {
+            continue;
+        }
+        if se > ne || (se == ne && sv > nv) {
+            (best, nv, ne) = (Some(st), sv, se);
+        }
+    }
+    let st = best?;
+    let d = cat.statext_data(st.oid, false)?.get(2)?.as_ref()?;
+    let items = types::pgstats::ndistinct_deserialize(d.as_bytes()).ok()?;
+    let offset = if st.exprs.is_empty() {
+        0
+    } else {
+        st.exprs.len() as i32 + 1
+    };
+    let mut matched = std::collections::BTreeSet::new();
+    for &i in rest {
+        match vars[i].0 {
+            GroupItem::Var(v) if in_keys(st, i) => {
+                matched.insert(v.varattno as i32 + offset);
+            }
+            _ => {
+                if let Some(p) = expr_pos(st, i) {
+                    matched.insert(-(p as i32 + 1) + offset);
+                }
+            }
+        }
+    }
+    let item = items.iter().find(|it| {
+        it.attrs.len() == matched.len()
+            && (it.attrs.iter()).all(|a| matched.contains(&(*a as i32 + offset)))
+    })?;
+    let left = (rest.iter().copied())
+        .filter(|&i| !in_keys(st, i) && expr_pos(st, i).is_none())
+        .collect();
+    Some((item.ndistinct, left))
 }
 
 #[cfg(test)]
