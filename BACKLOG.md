@@ -1402,7 +1402,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: oracle test identical; collate.icu.utf8 ordering hunks gone (report hunks before/after); stock 0 diffs.
 
 ### P1-245 ICU collations part 2: locale attributes, nondeterministic collations, tailorings
-- status: doing (agent, branch p1-245)
+- status: done
+- note: collate.icu.utf8 112→30. crates/uca/src/collator.rs (ICU rule syntax over root; CLDR 49 rules for da/de/es/fi/sv/tr generated into tables.rs; NFD for tailored collators); ks/ka/kb/kc/kf/kn/co keywords, legacy @colStrength conversion + icu_validation_level; ExprState::Collated; ICU case mapping (tr/az i) + Unicode regex classes; nondeterministic collations: sort-key equality/hashing in hash join/agg/setops/DISTINCT/NULLIF/ANY, LIKE literal runs, ILIKE/regex errors, strpos/replace/split_part/string_to_array, array element collation, partition routing, pattern_ops refused; COMMENT ON COLLATION; REFRESH VERSION (unchanged case); group_ecs carries collation. Left: planner collation issues → P1-249 (incl. wrong results); hash partitioning on array keys under nondeterministic collation; [reorder]/[import]/[maxVariable] no-op, prefix contexts dropped, no discontiguous tailored contractions, identical level not NFD, tr initcap word-initial i, REFRESH VERSION write-back.
 - deps: P1-244
 - owns: the UCA crate/module, crates/query (nondeterministic equality/hash/LIKE), crates/catalog (CREATE COLLATION icu options)
 - do: BCP 47 -u- keywords (kf caseFirst upper/lower, ks strength level1..identical, ka shifted, kn numeric, kb backwards), CREATE COLLATION ... (provider = icu, deterministic = false, rules = '&a < b' tailoring syntax), nondeterministic collations (equality via collator, hashing via sort keys, LIKE/regex restrictions and errors, DISTINCT/GROUP BY/unique indexes), locale tailorings used by collate.icu.utf8 (find which: tr, sv, da, de phonebook ...), ICU case mapping for lower/upper/initcap per locale. Errors/warnings with upstream msgids.
@@ -1439,8 +1440,15 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: P1-247 left: FULL joins (built through ferrogres' own outer-join path), sub-partitioned tables (recursive child join rels), partition_bounds_merge for unequal range/list bounds incl. default/NULL partitions, LATERAL refs / join PHVs / whole-row columns over the parent, Merge Append and parallel appends of child joins, child join widths counting qual-only columns (12 vs 8), redundant Join Filter stock keeps in 3-way NL over index scan, constraint-excluded tables as empty (not pruned). Then partition_aggregate (partition-wise aggregation) as a follow-up task.
 - done when: partition_join count drops substantially (report); stock 0 diffs.
 
-### P2-19 isolation suite: harness, baseline, triage (concurrency correctness — priority, human request 2026-12-04)
+### P1-249 planner ignores collations in several rewrites — includes wrong results (correctness)
 - status: todo
+- deps: —
+- owns: crates/query (plan: semijoin unique-ification, HAVING→WHERE pushdown, qual pushdown past DISTINCT/UNION, hash-join operand relabel)
+- do: from P1-245 (collate.icu.utf8 remaining 26 planner hunks): semijoin RHS deduplicated under the wrong collation — one query returns count 4 instead of stock's 3 (wrong result); HAVING clauses pushed into WHERE despite a collation conflict (9 hunks; upstream subquery_planner checks the clause's collation vs grouping collation before moving); quals pushed past DISTINCT/UNION under conflicting collations (qual_is_pushdown_safe / subquery_is_pushdown_safe collation checks); stock's `(x)::text` relabel around hash-join operands (7); partitionwise agg/join with partition-key collations (6); eager aggregation choice (2). Correctness cases first.
+- done when: the wrong-count case matches stock; hunk count drops; stock 0 diffs.
+
+### P2-19 isolation suite: harness, baseline, triage (concurrency correctness — priority, human request 2026-12-04)
+- status: doing (agent, branch p2-19)
 - deps: —
 - owns: scripts/isolation.sh (new), tests/isolation-passcount.txt + tests/isolation-passlist.txt (new), BACKLOG.md triage section only
 - do: upstream src/test/isolation (141 specs, isolation_schedule) has never run against ferrogres. Write scripts/isolation.sh [--check|--save] [port] modelled on scripts/ferro-regress.sh + regress.sh: start ferrogres (release build), run build/pg/src/test/isolation/pg_isolation_regress --schedule=upstream/src/test/isolation/isolation_schedule (with --use-existing/--host/--port like regress.sh, isolationtester from build/pg/src/test/isolation), print passed/total, save results/diffs under build/isolation/<port>/. First run it against the stock server to confirm stock passes all (note any that need special setup). Then run against ferrogres, record the baseline, and group failing specs by root cause (hang/timeout, wrong blocking, missing lock mode, missing error like "could not serialize access", deadlock detection, SKIP LOCKED/NOWAIT, advisory locks, SSI predicate locks, DDL vs DML locking, etc.). Add a watchdog per spec (a hung spec must not stall the run). Write the grouped triage as new backlog tasks P2-21.. (one per root cause, with spec names and the first diff lines), ordered by number of specs fixed; correctness (wrong results/lost updates) first. Wire `scripts/check.sh --isolation` (optional flag, like --regress).
@@ -2165,6 +2173,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-245: ICU tailorings, keywords, rules, nondeterministic collations, case mapping; collate.icu.utf8 112→30.
 - P1-247: partition-wise join (equal bounds); partition_join 105→91.
 - P1-243: constant folding after pull-up; whole rows at scans.
 - P1-246: concurrent index builds use an MVCC snapshot (indexing in full schedule).
