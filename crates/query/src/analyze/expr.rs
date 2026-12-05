@@ -454,7 +454,11 @@ impl ParseState<'_> {
         }
         // The type's typmodin function, by its C name (a user type may borrow
         // another type's, e.g. numerictypmodin).
-        let fname = self.cx.cat.proc(ty.typmodin).map_or("", |p| p.prosrc.as_str());
+        let fname = self
+            .cx
+            .cat
+            .proc(ty.typmodin)
+            .map_or("", |p| p.prosrc.as_str());
         // timetypmodin, timestamptypmodin, intervaltypmodin .
         {
             use types::datetime::{date::anytime_typmod_check, timestamp as ts};

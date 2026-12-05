@@ -1892,7 +1892,9 @@ impl<'c> Mt<'c, '_, '_> {
                     && v.is_some()
                     && !a.attbyval
                     && cat.type_io(a.atttypid).is_none()
-                    && cat.typ(cat.base_type(a.atttypid)).is_none_or(|t| !crate::exec::typeio::user_base_type(t))
+                    && cat
+                        .typ(cat.base_type(a.atttypid))
+                        .is_none_or(|t| !crate::exec::typeio::user_base_type(t))
                     && cat.element_type(cat.base_type(a.atttypid)) == 0
                     && !is_range_type(cat, cat.base_type(a.atttypid))
                     && cat

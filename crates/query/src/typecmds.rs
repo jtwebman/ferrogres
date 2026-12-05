@@ -91,9 +91,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Ok(match stmt {
             Stmt::CreateEnum(e) => Some(create_enum(&cx, ctx, e)?),
             Stmt::CreateRange(r) => Some(create_range(&cx, ctx, r)?),
-            Stmt::CompositeType(c) => {
-                crate::utility::create_composite(&cx, ctx, c, &mut notices)?
-            }
+            Stmt::CompositeType(c) => crate::utility::create_composite(&cx, ctx, c, &mut notices)?,
             Stmt::AlterEnum(a) => alter_enum(&cx, ctx, a, &mut notices)?,
             Stmt::AlterType(a) => Some(crate::basetype::alter_type(&cx, ctx, a)?),
             Stmt::AlterOwner(a) => Some(crate::typealter::alter_owner(&cx, ctx, a)?),

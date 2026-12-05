@@ -920,7 +920,7 @@ pub(crate) fn define_index_with(
     }
     if stmt.primary {
         // index_check_primary_key
-        if alter && cat.indexes_of(relid).any(|i| i.indisprimary) {
+        if (alter || rel.relispartition) && cat.indexes_of(relid).any(|i| i.indisprimary) {
             return Err(error!(
                 sqlstate::INVALID_TABLE_DEFINITION,
                 "multiple primary keys for table \"%s\" are not allowed", &rel.relname
@@ -1323,7 +1323,15 @@ pub(crate) fn create_index_tree(
             }
             continue;
         }
-        snap = attach_or_clone_index(ctx, &snap, index, child)?;
+        snap = attach_or_clone_index(ctx, &snap, index, child, false)?;
+    }
+    // an invalid index partition (attached, or invalidated further down)
+    // makes this one invalid too
+    if (snap.inheritance_children(index).into_iter())
+        .any(|c| snap.index(c).is_some_and(|i| !i.indisvalid))
+    {
+        snap = snap.set_index_valid(x, index, false)?;
+        x.command_counter_increment()?;
     }
     Ok((snap, index))
 }
@@ -1375,6 +1383,9 @@ pub(crate) fn attach_or_clone_index(
     cat: &CatalogSnapshot,
     parent_index: Oid,
     child: Oid,
+    // ATTACH PARTITION ignores invalid indexes; DefineIndex attaches them
+    // (and invalidates the parent)
+    skip_invalid: bool,
 ) -> Result<CatalogSnapshot> {
     let x = ctx.xact;
     let pind = cat.index(parent_index).unwrap();
@@ -1388,6 +1399,7 @@ pub(crate) fn attach_or_clone_index(
     let mut found = None;
     for ci in cat.indexes_of(child) {
         if cat.rel(ci.indexrelid).is_some_and(|r| r.relispartition)
+            || (skip_invalid && !ci.indisvalid)
             || !same_index(cat, ci, pind, &map, parent, child)?
         {
             continue;
@@ -1467,6 +1479,15 @@ pub(crate) fn same_index(
             )?)),
         }
     };
+    // exclusion operators (ii_ExclusionOps)
+    let excl = |i: Oid| {
+        (cat.rows.constraint.iter())
+            .find(|k| k.conindid == i && k.contype == b'x')
+            .map(|k| k.conexclop.clone())
+    };
+    if excl(c.indexrelid) != excl(p.indexrelid) {
+        return Ok(false);
+    }
     Ok(mapped(&p.indexprs)? == parse(&c.indexprs)? && mapped(&p.indpred)? == parse(&c.indpred)?)
 }
 
@@ -2919,7 +2940,9 @@ fn table_indexes(
             return true;
         }
         let r = cat.rel(i.indexrelid).unwrap();
-        let n = cat.namespace(r.relnamespace).map_or("", |n| n.nspname.as_str());
+        let n = cat
+            .namespace(r.relnamespace)
+            .map_or("", |n| n.nspname.as_str());
         if !i.indisvalid {
             notices.push(
                 report!(
@@ -3102,7 +3125,9 @@ fn prevent_in_block(
         _ => "%s cannot run inside a subtransaction",
     };
     let rel = cat.rel(relid).unwrap();
-    let nsp = cat.namespace(rel.relnamespace).map_or("", |n| n.nspname.as_str());
+    let nsp = cat
+        .namespace(rel.relnamespace)
+        .map_or("", |n| n.nspname.as_str());
     let mut e = PgError::new(
         errors::Severity::Error,
         sqlstate::ACTIVE_SQL_TRANSACTION,
@@ -3228,8 +3253,10 @@ fn reindex_all(
         if verbose {
             // (pg_rusage_show: no usage numbers kept)
             let r = cat.rel(index).unwrap();
-            let n = cat.namespace(r.relnamespace).map_or("", |n| n.nspname.as_str());
-            let detail = "CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s.";
+            let n = cat
+                .namespace(r.relnamespace)
+                .map_or("", |n| n.nspname.as_str());
+            let detail = "CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s";
             let mut i = if concurrent {
                 report!(
                     Info,
