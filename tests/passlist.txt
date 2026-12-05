@@ -131,6 +131,7 @@ pg_lsn
 pg_ndistinct
 plancache
 planner_est
+plpgsql
 point
 polygon
 polymorphism
