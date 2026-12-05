@@ -5437,6 +5437,25 @@ fn icu_planner() {
     assert!(a == b, "icu_planner.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-250: `sql/icu_arrayhash.sql` (hash_array / hash_array_extended and
+/// hash-partition routing of text arrays under nondeterministic ICU
+/// collations): identical to stock.
+#[test]
+fn icu_arrayhash() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "icu_arrayhash.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "icu_arrayhash.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("test23a_"), "stock:\n{a}");
+    assert!(a == b, "icu_arrayhash.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-96: `sql/merge.sql` (upstream merge.sql without what needs features
 /// outside MERGE, plus EXPLAIN ANALYZE counters, PREPARE, partitions)
 /// through psql on fresh stock and ferrogres folders: identical output.

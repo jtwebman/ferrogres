@@ -235,6 +235,60 @@ pub fn icu_builtin(
             }
         }));
     }
+    // matches src/backend/utils/adt/arrayfuncs.c hash_array / hash_array_extended: each
+    // element hashed by the element type's hash function under the array's collation
+    // (hashtext's sort key); what hash partitioning of text arrays calls.
+    // ponytail: string elements only (the collatable array types), others error.
+    if !deterministic && matches!(prosrc, "hash_array" | "hash_array_extended") {
+        let ext = prosrc.ends_with("extended");
+        let (eh_text, eh_bp) = (
+            icu_builtin(
+                if ext { "hashtextextended" } else { "hashtext" },
+                coll.clone(),
+                false,
+            ),
+            icu_builtin(
+                if ext {
+                    "hashbpcharextended"
+                } else {
+                    "hashbpchar"
+                },
+                coll,
+                false,
+            ),
+        );
+        return Some(Support::new(move |d: &[Datum]| {
+            let t = crate::array::elemtype(d[0].as_bytes());
+            let h = match t {
+                typoid::TEXT | typoid::VARCHAR => &eh_text,
+                typoid::BPCHAR => &eh_bp,
+                _ => {
+                    return Err(errors::error!(
+                        errors::sqlstate::UNDEFINED_FUNCTION,
+                        "could not identify a hash function for type %s",
+                        "collated array element"
+                    ));
+                }
+            };
+            let h = h.as_ref().unwrap();
+            let ops = crate::array::elem_ops(t).unwrap();
+            let x = crate::array::Array::decode(d[0].as_bytes(), &ops.elem)?;
+            let mut r: u64 = 1;
+            for it in &x.items {
+                let eh = match it {
+                    None => 0,
+                    Some(v) if ext => h.call(&[v.clone(), d[1].clone()])?.as_i64() as u64,
+                    Some(v) => h.call(std::slice::from_ref(v))?.as_i32() as u32 as u64,
+                };
+                r = (r << 5).wrapping_sub(r).wrapping_add(eh);
+            }
+            if ext {
+                (r as i64).ret()
+            } else {
+                (r as u32 as i32).ret()
+            }
+        }));
+    }
     // like_match.c MatchText for a nondeterministic collation
     if !deterministic
         && matches!(
