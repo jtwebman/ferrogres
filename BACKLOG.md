@@ -1603,7 +1603,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: deadlock-parallel passes under scripts/isolation.sh.
 
 ### P2-39 crash recovery replays through the shared buffer pool (bounded memory)
-- status: doing (agent, branch p2-39)
+- status: done
+- note: xlogrecovery.rs pages map gone: redo uses its own pool sized from shared_buffers (pins per record, overflow frames for wide records, end LSN + dirty after apply, eviction writes at once with no WAL flush, flush+fsync at end of redo). Buffers::adopt: the server takes over recovery's frames (else malloc reuse zeroed 128MB). Cluster::startup takes shared_buffers; server reads the setting first. CREATE DATABASE replay writes only the source db's pages. crashtest logs replayed WAL + RSS/footprint after restart. 1MB pool, 24-30MB WAL: RSS 44-45 → 29-31 MB (flat in WAL size). Tests: storage we_recover_through_a_small_pool, buffer_eviction requires >4MB replayed. Gaps: recovery I/O not in pg_stat_io (startup backend), replayed pages not kept cached.
 - deps: P2-1a
 - owns: crates/storage/src/xlogrecovery.rs (Redo page store), crates/storage/src/bufmgr.rs (recovery entry points)
 - do: split from P2-3b. xlogrecovery.rs keeps every replayed page in `pages: HashMap<Tag, Page>` until the end of redo, so recovering a large stretch of WAL (up to max_wal_size between checkpoints, more after a long checkpoint_timeout) needs that much memory, and the server can OOM where stock recovers (stock replays through shared buffers: XLogReadBufferForRedo, eviction writes pages back once WAL... is already durable). Replay into the P2-1a pool instead: redo reads blocks via the pool, marks them dirty with the record's LSN, eviction writes them out (no WAL flush needed during redo: the records are already on disk), the end-of-recovery checkpoint flushes the rest. Keep invalid-page / restored-FPI behaviour and the existing redo callers' API (rmgr redo fns get a page from Redo).
@@ -2352,6 +2353,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-39 crash recovery replays through a bounded buffer pool
 - P2-36 notices sent before a lock wait (eval-plan-qual-trigger, insert-conflict-specconflict)
 - P2-21 slice (d) SSI gaps: locks follow rewrites/index drops, TRUNCATE/DROP conflicts, procedures, summarization
 - P2-37 speculative insertion: racing upserts no longer hit unique violations
