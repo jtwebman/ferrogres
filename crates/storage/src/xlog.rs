@@ -940,4 +940,74 @@ mod tests {
         assert_eq!(u16_at(&b, 30), 24); // hole offset
         assert_eq!(b[32], BKPIMAGE_HAS_HOLE | BKPIMAGE_APPLY);
     }
+
+    #[test]
+    fn old_segments_recycled_or_removed() {
+        let dir = std::env::temp_dir().join(format!("xlog-recycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pg_wal/archive_status")).unwrap();
+        let seg: u64 = 16 << 20;
+        let name = |n: u64| format!("0000000100000000{n:08X}");
+        for n in 1..=4 {
+            std::fs::write(dir.join("pg_wal").join(name(n)), [n as u8]).unwrap();
+        }
+        std::fs::write(dir.join("pg_wal").join(name(4) + ".partial"), []).unwrap();
+        let smgr = Smgr::new(&dir);
+        let mut control = vec![0u8; CONTROL_DATA_SIZE];
+        control[240..244].copy_from_slice(&(seg as u32).to_le_bytes());
+        let mut w = Wal {
+            seg_size: seg,
+            tli: 1,
+            sysid: 0,
+            magic: 0,
+            checkpoint: vec![0; SIZEOF_CHECKPOINT],
+            prev: 0,
+            redo: 4 * seg + 100,
+            tail: Vec::new(),
+            tail_start: 0,
+            flushed: 0,
+            unsynced: Vec::new(),
+            ready_seg: None,
+            failed: None,
+            control,
+            writing: false,
+            stats: WalStats::default(),
+            settings: WalSettings {
+                max_wal_size_mb: 32,
+                min_wal_size_mb: 32,
+                ..Default::default()
+            },
+            distance_estimate: 0.0,
+            checkpoint_wanted: false,
+        };
+        // Redo in segment 4: 1..3 go; the first is recycled as 5 (the
+        // only future segment two segments of max_wal_size allow).
+        assert_eq!(w.recycle_limit(), 5);
+        w.remove_old_segments(&smgr, 3, 4 * seg + 200);
+        let mut left: Vec<_> = std::fs::read_dir(dir.join("pg_wal"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                name(4),
+                name(4) + ".partial",
+                name(5),
+                "archive_status".into()
+            ]
+        );
+        assert_eq!(
+            std::fs::read(dir.join("pg_wal").join(name(5))).unwrap(),
+            [1]
+        );
+        // Without recycling, everything before the kept segment goes.
+        w.settings.recycle = false;
+        w.redo = 6 * seg;
+        w.remove_old_segments(&smgr, 5, 6 * seg + 100);
+        let n = std::fs::read_dir(dir.join("pg_wal")).unwrap().count();
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
