@@ -152,6 +152,11 @@ impl Server {
             port,
             child: None,
         };
+        // macOS std creates pipes, then sets CLOEXEC: a ferrogres spawned in
+        // between (both() starts the pair at once) inherits pg_ctl's stdout
+        // pipe, and pg_ctl's .output() never sees EOF (P1-252).
+        static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         if stock {
             let opts = format!("-p {port} -k {} -c listen_addresses=", s.dir.display());
             let st = Command::new(bin.join("pg_ctl"))
@@ -178,6 +183,7 @@ impl Server {
                     .spawn()
                     .unwrap(),
             );
+            drop(guard);
             let deadline = Instant::now() + Duration::from_secs(10);
             while !s.socket().exists() {
                 assert!(Instant::now() < deadline, "ferrogres did not start");
