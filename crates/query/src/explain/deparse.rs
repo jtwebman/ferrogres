@@ -494,10 +494,12 @@ impl<'a> Ex<'a> {
             return self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
         }
         // a trivial subquery scan folded away: its field selection is this
-        // node's own tlist entry
+        // node's own tlist entry (not a FROM-less one's, which stock keeps
+        // as a Result below: a reference to it)
         if let Expr::Var(v) = e
             && let Def::Expr(c) = self.resolve(v.varno, v.varattno, ctx, lvl)
             && matches!(&*c.expr, Expr::FieldSelect(_))
+            && !matches!(c.ctx, Plan::Result { child: None, .. })
         {
             return self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
         }
