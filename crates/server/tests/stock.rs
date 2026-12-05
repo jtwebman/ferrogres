@@ -8650,6 +8650,75 @@ fn ddl_dml_lock_waits() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-32: ALTER TABLE takes each subcommand's lock level: VALIDATE
+/// CONSTRAINT (ShareUpdateExclusiveLock) lets readers and writers through;
+/// ADD FOREIGN KEY (ShareRowExclusiveLock on both tables) lets readers of
+/// the referenced table through but blocks its writers. A SELECT that
+/// waited behind NO INHERIT still scans the child it found before the
+/// wait; VACUUM (SKIP_LOCKED) skips a locked table with a warning. Same
+/// replies as stock.
+#[test]
+fn alter_table_lock_levels() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table a (i int primary key)")),
+        (0, Run("create table b (a_id int)")),
+        (0, Run("insert into a values (0), (1), (2), (3)")),
+        (
+            0,
+            Run("insert into b select g % 4 from generate_series(1, 100) g"),
+        ),
+        (
+            0,
+            Run("alter table b add constraint bfk foreign key (a_id) references a (i) not valid"),
+        ),
+        (0, Run("begin")),
+        (0, Run("alter table b validate constraint bfk")),
+        (1, Run("select count(*) from b where a_id = 1")),
+        (1, Run("insert into b values (2)")),
+        (0, Run("commit")),
+        (0, Run("alter table b drop constraint bfk")),
+        (0, Run("begin")),
+        (
+            0,
+            Run("alter table b add constraint bfk foreign key (a_id) references a (i)"),
+        ),
+        (1, Run("select count(*) from a")),
+        (1, Blocks("insert into a values (4)")),
+        (0, Run("commit")),
+        (1, Await),
+        // inheritance children found before a wait
+        (0, Run("create table p (a int)")),
+        (0, Run("insert into p values (1)")),
+        (0, Run("create table c1 () inherits (p)")),
+        (0, Run("insert into c1 values (10)")),
+        (0, Run("begin")),
+        (0, Run("alter table c1 no inherit p")),
+        (1, Blocks("select sum(a) from p")),
+        (0, Run("commit")),
+        (1, Await),
+        (1, Run("select sum(a) from p")),
+        // SKIP_LOCKED
+        (0, Run("begin")),
+        (0, Run("lock table b in share mode")),
+        (1, Run("vacuum (skip_locked) a, b")),
+        (1, Run("analyze (skip_locked) b")),
+        (0, Run("commit")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-21: SERIALIZABLE is SSI. Write skew (each reads what the other
 /// writes) fails one COMMIT with 40001, whether the reads are seq scans
 /// (relation SIREAD locks) or index scans (btree page and tuple locks,
