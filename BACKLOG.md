@@ -1554,7 +1554,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: both specs pass under scripts/isolation.sh (ISOLATION_SPECS="alter-domain-validate inherit-temp").
 
 ### P2-31 deadlock detection — 5 specs hang until the watchdog
-- status: doing (agent, branch p2-31)
+- status: done
+- note: crates/storage/src/lmgr/deadlock.rs builds the waits-for graph (hard edges: conflicting holders / running xid; soft: earlier conflicting waiters); Cluster::blocking_pids reads the same graph. Check runs once per wait after the session's deadlock_timeout (LockWait.deadlock_timeout, set in tcop.rs), in acquire_as and xact_wait; early simple deadlock for two upgrades (JoinWaitQueue). Soft cycles: one edge reversed at a time (ponytail: not ExpandConstraints/TopoSort). deadlock-simple/hard/soft/soft-2 pass, stock test `deadlocks`. deadlock-parallel → P2-38.
 - deps: —
 - owns: crates/storage/src/lmgr.rs (+ a deadlock module), session lock-wait loop
 - do: a lock-wait cycle waits forever today (deadlock-simple, deadlock-hard, deadlock-soft, deadlock-soft-2, deadlock-parallel each hang ~45 s until scripts/isolation.sh kills them; fk-deadlock* need it after P2-23). After `deadlock_timeout` in a wait (relation/advisory: lmgr.rs acquire_as; xid: Transaction::xact_wait), build the waits-for graph from the lock table (the hard/soft edges `Cluster::blocking_pids` already computes, P2-22) and look for a cycle through ourselves: a hard cycle fails with `deadlock detected` (40P01), detail lines `Process %d waits for %s on %s; blocked by process %d.`, hint `See server log for query details.`; a cycle only through wait-queue order (soft edges) rearranges the queue instead. Upstream: src/backend/storage/lmgr/deadlock.c (DeadLockCheck, FindLockCycle, TestConfiguration/ExpandConstraints, DeadLockReport), proc.c CheckDeadLock/ProcSleep. Per-session deadlock_timeout picks the victim (specs set 10ms vs 10s).
@@ -1587,6 +1588,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/tablecmds.rs (detach), crates/catalog pg_inherits inhdetachpending
 - do: our DETACH CONCURRENTLY is a plain detach under AccessExclusiveLock (other sessions' SELECTs wait behind it; detach-partition-concurrently-1 hangs). Stock: ShareUpdateExclusiveLock on the parent, a first transaction marks pg_inherits.inhdetachpending and commits, WaitForLockersMultiple, a second transaction finishes; queries with a newer snapshot skip the partition; DETACH ... FINALIZE after a cancel. Upstream: tablecmds.c ATExecDetachPartition / DetachPartitionFinalize, partdesc.c (omit detach-pending partitions per snapshot), pg_inherits.c. Specs: detach-partition-concurrently-1..4.
 - done when: the 4 specs pass under scripts/isolation.sh.
+
+### P2-38 advisory xact locks taken in a parallel worker are released when the worker exits (deadlock-parallel)
+- status: todo
+- deps: P2-31
+- owns: crates/query (Gather / parallel stand-in), crates/storage lmgr (advisory release)
+- do: deadlock-parallel detects and resolves its deadlock but steps finish in a different order: stock runs e1's `lock_excl(1,x)` in a parallel worker, so the worker's advisory xact lock goes away when the worker exits; we run it in the leader and hold it until e1c. Release advisory xact locks taken under a Gather's worker part when that part ends (or run that part as a pseudo-worker with its own lock owner).
+- done when: deadlock-parallel passes under scripts/isolation.sh.
 
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: todo
@@ -2314,6 +2322,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-31 deadlock detection: waits-for graph, 40P01 on hard cycles, soft-cycle queue reorder (4/5 deadlock specs)
 - P2-23 concurrent writers: EvalPlanQual rechecks, ON CONFLICT waits, newest-version row locks (isolation 28 -> 56/139)
 - P2-29 soak footprint flat after the buffer pool (query-memory spikes remain)
 - P2-1a fixed-size shared buffer pool: clock sweep, read caching, WAL-before-data eviction
