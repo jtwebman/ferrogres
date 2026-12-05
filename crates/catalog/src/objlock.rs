@@ -83,21 +83,12 @@ impl CatalogSnapshot {
         x.lock_object(self.object_lock_db(classid), classid, objid, mode, false)
     }
 
-    /// lmgr.c `UnlockDatabaseObject` / `UnlockSharedObject`.
-    pub fn unlock_object(&self, x: &Transaction, classid: Oid, objid: Oid, mode: i32) {
-        x.unlock_object(self.object_lock_db(classid), classid, objid, mode)
-    }
-
     /// dependency.c `AcquireDeletionLock` (without `CONCURRENTLY`):
     /// AccessExclusiveLock on the relation or the whole object.
     pub fn acquire_deletion_lock(&self, x: &Transaction, obj: ObjAddr) -> Result<Got> {
         if obj.0 == PG_CLASS {
-            let db = if self.rel(obj.1).is_some_and(|r| r.relisshared) {
-                0
-            } else {
-                self.db.oid
-            };
-            x.lock_relation(db, obj.1, ACCESS_EXCLUSIVE)
+            // (a shared relation's tag has database 0, as a shared catalog's)
+            x.lock_relation(self.object_lock_db(obj.1), obj.1, ACCESS_EXCLUSIVE)
         } else {
             self.lock_object(x, obj.0, obj.1, ACCESS_EXCLUSIVE)
         }
