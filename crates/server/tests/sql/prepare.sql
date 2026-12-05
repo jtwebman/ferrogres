@@ -207,3 +207,12 @@ select * from ab where a = $1 and b = $2 \parse s5
 \bind_named s5 2 3 \g
 EXPLAIN (costs off) EXECUTE s5(2, 3);
 DEALLOCATE ALL;
+-- planned at the first EXECUTE, with the settings then, not at PREPARE
+CREATE TABLE lazy_plan (id int primary key, data int);
+INSERT INTO lazy_plan SELECT g, g FROM generate_series(1, 100) g;
+CREATE INDEX lazy_plan_data ON lazy_plan (data);
+PREPARE lazy1 AS SELECT * FROM lazy_plan WHERE data = 34 ORDER BY id, data;
+SET enable_seqscan = false;
+EXPLAIN (costs off) EXECUTE lazy1;
+RESET enable_seqscan;
+DROP TABLE lazy_plan CASCADE;
