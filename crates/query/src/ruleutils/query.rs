@@ -496,7 +496,7 @@ impl<'a, 'b> Dp<'a, 'b> {
         let _ = write!(self.buf, "UPDATE {only}{name}");
         self.target_alias(q);
         self.buf.push_str(" SET ");
-        self.update_targetlist(&q.target_list, relid);
+        self.update_targetlist(&q.target_list, relid, q.result_relation);
         self.clause_from(q, " FROM ");
         if let Some(w) = &q.jointree.quals {
             self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
@@ -507,7 +507,7 @@ impl<'a, 'b> Dp<'a, 'b> {
 
     /// `get_update_query_targetlist_def`: `tl` (an UPDATE's or a MERGE
     /// action's) of target `relid`.
-    fn update_targetlist(&mut self, tl: &[TargetEntry], relid: Oid) {
+    fn update_targetlist(&mut self, tl: &[TargetEntry], relid: Oid, rti: usize) {
         let mut sep = "";
         // MULTIEXPR sublinks, in ID order, from the resjunk entries
         let mut ma: Vec<&SubLink> = tl
@@ -523,7 +523,9 @@ impl<'a, 'b> Dp<'a, 'b> {
         // (not the unchanged and dropped columns the analyzer adds for a
         // whole new row: stock stores only the SET columns)
         let added = |t: &TargetEntry| match &t.expr {
-            Expr::Var(v) => v.varattno == t.resno && v.varlevelsup == 0 && v.location.0 < 0,
+            Expr::Var(v) => {
+                v.varno == rti && v.varattno == t.resno && v.varlevelsup == 0 && v.location.0 < 0
+            }
             Expr::Const(c) => {
                 c.value.is_none()
                     && self
@@ -667,7 +669,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 }
                 C::Update => {
                     self.buf.push_str("UPDATE SET ");
-                    self.update_targetlist(&a.target_list, relid);
+                    self.update_targetlist(&a.target_list, relid, q.merge_target());
                 }
                 C::Delete => self.buf.push_str("DELETE"),
                 _ => self.buf.push_str("DO NOTHING"),
