@@ -422,12 +422,14 @@ impl<'a> Ex<'a> {
                 .and_then(|l| l.rtes.get(varno.wrapping_sub(1)))
                 .and_then(|r| self.cat.rel(r.relid));
             let expr = match rel {
-                Some(r) if r.relkind == b'p' => Expr::ConvertRowtype(Box::new(ConvertRowtypeExpr {
-                    arg: whole,
-                    resulttype: r.reltype,
-                    convertformat: CoercionForm::ExplicitCast,
-                    location: Loc(-1),
-                })),
+                Some(r) if r.relkind == b'p' => {
+                    Expr::ConvertRowtype(Box::new(ConvertRowtypeExpr {
+                        arg: whole,
+                        resulttype: r.reltype,
+                        convertformat: CoercionForm::ExplicitCast,
+                        location: Loc(-1),
+                    }))
+                }
                 _ => whole,
             };
             return Def::Expr(Col {
