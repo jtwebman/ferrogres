@@ -1414,6 +1414,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-235/P1-240: folding runs before pull-up (ROW(1) vs '(1)'::record, unfolded (1 + 1), window run condition parens/InitPlan placement); scans don't compute whole rows (stock `Output: t.*, t.a`).
 - done when: those hunks drop (report); stock 0 diffs.
 
+### P1-246 REINDEX/CREATE INDEX CONCURRENTLY must build from an MVCC snapshot (indexing in parallel schedule)
+- status: todo
+- deps: —
+- owns: crates/query (indexcmds concurrent build), crates/storage (index build scan visibility)
+- do: 205 run: indexing passes alone but fails in the full schedule — after `delete from idxpart11 where b = 0; reindex index concurrently idxpart11_expr_idx;` we raise "division by zero": the build evaluates the index expression on the deleted (recently dead, held by other sessions' snapshots) row. Stock's concurrent builds (index_concurrently_build / validate_index) scan with a registered MVCC snapshot (heapam_index_build_range_scan with snapshot != SnapshotAny), so deleted rows aren't seen; non-concurrent builds index RECENTLY_DEAD tuples but upstream also handles expression errors there the same way (check). Reproduce with a second session holding an old snapshot (REPEATABLE READ transaction open) while deleting and reindexing.
+- done when: repro matches stock with a concurrent old snapshot; case in a stock test (two sessions); stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
