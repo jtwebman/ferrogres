@@ -15,6 +15,7 @@ use crate::analyzestats::{
 };
 use crate::nodes::*;
 use catalog::{CatalogSnapshot, Tuple};
+use std::borrow::Cow;
 use storage::Oid;
 use types::{Builtin, Datum, typoid};
 
@@ -37,11 +38,17 @@ pub(crate) fn col_stats(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> Option
     Some((f(STANULLFRAC), f(STADISTINCT)))
 }
 
-fn stats_tuple(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> Option<&Tuple> {
+/// The pg_statistic row of column `attno` of `relid`, or with `relid` an
+/// extended statistics object, that of its `attno`-th expression
+/// (`statext_expressions_load`).
+fn stats_tuple(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> Option<Cow<'_, Tuple>> {
     if relid == 0 || attno <= 0 {
         return None;
     }
-    cat.statistic(relid, attno, false)
+    match cat.statistic(relid, attno, false) {
+        Some(t) => Some(Cow::Borrowed(t)),
+        None => super::extstats::expression_stats(cat, relid, attno as usize - 1).map(Cow::Owned),
+    }
 }
 
 /// One `AttStatsSlot`.

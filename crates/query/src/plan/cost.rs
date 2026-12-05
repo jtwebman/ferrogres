@@ -1228,6 +1228,12 @@ pub fn func_volatility(cat: &CatalogSnapshot, e: &Expr, v: u8) -> bool {
 
 /// `clause_selectivity` with no statistics.
 pub fn clause_selectivity(cat: &CatalogSnapshot, e: &Expr, col: ColInfo) -> f64 {
+    clause_sel(cat, e, col, None)
+}
+
+/// `clause_selectivity_ext`: [`clause_selectivity`] where `ext` has the
+/// extended statistics of the clause's relation.
+pub(crate) fn clause_sel(cat: &CatalogSnapshot, e: &Expr, col: ColInfo, ext: Ext) -> f64 {
     match e {
         Expr::Const(c) => match &c.value {
             None => 0.0,
@@ -1241,11 +1247,25 @@ pub fn clause_selectivity(cat: &CatalogSnapshot, e: &Expr, col: ColInfo) -> f64 
                 .unwrap_or(0.5)
         }
         Expr::Bool(b) => match b.boolop {
-            BoolExprType::And => clauselist_selectivity(cat, &b.args, col),
-            BoolExprType::Or => b.args.iter().fold(0.0, |s1, a| {
-                let s2 = clause_selectivity(cat, a, col);
-                s1 + s2 - s1 * s2
-            }),
+            BoolExprType::And => {
+                let refs: Vec<&Expr> = b.args.iter().collect();
+                clauselist_sel(cat, &refs, col, ext)
+            }
+            // clauselist_selectivity_or
+            BoolExprType::Or => {
+                let refs: Vec<&Expr> = b.args.iter().collect();
+                let mut done = vec![false; refs.len()];
+                let mut s1 = match ext {
+                    Some(x) => x.clauselist_selectivity(cat, &refs, col, &mut done, true),
+                    None => 0.0,
+                };
+                for (a, _) in refs.iter().zip(&done).filter(|(_, d)| !**d) {
+                    let s2 = clause_sel(cat, a, col, ext);
+                    s1 = s1 + s2 - s1 * s2;
+                }
+                s1
+            }
+            // its argument isn't a RestrictInfo: no extended statistics
             BoolExprType::Not => 1.0 - clause_selectivity(cat, &b.args[0], col),
         },
         Expr::NullTest(n) => {
@@ -1415,14 +1435,28 @@ pub fn clauselist_selectivity(cat: &CatalogSnapshot, es: &[Expr], col: ColInfo) 
 
 /// [`clauselist_selectivity`] over borrowed clauses.
 pub fn clauselist_selectivity_of(cat: &CatalogSnapshot, es: &[&Expr], col: ColInfo) -> f64 {
+    clauselist_sel(cat, es, col, None)
+}
+
+/// The extended statistics of a relation, for clauses over it.
+pub(crate) type Ext<'a, 'b> = Option<&'a super::extstats::ExtRel<'b>>;
+
+/// `clauselist_selectivity_ext`: [`clauselist_selectivity_of`] where
+/// `ext` has the extended statistics of the clauses' relation, which
+/// estimate the clauses they cover first.
+pub(crate) fn clauselist_sel(cat: &CatalogSnapshot, es: &[&Expr], col: ColInfo, ext: Ext) -> f64 {
     if es.len() == 1 {
-        return clause_selectivity(cat, es[0], col);
+        return clause_sel(cat, es[0], col, ext);
     }
-    let mut s1 = 1.0;
+    let mut done = vec![false; es.len()];
+    let mut s1 = match ext {
+        Some(x) => x.clauselist_selectivity(cat, es, col, &mut done, false),
+        None => 1.0,
+    };
     // (expression, low bound, high bound), newest first like rqlist
     let mut ranges: Vec<(&Expr, Option<f64>, Option<f64>)> = Vec::new();
-    for &e in es {
-        let s2 = clause_selectivity(cat, e, col);
+    for (&e, _) in es.iter().zip(&done).filter(|(_, d)| !**d) {
+        let s2 = clause_sel(cat, e, col, ext);
         if let Some((var, lo)) = range_clause(cat, e) {
             let i = match ranges.iter().position(|r| r.0 == var) {
                 Some(i) => i,
@@ -1482,6 +1516,7 @@ pub(crate) fn selectivity_with_index_exprs(
     // (expression, index, column, unique, tuples, acl_denied)
     let mut cands: Vec<(Expr, Oid, i16, bool, f64, bool)> = Vec::new();
     let mut seen: Vec<usize> = Vec::new();
+    let mut statlists = Vec::new();
     for v in es.iter().flat_map(|e| e.vars()) {
         if v.varlevelsup != 0 || seen.contains(&v.varno) {
             continue;
@@ -1519,9 +1554,30 @@ pub(crate) fn selectivity_with_index_exprs(
                 ));
             }
         }
+        // then the expressions of extended statistics objects (their
+        // statistics are the object's, `ColStat::of` the expression's
+        // position)
+        let stats = super::extstats::statlist(cat, relid, v.varno);
+        for st in stats.iter().filter(|s| s.kind == super::extstats::EXPRESSIONS) {
+            for (k, e) in st.exprs.iter().enumerate() {
+                cands.push((strip(e).clone(), st.oid, k as i16 + 1, false, tuples, denied));
+            }
+        }
+        statlists.push((v.varno, stats));
     }
+    // find_single_rel_for_clauses
+    let mut rels = es.iter().flat_map(|e| e.vars()).filter(|v| v.varlevelsup == 0);
+    let single = rels.next().map(|v| v.varno).filter(|&r| rels.all(|v| v.varno == r));
+    let ext = single
+        .and_then(|r| statlists.into_iter().find(|s| s.0 == r))
+        .filter(|s| !s.1.is_empty())
+        .map(|(varno, stats)| super::extstats::ExtRel {
+            varno,
+            stats,
+            subst: cands.iter().map(|c| &c.0).collect(),
+        });
     if cands.is_empty() {
-        return clauselist_selectivity_of(cat, es, col);
+        return clauselist_sel(cat, es, col, ext.as_ref());
     }
     fn subst(cands: &[(Expr, Oid, i16, bool, f64, bool)], e: &mut Expr) {
         if !matches!(e, Expr::Var(_))
@@ -1545,7 +1601,7 @@ pub(crate) fn selectivity_with_index_exprs(
         .collect();
     let refs: Vec<&Expr> = owned.iter().collect();
     let n = cands.len();
-    clauselist_selectivity_of(cat, &refs, &|v| {
+    let col = |v: &Var| {
         if v.varno > usize::MAX - n {
             let (_, ix, attno, unique, tuples, acl_denied) = cands[usize::MAX - v.varno];
             Some(ColStat {
@@ -1555,7 +1611,8 @@ pub(crate) fn selectivity_with_index_exprs(
         } else {
             col(v)
         }
-    })
+    };
+    clauselist_sel(cat, &refs, &col, ext.as_ref())
 }
 
 /// A `<`/`>`-style clause on one relation against a pseudo-constant:
