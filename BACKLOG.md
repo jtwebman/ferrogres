@@ -1568,7 +1568,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the 5 deadlock-* specs pass; a stock test with a two-session deadlock (pids masked).
 
 ### P2-32 DDL takes too strong a lock / ignores SKIP_LOCKED — 5 specs
-- status: todo
+- status: doing (agent, branch p2-32)
 - deps: —
 - owns: crates/query/src/tablecmds.rs lock acquisition (AlterTableGetLockLevel), vacuum relation locking
 - do: ALTER TABLE always takes AccessExclusiveLock (tablecmds.rs `AlterTableGetLockLevel` comment); stock: VALIDATE CONSTRAINT ShareUpdateExclusiveLock, ADD FOREIGN KEY ShareRowExclusiveLock on both tables, others lower too. alter-table-1, alter-table-2, alter-table-3 hang (a reader waits behind ALTER where stock's doesn't, then the same session's next step can't run). alter-table-4: after waiting behind ALTER TABLE c1 NO INHERIT p / DROP TABLE c1, stock still scans the children it found before the wait (SUM 11), ours re-plans on fresh catalogs (1 / 101): stock locks the parent, reads the child list, then waits on each child (inherit.c expand_inherited_rtentry). vacuum-skip-locked: VACUUM/ANALYZE (SKIP_LOCKED) waits instead of `WARNING:  skipping vacuum of "%s" --- lock not available` (vacuum.c vacuum_open_relation, expand_vacuum_rel).
