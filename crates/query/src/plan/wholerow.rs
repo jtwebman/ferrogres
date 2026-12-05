@@ -505,10 +505,11 @@ fn map_rows(e: &mut Expr, depth: u32, f: &mut dyn FnMut(&RowExpr, u32) -> Option
         return;
     }
     // a field of the row: folding makes it the column (stock folds the
-    // FieldSelect of a whole-row Var), which outer joins null already
+    // FieldSelect of a level-0 whole-row Var), which outer joins null already
     if let Expr::FieldSelect(fs) = e
         && let Expr::Row(r) = &mut fs.arg
         && r.wholerow.0 > 0
+        && r.wholerow.2 == 0
     {
         for c in &mut r.args {
             map_rows(c, depth, f);

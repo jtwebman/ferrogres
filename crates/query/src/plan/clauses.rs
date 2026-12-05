@@ -994,7 +994,10 @@ impl Ece<'_, '_> {
                 self.fold_mut(&mut f.arg)?;
                 // a field of a ROW (a whole-row reference here) is that
                 // argument (rowtype_field_matches: of the same type)
+                // (not of an uplevel whole-row Var: it may be scheduled at
+                // the outer scan already)
                 if let Expr::Row(r) = &f.arg
+                    && !(r.wholerow.0 != 0 && r.wholerow.2 > 0)
                     && let Some(fld) = (f.fieldnum > 0)
                         .then(|| r.args.get(f.fieldnum as usize - 1))
                         .flatten()
