@@ -76,7 +76,17 @@ fn fields(kind: &str, f: &[(u8, Vec<u8>)], ig: &Ignore, out: &mut Vec<String>) {
         (b'd', "datatype"),
         (b'n', "constraint"),
     ];
-    let get = |c| f.iter().find(|x| x.0 == c).map(|x| text(&x.1));
+    // VERBOSE timings (`CPU: user: 0.00 s, ... elapsed: 0.01 s.`) differ run to run.
+    let get = |c| {
+        f.iter().find(|x| x.0 == c).map(|x| {
+            let t = text(&x.1);
+            if t.contains("CPU: user: ") {
+                t.replace(|ch: char| ch.is_ascii_digit(), "#")
+            } else {
+                t
+            }
+        })
+    };
     let raw = |c| {
         f.iter()
             .find(|x| x.0 == c)
