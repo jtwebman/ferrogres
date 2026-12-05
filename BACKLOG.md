@@ -1646,7 +1646,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: insert-conflict-specconflict passes under scripts/isolation.sh.
 
 ### P1-250 collate.icu.utf8 leftovers: hash partitioning of arrays under nondeterministic collation (wrong result), constant group keys, partitionwise agg
-- status: todo
+- status: doing (p1-250: array hash slice)
 - deps: P1-249
 - owns: crates/query (partition routing / hash support, plan grouping), crates/types if the array hash lives there
 - do: from P1-249's remaining 32 hunks. Correctness first: hash partitioning of arrays over a nondeterministic collation routes rows differently from stock (array hash must use the element collation's hash, hash_array → collation-aware hashtext). Then: GROUP BY keys fixed to a constant by WHERE are dropped (stock shows GroupAggregate with no key; executor must tell a zero-key grouped Agg from a plain Agg so empty input gives no row) (3); enable_partitionwise_aggregate is missing + extra Result over Append (~6); `test_memoize_bytehash`; view dependency wording; semijoin `Group Key: (x)::text` display; eager-agg cost choice (2).
