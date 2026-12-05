@@ -388,6 +388,26 @@ fn warning(msg: PgError, notices: &mut Vec<PgError>) {
     notices.push(msg);
 }
 
+/// SKIP_LOCKED's warning for `relname` (vacuum.c expand_vacuum_rel,
+/// vacuum_open_relation).
+fn lock_not_available(vacuum: bool, relname: &str) -> PgError {
+    if vacuum {
+        report!(
+            Warning,
+            sqlstate::LOCK_NOT_AVAILABLE,
+            "skipping vacuum of \"%s\" --- lock not available",
+            relname
+        )
+    } else {
+        report!(
+            Warning,
+            sqlstate::LOCK_NOT_AVAILABLE,
+            "skipping analyze of \"%s\" --- lock not available",
+            relname
+        )
+    }
+}
+
 /// `vacuum`: refuses recursive calls, then [`exec_vacuum_inner`].
 pub(crate) fn exec_vacuum(
     cx: &Cx,
@@ -457,6 +477,14 @@ fn exec_vacuum_inner(
                     false,
                 )?
                 .unwrap();
+            // expand_vacuum_rel: RangeVarGetRelidExtended(AccessShareLock,
+            // RVR_SKIP_LOCKED)
+            if o.skip_locked
+                && !crate::lockcmds::try_lock_rel(ctx, relid, storage::lmgr::ACCESS_SHARE)?
+            {
+                warning(lock_not_available(o.vacuum, &rv.relname), notices);
+                continue;
+            }
             let allowed = match permitted(cat, ctx, relid, o.vacuum) {
                 Some(w) => {
                     warning(w, notices);
@@ -486,11 +514,6 @@ fn exec_vacuum_inner(
             }
         }
     }
-    if o.skip_locked {
-        // ponytail: SKIP_LOCKED waits like a plain VACUUM; stock skips with
-        // "skipping vacuum of \"%s\" --- lock not available".
-    }
-
     let mut cur: Option<CatalogSnapshot> = None;
     let set_stats = |cur: &mut Option<CatalogSnapshot>,
                      relid: Oid,
@@ -518,7 +541,15 @@ fn exec_vacuum_inner(
         } else {
             storage::lmgr::SHARE_UPDATE_EXCLUSIVE
         };
-        crate::lockcmds::lock_rel(ctx, relid, mode)?;
+        if !o.skip_locked {
+            crate::lockcmds::lock_rel(ctx, relid, mode)?;
+        } else if !crate::lockcmds::try_lock_rel(ctx, relid, mode)? {
+            // vacuum_open_relation: no message for what expansion found
+            if !child && !stmt.rels.is_empty() {
+                warning(lock_not_available(o.vacuum, &r.relname), notices);
+            }
+            continue;
+        }
         // vacuum_open_relation: a table another session dropped (or
         // rewrote) since the statement's catalog snapshot is skipped. The
         // lock waited out its DROP, so its file is gone by now.
@@ -638,6 +669,13 @@ fn exec_vacuum_inner(
             if r.relkind == b'f' {
                 // analyze_rel: the wrapper's AnalyzeForeignTable hook
                 return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
+            }
+            // acquire_inherited_sample_rows: find_all_inheritors(...,
+            // AccessShareLock) waits even under SKIP_LOCKED
+            if r.relhassubclass {
+                for c in cat.find_all_inheritors(relid).into_iter().skip(1) {
+                    crate::lockcmds::lock_rel(ctx, c, storage::lmgr::ACCESS_SHARE)?;
+                }
             }
             if r.relhassubclass && cat.inheritance_children(relid).is_empty() {
                 let base = cur.as_ref().unwrap_or(cat);

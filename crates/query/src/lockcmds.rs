@@ -48,6 +48,23 @@ pub(crate) fn lock_rel(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
     Ok(())
 }
 
+/// `ConditionalLockRelationOid`: [`lock_rel`] if `mode` is free now;
+/// false (and no lock) otherwise.
+pub(crate) fn try_lock_rel(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<bool> {
+    let got = ctx
+        .xact
+        .try_lock_relation(lock_db(ctx, relid), relid, mode)?;
+    if got != Got::No
+        && ctx
+            .catalog
+            .rel(relid)
+            .is_some_and(|r| r.relpersistence == b't')
+    {
+        ctx.xact.note_temp_access();
+    }
+    Ok(got != Got::No)
+}
+
 /// `WaitForLockers`: wait for the transactions holding a lock on `relid`
 /// that conflicts with `mode` to end, without queueing for it.
 pub(crate) fn wait_for_lockers(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
