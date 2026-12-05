@@ -665,7 +665,7 @@ INSERT INTO side SELECT g, md5(g::text) FROM generate_series(1, 500) g;
 CHECKPOINT;
 ";
 
-fn rss_fds(pid: u32) -> String {
+fn rss_fds(pid: u32, data: &Path) -> String {
     let sh = |cmd: &str| {
         Command::new("sh")
             .args(["-c", cmd])
@@ -673,10 +673,16 @@ fn rss_fds(pid: u32) -> String {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default()
     };
+    // macOS: RSS keeps freed malloc pages; the physical footprint (vmmap)
+    // is what a leak grows. pg_wal size: segments are never removed yet.
     format!(
-        "rss_kb={} fds={}",
+        "rss_kb={} footprint={} fds={} pg_wal={}",
         sh(&format!("ps -o rss= -p {pid}")),
-        sh(&format!("lsof -p {pid} 2>/dev/null | tail -n +2 | wc -l"))
+        sh(&format!(
+            "vmmap --summary {pid} 2>/dev/null | awk '/^Physical footprint:/ {{print $3}}'"
+        )),
+        sh(&format!("lsof -p {pid} 2>/dev/null | tail -n +2 | wc -l")),
+        sh(&format!("du -sh {}/pg_wal | cut -f1", data.display()))
     )
 }
 
@@ -738,7 +744,7 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
                 "{:>5}s ops={} {}",
                 started.elapsed().as_secs(),
                 sh.ops.load(Relaxed),
-                rss_fds(pid)
+                rss_fds(pid, &run.join("data"))
             );
             println!("  soak {line}");
             writeln!(notes, "{line}").unwrap();
@@ -763,6 +769,14 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
     if !t.errors.is_empty() {
         return Err(format!("workload errors:\n{}", t.errors.join("\n")));
     }
+    // Every fourth crash, stock replays our WAL instead (then we open the
+    // folder it shut down).
+    let stock_recovers = ferro.0.is_none() && seed % 4 == 3;
+    let first = if stock_recovers {
+        Some(stock_check(o, run, &t).map_err(|e| format!("stock recovering our crash: {e}"))?)
+    } else {
+        None
+    };
     let restart = Instant::now();
     let (ferro, mut c) = if ferro.0.is_some() {
         let c = connect(run, o.port, None)?;
@@ -774,7 +788,10 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
     let ours = check(&mut c, &t).map_err(|e| format!("ferrogres: {e}"))?;
     drop(c);
     stop_ferro(ferro)?;
-    let theirs = stock_check(o, run, &t)?;
+    let theirs = match first {
+        Some(s) => s,
+        None => stock_check(o, run, &t)?,
+    };
     if ours != theirs {
         return Err(format!(
             "ferrogres and stock disagree\n--- ferrogres\n{ours}--- stock\n{theirs}"
@@ -782,12 +799,17 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
     }
     let amb: usize = t.log.amb.iter().chain(&t.docs.amb).map(Vec::len).sum();
     Ok(format!(
-        "{notes}ran {:.1}s, {} ops, {} log + {} docs ids acked, {amb} in flight, {} RC conflicts, restart {:.2}s",
+        "{notes}ran {:.1}s, {} ops, {} log + {} docs ids acked, {amb} in flight, {} RC conflicts, {} {:.2}s",
         ran.as_secs_f64(),
         sh.ops.load(Relaxed),
         t.log.acked.len(),
         t.docs.acked.len(),
         t.rc_conflicts,
+        if stock_recovers {
+            "stock recovered, ferrogres start"
+        } else {
+            "restart"
+        },
         recovered.as_secs_f64()
     ))
 }
