@@ -380,13 +380,11 @@ pub(crate) fn define_index_with(
         )?
         .unwrap();
     ctx.session.cic.set(stmt.concurrent);
-    // DefineIndex: ShareLock keeps writers out while the index is built
-    let mode = if stmt.concurrent {
-        storage::lmgr::SHARE_UPDATE_EXCLUSIVE
-    } else {
-        storage::lmgr::SHARE
-    };
-    crate::lockcmds::lock_rel(ctx, relid, mode)?;
+    // DefineIndex: ShareLock keeps writers out while the index is built.
+    // CONCURRENTLY too: it builds the plain way in one transaction, so with
+    // stock's ShareUpdateExclusiveLock rows other sessions write meanwhile
+    // would be missing from the index (P2-20 crashtest).
+    crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::SHARE)?;
     let rel = cat.rel(relid).unwrap().clone();
     if !crate::aclchk::owns(ctx, rel.relowner) {
         return Err(error!(
@@ -2712,12 +2710,11 @@ fn drop_index(
                 "permission denied: \"%s\" is a system catalog", &relname
             ));
         }
-        // RangeVarCallbackForDropRelation: the table, then the index
-        let mode = if stmt.concurrent {
-            storage::lmgr::SHARE_UPDATE_EXCLUSIVE
-        } else {
-            storage::lmgr::ACCESS_EXCLUSIVE
-        };
+        // RangeVarCallbackForDropRelation: the table, then the index.
+        // CONCURRENTLY drops the plain way, so it needs the plain lock: with
+        // ShareUpdateExclusiveLock a concurrent INSERT opened the dropped
+        // index's file (P2-20 crashtest).
+        let mode = storage::lmgr::ACCESS_EXCLUSIVE;
         if let Some(i) = cat.index(relid) {
             crate::lockcmds::lock_rel(ctx, i.indrelid, mode)?;
         }
