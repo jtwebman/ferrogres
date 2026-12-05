@@ -131,7 +131,7 @@ struct Tally {
     docs: Keyed,
     hot_acked: u64,
     hot_amb: u64,
-    /// READ COMMITTED update conflicts (rolled back; P2-5 EPQ).
+    /// READ COMMITTED update conflicts (rolled back; no EPQ until P2-23).
     rc_conflicts: u64,
     errors: Vec<String>,
 }
@@ -327,7 +327,7 @@ fn worker(kind: Kind, me: usize, cfg: Config, seed: u64, sh: Arc<Shared>) {
                     }
                     return;
                 }
-                // P2-5: no EvalPlanQual yet; the transaction rolls back,
+                // No EvalPlanQual yet (P2-23; drop this arm then): it rolls back,
                 // which the invariants cover.
                 Res::Err(e) if e.contains("updated by a concurrent transaction") => {
                     t.rc_conflicts += 1;

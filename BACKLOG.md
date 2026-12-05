@@ -1463,6 +1463,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: repeated cycle: start ferrogres on a data dir (fsync on), run a concurrent workload (pgbench with a custom script on a ledger: transfers between accounts keeping the total constant, an append-only log table with client-recorded committed ids, some UPDATE-heavy HOT churn, inserts into a btree+GIN indexed table, occasional CREATE INDEX / VACUUM / CHECKPOINT), kill -9 the server at a random moment, restart (crash recovery), then verify: server starts; every transaction whose COMMIT was acknowledged is present and none that wasn't acknowledged-and-rolled-back is half-applied; ledger total unchanged; indexes consistent (bt_index_check / heap-vs-index counts via enable_seqscan off vs on); no duplicate/missing log ids; stock postgres (build/pg-install) can also start on the recovered data dir and agrees (pg_amcheck from stock). Configurable iterations/duration; logs + data dir kept on failure under build/crashtest/. Also a soak mode: long run without kills, checking invariants periodically and watching memory/fd growth. Report any failure as a backlog task with a reproducible seed.
 - done when: N≥50 kill cycles pass (or failures filed as tasks with repro); soak mode runs 30+ min clean (or failures filed).
 
+### P2-27 WAL segments are never removed or recycled: pg_wal grows without bound
+- status: todo
+- deps: —
+- owns: crates/storage (xlog.rs checkpoint end, segment preallocation), crates/guc if new GUCs are needed
+- do: found by the P2-20 soak (`scripts/crashtest.sh --soak`): pg_wal kept every segment from 000000010000000000000001 on (~150 MB/min under the soak workload, 976 MB after 6 min, frequent CHECKPOINTs); nothing in crates/storage deletes or renames a segment. Upstream xlog.c `CreateCheckPoint` → `RemoveOldXlogFiles` (segments before the prior checkpoint's redo, minus `wal_keep_size`, replication slots' restart_lsn), `RemoveXlogFile` recycling into future names via `InstallXLogFileSegment` up to `XLOGfileslop` (max_wal_size / min_wal_size), `KeepLogSeg`; also checkpoints requested by WAL volume (`CheckPointSegments`, max_wal_size), which were deferred to P2-1. Recovery must still find its records (keep everything from the redo pointer); stock must still open the folder. Also close the smgr fd of a removed segment (the Smgr VFD cache keeps every WAL segment it touched open until the 1000-file LRU limit).
+- done when: a 30-min `scripts/crashtest.sh --soak` keeps pg_wal bounded (about max_wal_size, logged in soak.txt); crashtest kill cycles still pass (stock recovers our crash every 4th cycle); stock tests for WAL/recovery 0 diffs.
+
+### P2-28 CREATE/DROP INDEX CONCURRENTLY and REINDEX CONCURRENTLY: real non-blocking builds
+- status: todo
+- deps: P2-24
+- owns: crates/query (indexcmds.rs), crates/catalog (indisready/indisvalid/indislive updates), crates/storage (validate_index scan)
+- do: since P2-20 these run the plain way under the plain locks (ShareLock / AccessExclusiveLock): before, with ShareUpdateExclusiveLock and a one-transaction build, concurrent writers' rows were missing from the new index (crashtest seed 2000: `docs_k: heap says 520, index says 512`) and DROP INDEX CONCURRENTLY / REINDEX unlinked the file under concurrent INSERTs (`could not open file "base/5/16417"`). Correct now, but they block writers, unlike stock. Upstream indexcmds.c DefineIndex concurrent path: catalog entry committed with indisready=false, WaitForLockers, index_concurrently_build, indisready, validate_index (second heap scan merging missing TIDs), WaitForOlderSnapshots, indisvalid; index_concurrently_create_copy / swap for REINDEX; index_concurrently_set_dead for DROP. Isolation specs reindex-concurrently, reindex-concurrently-toast, multiple-cic, drop-index-concurrently-1 should show stock's non-blocking behaviour.
+- done when: those isolation specs match under scripts/isolation.sh; `scripts/crashtest.sh -n 50` passes (its DDL worker runs all three CONCURRENTLY forms against busy tables).
+
 ### P2-21 SSI: serializable snapshot isolation (predicate locks, rw-conflict detection) — 20 specs, write skew is allowed today
 - status: todo
 - deps: —
