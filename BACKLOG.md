@@ -1609,7 +1609,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: eval-plan-qual-trigger passes; eval-plan-qual differs only in EXPLAIN shape.
 
 ### P2-37 speculative insertion for INSERT ... ON CONFLICT (spec tokens)
-- status: doing (agent, branch p2-37)
+- status: done
+- note: spec tokens via the lock table (deadlock/cancel/lock_timeout apply; pg_locks spectoken rows). heapam speculative insert (token in t_ctid, XLH_INSERT_IS_SPECULATIVE), finish (XLOG_HEAP_CONFIRM), abort (xmin 0, XLH_DELETE_IS_SUPER, TOAST super-delete). nbtree partial unique check for arbiters; unique/ON CONFLICT checks wait on the token. modify.rs ExecInsert loop; ON CONFLICT check recomputes expression-index keys on the existing row. Stock test speculative_insertion (races, token waits, SIGKILL mid insert + stock recovers). crashtest workload: half the Log inserts use ON CONFLICT DO NOTHING. insert-conflict-do-* pass; insert-conflict-specconflict perm 5 needs P2-36 (notices before waits). Ponytail: exclusion-constraint arbiters skip the anti-livelock wait; aborted page prunable from our xid not TransactionXmin.
 - deps: P2-23
 - owns: crates/storage/src/heapam.rs (heap_insert speculative, heap_finish_speculative, heap_abort_speculative + WAL), crates/storage lmgr (spectoken lock tag, SpeculativeInsertionWait, pg_locks rows), crates/query/src/exec/modify.rs (ExecInsert speculative path), nbtree check_unique (wait on the token)
 - do: P2-23 made ON CONFLICT wait for in-progress inserters and retry, but two sessions that both pass the arbiter check before either inserts still collide in the unique index: the second gets `duplicate key value violates unique constraint` instead of DO NOTHING/UPDATE. Stock (nodeModifyTable.c ExecInsert speculative branch): insert the heap tuple with a speculative token in t_ctid, index with UNIQUE_CHECK_PARTIAL/ExecInsertIndexTuples(noDupErr), recheck the arbiters; on conflict super-delete the tuple (heap_abort_speculative, XLH_DELETE_IS_SUPER) and start over; waiters on a speculative tuple wait on the token (lmgr.c SpeculativeInsertionWait, `spectoken` in pg_locks), not the xact. Spec: insert-conflict-specconflict (hangs until the watchdog today).
@@ -2342,6 +2343,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-37 speculative insertion: racing upserts no longer hit unique violations
 - P2-30 ALTER DOMAIN validation waits for inserters; other sessions' temp children skipped
 - P2-34 pg_cancel_backend / pg_terminate_backend
 - P2-25 RI checks under concurrency: fresh/crosscheck snapshots, FOR KEY SHARE follows updates (4 specs)
