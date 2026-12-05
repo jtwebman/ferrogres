@@ -940,6 +940,7 @@ impl Session {
                 flags.cancel.load(Ordering::Relaxed) || flags.terminate.load(Ordering::Relaxed)
             })),
             lock_timeout: self.guc.int("lock_timeout").max(0) as u32,
+            deadlock_timeout: self.guc.int("deadlock_timeout").max(0) as u32,
         });
         let read_only = self.guc.bool("transaction_read_only");
         let output = query::output_config(&self.guc);

@@ -14,8 +14,11 @@
 //! Introspection (lock.c `GetLockStatusData`, `GetBlockerStatusData`):
 //! [`Cluster::lock_status`], [`Cluster::blocking_pids`] by backend pid.
 //!
-//! Not here yet: tuple locks that queue waiters fairly, other lock tags,
-//! deadlock detection (a deadlock waits until `lock_timeout` or a cancel).
+//! Deadlock detection: [`deadlock`].
+//!
+//! Not here yet: tuple locks that queue waiters fairly, other lock tags.
+
+mod deadlock;
 
 use crate::{Cluster, Oid, Result, Tid, Transaction, TransactionId};
 use errors::{Msg, PgError, error, sqlstate};
@@ -85,6 +88,7 @@ impl Transaction {
         let _waiting = XidWait::new(&c.locks, self.lock_owner, xid);
         let deadline = (w.lock_timeout > 0)
             .then(|| Instant::now() + Duration::from_millis(w.lock_timeout.into()));
+        let mut check_at = Some(self.lock_wait.borrow().check_at());
         let fail = |mut e: PgError| {
             // lock.c waitonlock_error_callback, then XactLockTableWait's
             let waiting = Msg {
@@ -118,6 +122,13 @@ impl Transaction {
                     sqlstate::LOCK_NOT_AVAILABLE,
                     "canceling statement due to lock timeout"
                 ));
+            }
+            if check_at.take_if(|t| Instant::now() >= *t).is_some()
+                && let Err(mut e) = c.check_deadlock(self.lock_owner)
+            {
+                // (DeadLockReport runs after WaitOnLock pops its context)
+                e.context = Some(w.context(oper, tid));
+                return Err(e);
             }
             // The cancel flag isn't tied to the condition variable: wake
             // now and then to look at it.
@@ -200,6 +211,24 @@ pub fn mode_name(mode: i32) -> &'static str {
         SHARE_ROW_EXCLUSIVE => "ShareRowExclusiveLock",
         EXCLUSIVE => "ExclusiveLock",
         _ => "AccessExclusiveLock",
+    }
+}
+
+/// lmgr.c `DescribeLockTag`.
+fn describe(tag: LockTag) -> Msg {
+    match tag {
+        LockTag::Xid(xid) => Msg {
+            id: "transaction %u",
+            args: errors::args![xid],
+        },
+        LockTag::Rel(t) if t.3 == 0 => Msg {
+            id: "relation %u of database %u",
+            args: errors::args![t.1, t.0],
+        },
+        LockTag::Rel(t) => Msg {
+            id: "advisory lock [%u,%u,%u,%u]",
+            args: errors::args![t.0, t.1, t.2, t.3 as u32],
+        },
     }
 }
 
@@ -305,11 +334,24 @@ impl LockTable {
 }
 
 /// What a lock wait honours: the session's cancel request (also set by
-/// `statement_timeout`) and `lock_timeout` in ms (0: none).
+/// `statement_timeout`), `lock_timeout` in ms (0: none) and
+/// `deadlock_timeout` in ms (0: the default, 1 s).
 #[derive(Clone, Default)]
 pub struct LockWait {
     pub cancel: Option<std::rc::Rc<dyn Fn() -> bool>>,
     pub lock_timeout: u32,
+    pub deadlock_timeout: u32,
+}
+
+impl LockWait {
+    /// When a wait that starts now runs its deadlock check.
+    fn check_at(&self) -> Instant {
+        let ms = match self.deadlock_timeout {
+            0 => 1000,
+            ms => ms,
+        };
+        Instant::now() + Duration::from_millis(ms.into())
+    }
 }
 
 /// What a statement has written so far: command id and whether it's
@@ -410,38 +452,12 @@ impl Cluster {
     /// one (soft blocks); for a wait on an xid, the backend running it.
     /// Each pid once.
     pub fn blocking_pids(&self, pid: i32) -> Vec<i32> {
-        let procs = self.locks.procs().clone();
-        let mine = |o: &u64| procs.get(o).is_some_and(|p| p.0 == pid);
-        let pid_of = |o: &u64| procs.get(o).map(|p| p.0);
         let mut out = Vec::new();
-        for e in self.locks.lock().values() {
-            for (pos, &(o, mode)) in e.waiting.iter().enumerate() {
-                if !mine(&o) {
-                    continue;
-                }
-                let c = CONFLICTS[mode as usize];
-                let hard = (e.granted.iter()).filter(|&&(g, m)| !mine(&g) && m & c != 0);
-                out.extend(hard.filter_map(|g| pid_of(&g.0)));
-                // an owner already holding a lock here went ahead of the
-                // queue ([`Entry::blocked`])
-                if e.held_by(o) == 0 {
-                    let soft =
-                        (e.waiting[..pos].iter()).filter(|&&(w, m)| !mine(&w) && bit(m) & c != 0);
-                    out.extend(soft.filter_map(|w| pid_of(&w.0)));
-                }
+        for e in self.waits_for().edges.remove(&pid).unwrap_or_default() {
+            if !out.contains(&e.to) {
+                out.push(e.to);
             }
         }
-        for (_, xid) in procs.values().filter(|p| p.0 == pid) {
-            if let Some(o) = xid.and_then(|x| self.xid_owner(x)) {
-                out.extend(pid_of(&o).filter(|&p| p != pid));
-            }
-        }
-        let mut seen = Vec::new();
-        out.retain(|p| {
-            let new = !seen.contains(p);
-            seen.push(*p);
-            new
-        });
         out
     }
 }
@@ -538,9 +554,15 @@ impl Transaction {
                 m.remove(&tag);
             }
             return Ok(Got::No);
+        } else if let Some(err) = deadlock::simple_deadlock(lt, e, owner, peer, tag, mode) {
+            if e.unused() {
+                m.remove(&tag);
+            }
+            return Err(err);
         } else {
             e.waiting.push((owner, mode));
             let w = self.lock_wait.borrow().clone();
+            let mut check_at = Some(w.check_at());
             let deadline = (w.lock_timeout > 0)
                 .then(|| Instant::now() + Duration::from_millis(w.lock_timeout.into()));
             loop {
@@ -561,10 +583,19 @@ impl Transaction {
                         sqlstate::LOCK_NOT_AVAILABLE,
                         "canceling statement due to lock timeout"
                     ))
+                } else if check_at.take_if(|t| Instant::now() >= *t).is_some() {
+                    // the check reads the whole lock table and may reorder
+                    // this queue
+                    drop(m);
+                    let r = self.cluster().check_deadlock(owner);
+                    m = lt.lock();
+                    r.err()
                 } else {
                     None
                 };
                 if let Some(mut err) = err {
+                    let e = m.get_mut(&tag).unwrap();
+                    let pos = e.waiting.iter().position(|q| q.0 == owner).unwrap();
                     e.waiting.remove(pos);
                     if e.unused() {
                         m.remove(&tag);
@@ -573,23 +604,13 @@ impl Transaction {
                     // the queue moved
                     lt.changed.notify_all();
                     // lock.c waitonlock_error_callback, lmgr.c DescribeLockTag
-                    err.context = Some(Msg {
-                        id: "waiting for %s on %s",
-                        args: errors::args![
-                            mode_name(mode),
-                            if tag.3 == 0 {
-                                Msg {
-                                    id: "relation %u of database %u",
-                                    args: errors::args![tag.1, tag.0],
-                                }
-                            } else {
-                                Msg {
-                                    id: "advisory lock [%u,%u,%u,%u]",
-                                    args: errors::args![tag.0, tag.1, tag.2, tag.3 as u32],
-                                }
-                            }
-                        ],
-                    });
+                    // (DeadLockReport runs after WaitOnLock pops it)
+                    if err.code != sqlstate::T_R_DEADLOCK_DETECTED {
+                        err.context = Some(Msg {
+                            id: "waiting for %s on %s",
+                            args: errors::args![mode_name(mode), describe(LockTag::Rel(tag))],
+                        });
+                    }
                     return Err(err);
                 }
                 // The cancel flag isn't tied to the condition variable:
