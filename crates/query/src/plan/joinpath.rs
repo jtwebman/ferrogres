@@ -54,6 +54,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use storage::Oid;
 
+mod partwise;
+
 /// `join_collapse_limit` / `from_collapse_limit` (their defaults).
 const COLLAPSE_LIMIT: usize = 8;
 /// Equality operators whose hashability depends on the input type
@@ -900,6 +902,9 @@ enum Shape {
     },
     /// Proven empty (a constant FALSE inner join clause).
     Dummy(Rc<Shape>, BTreeSet<usize>),
+    /// A partitionwise join: an Append of child joins, each a shape of
+    /// its partition position's solver.
+    PwAppend(Vec<(usize, Rc<Shape>)>, BTreeSet<usize>),
     /// A Gather over a partial path; with `merge` keys a Gather Merge
     /// (the child sorted on them first if `sort`).
     Gather {
@@ -1172,6 +1177,8 @@ struct JoinRel {
     partial: Vec<Path>,
     /// `consider_parallel`.
     safe: bool,
+    /// Its partitioning, if partitionwise joinable.
+    pw: Option<Box<partwise::PwJoin>>,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -1231,15 +1238,15 @@ struct Solver<'s, 'a> {
     en: Enable,
     env: &'s Env<'a>,
     /// The tables whose parameterized index scans a nested loop can use.
-    scanrels: HashMap<usize, ScanRel<'a>>,
+    scanrels: &'s HashMap<usize, ScanRel<'a>>,
     /// The inheritance parents whose parameterized Appends it can use.
-    inh_rels: HashMap<usize, InhRel<'a>>,
+    inh_rels: &'s HashMap<usize, InhRel<'a>>,
     /// Their parameterized paths by (relation, required outer relations).
     ppaths: RefCell<ParamPaths>,
     /// The parameter of each outer Var such a scan reads, and the next
     /// free parameter number.
-    pvars: RefCell<Vec<(Var, usize)>>,
-    next_param: Cell<usize>,
+    pvars: &'s RefCell<Vec<(Var, usize)>>,
+    next_param: &'s Cell<usize>,
     /// Semi join RHSs made unique, with their rows
     /// (`adjust_rowcount_for_semijoins`).
     semi_unique: RefCell<Vec<(BTreeSet<usize>, f64)>>,
@@ -1257,6 +1264,9 @@ struct Solver<'s, 'a> {
     /// The query's LIMIT with a row count (or an EXISTS subquery's one
     /// row): `tuple_fraction > 0`, so relations `consider_startup`.
     limit: Option<super::cost::LimitArgs>,
+    /// Per partition position, its solver (partitionwise joins).
+    kids: Vec<Solver<'s, 'a>>,
+    pw: Option<&'s partwise::Setup>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -2731,6 +2741,7 @@ impl<'a> Solver<'_, 'a> {
             }
             Shape::Gather { .. } => false,
             Shape::Dummy(..) => true,
+            Shape::PwAppend(..) => false,
             Shape::Unique { child, .. } => self.safe(child),
         }
     }
@@ -3282,6 +3293,7 @@ impl<'a> Solver<'_, 'a> {
                 paths,
                 partial,
                 safe,
+                pw: self.base_pw(&p.items[k], 1 << k)?,
             });
         }
         // the items each clause reads
@@ -3423,6 +3435,7 @@ impl<'a> Solver<'_, 'a> {
                     r2,
                 );
             }
+            // generate_partitionwise_join_paths and
             // generate_useful_gather_paths of the level's join relations
             // (stock does the top one's in apply_scanjoin_target_to_paths)
             for &j in &levels[level] {
@@ -3435,8 +3448,10 @@ impl<'a> Solver<'_, 'a> {
                         paths: Vec::new(),
                         partial: Vec::new(),
                         safe: false,
+                        pw: None,
                     },
                 );
+                self.partitionwise_paths(&mut rel);
                 self.gather_paths(&mut rel);
                 rels[j] = rel;
             }
@@ -3636,6 +3651,15 @@ impl<'a> Solver<'_, 'a> {
                 &rels[r2].relids,
             ));
         }
+        // the sides (outer first), join type and join clauses of a
+        // partitionwise join (build_joinrel_partition_info)
+        let (pw_l, pw_r, pw_jt, pw_quals) = match special {
+            Some((a, b, sj, _)) => (a, b, sj.jointype, restrict.clone()),
+            None => match lj {
+                Some((a, b, sj)) => (a, b, JoinType::Left, sj.on.clone()),
+                None => (r1, r2, JoinType::Inner, restrict.clone()),
+            },
+        };
         let j = match by_mask.get(&m) {
             Some(&j) => j,
             None => {
@@ -3671,6 +3695,7 @@ impl<'a> Solver<'_, 'a> {
                 let safe = rels[r1].safe
                     && rels[r2].safe
                     && super::parallel::safe(self.est.cat, self.exprs(&restrict));
+                let pw = self.joinrel_pw(&rels[pw_l], &rels[pw_r], pw_jt, &pw_quals);
                 rels.push(JoinRel {
                     mask: m,
                     relids,
@@ -3678,12 +3703,16 @@ impl<'a> Solver<'_, 'a> {
                     paths: Vec::new(),
                     partial: Vec::new(),
                     safe,
+                    pw,
                 });
                 by_mask.insert(m, rels.len() - 1);
                 level.push(rels.len() - 1);
                 rels.len() - 1
             }
         };
+        if self.pw.is_some() {
+            self.try_partitionwise_join(rels, pw_l, pw_r, j, pw_jt, masks, semis, ext, (sjs, ojs));
+        }
         // a semi or anti join's variable-free quals are its join's
         if let Some((_, _, sj, _)) = special {
             restrict.extend(
@@ -4285,9 +4314,19 @@ impl Planner<'_, '_> {
         let empty = super::AttSet::default();
         let mut alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let partial;
+        let mut kids: Vec<partwise::Kid> = Vec::new();
+        // a partitionwise join's partitions are scanned on their own: their
+        // reltargets (for their widths)
+        if env.enable.partitionwise_join {
+            for (scans, _) in param_inh.values() {
+                for m in scans {
+                    self.upper_needed.insert(m.c.rti, m.reltarget.clone());
+                }
+            }
+        }
         let (best, sorted, nparams) = {
             let g = &*self.g;
-            let scanrels = (param_scans.iter())
+            let mut scanrels: HashMap<usize, ScanRel> = (param_scans.iter())
                 .filter(|(r, _)| !self.virt.contains_key(r))
                 .map(|(&rti, (relid, cols, quals))| {
                     let sr = ScanRel {
@@ -4306,8 +4345,19 @@ impl Planner<'_, '_> {
                     (rti, sr)
                 })
                 .collect();
+            // partitionwise join: its partitioned tables, their
+            // partitions' paths and positions
+            let pw = match env.enable.partitionwise_join && lateral.is_empty() && phvs.is_empty() {
+                true => self.pw_setup(&srels, &param_inh, &mut plans, &mut scanrels)?,
+                false => None,
+            };
+            if let Some(setup) = &pw {
+                kids = (0..setup.nparts)
+                    .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req))
+                    .collect();
+            }
             let pruning = env.enable.partition_pruning;
-            let inh_rels = (param_inh.iter())
+            let inh_rels: HashMap<usize, InhRel> = (param_inh.iter())
                 .filter(|(r, _)| !self.virt.contains_key(r))
                 .filter_map(|(&rti, (scans, quals))| {
                     let RteKind::Relation { relid, relkind, .. } = q.rte(rti).kind else {
@@ -4333,6 +4383,8 @@ impl Planner<'_, '_> {
             est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
             est.reltarget_cur = Some(&self.upper_needed);
             let hashop = clauses.iter().map(|c| hashable_op(cat, c)).collect();
+            let pvars = RefCell::default();
+            let next_param = Cell::new(g.nparams);
             let mut solver = Solver {
                 est: &est,
                 plans: &plans,
@@ -4347,11 +4399,11 @@ impl Planner<'_, '_> {
                 qp: Vec::new(),
                 en: env.enable,
                 env,
-                scanrels,
-                inh_rels,
+                scanrels: &scanrels,
+                inh_rels: &inh_rels,
                 ppaths: RefCell::default(),
-                pvars: RefCell::default(),
-                next_param: Cell::new(g.nparams),
+                pvars: &pvars,
+                next_param: &next_param,
                 semi_unique: RefCell::default(),
                 lateral: &lateral,
                 lparams: &lparams,
@@ -4366,6 +4418,8 @@ impl Planner<'_, '_> {
                     Some(_) => None,
                     None => self.exists.then_some((None, Some(Some(1.0)))),
                 },
+                kids: Vec::new(),
+                pw: pw.as_ref(),
             };
             solver.query = (order.iter())
                 .map(|pk| {
@@ -4401,6 +4455,7 @@ impl Planner<'_, '_> {
                 solver.query.clone()
             };
             (solver.unordered, solver.qp) = (unordered, qp);
+            solver.kids = kids.iter().map(|k| solver.kid(k)).collect();
             let paths = solver.solve(&top)?;
             partial = (solver.top_partial.take().first()).map(|p| p.shape.clone());
             if upper.is_empty() {
@@ -4448,6 +4503,7 @@ impl Planner<'_, '_> {
             phvs: &phvs,
             phv_only: &self.phv_only,
             scan_only: &self.scan_only,
+            kids: &kids,
         };
         self.join_inputs = (alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
@@ -4689,6 +4745,7 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
         | Shape::Memo(c, _)
         | Shape::Gather { child: c, .. } => shape_rels(c),
         Shape::Join { outer, inner, .. } => &shape_rels(outer) | &shape_rels(inner),
+        Shape::PwAppend(_, r) => r.clone(),
     }
 }
 
@@ -4706,6 +4763,8 @@ struct Builder<'b> {
     phv_only: &'b std::collections::HashSet<(usize, i16)>,
     /// The columns only their scans' quals read.
     scan_only: &'b std::collections::HashSet<(usize, i16)>,
+    /// The partition positions' clauses (partitionwise joins).
+    kids: &'b [partwise::Kid],
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
@@ -4854,6 +4913,7 @@ impl Builder<'_> {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
             Shape::Param(_, pp) => pp.plan.clone(),
+            Shape::PwAppend(children, relids) => self.pw_append(children, relids),
             Shape::Gather {
                 child,
                 workers,
