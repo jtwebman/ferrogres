@@ -181,13 +181,16 @@ fn insert_once(
 /// index, if any (`check_exclusion_or_unique_constraint`, as ON CONFLICT
 /// arbitration needs it): nothing is inserted. Keys with a NULL never
 /// conflict unless the index is NULLS NOT DISTINCT.
+/// A running transaction's equal key is waited for with `w` (then the
+/// search starts over), or without one is an error.
 pub fn find_conflict(
     x: &Transaction,
+    w: Option<&crate::lmgr::Wait>,
     ix: &BtIndex,
     heap: RelFileLocator,
     values: &[Option<Datum>],
 ) -> Result<Option<Tid>> {
-    find_other(x, ix, heap, values, None)
+    find_other(x, w, ix, heap, values, None)
 }
 
 /// [`find_conflict`] for the entry already there for heap tuple `own`
@@ -195,11 +198,43 @@ pub fn find_conflict(
 /// entry with an equal key.
 pub fn find_other(
     x: &Transaction,
+    w: Option<&crate::lmgr::Wait>,
     ix: &BtIndex,
     heap: RelFileLocator,
     values: &[Option<Datum>],
     own: Option<Tid>,
 ) -> Result<Option<Tid>> {
+    loop {
+        match find_once(x, ix, heap, values, own)? {
+            Ok(found) => return Ok(found),
+            Err((xwait, htid)) => {
+                let Some(w) = w else {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "could not check a unique index against a row a concurrent transaction is changing: waiting for it is not supported yet"
+                    ));
+                };
+                // check_exclusion_or_unique_constraint: XLTW_RecheckExclusionConstr
+                let w = crate::lmgr::Wait {
+                    rel: &ix.heap_name,
+                    ..*w
+                };
+                x.xact_wait(xwait, &w, crate::lmgr::Oper::RecheckExclusion, htid)?;
+            }
+        }
+    }
+}
+
+/// One [`find_other`] pass: `Err((xid, its heap tid))` when a running
+/// transaction's equal key has to be waited for first.
+#[allow(clippy::type_complexity)]
+fn find_once(
+    x: &Transaction,
+    ix: &BtIndex,
+    heap: RelFileLocator,
+    values: &[Option<Datum>],
+    own: Option<Tid>,
+) -> Result<Result<Option<Tid>, (TransactionId, Tid)>> {
     let c = x.cluster();
     let itup = form_tuple(&ix.atts, values, (0, 0))?;
     let mut pool = c.buffers.lock();
@@ -212,11 +247,11 @@ pub fn find_other(
     let (_, meta) = r.meta()?;
     let mut key = mkscankey(ix, &itup, meta.allequalimage)?;
     if key.anynullkeys {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     key.scantid = None;
     let Some((blk, page, _)) = r.search(&key)? else {
-        return Ok(None);
+        return Ok(Ok(None));
     };
     let mut st = InsertState {
         itemsz: maxalign(tuple_size(&itup)),
@@ -234,13 +269,9 @@ pub fn find_other(
     match r.check_unique(&mut st, x, heap, &|| {
         error!(sqlstate::UNIQUE_VIOLATION, "conflict")
     }) {
-        Ok(None) => Ok(None),
-        // ponytail: stock waits for the inserter and checks again.
-        Ok(Some(_)) => Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "could not check a unique index against a row a concurrent transaction is changing: waiting for it is not supported yet"
-        )),
-        Err(e) => st.conflict.map(Some).ok_or(e),
+        Ok(None) => Ok(Ok(None)),
+        Ok(Some(xwait)) => Ok(Err((xwait, st.conflict.unwrap_or((0, 0))))),
+        Err(e) => st.conflict.map(|t| Ok(Some(t))).ok_or(e),
     }
 }
 

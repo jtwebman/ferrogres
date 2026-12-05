@@ -53,6 +53,7 @@ pub enum Oper {
     Delete,
     Lock,
     InsertIndex,
+    RecheckExclusion,
 }
 
 impl Wait<'_> {
@@ -63,6 +64,9 @@ impl Wait<'_> {
             Oper::Delete => "while deleting tuple (%u,%u) in relation \"%s\"",
             Oper::Lock => "while locking tuple (%u,%u) in relation \"%s\"",
             Oper::InsertIndex => "while inserting index tuple (%u,%u) in relation \"%s\"",
+            Oper::RecheckExclusion => {
+                "while checking exclusion constraint on tuple (%u,%u) in relation \"%s\""
+            }
         };
         Msg {
             id,

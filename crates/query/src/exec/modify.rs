@@ -929,9 +929,12 @@ fn select_row(
     Ok(Some((old.clone(), tid, old)))
 }
 
-/// `ExecOnConflictUpdate`: the row at `tid` conflicts with the proposed
-/// `excluded`; the updated row and its tid, or `None` if the WHERE
-/// condition says to leave it. (No lock waits: single session only.)
+/// `ExecOnConflictUpdate` (and `ExecOnConflictSelect`): the row at `tid`
+/// conflicts with the proposed `excluded`; it is locked, then the updated
+/// row and its tid, or `Some(None)` if the WHERE condition says to leave
+/// it. `None`: a concurrent transaction changed or deleted the row before
+/// it was locked, start the insertion over.
+#[allow(clippy::type_complexity)]
 fn on_conflict_update(
     cx: &ExecCx,
     t: &Target,
@@ -940,38 +943,63 @@ fn on_conflict_update(
     excluded: &Row,
     after: &mut AfterQueue,
     main: &Target,
-) -> Result<Option<(Row, Tid, Row)>> {
+) -> Result<Option<Option<(Row, Tid, Row)>>> {
+    use heapam::LockMode;
     let select = c.plan.action == OnConflictKind::Select;
-    let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
-        // Not visible to the snapshot: made by this command (a second
-        // proposed row for the same key), or by a transaction we'd have to
-        // wait for.
-        let raw = heapam::read_tuple(cx.cluster, t.loc, tid)?;
-        let ours = raw.as_ref().is_some_and(|r| {
-            cx.xact.is_current(r.xmin) && r.cmin(cx.xact) >= cx.xact.command_id(false)
-        });
-        // DO SELECT without a row lock reads it anyway.
-        if select && ours && c.plan.lock_strength == 0 {
-            return select_row(cx, t, c, raw.unwrap(), excluded);
-        }
-        if ours {
-            return Err(error!(
-                sqlstate::CARDINALITY_VIOLATION,
-                "ON CONFLICT DO %s command cannot affect row a second time",
-                if select { "SELECT" } else { "UPDATE" }
-            )
-            .hint(
-                "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
-                vec![],
-            ));
-        }
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "could not update a row a concurrent transaction is changing: waiting for it is not supported yet"
-        ));
+    let Some(raw) = heapam::read_tuple(cx.cluster, t.loc, tid)? else {
+        return Ok(None);
     };
+    // made by this command (a second proposed row for the same key):
+    // ExecOnConflictLockRow's TM_Invisible
+    let ours = cx.xact.is_current(raw.xmin) && raw.cmin(cx.xact) >= cx.xact.command_id(false);
+    // DO SELECT without a row lock reads it anyway.
+    if select && c.plan.lock_strength == 0 {
+        if !ours {
+            check_tuple_visible(cx, t, &raw)?;
+        }
+        return select_row(cx, t, c, raw, excluded).map(Some);
+    }
+    if ours {
+        return Err(error!(
+            sqlstate::CARDINALITY_VIOLATION,
+            "ON CONFLICT DO %s command cannot affect row a second time",
+            if select { "SELECT" } else { "UPDATE" }
+        )
+        .hint(
+            "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
+            vec![],
+        ));
+    }
+    // ExecOnConflictLockRow, in ExecUpdateLockMode's mode (DO SELECT: its
+    // FOR ... strength)
+    let mode = match c.plan.lock_strength {
+        1 => LockMode::KeyShare,
+        2 => LockMode::Share,
+        3 => LockMode::NoKeyExclusive,
+        4 => LockMode::Exclusive,
+        _ if crate::indexcmds::key_cols_in(&t.indexes, &c.set_cols) => LockMode::Exclusive,
+        _ => LockMode::NoKeyExclusive,
+    };
+    let w = cx.wait(&t.rel.relname);
+    let policy = storage::lmgr::WaitPolicy::Block;
+    match heapam::lock_tuple(cx.xact, &w, policy, t.loc, tid, mode, cx.snapshot.curcid)? {
+        Ok(()) => {}
+        Err(TmFailure::SelfModified { cmax })
+            if t.trigs.is_none() && cmax == cx.xact.command_id(false) =>
+        {
+            return Ok(Some(None));
+        }
+        Err(TmFailure::Updated { .. } | TmFailure::Deleted { .. }) if !cx.xact_snapshot => {
+            return Ok(None);
+        }
+        Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
+    }
+    let Some(tup) = heapam::read_tuple(cx.cluster, t.loc, tid)? else {
+        return Ok(None);
+    };
+    check_tuple_visible(cx, t, &tup)?;
     if select {
-        return select_row(cx, t, c, tup, excluded);
+        return select_row(cx, t, c, tup, excluded).map(Some);
     }
     let natts = tup.natts();
     let mut old = tup.deform(cx.cluster, &t.desc)?;
@@ -984,7 +1012,7 @@ fn on_conflict_update(
     if let Some(w) = &c.where_clause
         && !w.eval(&both, cx, None)?.is_some_and(|v| v.as_bool())
     {
-        return Ok(None);
+        return Ok(Some(None));
     }
     let mut new = old.clone();
     for (i, e) in &c.set {
@@ -994,7 +1022,7 @@ fn on_conflict_update(
     if let Some(rt) = &t.trigs
         && !rt.before_row(cx, BEFORE, UPDATE, Some(&old), Some(&mut new), upd)?
     {
-        return Ok(None);
+        return Ok(Some(None));
     }
     compute_stored(cx, t, &mut new)?;
     if !c.checks.is_empty() {
@@ -1005,24 +1033,6 @@ fn on_conflict_update(
     check_not_null(cx, t.rel, t.attrs, &new)?;
     check_checks(cx, t.rel, t.attrs, &t.checks, &new)?;
     let keys = crate::indexcmds::keys_updated(&t.indexes, &old, &new);
-    // matches nodeModifyTable.c ExecOnConflictUpdate: the conflicting row is
-    // locked first (so the new version carries our xmax, visible in RETURNING).
-    let mode = if keys {
-        heapam::LockMode::Exclusive
-    } else {
-        heapam::LockMode::NoKeyExclusive
-    };
-    let w = cx.wait(&t.rel.relname);
-    let policy = storage::lmgr::WaitPolicy::Block;
-    if let Err(f) = heapam::lock_tuple(cx.xact, &w, policy, t.loc, tid, mode, cx.snapshot.curcid)? {
-        if let TmFailure::SelfModified { cmax } = f
-            && t.trigs.is_none()
-            && cmax == cx.xact.command_id(false)
-        {
-            return Ok(None);
-        }
-        return Err(concurrent(cx.xact_snapshot, true, f));
-    }
     let (hot_ok, summarized) = crate::indexcmds::hot_update(&t.indexes, &old, &new);
     let newtid =
         match heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &new, keys, hot_ok)? {
@@ -1032,7 +1042,7 @@ fn on_conflict_update(
             Err(TmFailure::SelfModified { cmax })
                 if t.trigs.is_none() && cmax == cx.xact.command_id(false) =>
             {
-                return Ok(None);
+                return Ok(Some(None));
             }
             Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
         };
@@ -1054,7 +1064,23 @@ fn on_conflict_update(
     if let Some(m) = &main.trigs {
         after.capture(m, UPDATE, Some(&in_main(t, &old)), Some(&in_main(t, &new)));
     }
-    Ok(Some((new, newtid, old)))
+    Ok(Some(Some((new, newtid, old))))
+}
+
+/// `ExecCheckTupleVisible`: under REPEATABLE READ a conflicting row the
+/// snapshot doesn't see (another transaction's, committed since) is a
+/// serialization failure.
+fn check_tuple_visible(cx: &ExecCx, t: &Target, tup: &storage::heap::HeapTuple) -> Result<()> {
+    if cx.xact_snapshot
+        && cx.xact.fetch(t.loc, tup.tid, cx.snapshot)?.is_none()
+        && !cx.xact.is_current(tup.xmin)
+    {
+        return Err(error!(
+            sqlstate::T_R_SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent update"
+        ));
+    }
+    Ok(())
 }
 
 /// Run a `Plan::ModifyTable`: the number of rows written and the
@@ -2183,6 +2209,18 @@ impl<'c> Mt<'c, '_, '_> {
             if let Some(rt) = trig
                 && rt.has_row(DELETE)
             {
+                // ExecBRDeleteTriggers' GetTupleForTrigger
+                if rt.has_before_row(DELETE) && !self.merge {
+                    let mode = heapam::LockMode::Exclusive;
+                    match self.lock_for_trigger(t, otid, mode, true)? {
+                        Some(ntid) if ntid == otid => {}
+                        Some(ntid) => {
+                            self.epq_tid = Some(ntid);
+                            return Ok(None);
+                        }
+                        None => return Ok(None),
+                    }
+                }
                 let Some(o) = fetch_row(cx, t, otid)? else {
                     return Ok(None);
                 };
@@ -2332,25 +2370,40 @@ impl<'c> Mt<'c, '_, '_> {
             .find(|l| l.0 == tableoid)
             .map(|l| &l.1);
         if let Some(c) = self.conflict.as_ref().or(leaf_conflict) {
-            let mut hit = None;
-            for &i in &c.arbiters {
-                if let Some(h) = crate::indexcmds::find_conflict(cx, t.loc, &t.indexes[i], &wrow)? {
-                    hit = Some(h);
-                    break;
-                }
-            }
-            if let Some(h) = hit {
-                if c.plan.action != OnConflictKind::Nothing
-                    && let Some((new, ntid, oldrow)) =
-                        on_conflict_update(cx, t, c, h, &wrow, self.after, &main)?
-                {
-                    // RETURNING reads the statement's table's columns
-                    if self.want_old {
-                        self.old = Some((in_main(t, &oldrow), h, tableoid));
+            // (`vlock:` in ExecInsert: start over when the conflicting row
+            // changed before it could be locked)
+            loop {
+                cx.check_cancel()?;
+                let mut hit = None;
+                for &i in &c.arbiters {
+                    if let Some(h) =
+                        crate::indexcmds::find_conflict(cx, t.loc, &t.indexes[i], &wrow)?
+                    {
+                        hit = Some(h);
+                        break;
                     }
-                    return Ok(Some((in_main(t, &new), ntid, tableoid)));
                 }
-                return Ok(None);
+                let Some(h) = hit else {
+                    break;
+                };
+                if c.plan.action == OnConflictKind::Nothing {
+                    // ExecCheckTIDVisible
+                    if let Some(raw) = heapam::read_tuple(cx.cluster, t.loc, h)? {
+                        check_tuple_visible(cx, t, &raw)?;
+                    }
+                    return Ok(None);
+                }
+                match on_conflict_update(cx, t, c, h, &wrow, self.after, &main)? {
+                    None => continue,
+                    Some(None) => return Ok(None),
+                    Some(Some((new, ntid, oldrow))) => {
+                        // RETURNING reads the statement's table's columns
+                        if self.want_old {
+                            self.old = Some((in_main(t, &oldrow), h, tableoid));
+                        }
+                        return Ok(Some((in_main(t, &new), ntid, tableoid)));
+                    }
+                }
             }
         }
         // A BEFORE trigger changed the row itself (ExecUpdate/ExecDelete
