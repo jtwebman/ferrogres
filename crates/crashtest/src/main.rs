@@ -686,6 +686,26 @@ fn rss_fds(pid: u32, data: &Path) -> String {
     )
 }
 
+/// The WAL the last recovery in `log` replayed, from its "redo starts
+/// at" and "redo done at" lines.
+fn redo_span(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let lsn = |key: &str| {
+        let line = text.lines().rev().find(|l| l.contains(key))?;
+        let (hi, lo) = line
+            .split(key)
+            .nth(1)?
+            .split_whitespace()
+            .next()?
+            .split_once('/')?;
+        Some(u64::from_str_radix(hi, 16).ok()? << 32 | u64::from_str_radix(lo, 16).ok()?)
+    };
+    match (lsn("redo starts at "), lsn("redo done at ")) {
+        (Some(a), Some(b)) => format!("{} kB", b.saturating_sub(a) / 1024),
+        _ => "none".into(),
+    }
+}
+
 fn dump_tally(run: &Path, t: &Tally) {
     let mut s = String::new();
     for (name, k) in [("log", &t.log), ("docs", &t.docs)] {
@@ -785,6 +805,18 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
         start_ferro(o, run).map_err(|e| format!("restart after kill: {e}"))?
     };
     let recovered = restart.elapsed();
+    // What our recovery replayed and the memory it left (RSS keeps the
+    // peak on macOS).
+    let mem = if stock_recovers {
+        String::new()
+    } else {
+        let pid = ferro.0.as_ref().unwrap().id();
+        format!(
+            " (redo {}, {})",
+            redo_span(&run.join("ferro.log")),
+            rss_fds(pid, &run.join("data"))
+        )
+    };
     let ours = check(&mut c, &t).map_err(|e| format!("ferrogres: {e}"))?;
     drop(c);
     stop_ferro(ferro)?;
@@ -799,7 +831,7 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
     }
     let amb: usize = t.log.amb.iter().chain(&t.docs.amb).map(Vec::len).sum();
     Ok(format!(
-        "{notes}ran {:.1}s, {} ops, {} log + {} docs ids acked, {amb} in flight, {} {:.2}s",
+        "{notes}ran {:.1}s, {} ops, {} log + {} docs ids acked, {amb} in flight, {} {:.2}s{mem}",
         ran.as_secs_f64(),
         sh.ops.load(Relaxed),
         t.log.acked.len(),

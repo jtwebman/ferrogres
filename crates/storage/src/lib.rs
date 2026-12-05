@@ -192,15 +192,21 @@ impl Cluster {
     /// Open a folder to run a server on (`StartupXLOG`): crash recovery
     /// first if it wasn't shut down cleanly, its LOG messages to `log`.
     /// `wal`: the settings checkpoints recycle segments and are requested by.
+    /// `shared_buffers`: the pool's size in blocks, recovery's too.
     pub fn startup(
         datadir: impl Into<PathBuf>,
         wal: xlog::WalSettings,
+        shared_buffers: usize,
         log: &mut dyn FnMut(PgError),
     ) -> Result<Cluster> {
         let datadir = datadir.into();
-        xlogrecovery::recover(&Smgr::new(&datadir), wal, log)?;
+        let redo = xlogrecovery::recover(&Smgr::new(&datadir), wal, shared_buffers, log)?;
         let mut c = Cluster::open(datadir)?;
         c.buffers.wal_settings = wal;
+        match redo {
+            Some(pool) => c.buffers.adopt(pool),
+            None => c.set_shared_buffers(shared_buffers),
+        }
         Ok(c)
     }
 

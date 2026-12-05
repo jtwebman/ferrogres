@@ -4,31 +4,30 @@
 //! end-of-recovery checkpoint (a shutdown checkpoint, as stock's
 //! `CHECKPOINT_END_OF_RECOVERY`), so the folder opens as cleanly shut down.
 //!
-//! Redo goes to pages kept in memory ([`Redo`], the replay side of
-//! xlogutils.c `XLogReadBufferForRedo`): full-page images are restored
-//! first, a page whose LSN is at least the record's end is skipped, and
-//! everything is written and fsynced at the end. The resource managers
+//! Redo goes through a buffer pool of `shared_buffers` frames ([`Redo`],
+//! the replay side of xlogutils.c `XLogReadBufferForRedo`): full-page
+//! images are restored first, a page whose LSN is at least the record's
+//! end is skipped, the pages of the record being replayed stay pinned, and
+//! a victim is written out at once (its records are on disk already, so
+//! there is no WAL to flush). What is still dirty is written and fsynced
+//! at the end. The resource managers
 //! replayed: XLOG, Transaction, Storage, CLOG, Database (file copy, drop), RelMap,
 //! MultiXact ([`crate::multixact`]), Sequence ([`crate::sequence`]),
 //! Standby (nothing to do outside hot standby), Heap ([`crate::heapam_xlog`])
 //! and Btree ([`crate::nbtree::xlog`]): what we write, and what stock's
 //! plain DML writes. Anything else is an error naming the record.
 //!
-//! ponytail: every replayed page stays in memory until the end (like
-//! [`crate::bufmgr`] between checkpoints); no invalid-page bookkeeping (`log_invalid_page`: a page missing
+//! ponytail: no invalid-page bookkeeping (`log_invalid_page`: a page missing
 //! for a record is skipped without checking it was dropped later), FSM
 //! updates and the `pg_control` fields of `XLOG_PARAMETER_CHANGE`; one
 //! timeline.
 
+use crate::bufmgr::{Pool, Tag};
 use crate::clog::{Clog, FIRST_NORMAL_XID, XACTS_PER_PAGE, XidStatus};
 use crate::xlog::{self, Lsn, RM_XLOG_ID};
 use crate::xlogreader::{BKPIMAGE_COMPRESSED, Block, Reader, Rec};
 use crate::{BLCKSZ, ControlFile, Fork, RelFileLocator, Smgr, page, u32_at, u64_at};
 use errors::{PgError, Result, error, report, sqlstate};
-use std::collections::{HashMap, HashSet};
-
-pub type Page = Box<[u8; BLCKSZ]>;
-type Tag = (RelFileLocator, Fork, u32);
 
 fn hi(l: Lsn) -> u32 {
     (l >> 32) as u32
@@ -40,10 +39,7 @@ fn lo(l: Lsn) -> u32 {
 /// Pages being replayed, and the counters replay moves.
 pub struct Redo<'a> {
     pub smgr: &'a Smgr,
-    checksums: bool,
-    pages: HashMap<Tag, Page>,
-    nblocks: HashMap<(RelFileLocator, Fork), u32>,
-    to_sync: HashSet<(RelFileLocator, Fork)>,
+    pool: Pool,
     pub clog: Clog,
     /// `TransamVariables->nextXid` (full) and `nextOid`.
     pub next_xid: u64,
@@ -57,13 +53,10 @@ pub struct Redo<'a> {
 }
 
 impl<'a> Redo<'a> {
-    fn new(smgr: &'a Smgr, control: &ControlFile) -> Redo<'a> {
+    fn new(smgr: &'a Smgr, control: &ControlFile, nbuffers: usize) -> Redo<'a> {
         Redo {
             smgr,
-            checksums: control.data_checksum_version > 0,
-            pages: HashMap::new(),
-            nblocks: HashMap::new(),
-            to_sync: HashSet::new(),
+            pool: Pool::for_redo(nbuffers, control.data_checksum_version > 0),
             clog: Clog::default(),
             next_xid: control.next_xid,
             next_oid: control.next_oid,
@@ -88,19 +81,11 @@ impl<'a> Redo<'a> {
         Ok(())
     }
 
-    fn nblocks(&mut self, rel: RelFileLocator, fork: Fork) -> Result<u32> {
-        if let Some(&n) = self.nblocks.get(&(rel, fork)) {
-            return Ok(n);
-        }
-        let n = self.smgr.nblocks(&rel, fork)?;
-        self.nblocks.insert((rel, fork), n);
-        Ok(n)
-    }
-
-    /// `XLogReadBufferExtended`: the page, read or (`zero`) zeroed, the
-    /// fork extended to it if needed; `None` in normal mode for a block
-    /// that doesn't exist or is all zeros. `extend` (`RBM_ZERO_ON_ERROR`):
-    /// a missing block is added, zeroed.
+    /// `XLogReadBufferExtended`: the page (pinned until the record is
+    /// replayed), read or (`zero`) zeroed, the fork extended to it if
+    /// needed; `None` in normal mode for a block that doesn't exist or is
+    /// all zeros. `extend` (`RBM_ZERO_ON_ERROR`): a missing block is
+    /// added, zeroed. Not marked dirty unless zeroed or added.
     fn buffer(
         &mut self,
         rel: RelFileLocator,
@@ -110,32 +95,10 @@ impl<'a> Redo<'a> {
         extend: bool,
     ) -> Result<Option<&mut [u8; BLCKSZ]>> {
         self.create(rel, fork)?;
-        let n = self.nblocks(rel, fork)?;
-        let tag = (rel, fork, blk);
-        if blk >= n {
-            if !zero && !extend {
-                return Ok(None);
-            }
-            for b in n..=blk {
-                self.pages.insert((rel, fork, b), Box::new([0; BLCKSZ]));
-            }
-            self.nblocks.insert((rel, fork), blk + 1);
-        } else if zero {
-            self.pages.insert(tag, Box::new([0; BLCKSZ]));
-        } else if !self.pages.contains_key(&tag) {
-            let mut p: Page = Box::new([0; BLCKSZ]);
-            self.smgr.read_block(&rel, fork, blk, &mut p)?;
-            if page::verify(&p[..], blk, self.checksums).is_err() {
-                return Err(error!(
-                    sqlstate::DATA_CORRUPTED,
-                    "invalid page in block %u of relation \"%s\"",
-                    blk,
-                    rel.path(fork)
-                ));
-            }
-            self.pages.insert(tag, p);
-        }
-        let p = self.pages.get_mut(&tag).unwrap();
+        let Some(i) = (self.pool).redo_buffer(self.smgr, rel, fork, blk, zero, extend)? else {
+            return Ok(None);
+        };
+        let p = self.pool.redo_frame(i, false);
         if !zero && !extend && page::is_new(&p[..]) {
             return Ok(None);
         }
@@ -223,48 +186,23 @@ impl<'a> Redo<'a> {
         Ok(Some(p))
     }
 
-    /// Write the pages out (not fsynced: see [`Redo::finish`]) and drop
-    /// them from memory.
-    fn write_all(&mut self) -> Result<()> {
-        let mut tags: Vec<Tag> = self.pages.keys().copied().collect();
-        tags.sort_by_key(|t| (t.0.spc, t.0.db, t.0.rel, t.1 as u8, t.2));
-        for t in tags {
-            let mut p = self.pages.remove(&t).unwrap();
-            if self.checksums && !page::is_new(&p[..]) {
-                page::set_checksum(&mut p[..], t.2);
-            }
-            self.smgr.write_block(&t.0, t.1, t.2, &p)?;
-            self.to_sync.insert((t.0, t.1));
-        }
-        self.nblocks.clear();
-        Ok(())
-    }
-
-    /// Write and fsync everything replayed.
+    /// Write and fsync everything replayed (the end-of-recovery
+    /// checkpoint's `CheckPointBuffers`).
     fn finish(&mut self) -> Result<()> {
-        self.write_all()?;
-        for (rel, fork) in std::mem::take(&mut self.to_sync) {
-            self.smgr.sync_rel(&rel, fork)?;
-        }
+        self.pool.write_dirty(self.smgr)?;
         self.mxact.flush(self.smgr)?;
         self.clog.flush(self.smgr)
     }
 
     /// `DropRelationBuffers` for every fork, then the files go.
     fn drop_rel(&mut self, rel: RelFileLocator) -> Result<()> {
-        self.pages.retain(|t, _| t.0 != rel);
-        self.nblocks.retain(|t, _| t.0 != rel);
+        self.pool.forget(rel);
         self.smgr.unlink(&rel)
     }
 
     /// `smgrtruncate` of one fork to `n` blocks.
     fn truncate(&mut self, rel: RelFileLocator, fork: Fork, n: u32) -> Result<()> {
-        self.pages
-            .retain(|t, _| !(t.0 == rel && t.1 == fork && t.2 >= n));
-        if self.nblocks(rel, fork)? > n {
-            self.nblocks.insert((rel, fork), n);
-        }
-        self.smgr.truncate(&rel, fork, n)
+        self.pool.truncate_to(self.smgr, rel, fork, n)
     }
 
     fn advance_xid(&mut self, xid: u32) {
@@ -318,15 +256,19 @@ impl<'a> Redo<'a> {
                 lo(r.lsn)
             ));
         }
+        // PageSetLSN + MarkBufferDirty for the pages it changed, then
+        // UnlockReleaseBuffer.
         for t in std::mem::take(&mut self.handed) {
-            if let Some(p) = self.pages.get_mut(&t)
-                && !page::is_new(&p[..])
-                && xlog::page_lsn(&p[..]) < r.end
-            {
+            let Some(i) = self.pool.redo_pinned(&t) else {
+                continue;
+            };
+            let p = self.pool.redo_frame(i, false);
+            if !page::is_new(&p[..]) && xlog::page_lsn(&p[..]) < r.end {
                 xlog::set_page_lsn(&mut p[..], r.end);
+                self.pool.redo_frame(i, true);
             }
         }
-        Ok(())
+        self.pool.redo_unpin(self.smgr)
     }
 
     /// xlog.c `xlog_redo`.
@@ -499,6 +441,8 @@ impl<'a> Redo<'a> {
             let byte = page::HEADER_SIZE + rest as usize / 4;
             p[byte] &= !(0xFFu8 << ((rest % 4) * 2));
             p[byte + 1..].fill(0);
+            let i = self.pool.redo_pinned(&(rel, Fork::Vm, blk)).unwrap();
+            self.pool.redo_frame(i, true);
         }
         self.truncate(rel, Fork::Vm, blk + 1)
     }
@@ -525,7 +469,11 @@ impl<'a> Redo<'a> {
                 let dst = crate::smgr::db_path(u32_at(m, 4), u32_at(m, 0));
                 let src = crate::smgr::db_path(u32_at(m, 12), u32_at(m, 8));
                 // The source as replayed so far, on disk.
-                self.write_all()?;
+                let src_db = crate::Db {
+                    oid: u32_at(m, 8),
+                    tablespace: u32_at(m, 12),
+                };
+                self.pool.flush_db(self.smgr, src_db)?;
                 self.forget_dir(u32_at(m, 4), u32_at(m, 0));
                 self.smgr.remove_dir(&dst).map_err(|e| io_error(&dst, &e))?;
                 self.smgr.copy_dir(&src, &dst)?;
@@ -588,10 +536,10 @@ impl<'a> Redo<'a> {
     }
 
     fn forget_dir(&mut self, spc: u32, db: u32) {
-        let ours = |r: &RelFileLocator| r.spc == spc && r.db == db;
-        self.pages.retain(|t, _| !ours(&t.0));
-        self.nblocks.retain(|t, _| !ours(&t.0));
-        self.to_sync.retain(|t| !ours(&t.0));
+        self.pool.forget_db(crate::Db {
+            oid: db,
+            tablespace: spc,
+        });
     }
 }
 
@@ -620,14 +568,17 @@ fn io_error(path: &str, e: &std::io::Error) -> PgError {
 
 /// Recover the folder if `pg_control` says it wasn't shut down cleanly:
 /// LOG messages go to `log`. Afterwards it reads as cleanly shut down.
+/// Returns the pool replay went through, if it ran, for the server to
+/// take over ([`crate::bufmgr::Buffers::adopt`]).
 pub fn recover(
     smgr: &Smgr,
     settings: xlog::WalSettings,
+    nbuffers: usize,
     log: &mut dyn FnMut(PgError),
-) -> Result<()> {
+) -> Result<Option<Pool>> {
     let control = ControlFile::read(smgr)?;
     if control.state == crate::control::DbState::Shutdowned {
-        return Ok(());
+        return Ok(None);
     }
     log(report!(
         Log,
@@ -658,7 +609,7 @@ pub fn recover(
             ));
         }
     };
-    let mut redo = Redo::new(smgr, &control);
+    let mut redo = Redo::new(smgr, &control, nbuffers);
     // The first record logically after the checkpoint: the redo point's
     // XLOG_CHECKPOINT_REDO, or what follows a shutdown checkpoint.
     let (mut pos, mut prev, mut last) = if control.redo < control.checkpoint {
@@ -746,5 +697,6 @@ pub fn recover(
     wal.settings = settings;
     let (next_xid, next_oid) = (redo.next_xid, redo.next_oid);
     wal.set_multi(redo.multi);
-    wal.checkpoint(smgr, true, next_xid, next_oid, 0)
+    wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;
+    Ok(Some(redo.pool))
 }

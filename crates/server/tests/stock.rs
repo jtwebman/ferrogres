@@ -1588,9 +1588,31 @@ fn buffer_eviction() {
         .unwrap();
     assert!(st.status.success());
     restart(&bin, &mut stock, true);
-    restart(&bin, &mut ours, false);
+    let _ = std::fs::remove_file(ours.socket());
+    ours.child = Some(spawn_ours(&ours));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ours.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let got = check(&ours);
     assert!(want == got, "after recovery: {}", first_diff(&want, &got));
+    // P2-39: what ours replayed (every heap page changed after the
+    // checkpoint, each with its full-page image) is several times the
+    // 1MB pool it replayed through.
+    let log = std::fs::read_to_string(ours.dir.join("ferro.log")).unwrap();
+    let lsn = |key: &str| {
+        let at = log.split(key).nth(1).unwrap_or_else(|| panic!("{log}"));
+        let (hi, lo) = at
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        u64::from_str_radix(hi, 16).unwrap() << 32 | u64::from_str_radix(lo, 16).unwrap()
+    };
+    let replayed = lsn("redo done at ") - lsn("redo starts at ");
+    assert!(replayed > 4 << 20, "replayed {replayed} bytes\n{log}");
     assert!(want == check(&stock), "stock after recovery");
     // stock on our folder (checksums verified as it reads)
     stop(&bin, &mut stock);
