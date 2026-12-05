@@ -39,39 +39,27 @@ pub fn run(_sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             _ => {
                 // DiscardAll: the rest of it (GUCs, portals) ran in the server.
                 ctx.session.prepared.borrow_mut().clear();
-                ctx.session.listen.borrow_mut().clear();
-                if let Some(h) = &ctx.session.hub {
-                    h.unlisten(ctx.session.backend_pid, None);
-                }
+                crate::notify::queue_action(ctx.session, crate::notify::Action::UnlistenAll);
                 ctx.session.seqs.take();
                 crate::portalcmds::close(&parser::ast::ClosePortalStmt { portalname: None }, ctx)?;
                 done("DISCARD ALL", crate::tablecmds::remove_temp_relations(ctx)?)
             }
         },
         Stmt::Listen(l) => {
-            ctx.session
-                .listen
-                .borrow_mut()
-                .insert(l.conditionname.clone());
-            if let Some(h) = &ctx.session.hub {
-                h.listen(
-                    ctx.session.backend_pid,
-                    ctx.catalog.db.oid,
-                    &l.conditionname,
-                );
-            }
+            crate::notify::queue_action(
+                ctx.session,
+                crate::notify::Action::Listen(l.conditionname.clone()),
+            );
             done("LISTEN", None)
         }
         Stmt::Unlisten(u) => {
-            match &u.conditionname {
-                Some(c) => {
-                    ctx.session.listen.borrow_mut().remove(c);
-                }
-                None => ctx.session.listen.borrow_mut().clear(),
-            }
-            if let Some(h) = &ctx.session.hub {
-                h.unlisten(ctx.session.backend_pid, u.conditionname.as_deref());
-            }
+            crate::notify::queue_action(
+                ctx.session,
+                match &u.conditionname {
+                    Some(c) => crate::notify::Action::Unlisten(c.clone()),
+                    None => crate::notify::Action::UnlistenAll,
+                },
+            );
             done("UNLISTEN", None)
         }
         Stmt::Notify(n) => {

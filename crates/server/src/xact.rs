@@ -130,7 +130,17 @@ pub struct Xact {
         std::rc::Rc<std::cell::RefCell<query::pgstat::Local>>,
         Arc<query::pgstat::StatsHub>,
     )>,
+    /// The session's pending NOTIFYs and LISTENs, told of subtransactions.
+    pub notify: Option<Notify>,
 }
+
+/// The session's pending NOTIFYs and LISTENs, the listeners to hand them to
+/// at commit, and the session's pid.
+pub type Notify = (
+    std::rc::Rc<std::cell::RefCell<query::NotifyState>>,
+    Arc<query::NotifyHub>,
+    i32,
+);
 
 /// The transaction characteristics (`SavedTransactionCharacteristics`).
 type Chars = [String; 3];
@@ -201,6 +211,7 @@ impl Xact {
             aborted: false,
             generation: 0,
             stats: None,
+            notify: None,
             notices: Vec::new(),
             storage,
             tx: None,
@@ -769,6 +780,12 @@ impl Xact {
             l.borrow_mut().objects_changed(h, true, &base, &ours);
         }
         self.stats_end(r.is_ok());
+        if let (Some((n, h, pid)), Some(s)) = (&self.notify, &self.storage) {
+            match r {
+                Ok(()) => n.borrow_mut().commit(h, *pid, s.db),
+                Err(_) => n.borrow_mut().abort(),
+            }
+        }
         r
     }
 
@@ -776,6 +793,17 @@ impl Xact {
     fn stats_end(&self, commit: bool) {
         if let Some((l, _)) = &self.stats {
             l.borrow_mut().at_eoxact(commit);
+        }
+    }
+
+    /// `AtSubCommit_Notify` / `AtSubAbort_Notify` (`None`: a subtransaction
+    /// started).
+    fn notify_sub(&self, end: Option<bool>) {
+        if let Some((n, _, _)) = &self.notify {
+            match end {
+                None => n.borrow_mut().sub_start(),
+                Some(commit) => n.borrow_mut().sub_end(commit),
+            }
         }
     }
 
@@ -791,6 +819,9 @@ impl Xact {
     /// committed catalogs.
     fn abort_transaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(false, 1);
+        if let Some((n, _, _)) = &self.notify {
+            n.borrow_mut().abort();
+        }
         self.aborted = true;
         self.snapshot = None;
         let ddl = self.ddl.take();
@@ -850,6 +881,7 @@ impl Xact {
     /// `StartSubTransaction`.
     fn start_subtransaction(&mut self) {
         if let Some(tx) = &self.tx {
+            self.notify_sub(None);
             tx.begin_sub();
             self.stack.last_mut().unwrap().started = true;
         }
@@ -860,6 +892,7 @@ impl Xact {
         guc.end_nest_level(true, self.cur().guc_level);
         if let (Some(tx), true) = (&self.tx, self.cur().started) {
             self.stats_sub_end(true);
+            self.notify_sub(Some(true));
             tx.commit_sub();
         }
         let l = self.stack.pop().unwrap();
@@ -881,6 +914,7 @@ impl Xact {
         guc.end_nest_level(false, self.cur().guc_level);
         if self.cur().started {
             self.stats_sub_end(false);
+            self.notify_sub(Some(false));
         }
         let l = self.stack.last_mut().unwrap();
         if let (Some(tx), true) = (&self.tx, std::mem::take(&mut l.started))

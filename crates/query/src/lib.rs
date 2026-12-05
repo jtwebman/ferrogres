@@ -92,7 +92,7 @@ mod crypt;
 mod extstats_build;
 mod locmds;
 mod notify;
-pub use notify::NotifyHub;
+pub use notify::{NotifyHub, NotifyState};
 mod brinmulti;
 mod brinutil;
 pub mod copy;
@@ -285,12 +285,12 @@ pub struct Session {
     /// The large-object descriptors of the running transaction (be-fsstubs.c
     /// `cookies`).
     pub(crate) lo: RefCell<exec::lofuncs::LoState>,
-    /// The channels LISTEN names (async.c `listenChannels`).
-    pub(crate) listen: RefCell<std::collections::BTreeSet<String>>,
     /// The other sessions' listeners; set by the server.
     pub hub: Option<std::sync::Arc<NotifyHub>>,
-    /// NOTIFYs of the running transaction (`pendingNotifies`).
-    pub pending_notify: RefCell<Vec<(String, String)>>,
+    /// NOTIFYs, LISTENs and UNLISTENs of the running transaction
+    /// (`pendingNotifies`, `pendingActions`); shared with the server's
+    /// transaction state for subtransaction ends.
+    pub notify: std::rc::Rc<RefCell<notify::NotifyState>>,
     /// How deeply SQL-language function calls are nested right now.
     pub(crate) sql_depth: Cell<u32>,
     /// How many trigger functions are running (`pg_trigger_depth()`).

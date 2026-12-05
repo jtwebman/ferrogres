@@ -9648,6 +9648,32 @@ fn notify_two_sessions() {
         step(&mut a, &mut ra, "notify c1; notify c2, 'last'");
         step(&mut b, &mut rb, "select 4");
         step(&mut a, &mut ra, "select pg_notify('', 'x')");
+        // P2-26: subtransactions and deferred LISTEN
+        step(&mut b, &mut rb, "listen c1");
+        step(
+            &mut a,
+            &mut ra,
+            "begin; notify c1, 'kept'; savepoint s; notify c1, 'dropped'; \
+             savepoint t; notify c1, 'merged'; release t; rollback to s; \
+             notify c1, 'dropped'; commit",
+        );
+        step(&mut b, &mut rb, "select 5");
+        step(
+            &mut b,
+            &mut rb,
+            "begin; savepoint s; listen c2; rollback to s; commit; \
+             select * from pg_listening_channels() order by 1",
+        );
+        step(&mut a, &mut ra, "notify c2, 'nobody'");
+        step(&mut b, &mut rb, "select 6");
+        step(
+            &mut b,
+            &mut rb,
+            "begin; listen c2; select count(*) from pg_listening_channels(); commit; \
+             begin; listen c3; unlisten *; commit; \
+             select count(*) from pg_listening_channels()",
+        );
+        step(&mut a, &mut ra, "select pg_notification_queue_usage()");
         out
     };
     let (sa, oa) = (run(&stock), run(&ours));
