@@ -8339,6 +8339,100 @@ fn domain_validate_and_other_temp_children() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-37: two upserts that both pass the arbiter check before either one
+/// inserts (an index expression holds each on an advisory lock while it
+/// indexes its row): the loser kills its speculative row and updates or
+/// skips instead of failing with a unique violation; one meeting a
+/// speculative row waits on its token (`spectoken` in pg_locks), then on
+/// the inserting transaction. Same replies as stock.
+#[test]
+fn speculative_insertion() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let upsert1 = "insert into up values (1, 's1') on conflict (lk(k)) do update set v = up.v || ' s1' returning *";
+    let upsert2 = "insert into up values (1, 's2') on conflict (lk(k)) do update set v = up.v || ' s2' returning *";
+    let upsert3 = "insert into up values (3, 's1') on conflict (lk(k)) do update set v = up.v || ' s1' returning *";
+    let upsert4 = "insert into up values (3, 's2') on conflict (lk(k)) do update set v = up.v || ' s2' returning *";
+    let spec_locks = "select locktype, mode, granted from pg_locks where locktype = 'spectoken' or (locktype = 'transactionid' and not granted) order by 1, 2, 3";
+    let steps: &[(usize, Lk)] = &[
+        // the first call (the arbiter check) passes, later ones wait for
+        // advisory lock t.s
+        (
+            0,
+            Run(
+                "create function lk(k int) returns int immutable language plpgsql as $$ begin if current_setting('t.n', true) = '1' then perform pg_advisory_xact_lock(current_setting('t.s')::int); else perform set_config('t.n', '1', true); end if; return k; end $$",
+            ),
+        ),
+        (
+            0,
+            Run(
+                "create function lk2(k int) returns int immutable language plpgsql as $$ begin perform pg_advisory_xact_lock(current_setting('t.s')::int + 10); return k; end $$",
+            ),
+        ),
+        (0, Run("create table up (k int, v text)")),
+        (0, Run("create unique index up_k on up (lk(k))")),
+        (0, Run("set t.s = 0")),
+        (1, Run("set t.s = 1")),
+        (2, Run("set t.s = 2")),
+        // DO UPDATE: s2 inserts, s1 updates
+        (0, Run("select pg_advisory_lock(1), pg_advisory_lock(2)")),
+        (1, Blocks(upsert1)),
+        (2, Blocks(upsert2)),
+        (0, Run("select pg_advisory_unlock(2)")),
+        (2, Await),
+        (0, Run("select pg_advisory_unlock(1)")),
+        (1, Await),
+        // DO NOTHING: s1 inserts, s2 skips
+        (0, Run("select pg_advisory_lock(1), pg_advisory_lock(2)")),
+        (
+            1,
+            Blocks("insert into up values (2, 's1') on conflict do nothing returning *"),
+        ),
+        (
+            2,
+            Blocks("insert into up values (2, 's2') on conflict do nothing returning *"),
+        ),
+        (0, Run("select pg_advisory_unlock(1)")),
+        (1, Await),
+        (0, Run("select pg_advisory_unlock(2)")),
+        (2, Await),
+        // s2's row is indexed in up_k but not yet up_k2: s1 waits on its
+        // token, then on its transaction
+        (0, Run("create index up_k2 on up (lk2(k))")),
+        (
+            0,
+            Run("select pg_advisory_lock(1), pg_advisory_lock(2), pg_advisory_lock(12)"),
+        ),
+        (2, Run("begin")),
+        (1, Blocks(upsert3)),
+        (2, Blocks(upsert4)),
+        (0, Run("select pg_advisory_unlock(2)")),
+        (2, Pending),
+        (0, Run("select pg_advisory_unlock(1)")),
+        (1, Pending),
+        (0, Run(spec_locks)),
+        (0, Run("select pg_advisory_unlock(12)")),
+        (2, Await),
+        (1, Pending),
+        (0, Run(spec_locks)),
+        (2, Run("commit")),
+        (1, Await),
+        (0, Run(spec_locks)),
+        (0, Run("select * from up order by k")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 3, steps), lock_steps(&ours, 3, steps));
+    assert!(
+        a.iter().any(|l| l.contains("spectoken")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-25: an FK insert's check (FOR KEY SHARE on the referenced row)
 /// waits for a concurrent delete, also of a version newer than the one
 /// it sees (a non-key update then a delete), then fails or, after a

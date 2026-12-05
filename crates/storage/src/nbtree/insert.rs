@@ -61,6 +61,9 @@ struct InsertState {
     /// A real insert (not an ON CONFLICT probe): a unique violation is
     /// checked for SSI conflicts first, as a write would be.
     writing: bool,
+    /// `UNIQUE_CHECK_PARTIAL`: an equal live or in-progress key is noted
+    /// in `conflict`, never waited for or an error.
+    partial: bool,
 }
 
 /// `_bt_doinsert`: add `values` pointing at heap tuple `htid` of `heap`.
@@ -93,7 +96,9 @@ pub fn insert_wait(
     dup: &dyn Fn() -> PgError,
 ) -> Result<()> {
     loop {
-        let Some((xwait, _)) = insert_once(x, ix, heap, values, htid, check_unique, dup)? else {
+        let Err((xwait, token, _)) =
+            insert_once(x, ix, heap, values, htid, check_unique, false, dup)?
+        else {
             return Ok(());
         };
         let Some(w) = w else {
@@ -107,12 +112,48 @@ pub fn insert_wait(
             rel: &ix.name,
             ..*w
         };
-        x.xact_wait(xwait, &w, crate::lmgr::Oper::InsertIndex, htid)?;
+        wait_for(x, xwait, token, &w, crate::lmgr::Oper::InsertIndex, htid)?;
     }
 }
 
-/// One `_bt_doinsert` pass: `Some((xid, its heap tid))` when a running
+/// `_bt_doinsert` with `UNIQUE_CHECK_PARTIAL` (a speculative insertion's
+/// arbiter): the entry goes in whatever else has an equal key; false if
+/// a live or in-progress equal key was seen (the caller checks again).
+pub fn insert_partial(
+    x: &Transaction,
+    ix: &BtIndex,
+    heap: RelFileLocator,
+    values: &[Option<Datum>],
+    htid: Tid,
+) -> Result<bool> {
+    let dup = || error!(sqlstate::UNIQUE_VIOLATION, "conflict");
+    match insert_once(x, ix, heap, values, htid, true, true, &dup)? {
+        Ok(unique) => Ok(unique),
+        Err(_) => unreachable!("a partial check doesn't wait"),
+    }
+}
+
+/// Wait for `xid` to end (`XactLockTableWait`), or only for it to finish
+/// the speculative insertion of `token` if not 0 (`SpeculativeInsertionWait`).
+fn wait_for(
+    x: &Transaction,
+    xid: TransactionId,
+    token: u32,
+    w: &crate::lmgr::Wait,
+    oper: crate::lmgr::Oper,
+    tid: Tid,
+) -> Result<()> {
+    if token != 0 {
+        x.spec_wait(xid, token)
+    } else {
+        x.xact_wait(xid, w, oper, tid)
+    }
+}
+
+/// One `_bt_doinsert` pass: whether no equal key was seen (`partial`),
+/// or `Err((xid, speculative token, its heap tid))` when a running
 /// transaction's equal key has to be waited for first.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn insert_once(
     x: &Transaction,
     ix: &BtIndex,
@@ -120,8 +161,9 @@ fn insert_once(
     values: &[Option<Datum>],
     htid: Tid,
     check_unique: bool,
+    partial: bool,
     dup: &dyn Fn() -> PgError,
-) -> Result<Option<(TransactionId, Tid)>> {
+) -> Result<Result<bool, (TransactionId, u32, Tid)>> {
     let c = x.cluster();
     let itup = form_tuple(&ix.atts, values, htid)?;
     let xid = x.xid()?;
@@ -159,13 +201,15 @@ fn insert_once(
         conflict: None,
         own: None,
         writing: true,
+        partial,
     };
     if checkingunique {
-        if let Some(xwait) = r.check_unique(&mut st, x, heap, dup)? {
-            return Ok(Some((xwait, st.conflict.unwrap_or(htid))));
+        if let Some((xwait, token)) = r.check_unique(&mut st, x, heap, dup)? {
+            return Ok(Err((xwait, token, st.conflict.unwrap_or(htid))));
         }
         st.key.scantid = Some(htid);
     }
+    let unique = st.conflict.is_none();
     // The first page the key could go on (only index page locks matter).
     crate::predicate::check_conflict_in(x, &ix.loc, None, Some(st.blk))?;
     let newitemoff = r.findinsertloc(&mut st, checkingunique)?;
@@ -180,7 +224,7 @@ fn insert_once(
     r.insertonpg(
         blk, page, None, &stack, itup, itemsz, newitemoff, postingoff, false,
     )?;
-    Ok(None)
+    Ok(Ok(unique))
 }
 
 /// The heap tuple a new entry with `values` would conflict with in a unique
@@ -188,15 +232,17 @@ fn insert_once(
 /// arbitration needs it): nothing is inserted. Keys with a NULL never
 /// conflict unless the index is NULLS NOT DISTINCT.
 /// A running transaction's equal key is waited for with `w` (then the
-/// search starts over), or without one is an error.
+/// search starts over), or without one is an error. `found` sees each
+/// row found, before any wait (`FormIndexDatum` of the existing row).
 pub fn find_conflict(
     x: &Transaction,
     w: Option<&crate::lmgr::Wait>,
     ix: &BtIndex,
     heap: RelFileLocator,
     values: &[Option<Datum>],
+    found: &mut dyn FnMut(Tid) -> Result<()>,
 ) -> Result<Option<Tid>> {
-    find_other(x, w, ix, heap, values, None)
+    find_other_with(x, w, ix, heap, values, None, found)
 }
 
 /// [`find_conflict`] for the entry already there for heap tuple `own`
@@ -210,10 +256,28 @@ pub fn find_other(
     values: &[Option<Datum>],
     own: Option<Tid>,
 ) -> Result<Option<Tid>> {
+    find_other_with(x, w, ix, heap, values, own, &mut |_| Ok(()))
+}
+
+fn find_other_with(
+    x: &Transaction,
+    w: Option<&crate::lmgr::Wait>,
+    ix: &BtIndex,
+    heap: RelFileLocator,
+    values: &[Option<Datum>],
+    own: Option<Tid>,
+    found: &mut dyn FnMut(Tid) -> Result<()>,
+) -> Result<Option<Tid>> {
     loop {
         match find_once(x, ix, heap, values, own)? {
-            Ok(found) => return Ok(found),
-            Err((xwait, htid)) => {
+            Ok(hit) => {
+                if let Some(t) = hit {
+                    found(t)?;
+                }
+                return Ok(hit);
+            }
+            Err((xwait, token, htid)) => {
+                found(htid)?;
                 let Some(w) = w else {
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -225,14 +289,21 @@ pub fn find_other(
                     rel: &ix.heap_name,
                     ..*w
                 };
-                x.xact_wait(xwait, &w, crate::lmgr::Oper::RecheckExclusion, htid)?;
+                wait_for(
+                    x,
+                    xwait,
+                    token,
+                    &w,
+                    crate::lmgr::Oper::RecheckExclusion,
+                    htid,
+                )?;
             }
         }
     }
 }
 
-/// One [`find_other`] pass: `Err((xid, its heap tid))` when a running
-/// transaction's equal key has to be waited for first.
+/// One [`find_other`] pass: `Err((xid, speculative token, its heap tid))`
+/// when a running transaction's equal key has to be waited for first.
 #[allow(clippy::type_complexity)]
 fn find_once(
     x: &Transaction,
@@ -240,7 +311,7 @@ fn find_once(
     heap: RelFileLocator,
     values: &[Option<Datum>],
     own: Option<Tid>,
-) -> Result<Result<Option<Tid>, (TransactionId, Tid)>> {
+) -> Result<Result<Option<Tid>, (TransactionId, u32, Tid)>> {
     let c = x.cluster();
     let itup = form_tuple(&ix.atts, values, (0, 0))?;
     let mut pool = c.buffers.lock();
@@ -272,12 +343,13 @@ fn find_once(
         conflict: None,
         own,
         writing: false,
+        partial: false,
     };
     match r.check_unique(&mut st, x, heap, &|| {
         error!(sqlstate::UNIQUE_VIOLATION, "conflict")
     }) {
         Ok(None) => Ok(Ok(None)),
-        Ok(Some(xwait)) => Ok(Err((xwait, st.conflict.unwrap_or((0, 0))))),
+        Ok(Some((xwait, token))) => Ok(Err((xwait, token, st.conflict.unwrap_or((0, 0))))),
         Err(e) => st.conflict.map(|t| Ok(Some(t))).ok_or(e),
     }
 }
@@ -444,14 +516,15 @@ impl Rel<'_> {
 
     /// The heap tuple at `tid` (or in its HOT chain) visible to a dirty
     /// snapshot (`table_index_fetch_tuple_check` with `SnapshotDirty`):
-    /// its running inserter and deleter, and its own tid.
+    /// its running inserter and deleter, its own tid, and the inserter's
+    /// speculative insertion token if it has one (`speculativeToken`).
     #[allow(clippy::type_complexity)]
     fn fetch_dirty(
         &mut self,
         x: &Transaction,
         heap: RelFileLocator,
         (blk, off): Tid,
-    ) -> Result<Option<((Option<TransactionId>, Option<TransactionId>), Tid)>> {
+    ) -> Result<Option<((Option<TransactionId>, Option<TransactionId>), Tid, u32)>> {
         let c = self.c;
         if blk >= self.pool.nblocks(&c.smgr, heap, Fork::Main)? {
             return Ok(None);
@@ -489,7 +562,9 @@ impl Rel<'_> {
                 break;
             }
             if let Some(v) = heap::satisfies_dirty(&t, x)? {
-                return Ok(Some((v, (blk, off))));
+                let spec = v.0.is_some() && t.ctid.1 == crate::heapam::SPEC_TOKEN_OFFSET;
+                let token = if spec { t.ctid.0 } else { 0 };
+                return Ok(Some((v, (blk, off), token)));
             }
             if t.infomask2 & HEAP_HOT_UPDATED == 0 || t.ctid.0 != blk {
                 break;
@@ -508,7 +583,7 @@ impl Rel<'_> {
         x: &Transaction,
         heap: RelFileLocator,
         dup: &dyn Fn() -> PgError,
-    ) -> Result<Option<TransactionId>> {
+    ) -> Result<Option<(TransactionId, u32)>> {
         let mut offset = self.binsrch_insert(st)?;
         // The page being looked at: the insertion page, or one to its right.
         let mut nbuf: Option<Page> = None;
@@ -542,15 +617,19 @@ impl Rel<'_> {
                         posting_tid(&curitup, curposti)
                     };
                     if Some(htid) != st.own
-                        && let Some(((xmin, xmax), at)) = self.fetch_dirty(x, heap, htid)?
+                        && let Some(((xmin, xmax), at, token)) = self.fetch_dirty(x, heap, htid)?
                         && Some(at) != st.own
                     {
                         // (the live member of a HOT chain: ON CONFLICT
                         // locks and updates that one)
                         st.conflict = Some(at);
+                        if st.partial {
+                            // a possible conflict, for the caller to check
+                            return Ok(None);
+                        }
                         if let Some(xwait) = xmin.or(xmax) {
                             // The caller waits for it and starts over.
-                            return Ok(Some(xwait));
+                            return Ok(Some((xwait, token)));
                         }
                         // ponytail: no SnapshotSelf recheck of our own new
                         // row (only a trigger could have deleted it).
