@@ -641,10 +641,7 @@ fn refresh_db_version(
         )
     })?;
     if !crate::aclchk::owns(ctx, d.datdba) {
-        return Err(crate::aclchk::not_owner_error(
-            ObjectType::Database,
-            dbname,
-        ));
+        return Err(crate::aclchk::not_owner_error(ObjectType::Database, dbname));
     }
     let loc = if d.datlocprovider == b'c' {
         d.datcollate.clone()

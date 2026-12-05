@@ -608,7 +608,7 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
 /// comparisons compare with the collator.
 pub fn sort_function(cat: &CatalogSnapshot, funcid: Oid, coll: Oid) -> Result<types::Support> {
     if let Some(f) = cat.collated_builtin(funcid, coll) {
-        return Ok(f.into());
+        return Ok(f);
     }
     if let Some(s) = cat.cmp_support_any(funcid)? {
         return Ok(s);
@@ -765,7 +765,7 @@ pub(super) fn type_cmp(cat: &CatalogSnapshot, typ: Oid, coll: Oid) -> Result<typ
     let proc = opc.and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1));
     match proc {
         Some(p) => match cat.collated_builtin(p.amproc, coll) {
-            Some(f) => Ok(f.into()),
+            Some(f) => Ok(f),
             None => Ok(function_support(cat, p.amproc)?.0),
         },
         None => Err(error!(

@@ -1399,7 +1399,7 @@ pub(crate) fn sort_fn(cat: &catalog::CatalogSnapshot, k: &SortKey) -> Result<(So
             cmp_proc: 0,
             ..k.clone()
         };
-        return Ok((k, f.into()));
+        return Ok((k, f));
     }
     Ok((k.clone(), expr::sort_function(cat, k.cmp_proc, 0)?))
 }
