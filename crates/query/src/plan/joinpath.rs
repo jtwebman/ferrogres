@@ -913,11 +913,12 @@ enum Shape {
         merge: Option<(Vec<Pk>, bool)>,
     },
     /// A semi join RHS made unique on `keys` (each with its btree
-    /// opfamily): a hashed Agg, else a Unique over the child (sorted on
-    /// `sort` first if given).
+    /// opfamily and the join operator's collation): a hashed Agg, else a
+    /// Unique over the child (sorted on `sort` first if given; on `keys`
+    /// if that is empty: pathkeys carry no collation).
     Unique {
         child: Rc<Shape>,
-        keys: Vec<(Var, Oid)>,
+        keys: Vec<(Var, Oid, Oid)>,
         sort: Option<Vec<Pk>>,
         hash: Option<AggHash>,
     },
@@ -3885,8 +3886,9 @@ impl<'a> Solver<'_, 'a> {
             return None;
         }
         let cat = self.est.cat;
-        // (RHS column, btree family, hash and equality functions)
-        type Key = (Var, Option<Oid>, Option<(Oid, Oid)>);
+        // (RHS column, btree family, hash and equality functions, the
+        // operator's input collation: canonicalize_ec_expression)
+        type Key = (Var, Option<Oid>, Option<(Oid, Oid)>, Oid);
         let mut keys: Vec<Key> = Vec::new();
         let (mut all_btree, mut all_hash) = (true, self.en.hashagg);
         for &c in &sj.uniq {
@@ -3915,7 +3917,18 @@ impl<'a> Solver<'_, 'a> {
             let Expr::Var(v) = cost::strip(rhs_arg) else {
                 return None;
             };
-            let family = self.mclause[c].map(|m| m.family);
+            // (a clause whose collation differs from its sides' isn't a
+            // merge clause here: its operator's own btree family)
+            let family = self.mclause[c].map(|m| m.family).or_else(|| {
+                (op.oprcanmerge && o.inputcollid != v.varcollid)
+                    .then(|| {
+                        cat.amops_of(o.opno)
+                            .filter(|a| a.amopmethod == BTREE_AM_OID && a.amopstrategy == BT_EQUAL)
+                            .map(|a| a.amopfamily)
+                            .min()
+                    })
+                    .flatten()
+            });
             all_btree &= family.is_some();
             // matches planner.c create_unique_paths: a cross-type IN
             // operator groups by its hash family's equality of the RHS type
@@ -3935,20 +3948,26 @@ impl<'a> Solver<'_, 'a> {
             if !(all_btree || all_hash) {
                 return None;
             }
-            keys.push((v.clone(), family, procs));
+            keys.push((v.clone(), family, procs, o.inputcollid));
         }
         if keys.is_empty() {
             return None;
         }
+        // matches initsplan.c compute_semijoin_info: the RHS exposes the
+        // join's collation, so input sorted under the column's own
+        // collation is not grouped compatibly
+        let relabeled = keys.iter().any(|k| k.3 != k.0.varcollid);
         let key_exprs: Vec<Expr> = keys.iter().map(|k| Expr::Var(k.0.clone())).collect();
         let key_refs: Vec<&Expr> = key_exprs.iter().collect();
         let ci = cheapest_of(&x.paths, false);
         let mut list = Vec::new();
         let mut rows = 0.0;
         if all_btree {
+            // (relabeled: none, the Unique's own keys are sorted on)
             let sort_pks: Vec<Pk> = keys
                 .iter()
-                .map(|(v, f, _)| {
+                .filter(|_| !relabeled)
+                .map(|(v, f, _, _)| {
                     let family = f.expect("btree");
                     let m = self.members.find(&Expr::Var(v.clone()));
                     Pk {
@@ -3959,13 +3978,13 @@ impl<'a> Solver<'_, 'a> {
                     }
                 })
                 .collect();
-            if sort_pks.iter().all(|pk| !pk.vars.is_empty()) {
-                let fams: Vec<(Var, Oid)> = keys
+            if relabeled || sort_pks.iter().all(|pk| !pk.vars.is_empty()) {
+                let fams: Vec<(Var, Oid, Oid)> = keys
                     .iter()
-                    .map(|(v, f, _)| (v.clone(), f.expect("btree")))
+                    .map(|(v, f, _, c)| (v.clone(), f.expect("btree"), *c))
                     .collect();
                 for (k, p) in x.paths.iter().enumerate() {
-                    let sorted = contained_in(&sort_pks, &p.pathkeys);
+                    let sorted = !relabeled && contained_in(&sort_pks, &p.pathkeys);
                     if !sorted && k != ci {
                         continue;
                     }
@@ -4020,7 +4039,7 @@ impl<'a> Solver<'_, 'a> {
                         child: p.shape.clone(),
                         keys: keys
                             .iter()
-                            .map(|(v, f, _)| (v.clone(), f.unwrap_or(0)))
+                            .map(|(v, f, _, c)| (v.clone(), f.unwrap_or(0), *c))
                             .collect(),
                         sort: None,
                         hash: Some(hash),
@@ -5004,12 +5023,12 @@ impl Builder<'_> {
                         split: crate::nodes::AggSplit::Simple,
                         group: keys
                             .iter()
-                            .map(|(v, _)| SortKey {
+                            .map(|(v, _, c)| SortKey {
                                 col: col(v),
                                 cmp_proc: 0,
                                 reverse: false,
                                 nulls_first: false,
-                                collation: None,
+                                collation: Some(*c),
                             })
                             .collect(),
                         hashed: Some(h.clone()),
@@ -5022,7 +5041,7 @@ impl Builder<'_> {
                     None => {
                         let ukeys = keys
                             .iter()
-                            .map(|(v, family)| SortKey {
+                            .map(|(v, family, c)| SortKey {
                                 col: col(v),
                                 cmp_proc: self
                                     .cat
@@ -5030,11 +5049,37 @@ impl Builder<'_> {
                                     .map_or(0, |p| p.amproc),
                                 reverse: false,
                                 nulls_first: false,
-                                collation: None,
+                                collation: Some(*c),
                             })
-                            .collect();
+                            .collect::<Vec<_>>();
                         let child = match sort {
-                            Some(k) => self.sort(child, k),
+                            Some(k) if k.is_empty() => Plan::Sort {
+                                keys: ukeys.clone(),
+                                exprs: Vec::new(),
+                                presorted: 0,
+                                child: Box::new(child),
+                            },
+                            Some(k) => match self.sort(child, k) {
+                                // sorted under the join's collation
+                                Plan::Sort {
+                                    mut keys,
+                                    exprs,
+                                    presorted,
+                                    child,
+                                } => {
+                                    // (one sort key per unique key, in order)
+                                    for (sk, u) in keys.iter_mut().zip(&ukeys) {
+                                        sk.collation = u.collation;
+                                    }
+                                    Plan::Sort {
+                                        keys,
+                                        exprs,
+                                        presorted,
+                                        child,
+                                    }
+                                }
+                                p => p,
+                            },
                             None => child,
                         };
                         Plan::Unique {
