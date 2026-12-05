@@ -1371,7 +1371,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: counts drop substantially (report); stock 0 diffs.
 
 ### P1-240 DML plan sweep: merge, returning, rowsecurity, rowtypes
-- status: doing (agent, branch p1-240)
+- status: done
+- note: returning 9→3, rowsecurity 6→2, merge 6→4, rowtypes 4→1. Whole-row of CTE/subquery stays r.*; FROM-less sole subquery pulled up; InitPlan-only quals as One-Time Filter; record field names into SubPlans; removed rel's RLS InitPlan kept unused; inheritance children compute whole row (no Result over Append); hash right/full unmatched inner rows in bucket order (NULL keys last); UPDATE/DELETE row marks for other rels, inheritance target tableoid/ctid last (exec/modify.rs reads by position); ModifyTable Output names first child; WITH UPDATE OLD/NEW aliases; t.*::t deparse; stored UPDATE shows only SET columns. Left: returning DELETE→UPDATE rule naming, joinview rule join shape, INSTEAD OF view output; MERGE output list (source cols + s.ctid + target tableoid/ctid; executor), measurement MERGE plan; rowtypes (a).f1 under false Result; rls_f 'query would be affected by row-level security' error; scans don't compute whole rows (P1-243); const folding before pull-up (P1-243).
 - deps: —
 - owns: crates/query (plan: ModifyTable result rel naming/aliasing, row marks/junk columns, whole-row Var r.*, RLS InitPlans with join removal, MERGE join order/outputs)
 - do: 203 run: returning (9: `Update on pg_temp.foo foo_1` alias/naming, junk ctid/tableoid columns, scan alias), merge (6: trigger/action row order (2,20) DELETE before UPDATE, MERGE join side/outputs with SubPlan join filter), rowsecurity (6: unused InitPlan from a removed rel's RLS qual kept in stock; Result over Append for `SELECT *, t1`), rowtypes (4: `r.*` whole-row Var kept as one Var instead of ROW(r.a, r.b) expansion in a CTE scan; IS NULL on a whole row; subquery pull-up of FROM-less select feeding a SubPlan).
@@ -2104,6 +2105,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-240: DML plan sweep (whole rows, RLS InitPlans, hash join unmatched order, row marks); 25→10 hunks in returning/rowsecurity/merge/rowtypes.
 - P1-241: alter_table/updatable_views fixes (system catalogs, DETACH CONCURRENTLY, array type renames, view column updatability).
 - P1-239: DDL sweep; create_type and indexing pass, create_index 15→3.
 - P1-238: polymorphic SQL SRF result types resolved outside FROM.
