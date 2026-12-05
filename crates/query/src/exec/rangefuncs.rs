@@ -64,7 +64,12 @@ pub fn enum_cmp(cat: &CatalogSnapshot, a: Oid, b: Oid) -> Result<i32> {
 
 /// The comparison function of `subtype` (`TYPECACHE_CMP_PROC`, preferring
 /// the range's own operator class).
-fn subtype_cmp<'a>(cat: &'a CatalogSnapshot, subtype: Oid, subopc: Oid) -> Result<Cmp<'a>> {
+fn subtype_cmp<'a>(
+    cat: &'a CatalogSnapshot,
+    subtype: Oid,
+    subopc: Oid,
+    coll: Oid,
+) -> Result<Cmp<'a>> {
     let t = cat.base_type(subtype);
     if cat.typ(t).is_some_and(|t| t.typtype == b'e') {
         return Ok(Box::new(move |a, b| enum_cmp(cat, a.as_oid(), b.as_oid())));
@@ -76,7 +81,10 @@ fn subtype_cmp<'a>(cat: &'a CatalogSnapshot, subtype: Oid, subopc: Oid) -> Resul
             .and_then(|o| cat.opclass(o))
     };
     let proc = opc.and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1));
-    if let Some(f) = proc.and_then(|p| cat.builtin(p.amproc)) {
+    if let Some(f) = proc.and_then(|p| {
+        cat.collated_builtin(p.amproc, coll)
+            .or(cat.builtin(p.amproc))
+    }) {
         return Ok(Box::new(move |a, b| {
             f(&[a.clone(), b.clone()]).map(|d| d.as_i32())
         }));
@@ -129,7 +137,7 @@ pub fn range_cx(cat: &CatalogSnapshot, rngtypid: Oid) -> Result<RangeCx<'_>> {
         },
         storage: st.typstorage,
         canonical,
-        cmp: subtype_cmp(cat, r.rngsubtype, r.rngsubopc)?,
+        cmp: subtype_cmp(cat, r.rngsubtype, r.rngsubopc, r.rngcollation)?,
         hash,
     })
 }

@@ -715,7 +715,11 @@ impl CatalogSnapshot {
         let sub = match self.opclass(r.rngsubopc).filter(|_| r.rngsubopc != 0) {
             Some(o) => {
                 let p = self.amproc(o.opcfamily, o.opcintype, o.opcintype, 1);
-                match p.map(|p| self.cmp_support(p.amproc, r.rngsubtype)) {
+                let coll = r.rngcollation;
+                match p.map(|p| match self.collated_builtin(p.amproc, coll) {
+                    Some(f) => Ok(Some(Support::from(f))),
+                    None => self.cmp_support(p.amproc, r.rngsubtype),
+                }) {
                     Some(s) => s?,
                     None => None,
                 }

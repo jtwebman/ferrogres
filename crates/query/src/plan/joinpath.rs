@@ -4514,6 +4514,13 @@ fn merge_clause(
     if !l.is_disjoint(&r) {
         return None;
     }
+    // ponytail: our join pathkeys don't carry a collation, so the inputs get
+    // sorted by their own; an ICU clause collation that differs can't merge
+    // (keep the collation in Pk to lift this)
+    let coll = o.inputcollid;
+    if coll != 0 && cat.is_icu_collation(coll) && o.args.iter().any(|a| a.collation() != coll) {
+        return None;
+    }
     let family = cat
         .amops_of(o.opno)
         .filter(|a| a.amopmethod == BTREE_AM_OID && a.amopstrategy == BT_EQUAL)
