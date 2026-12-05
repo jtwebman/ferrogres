@@ -250,6 +250,9 @@ impl Collator {
     fn elements_as(&self, s: &str, numeric: bool, out: &mut Vec<Ce>) {
         let mut cps = Vec::with_capacity(s.len());
         code_points(s, &mut cps);
+        if !self.tailored.is_empty() {
+            nfd(&mut cps);
+        }
         let (mut key, mut tmp) = (Vec::new(), Vec::new());
         let mut i = 0;
         while i < cps.len() {
@@ -372,6 +375,31 @@ impl Collator {
         }
         key
     }
+}
+
+/// Canonical decomposition and ordering of (Hangul-decomposed) code points.
+/// A tailored collator matches tailored strings in NFD: ICU instead adds
+/// the canonically equivalent strings to the tailoring (canonical closure).
+// ponytail: a tailored contraction split by a reordered mark doesn't match
+// (ICU's discontiguous matching)
+fn nfd(cps: &mut Vec<u32>) {
+    if cps.iter().all(|&c| c < 0xC0) {
+        return;
+    }
+    let mut out = Vec::with_capacity(cps.len());
+    for &c in cps.iter() {
+        match tables::DECOMP.binary_search_by_key(&c, |e| e.0) {
+            Ok(i) => out.extend_from_slice(tables::DECOMP[i].1),
+            Err(_) => out.push(c),
+        }
+    }
+    let mut i = 0;
+    while i < out.len() {
+        let j = i + out[i..].iter().take_while(|&&c| crate::ccc(c) != 0).count();
+        out[i..j].sort_by_key(|&c| crate::ccc(c));
+        i = j.max(i + 1);
+    }
+    *cps = out;
 }
 
 /// The value of a decimal digit (general category Nd: shares a primary with
@@ -556,6 +584,7 @@ impl Builder {
         }
         let mut cps = Vec::new();
         code_points(&out, &mut cps);
+        nfd(&mut cps);
         Ok(cps)
     }
 
@@ -784,27 +813,42 @@ fn to_tag(loc: &str, strict: bool) -> Result<String, &'static str> {
     if subs.is_empty() {
         subs.push("und".into());
     }
-    let mut tag = subs.join("-");
-    if let Some(kw) = kw {
-        let mut keys: Vec<(&str, String)> = Vec::new();
-        for item in kw.split(';').filter(|s| !s.is_empty()) {
-            let kv = item.split_once('=');
-            match kv.and_then(|(k, v)| bcp47_keyword(k.trim(), v.trim())) {
-                Some(k) => keys.push(k),
-                None if strict => return Err(ILLEGAL),
-                None => {}
+    // -u- keywords (of the tag and the legacy @ form) in key order, "true"
+    // implied
+    let mut keys: Vec<(String, String)> = Vec::new();
+    if let Some(u) = subs.iter().position(|s| s == "u") {
+        let end =
+            (subs[u + 1..].iter().position(|s| s.len() == 1)).map_or(subs.len(), |e| u + 1 + e);
+        for sub in subs.drain(u..end).skip(1) {
+            match keys.last_mut() {
+                Some(k) if sub.len() > 2 => {
+                    if !k.1.is_empty() {
+                        k.1.push('-');
+                    }
+                    k.1.push_str(&sub);
+                }
+                _ => keys.push((sub, String::new())),
             }
         }
-        keys.sort();
-        if !keys.is_empty() {
-            tag.push_str("-u");
-            for (k, v) in keys {
+    }
+    for item in kw.unwrap_or_default().split(';').filter(|s| !s.is_empty()) {
+        let kv = item.split_once('=');
+        match kv.and_then(|(k, v)| bcp47_keyword(k.trim(), v.trim())) {
+            Some((k, v)) => keys.push((k.to_string(), v)),
+            None if strict => return Err(ILLEGAL),
+            None => {}
+        }
+    }
+    keys.sort();
+    let mut tag = subs.join("-");
+    if !keys.is_empty() {
+        tag.push_str("-u");
+        for (k, v) in keys {
+            tag.push('-');
+            tag.push_str(&k);
+            if !v.is_empty() && v != "true" {
                 tag.push('-');
-                tag.push_str(k);
-                if !v.is_empty() {
-                    tag.push('-');
-                    tag.push_str(&v);
-                }
+                tag.push_str(&v);
             }
         }
     }
@@ -859,6 +903,11 @@ mod tests {
         );
         assert!(language_tag("@colStrength=primary;nonsense=yes").is_err());
         assert_eq!(language_tag("en-u-ks-level1").unwrap(), "en-u-ks-level1");
+        assert_eq!(
+            language_tag("und-u-ks-level1-kc").unwrap(),
+            "und-u-kc-ks-level1"
+        );
+        assert_eq!(language_tag("und-u-kn-true").unwrap(), "und-u-kn");
         assert!(Collator::open("@colStrength=primary;nonsense=yes").is_ok());
     }
 

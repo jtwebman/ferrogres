@@ -134,6 +134,7 @@ for x, y in zip(implicit, implicit[1:]):
 
 # ----------------------------------------------------------------- UnicodeData
 ccc = []
+canon = {}
 for line in open(os.path.join(src, "UnicodeData.txt")):
     f = line.split(";")
     cp = int(f[0], 16)
@@ -141,6 +142,16 @@ for line in open(os.path.join(src, "UnicodeData.txt")):
         ccc.append((cp, int(f[3])))
     if f[5] and not f[5].startswith("<"):
         assert cp in single, "precomposed %04X: no table entry, needs decomposing" % cp
+        canon[cp] = [int(x, 16) for x in f[5].split()]
+
+
+def full(cp):
+    return [y for x in canon[cp] for y in (full(x) if x in canon else [x])]
+
+
+# full canonical decompositions (tailored collators work on NFD text, which
+# gives tailorings ICU's canonical closure)
+decomp = sorted((cp, full(cp)) for cp in canon)
 
 # ------------------------------------------------------------------ tailorings
 tailorings = []  # (language, collation type, rules)
@@ -188,6 +199,9 @@ with open(out, "w") as f:
     f.write("/// Radical-stroke rank of the Unified_Ideographs (first, last, rank of first):\n")
     f.write("/// weights (FB40 + rank >> 15, rank & 0x7FFF).\n")
     f.write(arr("HAN", "(u32, u32, u32)", han, lambda x: "(0x%X, 0x%X, %d)" % x, 6))
+    f.write("/// Full canonical decompositions, sorted.\n")
+    f.write(arr("DECOMP", "(u32, &[u32])", decomp,
+                lambda x: "(0x%04X, &[%s])" % (x[0], ", ".join("0x%04X" % c for c in x[1])), 3))
     f.write("/// Canonical combining classes other than 0, sorted.\n")
     f.write(arr("CCC", "(u32, u8)", ccc, lambda x: "(0x%04X, %d)" % x, 8))
 print(len(ces), len(single), len(contractions), len(implicit), len(han), len(ccc))
