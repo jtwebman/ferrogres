@@ -197,6 +197,66 @@ macro_rules! c3 {
     };
 }
 
+/// The string comparisons of `prosrc` as they run under a deterministic ICU
+/// collation (varlena.c varstr_cmp, pg_locale_icu.c strncoll_icu; bpchar and
+/// name compare their unpadded parts the same way). Equality stays bytewise:
+/// a deterministic collation breaks ties with strcmp. `None` for any other
+/// function, which doesn't depend on the collation.
+pub fn icu_builtin(prosrc: &str) -> Option<Builtin> {
+    use crate::text::{bpchartruelen, name_str};
+    fn t(a: &[u8], b: &[u8]) -> Ordering {
+        uca::compare_bytes(a, b)
+    }
+    fn bp(a: &[u8], b: &[u8]) -> Ordering {
+        t(&a[..bpchartruelen(a)], &b[..bpchartruelen(b)])
+    }
+    fn nm(a: &[u8], b: &[u8]) -> Ordering {
+        t(name_str(a), name_str(b))
+    }
+    fn nt(a: &[u8], b: &[u8]) -> Ordering {
+        t(name_str(a), b)
+    }
+    fn tn(a: &[u8], b: &[u8]) -> Ordering {
+        t(a, name_str(b))
+    }
+    macro_rules! ops {
+        ($c:ident, $lt:literal $le:literal $gt:literal $ge:literal $bt:literal) => {
+            match prosrc {
+                $lt => return Some(f2!(|x: &[u8], y: &[u8]| $c(x, y).is_lt())),
+                $le => return Some(f2!(|x: &[u8], y: &[u8]| $c(x, y).is_le())),
+                $gt => return Some(f2!(|x: &[u8], y: &[u8]| $c(x, y).is_gt())),
+                $ge => return Some(f2!(|x: &[u8], y: &[u8]| $c(x, y).is_ge())),
+                $bt => return Some(f2!(|x: &[u8], y: &[u8]| $c(x, y))),
+                _ => {}
+            }
+        };
+    }
+    ops!(t, "text_lt" "text_le" "text_gt" "text_ge" "bttextcmp");
+    ops!(bp, "bpcharlt" "bpcharle" "bpchargt" "bpcharge" "bpcharcmp");
+    ops!(nm, "namelt" "namele" "namegt" "namege" "btnamecmp");
+    ops!(nt, "namelttext" "nameletext" "namegttext" "namegetext" "btnametextcmp");
+    ops!(tn, "textltname" "textlename" "textgtname" "textgename" "bttextnamecmp");
+    fn tl<'a>(x: &'a [u8], y: &'a [u8]) -> &'a [u8] {
+        if t(x, y).is_gt() { x } else { y }
+    }
+    fn ts<'a>(x: &'a [u8], y: &'a [u8]) -> &'a [u8] {
+        if t(x, y).is_lt() { x } else { y }
+    }
+    fn bl<'a>(x: &'a [u8], y: &'a [u8]) -> &'a [u8] {
+        if bp(x, y).is_ge() { x } else { y }
+    }
+    fn bs<'a>(x: &'a [u8], y: &'a [u8]) -> &'a [u8] {
+        if bp(x, y).is_le() { x } else { y }
+    }
+    Some(match prosrc {
+        "text_larger" => f2!(tl),
+        "text_smaller" => f2!(ts),
+        "bpchar_larger" => f2!(bl),
+        "bpchar_smaller" => f2!(bs),
+        _ => return None,
+    })
+}
+
 static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {
     let mut m: HashMap<&'static str, BuiltinCx> = HashMap::new();
     json::registry::cx(&mut m);

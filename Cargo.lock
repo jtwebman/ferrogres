@@ -73,6 +73,7 @@ dependencies = [
  "parser",
  "storage",
  "types",
+ "uca",
  "wire",
 ]
 
@@ -112,6 +113,7 @@ dependencies = [
  "errors",
  "parser",
  "regex",
+ "uca",
  "wire",
 ]
 

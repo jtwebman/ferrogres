@@ -1955,8 +1955,7 @@ fn sort_keys(
                 ));
             }
             let col = sort_group_col(tlist, sc);
-            let mut k = sort_key(cat, sc, col)?;
-            k.collation = Some(tlist[col].expr.collation());
+            let k = sort_key(cat, sc, col, Some(tlist[col].expr.collation()))?;
             Ok(k)
         })
         .collect()
@@ -3083,7 +3082,12 @@ pub(crate) fn sort_group_col(tlist: &[TargetEntry], sc: &SortGroupClause) -> usi
 
 /// Sort input column `col` by `sc`'s ordering operator, through its btree
 /// comparison function.
-pub(crate) fn sort_key(cat: &CatalogSnapshot, sc: &SortGroupClause, col: usize) -> Result<SortKey> {
+pub(crate) fn sort_key(
+    cat: &CatalogSnapshot,
+    sc: &SortGroupClause,
+    col: usize,
+    collation: Option<Oid>,
+) -> Result<SortKey> {
     let (family, intype, strategy) = crate::analyze::ordering_op_properties(cat, sc.sortop)
         .ok_or_else(|| {
             error!(
@@ -3112,7 +3116,7 @@ pub(crate) fn sort_key(cat: &CatalogSnapshot, sc: &SortGroupClause, col: usize) 
         cmp_proc: cmp.amproc,
         reverse: strategy == 5,
         nulls_first: sc.nulls_first,
-        collation: None,
+        collation,
     })
 }
 
@@ -3338,8 +3342,7 @@ impl SetOpOrder {
     fn sort_keys(&self, cat: &CatalogSnapshot) -> Result<Vec<SortKey>> {
         (self.keys.iter())
             .map(|(col, sc)| {
-                let mut k = sort_key(cat, sc, *col)?;
-                k.collation = self.col_collations.get(*col).copied();
+                let k = sort_key(cat, sc, *col, self.col_collations.get(*col).copied())?;
                 Ok(k)
             })
             .collect()
@@ -3833,7 +3836,7 @@ impl Planner<'_, '_> {
                 extras.push((AGG_VARNO, (k + aggs.len() + 1 + extras.len()) as i16));
                 input_tlist.len() - 1
             };
-            agg_sort.push(sort_key(self.cat, sc, col)?);
+            agg_sort.push(sort_key(self.cat, sc, col, Some(e.collation()))?);
         }
         layout.splice(k + vars.len()..k + vars.len(), extras);
         let mut input = project_set(
@@ -3847,7 +3850,7 @@ impl Planner<'_, '_> {
         let mut group = Vec::new();
         for (i, g) in gc.iter().enumerate() {
             group.push(if can_sort {
-                sort_key(self.cat, g, i)?
+                sort_key(self.cat, g, i, Some(groups[i].collation()))?
             } else {
                 SortKey {
                     col: i,
@@ -5896,7 +5899,7 @@ impl Planner<'_, '_> {
                         "UNION/INTERSECT/EXCEPT of a type that cannot be sorted",
                     ));
                 }
-                sort_key(self.cat, sc, i)
+                sort_key(self.cat, sc, i, op.col_collations.get(i).copied())
             })
             .collect()
     }
@@ -6535,8 +6538,11 @@ impl Planner<'_, '_> {
                 keys.iter().position(|&k| k == i).expect("window key")
             };
             let sk = |l: &mut dyn Iterator<Item = &SortGroupClause>| {
-                l.map(|sc| sort_key(cat, sc, col(sc)))
-                    .collect::<Result<Vec<_>>>()
+                l.map(|sc| {
+                    let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
+                    sort_key(cat, sc, col(sc), Some(e.collation()))
+                })
+                .collect::<Result<Vec<_>>>()
             };
             let mut part: Vec<SortGroupClause> = Vec::new();
             for sc in &w.partition_clause {

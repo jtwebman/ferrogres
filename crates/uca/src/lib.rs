@@ -28,39 +28,23 @@ fn ccc(c: u32) -> u8 {
         .map_or(0, |i| tables::CCC[i].1)
 }
 
-/// Canonical decomposition (NFD) of `s`.
-fn nfd(s: &str, out: &mut Vec<u32>) {
+/// The code points of `s`, Hangul syllables decomposed into their jamo. No
+/// other normalization: ICU's default (UCOL_NORMALIZATION_MODE off) takes the
+/// text as it is; precomposed characters have the elements of their
+/// decompositions in the table, so only text that isn't in canonical order
+/// (not FCD) differs from UTS #10's NFD step.
+fn code_points(s: &str, out: &mut Vec<u32>) {
     for ch in s.chars() {
         let c = ch as u32;
-        if c < 0xC0 {
-            out.push(c);
-        } else if (SBASE..SBASE + SCOUNT).contains(&c) {
+        if (SBASE..SBASE + SCOUNT).contains(&c) {
             let i = c - SBASE;
             out.push(LBASE + i / NCOUNT);
             out.push(VBASE + i % NCOUNT / TCOUNT);
             if !i.is_multiple_of(TCOUNT) {
                 out.push(TBASE + i % TCOUNT);
             }
-        } else if let Ok(i) = tables::DECOMP.binary_search_by_key(&c, |e| e.0) {
-            let (_, at, n) = tables::DECOMP[i];
-            out.extend_from_slice(&tables::DECOMP_CPS[at as usize..][..n as usize]);
         } else {
             out.push(c);
-        }
-    }
-    // canonical ordering: stable sort of each run of non-starters by class
-    let mut i = 0;
-    while i < out.len() {
-        if ccc(out[i]) == 0 {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < out.len() && ccc(out[i]) != 0 {
-            i += 1;
-        }
-        if i - start > 1 {
-            out[start..i].sort_by_key(|&c| ccc(c));
         }
     }
 }
@@ -91,12 +75,17 @@ fn ce(p: u32, s: u32, t: u32) -> u32 {
     p << 16 | s << 5 | t
 }
 
-/// UTS #10 10.1 implicit weights of a code point with no table entry.
+/// UTS #10 10.1 implicit weights of a code point with no table entry; CLDR
+/// root orders the Unified_Ideographs by radical-stroke instead of code point.
 fn implicit(c: u32, out: &mut Vec<u32>) {
     let i = tables::IMPLICIT.partition_point(|e| e.1 < c);
-    let (a, b) = match tables::IMPLICIT.get(i) {
-        Some(&(first, _, base, 0)) if first <= c => (base as u32 + (c >> 15), c & 0x7FFF),
-        Some(&(first, _, base, origin)) if first <= c => (base as u32, c - origin),
+    let h = tables::HAN.partition_point(|e| e.1 < c);
+    let (a, b) = match (tables::IMPLICIT.get(i), tables::HAN.get(h)) {
+        (Some(&(first, _, base, origin)), _) if first <= c => (base as u32, c - origin),
+        (_, Some(&(first, _, rank))) if first <= c => {
+            let r = rank + c - first;
+            (0xFB40 + (r >> 15), r & 0x7FFF)
+        }
         _ => (0xFBC0 + (c >> 15), c & 0x7FFF),
     };
     out.push(ce(a, 0x20, 2));
@@ -112,7 +101,7 @@ const GONE: u32 = u32::MAX;
 /// The collation elements of `s` (UTS #10 S2).
 fn elements(s: &str, out: &mut Vec<u32>) {
     let mut cps = Vec::with_capacity(s.len());
-    nfd(s, &mut cps);
+    code_points(s, &mut cps);
     let mut key = Vec::new();
     let mut i = 0;
     while i < cps.len() {
@@ -244,6 +233,9 @@ mod tests {
 
     /// CLDR's CollationTest_CLDR_NON_IGNORABLE.txt, when downloaded into build/cldr
     /// (see scripts/gen-uca-tables.py): each line sorts no lower than the one before.
+    /// Left out: Han (the file orders it by code point, CLDR root and ICU by
+    /// radical-stroke) and text that isn't FCD (see code_points; needs
+    /// build/cldr/UnicodeData.txt for the decompositions).
     #[test]
     fn cldr_conformance() {
         let path = concat!(
@@ -253,6 +245,31 @@ mod tests {
         let Ok(text) = std::fs::read_to_string(path) else {
             return;
         };
+        let ucd = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/cldr/UnicodeData.txt"
+        );
+        let Ok(ucd) = std::fs::read_to_string(ucd) else {
+            return;
+        };
+        let mut decomp = std::collections::HashMap::new();
+        for l in ucd.lines() {
+            let f: Vec<&str> = l.split(';').collect();
+            if !f[5].is_empty() && !f[5].starts_with('<') {
+                let d: Vec<u32> = f[5]
+                    .split(' ')
+                    .map(|h| u32::from_str_radix(h, 16).unwrap())
+                    .collect();
+                decomp.insert(u32::from_str_radix(f[0], 16).unwrap(), d);
+            }
+        }
+        // (lead, trail) combining classes of a character's full decomposition
+        fn lt(c: u32, d: &std::collections::HashMap<u32, Vec<u32>>) -> (u8, u8) {
+            match d.get(&c) {
+                Some(v) => (lt(v[0], d).0, lt(*v.last().unwrap(), d).1),
+                None => (ccc(c), ccc(c)),
+            }
+        }
         let mut prev: Option<String> = None;
         let mut bad = Vec::new();
         for line in text.lines() {
@@ -268,6 +285,15 @@ mod tests {
                 prev = None; // surrogates: not valid in UTF-8
                 continue;
             };
+            // text out of canonical order isn't normalized (see code_points)
+            let cc: Vec<(u8, u8)> = s.chars().map(|c| lt(c as u32, &decomp)).collect();
+            let unordered = cc.windows(2).any(|w| w[1].0 != 0 && w[1].0 < w[0].1);
+            let mut ces = Vec::new();
+            elements(&s, &mut ces);
+            if unordered || ces.iter().any(|c| (0xFB40..0xFB80).contains(&(c >> 16))) {
+                prev = None;
+                continue;
+            }
             if let Some(p) = &prev
                 && compare(p, &s) == Ordering::Greater
             {

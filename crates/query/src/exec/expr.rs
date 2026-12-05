@@ -598,8 +598,12 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
 /// The comparison function `funcid` (a btree support function 1) for
 /// sorting and merging: for types whose ordering needs the catalog (enum
 /// sort order, records, arrays and ranges of any type) the catalog-aware
-/// one, else the plain built-in.
-pub fn sort_function(cat: &CatalogSnapshot, funcid: Oid) -> Result<types::Support> {
+/// one, else the plain built-in. Under ICU collation `coll`, the string
+/// comparisons compare with the collator.
+pub fn sort_function(cat: &CatalogSnapshot, funcid: Oid, coll: Oid) -> Result<types::Support> {
+    if let Some(f) = cat.collated_builtin(funcid, coll) {
+        return Ok(f.into());
+    }
     if let Some(s) = cat.cmp_support_any(funcid)? {
         return Ok(s);
     }
@@ -1124,7 +1128,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     argtypes,
                 ))),
                 Impl::Builtin(func) => ExprState::Func {
-                    f: func,
+                    f: cat
+                        .collated_builtin(f.funcid, f.inputcollid)
+                        .unwrap_or(func),
                     strict,
                     args,
                 },
@@ -1215,7 +1221,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 OpKind::Op => {
                     let (func, strict) = function(cat, o.opfuncid)?;
                     ExprState::Func {
-                        f: func,
+                        f: cat
+                            .collated_builtin(o.opfuncid, o.inputcollid)
+                            .unwrap_or(func),
                         strict,
                         args,
                     }

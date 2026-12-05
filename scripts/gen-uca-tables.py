@@ -7,7 +7,7 @@ Inputs (public Unicode data, not checked in) in build/cldr/:
   allkeys_CLDR.txt   CLDR common/uca of the CLDR release bundled with the ICU stock links
   FractionalUCA.txt  same directory: Unified_Ideograph ranges and the implicit-weight
                      scripts (Tangut, Nushu, Khitan, ...) that allkeys_CLDR.txt leaves out
-  UnicodeData.txt    the UCD of the same Unicode version
+  UnicodeData.txt    the UCD of the same Unicode version (combining classes)
 
   B=https://raw.githubusercontent.com/unicode-org/cldr/release-49/common/uca
   curl -o build/cldr/allkeys_CLDR.txt $B/allkeys_CLDR.txt   (same for FractionalUCA.txt)
@@ -32,6 +32,45 @@ def pack(p, s, t):
     return p << 16 | s << 5 | t
 
 
+# --------------------------------------------------------------- FractionalUCA
+fu = open(os.path.join(src, "FractionalUCA.txt")).read()
+# CLDR root (and so ICU) orders the Unified_Ideographs by radical-stroke (the
+# [radical N=...:list] lines, in order), not by UCA's implicit code point
+# weights: rank r gets (FB40 + r >> 15, 8000 | r & 7FFF), after every other
+# script (Tangut, ... at FB00-FB3F) and before unassigned code points (FBC0).
+han_order = []
+for m in re.finditer(r"^\[radical [^=\n]+=[^:\n]*:([^\n]*)\]$", fu, re.M):
+    s, i = m.group(1), 0
+    while i < len(s):
+        if i + 2 < len(s) and s[i + 1] == "-":
+            han_order.extend(range(ord(s[i]), ord(s[i + 2]) + 1))
+            i += 3
+        else:
+            han_order.append(ord(s[i]))
+            i += 1
+han_rank = {c: r for r, c in enumerate(han_order)}
+assert len(han_rank) == len(han_order) and len(han_order) >> 15 < 0x40
+ideo = re.search(r"^\[Unified_Ideograph ([^\]]*)\]", fu, re.M).group(1).split()
+for r in ideo:
+    a, _, b = r.partition("..")
+    assert all(c in han_rank for c in range(int(a, 16), int(b or a, 16) + 1))
+
+
+def han_ces(w):
+    """Remap allkeys' implicit Han weight pairs (FB40/FB80 + code point) to ranks."""
+    out = []
+    for c in w:
+        p = c >> 16
+        if out and 0x8000 <= p and c & 0xFFFF == 0 and 0xFB40 <= out[-1] >> 16 < 0xFBC0:
+            base = out[-1] >> 16
+            cp = (base - (0xFB40 if base < 0xFB80 else 0xFB80)) << 15 | (p & 0x7FFF)
+            r = han_rank[cp]
+            out[-1] = pack(0xFB40 + (r >> 15), (out[-1] >> 5) & 0x7FF, out[-1] & 0x1F)
+            c = pack(0x8000 | (r & 0x7FFF), 0, 0)
+        out.append(c)
+    return out
+
+
 # ---------------------------------------------------------------- allkeys_CLDR
 ces = []
 single = {}
@@ -45,7 +84,7 @@ for line in open(os.path.join(src, "allkeys_CLDR.txt")):
         continue
     k, v = line.split(";")
     cps = tuple(int(x, 16) for x in k.split())
-    w = [pack(*(int(x, 16) for x in m)) for m in CE_RE.findall(v)]
+    w = han_ces([pack(*(int(x, 16) for x in m)) for m in CE_RE.findall(v)])
     assert 0 < len(w) < 256
     ref = len(ces) << 8 | len(w)
     ces.extend(w)
@@ -54,15 +93,13 @@ for line in open(os.path.join(src, "allkeys_CLDR.txt")):
     else:
         contractions[cps] = ref
 
-# --------------------------------------------------------------- FractionalUCA
-fu = open(os.path.join(src, "FractionalUCA.txt")).read()
-ideo = re.search(r"^\[Unified_Ideograph ([^\]]*)\]", fu, re.M).group(1).split()
-implicit = []  # (first, last, base, origin); origin 0 = Han style (base + cp >> 15)
-for r in ideo:
-    a, _, b = r.partition("..")
-    a, b = int(a, 16), int(b or a, 16)
-    core = 0x4E00 <= a <= 0x9FFF or 0xF900 <= a <= 0xFAFF
-    implicit.append((a, b, 0xFB40 if core else 0xFB80, 0))
+han = []  # (first, last, rank of first), sorted by code point
+for c in sorted(han_rank):
+    if han and han[-1][1] + 1 == c and han[-1][2] + c - han[-1][0] == han_rank[c]:
+        han[-1] = (han[-1][0], c, han[-1][2])
+    else:
+        han.append((c, c, han_rank[c]))
+implicit = []  # (first, last, base, origin): (base, cp - origin)
 # Scripts with their own implicit base (UCA's @implicitweights): the entries
 # FractionalUCA has and allkeys_CLDR.txt doesn't, shown with their DUCET weights.
 extra = []
@@ -82,7 +119,6 @@ for x, y in zip(implicit, implicit[1:]):
     assert x[1] < y[0]
 
 # ----------------------------------------------------------------- UnicodeData
-decomp_raw = {}
 ccc = []
 for line in open(os.path.join(src, "UnicodeData.txt")):
     f = line.split(";")
@@ -90,20 +126,7 @@ for line in open(os.path.join(src, "UnicodeData.txt")):
     if int(f[3]):
         ccc.append((cp, int(f[3])))
     if f[5] and not f[5].startswith("<"):
-        decomp_raw[cp] = [int(x, 16) for x in f[5].split()]
-
-
-def full(cp):
-    if cp not in decomp_raw:
-        return [cp]
-    return [y for x in decomp_raw[cp] for y in full(x)]
-
-
-decomp, decomp_cps = [], []
-for cp in sorted(decomp_raw):
-    d = full(cp)
-    decomp.append((cp, len(decomp_cps), len(d)))
-    decomp_cps.extend(d)
+        assert cp in single, "precomposed %04X: no table entry, needs decomposing" % cp
 
 # ---------------------------------------------------------------------- output
 
@@ -127,12 +150,12 @@ with open(out, "w") as f:
     f.write("/// (code points, index into CES << 8 | count), sorted.\n")
     f.write(arr("CONTRACTIONS", "(&[u32], u32)", sorted(contractions.items()),
                 lambda x: "(&[%s], 0x%X)" % (", ".join("0x%04X" % c for c in x[0]), x[1]), 3))
-    f.write("/// Implicit weights (first, last, base, origin): origin 0 is Han style\n")
-    f.write("/// (base + cp >> 15, cp & 0x7FFF), else (base, cp - origin).\n")
+    f.write("/// Implicit weights of the scripts with their own base (first, last, base,\n")
+    f.write("/// origin): (base, cp - origin).\n")
     f.write(arr("IMPLICIT", "(u32, u32, u16, u32)", implicit, lambda x: "(0x%04X, 0x%04X, 0x%04X, 0x%04X)" % x, 4))
-    f.write("/// Full canonical decompositions (code point, index into DECOMP_CPS, length), sorted.\n")
-    f.write(arr("DECOMP", "(u32, u16, u8)", decomp, lambda x: "(0x%04X, %d, %d)" % x, 6))
-    f.write(arr("DECOMP_CPS", "u32", decomp_cps, lambda x: "0x%04X" % x, 10))
+    f.write("/// Radical-stroke rank of the Unified_Ideographs (first, last, rank of first):\n")
+    f.write("/// weights (FB40 + rank >> 15, rank & 0x7FFF).\n")
+    f.write(arr("HAN", "(u32, u32, u32)", han, lambda x: "(0x%X, 0x%X, %d)" % x, 6))
     f.write("/// Canonical combining classes other than 0, sorted.\n")
     f.write(arr("CCC", "(u32, u8)", ccc, lambda x: "(0x%04X, %d)" % x, 8))
-print(len(ces), len(single), len(contractions), len(implicit), len(decomp), len(ccc))
+print(len(ces), len(single), len(contractions), len(implicit), len(han), len(ccc))

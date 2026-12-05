@@ -126,12 +126,24 @@ pub(crate) fn actual_version(
                 ));
             }
         },
-        b'i' => cat
-            .rows
-            .collation
-            .iter()
-            .find(|c| c.collprovider == b'i')
-            .and_then(|c| c.collversion.clone()),
+        // pg_locale_icu.c get_collation_actual_version: ucol_getVersion,
+        // which differs only between root (and locales without a tailoring)
+        // and tailored locales: the version initdb recorded for the locale or
+        // the nearest one it falls back to (sv-SE -> sv), else root's.
+        b'i' => {
+            let mut l = locale.split('@').next().unwrap_or_default();
+            loop {
+                let rec = (cat.rows.collation.iter())
+                    .find(|c| c.collprovider == b'i' && c.colllocale.as_deref() == Some(l));
+                if let Some(v) = rec.and_then(|c| c.collversion.clone()) {
+                    break Some(v);
+                }
+                match l.rsplit_once('-') {
+                    Some((head, _)) => l = head,
+                    None => break Some(uca::ICU_COLLATOR_VERSION.into()),
+                }
+            }
+        }
         _ => None,
     })
 }

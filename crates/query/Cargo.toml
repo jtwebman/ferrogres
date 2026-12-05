@@ -13,6 +13,7 @@ guc = { path = "../guc" }
 parser = { path = "../parser" }
 storage = { path = "../storage" }
 types = { path = "../types" }
+uca = { path = "../uca" }
 
 [dev-dependencies]
 wire = { path = "../wire" }

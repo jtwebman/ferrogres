@@ -467,7 +467,8 @@ impl super::Planner<'_, '_> {
         let key = |r: u32| -> Result<SortKey> {
             let c = col(r);
             if gc[c].sortop != 0 {
-                super::sort_key(cat, &gc[c], c)
+                let e = &q.target_list[super::sort_group_col(&q.target_list, &gc[c])].expr;
+                super::sort_key(cat, &gc[c], c, Some(e.collation()))
             } else {
                 Ok(SortKey {
                     col: c,
