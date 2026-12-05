@@ -1515,7 +1515,9 @@ impl CatalogSnapshot {
         // heap_drop_with_catalog's CheckTableForSerializableConflictIn
         let c = x.cluster();
         for r in &rels {
-            if let Some(i) = self.index(*r) {
+            if let Some(i) = self.index(*r)
+                && self.rel(*r).is_some_and(|c| c.relkind == b'i')
+            {
                 let heap = self.locator(c, i.indrelid)?;
                 storage::predicate::transfer_to_heap(c, &self.locator(c, *r)?, &heap);
             }
