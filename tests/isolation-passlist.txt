@@ -1,0 +1,14 @@
+fk-contention
+freeze-the-dead
+index-only-bitmapscan
+inplace-inval
+nowait
+nowait-2
+read-only-anomaly
+serializable-parallel-2
+serializable-parallel-3
+skip-locked
+skip-locked-2
+timeouts
+update-locked-tuple
+vacuum-no-cleanup-lock
