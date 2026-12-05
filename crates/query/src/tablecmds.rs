@@ -78,9 +78,7 @@ pub(crate) fn is_system_class(cat: &CatalogSnapshot, relid: Oid) -> bool {
     let Some(r) = cat.rel(relid) else {
         return false;
     };
-    relid < storage::xact::FIRST_NORMAL_OBJECT_ID
-        || r.relnamespace == catalog::PG_CATALOG_NAMESPACE
-        || r.relkind == b't'
+    relid < storage::xact::FIRST_NORMAL_OBJECT_ID || r.relkind == b't'
 }
 
 /// The session's own temp namespace and its TOAST twin.
@@ -1271,7 +1269,7 @@ fn alter_table_rec(
                 _ => return Err(not_supported("this ALTER TABLE subcommand")),
             },
             T::AttachPartition | T::DetachPartition => match &cmd.def {
-                Some(Node::PartitionCmd(pc)) if !pc.concurrent => {
+                Some(Node::PartitionCmd(pc)) => {
                     (MISC, Work::Partition(pc, cmd.subtype == T::AttachPartition))
                 }
                 _ => return Err(not_supported("DETACH PARTITION CONCURRENTLY")),
@@ -2377,6 +2375,16 @@ fn exec_cmd<'a>(
                     col,
                     &relname
                 ));
+            }
+            if !tab.recurse
+                && tab.cur.rel(relid).is_some_and(|r| r.relkind == b'p')
+                && !tab.cur.inheritance_children(relid).is_empty()
+            {
+                return Err(error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "cannot drop column from only the partitioned table when partitions exist"
+                )
+                .hint("Do not specify the ONLY keyword.", errors::args![]));
             }
             // The children's column goes too if this was its only source.
             for child in tab.cur.inheritance_children(relid) {

@@ -805,6 +805,18 @@ pub(crate) fn detach_partition(
             cat.rel(parent).map_or("", |r| r.relname.as_str())
         ));
     }
+    if cmd.concurrent {
+        // matches src/backend/commands/tablecmds.c DetachAddConstraintIfNeeded's
+        // caller ATExecDetachPartition. ponytail: no two-transaction
+        // protocol or pending state; the detach completes in one step.
+        let key = part::part_key(cat, parent)?;
+        if part::part_desc(cat, &key, parent)?.default_oid().is_some() {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot detach partitions concurrently when a default partition exists"
+            ));
+        }
+    }
     let x = ctx.xact;
     let mut snap = cat.detach_partition(x, child, parent)?;
     x.command_counter_increment()?;

@@ -49,6 +49,15 @@ pub(crate) fn top_level_only(stmt: &Stmt) -> Option<&'static str> {
         Stmt::Reindex(r) if r.params.iter().any(|p| p.defname == "concurrently") => {
             Some("REINDEX CONCURRENTLY")
         }
+        // matches src/backend/tcop/utility.c ProcessUtilitySlow
+        Stmt::AlterTable(a)
+            if a.cmds.iter().any(|c| {
+                c.subtype == ast::AlterTableType::DetachPartition
+                    && matches!(&c.def, Some(ast::Node::PartitionCmd(pc)) if pc.concurrent)
+            }) =>
+        {
+            Some("ALTER TABLE ... DETACH CONCURRENTLY")
+        }
         _ => None,
     }
 }

@@ -383,10 +383,6 @@ fn merge_insert_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) 
     let RteKind::Relation { relid, relkind, .. } = q.rtable[q.result_relation - 1].kind else {
         return Ok(());
     };
-    // a view's actions are rewritten against its base table (rewrite_target_view)
-    if relkind == b'v' {
-        return Ok(());
-    }
     let cx = Cx {
         cat,
         sp,
@@ -397,6 +393,32 @@ fn merge_insert_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) 
         opened: Default::default(),
     };
     let attrs = cat.columns(relid).to_vec();
+    // a view's actions are rewritten against its base table
+    // (rewrite_target_view); here only the view's own column defaults
+    if relkind == b'v' {
+        for a in &mut q.merge_action_list {
+            if a.command != parser::ast::CmdType::Insert {
+                continue;
+            }
+            for at in attrs.iter().filter(|x| !x.attisdropped) {
+                if !a.target_list.iter().any(|t| t.resno == at.attnum)
+                    && let Some(e) = cx.column_default_or_domain_null(at)?
+                {
+                    a.target_list.push(TargetEntry {
+                        expr: e,
+                        resno: at.attnum,
+                        resname: Some(at.attname.clone()),
+                        ressortgroupref: 0,
+                        resorigtbl: 0,
+                        resorigcol: 0,
+                        resjunk: false,
+                    });
+                }
+            }
+            a.target_list.sort_by_key(|t| t.resno);
+        }
+        return Ok(());
+    }
     for a in &mut q.merge_action_list {
         if a.command != parser::ast::CmdType::Insert {
             continue;
@@ -434,8 +456,16 @@ fn values_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Res
     let RteKind::Relation { relid, relkind, .. } = q.rtable[q.result_relation - 1].kind else {
         return Ok(());
     };
-    // a view's markers are resolved against its base table (rewrite_target_view)
-    if relkind == b'v' {
+    // an auto-updatable view's markers are resolved against its base table
+    // (rewrite_target_view); one with an INSTEAD OF trigger or an
+    // unconditional INSTEAD rule gets its own default, else NULL
+    if relkind == b'v'
+        && !view_has_instead_trigger(cat, relid, CmdType::Insert)
+        && !cat
+            .rules(relid)
+            .iter()
+            .any(|r| r.ev_type == b'3' && r.is_instead && &*r.ev_qual == "<>")
+    {
         return Ok(());
     }
     let is_marker = |e: &Expr| matches!(e, Expr::NextValue(n) if n.seqid == 0);
@@ -1617,6 +1647,12 @@ fn rewrite_target_view(
             .collect(),
         _ => Vec::new(),
     };
+    // `SET col = col` leaves no target entry to tell it from an unchanged
+    // column, but the view's updatedCols has it.
+    let updated_cols: Vec<i16> = match (q.command_type, q.rtable[rti - 1].perm.as_deref()) {
+        (CmdType::Update, Some(vp)) => vp.updated.iter().copied().filter(|&a| a > 0).collect(),
+        _ => Vec::new(),
+    };
     let conflict_set: Vec<i16> = (q.on_conflict.iter())
         .filter(|oc| oc.action == OnConflictKind::Update)
         .flat_map(|oc| oc.set.iter().map(|s| s.0))
@@ -1624,6 +1660,7 @@ fn rewrite_target_view(
     for attno in assigned
         .iter()
         .map(|a| a.0)
+        .chain(updated_cols.iter().copied())
         .chain(conflict_set.iter().copied())
     {
         let attno = &attno;
