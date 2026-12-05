@@ -1307,6 +1307,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
 
     // Whether each candidate below is over the cheapest input path.
     let mut cheap: Vec<bool> = Vec::new();
+    let mut gathered = Vec::new();
     let cands = if let Some(op) = &q.set_operations {
         let body = match recursive {
             Some(wt) => p.recursive_union(op, wt)?,
@@ -1516,6 +1517,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             } else if !q.distinct_clause.is_empty() && !q.has_window_funcs {
                 // DISTINCT over each input path (create_final_distinct_paths)
                 let tlist: Vec<Expr> = q.target_list.iter().map(|t| t.expr.clone()).collect();
+                if !searched {
+                    gathered = p.partial_distinct(&tlist, &top_quals)?;
+                }
                 let mut cands = Vec::new();
                 for (i, (child, keys)) in p.input_paths(child, searched).into_iter().enumerate() {
                     let order = if keys.is_empty() {
@@ -1585,6 +1589,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     for (i, (plan, hashed, post)) in cands.into_iter().enumerate() {
         let cheapest = cheap.get(i).copied().unwrap_or(true);
         finished.extend(p.finish_upper(plan, hashed, cheapest, post.as_ref())?);
+    }
+    // the final DISTINCT over the partial DISTINCT's Gathers
+    for (plan, by, cheapest) in gathered {
+        finished.extend(p.finish_upper(plan, by, cheapest, None)?);
     }
     let mut plan = if finished.len() == 1 {
         finished.pop().unwrap()
@@ -3127,6 +3135,7 @@ fn has_pathkeys(mut p: &Plan) -> bool {
             }
             Plan::Agg { group, hashed, .. } => return hashed.is_none() && !group.is_empty(),
             Plan::SetOp { hashed, .. } => return hashed.is_none(),
+            Plan::Gather { merge, .. } if !merge.is_empty() => return true,
             Plan::Limit { child, .. }
             | Plan::LockRows { child, .. }
             | Plan::Unique { child, .. } => child,
@@ -3930,7 +3939,17 @@ impl Planner<'_, '_> {
             let allow_hash =
                 !can_sort || (!q.has_distinct_on && self.g.env.is_some_and(|e| e.enable.hashagg));
             if let Some(procs) = procs.filter(|_| allow_hash && cheapest) {
-                let group = all
+                // processed_distinctClause (all of them if all redundant)
+                let hashed: Vec<&SortGroupClause> = if dclauses.is_empty() {
+                    all.clone()
+                } else {
+                    dclauses.clone()
+                };
+                let procs = (all.iter().zip(procs))
+                    .filter(|(c, _)| hashed.iter().any(|h| std::ptr::eq(*h, **c)))
+                    .map(|(_, p)| p)
+                    .collect();
+                let group = hashed
                     .iter()
                     .map(|c| SortKey {
                         col: sort_group_col(tl, c),
@@ -4129,6 +4148,156 @@ impl Planner<'_, '_> {
 
     /// A hashed Agg de-duplicating `child`'s rows on columns `group`
     /// (DISTINCT, UNION): its output is its input's columns.
+    /// planner.c `create_partial_distinct_paths` +
+    /// `generate_useful_gather_paths`: DISTINCT over the lone table's
+    /// cheapest partial path in the workers (a Unique over a Sort, a
+    /// Limit 1 if every key is redundant, a hashed Agg), Gathered (a
+    /// Gather Merge over the sorted ones and over the cheapest sorted);
+    /// with each its order and whether it is the cheapest, for
+    /// [`Planner::finish_upper`]'s final DISTINCT.
+    fn partial_distinct(
+        &self,
+        tlist: &[Expr],
+        top_quals: &[Expr],
+    ) -> Result<Vec<(Plan, Sorted, bool)>> {
+        let (q, cat) = (self.q, self.cat);
+        let Some(partial) = self.partial.clone() else {
+            return Ok(Vec::new());
+        };
+        let workers = crate::explain::partial_workers(&partial);
+        // ponytail: no postponed (volatile or set-returning) target
+        // columns, no DISTINCT ON
+        if workers == 0
+            || q.has_distinct_on
+            || !q.sort_clause.is_empty()
+            || !parallel::safe(cat, tlist.iter().chain(top_quals))
+            || (tlist.iter().zip(&q.target_list)).any(|(e, t)| {
+                has_srf(e) || (t.ressortgroupref == 0 && cost::func_volatility(cat, e, b'v'))
+            })
+        {
+            return Ok(Vec::new());
+        }
+        let tl = &q.target_list;
+        let all: Vec<&SortGroupClause> = q.distinct_clause.iter().collect();
+        // distinct_pathkeys (as finish_upper's)
+        let mut quals = Vec::new();
+        if !q.has_aggs
+            && q.group_clause.is_empty()
+            && let Some(w) = &q.jointree.quals
+        {
+            conjuncts(w.clone(), &mut quals);
+        }
+        let dclauses: Vec<&SortGroupClause> = (all.iter().copied())
+            .filter(|sc| {
+                !(const_sort_key(q, sc)
+                    || (!quals.is_empty()
+                        && indxpath::sort_pathkeys(cat, tl, std::slice::from_ref(*sc), &quals)
+                            .is_some_and(|k| k.is_empty())))
+            })
+            .collect();
+        let can_sort = all.iter().all(|c| c.sortop != 0);
+        let input = Plan::Result {
+            tlist: tlist.to_vec(),
+            qual: top_quals.to_vec(),
+            child: Some(Box::new(partial)),
+        };
+        // (partial plan, sorted)
+        let mut partials: Vec<(Plan, bool)> = Vec::new();
+        if can_sort {
+            let dkeys = sort_keys(cat, tl, &dclauses)?;
+            partials.push(if dkeys.is_empty() {
+                let one = Expr::Const(Const {
+                    consttype: types::typoid::INT8,
+                    consttypmod: -1,
+                    constcollid: 0,
+                    constlen: 8,
+                    value: Some(types::Datum::from_i64(1)),
+                    location: Loc(-1),
+                });
+                let limit = Plan::Limit {
+                    offset: None,
+                    count: Some(one),
+                    ties: Vec::new(),
+                    child: Box::new(input.clone()),
+                };
+                (limit, false)
+            } else {
+                let sort = Plan::Sort {
+                    keys: dkeys.clone(),
+                    exprs: Vec::new(),
+                    presorted: 0,
+                    child: Box::new(input.clone()),
+                };
+                let unique = Plan::Unique {
+                    keys: dkeys,
+                    child: Box::new(sort),
+                };
+                (unique, true)
+            });
+        }
+        let procs: Option<Vec<(Oid, Oid)>> = dclauses
+            .iter()
+            .map(|c| group_hash_procs(cat, c.eqop, sgc_type(q, c)))
+            .collect();
+        if let Some(procs) = procs.filter(|_| {
+            !dclauses.is_empty() && self.g.env.is_some_and(|e| e.enable.hashagg)
+        }) {
+            let group = (dclauses.iter())
+                .map(|c| SortKey {
+                    col: sort_group_col(tl, c),
+                    cmp_proc: 0,
+                    reverse: false,
+                    nulls_first: false,
+                    collation: None,
+                })
+                .collect();
+            partials.push((self.hashed_distinct(input, group, procs), false));
+        }
+        if partials.is_empty() {
+            return Ok(Vec::new());
+        }
+        let gather = |child: Plan, merge: Vec<SortKey>| Plan::Gather {
+            child: Box::new(child),
+            workers,
+            single_copy: false,
+            invisible: false,
+            merge,
+        };
+        let dkeys = sort_keys(cat, tl, &dclauses)?;
+        let order: Vec<SortGroupClause> = dclauses.iter().map(|c| (*c).clone()).collect();
+        // add_partial_path keeps the cheapest in total and a sorted one
+        let cheapest = self.cheapest_index(
+            &partials.iter().map(|p| p.0.clone()).collect::<Vec<_>>(),
+            upper_disabled,
+        );
+        let mut out: Vec<(Plan, Sorted, bool)> = Vec::new();
+        let mut gathers = Vec::new();
+        for (i, (p, sorted)) in partials.iter().enumerate() {
+            if i == cheapest {
+                gathers.push((gather(p.clone(), Vec::new()), Some(Vec::new())));
+            }
+            if *sorted {
+                gathers.push((gather(p.clone(), dkeys.clone()), Some(order.clone())));
+            } else if i == cheapest && can_sort && !dkeys.is_empty() {
+                let sort = Plan::Sort {
+                    keys: dkeys.clone(),
+                    exprs: Vec::new(),
+                    presorted: 0,
+                    child: Box::new(p.clone()),
+                };
+                gathers.push((gather(sort, dkeys.clone()), Some(order.clone())));
+            }
+        }
+        let best = self.cheapest_index(
+            &gathers.iter().map(|g| g.0.clone()).collect::<Vec<_>>(),
+            upper_disabled,
+        );
+        for (i, (g, by)) in gathers.into_iter().enumerate() {
+            out.push((g, by, i == best));
+        }
+        Ok(out)
+    }
+
     fn hashed_distinct(&self, child: Plan, group: Vec<SortKey>, procs: Vec<(Oid, Oid)>) -> Plan {
         let (nbuckets, partitions) = match self.estimator() {
             Some(est) => {

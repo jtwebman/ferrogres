@@ -4074,7 +4074,8 @@ impl<'a> Estimator<'a> {
                         c = child;
                     }
                     let rows = match c {
-                        Plan::Agg { .. } => None,
+                        // (and a partial DISTINCT's)
+                        Plan::Agg { .. } | Plan::Unique { .. } | Plan::Limit { .. } => None,
                         c if !merge.is_empty() && matches!(**child, Plan::Sort { .. }) => {
                             Some(cp.sorted_gather_rows(sub.rows, *workers, self.rel_rows(c, lvl)))
                         }
