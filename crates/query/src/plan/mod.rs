@@ -163,6 +163,10 @@ pub struct Level {
     /// Range table entries pulled up into a grouping sets query: stock
     /// wraps their outputs in PlaceHolderVars (`REPLACE_WRAP_ALL`).
     pub phv_rels: BTreeSet<usize>,
+    /// InitPlans of the security quals of relations join removal took
+    /// away: stock made them first (`SS_process_sublinks`), so they stay
+    /// attached to the level's top node, unused.
+    pub dead_init: Vec<SubPlan>,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -256,6 +260,8 @@ struct Glob<'a> {
     last_reltarget: HashMap<usize, AttSet>,
     /// The finished level's [`Level::phv_rels`].
     last_phv_rels: BTreeSet<usize>,
+    /// Per level being planned: its [`Level::dead_init`].
+    level_dead: Vec<Vec<SubPlan>>,
     /// For the next query planned: run conditions on its window
     /// functions, by output column.
     run_conds: Vec<(usize, wincond::RunCond)>,
@@ -390,6 +396,7 @@ fn plan_inner<'a>(
         multiexpr: HashMap::new(),
         last_reltarget: HashMap::new(),
         last_phv_rels: BTreeSet::new(),
+        level_dead: Vec::new(),
         run_conds: Vec::new(),
         exists: false,
         parallel_ok: parallel::mode_ok(cat, env, q),
@@ -418,7 +425,9 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     g.levels.push(Vec::new());
     g.cte_levels.push(Vec::new());
     g.level_ctes.push(Vec::new());
+    g.level_dead.push(Vec::new());
     let r = plan_level(g, q);
+    let dead_init = g.level_dead.pop().unwrap_or_default();
     g.cte_levels.pop();
     g.levels.pop();
     let ctes = g.level_ctes.pop().unwrap_or_default();
@@ -445,6 +454,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         ctes,
         reltarget,
         phv_rels,
+        dead_init,
     });
     Ok((plan, g.done_levels.len() - 1))
 }
@@ -1275,7 +1285,34 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if g.env.is_some() {
         outerjoin::reduce_outer_joins(g.cat, &mut q);
         let sje = g.env.is_some_and(|e| e.enable.self_join_elimination);
+        let sec: Vec<Vec<Expr>> = q.rtable.iter().map(|r| r.security_quals.clone()).collect();
         analyzejoins::remove_useless_joins(g.cat, &mut q, sje);
+        // the removed relations' InitPlans no one reads now
+        let mut live = HashSet::new();
+        walk_query(&q, 0, &mut |e, _| {
+            if let Expr::SubPlan(sp) = e {
+                live.insert(sp.plan_id);
+            }
+            true
+        });
+        let dead = g.level_dead.last_mut().expect("level");
+        for (r, quals) in q.rtable.iter().zip(&sec) {
+            if !r.security_quals.is_empty() {
+                continue;
+            }
+            for e in quals {
+                walk_expr(e, 0, &mut |e, _| {
+                    if let Expr::SubPlan(sp) = e
+                        && crate::explain::is_init_plan(sp)
+                        && !live.contains(&sp.plan_id)
+                        && !dead.iter().any(|d| d.plan_id == sp.plan_id)
+                    {
+                        dead.push((**sp).clone());
+                    }
+                    true
+                });
+            }
+        }
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;

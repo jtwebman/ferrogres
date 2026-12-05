@@ -1096,6 +1096,9 @@ impl<'a> Ex<'a> {
         let mut used = HashSet::new();
         let top = p.levels.len().saturating_sub(1);
         ex.prescan(&p.plan, top, &mut used);
+        for sp in p.levels.iter().flat_map(|l| &l.dead_init) {
+            ex.prescan(&sp.plan, sp.level, &mut used);
+        }
         for (i, c) in p.ctes.iter().enumerate() {
             ex.prescan(c, p.cte_info.get(i).map_or(top, |c| c.1), &mut used);
         }
@@ -2030,6 +2033,7 @@ impl<'a> Ex<'a> {
             }
             let mut inits = Vec::new();
             self.init_plans(raw, lvl, &mut inits);
+            inits.extend(&self.p.levels[lvl].dead_init);
             inits.sort_by_key(|s| s.plan_id);
             for sp in inits {
                 if self.printed.insert(sp.plan_id) {

@@ -444,10 +444,19 @@ impl Planner<'_, '_> {
                             matches!(e, Expr::Var(v)
                                 if v.varno == *apprelid && v.varattno == a && v.varlevelsup == 0)
                         }))
-                    && matches!(
+                    && (matches!(
                         self.q.rte(*apprelid).kind,
                         RteKind::Relation { relkind: b'p', .. }
-                    ) =>
+                    )
+                    // plain inheritance: whole-row Vars (rows here) are
+                    // columns each member computes, not a projection
+                    || tlist.iter().all(|e| match e {
+                        Expr::Var(v) => v.varno == *apprelid && v.varlevelsup == 0,
+                        Expr::Row(r) => r.table_whole_row().is_some_and(|v| {
+                            v.varno == *apprelid && v.varlevelsup == 0
+                        }),
+                        _ => false,
+                    })) =>
             {
                 *apprelid
             }
