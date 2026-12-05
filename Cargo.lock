@@ -116,6 +116,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "uca"
+version = "0.1.0"
+
+[[package]]
 name = "wire"
 version = "0.1.0"
 dependencies = [
