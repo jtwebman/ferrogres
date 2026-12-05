@@ -965,6 +965,11 @@ impl<'a, 'b> Dp<'a, 'b> {
                 && let Some(n) = self.join_column(c.syn)
             {
                 Some(n)
+            } else if let Expr::Func(f) = &tle.expr
+                && f.syn.0 > 0
+                && let Some(n) = self.join_column(f.syn)
+            {
+                Some(n)
             } else {
                 self.expr(&tle.expr, true);
                 (!self.col_names_visible).then(|| "?column?".to_string())

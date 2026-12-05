@@ -311,7 +311,11 @@ fn node(s: &mut Out, e: &Expr) {
                 f.inputcollid
             );
             list(s, &f.args, node);
-            s.push_str(" :location -1}");
+            s.push_str(" :location -1");
+            if f.syn.0 > 0 {
+                let _ = write!(s, " :joinsyn {} {} {}", f.syn.0, f.syn.1, f.syn.2);
+            }
+            s.push('}');
         }
         Expr::NamedArg(n) => {
             s.push_str("{NAMEDARGEXPR :arg ");

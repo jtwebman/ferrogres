@@ -234,7 +234,15 @@ fn rewrite_query(
             &mut q.cte_list[i].query,
             crate::analyze::empty_query(CmdType::Select),
         );
-        let mut stuff = rewrite_query(cat, sp, cq, Source::Original, events, replica, restrict_view)?;
+        let mut stuff = rewrite_query(
+            cat,
+            sp,
+            cq,
+            Source::Original,
+            events,
+            replica,
+            restrict_view,
+        )?;
         let msg = match stuff.len() {
             1 => {
                 q.cte_list[i].query = stuff.pop().unwrap().0;

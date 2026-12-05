@@ -890,6 +890,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.variable(v, false);
             }
             Expr::Const(c) => self.constant(c, 0),
+            Expr::Func(f) if f.syn.0 > 0 && self.join_column(f.syn).is_some() => {}
             Expr::Func(f) => self.func(e, f, showimplicit),
             Expr::NamedArg(n) => {
                 let _ = write!(self.buf, "{} => ", quote(&n.name));
@@ -2405,7 +2406,11 @@ fn first_visible(
 fn whole_row_var(r: &RowExpr) -> Option<Var> {
     // A whole-row Var of a record-typed entry (subquery, VALUES) keeps its
     // column names; ROW(...) has the invented f1, f2, ...
-    let invented = |c: &[String]| c.iter().enumerate().all(|(i, n)| *n == format!("f{}", i + 1));
+    let invented = |c: &[String]| {
+        c.iter()
+            .enumerate()
+            .all(|(i, n)| *n == format!("f{}", i + 1))
+    };
     if r.row_format != CoercionForm::ImplicitCast
         || (r.row_typeid == 2249 && (r.colnames.is_empty() || invented(&r.colnames)))
     {

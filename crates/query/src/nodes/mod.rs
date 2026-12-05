@@ -308,6 +308,8 @@ pub struct FuncExpr {
     /// at plan time, `expand_function_arguments`).
     pub args: Vec<Expr>,
     pub location: Loc,
+    /// A coerced merged JOIN USING column: the join's name for it (see [`Syn`]).
+    pub syn: Syn,
 }
 
 /// A named-notation argument (`f(name => arg)`), kept in the call's
@@ -2000,6 +2002,7 @@ pub fn adjust_levels(e: &mut Expr, delta: i32, min: u32) {
     match e {
         Expr::Var(v) => bump(&mut v.varlevelsup),
         Expr::Coalesce(c) if c.syn.0 > 0 => bump(&mut c.syn.2),
+        Expr::Func(f) if f.syn.0 > 0 => bump(&mut f.syn.2),
         Expr::Row(r) if r.wholerow.0 > 0 => bump(&mut r.wholerow.2),
         Expr::Aggref(a) => bump(&mut a.agglevelsup),
         Expr::GroupingFunc(g) => bump(&mut g.agglevelsup),

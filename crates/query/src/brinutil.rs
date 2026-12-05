@@ -278,6 +278,7 @@ impl Col {
                         .collect();
                     let rt = self.arg_type(cat, p.prorettype);
                     Some(Expr::Func(FuncExpr {
+                        syn: Default::default(),
                         funcid: ap.amproc,
                         funcresulttype: rt,
                         funcretset: false,

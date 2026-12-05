@@ -590,6 +590,7 @@ impl ParseState<'_> {
         // function (the SRF machinery only knows FuncExpr), so EXPLAIN shows
         // the function, not the operator.
         Ok(Expr::Func(FuncExpr {
+            syn: Default::default(),
             funcid: o.opfuncid,
             funcresulttype: o.opresulttype,
             funcretset: true,

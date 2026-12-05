@@ -421,6 +421,9 @@ impl ParseState<'_> {
                     v.varsyn = Syn(rtindex, i as i16 + 1, 0);
                 }
                 Some(Expr::Coalesce(c)) => c.syn = Syn(rtindex, i as i16 + 1, 0),
+                Some(Expr::Func(f)) if f.funcformat == CoercionForm::ImplicitCast => {
+                    f.syn = Syn(rtindex, i as i16 + 1, 0)
+                }
                 _ => {}
             }
         }

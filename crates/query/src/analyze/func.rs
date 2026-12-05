@@ -1320,6 +1320,7 @@ impl Cx<'_> {
             })));
         }
         Ok(Expr::Func(FuncExpr {
+            syn: Default::default(),
             funcid,
             funcresulttype: rettype,
             funcretset: retset,
