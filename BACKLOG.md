@@ -1618,6 +1618,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-249's remaining 32 hunks. Correctness first: hash partitioning of arrays over a nondeterministic collation routes rows differently from stock (array hash must use the element collation's hash, hash_array → collation-aware hashtext). Then: GROUP BY keys fixed to a constant by WHERE are dropped (stock shows GroupAggregate with no key; executor must tell a zero-key grouped Agg from a plain Agg so empty input gives no row) (3); enable_partitionwise_aggregate is missing + extra Result over Append (~6); `test_memoize_bytehash`; view dependency wording; semijoin `Group Key: (x)::text` display; eager-agg cost choice (2).
 - done when: the array hash-partition case matches stock; hunk count drops; stock 0 diffs.
 
+### P1-251 one-to-three-hunk regress files sweep E (rowsecurity RLS-in-SQL-function, attribute_version, sqljson_jsontable, tuplesort, rowtypes, sysviews)
+- status: doing (agent, branch p1-251)
+- deps: —
+- owns: crates/query (whatever each hunk points at), crates/catalog if needed
+- do: from the 206/243 run (build/scratch/diffs206b.txt). rowsecurity (2, security): with row_security = off a SQL function reading an RLS table must raise `query would be affected by row-level security policy for table "%s"` (we return the rows). attribute_version (2): CREATE TABLE with a column DEFAULT casting to the table's own rowtype `'(5,6)'::rowself_def` fails `type "rowself_def" does not exist`. sqljson_jsontable (1): row order of a JSON_TABLE join differs. tuplesort (2): order of tied rows in two queries. rowtypes (1): EXPLAIN VERBOSE prints `(ss.a)."?"` for fields of a subquery's composite column, stock `(a).f1`. sysviews (1): pg_backend_memory_contexts has no Bump "Caller tuples" context. Skip: tidscan SIReadLock (P2-21), window/select_distinct plan shapes.
+- done when: those files' hunks match stock (or are explained); stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
