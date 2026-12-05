@@ -1442,7 +1442,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partition_join count drops substantially (report); stock 0 diffs.
 
 ### P1-249 planner ignores collations in several rewrites — includes wrong results (correctness)
-- status: doing (agent, branch p1-249)
+- status: done
+- note: semijoin RHS unique-ified under the join operator's collation (count 4 -> 3); find_having_conflicts (reuses wincond.rs walker, handles JSON_OBJECT); RowCompare compares under column collations; join pathkeys carry a collation (ICU merge joins errored 'mergejoin input data is out of order'); EC-built clauses relabel to the class collation (canonicalize_ec_expression); EXPLAIN shows COLLATE on sort keys. collate.icu.utf8 77 -> 32 hunks (psql vs stock), aggregates 45 -> 40, subselect 156 -> 154. Stock test icu_planner. RowCompare compile code split out of compile() (query stock test was near its 2MB stack). Leftovers → P1-250.
 - deps: —
 - owns: crates/query (plan: semijoin unique-ification, HAVING→WHERE pushdown, qual pushdown past DISTINCT/UNION, hash-join operand relabel)
 - do: from P1-245 (collate.icu.utf8 remaining 26 planner hunks): semijoin RHS deduplicated under the wrong collation — one query returns count 4 instead of stock's 3 (wrong result); HAVING clauses pushed into WHERE despite a collation conflict (9 hunks; upstream subquery_planner checks the clause's collation vs grouping collation before moving); quals pushed past DISTINCT/UNION under conflicting collations (qual_is_pushdown_safe / subquery_is_pushdown_safe collation checks); stock's `(x)::text` relabel around hash-join operands (7); partitionwise agg/join with partition-key collations (6); eager aggregation choice (2). Correctness cases first.
@@ -1609,6 +1610,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/storage/src/heapam.rs (heap_insert speculative, heap_finish_speculative, heap_abort_speculative + WAL), crates/storage lmgr (spectoken lock tag, SpeculativeInsertionWait, pg_locks rows), crates/query/src/exec/modify.rs (ExecInsert speculative path), nbtree check_unique (wait on the token)
 - do: P2-23 made ON CONFLICT wait for in-progress inserters and retry, but two sessions that both pass the arbiter check before either inserts still collide in the unique index: the second gets `duplicate key value violates unique constraint` instead of DO NOTHING/UPDATE. Stock (nodeModifyTable.c ExecInsert speculative branch): insert the heap tuple with a speculative token in t_ctid, index with UNIQUE_CHECK_PARTIAL/ExecInsertIndexTuples(noDupErr), recheck the arbiters; on conflict super-delete the tuple (heap_abort_speculative, XLH_DELETE_IS_SUPER) and start over; waiters on a speculative tuple wait on the token (lmgr.c SpeculativeInsertionWait, `spectoken` in pg_locks), not the xact. Spec: insert-conflict-specconflict (hangs until the watchdog today).
 - done when: insert-conflict-specconflict passes under scripts/isolation.sh.
+
+### P1-250 collate.icu.utf8 leftovers: hash partitioning of arrays under nondeterministic collation (wrong result), constant group keys, partitionwise agg
+- status: todo
+- deps: P1-249
+- owns: crates/query (partition routing / hash support, plan grouping), crates/types if the array hash lives there
+- do: from P1-249's remaining 32 hunks. Correctness first: hash partitioning of arrays over a nondeterministic collation routes rows differently from stock (array hash must use the element collation's hash, hash_array → collation-aware hashtext). Then: GROUP BY keys fixed to a constant by WHERE are dropped (stock shows GroupAggregate with no key; executor must tell a zero-key grouped Agg from a plain Agg so empty input gives no row) (3); enable_partitionwise_aggregate is missing + extra Result over Append (~6); `test_memoize_bytehash`; view dependency wording; semijoin `Group Key: (x)::text` display; eager-agg cost choice (2).
+- done when: the array hash-partition case matches stock; hunk count drops; stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2322,6 +2330,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-249 planner honours collations: semijoin wrong count, HAVING conflicts, ICU merge joins (collate.icu.utf8 77 -> 32)
 - P2-31 deadlock detection: waits-for graph, 40P01 on hard cycles, soft-cycle queue reorder (4/5 deadlock specs)
 - P2-23 concurrent writers: EvalPlanQual rechecks, ON CONFLICT waits, newest-version row locks (isolation 28 -> 56/139)
 - P2-29 soak footprint flat after the buffer pool (query-memory spikes remain)
