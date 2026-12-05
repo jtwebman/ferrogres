@@ -32,17 +32,27 @@ watchdog=
 cleanup() { [ -n "$watchdog" ] && { kill $watchdog; wait $watchdog; } 2>/dev/null; stop; rm -rf "$data" "$sock"; }
 trap cleanup EXIT
 i=0; until [ -S "$sock/.s.PGSQL.$port" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "server did not start"; cat "$out/server.log"; exit 1; }; sleep 0.1; done
-# Watchdog: kill any isolationtester (its command line has no port, so any run) running longer than the limit; the spec
-# then fails (connection lost) and the run continues. etime is [[dd-]hh:]mm:ss.
+# Watchdog: kill an isolationtester started by this run (a descendant of this script; never other runs') once it has
+# run longer than the limit; the spec then fails (connection lost) and the run continues. etime is [[dd-]hh:]mm:ss.
 limit=${ISOLATION_TIMEOUT:-90}
+root=$$
 ( while :; do
-    ps -eo pid=,etime=,command= | awk -v l="$limit" '
-      $3 ~ /isolationtester$/ {
-        n = split($2, a, /[-:]/)
-        if (n == 4) t = a[1]*86400 + a[2]*3600 + a[3]*60 + a[4]
-        else if (n == 3) t = a[1]*3600 + a[2]*60 + a[3]
-        else t = a[1]*60 + a[2]
-        if (t > l) print $1 }' | xargs kill 2>/dev/null
+    ps -eo pid=,ppid=,etime=,command= | awk -v l="$limit" -v root="$root" '
+      { pid[NR] = $1; ppid[$1] = $2; et[$1] = $3; cmd[$1] = $4 }
+      END {
+        for (i = 1; i <= NR; i++) {
+          p = pid[i]
+          if (cmd[p] !~ /isolationtester$/) continue
+          q = ppid[p]; mine = 0
+          for (d = 0; d < 20 && q > 1; d++) { if (q == root) { mine = 1; break }; q = ppid[q] }
+          if (!mine) continue
+          n = split(et[p], a, /[-:]/)
+          if (n == 4) t = a[1]*86400 + a[2]*3600 + a[3]*60 + a[4]
+          else if (n == 3) t = a[1]*3600 + a[2]*60 + a[3]
+          else t = a[1]*60 + a[2]
+          if (t > l) print p
+        }
+      }' | xargs kill 2>/dev/null
     sleep 5
   done ) &
 watchdog=$!
