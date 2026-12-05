@@ -116,6 +116,11 @@ impl Transam {
 }
 
 impl Cluster {
+    /// The running multixact counters (`MultiXactGetCheckptMulti`).
+    pub fn multixact_counters(&self) -> crate::multixact::Counters {
+        self.multixact.counters()
+    }
+
     /// On the first write: check the folder was shut down cleanly, find
     /// the end of WAL, and mark `pg_control` "in production" so a crash is
     /// visible to stock (it then replays our WAL; see `Cluster::shutdown`).

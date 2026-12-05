@@ -2841,6 +2841,19 @@ fn two_sessions() {
         (1, "select current_user"),
         (1, "reset role"),
         (0, "drop role ts_role"),
+        // a multixact made by two row lockers shows in pg_get_multixact_stats
+        (0, "create table mxq (id int primary key, v int)"),
+        (0, "insert into mxq values (1, 42)"),
+        (0, "begin"),
+        (0, "select 1 from mxq where id = 1 for key share"),
+        (1, "begin"),
+        (1, "select 1 from mxq where id = 1 for key share"),
+        (
+            1,
+            "select num_mxids >= 1, num_members >= 2 from pg_get_multixact_stats()",
+        ),
+        (1, "commit"),
+        (0, "commit"),
     ];
     let run = |srv: &Server| {
         let mut s = [
