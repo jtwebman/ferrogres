@@ -1037,9 +1037,29 @@ pub fn lock_tuple(
                     }
                 }
             }
+            // An update that leaves the key alone: lock the newer
+            // versions too (heap_lock_updated_tuple), then this one.
+            if mode == LockMode::KeyShare
+                && m2 & HEAP_KEYS_UPDATED == 0
+                && !locked_only
+                && t.ctid != tid
+                && !(!multi && x.is_current(xwait))
+            {
+                let (ctid, upd) = (t.ctid, heap::header_update_xid(&t, c)?);
+                drop(pool);
+                if let Err(f) = lock_updated(x, w, rel, ctid, upd, mode)? {
+                    let (_, t) = locked_tuple(c, rel, tid)?;
+                    return Ok(Err(match f {
+                        TmFailure::Updated { .. } | TmFailure::Deleted { .. } => gone(c, &t)?,
+                        f => f,
+                    }));
+                }
+                (pool, t) = locked_tuple(c, rel, tid)?;
+                if xmax_changed(&t, xwait, m) {
+                    continue 'l3;
+                }
+            }
             let require_sleep = match mode {
-                // ponytail: no heap_lock_updated_tuple for an update that
-                // leaves the key alone (the newer version isn't locked).
                 LockMode::KeyShare => m2 & HEAP_KEYS_UPDATED != 0,
                 LockMode::Share => !locked_only || lock == HEAP_XMAX_EXCL_LOCK,
                 LockMode::NoKeyExclusive if multi => multi_conflicts(x, xwait, mode)?,
@@ -1081,38 +1101,131 @@ pub fn lock_tuple(
                 }
             }
         }
-        let xid = x.xid()?;
-        let (xmax, nm, nm2) =
-            compute_new_xmax(x, t.xmax, t.infomask, t.infomask2, xid, mode, false)?;
-        t.infomask = t.infomask & !HEAP_XMAX_BITS | nm;
-        t.infomask2 = t.infomask2 & !HEAP_KEYS_UPDATED | nm2;
-        if heap::xmax_locked_only(nm) {
-            t.infomask2 &= !HEAP_HOT_UPDATED;
-            t.ctid = tid;
-        }
-        t.xmax = xmax;
-        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
-        store_header(&mut p[..], &t);
-        let all_visible = page::header(&p[..]).flags & PD_ALL_VISIBLE != 0;
-        let vm = if all_visible {
-            vm_clear(&mut pool, c, rel, tid.0, 2)?
-        } else {
-            None
-        };
-        let mut r = Record::new(xlog::RM_HEAP_ID, XLOG_HEAP_LOCK, xid);
-        r.block(0, rel, Fork::Main, tid.0, xlog::REGBUF_STANDARD);
-        // xl_heap_lock: xmax, offnum, infobits_set, flags
-        // (XLH_LOCK_ALL_FROZEN_CLEARED)
-        (r.main)
-            .u32(xmax)
-            .u16(tid.1)
-            .u8(infobits(nm, t.infomask2))
-            .u8(vm.is_some() as u8);
-        if let Some(vm) = vm {
-            r.block(1, rel, Fork::Vm, vm, 0);
-        }
-        c.buffers.log(&mut pool, &r)?;
+        set_lock(x, pool, t, rel, mode)?;
         return Ok(Ok(()));
+    }
+}
+
+/// `heap_lock_tuple`'s locking of tuple `t` (at its tid, `pool` locked)
+/// in `mode`, conflicts settled.
+fn set_lock(
+    x: &Transaction,
+    mut pool: PoolGuard<'_>,
+    mut t: HeapTuple,
+    rel: RelFileLocator,
+    mode: LockMode,
+) -> Result<()> {
+    let c = x.cluster();
+    let tid = t.tid;
+    let xid = x.xid()?;
+    let (xmax, nm, nm2) = compute_new_xmax(x, t.xmax, t.infomask, t.infomask2, xid, mode, false)?;
+    t.infomask = t.infomask & !HEAP_XMAX_BITS | nm;
+    t.infomask2 = t.infomask2 & !HEAP_KEYS_UPDATED | nm2;
+    if heap::xmax_locked_only(nm) {
+        t.infomask2 &= !HEAP_HOT_UPDATED;
+        t.ctid = tid;
+    }
+    t.xmax = xmax;
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    store_header(&mut p[..], &t);
+    let all_visible = page::header(&p[..]).flags & PD_ALL_VISIBLE != 0;
+    let vm = if all_visible {
+        vm_clear(&mut pool, c, rel, tid.0, 2)?
+    } else {
+        None
+    };
+    let mut r = Record::new(xlog::RM_HEAP_ID, XLOG_HEAP_LOCK, xid);
+    r.block(0, rel, Fork::Main, tid.0, xlog::REGBUF_STANDARD);
+    // xl_heap_lock: xmax, offnum, infobits_set, flags
+    // (XLH_LOCK_ALL_FROZEN_CLEARED)
+    (r.main)
+        .u32(xmax)
+        .u16(tid.1)
+        .u8(infobits(nm, t.infomask2))
+        .u8(vm.is_some() as u8);
+    if let Some(vm) = vm {
+        r.block(1, rel, Fork::Vm, vm, 0);
+    }
+    c.buffers.log(&mut pool, &r)?;
+    Ok(())
+}
+
+/// `heap_lock_updated_tuple_rec`: lock the newer versions of a row in
+/// `mode` too, from `tid` on (made by `prior`), so that a later delete
+/// of one waits for us; waits for a running transaction whose change
+/// conflicts. `Updated`/`Deleted` when a committed one did.
+// ponytail: waits report "while locking tuple" (stock XLTW_LockUpdated)
+fn lock_updated(
+    x: &Transaction,
+    w: &Wait,
+    rel: RelFileLocator,
+    mut tid: Tid,
+    mut prior: TransactionId,
+    mode: LockMode,
+) -> Result<Result<(), TmFailure>> {
+    let c = x.cluster();
+    'next: loop {
+        if read_tuple(c, rel, tid)?.is_none() {
+            return Ok(Ok(()));
+        }
+        let (pool, t) = locked_tuple(c, rel, tid)?;
+        let aborted = |xid| -> Result<bool> {
+            Ok(!x.is_current(xid) && !c.xid_in_progress(xid) && !c.xid_did_commit(xid)?)
+        };
+        if t.xmin != prior || aborted(t.xmin)? {
+            return Ok(Ok(()));
+        }
+        let (m, m2) = (t.infomask, t.infomask2);
+        let mut mine = false;
+        if m & HEAP_XMAX_INVALID == 0 {
+            let members = if m & HEAP_XMAX_IS_MULTI != 0 {
+                c.multi_members(t.xmax)?
+            } else {
+                let lock = m & HEAP_LOCK_MASK;
+                let s = match (heap::xmax_locked_only(m), m2 & HEAP_KEYS_UPDATED != 0) {
+                    (true, _) if lock == HEAP_XMAX_KEYSHR_LOCK => Status::ForKeyShare,
+                    (true, _) if lock == HEAP_XMAX_SHR_LOCK => Status::ForShare,
+                    (true, true) => Status::ForUpdate,
+                    (true, false) => Status::ForNoKeyUpdate,
+                    (false, true) => Status::Update,
+                    (false, false) => Status::NoKeyUpdate,
+                };
+                vec![(t.xmax, s)]
+            };
+            // test_lockmode_for_conflict
+            for (xid, s) in members {
+                if x.is_current(xid) {
+                    mine = true;
+                    break;
+                }
+                if !LockMode::of(s).conflicts(mode) {
+                    continue;
+                }
+                if c.xid_in_progress(xid) {
+                    drop(pool);
+                    x.xact_wait(xid, w, Oper::Lock, tid)?;
+                    continue 'next;
+                }
+                if s.is_update() && c.xid_did_commit(xid)? {
+                    return Ok(Err(gone(c, &t)?));
+                }
+            }
+        }
+        let end = m & HEAP_XMAX_INVALID != 0
+            || t.ctid == MOVED_PARTITIONS
+            || t.ctid == tid
+            || heap::xmax_locked_only(m)
+            || only_locked(x, &t)?;
+        let (ctid, upd) = (t.ctid, heap::header_update_xid(&t, c)?);
+        if mine {
+            drop(pool);
+        } else {
+            set_lock(x, pool, t, rel, mode)?;
+        }
+        if end {
+            return Ok(Ok(()));
+        }
+        (tid, prior) = (ctid, upd);
     }
 }
 
