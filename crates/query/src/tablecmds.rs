@@ -2377,6 +2377,16 @@ fn exec_cmd<'a>(
                     &relname
                 ));
             }
+            if !tab.recurse
+                && tab.cur.rel(relid).is_some_and(|r| r.relkind == b'p')
+                && !tab.cur.inheritance_children(relid).is_empty()
+            {
+                return Err(error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "cannot drop column from only the partitioned table when partitions exist"
+                )
+                .hint("Do not specify the ONLY keyword.", errors::args![]));
+            }
             // The children's column goes too if this was its only source.
             for child in tab.cur.inheritance_children(relid) {
                 let Some(ca) = tab.cur.attribute_by_name(child, col).cloned() else {
