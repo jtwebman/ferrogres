@@ -1442,7 +1442,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partition_join count drops substantially (report); stock 0 diffs.
 
 ### P1-249 planner ignores collations in several rewrites — includes wrong results (correctness)
-- status: todo
+- status: doing (agent, branch p1-249)
 - deps: —
 - owns: crates/query (plan: semijoin unique-ification, HAVING→WHERE pushdown, qual pushdown past DISTINCT/UNION, hash-join operand relabel)
 - do: from P1-245 (collate.icu.utf8 remaining 26 planner hunks): semijoin RHS deduplicated under the wrong collation — one query returns count 4 instead of stock's 3 (wrong result); HAVING clauses pushed into WHERE despite a collation conflict (9 hunks; upstream subquery_planner checks the clause's collation vs grouping collation before moving); quals pushed past DISTINCT/UNION under conflicting collations (qual_is_pushdown_safe / subquery_is_pushdown_safe collation checks); stock's `(x)::text` relabel around hash-join operands (7); partitionwise agg/join with partition-key collations (6); eager aggregation choice (2). Correctness cases first.
