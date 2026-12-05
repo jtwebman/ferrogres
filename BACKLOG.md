@@ -1402,7 +1402,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: oracle test identical; collate.icu.utf8 ordering hunks gone (report hunks before/after); stock 0 diffs.
 
 ### P1-245 ICU collations part 2: locale attributes, nondeterministic collations, tailorings
-- status: todo
+- status: doing (agent, branch p1-245)
 - deps: P1-244
 - owns: the UCA crate/module, crates/query (nondeterministic equality/hash/LIKE), crates/catalog (CREATE COLLATION icu options)
 - do: BCP 47 -u- keywords (kf caseFirst upper/lower, ks strength level1..identical, ka shifted, kn numeric, kb backwards), CREATE COLLATION ... (provider = icu, deterministic = false, rules = '&a < b' tailoring syntax), nondeterministic collations (equality via collator, hashing via sort keys, LIKE/regex restrictions and errors, DISTINCT/GROUP BY/unique indexes), locale tailorings used by collate.icu.utf8 (find which: tr, sv, da, de phonebook ...), ICU case mapping for lower/upper/initcap per locale. Errors/warnings with upstream msgids.
@@ -1416,7 +1416,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks drop (report); stock 0 diffs.
 
 ### P1-246 REINDEX/CREATE INDEX CONCURRENTLY must build from an MVCC snapshot (indexing in parallel schedule)
-- status: doing (agent, branch p1-246)
+- status: done
+- note: nbtree::build::heap_scan: mvcc flag (concurrent builds index only MVCC-visible tuples), non-MVCC scans judge RECENTLY_DEAD against removable_horizon (GetOldestNonRemovableTransactionId) instead of own xmin; build_index(concurrent) for REINDEX/CREATE INDEX CONCURRENTLY. Non-concurrent builds still evaluate expressions on recently-dead rows, like stock. Stock test concurrent_build_snapshot (two sessions).
 - deps: —
 - owns: crates/query (indexcmds concurrent build), crates/storage (index build scan visibility)
 - do: 205 run: indexing passes alone but fails in the full schedule — after `delete from idxpart11 where b = 0; reindex index concurrently idxpart11_expr_idx;` we raise "division by zero": the build evaluates the index expression on the deleted (recently dead, held by other sessions' snapshots) row. Stock's concurrent builds (index_concurrently_build / validate_index) scan with a registered MVCC snapshot (heapam_index_build_range_scan with snapshot != SnapshotAny), so deleted rows aren't seen; non-concurrent builds index RECENTLY_DEAD tuples but upstream also handles expression errors there the same way (check). Reproduce with a second session holding an old snapshot (REPEATABLE READ transaction open) while deleting and reindexing.
@@ -2134,6 +2135,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-246: concurrent index builds use an MVCC snapshot (indexing in full schedule).
 - P1-244: ICU collations sort like stock (Rust UCA, CLDR 49 root); oracle test identical.
 - P1-242: create_view passes (restrict_nonsystem_relation_kind, deparse fixes).
 - P1-240: DML plan sweep (whole rows, RLS InitPlans, hash join unmatched order, row marks); 25→10 hunks in returning/rowsecurity/merge/rowtypes.
