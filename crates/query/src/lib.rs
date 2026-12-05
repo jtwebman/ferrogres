@@ -383,7 +383,23 @@ pub struct Session {
     pub stats: std::rc::Rc<RefCell<pgstat::Local>>,
     /// The shared statistics; set by the server.
     pub stats_hub: Option<Arc<pgstat::StatsHub>>,
+    /// Signals another session (`kill`): set by the server.
+    pub signal: Option<SignalHook>,
 }
+
+/// What `pg_signal_backend` sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sig {
+    /// `kill(pid, 0)`: does the backend exist?
+    Exists,
+    /// SIGINT.
+    Cancel,
+    /// SIGTERM.
+    Terminate,
+}
+
+/// `kill(pid, sig)` on a client backend: false if there is none.
+pub type SignalHook = Arc<dyn Fn(i32, Sig) -> bool + Send + Sync>;
 
 /// Relations [`Session::hold_rels`] holds open (`relation_close` on drop).
 pub(crate) struct RelsHeld<'a>(&'a Session, Vec<Oid>);
