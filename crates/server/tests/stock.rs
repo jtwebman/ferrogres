@@ -8920,6 +8920,71 @@ fn serializable_write_skew() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-21 (c): SERIALIZABLE READ ONLY DEFERRABLE waits for a safe
+/// snapshot: until the concurrent read-write serializable transaction
+/// ends (pg_safe_snapshot_blocking_pids names it), then runs. When that
+/// writer commits with an rw-edge out to a transaction committed before
+/// the reader's snapshot (the read-only anomaly), the reader takes a new
+/// snapshot and sees its write. A read-only one with no writer running
+/// doesn't wait. Same replies as stock.
+#[test]
+fn serializable_deferrable() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let deferrable = "begin isolation level serializable read only deferrable";
+    let blockers = "select pg_safe_snapshot_blocking_pids((select pid from dp where k = 1)) \
+                    = array[(select pid from dp where k = 0)], \
+                    pg_isolation_test_session_is_blocked((select pid from dp where k = 1), '{0}')";
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table acct (id text primary key, bal int)")),
+        (0, Run("insert into acct values ('X', 0), ('Y', 0)")),
+        (0, Run("create table dp (k int, pid int)")),
+        (0, Run("insert into dp values (0, pg_backend_pid())")),
+        (1, Run("insert into dp values (1, pg_backend_pid())")),
+        // no writer: no wait
+        (1, Run(deferrable)),
+        (1, Run("select * from acct order by id")),
+        (1, Run("commit")),
+        // a writer: wait until it commits
+        (0, Run("begin isolation level serializable")),
+        (0, Run("update acct set bal = 5 where id = 'X'")),
+        (1, Run(deferrable)),
+        (1, Blocks("select * from acct order by id")),
+        (3, Run(blockers)),
+        (0, Run("commit")),
+        (1, Await),
+        (1, Run("commit")),
+        (3, Run(blockers)),
+        // the read-only anomaly: the first snapshot turns unsafe
+        (0, Run("update acct set bal = 0")),
+        (2, Run("begin isolation level serializable")),
+        (2, Run("select bal from acct where id = 'X'")),
+        (2, Run("select bal from acct where id = 'Y'")),
+        (0, Run("begin isolation level serializable")),
+        (0, Run("select bal from acct where id = 'Y'")),
+        (0, Run("update acct set bal = 20 where id = 'Y'")),
+        (0, Run("commit")),
+        (1, Run(deferrable)),
+        (1, Blocks("select * from acct order by id")),
+        (2, Run("update acct set bal = -11 where id = 'X'")),
+        (2, Run("commit")),
+        (1, Await),
+        (1, Run("commit")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 4, steps), lock_steps(&ours, 4, steps));
+    assert!(
+        a.iter().filter(|l| l.contains("(blocks: true)")).count() == 2
+            && a.iter().any(|l| l.contains("-11")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-21 (d): SIREAD locks survive DDL. T1 reads a row of `a` through
 /// its index and writes `b`, which T2 read; after T1 commits, a rewrite
 /// of `a` (VACUUM FULL, CLUSTER, ALTER TYPE), a REINDEX or DROP INDEX

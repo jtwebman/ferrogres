@@ -938,9 +938,12 @@ impl Session {
         }
         let iso = self.guc.get("transaction_isolation");
         let xact_snapshot = matches!(iso.as_deref(), Some("repeatable read" | "serializable"));
-        let serializable = (iso.as_deref() == Some("serializable"))
-            .then(|| self.guc.bool("transaction_read_only"));
-        let snapshot = self.xact.statement_snapshot(xact_snapshot, serializable)?;
+        let serializable = (iso.as_deref() == Some("serializable")).then(|| {
+            (
+                self.guc.bool("transaction_read_only"),
+                self.guc.bool("transaction_deferrable"),
+            )
+        });
         let flags = self.flags.clone();
         self.xact.tx()?.set_lock_wait(storage::lmgr::LockWait {
             cancel: Some(Rc::new(move || {
@@ -972,6 +975,8 @@ impl Session {
                 }) as Rc<dyn Fn()>
             }),
         });
+        // after the lock wait settings: a DEFERRABLE one may wait
+        let snapshot = self.xact.statement_snapshot(xact_snapshot, serializable)?;
         let read_only = self.guc.bool("transaction_read_only");
         let output = query::output_config(&self.guc);
         let dt = self.datetime_config();

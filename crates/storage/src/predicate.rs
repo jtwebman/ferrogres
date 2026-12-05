@@ -27,8 +27,8 @@
 //!
 //! ponytail: one mutex for everything (upstream partitions its tables);
 //! SIREAD locks have no cap (`max_pred_locks_per_transaction` only sets
-//! the promotion thresholds, the defaults); no RO-safe snapshots or
-//! DEFERRABLE waits (P2-21 slice c); locks of a dropped or truncated
+//! the promotion thresholds, the defaults); a DEFERRABLE wait for a safe
+//! snapshot polls its cancel flag every 10 ms; locks of a dropped or truncated
 //! table stay until their holders go (as upstream); no 2PC.
 
 use crate::heap::{self, HeapTuple, Tid, VacStatus};
@@ -36,7 +36,8 @@ use crate::xact::{FIRST_NORMAL_OBJECT_ID, xid_precedes};
 use crate::{Cluster, Oid, RelFileLocator, Result, Snapshot, Transaction, TransactionId};
 use errors::{PgError, error, sqlstate};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 const INVALID_BLOCK: u32 = u32::MAX;
 /// `max_pred_locks_per_page` (default).
@@ -181,6 +182,17 @@ struct Sxact {
     /// rw-edges: the writers whose writes we read, the readers of ours.
     out_conflicts: Vec<u64>,
     in_conflicts: Vec<u64>,
+    /// `possibleUnsafeConflicts`: for a read-only transaction the
+    /// read-write ones running when it started; for those, the read-only
+    /// ones that wait on them.
+    possible_unsafe: Vec<u64>,
+    /// `SXACT_FLAG_RO_SAFE`/`_RO_UNSAFE`: every concurrent writer
+    /// committed without an rw-edge out to a commit before our snapshot
+    /// (we can leave SSI), or one did.
+    ro_safe: bool,
+    ro_unsafe: bool,
+    /// `SXACT_FLAG_DEFERRABLE_WAITING`: waiting in `GetSafeSnapshot`.
+    deferrable_waiting: bool,
     locks: HashSet<Target>,
     /// The backend-local lock table (`LocalPredicateLockHash`).
     local: HashMap<Target, Local>,
@@ -215,6 +227,10 @@ impl Sxact {
             earliest_out_conflict_commit: 0,
             out_conflicts: Vec::new(),
             in_conflicts: Vec::new(),
+            possible_unsafe: Vec::new(),
+            ro_safe: false,
+            ro_unsafe: false,
+            deferrable_waiting: false,
             locks: HashSet::new(),
             local: HashMap::new(),
         }
@@ -273,8 +289,10 @@ impl Default for State {
 }
 
 /// The cluster's predicate lock manager (`PredXact` and its tables).
+/// `changed` wakes DEFERRABLE transactions waiting for a safe snapshot
+/// (`ProcSendSignal`).
 #[derive(Debug, Default)]
-pub(crate) struct PredicateLocks(Mutex<State>);
+pub(crate) struct PredicateLocks(Mutex<State>, Condvar);
 
 impl PredicateLocks {
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -334,6 +352,18 @@ impl State {
         }
         if let Some(w) = self.sx_mut(writer) {
             w.in_conflicts.retain(|&r| r != reader);
+        }
+    }
+
+    /// `FlagSxactUnsafe`: read-only `ro` can't leave SSI early; stop
+    /// tracking the writers that could have made it unsafe.
+    fn flag_unsafe(&mut self, ro: u64) {
+        let Some(s) = self.sx_mut(ro) else { return };
+        s.ro_unsafe = true;
+        for w in std::mem::take(&mut s.possible_unsafe) {
+            if let Some(w) = self.sx_mut(w) {
+                w.possible_unsafe.retain(|&r| r != ro);
+            }
         }
     }
 
@@ -705,39 +735,99 @@ impl Transaction {
     /// `GetSerializableTransactionSnapshot`: the first snapshot of a
     /// SERIALIZABLE transaction, which from now on takes part in SSI. A
     /// read-only one with no read-write serializable transaction running
-    /// can't be part of an anomaly and opts out.
-    pub fn serializable_snapshot(&self, read_only: bool) -> Snapshot {
+    /// can't be part of an anomaly and opts out; else it remembers those
+    /// writers, and once they all committed harmlessly it is safe and
+    /// leaves SSI. A READ ONLY DEFERRABLE one waits for that
+    /// (`GetSafeSnapshot`), with a new snapshot if this one turned unsafe.
+    pub fn serializable_snapshot(&self, read_only: bool, deferrable: bool) -> Result<Snapshot> {
         let c = self.cluster();
-        let mut st = c.predicate.lock();
-        let snap = self.snapshot();
-        if self.sxact.get().is_some()
-            || read_only && !(st.sxacts.values()).any(|s| !s.committed && !s.doomed && !s.read_only)
-        {
-            return snap;
+        loop {
+            let mut st = c.predicate.lock();
+            let snap = self.snapshot();
+            if self.sxact.get().is_some() {
+                return Ok(snap);
+            }
+            let writers: Vec<u64> = if read_only {
+                (st.sxacts.iter())
+                    .filter(|(_, s)| !s.committed && !s.doomed && !s.read_only)
+                    .map(|(&id, _)| id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if read_only && writers.is_empty() {
+                return Ok(snap);
+            }
+            while st.sxacts.len() >= st.max_sxacts && st.summarize_oldest() {}
+            let id = st.next_id;
+            st.next_id += 1;
+            let top_xid = self.top_xid_if_any();
+            let mut s = Sxact::new(
+                c.locks.pid_of(self.lock_owner),
+                top_xid,
+                (snap.xmin, snap.xmax, snap.xip.clone()),
+                read_only,
+                st.last_commit_seq,
+            );
+            // SetPossibleUnsafeConflict
+            for &w in &writers {
+                if let Some(w) = st.sx_mut(w) {
+                    w.possible_unsafe.push(id);
+                }
+            }
+            s.possible_unsafe = writers;
+            s.deferrable_waiting = read_only && deferrable;
+            if !read_only {
+                st.writable += 1;
+            }
+            if st.global_xmin.is_none_or(|g| xid_precedes(snap.xmin, g)) {
+                st.global_xmin = Some(snap.xmin);
+            }
+            if let Some(x) = top_xid {
+                st.by_xid.insert(x, id);
+            }
+            st.sxacts.insert(id, s);
+            self.sxact.set(Some(id));
+            if !(read_only && deferrable) {
+                return Ok(snap);
+            }
+            // GetSafeSnapshot: wait until every concurrent writer ended, or
+            // one made us unsafe.
+            let w = self.lock_wait.borrow().clone();
+            if let Some(f) = &w.before_wait {
+                drop(st);
+                f();
+                st = c.predicate.lock();
+            }
+            let unsafe_ = loop {
+                let Some(s) = st.sx_mut(id) else { break false };
+                if s.possible_unsafe.is_empty() || s.ro_unsafe {
+                    s.deferrable_waiting = false;
+                    break s.ro_unsafe;
+                }
+                if w.cancel.as_ref().is_some_and(|c| c()) {
+                    s.deferrable_waiting = false;
+                    drop(st);
+                    release(self, false);
+                    return Err(error!(
+                        sqlstate::QUERY_CANCELED,
+                        "canceling statement due to user request"
+                    ));
+                }
+                // wake now and then for the cancel flag
+                st = (c.predicate.1.wait_timeout(st, Duration::from_millis(10)))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            };
+            drop(st);
+            // safe: no more checks needed (ReleasePredicateLocks(false,
+            // true)); unsafe: "deferrable snapshot was unsafe; trying a
+            // new one"
+            release(self, false);
+            if !unsafe_ {
+                return Ok(snap);
+            }
         }
-        while st.sxacts.len() >= st.max_sxacts && st.summarize_oldest() {}
-        let id = st.next_id;
-        st.next_id += 1;
-        let top_xid = self.top_xid_if_any();
-        let s = Sxact::new(
-            c.locks.pid_of(self.lock_owner),
-            top_xid,
-            (snap.xmin, snap.xmax, snap.xip.clone()),
-            read_only,
-            st.last_commit_seq,
-        );
-        if !read_only {
-            st.writable += 1;
-        }
-        if st.global_xmin.is_none_or(|g| xid_precedes(snap.xmin, g)) {
-            st.global_xmin = Some(snap.xmin);
-        }
-        if let Some(x) = top_xid {
-            st.by_xid.insert(x, id);
-        }
-        st.sxacts.insert(id, s);
-        self.sxact.set(Some(id));
-        snap
     }
 
     /// `IsolationIsSerializable` with SSI on: a serializable snapshot was
@@ -760,14 +850,25 @@ pub(crate) fn register_xid(x: &Transaction, xid: TransactionId) {
 /// `PredicateLockRelation`: a scan that reads all of `rel` (seq scans,
 /// and the conservative choice for index types without page locks).
 pub fn lock_relation(x: &Transaction, rel: &RelFileLocator) {
-    if let Some(id) = x.sxact.get()
-        && needed(rel)
+    if needed(rel)
+        && let Some((id, mut st)) = read_state(x)
     {
-        x.cluster()
-            .predicate
-            .lock()
-            .acquire(id, Target::relation(rel));
+        st.acquire(id, Target::relation(rel));
     }
+}
+
+/// The start of `SerializationNeededForRead`: our sxact and the locked
+/// state, unless we're not serializable or just became RO-safe (then we
+/// leave SSI: `ReleasePredicateLocks(false, true)`).
+fn read_state(x: &Transaction) -> Option<(u64, MutexGuard<'_, State>)> {
+    let id = x.sxact.get()?;
+    let st = x.cluster().predicate.lock();
+    if st.sx(id).is_some_and(|s| s.ro_safe) {
+        drop(st);
+        release(x, false);
+        return None;
+    }
+    Some((id, st))
 }
 
 /// `PredicateLockPage`: a btree scan read leaf page `blk` of index `rel`
@@ -783,13 +884,15 @@ pub fn lock_page(c: &Cluster, sxact: Option<u64>, rel: &RelFileLocator, blk: Opt
 
 /// `PredicateLockTID`: we read heap tuple `t`, visible to us.
 pub fn lock_tuple(x: &Transaction, t: &HeapTuple) {
-    let (Some(id), Some(rel)) = (x.sxact.get(), t.rel) else {
+    let (Some(_), Some(rel)) = (x.sxact.get(), t.rel) else {
         return;
     };
     if !needed(&rel) || x.is_current(t.xmin) {
         return;
     }
-    let mut st = x.cluster().predicate.lock();
+    let Some((id, mut st)) = read_state(x) else {
+        return;
+    };
     let relation = Target::relation(&rel);
     if st
         .sx(id)
@@ -803,7 +906,7 @@ pub fn lock_tuple(x: &Transaction, t: &HeapTuple) {
 /// [`Transaction::serializable_snapshot`]'s id for a btree scan to lock
 /// pages with ([`lock_page`]).
 pub fn sxact(x: &Transaction) -> Option<u64> {
-    x.sxact.get()
+    read_state(x).map(|(id, _)| id)
 }
 
 fn doomed_error(st: &State, id: u64, during: &'static str) -> Result<()> {
@@ -818,22 +921,24 @@ fn doomed_error(st: &State, id: u64, during: &'static str) -> Result<()> {
 /// can't see it) or deleted it (and we still see it), that is an rw-edge
 /// from us to that transaction.
 pub fn check_conflict_out(x: &Transaction, visible: bool, t: &HeapTuple) -> Result<()> {
-    let (Some(id), Some(rel)) = (x.sxact.get(), t.rel) else {
+    let (Some(_), Some(rel)) = (x.sxact.get(), t.rel) else {
         return Ok(());
     };
     if !needed(&rel) {
         return Ok(());
     }
     let c = x.cluster();
-    let txmin = {
-        let st = c.predicate.lock();
+    let (id, txmin) = {
+        let Some((id, st)) = read_state(x) else {
+            return Ok(());
+        };
         doomed_error(
             &st,
             id,
             "Reason code: Canceled on identification as a pivot, during conflict out checking.",
         )?;
         match st.sx(id) {
-            Some(s) => s.xmin,
+            Some(s) => (id, s.xmin),
             None => return Ok(()),
         }
     };
@@ -1048,6 +1153,30 @@ pub(crate) fn release(x: &Transaction, commit: bool) {
             st.release_conflict(r, id);
         }
     }
+    let s = st.sx_mut(id).unwrap();
+    let unsafe_list = std::mem::take(&mut s.possible_unsafe);
+    if declared_ro {
+        for w in unsafe_list {
+            if let Some(w) = st.sx_mut(w) {
+                w.possible_unsafe.retain(|&r| r != id);
+            }
+        }
+    } else if !unsafe_list.is_empty() {
+        // concurrent read-only transactions: we made them unsafe, or were
+        // the last writer they waited on
+        let made_unsafe = commit && s.did_write && s.conflict_out;
+        let earliest = s.earliest_out_conflict_commit;
+        for r in unsafe_list {
+            let Some(rs) = st.sx_mut(r) else { continue };
+            if made_unsafe && earliest <= rs.last_commit_before_snapshot {
+                st.flag_unsafe(r);
+            } else {
+                rs.possible_unsafe.retain(|&w| w != id);
+                rs.ro_safe |= rs.possible_unsafe.is_empty();
+            }
+        }
+        c.predicate.1.notify_all();
+    }
     if commit {
         st.finished.push_back(id);
     } else {
@@ -1156,6 +1285,18 @@ pub fn check_table_conflict_in(x: &Transaction, rel: &RelFileLocator) -> Result<
 }
 
 impl Cluster {
+    /// `GetSafeSnapshotBlockingPids`: the pids of the read-write
+    /// transactions backend `pid`, waiting for a safe snapshot, waits on.
+    pub fn safe_snapshot_blocking_pids(&self, pid: i32) -> Vec<i32> {
+        let st = self.predicate.lock();
+        let Some(s) = (st.sxacts.values()).find(|s| s.pid == pid && s.deferrable_waiting) else {
+            return Vec::new();
+        };
+        (s.possible_unsafe.iter())
+            .filter_map(|&w| st.sx(w).map(|w| w.pid))
+            .collect()
+    }
+
     /// `GetPredicateLockStatusData`: every SIREAD lock, with its holder's
     /// pid; not those left on a relation's old file ([`transfer_to_heap`]).
     pub fn predicate_lock_status(&self) -> Vec<(i32, Target)> {

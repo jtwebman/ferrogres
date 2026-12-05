@@ -230,12 +230,12 @@ impl Xact {
     /// `GetTransactionSnapshot`: a new snapshot for each statement, or the
     /// transaction's first one (with the current command id) if
     /// `xact_snapshot` (REPEATABLE READ, SERIALIZABLE). `serializable`
-    /// (`Some(read_only)`): the first one also starts SSI
+    /// (`Some((read_only, deferrable))`): the first one also starts SSI
     /// (`GetSerializableTransactionSnapshot`).
     pub fn statement_snapshot(
         &mut self,
         xact_snapshot: bool,
-        serializable: Option<bool>,
+        serializable: Option<(bool, bool)>,
     ) -> Result<Snapshot, PgError> {
         let tx = self.tx.as_ref().ok_or_else(no_tx)?;
         let snap = match (self.snapshot.take(), serializable) {
@@ -243,7 +243,9 @@ impl Xact {
                 s.curcid = tx.command_id(false);
                 s
             }
-            (None, Some(read_only)) => tx.serializable_snapshot(read_only),
+            (None, Some((read_only, deferrable))) => {
+                tx.serializable_snapshot(read_only, deferrable)?
+            }
             _ => tx.snapshot(),
         };
         self.snapshot = Some(snap.clone());
