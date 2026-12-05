@@ -1721,6 +1721,16 @@ pub(crate) struct Dispatch {
 pub(crate) struct Router {
     levels: std::collections::HashMap<Oid, Dispatch>,
     root: Oid,
+    /// The partitions rows reached so far (locked).
+    opened: std::cell::RefCell<std::collections::HashSet<Oid>>,
+    /// The committed catalogs after a lock wait, if they changed meanwhile;
+    /// with the default partitions' constraints compiled from them.
+    fresh: std::cell::RefCell<Option<Fresh>>,
+}
+
+struct Fresh {
+    cat: std::sync::Arc<CatalogSnapshot>,
+    checks: std::collections::HashMap<Oid, Option<ExprState>>,
 }
 
 impl Router {
@@ -1728,9 +1738,96 @@ impl Router {
         let mut r = Router {
             levels: Default::default(),
             root,
+            opened: Default::default(),
+            fresh: Default::default(),
         };
         r.add(cat, root)?;
         Ok(r)
+    }
+
+    /// `ExecInitPartitionInfo` / `ExecInitPartitionDispatchInfo`: the
+    /// first row reaching partition `p` opens it with RowExclusiveLock (a
+    /// leaf's indexes too, `ExecOpenIndices`). The routing keeps the
+    /// partition descriptors it started with (stock's
+    /// `PartitionDirectory`), but a leaf written after a lock wait must be
+    /// the one the catalogs committed meanwhile show.
+    fn open(&self, cx: &crate::exec::ExecCx, p: Oid, leaf: bool) -> Result<()> {
+        if self.opened.borrow().contains(&p) {
+            return Ok(());
+        }
+        let cat = cx.io.cat;
+        let mut rels = vec![p];
+        if leaf && cat.rel(p).is_some_and(|r| r.relhasindex) {
+            rels.extend(cat.indexes_of(p).map(|i| i.indexrelid));
+        }
+        let mut waited = false;
+        for r in rels {
+            let got = (cx.xact).lock_relation(cat.db.oid, r, storage::lmgr::ROW_EXCLUSIVE)?;
+            waited |= got == storage::lmgr::Got::Waited;
+        }
+        if cat.rel(p).is_some_and(|r| r.relpersistence == b't') {
+            cx.xact.note_temp_access();
+        }
+        self.opened.borrow_mut().insert(p);
+        if waited && self.fresh.borrow().is_none() {
+            // (a transaction that did DDL keeps seeing its own catalogs)
+            if let Some(env) = &cx.io.env
+                && let Some(latest) = &env.session.latest_catalog
+                && (env.session.catalog_base.borrow().as_deref())
+                    .is_some_and(|b| std::ptr::eq(b, cat))
+            {
+                let now = latest()?;
+                if !std::ptr::eq(&*now, cat) {
+                    *self.fresh.borrow_mut() = Some(Fresh {
+                        cat: now,
+                        checks: Default::default(),
+                    });
+                }
+            }
+        }
+        if leaf && let Some(f) = &*self.fresh.borrow() {
+            let now = &*f.cat;
+            if now.rel(p).is_none() {
+                // relation.c relation_open
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "could not open relation with OID %u", p
+                ));
+            }
+            // ponytail: no mid-statement catalog swap; a leaf changed by
+            // the DDL waited for (TRUNCATE, new index, constraint, trigger)
+            // fails the statement instead of being written with stale
+            // catalogs (DEVIATIONS.md).
+            if now.rel(p) != cat.rel(p)
+                || now.columns(p) != cat.columns(p)
+                || now.indexes_of(p).ne(cat.indexes_of(p))
+                || now.triggers(p) != cat.triggers(p)
+            {
+                return Err(error!(
+                    sqlstate::T_R_SERIALIZATION_FAILURE,
+                    "could not serialize access due to concurrent update"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `ExecFindPartition`'s check of the default partition `p`'s
+    /// constraint (`row` in its columns), which partitions attached
+    /// since the routing's descriptors were read may have narrowed.
+    fn default_ok(&self, cx: &crate::exec::ExecCx, p: Oid, row: &Row) -> Result<bool> {
+        let mut fresh = self.fresh.borrow_mut();
+        let Some(f) = fresh.as_mut() else {
+            return Ok(true);
+        };
+        if !f.checks.contains_key(&p) {
+            let c = partition_check(&f.cat, p)?;
+            f.checks.insert(p, c);
+        }
+        match &f.checks[&p] {
+            Some(c) => Ok(c.eval(row, cx, None)?.is_none_or(|v| v.as_bool())),
+            None => Ok(true),
+        }
     }
 
     fn add(&mut self, cat: &CatalogSnapshot, relid: Oid) -> Result<()> {
@@ -1795,12 +1892,19 @@ impl Router {
                 return Err(no_partition(cx, d, &vals));
             };
             let p = d.desc.oids[i];
+            self.open(cx, p, d.desc.is_leaf[i])?;
             let natts = cat.columns(p).len();
             let mut out: Row = vec![None; natts];
             for (j, &m) in d.maps[i].iter().enumerate() {
                 if m > 0 {
                     out[m as usize - 1] = row[j].clone();
                 }
+            }
+            // matches src/backend/executor/execPartition.c ExecFindPartition
+            if d.desc.default_oid() == Some(p) && !self.default_ok(cx, p, &out)? {
+                let rel = cat.rel(p).unwrap();
+                let attrs = cat.columns(p);
+                return Err(crate::exec::modify::partition_error(cx, rel, attrs, &out)?);
             }
             if d.desc.is_leaf[i] {
                 return Ok((p, out));

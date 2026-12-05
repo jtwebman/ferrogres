@@ -385,6 +385,9 @@ pub struct Session {
     pub stats_hub: Option<Arc<pgstat::StatsHub>>,
     /// Signals another session (`kill`): set by the server.
     pub signal: Option<SignalHook>,
+    /// The latest committed catalogs (what `AcceptInvalidationMessages`
+    /// brings in after a lock wait mid-statement): set by the server.
+    pub latest_catalog: Option<Box<dyn Fn() -> Result<Arc<CatalogSnapshot>>>>,
 }
 
 /// What `pg_signal_backend` sends.

@@ -719,13 +719,12 @@ fn alter_table_lock_level(cmds: &[ast::AlterTableCmd]) -> i32 {
             }
             _ => ACCESS_EXCLUSIVE,
         },
-        // Kept stronger than stock: ATTACH PARTITION (stock's
-        // ShareUpdateExclusiveLock lets an INSERT through the parent route
-        // with its old partition descriptor; ours doesn't lock the leaf it
-        // routes to nor recheck the default partition's constraint after
-        // waiting, so it could write rows the attach already validated
-        // against), and DETACH ... CONCURRENTLY / FINALIZE (a plain detach
-        // here, P2-35).
+        // (an INSERT through the parent may route with its old partition
+        // descriptor: partition::Router locks the leaf and rechecks the
+        // default partition)
+        T::AttachPartition => SHARE_UPDATE_EXCLUSIVE,
+        // Kept stronger than stock: DETACH ... CONCURRENTLY / FINALIZE (a
+        // plain detach here, P2-35).
         _ => ACCESS_EXCLUSIVE,
     };
     cmds.iter()
