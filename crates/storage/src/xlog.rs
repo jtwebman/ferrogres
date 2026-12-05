@@ -334,6 +334,35 @@ pub struct Wal {
     pub writing: bool,
     /// What `pg_stat_wal` counts, since this WAL was opened.
     pub stats: WalStats,
+    /// The GUCs segment recycling and WAL-volume checkpoints follow.
+    pub settings: WalSettings,
+    /// `CheckPointDistanceEstimate`: WAL bytes per checkpoint cycle.
+    distance_estimate: f64,
+    /// A checkpoint is due by WAL volume (`RequestCheckpoint(CHECKPOINT_CAUSE_XLOG)`).
+    pub checkpoint_wanted: bool,
+}
+
+/// `max_wal_size`, `min_wal_size`, `wal_keep_size` (MB),
+/// `checkpoint_completion_target` and `wal_recycle`.
+#[derive(Clone, Copy, Debug)]
+pub struct WalSettings {
+    pub max_wal_size_mb: u64,
+    pub min_wal_size_mb: u64,
+    pub wal_keep_size_mb: u64,
+    pub completion_target: f64,
+    pub recycle: bool,
+}
+
+impl Default for WalSettings {
+    fn default() -> Self {
+        WalSettings {
+            max_wal_size_mb: 1024,
+            min_wal_size_mb: 80,
+            wal_keep_size_mb: 0,
+            completion_target: 0.9,
+            recycle: true,
+        }
+    }
 }
 
 /// `WalUsage` and the WAL I/O counts.
@@ -410,6 +439,9 @@ impl Wal {
             control: control[..CONTROL_DATA_SIZE].to_vec(),
             writing: false,
             stats: WalStats::default(),
+            settings: WalSettings::default(),
+            distance_estimate: 0.0,
+            checkpoint_wanted: false,
         };
         let page = w.read_page(smgr, ckpt - ckpt % XLOG_BLCKSZ)?;
         w.magic = u16_at(&page, 0);
@@ -475,14 +507,25 @@ impl Wal {
 
     /// `XLogFilePath` of the segment holding byte `pos`.
     fn seg_path(&self, pos: u64) -> String {
-        let segno = pos / self.seg_size;
+        format!("pg_wal/{}", self.seg_name(self.tli, pos / self.seg_size))
+    }
+
+    /// `XLogFileName`.
+    fn seg_name(&self, tli: u32, segno: u64) -> String {
         let per_id = 0x1_0000_0000 / self.seg_size;
-        format!(
-            "pg_wal/{:08X}{:08X}{:08X}",
-            self.tli,
-            segno / per_id,
-            segno % per_id
-        )
+        format!("{:08X}{:08X}{:08X}", tli, segno / per_id, segno % per_id)
+    }
+
+    /// `XLogMBVarToSegs`.
+    fn mb_to_segs(&self, mb: u64) -> u64 {
+        mb / (self.seg_size >> 20).max(1)
+    }
+
+    /// `CheckPointSegments` (xlog.c `CalculateCheckpointSegments`).
+    fn checkpoint_segments(&self) -> u64 {
+        let s = &self.settings;
+        let target = self.mb_to_segs(s.max_wal_size_mb) as f64 / (1.0 + s.completion_target);
+        (target as u64).max(1)
     }
 
     fn read_page(&self, smgr: &Smgr, page: u64) -> Result<Vec<u8>> {
@@ -606,6 +649,13 @@ impl Wal {
                 self.unsynced.push(path);
             }
             off += n;
+            // matches xlog.c XLogWrite: a filled segment may call for a
+            // checkpoint (XLogCheckpointNeeded).
+            if (pos + n as u64).is_multiple_of(self.seg_size)
+                && seg + 1 >= self.redo / self.seg_size + self.checkpoint_segments()
+            {
+                self.checkpoint_wanted = true;
+            }
         }
         self.tail_start += full as u64;
         self.tail = keep;
@@ -695,8 +745,9 @@ impl Wal {
         };
         let mut r = Record::new(RM_XLOG_ID, info, 0);
         r.main = cp.clone();
-        self.insert_simple(smgr, &r)?;
+        let recptr = self.insert_simple(smgr, &r)?;
         self.flush(smgr)?;
+        let prior_redo = u64_at(&self.checkpoint, 0);
         self.redo = redo;
         self.checkpoint = cp;
         let lsn = self.prev;
@@ -709,7 +760,109 @@ impl Wal {
         } else {
             DB_IN_PRODUCTION
         };
-        self.set_state(smgr, state)
+        self.set_state(smgr, state)?;
+        // UpdateCheckPointDistanceEstimate
+        if prior_redo != 0 && redo > prior_redo {
+            let n = (redo - prior_redo) as f64;
+            self.distance_estimate = if self.distance_estimate < n {
+                n
+            } else {
+                0.90 * self.distance_estimate + 0.10 * n
+            };
+        }
+        // Old segments go: those before the redo point, less wal_keep_size
+        // (KeepLogSeg; no replication slots or WAL summarizer here).
+        let curr = recptr / self.seg_size;
+        let mut keep = redo / self.seg_size;
+        let keep_segs = self.mb_to_segs(self.settings.wal_keep_size_mb);
+        if keep_segs > 0 {
+            keep = keep.min(curr.saturating_sub(keep_segs).max(1));
+        }
+        if let Some(last) = keep.checked_sub(1) {
+            self.remove_old_segments(smgr, last, recptr);
+        }
+        if !shutdown {
+            self.prealloc_segment(smgr, recptr);
+        }
+        Ok(())
+    }
+
+    /// `XLOGfileslop`: the last segment number worth recycling into.
+    fn recycle_limit(&self) -> u64 {
+        let s = &self.settings;
+        let redo_seg = self.redo / self.seg_size;
+        let min = redo_seg + self.mb_to_segs(s.min_wal_size_mb).saturating_sub(1);
+        let max = redo_seg + self.mb_to_segs(s.max_wal_size_mb).saturating_sub(1);
+        let distance = (1.0 + s.completion_target) * self.distance_estimate * 1.10;
+        let r = ((self.redo as f64 + distance) / self.seg_size as f64).ceil() as u64;
+        let r = if r < min { min } else { r };
+        if r > max { max } else { r }
+    }
+
+    /// xlog.c `RemoveOldXlogFiles` and `RemoveXlogFile`: segments up to
+    /// `last` (any timeline) are recycled into future segment names from
+    /// the one holding `endptr` on (`InstallXLogFileSegment`, find_free) up
+    /// to [`Self::recycle_limit`], or removed. Failures are left for the
+    /// next checkpoint (upstream LOGs them).
+    fn remove_old_segments(&self, smgr: &Smgr, last: u64, endptr: Lsn) {
+        let lastoff = self.seg_name(0, last);
+        let Ok(mut names) = smgr.list_dir("pg_wal") else {
+            return;
+        };
+        names.sort();
+        let mut endlog = endptr / self.seg_size;
+        let recycle = self.recycle_limit();
+        let mut changed = false;
+        let hex =
+            |n: &str| n.len() == 24 && n.bytes().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F'));
+        for (name, regular) in names {
+            let is_seg = hex(&name) || name.strip_suffix(".partial").is_some_and(hex);
+            if !is_seg || name[8..] > lastoff[8..] {
+                continue;
+            }
+            let path = format!("pg_wal/{name}");
+            changed = true;
+            if self.settings.recycle
+                && endlog <= recycle
+                && regular
+                && self.install_segment(smgr, &path, &mut endlog, recycle)
+            {
+                endlog += 1;
+            } else {
+                let _ = smgr.remove_file(&path);
+            }
+        }
+        if changed {
+            let _ = smgr.sync("pg_wal");
+        }
+    }
+
+    /// xlog.c `InstallXLogFileSegment` with find_free: rename `from` to
+    /// the first missing segment from `*segno` up to `max`.
+    fn install_segment(&self, smgr: &Smgr, from: &str, segno: &mut u64, max: u64) -> bool {
+        loop {
+            let to = format!("pg_wal/{}", self.seg_name(self.tli, *segno));
+            if !smgr.file_exists(&to) {
+                return smgr.rename_file(from, &to).is_ok();
+            }
+            if *segno >= max {
+                return false;
+            }
+            *segno += 1;
+        }
+    }
+
+    /// xlog.c `PreallocXlogFiles`: the next segment exists once the
+    /// current one is 75% full.
+    fn prealloc_segment(&self, smgr: &Smgr, endptr: Lsn) {
+        let off = (endptr - 1) % self.seg_size;
+        if off as f64 >= 0.75 * self.seg_size as f64 {
+            let next = ((endptr - 1) / self.seg_size + 1) * self.seg_size;
+            let path = self.seg_path(next);
+            if !smgr.file_exists(&path) && smgr.extend_file(&path, self.seg_size).is_ok() {
+                let _ = smgr.sync(&path);
+            }
+        }
     }
 
     /// Rewrite `pg_control` with a new `state` (`UpdateControlFile`).

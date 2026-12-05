@@ -291,6 +291,34 @@ impl Smgr {
         self.sync(dir)
     }
 
+    /// The names in directory `dir`, each with whether it is a regular
+    /// file (not a link or directory).
+    pub fn list_dir(&self, dir: &str) -> io::Result<Vec<(String, bool)>> {
+        let mut out = Vec::new();
+        for ent in std::fs::read_dir(self.root.join(dir))? {
+            let ent = ent?;
+            let regular = ent.file_type().is_ok_and(|t| t.is_file());
+            out.push((ent.file_name().to_string_lossy().into_owned(), regular));
+        }
+        Ok(out)
+    }
+
+    /// Rename a file (not synced: see [`Smgr::sync`] on its directory),
+    /// closing what is open of either name.
+    pub fn rename_file(&self, from: &str, to: &str) -> io::Result<()> {
+        let mut fds = self.fds();
+        fds.forget(from);
+        fds.forget(to);
+        std::fs::rename(self.root.join(from), self.root.join(to))
+    }
+
+    /// Remove a file, closing it if open.
+    pub fn remove_file(&self, path: &str) -> io::Result<()> {
+        let mut fds = self.fds();
+        fds.forget(path);
+        std::fs::remove_file(self.root.join(path))
+    }
+
     /// `fsync` a file (`pg_fsync`). Missing files are fine (already unlinked).
     pub fn sync(&self, path: &str) -> Result<()> {
         match File::open(self.root.join(path)) {

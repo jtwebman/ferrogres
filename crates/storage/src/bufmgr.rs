@@ -43,6 +43,7 @@ pub struct Buffers {
     /// `pg_control` as read at open, and whether it said "shut down".
     control: Vec<u8>,
     shut_down: bool,
+    pub(crate) wal_settings: xlog::WalSettings,
 }
 
 impl std::fmt::Debug for Buffers {
@@ -414,6 +415,7 @@ impl Buffers {
             smgr,
             control: control.raw.clone(),
             shut_down: control.state == crate::control::DbState::Shutdowned,
+            wal_settings: Default::default(),
         }
     }
 
@@ -454,7 +456,9 @@ impl Buffers {
                     "database system was not shut down cleanly; it needs crash recovery first"
                 ));
             }
-            *g = Some(Wal::open(&self.smgr, &self.control)?);
+            let mut w = Wal::open(&self.smgr, &self.control)?;
+            w.settings = self.wal_settings;
+            *g = Some(w);
         }
         let w = g.as_mut().unwrap();
         if begin && !w.writing {
@@ -462,6 +466,13 @@ impl Buffers {
             w.writing = true;
         }
         f(w, &self.smgr)
+    }
+
+    /// [`crate::Cluster::take_checkpoint_request`].
+    pub fn take_checkpoint_request(&self) -> bool {
+        let mut g = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_mut()
+            .is_some_and(|w| std::mem::take(&mut w.checkpoint_wanted))
     }
 
     /// Whether the WAL was opened (something was written).

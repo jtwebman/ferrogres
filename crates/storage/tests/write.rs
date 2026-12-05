@@ -753,7 +753,10 @@ fn we_recover_our_crash() {
     std::mem::forget(c);
 
     let mut log = Vec::new();
-    let c = Cluster::startup(&s.dir, &mut |m| log.push(m.message.render())).unwrap();
+    let c = Cluster::startup(&s.dir, Default::default(), &mut |m| {
+        log.push(m.message.render())
+    })
+    .unwrap();
     let c = Arc::new(c);
     assert!(
         log.iter().any(|l| l.starts_with("redo starts at")),
@@ -801,7 +804,10 @@ fn we_recover_stock_crash() {
         .arg(&s.dir));
 
     let mut log = Vec::new();
-    let c = Cluster::startup(&s.dir, &mut |m| log.push(m.message.render())).unwrap();
+    let c = Cluster::startup(&s.dir, Default::default(), &mut |m| {
+        log.push(m.message.render())
+    })
+    .unwrap();
     let c = Arc::new(c);
     assert!(
         log.iter().any(|l| l.starts_with("redo starts at")),

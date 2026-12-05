@@ -6766,6 +6766,35 @@ fn stock_recovers_our_wal() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P2-27: with `max_wal_size = min_wal_size = 32MB` (two segments), a
+/// checkpoint after a few segments of WAL leaves stock's `pg_wal`: the
+/// redo point's segment and one older segment recycled as the next.
+#[test]
+fn wal_segments_recycled() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        stop(&bin, s);
+        let conf = s.dir.join("data/postgresql.conf");
+        let mut c = std::fs::read_to_string(&conf).unwrap();
+        c += "max_wal_size = 32MB\nmin_wal_size = 32MB\n";
+        std::fs::write(&conf, c).unwrap();
+        restart(&bin, s, is_stock);
+    }
+    let q = "CREATE TABLE w AS SELECT g, repeat('x', 1000) AS pad \
+             FROM generate_series(1, 40000) g; CHECKPOINT; \
+             SELECT count(*) AS files, \
+             count(*) FILTER (WHERE name > pg_walfile_name(pg_current_wal_lsn())) AS ahead, \
+             min(size) = max(size) AS same_size FROM pg_ls_waldir()";
+    let want = stock.psql(&["-c", q]);
+    let got = ours.psql(&["-c", q]);
+    assert!(want.contains(" 2 |"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P2-2: the WAL records a few statements make, as `pg_waldump` shows them
 /// (rmgr, record and total length, record type), are stock's. Both start
 /// from a clean shutdown, so full-page images fall on the same records.
