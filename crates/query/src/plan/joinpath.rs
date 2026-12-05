@@ -4369,6 +4369,10 @@ impl Planner<'_, '_> {
             if let Some(setup) = &pw {
                 kids = (0..setup.nparts)
                     .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req))
+                    .chain(
+                        (setup.extra.iter())
+                            .map(|m| partwise::Kid::with_map(m.clone(), &clauses, &members, &req)),
+                    )
                     .collect();
             }
             let pruning = env.enable.partition_pruning;
