@@ -408,6 +408,44 @@ impl<'a, 'b> Dp<'a, 'b> {
         }
     }
 
+    /// `get_rule_expr_toplevel`: a whole-row Var prints as `t.*::type`.
+    fn expr_toplevel(&mut self, e: &Expr, showimplicit: bool) {
+        match e {
+            Expr::Var(v) => {
+                self.variable(v, true);
+            }
+            Expr::Row(r)
+                if let Some(v) = whole_row_var(r)
+                    && self.whole_row_child(&v, r.row_typeid).is_none() =>
+            {
+                self.variable(&v, true);
+            }
+            _ => self.expr(e, showimplicit),
+        }
+    }
+
+    /// `get_rule_list_toplevel`.
+    fn list_toplevel(&mut self, es: &[Expr], showimplicit: bool) {
+        for (i, e) in es.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            self.expr_toplevel(e, showimplicit);
+        }
+    }
+
+    /// The child relation's type when whole-row Var `v` was converted to
+    /// the parent type `row_typeid` (stock: ConvertRowtypeExpr over the Var).
+    fn whole_row_child(&self, v: &Var, row_typeid: Oid) -> Option<Oid> {
+        let n = self.ns.len();
+        (v.varlevelsup as usize)
+            .lt(&n)
+            .then(|| &self.ns[n - 1 - v.varlevelsup as usize])
+            .and_then(|ns| ns.reltypes.get(v.varno.wrapping_sub(1)))
+            .copied()
+            .filter(|&t| t != 0 && t != row_typeid)
+    }
+
     fn open(&mut self) {
         if !self.pretty.paren {
             self.buf.push('(');
@@ -1055,13 +1093,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::Row(r) if let Some(v) = whole_row_var(r) => {
                 // a partition's whole-row Var converted to the parent's type
                 // (stock: ConvertRowtypeExpr over the Var of the child's type)
-                let n = self.ns.len();
-                let child = (v.varlevelsup as usize)
-                    .lt(&n)
-                    .then(|| &self.ns[n - 1 - v.varlevelsup as usize])
-                    .and_then(|ns| ns.reltypes.get(v.varno.wrapping_sub(1)))
-                    .copied()
-                    .filter(|&t| t != 0 && t != r.row_typeid);
+                let child = self.whole_row_child(&v, r.row_typeid);
                 if child.is_some() {
                     self.buf.push('(');
                 }
@@ -1072,20 +1104,18 @@ impl<'a, 'b> Dp<'a, 'b> {
             }
             Expr::Row(r) => {
                 self.buf.push_str("ROW(");
-                self.list(&r.args);
+                self.list_toplevel(&r.args, true);
                 self.buf.push(')');
                 if r.row_format == CoercionForm::ExplicitCast && r.row_typeid != 2249 {
                     let _ = write!(self.buf, "::{}", self.type_name(r.row_typeid, -1));
                 }
             }
             Expr::RowCompare(r) => {
-                self.open();
-                self.buf.push_str("ROW(");
-                self.list(&r.largs);
+                self.buf.push_str("(ROW(");
+                self.list_toplevel(&r.largs, true);
                 let _ = write!(self.buf, ") {} ROW(", self.op_name(r.opnos[0]));
-                self.list(&r.rargs);
-                self.buf.push(')');
-                self.close();
+                self.list_toplevel(&r.rargs, true);
+                self.buf.push_str("))");
             }
             Expr::SubscriptingRef(s) => {
                 let need = !matches!(s.refexpr, Expr::Var(_) | Expr::FieldSelect(_));
@@ -2364,7 +2394,12 @@ fn first_visible(
 
 /// `t.*`: the analyzer makes a whole-row Var a typed ROW of its columns; this is the Var back.
 fn whole_row_var(r: &RowExpr) -> Option<Var> {
-    if r.row_format != CoercionForm::ImplicitCast || r.row_typeid == 2249 {
+    // A whole-row Var of a record-typed entry (subquery, VALUES) keeps its
+    // column names; ROW(...) has the invented f1, f2, ...
+    let invented = |c: &[String]| c.iter().enumerate().all(|(i, n)| *n == format!("f{}", i + 1));
+    if r.row_format != CoercionForm::ImplicitCast
+        || (r.row_typeid == 2249 && (r.colnames.is_empty() || invented(&r.colnames)))
+    {
         return None;
     }
     let Some(Expr::Var(v)) = r.args.first() else {

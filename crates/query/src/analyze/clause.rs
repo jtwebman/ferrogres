@@ -93,6 +93,9 @@ impl ParseState<'_> {
                     })
                     .collect();
                 let visible = alias.is_some();
+                if rs.lateral {
+                    self.lateral.push(rtindex);
+                }
                 self.add_rte(RangeTblEntry {
                     kind: RteKind::Subquery(Box::new(sub)),
                     alias,
@@ -1440,6 +1443,14 @@ impl ParseState<'_> {
             .enumerate()
             .map(|(i, c)| (c.1 != 0).then(|| super::var(rtindex, i as i16 + 1, c.1, c.2, c.3)))
             .collect();
+        // transformRangeFunction: LATERAL written, or it reads earlier items
+        if rf.lateral
+            || functions
+                .iter()
+                .any(|f| f.funcexpr.vars().iter().any(|v| v.varlevelsup == 0))
+        {
+            self.lateral.push(rtindex);
+        }
         self.add_rte(RangeTblEntry {
             kind: RteKind::Function {
                 functions,

@@ -386,7 +386,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 if i > 0 {
                     self.buf.push_str(", ");
                 }
-                self.expr(e, false);
+                self.expr_toplevel(e, false);
             }
             self.buf.push(')');
         } else {
@@ -646,7 +646,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                             if i > 0 {
                                 self.buf.push_str(", ");
                             }
-                            self.expr(e, false);
+                            self.expr_toplevel(e, false);
                         }
                         self.buf.push(')');
                     }
@@ -695,7 +695,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 if j > 0 {
                     self.buf.push(',');
                 }
-                self.expr(c, false);
+                self.expr_toplevel(c, false);
             }
             self.buf.push(')');
         }
@@ -955,6 +955,11 @@ impl<'a, 'b> Dp<'a, 'b> {
             let outer = std::mem::take(&mut self.buf);
             let attname = if let Expr::Var(v) = &tle.expr {
                 self.variable(v, true)
+            } else if let Expr::Row(r) = &tle.expr
+                && let Some(v) = super::whole_row_var(r)
+                && self.whole_row_child(&v, r.row_typeid).is_none()
+            {
+                self.variable(&v, true)
             } else if let Expr::Coalesce(c) = &tle.expr
                 && c.syn.0 > 0
                 && let Some(n) = self.join_column(c.syn)

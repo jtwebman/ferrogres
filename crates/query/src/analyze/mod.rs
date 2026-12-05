@@ -684,6 +684,8 @@ pub(crate) struct ParseState<'a> {
     pub last_srf: i32,
     /// A LATERAL item is being analyzed: `lateral_only` items are visible.
     pub lateral_active: bool,
+    /// Range table entries that are LATERAL (`rte->lateral`), for the deparser.
+    pub lateral: Vec<usize>,
     /// WITH items in scope (`p_ctenamespace`) and those not yet in scope
     /// (`p_future_ctes`, for error hints).
     pub ctes: Vec<std::rc::Rc<cte::CteItem>>,
@@ -838,6 +840,7 @@ impl<'a> ParseState<'a> {
             srf_count: 0,
             last_srf: -1,
             lateral_active: false,
+            lateral: Vec::new(),
             ctes: Vec::new(),
             future_ctes: Vec::new(),
             parent_cte: None,
@@ -933,6 +936,7 @@ fn transform_return_stmt(mut ps: ParseState, r: &ast::ReturnStmt) -> Result<Quer
     }
     q.has_aggs = ps.has_aggs.get();
     q.has_window_funcs = ps.has_window_funcs;
+    q.lateral = ps.lateral;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
@@ -1195,6 +1199,7 @@ fn transform_select_stmt(
     q.has_aggs = ps.has_aggs.get();
     q.has_window_funcs = ps.has_window_funcs;
     q.cte_list = ps.take_cte_list();
+    q.lateral = ps.lateral;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
@@ -1411,6 +1416,7 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
     q.sort_clause = ps.transform_sort_clause(&s.sort_clause, &mut q.target_list, false)?;
     ps.transform_limits(s, &mut q)?;
     q.cte_list = ps.take_cte_list();
+    q.lateral = ps.lateral;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
