@@ -1,6 +1,6 @@
 -- Extended statistics in the planner's row estimates: functional
 -- dependencies, MCV lists (AND, OR, IN, NOT, NULL tests), ndistinct for
--- GROUP BY, statistics on expressions
+-- GROUP BY, statistics on expressions, ndistinct in hash join bucket sizes
 CREATE FUNCTION est(q text) RETURNS int LANGUAGE plpgsql AS $$
 DECLARE ln text;
 BEGIN
@@ -70,4 +70,12 @@ SELECT est('SELECT * FROM xex WHERE (a + 1) IN (2, 3) OR c = 1');
 DROP STATISTICS xex_s;
 SELECT est('SELECT * FROM xex WHERE (a + 1) = 2 AND (b * 2) = 2');
 DROP TABLE xfd, xmcv, xnd, xex;
+CREATE TABLE sb_1 AS SELECT gs % 10 AS x, gs % 10 AS y, gs % 10 AS z FROM generate_series(1, 1e4) AS gs;
+CREATE TABLE sb_2 AS SELECT gs % 49 AS x, gs % 51 AS y, gs % 73 AS z, 'abc' || gs AS payload FROM generate_series(1, 1e4) AS gs;
+ANALYZE sb_1, sb_2;
+EXPLAIN SELECT * FROM sb_1 a, sb_2 b WHERE a.x = b.x AND a.y = b.y AND a.z = b.z;
+CREATE STATISTICS extstat_sb_2 (ndistinct) ON x, y, z FROM sb_2;
+ANALYZE sb_2;
+EXPLAIN SELECT * FROM sb_1 a, sb_2 b WHERE a.x = b.x AND a.y = b.y AND a.z = b.z;
+DROP TABLE sb_1, sb_2;
 DROP FUNCTION est(text);

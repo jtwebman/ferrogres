@@ -2342,6 +2342,80 @@ fn expr_numdistinct(cat: &CatalogSnapshot, e: &Expr, rel: RelInfo) -> Option<(Gr
     Some((info, numdistinct(&dummy, Some(st))))
 }
 
+/// `estimate_multivariate_bucketsize`: the bucket size of a hash join's
+/// inner keys `keys` that a relation's extended statistics have the
+/// ndistinct of together (1 if none), and the positions of the other keys
+/// (to estimate one by one). `table` gives a relation's table.
+pub(crate) fn multivariate_bucketsize(
+    cat: &CatalogSnapshot,
+    keys: &[&Expr],
+    table: &dyn Fn(usize) -> Option<Oid>,
+) -> (f64, Vec<usize>) {
+    if keys.len() <= 1 {
+        return (1.0, (0..keys.len()).collect());
+    }
+    let mut clauses: Vec<usize> = (0..keys.len()).collect();
+    let mut other = Vec::new();
+    let mut ndistinct = 1.0f64;
+    while !clauses.is_empty() {
+        let mut group: Option<(usize, Oid)> = None;
+        // (item, relation, ndistinct) and the key each came from
+        let mut vars: Vec<(GroupItem, GroupRel, f64)> = Vec::new();
+        let mut origin = Vec::new();
+        let mut keep = Vec::new();
+        for &k in &clauses {
+            let e = keys[k];
+            let rels: std::collections::BTreeSet<usize> = (e.vars().into_iter())
+                .filter(|v| v.varlevelsup == 0)
+                .map(|v| v.varno)
+                .collect();
+            let single = (rels.len() == 1).then(|| *rels.first().unwrap());
+            let rel = single.and_then(|r| Some((r, table(r)?)));
+            let Some((r, relid)) =
+                rel.filter(|&(r, relid)| !super::extstats::statlist(cat, relid, r).is_empty())
+            else {
+                other.push(k);
+                continue;
+            };
+            match group {
+                None => group = Some((r, relid)),
+                Some((g, _)) if g != r => {
+                    keep.push(k);
+                    continue;
+                }
+                _ => {}
+            }
+            let item = match e {
+                Expr::Var(v) => GroupItem::Var(v),
+                _ => GroupItem::Expr(e),
+            };
+            let dup = vars.iter().any(|x| match (&x.0, &item) {
+                (GroupItem::Var(a), GroupItem::Var(b)) => a == b,
+                (GroupItem::Expr(a), GroupItem::Expr(b)) => a == b,
+                _ => false,
+            });
+            if dup {
+                keep.push(k);
+                continue;
+            }
+            vars.push((item, Some((r, 0.0, 0.0, ColStat::default(), relid)), 0.0));
+            origin.push(k);
+        }
+        clauses = keep;
+        if vars.len() < 2 {
+            other.extend(origin);
+            continue;
+        }
+        let mut rest: Vec<usize> = (0..vars.len()).collect();
+        while let Some((mv, left)) = multivariate_ndistinct(cat, &vars, &rest) {
+            ndistinct = ndistinct.max(mv);
+            rest = left;
+        }
+        other.extend(rest.into_iter().map(|i| origin[i]));
+    }
+    (1.0 / ndistinct, other)
+}
+
 /// `estimate_multivariate_ndistinct`: the ndistinct of the extended
 /// statistics object over most of the items `rest` (of one relation),
 /// and the items it doesn't cover.
@@ -2351,7 +2425,7 @@ fn multivariate_ndistinct(
     rest: &[usize],
 ) -> Option<(f64, Vec<usize>)> {
     use super::extstats::{NDISTINCT, StatInfo};
-    let (varno, _, _, _, relid) = vars[rest[0]].1?;
+    let (varno, _, _, _, relid) = vars[*rest.first()?].1?;
     if relid == 0 {
         return None;
     }

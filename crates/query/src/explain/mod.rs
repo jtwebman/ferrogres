@@ -4915,10 +4915,14 @@ impl<'a> Estimator<'a> {
             .map(|c| self.selectivity(&[c], lvl))
             .product();
         let tuples = clamp_row_est(sel * o.rows * i.rows);
+        let (mv_bucket, other) = cost::multivariate_bucketsize(self.cat, keys, &|varno| {
+            let r = self.rels.borrow().get(&(lvl, varno))?.2;
+            (r != 0).then_some(r)
+        });
         let bucket = |nb: f64| {
-            keys.iter()
-                .map(|k| self.bucketsize(k, nb, lvl))
-                .fold((1.0, 1.0), |(b, m): (f64, f64), (tb, tm)| {
+            (other.iter())
+                .map(|&k| self.bucketsize(keys[k], nb, lvl))
+                .fold((mv_bucket, 1.0), |(b, m): (f64, f64), (tb, tm)| {
                     (b.min(tb), if tm > 0.0 { m.min(tm) } else { m })
                 })
         };
