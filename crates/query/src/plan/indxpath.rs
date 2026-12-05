@@ -132,6 +132,9 @@ pub struct Env<'a> {
     /// subqueries are pulled up (`preprocess_expression` follows
     /// `pull_up_subqueries` in subquery_planner).
     pub fold: Option<&'a Refold<'a>>,
+    /// The session's temp namespace (`isTempNamespace`), to skip other
+    /// sessions' temp inheritance children.
+    pub temp_nsp: Option<Oid>,
 }
 
 /// The parallel query GUCs the planner reads.
@@ -196,6 +199,7 @@ impl<'a> Env<'a> {
             superuser: true,
             expr_stats_denied: Vec::new(),
             fold: None,
+            temp_nsp: None,
         }
     }
 }

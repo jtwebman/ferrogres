@@ -22,6 +22,7 @@ const BOOLOID: storage::Oid = 16;
 pub(super) fn expand_inherited_tables(
     cat: &CatalogSnapshot,
     q: &mut Query,
+    temp_nsp: Option<Option<storage::Oid>>,
 ) -> Result<HashMap<usize, Vec<InhChild>>> {
     let mut out = HashMap::new();
     for rti in 1..=q.rtable.len() {
@@ -45,7 +46,18 @@ pub(super) fn expand_inherited_tables(
             }
             leaves
         } else {
-            cat.find_all_inheritors(relid)
+            // RELATION_IS_OTHER_TEMP children are skipped (inherit.c
+            // expand_inherited_rtentry); the parent itself never is.
+            let mut m = cat.find_all_inheritors(relid);
+            if let Some(mine) = temp_nsp {
+                m.retain(|&c| {
+                    c == relid
+                        || cat
+                            .rel(c)
+                            .is_none_or(|r| r.relpersistence != b't' || Some(r.relnamespace) == mine)
+                });
+            }
+            m
         };
         // (the target of UPDATE/DELETE stays expanded, with itself as the
         // only member)
@@ -65,8 +77,6 @@ pub(super) fn expand_inherited_tables(
         let mut kids = Vec::new();
         for child in members {
             let crel = cat.rel(child).unwrap();
-            // ponytail: other sessions' temp children are scanned too
-            // (stock skips them); we don't track whose they are here.
             let attmap = translation(cat, relid, child)?;
             // The parent's column aliases for inherited columns, so
             // EXPLAIN prints them (expand_single_inheritance_child).
