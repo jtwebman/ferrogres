@@ -383,10 +383,6 @@ fn merge_insert_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) 
     let RteKind::Relation { relid, relkind, .. } = q.rtable[q.result_relation - 1].kind else {
         return Ok(());
     };
-    // a view's actions are rewritten against its base table (rewrite_target_view)
-    if relkind == b'v' {
-        return Ok(());
-    }
     let cx = Cx {
         cat,
         sp,
@@ -397,6 +393,32 @@ fn merge_insert_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) 
         opened: Default::default(),
     };
     let attrs = cat.columns(relid).to_vec();
+    // a view's actions are rewritten against its base table
+    // (rewrite_target_view); here only the view's own column defaults
+    if relkind == b'v' {
+        for a in &mut q.merge_action_list {
+            if a.command != parser::ast::CmdType::Insert {
+                continue;
+            }
+            for at in attrs.iter().filter(|x| !x.attisdropped) {
+                if !a.target_list.iter().any(|t| t.resno == at.attnum)
+                    && let Some(e) = cx.column_default_or_domain_null(at)?
+                {
+                    a.target_list.push(TargetEntry {
+                        expr: e,
+                        resno: at.attnum,
+                        resname: Some(at.attname.clone()),
+                        ressortgroupref: 0,
+                        resorigtbl: 0,
+                        resorigcol: 0,
+                        resjunk: false,
+                    });
+                }
+            }
+            a.target_list.sort_by_key(|t| t.resno);
+        }
+        return Ok(());
+    }
     for a in &mut q.merge_action_list {
         if a.command != parser::ast::CmdType::Insert {
             continue;
