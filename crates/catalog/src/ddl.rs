@@ -1511,6 +1511,25 @@ impl CatalogSnapshot {
             ids(PG_ATTRDEF),
         );
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        // SSI: index_drop's TransferPredicateLocksToHeapRelation, then
+        // heap_drop_with_catalog's CheckTableForSerializableConflictIn
+        let c = x.cluster();
+        for r in &rels {
+            if let Some(i) = self.index(*r)
+                && self.rel(*r).is_some_and(|c| c.relkind == b'i')
+            {
+                let heap = self.locator(c, i.indrelid)?;
+                storage::predicate::transfer_to_heap(c, &self.locator(c, *r)?, &heap);
+            }
+        }
+        for r in &rels {
+            if self
+                .rel(*r)
+                .is_some_and(|c| matches!(c.relkind, b'r' | b'm' | b't'))
+            {
+                storage::predicate::check_table_conflict_in(x, &self.locator(c, *r)?)?;
+            }
+        }
         for r in &rels {
             if self
                 .rel(*r)

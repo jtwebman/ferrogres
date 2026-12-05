@@ -18,15 +18,18 @@
 //! serializable transaction overlapping it is left.
 //!
 //! Relations are named by relfilenode (temporary relations and those of
-//! initdb, below `FirstNormalObjectId`, don't take part).
+//! initdb, below `FirstNormalObjectId`, don't take part): a relation
+//! getting a new file has its locks carried over ([`transfer_to_heap`]).
 //!
-//! ponytail: one mutex for everything (upstream partitions its tables); no
-//! summarizing of old committed transactions into `pg_serial`, so memory
-//! grows with the serializable transactions overlapping the oldest running
-//! one; no RO-safe snapshots or DEFERRABLE waits (P2-21 slice c); no
-//! locks moved to the heap when an index is dropped or rebuilt, none
-//! dropped with a truncated table; no 2PC; the thresholds are the default
-//! `max_pred_locks_per_*` settings.
+//! Past `max_serializable_xacts` the oldest committed transactions are
+//! summarized ([`State::summarize_oldest`]; `pg_serial` is an in-memory
+//! map pruned at the oldest running serializable xmin).
+//!
+//! ponytail: one mutex for everything (upstream partitions its tables);
+//! SIREAD locks have no cap (`max_pred_locks_per_transaction` only sets
+//! the promotion thresholds, the defaults); no RO-safe snapshots or
+//! DEFERRABLE waits (P2-21 slice c); locks of a dropped or truncated
+//! table stay until their holders go (as upstream); no 2PC.
 
 use crate::heap::{self, HeapTuple, Tid, VacStatus};
 use crate::xact::{FIRST_NORMAL_OBJECT_ID, xid_precedes};
@@ -41,6 +44,15 @@ const MAX_PER_PAGE: i32 = 2;
 /// `max_pred_locks_per_transaction / -max_pred_locks_per_relation - 1`
 /// with the defaults (64, -2).
 const MAX_PER_RELATION: i32 = 64 / 2 - 1;
+/// `max_serializable_xacts`, `(MaxBackends + max_prepared_xacts) * 10`
+/// with the defaults: past it, the oldest committed transactions are
+/// summarized ([`State::summarize_oldest`]).
+const MAX_SXACTS: usize = 1000;
+/// `OldCommittedSxact`: holds the summarized transactions' locks.
+const OLD_COMMITTED: u64 = 0;
+/// `InvalidSerCommitSeqNo`, `FirstNormalSerCommitSeqNo`.
+const INVALID_SEQ: u64 = u64::MAX;
+const FIRST_NORMAL_SEQ: u64 = 2;
 
 /// `PREDICATELOCKTARGETTAG`: a relation, a page of it, or a tuple.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -61,6 +73,14 @@ impl Target {
             rel: r.rel,
             page: INVALID_BLOCK,
             off: 0,
+        }
+    }
+
+    fn relation_of(t: &Target) -> Target {
+        Target {
+            page: INVALID_BLOCK,
+            off: 0,
+            ..*t
         }
     }
 
@@ -150,6 +170,10 @@ struct Sxact {
     /// `SXACT_FLAG_CONFLICT_OUT`: committed with an rw-edge out to a
     /// transaction that committed first.
     conflict_out: bool,
+    /// `SXACT_FLAG_SUMMARY_CONFLICT_IN`/`_OUT`: an rw-edge from/to a
+    /// summarized transaction.
+    summary_in: bool,
+    summary_out: bool,
     commit_seq: u64,
     prepare_seq: u64,
     last_commit_before_snapshot: u64,
@@ -160,6 +184,41 @@ struct Sxact {
     locks: HashSet<Target>,
     /// The backend-local lock table (`LocalPredicateLockHash`).
     local: HashMap<Target, Local>,
+}
+
+impl Sxact {
+    fn new(
+        pid: i32,
+        top_xid: Option<TransactionId>,
+        (xmin, xmax, xip): (TransactionId, TransactionId, Vec<TransactionId>),
+        read_only: bool,
+        last_commit_before_snapshot: u64,
+    ) -> Sxact {
+        Sxact {
+            pid,
+            top_xid,
+            xmin,
+            xmax,
+            xip,
+            finished_before: 0,
+            committed: false,
+            prepared: false,
+            doomed: false,
+            read_only,
+            did_write: false,
+            conflict_out: false,
+            summary_in: false,
+            summary_out: false,
+            commit_seq: u64::MAX,
+            prepare_seq: u64::MAX,
+            last_commit_before_snapshot,
+            earliest_out_conflict_commit: 0,
+            out_conflicts: Vec::new(),
+            in_conflicts: Vec::new(),
+            locks: HashSet::new(),
+            local: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -180,6 +239,16 @@ struct State {
     global_xmin: Option<TransactionId>,
     can_partial_clear_through: u64,
     have_partial_cleared_through: u64,
+    /// Relations that got a new file ([`transfer_to_heap`]), old → new, so
+    /// locks moved to the old file later (an index rebuilt after its
+    /// heap, TRUNCATE) reach the new one too. Cleared when no
+    /// serializable transaction is left.
+    moved: HashMap<Target, Target>,
+    /// `pg_serial` (`SerialAdd`): summarized transactions' top xid → the
+    /// commit of the earliest transaction they had an rw-edge out to
+    /// (`INVALID_SEQ`: none). Pruned below `global_xmin`.
+    old_committed: HashMap<TransactionId, u64>,
+    max_sxacts: usize,
 }
 
 impl Default for State {
@@ -196,6 +265,9 @@ impl Default for State {
             global_xmin: None,
             can_partial_clear_through: 0,
             have_partial_cleared_through: 0,
+            moved: HashMap::new(),
+            old_committed: HashMap::new(),
+            max_sxacts: MAX_SXACTS,
         }
     }
 }
@@ -268,7 +340,13 @@ impl State {
     /// `FlagRWConflict`: `me` is the transaction checking.
     fn flag_conflict(&mut self, me: u64, reader: u64, writer: u64) -> Result<()> {
         self.check_failure(me, reader, writer)?;
-        self.set_conflict(reader, writer);
+        if reader == OLD_COMMITTED {
+            if let Some(w) = self.sx_mut(writer) {
+                w.summary_in = true;
+            }
+        } else {
+            self.set_conflict(reader, writer);
+        }
         Ok(())
     }
 
@@ -280,7 +358,7 @@ impl State {
             return Ok(());
         };
         // R --rw--> W --rw--> T2, W committed after T2.
-        let mut fail = w.committed && w.conflict_out;
+        let mut fail = w.committed && w.conflict_out || w.summary_out;
         if !fail {
             fail = (w.out_conflicts.iter())
                 .filter_map(|&t| self.sx(t))
@@ -293,13 +371,14 @@ impl State {
         }
         // T0 --rw--> R --rw--> W, W committed (or about to).
         if !fail && w.prepared && !r.read_only {
-            fail = (r.in_conflicts.iter())
-                .filter_map(|&t| self.sx(t))
-                .any(|t0| {
-                    !t0.doomed
-                        && (!t0.committed || t0.commit_seq >= w.prepare_seq)
-                        && (!t0.read_only || t0.last_commit_before_snapshot >= w.prepare_seq)
-                });
+            fail = r.summary_in
+                || (r.in_conflicts.iter())
+                    .filter_map(|&t| self.sx(t))
+                    .any(|t0| {
+                        !t0.doomed
+                            && (!t0.committed || t0.commit_seq >= w.prepare_seq)
+                            && (!t0.read_only || t0.last_commit_before_snapshot >= w.prepare_seq)
+                    });
         }
         if !fail {
             return Ok(());
@@ -485,6 +564,98 @@ impl State {
             .filter(|s| !s.committed)
             .map(|s| s.xmin)
             .reduce(|a, b| if xid_precedes(b, a) { b } else { a });
+        // SerialSetActiveSerXmin
+        match self.global_xmin {
+            Some(g) => self.old_committed.retain(|&x, _| !xid_precedes(x, g)),
+            None => self.old_committed.clear(),
+        }
+    }
+
+    /// `SummarizeOldestCommittedSxact`: the oldest committed transaction
+    /// leaves only its xid with the commit its earliest rw-edge out went
+    /// to (`SerialAdd`); its neighbours remember an edge to or from a
+    /// summarized transaction, and `OLD_COMMITTED` takes its locks.
+    /// False if none is left to summarize.
+    ///
+    /// ponytail: `OLD_COMMITTED` has one `finished_before` (the latest) and
+    /// its locks all go when no running transaction overlaps that;
+    /// upstream keeps a commit number per lock. Unlike upstream, whose
+    /// `OldCommittedSxact` has an invalid `finishedBefore` so its locks
+    /// never conflict in, ours do (`SXACT_FLAG_SUMMARY_CONFLICT_IN`).
+    fn summarize_oldest(&mut self) -> bool {
+        let Some(id) = self.finished.pop_front() else {
+            return false;
+        };
+        let Some(s) = self.sxacts.get(&id) else {
+            return true;
+        };
+        if let Some(x) = s.top_xid
+            && !s.read_only
+        {
+            let seq = if s.conflict_out {
+                s.earliest_out_conflict_commit
+            } else {
+                INVALID_SEQ
+            };
+            self.old_committed.insert(x, seq);
+        }
+        let fb = s.finished_before;
+        let locks: Vec<Target> = s.locks.iter().copied().collect();
+        let (outs, ins) = (s.out_conflicts.clone(), s.in_conflicts.clone());
+        for w in outs {
+            if let Some(w) = self.sx_mut(w) {
+                w.summary_in = true;
+            }
+        }
+        for r in ins {
+            if let Some(r) = self.sx_mut(r) {
+                r.summary_out = true;
+            }
+        }
+        self.release_one(id, false);
+        if !locks.is_empty() {
+            let old = (self.sxacts.entry(OLD_COMMITTED)).or_insert_with(|| Sxact {
+                committed: true,
+                commit_seq: 0,
+                prepare_seq: 0,
+                last_commit_before_snapshot: 0,
+                finished_before: fb,
+                ..Sxact::new(0, None, (0, 0, Vec::new()), false, 0)
+            });
+            if xid_precedes(old.finished_before, fb) {
+                old.finished_before = fb;
+            }
+            for t in locks {
+                self.create_lock(t, OLD_COMMITTED);
+            }
+        }
+        true
+    }
+
+    /// The `SerialGetMinConflictCommitSeqNo` part of
+    /// `CheckForSerializableConflictOut`: we read a write of `xid`, gone
+    /// from the shared tables; if it was summarized, its edge out (or an
+    /// edge into us) completes a dangerous structure.
+    fn conflict_out_old(&mut self, id: u64, xid: TransactionId) -> Result<()> {
+        let (Some(&seq), Some(me)) = (self.old_committed.get(&xid), self.sx(id)) else {
+            return Ok(());
+        };
+        if seq != INVALID_SEQ && (!me.read_only || seq <= me.last_commit_before_snapshot) {
+            return Err(failure(
+                "Reason code: Canceled on conflict out to old pivot %u.",
+                errors::args![xid],
+            ));
+        }
+        if me.summary_in || !me.in_conflicts.is_empty() {
+            return Err(failure(
+                "Reason code: Canceled on identification as a pivot, with conflict out to old committed transaction %u.",
+                errors::args![xid],
+            ));
+        }
+        if let Some(me) = self.sx_mut(id) {
+            me.summary_out = true;
+        }
+        Ok(())
     }
 
     /// `ClearOldPredicateLocks`: committed transactions no running
@@ -519,6 +690,14 @@ impl State {
                 break;
             }
         }
+        if let Some(old) = self.sx(OLD_COMMITTED)
+            && (self.global_xmin).is_none_or(|g| !xid_precedes(g, old.finished_before))
+        {
+            self.release_one(OLD_COMMITTED, false);
+        }
+        if self.sxacts.is_empty() {
+            self.moved.clear();
+        }
     }
 }
 
@@ -536,31 +715,17 @@ impl Transaction {
         {
             return snap;
         }
+        while st.sxacts.len() >= st.max_sxacts && st.summarize_oldest() {}
         let id = st.next_id;
         st.next_id += 1;
         let top_xid = self.top_xid_if_any();
-        let s = Sxact {
-            pid: c.locks.pid_of(self.lock_owner),
+        let s = Sxact::new(
+            c.locks.pid_of(self.lock_owner),
             top_xid,
-            xmin: snap.xmin,
-            xmax: snap.xmax,
-            xip: snap.xip.clone(),
-            finished_before: 0,
-            committed: false,
-            prepared: false,
-            doomed: false,
+            (snap.xmin, snap.xmax, snap.xip.clone()),
             read_only,
-            did_write: false,
-            conflict_out: false,
-            commit_seq: u64::MAX,
-            prepare_seq: u64::MAX,
-            last_commit_before_snapshot: st.last_commit_seq,
-            earliest_out_conflict_commit: 0,
-            out_conflicts: Vec::new(),
-            in_conflicts: Vec::new(),
-            locks: HashSet::new(),
-            local: HashMap::new(),
-        };
+            st.last_commit_seq,
+        );
         if !read_only {
             st.writable += 1;
         }
@@ -707,12 +872,27 @@ fn conflict_out(c: &Cluster, id: u64, xid: TransactionId) -> Result<()> {
         "Reason code: Canceled on identification as a pivot, during conflict out checking.",
     )?;
     let Some(&w) = st.by_xid.get(&xid) else {
-        return Ok(()); // not serializable, or long gone
+        // summarized, not serializable, or long gone
+        return st.conflict_out_old(id, xid);
     };
     let (Some(me), Some(ws)) = (st.sx(id), st.sx(w)) else {
         return Ok(());
     };
     if w == id || ws.doomed {
+        return Ok(());
+    }
+    // The writer had an edge out to a summarized transaction, which
+    // committed first; we can't tell whether before our snapshot.
+    if ws.summary_out {
+        if ws.prepared {
+            return Err(failure(
+                "Reason code: Canceled on conflict out to old pivot.",
+                vec![],
+            ));
+        }
+        if let Some(ws) = st.sx_mut(w) {
+            ws.doomed = true;
+        }
         return Ok(());
     }
     // A read-only transaction appears to run before a writer that
@@ -836,6 +1016,11 @@ pub(crate) fn release(x: &Transaction, commit: bool) {
         s.prepared = false;
     }
     let ro = s.read_only;
+    if commit && !ro && s.summary_out {
+        // which summarized transaction, and when it committed, is lost
+        s.earliest_out_conflict_commit = FIRST_NORMAL_SEQ;
+        s.conflict_out = true;
+    }
     let (outs, ins) = (s.out_conflicts.clone(), s.in_conflicts.clone());
     if !declared_ro {
         st.writable = st.writable.saturating_sub(1);
@@ -905,11 +1090,78 @@ fn transfer(c: &Cluster, rel: &RelFileLocator, old: u32, new: u32, remove_old: b
     }
 }
 
+/// `TransferPredicateLocksToHeapRelation`: relation `from` loses its page
+/// and tuple ids (an index dropped or rebuilt, a heap rewritten or
+/// truncated into a new file), so whoever holds a SIREAD lock on it gets
+/// a relation lock on heap `to` (the index's heap, or the heap's new
+/// file). Locks are named by file, so the old file's stay, in case we
+/// roll back; upstream names them by OID and drops them.
+pub fn transfer_to_heap(c: &Cluster, from: &RelFileLocator, to: &RelFileLocator) {
+    if !needed(from) {
+        return;
+    }
+    let mut st = c.predicate.lock();
+    if st.sxacts.is_empty() {
+        return;
+    }
+    let (from, mut to) = (Target::relation(from), Target::relation(to));
+    if from != to {
+        st.moved.insert(from, to);
+    }
+    let mut holders: Vec<u64> = (st.targets.iter())
+        .filter(|(t, _)| Target::relation_of(t) == from)
+        .flat_map(|(_, h)| h.iter().copied())
+        .collect();
+    holders.sort_unstable();
+    holders.dedup();
+    if holders.is_empty() {
+        return;
+    }
+    let mut seen = HashSet::new();
+    while seen.insert(to) {
+        for &h in &holders {
+            st.acquire(h, to);
+        }
+        match st.moved.get(&to) {
+            Some(&next) => to = next,
+            None => break,
+        }
+    }
+}
+
+/// `CheckTableForSerializableConflictIn`: TRUNCATE or DROP TABLE of heap
+/// `rel` deletes every row, so each SIREAD lock on it, of any granularity,
+/// is an rw-edge into us.
+pub fn check_table_conflict_in(x: &Transaction, rel: &RelFileLocator) -> Result<()> {
+    let Some(id) = x.sxact.get() else {
+        return Ok(());
+    };
+    if !needed(rel) {
+        return Ok(());
+    }
+    let mut st = x.cluster().predicate.lock();
+    if let Some(s) = st.sx_mut(id) {
+        s.did_write = true;
+    }
+    let heap = Target::relation(rel);
+    let mut tags: Vec<Target> = (st.targets.keys())
+        .filter(|t| Target::relation_of(t) == heap)
+        .copied()
+        .collect();
+    tags.sort_unstable();
+    for t in tags {
+        st.conflicts_in(id, t, false)?;
+    }
+    Ok(())
+}
+
 impl Cluster {
-    /// `GetPredicateLockStatusData`: every SIREAD lock, with its holder's pid.
+    /// `GetPredicateLockStatusData`: every SIREAD lock, with its holder's
+    /// pid; not those left on a relation's old file ([`transfer_to_heap`]).
     pub fn predicate_lock_status(&self) -> Vec<(i32, Target)> {
         let st = self.predicate.lock();
         let mut v: Vec<(i32, Target)> = (st.targets.iter())
+            .filter(|(t, _)| !st.moved.contains_key(&Target::relation_of(t)))
             .flat_map(|(t, hs)| hs.iter().filter_map(|h| st.sx(*h).map(|s| (s.pid, *t))))
             .collect();
         v.sort_unstable();
@@ -933,31 +1185,15 @@ mod tests {
     fn sxact(st: &mut State) -> u64 {
         let id = st.next_id;
         st.next_id += 1;
-        st.sxacts.insert(
-            id,
-            Sxact {
-                pid: 1,
-                top_xid: None,
-                xmin: 100,
-                xmax: 100,
-                xip: Vec::new(),
-                finished_before: 0,
-                committed: false,
-                prepared: false,
-                doomed: false,
-                read_only: false,
-                did_write: false,
-                conflict_out: false,
-                commit_seq: u64::MAX,
-                prepare_seq: u64::MAX,
-                last_commit_before_snapshot: 1,
-                earliest_out_conflict_commit: 0,
-                out_conflicts: Vec::new(),
-                in_conflicts: Vec::new(),
-                locks: HashSet::new(),
-                local: HashMap::new(),
-            },
+        let s = Sxact::new(
+            1,
+            Some(id as TransactionId + 1000),
+            (100, 100, Vec::new()),
+            false,
+            1,
         );
+        st.sxacts.insert(id, s);
+        st.by_xid.insert(id as TransactionId + 1000, id);
         id
     }
 
@@ -980,5 +1216,44 @@ mod tests {
         let locks: Vec<_> = st.sxacts[&id].locks.iter().copied().collect();
         assert_eq!(locks, vec![Target::relation(&r)]);
         assert_eq!(st.targets.len(), 1);
+    }
+
+    /// A summarized writer leaves its xid, edge flags on its neighbours
+    /// and its locks to `OLD_COMMITTED`, which still conflict in.
+    #[test]
+    fn summarize() {
+        let mut st = State::default();
+        let (r, w) = (sxact(&mut st), sxact(&mut st));
+        let wxid = w as TransactionId + 1000;
+        let t = Target::relation(&rel());
+        st.acquire(w, t);
+        st.set_conflict(r, w);
+        let s = st.sx_mut(w).unwrap();
+        (s.committed, s.commit_seq, s.finished_before) = (true, 5, 200);
+        st.finished.push_back(w);
+        assert!(st.summarize_oldest());
+        assert!(!st.summarize_oldest());
+        assert!(st.sx(w).is_none() && !st.by_xid.contains_key(&wxid));
+        assert!(st.sx(r).unwrap().summary_out);
+        assert_eq!(st.old_committed.get(&wxid), Some(&INVALID_SEQ));
+        assert_eq!(st.targets[&t], vec![OLD_COMMITTED]);
+        // r --rw--> (summarized w), then an edge into r: r is a pivot
+        assert!(st.conflicts_in(r, t, true).is_err());
+        // another writer of w's read gets a summarized edge in ...
+        let x = sxact(&mut st);
+        st.conflicts_in(x, t, true).unwrap();
+        assert!(st.sx(x).unwrap().summary_in);
+        // ... and fails reading w's write: pivot to an old committed xact
+        assert!(st.conflict_out_old(x, wxid).is_err());
+        let y = sxact(&mut st);
+        st.conflict_out_old(y, wxid).unwrap();
+        assert!(st.sx(y).unwrap().summary_out);
+        // no running transaction overlaps w any more: all of it goes
+        for id in [r, x, y] {
+            st.release_one(id, false);
+        }
+        st.set_global_xmin();
+        st.clear_old();
+        assert!(st.sxacts.is_empty() && st.targets.is_empty() && st.old_committed.is_empty());
     }
 }

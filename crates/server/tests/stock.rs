@@ -8650,6 +8650,117 @@ fn serializable_write_skew() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-21 (d): SIREAD locks survive DDL. T1 reads a row of `a` through
+/// its index and writes `b`, which T2 read; after T1 commits, a rewrite
+/// of `a` (VACUUM FULL, CLUSTER, ALTER TYPE), a REINDEX or DROP INDEX
+/// moves T1's locks to `a`'s heap, so T2's insert
+/// into `a` fails with 40001; so do T2's TRUNCATE and DROP TABLE of `a`.
+/// A procedure's transaction after COMMIT is serializable too. A
+/// transaction overlapping more than are kept still fails as a pivot.
+/// Same replies as stock.
+#[test]
+fn serializable_ddl() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let mut steps: Vec<(usize, Lk)> = vec![
+        (0, Run("create table a (id int, v int)")),
+        (0, Run("create index a_id on a (id)")),
+        (0, Run("insert into a values (1, 0), (2, 0)")),
+        (0, Run("create table b (id int)")),
+        (1, Run("set enable_seqscan = off")),
+    ];
+    let cases: &[(Option<&'static str>, &'static str, Option<&'static str>)] = &[
+        (None, "insert into a values (5, 0)", None),
+        (Some("vacuum full a"), "insert into a values (5, 0)", None),
+        (
+            Some("cluster a using a_id"),
+            "insert into a values (5, 0)",
+            None,
+        ),
+        (
+            Some("alter table a alter v type bigint"),
+            "insert into a values (5, 0)",
+            None,
+        ),
+        (
+            Some("reindex index a_id"),
+            "insert into a values (5, 0)",
+            None,
+        ),
+        (Some("reindex table a"), "insert into a values (5, 0)", None),
+        (
+            Some("drop index a_id"),
+            "insert into a values (5, 0)",
+            Some("create index a_id on a (id)"),
+        ),
+        (None, "truncate a", None),
+        (None, "drop table a", None),
+    ];
+    for &(ddl, write, after) in cases {
+        steps.extend([
+            (1, Run("begin isolation level serializable")),
+            (1, Run("select * from a where id = 1")),
+            (2, Run("begin isolation level serializable")),
+            (2, Run("select count(*) from b")),
+            (1, Run("insert into b values (1)")),
+            (1, Run("commit")),
+        ]);
+        steps.extend(ddl.map(|d| (0, Run(d))));
+        steps.extend([
+            (2, Run(write)),
+            (2, Run("rollback")),
+            (0, Run("delete from b")),
+        ]);
+        steps.extend(after.map(|d| (0, Run(d))));
+    }
+    // a procedure's next transaction: T2 reads b (T1's insert unseen) and
+    // writes the row T1 read, then commits first; T1 fails
+    steps.extend([
+        (
+            0,
+            Run("create procedure p() language plpgsql as $$ begin commit; perform count(*) from b; update a set v = v + 1 where id = 1; end $$"),
+        ),
+        (1, Run("begin isolation level serializable")),
+        (1, Run("select * from a where id = 1")),
+        (1, Run("insert into b values (1)")),
+        (2, Run("set default_transaction_isolation = serializable")),
+        (2, Run("call p()")),
+        (1, Run("commit")),
+        (0, Run("select * from a order by id")),
+        (0, Run("select * from b")),
+        // T0 overlaps more serializable transactions than are kept (some
+        // get summarized); reading their writes, then a write of what T3
+        // read, makes T0 a pivot
+        (
+            0,
+            Run("create procedure many(n int) language plpgsql as $$ begin for i in 1..n loop commit; insert into b values (i); end loop; end $$"),
+        ),
+        (1, Run("begin isolation level serializable")),
+        (1, Run("select * from a where id = 2")),
+        (2, Run("call many(1200)")),
+        (1, Run("select count(*) from b")),
+        (0, Run("begin isolation level serializable")),
+        (0, Run("select * from a where id = 2")),
+        (1, Run("update a set v = 9 where id = 2")),
+        (1, Run("rollback")),
+        (0, Run("commit")),
+    ]);
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 3, &steps), lock_steps(&ours, 3, &steps));
+    assert!(
+        a.iter()
+            .filter(|l| l.contains("could not serialize"))
+            .count()
+            >= 11,
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P1-122: relation locks. LOCK TABLE waits for conflicting holders and
 /// NOWAIT fails; DROP TABLE waits for a reader's transaction; SELECT
 /// waits behind ALTER TABLE / TRUNCATE and then sees what committed;

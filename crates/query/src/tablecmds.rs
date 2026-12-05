@@ -3829,6 +3829,8 @@ pub(crate) fn truncate(
         if files_are_new(ctx, relid) {
             cur.truncate_in_place(ctx.xact, relid)?;
         } else {
+            let loc = cur.locator(ctx.xact.cluster(), relid)?;
+            storage::predicate::check_table_conflict_in(ctx.xact, &loc)?;
             cur = cur.truncate_new_files(ctx.xact, relid)?;
             note_new_files(ctx, relid)?;
         }
