@@ -17,7 +17,7 @@ use super::typeio::IoCx;
 use crate::analyze::{CoercionContext, Cx, FnParams, format_type_be};
 use crate::nodes::*;
 use catalog::{CatalogSnapshot, PgProc};
-use errors::{Arg, Msg, PgError, Result, error, sqlstate};
+use errors::{Arg, Msg, PgError, Result, Severity, error, sqlstate};
 use parser::ast::{CoercionForm, RawStmt};
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -507,8 +507,35 @@ pub(crate) fn as_definer<T>(
         }
         level
     };
+    let (n0, s0) = (
+        cx.notices.borrow().len(),
+        env.session.notices.borrow().len(),
+    );
     let r = run(cx);
-    env.guc.guc().end_nest_level(true, level);
+    let mut g = env.guc.guc();
+    // elog.c filters at raise time: drop what the call's own
+    // client_min_messages hid (tcop filters by the outer setting).
+    let min = match g.enum_str("client_min_messages") {
+        "debug5" => Severity::Debug5,
+        "debug4" => Severity::Debug4,
+        "debug3" => Severity::Debug3,
+        "debug2" => Severity::Debug2,
+        "debug1" => Severity::Debug1,
+        "log" => Severity::Log,
+        "notice" => Severity::Notice,
+        "warning" => Severity::Warning,
+        _ => Severity::Error,
+    };
+    let keep = |n: &PgError| n.severity >= min || n.severity == Severity::Info;
+    for (q, from) in [(&cx.notices, n0), (&*env.session.notices, s0)] {
+        let mut q = q.borrow_mut();
+        let mut i = 0;
+        q.retain(|n| {
+            i += 1;
+            i <= from || keep(n)
+        });
+    }
+    g.end_nest_level(true, level);
     r
 }
 

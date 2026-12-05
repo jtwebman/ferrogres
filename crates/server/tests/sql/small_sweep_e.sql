@@ -115,3 +115,11 @@ EXPLAIN (VERBOSE, COSTS OFF)
 SELECT (ss.a).x, (ss.a).n FROM
   (SELECT information_schema._pg_expandarray(array[1,2]) AS a) ss
 WHERE false;
+
+-- notices raised inside a function obey its own SET client_min_messages
+CREATE FUNCTION f_quiet() RETURNS int LANGUAGE plpgsql SET client_min_messages = error AS $$ BEGIN RAISE WARNING 'hidden'; RAISE NOTICE 'hidden too'; RETURN 1; END $$;
+CREATE FUNCTION f_loud() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'shown'; RETURN 2; END $$;
+SELECT f_quiet(), f_loud();
+SELECT pg_terminate_backend(999999);
+CREATE FUNCTION f_t(int) RETURNS bool LANGUAGE plpgsql SET client_min_messages = error AS $$ BEGIN RETURN pg_terminate_backend($1); END $$;
+SELECT f_t(999999);
