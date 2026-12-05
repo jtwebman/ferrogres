@@ -140,3 +140,9 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT t FROM ps_t t, LATERAL (SELECT t.a + u.x FRO
 CREATE FUNCTION ps_q2(t ps_t) RETURNS int AS $$ SELECT t.b $$ LANGUAGE sql IMMUTABLE;
 CREATE FUNCTION ps_q2s(t ps_t) RETURNS TABLE(r int) AS $$ SELECT ps_q2(t) OFFSET 0 $$ LANGUAGE sql IMMUTABLE;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT x FROM ps_t, ps_q2s(ps_t) f(x);
+-- whole-row references of a pulled-up sublink's tables follow its new
+-- range table indexes
+CREATE TABLE ps_pk (a int PRIMARY KEY, b int);
+INSERT INTO ps_pk VALUES (1, 2), (3, 4);
+SELECT * FROM ps_pk t1 WHERE t1 = ANY (SELECT t2 FROM ps_pk t2 WHERE t2.a > 1);
+SELECT t1 FROM ps_pk t1 WHERE t1 IN (SELECT t2 FROM ps_pk t2);

@@ -537,3 +537,34 @@ fn map_query_rows(q: &mut Query, depth: u32, f: &mut dyn FnMut(&RowExpr, u32) ->
         map_query_rows(&mut c.query, depth + 1, f);
     }
 }
+
+/// Add `off` to the relation of the whole-row markers referring to
+/// `q`'s own level (at `depth`), as merging `q` into its parent offsets its
+/// Vars' varnos.
+pub(super) fn offset_rows(q: &mut Query, depth: u32, off: usize) {
+    fn expr(e: &mut Expr, depth: u32, off: usize) {
+        if let Expr::Row(r) = e
+            && r.wholerow.0 > 0
+            && r.wholerow.2 == depth
+        {
+            r.wholerow.0 += off;
+        }
+        if let Expr::SubLink(s) = e {
+            offset_rows(&mut s.subselect, depth + 1, off);
+        }
+        for c in e.children_mut() {
+            expr(c, depth, off);
+        }
+    }
+    for e in q.exprs_mut() {
+        expr(e, depth, off);
+    }
+    for rte in &mut q.rtable {
+        if let RteKind::Subquery(sq) = &mut rte.kind {
+            offset_rows(sq, depth + 1, off);
+        }
+    }
+    for c in &mut q.cte_list {
+        offset_rows(&mut c.query, depth + 1, off);
+    }
+}
