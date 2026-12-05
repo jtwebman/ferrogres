@@ -26,3 +26,19 @@ only reaches disk at shutdown, so a crash leaves an orphan
 `ForceSyncCommit`). DROP DATABASE removes the directory at commit.
 
 No expected-file overrides.
+
+## INSERT/COPY through a partitioned table: a leaf changed during a lock wait fails
+
+When a row routed through a partitioned parent reaches a partition it has
+to wait for (RowExclusiveLock, held by e.g. TRUNCATE, CREATE INDEX or
+ALTER TABLE on that partition), stock rebuilds the partition's relcache
+entry after the wait and writes into it. We can't swap catalogs in the
+middle of a statement, so if the commit we waited for changed that leaf
+(its pg_class row, columns, indexes or triggers), the statement fails with
+`could not serialize access due to concurrent update` (40001) instead of
+writing with stale catalogs (rows into the old file, a missing index
+entry, a skipped check). The default partition's narrowed constraint after
+a concurrent ATTACH is still checked like stock. See
+`crates/query/src/partition.rs` `Router::open`.
+
+No expected-file overrides.
