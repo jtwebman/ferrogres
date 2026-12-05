@@ -131,8 +131,6 @@ struct Tally {
     docs: Keyed,
     hot_acked: u64,
     hot_amb: u64,
-    /// READ COMMITTED update conflicts (rolled back; no EPQ until P2-23).
-    rc_conflicts: u64,
     errors: Vec<String>,
 }
 
@@ -326,13 +324,6 @@ fn worker(kind: Kind, me: usize, cfg: Config, seed: u64, sh: Arc<Shared>) {
                         t.errors.push(format!("connection lost: {sql}: {e}"));
                     }
                     return;
-                }
-                // No EvalPlanQual yet (P2-23; drop this arm then): it rolls back,
-                // which the invariants cover.
-                Res::Err(e) if e.contains("updated by a concurrent transaction") => {
-                    t.rc_conflicts += 1;
-                    let _ = exec(&mut c, "ROLLBACK");
-                    break;
                 }
                 Res::Err(e) => {
                     t.errors.push(format!("{sql}: {e}"));
@@ -799,12 +790,11 @@ fn cycle(o: &Opts, seed: u64, run: &Path) -> Result<String, String> {
     }
     let amb: usize = t.log.amb.iter().chain(&t.docs.amb).map(Vec::len).sum();
     Ok(format!(
-        "{notes}ran {:.1}s, {} ops, {} log + {} docs ids acked, {amb} in flight, {} RC conflicts, {} {:.2}s",
+        "{notes}ran {:.1}s, {} ops, {} log + {} docs ids acked, {amb} in flight, {} {:.2}s",
         ran.as_secs_f64(),
         sh.ops.load(Relaxed),
         t.log.acked.len(),
         t.docs.acked.len(),
-        t.rc_conflicts,
         if stock_recovers {
             "stock recovered, ferrogres start"
         } else {
