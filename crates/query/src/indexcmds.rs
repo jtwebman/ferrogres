@@ -379,6 +379,7 @@ pub(crate) fn define_index_with(
             false,
         )?
         .unwrap();
+    ctx.session.cic.set(stmt.concurrent);
     // DefineIndex: ShareLock keeps writers out while the index is built
     let mode = if stmt.concurrent {
         storage::lmgr::SHARE_UPDATE_EXCLUSIVE
@@ -413,6 +414,13 @@ pub(crate) fn define_index_with(
     match rel.relkind {
         b'r' | b'm' => {}
         b'p' => {
+            // (stmt.concurrent, so temporary tables get it too)
+            if stmt.concurrent {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot create index on partitioned table \"%s\" concurrently", &rel.relname
+                ));
+            }
             // CREATE INDEX names the table it was given
             if stmt.unique
                 && !alter
@@ -1281,7 +1289,20 @@ pub(crate) fn create_index_tree(
         if !build {
             return Ok((snap, index));
         }
-        return Ok((build_index(ctx, &snap, index, false)?, index));
+        return match build_index(ctx, &snap, index, false) {
+            Ok(s) => Ok((s, index)),
+            Err(e) => {
+                // CREATE INDEX CONCURRENTLY committed the catalog entry before
+                // the build: a failed build leaves an invalid index behind.
+                // ponytail: one transaction; the server commits `leftover` on error.
+                if ctx.session.cic.get()
+                    && let Ok(s) = snap.set_index_valid(x, index, false)
+                {
+                    *ctx.session.leftover.borrow_mut() = Some(s);
+                }
+                Err(e)
+            }
+        };
     }
     let mut snap = snap.index_update_stats(x, def.heap, true, -1.0, false)?;
     x.command_counter_increment()?;
@@ -1386,6 +1407,14 @@ pub(crate) fn attach_or_clone_index(
         let snap = cat.attach_index(x, ci, parent_index, child)?;
         x.command_counter_increment()?;
         return Ok(snap);
+    }
+    // index_check_primary_key: a partition may not get a second primary key
+    if pind.indisprimary && cat.indexes_of(child).any(|i| i.indisprimary) {
+        return Err(error!(
+            sqlstate::INVALID_TABLE_DEFINITION,
+            "multiple primary keys for table \"%s\" are not allowed",
+            &cat.rel(child).unwrap().relname
+        ));
     }
     let def = clone_index(cat, parent_index, child, &map)?;
     Ok(create_index_tree(ctx, cat, def, true, true)?.0)
@@ -2655,6 +2684,12 @@ fn drop_index(
             crate::lockcmds::lock_rel(ctx, i.indrelid, mode)?;
         }
         crate::lockcmds::lock_rel(ctx, relid, mode)?;
+        if stmt.concurrent && rel.relpersistence != b't' && rel.relkind == b'I' {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot drop partitioned index \"%s\" concurrently", &relname
+            ));
+        }
         // An index partition goes with its parent only (DEPENDENCY_PARTITION_PRI).
         if rel.relispartition
             && let Some(&p) = cat.inheritance_parents(relid).first()
@@ -3183,7 +3218,13 @@ fn reindex_all(
         let cur = snap.as_ref().unwrap_or(cat);
         let next = cur.reindex_new_file(x, index, new_spc)?;
         x.command_counter_increment()?;
-        snap = Some(build_index(ctx, &next, index, true)?);
+        let mut built = build_index(ctx, &next, index, true)?;
+        // reindex_index: a rebuilt invalid index becomes valid
+        if cat.index(index).is_some_and(|i| !i.indisvalid) {
+            built = built.set_index_valid(x, index, true)?;
+            x.command_counter_increment()?;
+        }
+        snap = Some(built);
         if verbose {
             // (pg_rusage_show: no usage numbers kept)
             let r = cat.rel(index).unwrap();

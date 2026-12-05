@@ -362,6 +362,11 @@ pub struct Session {
     /// checks that come late (`PreventInTransactionBlock` in
     /// ReindexPartitions): 0 none, 1 in a block, 2 in a subtransaction.
     pub block_state: Cell<u8>,
+    /// The running statement is CREATE INDEX CONCURRENTLY.
+    pub cic: Cell<bool>,
+    /// Catalogs the server commits although the statement fails (the
+    /// invalid index a failed CREATE INDEX CONCURRENTLY leaves).
+    pub leftover: RefCell<Option<CatalogSnapshot>>,
     /// How many times procedural code ended and restarted the transaction
     /// during the running statement (the server catches up afterwards).
     pub xact_restarts: Cell<u32>,

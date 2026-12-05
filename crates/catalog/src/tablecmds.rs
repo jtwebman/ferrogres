@@ -891,7 +891,7 @@ impl CatalogSnapshot {
                 cons.push(obj);
             }
             if class == PG_CLASS
-                && self.rel(obj).is_some_and(|r| r.relkind == b'i')
+                && self.rel(obj).is_some_and(|r| matches!(r.relkind, b'i' | b'I'))
                 && !idxs.contains(&obj)
             {
                 idxs.push(obj);
