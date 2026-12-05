@@ -196,6 +196,7 @@ pub(super) fn merge_level(q: &mut Query, sub: &mut Query) -> usize {
             })
         })
     });
+    super::wholerow::offset_rows(sub, 0, off);
     for n in &mut sub.jointree.fromlist {
         offset_node(n, off);
     }

@@ -879,6 +879,9 @@ pub(crate) fn prepare_full(
     }
     let mut env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
     (env.role, env.superuser) = (ctx.role, ctx.superuser);
+    let fold_cx = copy::bare_cx(ctx);
+    let refold = |q: &mut Query| plan::clauses::refold_query(&fold_cx, q, bound);
+    env.fold = Some(&refold);
     let mut plan_error = None;
     let mut rls_used = false;
     let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {

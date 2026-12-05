@@ -404,6 +404,39 @@ impl<'a> Ex<'a> {
             // A VIRTUAL column computed at its scan (`virtual_scan`):
             // stock's PlaceHolderVar, shown as its expression.
             return Def::Expr(c);
+        } else if attno >= PHV_ATTNO
+            && let Some(app @ Plan::Append { children, cols, .. }) = find(
+                ctx,
+                &|p| matches!(p, Plan::Append { apprelid, cols, .. } if *apprelid == varno && cols.contains(&attno)),
+            )
+            && let Some(i) = cols.iter().position(|&c| c == attno)
+            && let Some(c) = children.first().and_then(|ch| out_col(ch, i, lvl))
+            && matches!(&*c.expr, Expr::Row(r) if self.whole_row_var(r, c.ctx, c.lvl).is_some())
+        {
+            // The parent's whole-row Var its members compute: shown as the
+            // parent's, a partitioned one's converted to its row type
+            // (adjust_appendrel_attrs' ConvertRowtypeExpr, which get_variable
+            // shows with its cast)
+            let whole = crate::analyze::var(varno, 0, 0, -1, 0);
+            let rel = (self.p.levels.get(lvl))
+                .and_then(|l| l.rtes.get(varno.wrapping_sub(1)))
+                .and_then(|r| self.cat.rel(r.relid));
+            let expr = match rel {
+                Some(r) if r.relkind == b'p' => {
+                    Expr::ConvertRowtype(Box::new(ConvertRowtypeExpr {
+                        arg: whole,
+                        resulttype: r.reltype,
+                        convertformat: CoercionForm::ExplicitCast,
+                        location: Loc(-1),
+                    }))
+                }
+                _ => whole,
+            };
+            return Def::Expr(Col {
+                expr: Cow::Owned(expr),
+                ctx: app,
+                lvl,
+            });
         }
         Def::Rte(lvl, varno)
     }
@@ -461,10 +494,12 @@ impl<'a> Ex<'a> {
             return self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
         }
         // a trivial subquery scan folded away: its field selection is this
-        // node's own tlist entry
+        // node's own tlist entry (not a FROM-less one's, which stock keeps
+        // as a Result below: a reference to it)
         if let Expr::Var(v) = e
             && let Def::Expr(c) = self.resolve(v.varno, v.varattno, ctx, lvl)
             && matches!(&*c.expr, Expr::FieldSelect(_))
+            && !matches!(c.ctx, Plan::Result { child: None, .. })
         {
             return self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
         }

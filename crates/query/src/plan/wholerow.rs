@@ -59,6 +59,33 @@ pub(crate) fn null_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
     for n in &q.jointree.fromlist {
         nullable_items(n, false, &mut nulls);
     }
+    replace_rows(cat, q, &nulls);
+}
+
+/// Whole-row references to the plain tables of a level that joins (after
+/// pull-up): a PlaceHolderVar the table's scan computes, as stock's
+/// whole-row Var is in the scan's reltarget (`build_base_rel_tlists`; no
+/// physical tlist then, createplan.c `use_physical_tlist`).
+// ponytail: single-table levels keep the ROW (the scan computes the final
+// target list there anyway)
+pub(crate) fn scan_whole_rows(cat: &catalog::CatalogSnapshot, q: &mut Query) {
+    if q.command_type != CmdType::Select {
+        return;
+    }
+    let mut rels = BTreeSet::new();
+    for n in &q.jointree.fromlist {
+        super::rels_of(n, &mut rels);
+    }
+    if rels.len() < 2 {
+        return;
+    }
+    rels.retain(|&r| plain_table(q.rte(r)));
+    replace_rows(cat, q, &rels);
+}
+
+/// Replace the whole-row ROWs of relations `targets` by their recipes.
+fn replace_rows(cat: &catalog::CatalogSnapshot, q: &mut Query, targets: &BTreeSet<usize>) {
+    let nulls = targets;
     if nulls.is_empty() {
         return;
     }
@@ -477,10 +504,11 @@ fn map_rows(e: &mut Expr, depth: u32, f: &mut dyn FnMut(&RowExpr, u32) -> Option
         return;
     }
     // a field of the row: folding makes it the column (stock folds the
-    // FieldSelect of a whole-row Var), which outer joins null already
+    // FieldSelect of a level-0 whole-row Var), which outer joins null already
     if let Expr::FieldSelect(fs) = e
         && let Expr::Row(r) = &mut fs.arg
         && r.wholerow.0 > 0
+        && r.wholerow.2 == 0
     {
         for c in &mut r.args {
             map_rows(c, depth, f);
@@ -506,5 +534,36 @@ fn map_query_rows(q: &mut Query, depth: u32, f: &mut dyn FnMut(&RowExpr, u32) ->
     }
     for c in &mut q.cte_list {
         map_query_rows(&mut c.query, depth + 1, f);
+    }
+}
+
+/// Add `off` to the relation of the whole-row markers referring to
+/// `q`'s own level (at `depth`), as merging `q` into its parent offsets its
+/// Vars' varnos.
+pub(super) fn offset_rows(q: &mut Query, depth: u32, off: usize) {
+    fn expr(e: &mut Expr, depth: u32, off: usize) {
+        if let Expr::Row(r) = e
+            && r.wholerow.0 > 0
+            && r.wholerow.2 == depth
+        {
+            r.wholerow.0 += off;
+        }
+        if let Expr::SubLink(s) = e {
+            offset_rows(&mut s.subselect, depth + 1, off);
+        }
+        for c in e.children_mut() {
+            expr(c, depth, off);
+        }
+    }
+    for e in q.exprs_mut() {
+        expr(e, depth, off);
+    }
+    for rte in &mut q.rtable {
+        if let RteKind::Subquery(sq) = &mut rte.kind {
+            offset_rows(sq, depth + 1, off);
+        }
+    }
+    for c in &mut q.cte_list {
+        offset_rows(&mut c.query, depth + 1, off);
     }
 }

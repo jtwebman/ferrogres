@@ -1061,6 +1061,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         sublinks::pull_up_sublinks(g.cat, &mut q);
     }
     inline_ctes(g, &mut q)?;
+    let fold = g.env.and_then(|e| e.fold);
+    let before = fold.map(|_| (q.rtable.clone(), q.jointree.clone()));
     let mut phv_rels = BTreeSet::new();
     if g.env.is_some() {
         let n0 = q.rtable.len();
@@ -1090,6 +1092,14 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             }
         }
     }
+    // preprocess_expression after the pull-ups: their outputs replaced
+    // Vars, so fold again (the first pass ran on the unflattened query)
+    if let (Some(f), Some(b)) = (fold, before)
+        && (b.0 != q.rtable || b.1 != q.jointree)
+    {
+        f(&mut q)?;
+    }
+    wholerow::scan_whole_rows(g.cat, &mut q);
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
     }
@@ -5143,6 +5153,20 @@ impl Planner<'_, '_> {
         let RteKind::Relation { relid, .. } = self.q.rte(rti).kind else {
             return scan;
         };
+        // the reltarget: Vars (whole-row ones too) in order of appearance
+        // (build_base_rel_tlists), then the PlaceHolderVars
+        // (add_placeholders_to_base_rels)
+        let mut out = out.clone();
+        if let Some(up) = self.upper_needed.get(&rti) {
+            out.sort_by_key(|a| {
+                let phv = match exprs.iter().find(|e| e.0 == *a) {
+                    Some((_, Expr::Row(r))) => r.table_whole_row().is_none(),
+                    Some(_) => true,
+                    None => false,
+                };
+                (phv, up.iter().position(|b| b == a).unwrap_or(usize::MAX))
+            });
+        }
         let tlist = out
             .iter()
             .map(|&a| match exprs.iter().find(|e| e.0 == a) {
@@ -5176,10 +5200,14 @@ impl Planner<'_, '_> {
             && let Some(members) = self.inh.get(&rti)
             && members.len() == children.len()
         {
+            // (the columns only the members' own quals read stay below)
+            let keep: Vec<usize> = (0..out.len())
+                .filter(|&i| !self.scan_only.contains(&(rti, out[i])))
+                .collect();
             let children = (children.iter().zip(members))
                 .map(|(c, ic)| (c, self.member(rti, c).unwrap_or(ic)))
                 .map(|(c, ic)| Plan::Result {
-                    tlist: (tlist.iter())
+                    tlist: (keep.iter().map(|&i| &tlist[i]))
                         .map(|e| {
                             let mut e = e.clone();
                             inherit::translate(&mut e, rti, ic);
@@ -5196,7 +5224,7 @@ impl Planner<'_, '_> {
             return Plan::Append {
                 children,
                 apprelid: rti,
-                cols: out.clone(),
+                cols: keep.iter().map(|&i| out[i]).collect(),
                 prune: prune.clone(),
                 merge: Vec::new(),
                 ordered: *ordered,

@@ -115,3 +115,47 @@ RESET parallel_tuple_cost;
 RESET parallel_setup_cost;
 RESET min_parallel_table_scan_size;
 RESET max_parallel_workers_per_gather;
+-- P1-243: constants fold again after subquery pull-up (preprocess_expression
+-- follows pull_up_subqueries); a pulled-up WHERE false stays its own qual
+EXPLAIN (VERBOSE, COSTS OFF) SELECT s.x FROM (SELECT 1 AS a) s(x) WHERE s.x + 1 = 2;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT row(s.*) FROM (SELECT 1 AS a) s;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM (SELECT 1 + 1 AS x) s, generate_series(1, x) g;
+EXPLAIN (VERBOSE, COSTS OFF)
+  SELECT * FROM (SELECT ntile(s1.x) OVER () AS c FROM (SELECT (SELECT 1) AS x) AS s1) s WHERE s.c = 1;
+CREATE TABLE ps_sj (a int UNIQUE, b int, c int UNIQUE);
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT a AS x FROM ps_sj WHERE false) q1,
+  (SELECT a AS y FROM ps_sj WHERE false) q2 WHERE q1.x = q2.y;
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT 1 AS a) s, ps_sj WHERE s.a = 2 AND ps_sj.b = 5;
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT 1 AS a) s, ps_sj WHERE s.a = 1 AND ps_sj.b = 5;
+-- whole-row references computed at the scans of a join (t.* in the
+-- scan's output, in order of appearance)
+CREATE TABLE ps_t (a int, b int);
+CREATE TABLE ps_u (x int, y int);
+EXPLAIN (VERBOSE, COSTS OFF) SELECT t, u FROM ps_t t, ps_u u WHERE t.a = u.x;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT t FROM ps_t t JOIN ps_u u ON t.a = u.x ORDER BY t.b;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT row_to_json(t) FROM ps_t t JOIN ps_u u ON t.a = u.x;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT t FROM ps_t t WHERE EXISTS (SELECT 1 FROM ps_u u WHERE u.x = t.a);
+EXPLAIN (VERBOSE, COSTS OFF) SELECT t FROM ps_t t, LATERAL (SELECT t.a + u.x FROM ps_u u) s;
+-- a field of an uplevel whole-row reference isn't folded
+CREATE FUNCTION ps_q2(t ps_t) RETURNS int AS $$ SELECT t.b $$ LANGUAGE sql IMMUTABLE;
+CREATE FUNCTION ps_q2s(t ps_t) RETURNS TABLE(r int) AS $$ SELECT ps_q2(t) OFFSET 0 $$ LANGUAGE sql IMMUTABLE;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT x FROM ps_t, ps_q2s(ps_t) f(x);
+-- whole-row references of a pulled-up sublink's tables follow its new
+-- range table indexes
+CREATE TABLE ps_pk (a int PRIMARY KEY, b int);
+INSERT INTO ps_pk VALUES (1, 2), (3, 4);
+SELECT * FROM ps_pk t1 WHERE t1 = ANY (SELECT t2 FROM ps_pk t2 WHERE t2.a > 1);
+SELECT t1 FROM ps_pk t1 WHERE t1 IN (SELECT t2 FROM ps_pk t2);
+-- an inheritance parent's members compute its whole row under a join
+CREATE TABLE ps_p (a int, b int) PARTITION BY RANGE (a);
+CREATE TABLE ps_p1 PARTITION OF ps_p FOR VALUES FROM (0) TO (10);
+CREATE TABLE ps_p2 PARTITION OF ps_p FOR VALUES FROM (10) TO (20);
+CREATE TABLE ps_ih (a int, b int);
+CREATE TABLE ps_ihc () INHERITS (ps_ih);
+INSERT INTO ps_ih VALUES (1, 1); INSERT INTO ps_ihc VALUES (2, 1);
+INSERT INTO ps_u VALUES (1, 1), (2, 2);
+EXPLAIN (VERBOSE, COSTS OFF) SELECT p FROM ps_p p JOIN ps_u u ON p.a = u.x;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT ih, ih.b FROM ps_ih ih JOIN ps_u u ON ih.a = u.x;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT ih FROM ps_u u LEFT JOIN ps_ih ih ON ih.a = u.x;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT ih, u FROM ps_ih ih, ps_u u WHERE ih.a = u.x AND ih.b = 1;
+SELECT ih, u FROM ps_ih ih, ps_u u WHERE ih.a = u.x AND ih.b = 1 ORDER BY 1;
