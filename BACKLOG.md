@@ -1330,6 +1330,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: found during P1-233 (happens with self-join elimination off): `select * from x full join ((sj a1 join sj a2 on a1.a = a2.a and a1.b > 0) left join x x2 on x2.v = a1.b) on true;` panics "index out of bounds: the len is 2 but the index is 4". Setup in build/scratch/fulljoin_crash.sql. Find and fix the root cause (likely relid/outer-join index bookkeeping when a FULL JOIN contains a LEFT JOIN over an inner join).
 - done when: query returns stock's result; case in a stock test; stock 0 diffs.
 
+### P1-235 planner: window/distinct/incremental sort paths
+- status: doing (agent, branch p1-235)
+- deps: —
+- owns: crates/query (plan: upper_sets window/distinct pathkeys, incremental sort, run conditions)
+- do: P1-232 left: window (5 hunks: upper_sets skips query pathkeys for window queries → Sort + Hash Join where stock uses Nested Loop / Merge Join; frame offset collation error; run condition `ntile(((InitPlan expr_1).col1))` parens + InitPlan printed under the wrong node), select_distinct (7: Unique over Sort vs HashAggregate choice, distinct over Gather Merge, distinct_func), incremental_sort (4), tuplesort ORDER BY ctid DESC row order.
+- done when: window/select_distinct/incremental_sort counts drop (report); stock 0 diffs.
+
+### P1-236 extended statistics in selectivity (stats_ext)
+- status: doing (agent, branch p1-236)
+- deps: —
+- owns: crates/query (plan: selfuncs/clausesel extended stats), crates/query or storage (ANALYZE building stxd data)
+- do: 201 run: stats_ext 47 hunks, nearly all estimated-vs-actual row counts (check_estimated_rows). Port extended_stats.c statext_clauselist_selectivity: functional dependencies (dependencies.c), MCV lists (mcv.c), ndistinct for GROUP BY estimates (mvdistinct.c estimate_num_groups), expression statistics; check ANALYZE builds pg_statistic_ext_data identical to stock first.
+- done when: stats_ext hunk count drops substantially (report); stock 0 diffs.
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
