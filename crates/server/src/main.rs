@@ -578,12 +578,13 @@ fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {
         let Ok(s) = s else { continue };
         let _ = s.set_nodelay(true);
         let Ok(w) = s.try_clone() else { continue };
+        let Ok(sock) = s.try_clone() else { continue };
         let shared = shared.clone();
         spawn_session(move || {
             let wake = Box::new(move || {
                 let _ = w.shutdown(Shutdown::Read);
             });
-            session::serve(s, wake, shared)
+            session::serve(s, Box::new(sock), wake, shared)
         });
     }
 }
@@ -592,12 +593,13 @@ fn accept_unix(l: UnixListener, shared: Arc<Shared>) {
     for s in l.incoming() {
         let Ok(s) = s else { continue };
         let Ok(w) = s.try_clone() else { continue };
+        let Ok(sock) = s.try_clone() else { continue };
         let shared = shared.clone();
         spawn_session(move || {
             let wake = Box::new(move || {
                 let _ = w.shutdown(Shutdown::Read);
             });
-            session::serve(s, wake, shared)
+            session::serve(s, Box::new(sock), wake, shared)
         });
     }
 }
