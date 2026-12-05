@@ -283,8 +283,9 @@ pub(crate) fn add_foreign_key(
             false,
         )?
         .unwrap();
+    // table_openrv(pktable, ShareRowExclusiveLock)
+    crate::lockcmds::lock_rel(ctx, pkrel, storage::lmgr::SHARE_ROW_EXCLUSIVE)?;
     let pk = cat.rel(pkrel).unwrap().clone();
-    // table_openrv
     if matches!(pk.relkind, b'i' | b'I' | b'c') {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
@@ -665,6 +666,7 @@ fn recurse_referenced(
         return Ok(cat);
     }
     for part in partitions(&cat, fk.pkrel)? {
+        crate::lockcmds::lock_rel(ctx, part, storage::lmgr::SHARE_ROW_EXCLUSIVE)?;
         let index = (cat.indexes_of(part))
             .find(|i| cat.inheritance_parents(i.indexrelid).first() == Some(&fk.index))
             .map(|i| i.indexrelid)
@@ -729,6 +731,8 @@ fn recurse_referencing(
         return Ok(cat);
     }
     for part in partitions(&cat, fk.relid)? {
+        // addFkRecurseReferencing: table_open(partitionId, lockmode)
+        crate::lockcmds::lock_rel(ctx, part, storage::lmgr::SHARE_ROW_EXCLUSIVE)?;
         crate::trigger::check_not_in_use(ctx, part, "ALTER TABLE")?;
         // the referenced table is open here (refcount 2 for its own partition)
         if part == fk.pkrel {
@@ -1183,6 +1187,10 @@ pub(crate) fn validate_rec(
     pkrel: Oid,
 ) -> Result<CatalogSnapshot> {
     let kind = |cat: &CatalogSnapshot, r: Oid| cat.rel(r).map_or(0, |r| r.relkind);
+    // QueueFKConstraintValidation opens each referencing table in the
+    // ALTER's mode; ATRewriteTables the referenced one in RowShareLock.
+    crate::lockcmds::lock_rel(ctx, con.conrelid, storage::lmgr::SHARE_UPDATE_EXCLUSIVE)?;
+    crate::lockcmds::lock_rel(ctx, con.confrelid, storage::lmgr::ROW_SHARE)?;
     if kind(&cat, con.conrelid) == b'r' && con.confrelid == pkrel {
         validate(ctx, &cat, con.oid)?;
     }

@@ -669,6 +669,66 @@ fn recurse_child_as(
     Ok(alter_table_rec(&ccx, &stmt, ctx, notices, !typed, typed)?.unwrap_or_else(|| copy(cat)))
 }
 
+/// The strongest lock ALTER TABLE's subcommands need (stock's lock
+/// levels; each subcommand below AccessExclusiveLock only touches
+/// catalog rows readers see per statement, or scans without rewriting).
+// matches src/backend/commands/tablecmds.c AlterTableGetLockLevel
+fn alter_table_lock_level(cmds: &[ast::AlterTableCmd]) -> i32 {
+    use storage::lmgr::{ACCESS_EXCLUSIVE, SHARE_ROW_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE};
+    let level = |cmd: &ast::AlterTableCmd| match cmd.subtype {
+        T::EnableTrig
+        | T::EnableAlwaysTrig
+        | T::EnableReplicaTrig
+        | T::EnableTrigAll
+        | T::EnableTrigUser
+        | T::DisableTrig
+        | T::DisableTrigAll
+        | T::DisableTrigUser => SHARE_ROW_EXCLUSIVE,
+        T::AddConstraint | T::ReAddConstraint => match &cmd.def {
+            Some(Node::Constraint(c)) if c.contype == ConstrType::Foreign => SHARE_ROW_EXCLUSIVE,
+            _ => ACCESS_EXCLUSIVE,
+        },
+        T::SetStatistics
+        | T::ClusterOn
+        | T::DropCluster
+        | T::SetOptions
+        | T::ResetOptions
+        | T::ValidateConstraint
+        | T::AttachPartition => SHARE_UPDATE_EXCLUSIVE,
+        // AlterTableGetRelOptionsLockLevel (reloptions.c relOpts lockmode)
+        T::SetRelOptions | T::ResetRelOptions => match &cmd.def {
+            Some(Node::List(l)) if !l.is_empty() => {
+                let ax = l.iter().any(|n| {
+                    matches!(n, Node::DefElem(d) if matches!(
+                        d.defname.as_str(),
+                        "autosummarize"
+                            | "user_catalog_table"
+                            | "fastupdate"
+                            | "security_barrier"
+                            | "security_invoker"
+                            | "pages_per_range"
+                            | "gin_pending_list_limit"
+                            | "buffering"
+                            | "check_option"
+                    ))
+                });
+                if ax {
+                    ACCESS_EXCLUSIVE
+                } else {
+                    SHARE_UPDATE_EXCLUSIVE
+                }
+            }
+            _ => ACCESS_EXCLUSIVE,
+        },
+        // ponytail: DETACH ... CONCURRENTLY and FINALIZE are a plain detach
+        // here (P2-35), so they keep AccessExclusiveLock.
+        _ => ACCESS_EXCLUSIVE,
+    };
+    cmds.iter()
+        .map(level)
+        .fold(SHARE_UPDATE_EXCLUSIVE, i32::max)
+}
+
 /// [`alter_table`]; `recursing`: on an inheritance child, for its parent;
 /// `typed`: on a typed table, for its composite type (ATPrepCmd's
 /// `recursing`, but not ATExecAddColumn's).
@@ -686,10 +746,7 @@ fn alter_table_rec(
         skip_notice(notices, &stmt.relation.relname);
         return Ok(None);
     };
-    // AlterTableGetLockLevel
-    // ponytail: AccessExclusiveLock for every subcommand; stock takes less
-    // for some (SET STATISTICS, VALIDATE CONSTRAINT, ADD FOREIGN KEY, ...).
-    crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
+    crate::lockcmds::lock_rel(ctx, relid, alter_table_lock_level(&stmt.cmds))?;
     let cat = cx.cat;
     let rel = cat.rel(relid).unwrap().clone();
     if stmt.objtype == ObjectType::ForeignTable && rel.relkind != b'f' {
