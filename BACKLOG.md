@@ -1394,7 +1394,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: create_view passes (or leftovers listed); stock 0 diffs.
 
 ### P1-244 ICU collations part 1: Rust UCA with CLDR root tables (Q3 decision)
-- status: doing (agent, branch p1-244)
+- status: done
+- note: crates/uca + scripts/gen-uca-tables.py (CLDR release-49 allkeys_CLDR.txt + FractionalUCA.txt [Han radical-stroke, implicit-weight scripts], Unicode 18 UnicodeData; raw data in build/cldr, not committed) → committed crates/uca/src/tables.rs. ICU behaviour: no normalization (only Hangul decomposed), Han by radical-stroke. types::icu_builtin text/bpchar/name comparisons + larger/smaller, catalog.collated_builtin picks them for ICU (incl. ICU default collation); applied in operators, sorts (no abbrev keys), windows, ordered aggs, min/max, btree build/scan, merge joins, GREATEST/LEAST, ranges; plan::sort_key carries collation. collversion per locale from initdb fallback. icu_root_order oracle test (6k+ strings) identical. collate.icu.utf8 118→112 hunks (root ordering hunks gone; rest P1-245). Left: merge joins with clause collation ≠ side collations not merge-joinable (Pk lacks collation, ponytail); arrays/records don't use element collation; no sort keys/caching (perf).
 - deps: —
 - owns: new crate for collation (e.g. crates/uca) or the existing collation provider module, scripts/gen-uca.*, generated table file, crates/types / query call sites of the ICU provider
 - do: stock links ICU 79.1 (Unicode 18.0, collversion 153.144). Generate CLDR root collation element tables (allkeys_CLDR.txt of the CLDR release matching ICU 79) into a committed Rust table file via a generator script (no runtime dependency, like the unicode_norm tables). Implement UCA: NFD, CE lookup incl. contractions/expansions, implicit weights (CJK, unassigned), non-ignorable variable weighting (ICU root default), tertiary strength, level comparison; deterministic collations break ties bytewise like varstr_cmp. Wire every ICU-provider comparison (ORDER BY, comparisons, btree indexes, sorting, min/max, DISTINCT/GROUP BY sort paths) to it; pg_collation_actual_version / collversion 153.144. Oracle test: ORDER BY over a large varied string set (accents, case, punctuation, digits, CJK, emoji, Hangul, combining marks) identical to stock for und-x-icu / en-x-icu.
@@ -1415,7 +1416,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks drop (report); stock 0 diffs.
 
 ### P1-246 REINDEX/CREATE INDEX CONCURRENTLY must build from an MVCC snapshot (indexing in parallel schedule)
-- status: todo
+- status: doing (agent, branch p1-246)
 - deps: —
 - owns: crates/query (indexcmds concurrent build), crates/storage (index build scan visibility)
 - do: 205 run: indexing passes alone but fails in the full schedule — after `delete from idxpart11 where b = 0; reindex index concurrently idxpart11_expr_idx;` we raise "division by zero": the build evaluates the index expression on the deleted (recently dead, held by other sessions' snapshots) row. Stock's concurrent builds (index_concurrently_build / validate_index) scan with a registered MVCC snapshot (heapam_index_build_range_scan with snapshot != SnapshotAny), so deleted rows aren't seen; non-concurrent builds index RECENTLY_DEAD tuples but upstream also handles expression errors there the same way (check). Reproduce with a second session holding an old snapshot (REPEATABLE READ transaction open) while deleting and reindexing.
@@ -2133,6 +2134,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-244: ICU collations sort like stock (Rust UCA, CLDR 49 root); oracle test identical.
 - P1-242: create_view passes (restrict_nonsystem_relation_kind, deparse fixes).
 - P1-240: DML plan sweep (whole rows, RLS InitPlans, hash join unmatched order, row marks); 25→10 hunks in returning/rowsecurity/merge/rowtypes.
 - P1-241: alter_table/updatable_views fixes (system catalogs, DETACH CONCURRENTLY, array type renames, view column updatability).
