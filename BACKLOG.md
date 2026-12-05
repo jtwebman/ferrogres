@@ -1608,7 +1608,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: eval-plan-qual-trigger passes; eval-plan-qual differs only in EXPLAIN shape.
 
 ### P2-37 speculative insertion for INSERT ... ON CONFLICT (spec tokens)
-- status: todo
+- status: doing (agent, branch p2-37)
 - deps: P2-23
 - owns: crates/storage/src/heapam.rs (heap_insert speculative, heap_finish_speculative, heap_abort_speculative + WAL), crates/storage lmgr (spectoken lock tag, SpeculativeInsertionWait, pg_locks rows), crates/query/src/exec/modify.rs (ExecInsert speculative path), nbtree check_unique (wait on the token)
 - do: P2-23 made ON CONFLICT wait for in-progress inserters and retry, but two sessions that both pass the arbiter check before either inserts still collide in the unique index: the second gets `duplicate key value violates unique constraint` instead of DO NOTHING/UPDATE. Stock (nodeModifyTable.c ExecInsert speculative branch): insert the heap tuple with a speculative token in t_ctid, index with UNIQUE_CHECK_PARTIAL/ExecInsertIndexTuples(noDupErr), recheck the arbiters; on conflict super-delete the tuple (heap_abort_speculative, XLH_DELETE_IS_SUPER) and start over; waiters on a speculative tuple wait on the token (lmgr.c SpeculativeInsertionWait, `spectoken` in pg_locks), not the xact. Spec: insert-conflict-specconflict (hangs until the watchdog today).
