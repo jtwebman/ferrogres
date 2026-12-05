@@ -1355,11 +1355,26 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: both diffs gone; plpgsql stock tests pass; stock 0 diffs.
 
 ### P1-238 polymorphic SQL SRF in select list stores declared (anyelement) result types
-- status: doing (agent, branch p1-238)
+- status: done
+- note: shared resolve_polymorphic (resolve_polymorphic_tupdesc on actual arg types) used by SetCall::make_record and record_columns_in; check_field_type exact again.
 - deps: —
 - owns: crates/query (SRF result typing for polymorphic SQL functions)
 - do: from P1-237: `SELECT information_schema._pg_expandarray(ARRAY[5::oid,6])` fails "output of type anyelement is not supported yet"; the composite result of a polymorphic SQL function used as an SRF in the target list keeps declared OUT types instead of resolved ones (funcapi.c resolve_polymorphic_tupdesc). Then make exec/record.rs check_field_type exact again (remove the ponytail skip).
 - done when: the query matches stock; field-select check exact; stock 0 diffs.
+
+### P1-239 DDL sweep: create_type, create_index, indexing
+- status: doing (agent, branch p1-239)
+- deps: —
+- owns: crates/query (typecmds typmod in/out, indexcmds CONCURRENTLY/REINDEX checks, partitioned index naming/attach, DROP COLUMN dependents), crates/catalog
+- do: 203 run: create_type (14 hunks: user type typmod_in/typmod_out → "type modifier is not allowed for type \"%s\"" / "type modifier cannot be specified for shell type \"%s\"", widget input syntax error, follow-on mytab/myvarchar_lower errors); create_index (15: CREATE INDEX CONCURRENTLY / REINDEX TABLE|SCHEMA CONCURRENTLY "cannot run inside a transaction block", REINDEX CONCURRENTLY warnings for invalid / exclusion indexes, concur_reindex_ind5 follow-ons); indexing (16: partitioned expression index child names idxpart1_expr_idx, "multiple primary keys for table \"%s\" are not allowed", "DROP COLUMN of a column with dependent objects in catalog 1259 is not supported yet").
+- done when: counts drop substantially (report); stock 0 diffs.
+
+### P1-240 DML plan sweep: merge, returning, rowsecurity, rowtypes
+- status: doing (agent, branch p1-240)
+- deps: —
+- owns: crates/query (plan: ModifyTable result rel naming/aliasing, row marks/junk columns, whole-row Var r.*, RLS InitPlans with join removal, MERGE join order/outputs)
+- do: 203 run: returning (9: `Update on pg_temp.foo foo_1` alias/naming, junk ctid/tableoid columns, scan alias), merge (6: trigger/action row order (2,20) DELETE before UPDATE, MERGE join side/outputs with SubPlan join filter), rowsecurity (6: unused InitPlan from a removed rel's RLS qual kept in stock; Result over Append for `SELECT *, t1`), rowtypes (4: `r.*` whole-row Var kept as one Var instead of ROW(r.a, r.b) expansion in a CTE scan; IS NULL on a whole row; subquery pull-up of FROM-less select feeding a SubPlan).
+- done when: counts drop (report); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2073,6 +2088,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-238: polymorphic SQL SRF result types resolved outside FROM.
 - P1-237: fixed P1-231 regressions (plpgsql trigger row typmods, field select on anyelement).
 - P1-236: extended statistics in selectivity; stats_ext 47→11.
 - P1-235: window pathkeys, LIMIT-aware join search, parallel DISTINCT; window 5→2, select_distinct 7→2.
