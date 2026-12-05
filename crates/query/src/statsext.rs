@@ -10,7 +10,6 @@ use types::Datum;
 
 const TEXT: Oid = 25;
 const BOOL: Oid = 16;
-const PG_STATISTIC_EXT_DATA_RELID: Oid = 3429;
 
 pub(crate) const EXT_ARGS: &[ArgInfo] = &[
     ai("schemaname", TEXT),
@@ -109,11 +108,8 @@ fn clear_extended(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let cat = c.cat();
     if let Some(st) = find_statext(&c, &cat, relid, &args, false) {
         let inh = a[4].as_ref().unwrap().as_bool();
-        cat.catalog_delete(c.env.xact, PG_STATISTIC_EXT_DATA_RELID, 2, |v| {
-            v[0].as_ref().map(|d| d.as_oid()) == Some(st.oid)
-                && v[1].as_ref().map(|d| d.as_bool()) == Some(inh)
-        })?;
-        c.env.xact.command_counter_increment()?;
+        let oid = st.oid;
+        c.set_cat(cat.clear_statext_data(c.env.xact, |o, i| o == oid && i == inh)?);
     }
     Ok(Some(Datum::ByVal(0)))
 }

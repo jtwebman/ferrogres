@@ -660,17 +660,7 @@ fn exec_vacuum_inner(
                 }
                 // statext_store: replaces the object's row
                 for t in a.ext {
-                    let oid = t[0].as_ref().map(|d| d.as_oid());
-                    cur.as_ref().unwrap_or(cat).catalog_upsert(
-                        ctx.xact,
-                        catalog::PG_STATISTIC_EXT_DATA,
-                        |v| {
-                            v[0].as_ref().map(|d| d.as_oid()) == oid
-                                && v[1].as_ref().map(|d| d.as_bool()) == Some(false)
-                        },
-                        &t,
-                    )?;
-                    ctx.xact.command_counter_increment()?;
+                    cur = Some(cur.as_ref().unwrap_or(cat).put_statext_data(ctx.xact, t)?);
                 }
                 set_stats(&mut cur, relid, a.pages, a.totalrows as f32, None)?;
             } else if r.relkind == b'p'

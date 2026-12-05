@@ -249,8 +249,7 @@ pub(crate) fn extended_update(c: &Ctx, a: &Args) -> Result<bool> {
             t[2 + i] = v;
         }
     }
-    cat.catalog_upsert(x, PG_STATISTIC_EXT_DATA_RELID, key, &t)?;
-    x.command_counter_increment()?;
+    c.set_cat(cat.put_statext_data(x, t)?);
     Ok(success)
 }
 
