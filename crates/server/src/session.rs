@@ -385,6 +385,7 @@ fn run<S: Read + Write>(
             catalogs: shared.catalogs.clone(),
             db: db.oid,
             dbname: database.clone(),
+            pid,
         })),
         xact_started: false,
         prepared: HashMap::new(),

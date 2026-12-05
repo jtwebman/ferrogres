@@ -87,6 +87,8 @@ pub(crate) struct TransamState {
 #[derive(Debug)]
 struct Proc {
     xid: TransactionId,
+    /// The transaction's lock owner (who holds the xid's lock).
+    owner: u64,
     subxids: Vec<TransactionId>,
     overflowed: bool,
 }
@@ -196,6 +198,35 @@ impl Cluster {
             Ok(top) => top != xid && overflowed.contains(&top),
             Err(_) => false,
         }
+    }
+
+    /// The lock owner of the running transaction `xid` belongs to (who
+    /// holds its transaction lock, lock.c `LOCKTAG_TRANSACTION`).
+    pub(crate) fn xid_owner(&self, xid: TransactionId) -> Option<u64> {
+        let own = |x: TransactionId| {
+            (self.transam.lock().running.iter())
+                .find(|p| p.xid == x || p.subxids.contains(&x))
+                .map(|p| p.owner)
+        };
+        own(xid).or_else(|| {
+            // an overflowed subxid is only in pg_subtrans
+            let top = self.subtrans.topmost(xid).ok()?;
+            (top != xid && self.xid_in_progress(xid)).then_some(())?;
+            own(top)
+        })
+    }
+
+    /// The xids running transactions hold locks on: `(owner, xid)` for
+    /// each top xid and cached subxid.
+    pub(crate) fn running_xids(&self) -> Vec<(u64, TransactionId)> {
+        let st = self.transam.lock();
+        (st.running.iter())
+            .flat_map(|p| {
+                std::iter::once(p.xid)
+                    .chain(p.subxids.iter().copied())
+                    .map(|x| (p.owner, x))
+            })
+            .collect()
     }
 
     /// `ReadNextFullTransactionId` (for xid8funcs.c, added by P1-134).
@@ -632,6 +663,7 @@ impl Transaction {
         match parent {
             None => st.running.push(Proc {
                 xid,
+                owner: self.lock_owner,
                 subxids: Vec::new(),
                 overflowed: false,
             }),
@@ -1315,6 +1347,7 @@ impl Drop for Transaction {
         if !self.done.get() {
             let _ = self.finish(false);
         }
+        self.cluster.locks.forget_owner(self.lock_owner);
     }
 }
 

@@ -362,8 +362,34 @@ pub fn native(prosrc: &str) -> Option<Native> {
                         None,
                     ])
                 }))
+                .chain(other_backend_locks(cx.env()?.xact, s.backend_pid))
                 .collect();
             Ok(Box::new(rows.into_iter()))
+        }),
+        // lockfuncs.c pg_blocking_pids
+        "pg_blocking_pids" => Scalar(|cx, a| {
+            let pid = a[0].as_ref().unwrap().as_i32();
+            let pids = cx.env()?.xact.cluster().blocking_pids(pid);
+            Ok(Some(int4_array(pids)))
+        }),
+        // lockfuncs.c pg_safe_snapshot_blocking_pids: no SSI yet, so no
+        // safe-snapshot waits (predicate.c GetSafeSnapshotBlockingPids)
+        "pg_safe_snapshot_blocking_pids" => Scalar(|_, _| Ok(Some(int4_array(Vec::new())))),
+        // waitfuncs.c pg_isolation_test_session_is_blocked (no injection
+        // points or safe-snapshot waits here)
+        "pg_isolation_test_session_is_blocked" => Scalar(|cx, a| {
+            let pid = a[0].as_ref().unwrap().as_i32();
+            let arr = a[1].as_ref().unwrap();
+            let items = types::array::Array::decode(arr.as_bytes(), &INT4_ELEM)?.items;
+            if items.iter().any(Option::is_none) {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "array must not contain nulls"
+                ));
+            }
+            let blocking = cx.env()?.xact.cluster().blocking_pids(pid);
+            let hit = (items.iter().flatten()).any(|d| blocking.contains(&d.as_i32()));
+            Ok(Some(Datum::from_bool(hit)))
         }),
         // misc.c pg_get_catalog_foreign_keys
         "pg_get_catalog_foreign_keys" => Set(|cx, _| {
@@ -1517,6 +1543,50 @@ fn setseed(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 
 /// matches src/backend/utils/adt/misc.c pg_sleep: NaN and non-positive
 /// mean no wait; a query cancel (or `statement_timeout`) interrupts.
+fn int4_array(v: Vec<i32>) -> Datum {
+    let items = v.into_iter().map(|p| Some(Datum::from_i32(p))).collect();
+    types::array::Array::from_items(INT4, items).encode(&INT4_ELEM)
+}
+
+/// `pg_lock_status` rows of the other backends' locks (lock.c
+/// `GetLockStatusData`); ours come from the session.
+fn other_backend_locks(x: &storage::Transaction, me: i32) -> Vec<Result<Row>> {
+    use storage::lmgr::LockTag;
+    let text = |s: &str| Some(text(s.as_bytes().to_vec()));
+    let mut locks = x.cluster().lock_status();
+    locks.retain(|l| l.pid != me);
+    locks.sort_by_key(|l| (l.pid, l.tag, l.mode, !l.granted));
+    (locks.into_iter())
+        .map(|l| {
+            let mut r: Row = vec![None; 16];
+            match l.tag {
+                LockTag::Rel(t) if t.3 == 0 => {
+                    r[0] = text("relation");
+                    r[1] = Some(Datum::from_oid(t.0));
+                    r[2] = Some(Datum::from_oid(t.1));
+                }
+                LockTag::Rel(t) => {
+                    r[0] = text("advisory");
+                    r[1] = Some(Datum::from_oid(t.0));
+                    r[7] = Some(Datum::from_oid(t.1));
+                    r[8] = Some(Datum::from_oid(t.2));
+                    r[9] = Some(Datum::from_i16(t.3 as i16));
+                }
+                LockTag::Xid(xid) => {
+                    r[0] = text("transactionid");
+                    r[6] = Some(Datum::from_oid(xid));
+                }
+            }
+            r[10] = text("1/1");
+            r[11] = Some(Datum::from_i32(l.pid));
+            r[12] = text(crate::lockcmds::mode_name(l.mode));
+            r[13] = Some(Datum::from_bool(l.granted));
+            r[14] = Some(Datum::from_bool(false));
+            Ok(r)
+        })
+        .collect()
+}
+
 fn env_advisory(s: &crate::Session, x: &storage::Transaction) -> Vec<(storage::lmgr::RelTag, i32)> {
     let mut v = x.advisory_locks();
     if let Some(sl) = s.advisory.get() {
@@ -1562,10 +1632,9 @@ fn advisory(
     } else {
         storage::lmgr::EXCLUSIVE
     };
-    let sl = env
-        .session
-        .advisory
-        .get_or_init(|| storage::lmgr::SessionLocks::new(env.xact.cluster()));
+    let sl = env.session.advisory.get_or_init(|| {
+        storage::lmgr::SessionLocks::new(env.xact.cluster(), env.session.backend_pid)
+    });
     let got = match (op, xact) {
         (Adv::Unlock, _) => {
             let ok = sl.unlock(tag, mode);

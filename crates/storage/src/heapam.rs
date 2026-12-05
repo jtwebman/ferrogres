@@ -773,7 +773,7 @@ fn multi_wait(
                 return Ok(None);
             }
         } else {
-            c.xact_wait(xid, w, oper, tid)?;
+            x.xact_wait(xid, w, oper, tid)?;
         }
     }
     Ok(Some(remain))
@@ -907,7 +907,7 @@ fn lock_for_change<'c>(
         } else {
             let Some(w) = w else { return being };
             drop(pool);
-            c.xact_wait(xwait, w, oper, tid)?;
+            x.xact_wait(xwait, w, oper, tid)?;
             (pool, t) = locked_tuple(c, rel, tid)?;
             if xmax_changed(&t, xwait, infomask) {
                 continue;
@@ -1051,7 +1051,7 @@ pub fn lock_tuple(
                     }
                 } else if c.xid_in_progress(xwait) {
                     match policy {
-                        WaitPolicy::Block => c.xact_wait(xwait, w, Oper::Lock, tid)?,
+                        WaitPolicy::Block => x.xact_wait(xwait, w, Oper::Lock, tid)?,
                         WaitPolicy::Skip => return Ok(Err(TmFailure::WouldBlock)),
                         WaitPolicy::Error => return Err(would_block()),
                     }

@@ -11,6 +11,9 @@
 //! ends (a subtransaction's own go when it aborts), waiters queued in
 //! arrival order.
 //!
+//! Introspection (lock.c `GetLockStatusData`, `GetBlockerStatusData`):
+//! [`Cluster::lock_status`], [`Cluster::blocking_pids`] by backend pid.
+//!
 //! Not here yet: tuple locks that queue waiters fairly, other lock tags,
 //! deadlock detection (a deadlock waits until `lock_timeout` or a cancel).
 
@@ -68,10 +71,14 @@ impl Wait<'_> {
     }
 }
 
-impl Cluster {
+impl Transaction {
     /// `XactLockTableWait`: block until `xid` is no longer running. A query
-    /// cancel or `lock_timeout` ends the wait with stock's errors.
+    /// cancel or `lock_timeout` ends the wait with stock's errors. While
+    /// it waits, [`Cluster::lock_status`] shows it wanting ShareLock on the
+    /// xid.
     pub fn xact_wait(&self, xid: TransactionId, w: &Wait, oper: Oper, tid: Tid) -> Result<()> {
+        let c = self.cluster();
+        let _waiting = XidWait::new(&c.locks, self.lock_owner, xid);
         let deadline = (w.lock_timeout > 0)
             .then(|| Instant::now() + Duration::from_millis(w.lock_timeout.into()));
         let fail = |mut e: PgError| {
@@ -93,7 +100,7 @@ impl Cluster {
             Err(e)
         };
         loop {
-            if !self.xid_in_progress(xid) {
+            if !c.xid_in_progress(xid) {
                 return Ok(());
             }
             if w.cancel.load(Ordering::Relaxed) {
@@ -110,11 +117,29 @@ impl Cluster {
             }
             // The cancel flag isn't tied to the condition variable: wake
             // now and then to look at it.
-            let st = self.transam.lock();
-            let _ = self
-                .transam
-                .ended
-                .wait_timeout(st, Duration::from_millis(10));
+            let st = c.transam.lock();
+            let _ = c.transam.ended.wait_timeout(st, Duration::from_millis(10));
+        }
+    }
+}
+
+/// Marks an owner as waiting for `xid` until dropped (`PGPROC.waitLock`
+/// on the xid's lock tag).
+struct XidWait<'a>(&'a LockTable, u64);
+
+impl<'a> XidWait<'a> {
+    fn new(lt: &'a LockTable, owner: u64, xid: TransactionId) -> XidWait<'a> {
+        if let Some(p) = lt.procs().get_mut(&owner) {
+            p.1 = Some(xid);
+        }
+        XidWait(lt, owner)
+    }
+}
+
+impl Drop for XidWait<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.procs().get_mut(&self.1) {
+            p.1 = None;
         }
     }
 }
@@ -185,6 +210,9 @@ pub(crate) struct LockTable {
     map: Mutex<HashMap<RelTag, Entry>>,
     changed: Condvar,
     next_owner: AtomicU64,
+    /// Lock owners' backend pids (`PGPROC.pid`) and the xid each waits
+    /// for in [`Transaction::xact_wait`], if any.
+    procs: Mutex<HashMap<u64, (i32, Option<TransactionId>)>>,
 }
 
 /// One lockable relation: who holds which modes (bit masks) and who
@@ -242,6 +270,19 @@ impl LockTable {
         self.next_owner.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    fn procs(&self) -> MutexGuard<'_, HashMap<u64, (i32, Option<TransactionId>)>> {
+        self.procs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_pid(&self, owner: u64, pid: i32) {
+        self.procs().insert(owner, (pid, None));
+    }
+
+    /// The owner is gone: its pid is no longer shown.
+    pub(crate) fn forget_owner(&self, owner: u64) {
+        self.procs().remove(&owner);
+    }
+
     fn release(&self, owner: u64, locks: &[(RelTag, i32)]) {
         let mut m = self.lock();
         for &(tag, mode) in locks {
@@ -282,7 +323,132 @@ pub enum Got {
     No,
 }
 
+/// What a lock is on, as `pg_locks` shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LockTag {
+    /// A relation or advisory lock tag ([`RelTag`]).
+    Rel(RelTag),
+    /// A transaction's xid (`LOCKTAG_TRANSACTION`).
+    Xid(TransactionId),
+}
+
+/// One holder or waiter of a lock (`LockInstanceData`, one per mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockInstance {
+    pub pid: i32,
+    pub tag: LockTag,
+    pub mode: i32,
+    pub granted: bool,
+}
+
+impl Cluster {
+    /// `GetLockStatusData` for the backends with a pid: relation and
+    /// advisory locks held and awaited, each running xid held in
+    /// ExclusiveLock by its backend, and `XactLockTableWait`'s waiters
+    /// wanting ShareLock on the xid.
+    pub fn lock_status(&self) -> Vec<LockInstance> {
+        let procs = self.locks.procs().clone();
+        let mut out = Vec::new();
+        for (tag, e) in self.locks.lock().iter() {
+            let tag = LockTag::Rel(*tag);
+            for &(o, mask) in &e.granted {
+                let Some(&(pid, _)) = procs.get(&o) else {
+                    continue;
+                };
+                for mode in (ACCESS_SHARE..=ACCESS_EXCLUSIVE).filter(|&m| mask & bit(m) != 0) {
+                    out.push(LockInstance {
+                        pid,
+                        tag,
+                        mode,
+                        granted: true,
+                    });
+                }
+            }
+            for &(o, mode) in &e.waiting {
+                if let Some(&(pid, _)) = procs.get(&o) {
+                    out.push(LockInstance {
+                        pid,
+                        tag,
+                        mode,
+                        granted: false,
+                    });
+                }
+            }
+        }
+        for (o, xid) in self.running_xids() {
+            if let Some(&(pid, _)) = procs.get(&o) {
+                let tag = LockTag::Xid(xid);
+                out.push(LockInstance {
+                    pid,
+                    tag,
+                    mode: EXCLUSIVE,
+                    granted: true,
+                });
+            }
+        }
+        for &(pid, xid) in procs.values() {
+            if let Some(xid) = xid {
+                let tag = LockTag::Xid(xid);
+                out.push(LockInstance {
+                    pid,
+                    tag,
+                    mode: SHARE,
+                    granted: false,
+                });
+            }
+        }
+        out
+    }
+
+    /// The pids blocking backend `pid`'s lock wait (lock.c
+    /// `GetBlockerStatusData` + lockfuncs.c `pg_blocking_pids`): holders
+    /// of a conflicting mode (hard blocks) and waiters ahead of it wanting
+    /// one (soft blocks); for a wait on an xid, the backend running it.
+    /// Each pid once.
+    pub fn blocking_pids(&self, pid: i32) -> Vec<i32> {
+        let procs = self.locks.procs().clone();
+        let mine = |o: &u64| procs.get(o).is_some_and(|p| p.0 == pid);
+        let pid_of = |o: &u64| procs.get(o).map(|p| p.0);
+        let mut out = Vec::new();
+        for e in self.locks.lock().values() {
+            for (pos, &(o, mode)) in e.waiting.iter().enumerate() {
+                if !mine(&o) {
+                    continue;
+                }
+                let c = CONFLICTS[mode as usize];
+                let hard = (e.granted.iter()).filter(|&&(g, m)| !mine(&g) && m & c != 0);
+                out.extend(hard.filter_map(|g| pid_of(&g.0)));
+                // an owner already holding a lock here went ahead of the
+                // queue ([`Entry::blocked`])
+                if e.held_by(o) == 0 {
+                    let soft =
+                        (e.waiting[..pos].iter()).filter(|&&(w, m)| !mine(&w) && bit(m) & c != 0);
+                    out.extend(soft.filter_map(|w| pid_of(&w.0)));
+                }
+            }
+        }
+        for (_, xid) in procs.values().filter(|p| p.0 == pid) {
+            if let Some(o) = xid.and_then(|x| self.xid_owner(x)) {
+                out.extend(pid_of(&o).filter(|&p| p != pid));
+            }
+        }
+        let mut seen = Vec::new();
+        out.retain(|p| {
+            let new = !seen.contains(p);
+            seen.push(*p);
+            new
+        });
+        out
+    }
+}
+
 impl Transaction {
+    /// Name the backend this transaction runs in (`MyProcPid`), for
+    /// `pg_locks` and `pg_blocking_pids`.
+    pub fn set_pid(&self, pid: i32) {
+        self.cluster().locks.set_pid(self.lock_owner, pid);
+    }
+
     /// Set what lock waits honour from now on.
     pub fn set_lock_wait(&self, w: LockWait) {
         *self.lock_wait.borrow_mut() = w;
@@ -475,10 +641,13 @@ pub struct SessionLocks {
 }
 
 impl SessionLocks {
-    pub fn new(cluster: &std::sync::Arc<Cluster>) -> SessionLocks {
+    /// The advisory locks of the session with backend pid `pid`.
+    pub fn new(cluster: &std::sync::Arc<Cluster>, pid: i32) -> SessionLocks {
+        let owner = cluster.locks.new_owner();
+        cluster.locks.set_pid(owner, pid);
         SessionLocks {
             cluster: cluster.clone(),
-            owner: cluster.locks.new_owner(),
+            owner,
             held: Default::default(),
         }
     }
@@ -533,5 +702,6 @@ impl SessionLocks {
 impl Drop for SessionLocks {
     fn drop(&mut self) {
         self.unlock_all();
+        self.cluster.locks.forget_owner(self.owner);
     }
 }

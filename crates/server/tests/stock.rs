@@ -8086,6 +8086,96 @@ fn table_locks() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-22: lock-wait introspection from a fourth session: pg_blocking_pids,
+/// pg_isolation_test_session_is_blocked, pg_safe_snapshot_blocking_pids
+/// and pg_locks' waiting rows, for a table lock (hard and soft blockers),
+/// a row wait (on the updater's transactionid) and an advisory lock.
+#[test]
+fn lock_wait_introspection() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let blockers = "select k, pg_blocking_pids(pid) = coalesce((select array_agg(b.pid order by b.k) \
+                    from bp b where b.k = any(string_to_array(w, ','))), '{}') as ok, \
+                    pg_isolation_test_session_is_blocked(pid, (select array_agg(pid) from bp)) as blocked \
+                    from bp, (values ('s0', ''), ('s1', 's0'), ('s2', 's1')) v(k2, w) where k = k2 order by k";
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table bp (k text primary key, pid int)")),
+        (0, Run("create table blt (a int)")),
+        (0, Run("insert into blt values (1)")),
+        (0, Run("insert into bp values ('s0', pg_backend_pid())")),
+        (1, Run("insert into bp values ('s1', pg_backend_pid())")),
+        (2, Run("insert into bp values ('s2', pg_backend_pid())")),
+        // table lock: s1 waits for s0 (hard), s2 queues behind s1 (soft)
+        (0, Run("begin")),
+        (0, Run("lock table blt in access share mode")),
+        (1, Run("begin")),
+        (1, Blocks("lock table blt in access exclusive mode")),
+        (2, Blocks("select * from blt")),
+        (3, Run(blockers)),
+        (
+            3,
+            Run(
+                "select k, l.mode, l.granted from pg_locks l join bp using (pid) \
+                 where l.locktype = 'relation' and l.relation = 'blt'::regclass order by 1, 2, 3",
+            ),
+        ),
+        (
+            3,
+            Run("select k, pg_safe_snapshot_blocking_pids(pid) from bp order by k"),
+        ),
+        (
+            3,
+            Run("select pg_isolation_test_session_is_blocked(pid, '{0}') from bp where k = 's1'"),
+        ),
+        (0, Run("commit")),
+        (1, Await),
+        (1, Run("commit")),
+        (2, Await),
+        // row wait: s1 waits for s0's transaction
+        (0, Run("begin")),
+        (0, Run("update blt set a = 2")),
+        (1, Blocks("update blt set a = 3")),
+        (
+            3,
+            Run(
+                "select k, pg_blocking_pids(pid) = array[(select pid from bp where k = 's0')] \
+                 from bp where k = 's1'",
+            ),
+        ),
+        (
+            3,
+            Run(
+                "select w.k, wl.mode, h.k as holder, hl.mode from pg_locks wl join bp w using (pid), \
+                 pg_locks hl join bp h on h.pid = hl.pid where wl.locktype = 'transactionid' \
+                 and not wl.granted and hl.locktype = 'transactionid' and hl.granted \
+                 and hl.transactionid = wl.transactionid",
+            ),
+        ),
+        // (rollback: a READ COMMITTED recheck after a commit is P2-23)
+        (0, Run("rollback")),
+        (1, Await),
+        // advisory lock
+        (0, Run("select pg_advisory_lock(42)")),
+        (1, Blocks("select pg_advisory_lock(42)")),
+        (3, Run(blockers)),
+        (0, Run("select pg_advisory_unlock(42)")),
+        (1, Await),
+        (1, Run("select pg_advisory_unlock(42)")),
+        (3, Run(blockers)),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 4, steps), lock_steps(&ours, 4, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P1-122: one session creating tables while another runs VACUUM FULL
 /// pg_class keeps every committed table (the rewrite used to copy
 /// pg_class without the rows committed meanwhile).

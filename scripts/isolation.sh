@@ -7,6 +7,7 @@
 #   --save:  write tests/isolation-passcount.txt and tests/isolation-passlist.txt.
 # Env: ISOLATION_STOCK=1  run against a stock server (pg-install) instead, to validate the harness.
 #      ISOLATION_TIMEOUT  seconds before a hung isolationtester is killed (default 90).
+#      ISOLATION_SPECS    space-separated spec names to run instead of the whole schedule.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
@@ -61,9 +62,9 @@ total=0; : > "$out/run.log"; : > "$out/all.diffs"
 # One pg_isolation_regress run per spec on a fresh database, so a spec that dies half way
 # (leaving tables behind) can't cascade "already exists" failures into the later ones.
 # pg_isolation_regress finds isolationtester next to itself; specs are read from inputdir/specs.
-for t in $(grep -E '^test:' "$iso/isolation_schedule" | sed 's/^test://'); do
+for t in ${ISOLATION_SPECS:-$(grep -E '^test:' "$iso/isolation_schedule" | sed 's/^test://')}; do
   total=$((total+1))
-  "$build/pg-install/bin/dropdb" -h "$sock" -p "$port" -U postgres --if-exists isolation_regression > /dev/null 2>&1
+  "$build/pg-install/bin/dropdb" -h "$sock" -p "$port" -U postgres --force --if-exists isolation_regression > /dev/null 2>&1
   "$build/pg-install/bin/createdb" -h "$sock" -p "$port" -U postgres isolation_regression || exit 1
   "$build/pg/src/test/isolation/pg_isolation_regress" --host="$sock" --port="$port" --user=postgres \
     --use-existing --bindir="$build/pg-install/bin" \
