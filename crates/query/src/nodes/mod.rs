@@ -788,8 +788,11 @@ impl RowExpr {
         let Some(Expr::Var(v)) = self.args.first() else {
             return None;
         };
+        // a `record` row: a subquery's / CTE's whole-row Var the analyzer
+        // expanded, still over that relation (not pulled up)
+        let record_ok = self.wholerow.0 == v.varno && self.wholerow.2 == v.varlevelsup;
         (self.row_format == parser::ast::CoercionForm::ImplicitCast
-            && self.row_typeid != 2249
+            && (self.row_typeid != 2249 || record_ok)
             && v.varattno == 1
             && self.args.iter().enumerate().all(|(i, a)| match a {
                 Expr::Var(w) => {

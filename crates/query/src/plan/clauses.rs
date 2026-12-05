@@ -93,6 +93,72 @@ pub(crate) fn bool_const(v: Option<bool>) -> Expr {
     })
 }
 
+/// `ROW(...) IS [NOT] NULL` as scalar tests of the row's fields
+/// (clauses.c eval_const_expressions T_NullTest).
+fn row_null_test(r: &RowExpr, n: &NullTest, nonnullable: impl Fn(&Expr) -> bool) -> Expr {
+    let is_null = n.nulltesttype == NullTestType::IsNull;
+    let mut tests = Vec::new();
+    for a in &r.args {
+        if let Expr::Const(k) = a {
+            if k.value.is_none() != is_null {
+                return bool_const(Some(false));
+            }
+            continue;
+        }
+        if nonnullable(a) {
+            if is_null {
+                return bool_const(Some(false));
+            }
+            continue;
+        }
+        tests.push(Expr::NullTest(NullTest {
+            arg: Box::new(a.clone()),
+            nulltesttype: n.nulltesttype,
+            argisrow: false,
+            location: n.location,
+        }));
+    }
+    match tests.len() {
+        0 => bool_const(Some(true)),
+        1 => tests.pop().unwrap(),
+        _ => bool_expr(BoolExprType::And, tests),
+    }
+}
+
+/// The NullTests of the whole-row references to relation `rti` (at query
+/// depth `depth`) that pull-up replaced with ROWs of the relation's
+/// outputs, as fields tests (stock's eval_const_expressions runs after
+/// pull_up_subqueries; ours before, which leaves those whole rows alone).
+pub(crate) fn expand_whole_row_null_tests(q: &mut Query, depth: u32, rti: usize) {
+    fn expr(e: &mut Expr, depth: u32, rti: usize) {
+        for c in e.children_mut() {
+            expr(c, depth, rti);
+        }
+        match e {
+            Expr::NullTest(n)
+                if n.argisrow
+                    && matches!(&*n.arg, Expr::Row(r) if r.wholerow.0 == rti && r.wholerow.2 == depth) =>
+            {
+                let Expr::Row(r) = &*n.arg else { unreachable!() };
+                *e = row_null_test(r, n, |_| false);
+            }
+            Expr::SubLink(s) => expand_whole_row_null_tests(&mut s.subselect, depth + 1, rti),
+            _ => {}
+        }
+    }
+    for e in q.exprs_mut() {
+        expr(e, depth, rti);
+    }
+    for rte in &mut q.rtable {
+        if let RteKind::Subquery(sq) = &mut rte.kind {
+            expand_whole_row_null_tests(sq, depth + 1, rti);
+        }
+    }
+    for c in &mut q.cte_list {
+        expand_whole_row_null_tests(&mut c.query, depth + 1, rti);
+    }
+}
+
 /// A `make_andclause` / `make_orclause`.
 fn bool_expr(boolop: BoolExprType, args: Vec<Expr>) -> Expr {
     Expr::Bool(BoolExpr {
@@ -773,44 +839,16 @@ impl Ece<'_, '_> {
             Expr::NullTest(mut n) => {
                 *n.arg = self.fold(*n.arg)?;
                 // clauses.c: ROW(...) IS [NOT] NULL as scalar tests of its
-                // fields (not a table's whole-row reference, a Var upstream)
+                // fields (not a whole-row reference, a Var upstream: a
+                // subquery's is expanded when pull-up replaces it)
                 if n.argisrow
                     && let Expr::Row(r) = &*n.arg
                     && !(r.row_format == CoercionForm::ImplicitCast
                         && r.row_typeid != RECORDOID
                         && r.colnames.is_empty())
+                    && r.table_whole_row().is_none()
                 {
-                    let is_null = n.nulltesttype == NullTestType::IsNull;
-                    let mut tests = Vec::new();
-                    for a in &r.args {
-                        if let Expr::Const(k) = a {
-                            if k.value.is_none() != is_null {
-                                return Ok(bool_const(Some(false)));
-                            }
-                            continue;
-                        }
-                        if self.nonnullable(a) {
-                            if is_null {
-                                return Ok(bool_const(Some(false)));
-                            }
-                            continue;
-                        }
-                        tests.push(Expr::NullTest(NullTest {
-                            arg: Box::new(a.clone()),
-                            nulltesttype: n.nulltesttype,
-                            argisrow: false,
-                            location: n.location,
-                        }));
-                    }
-                    return Ok(match tests.len() {
-                        0 => bool_const(Some(true)),
-                        1 => tests.pop().unwrap(),
-                        _ => Expr::Bool(BoolExpr {
-                            boolop: BoolExprType::And,
-                            args: tests,
-                            location: Loc(-1),
-                        }),
-                    });
+                    return Ok(row_null_test(r, &n, |a| self.nonnullable(a)));
                 }
                 match &*n.arg {
                     Expr::Const(k) if !n.argisrow => bool_const(Some(match n.nulltesttype {

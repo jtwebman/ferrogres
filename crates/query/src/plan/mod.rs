@@ -1074,6 +1074,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 // table (EXPLAIN's prefix rule counts it).
                 let dead = std::mem::replace(&mut q.rtable[i], inner);
                 q.rtable.push(dead);
+                // its whole-row references are ROWs of the VALUES columns now
+                clauses::expand_whole_row_null_tests(&mut q, 0, i + 1);
+                analyzejoins::rename_whole_rows(&mut q, 0, i + 1, 0);
             }
         }
     }

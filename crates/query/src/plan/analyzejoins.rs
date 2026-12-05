@@ -972,7 +972,7 @@ fn remove_self_join_rel(cat: &CatalogSnapshot, q: &Query, k: usize, r: usize) ->
 
 /// The whole-row references to relation `r` (`RowExpr.wholerow`, at
 /// query depth `depth`) are to `k`.
-fn rename_whole_rows(q: &mut Query, depth: u32, r: usize, k: usize) {
+pub(super) fn rename_whole_rows(q: &mut Query, depth: u32, r: usize, k: usize) {
     fn expr(e: &mut Expr, depth: u32, r: usize, k: usize) {
         match e {
             Expr::Row(row) if row.wholerow.0 == r && row.wholerow.2 == depth => row.wholerow.0 = k,

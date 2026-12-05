@@ -220,6 +220,10 @@ impl<'a> Ex<'a> {
                     _ => format!("column{fieldno}"),
                 })
             }
+            Expr::Param(p) => {
+                let (e, ctx, lvl) = self.param_refs.borrow().get(&p.paramid)?.clone();
+                self.field_name(&e, fieldno, ctx, lvl)
+            }
             Expr::Var(v) => match self.resolve(v.varno, v.varattno, ctx, lvl) {
                 Def::Expr(c) => self.field_name(&c.expr, fieldno, c.ctx, c.lvl),
                 Def::Rte(l, n) => {

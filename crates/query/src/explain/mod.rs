@@ -584,9 +584,10 @@ struct Shown<'a> {
 
 fn has_vars(e: &Expr) -> bool {
     !e.vars().is_empty() || {
+        // an InitPlan's output is a Param (pseudoconstant)
         let mut sps = Vec::new();
         subplans(e, &mut sps);
-        !sps.is_empty()
+        !sps.iter().all(|s| is_init_plan(s))
     }
 }
 
@@ -977,6 +978,8 @@ pub(crate) struct Ex<'a> {
     rtable_size: usize,
     /// What a PARAM_EXEC Param prints as (`find_param_referent`).
     params: RefCell<HashMap<usize, String>>,
+    /// The expression a SubPlan argument Param stands for (its field names).
+    param_refs: RefCell<HashMap<usize, (Expr, &'a Plan, usize)>>,
     printed: HashSet<usize>,
     /// Levels with MIN/MAX InitPlans: their childless `Result` is the
     /// one made for them (`RESULT_TYPE_MINMAX`).
@@ -1067,6 +1070,7 @@ impl<'a> Ex<'a> {
             rtable_size: p.levels.iter().map(|l| l.rtes.len()).sum::<usize>()
                 - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
             params: RefCell::default(),
+            param_refs: RefCell::default(),
             printed: HashSet::new(),
             minmax_levels: HashSet::new(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
@@ -1971,6 +1975,7 @@ impl<'a> Ex<'a> {
                 for (id, a) in sp.par_params.iter().zip(&sp.args) {
                     let s = self.referent(a, ctx, l);
                     self.params.borrow_mut().insert(*id, s);
+                    self.param_refs.borrow_mut().insert(*id, (a.clone(), ctx, l));
                 }
                 sps.push(sp);
             }
