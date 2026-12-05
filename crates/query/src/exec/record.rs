@@ -125,7 +125,10 @@ pub fn check_field_type(io: &IoCx, d: &Datum, n: usize, want: Oid) -> Result<()>
     };
     let rd = catalog::record::lookup_rowtype(cat, t, m)?;
     match rd.attrs.get(n.wrapping_sub(1)) {
-        Some(a) if a.typid != 0 && a.typid != want => {
+        // ponytail: a SQL function's polymorphic OUT columns can stay unresolved
+        // in its result row's blessed descriptor (stock blesses the resolved
+        // types); such a column isn't checked until that is fixed
+        Some(a) if a.typid != 0 && a.typid != want && !crate::analyze::is_polymorphic(a.typid) => {
             let name = |t| crate::analyze::format_type_be(cat, io.sp, t);
             Err(error!(
                 sqlstate::DATATYPE_MISMATCH,

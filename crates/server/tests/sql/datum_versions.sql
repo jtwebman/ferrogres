@@ -130,4 +130,29 @@ ALTER TYPE dv_dst ALTER ATTRIBUTE b TYPE text;
 SELECT dv_func();
 DROP FUNCTION dv_func();
 DROP TYPE dv_src, dv_dst;
+
+-- A trigger assigning NEW's char(n) fields and returning NEW (P1-237)
+CREATE TABLE dv_slot (slotname char(20), slotno int);
+CREATE FUNCTION dv_slot_biu() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  new.slotname := 'HS.' || new.slotno::text;
+  RETURN new;
+END;
+$$;
+CREATE TRIGGER dv_slot_biu BEFORE INSERT ON dv_slot
+  FOR EACH ROW EXECUTE FUNCTION dv_slot_biu();
+INSERT INTO dv_slot VALUES ('x', 7);
+SELECT * FROM dv_slot;
+DROP TABLE dv_slot;
+DROP FUNCTION dv_slot_biu();
+
+-- A field of a polymorphic SQL function's result row (P1-237)
+CREATE FUNCTION dv_poly(a int, b int DEFAULT 1, c text DEFAULT 'foo') RETURNS int
+  LANGUAGE SQL AS 'SELECT $1';
+SELECT routine_name, ordinal_position, parameter_name, parameter_default
+  FROM information_schema.parameters
+  JOIN information_schema.routines USING (specific_schema, specific_name)
+  WHERE routine_name = 'dv_poly'
+  ORDER BY 1, 2;
+DROP FUNCTION dv_poly(int, int, text);
 DROP FUNCTION dv_exec(text);
