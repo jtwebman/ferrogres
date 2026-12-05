@@ -9,7 +9,7 @@
 //! catalog part, transaction_* (no snapshot/subxact state), client_encoding's
 //! conversion check, max_stack_depth's rlimit check,
 //! backtrace_functions, debug_io_direct, log_connections,
-//! createrole_self_grant, restrict_nonsystem_relation_kind,
+//! createrole_self_grant,
 //! wal_consistency_checking, synchronous_standby_names,
 //! synchronized_standby_slots, primary_slot_name and recovery_target*.
 //! Add each when its subsystem lands.
@@ -435,6 +435,14 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, source: Source) -> Result<
             // user.c check_createrole_self_grant
             for t in split_identifier_string(s, b',').ok_or_else(list_invalid)? {
                 if !["set", "inherit"].contains(&t.to_ascii_lowercase().as_str()) {
+                    return Err(detail(msg("Unrecognized key word: \"%s\".", args![t])));
+                }
+            }
+        }
+        ("restrict_nonsystem_relation_kind", Val::Str(Some(s))) => {
+            // matches tcop/postgres.c check_restrict_nonsystem_relation_kind
+            for t in split_identifier_string(s, b',').ok_or_else(list_invalid)? {
+                if !["view", "foreign-table"].contains(&t.to_ascii_lowercase().as_str()) {
                     return Err(detail(msg("Unrecognized key word: \"%s\".", args![t])));
                 }
             }

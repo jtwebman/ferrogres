@@ -18,6 +18,8 @@ pub struct RlsEnv {
     pub row_security: bool,
     /// `session_replication_role` is replica (which rules fire).
     pub replica: bool,
+    /// `restrict_nonsystem_relation_kind` has `view`.
+    pub restrict_view: bool,
 }
 
 impl RlsEnv {
@@ -29,6 +31,11 @@ impl RlsEnv {
             user,
             row_security,
             replica,
+            restrict_view: guc
+                .guc()
+                .str("restrict_nonsystem_relation_kind")
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("view")),
         }
     }
 
