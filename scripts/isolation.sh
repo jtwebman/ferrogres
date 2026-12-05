@@ -1,0 +1,74 @@
+#!/bin/sh
+# Run upstream's isolation suite (src/test/isolation) against ferrogres.
+# Usage: scripts/isolation.sh [--check|--save] [port]
+#   Starts a release ferrogres on a scratch stock-initdb data dir, runs pg_isolation_regress
+#   with a per-spec watchdog, stops it. Results/diffs: build/isolation/<port>/.
+#   --check: fail if the pass count is below tests/isolation-passcount.txt.
+#   --save:  write tests/isolation-passcount.txt and tests/isolation-passlist.txt.
+# Env: ISOLATION_STOCK=1  run against a stock server (pg-install) instead, to validate the harness.
+#      ISOLATION_TIMEOUT  seconds before a hung isolationtester is killed (default 90).
+set -u
+root=$(cd "$(dirname "$0")/.." && pwd)
+build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
+mode=
+case "${1:-}" in --check|--save) mode=$1; shift ;; esac
+port=${1:-$((56000 + $(printf %s "$root" | cksum | cut -d' ' -f1) % 900))}
+iso="$root/upstream/src/test/isolation"
+out="$build/isolation/$port"
+rm -rf "$out" && mkdir -p "$out/expected"
+data="$build/iso-$port"; sock="$build/isock-$port"
+rm -rf "$data" "$sock" && mkdir -p "$sock"
+"$build/pg-install/bin/initdb" -D "$data" -U postgres -A trust --no-instructions -E UTF8 --locale=C > "$out/initdb.log" 2>&1 || { cat "$out/initdb.log"; exit 1; }
+if [ -n "${ISOLATION_STOCK:-}" ]; then
+  "$build/pg-install/bin/pg_ctl" -D "$data" -l "$out/server.log" -w -o "-p $port -k $sock -c listen_addresses=" start > /dev/null || exit 1
+  stop() { "$build/pg-install/bin/pg_ctl" -D "$data" -m fast -w stop > /dev/null 2>&1; }
+else
+  cargo build -q --release -p server --manifest-path "$root/Cargo.toml" || exit 1
+  "$root/target/release/ferrogres" -D "$data" -p "$port" -k "$sock" -h localhost > "$out/server.log" 2>&1 &
+  pid=$!
+  stop() { kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null; }
+fi
+watchdog=
+cleanup() { [ -n "$watchdog" ] && { kill $watchdog; wait $watchdog; } 2>/dev/null; stop; rm -rf "$data" "$sock"; }
+trap cleanup EXIT
+i=0; until [ -S "$sock/.s.PGSQL.$port" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "server did not start"; cat "$out/server.log"; exit 1; }; sleep 0.1; done
+# Watchdog: kill any isolationtester (its command line has no port, so any run) running longer than the limit; the spec
+# then fails (connection lost) and the run continues. etime is [[dd-]hh:]mm:ss.
+limit=${ISOLATION_TIMEOUT:-90}
+( while :; do
+    ps -eo pid=,etime=,command= | awk -v l="$limit" '
+      $3 ~ /isolationtester$/ {
+        n = split($2, a, /[-:]/)
+        if (n == 4) t = a[1]*86400 + a[2]*3600 + a[3]*60 + a[4]
+        else if (n == 3) t = a[1]*3600 + a[2]*60 + a[3]
+        else t = a[1]*60 + a[2]
+        if (t > l) print $1 }' | xargs kill 2>/dev/null
+    sleep 5
+  done ) &
+watchdog=$!
+cp "$iso"/expected/*.out "$out/expected/"
+total=0; : > "$out/run.log"; : > "$out/all.diffs"
+# One pg_isolation_regress run per spec on a fresh database, so a spec that dies half way
+# (leaving tables behind) can't cascade "already exists" failures into the later ones.
+# pg_isolation_regress finds isolationtester next to itself; specs are read from inputdir/specs.
+for t in $(grep -E '^test:' "$iso/isolation_schedule" | sed 's/^test://'); do
+  total=$((total+1))
+  "$build/pg-install/bin/dropdb" -h "$sock" -p "$port" -U postgres --if-exists isolation_regression > /dev/null 2>&1
+  "$build/pg-install/bin/createdb" -h "$sock" -p "$port" -U postgres isolation_regression || exit 1
+  "$build/pg/src/test/isolation/pg_isolation_regress" --host="$sock" --port="$port" --user=postgres \
+    --use-existing --bindir="$build/pg-install/bin" \
+    --inputdir="$iso" --expecteddir="$out" --outputdir="$out" "$t" 2>&1 | grep -E '^(not )?ok ' >> "$out/run.log"
+  [ -f "$out/regression.diffs" ] && cat "$out/regression.diffs" >> "$out/all.diffs"
+done
+mv "$out/all.diffs" "$out/regression.diffs"
+passed=$(grep -cE '^ok ' "$out/run.log")
+echo "isolation: $passed/$total passed (log: $out/run.log, diffs: $out/regression.diffs)"
+sed -nE 's/^ok +[0-9]+ +[-+] +([^ ]+).*/\1/p' "$out/run.log" | sort > "$out/passed.txt"
+if [ "$mode" = --check ]; then
+  want=$(cut -d/ -f1 "$root/tests/isolation-passcount.txt" 2>/dev/null || echo 0)
+  [ -f "$root/tests/isolation-passlist.txt" ] && comm -23 "$root/tests/isolation-passlist.txt" "$out/passed.txt" | sed 's/^/isolation: no longer passes: /'
+  [ "$passed" -ge "$want" ] || { echo "isolation: pass count dropped: $passed < $want"; exit 1; }
+elif [ "$mode" = --save ]; then
+  mkdir -p "$root/tests" && echo "$passed/$total" > "$root/tests/isolation-passcount.txt"
+  cp "$out/passed.txt" "$root/tests/isolation-passlist.txt"
+fi
