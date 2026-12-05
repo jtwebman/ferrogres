@@ -1513,7 +1513,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - gated specs (first diff line is the error above): alter-domain-validate classroom-scheduling cluster-toast-value-reuse cluster-conflict deadlock-parallel deadlock-simple cluster-conflict-partition detach-partition-concurrently-1..4 eval-plan-qual eval-plan-qual-dropped-column eval-plan-qual-partition-prune eval-plan-qual-resjunk eval-plan-qual-rowtype-alter drop-owned-grant fk-crosstype-recheck fk-deadlock fk-deadlock2 fk-partitioned-2 fk-fastpath-null-key horizons inherit-temp intra-grant-inplace intra-grant-inplace-db insert-conflict-specconflict insert-conflict-do-update-4 lock-committed-update lock-committed-keyupdate lock-update-delete merge-join merge-insert-update multixact-no-deadlock multixact-no-forget plpgsql-toast nowait-5 partition-concurrent-attach pub-concurrent-drop read-write-unique read-write-unique-4 reindex-schema reindex-concurrently stats subxid-overflow temp-schema-cleanup skip-locked-3 truncate-conflict two-ids tuplelock-conflict tuplelock-update tuplelock-upgrade-no-deadlock tablespace-dependency-locking type-ddl-locking vacuum-concurrent-drop vacuum-conflict (see build/isolation/<port>/results for the full list).
 
 ### P2-23 concurrent writers: wait for in-progress xact in unique checks / row updates, READ COMMITTED rechecks (EvalPlanQual) — lost-update class
-- status: doing (agent, branch p2-23)
+- status: done
 - deps: —
 - owns: crates/storage/src/nbtree/insert.rs, crates/query/src/exec/modify.rs, crates/query/src/exec/mod.rs (lock rows), crates/storage lmgr xact wait
 - do: when a tuple's xmax/xmin belongs to an in-progress transaction we error instead of waiting: `ERROR:  could not check a unique index against a row a concurrent transaction is changing: waiting for it is not supported yet` (nbtree/insert.rs:99,242; insert-conflict-do-nothing, insert-conflict-do-nothing-2, insert-conflict-do-update, -2, -3, insert-conflict-serializable, partition-key-update-2, -3), and modify.rs:542/961/exec/mod.rs:439 report "waiting for it / READ COMMITTED rechecks are not supported yet" (visible once P2-22 lands: eval-plan-qual*, lock-committed-*, lock-update-*, tuplelock-*, partition-key-update-*, merge-*). Implement: XactLockTableWait (+ SpeculativeInsertionWait for ON CONFLICT), heap_update/delete/lock_tuple TM_BeingModified wait loop, then follow the update chain with EvalPlanQual re-evaluation of quals and projection under the new row version (execMain.c EvalPlanQual, nodeModifyTable.c ExecUpdate/ExecDelete retry, nodeLockRows.c). Upstream also: heapam.c heap_lock_tuple/heap_update (multixact handling for FOR KEY SHARE / FOR NO KEY UPDATE), _bt_check_unique.
@@ -1554,7 +1554,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: both specs pass under scripts/isolation.sh (ISOLATION_SPECS="alter-domain-validate inherit-temp").
 
 ### P2-31 deadlock detection — 5 specs hang until the watchdog
-- status: todo
+- status: doing (agent, branch p2-31)
 - deps: —
 - owns: crates/storage/src/lmgr.rs (+ a deadlock module), session lock-wait loop
 - do: a lock-wait cycle waits forever today (deadlock-simple, deadlock-hard, deadlock-soft, deadlock-soft-2, deadlock-parallel each hang ~45 s until scripts/isolation.sh kills them; fk-deadlock* need it after P2-23). After `deadlock_timeout` in a wait (relation/advisory: lmgr.rs acquire_as; xid: Transaction::xact_wait), build the waits-for graph from the lock table (the hard/soft edges `Cluster::blocking_pids` already computes, P2-22) and look for a cycle through ourselves: a hard cycle fails with `deadlock detected` (40P01), detail lines `Process %d waits for %s on %s; blocked by process %d.`, hint `See server log for query details.`; a cycle only through wait-queue order (soft edges) rearranges the queue instead. Upstream: src/backend/storage/lmgr/deadlock.c (DeadLockCheck, FindLockCycle, TestConfiguration/ExpandConstraints, DeadLockReport), proc.c CheckDeadLock/ProcSleep. Per-session deadlock_timeout picks the victim (specs set 10ms vs 10s).
@@ -2314,6 +2314,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-23 concurrent writers: EvalPlanQual rechecks, ON CONFLICT waits, newest-version row locks (isolation 28 -> 56/139)
 - P2-29 soak footprint flat after the buffer pool (query-memory spikes remain)
 - P2-1a fixed-size shared buffer pool: clock sweep, read caching, WAL-before-data eviction
 - P2-27: WAL segments recycled/removed at checkpoints; pg_wal bounded in soak.
