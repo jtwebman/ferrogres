@@ -1072,18 +1072,8 @@ impl Session {
         self.query
             .nonatomic
             .set(matches!(stmt, Stmt::Call(_) | Stmt::Do(_)) && self.xact.not_in_block());
-        self.query.cic.set(false);
-        *self.query.leftover.borrow_mut() = None;
         let r = self.with_query_ctx_retry(|ctx| query::utility::utility(sql, stmt, ctx));
         self.query.nonatomic.set(false);
-        if r.is_err() {
-            // a failed CREATE INDEX CONCURRENTLY has committed its invalid index
-            let left = self.query.leftover.borrow_mut().take();
-            if let Some(c) = left {
-                self.ddl_done(Some(c))?;
-                self.finish_xact_command()?;
-            }
-        }
         let r = r?;
         if query::utility::changes_shared_catalogs(stmt) {
             self.xact.shared_catalogs_changed();

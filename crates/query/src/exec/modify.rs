@@ -563,6 +563,8 @@ struct Target<'c> {
     /// statement's own table.
     map: Option<Vec<i16>>,
     indexes: Vec<crate::indexcmds::IndexInfo>,
+    /// The heap columns of indexes not ready for inserts yet (HOT-blocking).
+    unready: Vec<i16>,
     trigs: Option<Rc<RelTriggers>>,
     /// A partition's constraint (`ExecPartitionCheck`), when written.
     part_check: Option<ExprState>,
@@ -610,6 +612,7 @@ fn target<'c>(
             gens: Vec::new(),
             map,
             indexes: Vec::new(),
+            unready: Vec::new(),
             trigs: RelTriggers::load(cx, relid)?,
             part_check,
         });
@@ -638,6 +641,10 @@ fn target<'c>(
         indexes: match operation {
             CmdType::Delete => Vec::new(),
             _ => crate::indexcmds::open_indexes(cat, cx.cluster, relid)?,
+        },
+        unready: match operation {
+            CmdType::Delete => Vec::new(),
+            _ => crate::indexcmds::unready_cols(cat, relid)?,
         },
         trigs: RelTriggers::load(cx, relid)?,
     })
@@ -1033,7 +1040,7 @@ fn on_conflict_update(
     check_not_null(cx, t.rel, t.attrs, &new)?;
     check_checks(cx, t.rel, t.attrs, &t.checks, &new)?;
     let keys = crate::indexcmds::keys_updated(&t.indexes, &old, &new);
-    let (hot_ok, summarized) = crate::indexcmds::hot_update(&t.indexes, &old, &new);
+    let (hot_ok, summarized) = crate::indexcmds::hot_update(&t.indexes, &t.unready, &old, &new);
     let newtid =
         match heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &new, keys, hot_ok)? {
             Ok(n) => n,
@@ -2592,7 +2599,7 @@ impl<'c> Mt<'c, '_, '_> {
                 let fetched;
                 let o = match &oldrow {
                     Some(o) => Some(o),
-                    None if !t.indexes.is_empty() => {
+                    None if !t.indexes.is_empty() || !t.unready.is_empty() => {
                         fetched = fetch_row(cx, t, tid)?;
                         fetched.as_ref()
                     }
@@ -2602,7 +2609,7 @@ impl<'c> Mt<'c, '_, '_> {
                     && o.is_some_and(|o| crate::indexcmds::keys_updated(&t.indexes, o, &wrow));
                 // (a row gone since can't be updated: whatever HOT says)
                 hot = o.map_or((true, false), |o| {
-                    crate::indexcmds::hot_update(&t.indexes, o, &wrow)
+                    crate::indexcmds::hot_update(&t.indexes, &t.unready, o, &wrow)
                 });
                 if !keys {
                     mode = heapam::LockMode::NoKeyExclusive;

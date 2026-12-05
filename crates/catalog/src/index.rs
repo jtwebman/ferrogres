@@ -75,6 +75,9 @@ pub struct CreateIndex {
     /// An index partition: the parent index and its constraint, if any
     /// (`parentIndexRelid`, `parentConstraintId`).
     pub parent: Option<(Oid, Option<Oid>)>,
+    /// CREATE INDEX CONCURRENTLY: not ready for inserts nor valid yet
+    /// (`INDEX_CREATE_CONCURRENT`).
+    pub concurrent: bool,
 }
 
 /// `object_address_comparator` order: OID descending, then class, then
@@ -233,9 +236,9 @@ impl CatalogSnapshot {
                 boolean(def.constraint.as_ref().is_none_or(|c| !c.deferrable)),
             ),
             ("indisclustered", boolean(false)),
-            ("indisvalid", boolean(true)),
+            ("indisvalid", boolean(!def.concurrent)),
             ("indcheckxmin", boolean(false)),
-            ("indisready", boolean(true)),
+            ("indisready", boolean(!def.concurrent)),
             ("indislive", boolean(true)),
             ("indisreplident", boolean(false)),
             (
@@ -490,10 +493,26 @@ impl CatalogSnapshot {
         index: Oid,
         valid: bool,
     ) -> Result<CatalogSnapshot> {
+        self.set_index_flag(x, index, "indisvalid", valid)
+    }
+
+    /// `index_set_state_flags(INDEX_CREATE_SET_READY)`: writers insert
+    /// into index `index` from now on.
+    pub fn set_index_ready(&self, x: &Transaction, index: Oid) -> Result<CatalogSnapshot> {
+        self.set_index_flag(x, index, "indisready", true)
+    }
+
+    fn set_index_flag(
+        &self,
+        x: &Transaction,
+        index: Oid,
+        flag: &str,
+        on: bool,
+    ) -> Result<CatalogSnapshot> {
         let new = self.update::<PgIndex>(
             x,
             |i| i.indexrelid == index,
-            |_, e| e.set("indisvalid", boolean(valid)),
+            |_, e| e.set(flag, boolean(on)),
         )?;
         let mut rows = self.rows.clone();
         crate::tablecmds::swap_in(&mut rows.index, new, |r| r.indexrelid);

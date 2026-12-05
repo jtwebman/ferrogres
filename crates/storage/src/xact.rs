@@ -81,7 +81,10 @@ pub(crate) struct TransamState {
     /// snapshot it took, until it ends.
     // ponytail: never advances within a transaction (stock's does as
     // snapshots are released); READ COMMITTED blocks keep more dead rows.
-    xmins: Vec<(u64, TransactionId)>,
+    xmins: Vec<(u64, TransactionId, u64)>,
+    /// The last serial given to an `xmins` entry: `(owner, serial)` names
+    /// one transaction of the owner (a virtual xid, `VirtualTransactionId`).
+    xmin_serial: u64,
 }
 
 /// A running transaction's proc array entry: its top xid and cached subxids
@@ -105,6 +108,7 @@ impl Transam {
                 latest_completed: (next_xid as u32).wrapping_sub(1),
                 running: Vec::new(),
                 xmins: Vec::new(),
+                xmin_serial: 0,
             }),
             ended: Condvar::new(),
         }
@@ -256,12 +260,25 @@ impl Cluster {
             h = older(h, p.xid);
         }
         let own = vacuum.map(|x| x.lock_owner);
-        for &(o, x) in &st.xmins {
+        for &(o, x, _) in &st.xmins {
             if Some(o) != own {
                 h = older(h, x);
             }
         }
         h
+    }
+
+    /// `GetCurrentVirtualXIDs(limitXmin, excludeXmin0)`: the transactions
+    /// other than lock owner `except`'s whose snapshots' xmin is `limit`
+    /// or older, as `(owner, serial)`.
+    // ponytail: no PROC_IN_VACUUM / PROC_IN_SAFE_IC exclusions, and the
+    // xmin never advances within a transaction: waits for more than stock.
+    pub(crate) fn snapshot_holders(&self, limit: TransactionId, except: u64) -> Vec<(u64, u64)> {
+        let st = self.transam.lock();
+        (st.xmins.iter())
+            .filter(|e| e.0 != except && e.1 != 0 && !xid_precedes(limit, e.1))
+            .map(|e| (e.0, e.2))
+            .collect()
     }
 
     /// `GlobalVisTestFor(rel)`'s horizon: xids before it are removable.
@@ -875,8 +892,10 @@ impl Transaction {
             .iter()
             .map(|p| p.xid)
             .fold(xmax, |m, x| if xid_precedes(x, m) { x } else { m });
-        if !st.xmins.iter().any(|&(o, _)| o == self.lock_owner) {
-            st.xmins.push((self.lock_owner, xmin));
+        if !st.xmins.iter().any(|e| e.0 == self.lock_owner) {
+            st.xmin_serial += 1;
+            let serial = st.xmin_serial;
+            st.xmins.push((self.lock_owner, xmin, serial));
         }
         drop(st);
         Snapshot {
@@ -1270,10 +1289,7 @@ impl Transaction {
     fn finish_xact(&self, commit: bool) -> Result<()> {
         self.done.set(true);
         let c = &self.cluster;
-        c.transam
-            .lock()
-            .xmins
-            .retain(|&(o, _)| o != self.lock_owner);
+        c.transam.lock().xmins.retain(|e| e.0 != self.lock_owner);
         let mut pending = self.log_pending_create();
         if let Some(top) = self.top_xid_if_any() {
             if commit && pending.is_ok() {
@@ -1343,6 +1359,9 @@ impl Transaction {
         *self.combos.borrow_mut() = Combos::default();
         self.done.set(false);
         self.start_time.set(start_time);
+        // what the statement did is committed: a later lock wait can't
+        // start it over
+        self.retry_mark.set(None);
         r
     }
 

@@ -27,7 +27,7 @@ pub(crate) fn mode_name(mode: i32) -> &'static str {
 }
 
 /// The lock tag's database of relation `relid`: 0 for a shared one.
-fn lock_db(ctx: &QueryCtx, relid: Oid) -> Oid {
+pub(crate) fn lock_db(ctx: &QueryCtx, relid: Oid) -> Oid {
     match ctx.catalog.rel(relid) {
         Some(r) if r.relisshared => 0,
         _ => ctx.catalog.db.oid,
@@ -66,9 +66,11 @@ pub(crate) fn try_lock_rel(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<bool
 }
 
 /// `WaitForLockers`: wait for the transactions holding a lock on `relid`
-/// that conflicts with `mode` to end, without queueing for it.
-pub(crate) fn wait_for_lockers(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
-    ctx.xact.wait_for_lockers(lock_db(ctx, relid), relid, mode)
+/// that conflicts with `mode` to end, without queueing for it. `peer`:
+/// the session lock owner of the statement (0: none), not waited for.
+pub(crate) fn wait_for_lockers(ctx: &QueryCtx, relid: Oid, mode: i32, peer: u64) -> Result<()> {
+    ctx.xact
+        .wait_for_lockers(lock_db(ctx, relid), relid, mode, peer)
 }
 
 /// [`lock_rel`] on `relid` and its indexes: the planner locks each index

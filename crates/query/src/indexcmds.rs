@@ -379,17 +379,27 @@ pub(crate) fn define_index_with(
             false,
         )?
         .unwrap();
-    ctx.session.cic.set(stmt.concurrent);
-    // DefineIndex: ShareLock keeps writers out while the index is built.
-    // CONCURRENTLY too: it builds the plain way in one transaction, so with
-    // stock's ShareUpdateExclusiveLock rows other sessions write meanwhile
-    // would be missing from the index (P2-20 crashtest). It first waits
-    // out the writers there are (DefineIndex's WaitForLockers), so newcomers
-    // don't queue behind it meanwhile.
-    if stmt.concurrent {
-        crate::lockcmds::wait_for_lockers(ctx, relid, storage::lmgr::SHARE)?;
+    // DefineIndex: ShareLock keeps writers out while the index is built;
+    // CONCURRENTLY (not on a temporary table) lets them in and builds in
+    // phases ([`build_concurrently`]).
+    // ponytail: btree only; other access methods build the plain way.
+    let concurrent = stmt.concurrent
+        && ctx.session.xact_end.is_some()
+        && cat.rel(relid).is_some_and(|r| r.relpersistence != b't')
+        && cat
+            .am_by_name(stmt.access_method.as_deref().unwrap_or("btree"))
+            .is_some_and(|a| cat.am_kind(a.oid) == crate::analyze::BTREE_AM_OID);
+    if stmt.concurrent && !concurrent {
+        // (the writers there are go first, so newcomers don't queue
+        // behind the ShareLock meanwhile)
+        crate::lockcmds::wait_for_lockers(ctx, relid, storage::lmgr::SHARE, 0)?;
     }
-    crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::SHARE)?;
+    let mode = if concurrent {
+        storage::lmgr::SHARE_UPDATE_EXCLUSIVE
+    } else {
+        storage::lmgr::SHARE
+    };
+    crate::lockcmds::lock_rel(ctx, relid, mode)?;
     let rel = cat.rel(relid).unwrap().clone();
     if !crate::aclchk::owns(ctx, rel.relowner) {
         return Err(error!(
@@ -1030,9 +1040,115 @@ pub(crate) fn define_index_with(
         }),
         partitioned: rel.relkind == b'p',
         parent: None,
+        concurrent,
     };
+    if concurrent {
+        let (snap, index) = create_index_tree(ctx, cat, def, false, false)?;
+        // index_create: the table has an index now
+        let snap = snap.index_update_stats(ctx.xact, relid, true, -1.0, false)?;
+        build_concurrently(ctx, snap, relid, index)?;
+        return Ok(None);
+    }
     let (snap, _) = create_index_tree(ctx, cat, def, rv.inh, build)?;
     Ok(Some(snap))
+}
+
+/// DefineIndex's concurrent path, after the catalog entry: `snap` has
+/// index `index` of table `heap`, neither ready nor valid. Each phase is
+/// a transaction of its own; a failure leaves the index invalid.
+// matches src/backend/commands/indexcmds.c DefineIndex (phases 2 and 3)
+fn build_concurrently(ctx: &QueryCtx, snap: CatalogSnapshot, heap: Oid, index: Oid) -> Result<()> {
+    let x = ctx.xact;
+    // LockRelationIdForSession: neither table nor index goes away meanwhile
+    // (released when this returns, also on error)
+    let session = storage::lmgr::SessionLocks::new(x.cluster(), ctx.session.backend_pid);
+    let tag = (crate::lockcmds::lock_db(ctx, heap), heap, 0, 0);
+    session.lock(x, tag, storage::lmgr::SHARE_UPDATE_EXCLUSIVE, true)?;
+    let peer = session.owner();
+    let cat = commit_and_restart(ctx, Some(snap))?;
+    // Phase 2: wait out the writers that may not know the index, then
+    // build it from what a new snapshot sees; writers insert from now on.
+    crate::lockcmds::wait_for_lockers(ctx, heap, storage::lmgr::SHARE, peer)?;
+    let built = build_index(ctx, &cat, index, false, true)?;
+    let built = built.set_index_ready(x, index)?;
+    let cat = commit_and_restart(ctx, Some(built))?;
+    // Phase 3: wait out the writers that may not know it's ready, then add
+    // what the reference snapshot sees and the index lacks.
+    crate::lockcmds::wait_for_lockers(ctx, heap, storage::lmgr::SHARE, peer)?;
+    let limit = validate_index(ctx, &cat, index)?;
+    // (no snapshot of ours left while waiting for older ones)
+    let cat = commit_and_restart(ctx, None)?;
+    x.wait_for_older_snapshots(limit)?;
+    let done = cat.set_index_valid(x, index, true)?;
+    commit_and_restart(ctx, Some(done))?;
+    Ok(())
+}
+
+/// `CommitTransactionCommand` + `StartTransactionCommand` inside the
+/// statement: commit `x` with catalogs `ours` (if changed) and go on in a
+/// new transaction. Returns the committed catalogs.
+fn commit_and_restart(
+    ctx: &QueryCtx,
+    ours: Option<CatalogSnapshot>,
+) -> Result<std::sync::Arc<CatalogSnapshot>> {
+    let s = ctx.session;
+    let end = s.xact_end.as_ref().expect("checked by define_index_with");
+    let base = s.catalog_base.borrow().clone();
+    let ddl = base.zip(ours.map(std::sync::Arc::new));
+    let latest = end.end(ctx.xact, true, ddl, types::datetime::current_timestamp());
+    s.stats.borrow_mut().at_eoxact(latest.is_ok());
+    let latest = latest?;
+    *s.catalog.borrow_mut() = Some(latest.clone());
+    *s.catalog_base.borrow_mut() = Some(latest.clone());
+    s.catalog_changed.set(false);
+    s.xact_gen.set(s.xact_gen.get() + 1);
+    s.xact_restarts.set(s.xact_restarts.get() + 1);
+    Ok(latest)
+}
+
+/// `validate_index`: index the rows a new (reference) snapshot sees that
+/// index `index` lacks: rows of writers that didn't insert into it yet
+/// (committed after the build's snapshot). Returns the snapshot's xmin
+/// (`limitXmin` for WaitForOlderSnapshots).
+// matches src/backend/catalog/index.c validate_index, validate_index_callback;
+// src/backend/access/heap/heapam_handler.c heapam_index_validate_scan
+fn validate_index(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    index: Oid,
+) -> Result<storage::TransactionId> {
+    let heap = cat.index(index).unwrap().indrelid;
+    let (ctx, _restricted) = ctx.restricted_as(cat.rel(heap).map_or(ctx.role, |r| r.relowner));
+    let ctx = &ctx;
+    let x = ctx.xact;
+    let c = x.cluster();
+    let layout = heap_layout(cat, heap);
+    let mut info = index_info(cat, c, index, &layout)?;
+    let mut ecx = crate::copy::bare_cx(ctx);
+    ecx.io.cat = cat;
+    if let Some(p) = &cat.index(index).unwrap().indpred {
+        let folded = crate::plan::clauses::fold_expr(&ecx, crate::nodes::read::string_to_node(p)?)?;
+        info.pred = Some(compile(cat, &folded, &layout)?);
+    }
+    let snap = x.snapshot();
+    let have = nbtree::vacuum::all_heap_tids(x, &info.bt)?;
+    let desc = cat.tuple_desc(heap);
+    let heap_loc = cat.locator(c, heap)?;
+    let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
+    nbtree::build::heap_scan(x, heap_loc, &heap_name, Some(&snap), |tid, t, _| {
+        ctx_check_cancel(ctx)?;
+        if have.contains(&tid) {
+            return Ok(());
+        }
+        let row: Row = (t.deform(c, &desc)?.into_iter().enumerate())
+            .map(|(i, v)| match v {
+                None if i >= t.natts() => cat.columns(heap)[i].missing_value(),
+                v => v,
+            })
+            .collect();
+        insert_entries(&ecx, heap_loc, std::slice::from_ref(&info), &row, tid)
+    })?;
+    Ok(snap.xmin)
 }
 
 /// `index_opclass_options`: operator class options checked against the
@@ -1308,20 +1424,7 @@ pub(crate) fn create_index_tree(
         if !build {
             return Ok((snap, index));
         }
-        return match build_index(ctx, &snap, index, false, ctx.session.cic.get()) {
-            Ok(s) => Ok((s, index)),
-            Err(e) => {
-                // CREATE INDEX CONCURRENTLY committed the catalog entry before
-                // the build: a failed build leaves an invalid index behind.
-                // ponytail: one transaction; the server commits `leftover` on error.
-                if ctx.session.cic.get()
-                    && let Ok(s) = snap.set_index_valid(x, index, false)
-                {
-                    *ctx.session.leftover.borrow_mut() = Some(s);
-                }
-                Err(e)
-            }
-        };
+        return Ok((build_index(ctx, &snap, index, false, false)?, index));
     }
     let mut snap = snap.index_update_stats(x, def.heap, true, -1.0, false)?;
     x.command_counter_increment()?;
@@ -1624,6 +1727,7 @@ fn clone_index(
         }),
         partitioned: crel.relkind == b'p',
         parent: Some((parent_index, pcon.map(|c| c.oid))),
+        concurrent: false,
     })
 }
 
@@ -1906,22 +2010,56 @@ fn var_attnos(e: &Expr, out: &mut Vec<i16>) {
 /// `HeapDetermineColumnsInfo` with relcache.c `RelationGetIndexAttrBitmap`'s
 /// `INDEX_ATTR_BITMAP_HOT_BLOCKING` / `_SUMMARIZED`): whether no column a
 /// non-summarizing index reads changes (HOT is possible), and whether a
-/// column of a summarizing (BRIN) index does.
+/// column of a summarizing (BRIN) index does. `unready`: the columns of
+/// indexes not ready yet ([`unready_cols`]), which block HOT too.
 pub(crate) fn hot_update(
     indexes: &[IndexInfo],
+    unready: &[i16],
     old: &[Option<Datum>],
     new: &[Option<Datum>],
 ) -> (bool, bool) {
-    let changed = |ix: &IndexInfo| {
-        ix.cols.iter().any(|&a| match a {
+    let changed = |cols: &[i16]| {
+        cols.iter().any(|&a| match a {
             0 => old != new,
             a if a > 0 => old.get(a as usize - 1) != new.get(a as usize - 1),
             _ => false,
         })
     };
-    let hot = !indexes.iter().any(|ix| ix.brin.is_none() && changed(ix));
-    let summarized = indexes.iter().any(|ix| ix.brin.is_some() && changed(ix));
+    let hot = !changed(unready)
+        && !indexes
+            .iter()
+            .any(|ix| ix.brin.is_none() && changed(&ix.cols));
+    let summarized = indexes
+        .iter()
+        .any(|ix| ix.brin.is_some() && changed(&ix.cols));
     (hot, summarized)
+}
+
+/// The heap columns read by the table's live non-summarizing indexes
+/// that writers don't insert into yet (CREATE INDEX CONCURRENTLY before
+/// its build): no HOT update may change them, or the build would index
+/// a HOT chain under a key its newer versions don't have (relcache.c
+/// `RelationGetIndexAttrBitmap` counts every listed index).
+pub(crate) fn unready_cols(cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<i16>> {
+    let mut out = Vec::new();
+    for ind in cat.indexes_of(relid) {
+        if ind.indisready
+            || !ind.indislive
+            || cat.rel_am(ind.indexrelid) == crate::brinutil::BRIN_AM_OID
+        {
+            continue;
+        }
+        out.extend(ind.indkey.iter().copied().filter(|&a| a != 0));
+        if let Some(s) = &ind.indexprs {
+            for e in crate::nodes::read::string_to_list(s)? {
+                var_attnos(&e, &mut out);
+            }
+        }
+        if let Some(s) = &ind.indpred {
+            var_attnos(&crate::nodes::read::string_to_node(s)?, &mut out);
+        }
+    }
+    Ok(out)
 }
 
 impl IndexInfo {
@@ -2333,7 +2471,7 @@ fn exclusion_conflict(
         // per row (O(n) each); scan the btree with the = keys if it matters.
         None => {
             let mut v = Vec::new();
-            nbtree::build::heap_scan(cx.xact, heap, &ix.bt.heap_name, false, |root, t, _| {
+            nbtree::build::heap_scan(cx.xact, heap, &ix.bt.heap_name, None, |root, t, _| {
                 v.push((root, t.tid, true));
                 Ok(())
             })?;
@@ -2544,46 +2682,50 @@ pub(crate) fn build_index(
     let mut live = Vec::new();
     // heapam_index_build_range_scan's heap scan counts as a seq scan
     ctx.session.stats.borrow_mut().count_scan(heap, 1);
-    let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, concurrent, |tid, t, alive| {
-        ctx_check_cancel(ctx)?;
-        ctx.session.stats.borrow_mut().count_returned(heap, 1);
-        let row = t.deform(c, &desc)?;
-        let row: Row = (row.into_iter().enumerate())
-            .map(|(i, v)| match v {
-                None if i >= t.natts() => cat.columns(heap)[i].missing_value(),
-                v => v,
-            })
-            .collect();
-        if let Some(values) = info.values(&ecx, &row)? {
-            match &info.gin {
-                Some(g) => gin_rows.push(storage::gin::build::BuildRow {
-                    tid,
-                    entries: crate::ginutil::entries(g, &values)?,
-                }),
-                None if info.spgist.is_some() => spgist_rows.push((tid, values)),
-                None if info.brin.is_some() => brin_rows.push((tid, values)),
-                None if info.hash.is_some() => {
-                    if let Some(Some(v)) = values.first() {
-                        let h = &info.hash.as_ref().unwrap().hash;
-                        hash_rows.push((crate::hashutil::hashkey(h, v)?, tid));
+    // a concurrent build sees what a new MVCC snapshot sees, not every row
+    // not dead to all (heapam_index_build_range_scan, ii_Concurrent)
+    let snap = concurrent.then(|| x.snapshot());
+    let stats =
+        nbtree::build::heap_scan(x, heap_loc, &heap_name, snap.as_ref(), |tid, t, alive| {
+            ctx_check_cancel(ctx)?;
+            ctx.session.stats.borrow_mut().count_returned(heap, 1);
+            let row = t.deform(c, &desc)?;
+            let row: Row = (row.into_iter().enumerate())
+                .map(|(i, v)| match v {
+                    None if i >= t.natts() => cat.columns(heap)[i].missing_value(),
+                    v => v,
+                })
+                .collect();
+            if let Some(values) = info.values(&ecx, &row)? {
+                match &info.gin {
+                    Some(g) => gin_rows.push(storage::gin::build::BuildRow {
+                        tid,
+                        entries: crate::ginutil::entries(g, &values)?,
+                    }),
+                    None if info.spgist.is_some() => spgist_rows.push((tid, values)),
+                    None if info.brin.is_some() => brin_rows.push((tid, values)),
+                    None if info.hash.is_some() => {
+                        if let Some(Some(v)) = values.first() {
+                            let h = &info.hash.as_ref().unwrap().hash;
+                            hash_rows.push((crate::hashutil::hashkey(h, v)?, tid));
+                        }
                     }
-                }
-                None if info.gist.is_some() => {
-                    if alive {
-                        live.push((tid, values.clone()));
+                    None if info.gist.is_some() => {
+                        if alive {
+                            live.push((tid, values.clone()));
+                        }
+                        gist_rows.push(storage::gist::build::BuildRow { tid, values })
                     }
-                    gist_rows.push(storage::gist::build::BuildRow { tid, values })
-                }
-                None => {
-                    if alive && info.excl.is_some() {
-                        live.push((tid, values.clone()));
+                    None => {
+                        if alive && info.excl.is_some() {
+                            live.push((tid, values.clone()));
+                        }
+                        tuples.push(nbtree::build::BuildTuple { tid, values, alive })
                     }
-                    tuples.push(nbtree::build::BuildTuple { tid, values, alive })
                 }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
     let allequalimage = cat.index_allequalimage(index);
     let dup = |values: &[Option<Datum>]| {
         let detail = info.describe(&ecx, &values[..info.bt.keys.len()]);
@@ -2672,7 +2814,7 @@ pub(crate) fn index_rows(cx: &ExecCx, index: Oid) -> Result<Vec<(Tid, Vec<Option
     let heap_loc = cat.locator(c, heap)?;
     let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
     let mut out = Vec::new();
-    nbtree::build::heap_scan(cx.xact, heap_loc, &heap_name, false, |tid, t, _| {
+    nbtree::build::heap_scan(cx.xact, heap_loc, &heap_name, None, |tid, t, _| {
         cx.check_cancel()?;
         let row = t.deform(c, &desc)?;
         let row: Row = (row.into_iter().enumerate())
@@ -2813,8 +2955,8 @@ fn drop_index(
         if let Some(i) = cat.index(relid) {
             // index_drop's WaitForLockers, before queueing
             if stmt.concurrent {
-                crate::lockcmds::wait_for_lockers(ctx, i.indrelid, mode)?;
-                crate::lockcmds::wait_for_lockers(ctx, relid, mode)?;
+                crate::lockcmds::wait_for_lockers(ctx, i.indrelid, mode, 0)?;
+                crate::lockcmds::wait_for_lockers(ctx, relid, mode, 0)?;
             }
             crate::lockcmds::lock_rel(ctx, i.indrelid, mode)?;
         }
@@ -3342,8 +3484,8 @@ fn reindex_all(
     // the plain locks below don't queue in front of newcomers meanwhile
     if concurrent {
         for &(index, _) in &indexes {
-            crate::lockcmds::wait_for_lockers(ctx, heap(index), storage::lmgr::SHARE)?;
-            crate::lockcmds::wait_for_lockers(ctx, index, storage::lmgr::ACCESS_EXCLUSIVE)?;
+            crate::lockcmds::wait_for_lockers(ctx, heap(index), storage::lmgr::SHARE, 0)?;
+            crate::lockcmds::wait_for_lockers(ctx, index, storage::lmgr::ACCESS_EXCLUSIVE, 0)?;
         }
     }
     let mut snap: Option<CatalogSnapshot> = None;
