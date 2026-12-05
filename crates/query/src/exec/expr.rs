@@ -598,8 +598,12 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
 /// The comparison function `funcid` (a btree support function 1) for
 /// sorting and merging: for types whose ordering needs the catalog (enum
 /// sort order, records, arrays and ranges of any type) the catalog-aware
-/// one, else the plain built-in.
-pub fn sort_function(cat: &CatalogSnapshot, funcid: Oid) -> Result<types::Support> {
+/// one, else the plain built-in. Under ICU collation `coll`, the string
+/// comparisons compare with the collator.
+pub fn sort_function(cat: &CatalogSnapshot, funcid: Oid, coll: Oid) -> Result<types::Support> {
+    if let Some(f) = cat.collated_builtin(funcid, coll) {
+        return Ok(f.into());
+    }
     if let Some(s) = cat.cmp_support_any(funcid)? {
         return Ok(s);
     }
@@ -739,13 +743,16 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
 
 /// The default btree comparison function of `typ`
 /// (`TYPECACHE_CMP_PROC`).
-pub(super) fn type_cmp(cat: &CatalogSnapshot, typ: Oid) -> Result<types::Support> {
+pub(super) fn type_cmp(cat: &CatalogSnapshot, typ: Oid, coll: Oid) -> Result<types::Support> {
     let opc = cat
         .default_opclass(typ, crate::analyze::BTREE_AM_OID)?
         .and_then(|o| cat.opclass(o));
     let proc = opc.and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1));
     match proc {
-        Some(p) => Ok(function_support(cat, p.amproc)?.0),
+        Some(p) => match cat.collated_builtin(p.amproc, coll) {
+            Some(f) => Ok(f.into()),
+            None => Ok(function_support(cat, p.amproc)?.0),
+        },
         None => Err(error!(
             sqlstate::UNDEFINED_FUNCTION,
             "could not identify a comparison function for type %s",
@@ -1124,7 +1131,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     argtypes,
                 ))),
                 Impl::Builtin(func) => ExprState::Func {
-                    f: func,
+                    f: cat
+                        .collated_builtin(f.funcid, f.inputcollid)
+                        .unwrap_or(func),
                     strict,
                     args,
                 },
@@ -1215,7 +1224,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 OpKind::Op => {
                     let (func, strict) = function(cat, o.opfuncid)?;
                     ExprState::Func {
-                        f: func,
+                        f: cat
+                            .collated_builtin(o.opfuncid, o.inputcollid)
+                            .unwrap_or(func),
                         strict,
                         args,
                     }
@@ -1363,7 +1374,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         Expr::CaseTest(_) => ExprState::CaseTest,
         Expr::Coalesce(k) => ExprState::Coalesce(all(&k.args)?),
         Expr::MinMax(m) => ExprState::MinMax {
-            cmp: type_cmp(cat, m.minmaxtype)?,
+            cmp: type_cmp(cat, m.minmaxtype, m.inputcollid)?,
             greatest: m.op == parser::ast::MinMaxOp::IsGreatest,
             args: all(&m.args)?,
         },

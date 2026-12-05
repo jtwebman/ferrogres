@@ -73,6 +73,7 @@ dependencies = [
  "parser",
  "storage",
  "types",
+ "uca",
  "wire",
 ]
 
@@ -112,8 +113,13 @@ dependencies = [
  "errors",
  "parser",
  "regex",
+ "uca",
  "wire",
 ]
+
+[[package]]
+name = "uca"
+version = "0.1.0"
 
 [[package]]
 name = "wire"

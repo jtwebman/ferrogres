@@ -9,6 +9,7 @@ publish.workspace = true
 errors = { path = "../errors" }
 parser = { path = "../parser" }
 regex = { path = "../regex" }
+uca = { path = "../uca" }
 
 [dev-dependencies]
 difftest = { path = "../difftest" }

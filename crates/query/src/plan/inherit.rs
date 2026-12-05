@@ -644,7 +644,12 @@ impl Planner<'_, '_> {
                     merge.clear();
                     break;
                 };
-                merge.push(super::sort_key(self.cat, sc, col)?);
+                merge.push(super::sort_key(
+                    self.cat,
+                    sc,
+                    col,
+                    Some(pk.expr.collation()),
+                )?);
             }
         }
         // generate_orderedappend_paths: partitions in key order make a
@@ -808,7 +813,12 @@ impl Planner<'_, '_> {
                         exprs.push(pk.expr.clone());
                         cols.len() + exprs.len() - 1
                     });
-                    sk.push(super::sort_key(self.cat, sc, col)?);
+                    sk.push(super::sort_key(
+                        self.cat,
+                        sc,
+                        col,
+                        Some(pk.expr.collation()),
+                    )?);
                 }
                 expr_sort = Some((sk, exprs));
             }

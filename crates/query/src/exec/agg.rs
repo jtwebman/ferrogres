@@ -454,7 +454,9 @@ impl AggRun {
                     // An internal state only works natively.
                     return Err(not_implemented(cat, transfn));
                 }
-                let builtin = plain_builtin(cat, transfn);
+                let builtin = cat
+                    .collated_builtin(transfn, a.inputcollid)
+                    .or(plain_builtin(cat, transfn));
                 let strict = cat.proc(transfn).is_some_and(|p| p.proisstrict);
                 // max/min of an enum order by pg_enum.enumsortorder
                 let f = match proc_src(cat, transfn) {
@@ -580,9 +582,8 @@ impl AggRun {
             .iter()
             .map(|sc| {
                 let col = crate::plan::sort_group_col(&a.args, sc);
-                let k = crate::plan::sort_key(cat, sc, col)?;
-                let f = super::expr::sort_function(cat, k.cmp_proc)?;
-                Ok((k, f))
+                let k = crate::plan::sort_key(cat, sc, col, Some(a.args[col].expr.collation()))?;
+                super::sort_fn(cat, &k)
             })
             .collect::<Result<_>>()?;
         let elem = match &ordered_set {
@@ -1139,7 +1140,7 @@ impl SetsRun {
                 )),
                 None => run.sorted.push((
                     (r.keys.iter())
-                        .map(|k| Ok((k.clone(), super::expr::sort_function(cat, k.cmp_proc)?)))
+                        .map(|k| super::sort_fn(cat, k))
                         .collect::<Result<_>>()?,
                     r.lens.clone(),
                 )),

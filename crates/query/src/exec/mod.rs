@@ -1369,7 +1369,7 @@ fn sort_fns(cat: &catalog::CatalogSnapshot, keys: &[SortKey]) -> Result<Vec<(Sor
 
 /// A sort key with its comparison function. varstr_cmp's check_collation_set
 /// fails when two rows are compared with no collation (bttextcmp, bpcharcmp).
-fn sort_fn(cat: &catalog::CatalogSnapshot, k: &SortKey) -> Result<(SortKey, Support)> {
+pub(crate) fn sort_fn(cat: &catalog::CatalogSnapshot, k: &SortKey) -> Result<(SortKey, Support)> {
     if k.collation == Some(0) && matches!(k.cmp_proc, 360 | 1078) {
         let f = Support::new(|_| {
             Err(error!(
@@ -1389,7 +1389,15 @@ fn sort_fn(cat: &catalog::CatalogSnapshot, k: &SortKey) -> Result<(SortKey, Supp
             f,
         ));
     }
-    Ok((k.clone(), expr::sort_function(cat, k.cmp_proc)?))
+    // ICU collations: no abbreviated keys (they are bytewise here)
+    if let Some(f) = cat.collated_builtin(k.cmp_proc, k.collation.unwrap_or(0)) {
+        let k = SortKey {
+            cmp_proc: 0,
+            ..k.clone()
+        };
+        return Ok((k, f.into()));
+    }
+    Ok((k.clone(), expr::sort_function(cat, k.cmp_proc, 0)?))
 }
 
 fn input<'a>(cx: &ExecCx<'a>, child: &Option<Box<Plan>>) -> Result<Input> {

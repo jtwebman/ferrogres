@@ -142,7 +142,7 @@ impl<'a> MergeJoin {
             clauses.push(Clause {
                 outer: compile(cat, &op.args[0], &ol)?,
                 inner: compile(cat, &op.args[1], &il)?,
-                cmp: super::expr::sort_function(cat, proc)?,
+                cmp: super::expr::sort_function(cat, proc, op.inputcollid)?,
                 reverse,
                 nulls_first,
             });

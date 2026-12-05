@@ -1338,6 +1338,27 @@ impl CatalogSnapshot {
         self.builtins.get(&proc).copied()
     }
 
+    /// Whether collation `coll` (the database's for the default collation)
+    /// uses the ICU provider.
+    pub fn is_icu_collation(&self, coll: Oid) -> bool {
+        if coll == 100 {
+            return self
+                .database(self.db.oid)
+                .is_some_and(|d| d.datlocprovider == b'i');
+        }
+        self.collation(coll).is_some_and(|c| c.collprovider == b'i')
+    }
+
+    /// The string comparison `proc` as it runs under collation `coll` when
+    /// that is an ICU collation (`types::icu_builtin`); `None` when `proc`
+    /// runs as [`builtin`](Self::builtin) says.
+    pub fn collated_builtin(&self, proc: Oid, coll: Oid) -> Option<Builtin> {
+        if coll == 0 || !self.is_icu_collation(coll) {
+            return None;
+        }
+        self.proc(proc).and_then(|p| types::icu_builtin(&p.prosrc))
+    }
+
     /// A type's I/O functions, if `types::type_io` implements the
     /// `typinput`/`typoutput`/`typreceive`/`typsend` it uses.
     pub fn type_io(&self, typ: Oid) -> Option<TypeIo> {

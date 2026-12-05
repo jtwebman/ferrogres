@@ -674,9 +674,13 @@ impl CatalogSnapshot {
                 )
             })?;
             let typid = self.columns(index).get(i).map_or(0, |a| a.atttypid);
+            let coll = ind.indcollation.get(i).copied().unwrap_or(0);
             let cmp = self
                 .amproc(o.opcfamily, o.opcintype, o.opcintype, 1)
-                .map(|p| self.cmp_support(p.amproc, typid))
+                .map(|p| match self.collated_builtin(p.amproc, coll) {
+                    Some(f) => Ok(Some(types::Support::from(f))),
+                    None => self.cmp_support(p.amproc, typid),
+                })
                 .transpose()?
                 .flatten()
                 .ok_or_else(|| {

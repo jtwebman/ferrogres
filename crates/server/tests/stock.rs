@@ -5185,6 +5185,25 @@ fn collate_conflict() {
     assert!(a == b, "collate_conflict.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-244: `sql/icu_root_order.sql` (ICU root collation order over thousands
+/// of varied strings: sorts, comparisons, min/max, DISTINCT/GROUP BY, btree
+/// index; collation versions): identical to stock.
+#[test]
+fn icu_root_order() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "icu_root_order.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "icu_root_order.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("153.144.49"), "stock:\n{a}");
+    assert!(a == b, "icu_root_order.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-96: `sql/merge.sql` (upstream merge.sql without what needs features
 /// outside MERGE, plus EXPLAIN ANALYZE counters, PREPARE, partitions)
 /// through psql on fresh stock and ferrogres folders: identical output.

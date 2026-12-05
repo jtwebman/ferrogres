@@ -105,9 +105,7 @@ pub struct WindowNode {
 }
 
 fn keys(cat: &catalog::CatalogSnapshot, k: &[SortKey]) -> Result<Vec<(SortKey, Support)>> {
-    k.iter()
-        .map(|k| Ok((k.clone(), super::expr::sort_function(cat, k.cmp_proc)?)))
-        .collect()
+    k.iter().map(|k| super::sort_fn(cat, k)).collect()
 }
 
 impl<'a> WindowNode {
