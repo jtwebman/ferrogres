@@ -562,6 +562,9 @@ pub(crate) fn validate_domain(
     let expr = conbin.map(string_to_node).transpose()?;
     let base = cat.typ(domain).map_or(0, |t| t.typbasetype);
     for (relid, atts) in rels_with_domain(cat, domain) {
+        // get_rels_with_domain: ShareLock waits for in-progress writers; the
+        // scan below takes its snapshot after the lock is granted.
+        crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::SHARE)?;
         let cols = (cat.columns(relid).iter())
             .filter(|a| !a.attisdropped && a.attnum > 0)
             .map(|a| a.attnum)
