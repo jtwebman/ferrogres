@@ -8022,19 +8022,28 @@ fn concurrent_rechecks() {
         // update-update: the waiter adds to the committed value
         (0, Run("begin")),
         (0, Run("update acc set bal = bal - 200 where id = 1")),
-        (1, Blocks("update acc set bal = bal - 100 where id = 1 returning *")),
+        (
+            1,
+            Blocks("update acc set bal = bal - 100 where id = 1 returning *"),
+        ),
         (0, Run("commit")),
         (1, Await),
         // the newest version no longer qualifies: skipped
         (0, Run("begin")),
         (0, Run("update acc set bal = 0 where id = 2")),
-        (1, Blocks("update acc set bal = bal + 1 where bal > 100 returning *")),
+        (
+            1,
+            Blocks("update acc set bal = bal + 1 where bal > 100 returning *"),
+        ),
         (0, Run("commit")),
         (1, Await),
         // DELETE and SELECT FOR UPDATE follow the update chain
         (0, Run("begin")),
         (0, Run("update acc set bal = bal + 5 where id = 1")),
-        (1, Blocks("select * from acc where bal > 200 order by id for update")),
+        (
+            1,
+            Blocks("select * from acc where bal > 200 order by id for update"),
+        ),
         (0, Run("commit")),
         (1, Await),
         (0, Run("begin")),
@@ -8046,12 +8055,22 @@ fn concurrent_rechecks() {
         // MERGE: matched, updated meanwhile, and deleted meanwhile
         (0, Run("begin")),
         (0, Run("update acc set bal = bal + 1 where id = 1")),
-        (1, Blocks("merge into acc t using (values (1, 7)) s(id, v) on t.id = s.id when matched then update set bal = t.bal + s.v when not matched then insert values (s.id, s.v)")),
+        (
+            1,
+            Blocks(
+                "merge into acc t using (values (1, 7)) s(id, v) on t.id = s.id when matched then update set bal = t.bal + s.v when not matched then insert values (s.id, s.v)",
+            ),
+        ),
         (0, Run("commit")),
         (1, Await),
         (0, Run("begin")),
         (0, Run("delete from acc where id = 1")),
-        (1, Blocks("merge into acc t using (values (1, 7)) s(id, v) on t.id = s.id when matched then update set bal = t.bal + s.v when not matched then insert values (s.id, s.v)")),
+        (
+            1,
+            Blocks(
+                "merge into acc t using (values (1, 7)) s(id, v) on t.id = s.id when matched then update set bal = t.bal + s.v when not matched then insert values (s.id, s.v)",
+            ),
+        ),
         (0, Run("commit")),
         (1, Await),
         // REPEATABLE READ: serialization failures
@@ -8071,23 +8090,39 @@ fn concurrent_rechecks() {
         // ON CONFLICT racing an in-progress insert
         (0, Run("begin")),
         (0, Run("insert into acc values (3, 1)")),
-        (1, Blocks("insert into acc values (3, 2) on conflict (id) do update set bal = acc.bal + excluded.bal returning *")),
+        (
+            1,
+            Blocks(
+                "insert into acc values (3, 2) on conflict (id) do update set bal = acc.bal + excluded.bal returning *",
+            ),
+        ),
         (0, Run("commit")),
         (1, Await),
         (0, Run("begin")),
         (0, Run("insert into acc values (4, 1)")),
-        (1, Blocks("insert into acc values (4, 2) on conflict do nothing returning *")),
+        (
+            1,
+            Blocks("insert into acc values (4, 2) on conflict do nothing returning *"),
+        ),
         (0, Run("commit")),
         (1, Await),
         (0, Run("begin")),
         (0, Run("insert into acc values (5, 1)")),
-        (1, Blocks("insert into acc values (5, 2) on conflict (id) do update set bal = 99 returning *")),
+        (
+            1,
+            Blocks(
+                "insert into acc values (5, 2) on conflict (id) do update set bal = 99 returning *",
+            ),
+        ),
         (0, Run("rollback")),
         (1, Await),
         (1, Run("begin isolation level repeatable read")),
         (1, Run("select count(*) from acc")),
         (0, Run("insert into acc values (6, 1)")),
-        (1, Run("insert into acc values (6, 2) on conflict do nothing")),
+        (
+            1,
+            Run("insert into acc values (6, 2) on conflict do nothing"),
+        ),
         (1, Run("rollback")),
         (0, Run("select * from acc order by id")),
     ];

@@ -2173,7 +2173,8 @@ impl<'c> Mt<'c, '_, '_> {
             } else {
                 heapam::LockMode::NoKeyExclusive
             };
-            match self.lock_for_trigger(t, tid, mode, operation == CmdType::Update)? {
+            // (trigger.c says "tuple to be updated" for both)
+            match self.lock_for_trigger(t, tid, mode, true)? {
                 Some(ntid) if ntid == tid => {}
                 Some(ntid) => {
                     self.epq_tid = Some(ntid);
