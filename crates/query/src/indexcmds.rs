@@ -2035,7 +2035,8 @@ pub(crate) fn find_conflict(
         let Some(values) = ix.values(cx, row)? else {
             return Ok(None);
         };
-        return exclusion_conflict(cx, heap, ix, &values, None, Conflict::Report);
+        let hit = exclusion_conflict(cx, heap, ix, &values, None, Conflict::Report)?;
+        return ssi_read_conflict(cx, heap, hit);
     }
     if !ix.bt.unique {
         return Ok(None);
@@ -2044,7 +2045,20 @@ pub(crate) fn find_conflict(
         return Ok(None);
     };
     let w = cx.wait(&ix.bt.heap_name);
-    nbtree::insert::find_conflict(cx.xact, Some(&w), &ix.bt, heap, &values)
+    let hit = nbtree::insert::find_conflict(cx.xact, Some(&w), &ix.bt, heap, &values)?;
+    ssi_read_conflict(cx, heap, hit)
+}
+
+/// check_exclusion_or_unique_constraint: the conflicting row decides what
+/// INSERT ... ON CONFLICT does, so under SSI it has been read (the dirty
+/// probe isn't an MVCC read): read it again with the statement's snapshot.
+fn ssi_read_conflict(cx: &ExecCx, heap: RelFileLocator, hit: Option<Tid>) -> Result<Option<Tid>> {
+    if let Some(tid) = hit
+        && cx.xact.is_serializable()
+    {
+        cx.xact.fetch(heap, tid, cx.snapshot)?;
+    }
+    Ok(hit)
 }
 
 /// The deferred uniqueness check of DEFERRABLE constraint index `index`

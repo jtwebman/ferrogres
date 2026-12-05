@@ -929,11 +929,11 @@ impl Session {
             let sp = self.catalog.search_path(setting, role, temp)?;
             self.search_path = Some((setting.into(), user.into(), sp));
         }
-        let xact_snapshot = matches!(
-            self.guc.get("transaction_isolation").as_deref(),
-            Some("repeatable read" | "serializable")
-        );
-        let snapshot = self.xact.statement_snapshot(xact_snapshot)?;
+        let iso = self.guc.get("transaction_isolation");
+        let xact_snapshot = matches!(iso.as_deref(), Some("repeatable read" | "serializable"));
+        let serializable = (iso.as_deref() == Some("serializable"))
+            .then(|| self.guc.bool("transaction_read_only"));
+        let snapshot = self.xact.statement_snapshot(xact_snapshot, serializable)?;
         let flags = self.flags.clone();
         self.xact.tx()?.set_lock_wait(storage::lmgr::LockWait {
             cancel: Some(Rc::new(move || {

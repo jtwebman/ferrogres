@@ -57,6 +57,9 @@ pub struct BtScan<'a> {
     next: u32,
     started: bool,
     done: bool,
+    /// A serializable transaction's SSI id: leaf pages read get SIREAD
+    /// locks ([`BtScan::predicate`]).
+    ssi: Option<u64>,
 }
 
 /// `_bt_getrootheight`: the level of the fast root (0 with no root yet),
@@ -144,11 +147,26 @@ impl<'a> BtScan<'a> {
             next: P_NONE,
             started: false,
             done: false,
+            ssi: None,
         }
     }
 
+    /// Take SIREAD locks for `x` on what the scan reads, if it is
+    /// serializable (an MVCC scan's index pages, `PredicateLockPage`).
+    pub fn predicate(mut self, x: &crate::Transaction) -> Self {
+        self.ssi = crate::predicate::sxact(x);
+        self
+    }
+
+    /// Page `blk`; a leaf gets its SIREAD lock while the pages are locked,
+    /// so no insert slips in between.
     fn page(&self, blk: u32) -> Result<Page> {
-        read_page(&self.c.buffers.lock(), &self.c, &self.ix, blk)
+        let pool = self.c.buffers.lock();
+        let p = read_page(&pool, &self.c, &self.ix, blk)?;
+        if self.ssi.is_some() && blk != BTREE_METAPAGE && is_leaf(&p[..]) {
+            crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, Some(blk));
+        }
+        Ok(p)
     }
 
     /// `_bt_first`: position on the first leaf page and read it.
@@ -187,6 +205,8 @@ impl<'a> BtScan<'a> {
             (p, m)
         };
         if meta.root == P_NONE {
+            // an empty index: lock it all
+            crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, None);
             self.done = true;
             return Ok(());
         }
@@ -225,9 +245,14 @@ impl<'a> BtScan<'a> {
                 ix: &self.ix,
                 xid: 0,
             };
-            r.search(&key)?
+            let found = r.search(&key)?;
+            if let Some((blk, _, _)) = &found {
+                crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, Some(*blk));
+            }
+            found
         };
         let Some((blk, p, _)) = found else {
+            crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, None);
             self.done = true;
             return Ok(());
         };

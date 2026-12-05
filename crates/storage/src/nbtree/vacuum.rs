@@ -480,6 +480,9 @@ fn mark_page_halfdead(r: &mut Rel, leafblk: u32, stack: &mut [(u32, u16)]) -> Re
     if downlink(item(&pp[..], poffset + 1)) != topparentrightsib {
         return Ok(false);
     }
+    // Inserts that would have gone to the leaf now go to its right
+    // sibling: so do its SIREAD locks.
+    crate::predicate::page_combine(r.c, &r.ix.loc, leafblk, leafrightsib);
     let at = page::item_id(&pp[..], poffset).off as usize;
     set_downlink(&mut pp[at..], topparentrightsib);
     delete_items(&mut pp[..], &[poffset + 1]);

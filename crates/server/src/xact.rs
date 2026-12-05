@@ -11,9 +11,9 @@
 //! ([`storage::Transaction`]), and publish catalog changes at commit.
 //!
 //! Snapshots: READ COMMITTED takes one per statement, REPEATABLE READ and
-//! SERIALIZABLE one per transaction (SERIALIZABLE is REPEATABLE READ: no
-//! SSI yet). The command counter goes up between the statements of a
-//! block.
+//! SERIALIZABLE one per transaction (SERIALIZABLE's also starts SSI,
+//! `storage::predicate`, whose commit check can fail the COMMIT). The
+//! command counter goes up between the statements of a block.
 //!
 //! Subtransactions: each savepoint level is a storage subtransaction
 //! ([`Transaction::begin_sub`]) and a GUC nest level, and remembers the
@@ -218,14 +218,21 @@ impl Xact {
 
     /// `GetTransactionSnapshot`: a new snapshot for each statement, or the
     /// transaction's first one (with the current command id) if
-    /// `xact_snapshot` (REPEATABLE READ, SERIALIZABLE).
-    pub fn statement_snapshot(&mut self, xact_snapshot: bool) -> Result<Snapshot, PgError> {
+    /// `xact_snapshot` (REPEATABLE READ, SERIALIZABLE). `serializable`
+    /// (`Some(read_only)`): the first one also starts SSI
+    /// (`GetSerializableTransactionSnapshot`).
+    pub fn statement_snapshot(
+        &mut self,
+        xact_snapshot: bool,
+        serializable: Option<bool>,
+    ) -> Result<Snapshot, PgError> {
         let tx = self.tx.as_ref().ok_or_else(no_tx)?;
-        let snap = match self.snapshot.take() {
-            Some(mut s) if xact_snapshot => {
+        let snap = match (self.snapshot.take(), serializable) {
+            (Some(mut s), _) if xact_snapshot => {
                 s.curcid = tx.command_id(false);
                 s
             }
+            (None, Some(read_only)) => tx.serializable_snapshot(read_only),
             _ => tx.snapshot(),
         };
         self.snapshot = Some(snap.clone());

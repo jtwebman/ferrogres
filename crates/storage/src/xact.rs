@@ -24,7 +24,9 @@
 //!
 //! Waiting for other transactions: [`crate::lmgr`].
 //!
-//! Not here yet: xid wraparound limits (`xidStopLimit`), serializable snapshots.
+//! Serializable snapshots and SSI: [`crate::predicate`].
+//!
+//! Not here yet: xid wraparound limits (`xidStopLimit`).
 
 use crate::clog::{FIRST_NORMAL_XID, XidStatus};
 use crate::heap::{self, HeapScan, Vis};
@@ -494,6 +496,9 @@ pub struct Transaction {
     pub(crate) retry_wanted: Cell<bool>,
     /// `XACT_FLAGS_ACCESSEDTEMPNAMESPACE`: temp objects were used.
     accessed_temp: Cell<bool>,
+    /// `MySerializableXact`: our id in the predicate lock manager, once a
+    /// serializable snapshot was taken ([`crate::predicate`]).
+    pub(crate) sxact: Cell<Option<u64>>,
 }
 
 /// One level of a transaction (`TransactionStateData`'s xid parts).
@@ -553,6 +558,7 @@ impl Transaction {
             retry_mark: Cell::new(None),
             retry_wanted: Cell::new(false),
             accessed_temp: Cell::new(false),
+            sxact: Cell::new(None),
         }
     }
 
@@ -680,6 +686,10 @@ impl Transaction {
             }
         }
         self.levels.borrow_mut()[depth].xid = Some(xid);
+        drop(st);
+        if depth == 0 {
+            crate::predicate::register_xid(self, xid);
+        }
         Ok(xid)
     }
 
@@ -897,7 +907,9 @@ impl Transaction {
         HeapScan::new(&self.cluster, rel, Vis::Mvcc(self, snapshot.clone()))
     }
 
-    /// `heap_fetch`: the tuple at `tid` if visible to `snapshot`.
+    /// `heap_fetch`: the tuple at `tid` if visible to `snapshot`; a
+    /// serializable transaction takes its SIREAD lock and checks for a
+    /// conflict out ([`crate::predicate`]).
     pub fn fetch(
         &self,
         rel: RelFileLocator,
@@ -907,20 +919,50 @@ impl Transaction {
         let Some(t) = crate::heapam::read_tuple(&self.cluster, rel, tid)? else {
             return Ok(None);
         };
-        Ok(heap::satisfies_mvcc(&t, snapshot, self)?.then_some(t))
+        let valid = heap::satisfies_mvcc(&t, snapshot, self)?;
+        if valid {
+            self.lock_and_recheck(rel, &t)?;
+        }
+        crate::predicate::check_conflict_out(self, valid, &t)?;
+        Ok(valid.then_some(t))
+    }
+
+    /// `PredicateLockTID` on visible tuple `t`. Stock holds the buffer
+    /// lock from reading the tuple to taking the lock; here a writer may
+    /// have checked for SIREAD locks in between, so the tuple is read
+    /// again for its xmax (a writer's conflict-in check and change happen
+    /// with the pages locked, so this read sees the change).
+    fn lock_and_recheck(&self, rel: RelFileLocator, t: &heap::HeapTuple) -> Result<()> {
+        if !self.is_serializable() {
+            return Ok(());
+        }
+        crate::predicate::lock_tuple(self, t);
+        match crate::heapam::read_tuple(&self.cluster, rel, t.tid)? {
+            Some(again) if again.xmin == t.xmin => {
+                crate::predicate::check_conflict_out(self, true, &again)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// `heap_hot_search_buffer`: the member of the HOT chain an index
-    /// entry `tid` points at that is visible to `snapshot`.
+    /// entry `tid` points at that is visible to `snapshot` (with SSI as
+    /// [`Transaction::fetch`]).
     pub fn fetch_hot(
         &self,
         rel: RelFileLocator,
         tid: heap::Tid,
         snapshot: &Snapshot,
     ) -> Result<Option<heap::HeapTuple>> {
-        crate::heapam::hot_search(&self.cluster, rel, tid, |t| {
-            heap::satisfies_mvcc(t, snapshot, self)
-        })
+        let t = crate::heapam::hot_search(&self.cluster, rel, tid, |t| {
+            let valid = heap::satisfies_mvcc(t, snapshot, self)?;
+            crate::predicate::check_conflict_out(self, valid, t)?;
+            Ok(valid)
+        })?;
+        if let Some(t) = &t {
+            self.lock_and_recheck(rel, t)?;
+        }
+        Ok(t)
     }
 
     /// `heap_hot_search_buffer`'s `all_dead` for an index entry pointing
@@ -1205,7 +1247,13 @@ impl Transaction {
     /// with it. Its relation locks go last (`ProcReleaseLocks` after
     /// `ProcArrayEndTransaction`), so a waiter sees what it waited for.
     fn finish(&self, commit: bool) -> Result<()> {
+        // PreCommit_CheckForSerializationFailure: a failure rolls back.
+        if commit && let Err(e) = crate::predicate::pre_commit(self) {
+            let _ = self.finish(false);
+            return Err(e);
+        }
         let r = self.finish_xact(commit);
+        crate::predicate::release(self, commit && r.is_ok());
         self.release_locks(0);
         r
     }
