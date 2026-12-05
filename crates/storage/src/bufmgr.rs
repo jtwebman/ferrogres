@@ -195,25 +195,6 @@ impl PoolGuard<'_> {
         }
         Ok(())
     }
-
-    /// Write `db`'s dirty pages (`FlushDatabaseBuffers`), so a copy of
-    /// its files sees them (CREATE DATABASE's file copy).
-    pub fn flush_db(&mut self, smgr: &Smgr, db: crate::Db) -> Result<()> {
-        let f = self.pool.frames.get_mut();
-        let dirty: Vec<usize> = (0..f.descs.len())
-            .filter(|&i| {
-                let d = &f.descs[i];
-                d.dirty
-                    && d.tag
-                        .is_some_and(|t| t.0.db == db.oid && t.0.spc == db.tablespace)
-            })
-            .collect();
-        for i in dirty {
-            f.write_buffer(smgr, i)?;
-            f.counters.writes += 1;
-        }
-        Ok(())
-    }
 }
 
 impl Drop for PoolGuard<'_> {
@@ -675,6 +656,125 @@ impl Pool {
         Ok(())
     }
 
+    /// Write `db`'s dirty pages (`FlushDatabaseBuffers`), so a copy of
+    /// its files sees them (CREATE DATABASE's file copy).
+    pub fn flush_db(&mut self, smgr: &Smgr, db: crate::Db) -> Result<()> {
+        let f = self.frames.get_mut();
+        let dirty: Vec<usize> = (0..f.descs.len())
+            .filter(|&i| {
+                let d = &f.descs[i];
+                d.dirty
+                    && d.tag
+                        .is_some_and(|t| t.0.db == db.oid && t.0.spc == db.tablespace)
+            })
+            .collect();
+        for i in dirty {
+            f.write_buffer(smgr, i)?;
+            f.counters.writes += 1;
+        }
+        Ok(())
+    }
+
+    /// Write every dirty page and fsync every file written since the last
+    /// checkpoint (`BufferSync` + `ProcessSyncRequests`); the WAL must be
+    /// flushed already.
+    pub(crate) fn write_dirty(&mut self, smgr: &Smgr) -> Result<()> {
+        let f = self.frames.get_mut();
+        let mut dirty: Vec<(Tag, usize)> = (f.descs.iter().enumerate())
+            .filter(|(_, d)| d.dirty)
+            .map(|(i, d)| (d.tag.unwrap(), i))
+            .collect();
+        dirty.sort_by_key(|(t, _)| (t.0.rel, t.1 as u8, t.2));
+        for &(_, i) in &dirty {
+            f.write_buffer(smgr, i)?;
+        }
+        f.counters.writes += dirty.len() as u64;
+        let mut files: Vec<_> = std::mem::take(&mut f.unsynced).into_iter().collect();
+        files.sort_by_key(|t| (t.0.rel, t.1 as u8));
+        for t in &files {
+            smgr.sync_rel(&t.0, t.1)?;
+        }
+        f.counters.fsyncs += files.len() as u64;
+        // Every block is on disk now: smgr knows the sizes.
+        self.nblocks.retain(|t, _| t.0.backend.is_some());
+        Ok(())
+    }
+
+    /// Crash recovery's pool (xlogutils.c): `n` frames and no WAL behind
+    /// them, so a victim is written at once (what it replays is on disk).
+    pub(crate) fn for_redo(n: usize, checksums: bool) -> Pool {
+        Pool::with_size(n, SharedWal::default(), checksums)
+    }
+
+    /// `XLogReadBufferExtended` (recovery only): the frame of block `blk`,
+    /// pinned until [`Self::redo_unpin`]. `zero` (`RBM_ZERO_AND_LOCK`):
+    /// zeroed and dirty; else read in. A block past the end comes back
+    /// only if `zero` or `extend` (`RBM_ZERO_ON_ERROR`): the fork grows to
+    /// it with zeroed, dirty pages. `None`: past the end, else (`Err`) a
+    /// disk page failing its check.
+    pub(crate) fn redo_buffer(
+        &mut self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        zero: bool,
+        extend: bool,
+    ) -> Result<Option<usize>> {
+        let n = self.nblocks(smgr, rel, fork)?;
+        let f = self.frames.get_mut();
+        let i = if blk >= n || zero {
+            if blk >= n && !zero && !extend {
+                return Ok(None);
+            }
+            let mut i = 0;
+            for b in n.min(blk)..=blk {
+                let tag = (rel, fork, b);
+                i = match f.map.get(&tag) {
+                    Some(&i) => i,
+                    None => {
+                        let i = f.victim(smgr, &self.touched)?;
+                        f.install(i, tag, true);
+                        i
+                    }
+                };
+                f.descs[i].dirty = true;
+                f.frame_mut(i).fill(0);
+            }
+            self.nblocks.insert((rel, fork), n.max(blk + 1));
+            i
+        } else {
+            (f.read_in(smgr, (rel, fork, blk), &self.touched, None)?.0)
+                .ok_or_else(|| invalid_page(&rel, fork, blk))?
+        };
+        self.touched.insert((rel, fork, blk), None);
+        Ok(Some(i))
+    }
+
+    /// The page in frame `i` (from [`Self::redo_buffer`]), marked dirty
+    /// if `dirty` (`MarkBufferDirty`).
+    pub(crate) fn redo_frame(&mut self, i: usize, dirty: bool) -> &mut [u8; BLCKSZ] {
+        let f = self.frames.get_mut();
+        f.descs[i].dirty |= dirty;
+        f.frame_mut(i)
+    }
+
+    /// The frame of a block [`Self::redo_buffer`] pinned.
+    pub(crate) fn redo_pinned(&mut self, tag: &Tag) -> Option<usize> {
+        self.frames.get_mut().map.get(tag).copied()
+    }
+
+    /// Let go of the frames pinned for the record just replayed; overflow
+    /// frames (more pinned than the pool holds) are written out and go.
+    pub(crate) fn redo_unpin(&mut self, smgr: &Smgr) -> Result<()> {
+        self.touched.clear();
+        let f = self.frames.get_mut();
+        if f.descs.len() > f.nbuffers() {
+            f.shrink(smgr)?;
+        }
+        Ok(())
+    }
+
     /// Drop a database's pages (`DropDatabaseBuffers`).
     pub fn forget_db(&mut self, db: crate::Db) {
         let ours = |r: &RelFileLocator| r.db == db.oid && r.spc == db.tablespace;
@@ -922,25 +1022,7 @@ impl Buffers {
         if self.wal_open() {
             self.with_wal(false, |w, smgr| w.flush(smgr))?;
         }
-        let f = pool.pool.frames.get_mut();
-        let mut dirty: Vec<(Tag, usize)> = (f.descs.iter().enumerate())
-            .filter(|(_, d)| d.dirty)
-            .map(|(i, d)| (d.tag.unwrap(), i))
-            .collect();
-        dirty.sort_by_key(|(t, _)| (t.0.rel, t.1 as u8, t.2));
-        for &(_, i) in &dirty {
-            f.write_buffer(smgr, i)?;
-        }
-        f.counters.writes += dirty.len() as u64;
-        let mut files: Vec<_> = std::mem::take(&mut f.unsynced).into_iter().collect();
-        files.sort_by_key(|t| (t.0.rel, t.1 as u8));
-        for t in &files {
-            smgr.sync_rel(&t.0, t.1)?;
-        }
-        f.counters.fsyncs += files.len() as u64;
-        // Every block is on disk now: smgr knows the sizes.
-        pool.nblocks.retain(|t, _| t.0.backend.is_some());
-        Ok(())
+        pool.write_dirty(smgr)
     }
 }
 

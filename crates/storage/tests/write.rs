@@ -753,7 +753,7 @@ fn we_recover_our_crash() {
     std::mem::forget(c);
 
     let mut log = Vec::new();
-    let c = Cluster::startup(&s.dir, Default::default(), &mut |m| {
+    let c = Cluster::startup(&s.dir, Default::default(), 16384, &mut |m| {
         log.push(m.message.render())
     })
     .unwrap();
@@ -804,7 +804,7 @@ fn we_recover_stock_crash() {
         .arg(&s.dir));
 
     let mut log = Vec::new();
-    let c = Cluster::startup(&s.dir, Default::default(), &mut |m| {
+    let c = Cluster::startup(&s.dir, Default::default(), 16384, &mut |m| {
         log.push(m.message.render())
     })
     .unwrap();
@@ -823,4 +823,39 @@ fn we_recover_stock_crash() {
     );
     let log = std::fs::read_to_string(s.dir.join("server.log")).unwrap();
     assert!(!log.contains("redo starts at"), "{log}");
+}
+
+/// P2-39: recovery replays through a pool far smaller than what it
+/// touches (16 frames; several MB of heap and btree pages), evicting as
+/// it goes; the result matches what stock had committed, indexes too.
+#[test]
+fn we_recover_through_a_small_pool() {
+    let Some(s) = Stock::init("smallpool") else {
+        return;
+    };
+    s.start();
+    s.psql("create table t (id int, name text)");
+    s.psql("create index t_id on t (id)");
+    s.psql("insert into t select g, 'before' from generate_series(1, 300) g");
+    s.psql("checkpoint");
+    s.psql("insert into t select g, 'after' from generate_series(301, 40000) g");
+    s.psql("delete from t where id % 10 = 0");
+    s.psql("update t set name = 'updated' where id % 7 = 0");
+    let want = s.psql("select name, count(*) from t group by name order by name");
+    let t = describe(&s);
+    run(Command::new(s.bin.join("pg_ctl"))
+        .args(["stop", "-w", "-m", "immediate", "-D"])
+        .arg(&s.dir));
+
+    let c = Cluster::startup(&s.dir, Default::default(), 16, &mut |_| {}).unwrap();
+    let c = Arc::new(c);
+    assert_eq!(name_counts(&c, &t), want);
+    drop(c);
+    s.start();
+    s.psql("create extension if not exists amcheck");
+    s.psql("select bt_index_check('t_id', true)");
+    assert_eq!(
+        s.psql("select name, count(*) from t group by name order by name"),
+        want
+    );
 }
