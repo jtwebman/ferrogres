@@ -118,7 +118,8 @@ impl Transaction {
             if !std::mem::replace(&mut told, true) {
                 self.lock_wait.borrow().before_wait();
             }
-            if w.cancel.load(Ordering::Relaxed) {
+            let cancel = self.lock_wait.borrow().cancel.clone();
+            if w.cancel.load(Ordering::Relaxed) || cancel.is_some_and(|c| c()) {
                 return fail(error!(
                     sqlstate::QUERY_CANCELED,
                     "canceling statement due to user request"

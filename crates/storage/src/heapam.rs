@@ -1601,25 +1601,83 @@ fn log_update(
     c.buffers.log(pool, &r).map(drop)
 }
 
+/// How [`inplace_update`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inplace {
+    Done,
+    /// The new data's length differs: the caller updates instead.
+    LengthDiffers,
+    /// A concurrent transaction changed or locked the tuple and we waited
+    /// for it, or a newer version is there: look the row up again.
+    Retry,
+}
+
 /// `heap_inplace_update_and_unlock` (heapam.c): overwrite the data of the
-/// tuple at `tid` with `values` (no new version, not undone by an abort),
-/// as VACUUM and index builds write pg_class counts. `Ok(false)` if the
-/// new data's length differs (the caller updates instead).
+/// tuple at `tid` of relation `relname` with `values` (no new version, not
+/// undone by an abort), as VACUUM and index builds write pg_class counts.
+/// First `heap_inplace_lock`'s check: a running transaction that updated
+/// the tuple or locked it more strongly than FOR KEY SHARE is waited for
+/// (its new version would lose our change).
+// ponytail: no LockTuple(InplaceUpdateTupleLock): a GRANT that starts its
+// update while we wait isn't queued behind us (intra-grant-inplace's
+// later permutations); add heavyweight tuple locks for that.
 pub fn inplace_update(
     x: &Transaction,
     rel: RelFileLocator,
+    relname: &str,
     tid: Tid,
     desc: &[Attr],
     values: &[Option<Datum>],
-) -> Result<bool> {
+) -> Result<Inplace> {
     let new = heap::form_tuple(desc, values)?;
     let hoff = new[22] as usize;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     let old = tuple_on(&p[..], tid)?;
+    // matches src/backend/access/heap/heapam.c heap_inplace_lock
+    match heap::satisfies_update(&old, x.command_id(false), x)? {
+        // ponytail: stock errors on SelfModified; we keep overwriting as
+        // before, in case a caller of ours skips a CommandCounterIncrement
+        // stock has. Error here once callers are audited.
+        Ok(()) | Err(TmFailure::SelfModified { .. }) => {}
+        Err(TmFailure::BeingModified { xmax }) => {
+            let m = old.infomask;
+            let multi = m & HEAP_XMAX_IS_MULTI != 0;
+            let wait = if multi {
+                multi_conflicts(x, xmax, LockMode::NoKeyExclusive)?
+            } else {
+                !x.is_current(xmax) && m & HEAP_LOCK_MASK != HEAP_XMAX_KEYSHR_LOCK
+            };
+            if wait {
+                drop(pool);
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let w = Wait {
+                    cancel: &cancel,
+                    lock_timeout: 0,
+                    rel: relname,
+                };
+                if multi {
+                    multi_wait(
+                        x,
+                        xmax,
+                        LockMode::NoKeyExclusive,
+                        &w,
+                        Oper::Update,
+                        tid,
+                        false,
+                    )?;
+                } else {
+                    x.xact_wait(xmax, &w, Oper::Update, tid)?;
+                }
+                return Ok(Inplace::Retry);
+            }
+        }
+        // a committed transaction updated or deleted it
+        Err(_) => return Ok(Inplace::Retry),
+    }
     if old.hoff as usize != hoff || old.data.len() != new.len() {
-        return Ok(false);
+        return Ok(Inplace::LengthDiffers);
     }
     let at = page::item_id(&p[..], tid.1).off as usize;
     p[at + hoff..at + new.len()].copy_from_slice(&new[hoff..]);
@@ -1642,7 +1700,7 @@ pub fn inplace_update(
         .u32(0);
     let d = r.block(0, rel, Fork::Main, tid.0, xlog::REGBUF_STANDARD);
     d.extend_from_slice(&new[hoff..]);
-    c.buffers.log(&mut pool, &r).map(|_| true)
+    c.buffers.log(&mut pool, &r).map(|_| Inplace::Done)
 }
 
 /// [`delete`] for a table that may have TOASTed columns (`heap_delete`'s
