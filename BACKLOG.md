@@ -1378,11 +1378,19 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: counts drop (report); stock 0 diffs.
 
 ### P1-241 sweep G: alter_table, updatable_views, create_view
-- status: doing (agent, branch p1-241)
+- status: done
+- note: alter_table 31→24, updatable_views 18→13 (rest plan shapes), create_view untouched (→ P1-242). is_system_class = catalog OIDs + TOAST (not namespace), CREATE TABLE pg_catalog.x needs allow_system_table_mods; DETACH CONCURRENTLY accepted with tx-block/default-partition errors but single-step (no inhdetachpending/FINALIZE); ONLY DROP COLUMN on partitioned with partitions errors; array type names via makeArrayTypeName + collision move on rename; SET col = col view column check; view defaults in MERGE INSERT and multi-row VALUES with INSTEAD triggers/rules. Left (alter_table): pg_attver reserved option, whole-row conversion error, ADD CONSTRAINT duplicate name, INHERITS NOT VALID display, SET WITHOUT OIDS, RENAME COLUMN on inheritance child, COMMENT ON not-null constraint, pg_locks modes, LINE positions.
 - deps: —
 - owns: crates/query (tablecmds: allow_system_table_mods / system catalog rename, DETACH PARTITION CONCURRENTLY, array type rename, view updatability column checks, restrict_nonsystem_relation_kind)
 - do: 203 run: alter_table (31 hunks: "permission denied: \"%s\" is a system catalog" for ALTER TABLE on a table moved into pg_catalog / allow_system_table_mods, follow-on old_system_table; DETACH PARTITION CONCURRENTLY not supported; list_parted2 column b follow-ons; _attmp_array implicit array type rename/collision (makeArrayTypeName, RenameTypeInternal moving the array type)); updatable_views (18: "cannot update column \"%s\" of view \"%s\"" + DETAIL "View columns that are not columns of their base relation are not updatable." for UPDATE/INSERT of non-updatable view columns, plus others); create_view (10: restrict_nonsystem_relation_kind "access to non-system view \"%s\" is restricted", others).
 - done when: counts drop substantially (report); stock 0 diffs.
+
+### P1-242 create_view: restrict_nonsystem_relation_kind, ruleutils deparse
+- status: doing (agent, branch p1-242)
+- deps: —
+- owns: crates/guc (check hook), crates/query (rewrite non-system view check, ruleutils deparse)
+- do: 203 run create_view (10): restrict_nonsystem_relation_kind GUC check hook + "access to non-system view \"%s\" is restricted" / foreign-table variant; ruleutils whole-row ::type casts, LATERAL/CAST deparse, _1 column name truncation.
+- done when: create_view passes (or leftovers listed); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2096,6 +2104,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-241: alter_table/updatable_views fixes (system catalogs, DETACH CONCURRENTLY, array type renames, view column updatability).
 - P1-239: DDL sweep; create_type and indexing pass, create_index 15→3.
 - P1-238: polymorphic SQL SRF result types resolved outside FROM.
 - P1-237: fixed P1-231 regressions (plpgsql trigger row typmods, field select on anyelement).
