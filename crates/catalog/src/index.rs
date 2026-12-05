@@ -539,7 +539,6 @@ impl CatalogSnapshot {
                     e.set("conparentid", oid(pc));
                     e.set("conislocal", boolean(false));
                     e.set("coninhcount", int2(1));
-                    e.set("connoinherit", boolean(false));
                 },
             )?;
             crate::tablecmds::swap_in(&mut rows.constraint, new, |r| r.oid);

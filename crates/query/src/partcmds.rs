@@ -126,7 +126,7 @@ pub(crate) fn define_partitioning(
                 }
                 continue;
             }
-            snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, relid)?;
+            snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, relid, true)?;
         }
         snap = crate::trigger::clone_row_triggers(ctx, snap, parent, relid)?;
         // empty: nothing to check
@@ -750,7 +750,7 @@ pub(crate) fn attach_partition(
         idxs.clear();
     }
     for i in idxs {
-        snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, child)?;
+        snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, child, true)?;
     }
     snap = crate::trigger::clone_row_triggers(ctx, snap, parent, child)?;
     let mut verify_fks = Vec::new();

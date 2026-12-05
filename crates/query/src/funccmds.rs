@@ -432,10 +432,15 @@ pub(crate) fn func_signature(cx: &Cx, name: &[String], argtypes: &[Oid]) -> Stri
 fn lookup_type_oid(cx: &Cx, t: &TypeName, notices: &mut Vec<PgError>) -> Result<Option<Oid>> {
     if !t.pct_type {
         let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
-        return cx
+        let typ = cx
             .cat
             .lookup_type_name(cx.sp, &names, !t.array_bounds.is_empty(), false)
-            .map_err(|e| cx.pos(e, t.location));
+            .map_err(|e| cx.pos(e, t.location))?;
+        // LookupTypeName validates the modifiers (typenameTypeMod).
+        if let Some(o) = typ {
+            crate::analyze::ParseState::new(cx).typename_type_mod(o, t)?;
+        }
+        return Ok(typ);
     }
     let n = &t.names;
     let (cat_name, schema, rel, field) = match n.len() {
@@ -1282,7 +1287,11 @@ fn create_function(
         )
     } else if let Some(rt) = &s.return_type {
         // compute_return_type
-        let t = lookup_type_oid(cx, rt, notices)?;
+        // (compute_return_type looks the type up with no ParseState: no position)
+        let t = lookup_type_oid(cx, rt, notices).map_err(|mut e| {
+            e.position = None;
+            e
+        })?;
         let t = match t {
             Some(t) => {
                 if !cat.typ(t).is_some_and(|t| t.typisdefined) {

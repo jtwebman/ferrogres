@@ -195,7 +195,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
 }
 
 /// A type made by CREATE TYPE with I/O functions of its own.
-fn user_base_type(t: &catalog::PgType) -> bool {
+pub(crate) fn user_base_type(t: &catalog::PgType) -> bool {
     t.typtype == b'b' && t.oid >= 16384 && t.typisdefined && t.typinput != 0 && t.typoutput != 0
 }
 

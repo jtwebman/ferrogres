@@ -379,6 +379,7 @@ pub(crate) fn define_index_with(
             false,
         )?
         .unwrap();
+    ctx.session.cic.set(stmt.concurrent);
     // DefineIndex: ShareLock keeps writers out while the index is built
     let mode = if stmt.concurrent {
         storage::lmgr::SHARE_UPDATE_EXCLUSIVE
@@ -413,6 +414,13 @@ pub(crate) fn define_index_with(
     match rel.relkind {
         b'r' | b'm' => {}
         b'p' => {
+            // (stmt.concurrent, so temporary tables get it too)
+            if stmt.concurrent {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot create index on partitioned table \"%s\" concurrently", &rel.relname
+                ));
+            }
             // CREATE INDEX names the table it was given
             if stmt.unique
                 && !alter
@@ -716,6 +724,20 @@ pub(crate) fn define_index_with(
             });
         }
         let ty = cat.typ(typid).unwrap();
+        // ConstructTupleDescriptor: CheckAttributeType of an expression column
+        if attnum == 0 && ty.typtype == b'p' {
+            let name = (elem.indexcolname.clone())
+                .or_else(|| {
+                    (elem.expr.as_ref()).and_then(crate::analyze::target::figure_index_colname)
+                })
+                .unwrap_or_else(|| "expr".into());
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "column \"%s\" has pseudo-type %s",
+                name,
+                cx.format_type(typid)
+            ));
+        }
         let (mut opclass, mut option) = (0, 0i16);
         if !iskey {
             let bad = |m: &'static str| {
@@ -898,7 +920,7 @@ pub(crate) fn define_index_with(
     }
     if stmt.primary {
         // index_check_primary_key
-        if alter && cat.indexes_of(relid).any(|i| i.indisprimary) {
+        if (alter || rel.relispartition) && cat.indexes_of(relid).any(|i| i.indisprimary) {
             return Err(error!(
                 sqlstate::INVALID_TABLE_DEFINITION,
                 "multiple primary keys for table \"%s\" are not allowed", &rel.relname
@@ -1267,7 +1289,20 @@ pub(crate) fn create_index_tree(
         if !build {
             return Ok((snap, index));
         }
-        return Ok((build_index(ctx, &snap, index, false)?, index));
+        return match build_index(ctx, &snap, index, false) {
+            Ok(s) => Ok((s, index)),
+            Err(e) => {
+                // CREATE INDEX CONCURRENTLY committed the catalog entry before
+                // the build: a failed build leaves an invalid index behind.
+                // ponytail: one transaction; the server commits `leftover` on error.
+                if ctx.session.cic.get()
+                    && let Ok(s) = snap.set_index_valid(x, index, false)
+                {
+                    *ctx.session.leftover.borrow_mut() = Some(s);
+                }
+                Err(e)
+            }
+        };
     }
     let mut snap = snap.index_update_stats(x, def.heap, true, -1.0, false)?;
     x.command_counter_increment()?;
@@ -1288,7 +1323,15 @@ pub(crate) fn create_index_tree(
             }
             continue;
         }
-        snap = attach_or_clone_index(ctx, &snap, index, child)?;
+        snap = attach_or_clone_index(ctx, &snap, index, child, false)?;
+    }
+    // an invalid index partition (attached, or invalidated further down)
+    // makes this one invalid too
+    if (snap.inheritance_children(index).into_iter())
+        .any(|c| snap.index(c).is_some_and(|i| !i.indisvalid))
+    {
+        snap = snap.set_index_valid(x, index, false)?;
+        x.command_counter_increment()?;
     }
     Ok((snap, index))
 }
@@ -1340,6 +1383,9 @@ pub(crate) fn attach_or_clone_index(
     cat: &CatalogSnapshot,
     parent_index: Oid,
     child: Oid,
+    // ATTACH PARTITION ignores invalid indexes; DefineIndex attaches them
+    // (and invalidates the parent)
+    skip_invalid: bool,
 ) -> Result<CatalogSnapshot> {
     let x = ctx.xact;
     let pind = cat.index(parent_index).unwrap();
@@ -1353,6 +1399,7 @@ pub(crate) fn attach_or_clone_index(
     let mut found = None;
     for ci in cat.indexes_of(child) {
         if cat.rel(ci.indexrelid).is_some_and(|r| r.relispartition)
+            || (skip_invalid && !ci.indisvalid)
             || !same_index(cat, ci, pind, &map, parent, child)?
         {
             continue;
@@ -1372,6 +1419,14 @@ pub(crate) fn attach_or_clone_index(
         let snap = cat.attach_index(x, ci, parent_index, child)?;
         x.command_counter_increment()?;
         return Ok(snap);
+    }
+    // index_check_primary_key: a partition may not get a second primary key
+    if pind.indisprimary && cat.indexes_of(child).any(|i| i.indisprimary) {
+        return Err(error!(
+            sqlstate::INVALID_TABLE_DEFINITION,
+            "multiple primary keys for table \"%s\" are not allowed",
+            &cat.rel(child).unwrap().relname
+        ));
     }
     let def = clone_index(cat, parent_index, child, &map)?;
     Ok(create_index_tree(ctx, cat, def, true, true)?.0)
@@ -1424,6 +1479,15 @@ pub(crate) fn same_index(
             )?)),
         }
     };
+    // exclusion operators (ii_ExclusionOps)
+    let excl = |i: Oid| {
+        (cat.rows.constraint.iter())
+            .find(|k| k.conindid == i && k.contype == b'x')
+            .map(|k| k.conexclop.clone())
+    };
+    if excl(c.indexrelid) != excl(p.indexrelid) {
+        return Ok(false);
+    }
     Ok(mapped(&p.indexprs)? == parse(&c.indexprs)? && mapped(&p.indpred)? == parse(&c.indpred)?)
 }
 
@@ -2641,6 +2705,12 @@ fn drop_index(
             crate::lockcmds::lock_rel(ctx, i.indrelid, mode)?;
         }
         crate::lockcmds::lock_rel(ctx, relid, mode)?;
+        if stmt.concurrent && rel.relpersistence != b't' && rel.relkind == b'I' {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot drop partitioned index \"%s\" concurrently", &relname
+            ));
+        }
         // An index partition goes with its parent only (DEPENDENCY_PARTITION_PRI).
         if rel.relispartition
             && let Some(&p) = cat.inheritance_parents(relid).first()
@@ -2707,12 +2777,11 @@ fn reindex(
     let cat = cx.cat;
     // ExecReindex: option list
     let mut concurrent = false;
+    let mut verbose = false;
     let mut tsname = None;
     for p in &stmt.params {
         match p.defname.as_str() {
-            "verbose" => {
-                crate::basetype::def_get_boolean(p)?;
-            }
+            "verbose" => verbose = crate::basetype::def_get_boolean(p)?,
             "concurrently" => concurrent = crate::basetype::def_get_boolean(p)?,
             "tablespace" => tsname = Some(crate::basetype::def_get_string(p)?),
             n => {
@@ -2765,6 +2834,7 @@ fn reindex(
                     "permission denied for index %s", &rel.relname
                 ));
             }
+            prevent_in_block(ctx, "REINDEX INDEX", "index", cat, relid)?;
             (cat.find_all_inheritors(relid).into_iter())
                 .filter(|&i| cat.rel(i).is_some_and(|r| r.relkind == b'i'))
                 .map(|i| (i, spc))
@@ -2780,9 +2850,10 @@ fn reindex(
             let mut v = Vec::new();
             for t in cat.find_all_inheritors(relid) {
                 if cat.rel(t).is_some_and(|r| matches!(r.relkind, b'r' | b'm')) {
-                    v.extend(table_indexes(cat, t, spc));
+                    v.extend(table_indexes(cat, t, spc, concurrent, notices));
                 }
             }
+            prevent_in_block(ctx, "REINDEX TABLE", "table", cat, relid)?;
             v
         }
         ReindexObjectType::Index => {
@@ -2813,7 +2884,7 @@ fn reindex(
                     "permission denied for table %s", &rel.relname
                 ));
             }
-            let v = table_indexes(cat, relid, spc);
+            let v = table_indexes(cat, relid, spc, concurrent, notices);
             if v.is_empty() {
                 let conc = concurrent && rel.relpersistence != b't';
                 notices.push(if conc {
@@ -2836,7 +2907,7 @@ fn reindex(
             v
         }
     };
-    reindex_all(ctx, cat, indexes, concurrent)
+    reindex_all(ctx, cat, indexes, concurrent, verbose)
 }
 
 /// `has_privs_of_role(GetUserId(), ROLE_PG_MAINTAIN)`.
@@ -2853,10 +2924,61 @@ fn heap_maintained(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> bool {
 
 /// A table's indexes, then its TOAST table's, which stay where they are
 /// (`reindex_relation` clears tablespaceOid for the TOAST table).
-fn table_indexes(cat: &CatalogSnapshot, t: Oid, spc: Option<Oid>) -> Vec<(Oid, Option<Oid>)> {
-    let mut v: Vec<_> = cat.indexes_of(t).map(|i| (i.indexrelid, spc)).collect();
+///
+/// For REINDEX CONCURRENTLY, invalid indexes and (on the table itself)
+/// exclusion constraint indexes are skipped with a WARNING
+/// (ReindexRelationConcurrently).
+fn table_indexes(
+    cat: &CatalogSnapshot,
+    t: Oid,
+    spc: Option<Oid>,
+    concurrent: bool,
+    notices: &mut Vec<PgError>,
+) -> Vec<(Oid, Option<Oid>)> {
+    let mut keep = |i: &catalog::PgIndex, exclusion_ok: bool| {
+        if !concurrent {
+            return true;
+        }
+        let r = cat.rel(i.indexrelid).unwrap();
+        let n = cat
+            .namespace(r.relnamespace)
+            .map_or("", |n| n.nspname.as_str());
+        if !i.indisvalid {
+            notices.push(
+                report!(
+                    Warning,
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "skipping reindex of invalid index \"%s.%s\"",
+                    n,
+                    &r.relname
+                )
+                .hint("Use DROP INDEX or REINDEX INDEX.", vec![]),
+            );
+            false
+        } else if i.indisexclusion && !exclusion_ok {
+            notices.push(report!(
+                Warning,
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot reindex exclusion constraint index \"%s.%s\" concurrently, skipping",
+                n,
+                &r.relname
+            ));
+            false
+        } else {
+            true
+        }
+    };
+    let mut v: Vec<_> = cat
+        .indexes_of(t)
+        .filter(|i| keep(i, false))
+        .map(|i| (i.indexrelid, spc))
+        .collect();
     if let Some(toast) = cat.rel(t).map(|r| r.reltoastrelid).filter(|&o| o != 0) {
-        v.extend(cat.indexes_of(toast).map(|i| (i.indexrelid, None)));
+        v.extend(
+            cat.indexes_of(toast)
+                .filter(|i| keep(i, true))
+                .map(|i| (i.indexrelid, None)),
+        );
     }
     v
 }
@@ -2953,9 +3075,9 @@ fn reindex_multiple(
             tablespace_warning = true;
             continue;
         }
-        idxs.extend(table_indexes(cat, t, spc));
+        idxs.extend(table_indexes(cat, t, spc, concurrent, notices));
     }
-    reindex_all(ctx, cat, idxs, concurrent)
+    reindex_all(ctx, cat, idxs, concurrent, false)
 }
 
 /// The ordinary tables and materialized views of schema `nsp`, other
@@ -2969,6 +3091,62 @@ pub(crate) fn schema_tables(cat: &CatalogSnapshot, nsp: Oid) -> Vec<Oid> {
     v
 }
 
+/// The `PreventInTransactionBlock` names of the index commands that can't
+/// run in a block (utility.c, ExecReindex, ReindexMultipleTables). The
+/// partitioned REINDEX TABLE/INDEX check comes later, in the reindex itself.
+pub(crate) fn top_level_only(stmt: &Stmt) -> Option<&'static str> {
+    match stmt {
+        Stmt::Index(i) if i.concurrent => Some("CREATE INDEX CONCURRENTLY"),
+        Stmt::Drop(d) if d.concurrent && d.remove_type == ast::ObjectType::Index => {
+            Some("DROP INDEX CONCURRENTLY")
+        }
+        Stmt::Reindex(r) => match r.kind {
+            ReindexObjectType::Schema => Some("REINDEX SCHEMA"),
+            ReindexObjectType::System => Some("REINDEX SYSTEM"),
+            ReindexObjectType::Database => Some("REINDEX DATABASE"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `PreventInTransactionBlock` inside ReindexPartitions, with the error
+/// context `reindex_error_callback` adds.
+fn prevent_in_block(
+    ctx: &QueryCtx,
+    stmt: &'static str,
+    what: &'static str,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+) -> Result<()> {
+    let msg = match ctx.session.block_state.get() {
+        0 => return Ok(()),
+        1 => "%s cannot run inside a transaction block",
+        _ => "%s cannot run inside a subtransaction",
+    };
+    let rel = cat.rel(relid).unwrap();
+    let nsp = cat
+        .namespace(rel.relnamespace)
+        .map_or("", |n| n.nspname.as_str());
+    let mut e = PgError::new(
+        errors::Severity::Error,
+        sqlstate::ACTIVE_SQL_TRANSACTION,
+        msg,
+        errors::args![stmt],
+    );
+    // (reindex_error_callback)
+    let ctxmsg = if what == "table" {
+        "while reindexing partitioned table \"%s.%s\""
+    } else {
+        "while reindexing partitioned index \"%s.%s\""
+    };
+    e.context = Some(errors::Msg {
+        id: ctxmsg,
+        args: errors::args![nsp, &rel.relname],
+    });
+    Err(e)
+}
+
 /// Rebuild each of `indexes` in turn. `concurrent`: the tables and
 /// indexes stay open throughout (indexcmds.c `ReindexPinRelations`), else
 /// each index and its table while it is rebuilt (index.c `reindex_index`).
@@ -2978,6 +3156,7 @@ fn reindex_all(
     cat: &CatalogSnapshot,
     indexes: Vec<(Oid, Option<Oid>)>,
     concurrent: bool,
+    verbose: bool,
 ) -> Result<Option<CatalogSnapshot>> {
     let x = ctx.xact;
     let heap = |i: Oid| cat.index(i).map_or(0, |i| i.indrelid);
@@ -3006,6 +3185,13 @@ fn reindex_all(
             }
             if spc.is_some() && system(i) {
                 return Err(move_err(i));
+            }
+            // index_concurrently_create_copy
+            if cat.index(i).is_some_and(|x| x.indisexclusion) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "concurrent index creation for exclusion constraints is not supported"
+                ));
             }
         }
         if indexes
@@ -3057,7 +3243,41 @@ fn reindex_all(
         let cur = snap.as_ref().unwrap_or(cat);
         let next = cur.reindex_new_file(x, index, new_spc)?;
         x.command_counter_increment()?;
-        snap = Some(build_index(ctx, &next, index, true)?);
+        let mut built = build_index(ctx, &next, index, true)?;
+        // reindex_index: a rebuilt invalid index becomes valid
+        if cat.index(index).is_some_and(|i| !i.indisvalid) {
+            built = built.set_index_valid(x, index, true)?;
+            x.command_counter_increment()?;
+        }
+        snap = Some(built);
+        if verbose {
+            // (pg_rusage_show: no usage numbers kept)
+            let r = cat.rel(index).unwrap();
+            let n = cat
+                .namespace(r.relnamespace)
+                .map_or("", |n| n.nspname.as_str());
+            let detail = "CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s";
+            let mut i = if concurrent {
+                report!(
+                    Info,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "index \"%s.%s\" was reindexed",
+                    n,
+                    &r.relname
+                )
+            } else {
+                report!(
+                    Info,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "index \"%s\" was reindexed",
+                    &r.relname
+                )
+            };
+            if !concurrent {
+                i = i.detail("%s", errors::args![detail]);
+            }
+            ctx.session.notices.borrow_mut().push(i);
+        }
     }
     Ok(snap)
 }

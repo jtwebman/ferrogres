@@ -397,15 +397,36 @@ impl ParseState<'_> {
             return Err(pos(not_supported("SETOF")));
         }
         let names: Vec<&str> = tn.names.iter().map(String::as_str).collect();
-        let t = self
-            .cx
-            .cat
+        let cat = self.cx.cat;
+        // a shell type with modifiers: that error comes before "only a shell"
+        if !tn.typmods.is_empty()
+            && let Some(o) = cat
+                .lookup_type_name(self.cx.sp, &names, !tn.array_bounds.is_empty(), false)
+                .map_err(pos)?
+            && cat.typ(o).is_some_and(|t| !t.typisdefined)
+        {
+            self.typename_type_mod(o, tn)?;
+        }
+        let t = cat
             .typename_type_id(self.cx.sp, &names, !tn.array_bounds.is_empty())
             .map_err(pos)?;
+        self.typename_type_mod(t, tn).map(|m| (t, m))
+    }
+
+    /// `typenameTypeMod` (parse_type.c): the typmod `tn` gives type `t`.
+    pub fn typename_type_mod(&self, t: Oid, tn: &ast::TypeName) -> Result<i32> {
+        let pos = |e| self.pos(e, tn.location);
         if tn.typmods.is_empty() {
-            return Ok((t, -1));
+            return Ok(-1);
         }
         let ty = self.cx.cat.typ(t).unwrap();
+        if !ty.typisdefined {
+            return Err(pos(error!(
+                sqlstate::SYNTAX_ERROR,
+                "type modifier cannot be specified for shell type \"%s\"",
+                tn.names.join(".")
+            )));
+        }
         if ty.typmodin == 0 {
             return Err(pos(error!(
                 sqlstate::SYNTAX_ERROR,
@@ -431,10 +452,17 @@ impl ParseState<'_> {
                 }
             }
         }
+        // The type's typmodin function, by its C name (a user type may borrow
+        // another type's, e.g. numerictypmodin).
+        let fname = self
+            .cx
+            .cat
+            .proc(ty.typmodin)
+            .map_or("", |p| p.prosrc.as_str());
         // timetypmodin, timestamptypmodin, intervaltypmodin .
         {
             use types::datetime::{date::anytime_typmod_check, timestamp as ts};
-            let name = ty.typname.trim_start_matches('_');
+            let name = fname.strip_suffix("typmodin").unwrap_or("");
             let r = match name {
                 "timestamp" | "timestamptz" => {
                     Some(ts::anytimestamp_typmodin(name == "timestamptz", &mods))
@@ -455,14 +483,14 @@ impl ParseState<'_> {
                 if let Some(w) = w {
                     self.cx.warn(pos(w));
                 }
-                return Ok((t, m));
+                return Ok(m);
             }
         }
-        if ty.typname.trim_start_matches('_') == "numeric" {
-            return types::numerictypmodin(&mods).map(|m| (t, m)).map_err(pos);
+        if fname == "numerictypmodin" {
+            return types::numerictypmodin(&mods).map_err(pos);
         }
         // bit, varbit: anybit_typmodin (varbit.c)
-        if let tname @ ("bit" | "varbit") = ty.typname.trim_start_matches('_') {
+        if let Some(tname @ ("bit" | "varbit")) = fname.strip_suffix("typmodin") {
             if mods.len() != 1 {
                 return Err(pos(error!(
                     sqlstate::INVALID_PARAMETER_VALUE,
@@ -483,12 +511,12 @@ impl ParseState<'_> {
                     MAX_ATTR_SIZE * 8
                 )));
             }
-            return Ok((t, mods[0]));
+            return Ok(mods[0]);
         }
         // ponytail: only the char/varchar typmodin (anychar_typmodin).
-        let tname = match ty.typname.as_str() {
-            "varchar" | "_varchar" => "varchar",
-            "bpchar" | "_bpchar" => "char",
+        let tname = match fname {
+            "varchartypmodin" => "varchar",
+            "bpchartypmodin" => "char",
             _ => return Err(pos(not_supported("type modifiers for this type"))),
         };
         if mods.len() != 1 {
@@ -509,7 +537,7 @@ impl ParseState<'_> {
                 "length for type %s cannot exceed %d", tname, MAX_ATTR_SIZE
             )));
         }
-        Ok((t, mods[0] + 4))
+        Ok(mods[0] + 4)
     }
 
     /// `transformTypeCast`.

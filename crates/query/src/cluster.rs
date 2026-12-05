@@ -464,7 +464,18 @@ fn rebuild_relation(
         x.command_counter_increment()?;
         // ResetReindexProcessing: the build's own pg_class updates go in
         next.rows.pending_reindex.retain(|&i| i != ix);
-        cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
+        // reindex_index with the constraint checks skipped: an invalid unique
+        // index (a failed CREATE INDEX CONCURRENTLY) is rebuilt without them
+        // and stays invalid.
+        cur = match crate::indexcmds::build_index(ctx, &next, ix, true) {
+            Err(e)
+                if e.code == sqlstate::UNIQUE_VIOLATION
+                    && next.index(ix).is_some_and(|i| !i.indisvalid) =>
+            {
+                next
+            }
+            r => r?,
+        };
     }
     Ok(cur)
 }
