@@ -16,7 +16,7 @@ fn is_unique(name: &str, c: &Cols, using_names: &[String]) -> bool {
 
 /// `name` with `_i` added, the name cut (by whole characters) to fit
 /// NAMEDATALEN.
-pub(super) fn suffixed(name: &str, i: u32) -> String {
+pub(crate) fn suffixed(name: &str, i: u32) -> String {
     let suffix = format!("_{i}");
     let mut n = name.len();
     while n + suffix.len() >= 64 || !name.is_char_boundary(n) {

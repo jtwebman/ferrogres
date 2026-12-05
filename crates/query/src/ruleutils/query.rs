@@ -386,7 +386,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 if i > 0 {
                     self.buf.push_str(", ");
                 }
-                self.expr(e, false);
+                self.expr_toplevel(e, false);
             }
             self.buf.push(')');
         } else {
@@ -662,7 +662,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                             if i > 0 {
                                 self.buf.push_str(", ");
                             }
-                            self.expr(e, false);
+                            self.expr_toplevel(e, false);
                         }
                         self.buf.push(')');
                     }
@@ -711,7 +711,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 if j > 0 {
                     self.buf.push(',');
                 }
-                self.expr(c, false);
+                self.expr_toplevel(c, false);
             }
             self.buf.push(')');
         }
@@ -971,12 +971,19 @@ impl<'a, 'b> Dp<'a, 'b> {
             let outer = std::mem::take(&mut self.buf);
             let attname = if let Expr::Var(v) = &tle.expr {
                 self.variable(v, true)
-            } else if let Some(v) = super::top_whole_row(&tle.expr) {
+            } else if let Some(v) = super::top_whole_row(&tle.expr)
+                && !matches!(&tle.expr, Expr::Row(r) if self.whole_row_child(&v, r.row_typeid).is_some())
+            {
                 // a whole-row Var (expanded by our analyzer): `t.*::t`
                 self.variable(&v, true)
             } else if let Expr::Coalesce(c) = &tle.expr
                 && c.syn.0 > 0
                 && let Some(n) = self.join_column(c.syn)
+            {
+                Some(n)
+            } else if let Expr::Func(f) = &tle.expr
+                && f.syn.0 > 0
+                && let Some(n) = self.join_column(f.syn)
             {
                 Some(n)
             } else {

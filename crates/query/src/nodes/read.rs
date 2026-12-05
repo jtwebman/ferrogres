@@ -436,6 +436,7 @@ impl<'a> Reader<'a> {
                 inputcollid: self.oid("inputcollid")?,
                 args: self.list_field("args", Reader::expr)?,
                 location: self.location()?,
+                syn: self.coalesce_syn()?,
             }),
             "NAMEDARGEXPR" => Expr::NamedArg(Box::new(NamedArgExpr {
                 arg: *self.expr_field("arg")?,
@@ -2016,6 +2017,9 @@ fn flatten_join_vars(q: &mut Query) {
         match &mut e {
             Expr::Var(x) if aliased[v.varno] => x.varsyn = Syn(v.varno, v.varattno, 0),
             Expr::Coalesce(c) => c.syn = Syn(v.varno, v.varattno, d),
+            Expr::Func(f) if f.funcformat == parser::ast::CoercionForm::ImplicitCast => {
+                f.syn = Syn(v.varno, v.varattno, d)
+            }
             _ => {}
         }
         Some(e)

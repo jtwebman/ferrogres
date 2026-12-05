@@ -82,6 +82,7 @@ fn array_of(row: RowExpr) -> Expr {
 /// `make_path_cat_expr`: `path || ARRAY[ROW(cols)]`.
 fn path_cat(row: RowExpr, path_attno: usize) -> Expr {
     Expr::Func(FuncExpr {
+        syn: Default::default(),
         funcid: F_ARRAY_CAT,
         funcresulttype: RECORDARRAY,
         funcretset: false,
@@ -340,6 +341,7 @@ pub(crate) fn rewrite_search_and_cycle(
                 resultcollid: 0,
             }));
             row.args[0] = Expr::Func(FuncExpr {
+                syn: Default::default(),
                 funcid: F_INT8INC,
                 funcresulttype: INT8,
                 funcretset: false,

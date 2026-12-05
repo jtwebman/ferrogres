@@ -1127,7 +1127,7 @@ impl<'a> Ex<'a> {
                 let mut k = 0;
                 while taken.contains(&n) {
                     k += 1;
-                    n = format!("{name}_{k}");
+                    n = crate::ruleutils::suffixed(name, k);
                 }
                 taken.insert(n.clone());
                 ex.names.insert((lvl, i + 1), n);

@@ -250,6 +250,7 @@ impl Call {
             .map(|(i, &t)| crate::analyze::var(1, i as i16 + 1, t, -1, inputcollid))
             .collect();
         let e = Expr::Func(FuncExpr {
+            syn: Default::default(),
             funcid,
             funcresulttype: rettype,
             funcretset: false,

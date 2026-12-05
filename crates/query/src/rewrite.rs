@@ -59,6 +59,7 @@ pub(crate) fn query_rewrite(
         Source::Original,
         &mut Vec::new(),
         rls.is_some_and(|e| e.replica),
+        rls.is_some_and(|e| e.restrict_view),
     )?;
     let (mut out, mut tag, mut last_instead) = (Vec::new(), None, None);
     for (i, (mut q, src)) in list.into_iter().enumerate() {
@@ -87,7 +88,7 @@ pub(crate) fn query_rewrite(
 
 /// BeginCopy's check of what `COPY (INSERT/UPDATE/DELETE ...)` rewrites to.
 pub(crate) fn copy_rule_check(cat: &CatalogSnapshot, sp: &SearchPath, q: Query) -> Result<()> {
-    let list = rewrite_query(cat, sp, q, Source::Original, &mut Vec::new(), false)?;
+    let list = rewrite_query(cat, sp, q, Source::Original, &mut Vec::new(), false, false)?;
     if list.is_empty() {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -221,6 +222,7 @@ fn rewrite_query(
     src: Source,
     events: &mut Vec<(Oid, CmdType)>,
     replica: bool,
+    restrict_view: bool,
 ) -> Result<Vec<(Query, Source)>> {
     errors::check_stack_depth()?;
     // data-modifying WITH queries first
@@ -232,7 +234,15 @@ fn rewrite_query(
             &mut q.cte_list[i].query,
             crate::analyze::empty_query(CmdType::Select),
         );
-        let mut stuff = rewrite_query(cat, sp, cq, Source::Original, events, replica)?;
+        let mut stuff = rewrite_query(
+            cat,
+            sp,
+            cq,
+            Source::Original,
+            events,
+            replica,
+            restrict_view,
+        )?;
         let msg = match stuff.len() {
             1 => {
                 q.cte_list[i].query = stuff.pop().unwrap().0;
@@ -296,7 +306,7 @@ fn rewrite_query(
                     "Views with conditional DO INSTEAD rules are not automatically updatable.",
                 ));
             }
-            rewrite_target_view(cat, sp, &mut q, rti)?;
+            rewrite_target_view(cat, sp, &mut q, rti, restrict_view)?;
             let pt = std::mem::replace(&mut q, crate::analyze::empty_query(event));
             if event == CmdType::Insert {
                 products.insert(0, (pt, src));
@@ -316,7 +326,7 @@ fn rewrite_query(
             }
             events.push((relid, event));
             for (pt, s) in products {
-                let r = rewrite_query(cat, sp, pt, s, events, replica);
+                let r = rewrite_query(cat, sp, pt, s, events, replica, restrict_view);
                 match r {
                     Ok(r) => rewritten.extend(r),
                     Err(e) => {
@@ -1083,6 +1093,11 @@ fn fire_rir_rules(
                         cat.rel(relid).map_or("", |r| &r.relname)
                     ));
                 }
+                check_view_restricted(
+                    rls.env.is_some_and(|e| e.restrict_view),
+                    relid,
+                    cat.rel(relid).map_or("", |r| &r.relname),
+                )?;
                 let mut view = view_query(cat, sp, relid)?;
                 if q.locked.contains(&(i + 1)) {
                     mark_for_locking(&mut view);
@@ -1206,6 +1221,17 @@ pub(crate) fn sublinks_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Query)) {
     for c in e.children_mut() {
         sublinks_mut(c, f);
     }
+}
+
+/// rewriteHandler.c: "Check if the expansion of non-system views are restricted".
+fn check_view_restricted(restrict: bool, relid: Oid, name: &str) -> Result<()> {
+    if restrict && relid >= storage::xact::FIRST_NORMAL_OBJECT_ID {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "access to non-system view \"%s\" is restricted", name
+        ));
+    }
+    Ok(())
 }
 
 /// The query of view `relid`: its ON SELECT rule's action.
@@ -1549,11 +1575,13 @@ fn rewrite_target_view(
     sp: &SearchPath,
     q: &mut Query,
     rti: usize,
+    restrict_view: bool,
 ) -> Result<()> {
     let RteKind::Relation { relid: view, .. } = q.rtable[rti - 1].kind else {
         unreachable!("view target is a relation")
     };
     let vname = cat.rel(view).map_or("", |r| &r.relname).to_string();
+    check_view_restricted(restrict_view, view, &vname)?;
     let vq = view_query(cat, sp, view)?;
     use parser::ast::CmdType as C;
     let merge = q.command_type == CmdType::Merge;

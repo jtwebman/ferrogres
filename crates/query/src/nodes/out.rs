@@ -311,7 +311,11 @@ fn node(s: &mut Out, e: &Expr) {
                 f.inputcollid
             );
             list(s, &f.args, node);
-            s.push_str(" :location -1}");
+            s.push_str(" :location -1");
+            if f.syn.0 > 0 {
+                let _ = write!(s, " :joinsyn {} {} {}", f.syn.0, f.syn.1, f.syn.2);
+            }
+            s.push('}');
         }
         Expr::NamedArg(n) => {
             s.push_str("{NAMEDARGEXPR :arg ");
@@ -1538,6 +1542,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
             // (a VALUES list reading other entries is LATERAL: a rule's)
             let lateral = match &rte.kind {
                 RteKind::TableFunc(tf) => tf.lateral,
+                RteKind::Subquery(_) | RteKind::Function { .. } => q.lateral.contains(&rti),
                 RteKind::Values { lists, .. } => {
                     (lists.iter().flatten()).any(|e| e.vars().iter().any(|v| v.varlevelsup == 0))
                 }

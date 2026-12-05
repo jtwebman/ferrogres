@@ -1263,6 +1263,7 @@ fn qual_for_hash(parent: Oid, key: &PartKey, spec: &PartitionBoundSpec) -> Vec<E
     ];
     args.extend(key.cols.iter().map(key_expr));
     vec![Expr::Func(FuncExpr {
+        syn: Default::default(),
         funcid: F_SATISFIES_HASH_PARTITION,
         funcresulttype: BOOLOID,
         funcretset: false,

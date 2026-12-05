@@ -161,6 +161,7 @@ pub(super) fn transform_set_operation_stmt(
     q.set_operations = Some(op);
     q.has_aggs = ps.has_aggs.get();
     q.cte_list = ps.take_cte_list();
+    q.lateral = ps.lateral;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,

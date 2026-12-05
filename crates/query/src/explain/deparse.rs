@@ -460,6 +460,14 @@ impl<'a> Ex<'a> {
         {
             return self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
         }
+        // a trivial subquery scan folded away: its field selection is this
+        // node's own tlist entry
+        if let Expr::Var(v) = e
+            && let Def::Expr(c) = self.resolve(v.varno, v.varattno, ctx, lvl)
+            && matches!(&*c.expr, Expr::FieldSelect(_))
+        {
+            return self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
+        }
         self.deparse(e, ctx, lvl, prefix, false)
     }
 

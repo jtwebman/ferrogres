@@ -1074,6 +1074,7 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
     };
     q.result_relation = rti;
     q.cte_list = ps.take_cte_list();
+    q.lateral = ps.lateral;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
@@ -1108,6 +1109,7 @@ pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) 
     }
     q.result_relation = rti;
     q.cte_list = ps.take_cte_list();
+    q.lateral = ps.lateral;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
