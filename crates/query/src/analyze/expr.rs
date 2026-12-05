@@ -397,9 +397,17 @@ impl ParseState<'_> {
             return Err(pos(not_supported("SETOF")));
         }
         let names: Vec<&str> = tn.names.iter().map(String::as_str).collect();
-        let t = self
-            .cx
-            .cat
+        let cat = self.cx.cat;
+        // a shell type with modifiers: that error comes before "only a shell"
+        if !tn.typmods.is_empty()
+            && let Some(o) = cat
+                .lookup_type_name(self.cx.sp, &names, !tn.array_bounds.is_empty(), false)
+                .map_err(pos)?
+            && cat.typ(o).is_some_and(|t| !t.typisdefined)
+        {
+            self.typename_type_mod(o, tn)?;
+        }
+        let t = cat
             .typename_type_id(self.cx.sp, &names, !tn.array_bounds.is_empty())
             .map_err(pos)?;
         self.typename_type_mod(t, tn).map(|m| (t, m))
