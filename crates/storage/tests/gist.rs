@@ -312,7 +312,7 @@ fn builds_and_scans_match_stock() {
     let c = Arc::new(Cluster::open(&ours).unwrap());
     let x = Transaction::start(&c);
     let mut rows = Vec::new();
-    nbtree::build::heap_scan(&x, hloc, "t", |tid, t, _| {
+    nbtree::build::heap_scan(&x, hloc, "t", false, |tid, t, _| {
         rows.push((tid, t.deform(&c, &hdesc)?));
         Ok(())
     })

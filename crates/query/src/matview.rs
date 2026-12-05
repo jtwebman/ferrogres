@@ -355,7 +355,7 @@ fn refresh_data(
     for index in indexes {
         let next = cur.reindex_new_file(x, index, None)?;
         x.command_counter_increment()?;
-        cur = crate::indexcmds::build_index(ctx, &next, index, true)?;
+        cur = crate::indexcmds::build_index(ctx, &next, index, true, false)?;
     }
     Ok((rows.len() as u64, cur))
 }

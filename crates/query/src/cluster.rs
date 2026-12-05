@@ -467,7 +467,7 @@ fn rebuild_relation(
         // reindex_index with the constraint checks skipped: an invalid unique
         // index (a failed CREATE INDEX CONCURRENTLY) is rebuilt without them
         // and stays invalid.
-        cur = match crate::indexcmds::build_index(ctx, &next, ix, true) {
+        cur = match crate::indexcmds::build_index(ctx, &next, ix, true, false) {
             Err(e)
                 if e.code == sqlstate::UNIQUE_VIOLATION
                     && next.index(ix).is_some_and(|i| !i.indisvalid) =>

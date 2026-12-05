@@ -468,7 +468,7 @@ pub(super) fn exec(
                     Some(o) if compatible(&next, ix, o) => {
                         next.adopt_index_file(x, ix, o.locator)?
                     }
-                    _ => crate::indexcmds::build_index(ctx, &next, ix, false)?,
+                    _ => crate::indexcmds::build_index(ctx, &next, ix, false, false)?,
                 };
                 x.command_counter_increment()?;
             }

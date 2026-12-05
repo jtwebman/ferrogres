@@ -3094,7 +3094,7 @@ fn phase3(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         for ix in ixs {
             let next = tab.cur.reindex_new_file(x, ix, None)?;
             x.command_counter_increment()?;
-            tab.cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
+            tab.cur = crate::indexcmds::build_index(ctx, &next, ix, true, false)?;
         }
     } else if tab.verify_not_null {
         let cols: Vec<_> = (tab.cur.columns(relid).iter())

@@ -38,10 +38,14 @@ pub fn heap_scan(
     x: &Transaction,
     rel: RelFileLocator,
     relname: &str,
+    mvcc: bool,
     mut each: impl FnMut(Tid, &HeapTuple, bool) -> Result<()>,
 ) -> Result<ScanStats> {
     let c = x.cluster();
-    let oldest: TransactionId = x.snapshot().xmin;
+    // a concurrent build scans with an MVCC snapshot, not SnapshotAny: only
+    // visible rows are indexed (heapam_index_build_range_scan, ii_Concurrent)
+    let snap = mvcc.then(|| x.snapshot());
+    let oldest: TransactionId = c.removable_horizon(rel, x.top_xid_if_any().unwrap_or(0));
     let nblocks = c.buffers.lock().nblocks(&c.smgr, rel, Fork::Main)?;
     let mut stats = ScanStats::default();
     let mut p = new_page();
@@ -62,6 +66,14 @@ pub fn heap_scan(
             let mut t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
             t.rel = Some(rel);
             let hot = t.infomask2 & HEAP_HOT_UPDATED != 0;
+            if let Some(snap) = &snap {
+                if !heap::satisfies_mvcc(&t, snap, x)? {
+                    continue;
+                }
+                stats.heap_tuples += 1.0;
+                each((blk, heap_root(&t, &roots, off, blk, relname)?), &t, true)?;
+                continue;
+            }
             let (index_it, alive) = match heap::satisfies_vacuum(&t, c, oldest)? {
                 VacStatus::Dead => (false, false),
                 VacStatus::Live => {
@@ -95,26 +107,28 @@ pub fn heap_scan(
             if !index_it {
                 continue;
             }
-            let root = if t.infomask2 & HEAP_ONLY_TUPLE != 0 {
-                match roots[off as usize - 1] {
-                    0 => {
-                        return Err(error!(
-                            sqlstate::DATA_CORRUPTED,
-                            "failed to find parent tuple for heap-only tuple at (%u,%u) in table \"%s\"",
-                            blk,
-                            off as u32,
-                            relname
-                        ));
-                    }
-                    r => r,
-                }
-            } else {
-                off
-            };
+            let root = heap_root(&t, &roots, off, blk, relname)?;
             each((blk, root), &t, alive)?;
         }
     }
     Ok(stats)
+}
+
+/// The TID an index entry points at: a HOT chain's root.
+fn heap_root(t: &HeapTuple, roots: &[u16], off: u16, blk: u32, relname: &str) -> Result<u16> {
+    if t.infomask2 & HEAP_ONLY_TUPLE == 0 {
+        return Ok(off);
+    }
+    match roots[off as usize - 1] {
+        0 => Err(error!(
+            sqlstate::DATA_CORRUPTED,
+            "failed to find parent tuple for heap-only tuple at (%u,%u) in table \"%s\"",
+            blk,
+            off as u32,
+            relname
+        )),
+        r => Ok(r),
+    }
 }
 
 /// `BTPageState`: the page being filled on one level.
