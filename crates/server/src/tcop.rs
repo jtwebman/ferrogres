@@ -1019,7 +1019,11 @@ impl Session {
         }
         // DDL run by procedural code (PL/pgSQL) changed the catalogs.
         if let Some(c) = self.query.take_changed_catalog() {
-            self.xact.set_catalog(self.catalog.clone(), c.clone());
+            // (the base: what the statement last had before its own DDL,
+            // the committed catalogs after a lock wait, Session::accept_invalidations)
+            let base = self.query.catalog_base.borrow().clone();
+            self.xact
+                .set_catalog(base.unwrap_or_else(|| self.catalog.clone()), c.clone());
             self.catalog = c;
             self.search_path = None;
         }

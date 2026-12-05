@@ -8359,6 +8359,81 @@ fn concurrent_rechecks() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-41 (isolation spec eval-plan-qual-rowtype-alter): EvalPlanQual
+/// rechecks a FROM function's composite row from the whole row the plan
+/// kept (ROW_MARK_COPY), not by calling the function again; after an
+/// ALTER of its row type (by the statement itself, or by another session
+/// whose lock it waited for) the stale row fails the datum version check.
+/// Same replies as stock.
+#[test]
+fn epq_rowtype_alter() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let reset = "drop table if exists rta_tgt; drop type if exists rta_type cascade; \
+        create type rta_type as (b bytea); \
+        create function rta_func() returns rta_type language plpgsql as $$ begin return row('\\x4649584d45'::bytea); end $$; \
+        create table rta_tgt (s text, n int); insert into rta_tgt values (null, null)";
+    let steps: &[(usize, Lk)] = &[
+        (
+            0,
+            Run(
+                "create function rta_exec(cmd text) returns int language plpgsql as $$ begin execute cmd; return 1; end $$",
+            ),
+        ),
+        (0, Run("create table rta_lockme ()")),
+        (0, Run(reset)),
+        // a recheck sees the row unchanged: no ALTER, no error
+        (1, Run("begin")),
+        (1, Run("update rta_tgt set n = 0")),
+        (
+            0,
+            Blocks("update rta_tgt set s = x::text, n = 5 from rta_func() x returning s, n"),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        // the statement alters the type before the recheck
+        (1, Run("begin")),
+        (1, Run("update rta_tgt set n = 0")),
+        (
+            0,
+            Blocks(
+                "update rta_tgt set s = x.b::text, n = (select rta_exec('alter type rta_type alter attribute b type text')) from rta_func() x returning s",
+            ),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        // another session alters it; the lock wait shows the change
+        (0, Run(reset)),
+        (1, Run("begin")),
+        (1, Run("update rta_tgt set n = 0")),
+        (2, Run("begin")),
+        (2, Run("lock rta_lockme")),
+        (
+            0,
+            Blocks(
+                "update rta_tgt set s = x::text, n = (select rta_exec('lock rta_lockme')) from rta_func() x returning s",
+            ),
+        ),
+        (2, Run("alter type rta_type alter attribute b type text")),
+        (2, Run("commit")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from rta_tgt")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 3, steps), lock_steps(&ours, 3, steps));
+    assert!(
+        a.iter()
+            .any(|l| l.contains("altered after the datum's creation")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-26: a TOAST table renamed under allow_system_table_mods still works
 /// (its index is found through pg_index); writing or deleting an
 /// out-of-line value takes RowExclusiveLock on the TOAST table, so a

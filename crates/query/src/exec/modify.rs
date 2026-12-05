@@ -1251,6 +1251,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
         attnums,
         returning,
         nmarks,
+        copy_marks,
         child,
         children,
         on_conflict,
@@ -1514,6 +1515,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
     'rows: while let Some(mut input) = node.next(cx)? {
         cx.check_cancel()?;
         cx.epq.latest.set(None);
+        let mut copies = Vec::new();
         let written = loop {
             let mut extra_row = Row::new();
             let (row, old, tableoid) = match operation {
@@ -1532,7 +1534,10 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
                     let inherited =
                         (!children.is_empty()).then(|| (row.pop().flatten(), row.pop().flatten()));
                     extra_row = row.split_off(row.len() - extras.len());
-                    row.truncate(row.len() - nmarks);
+                    let marks = row.split_off(row.len() - nmarks);
+                    copies = (copy_marks.iter())
+                        .map(|&(r, i)| (r, marks[i].clone()))
+                        .collect();
                     let (ctid, tableoid) = match inherited {
                         Some((ctid, tableoid)) => {
                             (ctid.expect("ctid"), tableoid.expect("tableoid").as_oid())
@@ -1568,7 +1573,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             let target_rti = (result_rtis.iter().rev())
                 .find(|r| r.0 == tableoid)
                 .map_or(*rti, |r| r.1);
-            let Some(r) = epq_row(cx, child, &result_rtis, target_rti, ntid)? else {
+            let Some(r) = epq_row(cx, child, &result_rtis, target_rti, ntid, &copies)? else {
                 continue 'rows;
             };
             cx.epq.latest.set(Some((tableoid, ntid)));
@@ -1620,19 +1625,22 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
 
 /// `EvalPlanQual`: the first row of `plan` run again with the scans of the
 /// result relations `rtis` returning only `tid` (for `target`) or nothing
-/// (`EvalPlanQualBegin`, `EvalPlanQualNext`).
+/// (`EvalPlanQualBegin`, `EvalPlanQualNext`); the relations in `copies`
+/// return the whole row the plan's row had of them (`ROW_MARK_COPY`).
 fn epq_row(
     cx: &ExecCx,
     plan: &Plan,
     rtis: &[(storage::Oid, usize)],
     target: usize,
     tid: Tid,
+    copies: &[(usize, Option<Datum>)],
 ) -> Result<Option<Row>> {
     let map = super::EpqScans {
         by_rti: (rtis.iter())
             .map(|&(_, r)| (r, (r == target).then_some(tid)))
             .collect(),
         by_rel: Default::default(),
+        by_copy: copies.iter().cloned().collect(),
     };
     let saved = cx.epq.scans.replace(Some(map));
     let r = init(cx, plan).and_then(|mut n| n.next(cx));
@@ -1834,7 +1842,7 @@ fn run_merge(
                         let target_rti = (result_rtis.iter().rev())
                             .find(|r| r.0 == toid)
                             .map_or(rti, |r| r.1);
-                        match epq_row(cx, child, result_rtis, target_rti, ntid)? {
+                        match epq_row(cx, child, result_rtis, target_rti, ntid, &[])? {
                             Some(r) if r.last().is_some_and(Option::is_some) => {
                                 cx.epq.latest.set(Some((toid, ntid)));
                                 let old = std::mem::replace(&mut input, r);

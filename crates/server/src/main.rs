@@ -187,6 +187,10 @@ impl query::XactEnd for EndHook {
         }
         self.catalogs.get(self.db, &self.dbname)
     }
+
+    fn committed(&self) -> Result<Arc<CatalogSnapshot>, PgError> {
+        self.catalogs.get(self.db, &self.dbname)
+    }
 }
 
 fn main() {

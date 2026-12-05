@@ -807,6 +807,30 @@ fn epq_scan(cx: &ExecCx, plan: &Plan) -> Result<Option<Node>> {
     let Some(map) = scans.as_ref() else {
         return Ok(None);
     };
+    // EvalPlanQualFetchRowMark (execMain.c) for ROW_MARK_COPY: the stored
+    // whole row, deformed with the row type as it is now
+    // (ExecStoreHeapTupleDatum, heaptuple.c heap_datum_check)
+    if let Plan::FunctionScan {
+        scanrelid,
+        qual,
+        child: None,
+        ..
+    } = plan
+        && let Some(d) = map.by_copy.get(scanrelid)
+    {
+        let rows = match d {
+            Some(d) => vec![record::deform_io(&cx.io, d)?.vals],
+            None => Vec::new(),
+        };
+        let l = layout_of(&plan.layout());
+        return Ok(Some(Node::WorkTableScan {
+            rows: Rc::new(rows),
+            pos: 0,
+            qual: (qual.iter())
+                .map(|e| compile(cx.io.cat, e, &l))
+                .collect::<Result<_>>()?,
+        }));
+    }
     let mut tidcond = None;
     let (scanrelid, relid, cols, quals): (_, _, _, Vec<&crate::nodes::Expr>) = match plan {
         Plan::SeqScan {
@@ -898,6 +922,9 @@ fn epq_scan(cx: &ExecCx, plan: &Plan) -> Result<Option<Node>> {
 pub(crate) struct EpqScans {
     pub by_rti: HashMap<usize, Option<storage::Tid>>,
     pub by_rel: HashMap<Oid, Option<storage::Tid>>,
+    /// The whole rows of non-table relations (`ROW_MARK_COPY`) by range
+    /// table entry; NULL: none (an outer join's missing side).
+    pub by_copy: HashMap<usize, Option<Datum>>,
 }
 
 /// EvalPlanQual's test tuples set aside until dropped.
