@@ -1498,7 +1498,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a 30-min soak keeps footprint about flat after warm-up (shared_buffers + small per-connection overhead).
 
 ### P2-21 SSI: serializable snapshot isolation (predicate locks, rw-conflict detection) — 20 specs, write skew is allowed today
-- status: todo (slices (a), (d) done; (b) GIN/GiST/hash page locks + index-only, (c) READ ONLY DEFERRABLE left)
+- status: doing (p2-21c: slice c) (slices (a), (d) done; (b) GIN/GiST/hash page locks + index-only, (c) READ ONLY DEFERRABLE left)
 - note (slice d): predicate::transfer_to_heap on rewrite (VACUUM FULL, CLUSTER, ALTER rewrite, TRUNCATE, SET TABLESPACE, REFRESH) and index drop/REINDEX (hooks in crates/catalog: set_new_relfilenode_in, rewrite_table, set_tablespace, drop_index, drop_table_with); old-file locks kept for rollback, hidden in pg_locks. check_table_conflict_in for TRUNCATE/DROP TABLE. Procedure COMMIT/ROLLBACK: next snapshot registers for SSI (spi.rs next_snapshot). Summarization above 1000 sxacts (constant): xid→earliest-conflict map + dummy holder; summarized locks still conflict on later writes (conservative, differs from upstream's invalid finishedBefore). Stock test serializable_ddl. Gaps: summarized locks freed all at once; no total SIREAD cap; limit not derived from max_connections.
 - note (slice a): crates/storage/src/predicate.rs on Cluster (one mutex): SIREAD relation/page/tuple locks (promote after 3 tuples/page, 32 per relation), rw-conflicts, conflict-in/out, dangerous structure, PreCommit check, cleanup when no overlapping serializable xact; read-only opt-out. Heap hooks (insert/update/delete check-in under page lock; fetch/fetch_hot lock + conflict-out, re-read after locking). Btree: leaf page locks in scans, check-in on insert, split copies locks, page deletion moves to right sibling. Seq/sample/TID-range scans lock the relation; GiST/hash/GIN/BRIN scans lock the whole relation (conservative). pg_locks SIReadLock rows. Stock test serializable_write_skew. Isolation: all target specs + matview-write-skew, index-only-scan, serializable-parallel, read-only-anomaly-2. Slice (d) (correctness gaps): index drop/reindex doesn't transfer locks to the heap, TRUNCATE/DROP TABLE don't flag conflicts (TransferPredicateLocksToHeapRelation / CheckTableForSerializableConflictIn), locks keyed by relfilenode so a table rewrite loses them, transactions after a procedure's COMMIT/ROLLBACK skip SSI, no SLRU summarization of old committed xacts (memory grows with a long overlapping serializable xact).
 - deps: —
@@ -1578,7 +1578,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the 5 specs pass under scripts/isolation.sh; table_locks / lock_wait_introspection stock tests unchanged.
 
 ### P2-33 object and catalog-row locks (LOCKTAG_OBJECT, inplace-update tuple locks) — 7 specs
-- status: todo
+- status: doing (p2-33)
 - deps: —
 - owns: crates/storage/src/lmgr.rs (object lock tags), crates/catalog dependency recording / DROP, crates/query grant / inplace updates
 - do: DROP of an object doesn't wait for a concurrent transaction that created a dependent object (stock: recording a dependency locks the referenced object, dependency.c/pg_depend.c LockNotPinnedObject; DROP takes AccessExclusiveLock on the object, lmgr.c LockDatabaseObject/LockSharedObject, locktype `object` in pg_locks): ddl-dependency-locking (DROP SCHEMA vs CREATE FUNCTION in it), tablespace-dependency-locking (DROP TABLESPACE), type-ddl-locking (DROP DOMAIN vs a table using it), drop-owned-grant (DROP OWNED BY vs GRANT), pub-concurrent-drop (pg_get_publication_tables lists a table being dropped instead of waiting). Inplace-update row locks (heapam.c heap_inplace_lock: GRANT vs ALTER TABLE ADD PRIMARY KEY / VACUUM (FREEZE)): intra-grant-inplace, intra-grant-inplace-db. All expect `<waiting ...>`; ours runs through.
@@ -1622,7 +1622,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partition-concurrent-attach passes; a stock test where TRUNCATE of a leaf waits for an insert routed through the parent.
 
 ### P2-41 composite datum version check after concurrent ALTER TYPE (eval-plan-qual-rowtype-alter)
-- status: todo
+- status: doing (p2-41)
 - deps: —
 - owns: crates/types (composite datums), crates/query executor
 - do: PG19 stamps composite datums so a datum made before a concurrent ALTER of its row type errors `row type of datum tuple was altered after the datum's creation` (heap_datum_version_mismatch_error); one permutation currently returns garbled bytes instead (wrong result). Find the upstream mechanism (grep heap_datum_version_mismatch_error in upstream/), then port.
