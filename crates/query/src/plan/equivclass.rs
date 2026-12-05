@@ -117,8 +117,17 @@ pub(super) fn eq_op(cat: &CatalogSnapshot, families: &[Oid], l: Oid, r: Oid) -> 
         .map(|a| a.amopopr)
 }
 
-/// `l = r` by operator `opno` (`build_implied_join_equality`).
+/// `l = r` by operator `opno` (`build_implied_join_equality`), each side
+/// exposing the class's collation (`canonicalize_ec_expression`).
 pub(super) fn make_eq(cat: &CatalogSnapshot, opno: Oid, coll: Oid, l: Expr, r: Expr) -> Expr {
+    let canon = |e: Expr| match e.collation() == coll {
+        true => e,
+        false => {
+            let (t, m) = (e.typ(), e.typmod());
+            super::clauses::relabel(e, t, m, coll, parser::ast::CoercionForm::ImplicitCast, Loc(-1))
+        }
+    };
+    let (l, r) = (canon(l), canon(r));
     Expr::Op(OpExpr {
         kind: OpKind::Op,
         opno,

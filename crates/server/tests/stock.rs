@@ -5371,6 +5371,25 @@ fn icu_tailoring() {
     assert!(a == b, "icu_tailoring.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-249: `sql/icu_planner.sql` (semijoin unique-ification, HAVING to
+/// WHERE, qual pushdown, merge join sorts and class-made clauses under the
+/// operators' collations): identical to stock.
+#[test]
+fn icu_planner() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "icu_planner.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "icu_planner.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("Merge Join"), "stock:\n{a}");
+    assert!(a == b, "icu_planner.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-96: `sql/merge.sql` (upstream merge.sql without what needs features
 /// outside MERGE, plus EXPLAIN ANALYZE counters, PREPARE, partitions)
 /// through psql on fresh stock and ferrogres folders: identical output.
