@@ -6,10 +6,9 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **210/243** (tests/passcount.txt; privileges regressed in that run and is fixed by cba8b718, so expect 211 next run), isolation **92/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
-- In flight when paused (agents in `.claude/worktrees/agent-*`, branches named after the task; both had finished coding and were in their final whole-stock run): **P2-26** (branch p2-26, misc isolation specs incl. cross-session role visibility). Resume: `git log main..p2-32` / `main..p2-26`, check the branch builds, merge per CLAUDE.md (fmt+clippy, whole stock binary if main moved, then the task's specs via `ISOLATION_SPECS=... scripts/isolation.sh`).
-- After those merge: `scripts/isolation.sh --save` to record the new baseline.
-- Next priorities (user: correctness, concurrency, durability first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
+- main: regress **210/243** (tests/passcount.txt; privileges regressed in that run and is fixed by cba8b718, so expect 211 next run), isolation **111/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
+- Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
 - One stray stock `postgres` (PID 73705, data dir build/stock-5) from an old run is still up; the human hasn't OK'd killing it. ~75 old agent worktrees exist under .claude/worktrees (merged; only their target/ dirs were removed).
 
@@ -1545,7 +1544,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the listed specs pass.
 
 ### P2-26 misc isolation failures (small, independent) — 7 specs
-- status: doing (agent, branch p2-26)
+- status: done
+- note: 7/8 listed specs pass (truncate-conflict, vacuum-conflict, cluster-conflict-partition, reindex-concurrently-toast, async-notify, multixact-stats, drop-index-concurrently-1). SET ROLE refreshes catalogs first (roles made by other sessions); CLUSTER of a partitioned table locks the parent; TOAST tables: RENAME/TRUNCATE obey allow_system_table_mods, toast index found via pg_index, writes/deletes/drops lock the toast table, executor DELETE deletes toast values (heap_toast_delete); NOTIFY/LISTEN/UNLISTEN follow subtransactions and apply at commit, pg_notification_queue_usage from the slowest listener; pg_get_multixact_stats reads live counters; PREPARE plans at first EXECUTE. Gaps: idle listeners get notifications only at their next command (also inflates queue usage); multixact member count from offset 0; eval-plan-qual-rowtype-alter → P2-41. Other specs in the re-triage list (cluster-conflict, stats, horizons, cluster-toast-value-reuse, vacuum-concurrent-drop) not rechecked here.
 - deps: —
 - owns: various (see list)
 - do: async-notify (NOTIFY messages are delivered to the notifier session itself / wrong ordering: `> notifier: NOTIFY "c1" with payload "rpayload" from notifier` extra lines; commands/async.c), drop-index-concurrently-1 (plan after DROP INDEX CONCURRENTLY: expected index scan under Sort with enable_* settings; ours differs), multixact-stats (`is_members_increased_ge1|f`: pg_stat_multixact / multixact member counting), cluster-conflict-partition + truncate-conflict + vacuum-conflict (`role "regress_..." does not exist`: CREATE ROLE in setup then SET ROLE / OWNER TO in another session, likely role visibility across sessions or setup ordering; also check privilege checks for CLUSTER/TRUNCATE/VACUUM on partitions), reindex-concurrently-toast (`permission denied: "pg_toast_N" is a system catalog` on setup; allow ALTER/REINDEX on toast tables as upstream allow_system_table_mods rules).
@@ -1621,6 +1621,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: found by P2-32. Routing an INSERT/COPY row into a partition takes no lock on that leaf (stock: ExecInitPartitionInfo opens the partition with RowExclusiveLock), so a concurrent TRUNCATE, ADD FOREIGN KEY or other DDL on that partition alone doesn't block the insert: rows can be lost or skip a new check. Lock each leaf on first routing; after a lock wait, recheck against fresh catalogs (the default partition's constraint after ATTACH, upstream ExecPartitionCheck on the default partition). Then ATTACH PARTITION can drop to stock's ShareUpdateExclusiveLock on the parent (tablecmds.rs; P2-32 kept AccessExclusive because rows broke the default partition's new constraint), which should make partition-concurrent-attach pass. Also ALTER INDEX ... ATTACH PARTITION takes no locks.
 - done when: partition-concurrent-attach passes; a stock test where TRUNCATE of a leaf waits for an insert routed through the parent.
 
+### P2-41 composite datum version check after concurrent ALTER TYPE (eval-plan-qual-rowtype-alter)
+- status: todo
+- deps: —
+- owns: crates/types (composite datums), crates/query executor
+- do: PG19 stamps composite datums so a datum made before a concurrent ALTER of its row type errors `row type of datum tuple was altered after the datum's creation` (heap_datum_version_mismatch_error); one permutation currently returns garbled bytes instead (wrong result). Find the upstream mechanism (grep heap_datum_version_mismatch_error in upstream/), then port.
+- done when: ISOLATION_SPECS="eval-plan-qual-rowtype-alter" scripts/isolation.sh passes.
+
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
 - note: LockWait.before_wait runs once before sleeping (xact_wait, acquire_as incl. spec tokens; lock-table mutex released). Session keeps a cloned socket; stream_rows writes into a shared per-session buffer; the hook flushes buffered output + queued PL notices only when there are notices. query::Session::notices is Rc<RefCell<Vec>>. Stock test notice_before_lock_wait (psql). eval-plan-qual-trigger, insert-conflict-specconflict pass; eval-plan-qual differs only in a plan shape. Gaps: only PL notices (query.notices) are sent at a wait; client_min_messages captured at statement start; fastpath notices during a wait bypass its capture buffer.
@@ -1653,7 +1660,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those files' hunks match stock (or are explained); stock 0 diffs.
 
 ### P1-252 stock test binary sometimes hangs (idle servers, zombie children)
-- status: todo
+- status: done
+- note (lead): cause: both() starts stock and ours on two threads; macOS std makes a pipe then sets CLOEXEC, so a ferrogres spawned in between inherited pg_ctl's stdout pipe and pg_ctl's .output() never saw EOF (zombie = exited pg_ctl, found with `sample`). Server::start now holds a mutex across pg_ctl start / ferrogres spawn. Residual (rare, uncorrelated): another test's psql/initdb .output() racing a server spawn; if it recurs, close inherited fds in the server child.
 - deps: —
 - owns: crates/server/tests/stock.rs (Server harness)
 - do: 2026-12-05: two agents' whole-stock runs (4 threads each, at the same time) hung for 10-35 min at 0% CPU. Each hung test had an idle ferrogres server with no client sessions plus a `<defunct>` child of the test binary (pid = server pid + 1). The stock servers come from `pg_ctl -w` (reaped), so the zombie is something spawned directly. Killing the binaries freed them. Cause unknown. Next time: `sample <stock binary pid> 3` to find the stuck threads, then add a timeout or try_wait so the test fails instead of hanging (UnixStream reads already have a 60 s timeout; look at psql/child pipes and socket waits).
@@ -2371,6 +2379,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-26 misc isolation specs: cross-session SET ROLE, TOAST locks/allow_system_table_mods/delete, NOTIFY in subxacts, live multixact stats, PREPARE plans at first EXECUTE (7/8 specs)
+- P1-252 stock harness hang: pipe fd leaked into concurrently spawned ferrogres; spawns serialized
 - P2-32 ALTER TABLE per-subcommand lock levels, SKIP_LOCKED, child lists across restarts (5 specs)
 - P2-24 missing lock waits: triggers, sequences, index locks, wait_for_lockers (9 specs)
 - P2-39 crash recovery replays through a bounded buffer pool
