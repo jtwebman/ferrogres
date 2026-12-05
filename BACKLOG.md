@@ -1550,7 +1550,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the listed specs pass (some may need re-triage once P2-22 lands).
 
 ### P2-30 concurrency correctness gaps found by the isolation suite (not SSI/EPQ) — 2 specs
-- status: doing (agent, branch p2-30)
+- status: done
+- note: domaincmds.rs validate_domain ShareLocks each table using the domain, fresh snapshot after the lock (VALIDATE / ADD CONSTRAINT / SET NOT NULL). Planner Env.temp_nsp; plan/inherit.rs skips other sessions' temp children; lockcmds.rs lock_rel_inh too. Stock test domain_validate_and_other_temp_children. Gap: Env-less (DDL-internal seq-only) plans still include them.
 - deps: —
 - owns: crates/query typecmds (ALTER DOMAIN), crates/query planner inheritance expansion
 - do: data-correctness bugs. alter-domain-validate: ALTER DOMAIN ... VALIDATE CONSTRAINT doesn't wait for an in-progress INSERT of a violating value and marks the constraint valid (`convalidated t` with a violating row committed); stock locks each table using the domain in ShareLock (typecmds.c validateDomainCheckConstraint / AlterDomainValidateConstraint), waits, then fails `column "%s" of table "%s" contains values that violate the new constraint`. inherit-temp: an inheritance parent's SELECT/UPDATE/DELETE includes other sessions' temp child tables (6 rows instead of 4); stock skips them (inherit.c expand_inherited_rtentry, RELATION_IS_OTHER_TEMP).
@@ -2341,6 +2342,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-30 ALTER DOMAIN validation waits for inserters; other sessions' temp children skipped
 - P2-34 pg_cancel_backend / pg_terminate_backend
 - P2-25 RI checks under concurrency: fresh/crosscheck snapshots, FOR KEY SHARE follows updates (4 specs)
 - P1-251 small-hunk sweep E: RLS in SQL functions, own-rowtype defaults, CLUSTER tuplesort, EXPLAIN prefixes
