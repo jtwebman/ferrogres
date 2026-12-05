@@ -525,6 +525,11 @@ impl Transaction {
     /// (stock's `AcceptInvalidationMessages` after the lock).
     pub fn lock_relation(&self, db: Oid, relid: Oid, mode: i32) -> Result<Got> {
         let got = self.acquire((db, relid, 0, 0), mode, true, 0)?;
+        self.retry_after(got)
+    }
+
+    /// A wait while the retry mark holds asks for a retry.
+    fn retry_after(&self, got: Got) -> Result<Got> {
         if got == Got::Waited && self.retry_mark.get() == Some(self.write_mark()) {
             self.retry_wanted.set(true);
             // never reaches the client: the server runs the statement again
@@ -675,9 +680,15 @@ impl Transaction {
     /// `WaitForLockers`: wait until the transactions holding a lock on
     /// relation `relid` that conflicts with `mode` now have released it
     /// (at their end), without queueing for the lock, so that newcomers
-    /// don't wait behind us.
+    /// don't wait behind us. A wait asks for a retry as in
+    /// [`Transaction::lock_relation`].
     // matches src/backend/storage/lmgr/lmgr.c WaitForLockers
     pub fn wait_for_lockers(&self, db: Oid, relid: Oid, mode: i32) -> Result<()> {
+        let got = self.wait_for_lockers_inner(db, relid, mode)?;
+        self.retry_after(got).map(drop)
+    }
+
+    fn wait_for_lockers_inner(&self, db: Oid, relid: Oid, mode: i32) -> Result<Got> {
         let tag = (db, relid, 0, 0);
         let owner = self.lock_owner;
         let lt = &self.cluster().locks;
@@ -695,7 +706,7 @@ impl Transaction {
         };
         let mut left = holding(&lt.lock(), None);
         if left.is_empty() {
-            return Ok(());
+            return Ok(Got::Now);
         }
         struct Registered<'a>(&'a LockTable, u64);
         impl Drop for Registered<'_> {
@@ -714,7 +725,7 @@ impl Transaction {
             let m = lt.lock();
             left = holding(&m, Some(&left));
             if left.is_empty() {
-                return Ok(());
+                return Ok(Got::Waited);
             }
             if w.cancel.as_ref().is_some_and(|c| c()) {
                 return Err(error!(
