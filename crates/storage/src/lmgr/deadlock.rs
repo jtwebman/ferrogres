@@ -235,7 +235,10 @@ impl Cluster {
             let item = q.remove(q.iter().position(|x| x.0 == w.owner).unwrap());
             let to = q.iter().position(|x| x.0 == e.to_owner).unwrap();
             q.insert(to, item);
-            if graph(&procs, &map, &xids, &lockers).cycle(me, true).is_none() {
+            if graph(&procs, &map, &xids, &lockers)
+                .cycle(me, true)
+                .is_none()
+            {
                 drop(map);
                 self.locks.changed.notify_all();
                 return Ok(());

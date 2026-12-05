@@ -2454,11 +2454,10 @@ pub(crate) fn keys_updated(
 /// `ExecUpdateLockMode`: whether the columns flagged in `cols` include a
 /// key column (one a foreign key could reference).
 pub(crate) fn key_cols_in(indexes: &[IndexInfo], cols: &[bool]) -> bool {
-    (indexes.iter().filter(|ix| ix.is_fk_key()))
-        .any(|ix| {
-            (ix.attnums[..ix.nkey.min(ix.attnums.len())].iter())
-                .any(|&a| a > 0 && cols.get(a as usize - 1) == Some(&true))
-        })
+    (indexes.iter().filter(|ix| ix.is_fk_key())).any(|ix| {
+        (ix.attnums[..ix.nkey.min(ix.attnums.len())].iter())
+            .any(|&a| a > 0 && cols.get(a as usize - 1) == Some(&true))
+    })
 }
 
 impl IndexInfo {

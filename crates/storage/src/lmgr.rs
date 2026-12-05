@@ -683,9 +683,13 @@ impl Transaction {
         let lt = &self.cluster().locks;
         let c = CONFLICTS[mode as usize];
         let holding = |m: &HashMap<RelTag, Entry>, among: Option<&[u64]>| -> Vec<u64> {
-            let Some(e) = m.get(&tag) else { return Vec::new() };
+            let Some(e) = m.get(&tag) else {
+                return Vec::new();
+            };
             (e.granted.iter())
-                .filter(|&&(o, mk)| o != owner && mk & c != 0 && among.is_none_or(|a| a.contains(&o)))
+                .filter(|&&(o, mk)| {
+                    o != owner && mk & c != 0 && among.is_none_or(|a| a.contains(&o))
+                })
                 .map(|g| g.0)
                 .collect()
         };

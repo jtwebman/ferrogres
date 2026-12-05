@@ -8577,6 +8577,79 @@ fn concurrent_fk_checks() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-24: DDL waits for DML and DML for DDL: CREATE TRIGGER (ShareRowExclusiveLock)
+/// blocks an UPDATE and is blocked by one; ALTER SEQUENCE waits for the
+/// lock nextval holds to the end of its transaction, and nextval for an
+/// uncommitted ALTER SEQUENCE (it then sees the new MAXVALUE); REINDEX
+/// CONCURRENTLY waits for a reader without blocking writers. Same replies
+/// as stock.
+#[test]
+fn ddl_dml_lock_waits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table a (i int)")),
+        (0, Run("insert into a values (3)")),
+        (
+            0,
+            Run(
+                "create function f() returns trigger language plpgsql as $$ begin return null; end $$",
+            ),
+        ),
+        (0, Run("begin")),
+        (
+            0,
+            Run("create trigger t after update on a execute procedure f()"),
+        ),
+        (1, Blocks("update a set i = 4 where i = 3")),
+        (0, Run("commit")),
+        (1, Await),
+        (1, Run("begin")),
+        (1, Run("update a set i = 5 where i = 4")),
+        (
+            0,
+            Blocks("create trigger t2 after update on a execute procedure f()"),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        // sequences
+        (0, Run("create sequence s")),
+        (0, Run("begin")),
+        (0, Run("alter sequence s maxvalue 3")),
+        (1, Blocks("select nextval('s') from generate_series(1, 5)")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("alter sequence s maxvalue 5")),
+        (1, Run("begin")),
+        (1, Run("select nextval('s')")),
+        (0, Blocks("alter sequence s maxvalue 20 restart with 10")),
+        (1, Run("commit")),
+        (0, Await),
+        (1, Run("select nextval('s')")),
+        // REINDEX CONCURRENTLY
+        (0, Run("create table r (id int primary key, d text)")),
+        (0, Run("insert into r values (1, 'a'), (2, 'b')")),
+        (1, Run("begin")),
+        (1, Run("select d from r where id = 1")),
+        (2, Blocks("reindex table concurrently r")),
+        (0, Run("insert into r values (3, 'c')")),
+        (1, Run("commit")),
+        (2, Await),
+        (0, Run("select * from r order by id")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 3, steps), lock_steps(&ours, 3, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-21: SERIALIZABLE is SSI. Write skew (each reads what the other
 /// writes) fails one COMMIT with 40001, whether the reads are seq scans
 /// (relation SIREAD locks) or index scans (btree page and tuple locks,
