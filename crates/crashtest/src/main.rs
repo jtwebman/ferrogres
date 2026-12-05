@@ -179,8 +179,10 @@ fn ddl_sql(rng: &mut Rng) -> Vec<String> {
     } else {
         ""
     };
-    match rng.below(10) {
+    match rng.below(12) {
         0 => vec!["CHECKPOINT".into()],
+        10 => vec![format!("REINDEX INDEX {conc}docs_k")],
+        11 => vec![format!("REINDEX TABLE {conc}{t}")],
         1 => vec![format!("VACUUM {t}")],
         2 => vec![format!("ANALYZE {t}")],
         3 => vec![format!(

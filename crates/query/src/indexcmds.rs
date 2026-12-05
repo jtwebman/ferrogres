@@ -3250,6 +3250,12 @@ fn reindex_all(
                 new_spc = Some(s);
             }
         }
+        // reindex_index: ShareLock on the table keeps writers out of the
+        // build, AccessExclusiveLock on the index. CONCURRENTLY runs the
+        // plain way, so it needs them too (writers opened the old file
+        // after it was dropped: P2-20 crashtest).
+        crate::lockcmds::lock_rel(ctx, heap(index), storage::lmgr::SHARE)?;
+        crate::lockcmds::lock_rel(ctx, index, storage::lmgr::ACCESS_EXCLUSIVE)?;
         if !concurrent {
             crate::trigger::check_not_in_use(ctx, index, "REINDEX INDEX")?;
         }
