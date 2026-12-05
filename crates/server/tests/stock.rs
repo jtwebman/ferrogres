@@ -8852,6 +8852,54 @@ fn lock_wait_introspection() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-36: a NOTICE reaches the client when it is raised, not when the
+/// statement ends: psql prints it while the DO block waits for a row lock
+/// (elog.c send_message_to_frontend + pq_flush). Same on both servers.
+#[test]
+fn notice_before_lock_wait() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    for srv in [&stock, &ours] {
+        let mut s0 = difftest::Session::connect(config(srv)).unwrap();
+        for sql in [
+            "create table nt (a int)",
+            "insert into nt values (1)",
+            "begin",
+            "update nt set a = 5",
+        ] {
+            s0.run(sql, None, false, false);
+        }
+        let mut psql = Command::new(srv.bin.join("psql"))
+            .args(["-X", "-q", "-U", "postgres", "-d", "postgres", "-h"])
+            .arg(&srv.dir)
+            .args(["-p", &srv.port.to_string(), "-c"])
+            .arg("do $$ begin raise notice 'before the wait'; update nt set a = 6; end $$")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let err = psql.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut l = String::new();
+            let _ = BufReader::new(err).read_line(&mut l);
+            let _ = tx.send(l);
+        });
+        let line = rx.recv_timeout(Duration::from_secs(10));
+        let still_waiting = psql.try_wait().unwrap().is_none();
+        s0.run("commit", None, false, false);
+        psql.wait().unwrap();
+        let line = line.expect("no notice while the statement waits");
+        assert!(line.contains("before the wait"), "{line}");
+        assert!(still_waiting, "statement ended before the lock was released");
+    }
+}
+
 /// P2-34: pg_cancel_backend ends another session's running statement
 /// (pg_sleep, a lock wait) and keeps the session; pg_terminate_backend
 /// (with and without a timeout) ends the session. Pids are never printed.
