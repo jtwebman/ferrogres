@@ -75,6 +75,7 @@ project-manager
 propagate-lock-delete
 read-only-anomaly
 read-only-anomaly-2
+read-only-anomaly-3
 read-write-unique
 read-write-unique-2
 read-write-unique-3
