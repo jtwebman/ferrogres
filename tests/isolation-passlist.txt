@@ -9,6 +9,7 @@ classroom-scheduling
 cluster-conflict
 cluster-conflict-partition
 create-trigger
+ddl-dependency-locking
 deadlock-hard
 deadlock-simple
 deadlock-soft
@@ -16,7 +17,9 @@ deadlock-soft-2
 delete-abort-savept
 delete-abort-savept-2
 drop-index-concurrently-1
+drop-owned-grant
 eval-plan-qual-partition-prune
+eval-plan-qual-rowtype-alter
 eval-plan-qual-trigger
 fk-concurrent-pk-upd
 fk-contention
@@ -64,6 +67,7 @@ nowait-3
 nowait-4
 nowait-5
 partial-index
+partition-concurrent-attach
 partition-drop-index-locking
 partition-key-update-1
 partition-key-update-2
@@ -73,6 +77,7 @@ plpgsql-toast
 predicate-lock-hot-tuple
 project-manager
 propagate-lock-delete
+pub-concurrent-drop
 read-only-anomaly
 read-only-anomaly-2
 read-only-anomaly-3
@@ -96,6 +101,7 @@ skip-locked-2
 skip-locked-3
 skip-locked-4
 subxid-overflow
+tablespace-dependency-locking
 temp-schema-cleanup
 temporal-range-integrity
 timeouts
@@ -105,6 +111,7 @@ tuplelock-conflict
 tuplelock-partition
 tuplelock-update
 two-ids
+type-ddl-locking
 update-conflict-out
 update-locked-tuple
 vacuum-conflict

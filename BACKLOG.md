@@ -1483,7 +1483,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a 30-min `scripts/crashtest.sh --soak` keeps pg_wal bounded (about max_wal_size, logged in soak.txt); crashtest kill cycles still pass (stock recovers our crash every 4th cycle); stock tests for WAL/recovery 0 diffs.
 
 ### P2-28 CREATE/DROP INDEX CONCURRENTLY and REINDEX CONCURRENTLY: real non-blocking builds
-- status: doing (p2-28)
+- status: todo (slice 1 done: btree CIC; left: REINDEX CONCURRENTLY, DROP INDEX CONCURRENTLY, non-btree CIC, prepared-transactions-cic needs max_prepared_transactions in the isolation harness)
+- note (slice 1): indexcmds.rs DefineIndex concurrent phases (session ShareUpdateExclusive lock across phases, released on error; indisready/indisvalid commits; WaitForLockers; validate_index second heap scan merging missing TIDs; WaitForOlderSnapshots; failure leaves INVALID index). Not-ready indexes block HOT on their columns. Mid-statement commit cancels the after-lock-wait statement retry (also fixes procedures that COMMIT). lmgr: session lock with xact lock held jumps the queue; WaitForLockers skips own session lock. Stock test cic_concurrent_writers; crashtest 50/50. Gaps: WaitForOlderSnapshots polls 10ms, not in pg_locks, waits on VACUUM/safe CIC and idle RC xacts (xmin never advances); statement that read catalogs before phase 1 but locks after phase 2 misses the index (→ P2-42).
 - deps: P2-24
 - owns: crates/query (indexcmds.rs), crates/catalog (indisready/indisvalid/indislive updates), crates/storage (validate_index scan)
 - do: since P2-20 these run the plain way under the plain locks (ShareLock / AccessExclusiveLock): before, with ShareUpdateExclusiveLock and a one-transaction build, concurrent writers' rows were missing from the new index (crashtest seed 2000: `docs_k: heap says 520, index says 512`) and DROP INDEX CONCURRENTLY / REINDEX unlinked the file under concurrent INSERTs (`could not open file "base/5/16417"`). Correct now, but they block writers, unlike stock. Upstream indexcmds.c DefineIndex concurrent path: catalog entry committed with indisready=false, WaitForLockers, index_concurrently_build, indisready, validate_index (second heap scan merging missing TIDs), WaitForOlderSnapshots, indisvalid; index_concurrently_create_copy / swap for REINDEX; index_concurrently_set_dead for DROP. Isolation specs reindex-concurrently, reindex-concurrently-toast, multiple-cic, drop-index-concurrently-1 should show stock's non-blocking behaviour.
@@ -1579,7 +1580,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the 5 specs pass under scripts/isolation.sh; table_locks / lock_wait_introspection stock tests unchanged.
 
 ### P2-33 object and catalog-row locks (LOCKTAG_OBJECT, inplace-update tuple locks) — 7 specs
-- status: doing (p2-33)
+- status: todo (items 1+2 done: 5/7 specs; left: intra-grant-inplace perms 7-10 → P2-43, intra-grant-inplace-db)
+- note (1+2): lmgr.rs LOCKTAG_OBJECT (pg_locks object rows, objsubid always 0); catalog/objlock.rs: every pg_depend/pg_shdepend insert locks the referenced object (concurrently-dropped errors), composite column types locked; DROP path AccessExclusive on targets + dependents, retry on fresh catalogs after a wait; DROP ROLE/TABLESPACE/OWNED, REASSIGN OWNED, ALTER TABLESPACE lock as stock; pg_get_publication_tables waits and skips dropped tables. DROP OWNED revokes / REASSIGN OWNED moves tablespace grants/ownership (were skipped). heapam inplace_update waits for an updater/locker and refetches (fixed relhasindex lost to concurrent GRANT). Stock test object_lock_waits. Gaps: ALTER COLUMN TYPE skips composite table lock; CREATE OR REPLACE FUNCTION no lock on old fn; DROP after own DDL in xact does not retry; inplace update of a row modified earlier in the same command overwrites (stock errors; ponytail in heapam.rs). intra-grant-inplace-db needs age(xid) + VACUUM updating pg_database.datfrozenxid.
 - deps: —
 - owns: crates/storage/src/lmgr.rs (object lock tags), crates/catalog dependency recording / DROP, crates/query grant / inplace updates
 - do: DROP of an object doesn't wait for a concurrent transaction that created a dependent object (stock: recording a dependency locks the referenced object, dependency.c/pg_depend.c LockNotPinnedObject; DROP takes AccessExclusiveLock on the object, lmgr.c LockDatabaseObject/LockSharedObject, locktype `object` in pg_locks): ddl-dependency-locking (DROP SCHEMA vs CREATE FUNCTION in it), tablespace-dependency-locking (DROP TABLESPACE), type-ddl-locking (DROP DOMAIN vs a table using it), drop-owned-grant (DROP OWNED BY vs GRANT), pub-concurrent-drop (pg_get_publication_tables lists a table being dropped instead of waiting). Inplace-update row locks (heapam.c heap_inplace_lock: GRANT vs ALTER TABLE ADD PRIMARY KEY / VACUUM (FREEZE)): intra-grant-inplace, intra-grant-inplace-db. All expect `<waiting ...>`; ours runs through.
@@ -1616,18 +1618,34 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a recovery that touches more pages than shared_buffers succeeds with memory bounded by the pool (crashtest with --shared-buffers 1MB and a big workload; check RSS in the log), stock still opens our recovered folder, and crashtest -n 20 passes.
 
 ### P2-40 INSERT through a partitioned parent doesn't lock the leaf partition it routes to (correctness)
-- status: doing (p2-40)
+- status: done
+- note: partition.rs locks each leaf (+ its indexes) RowExclusive on first routing (INSERT/COPY/cross-partition UPDATE); after a lock wait that changed committed catalogs, default-partition rows are rechecked (query::Session latest_catalog hook from server/session.rs). ATTACH PARTITION: ShareUpdateExclusive on parent; ALTER INDEX ATTACH PARTITION takes stock locks (partcmds.rs). Stock test partition_routing_locks. Gaps: insert that waited behind TRUNCATE/DDL of its leaf errors 40001 instead of proceeding (DEVIATIONS.md; fix → P2-42); ATTACH locks all default sub-partitions AccessExclusive.
 - deps: P2-32
 - owns: crates/query (partition routing / ExecFindPartition, modify.rs insert), lock acquisition
 - do: found by P2-32. Routing an INSERT/COPY row into a partition takes no lock on that leaf (stock: ExecInitPartitionInfo opens the partition with RowExclusiveLock), so a concurrent TRUNCATE, ADD FOREIGN KEY or other DDL on that partition alone doesn't block the insert: rows can be lost or skip a new check. Lock each leaf on first routing; after a lock wait, recheck against fresh catalogs (the default partition's constraint after ATTACH, upstream ExecPartitionCheck on the default partition). Then ATTACH PARTITION can drop to stock's ShareUpdateExclusiveLock on the parent (tablecmds.rs; P2-32 kept AccessExclusive because rows broke the default partition's new constraint), which should make partition-concurrent-attach pass. Also ALTER INDEX ... ATTACH PARTITION takes no locks.
 - done when: partition-concurrent-attach passes; a stock test where TRUNCATE of a leaf waits for an insert routed through the parent.
 
 ### P2-41 composite datum version check after concurrent ALTER TYPE (eval-plan-qual-rowtype-alter)
-- status: doing (p2-41)
+- status: done
+- note: rows were not garbled: EPQ re-ran the FROM function, and a lock wait kept stale catalogs. Planner copy_mark: whole-row junk col for named-composite FROM functions in UPDATE/DELETE (ModifyTable.copy_marks); epq_scan returns the stored row read with the current rowtype (heap_datum_check, catalog/record.rs). LOCK command picks up committed catalogs after a wait (EndXact hook committed()). Stock test epq_rowtype_alter. Gaps: VALUES/subquery/CTE/base-type/record/ROWS FROM/ORDINALITY/LATERAL functions still re-run under EPQ; MERGE recheck gets no copy marks; only LOCK refreshes catalogs (general → P2-42).
 - deps: —
 - owns: crates/types (composite datums), crates/query executor
 - do: PG19 stamps composite datums so a datum made before a concurrent ALTER of its row type errors `row type of datum tuple was altered after the datum's creation` (heap_datum_version_mismatch_error); one permutation currently returns garbled bytes instead (wrong result). Find the upstream mechanism (grep heap_datum_version_mismatch_error in upstream/), then port.
 - done when: ISOLATION_SPECS="eval-plan-qual-rowtype-alter" scripts/isolation.sh passes.
+
+### P2-42 relation lock acquisition picks up committed catalog changes (AcceptInvalidationMessages)
+- status: todo
+- deps: —
+- owns: crates/query (catalog snapshot per statement, lock helpers), crates/server/src/session.rs + tcop.rs (catalog refresh), crates/storage/src/lmgr.rs (hook after a wait)
+- do: stock's LockRelationOid calls AcceptInvalidationMessages after getting a lock, so a statement sees DDL committed while it waited. We keep the statement's starting catalogs; three narrow stand-ins exist: P2-40's query::Session latest_catalog (default-partition recheck), P2-41's LOCK-command refresh (EndXact committed()), and the parse/plan-time restart after a lock wait. Unify them: after any relation lock that waited (or whose relation changed since the statement's snapshot), refresh the session catalog unless the xact did its own DDL; plan-time → replan; execution-time before anything is written → restart the statement (simple and extended protocol). Fixes: insert routed to a leaf that waited behind TRUNCATE fails 40001 (P2-40, DEVIATIONS.md entry to remove); CIC race where a statement locks after phase 2 with a pre-phase-1 catalog and misses the index (P2-28); only LOCK refreshes (P2-41).
+- done when: the P2-40 TRUNCATE case succeeds like stock (stock test partition_routing_locks updated, DEVIATIONS entry gone); a stock test where a statement waiting on a table lock sees an index/column added by the lock holder; the three stand-ins replaced by the one path.
+
+### P2-43 heavyweight tuple locks (LOCKTAG_TUPLE) and inplace-update tuple lock (intra-grant-inplace)
+- status: todo
+- deps: P2-33
+- owns: crates/storage (heapam.rs row locking / inplace update, lmgr.rs tuple tag), crates/query grant
+- do: from P2-33. intra-grant-inplace perms 7-10 need stock's heavyweight tuple locks: heap_lock_tuple / heap_update queue on LOCKTAG_TUPLE before waiting on the xmax (heapam.c heap_acquire_tuplock), heap_inplace_lock taking it, GRANT/REVOKE waiting for and re-reading a concurrently updated catalog row instead of `tuple concurrently updated`, FOR UPDATE queuing behind it, tuple-lock deadlocks. Also intra-grant-inplace-db: age(xid) and VACUUM updating pg_database.datfrozenxid (vac_update_datfrozenxid).
+- done when: intra-grant-inplace and intra-grant-inplace-db pass under scripts/isolation.sh.
 
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
@@ -2381,8 +2399,12 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-28 (slice 1) btree CREATE INDEX CONCURRENTLY is a real multi-phase non-blocking build (crashtest 50/50)
+- P2-33 (items 1+2) object locks: dependency recording locks referenced objects, DROP waits (5/7 specs)
+- P2-41 EPQ reuses whole-row copies of composite FROM functions; datum version error after concurrent ALTER TYPE
+- P2-40 leaf partitions locked on routing; ATTACH PARTITION under ShareUpdateExclusiveLock (batch: isolation 119/139)
 - P1-250 (slice) hash partitioning of text arrays under nondeterministic ICU collations routes like stock
-- P2-21 (c) SERIALIZABLE READ ONLY DEFERRABLE waits for a safe snapshot; RO-safe xacts leave SSI; read-only-anomaly-3 passes (isolation 112/139)
+- P2-21 (c) SERIALIZABLE READ ONLY DEFERRABLE waits for a safe snapshot; RO-safe xacts leave SSI; read-only-anomaly-3 passes
 - P2-26 misc isolation specs: cross-session SET ROLE, TOAST locks/allow_system_table_mods/delete, NOTIFY in subxacts, live multixact stats, PREPARE plans at first EXECUTE (7/8 specs)
 - P1-252 stock harness hang: pipe fd leaked into concurrently spawned ferrogres; spawns serialized
 - P2-32 ALTER TABLE per-subcommand lock levels, SKIP_LOCKED, child lists across restarts (5 specs)
