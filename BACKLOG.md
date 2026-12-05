@@ -1532,7 +1532,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the listed specs pass under scripts/isolation.sh.
 
 ### P2-25 RI checks and MERGE/ALTER TABLE under concurrent changes give wrong errors — 5 specs
-- status: doing (agent, branch p2-25)
+- status: done
+- note: ri_triggers.rs fresh snapshot for partitioned PK (detectNewRows); RR RI actions use fresh + crosscheck snapshot (ExecCx.crosscheck, modify.rs serialization error). heapam lock_updated (heap_lock_updated_tuple): FOR KEY SHARE locks newer key-preserving versions and waits on delete/move. clone_fks takes SHARE ROW EXCLUSIVE on referenced table+partitions; ATTACH takes ACCESS EXCLUSIVE on the default partition and attached table. Stock test concurrent_fk_checks. Pass now: fk-snapshot, fk-partitioned-1, partition-key-update-1, lock-update-delete. Left: partition-concurrent-attach perm 1 (needs ATTACH at SHARE UPDATE EXCLUSIVE + per-partition routing locks + fresh catalogs in the query crate) → P2-32; detach-partition-concurrently-2 → P2-35. Ponytail: waits while locking newer versions say 'while locking tuple' (upstream 'while locking updated version'); crosscheck runs before the row wait.
 - deps: P2-23
 - owns: crates/query RI trigger code (ri_triggers), merge executor, tablecmds validation
 - do: ri-trigger (`ERROR:  child row exists` where upstream succeeds/waits), fk-snapshot (`insert or update on table "fk_parted_pk_2" violates foreign key constraint "fk_parted_pk_a_fkey"`: RI check must use a fresh snapshot under READ COMMITTED / crosscheck snapshot under RR, ri_triggers.c ri_PerformCheck), fk-partitioned-1 (`... "pfk1" violates foreign key constraint "pfk_a_fkey"`), alter-table-3 (`duplicate key value violates unique constraint "a_pkey"` during concurrent ADD PRIMARY KEY / ALTER), merge-update (`MERGE command cannot affect row a second time` raised where upstream re-evaluates after the concurrent update, nodeModifyTable.c ExecMergeMatched). Check each spec's diff in build/isolation/<port>/regression.diffs.
@@ -1549,7 +1550,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the listed specs pass (some may need re-triage once P2-22 lands).
 
 ### P2-30 concurrency correctness gaps found by the isolation suite (not SSI/EPQ) — 2 specs
-- status: todo
+- status: doing (agent, branch p2-30)
 - deps: —
 - owns: crates/query typecmds (ALTER DOMAIN), crates/query planner inheritance expansion
 - do: data-correctness bugs. alter-domain-validate: ALTER DOMAIN ... VALIDATE CONSTRAINT doesn't wait for an in-progress INSERT of a violating value and marks the constraint valid (`convalidated t` with a violating row committed); stock locks each table using the domain in ShareLock (typecmds.c validateDomainCheckConstraint / AlterDomainValidateConstraint), waits, then fails `column "%s" of table "%s" contains values that violate the new constraint`. inherit-temp: an inheritance parent's SELECT/UPDATE/DELETE includes other sessions' temp child tables (6 rows instead of 4); stock skips them (inherit.c expand_inherited_rtentry, RELATION_IS_OTHER_TEMP).
@@ -1578,7 +1579,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the 7 specs pass under scripts/isolation.sh.
 
 ### P2-34 pg_cancel_backend / pg_terminate_backend — 3 specs
-- status: todo
+- status: doing (agent, branch p2-34)
 - deps: —
 - owns: crates/query/src/exec/funcs.rs (signal functions), crates/server (session registry flags)
 - do: `function pg_cancel_backend is not implemented yet` (detach-partition-concurrently-3, -4) and `function pg_terminate_backend is not implemented yet` (temp-schema-cleanup; stock prints `FATAL:  terminating connection due to administrator command` and the temp schema gets cleaned). The server already has per-session cancel/terminate flags (server/src/dbcommands.rs terminate_others, DROP DATABASE ... FORCE); expose them to the query crate. Upstream: src/backend/storage/ipc/signalfuncs.c pg_signal_backend (permission checks and msgids, `PID %d is not a PostgreSQL backend process`), pg_terminate_backend's timeout argument.
@@ -1620,7 +1621,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the array hash-partition case matches stock; hunk count drops; stock 0 diffs.
 
 ### P1-251 one-to-three-hunk regress files sweep E (rowsecurity RLS-in-SQL-function, attribute_version, sqljson_jsontable, tuplesort, rowtypes, sysviews)
-- status: doing (agent, branch p1-251)
+- status: done
+- note: rowsecurity: SQL-function cached statements record user + row_security and replan when they change (sqlfunc.rs). attribute_version: defaults failing UNDEFINED_OBJECT are cooked after the table exists (utility.rs). tuplesort: CLUSTER sorts with exec/sort.rs tuplesort. rowtypes: unresolved fields print f<N>; EXPLAIN dead subqueries count only relation RTEs (Level.dead). Skipped: sqljson_jsontable (needs parameterized join rels for LATERAL order), sysviews (pg_backend_memory_contexts is a static list).
 - deps: —
 - owns: crates/query (whatever each hunk points at), crates/catalog if needed
 - do: from the 206/243 run (build/scratch/diffs206b.txt). rowsecurity (2, security): with row_security = off a SQL function reading an RLS table must raise `query would be affected by row-level security policy for table "%s"` (we return the rows). attribute_version (2): CREATE TABLE with a column DEFAULT casting to the table's own rowtype `'(5,6)'::rowself_def` fails `type "rowself_def" does not exist`. sqljson_jsontable (1): row order of a JSON_TABLE join differs. tuplesort (2): order of tied rows in two queries. rowtypes (1): EXPLAIN VERBOSE prints `(ss.a)."?"` for fields of a subquery's composite column, stock `(a).f1`. sysviews (1): pg_backend_memory_contexts has no Bump "Caller tuples" context. Skip: tidscan SIReadLock (P2-21), window/select_distinct plan shapes.
@@ -2338,6 +2340,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-25 RI checks under concurrency: fresh/crosscheck snapshots, FOR KEY SHARE follows updates (4 specs)
+- P1-251 small-hunk sweep E: RLS in SQL functions, own-rowtype defaults, CLUSTER tuplesort, EXPLAIN prefixes
 - P2-21 slice (a) SSI core: predicate locks heap/btree, write skew now fails with 40001
 - P1-249 planner honours collations: semijoin wrong count, HAVING conflicts, ICU merge joins (collate.icu.utf8 77 -> 32)
 - P2-31 deadlock detection: waits-for graph, 40P01 on hard cycles, soft-cycle queue reorder (4/5 deadlock specs)
