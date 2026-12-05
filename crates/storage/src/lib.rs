@@ -200,10 +200,13 @@ impl Cluster {
         log: &mut dyn FnMut(PgError),
     ) -> Result<Cluster> {
         let datadir = datadir.into();
-        xlogrecovery::recover(&Smgr::new(&datadir), wal, shared_buffers, log)?;
+        let redo = xlogrecovery::recover(&Smgr::new(&datadir), wal, shared_buffers, log)?;
         let mut c = Cluster::open(datadir)?;
         c.buffers.wal_settings = wal;
-        c.set_shared_buffers(shared_buffers);
+        match redo {
+            Some(pool) => c.buffers.adopt(pool),
+            None => c.set_shared_buffers(shared_buffers),
+        }
         Ok(c)
     }
 

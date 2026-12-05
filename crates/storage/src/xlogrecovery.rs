@@ -568,15 +568,17 @@ fn io_error(path: &str, e: &std::io::Error) -> PgError {
 
 /// Recover the folder if `pg_control` says it wasn't shut down cleanly:
 /// LOG messages go to `log`. Afterwards it reads as cleanly shut down.
+/// Returns the pool replay went through, if it ran, for the server to
+/// take over ([`crate::bufmgr::Buffers::adopt`]).
 pub fn recover(
     smgr: &Smgr,
     settings: xlog::WalSettings,
     nbuffers: usize,
     log: &mut dyn FnMut(PgError),
-) -> Result<()> {
+) -> Result<Option<Pool>> {
     let control = ControlFile::read(smgr)?;
     if control.state == crate::control::DbState::Shutdowned {
-        return Ok(());
+        return Ok(None);
     }
     log(report!(
         Log,
@@ -695,5 +697,6 @@ pub fn recover(
     wal.settings = settings;
     let (next_xid, next_oid) = (redo.next_xid, redo.next_oid);
     wal.set_multi(redo.multi);
-    wal.checkpoint(smgr, true, next_xid, next_oid, 0)
+    wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;
+    Ok(Some(redo.pool))
 }

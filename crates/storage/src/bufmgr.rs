@@ -812,6 +812,22 @@ impl Buffers {
         }
     }
 
+    /// Take over crash recovery's pool ([`Pool::for_redo`]): its frames'
+    /// memory, not what they hold (all written; unlogged relations were
+    /// reset under them). A second pool of the same size would get the
+    /// freed memory back from malloc and zero all of it.
+    pub fn adopt(&self, redo: Pool) {
+        let mut f = redo.frames.into_inner();
+        let n = f.nbuffers();
+        f.descs = vec![Desc::default(); n];
+        f.map.clear();
+        f.free = (0..n).rev().collect();
+        f.next_victim = 0;
+        f.counters = IoCounters::default();
+        f.wal = self.wal.clone();
+        *self.lock().frames.get_mut() = f;
+    }
+
     /// The block I/O counts and the WAL's (zeros if it isn't open).
     pub fn io_counters(&self) -> (IoCounters, xlog::WalStats) {
         let io = {
