@@ -9,8 +9,8 @@
 //!
 //! ponytail: one batch, whatever the size (no spilling to disk), and
 //! the hash operators are taken to be strict (NULL keys never match).
-//! RIGHT/FULL joins return the unmatched inner rows in input order, not
-//! stock's bucket order.
+//! RIGHT/FULL joins return the unmatched inner rows in stock's bucket
+//! order (`ExecScanHashTableForUnmatched`), then those with a NULL key.
 
 use super::expr::{ExprState, Layout, Row, compile, layout_of, qual_n};
 use super::{ExecCx, Node, init};
@@ -67,8 +67,11 @@ pub struct HashJoin {
     /// The current outer row, its candidates left (popped from the end)
     /// and whether it matched.
     cur: Option<(Row, Vec<usize>, bool)>,
-    /// Returning unmatched inner rows (RIGHT/FULL), from this one on.
-    tail: Option<usize>,
+    /// Per inner row: its hash value (`None`: a NULL key).
+    hashes: Vec<Option<u32>>,
+    /// Returning unmatched inner rows (RIGHT/FULL): the rows in stock's
+    /// scan order, and the next one.
+    tail: Option<(Vec<usize>, usize)>,
 }
 
 /// `ExecHashGetHashValue`: the combined hash of `keys` over `row`, `None`
@@ -149,6 +152,7 @@ impl<'a> HashJoin {
             table: HashMap::new(),
             matched: Vec::new(),
             cur: None,
+            hashes: Vec::new(),
             tail: None,
         })
     }
@@ -161,11 +165,13 @@ impl<'a> HashJoin {
         );
         while let Some(r) = inner.next(cx)? {
             cx.check_cancel()?;
-            match hash_value(&self.inner_keys, &r, cx)? {
+            let h = hash_value(&self.inner_keys, &r, cx)?;
+            match h {
                 Some(h) => self.table.entry(h).or_default().push(self.rows.len()),
                 None if keep_nulls => {}
                 None => continue,
             }
+            self.hashes.push(h);
             self.rows.push(r);
         }
         self.matched = vec![false; self.rows.len()];
@@ -184,6 +190,26 @@ impl<'a> HashJoin {
         Ok(())
     }
 
+    /// The inner rows in the order stock looks for unmatched ones: bucket
+    /// by bucket (`hashvalue & (nbuckets - 1)`, nbuckets as
+    /// `ExecChooseHashTableSize` and the growth while loading make it for
+    /// one batch), each bucket's newest first; then the NULL-keyed ones
+    /// (`null_tuple_store`) in input order.
+    // matches src/backend/executor/nodeHash.c ExecScanHashTableForUnmatched
+    fn unmatched_order(&self, fill_inner: bool) -> Vec<usize> {
+        if !fill_inner {
+            return Vec::new();
+        }
+        let nb = (self.rows.len() as u64).next_power_of_two().max(1024) - 1;
+        let mut keyed: Vec<(u64, std::cmp::Reverse<usize>)> = (self.hashes.iter().enumerate())
+            .filter_map(|(i, h)| h.map(|h| (h as u64 & nb, std::cmp::Reverse(i))))
+            .collect();
+        keyed.sort_unstable();
+        (keyed.into_iter().map(|(_, i)| i.0))
+            .chain((0..self.rows.len()).filter(|&i| self.hashes[i].is_none()))
+            .collect()
+    }
+
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         let fill_inner = matches!(
             self.jointype,
@@ -198,13 +224,13 @@ impl<'a> HashJoin {
             // An empty inner side: nothing to join unless outer rows are
             // kept.
             if self.rows.is_empty() && !fill_outer {
-                self.tail = Some(0);
+                self.tail = Some((Vec::new(), 0));
             }
         }
         loop {
-            if let Some(i) = &mut self.tail {
-                while *i < self.rows.len() {
-                    let j = *i;
+            if let Some((order, i)) = &mut self.tail {
+                while *i < order.len() {
+                    let j = order[*i];
                     *i += 1;
                     if fill_inner && !self.matched[j] {
                         let mut row = vec![None; self.outer_width];
@@ -218,7 +244,7 @@ impl<'a> HashJoin {
             }
             if self.cur.is_none() {
                 let Some(r) = self.outer.next(cx)? else {
-                    self.tail = Some(0);
+                    self.tail = Some((self.unmatched_order(fill_inner), 0));
                     continue;
                 };
                 let cands = match hash_value(&self.outer_keys, &r, cx)? {
