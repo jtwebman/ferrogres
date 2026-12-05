@@ -1191,25 +1191,36 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .iter()
             .for_each(|n| rels_of(n, &mut in_tree));
         let at = q.target_list.len() - nextra;
-        let marks: Vec<TargetEntry> = in_tree
-            .into_iter()
+        // (preprocess_rowmarks' ROW_MARK_REFERENCE: each table's ctid,
+        // then expand_inherited_rtentry's tableoids of the parents)
+        let tables: Vec<usize> = (in_tree.into_iter())
             .filter(|&r| {
                 r != rti
                     && matches!(
                         q.rte(r).kind,
-                        RteKind::Relation { relkind: b'r', relid, inh, .. }
-                            if !(inh && g.cat.rel(relid).is_some_and(|c| c.relhassubclass))
+                        RteKind::Relation {
+                            relkind: b'r' | b'p',
+                            ..
+                        }
                     )
             })
-            .map(|r| TargetEntry {
-                expr: crate::analyze::var(r, -1, crate::exec::typeio::oid::TID, -1, 0),
-                resno: 0,
-                resname: Some("ctid".into()),
-                ressortgroupref: 0,
-                resorigtbl: 0,
-                resorigcol: 0,
-                resjunk: true,
-            })
+            .collect();
+        let junk = |r, attno, typ, name: &str| TargetEntry {
+            expr: crate::analyze::var(r, attno, typ, -1, 0),
+            resno: 0,
+            resname: Some(name.into()),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        };
+        let marks: Vec<TargetEntry> = (tables.iter())
+            .map(|&r| junk(r, -1, crate::exec::typeio::oid::TID, "ctid"))
+            .chain(
+                (tables.iter())
+                    .filter(|&&r| is_inh_parent(g.cat, &q.rte(r).kind))
+                    .map(|&r| junk(r, -6, types::typoid::OID, "tableoid")),
+            )
             .collect();
         nmarks = marks.len();
         q.target_list.splice(at..at, marks);
@@ -4651,7 +4662,15 @@ impl Planner<'_, '_> {
                 _ => kept.push(k),
             }
         }
-        for k in kept.into_iter().rev() {
+        kept.reverse();
+        // expand_inherited_rtentry adds a parent's tableoid (and a target
+        // parent's row identity) to its reltarget after the rest
+        let late = |k: &(usize, i16)| {
+            is_inh_parent(cat, &q.rte(k.0).kind)
+                && (k.1 == -6 || k.1 == -1 && k.0 == q.result_relation)
+        };
+        let (early, late): (Vec<_>, Vec<_>) = kept.into_iter().partition(|k| !late(k));
+        for k in early.into_iter().chain(late) {
             self.upper_needed.entry(k.0).or_default().insert(k.1);
         }
         let mut rels = BTreeSet::new();

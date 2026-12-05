@@ -520,7 +520,17 @@ impl<'a, 'b> Dp<'a, 'b> {
             .collect();
         ma.reverse();
         let mut cur: Option<(&SubLink, usize)> = None;
-        for t in tl.iter().filter(|t| !t.resjunk) {
+        // (not the unchanged and dropped columns the analyzer adds for a
+        // whole new row: stock stores only the SET columns)
+        let added = |t: &TargetEntry| match &t.expr {
+            Expr::Var(v) => v.varattno == t.resno && v.varlevelsup == 0 && v.location.0 < 0,
+            Expr::Const(c) => {
+                c.value.is_none()
+                    && self.io.cat.attribute(relid, t.resno).is_some_and(|a| a.attisdropped)
+            }
+            _ => false,
+        };
+        for t in tl.iter().filter(|t| !t.resjunk && !added(t)) {
             self.buf.push_str(sep);
             sep = ", ";
             // the Param may sit under FieldStore / SubscriptingRef /
@@ -955,6 +965,9 @@ impl<'a, 'b> Dp<'a, 'b> {
             let outer = std::mem::take(&mut self.buf);
             let attname = if let Expr::Var(v) = &tle.expr {
                 self.variable(v, true)
+            } else if let Some(v) = super::top_whole_row(&tle.expr) {
+                // a whole-row Var (expanded by our analyzer): `t.*::t`
+                self.variable(&v, true)
             } else if let Expr::Coalesce(c) = &tle.expr
                 && c.syn.0 > 0
                 && let Some(n) = self.join_column(c.syn)

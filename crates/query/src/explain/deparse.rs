@@ -667,10 +667,21 @@ impl<'a> Ex<'a> {
     fn var(&self, buf: &mut String, v: &Var, ctx: &'a Plan, lvl: usize, prefix: bool) {
         let (varno, attno) = (v.varno, v.varattno);
         // RETURNING old.col / new.col: the target's column, by the alias
+        // (a WITH query's ModifyTable has its own)
+        let own = match ctx {
+            Plan::ModifyTable {
+                returning_aliases, ..
+            } => Some(returning_aliases),
+            _ => None,
+        };
+        let pick = |i: usize, dflt: &'static str| match own {
+            Some(a) => a[i].clone().unwrap_or_else(|| dflt.into()),
+            None => self.ret_alias[i].clone(),
+        };
         let alias = match v.varreturningtype {
             ReturningType::Default => None,
-            ReturningType::Old => Some(&self.ret_alias[0]),
-            ReturningType::New => Some(&self.ret_alias[1]),
+            ReturningType::Old => Some(pick(0, "old")),
+            ReturningType::New => Some(pick(1, "new")),
         };
         let def = match alias {
             Some(_) => Def::Rte(lvl, varno),
@@ -710,7 +721,7 @@ impl<'a> Ex<'a> {
                     .levels
                     .get(lvl)
                     .and_then(|l| l.rtes.get(varno.wrapping_sub(1)));
-                let refname = match alias {
+                let refname = match &alias {
                     Some(a) => Some(a.clone()),
                     None => self
                         .names

@@ -962,17 +962,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 }
             }
             // `old.*` / `new.*`: a row of all the target's columns
-            Expr::Returning(r)
-                if let Expr::Row(row) = &r.retexpr
-                    && let Some(Expr::Var(v)) = row.args.first()
-                    && v.varreturningtype != ReturningType::Default
-                    && row.args.iter().all(|a| matches!(a, Expr::Var(w) if w.varno == v.varno && w.varlevelsup == v.varlevelsup)) =>
-            {
-                let v = Var {
-                    varattno: 0,
-                    vartype: row.row_typeid,
-                    ..v.clone()
-                };
+            Expr::Returning(_) if let Some(v) = returning_whole_row(e) => {
                 self.variable(&v, false);
             }
             Expr::Returning(r) => self.expr(&r.retexpr, showimplicit),
@@ -2360,6 +2350,39 @@ fn first_visible(
         .filter(|&&ns| Some(ns) != cx.io.sp.temp)
         .find_map(|&ns| find(ns))
         == Some(oid)
+}
+
+/// `old.*` / `new.*`: a row of all the target's columns.
+fn returning_whole_row(e: &Expr) -> Option<Var> {
+    let Expr::Returning(r) = e else { return None };
+    let Expr::Row(row) = &r.retexpr else {
+        return None;
+    };
+    let Some(Expr::Var(v)) = row.args.first() else {
+        return None;
+    };
+    (v.varreturningtype != ReturningType::Default
+        && row.args.iter().all(
+            |a| matches!(a, Expr::Var(w) if w.varno == v.varno && w.varlevelsup == v.varlevelsup),
+        ))
+    .then(|| Var {
+        varattno: 0,
+        vartype: row.row_typeid,
+        ..v.clone()
+    })
+}
+
+/// A target list entry that is a whole-row Var upstream (printed with
+/// its type, `get_variable`'s istoplevel).
+fn top_whole_row(e: &Expr) -> Option<Var> {
+    match e {
+        Expr::Row(r) => whole_row_var(r),
+        Expr::Returning(r) => returning_whole_row(e).or_else(|| match &r.retexpr {
+            Expr::Row(row) => whole_row_var(row),
+            _ => None,
+        }),
+        _ => None,
+    }
 }
 
 /// `t.*`: the analyzer makes a whole-row Var a typed ROW of its columns; this is the Var back.

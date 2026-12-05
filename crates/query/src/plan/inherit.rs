@@ -142,6 +142,15 @@ pub(super) fn expand_inherited_tables(
                 resjunk: true,
             },
         );
+        // after the other tables' row marks (add_row_identity_columns
+        // runs at the expansion, after preprocess_targetlist)
+        let marks = (q.target_list[at + 2..].iter())
+            .take_while(|t| {
+                matches!(&t.expr, Expr::Var(v) if v.varno != q.result_relation)
+                    && matches!(t.resname.as_deref(), Some("ctid" | "tableoid"))
+            })
+            .count();
+        q.target_list[at..at + 2 + marks].rotate_left(2);
         super::renumber_junk(&mut q.target_list);
     }
     Ok(out)
@@ -417,7 +426,11 @@ impl Planner<'_, '_> {
                 out.push(a);
             }
         }
-        out
+        // the expansion adds the tableoid (and a target's row identity)
+        // after the rest
+        let late = |a: &i16| *a == -6 || *a == -1 && rti == self.q.result_relation;
+        let (early, late): (Vec<i16>, Vec<i16>) = out.into_iter().partition(|a| !late(a));
+        early.into_iter().chain(late).collect()
     }
 
     /// `apply_scanjoin_target_to_paths` for a partitioned table: a
