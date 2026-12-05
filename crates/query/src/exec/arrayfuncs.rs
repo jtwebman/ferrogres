@@ -29,6 +29,25 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
     ) -> Result<Option<Datum>> {
         let (x, y) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
         let t = arr::elemtype(x.as_bytes());
+        // elements of a collatable type compare under the call's ICU
+        // collation (array_eq / array_cmp pass it to the element functions)
+        let icu = cx.io.cat.icu_locale(cx.collation).is_some()
+            && cx.io.cat.typ(t).is_some_and(|ty| ty.typcollation != 0)
+            && t == arr::elemtype(y.as_bytes());
+        if icu && contain.is_none() {
+            let s = super::expr::type_cmp(cx.io.cat, t, cx.collation)?;
+            let e = cx.io.cat.elem_of(t)?;
+            let (p, q) = (
+                Array::decode(x.as_bytes(), &e)?,
+                Array::decode(y.as_bytes(), &e)?,
+            );
+            let cmp = |u: &Datum, v: &Datum| s.compare(u, v);
+            return Ok(Some(if eq {
+                Datum::from_bool(arr::eq_items(&p, &q, &cmp)?)
+            } else {
+                f(arr::cmp_items(&p, &q, &cmp)?)
+            }));
+        }
         if arr::elem_ops(t).is_some() {
             if let Some((swap, all)) = contain {
                 let (p, q) = if swap { (y, x) } else { (x, y) };
@@ -86,6 +105,28 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
         "hash_array" => Scalar(|cx, a| {
             let x = a[0].as_ref().unwrap();
             let t = arr::elemtype(x.as_bytes());
+            // strings under a nondeterministic collation hash by sort key
+            let cat = cx.io.cat;
+            let hash_proc = |name| cat.procs_named(name).next().map(|p| p.oid);
+            let nondet = cat.icu_locale(cx.collation).is_some_and(|l| !l.2);
+            let elem_hash = match t {
+                types::typoid::TEXT | types::typoid::VARCHAR if nondet => hash_proc("hashtext"),
+                types::typoid::BPCHAR if nondet => hash_proc("hashbpchar"),
+                _ => None,
+            }
+            .and_then(|p| cat.collated_builtin(p, cx.collation));
+            if let Some(s) = elem_hash {
+                let e = cat.elem_of(t)?;
+                let mut r: u32 = 1;
+                for it in Array::decode(x.as_bytes(), &e)?.items {
+                    let eh = match it {
+                        None => 0,
+                        Some(v) => s.call(&[v])?.as_i32() as u32,
+                    };
+                    r = (r << 5).wrapping_sub(r).wrapping_add(eh);
+                }
+                return Ok(Some(Datum::from_i32(r as i32)));
+            }
             if arr::elem_ops(t).is_some_and(|o| o.hash.is_some()) {
                 return Ok(Some(Datum::from_i32(arr::hash_array(x)? as i32)));
             }
@@ -157,6 +198,34 @@ pub fn cmp_native(prosrc: &str) -> Option<Native> {
         // extended hashing of any element type with a hash opclass
         "hash_array_extended" | "hashenumextended" => Scalar(|cx, a| {
             let t = cx.argtypes[0];
+            // strings under a nondeterministic collation (hash_array_extended)
+            let cat = cx.io.cat;
+            let et = cat.element_type(cat.base_type(t));
+            let nondet = cat.icu_locale(cx.collation).is_some_and(|l| !l.2);
+            let name = match et {
+                types::typoid::TEXT | types::typoid::VARCHAR => "hashtextextended",
+                _ => "hashbpcharextended",
+            };
+            let elem_hash = (nondet
+                && matches!(
+                    et,
+                    types::typoid::TEXT | types::typoid::VARCHAR | types::typoid::BPCHAR
+                ))
+            .then(|| cat.procs_named(name).next().map(|p| p.oid))
+            .flatten()
+            .and_then(|p| cat.collated_builtin(p, cx.collation));
+            if let (Some(s), Some(x)) = (elem_hash, &a[0]) {
+                let seed = a[1].clone().unwrap();
+                let mut r: u64 = 1;
+                for it in Array::decode(x.as_bytes(), &cat.elem_of(et)?)?.items {
+                    let eh = match it {
+                        None => 0,
+                        Some(v) => s.call(&[v, seed.clone()])?.as_i64() as u64,
+                    };
+                    r = (r << 5).wrapping_sub(r).wrapping_add(eh);
+                }
+                return Ok(Some(Datum::from_i64(r as i64)));
+            }
             let h = cx.io.cat.type_hash_extended(t).map_err(|_| {
                 let et = match cx.io.cat.element_type(t) {
                     0 => t,
@@ -229,7 +298,16 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let Some(s) = &a[0] else { return Ok(None) };
             let sep = a[1].as_ref().map(Datum::as_bytes);
             let null = a.get(2).and_then(|n| n.as_ref()).map(Datum::as_bytes);
-            let r = arr::string_to_array(s.as_bytes(), sep, null);
+            let coll = cx.io.cat.icu_collator(cx.collation).filter(|c| !c.1);
+            let eq = |a: &[u8], b: &[u8]| {
+                coll.as_ref()
+                    .unwrap()
+                    .0
+                    .compare(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
+                    == std::cmp::Ordering::Equal
+            };
+            let eq: Option<types::CollEq> = coll.is_some().then_some(&eq);
+            let r = arr::string_to_array_coll(s.as_bytes(), sep, null, eq);
             out(r, &elem_info(cx.io.cat, TEXT)?)
         }),
         "array_fill" | "array_fill_with_lower_bounds" => Scalar(array_fill),
@@ -477,7 +555,11 @@ fn array_sort(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let desc = a.get(1).is_some_and(|d| d.as_ref().unwrap().as_bool());
     let nulls_first = a.get(2).map_or(desc, |d| d.as_ref().unwrap().as_bool());
     let t = x.elemtype;
-    let found = cx.io.cat.type_cmp(t);
+    // strings sort under the call's ICU collation
+    let found = match cx.io.cat.icu_locale(cx.collation) {
+        Some(_) => super::expr::type_cmp(cx.io.cat, t, cx.collation),
+        None => cx.io.cat.type_cmp(t),
+    };
     let cmp = |a: &Datum, b: &Datum| match &found {
         Ok(s) => s.compare(a, b),
         Err(_) => Err(error!(

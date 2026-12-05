@@ -77,14 +77,25 @@ pub enum Native {
 }
 
 /// The regex ctype of the call's collation (`pg_set_regex_collation`).
-fn regex_ctype(cx: &FnCx) -> types::regexp::Ctype {
-    types::regexp::builtin_ctype(
+fn regex_ctype(cx: &FnCx) -> Result<types::regexp::Ctype> {
+    // ICU's u_isalpha etc. (pg_locale_icu.c) are the Unicode properties
+    if let Some((_, _, det)) = cx.io.cat.icu_locale(cx.collation) {
+        if !det {
+            // matches src/backend/regex/regc_pg_locale.c pg_set_regex_collation
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "nondeterministic collations are not supported for regular expressions"
+            ));
+        }
+        return Ok(types::regexp::builtin_ctype(Some("PG_UNICODE_FAST")));
+    }
+    Ok(types::regexp::builtin_ctype(
         cx.io
             .cat
             .collation(cx.collation)
             .filter(|c| c.collprovider == b'b')
             .and_then(|c| c.colllocale.as_deref()),
-    )
+    ))
 }
 
 /// Runs regexp.c function `name` against the session's regex cache.
@@ -94,7 +105,7 @@ fn regex_call(cx: &FnCx, name: &str, a: &[Option<Datum>]) -> Result<Option<Datum
     };
     let env = cx.env()?;
     let mut cache = env.session.regex.borrow_mut();
-    cache.set_ctype(regex_ctype(cx));
+    cache.set_ctype(regex_ctype(cx)?);
     types::regexp_call(name, &mut cache, &args).expect("regexp function name")
 }
 
@@ -105,7 +116,7 @@ fn regex_rows(cx: &FnCx, a: &[Option<Datum>], split: bool) -> Result<Rows> {
     let flags = a.get(2).map(bytes);
     let env = cx.env()?;
     let cache = &mut env.session.regex.borrow_mut();
-    cache.set_ctype(regex_ctype(cx));
+    cache.set_ctype(regex_ctype(cx)?);
     let rows: Vec<Row> = if split {
         re::regexp_split(cache, s, p, flags, "regexp_split_to_table()")?
             .into_iter()
@@ -2037,6 +2048,25 @@ fn case_map(
 
 fn map_case(cx: &FnCx, s: &[u8], kind: types::unicode_case::Kind) -> Vec<u8> {
     use types::unicode_case::{Kind, convert};
+    // ICU (pg_locale_icu.c u_strToLower etc.): full Unicode case mapping;
+    // Turkish and Azeri map i/I to dotted/dotless forms (and casefold with
+    // U_FOLD_CASE_EXCLUDE_SPECIAL_I, foldcase_options)
+    if let Some((loc, _, _)) = cx.io.cat.icu_locale(cx.collation) {
+        let turkic = matches!(uca::language_of(&loc).as_str(), "tr" | "az");
+        if !turkic {
+            return convert(s, kind, true);
+        }
+        // ponytail: initcap keeps a word-initial i undotted
+        let s = String::from_utf8_lossy(s);
+        let pre: String = match kind {
+            Kind::Upper => s.replace('i', "\u{130}"),
+            _ => s
+                .replace("I\u{307}", "i")
+                .replace('I', "\u{131}")
+                .replace('\u{130}', "i"),
+        };
+        return convert(pre.as_bytes(), kind, true);
+    }
     let locale = cx
         .io
         .cat
@@ -2059,6 +2089,12 @@ fn ilike(cx: &FnCx, a: &[Option<Datum>], negate: bool) -> Result<Option<Datum>> 
     let (Some(s), Some(p)) = (&a[0], &a[1]) else {
         return Ok(None);
     };
+    if cx.io.cat.icu_locale(cx.collation).is_some_and(|l| !l.2) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "nondeterministic collations are not supported for ILIKE"
+        ));
+    }
     let lo = |d: &Datum| {
         map_case(
             cx,

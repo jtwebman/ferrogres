@@ -22,7 +22,7 @@ const UTF8: i32 = 6;
 pub fn handles(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Define(d) => d.kind == ObjectType::Collation,
-        Stmt::AlterCollation(_) => true,
+        Stmt::AlterCollation(_) | Stmt::AlterDatabaseRefreshColl(_) => true,
         Stmt::Drop(d) => d.remove_type == ObjectType::Collation,
         _ => false,
     }
@@ -32,6 +32,7 @@ fn tag(stmt: &Stmt) -> &'static str {
     match stmt {
         Stmt::Define(_) => "CREATE COLLATION",
         Stmt::AlterCollation(_) => "ALTER COLLATION",
+        Stmt::AlterDatabaseRefreshColl(_) => "ALTER DATABASE",
         _ => "DROP COLLATION",
     }
 }
@@ -57,6 +58,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let catalog = match stmt {
         Stmt::Define(d) => define(&cx, ctx, d, &mut notices)?,
         Stmt::AlterCollation(a) => Some(refresh_version(&cx, ctx, a, &mut notices)?),
+        Stmt::AlterDatabaseRefreshColl(a) => refresh_db_version(ctx, &a.dbname, &mut notices)?,
         Stmt::Drop(d) => drop_objects(&cx, ctx, d, &mut notices)?,
         _ => unreachable!(),
     };
@@ -198,6 +200,96 @@ fn libc_locale_exists(cat: &CatalogSnapshot, name: &str) -> bool {
             .collation
             .iter()
             .any(|c| c.collprovider == b'c' && c.collcollate.as_deref() == Some(name))
+}
+
+/// A report at `icu_validation_level` (`None` when disabled or below what
+/// a client sees).
+fn icu_report(level: Option<&str>, e: PgError) -> Result<Option<PgError>> {
+    match level.unwrap_or("warning") {
+        "error" => Err(e),
+        "warning" => Ok(Some(PgError {
+            severity: errors::Severity::Warning,
+            ..e
+        })),
+        "notice" => Ok(Some(PgError {
+            severity: errors::Severity::Notice,
+            ..e
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// `icu_language_tag` (pg_locale.c): the BCP 47 form of an ICU locale,
+/// with a notice when it differs; the locale as given when it can't be
+/// converted (reported at `icu_validation_level`).
+pub(crate) fn icu_language_tag(
+    l: &str,
+    level: Option<&str>,
+    notices: &mut Vec<PgError>,
+) -> Result<String> {
+    match uca::language_tag(l) {
+        Ok(tag) => {
+            if tag != l {
+                notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "using standard form \"%s\" for ICU locale \"%s\"",
+                    tag.as_str(),
+                    l
+                ));
+            }
+            Ok(tag)
+        }
+        Err(e) => {
+            let err = error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "could not convert locale name \"%s\" to language tag: %s", l, e
+            );
+            notices.extend(icu_report(level, err)?);
+            Ok(l.to_string())
+        }
+    }
+}
+
+/// `icu_validate_locale` (pg_locale.c): a known language (one of the ICU
+/// locales initdb imported), and a collator that opens.
+pub(crate) fn icu_validate_locale(
+    cat: &CatalogSnapshot,
+    l: &str,
+    level: Option<&str>,
+    notices: &mut Vec<PgError>,
+) -> Result<()> {
+    if level == Some("disabled") {
+        return Ok(());
+    }
+    let lang = uca::language_of(l);
+    let known = matches!(lang.as_str(), "" | "root" | "und")
+        || cat.rows.collation.iter().any(|c| {
+            c.collprovider == b'i'
+                && c.colllocale
+                    .as_deref()
+                    .is_some_and(|o| uca::language_of(o) == lang)
+        });
+    if !known {
+        let err = error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "ICU locale \"%s\" has unknown language \"%s\"",
+            l,
+            lang.as_str()
+        )
+        .hint(
+            "To disable ICU locale validation, set the parameter \"%s\" to \"%s\".",
+            args!["icu_validation_level", "disabled"],
+        );
+        notices.extend(icu_report(level, err)?);
+    }
+    if let Err(e) = uca::Collator::open(l) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "could not open collator for locale \"%s\": %s", l, e
+        ));
+    }
+    Ok(())
 }
 
 /// `DefineCollation`.
@@ -378,19 +470,12 @@ fn define(
             }
             _ => {
                 let l = loc.clone().ok_or_else(|| must("locale"))?;
-                // canonicalize to a language tag
-                // ponytail: no ICU; only `_` -> `-` is done
-                let tag = l.replace('_', "-");
-                if tag != l {
-                    notices.push(report!(
-                        Notice,
-                        sqlstate::SUCCESSFUL_COMPLETION,
-                        "using standard form \"%s\" for ICU locale \"%s\"",
-                        tag.as_str(),
-                        l.as_str()
-                    ));
-                    loc = Some(tag);
-                }
+                let level = ctx.guc.guc().get("icu_validation_level");
+                // sent even when the statement fails later
+                let mut sent = ctx.session.notices.borrow_mut();
+                let l = icu_language_tag(&l, level.as_deref(), &mut sent)?;
+                icu_validate_locale(cat, &l, level.as_deref(), &mut sent)?;
+                loc = Some(l);
             }
         }
         if !deterministic && prov != b'i' {
@@ -462,6 +547,19 @@ fn define(
             _ => {}
         }
     }
+    // pg_newlocale_from_collation after the insert upstream: rules must parse
+    if let (Some(r), b'i') = (&icurules, prov) {
+        let l = loc.as_deref().unwrap_or_default();
+        if let Err(e) = uca::Collator::with_rules(l, r) {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "could not open collator for locale \"%s\" with rules \"%s\": %s",
+                l,
+                r.as_str(),
+                e
+            ));
+        }
+    }
     // CollationCreate: duplicates
     let dup = |e: i32| cat.collation_by_name(&name, e, ns).is_some();
     let exists_msg = if dup(enc) {
@@ -525,6 +623,49 @@ fn define(
     )?;
     notices.extend(warning);
     Ok(Some(snap))
+}
+
+/// `AlterDatabaseRefreshColl` (dbcommands.c).
+// ponytail: a changed version isn't written back (datcollversion never
+// differs here: the provider versions are fixed)
+fn refresh_db_version(
+    ctx: &QueryCtx,
+    dbname: &str,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = ctx.catalog;
+    let d = cat.database_by_name(dbname).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_DATABASE,
+            "database \"%s\" does not exist", dbname
+        )
+    })?;
+    if !crate::aclchk::owns(ctx, d.datdba) {
+        return Err(crate::aclchk::not_owner_error(ObjectType::Database, dbname));
+    }
+    let loc = if d.datlocprovider == b'c' {
+        d.datcollate.clone()
+    } else {
+        d.datlocale.clone().unwrap_or_default()
+    };
+    let new = actual_version(cat, d.datlocprovider, &loc)?;
+    match (&d.datcollversion, &new) {
+        (Some(o), Some(n)) if o != n => Err(crate::analyze::not_supported(
+            "changing a database's collation version",
+        )),
+        (None, Some(_)) | (Some(_), None) => Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "invalid collation version change"
+        )),
+        _ => {
+            notices.push(report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "version has not changed"
+            ));
+            Ok(None)
+        }
+    }
 }
 
 /// `AlterCollation`: ALTER COLLATION ... REFRESH VERSION.

@@ -678,7 +678,7 @@ impl CatalogSnapshot {
             let cmp = self
                 .amproc(o.opcfamily, o.opcintype, o.opcintype, 1)
                 .map(|p| match self.collated_builtin(p.amproc, coll) {
-                    Some(f) => Ok(Some(types::Support::from(f))),
+                    Some(f) => Ok(Some(f)),
                     None => self.cmp_support(p.amproc, typid),
                 })
                 .transpose()?

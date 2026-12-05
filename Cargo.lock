@@ -11,6 +11,7 @@ dependencies = [
  "guc",
  "storage",
  "types",
+ "uca",
 ]
 
 [[package]]

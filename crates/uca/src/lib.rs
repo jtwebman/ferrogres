@@ -6,8 +6,10 @@
 
 use std::cmp::Ordering;
 
+mod collator;
 mod tables;
 
+pub use collator::{Collator, language_of, language_tag};
 pub use tables::UCA_VERSION;
 
 /// `pg_collation_actual_version` of ICU collations: `ucol_getVersion` of ICU 79
@@ -105,70 +107,75 @@ fn elements(s: &str, out: &mut Vec<u32>) {
     let mut key = Vec::new();
     let mut i = 0;
     while i < cps.len() {
-        let c = cps[i];
-        if c == GONE {
-            i += 1;
-            continue;
-        }
-        key.clear();
-        key.push(c);
-        if !contraction_prefix(&key) {
-            match single(c) {
-                Some(r) => push(r, out),
-                None => implicit(c, out),
-            }
-            i += 1;
-            continue;
-        }
-        // S2.1: the longest contiguous match
-        let mut best = single(c);
-        let mut len = 1;
-        let mut j = i + 1;
-        while j < cps.len() && cps[j] != GONE {
-            key.push(cps[j]);
-            if !contraction_prefix(&key) {
-                key.pop();
-                break;
-            }
-            if let Some(r) = contraction(&key) {
-                best = Some(r);
-                len = key.len();
-            }
-            j += 1;
-        }
-        key.truncate(len);
-        i += len;
-        // S2.1.1-3: unblocked non-starters extending the match
-        let mut last = 0u8;
-        let mut j = i;
-        while j < cps.len() {
-            let cj = cps[j];
-            if cj == GONE {
-                j += 1;
-                continue;
-            }
-            let cc = ccc(cj);
-            if cc == 0 {
-                break;
-            }
-            if last < cc {
-                key.push(cj);
-                if let Some(r) = contraction(&key) {
-                    best = Some(r);
-                    cps[j] = GONE;
-                    j += 1;
-                    continue;
-                }
-                key.pop();
-            }
-            last = cc;
-            j += 1;
-        }
-        match best {
+        i = step(&mut cps, i, &mut key, out);
+    }
+}
+
+/// The collation elements of the longest match at `cps[i]` (code points a
+/// discontiguous contraction took are set to `GONE`); the index after it.
+fn step(cps: &mut [u32], i: usize, key: &mut Vec<u32>, out: &mut Vec<u32>) -> usize {
+    let c = cps[i];
+    if c == GONE {
+        return i + 1;
+    }
+    key.clear();
+    key.push(c);
+    if !contraction_prefix(key) {
+        match single(c) {
             Some(r) => push(r, out),
             None => implicit(c, out),
         }
+        return i + 1;
     }
+    // S2.1: the longest contiguous match
+    let mut best = single(c);
+    let mut len = 1;
+    let mut j = i + 1;
+    while j < cps.len() && cps[j] != GONE {
+        key.push(cps[j]);
+        if !contraction_prefix(key) {
+            key.pop();
+            break;
+        }
+        if let Some(r) = contraction(key) {
+            best = Some(r);
+            len = key.len();
+        }
+        j += 1;
+    }
+    key.truncate(len);
+    let next = i + len;
+    // S2.1.1-3: unblocked non-starters extending the match
+    let mut last = 0u8;
+    let mut j = next;
+    while j < cps.len() {
+        let cj = cps[j];
+        if cj == GONE {
+            j += 1;
+            continue;
+        }
+        let cc = ccc(cj);
+        if cc == 0 {
+            break;
+        }
+        if last < cc {
+            key.push(cj);
+            if let Some(r) = contraction(key) {
+                best = Some(r);
+                cps[j] = GONE;
+                j += 1;
+                continue;
+            }
+            key.pop();
+        }
+        last = cc;
+        j += 1;
+    }
+    match best {
+        Some(r) => push(r, out),
+        None => implicit(c, out),
+    }
+    next
 }
 
 fn level(ces: &[u32], l: u32) -> impl Iterator<Item = u32> + '_ {

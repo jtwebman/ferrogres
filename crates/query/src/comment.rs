@@ -608,6 +608,13 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
             not_owner(ctx, owner, O::Conversion, &ns.join("."))?;
             Ok((PG_CONVERSION, id, 0))
         }
+        O::Collation => {
+            let ns: Vec<String> = names(&c.object).iter().map(|s| s.to_string()).collect();
+            let id = crate::collationcmds::lookup(cx, &ns, false)?.unwrap();
+            let owner = cx.cat.collation(id).map_or(0, |v| v.collowner);
+            not_owner(ctx, owner, O::Collation, &ns.join("."))?;
+            Ok((catalog::PG_COLLATION, id, 0))
+        }
         O::StatisticExt => {
             let ns: Vec<String> = names(&c.object).iter().map(|s| s.to_string()).collect();
             let id = crate::statscmds::lookup(cx, &ns, false)?.unwrap();

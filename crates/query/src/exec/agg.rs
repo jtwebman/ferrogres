@@ -456,13 +456,13 @@ impl AggRun {
                 }
                 let builtin = cat
                     .collated_builtin(transfn, a.inputcollid)
-                    .or(plain_builtin(cat, transfn));
+                    .or(plain_builtin(cat, transfn).map(Support::from));
                 let strict = cat.proc(transfn).is_some_and(|p| p.proisstrict);
                 // max/min of an enum order by pg_enum.enumsortorder
                 let f = match proc_src(cat, transfn) {
                     "enum_larger" => Some(cat.enum_minmax_support(true)),
                     "enum_smaller" => Some(cat.enum_minmax_support(false)),
-                    _ => builtin.map(Support::from),
+                    _ => builtin,
                 };
                 let call = if f.is_none() || !strict {
                     let mut types = vec![transtype];
@@ -1121,7 +1121,7 @@ pub struct SetsRun {
 
 impl SetsRun {
     pub(super) fn new(cat: &CatalogSnapshot, s: &AggSets, ngroup: usize) -> Result<SetsRun> {
-        let f = |p| Ok(super::expr::function_support(cat, p)?.0);
+        let f = |p, c: Option<Oid>| super::expr::collated_support(cat, p, c.unwrap_or(0));
         let mut run = SetsRun {
             sorted: Vec::new(),
             hashed: Vec::new(),
@@ -1132,7 +1132,9 @@ impl SetsRun {
                 Some(h) => run.hashed.push((
                     Keys(
                         (r.keys.iter().zip(&h.procs))
-                            .map(|(k, &(hf, eq))| Ok((k.col, f(hf)?, f(eq)?)))
+                            .map(|(k, &(hf, eq))| {
+                                Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
+                            })
                             .collect::<Result<_>>()?,
                     ),
                     h.nbuckets,

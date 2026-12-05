@@ -2025,7 +2025,9 @@ struct Planner<'a, 'g> {
     join_inputs: Vec<(Plan, Vec<indxpath::PathKey>)>,
     /// The top join domain's equivalence classes: their members and
     /// btree opfamilies.
-    group_ecs: Vec<(Vec<Expr>, Vec<Oid>)>,
+    /// (members, opfamilies, collation): a key matches a class only under
+    /// its collation (nondeterministic equality isn't the key's)
+    group_ecs: Vec<(Vec<Expr>, Vec<Oid>, Oid)>,
     /// The lone FROM table's partial path (a parallel seq scan), for
     /// partial aggregation.
     partial: Option<Plan>,
@@ -3867,7 +3869,8 @@ impl Planner<'_, '_> {
                     cmp_proc: 0,
                     reverse: false,
                     nulls_first: false,
-                    collation: None,
+                    // hashing under a nondeterministic collation needs it
+                    collation: Some(groups[i].collation()),
                 }
             });
         }
@@ -4010,8 +4013,9 @@ impl Planner<'_, '_> {
                 let Some((pk, _, _)) = keyed(cat, &q.target_list, sc, e) else {
                     continue;
                 };
-                let Some(c) = (self.group_ecs.iter()).position(|(ms, fams)| {
+                let Some(c) = (self.group_ecs.iter()).position(|(ms, fams, coll)| {
                     fams.contains(&pk.opfamily)
+                        && *coll == e.collation()
                         && ms.iter().any(|m| cost::strip(m) == cost::strip(&pk.expr))
                 }) else {
                     continue;
@@ -4072,7 +4076,7 @@ impl Planner<'_, '_> {
                         cmp_proc: 0,
                         reverse: false,
                         nulls_first: false,
-                        collation: None,
+                        collation: Some(tl[sort_group_col(tl, c)].expr.collation()),
                     })
                     .collect::<Vec<_>>();
                 cands.push((self.hashed_distinct(plan.clone(), group, procs), Vec::new()));
@@ -4367,7 +4371,7 @@ impl Planner<'_, '_> {
                     cmp_proc: 0,
                     reverse: false,
                     nulls_first: false,
-                    collation: None,
+                    collation: Some(tl[sort_group_col(tl, c)].expr.collation()),
                 })
                 .collect();
             partials.push((self.hashed_distinct(input, group, procs), false));
@@ -4869,8 +4873,9 @@ impl Planner<'_, '_> {
             let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
             if let Some((pk, _, _)) = keyed(cat, &q.target_list, sc, e) {
                 let class = |x: &Expr| {
-                    (self.group_ecs.iter()).position(|(ms, fams)| {
+                    (self.group_ecs.iter()).position(|(ms, fams, coll)| {
                         fams.contains(&pk.opfamily)
+                            && *coll == e.collation()
                             && ms.iter().any(|m| cost::strip(m) == cost::strip(x))
                     })
                 };
@@ -6103,7 +6108,7 @@ impl Planner<'_, '_> {
                         cmp_proc: 0,
                         reverse: false,
                         nulls_first: false,
-                        collation: None,
+                        collation: op.col_collations.get(col).copied(),
                     })
                     .collect();
                 cands.push(self.hashed_distinct(plan.clone(), group, procs));
@@ -6168,7 +6173,7 @@ impl Planner<'_, '_> {
                     cmp_proc: 0,
                     reverse: false,
                     nulls_first: false,
-                    collation: None,
+                    collation: op.col_collations.get(col).copied(),
                 })
                 .collect()
         };

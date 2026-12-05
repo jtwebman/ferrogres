@@ -83,11 +83,9 @@ fn subtype_cmp<'a>(
     let proc = opc.and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1));
     if let Some(f) = proc.and_then(|p| {
         cat.collated_builtin(p.amproc, coll)
-            .or(cat.builtin(p.amproc))
+            .or(cat.builtin(p.amproc).map(types::Support::from))
     }) {
-        return Ok(Box::new(move |a, b| {
-            f(&[a.clone(), b.clone()]).map(|d| d.as_i32())
-        }));
+        return Ok(Box::new(move |a, b| f.compare(a, b)));
     }
     // composite, array-of-composite and other types with no direct
     // support function: the catalog's record/array comparison

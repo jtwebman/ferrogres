@@ -196,8 +196,10 @@ impl ParseState<'_> {
                     exprcoll = self.cx.cat.typ(e.typ()).map_or(0, |t| t.typcollation);
                 }
                 if collation != 0 && exprcoll != 0 && collation != exprcoll {
-                    let name =
-                        |c| crate::ruleutils::generate_collation_name(self.cx.cat, self.cx.sp, c);
+                    // get_collation_name: the bare name
+                    let name = |c| {
+                        (self.cx.cat.collation(c)).map_or(String::new(), |c| c.collname.clone())
+                    };
                     return Err(self.pos(
                         error!(
                             sqlstate::COLLATION_MISMATCH,

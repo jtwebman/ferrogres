@@ -811,6 +811,22 @@ pub(crate) fn define_index_with(
                 ));
             }
             opclass = resolve_opclass_am(cx, &elem.opclass, typid, am_oid, am)?;
+            // index.c index_create: the btree pattern opclasses' texteq would
+            // disagree with a nondeterministic collation
+            if let Some(o) = cat.opclass(opclass).filter(|o| {
+                o.opcmethod == crate::analyze::BTREE_AM_OID
+                    && matches!(
+                        o.opcname.as_str(),
+                        "text_pattern_ops" | "varchar_pattern_ops" | "bpchar_pattern_ops"
+                    )
+                    && cat.icu_locale(collation).is_some_and(|l| !l.2)
+            }) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "nondeterministic collations are not supported for operator class \"%s\"",
+                    o.opcname.as_str()
+                ));
+            }
             if gin || gist || hash || spgist || brin {
                 let no = |m: &'static str| {
                     let e = PgError::new(

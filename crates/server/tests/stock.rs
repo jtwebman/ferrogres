@@ -5284,6 +5284,25 @@ fn icu_root_order() {
     assert!(a == b, "icu_root_order.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-245: `sql/icu_tailoring.sql` (CLDR locale tailorings, -u- keywords,
+/// rules, nondeterministic equality/grouping/LIKE/substring searches, ICU
+/// case mapping, errors): identical to stock.
+#[test]
+fn icu_tailoring() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "icu_tailoring.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "icu_tailoring.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("STRASSE"), "stock:\n{a}");
+    assert!(a == b, "icu_tailoring.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-96: `sql/merge.sql` (upstream merge.sql without what needs features
 /// outside MERGE, plus EXPLAIN ANALYZE counters, PREPARE, partitions)
 /// through psql on fresh stock and ferrogres folders: identical output.

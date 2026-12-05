@@ -25,6 +25,12 @@ pub enum ExprState {
         strict: bool,
         args: Vec<ExprState>,
     },
+    /// A string comparison under an ICU collation (`collated_builtin`).
+    Collated {
+        f: types::Support,
+        strict: bool,
+        args: Vec<ExprState>,
+    },
     /// A function that reads DateStyle/TimeZone/the statement clock.
     FuncCx {
         f: BuiltinCx,
@@ -602,12 +608,21 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
 /// comparisons compare with the collator.
 pub fn sort_function(cat: &CatalogSnapshot, funcid: Oid, coll: Oid) -> Result<types::Support> {
     if let Some(f) = cat.collated_builtin(funcid, coll) {
-        return Ok(f.into());
+        return Ok(f);
     }
     if let Some(s) = cat.cmp_support_any(funcid)? {
         return Ok(s);
     }
     Ok(function_support(cat, funcid)?.0)
+}
+
+/// [`function_support`] under collation `coll`: ICU string comparisons,
+/// equality and hashing as the collation has them (`collated_builtin`).
+pub fn collated_support(cat: &CatalogSnapshot, funcid: Oid, coll: Oid) -> Result<types::Support> {
+    match cat.collated_builtin(funcid, coll) {
+        Some(f) => Ok(f),
+        None => Ok(function_support(cat, funcid)?.0),
+    }
 }
 
 /// [`function`], with the comparison and hash functions of records (and
@@ -750,7 +765,7 @@ pub(super) fn type_cmp(cat: &CatalogSnapshot, typ: Oid, coll: Oid) -> Result<typ
     let proc = opc.and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1));
     match proc {
         Some(p) => match cat.collated_builtin(p.amproc, coll) {
-            Some(f) => Ok(f.into()),
+            Some(f) => Ok(f),
             None => Ok(function_support(cat, p.amproc)?.0),
         },
         None => Err(error!(
@@ -1130,12 +1145,13 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     args,
                     argtypes,
                 ))),
-                Impl::Builtin(func) => ExprState::Func {
-                    f: cat
-                        .collated_builtin(f.funcid, f.inputcollid)
-                        .unwrap_or(func),
-                    strict,
-                    args,
+                Impl::Builtin(func) => match cat.collated_builtin(f.funcid, f.inputcollid) {
+                    Some(c) => ExprState::Collated { f: c, strict, args },
+                    None => ExprState::Func {
+                        f: func,
+                        strict,
+                        args,
+                    },
                 },
                 Impl::Cx(f) => ExprState::FuncCx { f, strict, args },
                 Impl::Full(f) => ExprState::FuncFull { f, strict, args },
@@ -1223,12 +1239,13 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             match o.kind {
                 OpKind::Op => {
                     let (func, strict) = function(cat, o.opfuncid)?;
-                    ExprState::Func {
-                        f: cat
-                            .collated_builtin(o.opfuncid, o.inputcollid)
-                            .unwrap_or(func),
-                        strict,
-                        args,
+                    match cat.collated_builtin(o.opfuncid, o.inputcollid) {
+                        Some(c) => ExprState::Collated { f: c, strict, args },
+                        None => ExprState::Func {
+                            f: func,
+                            strict,
+                            args,
+                        },
                     }
                 }
                 OpKind::Distinct | OpKind::NullIf
@@ -1247,7 +1264,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     ExprState::SqlCmp(o.kind == OpKind::NullIf, Box::new([a, b]), Box::new(call))
                 }
                 OpKind::Distinct | OpKind::NullIf => {
-                    let func = function_support(cat, o.opfuncid)?.0;
+                    let func = collated_support(cat, o.opfuncid, o.inputcollid)?;
                     let [a, b]: [ExprState; 2] = args.try_into().ok().unwrap();
                     if o.kind == OpKind::Distinct {
                         ExprState::Distinct(func, Box::new([a, b]))
@@ -1285,6 +1302,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 }
                 _ => {
                     let (f, s) = function_support(cat, o.opfuncid)?;
+                    let f = cat.collated_builtin(o.opfuncid, o.inputcollid).unwrap_or(f);
                     (f, s, None)
                 }
             };
@@ -1671,7 +1689,7 @@ fn hashed_keys(
                     ))
                 }));
             }
-            function_support(cat, f).map(|s| s.0)
+            collated_support(cat, f, o.inputcollid)
         };
         keys.push((c(l)?, hashfn(lf)?, col, hashfn(rf)?));
     }
@@ -1702,6 +1720,17 @@ impl ExprState {
                     }
                 }
                 Some(f(&vals)?)
+            }
+            ExprState::Collated { f, strict, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    match ev(a)? {
+                        Some(v) => vals.push(v),
+                        None if *strict => return Ok(None),
+                        None => return Err(crate::analyze::not_supported("non-strict functions")),
+                    }
+                }
+                Some(f.call(&vals)?)
             }
             ExprState::FuncCx { f, strict, args } => {
                 let mut vals = Vec::with_capacity(args.len());
