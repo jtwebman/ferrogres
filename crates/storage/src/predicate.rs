@@ -27,10 +27,9 @@
 //!
 //! ponytail: one mutex for everything (upstream partitions its tables);
 //! SIREAD locks have no cap (`max_pred_locks_per_transaction` only sets
-//! the promotion thresholds); no RO-safe snapshots or DEFERRABLE waits (P2-21 slice c); locks
-//! of a dropped or truncated table stay until their holders go (as
-//! upstream); no 2PC; the thresholds are the default
-//! `max_pred_locks_per_*` settings.
+//! the promotion thresholds, the defaults); no RO-safe snapshots or
+//! DEFERRABLE waits (P2-21 slice c); locks of a dropped or truncated
+//! table stay until their holders go (as upstream); no 2PC.
 
 use crate::heap::{self, HeapTuple, Tid, VacStatus};
 use crate::xact::{FIRST_NORMAL_OBJECT_ID, xid_precedes};
