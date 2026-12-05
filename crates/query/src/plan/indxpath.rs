@@ -122,6 +122,10 @@ pub struct Env<'a> {
     /// see (no table-wide SELECT: `all_rows_selectable`); set by
     /// `plan_with`.
     pub expr_stats_denied: Vec<Oid>,
+    /// `eval_const_expressions` of a query level, rerun after its
+    /// subqueries are pulled up (`preprocess_expression` follows
+    /// `pull_up_subqueries` in subquery_planner).
+    pub fold: Option<&'a dyn Fn(&mut Query) -> Result<()>>,
 }
 
 /// The parallel query GUCs the planner reads.
@@ -184,6 +188,7 @@ impl<'a> Env<'a> {
             role: 0,
             superuser: true,
             expr_stats_denied: Vec::new(),
+            fold: None,
         }
     }
 }

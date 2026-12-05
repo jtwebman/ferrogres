@@ -1061,6 +1061,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         sublinks::pull_up_sublinks(g.cat, &mut q);
     }
     inline_ctes(g, &mut q)?;
+    let fold = g.env.and_then(|e| e.fold);
+    let before = fold.map(|_| (q.rtable.clone(), q.jointree.clone()));
     let mut phv_rels = BTreeSet::new();
     if g.env.is_some() {
         let n0 = q.rtable.len();
@@ -1089,6 +1091,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 analyzejoins::rename_whole_rows(&mut q, 0, i + 1, 0);
             }
         }
+    }
+    // preprocess_expression after the pull-ups: their outputs replaced
+    // Vars, so fold again (the first pass ran on the unflattened query)
+    if let (Some(f), Some(b)) = (fold, before)
+        && (b.0 != q.rtable || b.1 != q.jointree)
+    {
+        f(&mut q)?;
     }
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
