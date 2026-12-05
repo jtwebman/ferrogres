@@ -1191,19 +1191,22 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .iter()
             .for_each(|n| rels_of(n, &mut in_tree));
         let at = q.target_list.len() - nextra;
-        // (preprocess_rowmarks' ROW_MARK_REFERENCE: each table's ctid,
-        // then expand_inherited_rtentry's tableoids of the parents)
-        let tables: Vec<usize> = (in_tree.into_iter())
-            .filter(|&r| {
-                r != rti
-                    && matches!(
-                        q.rte(r).kind,
-                        RteKind::Relation {
-                            relkind: b'r' | b'p',
-                            ..
-                        }
-                    )
+        // (preprocess_rowmarks: a table's ctid (ROW_MARK_REFERENCE), the
+        // whole row of another relation (ROW_MARK_COPY), then
+        // expand_inherited_rtentry's tableoids of the parents)
+        let marked: Vec<(usize, Option<Expr>)> = (in_tree.into_iter())
+            .filter(|&r| r != rti)
+            .filter_map(|r| match q.rte(r).kind {
+                RteKind::Relation {
+                    relkind: b'r' | b'p',
+                    ..
+                } => Some((r, None)),
+                _ => copy_mark(g.cat, &q, r).map(|e| (r, Some(e))),
             })
+            .collect();
+        let tables: Vec<usize> = (marked.iter())
+            .filter(|m| m.1.is_none())
+            .map(|m| m.0)
             .collect();
         let junk = |r, attno, typ, name: &str| TargetEntry {
             expr: crate::analyze::var(r, attno, typ, -1, 0),
@@ -1214,8 +1217,15 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             resorigcol: 0,
             resjunk: true,
         };
-        let marks: Vec<TargetEntry> = (tables.iter())
-            .map(|&r| junk(r, -1, crate::exec::typeio::oid::TID, "ctid"))
+        let marks: Vec<TargetEntry> = (marked.into_iter())
+            .map(|(r, copy)| match copy {
+                None => junk(r, -1, crate::exec::typeio::oid::TID, "ctid"),
+                Some(expr) => TargetEntry {
+                    expr,
+                    resname: Some("wholerow".into()),
+                    ..junk(r, -1, 0, "")
+                },
+            })
             .chain(
                 (tables.iter())
                     .filter(|&&r| is_inh_parent(g.cat, &q.rte(r).kind))
@@ -6638,6 +6648,51 @@ impl Planner<'_, '_> {
 
 /// An RTE that inheritance expansion turns into an Append of its members
 /// (`PlanRowMark.isParent`).
+/// The whole-row Var of a relation in an UPDATE/DELETE that isn't a
+/// table (`ROW_MARK_COPY`), for one stock keeps as its own relation: a
+/// WITH query it doesn't inline, a subquery it doesn't pull up.
+// ponytail: not for functions, VALUES and the like
+fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
+    let rte = q.rte(r);
+    let cols: Vec<(Oid, i32, Oid)> = match &rte.kind {
+        RteKind::Subquery(sq) if !sublinks::is_simple(cat, sq) => (sq.target_list.iter())
+            .filter(|t| !t.resjunk)
+            .map(|t| (t.expr.typ(), t.expr.typmod(), t.expr.collation()))
+            .collect(),
+        RteKind::Cte {
+            ctename,
+            levelsup: 0,
+            self_reference: false,
+        } => {
+            let c = q.cte_list.iter().find(|c| &c.ctename == ctename)?;
+            let inlined = c.query.command_type == CmdType::Select
+                && !c.recursive
+                && match c.materialized {
+                    CteMaterialize::Always => false,
+                    CteMaterialize::Never => true,
+                    CteMaterialize::Default => c.refcount == 1,
+                };
+            if inlined {
+                return None;
+            }
+            (c.coltypes.iter().zip(&c.coltypmods).zip(&c.colcollations))
+                .map(|((&t, &m), &k)| (t, m, k))
+                .collect()
+        }
+        _ => return None,
+    };
+    Some(Expr::Row(RowExpr {
+        args: (cols.iter().enumerate())
+            .map(|(i, &(t, m, k))| crate::analyze::var(r, i as i16 + 1, t, m, k))
+            .collect(),
+        row_typeid: catalog::pseudo::RECORD,
+        row_format: parser::ast::CoercionForm::ImplicitCast,
+        colnames: rte.eref.colnames.clone(),
+        wholerow: Syn(r, 0, 0),
+        location: Loc(-1),
+    }))
+}
+
 fn is_inh_parent(cat: &CatalogSnapshot, k: &RteKind) -> bool {
     matches!(*k, RteKind::Relation { relkind, relid, inh: true, .. }
         if relkind == b'p' || cat.rel(relid).is_some_and(|c| c.relhassubclass))

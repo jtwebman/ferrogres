@@ -148,6 +148,7 @@ pub(super) fn expand_inherited_tables(
             .take_while(|t| {
                 matches!(&t.expr, Expr::Var(v) if v.varno != q.result_relation)
                     && matches!(t.resname.as_deref(), Some("ctid" | "tableoid"))
+                    || t.resname.as_deref() == Some("wholerow")
             })
             .count();
         q.target_list[at..at + 2 + marks].rotate_left(2);
