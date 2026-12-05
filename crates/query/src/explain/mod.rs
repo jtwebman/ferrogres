@@ -584,9 +584,10 @@ struct Shown<'a> {
 
 fn has_vars(e: &Expr) -> bool {
     !e.vars().is_empty() || {
+        // an InitPlan's output is a Param (pseudoconstant)
         let mut sps = Vec::new();
         subplans(e, &mut sps);
-        !sps.is_empty()
+        !sps.iter().all(|s| is_init_plan(s))
     }
 }
 
@@ -977,6 +978,8 @@ pub(crate) struct Ex<'a> {
     rtable_size: usize,
     /// What a PARAM_EXEC Param prints as (`find_param_referent`).
     params: RefCell<HashMap<usize, String>>,
+    /// The expression a SubPlan argument Param stands for (its field names).
+    param_refs: RefCell<HashMap<usize, (Expr, &'a Plan, usize)>>,
     printed: HashSet<usize>,
     /// Levels with MIN/MAX InitPlans: their childless `Result` is the
     /// one made for them (`RESULT_TYPE_MINMAX`).
@@ -1067,6 +1070,7 @@ impl<'a> Ex<'a> {
             rtable_size: p.levels.iter().map(|l| l.rtes.len()).sum::<usize>()
                 - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
             params: RefCell::default(),
+            param_refs: RefCell::default(),
             printed: HashSet::new(),
             minmax_levels: HashSet::new(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
@@ -1092,6 +1096,9 @@ impl<'a> Ex<'a> {
         let mut used = HashSet::new();
         let top = p.levels.len().saturating_sub(1);
         ex.prescan(&p.plan, top, &mut used);
+        for sp in p.levels.iter().flat_map(|l| &l.dead_init) {
+            ex.prescan(&sp.plan, sp.level, &mut used);
+        }
         for (i, c) in p.ctes.iter().enumerate() {
             ex.prescan(c, p.cte_info.get(i).map_or(top, |c| c.1), &mut used);
         }
@@ -1971,6 +1978,9 @@ impl<'a> Ex<'a> {
                 for (id, a) in sp.par_params.iter().zip(&sp.args) {
                     let s = self.referent(a, ctx, l);
                     self.params.borrow_mut().insert(*id, s);
+                    self.param_refs
+                        .borrow_mut()
+                        .insert(*id, (a.clone(), ctx, l));
                 }
                 sps.push(sp);
             }
@@ -2025,6 +2035,7 @@ impl<'a> Ex<'a> {
             }
             let mut inits = Vec::new();
             self.init_plans(raw, lvl, &mut inits);
+            inits.extend(&self.p.levels[lvl].dead_init);
             inits.sort_by_key(|s| s.plan_id);
             for sp in inits {
                 if self.printed.insert(sp.plan_id) {
@@ -2341,13 +2352,24 @@ impl<'a> Ex<'a> {
             None if let Plan::ModifyTable {
                 returning,
                 operation,
+                rti,
+                children,
                 ..
             } = sh.p =>
             {
                 // (stock names the table of an INSERT's columns always)
                 let prefix = prefix || *operation == CmdType::Insert;
+                // the first result relation's list (set_plan_refs): an
+                // inheritance tree's first member's
                 (returning.iter())
-                    .map(|e| self.deparse_top(e, sh.p, sh.lvl, prefix))
+                    .map(|e| match children.first() {
+                        Some(c) if c.rti != *rti => {
+                            let mut e = e.clone();
+                            crate::plan::inherit::translate(&mut e, *rti, c);
+                            self.deparse_top(&e, sh.p, sh.lvl, prefix)
+                        }
+                        _ => self.deparse_top(e, sh.p, sh.lvl, prefix),
+                    })
                     .collect()
             }
             None if let Plan::Result {

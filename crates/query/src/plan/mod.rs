@@ -163,6 +163,10 @@ pub struct Level {
     /// Range table entries pulled up into a grouping sets query: stock
     /// wraps their outputs in PlaceHolderVars (`REPLACE_WRAP_ALL`).
     pub phv_rels: BTreeSet<usize>,
+    /// InitPlans of the security quals of relations join removal took
+    /// away: stock made them first (`SS_process_sublinks`), so they stay
+    /// attached to the level's top node, unused.
+    pub dead_init: Vec<SubPlan>,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -256,6 +260,8 @@ struct Glob<'a> {
     last_reltarget: HashMap<usize, AttSet>,
     /// The finished level's [`Level::phv_rels`].
     last_phv_rels: BTreeSet<usize>,
+    /// Per level being planned: its [`Level::dead_init`].
+    level_dead: Vec<Vec<SubPlan>>,
     /// For the next query planned: run conditions on its window
     /// functions, by output column.
     run_conds: Vec<(usize, wincond::RunCond)>,
@@ -390,6 +396,7 @@ fn plan_inner<'a>(
         multiexpr: HashMap::new(),
         last_reltarget: HashMap::new(),
         last_phv_rels: BTreeSet::new(),
+        level_dead: Vec::new(),
         run_conds: Vec::new(),
         exists: false,
         parallel_ok: parallel::mode_ok(cat, env, q),
@@ -418,7 +425,9 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     g.levels.push(Vec::new());
     g.cte_levels.push(Vec::new());
     g.level_ctes.push(Vec::new());
+    g.level_dead.push(Vec::new());
     let r = plan_level(g, q);
+    let dead_init = g.level_dead.pop().unwrap_or_default();
     g.cte_levels.pop();
     g.levels.pop();
     let ctes = g.level_ctes.pop().unwrap_or_default();
@@ -445,6 +454,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         ctes,
         reltarget,
         phv_rels,
+        dead_init,
     });
     Ok((plan, g.done_levels.len() - 1))
 }
@@ -1074,6 +1084,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 // table (EXPLAIN's prefix rule counts it).
                 let dead = std::mem::replace(&mut q.rtable[i], inner);
                 q.rtable.push(dead);
+                // its whole-row references are ROWs of the VALUES columns now
+                clauses::expand_whole_row_null_tests(&mut q, 0, i + 1);
+                analyzejoins::rename_whole_rows(&mut q, 0, i + 1, 0);
             }
         }
     }
@@ -1178,25 +1191,46 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .iter()
             .for_each(|n| rels_of(n, &mut in_tree));
         let at = q.target_list.len() - nextra;
-        let marks: Vec<TargetEntry> = in_tree
-            .into_iter()
-            .filter(|&r| {
-                r != rti
-                    && matches!(
-                        q.rte(r).kind,
-                        RteKind::Relation { relkind: b'r', relid, inh, .. }
-                            if !(inh && g.cat.rel(relid).is_some_and(|c| c.relhassubclass))
-                    )
+        // (preprocess_rowmarks: a table's ctid (ROW_MARK_REFERENCE), the
+        // whole row of another relation (ROW_MARK_COPY), then
+        // expand_inherited_rtentry's tableoids of the parents)
+        let marked: Vec<(usize, Option<Expr>)> = (in_tree.into_iter())
+            .filter(|&r| r != rti)
+            .filter_map(|r| match q.rte(r).kind {
+                RteKind::Relation {
+                    relkind: b'r' | b'p',
+                    ..
+                } => Some((r, None)),
+                _ => copy_mark(g.cat, &q, r).map(|e| (r, Some(e))),
             })
-            .map(|r| TargetEntry {
-                expr: crate::analyze::var(r, -1, crate::exec::typeio::oid::TID, -1, 0),
-                resno: 0,
-                resname: Some("ctid".into()),
-                ressortgroupref: 0,
-                resorigtbl: 0,
-                resorigcol: 0,
-                resjunk: true,
+            .collect();
+        let tables: Vec<usize> = (marked.iter())
+            .filter(|m| m.1.is_none())
+            .map(|m| m.0)
+            .collect();
+        let junk = |r, attno, typ, name: &str| TargetEntry {
+            expr: crate::analyze::var(r, attno, typ, -1, 0),
+            resno: 0,
+            resname: Some(name.into()),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        };
+        let marks: Vec<TargetEntry> = (marked.into_iter())
+            .map(|(r, copy)| match copy {
+                None => junk(r, -1, crate::exec::typeio::oid::TID, "ctid"),
+                Some(expr) => TargetEntry {
+                    expr,
+                    resname: Some("wholerow".into()),
+                    ..junk(r, -1, 0, "")
+                },
             })
+            .chain(
+                (tables.iter())
+                    .filter(|&&r| is_inh_parent(g.cat, &q.rte(r).kind))
+                    .map(|&r| junk(r, -6, types::typoid::OID, "tableoid")),
+            )
             .collect();
         nmarks = marks.len();
         q.target_list.splice(at..at, marks);
@@ -1272,7 +1306,34 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if g.env.is_some() {
         outerjoin::reduce_outer_joins(g.cat, &mut q);
         let sje = g.env.is_some_and(|e| e.enable.self_join_elimination);
+        let sec: Vec<Vec<Expr>> = q.rtable.iter().map(|r| r.security_quals.clone()).collect();
         analyzejoins::remove_useless_joins(g.cat, &mut q, sje);
+        // the removed relations' InitPlans no one reads now
+        let mut live = HashSet::new();
+        walk_query(&q, 0, &mut |e, _| {
+            if let Expr::SubPlan(sp) = e {
+                live.insert(sp.plan_id);
+            }
+            true
+        });
+        let dead = g.level_dead.last_mut().expect("level");
+        for (r, quals) in q.rtable.iter().zip(&sec) {
+            if !r.security_quals.is_empty() {
+                continue;
+            }
+            for e in quals {
+                walk_expr(e, 0, &mut |e, _| {
+                    if let Expr::SubPlan(sp) = e
+                        && crate::explain::is_init_plan(sp)
+                        && !live.contains(&sp.plan_id)
+                        && !dead.iter().any(|d| d.plan_id == sp.plan_id)
+                    {
+                        dead.push((**sp).clone());
+                    }
+                    true
+                });
+            }
+        }
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
@@ -4611,7 +4672,15 @@ impl Planner<'_, '_> {
                 _ => kept.push(k),
             }
         }
-        for k in kept.into_iter().rev() {
+        kept.reverse();
+        // expand_inherited_rtentry adds a parent's tableoid (and a target
+        // parent's row identity) to its reltarget after the rest
+        let late = |k: &(usize, i16)| {
+            is_inh_parent(cat, &q.rte(k.0).kind)
+                && (k.1 == -6 || k.1 == -1 && k.0 == q.result_relation)
+        };
+        let (early, late): (Vec<_>, Vec<_>) = kept.into_iter().partition(|k| !late(k));
+        for k in early.into_iter().chain(late) {
             self.upper_needed.entry(k.0).or_default().insert(k.1);
         }
         let mut rels = BTreeSet::new();
@@ -6579,6 +6648,51 @@ impl Planner<'_, '_> {
 
 /// An RTE that inheritance expansion turns into an Append of its members
 /// (`PlanRowMark.isParent`).
+/// The whole-row Var of a relation in an UPDATE/DELETE that isn't a
+/// table (`ROW_MARK_COPY`), for one stock keeps as its own relation: a
+/// WITH query it doesn't inline, a subquery it doesn't pull up.
+// ponytail: not for functions, VALUES and the like
+fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
+    let rte = q.rte(r);
+    let cols: Vec<(Oid, i32, Oid)> = match &rte.kind {
+        RteKind::Subquery(sq) if !sublinks::is_simple(cat, sq) => (sq.target_list.iter())
+            .filter(|t| !t.resjunk)
+            .map(|t| (t.expr.typ(), t.expr.typmod(), t.expr.collation()))
+            .collect(),
+        RteKind::Cte {
+            ctename,
+            levelsup: 0,
+            self_reference: false,
+        } => {
+            let c = q.cte_list.iter().find(|c| &c.ctename == ctename)?;
+            let inlined = c.query.command_type == CmdType::Select
+                && !c.recursive
+                && match c.materialized {
+                    CteMaterialize::Always => false,
+                    CteMaterialize::Never => true,
+                    CteMaterialize::Default => c.refcount == 1,
+                };
+            if inlined {
+                return None;
+            }
+            (c.coltypes.iter().zip(&c.coltypmods).zip(&c.colcollations))
+                .map(|((&t, &m), &k)| (t, m, k))
+                .collect()
+        }
+        _ => return None,
+    };
+    Some(Expr::Row(RowExpr {
+        args: (cols.iter().enumerate())
+            .map(|(i, &(t, m, k))| crate::analyze::var(r, i as i16 + 1, t, m, k))
+            .collect(),
+        row_typeid: catalog::pseudo::RECORD,
+        row_format: parser::ast::CoercionForm::ImplicitCast,
+        colnames: rte.eref.colnames.clone(),
+        wholerow: Syn(r, 0, 0),
+        location: Loc(-1),
+    }))
+}
+
 fn is_inh_parent(cat: &CatalogSnapshot, k: &RteKind) -> bool {
     matches!(*k, RteKind::Relation { relkind, relid, inh: true, .. }
         if relkind == b'p' || cat.rel(relid).is_some_and(|c| c.relhassubclass))

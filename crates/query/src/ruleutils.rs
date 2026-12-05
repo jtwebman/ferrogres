@@ -962,17 +962,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 }
             }
             // `old.*` / `new.*`: a row of all the target's columns
-            Expr::Returning(r)
-                if let Expr::Row(row) = &r.retexpr
-                    && let Some(Expr::Var(v)) = row.args.first()
-                    && v.varreturningtype != ReturningType::Default
-                    && row.args.iter().all(|a| matches!(a, Expr::Var(w) if w.varno == v.varno && w.varlevelsup == v.varlevelsup)) =>
-            {
-                let v = Var {
-                    varattno: 0,
-                    vartype: row.row_typeid,
-                    ..v.clone()
-                };
+            Expr::Returning(_) if let Some(v) = returning_whole_row(e) => {
                 self.variable(&v, false);
             }
             Expr::Returning(r) => self.expr(&r.retexpr, showimplicit),
@@ -1108,12 +1098,13 @@ impl<'a, 'b> Dp<'a, 'b> {
                         .cat()
                         .typ(self.cat().base_type(t))
                         .is_some_and(|t| t.typrelid != 0);
-                self.buf.push_str(match (n.nulltesttype, n.argisrow || !rowtype) {
-                    (NullTestType::IsNull, true) => " IS NULL",
-                    (NullTestType::IsNotNull, true) => " IS NOT NULL",
-                    (NullTestType::IsNull, false) => " IS NOT DISTINCT FROM NULL",
-                    (NullTestType::IsNotNull, false) => " IS DISTINCT FROM NULL",
-                });
+                self.buf
+                    .push_str(match (n.nulltesttype, n.argisrow || !rowtype) {
+                        (NullTestType::IsNull, true) => " IS NULL",
+                        (NullTestType::IsNotNull, true) => " IS NOT NULL",
+                        (NullTestType::IsNull, false) => " IS NOT DISTINCT FROM NULL",
+                        (NullTestType::IsNotNull, false) => " IS DISTINCT FROM NULL",
+                    });
                 self.close();
             }
             Expr::BooleanTest(b) => {
@@ -1202,7 +1193,8 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::SubLink(s) => self.sublink(e, s),
             Expr::MergeSupportFunc(_) => self.buf.push_str("MERGE_ACTION()"),
             Expr::CurrentOf(c) if c.cursor_param > 0 => {
-                self.buf.push_str(&format!("CURRENT OF ${}", c.cursor_param));
+                self.buf
+                    .push_str(&format!("CURRENT OF ${}", c.cursor_param));
             }
             Expr::CurrentOf(c) => {
                 self.buf.push_str("CURRENT OF ");
@@ -2360,6 +2352,39 @@ fn first_visible(
         .filter(|&&ns| Some(ns) != cx.io.sp.temp)
         .find_map(|&ns| find(ns))
         == Some(oid)
+}
+
+/// `old.*` / `new.*`: a row of all the target's columns.
+fn returning_whole_row(e: &Expr) -> Option<Var> {
+    let Expr::Returning(r) = e else { return None };
+    let Expr::Row(row) = &r.retexpr else {
+        return None;
+    };
+    let Some(Expr::Var(v)) = row.args.first() else {
+        return None;
+    };
+    (v.varreturningtype != ReturningType::Default
+        && row.args.iter().all(
+            |a| matches!(a, Expr::Var(w) if w.varno == v.varno && w.varlevelsup == v.varlevelsup),
+        ))
+    .then(|| Var {
+        varattno: 0,
+        vartype: row.row_typeid,
+        ..v.clone()
+    })
+}
+
+/// A target list entry that is a whole-row Var upstream (printed with
+/// its type, `get_variable`'s istoplevel).
+fn top_whole_row(e: &Expr) -> Option<Var> {
+    match e {
+        Expr::Row(r) => whole_row_var(r),
+        Expr::Returning(r) => returning_whole_row(e).or_else(|| match &r.retexpr {
+            Expr::Row(row) => whole_row_var(row),
+            _ => None,
+        }),
+        _ => None,
+    }
 }
 
 /// `t.*`: the analyzer makes a whole-row Var a typed ROW of its columns; this is the Var back.

@@ -496,7 +496,7 @@ impl<'a, 'b> Dp<'a, 'b> {
         let _ = write!(self.buf, "UPDATE {only}{name}");
         self.target_alias(q);
         self.buf.push_str(" SET ");
-        self.update_targetlist(&q.target_list, relid);
+        self.update_targetlist(&q.target_list, relid, q.result_relation);
         self.clause_from(q, " FROM ");
         if let Some(w) = &q.jointree.quals {
             self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
@@ -507,7 +507,7 @@ impl<'a, 'b> Dp<'a, 'b> {
 
     /// `get_update_query_targetlist_def`: `tl` (an UPDATE's or a MERGE
     /// action's) of target `relid`.
-    fn update_targetlist(&mut self, tl: &[TargetEntry], relid: Oid) {
+    fn update_targetlist(&mut self, tl: &[TargetEntry], relid: Oid, rti: usize) {
         let mut sep = "";
         // MULTIEXPR sublinks, in ID order, from the resjunk entries
         let mut ma: Vec<&SubLink> = tl
@@ -520,7 +520,23 @@ impl<'a, 'b> Dp<'a, 'b> {
             .collect();
         ma.reverse();
         let mut cur: Option<(&SubLink, usize)> = None;
-        for t in tl.iter().filter(|t| !t.resjunk) {
+        // (not the unchanged and dropped columns the analyzer adds for a
+        // whole new row: stock stores only the SET columns)
+        let added = |t: &TargetEntry| match &t.expr {
+            Expr::Var(v) => {
+                v.varno == rti && v.varattno == t.resno && v.varlevelsup == 0 && v.location.0 < 0
+            }
+            Expr::Const(c) => {
+                c.value.is_none()
+                    && self
+                        .io
+                        .cat
+                        .attribute(relid, t.resno)
+                        .is_some_and(|a| a.attisdropped)
+            }
+            _ => false,
+        };
+        for t in tl.iter().filter(|t| !t.resjunk && !added(t)) {
             self.buf.push_str(sep);
             sep = ", ";
             // the Param may sit under FieldStore / SubscriptingRef /
@@ -653,7 +669,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 }
                 C::Update => {
                     self.buf.push_str("UPDATE SET ");
-                    self.update_targetlist(&a.target_list, relid);
+                    self.update_targetlist(&a.target_list, relid, q.merge_target());
                 }
                 C::Delete => self.buf.push_str("DELETE"),
                 _ => self.buf.push_str("DO NOTHING"),
@@ -955,6 +971,9 @@ impl<'a, 'b> Dp<'a, 'b> {
             let outer = std::mem::take(&mut self.buf);
             let attname = if let Expr::Var(v) = &tle.expr {
                 self.variable(v, true)
+            } else if let Some(v) = super::top_whole_row(&tle.expr) {
+                // a whole-row Var (expanded by our analyzer): `t.*::t`
+                self.variable(&v, true)
             } else if let Expr::Coalesce(c) = &tle.expr
                 && c.syn.0 > 0
                 && let Some(n) = self.join_column(c.syn)

@@ -220,6 +220,10 @@ impl<'a> Ex<'a> {
                     _ => format!("column{fieldno}"),
                 })
             }
+            Expr::Param(p) => {
+                let (e, ctx, lvl) = self.param_refs.borrow().get(&p.paramid)?.clone();
+                self.field_name(&e, fieldno, ctx, lvl)
+            }
             Expr::Var(v) => match self.resolve(v.varno, v.varattno, ctx, lvl) {
                 Def::Expr(c) => self.field_name(&c.expr, fieldno, c.ctx, c.lvl),
                 Def::Rte(l, n) => {
@@ -252,6 +256,42 @@ impl<'a> Ex<'a> {
             },
             _ => None,
         }
+    }
+
+    /// The whole-row Var (attno 0) a ROW of a relation's columns stands
+    /// for: the analyzer's expansion, or a child table's columns in its
+    /// parent's order (adjust_appendrel_attrs' ConvertRowtypeExpr).
+    fn whole_row_var(&self, r: &RowExpr, ctx: &'a Plan, lvl: usize) -> Option<Var> {
+        let whole = |v: &Var| Var {
+            varattno: 0,
+            ..v.clone()
+        };
+        if let Some(v) = r.table_whole_row() {
+            return Some(whole(v));
+        }
+        let Some(Expr::Var(v)) = r.args.iter().find(|a| !matches!(a, Expr::Const(_))) else {
+            return None;
+        };
+        if r.row_format != CoercionForm::ImplicitCast || r.row_typeid == 2249 {
+            return None;
+        }
+        let parent = self.cat.typ(r.row_typeid)?.typrelid;
+        let Def::Rte(l, vn) = self.resolve(v.varno, 0, ctx, lvl) else {
+            return None;
+        };
+        let child = self.p.levels.get(l)?.rtes.get(vn.wrapping_sub(1))?.relid;
+        let ok = r.args.iter().enumerate().all(|(i, a)| match a {
+            Expr::Var(w) => {
+                w.varno == v.varno
+                    && w.varlevelsup == v.varlevelsup
+                    && w.varattno > 0
+                    && self.cat.attribute(child, w.varattno).map(|c| &c.attname)
+                        == self.cat.attribute(parent, i as i16 + 1).map(|c| &c.attname)
+            }
+            Expr::Const(c) => c.value.is_none(),
+            _ => false,
+        });
+        ok.then(|| whole(v))
     }
 
     /// What Var `(varno, attno)` evaluated over `ctx` is.
@@ -402,7 +442,7 @@ impl<'a> Ex<'a> {
                 Def::Aggref(..) | Def::Grouping(..)
             ),
             // a whole-row Var computed at the scan (plan::wholerow)
-            Expr::Row(r) => r.table_whole_row().is_none(),
+            Expr::Row(r) => self.whole_row_var(r, c.ctx, c.lvl).is_none(),
             _ => true,
         };
         if paren { format!("({s})") } else { s }
@@ -627,10 +667,21 @@ impl<'a> Ex<'a> {
     fn var(&self, buf: &mut String, v: &Var, ctx: &'a Plan, lvl: usize, prefix: bool) {
         let (varno, attno) = (v.varno, v.varattno);
         // RETURNING old.col / new.col: the target's column, by the alias
+        // (a WITH query's ModifyTable has its own)
+        let own = match ctx {
+            Plan::ModifyTable {
+                returning_aliases, ..
+            } => Some(returning_aliases),
+            _ => None,
+        };
+        let pick = |i: usize, dflt: &'static str| match own {
+            Some(a) => a[i].clone().unwrap_or_else(|| dflt.into()),
+            None => self.ret_alias[i].clone(),
+        };
         let alias = match v.varreturningtype {
             ReturningType::Default => None,
-            ReturningType::Old => Some(&self.ret_alias[0]),
-            ReturningType::New => Some(&self.ret_alias[1]),
+            ReturningType::Old => Some(pick(0, "old")),
+            ReturningType::New => Some(pick(1, "new")),
         };
         let def = match alias {
             Some(_) => Def::Rte(lvl, varno),
@@ -670,7 +721,7 @@ impl<'a> Ex<'a> {
                     .levels
                     .get(lvl)
                     .and_then(|l| l.rtes.get(varno.wrapping_sub(1)));
-                let refname = match alias {
+                let refname = match &alias {
                     Some(a) => Some(a.clone()),
                     None => self
                         .names
@@ -1312,21 +1363,19 @@ impl<'a> Ex<'a> {
                 }
             }
             // `t.*` (the analyzer makes a whole-row Var a typed ROW of its columns)
-            Expr::Row(r) if let Some(v) = r.table_whole_row() => {
-                let v = Var {
-                    varattno: 0,
-                    ..v.clone()
-                };
-                // a partition's whole-row Var converted to the parent's type
-                // (stock: ConvertRowtypeExpr over the Var of the child's type)
-                let child = match self.resolve(v.varno, 0, ctx, lvl) {
-                    Def::Rte(l, vn) => (self.p.levels.get(l))
-                        .and_then(|l| l.rtes.get(vn.wrapping_sub(1)))
-                        .and_then(|e| self.cat.rel(e.relid))
-                        .map(|c| c.reltype)
-                        .is_some_and(|t| t != r.row_typeid),
-                    _ => false,
-                };
+            Expr::Row(r) if let Some(v) = self.whole_row_var(r, ctx, lvl) => {
+                // a child's whole-row Var converted to the parent's type
+                // (stock: ConvertRowtypeExpr over the Var of the child's
+                // type, implicit: shown as a cast only where showimplicit)
+                let child = showimplicit
+                    && match self.resolve(v.varno, 0, ctx, lvl) {
+                        Def::Rte(l, vn) => (self.p.levels.get(l))
+                            .and_then(|l| l.rtes.get(vn.wrapping_sub(1)))
+                            .and_then(|e| self.cat.rel(e.relid))
+                            .map(|c| c.reltype)
+                            .is_some_and(|t| t != r.row_typeid),
+                        _ => false,
+                    };
                 if child {
                     buf.push('(');
                 }

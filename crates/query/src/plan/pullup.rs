@@ -378,7 +378,10 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     // where its FROM list and WHERE go
     let empty = sub.jointree.fromlist.is_empty();
     let quals = sub.jointree.quals.is_some();
-    if empty && s.vanish.is_none() {
+    // the sole FROM item: the query becomes FROM-less (stock's lone
+    // RTE_RESULT)
+    let sole = s.path.steps.is_empty() && q.jointree.fromlist.len() == 1;
+    if empty && s.vanish.is_none() && !sole {
         // stays a FROM-less subquery: stock's RTE_RESULT
         q.rtable[s.rti - 1].kind = RteKind::Subquery(Box::new(sub));
         return;
@@ -522,6 +525,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         let t = tlist.iter().find(|t| t.resno == v.varattno)?;
         Some(level_copy(&t.expr, d))
     });
+    super::clauses::expand_whole_row_null_tests(q, 0, rti);
     // A relabeled output under a relabeling of the Var collapses, as the
     // eval_const_expressions after stock's pull-up does (applyRelabelType).
     for e in q.exprs_mut() {

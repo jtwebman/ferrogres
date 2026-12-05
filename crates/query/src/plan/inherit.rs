@@ -142,6 +142,10 @@ pub(super) fn expand_inherited_tables(
                 resjunk: true,
             },
         );
+        // last, after the other tables' row marks and RETURNING's columns
+        // (add_row_identity_columns runs at the expansion, after
+        // preprocess_targetlist)
+        q.target_list[at..].rotate_left(2);
         super::renumber_junk(&mut q.target_list);
     }
     Ok(out)
@@ -276,7 +280,7 @@ pub(super) fn member_qual_const(
     walk(cat, c, &q)
 }
 
-pub(super) fn translate(e: &mut Expr, rti: usize, c: &InhChild) {
+pub(crate) fn translate(e: &mut Expr, rti: usize, c: &InhChild) {
     if let Expr::Var(v) = e
         && v.varno == rti
         && v.varlevelsup == 0
@@ -417,7 +421,11 @@ impl Planner<'_, '_> {
                 out.push(a);
             }
         }
-        out
+        // the expansion adds the tableoid (and a target's row identity)
+        // after the rest
+        let late = |a: &i16| *a == -6 || *a == -1 && rti == self.q.result_relation;
+        let (early, late): (Vec<i16>, Vec<i16>) = out.into_iter().partition(|a| !late(a));
+        early.into_iter().chain(late).collect()
     }
 
     /// `apply_scanjoin_target_to_paths` for a partitioned table: a
@@ -444,10 +452,19 @@ impl Planner<'_, '_> {
                             matches!(e, Expr::Var(v)
                                 if v.varno == *apprelid && v.varattno == a && v.varlevelsup == 0)
                         }))
-                    && matches!(
+                    && (matches!(
                         self.q.rte(*apprelid).kind,
                         RteKind::Relation { relkind: b'p', .. }
-                    ) =>
+                    )
+                    // plain inheritance: whole-row Vars (rows here) are
+                    // columns each member computes, not a projection
+                    || tlist.iter().all(|e| match e {
+                        Expr::Var(v) => v.varno == *apprelid && v.varlevelsup == 0,
+                        Expr::Row(r) => r.table_whole_row().is_some_and(|v| {
+                            v.varno == *apprelid && v.varlevelsup == 0
+                        }),
+                        _ => false,
+                    })) =>
             {
                 *apprelid
             }
