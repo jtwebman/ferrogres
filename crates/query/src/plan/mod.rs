@@ -4222,6 +4222,7 @@ impl Planner<'_, '_> {
                                 RteKind::Relation { relid, .. } => relid,
                                 _ => 0,
                             },
+                            rti: m.rti,
                             col: (q.target_list.iter())
                                 .position(|t| t.resjunk && t.resname.as_deref() == Some(&name))
                                 .unwrap(),

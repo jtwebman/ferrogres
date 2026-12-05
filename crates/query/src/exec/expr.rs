@@ -1058,6 +1058,7 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
         ext_params: Vec::new(),
         root: std::ptr::null(),
         scan_read_only: false,
+        epq: Default::default(),
         cte_plans: &[],
         ctes: Vec::new(),
         worktables: Default::default(),
@@ -2522,6 +2523,9 @@ impl SubPlanState {
             cx.param_gen.set(cx.param_gen.get() + 1);
         }
         cx.reset_ctes(self.ctes.clone());
+        // EvalPlanQual's test tuples are the outer query's: a subplan
+        // scans its own range table normally.
+        let _epq = super::EpqOff::new(cx);
         let mut node = super::init(cx, &self.plan)?;
         if correlated {
             return self.scan(&mut || node.next(cx), row, cx);

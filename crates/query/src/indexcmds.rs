@@ -2043,7 +2043,8 @@ pub(crate) fn find_conflict(
     let Some(values) = ix.values(cx, row)? else {
         return Ok(None);
     };
-    nbtree::insert::find_conflict(cx.xact, &ix.bt, heap, &values)
+    let w = cx.wait(&ix.bt.heap_name);
+    nbtree::insert::find_conflict(cx.xact, Some(&w), &ix.bt, heap, &values)
 }
 
 /// The deferred uniqueness check of DEFERRABLE constraint index `index`
@@ -2086,7 +2087,11 @@ pub(crate) fn unique_recheck(
         };
         return Ok(exclusion_conflict(cx, heap, &ix, &values, Some(tid), mode)?.is_some());
     }
-    match nbtree::insert::find_other(cx.xact, &ix.bt, heap, &values, Some(tid)) {
+    // the check waits for a concurrent transaction's equal key; the
+    // verdict at write time queues the check instead
+    let w = cx.wait(&ix.bt.heap_name);
+    let w = check.then_some(&w);
+    match nbtree::insert::find_other(cx.xact, w, &ix.bt, heap, &values, Some(tid)) {
         Ok(None) => Ok(false),
         Ok(Some(_)) if check => Err(ix.dup_error(cx, &values)),
         Ok(Some(_)) => Ok(true),
@@ -2369,6 +2374,13 @@ pub(crate) fn keys_updated(
                 .iter()
                 .any(|&a| old.get(a as usize - 1) != new.get(a as usize - 1))
     })
+}
+
+/// `ExecUpdateLockMode`: whether the columns flagged in `cols` include a
+/// key column (one a foreign key could reference).
+pub(crate) fn key_cols_in(indexes: &[IndexInfo], cols: &[bool]) -> bool {
+    (indexes.iter().filter(|ix| ix.is_fk_key()))
+        .any(|ix| (ix.attnums.iter()).any(|&a| a > 0 && cols.get(a as usize - 1) == Some(&true)))
 }
 
 impl IndexInfo {

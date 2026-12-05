@@ -705,9 +705,18 @@ pub(crate) fn compute_generated(
     Ok(())
 }
 
+/// The tuple at `tid` if the statement sees it, or it is the version
+/// EvalPlanQual locked and rechecked (fetched with `SnapshotAny`).
+fn fetch_tuple(cx: &ExecCx, t: &Target, tid: Tid) -> Result<Option<storage::heap::HeapTuple>> {
+    if cx.epq.latest.get() == Some((t.rel.oid, tid)) {
+        return heapam::read_tuple(cx.cluster, t.loc, tid);
+    }
+    cx.xact.fetch(t.loc, tid, cx.snapshot)
+}
+
 /// `GetTupleForTrigger`: the row at `tid` as the statement sees it.
 fn fetch_row(cx: &ExecCx, t: &Target, tid: Tid) -> Result<Option<Row>> {
-    let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
+    let Some(tup) = fetch_tuple(cx, t, tid)? else {
         return Ok(None);
     };
     let natts = tup.natts();
@@ -920,9 +929,12 @@ fn select_row(
     Ok(Some((old.clone(), tid, old)))
 }
 
-/// `ExecOnConflictUpdate`: the row at `tid` conflicts with the proposed
-/// `excluded`; the updated row and its tid, or `None` if the WHERE
-/// condition says to leave it. (No lock waits: single session only.)
+/// `ExecOnConflictUpdate` (and `ExecOnConflictSelect`): the row at `tid`
+/// conflicts with the proposed `excluded`; it is locked, then the updated
+/// row and its tid, or `Some(None)` if the WHERE condition says to leave
+/// it. `None`: a concurrent transaction changed or deleted the row before
+/// it was locked, start the insertion over.
+#[allow(clippy::type_complexity)]
 fn on_conflict_update(
     cx: &ExecCx,
     t: &Target,
@@ -931,38 +943,63 @@ fn on_conflict_update(
     excluded: &Row,
     after: &mut AfterQueue,
     main: &Target,
-) -> Result<Option<(Row, Tid, Row)>> {
+) -> Result<Option<Option<(Row, Tid, Row)>>> {
+    use heapam::LockMode;
     let select = c.plan.action == OnConflictKind::Select;
-    let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
-        // Not visible to the snapshot: made by this command (a second
-        // proposed row for the same key), or by a transaction we'd have to
-        // wait for.
-        let raw = heapam::read_tuple(cx.cluster, t.loc, tid)?;
-        let ours = raw.as_ref().is_some_and(|r| {
-            cx.xact.is_current(r.xmin) && r.cmin(cx.xact) >= cx.xact.command_id(false)
-        });
-        // DO SELECT without a row lock reads it anyway.
-        if select && ours && c.plan.lock_strength == 0 {
-            return select_row(cx, t, c, raw.unwrap(), excluded);
-        }
-        if ours {
-            return Err(error!(
-                sqlstate::CARDINALITY_VIOLATION,
-                "ON CONFLICT DO %s command cannot affect row a second time",
-                if select { "SELECT" } else { "UPDATE" }
-            )
-            .hint(
-                "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
-                vec![],
-            ));
-        }
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "could not update a row a concurrent transaction is changing: waiting for it is not supported yet"
-        ));
+    let Some(raw) = heapam::read_tuple(cx.cluster, t.loc, tid)? else {
+        return Ok(None);
     };
+    // made by this command (a second proposed row for the same key):
+    // ExecOnConflictLockRow's TM_Invisible
+    let ours = cx.xact.is_current(raw.xmin) && raw.cmin(cx.xact) >= cx.xact.command_id(false);
+    // DO SELECT without a row lock reads it anyway.
+    if select && c.plan.lock_strength == 0 {
+        if !ours {
+            check_tuple_visible(cx, t, &raw)?;
+        }
+        return select_row(cx, t, c, raw, excluded).map(Some);
+    }
+    if ours {
+        return Err(error!(
+            sqlstate::CARDINALITY_VIOLATION,
+            "ON CONFLICT DO %s command cannot affect row a second time",
+            if select { "SELECT" } else { "UPDATE" }
+        )
+        .hint(
+            "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
+            vec![],
+        ));
+    }
+    // ExecOnConflictLockRow, in ExecUpdateLockMode's mode (DO SELECT: its
+    // FOR ... strength)
+    let mode = match c.plan.lock_strength {
+        1 => LockMode::KeyShare,
+        2 => LockMode::Share,
+        3 => LockMode::NoKeyExclusive,
+        4 => LockMode::Exclusive,
+        _ if crate::indexcmds::key_cols_in(&t.indexes, &c.set_cols) => LockMode::Exclusive,
+        _ => LockMode::NoKeyExclusive,
+    };
+    let w = cx.wait(&t.rel.relname);
+    let policy = storage::lmgr::WaitPolicy::Block;
+    match heapam::lock_tuple(cx.xact, &w, policy, t.loc, tid, mode, cx.snapshot.curcid)? {
+        Ok(()) => {}
+        Err(TmFailure::SelfModified { cmax })
+            if t.trigs.is_none() && cmax == cx.xact.command_id(false) =>
+        {
+            return Ok(Some(None));
+        }
+        Err(TmFailure::Updated { .. } | TmFailure::Deleted { .. }) if !cx.xact_snapshot => {
+            return Ok(None);
+        }
+        Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
+    }
+    let Some(tup) = heapam::read_tuple(cx.cluster, t.loc, tid)? else {
+        return Ok(None);
+    };
+    check_tuple_visible(cx, t, &tup)?;
     if select {
-        return select_row(cx, t, c, tup, excluded);
+        return select_row(cx, t, c, tup, excluded).map(Some);
     }
     let natts = tup.natts();
     let mut old = tup.deform(cx.cluster, &t.desc)?;
@@ -975,7 +1012,7 @@ fn on_conflict_update(
     if let Some(w) = &c.where_clause
         && !w.eval(&both, cx, None)?.is_some_and(|v| v.as_bool())
     {
-        return Ok(None);
+        return Ok(Some(None));
     }
     let mut new = old.clone();
     for (i, e) in &c.set {
@@ -985,7 +1022,7 @@ fn on_conflict_update(
     if let Some(rt) = &t.trigs
         && !rt.before_row(cx, BEFORE, UPDATE, Some(&old), Some(&mut new), upd)?
     {
-        return Ok(None);
+        return Ok(Some(None));
     }
     compute_stored(cx, t, &mut new)?;
     if !c.checks.is_empty() {
@@ -996,24 +1033,6 @@ fn on_conflict_update(
     check_not_null(cx, t.rel, t.attrs, &new)?;
     check_checks(cx, t.rel, t.attrs, &t.checks, &new)?;
     let keys = crate::indexcmds::keys_updated(&t.indexes, &old, &new);
-    // matches nodeModifyTable.c ExecOnConflictUpdate: the conflicting row is
-    // locked first (so the new version carries our xmax, visible in RETURNING).
-    let mode = if keys {
-        heapam::LockMode::Exclusive
-    } else {
-        heapam::LockMode::NoKeyExclusive
-    };
-    let w = cx.wait(&t.rel.relname);
-    let policy = storage::lmgr::WaitPolicy::Block;
-    if let Err(f) = heapam::lock_tuple(cx.xact, &w, policy, t.loc, tid, mode, cx.snapshot.curcid)? {
-        if let TmFailure::SelfModified { cmax } = f
-            && t.trigs.is_none()
-            && cmax == cx.xact.command_id(false)
-        {
-            return Ok(None);
-        }
-        return Err(concurrent(cx.xact_snapshot, true, f));
-    }
     let (hot_ok, summarized) = crate::indexcmds::hot_update(&t.indexes, &old, &new);
     let newtid =
         match heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &new, keys, hot_ok)? {
@@ -1023,7 +1042,7 @@ fn on_conflict_update(
             Err(TmFailure::SelfModified { cmax })
                 if t.trigs.is_none() && cmax == cx.xact.command_id(false) =>
             {
-                return Ok(None);
+                return Ok(Some(None));
             }
             Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
         };
@@ -1045,7 +1064,23 @@ fn on_conflict_update(
     if let Some(m) = &main.trigs {
         after.capture(m, UPDATE, Some(&in_main(t, &old)), Some(&in_main(t, &new)));
     }
-    Ok(Some((new, newtid, old)))
+    Ok(Some(Some((new, newtid, old))))
+}
+
+/// `ExecCheckTupleVisible`: under REPEATABLE READ a conflicting row the
+/// snapshot doesn't see (another transaction's, committed since) is a
+/// serialization failure.
+fn check_tuple_visible(cx: &ExecCx, t: &Target, tup: &storage::heap::HeapTuple) -> Result<()> {
+    if cx.xact_snapshot
+        && cx.xact.fetch(t.loc, tup.tid, cx.snapshot)?.is_none()
+        && !cx.xact.is_current(tup.xmin)
+    {
+        return Err(error!(
+            sqlstate::T_R_SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent update"
+        ));
+    }
+    Ok(())
 }
 
 /// Run a `Plan::ModifyTable`: the number of rows written and the
@@ -1113,6 +1148,13 @@ struct Mt<'c, 'p, 'a> {
     /// The last written row was routed to a partition needing no tuple
     /// conversion, so stock's slot stays virtual: no system columns.
     virtual_slot: bool,
+    /// Set when `write` returned `None` because a concurrent transaction
+    /// updated the row: the newest version, locked, for EvalPlanQual.
+    epq_tid: Option<Tid>,
+    /// Set when `write` returned `None` because a concurrent transaction
+    /// deleted the row (READ COMMITTED): MERGE runs its NOT MATCHED
+    /// actions then.
+    gone: bool,
 }
 
 /// `CheckValidResultRel`'s replica identity checks of the commands `relid`
@@ -1299,6 +1341,10 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
         ];
         compile_checks(cat, wcos, &kinds, &layout)?
     };
+    // EvalPlanQual's result relations (`relsubs_blocked`) by table.
+    let result_rtis: Vec<(storage::Oid, usize)> = std::iter::once((*relid, *rti))
+        .chain(children.iter().map(|c| (c.relid, c.rti)))
+        .collect();
     if let Some(m) = merge {
         let mut layout: Layout = (attrs.iter().enumerate())
             .map(|(i, a)| ((*rti, a.attnum), i))
@@ -1329,9 +1375,11 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             view_checks,
             on_conflict_update,
             virtual_slot: false,
+            epq_tid: None,
+            gone: false,
         };
         let key = super::instr::key(plan);
-        return run_merge(&mut mt, m, returning, child, !children.is_empty(), key);
+        return run_merge(&mut mt, m, returning, child, &result_rtis, key);
     }
     // RETURNING reads the row, then ctid and tableoid.
     let mut layout: Layout = attrs
@@ -1458,57 +1506,76 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
         view_checks: Vec::new(),
         on_conflict_update,
         virtual_slot: false,
+        epq_tid: None,
+        gone: false,
     };
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
-    while let Some(input) = node.next(cx)? {
+    'rows: while let Some(mut input) = node.next(cx)? {
         cx.check_cancel()?;
-        let mut extra_row = Row::new();
-        let (row, old, tableoid) = match operation {
-            CmdType::Insert => {
-                let mut row: Row = vec![None; attrs.len()];
-                for (v, &n) in input.into_iter().zip(attnums) {
-                    row[n as usize - 1] = v;
+        cx.epq.latest.set(None);
+        let written = loop {
+            let mut extra_row = Row::new();
+            let (row, old, tableoid) = match operation {
+                CmdType::Insert => {
+                    let mut row: Row = vec![None; attrs.len()];
+                    for (v, &n) in input.into_iter().zip(attnums) {
+                        row[n as usize - 1] = v;
+                    }
+                    (row, None, *relid)
                 }
-                (row, None, *relid)
-            }
-            _ => {
-                let mut row = input;
-                // the row identity: ctid before the other tables' marks and
-                // RETURNING's columns; an inheritance tree's tableoid and
-                // ctid last
-                let inherited =
-                    (!children.is_empty()).then(|| (row.pop().flatten(), row.pop().flatten()));
-                extra_row = row.split_off(row.len() - extras.len());
-                row.truncate(row.len() - nmarks);
-                let (ctid, tableoid) = match inherited {
-                    Some((ctid, tableoid)) => {
-                        (ctid.expect("ctid"), tableoid.expect("tableoid").as_oid())
-                    }
-                    None => (row.pop().flatten().expect("ctid"), *relid),
-                };
-                let tid = tid_of(&ctid);
-                // The old row, with the new values over it (UPDATE), or
-                // for RETURNING (DELETE).
-                let row = if *operation == CmdType::Update || !ret.is_empty() {
-                    let Some(mut old) = mt.old_row(tableoid, tid)? else {
-                        continue;
+                _ => {
+                    let mut row = input;
+                    // the row identity: ctid before the other tables' marks and
+                    // RETURNING's columns; an inheritance tree's tableoid and
+                    // ctid last
+                    let inherited =
+                        (!children.is_empty()).then(|| (row.pop().flatten(), row.pop().flatten()));
+                    extra_row = row.split_off(row.len() - extras.len());
+                    row.truncate(row.len() - nmarks);
+                    let (ctid, tableoid) = match inherited {
+                        Some((ctid, tableoid)) => {
+                            (ctid.expect("ctid"), tableoid.expect("tableoid").as_oid())
+                        }
+                        None => (row.pop().flatten().expect("ctid"), *relid),
                     };
-                    for (v, &a) in row.into_iter().zip(attnums) {
-                        old[a as usize - 1] = v;
-                    }
-                    old
-                } else {
-                    row
-                };
-                (row, Some(tid), tableoid)
+                    let tid = tid_of(&ctid);
+                    // The old row, with the new values over it (UPDATE), or
+                    // for RETURNING (DELETE).
+                    let row = if *operation == CmdType::Update || !ret.is_empty() {
+                        let Some(mut old) = mt.old_row(tableoid, tid)? else {
+                            continue 'rows;
+                        };
+                        for (v, &a) in row.into_iter().zip(attnums) {
+                            old[a as usize - 1] = v;
+                        }
+                        old
+                    } else {
+                        row
+                    };
+                    (row, Some(tid), tableoid)
+                }
+            };
+            if let Some(w) = mt.write(*operation, row, old, tableoid, &assigned, &updated)? {
+                break (w, extra_row);
             }
+            let Some(ntid) = mt.epq_tid.take() else {
+                continue 'rows;
+            };
+            // EvalPlanQual (execMain.c): the plan's row again, with the newest
+            // version of the target row in place of the old one; none if it
+            // no longer qualifies.
+            let target_rti = (result_rtis.iter().rev())
+                .find(|r| r.0 == tableoid)
+                .map_or(*rti, |r| r.1);
+            let Some(r) = epq_row(cx, child, &result_rtis, target_rti, ntid)? else {
+                continue 'rows;
+            };
+            cx.epq.latest.set(Some((tableoid, ntid)));
+            input = r;
         };
-        let Some((mut r, tid, toid)) =
-            mt.write(*operation, row, old, tableoid, &assigned, &updated)?
-        else {
-            continue;
-        };
+        cx.epq.latest.set(None);
+        let ((mut r, tid, toid), extra_row) = written;
         count += 1;
         if *operation != CmdType::Delete {
             check_options(cx, &checks, attrs, &mut r, tid, toid)?;
@@ -1551,6 +1618,28 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
     Ok((count, out))
 }
 
+/// `EvalPlanQual`: the first row of `plan` run again with the scans of the
+/// result relations `rtis` returning only `tid` (for `target`) or nothing
+/// (`EvalPlanQualBegin`, `EvalPlanQualNext`).
+fn epq_row(
+    cx: &ExecCx,
+    plan: &Plan,
+    rtis: &[(storage::Oid, usize)],
+    target: usize,
+    tid: Tid,
+) -> Result<Option<Row>> {
+    let map = super::EpqScans {
+        by_rti: (rtis.iter())
+            .map(|&(_, r)| (r, (r == target).then_some(tid)))
+            .collect(),
+        by_rel: Default::default(),
+    };
+    let saved = cx.epq.scans.replace(Some(map));
+    let r = init(cx, plan).and_then(|mut n| n.next(cx));
+    cx.epq.scans.replace(saved);
+    r
+}
+
 /// One MERGE action, ready to run (`MergeActionState`).
 struct MergeActionState<'p> {
     action: &'p crate::nodes::MergeAction,
@@ -1567,9 +1656,10 @@ fn run_merge(
     m: &crate::nodes::MergePlan,
     returning: &[Expr],
     child: &Plan,
-    inherited: bool,
+    result_rtis: &[(storage::Oid, usize)],
     key: usize,
 ) -> Result<(u64, Vec<Row>)> {
+    let inherited = result_rtis.len() > 1;
     use parser::ast::{CmdType as Cmd, MergeMatchKind as K};
     let cx = mt.cx;
     let cat = cx.io.cat;
@@ -1657,100 +1747,170 @@ fn run_merge(
     let mut counts = [0f64; 3];
     while let Some(mut input) = node.next(cx)? {
         cx.check_cancel()?;
-        let ctid = input.pop().flatten();
-        let tableoid = match inherited {
-            true => input.pop().flatten().map(|d| d.as_oid()),
-            false => Some(mt.relid),
-        };
-        let kind = match &ctid {
-            None => K::NotMatchedByTarget,
-            Some(_) => {
-                let present = match (marker, &join_cond) {
-                    (Some(i), _) => input[i].is_some(),
-                    (None, Some(c)) => c.eval(&input, cx, None)?.is_some_and(|v| v.as_bool()),
-                    (None, None) => true,
-                };
-                if present {
-                    K::Matched
-                } else {
-                    K::NotMatchedBySource
+        cx.epq.latest.set(None);
+        // ExecMergeMatched's `lmerge_matched:` (the newest version of a
+        // row a concurrent transaction updated) and its NOT MATCHED retry
+        let mut not_matched = false;
+        // a MATCHED row EvalPlanQual found no longer joining: its source
+        // row gets the NOT MATCHED [BY TARGET] actions after (a full
+        // join's two not matched rows)
+        let mut was_matched: Option<Row> = None;
+        'lmerge: loop {
+            let ctid = input.pop().flatten();
+            let tableoid = match inherited {
+                true => input.pop().flatten().map(|d| d.as_oid()),
+                false => Some(mt.relid),
+            };
+            let kind = match &ctid {
+                _ if not_matched => K::NotMatchedByTarget,
+                None => K::NotMatchedByTarget,
+                Some(_) => {
+                    let present = match (marker, &join_cond) {
+                        (Some(i), _) => input[i].is_some(),
+                        (None, Some(c)) => c.eval(&input, cx, None)?.is_some_and(|v| v.as_bool()),
+                        (None, None) => true,
+                    };
+                    if present {
+                        K::Matched
+                    } else {
+                        K::NotMatchedBySource
+                    }
                 }
-            }
-        };
-        for a in actions.iter().filter(|a| a.action.match_kind == kind) {
-            if let Some(q) = &a.qual
-                && !q.eval(&input, cx, None)?.is_some_and(|v| v.as_bool())
-            {
-                continue;
-            }
-            let (op, name, slot) = match a.action.command {
-                Cmd::Insert => (CmdType::Insert, "INSERT", 0),
-                Cmd::Update => (CmdType::Update, "UPDATE", 1),
-                Cmd::Delete => (CmdType::Delete, "DELETE", 2),
-                _ => break,
             };
-            // the UPDATE/DELETE policies' USING on the target row
-            if op != CmdType::Insert && !mt.rls.is_empty() {
-                let k = match op {
-                    CmdType::Update => WcoKind::RlsMergeUpdateCheck,
-                    _ => WcoKind::RlsMergeDeleteCheck,
+            for a in actions.iter().filter(|a| a.action.match_kind == kind) {
+                if let Some(q) = &a.qual
+                    && !q.eval(&input, cx, None)?.is_some_and(|v| v.as_bool())
+                {
+                    continue;
+                }
+                let (op, name, slot) = match a.action.command {
+                    Cmd::Insert => (CmdType::Insert, "INSERT", 0),
+                    Cmd::Update => (CmdType::Update, "UPDATE", 1),
+                    Cmd::Delete => (CmdType::Delete, "DELETE", 2),
+                    _ => break,
                 };
-                let tid = ctid.as_ref().map_or(INVALID_TID, tid_of);
-                let r = with_sys(&input[..natts], tid, tableoid.unwrap_or(mt.relid));
-                exec_checks(cx, &mt.rls, k, &r)?;
-            }
-            let mut row: Row = match op {
-                CmdType::Insert => vec![None; natts],
-                _ => input[..natts].to_vec(),
-            };
-            for (i, e) in &a.set {
-                row[*i] = e.eval(&input, cx, None)?;
-            }
-            let (old, toid) = match op {
-                CmdType::Insert => (None, mt.relid),
-                _ => (
-                    ctid.as_ref().map(tid_of),
-                    tableoid.expect("tableoid of a matched row"),
-                ),
-            };
-            let Some((mut r, tid, toid)) =
-                mt.write(op, row, old, toid, &a.assigned, &a.assigned)?
-            else {
+                // the UPDATE/DELETE policies' USING on the target row
+                if op != CmdType::Insert && !mt.rls.is_empty() {
+                    let k = match op {
+                        CmdType::Update => WcoKind::RlsMergeUpdateCheck,
+                        _ => WcoKind::RlsMergeDeleteCheck,
+                    };
+                    let tid = ctid.as_ref().map_or(INVALID_TID, tid_of);
+                    let r = with_sys(&input[..natts], tid, tableoid.unwrap_or(mt.relid));
+                    exec_checks(cx, &mt.rls, k, &r)?;
+                }
+                let mut row: Row = match op {
+                    CmdType::Insert => vec![None; natts],
+                    _ => input[..natts].to_vec(),
+                };
+                for (i, e) in &a.set {
+                    row[*i] = e.eval(&input, cx, None)?;
+                }
+                let (old, toid) = match op {
+                    CmdType::Insert => (None, mt.relid),
+                    _ => (
+                        ctid.as_ref().map(tid_of),
+                        tableoid.expect("tableoid of a matched row"),
+                    ),
+                };
+                let Some((mut r, tid, toid)) =
+                    mt.write(op, row, old, toid, &a.assigned, &a.assigned)?
+                else {
+                    if std::mem::take(&mut mt.gone) && kind == K::Matched {
+                        // deleted meanwhile: the NOT MATCHED [BY TARGET] actions
+                        // (for NOT MATCHED BY SOURCE neither row exists now)
+                        not_matched = true;
+                        input.extend(
+                            tableoid
+                                .filter(|_| inherited)
+                                .map(Datum::from_oid)
+                                .map(Some),
+                        );
+                        input.push(None);
+                        continue 'lmerge;
+                    }
+                    if let Some(ntid) = mt.epq_tid.take() {
+                        let toid = tableoid.unwrap_or(mt.relid);
+                        let target_rti = (result_rtis.iter().rev())
+                            .find(|r| r.0 == toid)
+                            .map_or(rti, |r| r.1);
+                        match epq_row(cx, child, result_rtis, target_rti, ntid)? {
+                            Some(r) if r.last().is_some_and(Option::is_some) => {
+                                cx.epq.latest.set(Some((toid, ntid)));
+                                let old = std::mem::replace(&mut input, r);
+                                if kind == K::Matched {
+                                    was_matched = Some(old);
+                                }
+                            }
+                            // the target row no longer joins: NOT MATCHED
+                            _ => {
+                                not_matched = true;
+                                input.extend(
+                                    tableoid
+                                        .filter(|_| inherited)
+                                        .map(Datum::from_oid)
+                                        .map(Some),
+                                );
+                                input.push(None);
+                            }
+                        }
+                        continue 'lmerge;
+                    }
+                    break;
+                };
+                count += 1;
+                counts[slot] += 1.0;
+                if op != CmdType::Delete {
+                    check_options(cx, &mt.view_checks, attrs, &mut r, tid, toid)?;
+                }
+                if !ret.is_empty() {
+                    r.push(Some(tid_datum(tid)));
+                    r.push(Some(Datum::from_oid(toid)));
+                    r.push(Some(Datum::from_bytes(name.as_bytes().to_vec())));
+                    r.extend(input.iter().cloned());
+                    let mut old_ids = None;
+                    if mt.want_old {
+                        let old = mt.old.take();
+                        old_ids = old.as_ref().map(|(_, t, o)| (*t, *o));
+                        let old = old
+                            .as_ref()
+                            .map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
+                        let new = (op != CmdType::Delete).then_some((&r[..natts], Some(tid), toid));
+                        let mut ext = Row::new();
+                        push_old_new(&mut ext, natts, old, new);
+                        r.extend(ext);
+                    }
+                    if sys {
+                        let new = (op != CmdType::Delete).then_some((tid, toid));
+                        mt.push_sys(&mut r, new, old_ids, (tid, toid))?;
+                    }
+                    out.push(
+                        ret.iter()
+                            .map(|e| e.eval(&r, cx, None))
+                            .collect::<Result<Row>>()?,
+                    );
+                }
                 break;
-            };
-            count += 1;
-            counts[slot] += 1.0;
-            if op != CmdType::Delete {
-                check_options(cx, &mt.view_checks, attrs, &mut r, tid, toid)?;
             }
-            if !ret.is_empty() {
-                r.push(Some(tid_datum(tid)));
-                r.push(Some(Datum::from_oid(toid)));
-                r.push(Some(Datum::from_bytes(name.as_bytes().to_vec())));
-                r.extend(input.iter().cloned());
-                let mut old_ids = None;
-                if mt.want_old {
-                    let old = mt.old.take();
-                    old_ids = old.as_ref().map(|(_, t, o)| (*t, *o));
-                    let old = old
-                        .as_ref()
-                        .map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
-                    let new = (op != CmdType::Delete).then_some((&r[..natts], Some(tid), toid));
-                    let mut ext = Row::new();
-                    push_old_new(&mut ext, natts, old, new);
-                    r.extend(ext);
+            if let Some(orig) = was_matched.take()
+                && kind == K::NotMatchedBySource
+            {
+                // (InstrUpdateTupleCount: counted as two rows of the join)
+                if let Some(i) = &cx.instr {
+                    i.with(i.resolve(child), |n| n.ntuples += 1.0);
                 }
-                if sys {
-                    let new = (op != CmdType::Delete).then_some((tid, toid));
-                    mt.push_sys(&mut r, new, old_ids, (tid, toid))?;
-                }
-                out.push(
-                    ret.iter()
-                        .map(|e| e.eval(&r, cx, None))
-                        .collect::<Result<Row>>()?,
+                input = orig;
+                not_matched = true;
+                input.extend(
+                    tableoid
+                        .filter(|_| inherited)
+                        .map(Datum::from_oid)
+                        .map(Some),
                 );
+                input.push(None);
+                continue 'lmerge;
             }
-            break;
+            break 'lmerge;
         }
     }
     if let Some(instr) = &cx.instr {
@@ -1833,6 +1993,60 @@ impl<'c> Mt<'c, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// `table_tuple_lock(..., TUPLE_LOCK_FLAG_FIND_LAST_VERSION)` of the
+    /// row at `tid` a committed transaction changed: `None` to skip it
+    /// (deleted, or changed by this command), else `epq_tid` set to the
+    /// newest version for the caller's EvalPlanQual.
+    fn epq_lock<T>(
+        &mut self,
+        t: &Target,
+        tid: Tid,
+        mode: heapam::LockMode,
+        update: bool,
+    ) -> Result<Option<T>> {
+        if let Some(ntid) = self.lock_for_trigger(t, tid, mode, update)? {
+            self.epq_tid = Some(ntid);
+        }
+        Ok(None)
+    }
+
+    /// GetTupleForTrigger's lock: the tid of the version locked (the
+    /// newest under READ COMMITTED), `None` if the row is gone or this
+    /// command changed it.
+    fn lock_for_trigger(
+        &mut self,
+        t: &Target,
+        tid: Tid,
+        mode: heapam::LockMode,
+        update: bool,
+    ) -> Result<Option<Tid>> {
+        let cx = self.cx;
+        let w = cx.wait(&t.rel.relname);
+        let policy = storage::lmgr::WaitPolicy::Block;
+        let cid = cx.snapshot.curcid;
+        let r = if cx.xact_snapshot {
+            heapam::lock_tuple(cx.xact, &w, policy, t.loc, tid, mode, cid)?.map(|_| tid)
+        } else {
+            heapam::lock_latest(cx.xact, &w, policy, t.loc, tid, mode, cid)?
+        };
+        match r {
+            Ok(ntid) => Ok(Some(ntid)),
+            Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => {
+                self.gone = true;
+                Ok(None)
+            }
+            // (ExecMergeMatched: following the chain to a version this
+            // command changed)
+            Err(TmFailure::SelfModified { cmax }) if cmax == cx.xact.command_id(false) => {
+                if self.merge {
+                    return Err(merge_twice());
+                }
+                Ok(None)
+            }
+            Err(f) => Err(concurrent(cx.xact_snapshot, update, f)),
+        }
     }
 
     fn write(
@@ -1919,7 +2133,7 @@ impl<'c> Mt<'c, '_, '_> {
         // parent's columns replaced.
         let child_row = match (&t.map, operation, old) {
             (Some(map), CmdType::Update, Some(tid)) => {
-                let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
+                let Some(tup) = fetch_tuple(cx, t, tid)? else {
                     return Ok(None);
                 };
                 let natts = tup.natts();
@@ -1944,6 +2158,31 @@ impl<'c> Mt<'c, '_, '_> {
         };
         // Row triggers see the old row (GetTupleForTrigger).
         let trig = t.trigs.as_ref();
+        // GetTupleForTrigger: BEFORE ROW triggers get the row locked
+        // first, under READ COMMITTED its newest version (rechecked by
+        // EvalPlanQual before the triggers run).
+        if let (Some(rt), Some(tid)) = (trig, old)
+            && operation != CmdType::Insert
+            && rt.has_before_row(event)
+            && !self.mine.contains(&(t.rel.oid, tid))
+        {
+            let key_cols = operation == CmdType::Delete
+                || crate::indexcmds::key_cols_in(&t.indexes, upd.unwrap_or(&[]));
+            let mode = if key_cols {
+                heapam::LockMode::Exclusive
+            } else {
+                heapam::LockMode::NoKeyExclusive
+            };
+            // (trigger.c says "tuple to be updated" for both)
+            match self.lock_for_trigger(t, tid, mode, true)? {
+                Some(ntid) if ntid == tid => {}
+                Some(ntid) => {
+                    self.epq_tid = Some(ntid);
+                    return Ok(None);
+                }
+                None => return Ok(None),
+            }
+        }
         let capturing = main
             .trigs
             .as_ref()
@@ -2057,6 +2296,18 @@ impl<'c> Mt<'c, '_, '_> {
             if let Some(rt) = trig
                 && rt.has_row(DELETE)
             {
+                // ExecBRDeleteTriggers' GetTupleForTrigger
+                if rt.has_before_row(DELETE) {
+                    let mode = heapam::LockMode::Exclusive;
+                    match self.lock_for_trigger(t, otid, mode, true)? {
+                        Some(ntid) if ntid == otid => {}
+                        Some(ntid) => {
+                            self.epq_tid = Some(ntid);
+                            return Ok(None);
+                        }
+                        None => return Ok(None),
+                    }
+                }
                 let Some(o) = fetch_row(cx, t, otid)? else {
                     return Ok(None);
                 };
@@ -2068,12 +2319,19 @@ impl<'c> Mt<'c, '_, '_> {
             if let (Some(m), Some(o)) = (&main.trigs, &old_full) {
                 self.after.capture(m, UPDATE, Some(&in_main(t, o)), None);
             }
-            match heapam::delete_wait(cx.xact, Some(&cx.wait(&t.rel.relname)), t.loc, otid)? {
+            match heapam::delete_wait(cx.xact, Some(&cx.wait(&t.rel.relname)), t.loc, otid, true)? {
                 Ok(_) => cx.stat(|s, n| s.count_delete(t.rel.oid, n)),
                 Err(TmFailure::SelfModified { .. }) if self.mine.contains(&(t.rel.oid, otid)) => {
                     if self.merge {
                         return Err(merge_twice());
                     }
+                    return Ok(None);
+                }
+                Err(TmFailure::Updated { .. }) if !cx.xact_snapshot => {
+                    return self.epq_lock(t, otid, heapam::LockMode::Exclusive, true);
+                }
+                Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => {
+                    self.gone = true;
                     return Ok(None);
                 }
                 Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
@@ -2202,25 +2460,40 @@ impl<'c> Mt<'c, '_, '_> {
             .find(|l| l.0 == tableoid)
             .map(|l| &l.1);
         if let Some(c) = self.conflict.as_ref().or(leaf_conflict) {
-            let mut hit = None;
-            for &i in &c.arbiters {
-                if let Some(h) = crate::indexcmds::find_conflict(cx, t.loc, &t.indexes[i], &wrow)? {
-                    hit = Some(h);
-                    break;
-                }
-            }
-            if let Some(h) = hit {
-                if c.plan.action != OnConflictKind::Nothing
-                    && let Some((new, ntid, oldrow)) =
-                        on_conflict_update(cx, t, c, h, &wrow, self.after, &main)?
-                {
-                    // RETURNING reads the statement's table's columns
-                    if self.want_old {
-                        self.old = Some((in_main(t, &oldrow), h, tableoid));
+            // (`vlock:` in ExecInsert: start over when the conflicting row
+            // changed before it could be locked)
+            loop {
+                cx.check_cancel()?;
+                let mut hit = None;
+                for &i in &c.arbiters {
+                    if let Some(h) =
+                        crate::indexcmds::find_conflict(cx, t.loc, &t.indexes[i], &wrow)?
+                    {
+                        hit = Some(h);
+                        break;
                     }
-                    return Ok(Some((in_main(t, &new), ntid, tableoid)));
                 }
-                return Ok(None);
+                let Some(h) = hit else {
+                    break;
+                };
+                if c.plan.action == OnConflictKind::Nothing {
+                    // ExecCheckTIDVisible
+                    if let Some(raw) = heapam::read_tuple(cx.cluster, t.loc, h)? {
+                        check_tuple_visible(cx, t, &raw)?;
+                    }
+                    return Ok(None);
+                }
+                match on_conflict_update(cx, t, c, h, &wrow, self.after, &main)? {
+                    None => continue,
+                    Some(None) => return Ok(None),
+                    Some(Some((new, ntid, oldrow))) => {
+                        // RETURNING reads the statement's table's columns
+                        if self.want_old {
+                            self.old = Some((in_main(t, &oldrow), h, tableoid));
+                        }
+                        return Ok(Some((in_main(t, &new), ntid, tableoid)));
+                    }
+                }
             }
         }
         // A BEFORE trigger changed the row itself (ExecUpdate/ExecDelete
@@ -2253,6 +2526,7 @@ impl<'c> Mt<'c, '_, '_> {
             ));
         }
         let mut hot = (false, false);
+        let mut mode = heapam::LockMode::Exclusive;
         let done = match (operation, old) {
             (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, &wrow)?),
             (CmdType::Update, Some(tid)) => {
@@ -2272,11 +2546,14 @@ impl<'c> Mt<'c, '_, '_> {
                 hot = o.map_or((true, false), |o| {
                     crate::indexcmds::hot_update(&t.indexes, o, &wrow)
                 });
+                if !keys {
+                    mode = heapam::LockMode::NoKeyExclusive;
+                }
                 heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &wrow, keys, hot.0)?
             }
             (_, Some(tid)) => {
                 let w = cx.wait(&t.rel.relname);
-                heapam::delete_wait(cx.xact, Some(&w), t.loc, tid)?.map(|_| tid)
+                heapam::delete_wait(cx.xact, Some(&w), t.loc, tid, false)?.map(|_| tid)
             }
             _ => unreachable!(),
         };
@@ -2294,7 +2571,24 @@ impl<'c> Mt<'c, '_, '_> {
                 }
                 return Ok(None);
             }
-            Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => return Ok(None),
+            Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => {
+                self.gone = true;
+                return Ok(None);
+            }
+            // ExecMergeMatched
+            Err(TmFailure::Updated { ctid, .. })
+                if self.merge && !cx.xact_snapshot && ctid == heapam::MOVED_PARTITIONS =>
+            {
+                return Err(error!(
+                    sqlstate::T_R_SERIALIZATION_FAILURE,
+                    "tuple to be merged was already moved to another partition due to concurrent update"
+                ));
+            }
+            // ExecUpdate/ExecDelete's TM_Updated under READ COMMITTED: lock
+            // the newest version for EvalPlanQual.
+            Err(TmFailure::Updated { .. }) if !cx.xact_snapshot => {
+                return self.epq_lock(t, old.unwrap(), mode, operation == CmdType::Update);
+            }
             Err(f) => {
                 return Err(concurrent(
                     cx.xact_snapshot,

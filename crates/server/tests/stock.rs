@@ -8071,6 +8071,139 @@ fn row_lock_waits() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-23: concurrent writers wait, then READ COMMITTED rechecks the newest
+/// row version (EvalPlanQual): UPDATE recomputes from it and skips a row
+/// that no longer qualifies, DELETE and SELECT FOR UPDATE follow it, MERGE
+/// switches to NOT MATCHED; REPEATABLE READ fails with a serialization
+/// error; ON CONFLICT waits for an in-progress insert and then updates or
+/// skips it. Same replies as stock.
+#[test]
+fn concurrent_rechecks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table acc (id int primary key, bal int)")),
+        (0, Run("insert into acc values (1, 600), (2, 600)")),
+        // update-update: the waiter adds to the committed value
+        (0, Run("begin")),
+        (0, Run("update acc set bal = bal - 200 where id = 1")),
+        (
+            1,
+            Blocks("update acc set bal = bal - 100 where id = 1 returning *"),
+        ),
+        (0, Run("commit")),
+        (1, Await),
+        // the newest version no longer qualifies: skipped
+        (0, Run("begin")),
+        (0, Run("update acc set bal = 0 where id = 2")),
+        (
+            1,
+            Blocks("update acc set bal = bal + 1 where bal > 100 returning *"),
+        ),
+        (0, Run("commit")),
+        (1, Await),
+        // DELETE and SELECT FOR UPDATE follow the update chain
+        (0, Run("begin")),
+        (0, Run("update acc set bal = bal + 5 where id = 1")),
+        (
+            1,
+            Blocks("select * from acc where bal > 200 order by id for update"),
+        ),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("update acc set bal = bal + 5 where id = 1")),
+        (1, Blocks("delete from acc where bal > 300 returning *")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("insert into acc values (1, 10)")),
+        // MERGE: matched, updated meanwhile, and deleted meanwhile
+        (0, Run("begin")),
+        (0, Run("update acc set bal = bal + 1 where id = 1")),
+        (
+            1,
+            Blocks(
+                "merge into acc t using (values (1, 7)) s(id, v) on t.id = s.id when matched then update set bal = t.bal + s.v when not matched then insert values (s.id, s.v)",
+            ),
+        ),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("delete from acc where id = 1")),
+        (
+            1,
+            Blocks(
+                "merge into acc t using (values (1, 7)) s(id, v) on t.id = s.id when matched then update set bal = t.bal + s.v when not matched then insert values (s.id, s.v)",
+            ),
+        ),
+        (0, Run("commit")),
+        (1, Await),
+        // REPEATABLE READ: serialization failures
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select * from acc order by id")),
+        (0, Run("update acc set bal = bal + 1 where id = 1")),
+        (1, Run("update acc set bal = bal + 1 where id = 1")),
+        (1, Run("rollback")),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select * from acc order by id")),
+        (0, Run("begin")),
+        (0, Run("update acc set bal = bal + 1 where id = 2")),
+        (1, Blocks("select * from acc where id = 2 for update")),
+        (0, Run("commit")),
+        (1, Await),
+        (1, Run("rollback")),
+        // ON CONFLICT racing an in-progress insert
+        (0, Run("begin")),
+        (0, Run("insert into acc values (3, 1)")),
+        (
+            1,
+            Blocks(
+                "insert into acc values (3, 2) on conflict (id) do update set bal = acc.bal + excluded.bal returning *",
+            ),
+        ),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("insert into acc values (4, 1)")),
+        (
+            1,
+            Blocks("insert into acc values (4, 2) on conflict do nothing returning *"),
+        ),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("insert into acc values (5, 1)")),
+        (
+            1,
+            Blocks(
+                "insert into acc values (5, 2) on conflict (id) do update set bal = 99 returning *",
+            ),
+        ),
+        (0, Run("rollback")),
+        (1, Await),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select count(*) from acc")),
+        (0, Run("insert into acc values (6, 1)")),
+        (
+            1,
+            Run("insert into acc values (6, 2) on conflict do nothing"),
+        ),
+        (1, Run("rollback")),
+        (0, Run("select * from acc order by id")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P1-122: relation locks. LOCK TABLE waits for conflicting holders and
 /// NOWAIT fails; DROP TABLE waits for a reader's transaction; SELECT
 /// waits behind ALTER TABLE / TRUNCATE and then sees what committed;
