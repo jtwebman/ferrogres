@@ -733,7 +733,11 @@ impl CatalogSnapshot {
             }
             return cur.drop_index_rows(x, index);
         }
-        x.drop_storage(self.locator(x.cluster(), index)?);
+        let (c, loc) = (x.cluster(), self.locator(x.cluster(), index)?);
+        if let Some(i) = self.index(index) {
+            storage::predicate::transfer_to_heap(c, &loc, &self.locator(c, i.indrelid)?);
+        }
+        x.drop_storage(loc);
         self.drop_index_rows(x, index)
     }
 

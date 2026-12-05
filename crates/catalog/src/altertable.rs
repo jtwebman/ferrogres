@@ -232,6 +232,7 @@ impl CatalogSnapshot {
         };
         x.create_storage(new)?;
         x.copy_storage(old, new)?;
+        storage::predicate::transfer_to_heap(c, &old, &new);
         x.drop_storage(old);
         let mut rows = self.rows.clone();
         self.update_class(x, &mut rows, relid, |_, e| {

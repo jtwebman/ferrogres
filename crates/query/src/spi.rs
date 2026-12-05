@@ -693,7 +693,17 @@ impl<'a> Spi<'a> {
         if !self.readonly_func {
             self.xact.command_counter_increment()?;
             let mut snap = self.snapshot.borrow_mut();
-            if !self.fresh.get() && !self.xact_snapshot.get() {
+            if !self.snapshot_set.get() {
+                // the first of a transaction COMMIT/ROLLBACK started: a
+                // SERIALIZABLE one takes part in SSI from here
+                let g = self.env.guc.guc();
+                *snap = if g.get("transaction_isolation").as_deref() == Some("serializable") {
+                    let ro = g.get("transaction_read_only").as_deref() == Some("on");
+                    self.xact.serializable_snapshot(ro)
+                } else {
+                    self.xact.snapshot()
+                };
+            } else if !self.fresh.get() && !self.xact_snapshot.get() {
                 *snap = self.xact.snapshot();
             }
             self.fresh.set(true);

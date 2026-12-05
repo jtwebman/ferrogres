@@ -18,14 +18,15 @@
 //! serializable transaction overlapping it is left.
 //!
 //! Relations are named by relfilenode (temporary relations and those of
-//! initdb, below `FirstNormalObjectId`, don't take part).
+//! initdb, below `FirstNormalObjectId`, don't take part): a relation
+//! getting a new file has its locks carried over ([`transfer_to_heap`]).
 //!
 //! ponytail: one mutex for everything (upstream partitions its tables); no
 //! summarizing of old committed transactions into `pg_serial`, so memory
 //! grows with the serializable transactions overlapping the oldest running
-//! one; no RO-safe snapshots or DEFERRABLE waits (P2-21 slice c); no
-//! locks moved to the heap when an index is dropped or rebuilt, none
-//! dropped with a truncated table; no 2PC; the thresholds are the default
+//! one; no RO-safe snapshots or DEFERRABLE waits (P2-21 slice c); locks
+//! of a dropped or truncated table stay until their holders go (as
+//! upstream); no 2PC; the thresholds are the default
 //! `max_pred_locks_per_*` settings.
 
 use crate::heap::{self, HeapTuple, Tid, VacStatus};
@@ -61,6 +62,14 @@ impl Target {
             rel: r.rel,
             page: INVALID_BLOCK,
             off: 0,
+        }
+    }
+
+    fn relation_of(t: &Target) -> Target {
+        Target {
+            page: INVALID_BLOCK,
+            off: 0,
+            ..*t
         }
     }
 
@@ -180,6 +189,11 @@ struct State {
     global_xmin: Option<TransactionId>,
     can_partial_clear_through: u64,
     have_partial_cleared_through: u64,
+    /// Relations that got a new file ([`transfer_to_heap`]), old → new, so
+    /// locks moved to the old file later (an index rebuilt after its
+    /// heap, TRUNCATE) reach the new one too. Cleared when no
+    /// serializable transaction is left.
+    moved: HashMap<Target, Target>,
 }
 
 impl Default for State {
@@ -196,6 +210,7 @@ impl Default for State {
             global_xmin: None,
             can_partial_clear_through: 0,
             have_partial_cleared_through: 0,
+            moved: HashMap::new(),
         }
     }
 }
@@ -518,6 +533,9 @@ impl State {
             } else {
                 break;
             }
+        }
+        if self.sxacts.is_empty() {
+            self.moved.clear();
         }
     }
 }
@@ -905,11 +923,78 @@ fn transfer(c: &Cluster, rel: &RelFileLocator, old: u32, new: u32, remove_old: b
     }
 }
 
+/// `TransferPredicateLocksToHeapRelation`: relation `from` loses its page
+/// and tuple ids (an index dropped or rebuilt, a heap rewritten or
+/// truncated into a new file), so whoever holds a SIREAD lock on it gets
+/// a relation lock on heap `to` (the index's heap, or the heap's new
+/// file). Locks are named by file, so the old file's stay, in case we
+/// roll back; upstream names them by OID and drops them.
+pub fn transfer_to_heap(c: &Cluster, from: &RelFileLocator, to: &RelFileLocator) {
+    if !needed(from) {
+        return;
+    }
+    let mut st = c.predicate.lock();
+    if st.sxacts.is_empty() {
+        return;
+    }
+    let (from, mut to) = (Target::relation(from), Target::relation(to));
+    if from != to {
+        st.moved.insert(from, to);
+    }
+    let mut holders: Vec<u64> = (st.targets.iter())
+        .filter(|(t, _)| Target::relation_of(t) == from)
+        .flat_map(|(_, h)| h.iter().copied())
+        .collect();
+    holders.sort_unstable();
+    holders.dedup();
+    if holders.is_empty() {
+        return;
+    }
+    let mut seen = HashSet::new();
+    while seen.insert(to) {
+        for &h in &holders {
+            st.acquire(h, to);
+        }
+        match st.moved.get(&to) {
+            Some(&next) => to = next,
+            None => break,
+        }
+    }
+}
+
+/// `CheckTableForSerializableConflictIn`: TRUNCATE or DROP TABLE of heap
+/// `rel` deletes every row, so each SIREAD lock on it, of any granularity,
+/// is an rw-edge into us.
+pub fn check_table_conflict_in(x: &Transaction, rel: &RelFileLocator) -> Result<()> {
+    let Some(id) = x.sxact.get() else {
+        return Ok(());
+    };
+    if !needed(rel) {
+        return Ok(());
+    }
+    let mut st = x.cluster().predicate.lock();
+    if let Some(s) = st.sx_mut(id) {
+        s.did_write = true;
+    }
+    let heap = Target::relation(rel);
+    let mut tags: Vec<Target> = (st.targets.keys())
+        .filter(|t| Target::relation_of(t) == heap)
+        .copied()
+        .collect();
+    tags.sort_unstable();
+    for t in tags {
+        st.conflicts_in(id, t, false)?;
+    }
+    Ok(())
+}
+
 impl Cluster {
-    /// `GetPredicateLockStatusData`: every SIREAD lock, with its holder's pid.
+    /// `GetPredicateLockStatusData`: every SIREAD lock, with its holder's
+    /// pid; not those left on a relation's old file ([`transfer_to_heap`]).
     pub fn predicate_lock_status(&self) -> Vec<(i32, Target)> {
         let st = self.predicate.lock();
         let mut v: Vec<(i32, Target)> = (st.targets.iter())
+            .filter(|(t, _)| !st.moved.contains_key(&Target::relation_of(t)))
             .flat_map(|(t, hs)| hs.iter().filter_map(|h| st.sx(*h).map(|s| (s.pid, *t))))
             .collect();
         v.sort_unstable();

@@ -1403,6 +1403,13 @@ impl CatalogSnapshot {
         };
         self.create_rel_storage(x, new, rel.relpersistence)?;
         let index = rel.relkind == b'i';
+        // SSI locks name the file: carry them to the new one (an index's
+        // to its heap, reindex_index)
+        let heap = match self.index(relid) {
+            Some(i) => self.locator(x.cluster(), i.indrelid)?,
+            None => new,
+        };
+        storage::predicate::transfer_to_heap(x.cluster(), &old, &heap);
         let am = self.am_kind(rel.relam);
         if index && am == storage::gin::GIN_AM_OID {
             storage::gin::build::build_empty(x.cluster(), new, storage::Fork::Main)?;
@@ -1582,6 +1589,8 @@ impl CatalogSnapshot {
             ..old
         };
         self.create_rel_storage(x, new, rel.relpersistence)?;
+        // TransferPredicateLocksToHeapRelation: the rows get new ctids
+        storage::predicate::transfer_to_heap(x.cluster(), &old, &new);
         if relid < storage::xact::FIRST_NORMAL_OBJECT_ID {
             return self.rewrite_catalog(x, &rel, NewStorage { old, new });
         }
