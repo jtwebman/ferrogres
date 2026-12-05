@@ -3602,7 +3602,7 @@ impl Rel<'_, '_> {
             (v.varno == rti && v.varlevelsup == 0).then(|| {
                 let unique = cost::has_unique_index(self.cat, relid, v.varattno);
                 let st = cost::ColStat::of(self.cat, relid, v.varattno, self.tuples, unique);
-                (rti, self.tuples, self.base_rows, st)
+                (rti, self.tuples, self.base_rows, st, relid)
             })
         })
     }

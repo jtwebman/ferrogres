@@ -1228,6 +1228,12 @@ pub fn func_volatility(cat: &CatalogSnapshot, e: &Expr, v: u8) -> bool {
 
 /// `clause_selectivity` with no statistics.
 pub fn clause_selectivity(cat: &CatalogSnapshot, e: &Expr, col: ColInfo) -> f64 {
+    clause_sel(cat, e, col, None)
+}
+
+/// `clause_selectivity_ext`: [`clause_selectivity`] where `ext` has the
+/// extended statistics of the clause's relation.
+pub(crate) fn clause_sel(cat: &CatalogSnapshot, e: &Expr, col: ColInfo, ext: Ext) -> f64 {
     match e {
         Expr::Const(c) => match &c.value {
             None => 0.0,
@@ -1241,11 +1247,25 @@ pub fn clause_selectivity(cat: &CatalogSnapshot, e: &Expr, col: ColInfo) -> f64 
                 .unwrap_or(0.5)
         }
         Expr::Bool(b) => match b.boolop {
-            BoolExprType::And => clauselist_selectivity(cat, &b.args, col),
-            BoolExprType::Or => b.args.iter().fold(0.0, |s1, a| {
-                let s2 = clause_selectivity(cat, a, col);
-                s1 + s2 - s1 * s2
-            }),
+            BoolExprType::And => {
+                let refs: Vec<&Expr> = b.args.iter().collect();
+                clauselist_sel(cat, &refs, col, ext)
+            }
+            // clauselist_selectivity_or
+            BoolExprType::Or => {
+                let refs: Vec<&Expr> = b.args.iter().collect();
+                let mut done = vec![false; refs.len()];
+                let mut s1 = match ext {
+                    Some(x) => x.clauselist_selectivity(cat, &refs, col, &mut done, true),
+                    None => 0.0,
+                };
+                for (a, _) in refs.iter().zip(&done).filter(|(_, d)| !**d) {
+                    let s2 = clause_sel(cat, a, col, ext);
+                    s1 = s1 + s2 - s1 * s2;
+                }
+                s1
+            }
+            // its argument isn't a RestrictInfo: no extended statistics
             BoolExprType::Not => 1.0 - clause_selectivity(cat, &b.args[0], col),
         },
         Expr::NullTest(n) => {
@@ -1415,14 +1435,28 @@ pub fn clauselist_selectivity(cat: &CatalogSnapshot, es: &[Expr], col: ColInfo) 
 
 /// [`clauselist_selectivity`] over borrowed clauses.
 pub fn clauselist_selectivity_of(cat: &CatalogSnapshot, es: &[&Expr], col: ColInfo) -> f64 {
+    clauselist_sel(cat, es, col, None)
+}
+
+/// The extended statistics of a relation, for clauses over it.
+pub(crate) type Ext<'a, 'b> = Option<&'a super::extstats::ExtRel<'b>>;
+
+/// `clauselist_selectivity_ext`: [`clauselist_selectivity_of`] where
+/// `ext` has the extended statistics of the clauses' relation, which
+/// estimate the clauses they cover first.
+pub(crate) fn clauselist_sel(cat: &CatalogSnapshot, es: &[&Expr], col: ColInfo, ext: Ext) -> f64 {
     if es.len() == 1 {
-        return clause_selectivity(cat, es[0], col);
+        return clause_sel(cat, es[0], col, ext);
     }
-    let mut s1 = 1.0;
+    let mut done = vec![false; es.len()];
+    let mut s1 = match ext {
+        Some(x) => x.clauselist_selectivity(cat, es, col, &mut done, false),
+        None => 1.0,
+    };
     // (expression, low bound, high bound), newest first like rqlist
     let mut ranges: Vec<(&Expr, Option<f64>, Option<f64>)> = Vec::new();
-    for &e in es {
-        let s2 = clause_selectivity(cat, e, col);
+    for (&e, _) in es.iter().zip(&done).filter(|(_, d)| !**d) {
+        let s2 = clause_sel(cat, e, col, ext);
         if let Some((var, lo)) = range_clause(cat, e) {
             let i = match ranges.iter().position(|r| r.0 == var) {
                 Some(i) => i,
@@ -1482,6 +1516,7 @@ pub(crate) fn selectivity_with_index_exprs(
     // (expression, index, column, unique, tuples, acl_denied)
     let mut cands: Vec<(Expr, Oid, i16, bool, f64, bool)> = Vec::new();
     let mut seen: Vec<usize> = Vec::new();
+    let mut statlists = Vec::new();
     for v in es.iter().flat_map(|e| e.vars()) {
         if v.varlevelsup != 0 || seen.contains(&v.varno) {
             continue;
@@ -1519,9 +1554,46 @@ pub(crate) fn selectivity_with_index_exprs(
                 ));
             }
         }
+        // then the expressions of extended statistics objects (their
+        // statistics are the object's, `ColStat::of` the expression's
+        // position)
+        let stats = super::extstats::statlist(cat, relid, v.varno);
+        for st in stats
+            .iter()
+            .filter(|s| s.kind == super::extstats::EXPRESSIONS)
+        {
+            for (k, e) in st.exprs.iter().enumerate() {
+                cands.push((
+                    strip(e).clone(),
+                    st.oid,
+                    k as i16 + 1,
+                    false,
+                    tuples,
+                    denied,
+                ));
+            }
+        }
+        statlists.push((v.varno, stats));
     }
+    // find_single_rel_for_clauses
+    let mut rels = es
+        .iter()
+        .flat_map(|e| e.vars())
+        .filter(|v| v.varlevelsup == 0);
+    let single = rels
+        .next()
+        .map(|v| v.varno)
+        .filter(|&r| rels.all(|v| v.varno == r));
+    let ext = single
+        .and_then(|r| statlists.into_iter().find(|s| s.0 == r))
+        .filter(|s| !s.1.is_empty())
+        .map(|(varno, stats)| super::extstats::ExtRel {
+            varno,
+            stats,
+            subst: cands.iter().map(|c| &c.0).collect(),
+        });
     if cands.is_empty() {
-        return clauselist_selectivity_of(cat, es, col);
+        return clauselist_sel(cat, es, col, ext.as_ref());
     }
     fn subst(cands: &[(Expr, Oid, i16, bool, f64, bool)], e: &mut Expr) {
         if !matches!(e, Expr::Var(_))
@@ -1545,7 +1617,7 @@ pub(crate) fn selectivity_with_index_exprs(
         .collect();
     let refs: Vec<&Expr> = owned.iter().collect();
     let n = cands.len();
-    clauselist_selectivity_of(cat, &refs, &|v| {
+    let col = |v: &Var| {
         if v.varno > usize::MAX - n {
             let (_, ix, attno, unique, tuples, acl_denied) = cands[usize::MAX - v.varno];
             Some(ColStat {
@@ -1555,7 +1627,8 @@ pub(crate) fn selectivity_with_index_exprs(
         } else {
             col(v)
         }
-    })
+    };
+    clauselist_sel(cat, &refs, &col, ext.as_ref())
 }
 
 /// A `<`/`>`-style clause on one relation against a pseudo-constant:
@@ -2143,57 +2216,88 @@ fn semi_clause_selectivity(
 }
 
 /// A column's relation: (key, tuples, rows after its restrictions, the
-/// column).
-pub type RelInfo<'a> = &'a dyn Fn(&Var) -> Option<(usize, f64, f64, ColStat)>;
+/// column, the table scanned (0: not a table, no extended statistics)).
+pub type RelInfo<'a> = &'a dyn Fn(&Var) -> Option<GroupRelInfo>;
 
-/// `estimate_num_groups` without statistics: the Vars of the grouping
-/// expressions, per relation (`rel` gives its tuples and rows), each
-/// `DEFAULT_NUM_DISTINCT` or the relation's size, clamped to the input.
+/// What [`RelInfo`] gives.
+pub type GroupRelInfo = (usize, f64, f64, ColStat, Oid);
+
+type GroupRel = Option<GroupRelInfo>;
+
+/// One `GroupVarInfo`: a Var, or an expression with statistics.
+enum GroupItem<'e> {
+    Var(&'e Var),
+    Expr(&'e Expr),
+}
+
+/// `estimate_num_groups`: the Vars of the grouping expressions (an
+/// expression an extended statistics object has statistics on counts as
+/// one), per relation (`rel` gives its tuples and rows), each
+/// `DEFAULT_NUM_DISTINCT` or the relation's size unless analyzed, a
+/// relation's several taken together where an extended statistics
+/// object has their ndistinct (`estimate_multivariate_ndistinct`),
+/// clamped to the input.
 pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
-    let mut vars: Vec<&Var> = Vec::new();
-    for e in exprs {
+    // (item, its relation, ndistinct)
+    let mut vars: Vec<(GroupItem, GroupRel, f64)> = Vec::new();
+    for &e in exprs {
         // a variable-free volatile item: each row its own group
         // (selfuncs.c estimate_num_groups)
         if e.vars().is_empty() && func_volatility(cat, e, b'v') {
             return input_rows;
         }
-        for v in e.vars() {
+        if let Some((info, nd)) = expr_numdistinct(cat, e, rel) {
             if !vars
                 .iter()
-                .any(|x| x.varno == v.varno && x.varattno == v.varattno)
+                .any(|x| matches!(x.0, GroupItem::Expr(y) if y == e))
             {
-                vars.push(v);
+                vars.push((GroupItem::Expr(e), Some(info), nd));
+            }
+            continue;
+        }
+        for v in e.vars() {
+            let same = |x: &(GroupItem, GroupRel, f64)| matches!(x.0, GroupItem::Var(y) if y.varno == v.varno && y.varattno == v.varattno);
+            if !vars.iter().any(same) {
+                let info = rel(v);
+                vars.push((GroupItem::Var(v), info, numdistinct(v, info.map(|i| i.3))));
             }
         }
     }
     if vars.is_empty() {
         return 1.0;
     }
-    // group by relation: (key, tuples, rows, product, count, max)
-    let mut rels: Vec<(Option<usize>, f64, f64, f64, usize, f64)> = Vec::new();
-    for v in vars {
-        let info = rel(v);
-        let nd = numdistinct(v, info.map(|i| i.3));
-        let key = info.map(|i| i.0);
-        match rels.iter_mut().find(|r| r.0.is_some() && r.0 == key) {
-            Some(r) => {
-                r.3 *= nd;
-                r.4 += 1;
-                r.5 = r.5.max(nd);
-            }
-            None => rels.push((
-                key,
-                info.map_or(0.0, |i| i.1),
-                info.map_or(0.0, |i| i.2),
-                nd,
-                1,
-                nd,
-            )),
+    // group by relation, in order of appearance
+    let mut rels: Vec<Vec<usize>> = Vec::new();
+    for (i, x) in vars.iter().enumerate() {
+        let key = x.1.map(|i| i.0);
+        match (rels.iter_mut()).find(|r| key.is_some() && vars[r[0]].1.map(|i| i.0) == key) {
+            Some(r) => r.push(i),
+            None => rels.push(vec![i]),
         }
     }
     let mut n = 1.0;
-    for (key, tuples, rows, mut d, cnt, max) in rels {
-        if key.is_some() && tuples > 0.0 {
+    for members in rels {
+        let info = vars[members[0]].1;
+        let (mut d, mut max, mut cnt) = (1.0f64, 1.0f64, 0);
+        let mut rest = members;
+        while !rest.is_empty() {
+            if let Some((mv, left)) = multivariate_ndistinct(cat, &vars, &rest) {
+                d *= mv;
+                max = max.max(mv);
+                cnt += 1;
+                rest = left;
+            } else {
+                for i in rest {
+                    d *= vars[i].2;
+                    max = max.max(vars[i].2);
+                    cnt += 1;
+                }
+                break;
+            }
+        }
+        if let Some((_, tuples, rows, _, _)) = info
+            && tuples > 0.0
+        {
             let clamp = if cnt > 1 {
                 let c = tuples * 0.1;
                 if c < max { max.min(tuples) } else { c }
@@ -2209,6 +2313,176 @@ pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: 
         n *= d;
     }
     n.ceil().min(input_rows).max(1.0)
+}
+
+/// `examine_variable` of a grouping expression over one table that an
+/// extended statistics object has statistics on: its relation and
+/// `get_variable_numdistinct`.
+fn expr_numdistinct(cat: &CatalogSnapshot, e: &Expr, rel: RelInfo) -> Option<(GroupRelInfo, f64)> {
+    let e = strip(e);
+    if matches!(e, Expr::Var(_)) {
+        return None;
+    }
+    let vars = e.vars();
+    let v = *vars.first()?;
+    if vars
+        .iter()
+        .any(|x| x.varlevelsup != 0 || x.varno != v.varno)
+    {
+        return None;
+    }
+    let info = rel(v)?;
+    if info.4 == 0 {
+        return None;
+    }
+    let stats = super::extstats::statlist(cat, info.4, v.varno);
+    let (oid, pos) = (stats.iter())
+        .filter(|s| s.kind == super::extstats::EXPRESSIONS)
+        .find_map(|s| Some((s.oid, s.exprs.iter().position(|x| strip(x) == e)?)))?;
+    let st = ColStat::of(cat, oid, pos as i16 + 1, info.1, false);
+    st.stats?;
+    let Expr::Var(dummy) = crate::analyze::var(0, 0, e.typ(), e.typmod(), 0) else {
+        return None;
+    };
+    Some((info, numdistinct(&dummy, Some(st))))
+}
+
+/// `estimate_multivariate_bucketsize`: the bucket size of a hash join's
+/// inner keys `keys` that a relation's extended statistics have the
+/// ndistinct of together (1 if none), and the positions of the other keys
+/// (to estimate one by one). `table` gives a relation's table.
+pub(crate) fn multivariate_bucketsize(
+    cat: &CatalogSnapshot,
+    keys: &[&Expr],
+    table: &dyn Fn(usize) -> Option<Oid>,
+) -> (f64, Vec<usize>) {
+    if keys.len() <= 1 {
+        return (1.0, (0..keys.len()).collect());
+    }
+    let mut clauses: Vec<usize> = (0..keys.len()).collect();
+    let mut other = Vec::new();
+    let mut ndistinct = 1.0f64;
+    while !clauses.is_empty() {
+        let mut group: Option<(usize, Oid)> = None;
+        // (item, relation, ndistinct) and the key each came from
+        let mut vars: Vec<(GroupItem, GroupRel, f64)> = Vec::new();
+        let mut origin = Vec::new();
+        let mut keep = Vec::new();
+        for &k in &clauses {
+            let e = keys[k];
+            let rels: std::collections::BTreeSet<usize> = (e.vars().into_iter())
+                .filter(|v| v.varlevelsup == 0)
+                .map(|v| v.varno)
+                .collect();
+            let single = (rels.len() == 1).then(|| *rels.first().unwrap());
+            let rel = single.and_then(|r| Some((r, table(r)?)));
+            let Some((r, relid)) =
+                rel.filter(|&(r, relid)| !super::extstats::statlist(cat, relid, r).is_empty())
+            else {
+                other.push(k);
+                continue;
+            };
+            match group {
+                None => group = Some((r, relid)),
+                Some((g, _)) if g != r => {
+                    keep.push(k);
+                    continue;
+                }
+                _ => {}
+            }
+            let item = match e {
+                Expr::Var(v) => GroupItem::Var(v),
+                _ => GroupItem::Expr(e),
+            };
+            let dup = vars.iter().any(|x| match (&x.0, &item) {
+                (GroupItem::Var(a), GroupItem::Var(b)) => a == b,
+                (GroupItem::Expr(a), GroupItem::Expr(b)) => a == b,
+                _ => false,
+            });
+            if dup {
+                keep.push(k);
+                continue;
+            }
+            vars.push((item, Some((r, 0.0, 0.0, ColStat::default(), relid)), 0.0));
+            origin.push(k);
+        }
+        clauses = keep;
+        if vars.len() < 2 {
+            other.extend(origin);
+            continue;
+        }
+        let mut rest: Vec<usize> = (0..vars.len()).collect();
+        while let Some((mv, left)) = multivariate_ndistinct(cat, &vars, &rest) {
+            ndistinct = ndistinct.max(mv);
+            rest = left;
+        }
+        other.extend(rest.into_iter().map(|i| origin[i]));
+    }
+    (1.0 / ndistinct, other)
+}
+
+/// `estimate_multivariate_ndistinct`: the ndistinct of the extended
+/// statistics object over most of the items `rest` (of one relation),
+/// and the items it doesn't cover.
+fn multivariate_ndistinct(
+    cat: &CatalogSnapshot,
+    vars: &[(GroupItem, GroupRel, f64)],
+    rest: &[usize],
+) -> Option<(f64, Vec<usize>)> {
+    use super::extstats::{NDISTINCT, StatInfo};
+    let (varno, _, _, _, relid) = vars[*rest.first()?].1?;
+    if relid == 0 {
+        return None;
+    }
+    let stats = super::extstats::statlist(cat, relid, varno);
+    let in_keys = |st: &StatInfo, i: usize| match vars[i].0 {
+        GroupItem::Var(v) => v.varattno > 0 && st.keys.contains(&v.varattno),
+        GroupItem::Expr(_) => false,
+    };
+    let expr_pos = |st: &StatInfo, i: usize| match vars[i].0 {
+        GroupItem::Expr(e) => st.exprs.iter().position(|x| x == e),
+        GroupItem::Var(_) => None,
+    };
+    let (mut best, mut nv, mut ne) = (None, 0, 0);
+    for st in stats.iter().filter(|s| s.kind == NDISTINCT) {
+        let sv = rest.iter().filter(|&&i| in_keys(st, i)).count();
+        let se = rest.iter().filter(|&&i| expr_pos(st, i).is_some()).count();
+        if sv + se < 2 {
+            continue;
+        }
+        if se > ne || (se == ne && sv > nv) {
+            (best, nv, ne) = (Some(st), sv, se);
+        }
+    }
+    let st = best?;
+    let d = cat.statext_data(st.oid, false)?.get(2)?.as_ref()?;
+    let items = types::pgstats::ndistinct_deserialize(d.as_bytes()).ok()?;
+    let offset = if st.exprs.is_empty() {
+        0
+    } else {
+        st.exprs.len() as i32 + 1
+    };
+    let mut matched = std::collections::BTreeSet::new();
+    for &i in rest {
+        match vars[i].0 {
+            GroupItem::Var(v) if in_keys(st, i) => {
+                matched.insert(v.varattno as i32 + offset);
+            }
+            _ => {
+                if let Some(p) = expr_pos(st, i) {
+                    matched.insert(-(p as i32 + 1) + offset);
+                }
+            }
+        }
+    }
+    let item = items.iter().find(|it| {
+        it.attrs.len() == matched.len()
+            && (it.attrs.iter()).all(|a| matched.contains(&(*a as i32 + offset)))
+    })?;
+    let left = (rest.iter().copied())
+        .filter(|&i| !in_keys(st, i) && expr_pos(st, i).is_none())
+        .collect();
+    Some((item.ndistinct, left))
 }
 
 #[cfg(test)]

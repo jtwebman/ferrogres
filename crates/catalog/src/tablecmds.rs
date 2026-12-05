@@ -1344,6 +1344,9 @@ impl CatalogSnapshot {
             cur.delete_where(x, crate::PG_STATISTIC_EXT_DATA, 1, |v| {
                 stxs.contains(&o(v, 0))
             })?;
+            let mut m = (*rows.statext_data.0).clone();
+            m.retain(|k, _| !stxs.contains(&k.0));
+            rows.statext_data = crate::StatExtData(std::sync::Arc::new(m));
         }
         Ok(CatalogSnapshot::new(self.db, rows))
     }

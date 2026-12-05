@@ -59,6 +59,7 @@ mod analyzejoins;
 pub(crate) mod clauses;
 pub mod cost;
 mod equivclass;
+pub(crate) mod extstats;
 mod gsets;
 pub mod indxpath;
 pub(crate) mod inherit;

@@ -83,3 +83,72 @@ impl CatalogSnapshot {
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }
+
+/// pg_statistic_ext_data rows by `(stxoid, stxdinherit)` (the
+/// `STATEXTDATASTXOID` syscache); equal like [`Statistics`].
+#[derive(Clone, Debug, Default)]
+pub struct StatExtData(pub Arc<HashMap<(Oid, bool), Arc<Tuple>>>);
+
+impl PartialEq for StatExtData {
+    fn eq(&self, o: &StatExtData) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+fn ext_key(t: &[Option<types::Datum>]) -> (Oid, bool) {
+    (
+        t[0].as_ref().map_or(0, |d| d.as_oid()),
+        t[1].as_ref().is_some_and(|d| d.as_bool()),
+    )
+}
+
+/// Every committed pg_statistic_ext_data row.
+pub(crate) fn read_statext_data(c: &Cluster, s: &CatalogSnapshot) -> Result<StatExtData> {
+    let relid = crate::PG_STATISTIC_EXT_DATA;
+    let desc = s.tuple_desc(relid);
+    let mut m = HashMap::new();
+    for t in c.scan(s.locator(c, relid)?)? {
+        let v = t?.deform(c, &desc)?;
+        m.insert(ext_key(&v), Arc::new(v));
+    }
+    Ok(StatExtData(Arc::new(m)))
+}
+
+impl CatalogSnapshot {
+    /// An extended statistics object's data row (`STATEXTDATASTXOID`).
+    pub fn statext_data(&self, stxoid: Oid, inh: bool) -> Option<&Tuple> {
+        self.rows.statext_data.0.get(&(stxoid, inh)).map(|t| &**t)
+    }
+
+    /// Insert or replace a pg_statistic_ext_data row (`statext_store`);
+    /// the snapshot that sees it.
+    pub fn put_statext_data(&self, x: &Transaction, t: Tuple) -> Result<CatalogSnapshot> {
+        let k = ext_key(&t);
+        self.catalog_upsert(x, crate::PG_STATISTIC_EXT_DATA, |v| ext_key(v) == k, &t)?;
+        x.command_counter_increment()?;
+        let mut m = (*self.rows.statext_data.0).clone();
+        m.insert(k, Arc::new(t));
+        let mut rows = self.rows.clone();
+        rows.statext_data = StatExtData(Arc::new(m));
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// Delete the data rows `del(stxoid, inh)` picks; the snapshot
+    /// without them.
+    pub fn clear_statext_data(
+        &self,
+        x: &Transaction,
+        del: impl Fn(Oid, bool) -> bool,
+    ) -> Result<CatalogSnapshot> {
+        self.catalog_delete(x, crate::PG_STATISTIC_EXT_DATA, 2, |v| {
+            let k = ext_key(v);
+            del(k.0, k.1)
+        })?;
+        x.command_counter_increment()?;
+        let mut m = (*self.rows.statext_data.0).clone();
+        m.retain(|k, _| !del(k.0, k.1));
+        let mut rows = self.rows.clone();
+        rows.statext_data = StatExtData(Arc::new(m));
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+}

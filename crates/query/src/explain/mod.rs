@@ -4935,10 +4935,14 @@ impl<'a> Estimator<'a> {
             .map(|c| self.selectivity(&[c], lvl))
             .product();
         let tuples = clamp_row_est(sel * o.rows * i.rows);
+        let (mv_bucket, other) = cost::multivariate_bucketsize(self.cat, keys, &|varno| {
+            let r = self.rels.borrow().get(&(lvl, varno))?.2;
+            (r != 0).then_some(r)
+        });
         let bucket = |nb: f64| {
-            keys.iter()
-                .map(|k| self.bucketsize(k, nb, lvl))
-                .fold((1.0, 1.0), |(b, m): (f64, f64), (tb, tm)| {
+            (other.iter())
+                .map(|&k| self.bucketsize(keys[k], nb, lvl))
+                .fold((mv_bucket, 1.0), |(b, m): (f64, f64), (tb, tm)| {
                     (b.min(tb), if tm > 0.0 { m.min(tm) } else { m })
                 })
         };
@@ -5164,8 +5168,7 @@ impl<'a> Estimator<'a> {
     pub(crate) fn unique_est(&self, input: Est, keys: &[&Expr], hashed: bool, lvl: usize) -> Est {
         let rels = self.rels.borrow();
         let ng = cost::num_groups(self.cat, keys, input.rows, &|v| {
-            let r = rels.get(&(lvl, v.varno))?;
-            Some((v.varno, r.0, r.1, self.col_stat(&rels, lvl, v)?))
+            self.group_rel(&rels, lvl, v)
         });
         let cp = self.cp;
         let n = keys.len() as f64;
@@ -5193,10 +5196,7 @@ impl<'a> Estimator<'a> {
     /// default guess went into it (`SELFLAG_USED_DEFAULT`).
     pub(crate) fn num_groups(&self, exprs: &[&Expr], input_rows: f64, lvl: usize) -> (f64, bool) {
         let rels = self.rels.borrow();
-        let info = |v: &Var| {
-            let r = rels.get(&(lvl, v.varno))?;
-            Some((v.varno, r.0, r.1, self.col_stat(&rels, lvl, v)?))
-        };
+        let info = |v: &Var| self.group_rel(&rels, lvl, v);
         let default = (exprs.iter())
             .flat_map(|e| e.vars())
             .any(|v| cost::numdistinct_ex(v, info(v).map(|i| i.3)).1);
@@ -5282,9 +5282,19 @@ impl<'a> Estimator<'a> {
         let exprs: Vec<&Expr> = cs.iter().map(|c| &*c.expr).collect();
         let rels = self.rels.borrow();
         cost::num_groups(self.cat, &exprs, input_rows, &|v| {
-            let r = rels.get(&(lvl, v.varno))?;
-            Some((v.varno, r.0, r.1, self.col_stat(&rels, lvl, v)?))
+            self.group_rel(&rels, lvl, v)
         })
+    }
+
+    /// A grouping Var's relation (`cost::RelInfo`).
+    fn group_rel(
+        &self,
+        rels: &HashMap<(usize, usize), RelStat>,
+        lvl: usize,
+        v: &Var,
+    ) -> Option<cost::GroupRelInfo> {
+        let r = rels.get(&(lvl, v.varno))?;
+        Some((v.varno, r.0, r.1, self.col_stat(rels, lvl, v)?, r.2))
     }
 
     /// `build_setop_child_paths`' group estimate of a set operation input
