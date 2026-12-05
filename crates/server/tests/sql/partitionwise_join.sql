@@ -38,6 +38,12 @@ EXPLAIN (COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1, prt2 t2 WHERE t1.b = t2.a AN
 SELECT count(*) FROM prt1 t1, prt2 t2, prt1 t3 WHERE t1.a = t2.b AND t1.a = t3.a AND t1.b = 0;
 -- ORDER BY keys an equivalence class makes equal
 EXPLAIN (COSTS OFF) SELECT t1.a, t2.b FROM prt1_p1 t1, prt2_p1 t2 WHERE t1.a = t2.b ORDER BY t1.a, t2.b;
+-- full joins
+EXPLAIN (COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1 FULL JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;
+SELECT t1.a, t2.b FROM prt1 t1 FULL JOIN prt2 t2 ON t1.a = t2.b WHERE coalesce(t1.b, 0) + coalesce(t2.a, 0) = 0 ORDER BY t1.a, t2.b;
+EXPLAIN (COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1 FULL JOIN prt2 t2 ON t1.a = t2.b AND t1.c = t2.c ORDER BY t1.a, t2.b;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM prt1 t1 FULL JOIN prt2 t2 ON t1.a = t2.b;
+SELECT count(*) FROM prt1 t1 FULL JOIN prt2 t2 ON t1.a = t2.b;
 RESET enable_partitionwise_join;
 EXPLAIN (COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a;
 DROP TABLE prt1, prt2;

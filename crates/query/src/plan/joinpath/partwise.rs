@@ -373,7 +373,7 @@ impl<'s, 'a> Solver<'s, 'a> {
         if pa.scheme != pb.scheme
             || !matches!(
                 jointype,
-                JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti
+                JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Semi | JoinType::Anti
             )
             || !self.partkey_equi_join(a, b, quals)
         {
@@ -398,6 +398,11 @@ impl<'s, 'a> Solver<'s, 'a> {
                 JoinType::Semi | JoinType::Anti => {
                     keys.push(ok.clone());
                     nkeys.push(on.clone());
+                }
+                // ponytail: no COALESCE(outer, inner) key
+                JoinType::Full => {
+                    keys.push(Vec::new());
+                    nkeys.push(cat2(&cat2(ok, ik), &cat2(on, inn)));
                 }
                 _ => {
                     keys.push(ok.clone());
@@ -573,6 +578,86 @@ impl<'s, 'a> Solver<'s, 'a> {
             rels[p2].pw.as_mut().unwrap().kids[i] = c2;
             rels[j].pw.as_mut().unwrap().kids[i] = cj;
         }
+    }
+
+    /// A FULL (or unflattened LEFT / RIGHT) join item of two partitioned
+    /// tables: its partitionwise paths added to `list` (the join's).
+    pub(super) fn outer_partitionwise(&self, oj: &OuterJoin, list: &mut Vec<Path>) -> Result<()> {
+        fn one(p: &Problem) -> Option<(&Item, usize)> {
+            match &p.items[..] {
+                [it @ Item::Rel(r)] if p.ojs.is_empty() && p.consts.is_empty() => Some((it, *r)),
+                _ => None,
+            }
+        }
+        let (Some((li, lr)), Some((ri, rr))) = (one(&oj.left), one(&oj.right)) else {
+            return Ok(());
+        };
+        let wrap = |pw, r| JoinRel {
+            mask: 0,
+            relids: BTreeSet::from([r]),
+            rows: 0.0,
+            paths: Vec::new(),
+            partial: Vec::new(),
+            safe: false,
+            pw,
+        };
+        let (l, r) = (
+            wrap(self.base_pw(li, 1)?, lr),
+            wrap(self.base_pw(ri, 2)?, rr),
+        );
+        if l.pw.is_none() || r.pw.is_none() {
+            return Ok(());
+        }
+        let (a, b, jt) = match oj.jointype {
+            JoinType::Right => (&r, &l, JoinType::Left),
+            jt => (&l, &r, jt),
+        };
+        let Some(mut pj) = self.joinrel_pw(a, b, jt, &oj.on) else {
+            return Ok(());
+        };
+        let (pl, pr) = (l.pw.as_deref().unwrap(), r.pw.as_deref().unwrap());
+        for i in 0..pj.kids.len() {
+            let kid = &self.kids[i];
+            let (kl, kr) = (&pl.kids[i], &pr.kids[i]);
+            let empty = |k: &Option<JoinRel>| k.as_ref().is_none_or(|k| kid.is_dummy(&k.paths));
+            let (ea, eb) = match oj.jointype {
+                JoinType::Right => (empty(kr), empty(kl)),
+                _ => (empty(kl), empty(kr)),
+            };
+            let skip = match jt {
+                JoinType::Left => ea,
+                _ => ea && eb,
+            };
+            if skip {
+                continue;
+            }
+            let (Some(kl), Some(kr)) = (kl, kr) else {
+                return Ok(());
+            };
+            let side = |k: &JoinRel| (k.paths.clone(), Vec::new(), k.relids.clone());
+            let (paths, _) = kid.outer_join_paths(oj, side(kl), side(kr))?;
+            pj.kids[i] = Some(JoinRel {
+                mask: 0,
+                relids: &kl.relids | &kr.relids,
+                rows: 0.0,
+                paths,
+                partial: Vec::new(),
+                safe: false,
+                pw: None,
+            });
+        }
+        let mut rel = JoinRel {
+            mask: 0,
+            relids: BTreeSet::from([lr, rr]),
+            rows: 0.0,
+            paths: std::mem::take(list),
+            partial: Vec::new(),
+            safe: false,
+            pw: Some(pj),
+        };
+        self.partitionwise_paths(&mut rel);
+        *list = rel.paths;
+        Ok(())
     }
 
     /// `generate_partitionwise_join_paths`: an Append of the child joins'
