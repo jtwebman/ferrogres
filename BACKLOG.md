@@ -1409,7 +1409,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: collate.icu.utf8 passes or leftovers listed; stock 0 diffs.
 
 ### P1-243 planner: constant folding after pull-up, whole rows computed at scans
-- status: doing (agent, branch p1-243)
+- status: done
+- note: eval_const_expressions re-run after pull-up in plan_level (per AND-part for WHERE/ON; custom-plan params); scans compute t.* in multi-rel SELECT levels (inheritance members compute child.*); outer-level whole-row field selects not folded; whole-row refs renumbered in merge_level after pull-up (fixed wrong rows with the scan change); P1-242 deparse rule narrowed. Hunks mostly flat (rangefuncs 15→14) since affected hunks have other diffs. Left: join nodes pass up join-only columns; elided single-partition Append q.* vs ((q.*)::q); SELECT ss FROM (subquery) ss JOIN keeps Subquery Scan in stock; Materialize over Result record-constant parens; single-rel levels build ROW above scan (output matches).
 - deps: —
 - owns: crates/query (plan: preprocess order / eval_const_expressions after pull_up_subqueries, scan whole-row Vars)
 - do: from P1-235/P1-240: folding runs before pull-up (ROW(1) vs '(1)'::record, unfolded (1 + 1), window run condition parens/InitPlan placement); scans don't compute whole rows (stock `Output: t.*, t.a`).
@@ -1422,6 +1423,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (indexcmds concurrent build), crates/storage (index build scan visibility)
 - do: 205 run: indexing passes alone but fails in the full schedule — after `delete from idxpart11 where b = 0; reindex index concurrently idxpart11_expr_idx;` we raise "division by zero": the build evaluates the index expression on the deleted (recently dead, held by other sessions' snapshots) row. Stock's concurrent builds (index_concurrently_build / validate_index) scan with a registered MVCC snapshot (heapam_index_build_range_scan with snapshot != SnapshotAny), so deleted rows aren't seen; non-concurrent builds index RECENTLY_DEAD tuples but upstream also handles expression errors there the same way (check). Reproduce with a second session holding an old snapshot (REPEATABLE READ transaction open) while deleting and reindexing.
 - done when: repro matches stock with a concurrent old snapshot; case in a stock test (two sessions); stock 0 diffs.
+
+### P1-247 partition-wise join (enable_partitionwise_join)
+- status: doing (agent, branch p1-247)
+- deps: —
+- owns: crates/query (plan: joinrels partition-wise join, partition bounds matching, child join rels, append of child joins)
+- do: 205 run: partition_join (105 hunks) — stock joins matching partitions pairwise when enable_partitionwise_join is on (joinrels.c try_partitionwise_join, partition_bounds_merge / partition_bounds_equal, build_child_join_rel, adjust_child_relids, generate_partitionwise_join_paths), incl. outer joins, multi-level partitioning, default/null partitions, unequal bounds merging (PG13+ advanced partition matching), and plans appending child joins. Then partition_aggregate (36 hunks) needs partition-wise aggregation (separate task).
+- done when: partition_join hunk count drops substantially (report); stock 0 diffs.
 
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
@@ -2135,6 +2143,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-243: constant folding after pull-up; whole rows at scans.
 - P1-246: concurrent index builds use an MVCC snapshot (indexing in full schedule).
 - P1-244: ICU collations sort like stock (Rust UCA, CLDR 49 root); oracle test identical.
 - P1-242: create_view passes (restrict_nonsystem_relation_kind, deparse fixes).
