@@ -82,6 +82,7 @@ horology
 identity
 index_including
 index_including_gist
+indexing
 indirect_toast
 inet
 infinite_recurse
