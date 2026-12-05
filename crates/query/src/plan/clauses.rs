@@ -139,7 +139,9 @@ pub(crate) fn expand_whole_row_null_tests(q: &mut Query, depth: u32, rti: usize)
                 if n.argisrow
                     && matches!(&*n.arg, Expr::Row(r) if r.wholerow.0 == rti && r.wholerow.2 == depth) =>
             {
-                let Expr::Row(r) = &*n.arg else { unreachable!() };
+                let Expr::Row(r) = &*n.arg else {
+                    unreachable!()
+                };
                 *e = row_null_test(r, n, |_| false);
             }
             Expr::SubLink(s) => expand_whole_row_null_tests(&mut s.subselect, depth + 1, rti),

@@ -526,7 +526,11 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::Var(v) => v.varattno == t.resno && v.varlevelsup == 0 && v.location.0 < 0,
             Expr::Const(c) => {
                 c.value.is_none()
-                    && self.io.cat.attribute(relid, t.resno).is_some_and(|a| a.attisdropped)
+                    && self
+                        .io
+                        .cat
+                        .attribute(relid, t.resno)
+                        .is_some_and(|a| a.attisdropped)
             }
             _ => false,
         };

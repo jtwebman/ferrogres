@@ -1477,15 +1477,14 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
                 // the row identity: ctid before the other tables' marks and
                 // RETURNING's columns; an inheritance tree's tableoid and
                 // ctid last
-                let inherited = (!children.is_empty())
-                    .then(|| (row.pop().flatten(), row.pop().flatten()));
+                let inherited =
+                    (!children.is_empty()).then(|| (row.pop().flatten(), row.pop().flatten()));
                 extra_row = row.split_off(row.len() - extras.len());
                 row.truncate(row.len() - nmarks);
                 let (ctid, tableoid) = match inherited {
-                    Some((ctid, tableoid)) => (
-                        ctid.expect("ctid"),
-                        tableoid.expect("tableoid").as_oid(),
-                    ),
+                    Some((ctid, tableoid)) => {
+                        (ctid.expect("ctid"), tableoid.expect("tableoid").as_oid())
+                    }
                     None => (row.pop().flatten().expect("ctid"), *relid),
                 };
                 let tid = tid_of(&ctid);

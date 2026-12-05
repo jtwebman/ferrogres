@@ -1098,12 +1098,13 @@ impl<'a, 'b> Dp<'a, 'b> {
                         .cat()
                         .typ(self.cat().base_type(t))
                         .is_some_and(|t| t.typrelid != 0);
-                self.buf.push_str(match (n.nulltesttype, n.argisrow || !rowtype) {
-                    (NullTestType::IsNull, true) => " IS NULL",
-                    (NullTestType::IsNotNull, true) => " IS NOT NULL",
-                    (NullTestType::IsNull, false) => " IS NOT DISTINCT FROM NULL",
-                    (NullTestType::IsNotNull, false) => " IS DISTINCT FROM NULL",
-                });
+                self.buf
+                    .push_str(match (n.nulltesttype, n.argisrow || !rowtype) {
+                        (NullTestType::IsNull, true) => " IS NULL",
+                        (NullTestType::IsNotNull, true) => " IS NOT NULL",
+                        (NullTestType::IsNull, false) => " IS NOT DISTINCT FROM NULL",
+                        (NullTestType::IsNotNull, false) => " IS DISTINCT FROM NULL",
+                    });
                 self.close();
             }
             Expr::BooleanTest(b) => {
@@ -1192,7 +1193,8 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::SubLink(s) => self.sublink(e, s),
             Expr::MergeSupportFunc(_) => self.buf.push_str("MERGE_ACTION()"),
             Expr::CurrentOf(c) if c.cursor_param > 0 => {
-                self.buf.push_str(&format!("CURRENT OF ${}", c.cursor_param));
+                self.buf
+                    .push_str(&format!("CURRENT OF ${}", c.cursor_param));
             }
             Expr::CurrentOf(c) => {
                 self.buf.push_str("CURRENT OF ");

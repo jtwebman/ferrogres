@@ -1978,7 +1978,9 @@ impl<'a> Ex<'a> {
                 for (id, a) in sp.par_params.iter().zip(&sp.args) {
                     let s = self.referent(a, ctx, l);
                     self.params.borrow_mut().insert(*id, s);
-                    self.param_refs.borrow_mut().insert(*id, (a.clone(), ctx, l));
+                    self.param_refs
+                        .borrow_mut()
+                        .insert(*id, (a.clone(), ctx, l));
                 }
                 sps.push(sp);
             }
