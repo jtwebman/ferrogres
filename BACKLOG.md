@@ -1439,6 +1439,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: P1-247 left: FULL joins (built through ferrogres' own outer-join path), sub-partitioned tables (recursive child join rels), partition_bounds_merge for unequal range/list bounds incl. default/NULL partitions, LATERAL refs / join PHVs / whole-row columns over the parent, Merge Append and parallel appends of child joins, child join widths counting qual-only columns (12 vs 8), redundant Join Filter stock keeps in 3-way NL over index scan, constraint-excluded tables as empty (not pruned). Then partition_aggregate (partition-wise aggregation) as a follow-up task.
 - done when: partition_join count drops substantially (report); stock 0 diffs.
 
+### P2-19 isolation suite: harness, baseline, triage (concurrency correctness — priority, human request 2026-12-04)
+- status: todo
+- deps: —
+- owns: scripts/isolation.sh (new), tests/isolation-passcount.txt + tests/isolation-passlist.txt (new), BACKLOG.md triage section only
+- do: upstream src/test/isolation (141 specs, isolation_schedule) has never run against ferrogres. Write scripts/isolation.sh [--check|--save] [port] modelled on scripts/ferro-regress.sh + regress.sh: start ferrogres (release build), run build/pg/src/test/isolation/pg_isolation_regress --schedule=upstream/src/test/isolation/isolation_schedule (with --use-existing/--host/--port like regress.sh, isolationtester from build/pg/src/test/isolation), print passed/total, save results/diffs under build/isolation/<port>/. First run it against the stock server to confirm stock passes all (note any that need special setup). Then run against ferrogres, record the baseline, and group failing specs by root cause (hang/timeout, wrong blocking, missing lock mode, missing error like "could not serialize access", deadlock detection, SKIP LOCKED/NOWAIT, advisory locks, SSI predicate locks, DDL vs DML locking, etc.). Add a watchdog per spec (a hung spec must not stall the run). Write the grouped triage as new backlog tasks P2-21.. (one per root cause, with spec names and the first diff lines), ordered by number of specs fixed; correctness (wrong results/lost updates) first. Wire `scripts/check.sh --isolation` (optional flag, like --regress).
+- done when: script runs end to end on stock (all pass) and ferrogres (baseline recorded); triage tasks added.
+
+### P2-20 crash/soak harness: kill -9 under load, verify durability and integrity (priority, human request 2026-12-04)
+- status: todo
+- deps: —
+- owns: scripts/crashtest.sh (new) + a small driver (Rust bin under crates/ or a script using build/pg-install/bin/pgbench + psql), tests/crashtest notes
+- do: repeated cycle: start ferrogres on a data dir (fsync on), run a concurrent workload (pgbench with a custom script on a ledger: transfers between accounts keeping the total constant, an append-only log table with client-recorded committed ids, some UPDATE-heavy HOT churn, inserts into a btree+GIN indexed table, occasional CREATE INDEX / VACUUM / CHECKPOINT), kill -9 the server at a random moment, restart (crash recovery), then verify: server starts; every transaction whose COMMIT was acknowledged is present and none that wasn't acknowledged-and-rolled-back is half-applied; ledger total unchanged; indexes consistent (bt_index_check / heap-vs-index counts via enable_seqscan off vs on); no duplicate/missing log ids; stock postgres (build/pg-install) can also start on the recovered data dir and agrees (pg_amcheck from stock). Configurable iterations/duration; logs + data dir kept on failure under build/crashtest/. Also a soak mode: long run without kills, checking invariants periodically and watching memory/fd growth. Report any failure as a backlog task with a reproducible seed.
+- done when: N≥50 kill cycles pass (or failures filed as tasks with repro); soak mode runs 30+ min clean (or failures filed).
+
 ### P1-192 TOAST write: keep stored compressed form on copy; CREATE TABLE column STORAGE clause
 - status: done
 - deps: —
