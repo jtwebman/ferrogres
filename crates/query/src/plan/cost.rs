@@ -1558,16 +1558,32 @@ pub(crate) fn selectivity_with_index_exprs(
         // statistics are the object's, `ColStat::of` the expression's
         // position)
         let stats = super::extstats::statlist(cat, relid, v.varno);
-        for st in stats.iter().filter(|s| s.kind == super::extstats::EXPRESSIONS) {
+        for st in stats
+            .iter()
+            .filter(|s| s.kind == super::extstats::EXPRESSIONS)
+        {
             for (k, e) in st.exprs.iter().enumerate() {
-                cands.push((strip(e).clone(), st.oid, k as i16 + 1, false, tuples, denied));
+                cands.push((
+                    strip(e).clone(),
+                    st.oid,
+                    k as i16 + 1,
+                    false,
+                    tuples,
+                    denied,
+                ));
             }
         }
         statlists.push((v.varno, stats));
     }
     // find_single_rel_for_clauses
-    let mut rels = es.iter().flat_map(|e| e.vars()).filter(|v| v.varlevelsup == 0);
-    let single = rels.next().map(|v| v.varno).filter(|&r| rels.all(|v| v.varno == r));
+    let mut rels = es
+        .iter()
+        .flat_map(|e| e.vars())
+        .filter(|v| v.varlevelsup == 0);
+    let single = rels
+        .next()
+        .map(|v| v.varno)
+        .filter(|&r| rels.all(|v| v.varno == r));
     let ext = single
         .and_then(|r| statlists.into_iter().find(|s| s.0 == r))
         .filter(|s| !s.1.is_empty())
@@ -2201,9 +2217,12 @@ fn semi_clause_selectivity(
 
 /// A column's relation: (key, tuples, rows after its restrictions, the
 /// column, the table scanned (0: not a table, no extended statistics)).
-pub type RelInfo<'a> = &'a dyn Fn(&Var) -> Option<(usize, f64, f64, ColStat, Oid)>;
+pub type RelInfo<'a> = &'a dyn Fn(&Var) -> Option<GroupRelInfo>;
 
-type GroupRel = Option<(usize, f64, f64, ColStat, Oid)>;
+/// What [`RelInfo`] gives.
+pub type GroupRelInfo = (usize, f64, f64, ColStat, Oid);
+
+type GroupRel = Option<GroupRelInfo>;
 
 /// One `GroupVarInfo`: a Var, or an expression with statistics.
 enum GroupItem<'e> {
@@ -2223,15 +2242,16 @@ pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: 
     let mut vars: Vec<(GroupItem, GroupRel, f64)> = Vec::new();
     for &e in exprs {
         if let Some((info, nd)) = expr_numdistinct(cat, e, rel) {
-            if !vars.iter().any(|x| matches!(x.0, GroupItem::Expr(y) if y == e)) {
+            if !vars
+                .iter()
+                .any(|x| matches!(x.0, GroupItem::Expr(y) if y == e))
+            {
                 vars.push((GroupItem::Expr(e), Some(info), nd));
             }
             continue;
         }
         for v in e.vars() {
-            let same = |x: &(GroupItem, GroupRel, f64)| {
-                matches!(x.0, GroupItem::Var(y) if y.varno == v.varno && y.varattno == v.varattno)
-            };
+            let same = |x: &(GroupItem, GroupRel, f64)| matches!(x.0, GroupItem::Var(y) if y.varno == v.varno && y.varattno == v.varattno);
             if !vars.iter().any(same) {
                 let info = rel(v);
                 vars.push((GroupItem::Var(v), info, numdistinct(v, info.map(|i| i.3))));
@@ -2293,18 +2313,17 @@ pub fn num_groups(cat: &CatalogSnapshot, exprs: &[&Expr], input_rows: f64, rel: 
 /// `examine_variable` of a grouping expression over one table that an
 /// extended statistics object has statistics on: its relation and
 /// `get_variable_numdistinct`.
-fn expr_numdistinct(
-    cat: &CatalogSnapshot,
-    e: &Expr,
-    rel: RelInfo,
-) -> Option<((usize, f64, f64, ColStat, Oid), f64)> {
+fn expr_numdistinct(cat: &CatalogSnapshot, e: &Expr, rel: RelInfo) -> Option<(GroupRelInfo, f64)> {
     let e = strip(e);
     if matches!(e, Expr::Var(_)) {
         return None;
     }
     let vars = e.vars();
     let v = *vars.first()?;
-    if vars.iter().any(|x| x.varlevelsup != 0 || x.varno != v.varno) {
+    if vars
+        .iter()
+        .any(|x| x.varlevelsup != 0 || x.varno != v.varno)
+    {
         return None;
     }
     let info = rel(v)?;

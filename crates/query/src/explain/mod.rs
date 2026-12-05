@@ -5143,7 +5143,9 @@ impl<'a> Estimator<'a> {
     /// (`cost_agg` `AGG_HASHED`) or a Unique (`create_unique_path`).
     pub(crate) fn unique_est(&self, input: Est, keys: &[&Expr], hashed: bool, lvl: usize) -> Est {
         let rels = self.rels.borrow();
-        let ng = cost::num_groups(self.cat, keys, input.rows, &|v| self.group_rel(&rels, lvl, v));
+        let ng = cost::num_groups(self.cat, keys, input.rows, &|v| {
+            self.group_rel(&rels, lvl, v)
+        });
         let cp = self.cp;
         let n = keys.len() as f64;
         if !hashed {
@@ -5174,7 +5176,10 @@ impl<'a> Estimator<'a> {
         let default = (exprs.iter())
             .flat_map(|e| e.vars())
             .any(|v| cost::numdistinct_ex(v, info(v).map(|i| i.3)).1);
-        (cost::num_groups(self.cat, exprs, input_rows, &info), default)
+        (
+            cost::num_groups(self.cat, exprs, input_rows, &info),
+            default,
+        )
     }
 
     /// `estimate_num_groups` over output columns `cols` of `child`.
@@ -5188,7 +5193,9 @@ impl<'a> Estimator<'a> {
         let cs: Vec<_> = cols.filter_map(|c| group_col(child, c, lvl)).collect();
         let exprs: Vec<&Expr> = cs.iter().map(|c| &*c.expr).collect();
         let rels = self.rels.borrow();
-        cost::num_groups(self.cat, &exprs, input_rows, &|v| self.group_rel(&rels, lvl, v))
+        cost::num_groups(self.cat, &exprs, input_rows, &|v| {
+            self.group_rel(&rels, lvl, v)
+        })
     }
 
     /// A grouping Var's relation (`cost::RelInfo`).
@@ -5197,7 +5204,7 @@ impl<'a> Estimator<'a> {
         rels: &HashMap<(usize, usize), RelStat>,
         lvl: usize,
         v: &Var,
-    ) -> Option<(usize, f64, f64, cost::ColStat, storage::Oid)> {
+    ) -> Option<cost::GroupRelInfo> {
         let r = rels.get(&(lvl, v.varno))?;
         Some((v.varno, r.0, r.1, self.col_stat(rels, lvl, v)?, r.2))
     }

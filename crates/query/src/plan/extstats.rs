@@ -55,7 +55,12 @@ pub(crate) fn statlist(cat: &CatalogSnapshot, relid: Oid, varno: usize) -> Vec<S
         let mut keys = st.stxkeys.clone();
         keys.sort_unstable();
         // pg_statistic_ext_data: stxdndistinct, stxddependencies, stxdmcv, stxdexpr
-        for (kind, i) in [(NDISTINCT, 2), (DEPENDENCIES, 3), (MCV, 4), (EXPRESSIONS, 5)] {
+        for (kind, i) in [
+            (NDISTINCT, 2),
+            (DEPENDENCIES, 3),
+            (MCV, 4),
+            (EXPRESSIONS, 5),
+        ] {
             if d.get(i).is_some_and(Option::is_some) {
                 out.push(StatInfo {
                     oid: st.oid,
@@ -279,7 +284,10 @@ impl ExtRel<'_> {
                 c.exprs.push(x.clone());
                 true
             }
-            Expr::Bool(b) => b.args.iter().all(|a| self.compatible_internal(cat, a, c, lp)),
+            Expr::Bool(b) => b
+                .args
+                .iter()
+                .all(|a| self.compatible_internal(cat, a, c, lp)),
             Expr::NullTest(n) => {
                 if matches!(*n.arg, Expr::Var(_)) {
                     return self.compatible_internal(cat, &n.arg, c, lp);
@@ -398,7 +406,8 @@ impl ExtRel<'_> {
                     // mcv_clause_selectivity_or
                     let new = self.match_bitmap(cat, st, &mcv, &[&origs[i]], false);
                     let (mcv_sel, base, total) = freqs(&new);
-                    let both: Vec<bool> = new.iter().zip(&or_matches).map(|(a, b)| *a && *b).collect();
+                    let both: Vec<bool> =
+                        new.iter().zip(&or_matches).map(|(a, b)| *a && *b).collect();
                     let (overlap_mcv, overlap_base, _) = freqs(&both);
                     for (o, n) in or_matches.iter_mut().zip(&new) {
                         *o |= *n;
@@ -466,7 +475,8 @@ impl ExtRel<'_> {
                         if fin(*mi, is_or) {
                             continue;
                         }
-                        let hit = f.is_some_and(|f| if left { call(f, v, k) } else { call(f, k, v) });
+                        let hit =
+                            f.is_some_and(|f| if left { call(f, v, k) } else { call(f, k, v) });
                         *mi = merge(*mi, is_or, hit);
                     }
                 }
