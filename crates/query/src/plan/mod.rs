@@ -4666,6 +4666,28 @@ impl Planner<'_, '_> {
         let mut sorted: Vec<&SortGroupClause> = Vec::new();
         if q.set_operations.is_none() {
             sorted = by.iter().flatten().collect();
+        } else if let Plan::Result {
+            child: Some(c), ..
+        } = &plan
+            && let Plan::SubqueryScan {
+                child: body,
+                level: None,
+                ..
+            } = &**c
+            && let Plan::Unique { keys, .. } = &**body
+        {
+            // a sorted UNION's rows come in its keys' order (the
+            // pathkeys of its Unique path): the ORDER BY keys that match
+            for sc in &q.sort_clause {
+                let same = |k: &SortKey, o: &SortKey| {
+                    (k.col, k.cmp_proc, k.reverse, k.nulls_first)
+                        == (o.col, o.cmp_proc, o.reverse, o.nulls_first)
+                };
+                match (keys.get(sorted.len()), sort_keys(cat, tl, &[sc])) {
+                    (Some(k), Ok(o)) if same(k, &o[0]) => sorted.push(sc),
+                    _ => break,
+                }
+            }
         }
         // make_pathkeys_for_sortclauses: keys that are constant, or that a
         // WHERE clause equates to a constant, are redundant.
