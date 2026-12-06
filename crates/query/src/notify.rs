@@ -27,6 +27,11 @@ pub struct NotifyState {
 }
 
 impl NotifyState {
+    /// LISTEN, UNLISTEN or NOTIFY waits for commit.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || !self.actions.is_empty()
+    }
+
     /// A subtransaction started.
     pub fn sub_start(&mut self) {
         self.level += 1;

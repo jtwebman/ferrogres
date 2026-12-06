@@ -11,7 +11,7 @@
 //! a victim is written out at once (its records are on disk already, so
 //! there is no WAL to flush). What is still dirty is written and fsynced
 //! at the end. The resource managers
-//! replayed: XLOG, Transaction, Storage, CLOG, Database (file copy, drop), RelMap,
+//! replayed: XLOG, Transaction (two-phase too: [`crate::twophase`]), Storage, CLOG, Database (file copy, drop), RelMap,
 //! MultiXact ([`crate::multixact`]), Sequence ([`crate::sequence`]),
 //! Standby (nothing to do outside hot standby), Heap ([`crate::heapam_xlog`]),
 //! Btree ([`crate::nbtree::xlog`]), Hash, GIN, GiST, SP-GiST and BRIN: what
@@ -23,8 +23,7 @@
 //! which crash recovery never does (xlogrecovery.c `reachedConsistency`).
 //!
 //! ponytail: crash recovery only (no archive recovery, so no invalid-page
-//! table), no FSM updates nor the `pg_control` fields of
-//! `XLOG_PARAMETER_CHANGE`; one timeline.
+//! table); one timeline.
 
 use crate::bufmgr::{Pool, Tag};
 use crate::clog::{Clog, FIRST_NORMAL_XID, XACTS_PER_PAGE, XidStatus};
@@ -54,6 +53,17 @@ pub struct Redo<'a> {
     /// pages handed out for it (their LSN is set after the record).
     restored: Vec<u8>,
     handed: Vec<Tag>,
+    /// Prepared transactions: `(fxid, state, has its file)`.
+    twophase: Vec<(u64, Vec<u8>, bool)>,
+    /// What replay has to say, for the log.
+    warnings: Vec<PgError>,
+    /// The last `XLOG_PARAMETER_CHANGE`'s settings, in `pg_control`'s
+    /// order: wal_level, wal_log_hints, MaxConnections,
+    /// max_worker_processes, max_wal_senders, max_prepared_xacts,
+    /// max_locks_per_xact, track_commit_timestamp.
+    params: Option<[u32; 8]>,
+    /// `XLogHintBitIsNeeded()`: data checksums or `wal_log_hints`.
+    hints_logged: bool,
 }
 
 impl<'a> Redo<'a> {
@@ -73,6 +83,10 @@ impl<'a> Redo<'a> {
             },
             restored: Vec::new(),
             handed: Vec::new(),
+            twophase: Vec::new(),
+            warnings: Vec::new(),
+            params: None,
+            hints_logged: control.data_checksum_version > 0 || control.raw[184] != 0,
         }
     }
 
@@ -182,6 +196,38 @@ impl<'a> Redo<'a> {
         }
     }
 
+    /// Block `id`'s page whatever the record did to it (a valid buffer
+    /// from `XLogReadBufferForRedo`: restored, already done or replayed);
+    /// `None` if it doesn't exist.
+    pub fn page_any(&mut self, r: &Rec, id: u8) -> Result<Option<&mut [u8; BLCKSZ]>> {
+        match r.block(id) {
+            Some(b) => self.buffer(b.rel, b.fork, b.blk, false, false),
+            None => Ok(None),
+        }
+    }
+
+    /// freespace.c `XLogRecordPageWithFreeSpace`: heap block `heap_blk`
+    /// of `rel` has `avail` bytes free. A hint: with checksums or
+    /// `wal_log_hints` stock's `MarkBufferDirtyHint` doesn't dirty the page
+    /// during recovery, so the change only lasts if something else (a
+    /// restored `FPI_FOR_HINT` image) dirtied it.
+    pub fn record_free_space(
+        &mut self,
+        rel: RelFileLocator,
+        heap_blk: u32,
+        avail: usize,
+    ) -> Result<()> {
+        let blk = crate::freespace::redo_block(heap_blk);
+        let Some(p) = self.buffer(rel, Fork::Fsm, blk, false, true)? else {
+            return Ok(());
+        };
+        if crate::freespace::redo_set(&mut p[..], heap_blk, avail) && !self.hints_logged {
+            let i = self.pool.redo_pinned(&(rel, Fork::Fsm, blk)).unwrap();
+            self.pool.redo_frame(i, true);
+        }
+        Ok(())
+    }
+
     /// [`Redo::page`]; `extend`: `RBM_ZERO_ON_ERROR` (a missing or all-zero
     /// block comes back zeroed).
     pub fn page_ext(&mut self, r: &Rec, id: u8, extend: bool) -> Result<Option<&mut [u8; BLCKSZ]>> {
@@ -247,9 +293,15 @@ impl<'a> Redo<'a> {
             xlog::RM_DBASE_ID => self.dbase_redo(r)?,
             xlog::RM_MULTIXACT_ID => {
                 let next_xid = &mut self.next_xid;
-                crate::multixact::redo(self.smgr, &mut self.mxact, &mut self.multi, r, &mut |x| {
-                    advance_xid(next_xid, x)
-                })?
+                let warnings = &mut self.warnings;
+                crate::multixact::redo(
+                    self.smgr,
+                    &mut self.mxact,
+                    &mut self.multi,
+                    r,
+                    &mut |x| advance_xid(next_xid, x),
+                    &mut |e| warnings.push(e),
+                )?
             }
             xlog::RM_RELMAP_ID => self.relmap_redo(r)?,
             // standby_redo: only hot standby needs its records.
@@ -335,7 +387,24 @@ impl<'a> Redo<'a> {
                     }
                 }
             }
-            // NOOP, SWITCH, BACKUP_END, PARAMETER_CHANGE, RESTORE_POINT,
+            XLOG_PARAMETER_CHANGE => {
+                // xl_parameter_change {MaxConnections, max_worker_processes,
+                // max_wal_senders, max_prepared_xacts, max_locks_per_xact,
+                // wal_level, wal_log_hints, track_commit_timestamp}
+                let m = &r.main;
+                let i = |at| u32_at(m, at);
+                self.params = Some([
+                    i(20),
+                    m[24] as u32,
+                    i(0),
+                    i(4),
+                    i(8),
+                    i(12),
+                    i(16),
+                    m[25] as u32,
+                ]);
+            }
+            // NOOP, SWITCH, BACKUP_END, RESTORE_POINT,
             // FPW_CHANGE, END_OF_RECOVERY, ASSIGN_LSN, OVERWRITE_CONTRECORD,
             // CHECKPOINT_REDO, LOGICAL_DECODING_STATUS_CHANGE.
             _ => {}
@@ -344,11 +413,13 @@ impl<'a> Redo<'a> {
     }
 
     /// xact.c `xact_redo`: commit and abort (`xact_redo_commit`,
-    /// `xact_redo_abort`), the rest only matters to hot standby.
+    /// `xact_redo_abort`), prepared or not, and PREPARE; the rest only
+    /// matters to hot standby.
     fn xact_redo(&mut self, r: &Rec) -> Result<bool> {
         let op = r.op() & 0x70;
         match op {
-            0x00 | 0x20 => {}
+            0x00 | 0x20 | 0x30 | 0x40 => {}
+            0x10 => return self.prepare_redo(r).map(|()| true),
             0x50 => {
                 // XLOG_XACT_ASSIGNMENT: xtop, nsubxacts, xsub[]
                 let n = u32_at(&r.main, 4) as usize;
@@ -358,7 +429,7 @@ impl<'a> Redo<'a> {
                 return Ok(true);
             }
             0x60 => return Ok(true), // XLOG_XACT_INVALIDATIONS
-            _ => return Ok(false),   // two-phase
+            _ => return Ok(false),
         }
         // ParseCommitRecord / ParseAbortRecord: xact_time, then the
         // optional parts in xinfo order.
@@ -370,9 +441,6 @@ impl<'a> Redo<'a> {
         } else {
             0
         };
-        if xinfo & (1 << 4) != 0 {
-            return Ok(false); // XACT_XINFO_HAS_TWOPHASE
-        }
         if xinfo & 1 != 0 {
             at += 8; // XACT_XINFO_HAS_DBINFO
         }
@@ -394,11 +462,27 @@ impl<'a> Redo<'a> {
                     backend: None,
                 });
             }
+            at += 4 + 12 * n;
+        }
+        // XACT_XINFO_HAS_DROPPED_STATS, then XACT_XINFO_HAS_INVALS: 16
+        // bytes an item.
+        for bit in [1 << 8, 1 << 3] {
+            if xinfo & bit != 0 {
+                at += 4 + 16 * u32_at(m, at) as usize;
+            }
+        }
+        let prepared = op == 0x30 || op == 0x40;
+        if prepared {
+            if xinfo & (1 << 4) == 0 {
+                return Ok(false);
+            }
+            // xact_redo's parsed.twophase_xid
+            xids[0] = u32_at(m, at);
         }
         for &x in &xids {
             self.advance_xid(x);
         }
-        let status = if op == 0x00 {
+        let status = if op == 0x00 || op == 0x30 {
             XidStatus::Committed
         } else {
             XidStatus::Aborted
@@ -407,7 +491,50 @@ impl<'a> Redo<'a> {
         for rel in rels {
             self.drop_rel(rel)?;
         }
+        if prepared {
+            // PrepareRedoRemove(xid, false)
+            let fxid = crate::twophase::full_xid(self.next_xid, xids[0]);
+            if let Some(i) = self.twophase.iter().position(|e| e.0 == fxid)
+                && self.twophase.remove(i).2
+            {
+                let _ = (self.smgr).remove_file(&crate::twophase::path(fxid));
+            }
+        }
         Ok(true)
+    }
+
+    /// twophase.c `PrepareRedoAdd` for an `XLOG_XACT_PREPARE`: the state
+    /// is kept for the end of recovery, unless its file was restored.
+    fn prepare_redo(&mut self, r: &Rec) -> Result<()> {
+        let s = crate::twophase::State::parse(&r.main).ok_or_else(|| {
+            error!(
+                sqlstate::DATA_CORRUPTED,
+                "corrupted two-phase state in memory for transaction %u of epoch %u",
+                r.xid,
+                (self.next_xid >> 32) as u32
+            )
+        })?;
+        for &x in std::iter::once(&s.xid).chain(&s.subxids) {
+            self.advance_xid(x);
+        }
+        let fxid = crate::twophase::full_xid(self.next_xid, s.xid);
+        if self.twophase.iter().any(|e| e.0 == fxid) {
+            self.warnings.push(
+                report!(
+                    Warning,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "could not recover two-phase state file for transaction %u",
+                    s.xid
+                )
+                .detail(
+                    "Two-phase state file has been found in WAL record %X/%08X, but this transaction has already been restored from disk.",
+                    errors::args![hi(r.lsn), lo(r.lsn)],
+                ),
+            );
+            return Ok(());
+        }
+        self.twophase.push((fxid, r.main.clone(), false));
+        Ok(())
     }
 
     /// storage.c `smgr_redo`.
@@ -474,8 +601,13 @@ impl<'a> Redo<'a> {
             0x00 => self
                 .clog
                 .extend((u64_at(&r.main, 0) as u32).wrapping_mul(XACTS_PER_PAGE)),
-            // CLOG_TRUNCATE. ponytail: old pg_xact segments stay.
-            0x10 => {}
+            // CLOG_TRUNCATE {pageno int64, oldestXact, oldestXactDb}
+            0x10 => {
+                let latest = self.next_xid as u32 / XACTS_PER_PAGE;
+                if let Err(e) = (self.clog).truncate(self.smgr, u64_at(&r.main, 0), latest as u64) {
+                    self.warnings.push(e);
+                }
+            }
             _ => return false,
         }
         true
@@ -565,9 +697,10 @@ impl<'a> Redo<'a> {
 }
 
 const XLOG_FPI_FOR_HINT: u8 = 0xA0;
+const XLOG_PARAMETER_CHANGE: u8 = 0x60;
 
 /// `AdvanceNextFullTransactionIdPastXid`.
-fn advance_xid(next_xid: &mut u64, xid: u32) {
+pub(crate) fn advance_xid(next_xid: &mut u64, xid: u32) {
     let next = *next_xid as u32;
     if xid < FIRST_NORMAL_XID || crate::xact::xid_precedes(xid, next) {
         return;
@@ -631,6 +764,15 @@ pub fn recover(
         }
     };
     let mut redo = Redo::new(smgr, &control, nbuffers);
+    // restoreTwoPhaseData
+    let clog = &redo.clog;
+    let states = crate::twophase::read_dir(
+        smgr,
+        redo.next_xid,
+        &mut |x| Ok(clog.status(smgr, x)? != XidStatus::InProgress),
+        log,
+    )?;
+    redo.twophase = states.into_iter().map(|(f, s)| (f, s, true)).collect();
     // The first record logically after the checkpoint: the redo point's
     // XLOG_CHECKPOINT_REDO, or what follows a shutdown checkpoint.
     let (mut pos, mut prev, mut last) = if control.redo < control.checkpoint {
@@ -679,6 +821,7 @@ pub fn recover(
             any = true;
         }
         redo.apply(&r)?;
+        redo.warnings.drain(..).for_each(&mut *log);
         (prev, last) = (Some(r.lsn), r.lsn);
         pos = if r.rmid == RM_XLOG_ID && r.op() == 0x40 {
             // XLOG_SWITCH: the rest of the segment is unused.
@@ -704,6 +847,13 @@ pub fn recover(
         ));
     }
     redo.finish()?;
+    // The end-of-recovery checkpoint's CheckPointTwoPhase: startup
+    // restores the prepared transactions from their files.
+    for (fxid, state, ondisk) in &redo.twophase {
+        if !ondisk {
+            crate::twophase::write_file(smgr, *fxid, state)?;
+        }
+    }
     // ResetUnloggedRelations(UNLOGGED_RELATION_CLEANUP | INIT), and the
     // temporary relations of the sessions that died (RemovePgTempFiles).
     smgr.reset_unlogged()?;
@@ -716,6 +866,18 @@ pub fn recover(
     };
     let mut wal = wal.at(smgr, end, last)?;
     wal.settings = settings;
+    if let Some(p) = redo.params {
+        // xlog_redo's ControlFile update for XLOG_PARAMETER_CHANGE: from
+        // `wal_level` (offset 180) on, booleans in their first byte.
+        for (k, v) in p.into_iter().enumerate() {
+            let at = 180 + 4 * k;
+            if k == 1 || k == 7 {
+                wal.control[at] = v as u8;
+            } else {
+                wal.control[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
     let (next_xid, next_oid) = (redo.next_xid, redo.next_oid);
     wal.set_multi(redo.multi);
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;

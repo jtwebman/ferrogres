@@ -1442,7 +1442,10 @@ impl Session {
                 }
             }
             Tk::Prepare => {
-                if self.xact.prepare_block()? {
+                let user = self.current_user();
+                let owner = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
+                let gid = t.gid.as_deref().unwrap_or("");
+                if self.xact.prepare_block(gid, owner)? {
                     "PREPARE TRANSACTION"
                 } else {
                     "ROLLBACK"
@@ -1455,12 +1458,17 @@ impl Session {
                     } else {
                         "ROLLBACK PREPARED"
                     })?;
-                // ponytail: no two-phase commit, so nothing is ever prepared.
-                return Err(error!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "prepared transaction with identifier \"%s\" does not exist",
-                    t.gid.as_deref().unwrap_or("")
-                ));
+                let user = self.current_user();
+                let user = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
+                let commit = t.kind == Tk::CommitPrepared;
+                let gid = t.gid.as_deref().unwrap_or("");
+                self.xact
+                    .finish_prepared(gid, commit, user, self.superuser)?;
+                if commit {
+                    "COMMIT PREPARED"
+                } else {
+                    "ROLLBACK PREPARED"
+                }
             }
             Tk::Rollback => {
                 self.xact.user_abort_block(t.chain)?;

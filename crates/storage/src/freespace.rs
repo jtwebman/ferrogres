@@ -241,6 +241,21 @@ fn truncate_avail(p: &mut [u8], nslots: u32) -> bool {
 
 /// `fsm_readbuf` without extending: a copy of the FSM page, `None` past
 /// the end of the fork.
+/// `XLogRecordPageWithFreeSpace`'s FSM block for heap block `heap_blk`.
+pub(crate) fn redo_block(heap_blk: u32) -> u32 {
+    physical(location(heap_blk).0)
+}
+
+/// `XLogRecordPageWithFreeSpace` on the FSM page [`redo_block`] names
+/// (initialised if new): `heap_blk`'s slot gets `avail`'s category; the
+/// upper levels wait for the next vacuum, as stock's. Whether it changed.
+pub(crate) fn redo_set(p: &mut [u8], heap_blk: u32, avail: usize) -> bool {
+    if page::is_new(p) {
+        page::init(p, 0);
+    }
+    set_avail(p, location(heap_blk).1, avail_to_cat(avail))
+}
+
 fn read(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, a: Addr) -> Result<Option<Vec<u8>>> {
     let blk = physical(a);
     if blk >= pool.nblocks(&c.smgr, rel, Fork::Fsm)? {

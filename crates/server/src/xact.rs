@@ -132,6 +132,8 @@ pub struct Xact {
     )>,
     /// The session's pending NOTIFYs and LISTENs, told of subtransactions.
     pub notify: Option<Notify>,
+    /// PREPARE TRANSACTION's gid and the user preparing.
+    prepare: Option<(String, Oid)>,
 }
 
 /// The session's pending NOTIFYs and LISTENs, the listeners to hand them to
@@ -219,6 +221,7 @@ impl Xact {
             ddl: None,
             shared_ddl: false,
             stmt_start: 0,
+            prepare: None,
         }
     }
 
@@ -464,11 +467,12 @@ impl Xact {
         }
     }
 
-    /// The next `commit_command` commits the top transaction.
+    /// The next `commit_command` commits (or prepares) the top
+    /// transaction: deferred triggers and ON COMMIT actions run first.
     pub fn commit_pending(&self) -> bool {
         match self.block() {
-            Started | End => true,
-            SubCommit => self.stack[0].block == End,
+            Started | End | Prepare => true,
+            SubCommit => matches!(self.stack[0].block, End | Prepare),
             _ => false,
         }
     }
@@ -618,7 +622,8 @@ impl Xact {
 
     /// `PrepareTransactionBlock`. `Ok(false)`: nothing to prepare (or it
     /// will roll back).
-    pub fn prepare_block(&mut self) -> Result<bool, PgError> {
+    pub fn prepare_block(&mut self, gid: &str, owner: Oid) -> Result<bool, PgError> {
+        self.prepare = Some((gid.into(), owner));
         if !self.end_block(false)? {
             return Ok(false);
         }
@@ -862,25 +867,67 @@ impl Xact {
         self.generation += 1;
     }
 
-    /// `PrepareTransaction`: two-phase commit isn't supported, and stock
-    /// with `max_prepared_transactions = 0` (the default) says the same.
-    // ponytail: 2PC needs the storage transaction (P2).
-    fn prepare_transaction(&mut self, _guc: &mut Guc) -> Result<(), PgError> {
+    /// `PrepareTransaction`: the storage transaction is handed over as
+    /// prepared ([`Transaction::prepare`]); its catalog changes show once
+    /// COMMIT PREPARED commits it ([`Xact::finish_prepared`]).
+    fn prepare_transaction(&mut self, guc: &mut Guc) -> Result<(), PgError> {
         // matches src/backend/access/transam/xact.c PrepareTransaction
+        let (gid, owner) = self.prepare.take().unwrap_or_default();
         if self.tx.as_ref().is_some_and(|t| t.accessed_temp()) {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "cannot PREPARE a transaction that has operated on temporary objects"
             ));
         }
-        Err(error!(
-            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            "prepared transactions are disabled"
-        )
-        .hint(
-            "Set \"%s\" to a nonzero value.",
-            errors::args!["max_prepared_transactions"],
-        ))
+        // matches src/backend/commands/async.c AtPrepare_Notify
+        if self
+            .notify
+            .as_ref()
+            .is_some_and(|n| n.0.borrow().has_pending())
+        {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot PREPARE a transaction that has executed LISTEN, UNLISTEN, or NOTIFY"
+            ));
+        }
+        let db = self.storage.as_ref().map_or(0, |s| s.db);
+        if let Some(tx) = self.tx.take() {
+            tx.prepare(&gid, owner, db)?;
+        }
+        guc.end_nest_level(true, 1);
+        self.generation += 1;
+        self.snapshot = None;
+        self.ddl = None;
+        self.shared_ddl = false;
+        self.stats_end(true);
+        Ok(())
+    }
+
+    /// `FinishPreparedTransaction` (COMMIT PREPARED with `commit`, else
+    /// ROLLBACK PREPARED). A commit makes every session reload its
+    /// catalogs: the prepared transaction may have done DDL.
+    // ponytail: reloads all catalogs even when it did none; 2PC is rare.
+    pub fn finish_prepared(
+        &mut self,
+        gid: &str,
+        commit: bool,
+        user: Oid,
+        superuser: bool,
+    ) -> Result<(), PgError> {
+        let Some(s) = &self.storage else {
+            return Ok(());
+        };
+        let own = self
+            .tx
+            .as_ref()
+            .and_then(|t| t.top_xid_if_any())
+            .unwrap_or(0);
+        s.cluster
+            .finish_prepared(gid, commit, user, superuser, s.db, own)?;
+        if commit {
+            s.catalogs.invalidate_all();
+        }
+        Ok(())
     }
 
     /// `PushTransaction`: a new subtransaction level (SubBegin).

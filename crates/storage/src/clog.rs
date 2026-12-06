@@ -108,7 +108,84 @@ fn read_page(smgr: &Smgr, pageno: u32, xid: TransactionId) -> Result<Box<[u8; BL
     Ok(page)
 }
 
+/// slru.c `SimpleLruTruncate` + `SlruScanDirCbDeleteCutoff`: remove the
+/// segment files of `dir` (`long`: 15-digit names) whose pages all precede
+/// `cutoff`'s segment, by `precedes` (`PagePrecedes`). Nothing goes if the
+/// cutoff passes `latest`, the newest page (`Err` with the LOG message).
+/// Returns the segment numbers removed.
+pub(crate) fn slru_truncate(
+    smgr: &Smgr,
+    dir: &str,
+    long: bool,
+    cutoff: u64,
+    latest: u64,
+    precedes: &dyn Fn(u64, u64) -> bool,
+) -> std::result::Result<Vec<u64>, errors::PgError> {
+    let per = SLRU_PAGES_PER_SEGMENT as u64;
+    let cutoff = cutoff - cutoff % per;
+    if precedes(latest, cutoff) {
+        return Err(errors::report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "could not truncate directory \"%s\": apparent wraparound",
+            dir
+        ));
+    }
+    let mut gone = Vec::new();
+    for (name, _) in smgr.list_dir(dir).unwrap_or_default() {
+        // SlruCorrectSegmentFilenameLength
+        let len_ok = if long {
+            name.len() == 15
+        } else {
+            (4..=6).contains(&name.len())
+        };
+        if !len_ok || !name.bytes().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(segno) = u64::from_str_radix(&name, 16) else {
+            continue;
+        };
+        // SlruMayDeleteSegment
+        let first = segno * per;
+        if precedes(first, cutoff) && precedes(first + per - 1, cutoff) {
+            // SlruInternalDeleteSegment: an unlink failure is ignored
+            let _ = smgr.remove_file(&format!("{dir}/{name}"));
+            gone.push(segno);
+        }
+    }
+    Ok(gone)
+}
+
+/// clog.c `CLOGPagePrecedes`.
+pub(crate) fn page_precedes(p1: u64, p2: u64) -> bool {
+    let x = |p: u64| {
+        (p as u32)
+            .wrapping_mul(XACTS_PER_PAGE)
+            .wrapping_add(FIRST_NORMAL_XID + 1)
+    };
+    let (x1, x2) = (x(p1), x(p2));
+    crate::xact::xid_precedes(x1, x2)
+        && crate::xact::xid_precedes(x1, x2.wrapping_add(XACTS_PER_PAGE - 1))
+}
+
 impl Clog {
+    /// `TruncateCLOG`'s removal, for redo of `CLOG_TRUNCATE`: segments
+    /// before `cutoff`'s go, and their cached pages with them. `latest`:
+    /// the newest page.
+    pub(crate) fn truncate(
+        &self,
+        smgr: &Smgr,
+        cutoff: u64,
+        latest: u64,
+    ) -> std::result::Result<(), errors::PgError> {
+        let gone = slru_truncate(smgr, "pg_xact", false, cutoff, latest, &page_precedes)?;
+        let mut p = self.lock();
+        let per = SLRU_PAGES_PER_SEGMENT;
+        p.pages.retain(|pg, _| !gone.contains(&((pg / per) as u64)));
+        p.dirty.retain(|pg| !gone.contains(&((pg / per) as u64)));
+        Ok(())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Pages> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -192,6 +269,30 @@ pub fn status(smgr: &Smgr, xid: TransactionId) -> Result<XidStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_removes_whole_old_segments() {
+        let dir = std::env::temp_dir().join(format!("slru-trunc-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pg_xact")).unwrap();
+        for f in ["0000", "0001", "0002", "0003", "junk"] {
+            std::fs::write(dir.join("pg_xact").join(f), b"x").unwrap();
+        }
+        let smgr = Smgr::new(&dir);
+        // the cutoff page 70 is in segment 2: segments 0 and 1 go
+        let gone = slru_truncate(&smgr, "pg_xact", false, 70, 100, &page_precedes).unwrap();
+        let mut left: Vec<String> = (smgr.list_dir("pg_xact").unwrap().into_iter())
+            .map(|e| e.0)
+            .collect();
+        left.sort();
+        assert_eq!(
+            (gone.len(), left),
+            (2, vec!["0002".into(), "0003".into(), "junk".into()])
+        );
+        // a cutoff past the newest page: apparent wraparound, nothing goes
+        assert!(slru_truncate(&smgr, "pg_xact", false, 200, 100, &page_precedes).is_err());
+        assert!(page_precedes(0, 32) && !page_precedes(32, 32) && !page_precedes(40, 32));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn page_math() {
