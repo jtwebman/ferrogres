@@ -2811,9 +2811,12 @@ impl<'a> Ex<'a> {
                         _ => None,
                     }
                 }
+                // (in a grouping sets query a grouped constant is a
+                // PlaceHolderVar, flatten_group_exprs: a reference)
                 let own_const = matches!(&*c.expr, Expr::Const(_))
                     && !matches!(sh.p, Plan::Result { .. })
-                    && source(sh.p).is_some();
+                    && source(sh.p).is_some()
+                    && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets);
                 if matches!(sh.p, Plan::ProjectSet { .. }) {
                     self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
                 } else if own_const {
