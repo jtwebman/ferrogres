@@ -4054,9 +4054,19 @@ impl<'a> Estimator<'a> {
                             .map(|e| (e, &**child, lvl)),
                     );
                 }
-                // and the GROUPING() arguments as written (its InitPlans)
-                let written = grouping.iter().flatten().filter_map(|(_, e)| e.as_ref());
-                v.extend(written.map(|e| (e, &**child, lvl)));
+                // and the InitPlans of the GROUPING() arguments as written
+                // (attached to the level; its other subplans never run)
+                fn inits<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+                    match e {
+                        Expr::SubPlan(sp) if is_init_plan(sp) => out.push(e),
+                        _ => e.children().into_iter().for_each(|c| inits(c, out)),
+                    }
+                }
+                let mut found = Vec::new();
+                for e in grouping.iter().flatten().filter_map(|(_, e)| e.as_ref()) {
+                    inits(e, &mut found);
+                }
+                v.extend(found.into_iter().map(|e| (e, &**child, lvl)));
             }
             Plan::WindowAgg {
                 funcs,
