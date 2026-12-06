@@ -1878,13 +1878,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pull_up_subqueries / pull_up_sublinks also run for UPDATE/DELETE/MERGE as in prepjointree.c (today both return early unless SELECT): view subqueries flatten under DML (per-table ctid row marks, not `joinview.*`), INSTEAD OF trigger UPDATE emits SET columns + ROW(...) + row marks, MERGE source `s.ctid` not `s.*`, EXISTS → semi join under DML. Hunks: returning 2, merge 1826, updatable_views EXISTS hunk + INSTEAD OF outputs.
 
 ### P2-52 a session's own direct catalog UPDATE is invisible to its planner (stale session catalog)
-- status: todo
+- status: doing (p2-52)
 - deps: none
 - owns: crates/query/src/exec/modify.rs (catalog_written), crates/server/src/tcop.rs
 - done when: `CREATE TABLE AS ...; ANALYZE; UPDATE pg_class SET reltuples = 10 WHERE ...;` then EXPLAIN in the same session estimates from 10 rows, as stock does (heap_update on a catalog sends an invalidation; CommandCounterIncrement processes it). New sessions already see it. groupingsets hunk 2252. Check other direct catalog DML (pg_attribute, pg_statistic) the same way.
 
 ### P1-274 sorted Agg with zero keys: GROUP BY keys all constant must return no rows on empty input
-- status: todo
+- status: doing (p1-274)
 - deps: none
 - owns: planner grouping, executor Agg, explain
 - done when: a GROUP BY whose keys are all dropped as constants (WHERE-constant or InitPlan value) plans a GroupAggregate with no Group Key that returns no rows on empty input (planner.c / nodeAgg.c AGG_SORTED with numCols 0), not a plain Agg (one row). aggregates hunk 1887, groupingsets 2419. Check that empty input gives zero rows.
