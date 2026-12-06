@@ -170,10 +170,9 @@ pub fn changes_shared_catalogs(stmt: &Stmt) -> bool {
             ObjectType::Role | ObjectType::Database | ObjectType::Tablespace
         ),
         Stmt::Grant(g) => matches!(g.objtype, ObjectType::Database | ObjectType::Tablespace),
-        Stmt::AlterOwner(a) => matches!(
-            a.object_type,
-            ObjectType::Database | ObjectType::Tablespace
-        ),
+        Stmt::AlterOwner(a) => {
+            matches!(a.object_type, ObjectType::Database | ObjectType::Tablespace)
+        }
         _ => false,
     }
 }

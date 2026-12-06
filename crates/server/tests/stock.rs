@@ -3108,6 +3108,68 @@ fn shared_ddl_no_stall() {
     );
 }
 
+/// Shared catalog writes other sessions must see at once: COMMIT inside a
+/// procedure, GRANT ON TABLESPACE, and superuser DML on pg_authid.
+#[test]
+fn shared_ddl_gaps() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    let mut c = difftest::Session::connect(config(&ours)).unwrap();
+    c.run("create database gaps_db", None, false, false);
+    let mut other = config(&ours);
+    other.dbname = "gaps_db".into();
+    let mut v = difftest::Session::connect(other).unwrap();
+    let has_row = |o: difftest::client::Outcome| o.msgs.iter().any(|m| matches!(m, B::DataRow(_)));
+    c.run("create role gaps_r login", None, false, false);
+    let q = "select 1 from pg_roles where rolname = 'gaps_r' and rolcreatedb";
+    assert!(!has_row(v.run(q, None, false, false)));
+    // 1: COMMIT in a procedure
+    c.run(
+        "create procedure gaps_p() language plpgsql as $$ begin alter role gaps_r createdb; commit; end $$",
+        None,
+        false,
+        false,
+    );
+    c.run("call gaps_p()", None, false, false);
+    assert!(has_row(v.run(q, None, false, false)), "procedure COMMIT");
+    // 2: GRANT ON TABLESPACE
+    let failed =
+        |o: difftest::client::Outcome| o.msgs.iter().any(|m| matches!(m, B::ErrorResponse(_)));
+    c.run("set allow_in_place_tablespaces = true", None, false, false);
+    c.run("create tablespace gaps_ts location ''", None, false, false);
+    v.run(
+        "grant create on schema public to gaps_r",
+        None,
+        false,
+        false,
+    );
+    v.run("set role gaps_r", None, false, false);
+    let q = "create table gaps_t (a int) tablespace gaps_ts";
+    assert!(failed(v.run(q, None, false, false)));
+    c.run(
+        "grant create on tablespace gaps_ts to gaps_r",
+        None,
+        false,
+        false,
+    );
+    let o = v.run(q, None, false, false);
+    assert!(!failed(o), "tablespace grant");
+    v.run("reset role", None, false, false);
+    // 3: DML on a shared catalog
+    let q = "select 1 from pg_roles where rolname = 'gaps_r' and not rolcanlogin";
+    assert!(!has_row(v.run(q, None, false, false)));
+    c.run(
+        "update pg_authid set rolcanlogin = false where rolname = 'gaps_r'",
+        None,
+        false,
+        false,
+    );
+    assert!(has_row(v.run(q, None, false, false)), "pg_authid update");
+}
+
 /// Other sessions in the database: CREATE DATABASE from it and DROP
 /// DATABASE wait 5 s, then fail with stock's DETAIL; FORCE ends them.
 #[test]
