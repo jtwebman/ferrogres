@@ -265,6 +265,121 @@ pub(super) fn simplify_exists(q: &mut Query) -> bool {
     true
 }
 
+/// matches subselect.c convert_EXISTS_to_ANY: a correlated EXISTS
+/// subquery (simplified) whose WHERE equates outer expressions to inner
+/// ones by hashable operators, as an uncorrelated ANY sublink returning
+/// the inner sides (its test reads them as `Sublink` Params by resno).
+pub(super) fn exists_to_any(cat: &CatalogSnapshot, sub: &Query) -> Option<SubLink> {
+    let mut sub = sub.clone();
+    let w = sub.jointree.quals.take()?;
+    if !query_level_varnos(&sub, 1).is_empty() || func_volatility(cat, &w, b'v') {
+        return None;
+    }
+    let hash_ok = |o: &OpExpr| {
+        o.kind == OpKind::Op
+            && o.args.len() == 2
+            && (cat.oper(o.opno)).is_some_and(|op| {
+                op.oprcanhash && cat.proc(op.oprcode).is_some_and(|p| p.proisstrict)
+            })
+            && (!super::joinpath::POLYMORPHIC_EQ.contains(&o.opno)
+                || super::type_hashable(cat, o.args[0].typ()))
+    };
+    let mut cs = Vec::new();
+    conjuncts(w, &mut cs);
+    let (mut tests, mut rest): (Vec<OpExpr>, Vec<Expr>) = (Vec::new(), Vec::new());
+    for c in cs {
+        match c {
+            Expr::Op(o) if hash_ok(&o) && !level_varnos(&o.args[0], 1).is_empty() => tests.push(o),
+            Expr::Op(mut o) if hash_ok(&o) && !level_varnos(&o.args[1], 1).is_empty() => {
+                let com = cat.oper(o.opno).map_or(0, |op| op.oprcom);
+                o.opno = com;
+                o.opfuncid = cat.oper(com).map_or(0, |op| op.oprcode);
+                o.args.swap(0, 1);
+                if com == 0 || !hash_ok(&o) {
+                    return None;
+                }
+                tests.push(o);
+            }
+            c => rest.push(c),
+        }
+    }
+    let upper = |e: &Expr, min: u32| {
+        let mut found = false;
+        walk_expr(e, 0, &mut |e, d| {
+            found |= matches!(e, Expr::Var(v) if v.varlevelsup >= d + min)
+                || matches!(e, Expr::Aggref(_) | Expr::SubLink(_) | Expr::SubPlan(_));
+            !found
+        });
+        found
+    };
+    if tests.is_empty()
+        || rest.iter().any(|e| !level_varnos(e, 1).is_empty())
+        || tests.iter().any(|o| upper(&o.args[1], 1))
+        // (the outer sides read only the outer level: ponytail, not a
+        // level above it either)
+        || tests.iter().any(|o| !level_varnos(&o.args[0], 0).is_empty() || upper(&o.args[0], 2))
+    {
+        return None;
+    }
+    sub.jointree.quals = match rest.len() {
+        0 => None,
+        1 => rest.pop(),
+        _ => Some(Expr::Bool(BoolExpr {
+            boolop: BoolExprType::And,
+            args: rest,
+            location: Loc(-1),
+        })),
+    };
+    let mut test = Vec::new();
+    for (i, mut o) in tests.into_iter().enumerate() {
+        let r = o.args.pop().expect("binary");
+        let mut l = o.args.pop().expect("binary");
+        adjust_levels(&mut l, -1, 0);
+        let resno = i as i16 + 1;
+        o.args = vec![
+            l,
+            Expr::Param(Param {
+                paramkind: ParamKind::Sublink,
+                paramid: resno as usize,
+                paramtype: r.typ(),
+                paramtypmod: r.typmod(),
+                paramcollid: r.collation(),
+                location: Loc(-1),
+            }),
+        ];
+        sub.target_list.push(TargetEntry {
+            expr: r,
+            resno,
+            resname: None,
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: false,
+        });
+        test.push(Expr::Op(o));
+    }
+    let testexpr = match test.len() {
+        1 => test.pop(),
+        _ => Some(Expr::Bool(BoolExpr {
+            boolop: BoolExprType::And,
+            args: test,
+            location: Loc(-1),
+        })),
+    };
+    Some(SubLink {
+        sub_link_type: SubLinkType::Any,
+        testexpr,
+        subselect: Box::new(sub),
+        sub_link_id: 0,
+        out_col: 0,
+        volatile_test: false,
+        typ: types::typoid::BOOL,
+        typmod: -1,
+        collid: 0,
+        location: Loc(-1),
+    })
+}
+
 /// Moves `sub`'s range table to the end of `q`'s: its Vars renumbered
 /// (`OffsetVarNodes`) and its outer references one level closer
 /// (`IncrementVarSublevelsUp(-1, 1)`). The offset.

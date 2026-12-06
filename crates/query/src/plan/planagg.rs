@@ -256,6 +256,7 @@ fn build_minmax_path(
         collid: agg.aggcollid,
         use_hash_table: false,
         cost: Default::default(),
+        alt: None,
     }))))
 }
 
