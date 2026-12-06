@@ -1107,7 +1107,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             if self.is_dummy(&k.paths) {
                 continue;
             }
-            live.push((pj.pos[i].2, cheapest(&k.paths)));
+            live.push((pj.pos[i].2, cheapest(&k.paths), &k.paths));
         }
         if live.is_empty() {
             rel.paths = dummy_paths(&rel.paths, &rel.relids);
@@ -1115,7 +1115,54 @@ impl<'s, 'a> Solver<'s, 'a> {
             return;
         }
         let width = cheapest(&rel.paths).est.width;
-        let path = if let [(_, p)] = &live[..] {
+        let path = self.pw_append_path(
+            &live
+                .iter()
+                .map(|(i, p, _)| (*i, p.clone()))
+                .collect::<Vec<_>>(),
+            rel,
+            width,
+        );
+        self.add_path(&mut rel.paths, path);
+        // under a LIMIT, an Append of each child's cheapest path for its
+        // fraction too (add_paths_to_append_rel's startup subpaths,
+        // get_cheapest_fractional_path)
+        let tuple_fraction = match self.limit {
+            Some((off, Some(Some(n)))) if !matches!(off, Some(None)) => {
+                n + off.flatten().unwrap_or(0.0)
+            }
+            Some(_) => 0.1,
+            None => return,
+        };
+        let frac: Vec<(usize, Path)> = (live.iter())
+            .map(|(i, best, paths)| {
+                let f = match tuple_fraction {
+                    t if t >= 1.0 && best.est.rows > 0.0 => t / best.est.rows,
+                    t => t,
+                };
+                let cost = |p: &Path| match f {
+                    f if f <= 0.0 || f >= 1.0 => p.est.total,
+                    f => p.est.startup + f * (p.est.total - p.est.startup),
+                };
+                let pick = (paths.iter()).fold(best, |b, p| {
+                    if (p.disabled, cost(p)) < (b.disabled, cost(b)) {
+                        p
+                    } else {
+                        b
+                    }
+                });
+                (*i, pick.clone())
+            })
+            .collect();
+        if (frac.iter().zip(&live)).any(|((_, f), (_, b, _))| !Rc::ptr_eq(&f.shape, &b.shape)) {
+            let path = self.pw_append_path(&frac, rel, width);
+            self.add_path(&mut rel.paths, path);
+        }
+    }
+
+    /// An Append of child join paths (`create_append_path`, `cost_append`).
+    fn pw_append_path(&self, live: &[(usize, Path)], rel: &JoinRel, width: i32) -> Path {
+        if let [(_, p)] = live {
             // (setrefs.c removes an Append of one child: it costs nothing)
             Path {
                 par_unsafe: true,
@@ -1146,8 +1193,7 @@ impl<'s, 'a> Solver<'s, 'a> {
                 )),
                 pathkeys: Vec::new(),
             }
-        };
-        self.add_path(&mut rel.paths, path);
+        }
     }
 }
 
