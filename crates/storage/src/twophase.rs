@@ -11,8 +11,8 @@
 //! it replayed as prepared first. Files and records are stock's, so either
 //! server finishes what the other prepared.
 //!
-//! ponytail: no pgstat, multixact or predicate-lock 2PC records (stock
-//! reads files without them); tuple locks and speculative tokens are not
+//! ponytail: no pgstat 2PC records (stock reads files without them);
+//! tuple locks and speculative tokens are not
 //! carried over (stock drops tuple locks once the row is locked).
 
 use std::sync::Mutex;
@@ -32,7 +32,9 @@ const GIDSIZE: usize = 200;
 const HDR: usize = 72;
 const RM_END: u8 = 0;
 const RM_LOCK: u8 = 1;
+const RM_PGSTAT: u8 = 2;
 const RM_MULTIXACT: u8 = 3;
+const RM_PREDICATELOCK: u8 = 4;
 // lock.h LockTagType values and lock methods.
 const TAG_RELATION: u8 = 0;
 const TAG_TRANSACTION: u8 = 5;
@@ -42,6 +44,50 @@ const EXCLUSIVE_LOCK: i32 = 7;
 
 fn maxalign(n: usize) -> usize {
     n.next_multiple_of(8)
+}
+
+/// `TwoPhasePgStatRecord`: a prepared transaction's pending counts of
+/// one table (pgstat_relation.c `AtPrepare_PgStat_Relations`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TabStat2pc {
+    pub ins: i64,
+    pub upd: i64,
+    pub del: i64,
+    pub ins_pre: i64,
+    pub upd_pre: i64,
+    pub del_pre: i64,
+    pub id: Oid,
+    pub shared: bool,
+    pub truncdropped: bool,
+}
+
+/// `xl_xact_stats_item`: the stats entry (kind, database, object) to drop.
+pub type StatsItem = (i32, Oid, u64);
+
+/// What COMMIT/ROLLBACK PREPARED leaves for the finishing session's
+/// pgstat (`pgstat_twophase_postcommit`/`_postabort`,
+/// `pgstat_execute_transactional_drops`).
+#[derive(Debug, Default)]
+pub struct Finished {
+    /// It changed catalogs (others must reread theirs after a commit).
+    pub catalog_changes: bool,
+    pub tabstats: Vec<TabStat2pc>,
+    pub drops: Vec<StatsItem>,
+}
+
+/// [`crate::Transaction::prepare`]'s inputs: the `gid`, the preparing
+/// user (`owner`) and database; whether it changed catalogs; `rel_oid`,
+/// the relation (OID) of a relfilenode of `db`, as stock's records name
+/// them; the session's pending table counts and stats drops.
+pub struct PrepareArgs<'a> {
+    pub gid: &'a str,
+    pub owner: Oid,
+    pub db: Oid,
+    pub catalog_changes: bool,
+    pub rel_oid: &'a dyn Fn(Oid) -> Option<Oid>,
+    pub tabstats: Vec<TabStat2pc>,
+    pub commit_stats: Vec<StatsItem>,
+    pub abort_stats: Vec<StatsItem>,
 }
 
 /// One prepared transaction, as `pg_prepared_xacts` shows it.
@@ -65,6 +111,8 @@ struct GlobalXact {
     state: Vec<u8>,
     ondisk: bool,
     prepare_end: Lsn,
+    /// It changed catalogs (stock: `ninvalmsgs`); assumed when restored.
+    catalog_changes: bool,
 }
 
 /// `TwoPhaseState`.
@@ -92,6 +140,16 @@ pub(crate) struct State {
     /// before it has the transaction as a member. Stock skips reading a
     /// lock-only multixact older than every such value.
     pub oldest_member: Option<u32>,
+    /// `TWOPHASE_RM_PREDICATELOCK_ID`: the serializable transaction's
+    /// xmin and `SXACT_FLAG_*` flags (`TwoPhasePredicateXactRecord`), and
+    /// its SIREAD lock targets (`PREDICATELOCKTARGETTAG`).
+    pub pred_xact: Option<(TransactionId, u32)>,
+    pub pred_locks: Vec<[u32; 4]>,
+    /// Stats to drop at commit and at abort, and the tables' pending
+    /// counts (`TWOPHASE_RM_PGSTAT_ID`).
+    pub commit_stats: Vec<StatsItem>,
+    pub abort_stats: Vec<StatsItem>,
+    pub tabstats: Vec<TabStat2pc>,
 }
 
 fn locator_at(b: &[u8], at: usize) -> RelFileLocator {
@@ -115,7 +173,9 @@ impl State {
         b.u32(self.subxids.len() as u32);
         b.u32(self.commit_rels.len() as u32);
         b.u32(self.abort_rels.len() as u32);
-        b.u32(0).u32(0).u32(0); // stats, stats, invalidation messages
+        b.u32(self.commit_stats.len() as u32);
+        b.u32(self.abort_stats.len() as u32);
+        b.u32(0); // invalidation messages
         b.u8(0).u8(0).u16(gid.len() as u16 + 1); // initfileinval, pad, gidlen
         b.u64(0).u64(0); // origin_lsn, origin_timestamp
         b.extend_from_slice(gid);
@@ -131,15 +191,31 @@ impl State {
             }
             pad(&mut b);
         }
+        for items in [&self.commit_stats, &self.abort_stats] {
+            for &(kind, db, objid) in items {
+                b.u32(kind as u32)
+                    .u32(db)
+                    .u32(objid as u32)
+                    .u32((objid >> 32) as u32);
+            }
+            pad(&mut b);
+        }
         let lock = |b: &mut Vec<u8>, f: [u32; 3], f4: u16, ty: u8, method: u8, mode: i32| {
             b.u32(20).u8(RM_LOCK).u8(0).u16(0);
             b.u32(f[0]).u32(f[1]).u32(f[2]).u16(f4).u8(ty).u8(method);
             b.u32(mode as u32);
             pad(b);
         };
-        for &x in std::iter::once(&self.xid).chain(&self.subxids) {
-            lock(&mut b, [x, 0, 0], 0, TAG_TRANSACTION, 1, EXCLUSIVE_LOCK);
-        }
+        // subtransactions' xid locks went at their commit (xact.c
+        // CommitSubTransaction): only the top xid's is held
+        lock(
+            &mut b,
+            [self.xid, 0, 0],
+            0,
+            TAG_TRANSACTION,
+            1,
+            EXCLUSIVE_LOCK,
+        );
         for &((a, k1, k2, k4), mode) in &self.locks {
             match k4 {
                 0 => lock(&mut b, [a, k1, 0], 0, TAG_RELATION, 1, mode),
@@ -147,6 +223,25 @@ impl State {
                 1 | 2 => lock(&mut b, [a, k1, k2], k4, TAG_ADVISORY, 2, mode),
                 _ => {}
             }
+        }
+        // TwoPhasePredicateRecord: a type, then a union of 20 bytes
+        if let Some((xmin, flags)) = self.pred_xact {
+            b.u32(24).u8(RM_PREDICATELOCK).u8(0).u16(0);
+            b.u32(0).u32(xmin).u32(flags).u32(0).u32(0).u32(0);
+            for t in &self.pred_locks {
+                b.u32(24).u8(RM_PREDICATELOCK).u8(0).u16(0);
+                b.u32(1).u32(t[0]).u32(t[1]).u32(t[2]).u32(t[3]).u32(0);
+            }
+        }
+        for t in &self.tabstats {
+            b.u32(56).u8(RM_PGSTAT).u8(0).u16(0);
+            for v in [t.ins, t.upd, t.del, t.ins_pre, t.upd_pre, t.del_pre] {
+                b.u64(v as u64);
+            }
+            b.u32(t.id)
+                .u8(t.shared as u8)
+                .u8(t.truncdropped as u8)
+                .u16(0);
         }
         if let Some(m) = self.oldest_member {
             b.u32(4).u8(RM_MULTIXACT).u8(0).u16(0).u32(m);
@@ -180,8 +275,25 @@ impl State {
         at += maxalign(12 * ncommit);
         let abort_rels = (0..nabort).map(|i| locator_at(b, at + 12 * i)).collect();
         at += maxalign(12 * nabort);
-        at += maxalign(16 * nstats) + maxalign(16 * nastats) + maxalign(16 * ninval);
+        let mut items = |n: usize| -> Option<Vec<StatsItem>> {
+            let d = b.get(at..at + 16 * n)?;
+            at += maxalign(16 * n);
+            Some(
+                (0..n)
+                    .map(|i| {
+                        let o = 16 * i;
+                        let objid = u32_at(d, o + 8) as u64 | (u32_at(d, o + 12) as u64) << 32;
+                        (u32_at(d, o) as i32, u32_at(d, o + 4), objid)
+                    })
+                    .collect(),
+            )
+        };
+        let commit_stats = items(nstats)?;
+        let abort_stats = items(nastats)?;
+        at += maxalign(16 * ninval);
+        let mut tabstats = Vec::new();
         let (mut locks, mut oldest_member) = (Vec::new(), None);
+        let (mut pred_xact, mut pred_locks) = (None, Vec::new());
         loop {
             let h = b.get(at..at + 8)?;
             let (len, rmid) = (u32_at(h, 0) as usize, h[4]);
@@ -202,8 +314,28 @@ impl State {
                 };
                 locks.extend(tag.map(|t| (t, mode)));
             }
+            if rmid == RM_PGSTAT && len >= 54 {
+                let v = |i: usize| u64_at(d, 8 * i) as i64;
+                tabstats.push(TabStat2pc {
+                    ins: v(0),
+                    upd: v(1),
+                    del: v(2),
+                    ins_pre: v(3),
+                    upd_pre: v(4),
+                    del_pre: v(5),
+                    id: u32_at(d, 48),
+                    shared: d[52] != 0,
+                    truncdropped: d[53] != 0,
+                });
+            }
             if rmid == RM_MULTIXACT && len >= 4 {
                 oldest_member = Some(u32_at(d, 0));
+            }
+            if rmid == RM_PREDICATELOCK && len >= 24 {
+                match u32_at(d, 0) {
+                    0 => pred_xact = Some((u32_at(d, 4), u32_at(d, 8))),
+                    _ => pred_locks.push([4, 8, 12, 16].map(|o| u32_at(d, o))),
+                }
             }
             at += maxalign(len);
         }
@@ -218,6 +350,11 @@ impl State {
             abort_rels,
             locks,
             oldest_member,
+            pred_xact,
+            pred_locks,
+            commit_stats,
+            abort_stats,
+            tabstats,
         })
     }
 }
@@ -379,6 +516,17 @@ pub(crate) fn read_dir(
     Ok(out)
 }
 
+fn too_many(max: i32) -> PgError {
+    error!(
+        sqlstate::OUT_OF_MEMORY,
+        "maximum number of prepared transactions reached"
+    )
+    .hint(
+        "Increase \"max_prepared_transactions\" (currently %d).",
+        errors::args![max],
+    )
+}
+
 impl TwoPhase {
     fn list(&self) -> std::sync::MutexGuard<'_, Vec<GlobalXact>> {
         self.list.lock().unwrap_or_else(|e| e.into_inner())
@@ -386,9 +534,21 @@ impl TwoPhase {
 }
 
 impl Cluster {
-    /// `max_prepared_transactions`.
-    pub fn set_max_prepared_xacts(&self, n: i32) {
+    /// `max_prepared_transactions`; at startup, an error if more
+    /// transactions were restored (`PrepareRedoAdd` finding no free slot).
+    pub fn set_max_prepared_xacts(&self, n: i32) -> Result<()> {
         self.twophase.max.store(n, Ordering::Relaxed);
+        if self.twophase.list().len() > n.max(0) as usize {
+            return Err(too_many(n));
+        }
+        Ok(())
+    }
+
+    /// The prepared transactions' lock owners, with their xids.
+    pub(crate) fn prepared_lock_owners(&self) -> std::collections::HashMap<u64, TransactionId> {
+        (self.twophase.list().iter())
+            .map(|g| (g.lock_owner, g.info.xid))
+            .collect()
     }
 
     /// `pg_prepared_xact()`.
@@ -404,6 +564,7 @@ impl Cluster {
     pub(crate) fn prepare_with(
         &self,
         gid: &str,
+        catalog_changes: bool,
         f: impl FnOnce() -> Result<(u64, PreparedXact, u64, Vec<u8>, Lsn)>,
     ) -> Result<()> {
         if gid.len() >= GIDSIZE {
@@ -431,14 +592,7 @@ impl Cluster {
             ));
         }
         if list.len() >= max as usize {
-            return Err(error!(
-                sqlstate::OUT_OF_MEMORY,
-                "maximum number of prepared transactions reached"
-            )
-            .hint(
-                "Increase \"max_prepared_transactions\" (currently %d).",
-                errors::args![max],
-            ));
+            return Err(too_many(max));
         }
         let (fxid, info, lock_owner, state, prepare_end) = f()?;
         list.push(GlobalXact {
@@ -448,6 +602,7 @@ impl Cluster {
             state,
             ondisk: false,
             prepare_end,
+            catalog_changes,
         });
         Ok(())
     }
@@ -463,7 +618,7 @@ impl Cluster {
         superuser: bool,
         db: Oid,
         xid: TransactionId,
-    ) -> Result<()> {
+    ) -> Result<Finished> {
         let mut list = self.twophase.list();
         // matches src/backend/access/transam/twophase.c LockGXact
         let Some(i) = list.iter().position(|g| g.info.gid == gid) else {
@@ -528,12 +683,21 @@ impl Cluster {
         for rel in rels {
             self.drop_rel_files(*rel)?;
         }
-        // lock_twophase_postcommit
+        // lock_twophase_postcommit, PredicateLockTwoPhaseFinish
         self.locks.release_all(g.lock_owner);
+        crate::predicate::twophase_finish(self, s.xid, commit);
         if g.ondisk {
             remove_file(&self.smgr, g.fxid, true, &mut |e| eprintln!("{e}"));
         }
-        Ok(())
+        Ok(Finished {
+            catalog_changes: g.catalog_changes,
+            drops: if commit {
+                s.commit_stats
+            } else {
+                s.abort_stats
+            },
+            tabstats: s.tabstats,
+        })
     }
 
     /// `CheckPointTwoPhase(redo_horizon)`: write the state file of each
@@ -580,6 +744,9 @@ impl Cluster {
             for &(tag, mode) in &s.locks {
                 self.locks.grant_now(owner, tag, mode);
             }
+            if let Some(px) = s.pred_xact {
+                crate::predicate::twophase_recover(self, s.xid, px, &s.pred_locks);
+            }
             list.push(GlobalXact {
                 fxid,
                 info: PreparedXact {
@@ -593,6 +760,7 @@ impl Cluster {
                 state,
                 ondisk: true,
                 prepare_end: 0,
+                catalog_changes: true,
             });
         }
         Ok(())
@@ -626,6 +794,21 @@ mod tests {
                 ((5, 1259, 99, OBJECT), 8),
             ],
             oldest_member: Some(7),
+            pred_xact: Some((990, 0x22)),
+            pred_locks: vec![[5, 16384, u32::MAX, 0], [5, 16384, 3, 7]],
+            commit_stats: vec![(3, 5, 16500), (2, 5, 1 << 33 | 7)],
+            abort_stats: vec![(2, 5, 16384)],
+            tabstats: vec![TabStat2pc {
+                ins: 1,
+                upd: 2,
+                del: 3,
+                ins_pre: 4,
+                upd_pre: 5,
+                del_pre: 6,
+                id: 16384,
+                shared: false,
+                truncdropped: true,
+            }],
         };
         let b = s.build();
         assert_eq!(b.len() % 8, 0);

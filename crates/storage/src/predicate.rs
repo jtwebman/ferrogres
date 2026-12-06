@@ -31,7 +31,10 @@
 //! SIREAD locks have no cap (`max_pred_locks_per_transaction` only sets
 //! the promotion thresholds, the defaults); a DEFERRABLE wait for a safe
 //! snapshot polls its cancel flag every 10 ms; locks of a dropped or truncated
-//! table stay until their holders go (as upstream); no 2PC.
+//! table stay until their holders go (as upstream). A prepared
+//! transaction's sxact stays until COMMIT/ROLLBACK PREPARED
+//! ([`twophase_finish`]); restored at startup, it assumes an edge in and
+//! out ([`twophase_recover`]).
 
 use crate::heap::{self, HeapTuple, Tid, VacStatus};
 use crate::xact::{FIRST_NORMAL_OBJECT_ID, xid_precedes};
@@ -267,6 +270,9 @@ struct State {
     /// (`INVALID_SEQ`: none). Pruned below `global_xmin`.
     old_committed: HashMap<TransactionId, u64>,
     max_sxacts: usize,
+    /// SIREAD locks of restored prepared transactions, by relation OID,
+    /// until mapped to files ([`twophase_recover`]).
+    restored: Vec<(u64, Target)>,
 }
 
 impl Default for State {
@@ -286,6 +292,7 @@ impl Default for State {
             moved: HashMap::new(),
             old_committed: HashMap::new(),
             max_sxacts: MAX_SXACTS,
+            restored: Vec::new(),
         }
     }
 }
@@ -1104,8 +1111,162 @@ pub(crate) fn pre_commit(x: &Transaction) -> Result<()> {
 /// the running set): a rollback's locks and edges go now, a commit's when
 /// no overlapping serializable transaction is left (`ClearOldPredicateLocks`).
 pub(crate) fn release(x: &Transaction, commit: bool) {
+    if let Some(id) = x.sxact.take() {
+        release_sxact(x.cluster(), id, commit);
+    }
+}
+
+// SXACT_FLAG_* (predicate_internals.h), as a prepared transaction's
+// 2PC record carries them.
+const F_PREPARED: u32 = 0x2;
+const F_DOOMED: u32 = 0x8;
+const F_CONFLICT_OUT: u32 = 0x10;
+const F_READ_ONLY: u32 = 0x20;
+const F_RO_SAFE: u32 = 0x80;
+const F_RO_UNSAFE: u32 = 0x100;
+const F_SUMMARY_IN: u32 = 0x200;
+const F_SUMMARY_OUT: u32 = 0x400;
+
+/// A prepared transaction's (xmin, flags) and SIREAD lock targets.
+pub(crate) type PrepareRecords = ((TransactionId, u32), Vec<[u32; 4]>);
+
+/// `AtPrepare_PredicateLocks`: our xmin and flags, and our SIREAD lock
+/// targets (db, relation OID, block, offset: `PREDICATELOCKTARGETTAG`),
+/// for the PREPARE record. `rel_oid` names a relfilenode's relation; a
+/// lock left on a relation's old file has none and isn't recorded (its
+/// new file's copy is).
+pub(crate) fn at_prepare(
+    x: &Transaction,
+    rel_oid: &dyn Fn(Oid) -> Option<Oid>,
+) -> Option<PrepareRecords> {
+    let id = x.sxact.get()?;
+    let st = x.cluster().predicate.lock();
+    let s = st.sx(id)?;
+    let flags = [
+        (s.prepared, F_PREPARED),
+        (s.doomed, F_DOOMED),
+        (s.conflict_out, F_CONFLICT_OUT),
+        (s.read_only, F_READ_ONLY),
+        (s.ro_safe, F_RO_SAFE),
+        (s.ro_unsafe, F_RO_UNSAFE),
+        (s.summary_in, F_SUMMARY_IN),
+        (s.summary_out, F_SUMMARY_OUT),
+    ]
+    .iter()
+    .filter(|f| f.0)
+    .fold(0, |a, f| a | f.1);
+    let mut locks: Vec<[u32; 4]> = (s.locks.iter())
+        .filter_map(|t| Some([t.db, rel_oid(t.rel)?, t.page, t.off as u32]))
+        .collect();
+    locks.sort_unstable();
+    Some(((s.xmin, flags), locks))
+}
+
+/// `PostPrepare_PredicateLocks`: the sxact stays (prepared, its locks and
+/// edges with it) but is no longer ours.
+pub(crate) fn post_prepare(x: &Transaction) {
     let Some(id) = x.sxact.take() else { return };
-    let c = x.cluster();
+    let mut st = x.cluster().predicate.lock();
+    if let Some(s) = st.sx_mut(id) {
+        s.pid = 0;
+        s.local.clear();
+    }
+}
+
+/// `PredicateLockTwoPhaseFinish`: COMMIT/ROLLBACK PREPARED of `xid`
+/// releases its sxact, if it was serializable.
+pub(crate) fn twophase_finish(c: &Cluster, xid: TransactionId, commit: bool) {
+    let id = {
+        let mut st = c.predicate.lock();
+        let Some(&id) = st.by_xid.get(&xid) else {
+            return;
+        };
+        // conservatively assume that it wrote something
+        if let Some(s) = st.sx_mut(id) {
+            s.did_write = true;
+        }
+        id
+    };
+    release_sxact(c, id, commit);
+}
+
+/// `predicatelock_twophase_recover`: a prepared transaction restored at
+/// startup gets its sxact back, with an edge in and out assumed (the
+/// lists aren't recorded). Its SIREAD locks name relations by OID: they
+/// wait in `restored` until [`Cluster::map_restored_predicate_locks`]
+/// names their files.
+pub(crate) fn twophase_recover(
+    c: &Cluster,
+    xid: TransactionId,
+    (xmin, flags): (TransactionId, u32),
+    locks: &[[u32; 4]],
+) {
+    let mut st = c.predicate.lock();
+    let id = st.next_id;
+    st.next_id += 1;
+    let has = |f| flags & f != 0;
+    let s = Sxact {
+        prepared: true,
+        doomed: has(F_DOOMED),
+        conflict_out: has(F_CONFLICT_OUT),
+        ro_safe: has(F_RO_SAFE),
+        ro_unsafe: has(F_RO_UNSAFE),
+        summary_in: true,
+        summary_out: true,
+        // RecoverySerCommitSeqNo
+        prepare_seq: 1,
+        ..Sxact::new(0, Some(xid), (xmin, xmin, Vec::new()), has(F_READ_ONLY), 1)
+    };
+    if !s.read_only {
+        st.writable += 1;
+    }
+    st.sxacts.insert(id, s);
+    st.by_xid.insert(xid, id);
+    if st.global_xmin.is_none_or(|g| xid_precedes(xmin, g)) {
+        st.global_xmin = Some(xmin);
+    }
+    for t in locks {
+        let tag = Target {
+            db: t[0],
+            rel: t[1],
+            page: t[2],
+            off: t[3] as u16,
+        };
+        st.restored.push((id, tag));
+    }
+}
+
+impl Cluster {
+    /// The databases of SIREAD locks restored with prepared transactions,
+    /// still to be mapped ([`Cluster::map_restored_predicate_locks`]).
+    pub fn restored_predicate_dbs(&self) -> Vec<Oid> {
+        let mut v: Vec<Oid> = (self.predicate.lock().restored.iter())
+            .map(|r| r.1.db)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// At startup, before sessions: the restored SIREAD locks of database
+    /// `db` move from relation OIDs to their relfilenodes (`relfilenode`;
+    /// a relation gone since has none and loses its locks).
+    pub fn map_restored_predicate_locks(&self, db: Oid, relfilenode: &dyn Fn(Oid) -> Option<Oid>) {
+        let mut st = self.predicate.lock();
+        let (mine, rest) = std::mem::take(&mut st.restored)
+            .into_iter()
+            .partition(|r| r.1.db == db);
+        st.restored = rest;
+        for (id, t) in mine {
+            if let Some(rel) = relfilenode(t.rel) {
+                st.create_lock(Target { rel, ..t }, id);
+            }
+        }
+    }
+}
+
+/// [`release`] of sxact `id`.
+fn release_sxact(c: &Cluster, id: u64, commit: bool) {
     let next_xid = c.next_full_xid() as TransactionId;
     let mut st = c.predicate.lock();
     st.last_commit_seq += commit as u64;
@@ -1301,12 +1462,19 @@ impl Cluster {
     }
 
     /// `GetPredicateLockStatusData`: every SIREAD lock, with its holder's
-    /// pid; not those left on a relation's old file ([`transfer_to_heap`]).
-    pub fn predicate_lock_status(&self) -> Vec<(i32, Target)> {
+    /// pid (0 and the xid for a prepared transaction's); not those left on
+    /// a relation's old file ([`transfer_to_heap`]).
+    pub fn predicate_lock_status(&self) -> Vec<(i32, Option<TransactionId>, Target)> {
         let st = self.predicate.lock();
-        let mut v: Vec<(i32, Target)> = (st.targets.iter())
+        let who = |s: &Sxact| {
+            let prepared = s.pid == 0 && s.prepared && !s.committed;
+            (s.pid, if prepared { s.top_xid } else { None })
+        };
+        let mut v: Vec<(i32, Option<TransactionId>, Target)> = (st.targets.iter())
             .filter(|(t, _)| !st.moved.contains_key(&Target::relation_of(t)))
-            .flat_map(|(t, hs)| hs.iter().filter_map(|h| st.sx(*h).map(|s| (s.pid, *t))))
+            .flat_map(|(t, hs)| {
+                (hs.iter()).filter_map(|h| st.sx(*h).map(|s| (who(s).0, who(s).1, *t)))
+            })
             .collect();
         v.sort_unstable();
         v

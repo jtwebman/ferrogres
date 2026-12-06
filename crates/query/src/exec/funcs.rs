@@ -1687,8 +1687,14 @@ fn other_backend_locks(
                     r[6] = Some(Datum::from_oid(xid));
                 }
             }
-            r[10] = text("1/1");
-            r[11] = Some(Datum::from_i32(l.pid));
+            // a prepared transaction's: INVALID_PROC_NUMBER/xid, no pid
+            match l.prepared {
+                Some(xid) => r[10] = text(&format!("-1/{xid}")),
+                None => {
+                    r[10] = text("1/1");
+                    r[11] = Some(Datum::from_i32(l.pid));
+                }
+            }
             r[12] = text(crate::lockcmds::mode_name(l.mode));
             r[13] = Some(Datum::from_bool(l.granted));
             r[14] = Some(Datum::from_bool(false));
@@ -1708,7 +1714,7 @@ fn predicate_locks(cx: &FnCx, x: &storage::Transaction) -> Vec<Result<Row>> {
         .collect();
     let text = |s: &str| Some(text(s.as_bytes().to_vec()));
     (x.cluster().predicate_lock_status().into_iter())
-        .map(|(pid, t)| {
+        .map(|(pid, prepared, t)| {
             let rel = match by_node.get(&t.rel) {
                 Some(&oid) if t.db == cat.db.oid => oid,
                 _ => t.rel,
@@ -1723,7 +1729,10 @@ fn predicate_locks(cx: &FnCx, x: &storage::Transaction) -> Vec<Result<Row>> {
             if t.off != 0 {
                 r[4] = Some(Datum::from_i16(t.off as i16));
             }
-            r[10] = text("1/1");
+            r[10] = match prepared {
+                Some(xid) => text(&format!("-1/{xid}")),
+                None => text("1/1"),
+            };
             r[11] = (pid != 0).then(|| Datum::from_i32(pid));
             r[12] = text("SIReadLock");
             r[13] = Some(Datum::from_bool(true));

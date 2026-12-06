@@ -591,6 +591,9 @@ pub struct Transaction {
     pub(crate) sxact: Cell<Option<u64>>,
     /// [`Transaction::stable_latest_xid`]'s value once read (0: not yet).
     stable_xid: Cell<TransactionId>,
+    /// `OldestMemberMXactId` of our backend: the next multixact at our
+    /// first row lock, update or delete; we are a member of none older.
+    oldest_member: Cell<Option<u32>>,
 }
 
 /// One level of a transaction (`TransactionStateData`'s xid parts).
@@ -658,6 +661,16 @@ impl Transaction {
             accessed_temp: Cell::new(false),
             sxact: Cell::new(None),
             stable_xid: Cell::new(0),
+            oldest_member: Cell::new(None),
+        }
+    }
+
+    /// `MultiXactIdSetOldestMember`: before an operation that may put our
+    /// xid in a multixact.
+    pub(crate) fn set_oldest_member(&self) {
+        if self.oldest_member.get().is_none() {
+            self.oldest_member
+                .set(Some(self.cluster.multixact_counters().next));
         }
     }
 
@@ -1496,6 +1509,7 @@ impl Transaction {
         self.last_subid.set(1);
         self.cid.set(FIRST_COMMAND_ID);
         self.cid_used.set(false);
+        self.oldest_member.set(None);
         *self.combos.borrow_mut() = Combos::default();
         self.done.set(false);
         self.start_time.set(start_time);
@@ -1520,13 +1534,23 @@ impl Transaction {
     /// `gid` (`owner`: the user, `db`: its database) and flushed; its xid
     /// keeps running and its locks stay held, by a dummy owner, until
     /// [`Cluster::finish_prepared`]. On error it is rolled back.
-    pub fn prepare(self, gid: &str, owner: Oid, db: Oid) -> Result<()> {
+    pub fn prepare(self, args: crate::twophase::PrepareArgs<'_>) -> Result<()> {
+        let crate::twophase::PrepareArgs {
+            gid,
+            owner,
+            db,
+            catalog_changes,
+            rel_oid,
+            tabstats,
+            commit_stats,
+            abort_stats,
+        } = args;
         let c = self.cluster.clone();
         if let Err(e) = crate::predicate::pre_commit(&self) {
             let _ = self.finish(false);
             return Err(e);
         }
-        let r = c.prepare_with(gid, || {
+        let r = c.prepare_with(gid, catalog_changes, || {
             let top = self.top_xid()?;
             // matches src/backend/utils/cache/relmapper.c AtPrepare_RelationMap
             let relmap = (c.relmap_pending.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1538,6 +1562,16 @@ impl Transaction {
                     "cannot PREPARE a transaction that modified relation mapping"
                 ));
             }
+            // matches src/backend/storage/lmgr/lock.c CheckForSessionAndXactLocks
+            let tags: Vec<crate::lmgr::RelTag> = (self.rel_locks.borrow().iter())
+                .map(|l| l.0)
+                .collect();
+            if c.locks.session_also_holds(self.lock_owner, &tags) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot PREPARE while holding both session-level and transaction-level locks on the same object"
+                ));
+            }
             self.log_pending_create()?;
             let levels = self.levels.borrow();
             let subxids: Vec<TransactionId> = (levels.iter())
@@ -1547,10 +1581,17 @@ impl Transaction {
             drop(levels);
             let mut locks: Vec<(crate::lmgr::RelTag, i32)> = Vec::new();
             for l in self.rel_locks.borrow().iter() {
-                if !locks.contains(&(l.0, l.1)) {
+                // Stock's catalog code releases its weak catalog locks at
+                // table_close; ours are held to the end, but a prepared
+                // transaction keeps (and records) none, like stock's.
+                // ponytail: an explicit LOCK TABLE of a catalog in these
+                // modes is dropped too.
+                let catalog = l.0.3 == 0 && l.0.1 < 10000 && l.1 <= crate::lmgr::ROW_EXCLUSIVE;
+                if !catalog && !locks.contains(&(l.0, l.1)) {
                     locks.push((l.0, l.1));
                 }
             }
+            let pred = crate::predicate::at_prepare(&self, rel_oid);
             let info = crate::twophase::PreparedXact {
                 xid: top,
                 gid: gid.into(),
@@ -1568,10 +1609,13 @@ impl Transaction {
                 commit_rels: self.pending_rels(true, 0),
                 abort_rels: self.pending_rels(false, 0),
                 locks: locks.clone(),
-                // AtPrepare_MultiXact. ponytail: the oldest multixact, not
-                // the next one at the transaction's first row lock (we
-                // don't track that): keeps more multixacts readable.
-                oldest_member: Some(c.multixact_counters().oldest),
+                // AtPrepare_MultiXact
+                oldest_member: self.oldest_member.get(),
+                pred_xact: pred.as_ref().map(|p| p.0),
+                pred_locks: pred.map(|p| p.1).unwrap_or_default(),
+                commit_stats,
+                abort_stats,
+                tabstats,
             }
             .build();
             // EndPrepare: XLOG_XACT_PREPARE, flushed.
@@ -1600,10 +1644,11 @@ impl Transaction {
         }
         // PostPrepare_*: nothing of it is this session's any more.
         self.done.set(true);
-        self.rel_locks.borrow_mut().clear();
+        // what wasn't handed to the dummy owner (weak catalog locks) goes
+        self.release_locks(0);
         self.pending_deletes.borrow_mut().clear();
         self.levels.take();
-        crate::predicate::release(&self, true);
+        crate::predicate::post_prepare(&self);
         Ok(())
     }
 }

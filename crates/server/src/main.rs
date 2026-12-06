@@ -272,10 +272,24 @@ fn start() -> Result<(), PgError> {
     let cluster =
         Arc::new(Cluster::startup(&data_dir, wal, nbuffers, &mut |m| log(&m)).map_err(fatal)?);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
-    cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"));
+    (cluster)
+        .set_max_prepared_xacts(guc.int("max_prepared_transactions"))
+        .map_err(fatal)?;
     runtime_gucs(&mut guc, &data_dir, &cluster);
     let port = guc.int("port") as u16;
     let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);
+    // restored prepared transactions' SIREAD locks name relations by OID
+    for db in cluster.restored_predicate_dbs() {
+        let Some(name) = template1.database(db).map(|d| d.datname.clone()) else {
+            continue;
+        };
+        let cat = CatalogSnapshot::load(&cluster, &name).map_err(fatal)?;
+        let by_oid: HashMap<Oid, Oid> = (cat.rows.class.iter())
+            .filter(|r| r.relfilenode != 0)
+            .map(|r| (r.oid, r.relfilenode))
+            .collect();
+        cluster.map_restored_predicate_locks(db, &|o| by_oid.get(&o).copied());
+    }
     let procs = (0..guc.int("max_connections").max(1) as u32).collect();
     let shared = Arc::new(Shared {
         guc,
