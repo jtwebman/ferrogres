@@ -1893,7 +1893,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `BEGIN; ANALYZE t; ROLLBACK;` then EXPLAIN estimates from the in-place-updated reltuples like stock (heap_inplace_update is non-transactional; vac_update_relstats). Today the session falls back to its committed snapshot, which never saw the in-place change. Check VACUUM's relfrozenxid/relpages and datfrozenxid too.
 
 ### P2-54 two-phase commit leftovers: SSI and isolation specs, pg_locks, limits
-- status: todo
+- status: doing (p2-54)
 - deps: P2-3b slice 4
 - owns: crates/storage twophase/xact, predicate locks, scripts/isolation.sh
 - done when: isolation specs prepared-transactions and prepared-transactions-cic pass (harness sets max_prepared_transactions like upstream's isolation temp config; predicate locks and rw-conflicts survive PREPARE: predicate.c AtPrepare_PredicateLocks / PostPrepare / predicatelock_twophase_recover). Also: prepared xacts' locks in pg_locks, tuple locks carried over, max_prepared_transactions enforced on restore, session+xact lock check at PREPARE, COMMIT PREPARED without reloading every catalog, prepare record's own oldest multixact member, stats records.
