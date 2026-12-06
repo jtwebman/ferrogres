@@ -219,8 +219,10 @@ struct Run {
     /// Gather: workers not ended yet, and rows they sent not returned yet.
     live: usize,
     rows: VecDeque<Row>,
-    /// The leader runs the plan too (`need_to_scan_locally`).
+    /// The leader runs the plan too (`need_to_scan_locally`), and has
+    /// started it.
     need_local: bool,
+    local_started: bool,
     sink: Rc<Sink>,
 }
 
@@ -486,6 +488,7 @@ impl Gather {
             live: launched as usize,
             rows: VecDeque::new(),
             need_local,
+            local_started: false,
             sink,
         });
         Ok(())
@@ -500,7 +503,9 @@ impl Gather {
             if let Some(r) = run.rows.pop_front() {
                 return Ok(Some(r));
             }
-            if run.live > 0 {
+            // (the leader's plan first: stock's workers take longer to
+            // start than its first local row, so the leader always runs it)
+            if run.live > 0 && (run.local_started || !run.need_local) {
                 let m = match run.rxs[0].try_recv() {
                     Ok(m) => Some(m),
                     Err(TryRecvError::Empty) => None,
@@ -512,6 +517,7 @@ impl Gather {
                 }
             }
             if run.need_local {
+                run.local_started = true;
                 match self.local.as_mut().unwrap().next(cx)? {
                     Some(r) => return Ok(Some(r)),
                     None => run.need_local = false,
