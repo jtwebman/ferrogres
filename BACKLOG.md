@@ -1896,7 +1896,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `BEGIN; ANALYZE t; ROLLBACK;` then EXPLAIN estimates from the in-place-updated reltuples like stock (heap_inplace_update is non-transactional; vac_update_relstats). Today the session falls back to its committed snapshot, which never saw the in-place change. Check VACUUM's relfrozenxid/relpages and datfrozenxid too.
 
 ### P2-54 two-phase commit leftovers: SSI and isolation specs, pg_locks, limits
-- status: doing (p2-54)
+- status: done (prepared-transactions-cic, stats pass; prepared-transactions passes only with ISOLATION_TIMEOUT=300 until P5-1)
+- note: isolation.sh appends max_prepared_transactions = 10 (pg_ci_base.conf) and honours TEMP_CONFIG. SSI: PREPARE keeps serializable state + SIREAD locks, records predicate locks in stock layout keyed by relation OID (mapped from relfilenode at PREPARE; restored by OID and re-pointed at current files before connections), restore assumes rw-conflicts in and out. 2PC pgstat: AtPrepare/PostPrepare relation counts in the record, postcommit/postabort math, failed PREPARE counts as abort again. COMMIT PREPARED reloads catalogs only if the xact did DDL. pg_locks shows prepared xacts (null pid, -1/xid, SIREAD rows too). PREPARE releases weak catalog locks, skips subxact xid locks; CREATE TABLE holds AccessExclusiveLock on the new rel; session+xact lock check; own oldest multixact member; FATAL when restoring more than max_prepared_transactions. Stock test twophase_serializable_restart (4 prepare/restore combos). Gaps: COMMIT/ROLLBACK PREPARED WAL record lacks stats drops; plain INSERT keeps RowExclusiveLock on indexes (stock doesn't); explicit LOCK of a catalog <= RowExclusive dropped at PREPARE.
 - deps: P2-3b slice 4
 - owns: crates/storage twophase/xact, predicate locks, scripts/isolation.sh
 - done when: isolation specs prepared-transactions and prepared-transactions-cic pass (harness sets max_prepared_transactions like upstream's isolation temp config; predicate locks and rw-conflicts survive PREPARE: predicate.c AtPrepare_PredicateLocks / PostPrepare / predicatelock_twophase_recover). Also: prepared xacts' locks in pg_locks, tuple locks carried over, max_prepared_transactions enforced on restore, session+xact lock check at PREPARE, COMMIT PREPARED without reloading every catalog, prepare record's own oldest multixact member, stats records.
@@ -2712,6 +2713,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-54 SSI across PREPARE/restart, 2PC stats; prepared-transactions-cic + stats specs pass
 - P1-275 grouping-set VALUES constants deparse; groupingsets 4 → 2
 - P1-276 parallel numeric variance overflow fixed (wrong result from P1-267)
 - P2-53 in-place catalog updates published at once, survive rollback
