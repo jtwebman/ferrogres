@@ -1141,6 +1141,7 @@ impl Planner<'_, '_> {
                 sub,
                 mq,
                 false,
+                true,
                 self.g.level_dead.last_mut().expect("level"),
             );
             let mut sorted = sub.clone();

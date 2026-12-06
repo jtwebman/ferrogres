@@ -3450,6 +3450,22 @@ fn qual_pushdown_safe(
     {
         return Pushdown::Unsafe;
     }
+    // (a qual reading only other relations, now outer references, of a
+    // UNION ALL member stock pulls up: qual_is_pushdown_safe's lateral
+    // references)
+    let mut outer_ref = false;
+    walk_expr(c, 0, &mut |e, _| {
+        outer_ref |= matches!(e, Expr::Param(p) if p.paramkind == ParamKind::Exec);
+        !outer_ref
+    });
+    if outer_ref
+        && !c
+            .vars()
+            .iter()
+            .any(|v| v.varlevelsup == 0 && v.varno == rti)
+    {
+        return Pushdown::Unsafe;
+    }
     let lateral_ok = subquery_pushdown_safe(sub);
     let mut safe = Pushdown::Safe;
     for v in c.vars() {
@@ -3496,15 +3512,16 @@ fn qual_pushdown_safe(
 
 /// `subquery_push_qual`: qual `c` over the outputs of `sub` (range table
 /// entry `rti`) goes into its WHERE (HAVING if it groups), into each leaf
-/// of a set operation.
-fn subquery_push_qual(cat: &CatalogSnapshot, sub: &mut Query, rti: usize, c: &Expr) {
+/// of a set operation. `leaf`: `sub` is a UNION ALL appendrel's
+/// subquery member.
+fn push_qual_ex(cat: &CatalogSnapshot, sub: &mut Query, rti: usize, c: &Expr, leaf: bool) {
     if let Some(op) = sub.set_operations.take() {
         // recurse_push_qual
         let mut leaves = Vec::new();
         setop_leaves(&op, &mut leaves);
         for l in leaves {
             if let RteKind::Subquery(sq) = &mut sub.rtable[l - 1].kind {
-                subquery_push_qual(cat, sq, rti, c);
+                push_qual_ex(cat, sq, rti, c, false);
             }
         }
         sub.set_operations = Some(op);
@@ -3526,6 +3543,23 @@ fn subquery_push_qual(cat: &CatalogSnapshot, sub: &mut Query, rti: usize, c: &Ex
     fold_consts(cat, &mut c);
     let c = clauses::canonicalize(c);
     if matches!(&c, Expr::Const(k) if k.value.as_ref().is_some_and(|d| d.as_bool())) {
+        return;
+    }
+    // a UNION ALL member stock pulls up into the appendrel
+    // (is_safe_append_member): a qual reading only other relations
+    // (LATERAL) is its one relation's restriction, not a one-time filter
+    if leaf
+        && let [JoinNode::Rel(k)] = sub.jointree.fromlist[..]
+        && sub.jointree.quals.is_none()
+        && sublinks::is_simple(cat, sub)
+        && !c.vars().is_empty()
+        && c.vars().iter().all(|v| v.varlevelsup > 0)
+        && !cost::func_volatility(cat, &c, b'v')
+    {
+        // ponytail: carried as its first scan qual (a security qual: no
+        // other quals to order it before); a real appendrel pullup of
+        // such members would place it like stock everywhere
+        sub.rtable[k - 1].security_quals.push(c);
         return;
     }
     let and = |w: Option<Expr>| match w {
@@ -3557,6 +3591,7 @@ fn push_into_subquery(
     sub: &Query,
     qual: Vec<Expr>,
     barrier: bool,
+    member: bool,
     inits: &mut Vec<SubPlan>,
 ) -> (Query, Vec<Expr>, Vec<(usize, wincond::RunCond)>) {
     let mut sub = sub.clone();
@@ -3577,7 +3612,7 @@ fn push_into_subquery(
                     }
                     true
                 });
-                subquery_push_qual(cat, &mut sub, rti, &c)
+                push_qual_ex(cat, &mut sub, rti, &c, member)
             }
             wincond::Pushdown::RunCond
                 if !wincond::check_and_push_window_quals(cat, &sub, &c, &mut run_conds) => {}
@@ -7645,6 +7680,7 @@ impl Planner<'_, '_> {
                         sub,
                         qual,
                         self.q.rte(rti).security_barrier,
+                        false,
                         self.g.level_dead.last_mut().expect("level"),
                     );
                     self.g.run_conds = run_conds;
