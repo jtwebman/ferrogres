@@ -244,6 +244,8 @@ pub struct Toasted {
     pub method: Option<u8>,
     /// `va_valueid` of an out-of-line value (its TOAST `chunk_id`).
     pub chunk_id: Option<Oid>,
+    /// ... and its `va_toastrelid` (0 if inline).
+    pub toastrelid: Oid,
 }
 
 impl PartialEq for Datum {

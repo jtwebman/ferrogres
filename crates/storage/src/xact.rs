@@ -1093,7 +1093,8 @@ impl Transaction {
         if t.infomask2 & heap::HEAP_HOT_UPDATED != 0 {
             return Ok(false); // a later chain member may be live
         }
-        let oldest = self.cluster.oldest_nonremovable(None);
+        // HeapTupleIsSurelyDead with GlobalVisTestFor(rel)
+        let oldest = (self.cluster).removable_horizon(rel, self.top_xid_if_any().unwrap_or(0));
         Ok(heap::satisfies_vacuum(&t, &self.cluster, oldest)? == heap::VacStatus::Dead)
     }
 

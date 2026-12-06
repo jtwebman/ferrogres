@@ -652,7 +652,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                     warnings: Default::default(),
                     opened: Default::default(),
                 };
-                if let Some(n) = crate::vacuum::exec_vacuum(&cx2, &vs, ctx, &mut notices)? {
+                if let Some(n) = crate::vacuum::exec_vacuum(&cx2, &vs, ctx, &mut notices, false)? {
                     cur = Some(n);
                 }
             }

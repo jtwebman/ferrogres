@@ -3481,6 +3481,7 @@ fn prevent_in_block(
     let msg = match ctx.session.block_state.get() {
         0 => return Ok(()),
         1 => "%s cannot run inside a transaction block",
+        3 => "%s cannot be executed from a function",
         _ => "%s cannot run inside a subtransaction",
     };
     let rel = cat.rel(relid).unwrap();

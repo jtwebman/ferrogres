@@ -35,7 +35,9 @@ use types::Datum;
 
 /// `heap_form_tuple` + the size check of `RelationGetBufferForTuple`, with
 /// the header `heap_prepare_insert` gives: xmin, cmin, invalid xmax.
-/// `rewrite`: see [`insert_rewrite`].
+/// `rewrite`: see [`insert_rewrite`]. `reuse`: an UPDATE's
+/// [`crate::toast::unchanged_externals`].
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     x: &Transaction,
     rel: RelFileLocator,
@@ -44,12 +46,13 @@ fn prepare(
     (xid, cid): (TransactionId, CommandId),
     infomask: u16,
     rewrite: bool,
+    reuse: &[Option<types::varlena::External>],
 ) -> Result<Vec<u8>> {
     let kept = crate::toast::kept_compressed(desc, values)?;
     let mut t = heap::form_tuple_raw(desc, values, &kept)?;
-    if t.len() > crate::toast::TOAST_TUPLE_THRESHOLD {
-        // heap_prepare_insert: heap_toast_insert_or_update
-        t = crate::toast::toast_tuple(x, rel, desc, values, kept, rewrite)?;
+    // heap_prepare_insert / heap_update: heap_toast_insert_or_update
+    if t.len() > crate::toast::TOAST_TUPLE_THRESHOLD || reuse.iter().any(Option::is_some) {
+        t = crate::toast::toast_tuple(x, rel, desc, values, kept, rewrite, reuse)?;
     }
     if t.len() > MAX_HEAP_TUPLE_SIZE {
         return Err(error!(
@@ -524,7 +527,16 @@ fn insert_opts(
     token: u32,
 ) -> Result<Tid> {
     let xid = x.xid()?;
-    let t = prepare(x, rel, desc, values, (xid, x.command_id(true)), 0, rewrite)?;
+    let t = prepare(
+        x,
+        rel,
+        desc,
+        values,
+        (xid, x.command_id(true)),
+        0,
+        rewrite,
+        &[],
+    )?;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
     // Only relation-level SIREAD locks matter to a new tuple; checked with
@@ -644,7 +656,7 @@ pub fn insert_multi(
     let xid = x.xid()?;
     let cid = (xid, x.command_id(true));
     let tups = (rows.iter())
-        .map(|r| prepare(x, rel, desc, r, cid, 0, false))
+        .map(|r| prepare(x, rel, desc, r, cid, 0, false, &[]))
         .collect::<Result<Vec<_>>>()?;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
@@ -1537,8 +1549,24 @@ pub fn update_wait(
 ) -> Result<Result<Tid, TmFailure>> {
     let xid = x.xid()?;
     let cid = x.command_id(true);
-    let mut newtup = prepare(x, rel, desc, values, (xid, cid), HEAP_UPDATED, false)?;
     let c = x.cluster();
+    // The old version's values the new one keeps out of line as they are
+    // (toast_tuple_init with oldtup). Its data can't change under us, and
+    // if it is gone the update fails below.
+    let reuse = match read_tuple(c, rel, tid)? {
+        Some(old) => crate::toast::unchanged_externals(&old, desc, values)?,
+        None => Vec::new(),
+    };
+    let mut newtup = prepare(
+        x,
+        rel,
+        desc,
+        values,
+        (xid, cid),
+        HEAP_UPDATED,
+        false,
+        &reuse,
+    )?;
     let mode = if keys_updated {
         LockMode::Exclusive
     } else {
@@ -1615,14 +1643,14 @@ pub fn update_wait(
             (&newtup, new_xmax),
             xid,
         )?;
-        // The new version holds fresh copies of every big value, so the
-        // old version's out-of-line values are dead with it
-        // (toast_tuple_cleanup's toast_delete_datum).
-        let ptrs = if old.infomask & HEAP_HASEXTERNAL != 0 {
+        // The old version's out-of-line values the new one doesn't share
+        // are dead with it (toast_tuple_cleanup's toast_delete_datum).
+        let mut ptrs = if old.infomask & HEAP_HASEXTERNAL != 0 {
             crate::toast::external_pointers(&old, desc)?
         } else {
             Vec::new()
         };
+        ptrs.retain(|p| !reuse.contains(&Some(*p)));
         (new_tid, ptrs)
     };
     crate::toast::delete_values(x, rel, &old_ptrs, false)?;

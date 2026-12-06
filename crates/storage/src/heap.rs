@@ -359,12 +359,13 @@ impl HeapTuple {
                 off += n;
                 // Detoasted, but remembering the stored form (Datum::Toasted)
                 // for varlena.c pg_column_compression / pg_column_size.
-                let toasted = |bytes: Vec<u8>, size, method, chunk_id| {
+                let toasted = |bytes: Vec<u8>, size, method, ext: Option<(Oid, Oid)>| {
                     Datum::Toasted(std::sync::Arc::new(types::Toasted {
                         bytes: bytes.into(),
                         size: size as u32,
                         method,
-                        chunk_id,
+                        chunk_id: ext.map(|e| e.0),
+                        toastrelid: ext.map_or(0, |e| e.1),
                     }))
                 };
                 let method = |info: u32| Some((info >> types::varlena::EXTSIZE_BITS) as u8);
@@ -380,7 +381,7 @@ impl HeapTuple {
                         detoast(&ptr)?,
                         ptr.extsize(),
                         ptr.is_compressed().then(|| method(ptr.extinfo)).flatten(),
-                        Some(ptr.valueid),
+                        Some((ptr.valueid, ptr.toastrelid)),
                     ),
                 }
             } else if a.len == -2 {

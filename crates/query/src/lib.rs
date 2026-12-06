@@ -363,7 +363,8 @@ pub struct Session {
     pub nonatomic: Cell<bool>,
     /// The top-level utility statement's transaction block state, for
     /// checks that come late (`PreventInTransactionBlock` in
-    /// ReindexPartitions): 0 none, 1 in a block, 2 in a subtransaction.
+    /// ReindexPartitions): 0 none, 1 in a block, 2 in a subtransaction, 3
+    /// in procedural code.
     pub block_state: Cell<u8>,
     /// How many times procedural code ended and restarted the transaction
     /// during the running statement (the server catches up afterwards).

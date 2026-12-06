@@ -11,9 +11,10 @@
 //! NULL`, a second key of the same strategy on a column) are rechecked
 //! on the heap row, so results are exact whatever keys were used.
 //!
-//! ponytail: an index-only scan reads the heap like an index scan (no
-//! visibility map yet). Bitmaps are TID sets; `(page, 0)` stands for a
-//! lossy page (all its tuples, rechecked), as BRIN gives them.
+//! ponytail: an index-only scan reads the heap like an index scan (it
+//! only counts `Heap Fetches` by the visibility map). Bitmaps are TID
+//! sets; `(page, 0)` stands for a lossy page (all its tuples,
+//! rechecked), as BRIN gives them.
 
 use super::expr::{ExprState, Layout, Row, compile, layout_of, qual};
 use super::{ExecCx, modify};
@@ -38,6 +39,8 @@ pub struct HeapCols {
     /// (`heapam_index_fetch_tuple`'s `heap_page_prune_opt`).
     last_blk: std::cell::Cell<Option<u32>>,
     prune: storage::vacuumlazy::PruneOpt,
+    /// An index-only scan's heap: count `Heap Fetches`.
+    ios: bool,
 }
 
 impl HeapCols {
@@ -53,6 +56,7 @@ impl HeapCols {
             missing: attrs[..maxatt].iter().map(|a| a.missing_value()).collect(),
             last_blk: Default::default(),
             prune: cx.prune_opt(relid),
+            ios: false,
         })
     }
 
@@ -76,6 +80,15 @@ impl HeapCols {
         let hit = cx.cluster.block_cached(self.loc, tid.0);
         cx.stat(|s, _| s.count_blocks(self.relid, hit as u32, !hit as u32));
         let t = if hot {
+            // nodeIndexonlyscan.c IndexOnlyNext: a block not all-visible
+            // is a heap fetch (InstrCountTuples2). ponytail: we read the
+            // heap either way; skip it on all-visible blocks for speed.
+            if self.ios
+                && cx.instr.is_some()
+                && !storage::vacuumlazy::vm_all_visible(cx.cluster, self.loc, tid.0)
+            {
+                cx.instr(|i| i.heap_fetches += 1.0);
+            }
             if self.last_blk.replace(Some(tid.0)) != Some(tid.0)
                 && let Some(n) =
                     storage::vacuumlazy::prune_opt(cx.cluster, self.loc, tid.0, &self.prune)?
@@ -656,8 +669,10 @@ impl<'a> IndexScanNode {
             }
             _ => None,
         };
+        let mut heap = HeapCols::new(cx, *relid, cols)?;
+        heap.ios = *index_only;
         Ok(IndexScanNode {
-            heap: HeapCols::new(cx, *relid, cols)?,
+            heap,
             indexid: index.indexid,
             keys: if is_gist || hash.is_some() {
                 None
