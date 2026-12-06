@@ -1196,7 +1196,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // columns RETURNING reads of them. Not for INSTEAD OF triggers on a
     // view, which get the old row whole.
     let mut nmarks = 0;
-    let mut copy_marks = Vec::new();
+    let mut epq_marks = Vec::new();
     // expand_insert_targetlist: NULL for the columns INSERT doesn't give.
     if q.command_type == CmdType::Insert
         && let RteKind::Relation {
@@ -1288,9 +1288,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             resorigcol: 0,
             resjunk: true,
         };
-        copy_marks = (marked.iter().enumerate())
-            .filter(|(_, m)| m.1.is_some())
-            .map(|(i, m)| (m.0, i))
+        // (an inheritance parent's members aren't found by its ctid)
+        epq_marks = (marked.iter().enumerate())
+            .filter(|(_, m)| m.1.is_some() || !is_inh_parent(g.cat, &q.rte(m.0).kind))
+            .map(|(i, m)| (m.0, i, m.1.is_some()))
             .collect();
         let marks: Vec<TargetEntry> = (marked.into_iter())
             .map(|(r, copy)| match copy {
@@ -1391,26 +1392,42 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let merge =
         (q.command_type == CmdType::Merge).then(|| merge::transform_merge_to_join(g.cat, &mut q));
     if merge.is_some() {
-        // preprocess_rowmarks for MERGE: the whole rows of the source's
-        // relations that aren't tables (ROW_MARK_COPY), before the ctid
+        // preprocess_rowmarks for MERGE: the source's tables' ctids
+        // (ROW_MARK_REFERENCE) and the whole rows of its other relations
+        // (ROW_MARK_COPY), before the target's ctid. ponytail: not an
+        // inheritance parent's (its members are scanned again).
         let mut in_tree = BTreeSet::new();
         q.jointree
             .fromlist
             .iter()
             .for_each(|n| rels_of(n, &mut in_tree));
-        let marks: Vec<(usize, Expr)> = (in_tree.into_iter())
+        let marks: Vec<(usize, Expr, bool)> = (in_tree.into_iter())
             .filter(|&r| r != q.result_relation && r != q.merge_target())
-            .filter_map(|r| copy_mark(g.cat, &q, r).map(|e| (r, e)))
+            .filter_map(|r| match q.rte(r).kind {
+                RteKind::Relation {
+                    relkind: b'r' | b'p',
+                    ..
+                } => (!is_inh_parent(g.cat, &q.rte(r).kind)).then(|| {
+                    (
+                        r,
+                        crate::analyze::var(r, -1, crate::exec::typeio::oid::TID, -1, 0),
+                        false,
+                    )
+                }),
+                _ => copy_mark(g.cat, &q, r).map(|e| (r, e, true)),
+            })
             .collect();
         nmarks = marks.len();
-        copy_marks = (marks.iter().enumerate()).map(|(i, m)| (m.0, i)).collect();
+        epq_marks = (marks.iter().enumerate())
+            .map(|(i, m)| (m.0, i, m.2))
+            .collect();
         let at = q.target_list.len() - 1;
         q.target_list.splice(
             at..at,
-            marks.into_iter().map(|(_, expr)| TargetEntry {
+            marks.into_iter().map(|(_, expr, copy)| TargetEntry {
                 expr,
                 resno: 0,
-                resname: Some("wholerow".into()),
+                resname: Some(if copy { "wholerow" } else { "ctid" }.into()),
                 ressortgroupref: 0,
                 resorigtbl: 0,
                 resorigcol: 0,
@@ -1799,7 +1816,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     .collect(),
             },
             nmarks,
-            copy_marks,
+            epq_marks,
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
             children: p.inh.remove(&q.result_relation).unwrap_or_default(),

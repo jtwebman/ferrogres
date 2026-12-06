@@ -8852,8 +8852,9 @@ fn epq_rowtype_alter() {
 /// rechecks reuse the row the plan produced for every relation that isn't
 /// a table (ROW_MARK_COPY): VALUES, subqueries, functions (also WITH
 /// ORDINALITY, ROWS FROM, LATERAL), in UPDATE, MERGE and SELECT FOR
-/// UPDATE. A volatile function there isn't called again. Same replies as
-/// stock.
+/// UPDATE. A volatile function there isn't called again. A MERGE source
+/// table's row is the version at the ctid the plan read
+/// (ROW_MARK_REFERENCE). Same replies as stock.
 #[test]
 fn epq_copy_marks() {
     let Some(bin) = bindir() else {
@@ -8864,9 +8865,13 @@ fn epq_copy_marks() {
     let reset = "drop table if exists cm_acc; drop sequence if exists cm_seq; \
         create table cm_acc (id text primary key, bal int); \
         insert into cm_acc values ('checking', 600), ('savings', 600); \
-        create sequence cm_seq";
+        create sequence cm_seq; drop table if exists cm_src; \
+        create table cm_src as select * from (values ('checking', 610), ('savings', 620)) v(id, bal)";
     // each case: the concurrent update commits while `stmt` waits
     let cases: &[&'static str] = &[
+        "merge into cm_acc using cm_src v \
+         on v.id = cm_acc.id when matched then update set bal = v.bal \
+         when not matched then insert values ('unmatched', -1)",
         "merge into cm_acc using (values ('checking', 610), ('savings', 620)) v(id, bal) \
          on v.id = cm_acc.id when matched then update set bal = v.bal \
          when not matched then insert values ('unmatched', -1)",
