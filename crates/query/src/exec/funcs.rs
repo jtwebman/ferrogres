@@ -379,7 +379,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
                             Ok(r)
                         }),
                 )
-                .chain(other_backend_locks(cx.env()?.xact, s.backend_pid))
+                .chain(other_backend_locks(
+                    cx.io.cat,
+                    cx.env()?.xact,
+                    s.backend_pid,
+                ))
                 .chain(predicate_locks(cx, cx.env()?.xact))
                 .collect();
             Ok(Box::new(rows.into_iter()))
@@ -1615,7 +1619,11 @@ fn object_lock_cols(r: &mut Row, t: storage::lmgr::RelTag) {
 
 /// `pg_lock_status` rows of the other backends' locks (lock.c
 /// `GetLockStatusData`); ours come from the session.
-fn other_backend_locks(x: &storage::Transaction, me: i32) -> Vec<Result<Row>> {
+fn other_backend_locks(
+    cat: &catalog::CatalogSnapshot,
+    x: &storage::Transaction,
+    me: i32,
+) -> Vec<Result<Row>> {
     use storage::lmgr::LockTag;
     let text = |s: &str| Some(text(s.as_bytes().to_vec()));
     let mut locks = x.cluster().lock_status();
@@ -1637,6 +1645,24 @@ fn other_backend_locks(x: &storage::Transaction, me: i32) -> Vec<Result<Row>> {
                 }
                 LockTag::Rel(t) if t.3 == storage::lmgr::OBJECT => {
                     object_lock_cols(&mut r, t);
+                }
+                LockTag::Rel(t) if t.3 & storage::lmgr::TUPLE != 0 => {
+                    // the tag names the relfilenode: this database's
+                    // relation with it, by OID
+                    let rel = (cat.rows.class.iter())
+                        .find(|c| {
+                            (t.0 == 0) == c.relisshared
+                                && (c.relfilenode == t.1
+                                    || c.relfilenode == 0
+                                        && (cat.locator(x.cluster(), c.oid))
+                                            .is_ok_and(|l| l.rel == t.1))
+                        })
+                        .map_or(t.1, |c| c.oid);
+                    r[0] = text("tuple");
+                    r[1] = Some(Datum::from_oid(t.0));
+                    r[2] = Some(Datum::from_oid(rel));
+                    r[3] = Some(Datum::from_i32(t.2 as i32));
+                    r[4] = Some(Datum::from_i16((t.3 & !storage::lmgr::TUPLE) as i16));
                 }
                 LockTag::Rel(t) => {
                     r[0] = text("advisory");

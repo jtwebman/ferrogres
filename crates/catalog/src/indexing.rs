@@ -25,8 +25,8 @@ impl CatalogSnapshot {
         Ok(tid)
     }
 
-    /// `CatalogTupleUpdate` (`simple_heap_update`'s failure left to the
-    /// caller).
+    /// `CatalogTupleUpdate`: waits for a transaction changing or locking
+    /// the row (`simple_heap_update`); its failure is left to the caller.
     pub(crate) fn tuple_update(
         &self,
         x: &Transaction,
@@ -36,7 +36,8 @@ impl CatalogSnapshot {
         desc: &[Attr],
         values: &[Option<Datum>],
     ) -> Result<Result<Tid, TmFailure>> {
-        let r = heapam::update(x, loc, tid, desc, values)?;
+        let relname = self.rel(relid).map_or("", |r| r.relname.as_str());
+        let r = heapam::update_waiting(x, loc, relname, tid, desc, values)?;
         if let Ok(new) = r {
             self.index_insert(x, relid, loc, values, new)?;
         }

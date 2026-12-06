@@ -84,6 +84,33 @@ impl CatalogSnapshot {
     ) -> Result<usize> {
         let desc = self.tuple_desc(relid);
         let loc = self.write_locator(x, relid)?;
+        let pos = |n: &str| desc.iter().position(|a| a.name == n).expect("column");
+        let hits = self.rows_where(x, relid, loc, key)?;
+        let n = hits.len();
+        for (tid, mut v) in hits {
+            for (c, val) in sets {
+                v[pos(c)] = val.clone();
+            }
+            if self.tuple_update(x, relid, loc, tid, &desc, &v)?.is_err() {
+                return Err(errors::error!(
+                    errors::sqlstate::INTERNAL_ERROR,
+                    "tuple concurrently updated"
+                ));
+            }
+        }
+        Ok(n)
+    }
+
+    /// The rows of `relid` (stored at `loc`) visible to a new snapshot
+    /// where the named columns equal `key`, with their tids.
+    fn rows_where(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        loc: storage::RelFileLocator,
+        key: &[(&str, i64)],
+    ) -> Result<Vec<(storage::Tid, Vec<Option<Datum>>)>> {
+        let desc = self.tuple_desc(relid);
         let snap = x.snapshot();
         let pos = |n: &str| desc.iter().position(|a| a.name == n).expect("column");
         let mut hits = Vec::new();
@@ -101,19 +128,56 @@ impl CatalogSnapshot {
                 hits.push((t.tid, v));
             }
         }
-        let n = hits.len();
-        for (tid, mut v) in hits {
-            for (c, val) in sets {
-                v[pos(c)] = val.clone();
+        Ok(hits)
+    }
+
+    /// `SearchSysCacheLocked1` on the row of object `objid` in ACL catalog
+    /// `classid`: its latest version, read after locking that tuple in
+    /// `InplaceUpdateTupleLock` (so inplace updates wait for the GRANT),
+    /// with the row's ACL. The lock is held until
+    /// [`Self::unlock_acl_row`]; `None` if the row is gone (nothing held).
+    // matches src/backend/utils/cache/syscache.c SearchSysCacheLocked1
+    pub fn lock_acl_row(
+        &self,
+        x: &Transaction,
+        classid: Oid,
+        objid: Oid,
+    ) -> Result<Option<(storage::Tid, Option<Acl>)>> {
+        let &(_, key, _, col) = (ACL_CATALOGS.iter())
+            .find(|c| c.0 == classid)
+            .expect("catalog with an ACL");
+        let loc = self.write_locator(x, classid)?;
+        let at = (self.tuple_desc(classid).iter())
+            .position(|a| a.name == col)
+            .expect("column");
+        let mut locked = None;
+        loop {
+            let found = self.rows_where(x, classid, loc, &[(key, objid as i64)])?;
+            let found = found.into_iter().next();
+            if let Some(tid) = locked {
+                if let Some((t, v)) = &found
+                    && *t == tid
+                {
+                    return Ok(Some((
+                        tid,
+                        v[at].as_ref().and_then(crate::acl::acl_from_datum),
+                    )));
+                }
+                self.unlock_acl_row(x, classid, tid)?;
             }
-            if self.tuple_update(x, relid, loc, tid, &desc, &v)?.is_err() {
-                return Err(errors::error!(
-                    errors::sqlstate::INTERNAL_ERROR,
-                    "tuple concurrently updated"
-                ));
-            }
+            let Some((tid, _)) = found else {
+                return Ok(None);
+            };
+            x.tuple_lock(loc.db, loc.rel, tid, storage::lmgr::EXCLUSIVE, true)?;
+            locked = Some(tid);
         }
-        Ok(n)
+    }
+
+    /// Release [`Self::lock_acl_row`]'s lock (`UnlockTuple`).
+    pub fn unlock_acl_row(&self, x: &Transaction, classid: Oid, tid: storage::Tid) -> Result<()> {
+        let loc = self.write_locator(x, classid)?;
+        x.tuple_unlock(loc.db, loc.rel, tid, storage::lmgr::EXCLUSIVE);
+        Ok(())
     }
 
     /// `GetNewOidWithIndex` on `pg_authid`.

@@ -19,7 +19,9 @@
 //! Speculative insertion tokens (`SpeculativeInsertionLockAcquire`) are
 //! lock tags of the same table.
 //!
-//! Not here yet: tuple locks that queue waiters fairly, other lock tags.
+//! Tuple locks (lmgr.c `LockTuple`, `SET_LOCKTAG_TUPLE`): taken by row
+//! lockers, updaters and deleters before sleeping on a row's xmax, so
+//! waiters queue in arrival order ([`Transaction::tuple_lock`]).
 
 mod deadlock;
 
@@ -241,6 +243,10 @@ fn describe(tag: LockTag) -> Msg {
             id: "object %u of class %u of database %u",
             args: errors::args![t.2, t.1, t.0],
         },
+        LockTag::Rel(t) if t.3 & TUPLE != 0 => Msg {
+            id: "tuple (%u,%u) of relation %u of database %u",
+            args: errors::args![t.2, (t.3 & !TUPLE) as u32, t.1, t.0],
+        },
         LockTag::Rel(t) => Msg {
             id: "advisory lock [%u,%u,%u,%u]",
             args: errors::args![t.0, t.1, t.2, t.3 as u32],
@@ -251,18 +257,25 @@ fn describe(tag: LockTag) -> Msg {
 /// A lock tag: `(database, relation, 0, 0)` (`SET_LOCKTAG_RELATION`; database
 /// 0 for a shared relation) or an advisory lock `(database, key1, key2,
 /// key4)` with `key4` 1 or 2 (`SET_LOCKTAG_ADVISORY`), or a speculative
-/// insertion token `(xid, token, 0, SPEC_TOKEN)`.
-pub type RelTag = (Oid, Oid, Oid, u8);
+/// insertion token `(xid, token, 0, SPEC_TOKEN)`, or a tuple
+/// `(database, relfilenode, block, TUPLE | offset)`.
+pub type RelTag = (Oid, Oid, Oid, u16);
 
 /// The `key4` of a speculative insertion token's [`RelTag`]
 /// (`SET_LOCKTAG_SPECULATIVE_INSERTION`).
-pub const SPEC_TOKEN: u8 = 3;
+pub const SPEC_TOKEN: u16 = 3;
+
+/// The flag in a tuple lock's `key4`, whose other bits are the line
+/// pointer's offset (`SET_LOCKTAG_TUPLE`; database 0 for a shared
+/// relation). The relation is named by its relfilenode (heapam has no
+/// relation OID); `pg_locks` maps it back.
+pub const TUPLE: u16 = 0x8000;
 
 /// The `key4` of an object lock's [`RelTag`] `(database, classid, objid,
 /// OBJECT)` (`SET_LOCKTAG_OBJECT`; database 0 for a shared object).
 // ponytail: objsubid is always 0 (every stock caller we port locks the whole
 // object); widen RelTag if a sub-object lock is ever needed.
-pub const OBJECT: u8 = 4;
+pub const OBJECT: u16 = 4;
 
 /// The shared lock table (`LockMethodLockHash` for relation tags).
 #[derive(Default, Debug)]
@@ -567,7 +580,7 @@ impl Transaction {
     /// The advisory locks this transaction holds.
     pub fn advisory_locks(&self) -> Vec<(RelTag, i32)> {
         (self.rel_locks.borrow().iter())
-            .filter(|l| l.0.3 != 0 && l.0.3 != SPEC_TOKEN && l.0.3 != OBJECT)
+            .filter(|l| l.0.3 != 0 && l.0.3 != SPEC_TOKEN && l.0.3 != OBJECT && l.0.3 & TUPLE == 0)
             .map(|l| (l.0, l.1))
             .collect()
     }
@@ -914,9 +927,39 @@ impl Transaction {
         }
     }
 
+    /// lmgr.c `LockTuple` / `ConditionalLockTuple` (`wait` off): lock
+    /// tuple `tid` of relation `relnode` (its relfilenode) of `db` in
+    /// `mode` until [`Transaction::tuple_unlock`] or the (sub)transaction's
+    /// end. Already held: [`Got::Now`].
+    pub fn tuple_lock(
+        &self,
+        db: Oid,
+        relnode: Oid,
+        tid: Tid,
+        mode: i32,
+        wait: bool,
+    ) -> Result<Got> {
+        self.acquire(tuple_tag(db, relnode, tid), mode, wait, 0)
+    }
+
+    /// Whether this transaction holds the tuple lock in `mode`.
+    pub fn holds_tuple_lock(&self, db: Oid, relnode: Oid, tid: Tid, mode: i32) -> bool {
+        let tag = tuple_tag(db, relnode, tid);
+        (self.rel_locks.borrow().iter()).any(|l| (l.0, l.1) == (tag, mode))
+    }
+
+    /// lmgr.c `UnlockTuple`.
+    pub fn tuple_unlock(&self, db: Oid, relnode: Oid, tid: Tid, mode: i32) {
+        self.unlock_tag(tuple_tag(db, relnode, tid), mode);
+    }
+
     /// lmgr.c `UnlockDatabaseObject` / `UnlockSharedObject`.
     pub fn unlock_object(&self, db: Oid, classid: Oid, objid: Oid, mode: i32) {
-        let tag = (db, classid, objid, OBJECT);
+        self.unlock_tag((db, classid, objid, OBJECT), mode);
+    }
+
+    /// `LockRelease` of a lock this transaction holds.
+    fn unlock_tag(&self, tag: RelTag, mode: i32) {
         let mut held = self.rel_locks.borrow_mut();
         if let Some(i) = held.iter().position(|l| (l.0, l.1) == (tag, mode)) {
             held.remove(i);
@@ -946,6 +989,11 @@ impl Transaction {
     pub fn holds_relation_lock(&self, db: Oid, relid: Oid, mode: i32) -> bool {
         (self.rel_locks.borrow().iter()).any(|l| l.0 == (db, relid, 0, 0) && l.1 == mode)
     }
+}
+
+/// A tuple lock's tag.
+fn tuple_tag(db: Oid, relnode: Oid, tid: Tid) -> RelTag {
+    (db, relnode, tid.0, TUPLE | tid.1)
 }
 
 /// A session's advisory locks (`pg_advisory_lock`): held, counted per
