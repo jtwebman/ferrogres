@@ -621,7 +621,7 @@ impl<'a> Spi<'a> {
             let stmts = (raws.iter())
                 .map(|raw| self.prepare_one(&cat, sql, raw.clone(), hooks))
                 .collect::<Result<Vec<_>>>()?;
-            if Arc::ptr_eq(&cat, &self.catalog()?) {
+            if self.session().accepted_catalog(&cat).is_none() {
                 return Ok(SpiPlan {
                     catalog: cat,
                     sql: sql.into(),

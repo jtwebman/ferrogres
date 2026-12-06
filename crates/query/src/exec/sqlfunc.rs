@@ -1048,10 +1048,16 @@ impl SqlFnCall {
                 && let Some(s) = session
                 && let Some(spi) = crate::spi::Spi::from_exec(cx, body.readonly)
             {
+                let before = s.catalog.borrow().clone();
                 for st in &p.steps {
                     spi.lock_query(&st.query).map_err(ctx)?;
                 }
-                if let Some(now) = s.accepted_catalog(io.cat) {
+                let took_up = |now: &std::sync::Arc<CatalogSnapshot>| {
+                    !before
+                        .as_ref()
+                        .is_some_and(|b| std::sync::Arc::ptr_eq(b, now))
+                };
+                if let Some(now) = s.accepted_catalog(io.cat).filter(took_up) {
                     let rels: Vec<Oid> = p.steps.iter().flat_map(|s| s.perms.relids()).collect();
                     let stale = !io.cat.plan_still_valid(&now, &rels);
                     newcat = Some(now);
