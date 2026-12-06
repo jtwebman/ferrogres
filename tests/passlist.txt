@@ -40,6 +40,7 @@ create_am
 create_cast
 create_function_c
 create_function_sql
+create_index
 create_index_spgist
 create_misc
 create_operator
@@ -112,6 +113,7 @@ macaddr8
 maintain_every
 matview
 md5
+merge
 misc
 misc_functions
 misc_sanity
@@ -122,7 +124,6 @@ name
 namespace
 nls
 numa
-numeric
 numerology
 object_address
 oid
@@ -177,6 +178,7 @@ spgist
 sqljson
 sqljson_queryfuncs
 stats
+stats_ext
 stats_import
 stats_rewrite
 strings
@@ -207,6 +209,7 @@ typed_table
 unicode
 update
 uuid
+vacuum
 vacuum_parallel
 varchar
 without_overlaps
