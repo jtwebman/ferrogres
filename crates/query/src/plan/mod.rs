@@ -195,6 +195,10 @@ pub struct Level {
     /// a physical target list, `use_physical_tlist`), each with its
     /// parent.
     pub members: InhMembers,
+    /// Range table entries of partitions that partition pruning removed
+    /// every member of a table with: stock never adds them
+    /// (`expand_partitioned_rtentry`), so EXPLAIN doesn't count them.
+    pub pruned: usize,
     /// InitPlans of the security quals of relations join removal took
     /// away: stock made them first (`SS_process_sublinks`), so they stay
     /// attached to the level's top node, unused. Also those of quals
@@ -340,6 +344,7 @@ struct Glob<'a> {
     last_join_order: JoinOrder,
     /// The finished level's [`Level::members`].
     last_members: InhMembers,
+    last_pruned: usize,
     /// Per level being planned: its [`Level::dead_init`].
     level_dead: Vec<Vec<SubPlan>>,
     /// Per level being planned: the levels of its subquery RTEs.
@@ -488,6 +493,7 @@ fn plan_inner<'a>(
         last_attr_needed: HashMap::new(),
         last_join_order: JoinOrder::default(),
         last_members: HashMap::new(),
+        last_pruned: 0,
         last_phv_rels: BTreeSet::new(),
         level_dead: Vec::new(),
         level_subs: Vec::new(),
@@ -568,6 +574,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let attr_needed = std::mem::take(&mut g.last_attr_needed);
     let join_order = std::mem::take(&mut g.last_join_order);
     let members = std::mem::take(&mut g.last_members);
+    let pruned = std::mem::take(&mut g.last_pruned);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
     // (parents of one table are expanded in range table order, so each
     // takes the first member entry an earlier one didn't)
@@ -620,6 +627,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         degenerate_group: degenerate_grouping(q),
         grouping_sets: !q.grouping_sets.is_empty(),
         members,
+        pruned,
     });
     let level = g.done_levels.len() - 1;
     let mut plan = plan;
@@ -2090,6 +2098,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .filter(|(_, c)| !inh.contains_key(&c.rti))
             .map(|(p, c)| (c.rti, (p, q.rte_relid(p), c.attmap.clone())))
             .collect(),
+        pruned: 0,
         inh,
         inh_mid,
         upper_needed: HashMap::new(),
@@ -2283,6 +2292,14 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 .fromlist
                 .iter()
                 .for_each(|n| rels_of(n, &mut relids));
+            // (one relation: the qual is its own, so it prunes every
+            // partition, prune_append_rel_partitions)
+            if let [rti] = *relids.iter().copied().collect::<Vec<_>>()
+                && matches!(q.rte(rti).kind, RteKind::Relation { relkind: b'p', .. })
+                && p.g.env.is_some_and(|e| e.enable.partition_pruning)
+            {
+                p.note_all_pruned(rti);
+            }
             child = Some(dummy(c, relids));
             top_quals.clear();
         }
@@ -2492,6 +2509,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     p.g.last_attr_needed = std::mem::take(&mut p.attr_needed);
     p.g.last_join_order = std::mem::take(&mut p.join_order);
     p.g.last_members = std::mem::take(&mut p.members);
+    p.g.last_pruned = p.pruned;
     Ok((plan, q.rtable.clone()))
 }
 
@@ -2768,6 +2786,8 @@ struct Planner<'a, 'g> {
     inh_mid: HashMap<usize, Vec<InhChild>>,
     /// [`Level::members`].
     members: InhMembers,
+    /// [`Level::pruned`].
+    pruned: usize,
     /// Attnums used above each relation's scan (`reltarget`).
     upper_needed: HashMap<usize, AttSet>,
     /// [`Level::attr_needed`].
@@ -6917,6 +6937,12 @@ impl Planner<'_, '_> {
         matches!(self.q.rte(rti).kind, RteKind::Subquery(_)) && self.inh.contains_key(&rti)
     }
 
+    /// Partition pruning removed every member of `rti`: [`Level::pruned`].
+    fn note_all_pruned(&mut self, rti: usize) {
+        let n = |m: &HashMap<usize, Vec<InhChild>>| m.get(&rti).map_or(0, Vec::len);
+        self.pruned += self.members.values().filter(|m| m.0 == rti).count() + n(&self.inh_mid);
+    }
+
     fn rel_scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
         // a constant FALSE restriction (a row-level security default deny)
@@ -6936,9 +6962,13 @@ impl Planner<'_, '_> {
                 && !qual.is_empty()
                 && partprune::excluded_by_constraints(p.cat, relid, relid, rti, &qual, true)?)
         };
-        if let RteKind::Relation { relid, .. } = self.q.rte(rti).kind
+        if let RteKind::Relation { relid, relkind, .. } = self.q.rte(rti).kind
             && (qual.iter().any(is_const_false) || refuted(self)?)
         {
+            // (prune_append_rel_partitions: a FALSE qual contradicts)
+            if relkind == b'p' && self.g.env.is_some_and(|e| e.enable.partition_pruning) {
+                self.note_all_pruned(rti);
+            }
             let scan = if self.inh.contains_key(&rti) {
                 self.inherited_scan(rti, Vec::new())?
             } else {
@@ -6974,6 +7004,9 @@ impl Planner<'_, '_> {
                     .get_mut(&rti)
                     .unwrap()
                     .retain(|c| p.leaves.contains(&c.relid));
+                if self.inh[&rti].is_empty() {
+                    self.note_all_pruned(rti);
+                }
             }
             // relation_excluded_by_constraints for each member: a qual
             // its NOT NULL columns make FALSE, then its constraints

@@ -1460,7 +1460,7 @@ impl<'a> Ex<'a> {
                 .iter()
                 .map(|l| match l.dead {
                     true => l.rtes.iter().filter(|r| r.relid != 0).count(),
-                    false => l.rtes.len(),
+                    false => l.rtes.len() - l.pruned,
                 })
                 .sum::<usize>()
                 - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
