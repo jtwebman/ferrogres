@@ -495,15 +495,28 @@ impl<'a> Ex<'a> {
     pub(super) fn deparse_ref(&self, c: &Col<'a>, prefix: bool, showimplicit: bool) -> String {
         let s = self.deparse(&c.expr, c.ctx, c.lvl, prefix, showimplicit);
         let paren = match &*c.expr {
-            Expr::Var(v) => matches!(
-                self.resolve(v.varno, v.varattno, c.ctx, c.lvl),
-                Def::Aggref(..) | Def::Grouping(..)
-            ),
+            Expr::Var(v) => match self.resolve(v.varno, v.varattno, c.ctx, c.lvl) {
+                Def::Aggref(..) | Def::Grouping(..) => true,
+                // the column is the stripped PlaceHolderVar's constant
+                Def::Expr(k) => self.phv_const(c.lvl, c.ctx, &k),
+                _ => false,
+            },
             // a whole-row Var computed at the scan (plan::wholerow)
             Expr::Row(r) => self.whole_row_var(r, c.ctx, c.lvl).is_none(),
             _ => true,
         };
         if paren { format!("({s})") } else { s }
+    }
+
+    /// `c` is a FROM-less subquery's constant read by `ctx` (level `lvl`),
+    /// the trivial SubqueryScan shown as a Result, in a grouping sets
+    /// query: a PlaceHolderVar there.
+    fn phv_const(&self, lvl: usize, ctx: &Plan, c: &Col) -> bool {
+        matches!(ctx, Plan::SubqueryScan { .. })
+            && matches!(&*c.expr, Expr::Const(_))
+            && matches!(c.ctx, Plan::Result { child: None, .. })
+            // (the sole relation: the Result is the scan itself, not a join input)
+            && self.p.levels.get(lvl).is_some_and(|l| l.grouping_sets && l.rtes.iter().filter(|r| !r.group).count() == 1)
     }
 
     /// A top-level tlist entry: a bare ProjectSet result is the SRF call
@@ -763,6 +776,12 @@ impl<'a> Ex<'a> {
             None => self.resolve(varno, attno, ctx, lvl),
         };
         match def {
+            // a FROM-less subquery's constant read by the Result above it
+            // is a PlaceHolderVar there (grouping sets keep it unpulled);
+            // setrefs.c fix_scan_expr strips it
+            Def::Expr(c) if self.phv_const(lvl, ctx, &c) => {
+                buf.push_str(&self.deparse(&c.expr, c.ctx, c.lvl, prefix, false))
+            }
             // get_variable: a reference to a child's computed output
             // column is parenthesized.
             Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, false)),
