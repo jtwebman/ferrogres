@@ -293,6 +293,8 @@ pub struct Session {
     pub notify: std::rc::Rc<RefCell<notify::NotifyState>>,
     /// How deeply SQL-language function calls are nested right now.
     pub(crate) sql_depth: Cell<u32>,
+    /// SQL function bodies and their plans, reused across calls.
+    pub(crate) sql_fns: RefCell<exec::sqlfunc::FnCache>,
     /// How many trigger functions are running (`pg_trigger_depth()`).
     pub(crate) trigger_depth: Cell<u32>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.

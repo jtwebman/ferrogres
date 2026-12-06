@@ -1,7 +1,7 @@
 //! SQL-language functions (src/backend/executor/functions.c `fmgr_sql`,
 //! `check_sql_fn_retval`). A call keeps its function's body, parsed,
-//! analyzed and planned statement by statement on first use, for as long as
-//! the compiled expression lives (one statement of the caller), and runs
+//! analyzed and planned statement by statement on first use, kept by the
+//! session while the plans stay valid ([`FnCache`]), and runs
 //! the statements in order with the arguments as `PARAM_EXTERN` values.
 //! The result is the final statement's first row (or all its rows, for a
 //! set-returning function), coerced to the declared result type.
@@ -273,8 +273,28 @@ struct Prepared {
     rls_env: Option<crate::rowsecurity::RlsEnv>,
 }
 
+/// What a cached body is for: function, resolved argument types, result
+/// type, column definition list, input collation (funccache.c
+/// `CachedFunctionHashKey`).
+type FnKey = (Oid, Vec<Oid>, Oid, Vec<(Oid, i32)>, Oid);
+
+/// The session's SQL function bodies (funccache.c `cfunc_hashtable`), each
+/// with the catalogs and search path its plans were made under: later calls
+/// reuse the plans while plancache.c would (`plan_still_valid`).
+#[derive(Default)]
+pub(crate) struct FnCache(
+    std::collections::HashMap<
+        FnKey,
+        (
+            std::sync::Arc<CatalogSnapshot>,
+            catalog::SearchPath,
+            Rc<Body>,
+        ),
+    >,
+);
+
 /// A function's body for one set of argument types (`SQLFunctionCache`).
-struct Body {
+pub(crate) struct Body {
     proc: PgProc,
     params: FnParams,
     rettype: Oid,
@@ -367,7 +387,10 @@ impl Body {
                         special: Some(special),
                         rls_env: None,
                     });
-                    self.stmts.borrow_mut().push(p.clone());
+                    let mut stmts = self.stmts.borrow_mut();
+                    if stmts.len() == i {
+                        stmts.push(p.clone());
+                    }
                     return Ok(p);
                 }
                 crate::analyze::analyze(&cx, &raw.stmt).map_err(|mut e| {
@@ -456,7 +479,11 @@ impl Body {
             special: None,
             rls_env: query.has_row_security.then_some(rls).flatten(),
         });
-        self.stmts.borrow_mut().push(p.clone());
+        // (planning may have run the function itself, constant folding)
+        let mut stmts = self.stmts.borrow_mut();
+        if stmts.len() == i {
+            stmts.push(p.clone());
+        }
         Ok(p)
     }
 
@@ -660,6 +687,46 @@ impl SqlFnCall {
         if let Some(b) = self.body.get() {
             return Ok(b.clone());
         }
+        let key: FnKey = (
+            self.funcid,
+            self.argtypes.clone(),
+            self.rettype,
+            self.coldefs.clone(),
+            self.inputcollid,
+        );
+        // the session's catalogs, when they are the ones this call reads
+        let session = io.env.as_ref().map(|e| e.session);
+        let now = session
+            .and_then(|s| s.catalog.borrow().clone())
+            .filter(|c| std::ptr::eq(&**c, io.cat));
+        if let (Some(s), Some(now)) = (session, &now) {
+            let mut m = s.sql_fns.borrow_mut();
+            if let Some((then, sp, b)) = m.0.get_mut(&key) {
+                let rels: Vec<Oid> = (b.stmts.borrow().iter())
+                    .flat_map(|p| p.perms.relids())
+                    .collect();
+                if *sp == *io.sp
+                    && (std::sync::Arc::ptr_eq(then, now) || then.plan_still_valid(now, &rels))
+                {
+                    *then = now.clone();
+                    let b = b.clone();
+                    return Ok(self.body.get_or_init(|| b).clone());
+                }
+                m.0.remove(&key);
+            }
+        }
+        let b = self.make_body(io)?;
+        if let (Some(s), Some(now)) = (session, now) {
+            s.sql_fns
+                .borrow_mut()
+                .0
+                .insert(key, (now, io.sp.clone(), b.clone()));
+        }
+        Ok(self.body.get_or_init(|| b).clone())
+    }
+
+    /// `sql_compile_callback`: parse the body.
+    fn make_body(&self, io: &IoCx) -> Result<Rc<Body>> {
         let cat = io.cat;
         let p = cat.proc(self.funcid).ok_or_else(|| {
             error!(
@@ -739,7 +806,7 @@ impl SqlFnCall {
             let cols = b.result_columns(cat);
             check_retval(&cx, None, self.rettype, cols.as_deref(), p.prokind).map_err(startup)?;
         }
-        Ok(self.body.get_or_init(|| b).clone())
+        Ok(b)
     }
 
     /// Evaluate the arguments; `None` if strict and one is NULL.
