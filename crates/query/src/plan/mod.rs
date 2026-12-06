@@ -4776,35 +4776,7 @@ impl Planner<'_, '_> {
                     dclauses.clone()
                 };
                 let dkeys = sort_keys(cat, tl, &dclauses)?;
-                // get_useful_pathkeys_for_distinct: also the input's
-                // leading keys first, then the rest
-                let same = |a: &SortGroupClause, b: &SortGroupClause| {
-                    (a.tle_sort_group_ref, a.sortop, a.nulls_first)
-                        == (b.tle_sort_group_ref, b.sortop, b.nulls_first)
-                };
-                let mut bys = vec![by.clone()];
-                if self.g.env.is_some_and(|e| e.enable.distinct_reordering) {
-                    let mut useful: Vec<&SortGroupClause> = Vec::new();
-                    for c in &sorted {
-                        if !by.iter().any(|b| same(b, c))
-                            || (q.has_distinct_on && !dclauses.iter().any(|d| same(d, c)))
-                        {
-                            break;
-                        }
-                        useful.push(c);
-                    }
-                    if !useful.is_empty() && (useful.len() == by.len() || self.incremental_sort()) {
-                        for b in &by {
-                            if !useful.iter().any(|u| same(u, b)) {
-                                useful.push(b);
-                            }
-                        }
-                        if !useful.iter().zip(&by).all(|(a, b)| same(a, b)) {
-                            bys.push(useful);
-                        }
-                    }
-                }
-                for by in bys {
+                for by in self.distinct_orders(&by, &sorted, &dclauses) {
                     let keys = sort_keys(cat, tl, &by)?;
                     // make_ordered_path
                     let n = common_prefix(&by, &sorted);
@@ -4955,6 +4927,44 @@ impl Planner<'_, '_> {
         Ok(out)
     }
 
+    /// `get_useful_pathkeys_for_distinct`: the DISTINCT order `by`, and
+    /// (enable_distinct_reordering) also the input's (`sorted`) leading
+    /// keys first, then the rest.
+    fn distinct_orders<'c>(
+        &self,
+        by: &[&'c SortGroupClause],
+        sorted: &[&'c SortGroupClause],
+        dclauses: &[&SortGroupClause],
+    ) -> Vec<Vec<&'c SortGroupClause>> {
+        let same = |a: &SortGroupClause, b: &SortGroupClause| {
+            (a.tle_sort_group_ref, a.sortop, a.nulls_first)
+                == (b.tle_sort_group_ref, b.sortop, b.nulls_first)
+        };
+        let mut bys = vec![by.to_vec()];
+        if self.g.env.is_some_and(|e| e.enable.distinct_reordering) {
+            let mut useful: Vec<&SortGroupClause> = Vec::new();
+            for c in sorted {
+                if !by.iter().any(|b| same(b, c))
+                    || (self.q.has_distinct_on && !dclauses.iter().any(|d| same(d, c)))
+                {
+                    break;
+                }
+                useful.push(c);
+            }
+            if !useful.is_empty() && (useful.len() == by.len() || self.incremental_sort()) {
+                for b in by {
+                    if !useful.iter().any(|u| same(u, b)) {
+                        useful.push(b);
+                    }
+                }
+                if !useful.iter().zip(by).all(|(a, b)| same(a, b)) {
+                    bys.push(useful);
+                }
+            }
+        }
+        bys
+    }
+
     /// A hashed Agg de-duplicating `child`'s rows on columns `group`
     /// (DISTINCT, UNION): its output is its input's columns.
     /// planner.c `create_partial_distinct_paths` +
@@ -5008,16 +5018,34 @@ impl Planner<'_, '_> {
                 .collect(),
         );
         let can_sort = all.iter().all(|c| c.sortop != 0);
-        let input = Plan::Result {
+        let input = |child: Plan| Plan::Result {
             tlist: tlist.to_vec(),
             qual: top_quals.to_vec(),
-            child: Some(Box::new(partial)),
+            child: Some(Box::new(child)),
         };
-        // (partial plan, sorted)
-        let mut partials: Vec<(Plan, bool)> = Vec::new();
+        // the input's partial paths (the cheapest first), with their
+        // order: a lone table's sorted partial index scans too
+        let mut inputs: Vec<(Plan, Vec<SortGroupClause>)> = vec![(partial.clone(), Vec::new())];
+        if let [JoinNode::Rel(r)] = q.jointree.fromlist.as_slice()
+            && let Some(paths) = self.scan_paths.get(r)
+        {
+            for (plan, keys, _) in paths {
+                if crate::explain::partial_workers(plan) == 0 || keys.is_empty() {
+                    continue;
+                }
+                let order = self.clauses_of(keys);
+                if *plan == partial {
+                    inputs[0].1 = order;
+                } else {
+                    inputs.push((plan.clone(), order));
+                }
+            }
+        }
+        // (partial plan, its order)
+        let mut partials: Vec<(Plan, Sorted)> = Vec::new();
         if can_sort {
             let dkeys = sort_keys(cat, tl, &dclauses)?;
-            partials.push(if dkeys.is_empty() {
+            if dkeys.is_empty() {
                 let one = Expr::Const(Const {
                     consttype: types::typoid::INT8,
                     consttypmod: -1,
@@ -5030,22 +5058,35 @@ impl Planner<'_, '_> {
                     offset: None,
                     count: Some(one),
                     ties: Vec::new(),
-                    child: Box::new(input.clone()),
+                    child: Box::new(input(partial.clone())),
                 };
-                (limit, false)
+                partials.push((limit, None));
             } else {
-                let sort = Plan::Sort {
-                    keys: dkeys.clone(),
-                    exprs: Vec::new(),
-                    presorted: 0,
-                    child: Box::new(input.clone()),
-                };
-                let unique = Plan::Unique {
-                    keys: dkeys,
-                    child: Box::new(sort),
-                };
-                (unique, true)
-            });
+                for (i, (path, order)) in inputs.iter().enumerate() {
+                    let sorted: Vec<&SortGroupClause> = order.iter().collect();
+                    for by in self.distinct_orders(&dclauses, &sorted, &dclauses) {
+                        // make_ordered_path
+                        let n = common_prefix(&by, &sorted);
+                        let child = if n == by.len() {
+                            input(path.clone())
+                        } else if i != 0 && (n == 0 || !self.incremental_sort()) {
+                            continue;
+                        } else {
+                            Plan::Sort {
+                                keys: sort_keys(cat, tl, &by)?,
+                                exprs: Vec::new(),
+                                presorted: if self.incremental_sort() { n } else { 0 },
+                                child: Box::new(input(path.clone())),
+                            }
+                        };
+                        let unique = Plan::Unique {
+                            keys: dkeys.clone(),
+                            child: Box::new(child),
+                        };
+                        partials.push((unique, Some(by.into_iter().cloned().collect())));
+                    }
+                }
+            }
         }
         let procs: Option<Vec<(Oid, Oid)>> = dclauses
             .iter()
@@ -5063,14 +5104,20 @@ impl Planner<'_, '_> {
                     collation: Some(tl[sort_group_col(tl, c)].expr.collation()),
                 })
                 .collect();
-            partials.push((self.hashed_distinct(input, group, procs), false));
+            partials.push((self.hashed_distinct(input(partial), group, procs), None));
         }
         if partials.is_empty() {
             return Ok(Vec::new());
         }
         let gather = |child: Plan, merge: Vec<SortKey>| Plan::Gather {
+            // (the partial path's own workers, under its Unique or Limit)
+            workers: match &child {
+                Plan::Unique { child: c, .. } | Plan::Limit { child: c, .. } => {
+                    crate::explain::partial_workers(c)
+                }
+                c => crate::explain::partial_workers(c),
+            },
             child: Box::new(child),
-            workers,
             single_copy: false,
             invisible: false,
             merge,
@@ -5088,8 +5135,9 @@ impl Planner<'_, '_> {
             if i == cheapest {
                 gathers.push((gather(p.clone(), Vec::new()), Some(Vec::new())));
             }
-            if *sorted {
-                gathers.push((gather(p.clone(), dkeys.clone()), Some(order.clone())));
+            if let Some(by) = sorted {
+                let keys = sort_keys(cat, tl, &by.iter().collect::<Vec<_>>())?;
+                gathers.push((gather(p.clone(), keys), Some(by.clone())));
             } else if i == cheapest && can_sort && !dkeys.is_empty() {
                 let sort = Plan::Sort {
                     keys: dkeys.clone(),
