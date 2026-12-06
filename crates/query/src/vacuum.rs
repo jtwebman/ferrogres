@@ -794,6 +794,11 @@ fn exec_vacuum_inner(
             }
         }
     }
+    // The last relation's transaction ends here too: the statement's own
+    // commit would apply its changes over catalogs newer than it read.
+    if own_xacts {
+        latest = Some(crate::indexcmds::commit_and_restart(ctx, cur.take())?);
+    }
     if o.vacuum && !o.skip_database_stats {
         cur.as_ref()
             .unwrap_or(latest.as_deref().unwrap_or(cat))
