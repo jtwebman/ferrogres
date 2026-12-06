@@ -2140,7 +2140,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             let inputs = p.input_paths(child, searched);
             let eager = std::mem::take(&mut p.eager_inputs);
             let mut cands = p.agg(inputs, top_quals, eager)?;
-            // create_minmaxagg_path: competes with the plain aggregate
+            // create_minmaxagg_path: competes with the plain aggregate (added
+            // first: the old path wins a cost tie)
             if let Some(mm) = &minmax {
                 let mut qual = Vec::new();
                 if let Some(h) = &q.having_qual {
@@ -2154,7 +2155,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     qual,
                     child: None,
                 };
-                cands.push((plan, Some(Vec::new())));
+                cands.insert(0, (plan, Some(Vec::new())));
             }
             cands
         } else if !q.distinct_clause.is_empty() && !q.has_window_funcs {
