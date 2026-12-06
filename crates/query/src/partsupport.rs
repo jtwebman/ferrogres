@@ -160,6 +160,17 @@ fn eval(
     })
 }
 
+/// The btree descriptor of `index`, a user-defined opclass's comparison
+/// function evaluated by [`sql_support`] (`CREATE OPERATOR CLASS ... USING
+/// btree ... FUNCTION 1 my_cmp(...)`).
+pub(crate) fn btree(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    index: Oid,
+) -> Result<storage::nbtree::BtIndex> {
+    cat.btree_with(c, index, &|p| sql_support(cat, p))
+}
+
 /// The support function `proc` (a SQL function of `nargs` arguments of
 /// `argtypes`) as a [`Support`], or `None` if its body isn't evaluable
 /// here.

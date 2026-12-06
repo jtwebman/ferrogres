@@ -1879,7 +1879,7 @@ fn index_info(
         };
         (bt, Some(g))
     } else {
-        (cat.btree(c, index)?, None)
+        (crate::partsupport::btree(cat, c, index)?, None)
     };
     let exprs = match &ind.indexprs {
         Some(s) => crate::nodes::read::string_to_list(s)?,

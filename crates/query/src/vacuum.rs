@@ -917,7 +917,7 @@ fn lazy_vacuum_rel(
                 let iloc = cat.locator(c, i)?;
                 istats[k] = match am {
                     BTREE_AM_OID => {
-                        let bt = cat.btree(c, i)?;
+                        let bt = crate::partsupport::btree(cat, c, i)?;
                         let s =
                             storage::nbtree::vacuum::bulk_delete(ctx.xact, &bt, gone, btstats[k])?;
                         btstats[k] = Some(s);
@@ -965,7 +965,7 @@ fn lazy_vacuum_rel(
             let iloc = cat.locator(c, i)?;
             let s = match am {
                 BTREE_AM_OID => {
-                    let bt = cat.btree(c, i)?;
+                    let bt = crate::partsupport::btree(cat, c, i)?;
                     let s = storage::nbtree::vacuum::cleanup(
                         ctx.xact,
                         &bt,
