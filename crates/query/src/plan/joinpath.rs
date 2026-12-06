@@ -2292,36 +2292,40 @@ impl<'a> Solver<'_, 'a> {
                     .fold(rows, |n, u| n.min(u.1))
             })
             .fold(f64::INFINITY, f64::min);
-        let found = match self.inh_rels.get(&r) {
-            Some(ir) => {
-                // a member's class-made join clause is built outer member
-                // first (generate_join_implied_equalities)
-                let orient = |e: &Expr, k: usize| match e {
-                    Expr::Op(op)
-                        if op.args.len() == 2
-                            && varnos(&op.args[1]).is_empty()
-                            && !varnos(&op.args[0]).is_empty() =>
-                    {
-                        let ec = &self.ec.ecs[k];
-                        let (l, rr) = (op.args[1].clone(), op.args[0].clone());
-                        match equivclass::eq_op(self.est.cat, &ec.families, l.typ(), rr.typ()) {
-                            Some(o) => equivclass::make_eq(self.est.cat, o, ec.coll, l, rr),
-                            None => e.clone(),
-                        }
-                    }
-                    _ => e.clone(),
-                };
-                let ppi: Vec<Expr> = (clauses.iter().zip(&ppi))
+        // a member's (or a child join's partition's) class-made join
+        // clause is built outer member first (generate_join_implied_equalities
+        // makes it anew for child members)
+        let orient = |e: &Expr, k: usize| match e {
+            Expr::Op(op)
+                if op.args.len() == 2
+                    && varnos(&op.args[1]).is_empty()
+                    && !varnos(&op.args[0]).is_empty() =>
+            {
+                let ec = &self.ec.ecs[k];
+                let (l, rr) = (op.args[1].clone(), op.args[0].clone());
+                match equivclass::eq_op(self.est.cat, &ec.families, l.typ(), rr.typ()) {
+                    Some(o) => equivclass::make_eq(self.est.cat, o, ec.coll, l, rr),
+                    None => e.clone(),
+                }
+            }
+            _ => e.clone(),
+        };
+        let (ppi, ec_clauses) = match self.inh_rels.contains_key(&r) || self.kid.is_some() {
+            true => (
+                (clauses.iter().zip(&ppi))
                     .map(|(c, e)| match self.ec.of.get(c) {
                         Some(&k) => orient(e, k),
                         None => e.clone(),
                     })
-                    .collect();
-                let ec_clauses: Vec<(Expr, usize)> = (ec_clauses.iter())
+                    .collect(),
+                (ec_clauses.iter())
                     .map(|(e, k)| (orient(e, *k), *k))
-                    .collect();
-                self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count)
-            }
+                    .collect(),
+            ),
+            false => (ppi, ec_clauses),
+        };
+        let found = match self.inh_rels.get(&r) {
+            Some(ir) => self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count),
             None => super::indxpath::param_path(
                 self.est.cat,
                 self.env,

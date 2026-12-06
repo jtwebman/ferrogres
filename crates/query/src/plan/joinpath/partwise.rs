@@ -289,13 +289,23 @@ impl Planner<'_, '_> {
                 _ if sampled => continue,
                 _ => Vec::new(),
             };
-            // ponytail: no columns computed over the parent's scan (whole
-            // rows, PlaceHolderVars)
-            if self.virt.contains_key(&r)
-                || self.phv_quals.contains_key(&r)
-                || self.q.placeholders.iter().any(|p| p.rti == r)
+            // its PlaceHolderVars are computed by its partitions' scans
+            // (set_append_rel_size translates the reltarget's)
+            // ponytail: not whole rows or VIRTUAL columns
+            let phvs: &[(i16, Expr)] = match self.virt.get(&r) {
+                Some((_, exprs))
+                    if (exprs.iter())
+                        .all(|(a, e)| *a >= PHV_ATTNO && !matches!(e, Expr::Row(_))) =>
+                {
+                    exprs
+                }
+                Some(_) => continue,
+                None => &[],
+            };
+            if self.phv_quals.contains_key(&r)
+                || (sampled && !phvs.is_empty())
                 || (self.upper_needed.get(&r).into_iter().flatten())
-                    .any(|&a| a >= PHV_ATTNO || a == 0)
+                    .any(|&a| a == 0 || a >= PHV_ATTNO && !phvs.iter().any(|(b, _)| *b == a))
             {
                 continue;
             }
@@ -339,7 +349,20 @@ impl Planner<'_, '_> {
                     ..Default::default()
                 };
                 let sr = m.scanrel(self);
-                let paths = indxpath::scan_paths(self.cat, env, &w, &sr)?;
+                let mut paths = indxpath::scan_paths(self.cat, env, &w, &sr)?;
+                if !phvs.is_empty() {
+                    for p in &mut paths {
+                        let scan = std::mem::replace(
+                            &mut p.0,
+                            Plan::Result {
+                                tlist: Vec::new(),
+                                qual: Vec::new(),
+                                child: None,
+                            },
+                        );
+                        p.0 = self.member_phvs(scan, r, &m.c, phvs);
+                    }
+                }
                 plans.insert(m.c.rti, paths);
                 scanrels.insert(m.c.rti, sr);
             }
@@ -439,6 +462,37 @@ impl Planner<'_, '_> {
             extra,
             want: RefCell::default(),
         }))
+    }
+}
+
+impl Planner<'_, '_> {
+    /// A partition's scan computing its parent's PlaceHolderVars `phvs`
+    /// (translated) after its columns.
+    fn member_phvs(&self, scan: Plan, r: usize, c: &InhChild, phvs: &[(i16, Expr)]) -> Plan {
+        let mut layout = scan.layout();
+        let mut tlist: Vec<Expr> = (layout.iter())
+            .map(|&(cr, a)| {
+                let att = self.cat.attribute(c.relid, a);
+                crate::analyze::var(
+                    cr,
+                    a,
+                    att.map_or(0, |a| a.atttypid),
+                    att.map_or(-1, |a| a.atttypmod),
+                    att.map_or(0, |a| a.attcollation),
+                )
+            })
+            .collect();
+        for (a, e) in phvs {
+            let mut e = e.clone();
+            translate(&mut e, r, c);
+            tlist.push(e);
+            layout.push((c.rti, *a));
+        }
+        Plan::Project {
+            tlist,
+            layout,
+            child: Box::new(scan),
+        }
     }
 }
 

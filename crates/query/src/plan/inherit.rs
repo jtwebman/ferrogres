@@ -339,7 +339,8 @@ pub(crate) fn translation(
 
 /// A parent column's attnum in the child (system columns are the same).
 pub(crate) fn child_attno(c: &InhChild, attno: i16) -> i16 {
-    if attno > 0 {
+    // (a PlaceHolderVar its scan computes: the child's)
+    if attno > 0 && attno < PHV_ATTNO {
         c.attmap[attno as usize - 1]
     } else {
         attno

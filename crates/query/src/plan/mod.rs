@@ -6223,8 +6223,8 @@ impl Planner<'_, '_> {
                         qual,
                         ..
                     } => {
-                        out.extend(ts.exprs_mut());
                         out.extend(qual.iter_mut());
+                        out.extend(ts.exprs_mut());
                     }
                     Plan::Append { children, .. } => {
                         children.iter_mut().for_each(|c| samples(c, out))
@@ -6622,7 +6622,7 @@ impl Planner<'_, '_> {
                             let params = match &mut sample {
                                 Some(ts) => {
                                     ts.fract = Some(self.sample_fract(ts));
-                                    let exprs = ts.exprs_mut().chain(qual.iter_mut());
+                                    let exprs = qual.iter_mut().chain(ts.exprs_mut());
                                     lateral_params(self.g, exprs, rti)
                                 }
                                 None => Vec::new(),
