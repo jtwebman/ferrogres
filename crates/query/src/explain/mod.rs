@@ -1687,6 +1687,16 @@ impl<'a> Ex<'a> {
         let sh = shown(child, lvl);
         keys.map(|(col, sk)| {
             let mut s = match out_col(child, col, lvl).or_else(|| out_col(sh.p, col, sh.lvl)) {
+                // a group key over a ProjectSet: its tlist entry, a bare SRF
+                // call unparenthesized
+                Some(c)
+                    if group
+                        && sk.is_none()
+                        && matches!(sh.p, Plan::ProjectSet { .. })
+                        && !matches!(child, Plan::Sort { .. }) =>
+                {
+                    self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
+                }
                 // a Group Key over an aggregating child names its aggregate
                 // as that child's tlist has it (show_sort_group_keys)
                 Some(c)
