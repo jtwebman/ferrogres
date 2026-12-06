@@ -3858,16 +3858,7 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
 /// The disabled nodes of a whole plan (`disabled_nodes`), for plans whose
 /// inputs differ too (a Merge Append's sorted children).
 fn tree_disabled(p: &Plan, en: &indxpath::Enable) -> u32 {
-    let own = crate::explain::node_disabled(p, en) as u32
-        + match p {
-            Plan::Agg {
-                hashed: Some(_), ..
-            }
-            | Plan::SetOp {
-                hashed: Some(_), ..
-            } => !en.hashagg as u32,
-            _ => 0,
-        };
+    let own = crate::explain::node_disabled(p, en) as u32;
     own + (crate::explain::plan_children(p).into_iter())
         .map(|c| tree_disabled(c, en))
         .sum::<u32>()
@@ -6984,16 +6975,22 @@ impl Planner<'_, '_> {
             }
             if can_sort || cands.is_empty() {
                 let keys = self.set_op_keys(op)?;
+                // no columns: no Sort (generate_union_paths)
+                let child = if keys.is_empty() {
+                    plan
+                } else {
+                    Plan::Sort {
+                        keys: keys.clone(),
+                        exprs: Vec::new(),
+                        presorted: 0,
+                        child: Box::new(plan),
+                    }
+                };
                 cands.insert(
                     0,
                     Plan::Unique {
-                        keys: keys.clone(),
-                        child: Box::new(Plan::Sort {
-                            keys,
-                            exprs: Vec::new(),
-                            presorted: 0,
-                            child: Box::new(plan),
-                        }),
+                        keys,
+                        child: Box::new(child),
                     },
                 );
             }
@@ -7051,7 +7048,7 @@ impl Planner<'_, '_> {
         let mut right = self.set_op_child(&op.rarg, &op.rarg_tlist)?;
         // build_setop_child_paths: the inputs' cheapest sorted plans
         let (mut sleft, mut sright) = (None, None);
-        if can_sort && self.g.env.is_some() {
+        if can_sort && self.g.env.is_some() && !op.group_clauses.is_empty() {
             let by = SetOpOrder::of(op);
             sleft = self.sorted_set_op_child(&op.larg, &op.larg_tlist, &by, &left)?;
             sright = self.sorted_set_op_child(&op.rarg, &op.rarg_tlist, &by, &right)?;
@@ -7117,6 +7114,10 @@ impl Planner<'_, '_> {
         }
         if can_sort {
             let sorted = |child: Plan, s: Option<Plan>| {
+                // empty pathkeys: any input is sorted
+                if keys.is_empty() {
+                    return Box::new(child);
+                }
                 Box::new(s.unwrap_or_else(|| Plan::Sort {
                     keys: keys.clone(),
                     exprs: Vec::new(),

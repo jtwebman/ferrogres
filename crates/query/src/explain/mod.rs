@@ -642,6 +642,13 @@ pub(crate) fn node_disabled(p: &Plan, en: &crate::plan::indxpath::Enable) -> boo
         Plan::MergeJoin { .. } => !en.mergejoin,
         Plan::Material { .. } => !en.material,
         Plan::Memoize { .. } => !en.memoize,
+        // cost_agg / create_setop_path
+        Plan::Agg {
+            hashed: Some(_), ..
+        }
+        | Plan::SetOp {
+            hashed: Some(_), ..
+        } => !en.hashagg,
         _ => false,
     }
 }
