@@ -121,7 +121,9 @@ impl IncSort {
         if (disk && !max.0) || (disk == max.0 && kb > max.1) {
             *max = (disk, kb, method);
         }
-        let (disk, kb, method) = *max;
+        // tuplesort_get_stats: the method of the status at the most space,
+        // in memory top-N or not as this sort went (`boundUsed`)
+        let (disk, kb, method) = if max.0 { *max } else { (max.0, max.1, method) };
         cx.instr(|i| {
             if !matches!(i.extra, Extra::IncSort { .. }) {
                 i.extra = Extra::IncSort {
