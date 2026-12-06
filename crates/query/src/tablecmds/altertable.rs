@@ -389,6 +389,8 @@ pub(super) fn cluster_on(ctx: &QueryCtx, tab: &mut Altered, name: Option<&str>) 
                 "cannot cluster on invalid index \"%s\"", &ixrel.relname
             ));
         }
+        // check_index_is_clusterable's index_open(.., lockmode)
+        crate::lockcmds::lock_rel(ctx, ixrel.oid, tab.lockmode)?;
         index = ixrel.oid;
     }
     tab.cur = tab.cur.set_index_clustered(ctx.xact, relid, index)?;

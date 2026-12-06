@@ -259,6 +259,16 @@ impl CatalogSnapshot {
         if let Some(c) = &def.constraint {
             // index_constraint_create: the constraint depends on the
             // columns, the index on the constraint.
+            // CreateConstraintEntry: ConstraintNameIsUsed
+            if self
+                .constraints_of(def.heap)
+                .any(|k| k.contypid == 0 && k.conname == c.name)
+            {
+                return Err(error!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "constraint \"%s\" for relation \"%s\" already exists", &c.name, &heap.relname
+                ));
+            }
             let con = self.new_oid(x, |o| self.constraint(o).is_some())?;
             let keys: Vec<i16> = def.columns[..def.nkeyatts]
                 .iter()

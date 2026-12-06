@@ -1576,7 +1576,16 @@ pub(crate) fn create_relation_ext(
         // indexes of PRIMARY KEY and UNIQUE constraints.
         ctx.xact.command_counter_increment()?;
         snap = crate::constraints::add_inherited_checks(ctx, snap, relid, inh_checks)?;
-        let checks: Vec<&ast::Constraint> = tcons.checks.iter().collect();
+        // transformCheckConstraints: a new table's checks need no scan and
+        // are valid (if enforced), whatever NOT VALID said
+        let mut owned = tcons.checks.clone();
+        if kind != b'f' {
+            for c in &mut owned {
+                c.skip_validation = true;
+                c.initially_valid = c.is_enforced;
+            }
+        }
+        let checks: Vec<&ast::Constraint> = owned.iter().collect();
         let pcx = Cx {
             cat: &snap,
             sp: cx.sp,

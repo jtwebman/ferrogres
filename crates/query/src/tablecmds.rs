@@ -416,6 +416,7 @@ enum Work<'a> {
     ReAddNotNull {
         attnum: i16,
         name: String,
+        comment: Option<String>,
     },
     Default {
         col: &'a str,
@@ -524,6 +525,8 @@ struct Altered<'a> {
     /// The stored generated columns among `newvals`: their expressions read
     /// the new row, so other changed columns are substituted in.
     gen_attnums: Vec<i16>,
+    /// The lock level the statement took (AlterTableGetLockLevel).
+    lockmode: i32,
     /// SET TABLESPACE: moved in phase 3.
     new_tablespace: Option<Oid>,
     /// Statistics objects ALTER COLUMN TYPE drops and creates again.
@@ -1185,6 +1188,35 @@ fn alter_table_rec(
                     return Err(ps.pos(e, def.location));
                 }
                 let (attnum, t, transform) = prep_alter_type(&mut ps, relid, col, def)?;
+                // the USING expression is mapped to each child's columns
+                // (map_variable_attnos): a whole-row reference can't be
+                if def.raw_default.is_some()
+                    && stmt.relation.inh
+                    && !cat.inheritance_children(relid).is_empty()
+                {
+                    let mut whole = false;
+                    crate::nodes::walk_expr(&transform, 0, &mut |e, d| {
+                        whole |= match e {
+                            Expr::Var(v) => d == 0 && v.varattno == 0,
+                            Expr::Row(r) => {
+                                r.row_typeid == rel.reltype
+                                    && r.row_format == ast::CoercionForm::ImplicitCast
+                            }
+                            _ => false,
+                        };
+                        true
+                    });
+                    if whole {
+                        return Err(error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "cannot convert whole-row table reference"
+                        )
+                        .detail(
+                            "USING expression contains a whole-row table reference.",
+                            vec![],
+                        ));
+                    }
+                }
                 if rel.relkind == b'c' {
                     crate::typealter::find_composite_type_dependencies(
                         cx,
@@ -1342,6 +1374,8 @@ fn alter_table_rec(
                 new_tablespace = Some(spc);
                 (MISC, Work::Nothing)
             }
+            // SET WITHOUT OIDS: a no-op now (ATPrepCmd AT_DropOids)
+            T::DropOids => (MISC, Work::Nothing),
             T::ClusterOn => (MISC, Work::ClusterOn(Some(col))),
             T::DropCluster => (MISC, Work::ClusterOn(None)),
             T::AddInherit | T::DropInherit => match &cmd.def {
@@ -1419,6 +1453,7 @@ fn alter_table_rec(
         verify: Vec::new(),
         verify_fks: Vec::new(),
         gen_attnums: Vec::new(),
+        lockmode: alter_table_lock_level(&stmt.cmds),
         new_tablespace,
         stats_rebuild: Vec::new(),
         rebuild: Default::default(),
@@ -1440,9 +1475,21 @@ fn alter_table_rec(
             // NOT NULL constraints of changed columns are dropped now and
             // made again by name, ahead of the others.
             for (attnum, name) in readd {
+                // (the constraint comment survives, like the other rebuilt constraints)
+                let comment = match tab.cur.not_null_constraint(relid, attnum) {
+                    Some(c) => tab.cur.get_comment(ctx.xact, 2606, c.oid, 0)?,
+                    None => None,
+                };
                 tab.cur = tab.cur.drop_not_null(ctx.xact, relid, attnum, true)?;
                 ctx.xact.command_counter_increment()?;
-                passes[OLD_CONSTR].insert(0, Work::ReAddNotNull { attnum, name });
+                passes[OLD_CONSTR].insert(
+                    0,
+                    Work::ReAddNotNull {
+                        attnum,
+                        name,
+                        comment,
+                    },
+                );
             }
             // the statistics objects are dropped now and made again
             if !tab.stats_rebuild.is_empty() {
@@ -2027,6 +2074,7 @@ fn exec_cmd<'a>(
                         relid,
                         &con.conname,
                         flags,
+                        &mut tab.verify,
                     )?;
                     return Ok(());
                 }
@@ -2127,8 +2175,18 @@ fn exec_cmd<'a>(
                 });
             }
         }
-        Work::ReAddNotNull { attnum, name } => {
+        Work::ReAddNotNull {
+            attnum,
+            name,
+            comment,
+        } => {
             tab.cur = tab.cur.add_not_null(x, relid, attnum, &name)?;
+            if let Some(text) = comment
+                && let Some(c) = tab.cur.not_null_constraint(relid, attnum)
+            {
+                x.command_counter_increment()?;
+                tab.cur.set_comment(x, 2606, c.oid, 0, Some(&text))?;
+            }
         }
         Work::ReAddStatistics(r) => {
             let cur = copy(&tab.cur);
@@ -2520,7 +2578,9 @@ fn exec_cmd<'a>(
                     .any(|d| {
                         d.0 == 2618
                             || (d.0 == 2606
-                                && tab.cur.constraint(d.1).is_some_and(|c| c.contypid != 0))
+                                && tab.cur.constraint(d.1).is_some_and(|c| {
+                                    c.contypid != 0 || c.conrelid != 0 && c.conrelid != relid
+                                }))
                     })
                 || (tab.cur.rows.publication_rel.iter()).any(|r| r.prrelid == relid)
             {
@@ -2711,6 +2771,17 @@ fn exec_cmd<'a>(
             }
             let attnum = att.attnum;
             let old = tab.cur.attribute_options(x, relid, attnum, "attoptions")?;
+            // ignore a spuriously passed reserved version (the DEBUG1 message is not sent)
+            let defs: Vec<_> = (defs.into_iter())
+                .filter(|d| d.defnamespace.is_some() || d.defname != "pg_attver")
+                .collect();
+            // transformRelOptions with no valid namespaces (reloptions.c)
+            if !reset && let Some(ns) = defs.iter().find_map(|d| d.defnamespace.as_ref()) {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "unrecognized parameter namespace \"%s\"", ns
+                ));
+            }
             // transformRelOptions, then attribute_reloptions's validation
             // (without the reserved version item)
             let mut items: Vec<String> = (old.iter())
@@ -2838,6 +2909,9 @@ fn exec_cmd<'a>(
             tab.cur = tab.cur.set_reloptions(x, relid, &opts)?;
             // ATExecSetRelOptions: the toast. options go to the TOAST table
             let toast = tab.cur.rel(relid).unwrap().reltoastrelid;
+            if toast != 0 {
+                crate::lockcmds::lock_rel(ctx, toast, tab.lockmode)?;
+            }
             if toast != 0 && defs.iter().any(|d| d.defnamespace.is_some()) {
                 let have = tab.cur.reloptions(x, toast)?;
                 let opts = crate::utility::toast_reloptions(&have, &defs, reset)?;
@@ -3047,6 +3121,7 @@ fn exec_cmd<'a>(
                 relid,
                 name,
                 (tab.recurse, tab.recursing),
+                &mut tab.verify,
             )?;
         }
     }
@@ -3451,6 +3526,16 @@ pub(crate) fn rename(
             skip_notice(notices, &rv.relname);
             return Ok(None);
         };
+        // RenameRelation / RenameRelationInternal: ShareUpdateExclusiveLock
+        // for an index renamed by ALTER INDEX, else AccessExclusiveLock
+        // (ALTER INDEX on a table takes AccessExclusiveLock too)
+        let is_index = matches!(cat.rel(relid).map(|r| r.relkind), Some(b'i' | b'I'));
+        let mode = if stmt.rename_type == ObjectType::Index && is_index {
+            storage::lmgr::SHARE_UPDATE_EXCLUSIVE
+        } else {
+            storage::lmgr::ACCESS_EXCLUSIVE
+        };
+        crate::lockcmds::lock_rel(ctx, relid, mode)?;
         if stmt.rename_type == ObjectType::ForeignTable
             && cat.rel(relid).is_some_and(|r| r.relkind != b'f')
         {
@@ -3527,15 +3612,7 @@ pub(crate) fn rename(
     // expecting the column from as many parents as it has in the set.
     let mut cur: Option<CatalogSnapshot> = None;
     if rv.inh {
-        let members = cat.find_all_inheritors(relid);
-        for &child in &members[1..] {
-            let parents = cat.inheritance_parents(child);
-            let n = parents.iter().filter(|p| members.contains(p)).count() as i16;
-            let c = cur.as_ref().unwrap_or(cat);
-            let next = rename_att(c, ctx, child, old, &stmt.newname, n, false)?;
-            ctx.xact.command_counter_increment()?;
-            cur = Some(next);
-        }
+        cur = rename_att_inheritors(cat, cur, ctx, relid, old, &stmt.newname)?;
     } else if !cat.inheritance_children(relid).is_empty() {
         return Err(error!(
             sqlstate::INVALID_TABLE_DEFINITION,
@@ -3545,6 +3622,8 @@ pub(crate) fn rename(
     // the attributes of a composite type's typed tables
     if rel.relkind == b'c' {
         for child in typed_tables(cat, relid, stmt.behavior)? {
+            // (renameatt_internal with recurse: the typed table's inheritors too)
+            cur = rename_att_inheritors(cat, cur, ctx, child, old, &stmt.newname)?;
             let c = cur.as_ref().unwrap_or(cat);
             let next = rename_att(c, ctx, child, old, &stmt.newname, 0, true)?;
             ctx.xact.command_counter_increment()?;
@@ -3560,6 +3639,28 @@ pub(crate) fn rename(
         0,
         false,
     )?))
+}
+
+/// `renameatt_internal`'s recursion: the inheritors of `relid`, each
+/// expecting the column from as many parents as it has in the set.
+fn rename_att_inheritors(
+    cat: &CatalogSnapshot,
+    mut cur: Option<CatalogSnapshot>,
+    ctx: &QueryCtx,
+    relid: Oid,
+    old: &str,
+    new: &str,
+) -> Result<Option<CatalogSnapshot>> {
+    let members = cur.as_ref().unwrap_or(cat).find_all_inheritors(relid);
+    for &child in &members[1..] {
+        let c = cur.as_ref().unwrap_or(cat);
+        let parents = c.inheritance_parents(child);
+        let n = parents.iter().filter(|p| members.contains(p)).count() as i16;
+        let next = rename_att(c, ctx, child, old, new, n, false)?;
+        ctx.xact.command_counter_increment()?;
+        cur = Some(next);
+    }
+    Ok(cur)
 }
 
 /// `find_typed_table_dependencies`: the tables made `OF` composite type

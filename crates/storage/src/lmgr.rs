@@ -1088,6 +1088,14 @@ impl Transaction {
             .collect()
     }
 
+    /// The relation locks this transaction holds, `(db, relid, mode)`, for `pg_locks`.
+    pub fn relation_locks(&self) -> Vec<(Oid, Oid, i32)> {
+        (self.rel_locks.borrow().iter())
+            .filter(|l| l.0.2 == 0 && l.0.3 == 0)
+            .map(|l| (l.0.0, l.0.1, l.1))
+            .collect()
+    }
+
     /// Whether this transaction holds relation `relid` of `db` in `mode`.
     pub fn holds_relation_lock(&self, db: Oid, relid: Oid, mode: i32) -> bool {
         (self.rel_locks.borrow().iter()).any(|l| l.0 == (db, relid, 0, 0) && l.1 == mode)

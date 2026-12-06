@@ -288,13 +288,12 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         "pg_lock_status" => Set(|cx, _| {
             let s = cx.env()?.session;
-            let gen_ = s.xact_gen.get();
-            let rows: Vec<_> = s
-                .locks
-                .borrow()
-                .iter()
-                .filter(|l| l.0 == gen_)
-                .map(|&(_, db, rel, mode)| {
+            let rows: Vec<_> = cx
+                .env()?
+                .xact
+                .relation_locks()
+                .into_iter()
+                .map(|(db, rel, mode)| {
                     Ok(vec![
                         Some(text(b"relation".to_vec())),
                         Some(Datum::from_oid(db)),
@@ -334,6 +333,18 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 Some(Datum::from_bool(true)),
                 None,
             ]))
+            .chain(cx.env()?.xact.top_xid_if_any().map(|xid| {
+                // lock.c: an assigned xid holds its own ExclusiveLock
+                let mut r: Row = vec![None; 16];
+                r[0] = Some(text(b"transactionid".to_vec()));
+                r[6] = Some(Datum::from_oid(xid));
+                r[10] = Some(text(b"1/1".to_vec()));
+                r[11] = Some(Datum::from_i32(s.backend_pid));
+                r[12] = Some(text(b"ExclusiveLock".to_vec()));
+                r[13] = Some(Datum::from_bool(true));
+                r[14] = Some(Datum::from_bool(false));
+                Ok(r)
+            }))
             .chain(rows)
             .collect();
             // advisory locks: the transaction's and the session's, once each
