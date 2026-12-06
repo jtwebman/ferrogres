@@ -1975,7 +1975,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: leaves that stay subqueries (DISTINCT, WHERE, joins, FROM-less, LATERAL) become subquery members of the appendrel (union 1593/1632, join LATERAL UNION ALL hunks); partitioned leaves flatten while keeping run-time pruning (partition_prune ab_q6); Merge Append on ORDER BY expressions of a UNION ALL (inherit 1999/2101-2135).
 
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
-- status: todo
+- status: doing (p2-57, slice 1: temp files + sort + hash join)
 - deps: none
 - owns: crates/query/src/exec (hash join batching, sort, tuplestore, hashagg), temp file storage
 - done when: a hash join larger than work_mem runs in real batches through temp files (nodeHashjoin.c / nodeHash.c batching, buffile.c), sorts past work_mem use external merge (tuplesort.c), Material/CTE/WindowAgg tuplestores spill (tuplestore.c), HashAggregate spills (nodeAgg.c hash spill); EXPLAIN's batch counts / "Disk" / "external merge" labels become the real values (today P1-262 and P1-284 estimate them while everything stays in memory). Production memory bound: today a big join or sort can exhaust memory. Check temp_file_limit and log_temp_files.
