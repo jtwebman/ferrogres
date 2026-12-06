@@ -1826,22 +1826,36 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: vacuum passes again (regressed after P1-260: ANALYZE of a partitioned table with no partitions left clears relhassubclass but keeps reltuples 2, stock sets 0; analyze.c do_analyze_rel / acquire_inherited_sample_rows); then as many of create_index (1 hunk: index expression attstattarget lost, shows empty not 100), returning (3: UPDATE target alias in EXPLAIN with RETURNING old/new), merge (4), sysviews (1: Bump "Caller tuples" memory context) as fit.
 
 ### P1-266 join regress (175 hunks): triage, wrong results first, then the biggest plan-shape group
-- status: doing (p1-266)
+- status: done (join 175 → 159; wrong results fixed)
+- note: fixed: LATERAL-read columns kept in join output (variable not found), pulled-up outputs nulled by an inner outer join evaluated above it (wrong NULLs / crash), constants through outer-join clauses (reconsider_outer_join_clauses), OR restriction extraction for inner joins (extract_restriction_or_clauses), SQL functions in FROM inlined (preprocess_function_rtes; P1-264 mostly done). Remaining groups: RTE_RESULT removal ~28 (P1-268), join cost/order/param paths ~20, join output column trimming ~17, join removal + self-join elimination ~16 (P1-180), clause operand order ~7, memoize on PHV keys ~5, lateral/append qual placement ~5, SubPlan numbering ~4, COALESCE EC member (5729), sublink as const (5840); full-join merge row order 2759/2774.
 - deps: none
 - owns: crates/query/src/planner/ (join paths, inline.rs; P1-264 folds in here)
 - done when: join hunks grouped by cause in a note; any wrong-result hunk fixed; the largest plan-shape group(s) fixed; hunk count down substantially without new failures in passlist files.
 
 ### P1-267 aggregate planning regress: aggregates (26), partition_aggregate (35), eager_aggregate (22), groupingsets (15)
-- status: doing (p1-267)
+- status: done (aggregates 26 → 7, partition_aggregate 35 → 21; wrong result fixed)
+- note: Finalize Agg combines partial states with the combine fn (was any_value: wrong results for parallel aggs; balk), native state serialization; shared transition states (find_compatible_trans); remove_useless_groupby_columns; count(x) → count(*) support; no parallel array_agg over records; RelabelType presort keys; partitionwise aggregation full/partial (plan/partagg.rs); fuzzy add_path for grouped paths. Stock test agg_partial. Left: groupingsets 15 (P1-269), eager_aggregate 22 (P1-270), sorted Agg with zero keys for a WHERE-constant GROUP BY key (agg 1887), parallel partitionwise needs inherited stats in row estimates, partitionwise agg over partitionwise joins, minmax DISTINCT Unique, Parallel Append under UNION ALL, GROUP BY (f1) deparse.
 - deps: none
 - owns: crates/query/src/planner/ grouping/aggregate planning (not join path files)
 - done when: hunks grouped by cause in a note; wrong results fixed first; largest group(s) fixed; hunk counts down without new failures in passlist files.
 
 ### P1-268 planner: RTE_RESULT for FROM-less subqueries / single-row VALUES, remove_useless_result_rtes (join ~28 hunks)
 - status: todo
-- deps: P1-266
+- deps: P1-266 (done)
 - owns: crates/query/src/planner/ (prepjointree)
 - done when: FROM-less subqueries and single-row VALUES become RESULT entries and are removed like prepjointree.c pull_up_simple_values / is_simple_subquery / remove_useless_result_rtes; join hunks 5236/5277/5309 (functions in FROM) and the ~28 RTE_RESULT hunks match; check with/subselect/union for the same pattern.
+
+### P1-269 groupingsets regress (15 hunks)
+- status: todo
+- deps: P1-267
+- owns: crates/query/src/planner/ grouping sets
+- done when: groupingsets matches: rollups use sorted input/index order (4), GROUPING(subplan) numbering and Group vs GroupAggregate (4), VALUES pulled up under grouping sets / initplans (4, may need P1-268), window sort key deparse, SRF hash key parens, VALUES output order.
+
+### P1-270 eager aggregation (eager_aggregate, 22 hunks)
+- status: todo
+- deps: P1-267, P1-266
+- owns: crates/query/src/planner/
+- done when: PG19 eager aggregation (pushing partial aggregation below joins: optimizer/path/allpaths.c / prep/prepagg.c eager agg, enable_eager_aggregate) matches eager_aggregate.
 
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
@@ -2595,6 +2609,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-267 real partial-agg combine (wrong result), partitionwise agg; aggregates 26 → 7
+- P1-266 join wrong results fixed; join 175 → 159
 - P1-265 vacuum regression fixed, create_index passes (stats target kept by RIC)
 - P1-261 whole-row view refs expand to current columns; alter_table passes
 - P1-262 EXPLAIN SETTINGS/BUFFERS/IO/GENERIC_PLAN/Query Identifier; explain passes
