@@ -1957,7 +1957,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: an insert reaching a btree page with BTP_INCOMPLETE_SPLIT finishes the split like nbtinsert.c _bt_finish_split / _bt_getstackbuf / _bt_insert_parent instead of "has an incomplete page split; REINDEX it with stock postgres"; stock test built like gin_gist_incomplete_split (cut stock WAL after a leaf split record), stock amcheck bt_index_check passes afterwards.
 
 ### P1-285 partition_join leftovers: LATERAL errors, multi-level partitioning, pull-up of FULL-join subqueries
-- status: todo
+- status: doing (p1-285)
 - deps: P1-280
 - owns: crates/query/src/plan/
 - done when: the two LATERAL hunks that error (TABLESAMPLE one, 2448) run like stock (errors first: they are failures); then multi-level partitioning RTEs for intermediate partitioned tables (9 partition_join + 6 partition_aggregate hunks), FULL-join subqueries with WHERE not pulled up (6), PHV/COALESCE subquery outputs (5), semi joins / nested IN (3), redundant child Join Filter (4), ordered/fractional child-join Appends (3).
@@ -1969,10 +1969,16 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `SELECT ... FROM (SELECT ... UNION ALL SELECT ...) s FOR UPDATE` raises "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT" like stock (analyze.c transformLockingClause / CheckSelectLocking recursing into subqueries; also DISTINCT/GROUP BY/aggregates/window in the subquery). Found by P1-282.
 
 ### P1-287 UNION ALL appendrel leftovers: subquery members, partitioned members with run-time pruning
-- status: todo
+- status: doing (p1-287)
 - deps: P1-282
 - owns: crates/query/src/plan/ (pullup.rs, inherit.rs)
 - done when: leaves that stay subqueries (DISTINCT, WHERE, joins, FROM-less, LATERAL) become subquery members of the appendrel (union 1593/1632, join LATERAL UNION ALL hunks); partitioned leaves flatten while keeping run-time pruning (partition_prune ab_q6); Merge Append on ORDER BY expressions of a UNION ALL (inherit 1999/2101-2135).
+
+### P1-288 subselect regress (51 hunks): triage, wrong results first, then the biggest plan-shape groups
+- status: doing (p1-288)
+- deps: none
+- owns: crates/query/src/plan/ (subselect/sublink code), crates/query/src/exec/ only for SubPlan fixes
+- done when: subselect hunks grouped by cause in a note; any wrong-result or error hunk fixed; the largest plan-shape group(s) fixed; hunk count down substantially without new failures in passlist files.
 
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57, slice 1: temp files + sort + hash join)
