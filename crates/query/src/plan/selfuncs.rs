@@ -976,7 +976,7 @@ pub(crate) fn array_contain_overlap(
 ) -> Option<f64> {
     const DEFAULT_CONTAIN_SEL: f64 = 0.005;
     let cmp = cat.type_cmp(elemtype).ok()?;
-    let order = |a: &Datum, b: &Datum| cmp.compare(a, b).map_or(0, |r| r);
+    let order = |a: &Datum, b: &Datum| cmp.compare(a, b).unwrap_or(0);
     elems.sort_by(|a, b| order(a, b).cmp(&0));
     let st = st.filter(|s| s.stats.is_some() && !s.acl_denied);
     let slot = st.and_then(|s| {

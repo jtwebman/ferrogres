@@ -2381,6 +2381,18 @@ fn extstats_estimates() {
     );
 }
 
+/// `sql/extstats_inherit.sql` (P1-271: appendrel parents' inherited
+/// statistics, virtual generated columns in statistics expressions, array
+/// element statistics, outer-join clause order, partitionwise memoize).
+#[test]
+fn extstats_inherit() {
+    difftest_file(
+        "extstats_inherit.sql",
+        include_str!("sql/extstats_inherit.sql"),
+        60,
+    );
+}
+
 /// `sql/stats_import.sql` (P1-115: upstream's stats_import.sql, the
 /// statements that don't need a real ANALYZE) through `difftest`, simple
 /// and extended protocol, each on fresh folders: zero differences.
