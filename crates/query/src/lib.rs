@@ -1173,7 +1173,7 @@ fn views_of(cat: &catalog::CatalogSnapshot, p: &aclchk::Perms) -> aclchk::Perms 
             .filter(|r| !r.excluded && cat.rel(r.relid).is_some_and(|c| c.relkind == b'v'))
             .cloned()
             .collect(),
-        funcs: Vec::new(),
+        ..Default::default()
     }
 }
 

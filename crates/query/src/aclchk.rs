@@ -219,12 +219,17 @@ pub struct Perms {
     pub rels: Vec<RelPerm>,
     /// Functions called (`ExecInitFunc`, `ExecInitAgg`): EXECUTE needed.
     pub funcs: Vec<(Oid, bool)>,
+    /// Relations named by regclass constants (`nextval('seq')`): not
+    /// checked, but the plan depends on them.
+    pub const_rels: Vec<Oid>,
 }
 
 impl Perms {
-    /// The relations checked: those a plan uses (`relationOids`).
+    /// The relations a plan depends on (`relationOids`): those checked
+    /// and those named by regclass constants.
     pub fn relids(&self) -> Vec<Oid> {
-        self.rels.iter().map(|r| r.relid).collect()
+        let checked = self.rels.iter().map(|r| r.relid);
+        checked.chain(self.const_rels.iter().copied()).collect()
     }
 }
 
@@ -330,10 +335,22 @@ pub fn mark(cat: &CatalogSnapshot, q: &mut Query, stmt: Option<&Stmt>) {
     mark_query(cat, q, inserted.as_ref(), 0);
 }
 
-/// Functions in `q` that [`collect`] hasn't seen (after inlining).
+/// Functions in `q` that [`collect`] hasn't seen (after inlining), and
+/// the relations its regclass constants name.
 pub fn collect_funcs(q: &Query, p: &mut Perms) {
     walk_query(q, 0, &mut |e, _| {
         let f = match e {
+            // matches src/backend/optimizer/plan/setrefs.c fix_expr_common:
+            // a regclass Const goes into relationOids, so dropping that
+            // relation invalidates the plan (plancache.c PlanCacheRelCallback)
+            Expr::Const(c) if c.consttype == crate::exec::typeio::oid::REGCLASS => {
+                if let Some(oid) = c.value.as_ref().map(|d| d.as_oid())
+                    && !p.const_rels.contains(&oid)
+                {
+                    p.const_rels.push(oid);
+                }
+                return true;
+            }
             Expr::Func(f) => (f.funcid, false),
             Expr::Op(o) => (o.opfuncid, false),
             Expr::ScalarArrayOp(o) => (o.opfuncid, false),
@@ -637,7 +654,7 @@ pub fn check_insert_cols(
                 inserted: cols.collect(),
                 ..Default::default()
             }],
-            funcs: Vec::new(),
+            ..Default::default()
         },
     )
 }
@@ -657,7 +674,7 @@ pub fn check_select_cols(
                 selected: cols.collect(),
                 ..Default::default()
             }],
-            funcs: Vec::new(),
+            ..Default::default()
         },
     )
 }
