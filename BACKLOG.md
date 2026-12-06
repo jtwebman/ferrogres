@@ -2052,6 +2052,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ (pullup.rs, qual simplification)
 - done when: `col IS NOT NULL` on a NOT NULL column is dropped everywhere stock drops it (restriction_is_always_true / expr_is_nonnullable; join 5162 One-Time Filter); LATERAL subquery outputs that read another table pull up with lateral PlaceHolderVars (ph_lateral; pullup.rs "no lateral PlaceHolderVars" ponytail near 429 and `rehomable`; join 9541/9557, subselect 2644/2757/2907/2919) unless P1-292 already did it.
 
+### P1-301 small-file sweep 2: groupingsets (2), equivclass (4), collate.icu.utf8 (4), aggregates (6), memoize (6)
+- status: doing (p1-301)
+- deps: none
+- owns: whatever each hunk needs (small, focused commits per file)
+- done when: each listed file passes or its leftover is a named backlog task; no new failures in passlist files.
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57b, slice 2: tuplestore + HashAgg spill) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
 - deps: none
