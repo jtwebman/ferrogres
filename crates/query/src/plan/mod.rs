@@ -1322,7 +1322,6 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         if !q.grouping_sets.is_empty() {
             phv_rels.extend(n0 + 1..=q.rtable.len());
         }
-        pullup::pull_up_constant_functions(g.cat, &mut q);
         // (the WITH references of the subqueries pulled up)
         inline_ctes(g, &mut q)?;
     }

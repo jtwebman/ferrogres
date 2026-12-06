@@ -122,6 +122,7 @@ pub(super) fn pull_up_subqueries(cat: &CatalogSnapshot, q: &mut Query) {
     {
         return;
     }
+    const_functions_to_results(cat, q);
     let mut tried = BTreeSet::new();
     // where the next subquery WHERE goes among the top-level conjuncts
     let mut top_at = 0;
@@ -828,21 +829,21 @@ fn simple_values_to_result(cat: &CatalogSnapshot, q: &mut Query) {
     rte.alias = None;
 }
 
-/// prepjointree.c `pull_up_constant_function`: a FROM-list function
-/// call that folded to a scalar constant goes away, its column replaced
-/// by the constant.
-// ponytail: top-level FROM items only (not inside joins).
-pub(super) fn pull_up_constant_functions(cat: &CatalogSnapshot, q: &mut Query) {
-    if q.command_type != CmdType::Select || !q.grouping_sets.is_empty() {
+/// prepjointree.c `pull_up_constant_function`: a function call in FROM
+/// that folded to a scalar constant becomes a FROM-less subquery of it,
+/// which [`pull_up_subqueries`] pulls up like any (a RESULT entry where
+/// it has to stay).
+fn const_functions_to_results(cat: &CatalogSnapshot, q: &mut Query) {
+    if !q.grouping_sets.is_empty() {
         return;
     }
-    let mut i = 0;
-    while i < q.jointree.fromlist.len() {
-        let JoinNode::Rel(rti) = q.jointree.fromlist[i] else {
-            i += 1;
-            continue;
-        };
-        let k = match &q.rtable[rti - 1].kind {
+    let mut rels = BTreeSet::new();
+    for n in &q.jointree.fromlist {
+        rels_of(n, &mut rels);
+    }
+    for rti in rels {
+        let rte = &q.rtable[rti - 1];
+        let k = match &rte.kind {
             RteKind::Function {
                 functions,
                 ordinality: false,
@@ -857,15 +858,18 @@ pub(super) fn pull_up_constant_functions(cat: &CatalogSnapshot, q: &mut Query) {
             },
             _ => None,
         };
-        let Some(k) = k else {
-            i += 1;
-            continue;
-        };
-        let k = Expr::Const(k);
-        map_query_vars(q, 0, &mut |v, d| {
-            (v.varno == rti && v.varlevelsup == d && v.varattno == 1).then(|| level_copy(&k, d))
+        let Some(k) = k else { continue };
+        let mut sub = crate::analyze::empty_query(CmdType::Select);
+        sub.target_list.push(TargetEntry {
+            expr: Expr::Const(k),
+            resno: 1,
+            resname: rte.eref.colnames.first().cloned(),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: false,
         });
-        q.jointree.fromlist.remove(i);
+        q.rtable[rti - 1].kind = RteKind::Subquery(Box::new(sub));
     }
 }
 
