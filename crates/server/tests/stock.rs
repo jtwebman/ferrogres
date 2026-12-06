@@ -12366,6 +12366,14 @@ fn memoize_lateral() {
     );
 }
 
+/// `sql/lateral_phv.sql` (P1-300: LATERAL outputs reading another table as
+/// lateral PlaceHolderVars under outer joins; IS NOT NULL of NOT NULL
+/// columns dropped).
+#[test]
+fn lateral_phv() {
+    difftest_file("lateral_phv.sql", include_str!("sql/lateral_phv.sql"), 25);
+}
+
 /// `sql/pullup.sql` (P1-123 slices 4-5: FROM subqueries pulled up, PlaceHolderVars, one-row
 /// VALUES, LATERAL join clauses as Subquery Scan filters, nested IN).
 #[test]
