@@ -911,9 +911,7 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 level,
                 projects,
                 wholerow,
-            } if qual.is_empty()
-                && (!projects || (junk && !wholerow && std::ptr::eq(p, raw))) =>
-            {
+            } if qual.is_empty() && (!projects || (junk && !wholerow && std::ptr::eq(p, raw))) => {
                 // a projection of just the scan's columns, in order, is
                 // the subquery's own (set operation inputs: their
                 // computed columns show as computed there)
