@@ -5704,7 +5704,7 @@ impl Planner<'_, '_> {
                 && (q.target_list.iter()).any(|t| {
                     t.resjunk
                         && std::ptr::eq(&t.expr, e)
-                        && t.resname.as_deref() == Some("wholerow")
+                        && (t.resname.as_deref()).is_some_and(|n| n.starts_with("wholerow"))
                 })
             {
                 *count.entry((r.wholerow.0, 0)).or_default() += 1;
@@ -7002,7 +7002,8 @@ impl Planner<'_, '_> {
                             || self.upper_needed.get(&rti).is_some_and(|s| s.contains(&0))
                             || self.q.target_list.iter().any(|t| {
                                 t.resjunk
-                                    && t.resname.as_deref() == Some("wholerow")
+                                    && (t.resname.as_deref())
+                                        .is_some_and(|n| n.starts_with("wholerow"))
                                     && t.expr.vars().iter().any(|v| v.varno == rti)
                             }),
                     };
