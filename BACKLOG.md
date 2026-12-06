@@ -1757,7 +1757,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: inherit hunks match (or each remaining one is explained).
 
 ### P1-257 alter_table: lock levels of ALTER INDEX RENAME, reloption namespace errors, other hunks (regress)
-- status: doing (p1-257)
+- status: done (26 → 2 hunks; at_view_2 → P1-261)
+- note: pg_locks lists every relation lock the xact holds + its transactionid ExclusiveLock (Session::locks removed; exec/funcs.rs, lmgr.rs). RENAME locks (ShareUpdateExclusive for ALTER INDEX on an index, else AccessExclusive); SET/RESET reloptions lock the toast table; CLUSTER ON locks the index; FK validation AccessShare on both tables' indexes. `unrecognized parameter namespace`; VALIDATE CONSTRAINT scans queued to phase 3 (parent first); CHECK NOT VALID in CREATE TABLE stored valid; ALTER ADD CHECK errors carry no LINE; SET WITHOUT OIDS no-op; whole-row in ALTER TYPE USING with children errors; RENAME ATTRIBUTE CASCADE reaches typed-table inheritors; misc. Full isolation 134/139 unchanged. Gap: VALIDATE CONSTRAINT ONLY on a parent may report a violation before the must-validate-children error.
 - deps: —
 - owns: crates/query (tablecmds.rs, utility.rs lock levels for RENAME, reloptions)
 - do: regress alter_table (23 hunks): ALTER INDEX/TABLE RENAME lock levels shown in pg_locks differ (stock: ShareUpdateExclusiveLock for index rename, AccessExclusiveLock for tables; tablecmds.c RenameRelation / RangeVarCallbackForAlterRelation), missing `unrecognized parameter namespace "%s"`, plus the rest of the hunks.
@@ -2543,6 +2544,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-257 alter_table: pg_locks shows all held locks; RENAME/reloption lock levels; VALIDATE CONSTRAINT fixes (26 → 2 hunks)
 - P1-256 inherit: all non-plan hunks (ALTER COLUMN TYPE diamonds, NOT ENFORCED merges, DROP NOT NULL ownership)
 - P1-255 rangefuncs: non-SETOF SQL functions return one row; fixed-arg functions replay on rescan
 - P2-51 partition gaps: pending-detach partition keeps its constraint; DETACH CONCURRENTLY no longer loses concurrent DDL; DROP partition locks default
