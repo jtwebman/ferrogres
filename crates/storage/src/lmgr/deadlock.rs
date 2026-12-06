@@ -18,7 +18,6 @@ type Procs = HashMap<u64, (i32, Option<TransactionId>)>;
 /// What a backend waits for (`PGPROC.waitLock`, `waitLockMode`).
 #[derive(Clone, Copy)]
 struct Waiting {
-    owner: u64,
     tag: LockTag,
     mode: i32,
 }
@@ -44,7 +43,7 @@ type XidWaits = Vec<(i32, Waiting, Edge)>;
 
 fn xid_waits(c: &Cluster, procs: &Procs) -> XidWaits {
     let mut out = Vec::new();
-    for (&owner, &(pid, xid)) in procs {
+    for &(pid, xid) in procs.values() {
         let Some(xid) = xid else { continue };
         let Some(o) = c.xid_owner(xid) else { continue };
         let Some(&(to, _)) = procs.get(&o) else {
@@ -52,7 +51,6 @@ fn xid_waits(c: &Cluster, procs: &Procs) -> XidWaits {
         };
         if to != pid {
             let w = Waiting {
-                owner,
                 tag: LockTag::Xid(xid),
                 mode: SHARE,
             };
@@ -97,14 +95,7 @@ fn graph(
             }
         }
         let tag = LockTag::Rel(tag);
-        g.waits.insert(
-            pid,
-            Waiting {
-                owner: o,
-                tag,
-                mode,
-            },
-        );
+        g.waits.insert(pid, Waiting { tag, mode });
     }
     for (tag, e) in map {
         for (pos, &(o, mode)) in e.waiting.iter().enumerate() {
@@ -133,14 +124,7 @@ fn graph(
                 }
             }
             let tag = LockTag::Rel(*tag);
-            g.waits.insert(
-                pid,
-                Waiting {
-                    owner: o,
-                    tag,
-                    mode,
-                },
-            );
+            g.waits.insert(pid, Waiting { tag, mode });
         }
     }
     for &(pid, w, e) in xids {
@@ -232,9 +216,17 @@ impl Cluster {
             let LockTag::Rel(tag) = w.tag else { continue };
             let q = &mut map.get_mut(&tag).unwrap().waiting;
             let saved = q.clone();
-            let item = q.remove(q.iter().position(|x| x.0 == w.owner).unwrap());
-            let to = q.iter().position(|x| x.0 == e.to_owner).unwrap();
-            q.insert(to, item);
+            // the whole lock group (a leader's parallel workers wait under
+            // its pid) moves, in its order, before the other's first waiter
+            // (deadlock.c TopoSort keeps lock group members together)
+            let pid_of = |o: &u64| procs.get(o).map(|p| p.0);
+            let (moved, rest): (Vec<_>, Vec<_>) =
+                q.drain(..).partition(|x| pid_of(&x.0) == Some(pid));
+            *q = rest;
+            let to = (q.iter().position(|x| pid_of(&x.0) == Some(e.to)))
+                .or_else(|| q.iter().position(|x| x.0 == e.to_owner))
+                .unwrap_or(0);
+            q.splice(to..to, moved);
             if graph(&procs, &map, &xids, &lockers)
                 .cycle(me, true)
                 .is_none()

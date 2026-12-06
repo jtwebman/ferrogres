@@ -69,6 +69,8 @@ struct Setup {
     role: Oid,
     superuser: bool,
     proc_number: u32,
+    /// The leader's pid: the lock group the worker's locks join.
+    leader_pid: i32,
     db: Oid,
     pl: Option<&'static dyn crate::spi::ProcLanguage>,
     stats_hub: Option<Arc<crate::pgstat::StatsHub>>,
@@ -649,6 +651,7 @@ fn setup(cx: &ExecCx, plan: &Arc<Plan>, pscans: &[Shared], bound: Option<i64>) -
         role: env.role,
         superuser: env.superuser,
         proc_number: session.proc_number,
+        leader_pid: session.backend_pid,
         db: session.stats.borrow().db,
         pl: session.pl,
         stats_hub: session.stats_hub.clone(),
@@ -666,7 +669,7 @@ fn setup(cx: &ExecCx, plan: &Arc<Plan>, pscans: &[Shared], bound: Option<i64>) -
 
 /// A worker thread (`ParallelWorkerMain`, `ParallelQueryMain`): run the
 /// plan, send its rows, then its end.
-fn worker_main(s: Setup, n: usize, tx: SyncSender<(usize, Msg)>, stop: &AtomicBool) {
+fn worker_main(s: Setup, n: usize, tx: SyncSender<(usize, Msg)>, stop: &Arc<AtomicBool>) {
     let send = |m: Msg| tx.send((n, m)).is_ok();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_worker(s, stop, &send)));
     let (r, end) = r.unwrap_or_else(|_| (Err(lost()), None));
@@ -687,7 +690,7 @@ fn row_bytes(r: &Row) -> usize {
 // matches src/backend/executor/execParallel.c ParallelQueryMain
 fn run_worker(
     s: Setup,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     send: &dyn Fn(Msg) -> bool,
 ) -> (Result<()>, Option<Box<WorkerEnd>>) {
     let Setup {
@@ -704,6 +707,7 @@ fn run_worker(
         role,
         superuser,
         proc_number,
+        leader_pid,
         db,
         pl,
         stats_hub,
@@ -717,6 +721,21 @@ fn run_worker(
         bound,
     } = s;
     let xact = Transaction::parallel_worker(&cluster, &xact);
+    // BecomeLockGroupMember: the lock table groups owners by pid, so
+    // under the leader's the worker's locks don't conflict with the
+    // leader's, and its waits are the leader's to the deadlock detector
+    // and pg_blocking_pids.
+    // ponytail: pg_locks shows the worker's locks under the leader's pid.
+    // matches src/backend/storage/lmgr/proc.c BecomeLockGroupMember
+    xact.set_pid(leader_pid);
+    // its lock waits: the leader's settings, ended by the leader's stop
+    let st = stop.clone();
+    xact.set_lock_wait(storage::lmgr::LockWait {
+        cancel: Some(Rc::new(move || st.load(Ordering::Relaxed))),
+        lock_timeout: guc.int("lock_timeout").max(0) as u32,
+        deadlock_timeout: guc.int("deadlock_timeout").max(0) as u32,
+        ..Default::default()
+    });
     // (its own process number: the leader's would share its temp files)
     let pid = -1 - cluster.worker_ids.fetch_add(1, Ordering::Relaxed);
     let mut session = crate::Session::new(pid);
