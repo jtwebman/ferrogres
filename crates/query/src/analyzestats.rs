@@ -5,10 +5,8 @@
 //!
 //! ponytail: every block is read (stock samples 300 * target blocks),
 //! so tables of at most 300 * target rows give stock's exact numbers and
-//! bigger ones a reservoir sample of their rows. Not done yet: index
-//! expression statistics, inheritance (`stainherit`) statistics, the
-//! element statistics of arrays and the custom typanalyze functions of
-//! tsvector and ranges (those columns get no row), extended statistics.
+//! bigger ones a reservoir sample of their rows. Not done yet: the
+//! element statistics of arrays (`array_typanalyze`).
 //! Stored widths assume no compression: a varlena counts its 1- or
 //! 4-byte header as `heap_fill_tuple` would pick it.
 
@@ -25,9 +23,12 @@ use types::{Builtin, Datum, Support};
 pub(crate) const STATISTIC_KIND_MCV: i16 = 1;
 pub(crate) const STATISTIC_KIND_HISTOGRAM: i16 = 2;
 pub(crate) const STATISTIC_KIND_CORRELATION: i16 = 3;
+pub(crate) const STATISTIC_KIND_MCELEM: i16 = 4;
 pub(crate) const STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM: i16 = 6;
 pub(crate) const STATISTIC_KIND_BOUNDS_HISTOGRAM: i16 = 7;
 const FLOAT8OID: Oid = 701;
+/// `TextEqualOperator`.
+const TEXT_EQ_OPR: Oid = 98;
 /// `Float8LessOperator`.
 const FLOAT8_LT_OPR: Oid = 672;
 
@@ -54,6 +55,8 @@ enum Compute {
     Scalar(Support),
     /// `range_typanalyze` / `multirange_typanalyze`: the column's base type.
     Range(Oid),
+    /// `ts_typanalyze`.
+    Tsvector,
 }
 
 /// `VacAttrStats` for one column.
@@ -129,8 +132,16 @@ pub(crate) fn examine_target<'a>(
             ltopr: 0,
         }));
     }
+    if custom == Some("ts_typanalyze") {
+        return Ok(Some(Col {
+            att,
+            target,
+            compute: Compute::Tsvector,
+            eqopr: 0,
+            ltopr: 0,
+        }));
+    }
     if ty.typanalyze != 0 && custom != Some("array_typanalyze") {
-        // ponytail: ts_typanalyze
         return Ok(None);
     }
     let (ltopr, eqopr) = std_ops(cat, att.atttypid)?;
@@ -157,9 +168,9 @@ pub(crate) fn examine_target<'a>(
 }
 
 /// A slot: kind, operator, numbers, values.
-/// The values' own type (OID, typlen, typalign) when it isn't the column's
-/// (then stacoll is 0).
-type SlotTy = Option<(Oid, i16, u8)>;
+/// The values' own type (OID, typlen, typalign, collation) when it isn't
+/// the column's.
+type SlotTy = Option<(Oid, i16, u8, Oid)>;
 type Slot = (i16, Oid, Option<Vec<f32>>, Option<Vec<Datum>>, SlotTy);
 /// Sampled rows' values.
 pub(crate) type Rows = Vec<Vec<Option<Datum>>>;
@@ -249,8 +260,8 @@ pub(crate) fn analyze_rel(
                 .collect();
             // ponytail: a type whose comparison isn't implemented yet (an
             // array of aclitem) gets the trivial statistics, not an error
-            let mut s =
-                compute(cat, c, &vals, totalrows).unwrap_or_else(|_| compute_trivial_stats(c, &vals));
+            let mut s = compute(cat, c, &vals, totalrows)
+                .unwrap_or_else(|_| compute_trivial_stats(c, &vals));
             // (the cached attoptions miss ALTER COLUMN SET's change)
             let opts = cat.attribute_options(ctx.xact, relid, c.att.attnum, "attoptions")?;
             if let Some(nd) = attopt_n_distinct(&opts)
@@ -489,6 +500,7 @@ pub(crate) fn compute(
 ) -> Result<Stats> {
     match &c.compute {
         Compute::Range(t) => compute_range_stats(cat, c, *t, vals),
+        Compute::Tsvector => Ok(compute_tsvector_stats(c, vals)),
         Compute::Trivial => Ok(compute_trivial_stats(c, vals)),
         Compute::Distinct(eq) => compute_distinct_stats(c, *eq, vals, totalrows),
         Compute::Scalar(cmp) => compute_scalar_stats(c, cmp, vals, totalrows),
@@ -917,7 +929,7 @@ pub(crate) fn statistic_tuple(c: &Col, relid: Oid, inh: bool, s: &Stats) -> Resu
     for (kind, op, nums, vals, ty) in &s.slots {
         let nums = nums.as_ref().map(|n| float4_array(n));
         let (typ, len, align, coll) = match ty {
-            Some((t, l, al)) => (*t, *l, *al, 0),
+            Some((t, l, al, co)) => (*t, *l, *al, *co),
             None => (a.atttypid, a.attlen, a.attalign, a.attcollation),
         };
         let vals = vals
@@ -939,7 +951,11 @@ fn compute_range_stats(
 ) -> Result<Stats> {
     use types::range::{self as rg, Bound, Range};
     let multi = cat.typ(typ).is_some_and(|t| t.typtype == b'm');
-    let rngtyp = if multi { cat.get_multirange_range(typ) } else { typ };
+    let rngtyp = if multi {
+        cat.get_multirange_range(typ)
+    } else {
+        typ
+    };
     let rc = crate::exec::rangefuncs::range_cx(cat, rngtyp)?;
     let info = rc.info();
     let subdiff = match cat.range(rngtyp).map(|r| r.rngsubdiff) {
@@ -1044,8 +1060,10 @@ fn compute_range_stats(
         let hist = spaced(non_empty)
             .into_iter()
             .map(|p| {
-                Ok(rg::serialize(&info, lowers[p].clone(), uppers[p].clone(), false)?
-                    .encode(&info))
+                Ok(
+                    rg::serialize(&info, lowers[p].clone(), uppers[p].clone(), false)?
+                        .encode(&info),
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let rt = cat.typ(rngtyp).unwrap();
@@ -1054,7 +1072,7 @@ fn compute_range_stats(
             0,
             None,
             Some(hist),
-            Some((rngtyp, rt.typlen, rt.typalign)),
+            Some((rngtyp, rt.typlen, rt.typalign, 0)),
         ));
         lengths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
         spaced(non_empty)
@@ -1069,7 +1087,7 @@ fn compute_range_stats(
         FLOAT8_LT_OPR,
         Some(vec![(empty_cnt as f64 / non_null_cnt as f64) as f32]),
         Some(length_hist),
-        Some((FLOAT8OID, 8, b'd')),
+        Some((FLOAT8OID, 8, b'd', 0)),
     ));
     let nullfrac = (null_cnt as f64 / samplerows as f64) as f32;
     Ok(Stats {
@@ -1079,4 +1097,96 @@ fn compute_range_stats(
         distinct: (-1.0 * (1.0 - nullfrac as f64)) as f32,
         slots,
     })
+}
+
+/// `compute_tsvector_stats`: Lossy Counting of the lexemes.
+// matches src/backend/tsearch/ts_typanalyze.c compute_tsvector_stats
+fn compute_tsvector_stats(c: &Col, vals: &[Option<&Datum>]) -> Stats {
+    use std::collections::HashMap;
+    let samplerows = vals.len();
+    let mut null_cnt = 0usize;
+    let mut total_width = 0.0;
+    let mut num_mcelem = c.target as usize * 10;
+    let bucket_width = (num_mcelem + 10) * 1000 / 7;
+    // lexeme -> (frequency, delta)
+    let mut tab: HashMap<Vec<u8>, (i32, i32)> = HashMap::new();
+    let (mut b_current, mut lexeme_no) = (1i32, 0usize);
+    for v in vals {
+        let Some(value) = *v else {
+            null_cnt += 1;
+            continue;
+        };
+        total_width += stored_width(c.att, value);
+        let vec = types::tsearch::tsvector::TsVectorRef::new(value.as_bytes());
+        for j in 0..vec.size() {
+            tab.entry(vec.lexeme(j).to_vec())
+                .and_modify(|e| e.0 += 1)
+                .or_insert((1, b_current - 1));
+            lexeme_no += 1;
+            if lexeme_no % bucket_width == 0 {
+                tab.retain(|_, e| e.0 + e.1 > b_current);
+                b_current += 1;
+            }
+        }
+    }
+    if null_cnt >= samplerows {
+        return if null_cnt > 0 {
+            Stats {
+                valid: true,
+                nullfrac: 1.0,
+                ..Stats::default()
+            }
+        } else {
+            Stats::default()
+        };
+    }
+    let nonnull_cnt = samplerows - null_cnt;
+    let nullfrac = (null_cnt as f64 / samplerows as f64) as f32;
+    let cutoff_freq = (9 * lexeme_no / bucket_width) as i32;
+    let mut sort_table: Vec<(&Vec<u8>, i32)> = tab
+        .iter()
+        .filter(|(_, e)| e.0 > cutoff_freq)
+        .map(|(k, e)| (k, e.0))
+        .collect();
+    let mut maxfreq = sort_table.iter().map(|t| t.1).max().unwrap_or(0);
+    let track_len = sort_table.len();
+    let minfreq;
+    if num_mcelem < track_len {
+        sort_table.sort_by(|a, b| b.1.cmp(&a.1));
+        minfreq = sort_table[num_mcelem - 1].1;
+        sort_table.truncate(num_mcelem);
+    } else {
+        num_mcelem = track_len;
+        minfreq = cutoff_freq + 1;
+        if track_len == 0 {
+            maxfreq = minfreq;
+        }
+    }
+    // by length, then bytes
+    sort_table.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
+    let nn = nonnull_cnt as f64;
+    let mut freqs: Vec<f32> = sort_table
+        .iter()
+        .map(|t| (t.1 as f64 / nn) as f32)
+        .collect();
+    freqs.push((minfreq as f64 / nn) as f32);
+    freqs.push((maxfreq as f64 / nn) as f32);
+    let values: Vec<Datum> = sort_table
+        .iter()
+        .map(|t| Datum::from_bytes(t.0.clone()))
+        .collect();
+    debug_assert_eq!(values.len(), num_mcelem);
+    Stats {
+        valid: true,
+        nullfrac,
+        width: (total_width / nn) as i32,
+        distinct: (-1.0 * (1.0 - nullfrac as f64)) as f32,
+        slots: vec![(
+            STATISTIC_KIND_MCELEM,
+            TEXT_EQ_OPR,
+            Some(freqs),
+            Some(values),
+            Some((25, -1, b'i', 100)),
+        )],
+    }
 }
