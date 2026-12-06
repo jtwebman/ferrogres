@@ -3122,26 +3122,25 @@ fn shared_ddl_gaps() {
     let mut other = config(&ours);
     other.dbname = "gaps_db".into();
     let mut v = difftest::Session::connect(other).unwrap();
-    // A new connection reads the roles from the shared catalogs of whichever
-    // database's snapshot is first (pg_roles reads the heap, so it can't tell).
-    let can_login = |u: &str| {
-        let mut login = config(&ours);
-        login.dbname = "gaps_db".into();
-        login.user = u.into();
-        difftest::Session::connect(login).is_ok()
+    // B's own snapshot answers these (pg_roles reads the heap, so it can't tell).
+    let yes = |o: difftest::client::Outcome| {
+        o.msgs
+            .iter()
+            .any(|m| matches!(m, B::DataRow(r) if r[0].as_deref() == Some(b"t")))
     };
-    c.run("create role gaps_p login", None, false, false);
-    c.run("create role gaps_r login", None, false, false);
-    assert!(can_login("gaps_p"));
+    c.run("create role gaps_p", None, false, false);
+    c.run("create role gaps_r", None, false, false);
+    let member = "select pg_has_role('gaps_p', 'pg_read_all_data', 'member')";
+    assert!(!yes(v.run(member, None, false, false)));
     // 1: COMMIT in a procedure
     c.run(
-        "create procedure gaps_proc() language plpgsql as $$ begin alter role gaps_p nologin; commit; end $$",
+        "create procedure gaps_proc() language plpgsql as $$ begin grant pg_read_all_data to gaps_p; commit; end $$",
         None,
         false,
         false,
     );
     c.run("call gaps_proc()", None, false, false);
-    assert!(!can_login("gaps_p"), "procedure COMMIT");
+    assert!(yes(v.run(member, None, false, false)), "procedure COMMIT");
     // 2: GRANT ON TABLESPACE
     let failed =
         |o: difftest::client::Outcome| o.msgs.iter().any(|m| matches!(m, B::ErrorResponse(_)));
@@ -3166,14 +3165,15 @@ fn shared_ddl_gaps() {
     assert!(!failed(o), "tablespace grant");
     v.run("reset role", None, false, false);
     // 3: DML on a shared catalog
-    assert!(can_login("gaps_r"));
+    let su = "select has_table_privilege('gaps_r', 'pg_authid', 'select')";
+    assert!(!yes(v.run(su, None, false, false)));
     c.run(
-        "update pg_authid set rolcanlogin = false where rolname = 'gaps_r'",
+        "update pg_authid set rolsuper = true where rolname = 'gaps_r'",
         None,
         false,
         false,
     );
-    assert!(!can_login("gaps_r"), "pg_authid update");
+    assert!(yes(v.run(su, None, false, false)), "pg_authid update");
 }
 
 /// Other sessions in the database: CREATE DATABASE from it and DROP
