@@ -1588,6 +1588,8 @@ struct Solver<'s, 'a> {
     /// Per partition position, its solver (partitionwise joins).
     kids: Vec<Solver<'s, 'a>>,
     pw: Option<&'s partwise::Setup>,
+    /// The partition position this solver joins (a child join's).
+    kid: Option<&'a partwise::Kid>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -2160,7 +2162,13 @@ impl<'a> Solver<'_, 'a> {
             return None;
         }
         let calls = clamp_row_est(o.est.rows);
-        let refs: Vec<&Expr> = keys.iter().collect();
+        // a child join's keys are its top parents' columns
+        // (get_memoize_path: paraminfo_get_equal_hashops of outerrel->top_parent)
+        let parent_keys: Vec<Expr> = match self.kid {
+            Some(kd) => keys.iter().map(|k| kd.to_parent(k)).collect(),
+            None => keys.clone(),
+        };
+        let refs: Vec<&Expr> = parent_keys.iter().collect();
         let (nd, default) = self.est.num_groups(&refs, calls, LVL);
         let ndistinct = if default { calls } else { nd };
         let est = Est {
@@ -2250,7 +2258,16 @@ impl<'a> Solver<'_, 'a> {
         }
         let loop_count = (req.iter())
             .map(|x| {
-                let rows = self.est.est(self.plan_of(*x, 0), LVL).rows;
+                // a child join's inner paths are parameterized by the
+                // outer partition's top parent (reparameterize_path_by_child
+                // runs at createplan): its rows
+                let top = self.kid.map_or(*x, |kd| kd.to_parent_rel(*x));
+                let top = if self.plans.contains_key(&top) {
+                    top
+                } else {
+                    *x
+                };
+                let rows = self.est.est(self.plan_of(top, 0), LVL).rows;
                 (self.semi_unique.borrow().iter())
                     .filter(|(rhs, _)| rhs.contains(x) && !rhs.contains(&r))
                     .fold(rows, |n, u| n.min(u.1))
@@ -4865,6 +4882,7 @@ impl Planner<'_, '_> {
                 },
                 kids: Vec::new(),
                 pw: pw.as_ref(),
+                kid: None,
             };
             solver.query = (order.iter())
                 .map(|pk| {

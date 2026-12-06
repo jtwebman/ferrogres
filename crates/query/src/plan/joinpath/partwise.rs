@@ -118,6 +118,28 @@ impl Kid {
         }
     }
 
+    /// `e` over this position's partitions as over their parents.
+    pub(super) fn to_parent(&self, e: &Expr) -> Expr {
+        fn walk(k: &Kid, e: &mut Expr) {
+            if let Expr::Var(v) = e
+                && v.varlevelsup == 0
+            {
+                (v.varno, v.varattno) = k.back(v.varno, v.varattno);
+            }
+            for c in e.children_mut() {
+                walk(k, c);
+            }
+        }
+        let mut e = e.clone();
+        walk(self, &mut e);
+        e
+    }
+
+    /// A partition's relation as its parent's.
+    pub(super) fn to_parent_rel(&self, r: usize) -> usize {
+        self.back(r, 0).0
+    }
+
     /// A partition's column as its parent's.
     fn back(&self, r: usize, a: i16) -> (usize, i16) {
         match self.map.iter().find(|m| m.1.rti == r) {
@@ -390,6 +412,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             limit: self.limit,
             kids: Vec::new(),
             pw: None,
+            kid: Some(kd),
         }
     }
 
