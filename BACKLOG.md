@@ -2040,6 +2040,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ (prepare_scans / needed-column order)
 - done when: scan output columns are added in stock's order: lateral references before join quals (find_lateral_references before deconstruct_jointree; join 5162, subselect 2644/2757), WorkTable scans under SEARCH/CYCLE (with's order-only hunks, if P1-294 didn't fix them), lateral function scan columns (join 9541/9557), LATERAL PHVs at a scan (subselect 2907/2919); join 6653 (pair {i41,i8} stock never builds; LATERAL pair search).
 
+### P1-299 Merge Append on ORDER BY expressions over appendrels; remaining inherit/partition_prune hunks
+- status: doing (p1-299)
+- deps: P1-289
+- owns: crates/query/src/plan/ (inherit.rs, Append outputs), crates/query/src/exec/ (Append/MergeAppend computed keys)
+- done when: appendrel members output computed sort keys so Merge Append sorts on expressions (inherit 1927/1957/1999; expression-index scans per member, min/max over them); Merge Append on a key prefix + Incremental Sort when no member has the full order; inherit 2043 and 3490-3924 and partition_prune 2095/2703/4389 (Parallel Append over UNION ALL)/4426 (nested Merge Append of a sub-partitioned table)/4972-5054 triaged and the largest fixed.
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57b, slice 2: tuplestore + HashAgg spill) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
 - deps: none
