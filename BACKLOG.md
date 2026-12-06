@@ -2023,7 +2023,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a join may form while a LATERAL rel still needs a rel outside it, like stock (join_is_legal / have_dangerous_phv / lateral_relids handling in joinrels.c); sqljson_jsontable's last hunk passes; no join.out regressions.
 
 ### P1-296 join output column order from the join rel's target list; row-mark tableoid order
-- status: todo
+- status: doing (p1-296)
 - deps: P1-290
 - owns: crates/query/src/plan/ (join tlists), crates/query/src/exec/modify.rs (row-mark layout)
 - done when: join output columns follow the join rel's reltarget built from the first pair that formed it (build_joinrel_tlist order), not outer-then-inner (join ~9 hunks, subselect, with, returning); inheritance parents' row-mark tableoid columns come after RETURNING columns and row identity (expand_inherited_rtentry; exec/modify.rs nmarks); returning passes.
