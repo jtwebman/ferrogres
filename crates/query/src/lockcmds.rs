@@ -245,8 +245,8 @@ impl Lock<'_, '_> {
                     "could not obtain lock on relation \"%s\"", name
                 ));
             }
-        } else if ctx.xact.lock_relation(db, relid, self.mode)? == Got::Waited {
-            ctx.session.accept_invalidations()?;
+        } else {
+            ctx.xact.lock_relation(db, relid, self.mode)?;
         }
         let s = ctx.session;
         let key = (s.xact_gen.get(), ctx.catalog.db.oid, relid, self.mode);

@@ -392,7 +392,15 @@ pub struct LockWait {
     /// Runs before a wait sleeps: the session sends its queued notices
     /// (elog.c sends each one at once; ours are queued).
     pub before_wait: Option<std::rc::Rc<dyn Fn()>>,
+    /// `AcceptInvalidationMessages`, run after a relation lock is newly
+    /// granted (`true`: after a wait): the session takes up the catalogs
+    /// committed meanwhile. Returns whether the relation itself changed
+    /// since the statement read its catalogs.
+    pub accept_invalidations: Option<AcceptInvalidations>,
 }
+
+/// [`LockWait::accept_invalidations`]: (relation, waited) -> relation changed.
+pub type AcceptInvalidations = std::rc::Rc<dyn Fn(Oid, bool) -> Result<bool>>;
 
 impl LockWait {
     /// When a wait that starts now runs its deadlock check.
@@ -411,9 +419,9 @@ impl LockWait {
     }
 }
 
-/// What a statement has written so far: command id and whether it's
-/// used, nest level, files made or dropped.
-pub(crate) type WriteMark = (crate::CommandId, bool, usize, usize);
+/// What a statement has written so far: command id, writes made, nest
+/// level, files made or dropped.
+pub(crate) type WriteMark = (crate::CommandId, u64, usize, usize);
 
 /// How a relation lock request ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,18 +541,33 @@ impl Transaction {
 
     /// `LockRelationOid`: lock relation `relid` of database `db` (0 for a
     /// shared relation) in `mode` until the transaction ends, waiting for
-    /// conflicting holders. A wait while [`Transaction::arm_lock_retry`]'s
-    /// mark holds ends in an error and a retry request instead: the
-    /// caller redoes the statement on the catalogs the holder committed
-    /// (stock's `AcceptInvalidationMessages` after the lock).
+    /// conflicting holders. A lock not held before runs
+    /// [`LockWait::accept_invalidations`]; while
+    /// [`Transaction::arm_lock_retry`]'s mark holds, a changed relation
+    /// (or with `any_wait`, a wait) ends in an error and a retry request
+    /// instead: the caller redoes the statement on the catalogs committed
+    /// meanwhile.
+    // matches src/backend/storage/lmgr/lmgr.c LockRelationOid
     pub fn lock_relation(&self, db: Oid, relid: Oid, mode: i32) -> Result<Got> {
-        let got = self.acquire((db, relid, 0, 0), mode, true, 0)?;
-        self.retry_after(got)
+        let tag = (db, relid, 0, 0);
+        let held = (self.rel_locks.borrow().iter()).any(|l| l.0 == tag && l.1 == mode);
+        let got = self.acquire(tag, mode, true, 0)?;
+        if held {
+            return Ok(got);
+        }
+        let accept = self.lock_wait.borrow().accept_invalidations.clone();
+        let changed = match accept {
+            Some(f) => f(relid, got == Got::Waited)?,
+            None => false,
+        };
+        self.retry_after(got, changed)
     }
 
-    /// A wait while the retry mark holds asks for a retry.
-    fn retry_after(&self, got: Got) -> Result<Got> {
-        if got == Got::Waited && self.retry_mark.get() == Some(self.write_mark()) {
+    /// A wait (or a changed relation) while the retry mark holds asks for
+    /// a retry.
+    fn retry_after(&self, got: Got, changed: bool) -> Result<Got> {
+        let asks = changed || (got == Got::Waited && self.retry_any_wait.get());
+        if asks && self.retry_mark.get() == Some(self.write_mark()) {
             self.retry_wanted.set(true);
             // never reaches the client: the server runs the statement again
             return Err(error!(sqlstate::INTERNAL_ERROR, "cache lookup failed"));
@@ -572,13 +595,15 @@ impl Transaction {
             .collect()
     }
 
-    /// Until [`Transaction::take_lock_retry`], a lock wait before the
-    /// statement writes anything (same command id, same nesting) asks for
-    /// the statement to start over.
-    pub fn arm_lock_retry(&self) {
-        // (with the command id already used, writes wouldn't show)
-        let m = self.write_mark();
-        self.retry_mark.set((!m.1).then_some(m));
+    /// Until [`Transaction::take_lock_retry`], a relation lock taken
+    /// before the statement writes anything (same command id, same
+    /// nesting) asks for the statement to start over if the relation
+    /// changed since the statement read the catalogs, or with `any_wait`
+    /// if the lock had to wait (parse analysis and utility statements,
+    /// which read data with the snapshot taken before the wait).
+    pub fn arm_lock_retry(&self, any_wait: bool) {
+        self.retry_mark.set(Some(self.write_mark()));
+        self.retry_any_wait.set(any_wait);
         self.retry_wanted.set(false);
     }
 
@@ -723,7 +748,7 @@ impl Transaction {
     // matches src/backend/storage/lmgr/lmgr.c WaitForLockers
     pub fn wait_for_lockers(&self, db: Oid, relid: Oid, mode: i32, peer: u64) -> Result<()> {
         let got = self.wait_for_lockers_inner(db, relid, mode, peer)?;
-        self.retry_after(got).map(drop)
+        self.retry_after(got, false).map(drop)
     }
 
     fn wait_for_lockers_inner(&self, db: Oid, relid: Oid, mode: i32, peer: u64) -> Result<Got> {
@@ -908,7 +933,7 @@ impl Transaction {
     ) -> Result<Got> {
         let got = self.acquire((db, classid, objid, OBJECT), mode, true, 0)?;
         if retry {
-            self.retry_after(got)
+            self.retry_after(got, false)
         } else {
             Ok(got)
         }

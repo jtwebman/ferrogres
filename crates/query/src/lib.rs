@@ -321,9 +321,10 @@ pub struct Session {
     pub notices: std::rc::Rc<RefCell<Vec<PgError>>>,
     /// The session's catalogs: set by the server before each statement;
     /// DDL run by procedural code replaces them (and sets
-    /// `catalog_changed`).
-    pub catalog: RefCell<Option<Arc<CatalogSnapshot>>>,
-    pub catalog_changed: Cell<bool>,
+    /// `catalog_changed`). Shared with the relation lock hook
+    /// ([`Session::accept_invalidations`]).
+    pub catalog: std::rc::Rc<RefCell<Option<Arc<CatalogSnapshot>>>>,
+    pub catalog_changed: std::rc::Rc<Cell<bool>>,
     /// Event trigger states (`currentEventTriggerState`).
     pub(crate) evt: RefCell<evtrig::State>,
     /// Deferred trigger events and SET CONSTRAINTS state.
@@ -366,9 +367,9 @@ pub struct Session {
     /// during the running statement (the server catches up afterwards).
     pub xact_restarts: Cell<u32>,
     /// The committed catalogs the current transaction's started from.
-    pub catalog_base: RefCell<Option<Arc<CatalogSnapshot>>>,
+    pub catalog_base: std::rc::Rc<RefCell<Option<Arc<CatalogSnapshot>>>>,
     /// Ends the transaction on behalf of procedural COMMIT/ROLLBACK.
-    pub xact_end: Option<Box<dyn XactEnd>>,
+    pub xact_end: Option<std::rc::Rc<dyn XactEnd>>,
     /// Search paths procedural code switched to (`SET search_path`),
     /// kept for the session's life so statements can borrow them.
     // ponytail: one small leak per distinct path per session.
@@ -380,9 +381,6 @@ pub struct Session {
     pub stats_hub: Option<Arc<pgstat::StatsHub>>,
     /// Signals another session (`kill`): set by the server.
     pub signal: Option<SignalHook>,
-    /// The latest committed catalogs (what `AcceptInvalidationMessages`
-    /// brings in after a lock wait mid-statement): set by the server.
-    pub latest_catalog: Option<Box<dyn Fn() -> Result<Arc<CatalogSnapshot>>>>,
 }
 
 /// What `pg_signal_backend` sends.
@@ -635,25 +633,52 @@ impl Session {
         self.catalog_changed.set(true);
     }
 
-    /// `AcceptInvalidationMessages` after a relation lock waited: unless
-    /// the transaction changed the catalogs itself, the rest of the
-    /// statement sees the ones committed meanwhile (typcache lookups,
-    /// procedural code's next statements).
-    // matches src/backend/storage/lmgr/lmgr.c LockRelationOid
-    pub(crate) fn accept_invalidations(&self) -> Result<()> {
-        let Some(end) = &self.xact_end else {
-            return Ok(());
-        };
-        let own = self.catalog_changed.get()
-            || !matches!((&*self.catalog.borrow(), &*self.catalog_base.borrow()),
-                (Some(c), Some(b)) if Arc::ptr_eq(c, b));
-        if own {
-            return Ok(());
-        }
-        let latest = end.committed()?;
-        *self.catalog.borrow_mut() = Some(latest.clone());
-        *self.catalog_base.borrow_mut() = Some(latest);
-        Ok(())
+    /// The relation lock hook ([`storage::lmgr::LockWait`]) of a statement
+    /// that read catalogs `stmt`: `AcceptInvalidationMessages` after a
+    /// lock is granted. Unless the transaction changed the catalogs
+    /// itself, the session takes up the ones committed meanwhile
+    /// (typcache lookups, procedural code's next statements); it tells
+    /// whether the locked relation changed since `stmt`, so that a
+    /// statement that wrote nothing yet starts over (stock rebuilds the
+    /// relcache entry in place; our running plan keeps `stmt`).
+    // matches src/backend/storage/lmgr/lmgr.c LockRelationOid,
+    // src/backend/utils/cache/inval.c AcceptInvalidationMessages
+    // ponytail: a shared-catalog mutex per new relation lock; a catalog
+    // version counter if that ever shows up in profiles.
+    pub fn accept_invalidations(
+        &self,
+        stmt: Arc<CatalogSnapshot>,
+    ) -> Option<storage::lmgr::AcceptInvalidations> {
+        let end = self.xact_end.clone()?;
+        let (cat, base) = (self.catalog.clone(), self.catalog_base.clone());
+        let changed = self.catalog_changed.clone();
+        Some(std::rc::Rc::new(move |relid, _waited| {
+            let own = changed.get()
+                || !matches!((&*cat.borrow(), &*base.borrow()),
+                    (Some(c), Some(b)) if Arc::ptr_eq(c, b));
+            if own {
+                return Ok(false);
+            }
+            let latest = end.committed()?;
+            if !cat
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &latest))
+            {
+                *cat.borrow_mut() = Some(latest.clone());
+                *base.borrow_mut() = Some(latest.clone());
+            }
+            Ok(!Arc::ptr_eq(&stmt, &latest) && rel_changed(&stmt, &latest, relid))
+        }))
+    }
+
+    /// The committed catalogs the session took up during the statement
+    /// that runs on `cat` ([`Session::accept_invalidations`]), if newer.
+    pub(crate) fn accepted_catalog(&self, cat: &CatalogSnapshot) -> Option<Arc<CatalogSnapshot>> {
+        let c = self.catalog.borrow().clone()?;
+        let committed = !self.catalog_changed.get()
+            && (self.catalog_base.borrow().as_ref()).is_some_and(|b| Arc::ptr_eq(b, &c));
+        (committed && !std::ptr::eq(&*c, cat)).then_some(c)
     }
 
     /// The catalogs procedural code changed to during the last statement.
@@ -663,6 +688,17 @@ impl Session {
         }
         self.catalog.borrow().clone()
     }
+}
+
+/// Whether what a statement writing relation `relid` uses of it (its
+/// file, columns, indexes, constraints, triggers) differs between `a`
+/// and `b` (the relcache entry `RelationClearRelation` would rebuild).
+pub(crate) fn rel_changed(a: &CatalogSnapshot, b: &CatalogSnapshot, relid: Oid) -> bool {
+    a.rel(relid) != b.rel(relid)
+        || a.columns(relid) != b.columns(relid)
+        || a.indexes_of(relid).ne(b.indexes_of(relid))
+        || a.constraints_of(relid).ne(b.constraints_of(relid))
+        || a.triggers(relid) != b.triggers(relid)
 }
 
 /// The output settings from a session's GUCs.

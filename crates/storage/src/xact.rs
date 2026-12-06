@@ -513,9 +513,13 @@ pub struct Transaction {
     /// that took it.
     pub(crate) rel_locks: RefCell<Vec<(crate::lmgr::RelTag, i32, usize)>>,
     pub(crate) lock_wait: RefCell<crate::lmgr::LockWait>,
-    /// [`Transaction::arm_lock_retry`]'s mark, and whether a wait asked.
+    /// [`Transaction::arm_lock_retry`]'s mark, whether any wait (not
+    /// only one on a changed relation) asks, and whether one asked.
     pub(crate) retry_mark: Cell<Option<crate::lmgr::WriteMark>>,
+    pub(crate) retry_any_wait: Cell<bool>,
     pub(crate) retry_wanted: Cell<bool>,
+    /// Calls of [`Transaction::xid`]: every write makes one.
+    writes: Cell<u64>,
     /// Inheritance children lists read before a wait asked for a retry
     /// ([`Transaction::pin_inh_for_retry`]).
     pub(crate) inh_pins: RefCell<HashMap<Oid, Vec<Oid>>>,
@@ -581,7 +585,9 @@ impl Transaction {
             rel_locks: RefCell::default(),
             lock_wait: RefCell::default(),
             retry_mark: Cell::new(None),
+            retry_any_wait: Cell::new(false),
             retry_wanted: Cell::new(false),
+            writes: Cell::new(0),
             inh_pins: RefCell::default(),
             accessed_temp: Cell::new(false),
             sxact: Cell::new(None),
@@ -660,6 +666,7 @@ impl Transaction {
     /// `GetCurrentTransactionId`: the current (sub)transaction's xid,
     /// assigned on first use.
     pub fn xid(&self) -> Result<TransactionId> {
+        self.writes.set(self.writes.get() + 1);
         let depth = self.levels.borrow().len() - 1;
         self.assign_xid(depth)
     }
@@ -839,7 +846,7 @@ impl Transaction {
     pub(crate) fn write_mark(&self) -> crate::lmgr::WriteMark {
         (
             self.cid.get(),
-            self.cid_used.get(),
+            self.writes.get(),
             self.nest_level(),
             self.pending_deletes.borrow().len(),
         )

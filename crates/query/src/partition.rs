@@ -1723,8 +1723,9 @@ pub(crate) struct Router {
     root: Oid,
     /// The partitions rows reached so far (locked).
     opened: std::cell::RefCell<std::collections::HashSet<Oid>>,
-    /// The committed catalogs after a lock wait, if they changed meanwhile;
-    /// with the default partitions' constraints compiled from them.
+    /// The committed catalogs a lock took up, if they changed meanwhile
+    /// ([`crate::Session::accepted_catalog`]); with the default
+    /// partitions' constraints compiled from them.
     fresh: std::cell::RefCell<Option<Fresh>>,
 }
 
@@ -1749,8 +1750,10 @@ impl Router {
     /// first row reaching partition `p` opens it with RowExclusiveLock (a
     /// leaf's indexes too, `ExecOpenIndices`). The routing keeps the
     /// partition descriptors it started with (stock's
-    /// `PartitionDirectory`), but a leaf written after a lock wait must be
-    /// the one the catalogs committed meanwhile show.
+    /// `PartitionDirectory`), but a leaf changed by DDL committed before
+    /// its lock was granted is the one the committed catalogs show: a
+    /// statement that wrote nothing yet starts over (the lock asks for
+    /// it, [`crate::Session::accept_invalidations`]).
     fn open(&self, cx: &crate::exec::ExecCx, p: Oid, leaf: bool) -> Result<()> {
         if self.opened.borrow().contains(&p) {
             return Ok(());
@@ -1760,30 +1763,21 @@ impl Router {
         if leaf && cat.rel(p).is_some_and(|r| r.relhasindex) {
             rels.extend(cat.indexes_of(p).map(|i| i.indexrelid));
         }
-        let mut waited = false;
         for r in rels {
-            let got = (cx.xact).lock_relation(cat.db.oid, r, storage::lmgr::ROW_EXCLUSIVE)?;
-            waited |= got == storage::lmgr::Got::Waited;
+            (cx.xact).lock_relation(cat.db.oid, r, storage::lmgr::ROW_EXCLUSIVE)?;
         }
         if cat.rel(p).is_some_and(|r| r.relpersistence == b't') {
             cx.xact.note_temp_access();
         }
         self.opened.borrow_mut().insert(p);
-        if waited && self.fresh.borrow().is_none() {
-            // (a transaction that did DDL keeps seeing its own catalogs)
-            if let Some(env) = &cx.io.env
-                && let Some(latest) = &env.session.latest_catalog
-                && (env.session.catalog_base.borrow().as_deref())
-                    .is_some_and(|b| std::ptr::eq(b, cat))
-            {
-                let now = latest()?;
-                if !std::ptr::eq(&*now, cat) {
-                    *self.fresh.borrow_mut() = Some(Fresh {
-                        cat: now,
-                        checks: Default::default(),
-                    });
-                }
-            }
+        let now = (cx.io.env).and_then(|env| env.session.accepted_catalog(cat));
+        if let Some(now) = now
+            && !(self.fresh.borrow().as_ref()).is_some_and(|f| std::sync::Arc::ptr_eq(&f.cat, &now))
+        {
+            *self.fresh.borrow_mut() = Some(Fresh {
+                cat: now,
+                checks: Default::default(),
+            });
         }
         if leaf && let Some(f) = &*self.fresh.borrow() {
             let now = &*f.cat;
@@ -1796,13 +1790,9 @@ impl Router {
             }
             // ponytail: no mid-statement catalog swap; a leaf changed by
             // the DDL waited for (TRUNCATE, new index, constraint, trigger)
-            // fails the statement instead of being written with stale
-            // catalogs (DEVIATIONS.md).
-            if now.rel(p) != cat.rel(p)
-                || now.columns(p) != cat.columns(p)
-                || now.indexes_of(p).ne(cat.indexes_of(p))
-                || now.triggers(p) != cat.triggers(p)
-            {
+            // after the statement wrote rows fails it instead of being
+            // written with stale catalogs.
+            if crate::rel_changed(cat, now, p) {
                 return Err(error!(
                     sqlstate::T_R_SERIALIZATION_FAILURE,
                     "could not serialize access due to concurrent update"

@@ -8110,8 +8110,12 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
         let mut s = difftest::Session::connect(config(srv)).unwrap();
         threads.push(std::thread::spawn(move || {
             for sql in qr {
-                let o = s.run(&sql, None, false, false);
-                let ordered = difftest::diff::ordered(&sql);
+                // "ext:": over the extended protocol
+                let (sql, ext) = sql
+                    .strip_prefix("ext:")
+                    .map_or((sql.as_str(), false), |q| (q, true));
+                let o = s.run(sql, None, ext, false);
+                let ordered = difftest::diff::ordered(sql);
                 if at
                     .send(difftest::diff::render(&o, ordered, &Default::default()))
                     .is_err()
@@ -9059,7 +9063,8 @@ fn alter_table_lock_levels() {
 
 /// P2-40: an INSERT through a partitioned parent locks each partition a
 /// row reaches (RowExclusiveLock), so TRUNCATE of that leaf waits for it
-/// while other leaves stay free; ATTACH PARTITION takes only
+/// while other leaves stay free; an INSERT that waited for TRUNCATE of
+/// its leaf writes the new file (P2-42: it starts over); ATTACH PARTITION takes only
 /// ShareUpdateExclusiveLock on the parent, and an INSERT that waited for
 /// the default partition rechecks its narrowed constraint. ALTER INDEX
 /// ... ATTACH PARTITION locks the tables and the index. Same replies as
@@ -9088,6 +9093,18 @@ fn partition_routing_locks() {
         (0, Run("commit")),
         (1, Await),
         (0, Run("select count(*) from pt1")),
+        // an insert that waited for TRUNCATE of its leaf writes the new file
+        (1, Run("begin")),
+        (1, Run("truncate pt1")),
+        (0, Blocks("insert into pt values (3, 't')")),
+        (1, Run("commit")),
+        (0, Await),
+        (1, Run("begin")),
+        (1, Run("truncate pt1")),
+        (0, Blocks("ext:insert into pt values (4, 'e')")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from pt1 order by a")),
         (0, Run("begin")),
         (0, Run("insert into pt values (50, 'y')")),
         (1, Run("truncate pt1")),
@@ -9120,6 +9137,70 @@ fn partition_routing_locks() {
         (1, Blocks("insert into pt2 values (12, 'u')")),
         (0, Run("commit")),
         (1, Await),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
+/// P2-42: a statement that waited for a table lock sees what the holder
+/// committed (lmgr.c LockRelationOid's AcceptInvalidationMessages): a new
+/// column and unique index at parse time, in both protocols, and a unique
+/// index or check constraint made on the leaf partition an INSERT routes
+/// to (locked at execution: the INSERT starts over). Same replies as stock.
+#[test]
+fn lock_wait_sees_ddl() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table lw (a int)")),
+        (0, Run("insert into lw values (1)")),
+        (1, Run("begin")),
+        (1, Run("alter table lw add column b int default 7")),
+        (0, Blocks("select * from lw")),
+        (1, Run("commit")),
+        (0, Await),
+        (1, Run("begin")),
+        (1, Run("alter table lw add column c text default 'x'")),
+        (0, Blocks("ext:select * from lw")),
+        (1, Run("commit")),
+        (0, Await),
+        (1, Run("begin")),
+        (1, Run("create unique index lwi on lw (a)")),
+        (0, Blocks("insert into lw values (1)")),
+        (1, Run("commit")),
+        (0, Await),
+        (
+            0,
+            Run("create table lp (a int, b text) partition by list (a)"),
+        ),
+        (
+            0,
+            Run("create table lp1 partition of lp for values in (1, 2)"),
+        ),
+        (0, Run("insert into lp values (1, 'x')")),
+        (1, Run("begin")),
+        (1, Run("create unique index lp1i on lp1 (a)")),
+        (0, Blocks("insert into lp values (1, 'y')")),
+        (1, Run("commit")),
+        (0, Await),
+        (1, Run("begin")),
+        (
+            1,
+            Run("alter table lp1 add constraint lp1c check (b <> 'z')"),
+        ),
+        (0, Blocks("ext:insert into lp values (2, 'z')")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from lp order by a")),
     ];
     let (stock, ours) = both(&bin);
     let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));

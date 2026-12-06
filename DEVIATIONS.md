@@ -27,18 +27,16 @@ only reaches disk at shutdown, so a crash leaves an orphan
 
 No expected-file overrides.
 
-## INSERT/COPY through a partitioned table: a leaf changed during a lock wait fails
 
-When a row routed through a partitioned parent reaches a partition it has
-to wait for (RowExclusiveLock, held by e.g. TRUNCATE, CREATE INDEX or
-ALTER TABLE on that partition), stock rebuilds the partition's relcache
-entry after the wait and writes into it. We can't swap catalogs in the
-middle of a statement, so if the commit we waited for changed that leaf
-(its pg_class row, columns, indexes or triggers), the statement fails with
-`could not serialize access due to concurrent update` (40001) instead of
-writing with stale catalogs (rows into the old file, a missing index
-entry, a skipped check). The default partition's narrowed constraint after
-a concurrent ATTACH is still checked like stock. See
-`crates/query/src/partition.rs` `Router::open`.
+## A write that waited for a lock on a changed partition can fail with 40001
+
+A statement restarts on fresh catalogs when a relation lock it waited for
+changed that relation (P2-42), but only while it has written nothing yet.
+A multi-row INSERT that already wrote rows, COPY FROM (client data already
+read) and an extended-protocol Execute with a row limit can't restart: if a
+later leaf partition changed during the wait (TRUNCATE, new index, new
+constraint), they fail with `could not serialize access due to concurrent
+update` (40001) instead of writing with outdated catalogs. Stock picks up the
+new catalogs mid-statement and succeeds.
 
 No expected-file overrides.

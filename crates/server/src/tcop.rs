@@ -441,6 +441,12 @@ impl Session {
     /// produces it (printtup.c `printtup`; pqcomm.c flushes when its 8kB
     /// buffer fills). A failed send stops the statement.
     /// `desc`: the RowDescription still to send before the first row.
+    /// `None`: a data-modifying statement that wrote nothing yet took a
+    /// relation lock on a relation changed meanwhile
+    /// ([`query::Session::accept_invalidations`]); plan it again and rerun
+    /// (stock rebuilds the relcache entry under the running plan).
+    // matches src/backend/utils/cache/plancache.c CheckCachedPlan (lock,
+    // then recheck validity)
     #[allow(clippy::too_many_arguments)]
     fn stream_plan(
         &mut self,
@@ -451,12 +457,22 @@ impl Session {
         extended: bool,
         out: &mut Vec<u8>,
         io: &mut dyn ClientIo,
-    ) -> Result<(Done, usize), PgError> {
+    ) -> Result<Option<(Done, usize)>, PgError> {
         // (see `Prepared::rows_simple_only`)
         let skip_rows = extended && p.rows_simple_only();
-        self.stream_rows(p, formats, desc, skip_rows, out, io, &mut |ctx, sink| {
+        let arm = p.modifies();
+        let queued = self.query.notices.borrow().len();
+        let r = self.stream_rows(p, formats, desc, skip_rows, out, io, &mut |ctx, sink| {
+            if arm {
+                ctx.xact.arm_lock_retry(false);
+            }
             query::execute_params(p, ctx, ext, sink)
-        })
+        });
+        if arm && self.xact.tx().is_ok_and(|t| t.take_lock_retry()) {
+            self.query.notices.borrow_mut().truncate(queued);
+            return Ok(None);
+        }
+        r.map(Some)
     }
 
     /// [`Self::stream_plan`] of the rows `run` hands its sink (a fresh
@@ -675,18 +691,26 @@ impl Session {
             // (PortalStart, then PortalRun), so an error comes after that.
             let mut described = false;
             let done = if query::handles(&raw.stmt) {
-                let p = self.with_query_ctx_retry(|ctx| query::prepare(sql, raw, ctx))?;
-                self.notices.extend(p.take_notices());
-                self.with_query_ctx(|ctx| query::check_permissions(&p, ctx))?;
-                self.send_notices(out);
-                if let Some(cols) = p.columns()
-                    && !p.modifies()
-                {
-                    row_description(cols, &[]).encode(out);
-                    described = true;
+                let (sent, queued) = (out.len(), self.notices.len());
+                loop {
+                    let p = self.with_query_ctx_retry(|ctx| query::prepare(sql, raw, ctx))?;
+                    self.notices.extend(p.take_notices());
+                    self.with_query_ctx(|ctx| query::check_permissions(&p, ctx))?;
+                    self.send_notices(out);
+                    if let Some(cols) = p.columns()
+                        && !p.modifies()
+                    {
+                        row_description(cols, &[]).encode(out);
+                        described = true;
+                    }
+                    if let Some((d, _)) =
+                        self.stream_plan(&p, &[], &[], !described, false, out, io)?
+                    {
+                        break d;
+                    }
+                    out.truncate(sent);
+                    self.notices.truncate(queued);
                 }
-                self.stream_plan(&p, &[], &[], !described, false, out, io)?
-                    .0
             } else if let Stmt::Copy(c) = &raw.stmt {
                 self.copy_stmt(sql, c, out, io)?
             } else {
@@ -974,6 +998,7 @@ impl Session {
                     }
                 }) as Rc<dyn Fn()>
             }),
+            accept_invalidations: self.query.accept_invalidations(self.catalog.clone()),
         });
         // after the lock wait settings: a DEFERRABLE one may wait
         let snapshot = self.xact.statement_snapshot(xact_snapshot, serializable)?;
@@ -1044,7 +1069,7 @@ impl Session {
             let arm = !self.xact.did_ddl();
             let r = self.with_query_ctx(|ctx| {
                 if arm {
-                    ctx.xact.arm_lock_retry();
+                    ctx.xact.arm_lock_retry(true);
                 }
                 f(ctx)
             });
@@ -2098,7 +2123,22 @@ impl Session {
                 // SELECTs with a row limit went to execute_live; INSERT ...
                 // RETURNING runs to completion first (PORTAL_ONE_RETURNING).
                 Some(p) if max_rows <= 0 => {
-                    let (d, n) = self.stream_plan(p, &ext, &formats, false, true, out, io)?;
+                    let (mut p, sent) = (p.clone(), out.len());
+                    let (d, n) = loop {
+                        if let Some(r) =
+                            self.stream_plan(&p, &ext, &formats, false, true, out, io)?
+                        {
+                            break r;
+                        }
+                        out.truncate(sent);
+                        let types = self.portal(name).map(|po| po.stmt.param_types.clone());
+                        let types = types.unwrap_or_default();
+                        let (np, _) = self.with_query_ctx_retry(|ctx| {
+                            query::prepare_for_bind_params(&sql, &raw, ctx, &types)
+                        })?;
+                        np.check_planned()?;
+                        p = Rc::new(np);
+                    };
                     streamed = Some(n);
                     d
                 }
