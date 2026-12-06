@@ -1794,6 +1794,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-257 (alter_table at_view_2 hunks) and P1 views task gaps (`i.*::int8_tbl` prints ROW(...)): we expand a whole-row reference to ROW(...) when the view rule is stored, so after `create or replace view at_view_1` adds a column, `select * from at_view_2` returns `"more":null` where stock returns 4. Stock keeps a whole-row Var in the rule and expands it at pull-up/execution (rewriteHandler / prepjointree.c pullup_replace_vars, ruleutils shows `i.*`).
 - done when: alter_table at_view_2 hunks match; ruleutils prints whole-row Vars like stock; stock test.
 
+### P1-262 explain regress: Query Identifier, planning/serialize buffers, Storage Disk vs Memory, `there is no parameter $1`
+- status: doing (p1-262)
+- deps: —
+- owns: crates/query/src/explain (+ queryjumble / compute_query_id if missing)
+- do: regress explain (14 hunks): `Query Identifier: N` missing under VERBOSE with compute_query_id (queryjumblefuncs.c); BUFFERS sections (Shared/Local/Temp Hit/Read/Dirtied/Written Blocks) missing for planning or SERIALIZE; `Storage: Memory` where stock shows `Storage: Disk` (Material/CTE/WindowAgg tuplestore spilling under small work_mem); `there is no parameter $1` from explain_filter (EXPLAIN (GENERIC_PLAN) of a parameterized query); JSON output arrays/`Disabled` placement.
+- done when: explain hunks match (or each remaining one is explained).
+
+### P1-263 with regress: output row order of recursive CTEs (SEARCH/CYCLE) and others (29 hunks)
+- status: doing (p1-263)
+- deps: —
+- owns: crates/query (recursive union executor, CTE scan, plan choice as needed)
+- do: regress with (29 hunks): mostly the same rows in a different order (e.g. graph search with SEARCH/CYCLE arrays) — stock's order comes from nodeRecursiveunion.c (working table appended in order, intermediate table swap) and the join plan inside the recursive term. Find why ours differs (plan shape inside the recursive term? hash table iteration order? worktable order?) and match stock where it is deterministic in stock. Also sqljson_jsontable's 1 row-order hunk if it shares a cause.
+- done when: with's row-order hunks match (or each remaining one is explained).
+
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
 - note: LockWait.before_wait runs once before sleeping (xact_wait, acquire_as incl. spec tokens; lock-table mutex released). Session keeps a cloned socket; stream_rows writes into a shared per-session buffer; the hook flushes buffered output + queued PL notices only when there are notices. query::Session::notices is Rc<RefCell<Vec>>. Stock test notice_before_lock_wait (psql). eval-plan-qual-trigger, insert-conflict-specconflict pass; eval-plan-qual differs only in a plan shape. Gaps: only PL notices (query.notices) are sent at a wait; client_min_messages captured at statement start; fastpath notices during a wait bypass its capture buffer.
