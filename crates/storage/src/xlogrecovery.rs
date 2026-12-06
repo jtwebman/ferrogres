@@ -54,6 +54,10 @@ pub struct Redo<'a> {
     /// pages handed out for it (their LSN is set after the record).
     restored: Vec<u8>,
     handed: Vec<Tag>,
+    /// Prepared transactions: `(fxid, state, has its file)`.
+    twophase: Vec<(u64, Vec<u8>, bool)>,
+    /// What replay has to say, for the log.
+    warnings: Vec<PgError>,
 }
 
 impl<'a> Redo<'a> {
@@ -73,6 +77,8 @@ impl<'a> Redo<'a> {
             },
             restored: Vec::new(),
             handed: Vec::new(),
+            twophase: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -344,11 +350,13 @@ impl<'a> Redo<'a> {
     }
 
     /// xact.c `xact_redo`: commit and abort (`xact_redo_commit`,
-    /// `xact_redo_abort`), the rest only matters to hot standby.
+    /// `xact_redo_abort`), prepared or not, and PREPARE; the rest only
+    /// matters to hot standby.
     fn xact_redo(&mut self, r: &Rec) -> Result<bool> {
         let op = r.op() & 0x70;
         match op {
-            0x00 | 0x20 => {}
+            0x00 | 0x20 | 0x30 | 0x40 => {}
+            0x10 => return self.prepare_redo(r).map(|()| true),
             0x50 => {
                 // XLOG_XACT_ASSIGNMENT: xtop, nsubxacts, xsub[]
                 let n = u32_at(&r.main, 4) as usize;
@@ -358,7 +366,7 @@ impl<'a> Redo<'a> {
                 return Ok(true);
             }
             0x60 => return Ok(true), // XLOG_XACT_INVALIDATIONS
-            _ => return Ok(false),   // two-phase
+            _ => return Ok(false),
         }
         // ParseCommitRecord / ParseAbortRecord: xact_time, then the
         // optional parts in xinfo order.
@@ -370,9 +378,6 @@ impl<'a> Redo<'a> {
         } else {
             0
         };
-        if xinfo & (1 << 4) != 0 {
-            return Ok(false); // XACT_XINFO_HAS_TWOPHASE
-        }
         if xinfo & 1 != 0 {
             at += 8; // XACT_XINFO_HAS_DBINFO
         }
@@ -394,11 +399,27 @@ impl<'a> Redo<'a> {
                     backend: None,
                 });
             }
+            at += 4 + 12 * n;
+        }
+        // XACT_XINFO_HAS_DROPPED_STATS, then XACT_XINFO_HAS_INVALS: 16
+        // bytes an item.
+        for bit in [1 << 8, 1 << 3] {
+            if xinfo & bit != 0 {
+                at += 4 + 16 * u32_at(m, at) as usize;
+            }
+        }
+        let prepared = op == 0x30 || op == 0x40;
+        if prepared {
+            if xinfo & (1 << 4) == 0 {
+                return Ok(false);
+            }
+            // xact_redo's parsed.twophase_xid
+            xids[0] = u32_at(m, at);
         }
         for &x in &xids {
             self.advance_xid(x);
         }
-        let status = if op == 0x00 {
+        let status = if op == 0x00 || op == 0x30 {
             XidStatus::Committed
         } else {
             XidStatus::Aborted
@@ -407,7 +428,50 @@ impl<'a> Redo<'a> {
         for rel in rels {
             self.drop_rel(rel)?;
         }
+        if prepared {
+            // PrepareRedoRemove(xid, false)
+            let fxid = crate::twophase::full_xid(self.next_xid, xids[0]);
+            if let Some(i) = self.twophase.iter().position(|e| e.0 == fxid)
+                && self.twophase.remove(i).2
+            {
+                let _ = (self.smgr).remove_file(&crate::twophase::path(fxid));
+            }
+        }
         Ok(true)
+    }
+
+    /// twophase.c `PrepareRedoAdd` for an `XLOG_XACT_PREPARE`: the state
+    /// is kept for the end of recovery, unless its file was restored.
+    fn prepare_redo(&mut self, r: &Rec) -> Result<()> {
+        let s = crate::twophase::State::parse(&r.main).ok_or_else(|| {
+            error!(
+                sqlstate::DATA_CORRUPTED,
+                "corrupted two-phase state in memory for transaction %u of epoch %u",
+                r.xid,
+                (self.next_xid >> 32) as u32
+            )
+        })?;
+        for &x in std::iter::once(&s.xid).chain(&s.subxids) {
+            self.advance_xid(x);
+        }
+        let fxid = crate::twophase::full_xid(self.next_xid, s.xid);
+        if self.twophase.iter().any(|e| e.0 == fxid) {
+            self.warnings.push(
+                report!(
+                    Warning,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "could not recover two-phase state file for transaction %u",
+                    s.xid
+                )
+                .detail(
+                    "Two-phase state file has been found in WAL record %X/%08X, but this transaction has already been restored from disk.",
+                    errors::args![hi(r.lsn), lo(r.lsn)],
+                ),
+            );
+            return Ok(());
+        }
+        self.twophase.push((fxid, r.main.clone(), false));
+        Ok(())
     }
 
     /// storage.c `smgr_redo`.
@@ -567,7 +631,7 @@ impl<'a> Redo<'a> {
 const XLOG_FPI_FOR_HINT: u8 = 0xA0;
 
 /// `AdvanceNextFullTransactionIdPastXid`.
-fn advance_xid(next_xid: &mut u64, xid: u32) {
+pub(crate) fn advance_xid(next_xid: &mut u64, xid: u32) {
     let next = *next_xid as u32;
     if xid < FIRST_NORMAL_XID || crate::xact::xid_precedes(xid, next) {
         return;
@@ -631,6 +695,15 @@ pub fn recover(
         }
     };
     let mut redo = Redo::new(smgr, &control, nbuffers);
+    // restoreTwoPhaseData
+    let clog = &redo.clog;
+    let states = crate::twophase::read_dir(
+        smgr,
+        redo.next_xid,
+        &mut |x| Ok(clog.status(smgr, x)? != XidStatus::InProgress),
+        log,
+    )?;
+    redo.twophase = states.into_iter().map(|(f, s)| (f, s, true)).collect();
     // The first record logically after the checkpoint: the redo point's
     // XLOG_CHECKPOINT_REDO, or what follows a shutdown checkpoint.
     let (mut pos, mut prev, mut last) = if control.redo < control.checkpoint {
@@ -679,6 +752,7 @@ pub fn recover(
             any = true;
         }
         redo.apply(&r)?;
+        redo.warnings.drain(..).for_each(&mut *log);
         (prev, last) = (Some(r.lsn), r.lsn);
         pos = if r.rmid == RM_XLOG_ID && r.op() == 0x40 {
             // XLOG_SWITCH: the rest of the segment is unused.
@@ -704,6 +778,13 @@ pub fn recover(
         ));
     }
     redo.finish()?;
+    // The end-of-recovery checkpoint's CheckPointTwoPhase: startup
+    // restores the prepared transactions from their files.
+    for (fxid, state, ondisk) in &redo.twophase {
+        if !ondisk {
+            crate::twophase::write_file(smgr, *fxid, state)?;
+        }
+    }
     // ResetUnloggedRelations(UNLOGGED_RELATION_CLEANUP | INIT), and the
     // temporary relations of the sessions that died (RemovePgTempFiles).
     smgr.reset_unlogged()?;

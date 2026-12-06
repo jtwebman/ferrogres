@@ -270,6 +270,25 @@ fn multixact_stats(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
     ]])
 }
 
+/// `pg_prepared_xact()` (twophase.c): transaction, gid, prepared,
+/// ownerid, dbid.
+fn prepared_xacts(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
+    let env = cx.env()?;
+    rows(
+        (env.xact.cluster().prepared_xacts().into_iter())
+            .map(|p| {
+                vec![
+                    Some(Datum::from_oid(p.xid)),
+                    text(&p.gid),
+                    Some(Datum::from_i64(p.prepared_at)),
+                    Some(Datum::from_oid(p.owner)),
+                    Some(Datum::from_oid(p.db)),
+                ]
+            })
+            .collect(),
+    )
+}
+
 /// `record_send` (rowtypes.c): attribute count, then (type oid, length, bytes) per column.
 fn record_send(io: &super::typeio::IoCx, d: &Datum) -> Result<Vec<u8>> {
     let r = super::record::deform_io(io, d)?;
@@ -305,11 +324,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_hba_file_rules" => Native::Set(hba_rules),
         "pg_ident_file_mappings" => Native::Set(ident_mappings),
         "pg_get_wait_events" => Native::Set(wait_events),
-        // ponytail: no postgresql.conf parse, no prepared transactions, no AIO or shared memory to show.
-        "show_all_file_settings"
-        | "pg_prepared_xact"
-        | "pg_get_aios"
-        | "pg_get_shmem_allocations" => Native::Set(|_, _| rows(Vec::new())),
+        "pg_prepared_xact" => Native::Set(prepared_xacts),
+        // ponytail: no postgresql.conf parse, no AIO or shared memory to show.
+        "show_all_file_settings" | "pg_get_aios" | "pg_get_shmem_allocations" => {
+            Native::Set(|_, _| rows(Vec::new()))
+        }
         "pg_tablespace_location" => Native::Scalar(tablespace_location),
         "PG_char_to_encoding" => Native::Scalar(|_, a| {
             let b = a[0].as_ref().unwrap().as_bytes();

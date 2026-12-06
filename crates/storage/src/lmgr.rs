@@ -400,6 +400,37 @@ impl LockTable {
         self.procs().remove(&owner);
     }
 
+    /// `PostPrepare_Locks`: `from`'s `locks` become `to`'s.
+    pub(crate) fn transfer(&self, from: u64, to: u64, locks: &[(RelTag, i32)]) {
+        let mut m = self.lock();
+        for &(tag, mode) in locks {
+            let Some(e) = m.get_mut(&tag) else { continue };
+            if let Some(g) = e.granted.iter_mut().find(|g| g.0 == from) {
+                g.1 &= !bit(mode);
+            }
+            e.granted.retain(|g| g.1 != 0);
+            e.grant(to, mode);
+        }
+    }
+
+    /// `lock_twophase_recover`: grant at startup, before anyone else can
+    /// hold a conflicting lock.
+    pub(crate) fn grant_now(&self, owner: u64, tag: RelTag, mode: i32) {
+        self.lock().entry(tag).or_default().grant(owner, mode);
+    }
+
+    /// `lock_twophase_postcommit`: everything `owner` holds goes.
+    pub(crate) fn release_all(&self, owner: u64) {
+        let mut m = self.lock();
+        m.retain(|_, e| {
+            e.granted.retain(|g| g.0 != owner);
+            !e.unused()
+        });
+        drop(m);
+        self.changed.notify_all();
+        self.forget_owner(owner);
+    }
+
     fn release(&self, owner: u64, locks: &[(RelTag, i32)]) {
         let mut m = self.lock();
         for &(tag, mode) in locks {

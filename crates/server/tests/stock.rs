@@ -8319,6 +8319,119 @@ fn we_recover_stock_rmgrs() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// Turn on prepared transactions (`max_prepared_transactions = 10`):
+/// configure, then restart.
+fn enable_2pc(bin: &Path, s: &mut Server, stock: bool) {
+    use std::io::Write;
+    let conf = s.dir.join("data/postgresql.conf");
+    let mut f = std::fs::OpenOptions::new().append(true).open(conf).unwrap();
+    writeln!(f, "max_prepared_transactions = 10").unwrap();
+    stop(bin, s);
+    restart(bin, s, stock);
+}
+
+/// P2-3b: `sql/twophase_wal.sql` prepares transactions before and after a
+/// checkpoint (subtransactions, a row lock in a multixact, DDL, DROP
+/// TABLE), then a crash: ferrogres recovers stock's WAL, stock recovers
+/// ferrogres's, ferrogres recovers its own. Each shows the transactions
+/// still prepared with their locks held (`sql/twophase_wal_check.sql`) as
+/// a stock that ran cleanly, then commits or rolls them back
+/// (`sql/twophase_wal_finish.sql`) and prepares one more. Ferrogres shuts
+/// down with two still prepared; stock opens its folders with no redo and
+/// commits them.
+#[test]
+fn twophase_wal_recovery() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut a, mut b, mut c, mut clean) = std::thread::scope(|s| {
+        let a = s.spawn(|| Server::start(&bin, true, next_tag()));
+        let b = s.spawn(|| Server::start(&bin, false, next_tag()));
+        let c = s.spawn(|| Server::start(&bin, false, next_tag()));
+        let d = s.spawn(|| Server::start(&bin, true, next_tag()));
+        (
+            a.join().unwrap(),
+            b.join().unwrap(),
+            c.join().unwrap(),
+            d.join().unwrap(),
+        )
+    });
+    for (s, stock) in [
+        (&mut a, true),
+        (&mut b, false),
+        (&mut c, false),
+        (&mut clean, true),
+    ] {
+        enable_2pc(&bin, s, stock);
+        let out = s.psql(&["-q", "-f", "twophase_wal.sql"]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    // the crashes
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(a.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    for s in [&mut b, &mut c] {
+        let mut child = s.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    restart(&bin, &mut a, false);
+    start_stock_on(&bin, &b);
+    restart(&bin, &mut c, false);
+    let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
+    assert!(log.contains("redo starts at"), "{log}");
+    let check = |s: &Server| s.psql(&["-f", "twophase_wal_check.sql"]);
+    let want = check(&clean);
+    assert!(
+        want.contains(" p6 ") && want.contains("lock timeout"),
+        "{want}"
+    );
+    for (i, s) in [&a, &b, &c].into_iter().enumerate() {
+        let got = check(s);
+        assert!(want == got, "{i}: {}", first_diff(&want, &got));
+    }
+    let finish = |s: &Server| {
+        s.psql(&[
+            "-f",
+            "twophase_wal_finish.sql",
+            "-c",
+            "begin; insert into t values (5001, 'p7'); prepare transaction 'p7'",
+        ])
+    };
+    let want = finish(&clean);
+    assert!(want.contains("does not exist"), "{want}");
+    for s in [&a, &b, &c] {
+        let got = finish(s);
+        assert!(want == got, "{}", first_diff(&want, &got));
+    }
+    let end = |s: &Server| {
+        s.psql(&[
+            "-c",
+            "select gid, owner, database from pg_prepared_xacts order by gid",
+            "-c",
+            "commit prepared 'p3'",
+            "-c",
+            "commit prepared 'p7'",
+            "-c",
+            "select count(*), sum(a) from t",
+        ])
+    };
+    let want = end(&clean);
+    for s in [&mut a, &mut c] {
+        stop(&bin, s);
+        restart(&bin, s, true);
+        let log = std::fs::read_to_string(s.dir.join("log")).unwrap();
+        assert!(!log.contains("redo starts at"), "{log}");
+        let got = end(s);
+        assert!(want == got, "{}", first_diff(&want, &got));
+    }
+}
+
 /// P2-3a: stock runs heap and btree writes (splits, committed and aborted
 /// transactions, a savepoint) after a checkpoint and is stopped with
 /// `-m immediate`; ferrogres recovers the folder and sees what a clean

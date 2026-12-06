@@ -76,6 +76,7 @@ pub mod smgr;
 pub mod spgist;
 pub mod subtrans;
 pub mod toast;
+pub mod twophase;
 pub mod vacuumlazy;
 pub mod xact;
 pub mod xlog;
@@ -142,6 +143,8 @@ pub struct Cluster {
     /// Serializable transactions' SIREAD locks and rw-conflicts
     /// ([`predicate`]).
     pub(crate) predicate: predicate::PredicateLocks,
+    /// Prepared transactions ([`twophase`]).
+    pub(crate) twophase: twophase::TwoPhase,
     /// The blessed anonymous row types ([`heap::RecordTypes`]).
     pub record_types: std::sync::Arc<heap::RecordTypes>,
     /// `smgr_targblock` by relation: where the last insert went
@@ -182,6 +185,7 @@ impl Cluster {
             toast_rels: Default::default(),
             locks: Default::default(),
             predicate: Default::default(),
+            twophase: Default::default(),
             record_types: Default::default(),
             target_blocks: Default::default(),
             dropped_files: Default::default(),
@@ -207,6 +211,7 @@ impl Cluster {
             Some(pool) => c.buffers.adopt(pool),
             None => c.set_shared_buffers(shared_buffers),
         }
+        c.restore_twophase(log)?;
         Ok(c)
     }
 

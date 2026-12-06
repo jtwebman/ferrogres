@@ -110,6 +110,12 @@ impl Catalogs {
         Ok(c)
     }
 
+    /// Every database's catalogs reload on next use (a prepared
+    /// transaction's DDL committed).
+    pub fn invalidate_all(&self) {
+        self.map.lock().unwrap().clear();
+    }
+
     /// Commit `tx` and make its catalog changes what new statements see.
     /// `ddl`: database `db`'s catalogs changed from `base` to `ours`; if
     /// someone else's DDL committed since `base`, ours doesn't have it, so
@@ -236,6 +242,7 @@ fn start() -> Result<(), PgError> {
     let cluster =
         Arc::new(Cluster::startup(&data_dir, wal, nbuffers, &mut |m| log(&m)).map_err(fatal)?);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
+    cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"));
     runtime_gucs(&mut guc, &data_dir, &cluster);
     let port = guc.int("port") as u16;
     let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);

@@ -96,6 +96,8 @@ struct Proc {
     owner: u64,
     subxids: Vec<TransactionId>,
     overflowed: bool,
+    /// A prepared transaction's dummy entry (its subxids all listed).
+    prepared: bool,
 }
 
 impl Transam {
@@ -308,6 +310,53 @@ impl Cluster {
         Ok(self.clog.status(&self.smgr, xid)? == XidStatus::Committed)
     }
 
+    /// `ProcArrayEndTransaction` / `ProcArrayRemove`: top xid `top` (with
+    /// `xids`, itself and its subxids) no longer runs.
+    pub(crate) fn proc_array_end(&self, top: TransactionId, xids: &[TransactionId]) {
+        let mut st = self.transam.lock();
+        st.running.retain(|p| p.xid != top);
+        for &x in xids {
+            if xid_precedes(st.latest_completed, x) {
+                st.latest_completed = x;
+            }
+        }
+        drop(st);
+        self.transam.ended.notify_all();
+    }
+
+    /// `MarkAsPrepared` for a restored transaction: a dummy proc array
+    /// entry for `xid` held by lock owner `owner`, `nextXid` past its
+    /// subxids (`PrescanPreparedTransactions`).
+    pub(crate) fn proc_array_add_prepared(
+        &self,
+        xid: TransactionId,
+        owner: u64,
+        subxids: &[TransactionId],
+    ) {
+        let mut st = self.transam.lock();
+        for &x in std::iter::once(&xid).chain(subxids) {
+            crate::xlogrecovery::advance_xid(&mut st.next_xid, x);
+        }
+        st.running.push(Proc {
+            xid,
+            owner,
+            subxids: subxids.to_vec(),
+            overflowed: false,
+            prepared: true,
+        });
+    }
+
+    /// `DropRelationFiles` for one relation.
+    pub(crate) fn drop_rel_files(&self, rel: RelFileLocator) -> Result<()> {
+        // before the unlink: stale catalog snapshots look here
+        (self.dropped_files.lock().unwrap_or_else(|e| e.into_inner())).insert(RelFileLocator {
+            backend: None,
+            ..rel
+        });
+        self.buffers.lock().forget(rel);
+        self.smgr.unlink(&rel)
+    }
+
     /// Clean shutdown, as stock's shutdown checkpoint: write all modified
     /// pages and `pg_xact`, fsync, append a shutdown checkpoint record with
     /// our `nextXid`/`nextOid` and write `pg_control` (state "shut down").
@@ -320,11 +369,11 @@ impl Cluster {
             return Ok(());
         }
         let mut st = self.transam.lock();
-        if !st.running.is_empty() {
+        let live = st.running.iter().filter(|p| !p.prepared).count();
+        if live > 0 {
             return Err(error!(
                 sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "cannot shut down with %d transactions in progress",
-                st.running.len()
+                "cannot shut down with %d transactions in progress", live as i32
             ));
         }
         // Holding the xact lock while taking the page pool reverses the
@@ -334,6 +383,7 @@ impl Cluster {
         self.clog.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
         self.multixact.flush(&self.smgr)?;
+        self.checkpoint_twophase(None)?;
         let multi = self.multixact.counters();
         let (next_xid, next_oid) = (st.next_xid, st.next_oid);
         // The record says exactly where OIDs continue.
@@ -358,8 +408,7 @@ impl Cluster {
         if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
             return Ok(());
         }
-        self.buffers
-            .with_wal(true, |w, smgr| w.checkpoint_redo(smgr))?;
+        let redo = (self.buffers).with_wal(true, |w, smgr| w.checkpoint_redo(smgr))?;
         // Wait for commits logged before the redo point to reach pg_xact
         // (CreateCheckPoint's GetVirtualXIDsDelayingChkpt loop).
         drop(
@@ -371,6 +420,7 @@ impl Cluster {
         self.clog.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
         self.multixact.flush(&self.smgr)?;
+        self.checkpoint_twophase(Some(redo))?;
         let multi = self.multixact.counters();
         let st = self.transam.lock();
         let next = st.next_xid as u32;
@@ -728,6 +778,7 @@ impl Transaction {
                 owner: self.lock_owner,
                 subxids: Vec::new(),
                 overflowed: false,
+                prepared: false,
             }),
             Some(p) => {
                 c.subtrans.set_parent(xid, p);
@@ -882,7 +933,7 @@ impl Transaction {
             xids.extend(&sub.children);
             let rels = self.pending_rels(false, depth);
             r = c
-                .log(&end_record(false, x, &sub.children, &rels), false)
+                .log(&end_record(false, x, &sub.children, &rels, None), false)
                 .and_then(|_| c.clog.set_tree(&c.smgr, &xids, XidStatus::Aborted));
             let top = self.top_xid_if_any();
             let mut st = c.transam.lock();
@@ -1324,17 +1375,7 @@ impl Transaction {
     fn do_pending(&self, p: Pending) -> Result<()> {
         let c = &self.cluster;
         match p {
-            Pending::Rel(rel) => {
-                // before the unlink: stale catalog snapshots look here
-                (c.dropped_files.lock().unwrap_or_else(|e| e.into_inner())).insert(
-                    RelFileLocator {
-                        backend: None,
-                        ..rel
-                    },
-                );
-                c.buffers.lock().forget(rel);
-                c.smgr.unlink(&rel)?;
-            }
+            Pending::Rel(rel) => c.drop_rel_files(rel)?,
             Pending::Db(db) => {
                 // XLOG_DBASE_DROP (remove_dbtablespaces), flushed first.
                 let mut r = Record::new(
@@ -1407,18 +1448,10 @@ impl Transaction {
             let delay =
                 commit.then(|| (c.delay_checkpoint.read()).unwrap_or_else(|e| e.into_inner()));
             let r = pending
-                .and_then(|_| c.log(&end_record(commit, top, &xids[1..], &rels), commit))
+                .and_then(|_| c.log(&end_record(commit, top, &xids[1..], &rels, None), commit))
                 .and_then(|_| c.clog.set_tree(&c.smgr, &xids, status));
             drop(delay);
-            let mut st = c.transam.lock();
-            st.running.retain(|p| p.xid != top);
-            for &x in &xids {
-                if xid_precedes(st.latest_completed, x) {
-                    st.latest_completed = x;
-                }
-            }
-            drop(st);
-            c.transam.ended.notify_all();
+            c.proc_array_end(top, &xids);
             r?;
         } else if commit && c.buffers.wal_open() {
             // ponytail: no WAL writer, so a commit without an xid flushes
@@ -1465,19 +1498,119 @@ impl Transaction {
     pub fn abort(self) -> Result<()> {
         self.finish(false)
     }
+
+    /// `PrepareTransaction`'s storage part (open subtransactions must be
+    /// committed first): the transaction is logged as prepared under
+    /// `gid` (`owner`: the user, `db`: its database) and flushed; its xid
+    /// keeps running and its locks stay held, by a dummy owner, until
+    /// [`Cluster::finish_prepared`]. On error it is rolled back.
+    pub fn prepare(self, gid: &str, owner: Oid, db: Oid) -> Result<()> {
+        let c = self.cluster.clone();
+        if let Err(e) = crate::predicate::pre_commit(&self) {
+            let _ = self.finish(false);
+            return Err(e);
+        }
+        let r = c.prepare_with(gid, || {
+            let top = self.top_xid()?;
+            // matches src/backend/utils/cache/relmapper.c AtPrepare_RelationMap
+            let relmap = (c.relmap_pending.lock().unwrap_or_else(|e| e.into_inner()))
+                .iter()
+                .any(|e| e.xid == top);
+            if relmap {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot PREPARE a transaction that modified relation mapping"
+                ));
+            }
+            self.log_pending_create()?;
+            let levels = self.levels.borrow();
+            let subxids: Vec<TransactionId> = (levels.iter())
+                .flat_map(|l| l.xid.into_iter().chain(l.children.iter().copied()))
+                .filter(|&x| x != top)
+                .collect();
+            drop(levels);
+            let mut locks: Vec<(crate::lmgr::RelTag, i32)> = Vec::new();
+            for l in self.rel_locks.borrow().iter() {
+                if !locks.contains(&(l.0, l.1)) {
+                    locks.push((l.0, l.1));
+                }
+            }
+            let info = crate::twophase::PreparedXact {
+                xid: top,
+                gid: gid.into(),
+                prepared_at: xlog::timestamp_now(),
+                owner,
+                db,
+            };
+            let state = crate::twophase::State {
+                xid: top,
+                db,
+                prepared_at: info.prepared_at,
+                owner,
+                gid: gid.into(),
+                subxids: subxids.clone(),
+                commit_rels: self.pending_rels(true, 0),
+                abort_rels: self.pending_rels(false, 0),
+                locks: locks.clone(),
+                // AtPrepare_MultiXact. ponytail: the oldest multixact, not
+                // the next one at the transaction's first row lock (we
+                // don't track that): keeps more multixacts readable.
+                oldest_member: Some(c.multixact_counters().oldest),
+            }
+            .build();
+            // EndPrepare: XLOG_XACT_PREPARE, flushed.
+            let mut rec = Record::new(xlog::RM_XACT_ID, 0x10, top);
+            rec.main = state.clone();
+            let end = c.log(&rec, true)?;
+            // MarkAsPrepared + PostPrepare_Locks: the dummy owner runs the
+            // xid and holds the locks.
+            let dummy = c.locks.new_owner();
+            c.locks.transfer(self.lock_owner, dummy, &locks);
+            let mut st = c.transam.lock();
+            let fxid = crate::twophase::full_xid(st.next_xid, top);
+            if let Some(p) = st.running.iter_mut().find(|p| p.xid == top) {
+                p.owner = dummy;
+                p.subxids = subxids;
+                p.overflowed = false;
+                p.prepared = true;
+            }
+            st.xmins.retain(|e| e.0 != self.lock_owner);
+            drop(st);
+            Ok((fxid, info, dummy, state, end))
+        });
+        if let Err(e) = r {
+            let _ = self.finish(false);
+            return Err(e);
+        }
+        // PostPrepare_*: nothing of it is this session's any more.
+        self.done.set(true);
+        self.rel_locks.borrow_mut().clear();
+        self.pending_deletes.borrow_mut().clear();
+        self.levels.take();
+        crate::predicate::release(&self, true);
+        Ok(())
+    }
 }
 
 /// `XactLogCommitRecord` / `XactLogAbortRecord` for `xid` with its
 /// committed (or aborting) subtransactions and the relations to remove.
-/// Not here: invalidation messages, dropped stats and AccessExclusiveLock
-/// flags (hot standby and logical decoding need them, crash recovery not).
-fn end_record(
+/// `twophase`: COMMIT/ROLLBACK PREPARED of the prepared `xid`, logged by
+/// a session whose own xid (0: none) is given. Not here: invalidation
+/// messages, dropped stats and AccessExclusiveLock flags (hot standby and
+/// logical decoding need them, crash recovery not).
+pub(crate) fn end_record(
     commit: bool,
     xid: TransactionId,
     subxacts: &[TransactionId],
     rels: &[RelFileLocator],
+    twophase: Option<TransactionId>,
 ) -> Record {
-    let mut info = if commit { 0x00 } else { 0x20 };
+    let mut info = match (commit, twophase.is_some()) {
+        (true, false) => 0x00,
+        (false, false) => 0x20,
+        (true, true) => 0x30,  // XLOG_XACT_COMMIT_PREPARED
+        (false, true) => 0x40, // XLOG_XACT_ABORT_PREPARED
+    };
     let mut xinfo = 0u32;
     if !subxacts.is_empty() {
         xinfo |= 1 << 1; // XACT_XINFO_HAS_SUBXACTS
@@ -1486,10 +1619,13 @@ fn end_record(
         xinfo |= 1 << 2; // XACT_XINFO_HAS_RELFILELOCATORS
         info |= xlog::XLR_SPECIAL_REL_UPDATE;
     }
+    if twophase.is_some() {
+        xinfo |= 1 << 4; // XACT_XINFO_HAS_TWOPHASE
+    }
     if xinfo != 0 {
         info |= 0x80; // XLOG_XACT_HAS_INFO
     }
-    let mut r = Record::new(xlog::RM_XACT_ID, info, xid);
+    let mut r = Record::new(xlog::RM_XACT_ID, info, twophase.unwrap_or(xid));
     r.main.u64(xlog::timestamp_now() as u64);
     if xinfo != 0 {
         r.main.u32(xinfo);
@@ -1505,6 +1641,9 @@ fn end_record(
         for rel in rels {
             r.main.locator(rel);
         }
+    }
+    if twophase.is_some() {
+        r.main.u32(xid); // xl_xact_twophase
     }
     r
 }
