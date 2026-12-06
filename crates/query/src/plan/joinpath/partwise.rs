@@ -170,7 +170,9 @@ pub(super) struct PwJoin {
     scheme: usize,
     /// A base table of the scheme (for its partition key).
     keyrel: usize,
-    bounds: Rc<Bounds>,
+    /// None until a pair of partitioned inputs computes them
+    /// (`nparts == -1`).
+    bounds: Option<Rc<Bounds>>,
     keys: Vec<Vec<Expr>>,
     nkeys: Vec<Vec<Expr>>,
     /// Per partition: the child join (or child table), None if pruned or
@@ -180,8 +182,16 @@ pub(super) struct PwJoin {
     pos: Vec<Pos>,
     /// Merged bounds (`partbounds_merged`).
     merged: bool,
-    /// No child joins made yet: `pos` is the first pair's.
-    fresh: bool,
+    /// Not partitionwise after all (`nparts == 0`): only its scheme and
+    /// keys count (for joins above, `build_joinrel_partition_info`).
+    failed: bool,
+}
+
+impl PwJoin {
+    /// `IS_PARTITIONED_REL`.
+    fn partitioned(&self) -> bool {
+        self.bounds.is_some() && !self.failed
+    }
 }
 
 /// A position's (parent, partition) map in parent order.
@@ -467,13 +477,13 @@ impl<'s, 'a> Solver<'s, 'a> {
         Ok(Some(Box::new(PwJoin {
             scheme: b.scheme,
             keyrel: *r,
-            bounds: b.bounds.clone(),
+            bounds: Some(b.bounds.clone()),
             keys: b.keys.iter().map(|k| vec![k.clone()]).collect(),
             nkeys: vec![Vec::new(); b.keys.len()],
             pos: (0..kids.len()).map(|i| (Some(i), Some(i), i)).collect(),
             kids,
             merged: false,
-            fresh: false,
+            failed: false,
         })))
     }
 
@@ -538,68 +548,6 @@ impl<'s, 'a> Solver<'s, 'a> {
         {
             return None;
         }
-        // compute_partition_bounds: equal bounds, else merged ones
-        let (pos, bounds, merged) = if !pa.merged
-            && !pb.merged
-            && pa.kids.len() == pb.kids.len()
-            && bounds_equal(&pa.bounds, &pb.bounds)
-        {
-            let n = pa.kids.len();
-            let pos = (0..n).map(|i| (Some(i), Some(i), i)).collect();
-            (pos, pa.bounds.clone(), false)
-        } else {
-            let class = match jointype {
-                JoinType::Inner | JoinType::Semi => 0,
-                JoinType::Full => 2,
-                _ => 1,
-            };
-            let jt = crate::partition::MergeJoin {
-                outer: class > 0,
-                full: class == 2,
-            };
-            let live = |p: &PwJoin| {
-                (p.kids.iter())
-                    .map(|k| k.as_ref().is_some_and(|k| !self.is_dummy(&k.paths)))
-                    .collect::<Vec<_>>()
-            };
-            let key = &self.base(pa).key;
-            let (pairs, mb) = crate::partition::bounds_merge(
-                key,
-                &pa.bounds,
-                &pb.bounds,
-                &live(pa),
-                &live(pb),
-                jt,
-            )
-            .ok()??;
-            let mut pos = Vec::new();
-            let mut ok = true;
-            for (x, y) in pairs {
-                let k = match (x, y) {
-                    (Some(x), Some(y)) => {
-                        match (
-                            self.pos_map(pa, x, &a.relids),
-                            self.pos_map(pb, y, &b.relids),
-                        ) {
-                            (Some(m1), Some(m2)) => {
-                                let m: Vec<_> = m1.into_iter().chain(m2).collect();
-                                self.find_kid(m).unwrap_or_else(|| {
-                                    ok = false;
-                                    usize::MAX
-                                })
-                            }
-                            _ => usize::MAX,
-                        }
-                    }
-                    _ => usize::MAX,
-                };
-                pos.push((x, y, k));
-            }
-            if !ok {
-                return None;
-            }
-            (pos, Rc::new(mb), true)
-        };
         // set_joinrel_partition_key_exprs
         let cat2 = |x: &[Expr], y: &[Expr]| x.iter().chain(y).cloned().collect::<Vec<_>>();
         let n = pa.keys.len();
@@ -642,14 +590,70 @@ impl<'s, 'a> Solver<'s, 'a> {
         Some(Box::new(PwJoin {
             scheme: pa.scheme,
             keyrel: pa.keyrel,
-            bounds,
+            bounds: None,
             keys,
             nkeys,
-            kids: (0..pos.len()).map(|_| None).collect(),
-            pos,
-            merged,
-            fresh: true,
+            kids: Vec::new(),
+            pos: Vec::new(),
+            merged: false,
+            failed: false,
         }))
+    }
+
+    /// `compute_partition_bounds` of partitioned `a` and `b` (outer side
+    /// first): the pairs of their partitions joined, the bounds, whether
+    /// merged. None: not partitionwise (in this search).
+    fn compute_bounds(
+        &self,
+        a: &JoinRel,
+        b: &JoinRel,
+        jointype: JoinType,
+    ) -> Option<(Vec<Pos>, Rc<Bounds>, bool)> {
+        let (pa, pb) = (a.pw.as_deref()?, b.pw.as_deref()?);
+        let (ba, bb) = (pa.bounds.as_ref()?, pb.bounds.as_ref()?);
+        if !pa.merged && !pb.merged && pa.kids.len() == pb.kids.len() && bounds_equal(ba, bb) {
+            let n = pa.kids.len();
+            let pos = (0..n).map(|i| (Some(i), Some(i), i)).collect();
+            return Some((pos, ba.clone(), false));
+        }
+        let class = match jointype {
+            JoinType::Inner | JoinType::Semi => 0,
+            JoinType::Full => 2,
+            _ => 1,
+        };
+        let jt = crate::partition::MergeJoin {
+            outer: class > 0,
+            full: class == 2,
+        };
+        let live = |p: &PwJoin| {
+            (p.kids.iter())
+                .map(|k| k.as_ref().is_some_and(|k| !self.is_dummy(&k.paths)))
+                .collect::<Vec<_>>()
+        };
+        let key = &self.base(pa).key;
+        let (pairs, mb) =
+            crate::partition::bounds_merge(key, ba, bb, &live(pa), &live(pb), jt).ok()??;
+        let mut pos = Vec::new();
+        let mut ok = true;
+        for (x, y) in pairs {
+            let k = match (x, y) {
+                (Some(x), Some(y)) => {
+                    match (self.pos_map(pa, x, &a.relids), self.pos_map(pb, y, &b.relids)) {
+                        (Some(m1), Some(m2)) => {
+                            let m: Vec<_> = m1.into_iter().chain(m2).collect();
+                            self.find_kid(m).unwrap_or_else(|| {
+                                ok = false;
+                                usize::MAX
+                            })
+                        }
+                        _ => usize::MAX,
+                    }
+                }
+                _ => usize::MAX,
+            };
+            pos.push((x, y, k));
+        }
+        ok.then(|| (pos, Rc::new(mb), true))
     }
 
     /// `have_partkey_equi_join` (`quals`: an outer join's own clauses).
@@ -757,18 +761,32 @@ impl<'s, 'a> Solver<'s, 'a> {
         let (Some(pj), Some(a), Some(b)) = (&rels[j].pw, &rels[p1].pw, &rels[p2].pw) else {
             return;
         };
-        if a.scheme != pj.scheme || b.scheme != pj.scheme {
+        if pj.failed
+            || !a.partitioned()
+            || !b.partitioned()
+            || a.scheme != pj.scheme
+            || b.scheme != pj.scheme
+        {
             return;
         }
         // the pairs of partitions joined (get_matching_part_pairs: those
         // in each child join, if the bounds are merged)
-        let pos: Vec<Pos> = if pj.fresh {
-            // (the pair it was made from)
-            pj.pos.clone()
+        let pos: Vec<Pos> = if pj.bounds.is_none() {
+            let Some((pos, bounds, merged)) = self.compute_bounds(&rels[p1], &rels[p2], jointype)
+            else {
+                rels[j].pw.as_mut().unwrap().failed = true;
+                return;
+            };
+            let pj = rels[j].pw.as_mut().unwrap();
+            pj.kids = (0..pos.len()).map(|_| None).collect();
+            (pj.pos, pj.bounds, pj.merged) = (pos.clone(), Some(bounds), merged);
+            pos
         } else if pj.merged {
             let find = |p: &PwJoin, cj: &JoinRel| {
-                (p.kids.iter())
-                    .position(|c| c.as_ref().is_some_and(|c| c.relids.is_subset(&cj.relids)))
+                (p.kids.iter()).position(|c| {
+                    c.as_ref()
+                        .is_some_and(|c| c.relids.is_subset(&cj.relids))
+                })
             };
             let mut pos = Vec::new();
             for (i, cj) in pj.kids.iter().enumerate() {
@@ -780,24 +798,24 @@ impl<'s, 'a> Solver<'s, 'a> {
                 match (find(a, cj), find(b, cj)) {
                     (Some(x), Some(y)) => pos.push((Some(x), Some(y), k)),
                     _ => {
-                        rels[j].pw = None;
+                        rels[j].pw.as_mut().unwrap().failed = true;
                         return;
                     }
                 }
             }
             pos
         } else {
+            let (ba, bb) = (a.bounds.as_ref().unwrap(), b.bounds.as_ref().unwrap());
             if a.merged
                 || b.merged
                 || a.kids.len() != pj.kids.len()
                 || b.kids.len() != pj.kids.len()
-                || !bounds_equal(&a.bounds, &b.bounds)
+                || !bounds_equal(ba, bb)
             {
                 return;
             }
             pj.pos.clone()
         };
-        rels[j].pw.as_mut().unwrap().fresh = false;
         for (i, &(x1, x2, k)) in pos.iter().enumerate() {
             let at = |r: usize, x: Option<usize>| {
                 let x = x?;
@@ -813,16 +831,18 @@ impl<'s, 'a> Solver<'s, 'a> {
                 continue;
             }
             let (Some(x1), Some(x2)) = (x1, x2) else {
-                rels[j].pw = None;
+                rels[j].pw.as_mut().unwrap().failed = true;
                 return;
             };
+            // a pruned partition the join needs
+            if at(p1, Some(x1)).is_none() || at(p2, Some(x2)).is_none() {
+                rels[j].pw.as_mut().unwrap().failed = true;
+                return;
+            }
             let kid = &self.kids[k];
             let mut take = |r: usize, x: usize| rels[r].pw.as_mut().unwrap().kids[x].take();
-            let (c1, c2) = (take(p1, x1), take(p2, x2));
-            let (Some(c1), Some(c2)) = (c1, c2) else {
-                // a pruned partition the join needs
-                rels[j].pw = None;
-                return;
+            let (Some(c1), Some(c2)) = (take(p1, x1), take(p2, x2)) else {
+                unreachable!("checked above")
             };
             let m = c1.mask | c2.mask;
             let mut tmp = vec![c1, c2];
@@ -886,6 +906,19 @@ impl<'s, 'a> Solver<'s, 'a> {
             return Ok(None);
         };
         let (pl, pr) = (l.pw.as_deref().unwrap(), r.pw.as_deref().unwrap());
+        match (pl.partitioned() && pr.partitioned())
+            .then(|| self.compute_bounds(a, b, jt))
+            .flatten()
+        {
+            Some((pos, bounds, merged)) => {
+                pj.kids = (0..pos.len()).map(|_| None).collect();
+                (pj.pos, pj.bounds, pj.merged) = (pos, Some(bounds), merged);
+            }
+            None => {
+                pj.failed = true;
+                return Ok(Some(pj));
+            }
+        }
         for i in 0..pj.kids.len() {
             // (positions are outer side first)
             let (xa, xb, k) = pj.pos[i];
@@ -910,7 +943,8 @@ impl<'s, 'a> Solver<'s, 'a> {
                 continue;
             }
             let (Some(kl), Some(kr)) = (kl, kr) else {
-                return Ok(None);
+                pj.failed = true;
+                return Ok(Some(pj));
             };
             let kid = &self.kids[k];
             let side = |k: &JoinRel| (k.paths.clone(), Vec::new(), k.relids.clone());
@@ -942,7 +976,7 @@ impl<'s, 'a> Solver<'s, 'a> {
     /// `generate_partitionwise_join_paths`: an Append of the child joins'
     /// cheapest paths (`add_paths_to_append_rel`).
     pub(super) fn partitionwise_paths(&self, rel: &mut JoinRel) {
-        let Some(pj) = rel.pw.as_deref() else {
+        let Some(pj) = rel.pw.as_deref().filter(|p| p.partitioned()) else {
             return;
         };
         if self.is_dummy(&rel.paths) {
@@ -952,7 +986,7 @@ impl<'s, 'a> Solver<'s, 'a> {
         for (i, k) in pj.kids.iter().enumerate() {
             let Some(k) = k else { continue };
             if k.paths.is_empty() {
-                rel.pw = None;
+                rel.pw.as_mut().unwrap().failed = true;
                 return;
             }
             if self.is_dummy(&k.paths) {
