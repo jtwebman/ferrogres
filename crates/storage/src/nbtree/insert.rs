@@ -184,7 +184,7 @@ fn insert_once(
             key.scantid = None;
         }
     }
-    let (blk, page, stack) = match r.search(&key)? {
+    let (blk, page, stack) = match r.search(&key, true)? {
         Some(v) => v,
         None => r.new_root()?,
     };
@@ -212,7 +212,7 @@ fn insert_once(
     let unique = st.conflict.is_none();
     // The first page the key could go on (only index page locks matter).
     crate::predicate::check_conflict_in(x, &ix.loc, None, Some(st.blk))?;
-    let newitemoff = r.findinsertloc(&mut st, checkingunique)?;
+    let newitemoff = r.findinsertloc(&mut st, checkingunique, &stack)?;
     let InsertState {
         blk,
         page,
@@ -327,7 +327,7 @@ fn find_once(
         return Ok(Ok(None));
     }
     key.scantid = None;
-    let Some((blk, page, _)) = r.search(&key)? else {
+    let Some((blk, page, _)) = r.search(&key, false)? else {
         return Ok(Ok(None));
     };
     let mut st = InsertState {
@@ -684,13 +684,13 @@ impl Rel<'_> {
     }
 
     /// `_bt_stepright`.
-    fn stepright(&self, st: &mut InsertState) -> Result<()> {
+    fn stepright(&mut self, st: &mut InsertState, stack: &[(u32, u16)]) -> Result<()> {
         let mut rblk = opaque_next(&st.page[..]);
         loop {
             let p = self.read(rblk)?;
             if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
-                // ponytail: _bt_finish_split (only after a crash mid-split).
-                return Err(not_finishing_splits(self.ix));
+                self.finish_split(rblk, stack)?;
+                continue;
             }
             if !ignore(&p[..]) {
                 st.blk = rblk;
@@ -709,7 +709,12 @@ impl Rel<'_> {
     }
 
     /// `_bt_findinsertloc`.
-    fn findinsertloc(&mut self, st: &mut InsertState, checkingunique: bool) -> Result<u16> {
+    fn findinsertloc(
+        &mut self,
+        st: &mut InsertState,
+        checkingunique: bool,
+        stack: &[(u32, u16)],
+    ) -> Result<u16> {
         if st.itemsz > MAX_ITEM_SIZE {
             check_third_page(self.ix, true, &st.itup)?;
         }
@@ -730,7 +735,7 @@ impl Rel<'_> {
                 {
                     break;
                 }
-                self.stepright(st)?;
+                self.stepright(st, stack)?;
                 uniquedup = true;
             }
         }
@@ -1153,7 +1158,8 @@ impl Rel<'_> {
         let mut new_item = item(&lp[..], P_HIKEY).to_vec();
         set_downlink(&mut new_item, rblk);
         let (pblk, poff) = *stack.last().unwrap();
-        let Some((pblk, poff, pp)) = self.getstackbuf(pblk, poff, lblk)? else {
+        let parents = &stack[..stack.len() - 1];
+        let Some((pblk, poff, pp)) = self.getstackbuf(pblk, poff, lblk, parents)? else {
             return Err(error!(
                 sqlstate::INDEX_CORRUPTED,
                 "failed to re-find parent key in index \"%s\" for split pages %u/%u",
@@ -1167,7 +1173,7 @@ impl Rel<'_> {
             pblk,
             pp,
             Some(lblk),
-            &stack[..stack.len() - 1],
+            parents,
             new_item,
             sz,
             poff + 1,
@@ -1199,18 +1205,34 @@ impl Rel<'_> {
         }
     }
 
+    /// `_bt_finish_split`: insert the missing downlink to the right half
+    /// of the split of page `lblk` a crash left (`stack`: the path to
+    /// `lblk`'s parent, empty at the top of a descent).
+    pub(super) fn finish_split(&mut self, lblk: u32, stack: &[(u32, u16)]) -> Result<()> {
+        let lp = self.read(lblk)?;
+        let rblk = opaque_next(&lp[..]);
+        let rp = self.read(rblk)?;
+        let wasroot = stack.is_empty() && self.meta()?.1.root == lblk;
+        let wasonly = is_leftmost(&lp[..]) && is_rightmost(&rp[..]);
+        self.insert_parent(lblk, rblk, stack, wasroot, wasonly)
+    }
+
     /// `_bt_getstackbuf`: the parent page holding the downlink to `child`,
-    /// near offset `start` of page `blk` or to its right.
+    /// near offset `start` of page `blk` or to its right; splits of these
+    /// pages a crash left are finished first (`parents`: the path to
+    /// `blk`'s parent).
     fn getstackbuf(
-        &self,
+        &mut self,
         mut blk: u32,
         mut start: u16,
         child: u32,
+        parents: &[(u32, u16)],
     ) -> Result<Option<(u32, u16, Page)>> {
         loop {
             let p = self.read(blk)?;
             if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
-                return Err(not_finishing_splits(self.ix));
+                self.finish_split(blk, parents)?;
+                continue;
             }
             if !ignore(&p[..]) {
                 let minoff = first_data_key(&p[..]);
@@ -1296,13 +1318,6 @@ impl Rel<'_> {
             ],
         )
     }
-}
-
-fn not_finishing_splits(ix: &BtIndex) -> PgError {
-    error!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "index \"%s\" has an incomplete page split; REINDEX it with stock postgres", &ix.name
-    )
 }
 
 /// `_bt_binsrch_posting`: where `scantid` goes in the posting list at

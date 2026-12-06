@@ -239,13 +239,13 @@ impl<'a> BtScan<'a> {
         };
         let found = {
             let mut pool = self.c.buffers.lock();
-            let r = Rel {
+            let mut r = Rel {
                 pool: &mut pool,
                 c: &self.c,
                 ix: &self.ix,
                 xid: 0,
             };
-            let found = r.search(&key)?;
+            let found = r.search(&key, false)?;
             if let Some((blk, _, _)) = &found {
                 crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, Some(*blk));
             }

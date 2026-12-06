@@ -390,7 +390,7 @@ fn pagedel(r: &mut Rel, v: &mut Vac, scanblk: u32) -> Result<()> {
                 let mut key = mkscankey(r.ix, item(&p[..], P_HIKEY), m.allequalimage)?;
                 key.nextkey = false;
                 key.backward = true;
-                let Some((_, _, s)) = r.search(&key)? else {
+                let Some((_, _, s)) = r.search(&key, false)? else {
                     return Ok(());
                 };
                 stack = Some(s);
@@ -416,8 +416,9 @@ fn pagedel(r: &mut Rel, v: &mut Vac, scanblk: u32) -> Result<()> {
 
 /// `_bt_getstackbuf`: the parent of `child` at `stack[level]` (moved
 /// right if need be) and the offset of its downlink; the entry is updated.
+/// A split of these pages a crash left is finished first.
 fn getstackbuf(
-    r: &Rel,
+    r: &mut Rel,
     stack: &mut [(u32, u16)],
     level: usize,
     child: u32,
@@ -425,6 +426,10 @@ fn getstackbuf(
     let (mut blk, mut start) = stack[level];
     loop {
         let p = r.read(blk)?;
+        if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
+            r.finish_split(blk, &stack[..level])?;
+            continue;
+        }
         if !ignore(&p[..]) {
             let (minoff, maxoff) = (first_data_key(&p[..]), page::max_offset(&p[..]));
             let start = start.clamp(minoff, maxoff.max(minoff));
@@ -449,7 +454,7 @@ fn getstackbuf(
 /// while a parent has `child` as its only downlink (`topparent` and
 /// `topparentrightsib` follow).
 fn lock_subtree_parent(
-    r: &Rel,
+    r: &mut Rel,
     child: u32,
     stack: &mut [(u32, u16)],
     level: usize,

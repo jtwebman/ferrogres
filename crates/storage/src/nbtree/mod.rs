@@ -19,8 +19,7 @@
 //! Not done (ponytail): page deletion and VACUUM, LP_DEAD hints
 //! (never set; LP_DEAD items stock left are dropped by a plain page
 //! rewrite when the page fills), bottom-up deletion (`_bt_bottomupdel_pass`),
-//! finishing incomplete splits after a crash, the free space map (new pages
-//! always extend the file), and compression of large values
+//! the free space map (new pages always extend the file), and compression of large values
 //! (`TOAST_INDEX_HACK`: values over `TOAST_INDEX_TARGET` are stored plain;
 //! stock reads both). Writers hold the page pool's lock for a whole insert,
 //! so there is no concurrent split to worry about.
@@ -970,12 +969,25 @@ impl Rel<'_> {
         Ok((p, m))
     }
 
-    /// `_bt_moveright`.
-    pub fn moveright(&self, key: &ScanInsert, mut blk: u32, mut p: Page) -> Result<(u32, Page)> {
+    /// `_bt_moveright`; `forupdate` finishes the incomplete splits met
+    /// on the way (`stack`: the path to `blk`'s parent).
+    pub fn moveright(
+        &mut self,
+        key: &ScanInsert,
+        mut blk: u32,
+        mut p: Page,
+        forupdate: bool,
+        stack: &[(u32, u16)],
+    ) -> Result<(u32, Page)> {
         let cmpval = if key.nextkey { 0 } else { 1 };
         loop {
             if is_rightmost(&p[..]) {
                 break;
+            }
+            if forupdate && opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
+                self.finish_split(blk, stack)?;
+                p = self.read(blk)?;
+                continue;
             }
             if ignore(&p[..]) || compare(self.ix, key, &p[..], P_HIKEY)? >= cmpval {
                 blk = opaque_next(&p[..]);
@@ -995,8 +1007,9 @@ impl Rel<'_> {
 
     /// `_bt_search` from the fast root: the leaf page for `key` and the
     /// path to it (parent block, downlink offset), root first. `None` for
-    /// an empty index.
-    pub fn search(&self, key: &ScanInsert) -> Result<Option<Descent>> {
+    /// an empty index. `forupdate` (`BT_WRITE`) finishes incomplete splits
+    /// on the way down; readers follow the right-links instead.
+    pub fn search(&mut self, key: &ScanInsert, forupdate: bool) -> Result<Option<Descent>> {
         let (_, m) = self.meta()?;
         if m.root == P_NONE {
             return Ok(None);
@@ -1015,7 +1028,7 @@ impl Rel<'_> {
         }
         let mut stack = Vec::new();
         loop {
-            (blk, p) = self.moveright(key, blk, p)?;
+            (blk, p) = self.moveright(key, blk, p, forupdate, &stack)?;
             if is_leaf(&p[..]) {
                 return Ok(Some((blk, p, stack)));
             }
