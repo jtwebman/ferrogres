@@ -1875,7 +1875,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `Update on rw_view1 rw_view1_1` vs `Update on rw_view1` alias order after view/rule rewrite matches (ruleutils/explain unique alias assignment order follows the rtable as stock builds it); per-target `Update on child` lines appear only where stock prints them (explain.c show_modifytable_info: only when more than one target or the target is not the nominal relation); returning/merge ModifyTable hunks.
 
 ### P1-273 planner: subquery and sublink pull-up for UPDATE/DELETE/MERGE
-- status: doing (p1-273)
+- status: done (merge passes; updatable_views 9 → 5, returning 2 → 1)
+- note: pull_up_subqueries / pull_up_sublinks run for UPDATE/DELETE/MERGE (result relation never flattened); RETURNING block rebuilt after pull-ups (plan_level); MERGE join built before pull-ups (transform_MERGE_to_join); INSTEAD OF UPDATE/DELETE target list = SET cols + ROW(view) + row marks + RETURNING (rewrite.rs instead_target, run_view overlays); ModifyTable EXPLAIN shows merge-action SubPlans; Query::exprs visits in preprocess_expression order (SubPlan numbering). Wrong result fixed: UPDATE/DELETE on an auto-updatable view with RETURNING of another relation failed with ERROR: ctid. Stock test dml_pullup. Left: returning 712 (one-member inheritance parent scanned via parent entry, tableoid order, join order), MERGE into INSTEAD OF view not flattened (ponytail), remove_useless_result_rtes still SELECT-only (row marks built before it), cosmetic DML Output lists; updatable_views 5 = security-barrier index quals + 3549.
 - deps: P1-268, P1-272
 - owns: crates/query/src/planner/ (pullup.rs, sublinks.rs)
 - done when: pull_up_subqueries / pull_up_sublinks also run for UPDATE/DELETE/MERGE as in prepjointree.c (today both return early unless SELECT): view subqueries flatten under DML (per-table ctid row marks, not `joinview.*`), INSTEAD OF trigger UPDATE emits SET columns + ROW(...) + row marks, MERGE source `s.ctid` not `s.*`, EXISTS → semi join under DML. Hunks: returning 2, merge 1826, updatable_views EXISTS hunk + INSTEAD OF outputs.
@@ -1900,7 +1901,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: isolation specs prepared-transactions and prepared-transactions-cic pass (harness sets max_prepared_transactions like upstream's isolation temp config; predicate locks and rw-conflicts survive PREPARE: predicate.c AtPrepare_PredicateLocks / PostPrepare / predicatelock_twophase_recover). Also: prepared xacts' locks in pg_locks, tuple locks carried over, max_prepared_transactions enforced on restore, session+xact lock check at PREPARE, COMMIT PREPARED without reloading every catalog, prepare record's own oldest multixact member, stats records.
 
 ### P1-274 sorted Agg with zero keys: GROUP BY keys all constant must return no rows on empty input
-- status: doing (p1-274)
+- status: done (aggregates 7 → 6, groupingsets → 4)
+- note: constant GROUP BY keys dropped outside grouping sets (no Vars / WHERE-constant / constant EC incl. join ECs saved before join search); ORDER BY on a constant key skipped with grouping; Plan::Agg.grouped = sorted Agg with zero keys, no row on empty input (agg_retrieve_direct), partial/finalize carry it; GROUPING() falls back to col 0 with zero keys (crash with P1-269 fixed). No wrong result existed (we kept the keys). Stock test agg_zero_keys. Left: 2419 unused InitPlan from GROUPING() arg; hashed zero-key Agg not considered.
 - deps: none
 - owns: planner grouping, executor Agg, explain
 - done when: a GROUP BY whose keys are all dropped as constants (WHERE-constant or InitPlan value) plans a GroupAggregate with no Group Key that returns no rows on empty input (planner.c / nodeAgg.c AGG_SORTED with numCols 0), not a plain Agg (one row). aggregates hunk 1887, groupingsets 2419. Check that empty input gives zero rows.
@@ -2665,6 +2667,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-274 zero-key sorted Agg, constant GROUP BY keys dropped
+- P1-273 DML subquery/sublink pull-up; merge passes; view RETURNING ctid error fixed
 - P2-52 session sees its own catalog DML at once; stats catalogs reread
 - P1-269 grouping sets plans; groupingsets 16 → 5
 - P2-3b slice 4 two-phase commit + recovery (2 data-loss bugs fixed), SLRU truncate/PARAMETER_CHANGE/FSM redo; prepared_xacts passes
