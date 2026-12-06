@@ -1,0 +1,63 @@
+-- P1-282: a UNION ALL subquery in FROM is an appendrel (prepjointree.c
+-- pull_up_simple_union_all): its leaves' tables are the members, nested
+-- UNION ALLs and inheritance children flattened into one Append, the
+-- leaves' outputs computed by the member scans, quals and parameterized
+-- index paths per member, Merge Appends for ORDER BY and merge joins.
+CREATE TABLE ua1 (a int PRIMARY KEY, b int, t text);
+CREATE TABLE ua2 (a int PRIMARY KEY, b int, t text);
+CREATE TABLE ua2c (c int) INHERITS (ua2);
+CREATE TABLE ua3 (k int CHECK (k > 100), v int);
+CREATE INDEX ON ua1 ((a + 1));
+CREATE INDEX ON ua2 ((a * 2));
+CREATE INDEX ON ua2c ((a * 2));
+INSERT INTO ua1 SELECT g, g % 10, 'x' || g FROM generate_series(1, 2000) g;
+INSERT INTO ua2 SELECT g * 3, g % 7, 'y' || g FROM generate_series(1, 1500) g;
+INSERT INTO ua2c SELECT g * 5, g % 4, 'z' || g, g FROM generate_series(1, 500) g;
+INSERT INTO ua3 SELECT 100 + g, g FROM generate_series(1, 50) g;
+CREATE TABLE uo (f int);
+INSERT INTO uo VALUES (5), (12), (42), (3001), (NULL);
+ANALYZE ua1, ua2, ua2c, ua3, uo;
+
+-- one Append of every member, the projections in the scans
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT a + 1 AS x FROM ua1 UNION ALL SELECT a * 2 FROM ua2) s WHERE x = 43;
+SELECT * FROM (SELECT a + 1 AS x FROM ua1 UNION ALL SELECT a * 2 FROM ua2) s WHERE x = 43 ORDER BY 1;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT x, y FROM (SELECT a + 1 AS x, t AS y FROM ua1 UNION ALL SELECT a * 2, t FROM ua2) s WHERE x < 8;
+SELECT x, y FROM (SELECT a + 1 AS x, t AS y FROM ua1 UNION ALL SELECT a * 2, t FROM ua2) s WHERE x < 8 ORDER BY 1, 2;
+-- nested UNION ALL subqueries flatten
+EXPLAIN (COSTS OFF) SELECT * FROM
+  (SELECT x + 1 AS x FROM (SELECT a AS x FROM ua1 UNION ALL SELECT b FROM ua1) s0
+   UNION ALL SELECT a FROM ua2) s WHERE x IN (3, 4);
+SELECT * FROM
+  (SELECT x + 1 AS x FROM (SELECT a AS x FROM ua1 UNION ALL SELECT b FROM ua1) s0
+   UNION ALL SELECT a FROM ua2) s WHERE x IN (3, 4) ORDER BY 1;
+-- ORDER BY ... LIMIT: a Merge Append of the members' index scans
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT a + 1 AS x FROM ua1 UNION ALL SELECT a * 2 FROM ua2) s ORDER BY x LIMIT 5;
+SELECT * FROM (SELECT a + 1 AS x FROM ua1 UNION ALL SELECT a * 2 FROM ua2) s ORDER BY x LIMIT 5;
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT a FROM ua1 UNION ALL SELECT a FROM ua2) s ORDER BY a DESC LIMIT 3;
+SELECT * FROM (SELECT a FROM ua1 UNION ALL SELECT a FROM ua2) s ORDER BY a DESC LIMIT 3;
+-- joined: parameterized index scans of the members under a nested loop
+EXPLAIN (COSTS OFF) SELECT * FROM uo JOIN (SELECT a + 1 AS x FROM ua1 UNION ALL SELECT a * 2 FROM ua2) s ON s.x = uo.f;
+SELECT * FROM uo JOIN (SELECT a + 1 AS x FROM ua1 UNION ALL SELECT a * 2 FROM ua2) s ON s.x = uo.f ORDER BY 1, 2;
+SELECT * FROM uo LEFT JOIN (SELECT a + 1 AS x, t FROM ua1 UNION ALL SELECT a * 2, t FROM ua2) s ON s.x = uo.f ORDER BY 1, 2, 3;
+-- constant columns: a member whose qual folds to false goes away
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT 1 AS k, a FROM ua1 UNION ALL SELECT 2, a FROM ua2) s WHERE k = 2 AND a < 10;
+SELECT * FROM (SELECT 1 AS k, a FROM ua1 UNION ALL SELECT 2, a FROM ua2) s WHERE k = 2 AND a < 10 ORDER BY 1, 2;
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT 0 AS k, a FROM ua1 UNION ALL SELECT 1, a FROM ua2) s WHERE k = 0 OR a = 6;
+SELECT count(*) FROM (SELECT 0 AS k, a FROM ua1 UNION ALL SELECT 1, a FROM ua2) s WHERE k = 0 OR a = 6;
+-- CHECK constraints exclude a member
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT a AS k FROM ua1 UNION ALL SELECT k FROM ua3) s WHERE k < 50;
+SELECT count(*) FROM (SELECT a AS k FROM ua1 UNION ALL SELECT k FROM ua3) s WHERE k < 50;
+-- min/max over the appendrel
+EXPLAIN (COSTS OFF) SELECT min(x), max(x) FROM (SELECT a + 1 AS x FROM ua1 UNION ALL SELECT a * 2 FROM ua2) s;
+SELECT min(x), max(x) FROM (SELECT a + 1 AS x FROM ua1 UNION ALL SELECT a * 2 FROM ua2) s;
+-- aggregates and grouping above it
+SELECT b, count(*), sum(a) FROM (SELECT a, b FROM ua1 UNION ALL SELECT a, b FROM ua2) s GROUP BY b ORDER BY b;
+-- leaves that stay subqueries keep the subquery scan (ponytail: stock
+-- makes them subquery members of the appendrel)
+SELECT * FROM (SELECT DISTINCT b FROM ua1 UNION ALL SELECT a FROM ua2) s WHERE b < 3 ORDER BY 1;
+SELECT * FROM (SELECT a FROM ua1 WHERE a < 3 UNION ALL SELECT a FROM ua2 WHERE a < 7) s ORDER BY 1;
+-- whole-row references keep it too
+SELECT s FROM (SELECT a, t FROM ua1 UNION ALL SELECT a, t FROM ua2) s WHERE a IN (1, 3) ORDER BY 1;
+-- a mixed-type UNION ALL is no appendrel
+SELECT * FROM (SELECT a FROM ua1 UNION ALL SELECT a::bigint FROM ua2) s WHERE a = 6;
+DROP TABLE ua1, ua2, ua2c, ua3, uo;
