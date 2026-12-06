@@ -1350,19 +1350,93 @@ impl Planner<'_, '_> {
             keys
         };
         // add_paths_to_append_rel's all_child_pathkeys: only orders some
-        // member has a path for (or a prefix of) are tried
-        let some_sorted = self.inh[&rti].iter().zip(&members).any(|(c, paths)| {
-            let keys = member_keys(c);
-            (paths.iter())
-                .any(|(_, pk)| !pk.is_empty() && (pk.starts_with(&keys) || keys.starts_with(pk)))
-        });
-        if !some_sorted {
-            return Ok((out, partial));
-        }
-        let en = self.g.env.map(|e| e.enable).unwrap_or_default();
-        let (mut total, mut startup) = (Vec::new(), Vec::new());
+        // member has a path for are tried (truncate_useless_pathkeys: the
+        // order's prefix a path has); a prefix one's Merge Append under an
+        // Incremental Sort to the whole order
+        let full = w.pathkeys.len();
+        let mut lens: Vec<usize> = Vec::new();
         for (c, paths) in self.inh[&rti].iter().zip(&members) {
             let keys = member_keys(c);
+            for (_, pk) in paths {
+                let n = (keys.iter().zip(pk)).take_while(|(a, b)| a == b).count();
+                if n > 0 && !lens.contains(&n) {
+                    lens.push(n);
+                }
+            }
+        }
+        let en = self.g.env.map(|e| e.enable).unwrap_or_default();
+        lens.retain(|&n| n == full || (!merge.is_empty() && en.incremental_sort));
+        // (an ordered Append sorts its members on the whole order)
+        if (asc || desc) && !lens.is_empty() {
+            lens = vec![full];
+        }
+        lens.sort_unstable_by(|a, b| b.cmp(a));
+        for len in lens {
+            let Some((total, startup)) = self.ordered_members(
+                rti,
+                &cols,
+                &members,
+                (w, order, len),
+                (&merge, &mexprs, asc || desc),
+                &est,
+            )?
+            else {
+                continue;
+            };
+            let differ = total != startup;
+            let keys = if asc || desc {
+                Vec::new()
+            } else {
+                merge[..len].to_vec()
+            };
+            for mut children in [Some(total), differ.then_some(startup)]
+                .into_iter()
+                .flatten()
+            {
+                if desc {
+                    children.reverse();
+                }
+                let mut a = append(children, keys.clone(), asc || desc);
+                if let Plan::Append { exprs, .. } = &mut a {
+                    exprs.clone_from(&mexprs);
+                }
+                if len < full {
+                    a = Plan::Sort {
+                        keys: merge.clone(),
+                        exprs: Vec::new(),
+                        presorted: len,
+                        child: Box::new(a),
+                    };
+                }
+                out.push(a);
+            }
+        }
+        Ok((out, partial))
+    }
+
+    /// Each member's cheapest total and cheapest startup plan sorted on
+    /// the first `len` of the order `w` (`generate_orderedappend_paths`):
+    /// a path with that order, else its cheapest sorted (an ordered
+    /// Append's: computing expression keys); None if one can't be.
+    #[allow(clippy::type_complexity)]
+    fn ordered_members(
+        &self,
+        rti: usize,
+        cols: &[i16],
+        members: &[Vec<(Plan, Vec<super::indxpath::PathKey>)>],
+        (w, order, len): (
+            &super::indxpath::Want,
+            Option<(&super::indxpath::Want, &[SortGroupClause])>,
+            usize,
+        ),
+        (merge, mexprs, ordered): (&[SortKey], &[Expr], bool),
+        est: &crate::explain::Estimator<'_>,
+    ) -> Result<Option<(Vec<Plan>, Vec<Plan>)>> {
+        let en = self.g.env.map(|e| e.enable).unwrap_or_default();
+        let (mut total, mut startup) = (Vec::new(), Vec::new());
+        for (c, paths) in self.inh[&rti].iter().zip(members) {
+            let mut keys = w.pathkeys[..len].to_vec();
+            keys.iter_mut().for_each(|k| translate(&mut k.expr, rti, c));
             let keyed;
             let paths = match mexprs.is_empty() {
                 true => paths,
@@ -1370,7 +1444,7 @@ impl Planner<'_, '_> {
                     keyed = (paths.iter())
                         .map(|(p, k)| {
                             (
-                                self.with_key_cols(rti, c, &cols, &mexprs, p.clone()),
+                                self.with_key_cols(rti, c, cols, mexprs, p.clone()),
                                 k.clone(),
                             )
                         })
@@ -1389,7 +1463,7 @@ impl Planner<'_, '_> {
             // computing expression keys (prepare_sort_from_pathkeys)
             let mut expr_sort = None;
             if merge.is_empty()
-                && (asc || desc)
+                && ordered
                 && let Some((_, clauses)) = order
                 && clauses.len() == keys.len()
             {
@@ -1439,7 +1513,7 @@ impl Planner<'_, '_> {
                     // create_merge_append_plan: an incremental sort when
                     // the cheapest path has a prefix of the order
                     None => Some(Plan::Sort {
-                        keys: merge.clone(),
+                        keys: merge[..len].to_vec(),
                         exprs: Vec::new(),
                         presorted: match en.incremental_sort {
                             true => (keys.iter().zip(&paths[0].1))
@@ -1452,27 +1526,12 @@ impl Planner<'_, '_> {
                 }
             };
             let (Some(t), Some(s)) = (by(0), by(1)) else {
-                return Ok((out, partial));
+                return Ok(None);
             };
             total.push(t);
             startup.push(s);
         }
-        let differ = total != startup;
-        let keys = if asc || desc { Vec::new() } else { merge };
-        for mut children in [Some(total), differ.then_some(startup)]
-            .into_iter()
-            .flatten()
-        {
-            if desc {
-                children.reverse();
-            }
-            let mut a = append(children, keys.clone(), asc || desc);
-            if let Plan::Append { exprs, .. } = &mut a {
-                exprs.clone_from(&mexprs);
-            }
-            out.push(a);
-        }
-        Ok((out, partial))
+        Ok(Some((total, startup)))
     }
 
     /// Member path `p` of appendrel `rti` returning its columns `cols`
