@@ -8,6 +8,7 @@
 # Env: ISOLATION_STOCK=1  run against a stock server (pg-install) instead, to validate the harness.
 #      ISOLATION_TIMEOUT  seconds before a hung isolationtester is killed (default 90).
 #      ISOLATION_SPECS    space-separated spec names to run instead of the whole schedule.
+#      TEMP_CONFIG        extra file appended to postgresql.conf (like upstream's make TEMP_CONFIG / --temp-config).
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
@@ -20,6 +21,10 @@ rm -rf "$out" && mkdir -p "$out/expected"
 data="$build/iso-$port"; sock="$build/isock-$port"
 rm -rf "$data" "$sock" && mkdir -p "$sock"
 "$build/pg-install/bin/initdb" -D "$data" -U postgres -A trust --no-instructions -E UTF8 --locale=C > "$out/initdb.log" 2>&1 || { cat "$out/initdb.log"; exit 1; }
+# Upstream runs prepared-transactions{,-cic} (check-prepared-txns) with a temp config enabling 2PC; its CI
+# appends src/tools/ci/pg_ci_base.conf (max_prepared_transactions = 10) to every test cluster. Do the same.
+echo "max_prepared_transactions = 10" >> "$data/postgresql.conf"
+[ -n "${TEMP_CONFIG:-}" ] && cat "$TEMP_CONFIG" >> "$data/postgresql.conf"
 if [ -n "${ISOLATION_STOCK:-}" ]; then
   "$build/pg-install/bin/pg_ctl" -D "$data" -l "$out/server.log" -w -o "-p $port -k $sock -c listen_addresses=" start > /dev/null || exit 1
   stop() { "$build/pg-install/bin/pg_ctl" -D "$data" -m fast -w stop > /dev/null 2>&1; }

@@ -954,7 +954,7 @@ impl Xact {
         }
         let db = self.storage.as_ref().map_or(0, |s| s.db);
         if let Some(tx) = self.tx.take() {
-            tx.prepare(&gid, owner, db)?;
+            tx.prepare(&gid, owner, db, self.did_ddl())?;
         }
         guc.end_nest_level(true, 1);
         self.generation += 1;
@@ -966,9 +966,8 @@ impl Xact {
     }
 
     /// `FinishPreparedTransaction` (COMMIT PREPARED with `commit`, else
-    /// ROLLBACK PREPARED). A commit makes every session reload its
-    /// catalogs: the prepared transaction may have done DDL.
-    // ponytail: reloads all catalogs even when it did none; 2PC is rare.
+    /// ROLLBACK PREPARED). Committing one that did DDL makes every session
+    /// reload its catalogs.
     pub fn finish_prepared(
         &mut self,
         gid: &str,
@@ -984,9 +983,8 @@ impl Xact {
             .as_ref()
             .and_then(|t| t.top_xid_if_any())
             .unwrap_or(0);
-        s.cluster
-            .finish_prepared(gid, commit, user, superuser, s.db, own)?;
-        if commit {
+        let ddl = (s.cluster).finish_prepared(gid, commit, user, superuser, s.db, own)?;
+        if commit && ddl {
             s.catalogs.invalidate_all();
         }
         Ok(())

@@ -11,8 +11,8 @@
 //! it replayed as prepared first. Files and records are stock's, so either
 //! server finishes what the other prepared.
 //!
-//! ponytail: no pgstat, multixact or predicate-lock 2PC records (stock
-//! reads files without them); tuple locks and speculative tokens are not
+//! ponytail: no pgstat 2PC records (stock reads files without them);
+//! tuple locks and speculative tokens are not
 //! carried over (stock drops tuple locks once the row is locked).
 
 use std::sync::Mutex;
@@ -33,6 +33,7 @@ const HDR: usize = 72;
 const RM_END: u8 = 0;
 const RM_LOCK: u8 = 1;
 const RM_MULTIXACT: u8 = 3;
+const RM_PREDICATELOCK: u8 = 4;
 // lock.h LockTagType values and lock methods.
 const TAG_RELATION: u8 = 0;
 const TAG_TRANSACTION: u8 = 5;
@@ -65,6 +66,8 @@ struct GlobalXact {
     state: Vec<u8>,
     ondisk: bool,
     prepare_end: Lsn,
+    /// It changed catalogs (stock: `ninvalmsgs`); assumed when restored.
+    catalog_changes: bool,
 }
 
 /// `TwoPhaseState`.
@@ -92,6 +95,11 @@ pub(crate) struct State {
     /// before it has the transaction as a member. Stock skips reading a
     /// lock-only multixact older than every such value.
     pub oldest_member: Option<u32>,
+    /// `TWOPHASE_RM_PREDICATELOCK_ID`: the serializable transaction's
+    /// xmin and `SXACT_FLAG_*` flags (`TwoPhasePredicateXactRecord`), and
+    /// its SIREAD lock targets (`PREDICATELOCKTARGETTAG`).
+    pub pred_xact: Option<(TransactionId, u32)>,
+    pub pred_locks: Vec<[u32; 4]>,
 }
 
 fn locator_at(b: &[u8], at: usize) -> RelFileLocator {
@@ -148,6 +156,15 @@ impl State {
                 _ => {}
             }
         }
+        // TwoPhasePredicateRecord: a type, then a union of 20 bytes
+        if let Some((xmin, flags)) = self.pred_xact {
+            b.u32(24).u8(RM_PREDICATELOCK).u8(0).u16(0);
+            b.u32(0).u32(xmin).u32(flags).u32(0).u32(0).u32(0);
+            for t in &self.pred_locks {
+                b.u32(24).u8(RM_PREDICATELOCK).u8(0).u16(0);
+                b.u32(1).u32(t[0]).u32(t[1]).u32(t[2]).u32(t[3]).u32(0);
+            }
+        }
         if let Some(m) = self.oldest_member {
             b.u32(4).u8(RM_MULTIXACT).u8(0).u16(0).u32(m);
             pad(&mut b);
@@ -182,6 +199,7 @@ impl State {
         at += maxalign(12 * nabort);
         at += maxalign(16 * nstats) + maxalign(16 * nastats) + maxalign(16 * ninval);
         let (mut locks, mut oldest_member) = (Vec::new(), None);
+        let (mut pred_xact, mut pred_locks) = (None, Vec::new());
         loop {
             let h = b.get(at..at + 8)?;
             let (len, rmid) = (u32_at(h, 0) as usize, h[4]);
@@ -205,6 +223,12 @@ impl State {
             if rmid == RM_MULTIXACT && len >= 4 {
                 oldest_member = Some(u32_at(d, 0));
             }
+            if rmid == RM_PREDICATELOCK && len >= 24 {
+                match u32_at(d, 0) {
+                    0 => pred_xact = Some((u32_at(d, 4), u32_at(d, 8))),
+                    _ => pred_locks.push([4, 8, 12, 16].map(|o| u32_at(d, o))),
+                }
+            }
             at += maxalign(len);
         }
         Some(State {
@@ -218,6 +242,8 @@ impl State {
             abort_rels,
             locks,
             oldest_member,
+            pred_xact,
+            pred_locks,
         })
     }
 }
@@ -404,6 +430,7 @@ impl Cluster {
     pub(crate) fn prepare_with(
         &self,
         gid: &str,
+        catalog_changes: bool,
         f: impl FnOnce() -> Result<(u64, PreparedXact, u64, Vec<u8>, Lsn)>,
     ) -> Result<()> {
         if gid.len() >= GIDSIZE {
@@ -448,13 +475,15 @@ impl Cluster {
             state,
             ondisk: false,
             prepare_end,
+            catalog_changes,
         });
         Ok(())
     }
 
     /// `FinishPreparedTransaction`: COMMIT PREPARED (`commit`) or
     /// ROLLBACK PREPARED of `gid`, by `user` in database `db`; `xid`: the
-    /// caller's own xid if any (the record's `xl_xid`).
+    /// caller's own xid if any (the record's `xl_xid`). True if it changed
+    /// catalogs (others must reread theirs after a commit).
     pub fn finish_prepared(
         &self,
         gid: &str,
@@ -463,7 +492,7 @@ impl Cluster {
         superuser: bool,
         db: Oid,
         xid: TransactionId,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut list = self.twophase.list();
         // matches src/backend/access/transam/twophase.c LockGXact
         let Some(i) = list.iter().position(|g| g.info.gid == gid) else {
@@ -528,12 +557,13 @@ impl Cluster {
         for rel in rels {
             self.drop_rel_files(*rel)?;
         }
-        // lock_twophase_postcommit
+        // lock_twophase_postcommit, PredicateLockTwoPhaseFinish
         self.locks.release_all(g.lock_owner);
+        crate::predicate::twophase_finish(self, s.xid, commit);
         if g.ondisk {
             remove_file(&self.smgr, g.fxid, true, &mut |e| eprintln!("{e}"));
         }
-        Ok(())
+        Ok(g.catalog_changes)
     }
 
     /// `CheckPointTwoPhase(redo_horizon)`: write the state file of each
@@ -580,6 +610,9 @@ impl Cluster {
             for &(tag, mode) in &s.locks {
                 self.locks.grant_now(owner, tag, mode);
             }
+            if let Some(px) = s.pred_xact {
+                crate::predicate::twophase_recover(self, s.xid, px, &s.pred_locks);
+            }
             list.push(GlobalXact {
                 fxid,
                 info: PreparedXact {
@@ -593,6 +626,7 @@ impl Cluster {
                 state,
                 ondisk: true,
                 prepare_end: 0,
+                catalog_changes: true,
             });
         }
         Ok(())
@@ -626,6 +660,8 @@ mod tests {
                 ((5, 1259, 99, OBJECT), 8),
             ],
             oldest_member: Some(7),
+            pred_xact: Some((990, 0x22)),
+            pred_locks: vec![[5, 16384, u32::MAX, 0], [5, 16384, 3, 7]],
         };
         let b = s.build();
         assert_eq!(b.len() % 8, 0);

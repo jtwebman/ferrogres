@@ -1520,13 +1520,14 @@ impl Transaction {
     /// `gid` (`owner`: the user, `db`: its database) and flushed; its xid
     /// keeps running and its locks stay held, by a dummy owner, until
     /// [`Cluster::finish_prepared`]. On error it is rolled back.
-    pub fn prepare(self, gid: &str, owner: Oid, db: Oid) -> Result<()> {
+    /// `catalog_changes`: it changed catalogs.
+    pub fn prepare(self, gid: &str, owner: Oid, db: Oid, catalog_changes: bool) -> Result<()> {
         let c = self.cluster.clone();
         if let Err(e) = crate::predicate::pre_commit(&self) {
             let _ = self.finish(false);
             return Err(e);
         }
-        let r = c.prepare_with(gid, || {
+        let r = c.prepare_with(gid, catalog_changes, || {
             let top = self.top_xid()?;
             // matches src/backend/utils/cache/relmapper.c AtPrepare_RelationMap
             let relmap = (c.relmap_pending.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1551,6 +1552,7 @@ impl Transaction {
                     locks.push((l.0, l.1));
                 }
             }
+            let pred = crate::predicate::at_prepare(&self);
             let info = crate::twophase::PreparedXact {
                 xid: top,
                 gid: gid.into(),
@@ -1572,6 +1574,8 @@ impl Transaction {
                 // the next one at the transaction's first row lock (we
                 // don't track that): keeps more multixacts readable.
                 oldest_member: Some(c.multixact_counters().oldest),
+                pred_xact: pred.as_ref().map(|p| p.0),
+                pred_locks: pred.map(|p| p.1).unwrap_or_default(),
             }
             .build();
             // EndPrepare: XLOG_XACT_PREPARE, flushed.
@@ -1603,7 +1607,7 @@ impl Transaction {
         self.rel_locks.borrow_mut().clear();
         self.pending_deletes.borrow_mut().clear();
         self.levels.take();
-        crate::predicate::release(&self, true);
+        crate::predicate::post_prepare(&self);
         Ok(())
     }
 }
