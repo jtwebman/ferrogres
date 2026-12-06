@@ -1901,6 +1901,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/storage twophase/xact, predicate locks, scripts/isolation.sh
 - done when: isolation specs prepared-transactions and prepared-transactions-cic pass (harness sets max_prepared_transactions like upstream's isolation temp config; predicate locks and rw-conflicts survive PREPARE: predicate.c AtPrepare_PredicateLocks / PostPrepare / predicatelock_twophase_recover). Also: prepared xacts' locks in pg_locks, tuple locks carried over, max_prepared_transactions enforced on restore, session+xact lock check at PREPARE, COMMIT PREPARED without reloading every catalog, prepare record's own oldest multixact member, stats records.
 
+### P5-1 DDL latency: ~23 ms per CREATE/DROP TABLE, mostly CatalogSnapshot::new rebuilding
+- status: todo
+- deps: none
+- owns: crates/catalog
+- done when: DDL statements no longer rebuild the whole catalog snapshot (incremental update of only the changed catalogs/rows). Found by P2-54: isolation spec prepared-transactions needs 180-215 s (stock 10 s) because every permutation runs CREATE/DROP TABLE; it needs ISOLATION_TIMEOUT=300 until then. Speed work (Phase 5), but it blocks that spec under the default 90 s watchdog.
+
 ### P1-274 sorted Agg with zero keys: GROUP BY keys all constant must return no rows on empty input
 - status: done (aggregates 7 → 6, groupingsets → 4)
 - note: constant GROUP BY keys dropped outside grouping sets (no Vars / WHERE-constant / constant EC incl. join ECs saved before join search); ORDER BY on a constant key skipped with grouping; Plan::Agg.grouped = sorted Agg with zero keys, no row on empty input (agg_retrieve_direct), partial/finalize carry it; GROUPING() falls back to col 0 with zero keys (crash with P1-269 fixed). No wrong result existed (we kept the keys). Stock test agg_zero_keys. Left: 2419 unused InitPlan from GROUPING() arg; hashed zero-key Agg not considered.
