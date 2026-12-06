@@ -366,7 +366,13 @@ impl super::Planner<'_, '_> {
         for (i, (plan, keys)) in inputs.iter().enumerate() {
             for (j, order) in self.group_orderings(&gpk, k, keys).iter().enumerate() {
                 let from = (&keys[..], i == 0);
-                let plans = self.agg_one(order, Some(plan.clone()), top_quals.to_vec(), from, i == 0 && j == 0)?;
+                let plans = self.agg_one(
+                    order,
+                    Some(plan.clone()),
+                    top_quals.to_vec(),
+                    from,
+                    i == 0 && j == 0,
+                )?;
                 simple.extend(plans);
             }
         }
@@ -392,7 +398,8 @@ impl super::Planner<'_, '_> {
             let nin = layout.len() - aggs.len();
             let mut playout = layout[..nin].to_vec();
             playout.extend((1..=aggs.len() as i16).map(|j| (PARTIAL_VARNO, j)));
-            let first = shape.get_or_insert((tlist, qual, group.clone(), aggs.clone(), layout, grouped));
+            let first =
+                shape.get_or_insert((tlist, qual, group.clone(), aggs.clone(), layout, grouped));
             // ponytail: one Finalize step for all, so only the partials
             // grouping like the first (no reordered group keys)
             if first.2 != group {

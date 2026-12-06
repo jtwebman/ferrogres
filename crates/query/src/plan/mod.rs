@@ -4670,9 +4670,7 @@ impl Planner<'_, '_> {
         let mut sorted: Vec<&SortGroupClause> = Vec::new();
         if q.set_operations.is_none() {
             sorted = by.iter().flatten().collect();
-        } else if let Plan::Result {
-            child: Some(c), ..
-        } = &plan
+        } else if let Plan::Result { child: Some(c), .. } = &plan
             && let Plan::SubqueryScan {
                 child: body,
                 level: None,
