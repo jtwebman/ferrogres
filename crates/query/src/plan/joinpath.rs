@@ -5342,7 +5342,15 @@ impl Planner<'_, '_> {
         kids.append(&mut kids2);
         self.g.nparams = nparams;
         self.presorted = sorted;
+        // (check_index_predicates runs for these)
+        let partial_idx: BTreeSet<usize> = (srels.iter().copied())
+            .filter(|&r| {
+                let relid = self.q.rte_relid(r);
+                relid != 0 && cat.indexes_of(relid).any(|i| i.indpred.is_some())
+            })
+            .collect();
         let b = Builder {
+            partial: &partial_idx,
             cat,
             plans: &plans,
             clauses: &clauses,
@@ -5713,6 +5721,8 @@ struct Builder<'b> {
     scan_only: &'b std::collections::HashSet<(usize, i16)>,
     /// The partition positions' clauses (partitionwise joins).
     kids: &'b [partwise::Kid],
+    /// The relations with a partial index.
+    partial: &'b BTreeSet<usize>,
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
@@ -5786,7 +5796,26 @@ impl Builder<'_> {
                 let (Some(_), Expr::Op(op)) = (self.ec.of.get(&c), e) else {
                     return e.clone();
                 };
-                let left_in_a = varnos(&op.args[0]).is_subset(a);
+                let mut left_in_a = varnos(&op.args[0]).is_subset(a);
+                // check_index_predicates of the lower relation, when it
+                // has a partial index, made the clause first, with the
+                // other relations' member first
+                // (generate_join_implied_equalities' outer_relids)
+                if !ordered
+                    && let ([l], [r]) = (
+                        varnos(&op.args[0])
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                            .as_slice(),
+                        varnos(&op.args[1])
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                            .as_slice(),
+                    )
+                    && self.partial.contains(l.min(r))
+                {
+                    left_in_a = l > r;
+                }
                 let target_first = !ordered || outer_first;
                 if left_in_a == target_first {
                     e.clone()
