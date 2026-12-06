@@ -322,7 +322,7 @@ impl super::Planner<'_, '_> {
     /// combine function (and serialization functions for an `internal`
     /// state), no DISTINCT / ORDER BY aggregates, and the target list and
     /// HAVING are parallel safe.
-    fn can_partial_agg(&self) -> bool {
+    pub(super) fn can_partial_agg(&self) -> bool {
         let q = self.q;
         if !q.grouping_sets.is_empty() || !(q.has_aggs || !q.group_clause.is_empty()) {
             return false;

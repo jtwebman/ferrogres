@@ -4775,6 +4775,12 @@ impl<'a> Estimator<'a> {
                     let rows = match c {
                         // (and a partial DISTINCT's)
                         Plan::Agg { .. } | Plan::Unique { .. } | Plan::Limit { .. } => None,
+                        // (a Parallel Append of partial aggregates)
+                        Plan::Append { children, .. }
+                            if children.iter().all(|c| matches!(c, Plan::Agg { .. })) =>
+                        {
+                            None
+                        }
                         c if !merge.is_empty() && matches!(**child, Plan::Sort { .. }) => {
                             Some(cp.sorted_gather_rows(sub.rows, *workers, self.rel_rows(c, lvl)))
                         }

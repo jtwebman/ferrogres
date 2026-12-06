@@ -1285,7 +1285,12 @@ impl Planner<'_, '_> {
     /// A member's cheapest partial path (`create_plain_partial_paths` for
     /// an other-member rel: no minimum size), `seq` its plain scan; None
     /// without workers.
-    fn member_partial(&self, rti: usize, c: &InhChild, seq: &Plan) -> Result<Option<Plan>> {
+    pub(super) fn member_partial(
+        &self,
+        rti: usize,
+        c: &InhChild,
+        seq: &Plan,
+    ) -> Result<Option<Plan>> {
         let (
             Some(env),
             Plan::SeqScan {
