@@ -8321,6 +8321,34 @@ fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune
         };
         members.iter().find(|c| c.rti == r).map(|c| c.relid)
     }
+    // (a sub-partitioned partition's Merge Append prunes its own leaves)
+    fn push(
+        children: &mut [Plan],
+        prune: &mut Vec<AppendPrune>,
+        members: &[InhChild],
+        pr: &AppendPrune,
+    ) {
+        let parts: Vec<Oid> = (children.iter())
+            .map(|c| match c {
+                Plan::Append { .. } => 0,
+                c => member(c, members).unwrap_or(0),
+            })
+            .collect();
+        if parts.iter().any(|&o| o != 0) {
+            prune.push(AppendPrune {
+                parts,
+                ..pr.clone()
+            });
+        }
+        for c in children {
+            if let Plan::Append {
+                children, prune, ..
+            } = c
+            {
+                push(children, prune, members, pr);
+            }
+        }
+    }
     match p {
         Plan::Append {
             apprelid,
@@ -8328,15 +8356,7 @@ fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune
             prune,
             ..
         } if *apprelid == rti && !prune.iter().any(|g| g.rti == pr.rti) => {
-            let parts: Vec<Oid> = (children.iter())
-                .map(|c| member(c, members).unwrap_or(0))
-                .collect();
-            if parts.iter().any(|&o| o != 0) {
-                prune.push(AppendPrune {
-                    parts,
-                    ..pr.clone()
-                });
-            }
+            push(children, prune, members, pr);
         }
         Plan::Gather { child, .. } => attach_prune(child, rti, members, pr),
         _ => {}

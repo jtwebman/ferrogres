@@ -814,8 +814,14 @@ impl Planner<'_, '_> {
             }
         }
         let rti = match &*c {
-            Plan::Append { apprelid, cols, .. }
-                if *apprelid > 0
+            Plan::Append {
+                apprelid,
+                cols,
+                children,
+                ..
+            } if *apprelid > 0
+                    // (not over a sub-partitioned partition's Merge Append)
+                    && !children.iter().any(|c| matches!(c, Plan::Append { .. }))
                     // (not a scan computing PlaceHolderVars)
                     && self.inh.contains_key(apprelid)
                     && qual.is_empty()
@@ -1205,9 +1211,13 @@ impl Planner<'_, '_> {
         // plain Append ordered (backwards for the descending order)
         let mut want = order.map(|o| o.0).filter(|w| !w.pathkeys.is_empty());
         let (mut asc, mut desc) = (false, false);
+        let mut nested = Vec::new();
         if let Some(w) = want
-            && let Some((pk, partial)) = self.partition_pathkeys(rti, &qual, &w.pathkeys)?
+            && let Some((pk, partial, subs)) = self.partition_pathkeys(rti, &qual, &w.pathkeys)?
+            // (a sub-partitioned partition's Merge Append needs keys)
+            && (subs.is_empty() || !merge.is_empty())
         {
+            nested = subs;
             let within = |a: &[super::indxpath::PathKey], b: &[super::indxpath::PathKey]| {
                 a.len() <= b.len() && a == &b[..a.len()]
             };
@@ -1224,8 +1234,9 @@ impl Planner<'_, '_> {
             asc = fits(&pk);
             desc = !asc && fits(&flipped);
         }
-        // (an ordered Append's members sort on expressions themselves)
-        if (asc || desc) && !mexprs.is_empty() {
+        // (an ordered Append's members sort on expressions themselves,
+        // unless a nested Merge Append needs them)
+        if (asc || desc) && !mexprs.is_empty() && nested.is_empty() {
             merge.clear();
             mexprs.clear();
         }
@@ -1402,10 +1413,6 @@ impl Planner<'_, '_> {
         }
         let en = self.g.env.map(|e| e.enable).unwrap_or_default();
         lens.retain(|&n| n == full || (!merge.is_empty() && en.incremental_sort));
-        // (an ordered Append sorts its members on the whole order)
-        if (asc || desc) && !lens.is_empty() {
-            lens = vec![full];
-        }
         lens.sort_unstable_by(|a, b| b.cmp(a));
         for len in lens {
             let Some((total, startup)) = self.ordered_members(
@@ -1418,6 +1425,19 @@ impl Planner<'_, '_> {
             )?
             else {
                 continue;
+            };
+            let (total, startup) = match nested.is_empty() {
+                true => (total, startup),
+                false => (
+                    self.nest_subpartitions(rti, &cols, &nested, total, (&merge[..len], &mexprs))?,
+                    self.nest_subpartitions(
+                        rti,
+                        &cols,
+                        &nested,
+                        startup,
+                        (&merge[..len], &mexprs),
+                    )?,
+                ),
             };
             let differ = total != startup;
             let keys = if asc || desc {
@@ -1682,7 +1702,7 @@ impl Planner<'_, '_> {
         rti: usize,
         quals: &[Expr],
         wanted: &[super::indxpath::PathKey],
-    ) -> Result<Option<(Vec<super::indxpath::PathKey>, bool)>> {
+    ) -> Result<Option<(Vec<super::indxpath::PathKey>, bool, Vec<storage::Oid>)>> {
         let RteKind::Relation {
             relid,
             relkind: b'p',
@@ -1699,7 +1719,7 @@ impl Planner<'_, '_> {
         // the partitions scanned; a sub-partitioned one scanning one leaf
         // is that leaf (accumulate_append_subpath flattens its Append)
         let scanned = |o: storage::Oid| self.inh[&rti].iter().any(|c| c.relid == o);
-        let mut live: Vec<usize> = Vec::new();
+        let (mut live, mut nested): (Vec<usize>, Vec<storage::Oid>) = (Vec::new(), Vec::new());
         for (i, (&o, &leaf)) in desc.oids.iter().zip(&desc.is_leaf).enumerate() {
             let n = if leaf {
                 scanned(o) as usize
@@ -1711,9 +1731,13 @@ impl Planner<'_, '_> {
             match n {
                 0 => {}
                 1 => live.push(i),
-                // ponytail: no Merge Append of a sub-partitioned partition's
-                // leaves inside the ordered Append
-                _ => return Ok(None),
+                // a sub-partitioned partition's own Merge Append inside
+                // the ordered Append (ponytail: not its own ordered Append
+                // when its partitions are in key order too)
+                _ => {
+                    live.push(i);
+                    nested.push(o);
+                }
             }
         }
         let ordered = match key.strategy {
@@ -1778,11 +1802,71 @@ impl Planner<'_, '_> {
                 continue;
             }
             if !wanted.contains(&pk) && !wanted.contains(&flip) {
-                return Ok(Some((out, true)));
+                return Ok(Some((out, true, nested)));
             }
             out.push(pk);
         }
-        Ok(Some((out, false)))
+        Ok(Some((out, false, nested)))
+    }
+
+    /// The ordered Append's `children` (in member order) with each of the
+    /// sub-partitioned partitions `nested`'s leaves merged by their own
+    /// Merge Append (`generate_orderedappend_paths` keeps a child rel's
+    /// MergeAppend path: get_singleton_append_subpath), on `merge` over
+    /// the members' columns `cols` and computed keys `mexprs`.
+    fn nest_subpartitions(
+        &self,
+        rti: usize,
+        cols: &[i16],
+        nested: &[storage::Oid],
+        children: Vec<Plan>,
+        (merge, mexprs): (&[SortKey], &[Expr]),
+    ) -> Result<Vec<Plan>> {
+        let mut groups: Vec<(storage::Oid, Vec<storage::Oid>)> = Vec::new();
+        for &o in nested {
+            groups.push((o, partition_leaves(self.cat, o)?));
+        }
+        let mids = self.inh_mid.get(&rti).map_or(&[][..], |m| &m[..]);
+        let mut out: Vec<Plan> = Vec::new();
+        let mut open: Option<(usize, Vec<Plan>)> = None;
+        let close = |open: &mut Option<(usize, Vec<Plan>)>, out: &mut Vec<Plan>| {
+            let Some((g, kids)) = open.take() else { return };
+            let mid = mids.iter().find(|m| m.relid == groups[g].0);
+            let (Some(mid), true) = (mid, kids.len() > 1) else {
+                out.extend(kids);
+                return;
+            };
+            out.push(Plan::Append {
+                children: kids,
+                apprelid: mid.rti,
+                relid: mid.relid,
+                cols: child_attnos(mid, cols),
+                prune: Vec::new(),
+                merge: merge.to_vec(),
+                exprs: (mexprs.iter())
+                    .map(|e| {
+                        let mut e = e.clone();
+                        translate(&mut e, rti, mid);
+                        e
+                    })
+                    .collect(),
+                ordered: false,
+                parallel: 0,
+                aware: None,
+            });
+        };
+        for (c, p) in self.inh[&rti].iter().zip(children) {
+            let g = groups.iter().position(|(_, l)| l.contains(&c.relid));
+            if open.as_ref().map(|o| o.0) != g {
+                close(&mut open, &mut out);
+            }
+            match g {
+                Some(g) => open.get_or_insert_with(|| (g, Vec::new())).1.push(p),
+                None => out.push(p),
+            }
+        }
+        close(&mut open, &mut out);
+        Ok(out)
     }
 
     /// A member table's scan chosen by cost among `seq` and its index
