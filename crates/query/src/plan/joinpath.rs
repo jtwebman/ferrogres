@@ -4462,7 +4462,11 @@ impl<'a> Solver<'_, 'a> {
             if !(all_btree || all_hash) {
                 return None;
             }
-            keys.push((v.clone(), family, procs, o.inputcollid));
+            // (a column twice is one key: make_pathkeys_for_sortclauses
+            // drops the redundant one)
+            if !(keys.iter()).any(|k| (k.0.varno, k.0.varattno) == (v.varno, v.varattno)) {
+                keys.push((v.clone(), family, procs, o.inputcollid));
+            }
         }
         if keys.is_empty() {
             return None;
