@@ -12395,6 +12395,13 @@ fn agg_partial() {
     difftest_file("agg_partial.sql", include_str!("sql/agg_partial.sql"), 40);
 }
 
+/// `sql/agg_eager.sql` (P1-270: eager aggregation below inner, outer,
+/// semi and anti joins, parallel; results with it on and off).
+#[test]
+fn agg_eager() {
+    difftest_file("agg_eager.sql", include_str!("sql/agg_eager.sql"), 40);
+}
+
 /// `sql/agg_zero_keys.sql` (P1-274: GROUP BY keys all redundant give a
 /// sorted Agg with no keys: no row for no input; plain, joined, parallel).
 #[test]

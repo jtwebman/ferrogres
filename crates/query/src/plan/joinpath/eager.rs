@@ -47,10 +47,13 @@ pub(super) struct Setup {
     parallel: bool,
 }
 
+/// A grouping key: Var, sort/group clause, hash procs, pathkey.
+type Key = (Var, SortGroupClause, Option<(Oid, Oid)>, Option<Pk>);
+
 /// A relation's grouping (`RelAggInfo`).
 pub(super) struct AggInfo {
     /// The grouping keys: Var, sort/group clause, hash procs, pathkey.
-    keys: Vec<(Var, SortGroupClause, Option<(Oid, Oid)>, Option<Pk>)>,
+    keys: Vec<Key>,
     /// The Partial Agg's input columns (`agg_input`).
     input: Vec<Var>,
     /// Estimated groups over the relation's rows, and whether that is
@@ -63,7 +66,11 @@ pub(super) struct AggInfo {
 pub(super) enum Kind {
     Inner,
     /// A LEFT join of `a` to nullable `b` by `on`.
-    Left { a: usize, b: usize, on: Vec<usize> },
+    Left {
+        a: usize,
+        b: usize,
+        on: Vec<usize>,
+    },
     /// A semi or anti join of LHS `a` and RHS `b`; `full`: `a` has the
     /// whole `min_lefthand`; `unique`: the RHS made unique (paths, rows).
     Semi {
@@ -307,7 +314,7 @@ impl Solver<'_, '_> {
             return None;
         }
         let cat = self.est.cat;
-        let mut keys: Vec<(Var, SortGroupClause, Option<(Oid, Oid)>, Option<Pk>)> = Vec::new();
+        let mut keys: Vec<Key> = Vec::new();
         let mut input: Vec<Var> = Vec::new();
         for &r in order {
             for (v, up, by) in st.cols.iter().filter(|c| c.0.varno == r) {
@@ -364,15 +371,36 @@ impl Solver<'_, '_> {
         if keys.is_empty() {
             return None;
         }
-        let exprs: Vec<Expr> = keys.iter().map(|k| Expr::Var(k.0.clone())).collect();
-        let refs: Vec<&Expr> = exprs.iter().collect();
-        let groups = self.est.num_groups(&refs, rows, LVL).0;
+        let groups = self.key_groups(&keys, rows);
         Some(AggInfo {
             keys,
             input,
             rows: groups,
             useful: rows / groups >= st.min_group_size,
         })
+    }
+
+    /// `estimate_num_groups` of grouping keys over `rows`, a key known
+    /// equal to an earlier one of another relation dropped
+    /// (`add_unique_group_var`).
+    // ponytail: keeps the earlier key, not the one with fewer distinct values
+    fn key_groups(&self, keys: &[Key], rows: f64) -> f64 {
+        let mut exprs: Vec<Expr> = Vec::new();
+        for (v, ..) in keys {
+            let e = Expr::Var(v.clone());
+            let known_equal = exprs.iter().any(|x| {
+                matches!(x, Expr::Var(w) if w.varno != v.varno)
+                    && self.ec.ecs.iter().any(|ec| {
+                        ec.members.iter().any(|m| same_member(&m.expr, x))
+                            && ec.members.iter().any(|m| same_member(&m.expr, &e))
+                    })
+            });
+            if !known_equal {
+                exprs.push(e);
+            }
+        }
+        let refs: Vec<&Expr> = exprs.iter().collect();
+        self.est.num_groups(&refs, rows, LVL).0
     }
 
     /// `is_var_in_aggref_only`.
@@ -474,9 +502,7 @@ impl Solver<'_, '_> {
         let Some(cp) = partial.first().filter(|_| st.parallel) else {
             return Vec::new();
         };
-        let exprs: Vec<Expr> = info.keys.iter().map(|k| Expr::Var(k.0.clone())).collect();
-        let refs: Vec<&Expr> = exprs.iter().collect();
-        let groups = self.est.num_groups(&refs, cp.est.rows, LVL).0;
+        let groups = self.key_groups(&info.keys, cp.est.rows);
         let mut out = Vec::new();
         for p in self.partial_agg_paths(st, info, partial, groups) {
             if self.safe(&p.shape) {
@@ -532,6 +558,7 @@ impl Solver<'_, '_> {
 
     /// A Partial Agg path over `child` (sorted on the keys first if `sort`),
     /// hashed by `procs` if given (`create_agg_path`, `cost_agg`).
+    #[allow(clippy::too_many_arguments)]
     fn partial_agg(
         &self,
         st: &Setup,
@@ -679,7 +706,7 @@ impl Solver<'_, '_> {
                 _ => return None,
             })
         };
-        if !grouped.contains_key(&jm) {
+        if let std::collections::hash_map::Entry::Vacant(e) = grouped.entry(jm) {
             let order: Vec<usize> = (rels[r1].relids.iter())
                 .chain(&rels[r2].relids)
                 .copied()
@@ -697,16 +724,13 @@ impl Solver<'_, '_> {
                 _ => (Some(info.rows), rels[j].relids.clone()),
             };
             let Some(rows) = rows else { return };
-            grouped.insert(
-                jm,
-                Grouped {
-                    info: Rc::new(info),
-                    rows,
-                    paths: Vec::new(),
-                    partial: Vec::new(),
-                    at,
-                },
-            );
+            e.insert(Grouped {
+                info: Rc::new(info),
+                rows,
+                paths: Vec::new(),
+                partial: Vec::new(),
+                at,
+            });
         }
         // joining two grouped relations isn't done
         let (gi, other, at) = match (g1, g2) {
@@ -737,10 +761,17 @@ impl Solver<'_, '_> {
         let mut plist = std::mem::take(&mut gj.partial);
         let grels = &rels[gi].relids;
         let jrels = &rels[j].relids;
-        // (jointype, other side's paths and relids, grouped side outer?,
-        // join quals, filter quals, cost factors)
-        let mut sides: Vec<(JoinType, &[Path], &BTreeSet<usize>, bool, &[usize], &[usize])> =
-            Vec::new();
+        // jointype, other side's paths and relids, grouped side outer?,
+        // join quals, filter quals
+        type Side<'p> = (
+            JoinType,
+            &'p [Path],
+            &'p BTreeSet<usize>,
+            bool,
+            &'p [usize],
+            &'p [usize],
+        );
+        let mut sides: Vec<Side> = Vec::new();
         let opartial = &rels[other].partial[..];
         let (urels, urows) = match kind {
             Kind::Inner => {
@@ -791,7 +822,8 @@ impl Solver<'_, '_> {
                         _ => urows,
                     };
                     let q = self.exprs(quals);
-                    self.est.join_factors(jointype, &q, &[], urels, urows, inner_rows, LVL)
+                    self.est
+                        .join_factors(jointype, &q, &[], urels, urows, inner_rows, LVL)
                 }
                 _ => None,
             };
@@ -1064,9 +1096,8 @@ fn project(plan: Plan, tlist: &[Expr]) -> Plan {
         (keys.iter())
             .map(|k| {
                 let name = layout.get(k.col)?;
-                let col = (tlist.iter()).position(
-                    |e| matches!(e, Expr::Var(v) if (v.varno, v.varattno) == *name),
-                )?;
+                let col = (tlist.iter())
+                    .position(|e| matches!(e, Expr::Var(v) if (v.varno, v.varattno) == *name))?;
                 Some(SortKey { col, ..k.clone() })
             })
             .collect()

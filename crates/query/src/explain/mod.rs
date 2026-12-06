@@ -4755,6 +4755,8 @@ impl<'a> Estimator<'a> {
                     let cols = group.iter().map(|k| k.col);
                     let ng = if layout.is_empty() {
                         self.distinct_groups(child, lvl, cols, input.rows)
+                    } else if *split == AggSplit::Initial {
+                        self.partial_groups(child, lvl, group, input.rows)
                     } else {
                         self.groups(child, lvl, cols, input.rows)
                     };
@@ -4791,7 +4793,10 @@ impl<'a> Estimator<'a> {
                         width: 0,
                     }
                 } else {
-                    let ng = self.groups(child, lvl, group.iter().map(|k| k.col), input.rows);
+                    let ng = match split {
+                        AggSplit::Initial => self.partial_groups(child, lvl, group, input.rows),
+                        _ => self.groups(child, lvl, group.iter().map(|k| k.col), input.rows),
+                    };
                     let total = input.total
                         + trans.startup
                         + trans.per_tuple * input.rows
@@ -5702,6 +5707,85 @@ impl<'a> Estimator<'a> {
         cost::num_groups(self.cat, &exprs, input_rows, &|v| {
             self.group_rel(&rels, lvl, v)
         })
+    }
+
+    /// [`Self::groups`] of a Partial Agg's keys (eager aggregation): a key
+    /// equal by an inner join clause below to an earlier key of another
+    /// relation counts once (`add_unique_group_var`'s `exprs_known_equal`).
+    // ponytail: keeps the earlier key, not the one with fewer distinct values
+    fn partial_groups(&self, child: &'a Plan, lvl: usize, group: &[SortKey], rows: f64) -> f64 {
+        type Col = (usize, i16);
+        fn eqs(cat: &CatalogSnapshot, p: &Plan, out: &mut Vec<(Col, Col)>) {
+            let clauses = match p {
+                Plan::HashJoin {
+                    jointype: JoinType::Inner,
+                    hashclauses: a,
+                    joinqual: b,
+                    ..
+                }
+                | Plan::MergeJoin {
+                    jointype: JoinType::Inner,
+                    mergeclauses: a,
+                    joinqual: b,
+                    ..
+                } => a.iter().chain(b).collect(),
+                Plan::NestLoop {
+                    jointype: JoinType::Inner,
+                    joinqual,
+                    ..
+                } => joinqual.iter().collect(),
+                _ => Vec::new(),
+            };
+            for c in clauses {
+                if let Expr::Op(o) = c
+                    && o.args.len() == 2
+                    && cat
+                        .oper(o.opno)
+                        .is_some_and(|op| op.oprcanmerge || op.oprcanhash)
+                    && let (Expr::Var(a), Expr::Var(b)) =
+                        (cost::strip(&o.args[0]), cost::strip(&o.args[1]))
+                {
+                    out.push(((a.varno, a.varattno), (b.varno, b.varattno)));
+                }
+            }
+            for c in plan_children(p) {
+                eqs(cat, c, out);
+            }
+        }
+        let mut pairs = Vec::new();
+        eqs(self.cat, child, &mut pairs);
+        let equal = |a: (usize, i16), b: (usize, i16)| {
+            let mut seen = vec![a];
+            let mut i = 0;
+            while i < seen.len() {
+                let x = seen[i];
+                for &(l, r) in &pairs {
+                    for (from, to) in [(l, r), (r, l)] {
+                        if from == x && !seen.contains(&to) {
+                            seen.push(to);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            seen.contains(&b)
+        };
+        let cs: Vec<_> = (group.iter())
+            .filter_map(|k| group_col(child, k.col, lvl))
+            .collect();
+        let mut exprs: Vec<&Expr> = Vec::new();
+        for c in &cs {
+            let e = &*c.expr;
+            let dup = matches!(cost::strip(e), Expr::Var(v) if exprs.iter().any(|x| {
+                matches!(cost::strip(x), Expr::Var(w) if w.varno != v.varno
+                    && equal((w.varno, w.varattno), (v.varno, v.varattno)))
+            }));
+            if !dup {
+                exprs.push(e);
+            }
+        }
+        let rels = self.rels.borrow();
+        cost::num_groups(self.cat, &exprs, rows, &|v| self.group_rel(&rels, lvl, v))
     }
 
     /// A grouping Var's relation (`cost::RelInfo`).

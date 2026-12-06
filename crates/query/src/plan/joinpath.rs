@@ -3726,7 +3726,13 @@ impl<'a> Solver<'_, 'a> {
         if let Some(st) = eager {
             for (k, it) in p.items.iter().enumerate() {
                 if let Item::Rel(r) = it
-                    && let Some(g) = self.grouped_base(st, *r, (&rels[k].paths, &rels[k].partial), &p.ojs, &semis)
+                    && let Some(g) = self.grouped_base(
+                        st,
+                        *r,
+                        (&rels[k].paths, &rels[k].partial),
+                        &p.ojs,
+                        &semis,
+                    )
                 {
                     grouped.insert(1 << k, g);
                 }
