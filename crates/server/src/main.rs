@@ -197,9 +197,22 @@ impl Catalogs {
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
         shared: bool,
     ) -> Result<(), PgError> {
+        self.commit_as(&tx, || tx.commit_ref(), db, ddl, shared)
+    }
+
+    /// [`Catalogs::commit`] with the commit done by `commit` on `tx`
+    /// (which stays, as COMMIT in a procedure restarts it).
+    pub fn commit_as(
+        &self,
+        tx: &storage::Transaction,
+        commit: impl FnOnce() -> storage::Result<()>,
+        db: Oid,
+        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+        shared: bool,
+    ) -> Result<(), PgError> {
         let _one = self.committing.lock().unwrap();
         if !shared {
-            return self.publish(|| tx.commit(), db, ddl);
+            return self.publish(commit, db, ddl);
         }
         let c = &self.cluster;
         let have: Vec<_> = (self.map.lock().unwrap().iter())
@@ -214,13 +227,13 @@ impl Catalogs {
                 },
                 _ => &cur,
             };
-            if let Ok(Some(new)) = from.reread_shared(c, Some(&tx), None) {
+            if let Ok(Some(new)) = from.reread_shared(c, Some(tx), None) {
                 next.insert(d, (cur, Arc::new(new)));
             }
         }
         let mut m = self.map.lock().unwrap();
         self.generation.fetch_add(1, Ordering::Relaxed);
-        tx.commit()?;
+        commit()?;
         // The rest (loaded meanwhile, failed, or this database's after
         // someone else's DDL) rereads now, as committed.
         m.retain(|&d, cur| {
@@ -242,18 +255,6 @@ impl Catalogs {
             }
         });
         Ok(())
-    }
-
-    /// [`Catalogs::commit`] without shared catalog changes, the commit
-    /// itself done by `commit`.
-    pub fn commit_with(
-        &self,
-        commit: impl FnOnce() -> storage::Result<()>,
-        db: Oid,
-        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
-    ) -> Result<(), PgError> {
-        let _one = self.committing.lock().unwrap();
-        self.publish(commit, db, ddl)
     }
 
     /// `commit`, then database `db`'s changes published (`committing` held).
@@ -304,8 +305,9 @@ impl query::XactEnd for EndHook {
         start_time: i64,
     ) -> Result<Arc<CatalogSnapshot>, PgError> {
         if commit {
+            let shared = x.shared_catalogs_changed();
             self.catalogs
-                .commit_with(|| x.restart(true, start_time), self.db, ddl)?;
+                .commit_as(x, || x.restart(true, start_time), self.db, ddl, shared)?;
         } else {
             x.restart(false, start_time)?;
         }

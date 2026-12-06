@@ -549,6 +549,9 @@ pub struct Transaction {
     /// for the next storage call: none if `create_init_fork` follows (an
     /// unlogged relation's main fork is not logged).
     unlogged_check: Cell<Option<RelFileLocator>>,
+    /// Something in this transaction wrote a catalog every database
+    /// reads (roles, databases, tablespaces): other sessions must reread.
+    shared_catalogs: Cell<bool>,
     /// `default_toast_compression`: `p` (pglz) or `l` (lz4, the default as in
     /// a stock build with lz4).
     toast_compression: Cell<u8>,
@@ -643,6 +646,7 @@ impl Transaction {
             combos: RefCell::default(),
             pending_deletes: RefCell::default(),
             unlogged_check: Cell::new(None),
+            shared_catalogs: Cell::new(false),
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
             fillfactors: RefCell::default(),
@@ -1502,6 +1506,7 @@ impl Transaction {
     /// this object carry on in the new transaction.
     pub fn restart(&self, commit: bool, start_time: i64) -> Result<()> {
         let r = self.finish(commit);
+        self.shared_catalogs.set(false);
         *self.levels.borrow_mut() = vec![Level {
             subid: 1,
             ..Level::default()
@@ -1519,8 +1524,24 @@ impl Transaction {
         r
     }
 
+    /// This transaction changes shared catalogs.
+    pub fn note_shared_catalogs(&self) {
+        self.shared_catalogs.set(true);
+    }
+
+    /// Whether [`Self::note_shared_catalogs`] was called (a rolled back
+    /// subtransaction's too, which only costs a needless reread).
+    pub fn shared_catalogs_changed(&self) -> bool {
+        self.shared_catalogs.get()
+    }
+
     /// `CommitTransaction`: durable once this returns (WAL flushed).
     pub fn commit(self) -> Result<()> {
+        self.finish(true)
+    }
+
+    /// [`Self::commit`] for a caller that still holds `&self`.
+    pub fn commit_ref(&self) -> Result<()> {
         self.finish(true)
     }
 

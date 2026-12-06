@@ -154,10 +154,26 @@ pub fn changes_shared_catalogs(stmt: &Stmt) -> bool {
         | Stmt::DropRole(_)
         | Stmt::GrantRole(_)
         | Stmt::DropOwned(_)
-        | Stmt::ReassignOwned(_) => true,
-        Stmt::Rename(r) => r.rename_type == ObjectType::Role,
-        Stmt::Grant(g) => g.objtype == ObjectType::Database,
-        Stmt::AlterOwner(a) => a.object_type == ObjectType::Database,
+        | Stmt::ReassignOwned(_)
+        | Stmt::AlterRoleSet(_)
+        | Stmt::AlterDatabase(_)
+        | Stmt::AlterDatabaseRefreshColl(_)
+        | Stmt::AlterDatabaseSet(_)
+        | Stmt::CreateTableSpace(_)
+        | Stmt::DropTableSpace(_)
+        | Stmt::AlterTableSpaceOptions(_)
+        | Stmt::CreateSubscription(_)
+        | Stmt::AlterSubscription(_)
+        | Stmt::DropSubscription(_) => true,
+        Stmt::Rename(r) => matches!(
+            r.rename_type,
+            ObjectType::Role | ObjectType::Database | ObjectType::Tablespace
+        ),
+        Stmt::Grant(g) => matches!(g.objtype, ObjectType::Database | ObjectType::Tablespace),
+        Stmt::AlterOwner(a) => matches!(
+            a.object_type,
+            ObjectType::Database | ObjectType::Tablespace
+        ),
         _ => false,
     }
 }
@@ -254,6 +270,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         );
         level
     });
+    if changes_shared_catalogs(stmt) {
+        ctx.xact.note_shared_catalogs();
+    }
     let before = ctx.session.catalog.borrow().clone();
     let r = if crate::evtrig::applies(stmt, ctx) {
         crate::evtrig::process(sql, stmt, ctx)

@@ -366,6 +366,13 @@ impl Source<'_> {
     }
 }
 
+/// Whether `relid` is a shared catalog that [`CatalogSnapshot::reread_shared`]
+/// rereads: pg_authid, pg_auth_members, pg_database, pg_tablespace,
+/// pg_db_role_setting, pg_subscription.
+pub fn is_reread_shared(relid: Oid) -> bool {
+    matches!(relid, 1260 | 1261 | 1262 | 1213 | 2964 | 6100)
+}
+
 /// Every visible row of catalog `R` in `src`, found and described by `s`.
 fn read_all<R: Row>(c: &Cluster, src: &Source, s: &CatalogSnapshot) -> Result<Vec<R>> {
     let name = &s
