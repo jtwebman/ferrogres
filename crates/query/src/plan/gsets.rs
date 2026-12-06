@@ -297,14 +297,17 @@ impl super::Planner<'_, '_> {
         tlist: Vec<Expr>,
         qual: Vec<Expr>,
         ordered: bool,
+        pos: &[usize],
     ) -> Result<Vec<(Plan, super::Sorted)>> {
         let (q, cat) = (self.q, self.cat);
         let gc = &q.group_clause;
-        let col = |r: u32| {
+        // a sortgroupref's GROUP BY item, and its input column
+        let gci = |r: u32| {
             gc.iter()
                 .position(|g| g.tle_sort_group_ref == r)
                 .unwrap_or(0)
         };
+        let col = |r: u32| pos[gci(r)];
         let procs: Vec<Option<(Oid, Oid)>> = gc
             .iter()
             .map(|g| super::group_hash_procs(cat, g.eqop, super::sgc_type(q, g)))
@@ -465,10 +468,10 @@ impl super::Planner<'_, '_> {
         }
         // create_groupingsets_plan
         let key = |r: u32| -> Result<SortKey> {
-            let c = col(r);
-            if gc[c].sortop != 0 {
-                let e = &q.target_list[super::sort_group_col(&q.target_list, &gc[c])].expr;
-                super::sort_key(cat, &gc[c], c, Some(e.collation()))
+            let (i, c) = (gci(r), col(r));
+            if gc[i].sortop != 0 {
+                let e = &q.target_list[super::sort_group_col(&q.target_list, &gc[i])].expr;
+                super::sort_key(cat, &gc[i], c, Some(e.collation()))
             } else {
                 Ok(SortKey {
                     col: c,
@@ -507,7 +510,7 @@ impl super::Planner<'_, '_> {
                     .map(|&x| key(x))
                     .collect::<Result<Vec<_>>>()?;
                 let hashed = if r.is_hashed {
-                    let procs = r.clause.iter().map(|&x| procs[col(x)].unwrap()).collect();
+                    let procs = r.clause.iter().map(|&x| procs[gci(x)].unwrap()).collect();
                     let nbuckets = match &est {
                         Some(e) => e.cp.hashagg_buckets_in(
                             entry as usize,
@@ -543,7 +546,7 @@ impl super::Planner<'_, '_> {
             let by = one_sorted.then(|| {
                 (rollups[0].clause.iter())
                     .take_while(|r| common.contains(r))
-                    .map(|&x| gc[col(x)].clone())
+                    .map(|&x| gc[gci(x)].clone())
                     .collect::<Vec<_>>()
             });
             let child = match input_keys.filter(|k| sorted_input && !k.is_empty()) {

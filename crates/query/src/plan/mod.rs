@@ -4152,10 +4152,19 @@ impl Planner<'_, '_> {
         hash: bool,
     ) -> Result<Vec<(Plan, Sorted)>> {
         let q = self.q;
-        let groups: Vec<&Expr> = gc
+        let gc_groups: Vec<&Expr> = gc
             .iter()
             .map(|g| &q.target_list[sort_group_col(&q.target_list, g)].expr)
             .collect();
+        // make_group_input_target: the group key columns come first, in
+        // target list order (`pos`: each GROUP BY item's input column)
+        let mut order: Vec<usize> = (0..gc.len()).collect();
+        order.sort_by_key(|&i| sort_group_col(&q.target_list, &gc[i]));
+        let mut pos = vec![0; gc.len()];
+        for (c, &i) in order.iter().enumerate() {
+            pos[i] = c;
+        }
+        let groups: Vec<&Expr> = order.iter().map(|&i| gc_groups[i]).collect();
         let upper: Vec<&Expr> = q
             .target_list
             .iter()
@@ -4198,7 +4207,7 @@ impl Planner<'_, '_> {
                 match gc.iter().position(|g| {
                     t.ressortgroupref > 0 && g.tle_sort_group_ref == t.ressortgroupref
                 }) {
-                    Some(i) => agg_var(i + 1, &t.expr),
+                    Some(i) => agg_var(pos[i] + 1, &t.expr),
                     None => upper_expr(&t.expr, &groups, &mut aggs, &mut gfs, gsets),
                 }
             })
@@ -4219,7 +4228,7 @@ impl Planner<'_, '_> {
                         let c = (gc.iter())
                             .position(|c| c.tle_sort_group_ref == *r)
                             .unwrap_or(0);
-                        (c, (groups.get(c) != Some(&a)).then(|| a.clone()))
+                        (pos[c], (gc_groups.get(c) != Some(&a)).then(|| a.clone()))
                     })
                     .collect()
             })
@@ -4248,7 +4257,7 @@ impl Planner<'_, '_> {
                     child: child.map(Box::new),
                 },
             )?;
-            return self.agg_sets(input, aggs, grouping, layout, tlist, qual, ordered);
+            return self.agg_sets(input, aggs, grouping, layout, tlist, qual, ordered, &pos);
         }
         let procs: Option<Vec<(Oid, Oid)>> = if k == 0 || ordered {
             None
@@ -4272,7 +4281,7 @@ impl Planner<'_, '_> {
             if en {
                 let gk: Vec<_> = gc
                     .iter()
-                    .zip(&groups)
+                    .zip(&gc_groups)
                     .filter_map(|(sc, e)| keyed(self.cat, &q.target_list, sc, e))
                     .collect();
                 if gk.len() == k {
@@ -4318,15 +4327,15 @@ impl Planner<'_, '_> {
         let mut group = Vec::new();
         for (i, g) in gc.iter().enumerate() {
             group.push(if can_sort {
-                sort_key(self.cat, g, i, Some(groups[i].collation()))?
+                sort_key(self.cat, g, pos[i], Some(gc_groups[i].collation()))?
             } else {
                 SortKey {
-                    col: i,
+                    col: pos[i],
                     cmp_proc: 0,
                     reverse: false,
                     nulls_first: false,
                     // hashing under a nondeterministic collation needs it
-                    collation: Some(groups[i].collation()),
+                    collation: Some(gc_groups[i].collation()),
                 }
             });
         }
@@ -4376,7 +4385,7 @@ impl Planner<'_, '_> {
         let needed: Option<Vec<indxpath::PathKey>> = if !agg_sort.is_empty() {
             Some(agg_keys.iter().map(|k| k.0.clone()).collect())
         } else {
-            (gc.iter().zip(&groups))
+            (gc.iter().zip(&gc_groups))
                 .map(|(sc, e)| keyed(self.cat, &q.target_list, sc, e).map(|k| k.0))
                 .collect()
         };
