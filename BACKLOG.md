@@ -1992,6 +1992,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ (join paths, analyzejoins.rs, costing as needed)
 - done when: join hunks grouped by cause in a note (P1-266's groups are stale); any wrong-result or error hunk fixed; the two largest plan-shape groups fixed; hunk count down substantially without new failures in passlist files.
 
+### P1-291 small-file sweep: sysviews, sqljson_jsontable, returning, window, select_distinct, updatable_views (1-5 hunks each)
+- status: doing (p1-291)
+- deps: none
+- owns: whatever each hunk needs (small, focused commits per file)
+- done when: each listed file passes (or its leftover is a named backlog task); no new failures in passlist files.
+
+### P1-292 P1-288 leftovers: subselect (30 hunks)
+- status: todo
+- deps: P1-288
+- owns: crates/query/src/plan/
+- done when: unique-ified semi-join inner side takes expression keys projected below the Unique/HashAggregate (7; joinpath.rs unique_paths); PHVs in lateral output (11, likely shared with join); exists_to_any via AlternativeSubPlan chosen by cost in setrefs (3); volatility check before SQL-function inlining blocks pull-up (3); FOR UPDATE OF in view deparse (1); lateral VALUES join clause into a parameterized Values Scan (3).
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57, slice 1: temp files + sort + hash join)
 - deps: none
