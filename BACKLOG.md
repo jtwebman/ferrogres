@@ -1855,7 +1855,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: groupingsets matches: rollups use sorted input/index order (4), GROUPING(subplan) numbering and Group vs GroupAggregate (4), VALUES pulled up under grouping sets / initplans (4, may need P1-268), window sort key deparse, SRF hash key parens, VALUES output order.
 
 ### P1-270 eager aggregation (eager_aggregate, 22 hunks)
-- status: todo
+- status: doing (p1-270)
 - deps: P1-267, P1-266
 - owns: crates/query/src/planner/
 - done when: PG19 eager aggregation (pushing partial aggregation below joins: optimizer/path/allpaths.c / prep/prepagg.c eager agg, enable_eager_aggregate) matches eager_aggregate.
@@ -1908,7 +1908,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a GROUP BY whose keys are all dropped as constants (WHERE-constant or InitPlan value) plans a GroupAggregate with no Group Key that returns no rows on empty input (planner.c / nodeAgg.c AGG_SORTED with numCols 0), not a plain Agg (one row). aggregates hunk 1887, groupingsets 2419. Check that empty input gives zero rows.
 
 ### P1-275 single-row VALUES pull-up under grouping sets wraps constants as placeholders
-- status: todo
+- status: doing (p1-275)
 - deps: P1-268
 - owns: crates/query/src/plan/pullup.rs
 - done when: pull_up_simple_values uses no PHV wrapping (REPLACE_WRAP_NONE) like stock; groupingsets 2396/2543/2560 match (`(1 < 2)` not `((1) < (2))`).
