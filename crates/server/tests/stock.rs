@@ -8231,6 +8231,69 @@ fn row_lock_waits() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-43: heavyweight tuple locks. Three sessions updating one row queue
+/// in arrival order: the first waiter takes the row's tuple lock and
+/// sleeps on the holder's xid, the second waits for the tuple lock
+/// (`pg_locks` `tuple` rows), so as each one ends the next in line goes
+/// first. Same replies as stock.
+#[test]
+fn tuple_lock_queue() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let locks = "select locktype, page, tuple, mode, granted from pg_locks \
+                 where locktype = 'tuple' and relation = 'tq'::regclass \
+                 or locktype = 'transactionid' and not granted \
+                 order by locktype, granted desc";
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table tq (id int primary key, v int)")),
+        (0, Run("insert into tq values (1, 0)")),
+        (0, Run("begin")),
+        (0, Run("update tq set v = 1 where id = 1")),
+        (1, Run("begin")),
+        (
+            1,
+            Blocks("update tq set v = v * 10 + 2 where id = 1 returning v"),
+        ),
+        (2, Run("begin")),
+        (
+            2,
+            Blocks("update tq set v = v * 10 + 3 where id = 1 returning v"),
+        ),
+        (3, Run(locks)),
+        // (a commit would send both to the new version, racing as in stock)
+        (0, Run("rollback")),
+        (1, Await),
+        (2, Pending),
+        (3, Run(locks)),
+        (1, Run("commit")),
+        (2, Await),
+        (2, Run("commit")),
+        (3, Run(locks)),
+        // FOR UPDATE queues the same way; NOWAIT fails on the tuple lock
+        (0, Run("begin")),
+        (0, Run("select v from tq where id = 1 for update")),
+        (1, Run("begin")),
+        (1, Blocks("select v from tq where id = 1 for update")),
+        (2, Run("select v from tq where id = 1 for update nowait")),
+        (3, Run(locks)),
+        (0, Run("rollback")),
+        (1, Await),
+        (1, Run("rollback")),
+        (0, Run("drop table tq")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 4, steps), lock_steps(&ours, 4, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-33: object locks. Recording a dependency locks the referenced
 /// object (AccessShareLock), DROP locks what it deletes
 /// (AccessExclusiveLock): a DROP waits for the creator of a dependent and
