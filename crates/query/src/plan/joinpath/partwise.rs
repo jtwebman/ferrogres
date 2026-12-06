@@ -23,7 +23,7 @@
 //! partitions are partitionwise themselves, their Appends flattened.
 //!
 //! ponytail: no partial Appends of child joins, no other LATERAL
-//! references or join PlaceHolderVars.
+//! references (PlaceHolderVars with ph_lateral).
 
 use super::*;
 use crate::partition::{Bounds, PartKey};
@@ -45,12 +45,14 @@ pub(in crate::plan) struct Setup {
 
 /// The join search's LATERAL references and the parameters supplying them
 /// (`lateral_relids`, the scans' nested loop parameters,
-/// `direct_lateral_relids`, and the constant classes' relations).
+/// `direct_lateral_relids`, and the constant classes' relations), and its
+/// join PlaceHolderVars.
 pub(in crate::plan) type Lat<'x> = (
     &'x HashMap<usize, BTreeSet<usize>>,
     &'x HashMap<usize, Vec<(usize, Expr)>>,
     &'x HashMap<usize, BTreeSet<usize>>,
     &'x [BTreeSet<usize>],
+    &'x [JoinPhv],
 );
 
 /// A position of a partitioned join: its two inputs' partitions (indexes
@@ -85,6 +87,9 @@ pub(in crate::plan) struct Kid {
     pub lparams: HashMap<usize, Vec<(usize, Expr)>>,
     pub direct: HashMap<usize, BTreeSet<usize>>,
     pub const_ecs: Vec<BTreeSet<usize>>,
+    /// The join PlaceHolderVars over its partitions (their Vars the
+    /// parents', `adjust_appendrel_attrs` of the expressions).
+    pub phvs: Vec<JoinPhv>,
     /// (parent, member) of each partitioned table with a partition here.
     map: Vec<(usize, InhChild)>,
     /// Its sub-partitioned partitions' positions (their child joins'
@@ -160,6 +165,9 @@ impl Kid {
             const_ecs: (lat.3.iter())
                 .map(|rs| rs.iter().map(|&r| rel(r)).collect())
                 .collect(),
+            phvs: (lat.4.iter())
+                .map(|(r, a, e, at)| (*r, *a, tr(e), at.iter().map(|&x| rel(x)).collect()))
+                .collect(),
             map,
             sub: Vec::new(),
             eager: None,
@@ -176,11 +184,26 @@ impl Kid {
                     .filter(|(_, c)| setup.rels.contains_key(&c.rti))
                     .filter_map(|(_, c)| Some((c.rti, setup.rels[&c.rti].kids.get(j)?.clone()?)))
                     .collect();
-                let lat = (&kid.lateral, &kid.lparams, &kid.direct, &kid.const_ecs[..]);
+                let lat = (
+                    &kid.lateral,
+                    &kid.lparams,
+                    &kid.direct,
+                    &kid.const_ecs[..],
+                    &kid.phvs[..],
+                );
                 Kid::with_map(setup, m, &kid.clauses, &kid.members, &kid.req, lat)
             })
             .collect();
         kid
+    }
+
+    /// Its eager aggregation setup from the parents' `st`, and its
+    /// sub-partitioned partitions' positions' from its own.
+    pub(super) fn set_eager(&mut self, st: Option<&super::eager::Setup>) {
+        self.eager = st.and_then(|s| s.for_kid(self));
+        for k in &mut self.sub {
+            k.set_eager(self.eager.as_ref());
+        }
     }
 
     /// A parent's column as this position's partition's.
@@ -267,15 +290,6 @@ pub(super) struct PwJoin {
 }
 
 impl PwJoin {
-    /// Its partitions' grouped relations.
-    pub(super) fn set_grouped(&mut self, gs: Vec<Option<Box<super::eager::Grouped>>>) {
-        for (c, g) in self.kids.iter_mut().zip(gs) {
-            if let Some(c) = c {
-                c.grouped = g;
-            }
-        }
-    }
-
     /// `IS_PARTITIONED_REL`.
     fn partitioned(&self) -> bool {
         self.bounds.is_some() && !self.failed
@@ -754,7 +768,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             lparams: &kd.lparams,
             lkeys: self.lkeys,
             lat_quals: self.lat_quals,
-            phvs: self.phvs,
+            phvs: &kd.phvs,
             placeholders: self.placeholders,
             virt: self.virt,
             distinct: self.distinct,
@@ -1242,30 +1256,30 @@ impl<'s, 'a> Solver<'s, 'a> {
         }
     }
 
-    /// `setup_simple_grouped_rels` of a grouped base relation's
-    /// partitions (`build_simple_grouped_rel` of an other member rel).
-    /// (Per partition, for [`PwJoin::set_grouped`].)
-    pub(super) fn grouped_kids_base(
+    /// `setup_simple_grouped_rels` of a base relation's partitions
+    /// (`build_simple_grouped_rel` of an other member rel), a
+    /// sub-partitioned one's own partitions' too.
+    pub(super) fn set_kids_grouped(
         &self,
-        rel: &JoinRel,
+        rel: &mut JoinRel,
         ojs: &[Sj],
         semis: &[(usize, &SemiJoin, u32)],
-    ) -> Vec<Option<Box<super::eager::Grouped>>> {
-        let Some(pw) = rel.pw.as_deref() else {
-            return Vec::new();
+    ) {
+        let Some(pw) = rel.pw.as_deref_mut() else {
+            return;
         };
-        (pw.kids.iter().enumerate())
-            .map(|(i, c)| {
-                let (c, kid) = (c.as_ref()?, self.kids.get(pw.pos[i].2)?);
-                let (Some(st), [r]) =
-                    (kid.eager, &c.relids.iter().copied().collect::<Vec<_>>()[..])
-                else {
-                    return None;
-                };
-                let g = kid.grouped_base(st, *r, (&c.paths, &c.partial), ojs, semis);
-                g.map(Box::new)
-            })
-            .collect()
+        for (i, c) in pw.kids.iter_mut().enumerate() {
+            let (Some(c), Some(kid)) = (c, self.kids.get(pw.pos[i].2)) else {
+                continue;
+            };
+            let (Some(st), [r]) = (kid.eager, &c.relids.iter().copied().collect::<Vec<_>>()[..])
+            else {
+                continue;
+            };
+            c.grouped =
+                (kid.grouped_base(st, *r, (&c.paths, &c.partial), ojs, semis)).map(Box::new);
+            kid.set_kids_grouped(c, ojs, semis);
+        }
     }
 
     /// `generate_partitionwise_join_paths`' `generate_grouped_paths` of
@@ -1279,6 +1293,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             let (Some(c), Some(kid)) = (c, self.kids.get(pos[i].2)) else {
                 continue;
             };
+            // (a partitioned child join's own child joins first)
+            kid.grouped_kids_level(c, top);
             if let Some(st) = kid.eager {
                 let mut g = c.grouped.take();
                 kid.grouped_level(st, g.as_deref_mut(), c, top);
@@ -1532,11 +1548,21 @@ impl<'s, 'a> Solver<'s, 'a> {
     /// paths, its partition key expressions (`partexprs`) and their
     /// collations.
     /// Also each live child join's grouped paths (eager aggregation:
-    /// their solver, the paths).
+    /// their solver chain, the paths). A partitioned child join is
+    /// replaced by its own child joins (`create_ordinary_grouping_paths`
+    /// recursing), their keys added to the join's: grouped fully only if
+    /// every level's are grouping keys.
+    /// ponytail: a sub-level not grouped by its keys makes the whole
+    /// grouping partial (stock finalizes that level's own).
     #[allow(clippy::type_complexity)]
     pub(super) fn pw_input(
         &self,
-    ) -> Option<(Rc<Shape>, Vec<Vec<Expr>>, Vec<Oid>, Vec<(usize, Vec<Path>)>)> {
+    ) -> Option<(
+        Rc<Shape>,
+        Vec<Vec<Expr>>,
+        Vec<Oid>,
+        Vec<(Vec<usize>, Vec<Path>)>,
+    )> {
         let pj = self.top_pw.take()?;
         if !pj.partitioned() {
             return None;
@@ -1544,6 +1570,10 @@ impl<'s, 'a> Solver<'s, 'a> {
         let mut live = Vec::new();
         let mut grouped = Vec::new();
         let mut relids = BTreeSet::new();
+        let mut keys = pj.keys.clone();
+        let mut colls: Vec<Oid> = (self.base(&pj).key.cols.iter())
+            .map(|c| c.collation)
+            .collect();
         for (i, k) in pj.kids.iter().enumerate() {
             let Some(k) = k else { continue };
             if k.paths.is_empty() {
@@ -1552,30 +1582,81 @@ impl<'s, 'a> Solver<'s, 'a> {
             if self.is_dummy(&k.paths) {
                 continue;
             }
-            let kd = self.kids.get(pj.pos[i].2)?.kid?;
+            let ks = self.kids.get(pj.pos[i].2)?;
+            let kd = ks.kid?;
             relids.extend(k.relids.iter().map(|&r| kd.to_parent_rel(r)));
-            live.push((pj.pos[i].2, cheapest(&k.paths).shape.clone(), false));
-            let gp = (k.grouped.as_ref())
-                .filter(|g| !g.paths.is_empty() && !self.is_dummy(&g.paths))
-                .map_or(Vec::new(), |g| g.paths.clone());
-            grouped.push((pj.pos[i].2, gp));
+            let mut sub = Vec::new();
+            let shape = ks.pw_expand(k, vec![pj.pos[i].2], &mut grouped, &mut sub);
+            for (ks2, c) in sub {
+                keys.push(ks2.iter().map(|e| kd.to_parent(e)).collect());
+                colls.push(c);
+            }
+            live.push((pj.pos[i].2, shape, false));
         }
         if live.is_empty() || relids.len() < 2 {
             return None;
         }
-        let colls = self
-            .base(&pj)
-            .key
-            .cols
-            .iter()
-            .map(|c| c.collation)
-            .collect();
         Some((
             Rc::new(Shape::PwAppend(live, relids, None)),
-            pj.keys.clone(),
+            keys,
             colls,
             grouped,
         ))
+    }
+
+    /// Child join `k` (this solver's, at position chain `at`) for
+    /// partitionwise aggregation: its cheapest path and grouped paths, or
+    /// if partitioned itself, a plain Append of its child joins' (which
+    /// the parent's flattens, `pw_append`), their grouped paths, and its
+    /// key columns (over its relations, each with its collation) added to
+    /// `keys`.
+    fn pw_expand(
+        &self,
+        k: &JoinRel,
+        at: Vec<usize>,
+        out: &mut Vec<(Vec<usize>, Vec<Path>)>,
+        keys: &mut Vec<(Vec<Expr>, Oid)>,
+    ) -> Rc<Shape> {
+        if let Some(pj) = k.pw.as_deref().filter(|p| p.partitioned()) {
+            let (mut live, mut leaves, mut ks) = (Vec::new(), Vec::new(), Vec::new());
+            let mut ok = true;
+            for (x, c) in pj.kids.iter().enumerate() {
+                let Some(c) = c else { continue };
+                if self.is_dummy(&c.paths) {
+                    continue;
+                }
+                let s = pj.pos[x].2;
+                let (Some(sub), false) = (self.kids.get(s), c.paths.is_empty()) else {
+                    ok = false;
+                    break;
+                };
+                let Some(kd) = sub.kid else {
+                    ok = false;
+                    break;
+                };
+                let mut at = at.clone();
+                at.push(s);
+                let mut sk = Vec::new();
+                live.push((s, sub.pw_expand(c, at, &mut leaves, &mut sk), false));
+                ks.extend(sk.into_iter().map(|(es, c)| {
+                    let es: Vec<Expr> = es.iter().map(|e| kd.to_parent(e)).collect();
+                    (es, c)
+                }));
+            }
+            // (one live child join: no Append to flatten)
+            if ok && live.len() > 1 {
+                let colls = self.base(pj).key.cols.iter().map(|c| c.collation);
+                keys.extend(pj.keys.iter().cloned().zip(colls));
+                keys.extend(ks);
+                out.extend(leaves);
+                return Rc::new(Shape::PwAppend(live, k.relids.clone(), None));
+            }
+        }
+        let gp = (k.grouped.as_ref())
+            .filter(|g| !g.paths.is_empty() && !self.is_dummy(&g.paths))
+            .map_or(Vec::new(), |g| g.paths.clone());
+        out.push((at, gp));
+        cheapest(&k.paths).shape.clone()
     }
 
     /// An Append of child join paths (`create_append_path`, `cost_append`);
@@ -1709,17 +1790,33 @@ fn flatten(p: &Plan, tlist: &[Expr], layout: &[(usize, i16)]) -> Option<Vec<Plan
 }
 
 impl Builder<'_> {
-    /// Position `i`'s plan of `shape` projected to the parent's columns
-    /// (its own, as over the parents).
-    pub(super) fn pw_child(&self, i: usize, shape: &Rc<Shape>) -> Plan {
-        let kd = &self.kids[i];
+    /// The plan of `shape` at position chain `at` (a position, its
+    /// sub-partitioned partitions' position, ...) projected to the top
+    /// parent's columns (its own, as over the top parents).
+    pub(super) fn pw_child(&self, at: &[usize], shape: &Rc<Shape>) -> Plan {
+        let kd = &self.kids[at[0]];
         let b = Builder {
             clauses: &kd.clauses,
             members: &kd.members,
             lparams: &kd.lparams,
+            phvs: &kd.phvs,
             kids: &kd.sub,
             ..*self
         };
+        if at.len() > 1
+            && let Plan::Project {
+                tlist,
+                layout,
+                child,
+            } = b.pw_child(&at[1..], shape)
+        {
+            let layout = layout.iter().map(|&(r, a)| kd.back(r, a)).collect();
+            return Plan::Project {
+                tlist,
+                layout,
+                child,
+            };
+        }
         let p = b.build(shape);
         let layout: Vec<(usize, i16)> = p.layout();
         let tlist = (layout.iter())
@@ -1756,6 +1853,7 @@ impl Builder<'_> {
                     clauses: &kd.clauses,
                     members: &kd.members,
                     lparams: &kd.lparams,
+                    phvs: &kd.phvs,
                     kids: &kd.sub,
                     ..*self
                 };

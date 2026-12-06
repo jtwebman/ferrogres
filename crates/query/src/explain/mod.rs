@@ -4707,6 +4707,47 @@ impl<'a> Estimator<'a> {
         self.inh_rels.borrow_mut().insert((lvl, rti));
     }
 
+    /// A partitionwise join's Append of child joins: the parents of the
+    /// partitions they scan, sized like [`Self::append_rel`] (the join's
+    /// parent appendrels, `set_append_rel_size`), unless known already.
+    // ponytail: a partition's own parent only (multi-level: not the top's)
+    fn pw_join_rels(&self, children: &'a [Plan], lvl: usize) {
+        fn scans(p: &Plan, out: &mut Vec<usize>) {
+            match p {
+                Plan::SeqScan { scanrelid, .. }
+                | Plan::TidScan { scanrelid, .. }
+                | Plan::IndexScan { scanrelid, .. }
+                | Plan::BitmapHeapScan { scanrelid, .. } => out.push(*scanrelid),
+                _ => same_level_children(p)
+                    .into_iter()
+                    .for_each(|c| scans(c, out)),
+            }
+        }
+        let Some(members) = self.members_at(lvl) else {
+            return;
+        };
+        let mut rtis = Vec::new();
+        children.iter().for_each(|c| scans(c, &mut rtis));
+        let mut parents: HashMap<usize, RelStat> = HashMap::new();
+        {
+            let rels = self.rels.borrow();
+            for r in rtis {
+                let (Some(&(p, relid, _)), Some(s)) = (members.get(&r), rels.get(&(lvl, r))) else {
+                    continue;
+                };
+                let e = parents.entry(p).or_insert((0.0, 0.0, relid));
+                (e.0, e.1) = (e.0 + s.0, e.1 + s.1);
+            }
+        }
+        let mut rels = self.rels.borrow_mut();
+        for (p, s) in parents {
+            if let std::collections::hash_map::Entry::Vacant(e) = rels.entry((lvl, p)) {
+                e.insert(s);
+                self.inh_rels.borrow_mut().insert((lvl, p));
+            }
+        }
+    }
+
     /// The rows of `p`'s relation: a partial plan's estimate is per
     /// worker (costsize.c divides by `get_parallel_divisor`).
     pub(crate) fn rel_rows(&self, p: &'a Plan, lvl: usize) -> f64 {
@@ -5737,6 +5778,13 @@ impl<'a> Estimator<'a> {
             (self.rels.borrow_mut())
                 .entry((lvl, *apprelid))
                 .or_insert((e.rows, e.rows, 0));
+        } else if let Plan::Append {
+            children,
+            apprelid: 0,
+            ..
+        } = sh.exact.unwrap_or(p)
+        {
+            self.pw_join_rels(children, lvl);
         }
         let quals_done = matches!(
             p,
