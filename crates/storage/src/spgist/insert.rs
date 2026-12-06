@@ -765,8 +765,9 @@ impl Rel<'_> {
         (x.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
     }
 
-    /// `spgdoinsert`: `values` are the index columns (key first).
-    pub(crate) fn doinsert(&mut self, tid: Tid, values: &[Option<Datum>]) -> Result<()> {
+    /// `spgdoinsert`: `values` are the index columns (key first). `false`:
+    /// a page was locked by someone else: the row is not in yet, start over.
+    pub(crate) fn doinsert(&mut self, tid: Tid, values: &[Option<Datum>]) -> Result<bool> {
         let ix = self.ix;
         let is_null = values[0].is_none();
         let mut leaf_vals = values.to_vec();
@@ -790,11 +791,22 @@ impl Rel<'_> {
         };
         let mut parent: Option<Desc> = None;
         'outer: loop {
+            // two levels locked at a time: the parent's page and the
+            // current one; the child conditionally (cross-linked pages of
+            // two branches could deadlock): if someone has it, let go of
+            // everything and start over
+            let keep = parent.map(|p| p.blkno);
+            self.release_except(keep)?;
             let mut is_new = false;
             if current.blkno == INVALID_BLOCK {
                 let (b, n) = self.get_buffer(GBUF_LEAF | nulls, leaf_size.min(PAGE_CAPACITY))?;
                 current.blkno = b;
                 is_new = n;
+            } else if keep.is_none() {
+                self.lock(current.blkno)?;
+            } else if keep != Some(current.blkno) && !self.try_lock(current.blkno)? {
+                self.release_except(None)?;
+                return Ok(false);
             }
             let p = self.read(current.blkno)?;
             if stores_nulls(&p[..]) != is_null {
@@ -940,7 +952,8 @@ impl Rel<'_> {
         {
             self.set_last_used(par.blkno)?;
         }
-        Ok(())
+        self.release_except(None)?;
+        Ok(true)
     }
 }
 
@@ -1036,6 +1049,7 @@ pub fn build(x: &Transaction, ix: &SpgIndex, rows: Vec<(Tid, Vec<Option<Datum>>)
     r.load_cache()?;
     let n = rows.len() as f64;
     for (tid, values) in rows {
+        // a build locks nothing, so never starts over
         r.doinsert(tid, &values)?;
     }
     r.update_meta()?;
@@ -1045,9 +1059,14 @@ pub fn build(x: &Transaction, ix: &SpgIndex, rows: Vec<(Tid, Vec<Option<Datum>>)
 /// `spginsert`.
 pub fn insert(x: &Transaction, ix: &SpgIndex, values: &[Option<Datum>], tid: Tid) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut r = rel(&mut pool, c, ix, Fork::Main, x.xid_if_any().unwrap_or(0));
-    r.load_cache()?;
-    r.doinsert(tid, values)?;
+    loop {
+        r.load_cache()?;
+        if r.doinsert(tid, values)? {
+            break;
+        }
+        std::thread::yield_now();
+    }
     r.update_meta()
 }

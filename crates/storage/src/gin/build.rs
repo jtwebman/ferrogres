@@ -129,7 +129,7 @@ pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork) -> Result<()> {
 /// `gininsert` (as with `fastupdate = off`): index heap row `tid`.
 pub fn insert(x: &Transaction, ix: &GinIndex, entries: &[Key], tid: Tid) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut rel = Rel {
         pool: &mut pool,
         c,
@@ -185,6 +185,8 @@ impl Rel<'_> {
         let (tuple, delete) = if found {
             let old = nbtree::item(&stack[leaf].page[..], off).to_vec();
             if is_posting_tree(&old) {
+                // the leaf goes before the posting tree is locked
+                self.unlock(blk)?;
                 return self.insert_item_pointers(tuple_block(&old), items);
             }
             // matches gininsert.c ginEntryInsert

@@ -17,12 +17,21 @@
 //!
 //! Hash codes come from the caller (the opclass's support function 1).
 //!
+//! Concurrency as stock's (hash/README "Lock Definitions"): writers lock
+//! pages one by one through [`Buffers::write`](crate::bufmgr::Buffers::write),
+//! bucket pages before bitmap pages before the metapage, two buckets'
+//! primary pages lower bucket first. Scans and inserts keep the primary
+//! bucket page pinned ([`Pin`]) while in the bucket; squeezing it,
+//! cleaning up after its split or splitting it takes its cleanup lock
+//! (no other pin: VACUUM waits for one, splits and squeezes give up). A
+//! bucket's primary page holds the bucket count as of its last split, so
+//! a reader of an older metapage notices and retries.
+//!
 //! Not done (ponytail): LP_DEAD hints (never set: `_hash_kill_items`;
 //! `_hash_vacuum_one_page` only runs on stock-set ones), finishing a split
 //! a stock crash left half done (`_hash_finish_split`: scans still read
-//! such buckets right), and the cached metapage. Writers hold the page
-//! pool's lock for a whole insert or bucket cleanup and scans read the
-//! bucket they need under it at once, so no cleanup lock is ever refused.
+//! such buckets right; the bucket isn't split again), and the cached
+//! metapage (a copy is read each time).
 
 pub mod insert;
 pub mod vacuum;
@@ -520,7 +529,10 @@ pub(crate) struct Rel<'a> {
     pub xid: crate::TransactionId,
 }
 
-impl Rel<'_> {
+/// A buffer pin ([`Rel::pin`]), let go when dropped.
+pub(crate) type Pin<'a> = crate::bufmgr::BlockPin<'a>;
+
+impl<'a> Rel<'a> {
     /// A copy of block `blk` (`_hash_getbuf` + `_hash_checkpage(flags)`).
     pub fn read(&self, blk: u32, flags: u16) -> Result<Page> {
         let mut p = new_page();
@@ -582,8 +594,69 @@ impl Rel<'_> {
         Ok((p, m))
     }
 
-    /// Put a changed page back (`MarkBufferDirty`).
+    /// Block `blk` locked for change (`_hash_getbuf(HASH_WRITE)`): a copy
+    /// to change and [`Self::put`] back; held until [`Self::unlock`].
+    pub fn lock(&mut self, blk: u32, flags: u16) -> Result<Page> {
+        (self.pool).lock_page(&self.c.smgr, self.loc, self.fork, blk)?;
+        self.read(blk, flags)
+    }
+
+    /// [`Self::lock`] if no one else holds it (`ConditionalLockBuffer`).
+    fn try_lock(&mut self, blk: u32, flags: u16) -> Result<Option<Page>> {
+        let got = (self.pool).try_lock_page(&self.c.smgr, self.loc, self.fork, blk)?;
+        match got {
+            Some(_) => self.read(blk, flags).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// `LockBuffer(BUFFER_LOCK_UNLOCK)` / `_hash_relbuf` of a block held
+    /// (its changes are logged by then).
+    pub fn unlock(&mut self, blk: u32) -> Result<()> {
+        self.c.buffers.unlock(self.pool, self.loc, self.fork, blk)
+    }
+
+    pub fn meta_lock(&mut self) -> Result<(Page, Meta)> {
+        let p = self.lock(HASH_METAPAGE, LH_META_PAGE)?;
+        let m = Meta::read(&p[..]);
+        Ok((p, m))
+    }
+
+    /// A pin on block `blk`'s buffer, kept until dropped: while a scan or
+    /// writer has a bucket's primary page pinned, nobody gets its cleanup
+    /// lock (squeezes, split cleanups, splits of it wait or give up).
+    pub fn pin(&self, blk: u32) -> Result<Pin<'a>> {
+        let c: &'a Cluster = self.c;
+        c.buffers.pin_block(&c.smgr, self.loc, self.fork, blk)
+    }
+
+    /// `IsBufferCleanupOK` of block `blk`, held, which we have `pins`
+    /// [`Pin`]s on besides.
+    pub fn cleanup_ok(&self, blk: u32, pins: u32) -> bool {
+        self.pool.cleanup_ok(self.loc, self.fork, blk, pins)
+    }
+
+    /// `LockBufferForCleanup` of block `blk`, which `_pin` pins: locked
+    /// once no one else has it pinned.
+    // ponytail: polls (stock sleeps until the last other pin goes:
+    // BM_PIN_COUNT_WAITER); pins are held for one bucket's read or insert.
+    pub fn cleanup_lock(&mut self, blk: u32, flags: u16, _pin: &Pin) -> Result<Page> {
+        loop {
+            let p = self.lock(blk, flags)?;
+            if self.cleanup_ok(blk, 1) {
+                return Ok(p);
+            }
+            self.unlock(blk)?;
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
+
+    /// Put a changed page back (`MarkBufferDirty`); it must be locked.
     pub fn put(&mut self, blk: u32, p: &[u8]) -> Result<()> {
+        debug_assert!(
+            self.pool.holds(self.loc, self.fork, blk),
+            "hash block {blk} changed unlocked"
+        );
         let dst = (self.pool).page(&self.c.smgr, self.c.checksums(), self.loc, self.fork, blk)?;
         // a copy read before a record stamped the page keeps the newer LSN
         let lsn = crate::xlog::page_lsn(&dst[..]).max(crate::xlog::page_lsn(p));
@@ -595,8 +668,10 @@ impl Rel<'_> {
     }
 
     /// Put a page initialized from scratch (`_hash_pageinit`: `pd_lsn` 0,
-    /// so a record not marking it `WILL_INIT` carries its image).
+    /// so a record not marking it `WILL_INIT` carries its image); it must
+    /// be locked.
     pub fn put_new(&mut self, blk: u32, p: &[u8]) -> Result<()> {
+        debug_assert!(self.pool.holds(self.loc, self.fork, blk));
         let dst = (self.pool).page(&self.c.smgr, self.c.checksums(), self.loc, self.fork, blk)?;
         dst.copy_from_slice(p);
         Ok(())
@@ -611,8 +686,9 @@ impl Rel<'_> {
         self.pool.nblocks(&self.c.smgr, self.loc, self.fork)
     }
 
-    /// `_hash_getnewbuf`: block `blk`, at or before the end, as a freshly
-    /// initialized page (returned, not yet put).
+    /// `_hash_getnewbuf` / `_hash_getinitbuf`: block `blk`, at or before
+    /// the end, locked, as a freshly initialized page (returned, not yet
+    /// put). The callers hold the metapage, so no one else extends.
     pub fn newbuf(&mut self, blk: u32) -> Result<Page> {
         let n = self.nblocks()?;
         if blk > n {
@@ -623,17 +699,20 @@ impl Rel<'_> {
         }
         if blk == n {
             (self.pool).extend(&self.c.smgr, self.loc, self.fork, pageinit)?;
+        } else {
+            (self.pool).lock_page(&self.c.smgr, self.loc, self.fork, blk)?;
         }
         let mut p = new_page();
         pageinit(&mut p[..]);
         Ok(p)
     }
 
-    /// Extend the fork with zero pages up to `last`, which gets `p`
+    /// Extend the fork with zero pages up to `last`, which gets `p`, held
     /// (`_hash_alloc_buckets`' write past the end).
     pub fn extend_to(&mut self, last: u32, p: &[u8]) -> Result<()> {
         while self.nblocks()? < last {
-            (self.pool).extend(&self.c.smgr, self.loc, self.fork, |_| {})?;
+            let (blk, _) = (self.pool).extend(&self.c.smgr, self.loc, self.fork, |_| {})?;
+            self.unlock(blk)?;
         }
         let (_, dst) = (self.pool).extend(&self.c.smgr, self.loc, self.fork, |_| {})?;
         dst.copy_from_slice(p);
@@ -641,7 +720,8 @@ impl Rel<'_> {
     }
 
     /// Insert an `RM_HASH_ID` record; `blocks` (id, block, flags, data) in
-    /// id order, all of them put already.
+    /// id order, all of them put already (but a `REGBUF_NO_CHANGE` one,
+    /// which may be only pinned).
     pub fn log(
         &mut self,
         info: u8,
@@ -651,8 +731,6 @@ impl Rel<'_> {
         let mut r = crate::xlog::Record::new(crate::xlog::RM_HASH_ID, info, self.xid);
         r.main = main;
         for (id, blk, flags, data) in blocks {
-            // in the pool, for Buffers::log (a NO_CHANGE block may not be)
-            (self.pool).page(&self.c.smgr, self.c.checksums(), self.loc, self.fork, blk)?;
             *r.block(id, self.loc, self.fork, blk, flags) = data;
         }
         self.c.buffers.log(self.pool, &r).map(drop)
@@ -678,13 +756,18 @@ impl Rel<'_> {
 
 /// The heap TIDs of the index entries with hash code `hash`, in forward
 /// scan order (`_hash_first` + `_hash_next`; a backward scan returns them
-/// reversed). Dead items are skipped. A bucket being filled by a split
-/// stock left unfinished is read with the bucket it splits from.
-/// Serializable transaction `ssi` (if any) SIREAD-locks the primary
-/// bucket pages read (`_hash_first`).
+/// reversed). Dead items are skipped. Serializable transaction `ssi` (if
+/// any) SIREAD-locks the primary bucket pages read (`_hash_first`).
+///
+/// Concurrency as stock's (hash/README "The reader algorithm"): the
+/// bucket's primary page stays pinned while its chain is read page by
+/// page, so no squeeze or split cleanup runs in it meanwhile; a bucket
+/// being filled by a split is read without the tuples moved there, then
+/// the bucket it splits from, pinned before the new bucket's flag is
+/// checked again (so that split's cleanup waits for us).
 pub fn search(c: &Cluster, ix: &HashIndex, hash: u32, ssi: Option<u64>) -> Result<Vec<Tid>> {
-    let mut pool = c.buffers.lock();
-    let r = Rel {
+    let mut pool = c.buffers.share();
+    let mut r = Rel {
         pool: &mut pool,
         c,
         loc: ix.loc,
@@ -692,21 +775,59 @@ pub fn search(c: &Cluster, ix: &HashIndex, hash: u32, ssi: Option<u64>) -> Resul
         name: &ix.name,
         xid: 0,
     };
-    let (_, m) = r.meta()?;
-    let bucket = m.bucket_of(hash);
-    let blk = m.bucket_to_blkno(bucket);
+    let (bucket, blk, _pin, mut p, m) = r.bucket_page(hash, false)?;
     crate::predicate::lock_page(c, ssi, &ix.loc, Some(blk));
-    let p = r.read(blk, LH_BUCKET_PAGE)?;
+    let mut old = None;
+    if flag(&p[..]) & LH_BUCKET_BEING_POPULATED != 0 {
+        let oblk = m.bucket_to_blkno(oldbucket_from_newbucket(bucket));
+        let opin = r.pin(oblk)?;
+        r.read(oblk, LH_BUCKET_PAGE)?;
+        p = r.read(blk, LH_BUCKET_PAGE)?;
+        if flag(&p[..]) & LH_BUCKET_BEING_POPULATED != 0 {
+            old = Some((oblk, opin));
+        }
+    }
     let mut out = Vec::new();
-    let populated = flag(&p[..]) & LH_BUCKET_BEING_POPULATED != 0;
-    r.read_bucket(p, hash, populated, &mut out)?;
-    if populated {
-        let old = m.bucket_to_blkno(oldbucket_from_newbucket(bucket));
-        crate::predicate::lock_page(c, ssi, &ix.loc, Some(old));
-        let p = r.read(old, LH_BUCKET_PAGE)?;
+    r.read_bucket(p, hash, old.is_some(), &mut out)?;
+    if let Some((oblk, _opin)) = old {
+        crate::predicate::lock_page(c, ssi, &ix.loc, Some(oblk));
+        let p = r.read(oblk, LH_BUCKET_PAGE)?;
         r.read_bucket(p, hash, false, &mut out)?;
     }
     Ok(out)
+}
+
+impl<'a> Rel<'a> {
+    /// `_hash_getbucketbuf_from_hashkey`: the bucket of hash code `hash`,
+    /// its primary page's block, a pin on it and the page (locked if
+    /// `lock`), and the metapage as read. Retries while the bucket was
+    /// split after the metapage was read (its `hasho_prevblkno` holds
+    /// the bucket count as of its last split).
+    pub fn bucket_page(
+        &mut self,
+        hash: u32,
+        lock: bool,
+    ) -> Result<(u32, u32, Pin<'a>, Page, Meta)> {
+        let (_, mut m) = self.meta()?;
+        loop {
+            let bucket = m.bucket_of(hash);
+            let blk = m.bucket_to_blkno(bucket);
+            let pin = self.pin(blk)?;
+            let p = if lock {
+                self.lock(blk, LH_BUCKET_PAGE)?
+            } else {
+                self.read(blk, LH_BUCKET_PAGE)?
+            };
+            if prev(&p[..]) <= m.maxbucket {
+                return Ok((bucket, blk, pin, p, m));
+            }
+            if lock {
+                self.unlock(blk)?;
+            }
+            drop(pin);
+            m = self.meta()?.1;
+        }
+    }
 }
 
 impl Rel<'_> {

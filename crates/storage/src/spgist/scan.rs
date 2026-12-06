@@ -124,7 +124,7 @@ pub fn search(
     } else {
         (is_null, not_null)
     };
-    let pool = c.buffers.lock();
+    let pool = c.buffers.share();
     let mut s = Search {
         c,
         ix,

@@ -37,14 +37,10 @@
 //! ([`crate::localbuf`]), never logged nor checkpointed, and need no
 //! lock: a pool takes its session's out of the table while it uses them.
 //!
-//! ponytail: hash, gin and spgist writes, VACUUMs and scans still go
-//! through [`Buffers::lock`], one such writer at a time (the writer lock),
-//! concurrently with [`Buffers::write`] writers, whose pages they never
-//! touch. Their scans hold the lock too: they read several pages without
-//! the AM's concurrency handling (hash bucket pins and cleanup locks, gin
-//! rightlinks and the pending list's cleanup, spgist redirects), so the
-//! lock is what keeps their writers out. `create_database_dir` holds it
-//! while copying. A background writer is P2-1c.
+//! [`Buffers::lock`] (the writer lock: one such writer at a time,
+//! concurrently with [`Buffers::write`] writers) is left to
+//! `create_database_dir`, which holds it while copying, and to
+//! [`Buffers::flush`]. A background writer is P2-1c.
 
 use crate::localbuf::{LocalBuffers, LocalCounters};
 use crate::xlog::{self, Lsn, Record, Wal};
@@ -84,6 +80,33 @@ fn refcount(s: u32) -> u32 {
 
 fn usage(s: u32) -> u32 {
     (s & USAGE_MASK) >> USAGE_SHIFT
+}
+
+/// A buffer pin from [`Buffers::pin_block`], let go when dropped.
+pub(crate) struct BlockPin<'a> {
+    b: &'a Buffers,
+    i: Option<usize>,
+}
+
+impl Drop for BlockPin<'_> {
+    fn drop(&mut self) {
+        if let Some(i) = self.i {
+            self.b.unpin_frame(i);
+        }
+    }
+}
+
+/// A page lock from [`Buffers::page_lock`], let go when dropped.
+pub(crate) struct PageLock {
+    sh: Arc<Shared>,
+    key: (RelFileLocator, u32),
+}
+
+impl Drop for PageLock {
+    fn drop(&mut self) {
+        lk(&self.sh.page_locks).remove(&self.key);
+        self.sh.page_cv.notify_all();
+    }
 }
 
 /// A pinned local buffer (`Buffer` < 0), from [`Buffers::read_pinned`].
@@ -173,6 +196,10 @@ struct Shared {
     /// `LockRelationForExtension`, one per fork here).
     ext: Mutex<HashSet<(RelFileLocator, Fork)>>,
     ext_cv: Condvar,
+    /// The page locks held (lmgr.c `LockPage`, ExclusiveLock only: GIN's
+    /// pending-list cleanup lock on its metapage).
+    page_locks: Mutex<HashSet<(RelFileLocator, u32)>>,
+    page_cv: Condvar,
     /// Blocks a pool holds with no frame (every frame was pinned): others
     /// wait for them to be written out.
     frameless: Mutex<HashSet<Tag>>,
@@ -319,6 +346,8 @@ impl Shared {
             local_counters: Mutex::default(),
             ext: Mutex::default(),
             ext_cv: Condvar::new(),
+            page_locks: Mutex::default(),
+            page_cv: Condvar::new(),
             frameless: Mutex::default(),
             nblocks: RwLock::default(),
             logged: RwLock::default(),
@@ -1211,6 +1240,22 @@ impl Pool {
         rel.backend.is_some() || self.held.contains_key(&(rel, fork, blk))
     }
 
+    /// `IsBufferCleanupOK` of a block held for change: no one else has
+    /// its frame pinned (`pins`: the pins of ours on it besides the hold,
+    /// as [`Buffers::pin_frame`] gave). A temporary relation's block
+    /// always; one held without a frame never.
+    pub(crate) fn cleanup_ok(&self, rel: RelFileLocator, fork: Fork, blk: u32, pins: u32) -> bool {
+        if rel.backend.is_some() {
+            return true;
+        }
+        match self.held.get(&(rel, fork, blk)) {
+            Some(Held { idx: Some(i), .. }) => {
+                refcount(self.sh.state[*i].load(Ordering::Acquire)) == 1 + pins
+            }
+            _ => false,
+        }
+    }
+
     /// Let go of a block held for change that has no unlogged change
     /// (unlogged hints such as the FSM's, or a new page still zero);
     /// false (and kept) if it has one. Temporary relations' blocks have
@@ -1892,13 +1937,31 @@ impl Buffers {
             }
         }
         pool.need_writer();
+        // A block registered only for its cleanup lock (REGBUF_NO_CHANGE:
+        // hash's primary bucket page, pinned but not locked by the writer)
+        // isn't taken: a copy does for the record.
+        let mut copies: HashMap<Tag, Page> = HashMap::new();
         for b in &rec.blocks {
+            let tag = (b.rel, b.fork, b.blk);
+            if b.flags & xlog::REGBUF_NO_CHANGE != 0 && !pool.held.contains_key(&tag) {
+                let mut p = new_page();
+                let checksums = pool.sh.checksums;
+                pool.get(&self.smgr, checksums, b.rel, b.fork, b.blk, &mut p)?;
+                copies.insert(tag, p);
+                continue;
+            }
             // Changed under this guard, so held already.
-            pool.hold(&self.smgr, (b.rel, b.fork, b.blk), false)?;
+            pool.hold(&self.smgr, tag, false)?;
         }
         let lsn = {
             let pages: Vec<&[u8]> = (rec.blocks.iter())
-                .map(|b| &pool.held[&(b.rel, b.fork, b.blk)].page[..])
+                .map(|b| {
+                    let tag = (b.rel, b.fork, b.blk);
+                    match copies.get(&tag) {
+                        Some(p) => &p[..],
+                        None => &pool.held[&tag].page[..],
+                    }
+                })
                 .collect();
             self.with_wal(true, |w, smgr| {
                 let bytes = xlog::assemble(rec, &pages, w.redo);
@@ -1933,8 +1996,29 @@ impl Buffers {
 
     /// [`Self::log_touched`] of the blocks `pick` picks.
     fn log_touched_where(&self, pool: &mut Pool, pick: &dyn Fn(&Tag) -> bool) -> Result<()> {
+        self.log_changed_where(pool, pick)?;
+        pool.touched.retain(|t, _| !pick(t));
+        pool.return_held_where(pick);
+        Ok(())
+    }
+
+    /// Log the changes no record covered of blocks `blks` of `rel`'s
+    /// `fork` that `pool` holds, as `XLOG_FPI` images (one record for up
+    /// to 31 blocks: a split's pages go together), keeping them held.
+    pub fn log_changed(
+        &self,
+        pool: &mut Pool,
+        rel: RelFileLocator,
+        fork: Fork,
+        blks: &[u32],
+    ) -> Result<()> {
+        self.log_changed_where(pool, &|t: &Tag| {
+            t.0 == rel && t.1 == fork && blks.contains(&t.2)
+        })
+    }
+
+    fn log_changed_where(&self, pool: &mut Pool, pick: &dyn Fn(&Tag) -> bool) -> Result<()> {
         if pool.touched.is_empty() {
-            pool.return_held_where(pick);
             return Ok(());
         }
         let touched: Vec<(Tag, Option<Page>)> = pool.touched.extract_if(|t, _| pick(t)).collect();
@@ -1969,8 +2053,6 @@ impl Buffers {
                 self.log(pool, &rec)?;
             }
         }
-        pool.touched.retain(|t, _| !pick(t));
-        pool.return_held_where(pick);
         Ok(())
     }
 
@@ -2069,6 +2151,61 @@ impl Buffers {
 
     pub fn unpin_frame(&self, i: usize) {
         self.shared().unpin(i);
+    }
+
+    /// `LockPage(rel, blk, ExclusiveLock)` (`wait`) or
+    /// `ConditionalLockPage` (`None` if someone has it), held until the
+    /// guard drops.
+    // ponytail: not in pg_locks and no deadlock check: its only user
+    // (GIN's pending-list cleanup) waits for it holding nothing else.
+    pub(crate) fn page_lock(&self, rel: RelFileLocator, blk: u32, wait: bool) -> Option<PageLock> {
+        let sh = self.shared();
+        let mut g = lk(&sh.page_locks);
+        while !g.insert((rel, blk)) {
+            if !wait {
+                return None;
+            }
+            g = sh.page_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        Some(PageLock {
+            sh: sh.clone(),
+            key: (rel, blk),
+        })
+    }
+
+    /// A pin on block `blk`'s buffer ([`Self::pin_frame`]) kept until the
+    /// guard drops: while it lasts, a cleanup lock on the block
+    /// ([`Pool::cleanup_ok`]) is refused. A temporary relation's block
+    /// needs none (no one else sees it).
+    pub(crate) fn pin_block(
+        &self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+    ) -> Result<BlockPin<'_>> {
+        if rel.backend.is_some() {
+            return Ok(BlockPin { b: self, i: None });
+        }
+        for _ in 0..1000 {
+            if let Some(i) = self.pin_frame(smgr, rel, fork, blk) {
+                return Ok(BlockPin {
+                    b: self,
+                    i: Some(i),
+                });
+            }
+            // the read's error, if that's why; else every frame is pinned
+            let mut p = new_page();
+            self.read(smgr, rel, fork, blk, &mut p)?;
+            if page::verify(&p[..], blk, self.shared().checksums).is_err() {
+                return Err(invalid_page(&rel, fork, blk));
+            }
+            std::thread::yield_now();
+        }
+        Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "no unpinned buffers available"
+        ))
     }
 
     /// Whether a shared block's frame is pinned by anyone

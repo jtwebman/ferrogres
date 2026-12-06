@@ -20,8 +20,14 @@
 //! file; VACUUM doesn't report empty pages), and the per-backend relcache
 //! copy of the last-used-page cache: it is read from the metapage at each
 //! insert (stock writes it back there after every insert, so one session
-//! behaves the same). Writers hold the page pool's lock for a whole
-//! insert and scans read under it, so no conditional lock ever fails.
+//! behaves the same).
+//!
+//! Concurrency (spgist/README): an insert holds two levels locked, the
+//! child taken conditionally (if someone has it, it lets go and starts
+//! over), extra pages conditionally from the last-used-page cache;
+//! moving a tuple leaves a redirect. Scans read page copies and follow
+//! redirects; VACUUM locks one page at a time, keeps redirects a running
+//! transaction or snapshot may still need and follows newer ones.
 
 pub mod insert;
 pub mod scan;
@@ -616,6 +622,9 @@ pub(crate) struct Rel<'a> {
     pub fork: Fork,
     pages: HashMap<u32, Page>,
     dirty: Vec<u32>,
+    /// The pages locked ([`Self::lock`]; a build locks none: it holds
+    /// every page it touches till the end).
+    held: Vec<u32>,
     /// The last-used-page cache (`SpGistCache.lastUsedPages`).
     pub lup: Lup,
     /// `redirectXid`: the inserting transaction's XID.
@@ -634,6 +643,7 @@ impl<'a> Rel<'a> {
             fork,
             pages: HashMap::new(),
             dirty: Vec::new(),
+            held: Vec::new(),
             lup: [(INVALID_BLOCK, 0); CACHED_PAGES],
             xid: 0,
             is_build: false,
@@ -647,6 +657,51 @@ impl<'a> Rel<'a> {
             "index \"%s\" contains corrupted page at block %u", &self.ix.name, blk
         )
         .hint("Please REINDEX it.", vec![])
+    }
+
+    /// `LockBuffer(BUFFER_LOCK_EXCLUSIVE)` of block `blk`.
+    pub fn lock(&mut self, blk: u32) -> Result<()> {
+        if !self.is_build && !self.pool.holds(self.ix.loc, self.fork, blk) {
+            (self.pool).lock_page(&self.c.smgr, self.ix.loc, self.fork, blk)?;
+            self.pages.remove(&blk);
+            self.held.push(blk);
+        }
+        Ok(())
+    }
+
+    /// `ConditionalLockBuffer`: false if someone else has block `blk`.
+    pub fn try_lock(&mut self, blk: u32) -> Result<bool> {
+        if self.is_build || self.pool.holds(self.ix.loc, self.fork, blk) {
+            return Ok(true);
+        }
+        let got = (self.pool).try_lock_page(&self.c.smgr, self.ix.loc, self.fork, blk)?;
+        if got.is_none() {
+            return Ok(false);
+        }
+        self.pages.remove(&blk);
+        self.held.push(blk);
+        Ok(true)
+    }
+
+    /// `UnlockReleaseBuffer` of a locked block, its changes committed.
+    pub fn unlock(&mut self, blk: u32) -> Result<()> {
+        if self.is_build {
+            return Ok(());
+        }
+        debug_assert!(!self.dirty.contains(&blk), "uncommitted change");
+        self.pages.remove(&blk);
+        self.held.retain(|&b| b != blk);
+        (self.c.buffers).unlock(self.pool, self.ix.loc, self.fork, blk)
+    }
+
+    /// Unlock every page locked but `keep`.
+    pub fn release_except(&mut self, keep: Option<u32>) -> Result<()> {
+        for b in self.held.clone() {
+            if Some(b) != keep {
+                self.unlock(b)?;
+            }
+        }
+        Ok(())
     }
 
     /// A page to read (a working copy if one exists).
@@ -674,8 +729,12 @@ impl<'a> Rel<'a> {
         Ok(())
     }
 
-    /// A page to change (`MarkBufferDirty`).
+    /// A page to change (`MarkBufferDirty`); it must be locked.
     pub fn page(&mut self, blk: u32) -> Result<&mut [u8; BLCKSZ]> {
+        debug_assert!(
+            self.is_build || self.pool.holds(self.ix.loc, self.fork, blk),
+            "SP-GiST block {blk} changed unlocked"
+        );
         self.load(blk)?;
         if !self.dirty.contains(&blk) {
             self.dirty.push(blk);
@@ -747,23 +806,34 @@ impl<'a> Rel<'a> {
             ));
         }
         self.lup = read_lup(&p[..]);
+        if !self.is_build {
+            self.pages.remove(&METAPAGE_BLKNO);
+        }
         Ok(())
     }
 
-    /// `SpGistUpdateMetaPage`: not WAL-logged (as stock).
+    /// `SpGistUpdateMetaPage`: not WAL-logged (as stock); skipped if
+    /// someone else has the metapage locked.
     pub fn update_meta(&mut self) -> Result<()> {
+        if !self.try_lock(METAPAGE_BLKNO)? {
+            return Ok(());
+        }
         let lup = self.lup;
         write_lup(&mut self.page(METAPAGE_BLKNO)?[..], &lup);
         self.commit(None)?;
         if !self.is_build {
             self.pool.skip_wal(self.ix.loc, self.fork, METAPAGE_BLKNO);
         }
-        Ok(())
+        self.unlock(METAPAGE_BLKNO)
     }
 
-    /// `SpGistNewBuffer` (ponytail: no FSM): a zeroed block at the end.
+    /// `SpGistNewBuffer` (ponytail: no FSM): a zeroed block at the end,
+    /// locked.
     fn new_buffer(&mut self) -> Result<u32> {
         let (blk, _) = (self.pool).extend(&self.c.smgr, self.ix.loc, self.fork, |_| {})?;
+        if !self.is_build {
+            self.held.push(blk);
+        }
         Ok(blk)
     }
 
@@ -797,6 +867,7 @@ impl<'a> Rel<'a> {
                 bf |= GBUF_NULLS;
             }
             self.lup[bf as usize] = (blk, (BLCKSZ - page::HEADER_SIZE - OPAQUE) as i32);
+            self.unlock(blk)?;
         }
     }
 
@@ -815,7 +886,9 @@ impl<'a> Rel<'a> {
         if blk == INVALID_BLOCK {
             return Ok((self.alloc_new_buffer(flags)?, true));
         }
-        if free >= need {
+        // a page someone else has locked: a new one instead
+        let mine = self.pool.holds(self.ix.loc, self.fork, blk);
+        if free >= need && self.try_lock(blk)? {
             let want_leaf = flags & GBUF_PARITY_MASK == GBUF_LEAF;
             let want_nulls = flags & GBUF_NULLS != 0;
             let p = self.read(blk)?;
@@ -839,6 +912,9 @@ impl<'a> Rel<'a> {
                     self.lup[slot].1 = f - need;
                     return Ok((blk, false));
                 }
+            }
+            if !mine {
+                self.unlock(blk)?;
             }
         }
         Ok((self.alloc_new_buffer(flags)?, true))

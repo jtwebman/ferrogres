@@ -23,14 +23,16 @@ pub struct Stats {
     pub tuples_removed: f64,
 }
 
-/// `ginbulkdelete`.
+/// `ginbulkdelete`: each entry leaf, then the posting trees it points
+/// to, one leaf at a time; a page that loses TIDs is changed under its
+/// lock (read again there: inserts and splits go on meanwhile).
 pub fn bulk_delete(
     c: &Cluster,
     ix: &GinIndex,
     gone: &HashSet<Tid>,
     work_mem_kb: usize,
 ) -> Result<Stats> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut r = Rel {
         pool: &mut pool,
         c,
@@ -38,7 +40,7 @@ pub fn bulk_delete(
         stats: None,
         x: None,
     };
-    r.insert_cleanup(true, false, work_mem_kb)?;
+    r.insert_cleanup(true, false, true, work_mem_kb)?;
     let mut stats = Stats::default();
     let is_gone = |t: Tid| gone.contains(&t);
     // the leftmost entry leaf
@@ -51,45 +53,18 @@ pub fn bulk_delete(
         blk = tuple_block(nbtree::item(&p[..], 1));
     }
     loop {
-        let p = r.read(blk)?;
-        let mut np = p.clone();
-        let mut changed = false;
-        let mut roots = Vec::new();
-        for off in 1..=page::max_offset(&p[..]) {
-            let t = nbtree::item(&np[..], off).to_vec();
-            if is_posting_tree(&t) {
-                roots.push(tuple_block(&t));
-                continue;
+        let mut p = r.read(blk)?;
+        let mut v = vacuum_entry_page(ix, &p[..], &is_gone)?;
+        if v.0.is_some() {
+            p = r.lock(blk)?;
+            v = vacuum_entry_page(ix, &p[..], &is_gone)?;
+            if let Some(np) = &v.0 {
+                r.write(blk, &np[..])?;
             }
-            if nposting(&t) == 0 {
-                continue;
-            }
-            let items = read_posting(ix, &t)?;
-            let kept: Vec<Tid> = items.iter().copied().filter(|&t| !is_gone(t)).collect();
-            if kept.len() == items.len() {
-                continue;
-            }
-            stats.tuples_removed += (items.len() - kept.len()) as f64;
-            // ginVacuumEntryPage: the tuple re-formed in place
-            let key = tuple_key(ix, &t)?;
-            let seg = if kept.is_empty() {
-                Vec::new()
-            } else {
-                postinglist::compress(&kept, GIN_MAX_ITEM_SIZE).0
-            };
-            let nt = form_tuple(ix, &key, &seg, kept.len(), true)?.unwrap();
-            delete_item(&mut np[..], off);
-            if !nbtree::add_item(&mut np[..], &nt, nt.len(), off) {
-                return Err(error!(
-                    sqlstate::INTERNAL_ERROR,
-                    "failed to add item to index page in \"%s\"", &ix.name
-                ));
-            }
-            changed = true;
+            r.unlock(blk)?;
         }
-        if changed {
-            r.write(blk, &np[..])?;
-        }
+        let (_, roots, removed) = v;
+        stats.tuples_removed += removed as f64;
         for root in roots {
             // ginVacuumPostingTree: its leaves, left to right
             let mut b = root;
@@ -101,12 +76,16 @@ pub fn bulk_delete(
                 b = btree::posting_item(&p[..], 1).0;
             }
             loop {
-                let p = r.read(b)?;
-                let n = btree::leaf_items(&p[..]).len();
-                let (np, live) = vacuum_data_leaf(&p[..], &is_gone);
-                if let Some(np) = np {
-                    stats.tuples_removed += (n - live) as f64;
-                    r.write(b, &np[..])?;
+                let mut p = r.read(b)?;
+                if vacuum_data_leaf(&p[..], &is_gone).0.is_some() {
+                    p = r.lock(b)?;
+                    let n = btree::leaf_items(&p[..]).len();
+                    let (np, live) = vacuum_data_leaf(&p[..], &is_gone);
+                    if let Some(np) = np {
+                        stats.tuples_removed += (n - live) as f64;
+                        r.write(b, &np[..])?;
+                    }
+                    r.unlock(b)?;
                 }
                 if is_rightmost(&p[..]) {
                     break;
@@ -122,6 +101,55 @@ pub fn bulk_delete(
     Ok(stats)
 }
 
+/// `ginVacuumEntryPage`: entry leaf `p` without the TIDs `is_gone`
+/// picks (`None` if it loses none), the posting trees it points to, and
+/// how many TIDs went.
+#[allow(clippy::type_complexity)]
+fn vacuum_entry_page(
+    ix: &GinIndex,
+    p: &[u8],
+    is_gone: &dyn Fn(Tid) -> bool,
+) -> Result<(Option<Page>, Vec<u32>, usize)> {
+    let mut np = new_page();
+    np.copy_from_slice(p);
+    let mut changed = false;
+    let mut roots = Vec::new();
+    let mut removed = 0;
+    for off in 1..=page::max_offset(p) {
+        let t = nbtree::item(&np[..], off).to_vec();
+        if is_posting_tree(&t) {
+            roots.push(tuple_block(&t));
+            continue;
+        }
+        if nposting(&t) == 0 {
+            continue;
+        }
+        let items = read_posting(ix, &t)?;
+        let kept: Vec<Tid> = items.iter().copied().filter(|&t| !is_gone(t)).collect();
+        if kept.len() == items.len() {
+            continue;
+        }
+        removed += items.len() - kept.len();
+        // the tuple re-formed in place
+        let key = tuple_key(ix, &t)?;
+        let seg = if kept.is_empty() {
+            Vec::new()
+        } else {
+            postinglist::compress(&kept, GIN_MAX_ITEM_SIZE).0
+        };
+        let nt = form_tuple(ix, &key, &seg, kept.len(), true)?.unwrap();
+        delete_item(&mut np[..], off);
+        if !nbtree::add_item(&mut np[..], &nt, nt.len(), off) {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "failed to add item to index page in \"%s\"", &ix.name
+            ));
+        }
+        changed = true;
+    }
+    Ok((changed.then_some(np), roots, removed))
+}
+
 /// `ginvacuumcleanup`: the metapage's page and entry counts, free pages
 /// into the free space map; the index's tuples are the heap's
 /// (`num_heap_tuples`).
@@ -131,7 +159,7 @@ pub fn cleanup(
     num_heap_tuples: f64,
     work_mem_kb: usize,
 ) -> Result<Stats> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     Rel {
         pool: &mut pool,
         c,
@@ -139,7 +167,7 @@ pub fn cleanup(
         stats: None,
         x: None,
     }
-    .insert_cleanup(true, false, work_mem_kb)?;
+    .insert_cleanup(true, false, true, work_mem_kb)?;
     let npages = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
     let (mut entry_pages, mut data_pages, mut entries) = (0u32, 0u32, 0i64);
     let mut p = new_page();
@@ -174,6 +202,8 @@ pub fn cleanup(
     m.n_data_pages = data_pages;
     m.n_entries = entries;
     write_meta(&mut mp[..], &m);
+    c.buffers
+        .unlock(&mut pool, ix.loc, Fork::Main, GIN_METAPAGE_BLKNO)?;
     // IndexFreeSpaceMapVacuum
     crate::freespace::vacuum_range(&mut pool, c, ix.loc, 0, u32::MAX)?;
     Ok(Stats {

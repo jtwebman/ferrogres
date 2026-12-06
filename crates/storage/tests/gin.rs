@@ -7,11 +7,14 @@
 //! scans of stock's files must find what stock does.
 //! Skips when the stock binaries aren't built.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use storage::gin::{self, GinIndex, Key, build::BuildRow};
-use storage::{Attr, Cluster, Fork, RelFileLocator, Transaction, heapam, nbtree};
+use storage::{Attr, Cluster, Fork, RelFileLocator, Tid, Transaction, heapam, nbtree};
 use types::Datum;
 use types::array::{Array, Elem};
 
@@ -388,4 +391,319 @@ fn s_count(
             })
         })
         .count()
+}
+
+/// The TIDs a bitmap scan of `ix` for `key` collects: the pending list
+/// first, then the entry tree (`scanPendingInsert`, `startScanEntry`).
+fn scan_tids(c: &Cluster, ix: &GinIndex, key: &Key) -> Vec<Tid> {
+    let mut out = pending_tids(c, ix, key);
+    out.extend(gin::scan::entry_tids(c, ix, key, None).unwrap());
+    out
+}
+
+/// The pending list's rows with `key`. Each must be one of
+/// [`concurrent_writers`]' (`[1, id, id % 50]`): a list page read after
+/// it was deleted and reused shows other tuples (and debug builds check
+/// that no page read was deleted).
+fn pending_tids(c: &Cluster, ix: &GinIndex, key: &Key) -> Vec<Tid> {
+    let one = Key::norm(1, Datum::from_i32(1));
+    let mut out: Vec<Tid> = Vec::new();
+    for (t, keys) in gin::scan::pending_rows(c, ix, None).unwrap() {
+        let n = if keys.contains(&one) { keys.len() } else { 0 };
+        assert!(
+            (2..=3).contains(&n),
+            "{}: pending row {t:?}: {keys:?}",
+            ix.name
+        );
+        if keys.contains(key) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Concurrent GIN inserts with scans and VACUUM, through a small pool:
+/// writer threads insert and delete rows, each into `g_f` through the
+/// pending list (small enough that inserts keep cleaning it into the
+/// tree) and into `g_d` directly (entry and posting tree splits, posting
+/// lists turning into trees). Two threads look up every permanent row
+/// over and over, by its own key and by the key every row has (a big
+/// posting tree split under the scan); one VACUUMs heap and indexes.
+/// Each lookup must find its row (once, in `g_d`); a stuck thread fails
+/// the test. At rest each key's TIDs are its live rows', and stock's
+/// `gin_index_check` passes and its bitmap scans answer like its seqscans.
+#[test]
+fn concurrent_writers() {
+    let Some(bin) = bin_dir() else {
+        eprintln!("skipping: stock 19.0 binaries not found");
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = root.join(format!("gin-conc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(Command::new(bin.join("initdb"))
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--no-instructions",
+            "-D",
+        ])
+        .arg(&dir));
+    const PERMANENT: i32 = 300;
+    let s = Stock::at(&bin, dir.clone());
+    s.start();
+    s.psql(&format!(
+        "create table g (a int4[]);
+         insert into g select array[1, 1000000000 + i, i % 50] from generate_series(0, {}) i;
+         create index g_f on g using gin (a) with (fastupdate = on);
+         create index g_d on g using gin (a) with (fastupdate = off);
+         checkpoint;",
+        PERMANENT - 1
+    ));
+    let q = |sql: &str| -> u32 { s.psql(sql).trim().parse().unwrap() };
+    let db = q("select oid from pg_database where datname = 'postgres'");
+    let heap = q("select relfilenode from pg_class where relname = 'g'");
+    let ixf = gin_index(
+        db,
+        q("select relfilenode from pg_class where relname = 'g_f'"),
+        1,
+        "g_f",
+    );
+    let ixd = gin_index(
+        db,
+        q("select relfilenode from pg_class where relname = 'g_d'"),
+        1,
+        "g_d",
+    );
+    s.stop();
+    let hloc = RelFileLocator {
+        spc: storage::smgr::DEFAULT_TABLESPACE,
+        db,
+        rel: heap,
+        backend: None,
+    };
+    let hdesc = Arc::new(vec![Attr {
+        name: "a".into(),
+        typid: 1007,
+        len: -1,
+        byval: false,
+        align: b'i',
+        storage: b'x',
+    }]);
+    let (ixf, ixd) = (Arc::new(ixf), Arc::new(ixd));
+    let c = Arc::new(Cluster::open(&dir).unwrap());
+    c.set_shared_buffers(64);
+    let row_of = |id: i32| vec![Some(int_array(&[Some(1), Some(id), Some(id % 50)]))];
+    let rows = |c: &Arc<Cluster>| -> HashMap<Tid, i32> {
+        let x = Transaction::start(c);
+        let snap = x.snapshot();
+        let v = x
+            .scan(hloc, &snap)
+            .unwrap()
+            .map(|r| {
+                let r = r.unwrap();
+                let a = elems(&r.deform(c, &hdesc).unwrap()[0]).unwrap();
+                (r.tid, a[1].as_ref().unwrap().as_i32())
+            })
+            .collect();
+        drop(x);
+        v
+    };
+    let first = rows(&c);
+    assert_eq!(first.len(), PERMANENT as usize);
+    // rows that stay: the first ones, then the writers' committed ones
+    let perm: Arc<Mutex<Vec<(Tid, i32)>>> = Arc::new(Mutex::new(first.into_iter().collect()));
+    const THREADS: i32 = 6;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut workers = Vec::new();
+    for t in 0..THREADS {
+        let (c, ixf, ixd, hdesc, done, perm) = (
+            c.clone(),
+            ixf.clone(),
+            ixd.clone(),
+            hdesc.clone(),
+            done_tx.clone(),
+            perm.clone(),
+        );
+        workers.push(std::thread::spawn(move || {
+            let mut kept = 0;
+            // a cleanup batch of one list page, or of the whole list
+            let work_mem = if t % 2 == 0 { 64 } else { 1024 };
+            for round in 0..25 {
+                let x = Transaction::start(&c);
+                let mut tids = Vec::new();
+                for k in 0..100 {
+                    let id = 1000 + t * 100_000 + round * 1000 + k;
+                    let row = row_of(id);
+                    let tid = heapam::insert(&x, hloc, &hdesc, &row).unwrap();
+                    gin::fast::insert(&x, &ixf, &entries(&ixf, &row), tid, 64, work_mem).unwrap();
+                    gin::build::insert(&x, &ixd, &entries(&ixd, &row), tid).unwrap();
+                    tids.push((tid, id));
+                }
+                x.command_counter_increment().unwrap();
+                // most of them go again (dead entries for VACUUM)
+                for &(tid, _) in tids.iter().skip(10) {
+                    heapam::delete(&x, hloc, tid).unwrap().expect("own row");
+                }
+                if round % 4 == 3 {
+                    drop(x);
+                } else {
+                    x.commit().unwrap();
+                    kept += 10;
+                    perm.lock().unwrap().extend(&tids[..10]);
+                }
+            }
+            done.send(()).unwrap();
+            kept
+        }));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (side_tx, side_rx) = std::sync::mpsc::channel();
+    // sent when a side thread ends, panicking or not (join tells which)
+    struct Done(std::sync::mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let one = Key::norm(1, Datum::from_i32(1));
+    let scanners: Vec<_> = (0..2)
+        .map(|_| {
+            let (c, ixf, ixd, stop, perm, one) = (
+                c.clone(),
+                ixf.clone(),
+                ixd.clone(),
+                stop.clone(),
+                perm.clone(),
+                one.clone(),
+            );
+            let done = Done(side_tx.clone());
+            std::thread::spawn(move || {
+                let _done = done;
+                let mut scans = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let rows = perm.lock().unwrap().clone();
+                    for ix in [&ixf, &ixd] {
+                        let all: HashSet<Tid> = scan_tids(&c, ix, &one).into_iter().collect();
+                        for (tid, id) in &rows {
+                            assert!(all.contains(tid), "{}: key 1 lost {id} {tid:?}", ix.name);
+                        }
+                    }
+                    for (tid, id) in rows.iter().step_by(7) {
+                        let key = Key::norm(1, Datum::from_i32(*id));
+                        let got = gin::scan::entry_tids(&c, &ixd, &key, None).unwrap();
+                        let n = got.iter().filter(|&t| t == tid).count();
+                        assert_eq!(n, 1, "g_d: key {id}: {tid:?} found {n} times");
+                        let got = scan_tids(&c, &ixf, &key);
+                        assert!(got.contains(tid), "g_f: key {id}: {tid:?} lost");
+                    }
+                    scans += 1;
+                }
+                scans
+            })
+        })
+        .collect();
+    let vacuum = move |c: &Arc<Cluster>, ixs: &[&GinIndex]| -> f64 {
+        let mut removed = 0.0;
+        let x = Transaction::start(c);
+        let params = storage::vacuumlazy::Params {
+            index_cleanup: Some(true),
+            aggressive: false,
+            freeze: false,
+            nindexes: ixs.len(),
+            old_rel_pages: 0,
+            old_rel_tuples: 0.0,
+        };
+        let mut bulk = |gone: &HashSet<Tid>| -> storage::Result<()> {
+            for ix in ixs {
+                removed += gin::vacuum::bulk_delete(c, ix, gone, 1024)?.tuples_removed;
+            }
+            Ok(())
+        };
+        let out = storage::vacuumlazy::vacuum_heap(&x, hloc, &params, &mut bulk).unwrap();
+        for ix in ixs {
+            gin::vacuum::cleanup(c, ix, out.new_rel_tuples, 1024).unwrap();
+        }
+        x.commit().unwrap();
+        removed
+    };
+    let vac = {
+        let (c, ixf, ixd, stop) = (c.clone(), ixf.clone(), ixd.clone(), stop.clone());
+        let done = Done(side_tx.clone());
+        std::thread::spawn(move || {
+            let _done = done;
+            let mut removed = 0.0;
+            while !stop.load(Ordering::Relaxed) {
+                removed += vacuum(&c, &[&ixf, &ixd]);
+                // leave the pending list to grow and the inserts to clean it
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            removed
+        })
+    };
+    // the pending list alone, read over and over as cleanups delete it
+    let pending = {
+        let (c, ixf, stop) = (c.clone(), ixf.clone(), stop.clone());
+        let done = Done(side_tx.clone());
+        std::thread::spawn(move || {
+            let _done = done;
+            let mut scans = 0;
+            while !stop.load(Ordering::Relaxed) {
+                pending_tids(&c, &ixf, &Key::norm(1, Datum::from_i32(1)));
+                scans += 1;
+            }
+            scans
+        })
+    };
+    for _ in 0..THREADS {
+        (done_rx.recv_timeout(Duration::from_secs(300))).expect("a writer is stuck (deadlock?)");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for _ in 0..4 {
+        (side_rx.recv_timeout(Duration::from_secs(300))).expect("VACUUM or a scan is stuck");
+    }
+    for h in scanners.into_iter().chain([pending]) {
+        assert!(h.join().unwrap() > 0);
+    }
+    assert!(vac.join().unwrap() > 0.0, "VACUUM removed nothing");
+    let kept: i32 = workers.into_iter().map(|h| h.join().unwrap()).sum();
+    // at rest, after a last VACUUM (which empties the pending list): each
+    // key's TIDs are its live rows'
+    vacuum(&c, &[&ixf, &ixd]);
+    let live = rows(&c);
+    assert_eq!(live.len(), (PERMANENT + kept) as usize);
+    let want: HashSet<Tid> = live.keys().copied().collect();
+    for ix in [&ixf, &ixd] {
+        assert!(gin::scan::pending_rows(&c, ix, None).unwrap().is_empty());
+        let got = gin::scan::entry_tids(&c, ix, &one, None).unwrap();
+        let set: HashSet<Tid> = got.iter().copied().collect();
+        assert_eq!(set.len(), got.len(), "{}: a tid twice", ix.name);
+        assert_eq!(set, want, "{}: key 1", ix.name);
+        for (tid, id) in &live {
+            let key = Key::norm(1, Datum::from_i32(*id));
+            let got = gin::scan::entry_tids(&c, ix, &key, None).unwrap();
+            assert_eq!(got, vec![*tid], "{}: key {id}", ix.name);
+        }
+    }
+    c.shutdown().unwrap();
+    drop(c);
+    s.start();
+    s.psql("create extension amcheck");
+    for n in ["g_f", "g_d"] {
+        s.psql(&format!("select gin_index_check('{n}')"));
+    }
+    assert_eq!(q("select count(*) from g"), (PERMANENT + kept) as u32);
+    for q in [
+        "select count(*) from g where a @> '{1}'",
+        "select count(*) from g where a && '{7, 1000000005, 1001003}'",
+        "select count(*) from g where a @> '{1, 13}'",
+    ] {
+        let seq = s.psql(q);
+        let idx = s.psql(&format!("set enable_seqscan = off; {q}"));
+        assert_eq!(seq, idx.trim_start_matches("SET\n"), "{q}");
+    }
+    s.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }
