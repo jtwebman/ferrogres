@@ -30,10 +30,16 @@ fn func_parallel(cat: &CatalogSnapshot, f: Oid) -> u8 {
 /// `max_parallel_hazard_walker` over `e` (sublinks' queries included):
 /// the worst of its functions' `proparallel` and its other constructs.
 pub(crate) fn hazard(cat: &CatalogSnapshot, e: &Expr) -> u8 {
+    hazard_in(cat, e, &[])
+}
+
+/// [`hazard`] where the Params `set` are set below the Gather (a nested
+/// loop's, `safe_param_ids`).
+fn hazard_in(cat: &CatalogSnapshot, e: &Expr, set: &[usize]) -> u8 {
     let mut max = SAFE;
     // an uncorrelated SubPlan's output Params, safe in its test
     // expression (`safe_param_ids`)
-    let mut safe_params = Vec::new();
+    let mut safe_params = set.to_vec();
     walk_expr(e, 0, &mut |e, _| {
         if let Expr::SubPlan(sp) = e
             && sp.par_params.is_empty()
@@ -80,6 +86,14 @@ fn rank_max(a: u8, b: u8) -> u8 {
 /// `is_parallel_safe` of a list of expressions.
 pub(crate) fn safe<'e>(cat: &CatalogSnapshot, es: impl IntoIterator<Item = &'e Expr>) -> bool {
     es.into_iter().all(|e| hazard(cat, e) == SAFE)
+}
+
+fn safe_in<'e>(
+    cat: &CatalogSnapshot,
+    es: impl IntoIterator<Item = &'e Expr>,
+    set: &[usize],
+) -> bool {
+    es.into_iter().all(|e| hazard_in(cat, e, set) == SAFE)
 }
 
 /// standard_planner's `parallelModeOK`: a SELECT without FOR UPDATE, data
@@ -524,8 +538,14 @@ fn temp(cat: &CatalogSnapshot, relid: Oid) -> bool {
 /// temporary table, Gather, row locking or window function), every
 /// expression parallel safe.
 pub(crate) fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
-    let ex = |es: &[Expr]| safe(cat, es);
-    let ps = |p: &Plan| plan_safe(cat, p);
+    plan_safe_in(cat, p, &[])
+}
+
+/// [`plan_safe`] where the Params `set` are set above `p`, below the
+/// Gather (a nested loop's parameters for its inner side).
+fn plan_safe_in(cat: &CatalogSnapshot, p: &Plan, set: &[usize]) -> bool {
+    let ex = |es: &[Expr]| safe_in(cat, es, set);
+    let ps = |p: &Plan| plan_safe_in(cat, p, set);
     match p {
         Plan::Result { tlist, qual, child } => {
             ex(tlist) && ex(qual) && child.as_deref().is_none_or(ps)
@@ -539,7 +559,9 @@ pub(crate) fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
         } => sample.is_none() && !temp(cat, *relid) && ex(qual),
         Plan::IndexScan {
             relid, qual, index, ..
-        } => !temp(cat, *relid) && ex(qual) && index.quals.iter().all(|q| safe(cat, [&q.1])),
+        } => {
+            !temp(cat, *relid) && ex(qual) && index.quals.iter().all(|q| safe_in(cat, [&q.1], set))
+        }
         Plan::BitmapHeapScan {
             relid,
             qual,
@@ -547,7 +569,9 @@ pub(crate) fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
             bitmap,
             ..
         } => !temp(cat, *relid) && ex(qual) && ex(recheck) && ps(bitmap),
-        Plan::BitmapIndexScan { index, .. } => index.quals.iter().all(|q| safe(cat, [&q.1])),
+        Plan::BitmapIndexScan { index, .. } => {
+            index.quals.iter().all(|q| safe_in(cat, [&q.1], set))
+        }
         Plan::BitmapAnd { children, .. }
         | Plan::BitmapOr { children, .. }
         | Plan::Append { children, .. } => children.iter().all(ps),
@@ -556,14 +580,14 @@ pub(crate) fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
             qual,
             tidcond,
             ..
-        } => !temp(cat, *relid) && ex(qual) && safe(cat, [tidcond]),
+        } => !temp(cat, *relid) && ex(qual) && safe_in(cat, [tidcond], set),
         Plan::ValuesScan { lists, qual, .. } => ex(qual) && lists.iter().all(|l| ex(l)),
         Plan::FunctionScan {
             functions,
             qual,
             child: None,
             ..
-        } => ex(qual) && functions.iter().all(|f| safe(cat, [&f.funcexpr])),
+        } => ex(qual) && functions.iter().all(|f| safe_in(cat, [&f.funcexpr], set)),
         Plan::SubqueryScan { child, qual, .. } => ex(qual) && ps(child),
         Plan::NestLoop {
             outer,
@@ -572,7 +596,11 @@ pub(crate) fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
             qual,
             params,
             ..
-        } => params.is_empty() && ex(joinqual) && ex(qual) && ps(outer) && ps(inner),
+        } => {
+            let mut inner_set = set.to_vec();
+            inner_set.extend(params.iter().map(|p| p.0));
+            ex(joinqual) && ex(qual) && ps(outer) && plan_safe_in(cat, inner, &inner_set)
+        }
         Plan::HashJoin {
             outer,
             inner,
@@ -599,10 +627,10 @@ pub(crate) fn plan_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
             count,
             child,
             ..
-        } => safe(cat, offset.iter().chain(count)) && ps(child),
+        } => safe_in(cat, offset.iter().chain(count), set) && ps(child),
         Plan::Agg { aggs, child, .. } => {
             aggs.iter()
-                .all(|a| safe(cat, [&Expr::Aggref(Box::new(a.clone()))]))
+                .all(|a| safe_in(cat, [&Expr::Aggref(Box::new(a.clone()))], set))
                 && ps(child)
         }
         Plan::SetOp { left, right, .. } => ps(left) && ps(right),
