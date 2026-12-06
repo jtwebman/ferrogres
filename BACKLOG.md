@@ -1963,7 +1963,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the two LATERAL hunks that error (TABLESAMPLE one, 2448) run like stock (errors first: they are failures); then multi-level partitioning RTEs for intermediate partitioned tables (9 partition_join + 6 partition_aggregate hunks), FULL-join subqueries with WHERE not pulled up (6), PHV/COALESCE subquery outputs (5), semi joins / nested IN (3), redundant child Join Filter (4), ordered/fractional child-join Appends (3).
 
 ### P1-286 FOR UPDATE over a UNION ALL subquery in FROM must error like stock
-- status: todo
+- status: doing (p1-286)
 - deps: none
 - owns: crates/query/src/analyze (row mark checks)
 - done when: `SELECT ... FROM (SELECT ... UNION ALL SELECT ...) s FOR UPDATE` raises "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT" like stock (analyze.c transformLockingClause / CheckSelectLocking recursing into subqueries; also DISTINCT/GROUP BY/aggregates/window in the subquery). Found by P1-282.
