@@ -144,3 +144,36 @@ select count(*) from sj1 where a in (select c from sj2 where sj2.a = sj1.a);
 explain select * from sj1 where a in (select a from sj2 where sj2.c = sj1.a);
 explain select * from sj1 join sj3 on sj1.a = sj3.c join sj2 on sj2.a = sj3.c;
 select count(*) from sj1 join sj3 on sj1.a = sj3.c join sj2 on sj2.a = sj3.c;
+
+-- P1-288: NOT IN as an anti join when nothing can be NULL; IN (VALUES)
+-- of constants as = ANY (array); sublinks in ON quals; a lateral WITH
+-- query reading the outer row restarts per row
+create table nn1 (id int not null, val int not null);
+create table nn2 (id int, val int);
+insert into nn1 select g, g % 7 from generate_series(1, 50) g;
+insert into nn2 select g, case when g % 5 = 0 then null else g end from generate_series(1, 40) g;
+analyze nn1;
+analyze nn2;
+explain (costs off) select * from nn1 where id not in (select id from nn1 where val > 3);
+select count(*) from nn1 where id not in (select id from nn1 where val > 3);
+explain (costs off) select * from nn1 where id not in (select id from nn2);
+explain (costs off) select * from nn1 where id not in (select id from nn2 where id is not null);
+select count(*) from nn1 where id not in (select id from nn2 where id is not null);
+explain (costs off) select * from nn1 a left join nn1 b on a.id = b.id where b.id not in (select id from nn1);
+explain (costs off) select * from nn1 a left join nn1 b on b.id not in (select val from nn1);
+explain (costs off) select * from nn1 where (id, val) not in (select id, val from nn1);
+explain (costs off) select * from nn1 where id not in (select id from nn1 group by id);
+explain (costs off) select * from nn1 where coalesce(val, 0) not in (select id from nn1);
+explain (costs off) select * from nn1 where id in (values (1), (2), (30));
+select * from nn1 where id in (values (1), (2), (30)) order by id;
+explain (costs off) select * from nn1 where 1.0::integer in (values (1), (3));
+explain (costs off) select * from nn1 where (id, val) in (values (1, 1), (14, 0));
+explain (costs off) select * from nn1 a join nn2 b on a.id in (select val from nn2 c where c.id = b.id);
+explain (costs off) select * from nn1 a left join nn2 b on b.val in (select c.val from nn2 c where c.id = b.id);
+select sum(o.val), sum(ss.a) from nn1 o cross join lateral (
+  with recursive x(a) as (select o.val as a union select a + 1 from x where a < 10)
+  select * from x) ss;
+explain (verbose, costs off) with x as materialized (select * from nn1)
+select * from (with y as (select * from x) select * from y) ss;
+explain (verbose, costs off) select * from (select val, count(*) from nn1 group by 1) ss;
+drop table nn1, nn2;
