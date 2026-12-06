@@ -582,6 +582,18 @@ impl CatalogSnapshot {
             e.set("relname", name(&oc.relname));
             e.set("relispartition", boolean(oc.relispartition));
         })?;
+        // index_concurrently_create_copy: the copy keeps the columns' statistics targets
+        let targets: std::collections::HashMap<i16, Option<i16>> = self
+            .columns(old)
+            .iter()
+            .map(|a| (a.attnum, a.attstattarget))
+            .collect();
+        self.update_atts(
+            x,
+            &mut rows,
+            |a| a.attrelid == new,
+            |a, e| e.set("attstattarget", targets.get(&a.attnum).copied().flatten().and_then(int2)),
+        )?;
         let oi = self.index(old).expect("old index").clone();
         let new_rows = self.update::<PgIndex>(
             x,
