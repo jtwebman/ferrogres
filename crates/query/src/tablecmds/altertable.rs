@@ -631,6 +631,34 @@ fn fk_enforceability_rec(
     Ok(())
 }
 
+/// `ATCheckCheckConstrHasEnforcedParent`: a parent with a matching
+/// enforced constraint that stays enforced (not in `changing`, or itself
+/// kept enforced by another such parent).
+fn has_enforced_parent(
+    cat: &CatalogSnapshot,
+    con: &catalog::PgConstraint,
+    changing: &[Oid],
+) -> Option<Oid> {
+    if con.coninhcount <= 0 {
+        return None;
+    }
+    let part = cat.rel(con.conrelid).is_some_and(|r| r.relispartition);
+    cat.inheritance_parents(con.conrelid)
+        .into_iter()
+        .find(|&p| {
+            cat.constraints_of(p).any(|k| {
+                k.conname == con.conname
+                    && k.contypid == 0
+                    && k.contype == b'c'
+                    && !k.connoinherit
+                    && k.conenforced
+                    && (part
+                        || !changing.contains(&k.oid)
+                        || has_enforced_parent(cat, k, changing).is_some())
+            })
+        })
+}
+
 /// `ATExecAlterCheckConstrEnforceability`; `changing`: the constraints
 /// this command is changing to NOT ENFORCED (empty when not recursing).
 fn check_enforceability(
@@ -646,22 +674,7 @@ fn check_enforceability(
     let mut target = enforced;
     // A parent that stays ENFORCED keeps the child ENFORCED.
     if !enforced && (!recursing || !rel.relispartition) && con.coninhcount > 0 {
-        let parent = tab
-            .cur
-            .inheritance_parents(con.conrelid)
-            .into_iter()
-            .find_map(|p| {
-                (tab.cur.constraints_of(p))
-                    .find(|k| {
-                        k.conname == con.conname
-                            && k.contypid == 0
-                            && k.contype == b'c'
-                            && !k.connoinherit
-                            && k.conenforced
-                            && !changing.contains(&k.oid)
-                    })
-                    .map(|_| p)
-            });
+        let parent = has_enforced_parent(&tab.cur, con, changing);
         if let Some(p) = parent {
             if !recursing {
                 return Err(error!(
@@ -795,7 +808,7 @@ fn constraint_inheritability(
                 x,
                 cc.oid,
                 (true, cc.coninhcount - 1, cc.connoinherit),
-                None,
+                false,
             )?;
         } else {
             let cmd = super::not_null_cmd(&con.conname, &col, true);

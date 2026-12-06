@@ -535,7 +535,7 @@ impl CatalogSnapshot {
         x: &Transaction,
         con: Oid,
         (islocal, inhcount, noinherit): (bool, i16, bool),
-        validated: Option<bool>,
+        enforce: bool,
     ) -> Result<CatalogSnapshot> {
         let new = self.update::<PgConstraint>(
             x,
@@ -544,8 +544,9 @@ impl CatalogSnapshot {
                 e.set("conislocal", boolean(islocal));
                 e.set("coninhcount", int2(inhcount));
                 e.set("connoinherit", boolean(noinherit));
-                if let Some(v) = validated {
-                    e.set("convalidated", boolean(v));
+                if enforce {
+                    e.set("conenforced", boolean(true));
+                    e.set("convalidated", boolean(true));
                 }
             },
         )?;

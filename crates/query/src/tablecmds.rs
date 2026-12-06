@@ -56,7 +56,7 @@ fn def_elems(def: &Option<Node>) -> Vec<ast::DefElem> {
 }
 
 /// `aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(...))`.
-fn not_owner(relkind: u8, name: &str) -> PgError {
+pub(crate) fn not_owner(relkind: u8, name: &str) -> PgError {
     let msg = match relkind {
         b'v' => "must be owner of view %s",
         b'm' => "must be owner of materialized view %s",
@@ -631,11 +631,11 @@ fn recurse_child(
     cmd: ast::AlterTableCmd,
     notices: &mut Vec<PgError>,
 ) -> Result<CatalogSnapshot> {
-    recurse_child_as(cx, ctx, cat, child, cmd, notices, false)
+    recurse_child_as(cx, ctx, cat, child, cmd, notices, (true, false))
 }
 
-/// [`recurse_child`]; `typed`: `child` is a typed table of the composite
-/// type being altered.
+/// [`recurse_child`]; `inh`: the child goes on to its own children;
+/// `typed`: `child` is a typed table of the composite type being altered.
 fn recurse_child_as(
     cx: &Cx,
     ctx: &QueryCtx,
@@ -643,7 +643,7 @@ fn recurse_child_as(
     child: Oid,
     cmd: ast::AlterTableCmd,
     notices: &mut Vec<PgError>,
-    typed: bool,
+    (inh, typed): (bool, bool),
 ) -> Result<CatalogSnapshot> {
     let r = cat.rel(child).unwrap();
     let stmt = ast::AlterTableStmt {
@@ -651,7 +651,7 @@ fn recurse_child_as(
             catalogname: None,
             schemaname: cat.namespace(r.relnamespace).map(|n| n.nspname.clone()),
             relname: r.relname.clone(),
-            inh: true,
+            inh,
             relpersistence: r.relpersistence,
             alias: None,
             location: -1,
@@ -1466,7 +1466,7 @@ fn alter_table_rec(
         }
     }
     for (child, cmd) in typed {
-        tab.cur = recurse_child_as(cx, ctx, &tab.cur, child, cmd, notices, true)?;
+        tab.cur = recurse_child_as(cx, ctx, &tab.cur, child, cmd, notices, (true, true))?;
         ctx.xact.command_counter_increment()?;
     }
     // Check to see if a toast table must be added.
@@ -2036,7 +2036,7 @@ fn exec_cmd<'a>(
                     (true, con.coninhcount, con.connoinherit)
                 };
                 if state != (con.conislocal, con.coninhcount, con.connoinherit) {
-                    tab.cur = tab.cur.set_constraint_state(x, con.oid, state, None)?;
+                    tab.cur = tab.cur.set_constraint_state(x, con.oid, state, false)?;
                 }
                 return Ok(());
             }
@@ -2090,7 +2090,7 @@ fn exec_cmd<'a>(
                 x.command_counter_increment()?;
                 tab.cur = tab
                     .cur
-                    .set_constraint_state(x, con, (true, 0, true), None)?;
+                    .set_constraint_state(x, con, (true, 0, true), false)?;
             }
             if propagate && (tab.recursing || no_inherit) {
                 let con = tab.cur.not_null_constraint(relid, attnum).unwrap().oid;
@@ -2100,7 +2100,7 @@ fn exec_cmd<'a>(
                     (false, 1, false)
                 };
                 x.command_counter_increment()?;
-                tab.cur = tab.cur.set_constraint_state(x, con, state, None)?;
+                tab.cur = tab.cur.set_constraint_state(x, con, state, false)?;
             }
             if propagate && recurse {
                 for child in children {
@@ -2665,9 +2665,27 @@ fn exec_cmd<'a>(
                     .cur
                     .set_default(x, relid, attnum, Some((&adbin, &deps)))?;
             }
-            // ATPrepAlterColumnType's recursion
+            // ATPrepAlterColumnType's recursion: every inheritor once, with
+            // the number of parents it has inside the hierarchy
             if tab.recurse {
-                for child in tab.cur.inheritance_children(relid) {
+                let all = tab.old.find_all_inheritors(relid);
+                for &child in all.iter().skip(1) {
+                    let numparents = (tab.old.inheritance_parents(child).iter())
+                        .filter(|p| all.contains(p))
+                        .count();
+                    let cname = tab.cur.rel(child).map_or("", |r| r.relname.as_str());
+                    let Some(ca) = tab.cur.attribute_by_name(child, col) else {
+                        return Err(error!(
+                            sqlstate::UNDEFINED_COLUMN,
+                            "column \"%s\" of relation \"%s\" does not exist", col, cname
+                        ));
+                    };
+                    if ca.attinhcount as usize > numparents {
+                        return Err(error!(
+                            sqlstate::INVALID_TABLE_DEFINITION,
+                            "cannot alter inherited column \"%s\" of relation \"%s\"", col, cname
+                        ));
+                    }
                     let cmd = ast::AlterTableCmd {
                         subtype: T::AlterColumnType,
                         name: Some(col.to_string()),
@@ -2675,7 +2693,8 @@ fn exec_cmd<'a>(
                         ..Default::default()
                     };
                     x.command_counter_increment()?;
-                    tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
+                    tab.cur =
+                        recurse_child_as(cx, ctx, &tab.cur, child, cmd, notices, (false, false))?;
                 }
             }
         }
