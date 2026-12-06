@@ -1648,6 +1648,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P2-33. intra-grant-inplace perms 7-10 need stock's heavyweight tuple locks: heap_lock_tuple / heap_update queue on LOCKTAG_TUPLE before waiting on the xmax (heapam.c heap_acquire_tuplock), heap_inplace_lock taking it, GRANT/REVOKE waiting for and re-reading a concurrently updated catalog row instead of `tuple concurrently updated`, FOR UPDATE queuing behind it, tuple-lock deadlocks. Also intra-grant-inplace-db: age(xid) and VACUUM updating pg_database.datfrozenxid (vac_update_datfrozenxid).
 - done when: intra-grant-inplace and intra-grant-inplace-db pass under scripts/isolation.sh.
 
+### P2-44 rowtypes_alter: datum version check in SQL functions, PL/pgSQL, expanded records, plan cache (wrong results)
+- status: doing (p2-44)
+- deps: P2-41
+- owns: crates/query (sqlfunc.rs, plpgsql, expanded records, plan cache revalidation), crates/catalog/src/record.rs
+- do: regress rowtypes_alter, 4 hunks after P2-41: (1) SQL function `rta_func()` returns a pre-ALTER datum `(1,"\\x4649584d45")` instead of `row type of datum tuple was altered after the datum's creation` (CONTEXT SQL function statement 1); (2) PL/pgSQL range-of-composite block errors `comparison of arrays of type %u is not supported yet` instead of the version error at RAISE; (3) expanded_record_field_text after an ALTER inside the same query raises the version error where stock returns the value (stock's expanded record keeps its own descriptor); (4) PREPAREd statement with `$1::rta_type` shows `'...'::text` instead of `'...'::cstring` in EXPLAIN and doesn't raise the version error at EXECUTE. Upstream: heap_datum_version_mismatch_error callers, expandedrecord.c, plancache.c.
+- done when: rowtypes_alter's 4 hunks match; stock 0 diffs.
+
+### P1-253 stats regress file: pg_stat_io / pg_stat_have_stats / pg_stat_lock counters (6 hunks)
+- status: doing (p1-253)
+- deps: —
+- owns: crates/storage (pgstat counters, bufmgr I/O accounting), crates/query stats functions/views
+- do: regress stats, 6 hunks, all boolean checks that come out the wrong way: pg_stat_have_stats('relation', db, idx) after a drop/rollback (~line 1416), shared-buffer reads not increasing (~1599), vacuum strategy reads/reuses+evictions (~1752), bulkwrite strategy extends (~1779), pg_stat_lock fastpath_exceeded (~2020), and one at ~905. Find what each query in upstream src/test/regress/sql/stats.sql expects and port the missing accounting (pgstat_io.c, pgstat_relation.c, bufmgr.c strategy rings / freelist.c).
+- done when: stats matches; stock 0 diffs.
+
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
 - note: LockWait.before_wait runs once before sleeping (xact_wait, acquire_as incl. spec tokens; lock-table mutex released). Session keeps a cloned socket; stream_rows writes into a shared per-session buffer; the hook flushes buffered output + queued PL notices only when there are notices. query::Session::notices is Rc<RefCell<Vec>>. Stock test notice_before_lock_wait (psql). eval-plan-qual-trigger, insert-conflict-specconflict pass; eval-plan-qual differs only in a plan shape. Gaps: only PL notices (query.notices) are sent at a wait; client_min_messages captured at statement start; fastpath notices during a wait bypass its capture buffer.
