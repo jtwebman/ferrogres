@@ -119,3 +119,14 @@ where lc.e = f.g + lb.d;
 select count(*), sum(f.g * x.e) from lb, lc x, la, lc y,
   lateral (select g from generate_series(y.e, la.a + lb.c) g where g <> x.e) f
 where x.e = y.e + 1;
+-- a Memoize key the outer side doesn't have: the upper nested loop's parameter
+create table la2 as select * from la union all select * from la;
+create table lb2 as select * from lb union all select * from lb;
+analyze la2;
+analyze lb2;
+explain (costs off)
+select la2.a, lb2.c, f.g from lb2, la2
+  left join lateral (select g from generate_series(1, la2.b + lb2.d) g where g > 1) f on true;
+select la2.a, lb2.c, f.g from lb2, la2
+  left join lateral (select g from generate_series(1, la2.b + lb2.d) g where g > 1) f on true
+order by 1, 2, 3;
