@@ -523,6 +523,25 @@ impl StatsHub {
         s.fixed.ckpt_performed += 1;
     }
 
+    /// `pgstat_copy_relation_stats`: relation `new` takes `old`'s shared
+    /// counts (REINDEX CONCURRENTLY's swap).
+    pub fn copy_tab(&self, db: Oid, old: Oid, new: Oid) {
+        let mut s = self.store();
+        let e = s.tabs.get(&(db, old)).copied().unwrap_or_default();
+        s.tabs.insert((db, new), e);
+    }
+
+    /// `pgstat_drop_relation` of relations dropped outside the catalog
+    /// diff (REINDEX CONCURRENTLY's dead indexes).
+    pub fn drop_rels(&self, db: Oid, rels: &[Oid]) {
+        let mut s = self.store();
+        let mut dropped = self.dropped.lock().unwrap();
+        for &r in rels {
+            s.tabs.remove(&(db, r));
+            dropped.insert((db, r, false));
+        }
+    }
+
     /// `pgstat_reset_counters`: every entry of database `db`.
     pub fn reset_db(&self, db: Oid) {
         let ts = now();
@@ -704,6 +723,13 @@ impl Local {
     pub fn count_index_scan(&mut self, index: Oid, n: Counter) {
         self.count_scan(index, n);
         self.count_blocks(index, 2 * n as u32, 0);
+    }
+
+    /// The session's pending counts of relations dropped without a catalog diff.
+    pub fn forget_tabs(&mut self, rels: &[Oid]) {
+        for r in rels {
+            self.tabs.remove(r);
+        }
     }
 
     /// `pgstat_count_slru_page_zeroed` for SLRU `i` of [`SLRU_NAMES`].

@@ -3752,6 +3752,12 @@ fn reindex_concurrently(
         snap.index_concurrently_swap(x, new, old, &ccold)
     })?;
     let cat = commit_and_restart(ctx, swapped)?;
+    let stats_db = ctx.session.stats.borrow().db;
+    if let Some(h) = &ctx.session.stats_hub {
+        for &(old, new) in &pairs {
+            h.copy_tab(stats_db, old, new);
+        }
+    }
     // Phase 5: the queries that may use the old indexes end; then they die
     wait_all(storage::lmgr::ACCESS_EXCLUSIVE)?;
     let dead = each_index(ctx, &cat, &olds, |snap, old| snap.index_set_dead(x, old))?;
@@ -3760,6 +3766,10 @@ fn reindex_concurrently(
     wait_all(storage::lmgr::ACCESS_EXCLUSIVE)?;
     let dropped = drop_dead(ctx, &session, &cat, &olds)?;
     commit_and_restart(ctx, dropped)?;
+    if let Some(h) = &ctx.session.stats_hub {
+        h.drop_rels(stats_db, &olds);
+        ctx.session.stats.borrow_mut().forget_tabs(&olds);
+    }
     Ok(news)
 }
 
