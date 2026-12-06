@@ -1871,9 +1871,13 @@ impl Builder<'_> {
                 (kd, p)
             })
             .collect();
-        let canon: Vec<(usize, i16)> = (built[0].1.layout().into_iter())
+        let mut canon: Vec<(usize, i16)> = (built[0].1.layout().into_iter())
             .map(|(r, a)| built[0].0.back(r, a))
             .collect();
+        // (in the parent join's build_joinrel_tlist order: a Merge
+        // Append's keys are the first matching columns)
+        let order = self.join_order.order(relids, &canon);
+        canon = order.into_iter().map(|i| canon[i]).collect();
         let mut out: Vec<Plan> = Vec::new();
         for (kd, p) in built {
             let tlist: Vec<Expr> = (canon.iter())

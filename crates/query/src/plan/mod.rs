@@ -135,6 +135,49 @@ pub struct JoinOrder {
     pub phv_at: HashMap<(usize, i16), BTreeSet<usize>>,
 }
 
+impl JoinOrder {
+    pub fn order(&self, j: &BTreeSet<usize>, keys: &[(usize, i16)]) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..keys.len()).collect();
+        let jo = self;
+        type Pair = (BTreeSet<usize>, BTreeSet<usize>);
+        let size = |p: &&Pair| p.0.len() + p.1.len();
+        let top = (jo.pairs.iter())
+            .filter(|p| j.iter().all(|r| p.0.contains(r) || p.1.contains(r)))
+            .min_by_key(size);
+        let Some(top) = top else {
+            return idx;
+        };
+        let exact = |s: &BTreeSet<usize>| {
+            (jo.pairs.iter()).find(|p| p.0.len() + p.1.len() == s.len() && p.0.union(&p.1).eq(s))
+        };
+        let path = |k: &(usize, i16)| {
+            let at = jo
+                .phv_at
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| BTreeSet::from([k.0]));
+            let mut out = Vec::new();
+            let mut cur = Some(top);
+            while let Some((a, b)) = cur {
+                if at.is_subset(a) {
+                    out.push(0);
+                    cur = exact(a);
+                } else if at.is_subset(b) {
+                    out.push(1);
+                    cur = exact(b);
+                } else {
+                    out.push(2);
+                    break;
+                }
+            }
+            out
+        };
+        let paths: Vec<Vec<u8>> = keys.iter().map(path).collect();
+        idx.sort_by(|&x, &y| paths[x].cmp(&paths[y]));
+        idx
+    }
+}
+
 /// Attnums in the order they were first added (`reltarget->exprs`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AttSet(Vec<i16>);

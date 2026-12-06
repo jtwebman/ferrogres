@@ -2539,8 +2539,10 @@ impl<'a> Solver<'_, 'a> {
                     *x
                 };
                 let rows = self.est.est(self.plan_of(top, 0), LVL).rows;
+                // (adjust_rowcount_for_semijoins: a child relation is in
+                // no semi join's syn_lefthand)
                 (self.semi_unique.borrow().iter())
-                    .filter(|(rhs, _)| rhs.contains(x) && !rhs.contains(&r))
+                    .filter(|(rhs, _)| self.kid.is_none() && rhs.contains(x) && !rhs.contains(&r))
                     .fold(rows, |n, u| n.min(u.1))
             })
             .fold(f64::INFINITY, f64::min);
@@ -6086,6 +6088,7 @@ impl Planner<'_, '_> {
             pending: &pending,
             pvars: &bpvars,
             ec_made: &ec_made,
+            join_order: &self.join_order,
         };
         self.join_inputs = (alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
@@ -6470,6 +6473,8 @@ struct Builder<'b> {
     pvars: &'b RefCell<Vec<(Var, usize)>>,
     /// [`EcMade`].
     ec_made: &'b RefCell<EcMade>,
+    /// The join relations' column orders.
+    join_order: &'b super::JoinOrder,
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
@@ -6990,7 +6995,13 @@ impl Builder<'_> {
                     })
                     .collect();
                 let (mut joinqual, mut qual) = (self.exprs(joinqual), self.exprs(qual));
-                if *jointype == JoinType::Inner {
+                if matches!(
+                    jointype,
+                    JoinType::Inner
+                        | JoinType::UniqueOuter
+                        | JoinType::UniqueInner
+                        | JoinType::UniqueInnerPartial
+                ) {
                     let (o, i) = (shape_rels(so), shape_rels(si));
                     let ids: Vec<usize> = cond_ids.iter().map(|c| c.0).collect();
                     let derived = self.joined(&ids, &o, &i, true);
