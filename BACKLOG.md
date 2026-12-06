@@ -2059,7 +2059,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each listed file passes or its leftover is a named backlog task; no new failures in passlist files.
 
 ### P1-302 eager aggregation inside partitionwise child joins; partition_aggregate/partition_join leftovers
-- status: doing (p1-302)
+- status: done. Eager aggregation inside single-level partitionwise child joins (per-child eager setup, grouped partitions/child joins, partitionwise agg over their grouped paths), incremental sort under eager Partial Aggs, parallel per-partition grouping (Gather/Gather Merge under Finalize), no partition entries when all pruned; partition_aggregate passes, eager_aggregate 14 → 9. Multi-level eager case switched off: P1-307.
 - deps: P1-297
 - owns: crates/query/src/plan/ (partwise.rs, partagg.rs, eager aggregation)
 - done when: child-join sub-solvers run eager aggregation (eager setup translated per partition, grouped paths per child join, finalized in partitionwise aggregation over a join; eager_aggregate 14 hunks); partition_aggregate 1212 (Gather under each partition's Finalize Agg), 1319 (Gather Merge by ORDER BY keys over the grouped rel's partial path, create_ordered_paths), 151 (no partition entries under WHERE 1 = 2); partition_join LATERAL (6), PHV/COALESCE outputs (4), merge-join incremental sort (1665), aggregate costs (2069), 1905, parameterized index scan from a unique-ified RHS (1410).
@@ -2929,6 +2929,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-302: partition_aggregate passes; eager agg in child joins (eager 14→9)
 - P1-303: inherit passes; regex selectivity; parallel UNION ALL
 - P1-301: aggregates passes; ANALYZE ICU collation stats fixed
 - P1-300: lateral PHV pull-up; join 115→111, subselect 14→10
