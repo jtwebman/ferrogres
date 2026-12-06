@@ -1684,9 +1684,14 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
                 continue;
             }
             let mut keep = has_srf(&t.expr) || cost::func_volatility(cat, &t.expr, b'v');
-            walk_expr(&t.expr, 0, &mut |e, _| {
-                if let Expr::SubLink(s) = e {
-                    keep |= has_volatile(cat, &s.subselect);
+            walk_expr(&t.expr, 0, &mut |e, depth| {
+                match e {
+                    Expr::SubLink(s) => keep |= has_volatile(cat, &s.subselect),
+                    // ponytail: a LATERAL reference stays (stock nulls it
+                    // after create_lateral_join_info saw it, so the
+                    // subquery stays a nested loop's inner side)
+                    Expr::Var(v) if v.varlevelsup > depth => keep = true,
+                    _ => {}
                 }
                 !keep
             });
