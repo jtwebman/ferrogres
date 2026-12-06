@@ -1184,6 +1184,9 @@ enum Method {
     Hash {
         batches: f64,
         parallel: bool,
+        /// The table's estimated rows and width, and a Parallel Hash's
+        /// other participants (for [`Plan::Hash`]).
+        size: (f64, i32, u32),
     },
     /// A merge join; the sides are sorted on these pathkeys first if
     /// they aren't already; `mat`: a Material over the inner side.
@@ -3030,9 +3033,11 @@ impl<'a> Solver<'_, 'a> {
         let cp = self.est.cp;
         let ow = self.workers(&o.shape);
         let mut sc = *sc;
+        let mut size = (i.est.rows, i.est.width, 0);
         if parallel {
             let iw = self.workers(&i.shape);
-            sc.parallel = Some((i.est.rows * cp.parallel_divisor(iw), ow));
+            size = (i.est.rows * cp.parallel_divisor(iw), i.est.width, ow);
+            sc.parallel = Some((size.0, ow));
         }
         let rows = self.partial_rows(s.rows, ow);
         let (e, batches) = self
@@ -3040,7 +3045,11 @@ impl<'a> Solver<'_, 'a> {
             .hashjoin_est(o.est, i.est, &hc, others, keys, rows, sc, LVL);
         self.join_path(
             s,
-            Method::Hash { batches, parallel },
+            Method::Hash {
+                batches,
+                parallel,
+                size,
+            },
             o,
             i,
             hash.clone(),
@@ -5649,12 +5658,15 @@ impl Builder<'_> {
                     qual = self.joined(qual_ids, &o, &i, false);
                 }
                 let join = match method {
-                    Method::Hash { parallel, .. } => Plan::HashJoin {
+                    Method::Hash { parallel, size, .. } => Plan::HashJoin {
                         jointype: *jointype,
                         outer: Box::new(outer),
                         inner: Box::new(Plan::Hash {
                             child: Box::new(inner),
                             parallel: *parallel,
+                            rows: size.0,
+                            width: size.1,
+                            workers: size.2,
                         }),
                         hashclauses: conds,
                         joinqual,

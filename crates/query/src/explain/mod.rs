@@ -2912,7 +2912,9 @@ impl<'a> Ex<'a> {
     fn show_hash_info(&mut self, sh: &Shown<'a>) {
         let Some(Extra::Hash {
             buckets,
+            buckets_orig,
             batches,
+            batches_orig,
             kb,
         }) = self.own_stats(sh).map(|i| i.extra)
         else {
@@ -2920,16 +2922,22 @@ impl<'a> Ex<'a> {
         };
         if self.out.format == Format::Text {
             self.out.indent_text();
-            self.out.buf.push_str(&format!(
-                "Buckets: {buckets}  Batches: {batches}  Memory Usage: {kb}kB\n"
-            ));
+            if (buckets, batches) != (buckets_orig, batches_orig) {
+                self.out.buf.push_str(&format!(
+                    "Buckets: {buckets} (originally {buckets_orig})  Batches: {batches} (originally {batches_orig})  Memory Usage: {kb}kB\n"
+                ));
+            } else {
+                self.out.buf.push_str(&format!(
+                    "Buckets: {buckets}  Batches: {batches}  Memory Usage: {kb}kB\n"
+                ));
+            }
         } else {
             self.out.integer("Hash Buckets", None, buckets as i64);
             self.out
-                .integer("Original Hash Buckets", None, buckets as i64);
+                .integer("Original Hash Buckets", None, buckets_orig as i64);
             self.out.integer("Hash Batches", None, batches as i64);
             self.out
-                .integer("Original Hash Batches", None, batches as i64);
+                .integer("Original Hash Batches", None, batches_orig as i64);
             self.out.integer("Peak Memory Usage", Some("kB"), kb as i64);
         }
     }
