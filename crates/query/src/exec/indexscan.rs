@@ -1012,9 +1012,9 @@ pub struct BitmapHeapNode {
     tree: BitmapTree,
     recheck: Vec<ExprState>,
     filter: Vec<ExprState>,
-    tids: Option<std::collections::btree_set::IntoIter<Tid>>,
-    /// The TIDs left on the lossy page being read.
-    page: Option<std::vec::IntoIter<Tid>>,
+    tids: Option<std::iter::Peekable<std::collections::btree_set::IntoIter<Tid>>>,
+    /// The visible rows left on the page being read.
+    page: std::vec::IntoIter<Row>,
 }
 
 impl BitmapHeapNode {
@@ -1044,7 +1044,7 @@ impl BitmapHeapNode {
                 .map(|e| compile(cat, e, &l))
                 .collect::<Result<_>>()?,
             tids: None,
-            page: None,
+            page: Vec::new().into_iter(),
         })
     }
 
@@ -1061,32 +1061,33 @@ impl BitmapHeapNode {
                 i.exact_pages += (pages - lossy.len()) as f64;
                 i.lossy_pages += lossy.len() as f64;
             });
-            self.tids = Some(set.into_iter());
+            self.tids = Some(set.into_iter().peekable());
         }
         loop {
             cx.check_cancel()?;
-            let tid = match self.page.as_mut().and_then(Iterator::next) {
-                Some(t) => t,
-                None => {
-                    let Some(tid) = self.tids.as_mut().unwrap().next() else {
-                        return Ok(None);
-                    };
-                    if tid.1 != 0 {
-                        tid
-                    } else {
-                        // a lossy page: every line pointer on it
-                        let n = self.heap.max_offset(cx, tid.0)?;
-                        self.page = Some(
-                            (1..=n)
-                                .map(move |o| (tid.0, o))
-                                .collect::<Vec<_>>()
-                                .into_iter(),
-                        );
-                        continue;
+            let Some(row) = self.page.next() else {
+                // heapam_scan_bitmap_next_block: on entering a page, fetch
+                // (SIREAD-lock, conflict-out check) every visible tuple of
+                // it before returning any row
+                let tids = self.tids.as_mut().unwrap();
+                let Some(&(blk, _)) = tids.peek() else {
+                    return Ok(None);
+                };
+                let mut offs = Vec::new();
+                while let Some((_, o)) = tids.next_if(|t| t.0 == blk) {
+                    offs.push(o);
+                }
+                if offs.contains(&0) {
+                    // a lossy page: every line pointer on it
+                    offs = (1..=self.heap.max_offset(cx, blk)?).collect();
+                }
+                let mut rows = Vec::new();
+                for o in offs {
+                    if let Some((row, _)) = self.heap.fetch(cx, (blk, o))? {
+                        rows.push(row);
                     }
                 }
-            };
-            let Some((row, _)) = self.heap.fetch(cx, tid)? else {
+                self.page = rows.into_iter();
                 continue;
             };
             let rel = self.heap.relid;
