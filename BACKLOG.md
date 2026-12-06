@@ -1855,7 +1855,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: groupingsets matches: rollups use sorted input/index order (4), GROUPING(subplan) numbering and Group vs GroupAggregate (4), VALUES pulled up under grouping sets / initplans (4, may need P1-268), window sort key deparse, SRF hash key parens, VALUES output order.
 
 ### P1-270 eager aggregation (eager_aggregate, 22 hunks)
-- status: doing (p1-270)
+- status: done (eager_aggregate 22 → 14)
+- note: joinpath/eager.rs: Partial Aggregate below inner/left/right/semi/anti joins (enable_eager_aggregate, min_eager_agg_group_size), upstream's eligibility (plain-Var byte-comparable keys, combinable aggs without ORDER BY/DISTINCT, no volatile/SubLinks/grouping sets/RLS/LATERAL/PHVs, outer joins wholly inside the grouped rel; VIRTUAL generated column keys refused after nulled_virtual broke), grouped rels per table/join, sorted/incremental/hashed Finalize, parallel variants; EXPLAIN (PARTIAL agg(...)); duplicate equal group keys counted once in estimates. Stock test agg_eager. Left: partitionwise eager agg (14 hunks, P1-285/P1-280 area), backward index scan via EC query pathkeys, grouped parallel semi joins, useful-gather on query pathkeys.
 - deps: P1-267, P1-266
 - owns: crates/query/src/planner/
 - done when: PG19 eager aggregation (pushing partial aggregation below joins: optimizer/path/allpaths.c / prep/prepagg.c eager agg, enable_eager_aggregate) matches eager_aggregate.
@@ -1924,7 +1925,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `view collate_dep_test3 depends on collation test0` (stock records a view's dependencies on its rewrite rule, not per column: getObjectDescription of the pg_rewrite dependency), test_memoize_bytehash / regress.c helpers implemented, `Group Key: (test3cs.x)::text` display; as many collate.icu.utf8 hunks as fit.
 
 ### P1-279 union (11) + equivclass (11): set-op path choice, EC-derived redundant clauses
-- status: doing (p1-279)
+- status: done (union 11 → 5, equivclass 11 → 7, with 23 → 18, subselect 52 → 51)
+- note: zero-column set ops print no Sort Key (empty pathkeys = presorted); Disabled: true on HashAgg/HashSetOp when enable_hashagg off; broken constant ECs keep derived + original clauses (generate_base_implied_equalities_broken); EC join clause without commutator stays as written (was operator 0 / ???); RLS: leaky quals out of ECs when security quals exist, restriction_is_securely_promotable; one-row VALUES query/leaf as Result (is_simple_values); UNION ALL leaves planned for the LIMIT's rows (ponytail: stock keeps cheaper of fractional/total Append); set-op input computed cols print once. Stock test ec_setop_p1279. Left: UNION ALL appendrel (P1-282, 11 hunks), equivclass 499 (SortKey USING op, merge clauses without same-type cmp).
 - deps: none
 - owns: crates/query/src/plan/ set-op planning, equivclass
 - done when: union: sorted vs hashed SetOp choice (Disabled: true line, SetOp vs HashSetOp, Append of function scans), equivclass: cross-type EC members kept in index conds like stock (`(ff = '42'::bigint) AND (ff = '42'::bigint)`), join filters from ECs; files pass or hunk counts down substantially.
@@ -1936,7 +1938,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partition_join hunks grouped by cause; wrong results first; partitionwise join path generation (matching partition bounds, partition_bounds_merge for unequal bounds, child joins, outer joins) matches stock for the largest groups; partitionwise aggregation over join rels and grouped child joins if reached. Hunk counts down without new failures.
 
 ### P1-281 a CTE containing FOR UPDATE/SHARE is inlined (must stay materialized: locking semantics)
-- status: doing (p1-281)
+- status: done
+- note: contain_dml + shared cte_inlinable next to plan_ctes (SS_process_ctes): FOR UPDATE/SHARE CTEs never inlined (also the CTE column-type lookup copy); sublinks.rs is_simple rejects row marks (FOR UPDATE subselect in IN was pulled up and lost its LockRows); SubqueryScan over LockRows projects (ctid junk). Stock test with_lock. Not ported: contain_outer_selfref. Left: plan shape of IN (SELECT ... FOR UPDATE) inside a CTE.
 - deps: none
 - owns: crates/query/src/plan/ CTE inlining
 - done when: CTEs are inlined only under stock's rules (subselect.c SS_process_ctes: not when the CTE query has row marks (FOR UPDATE/SHARE), is recursive, has side effects / volatile functions, is referenced more than once unless NOT MATERIALIZED, or is MATERIALIZED); the subselect hunk P1-277 saw matches; a stock test shows the locked rows and EXPLAIN match stock.
@@ -2757,6 +2760,9 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-270 eager aggregation; eager_aggregate 22 → 14
+- P1-281 FOR UPDATE CTEs / IN sublinks keep their row locks
+- P1-279 union 11 → 5, equivclass 11 → 7
 - P1-278 collate.icu 12 → 5; collation-aware constant group key (wrong result)
 - P1-277 window, select_distinct, incremental_sort pass
 - P2-54 SSI across PREPARE/restart, 2PC stats; prepared-transactions-cic + stats specs pass
