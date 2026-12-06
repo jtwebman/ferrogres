@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **211/243** (plancache regressed after P2-42/P2-35 → P2-46), isolation **127/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **211/243** (plancache fixed by P2-46: confirm at next regress run), isolation **127/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -1676,14 +1676,16 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stats matches; stock 0 diffs.
 
 ### P2-45 REINDEX CONCURRENTLY of TOAST indexes (phased) + TOAST writes into every ready TOAST index
-- status: doing (p2-45)
+- status: done
+- note: LOCK, SET CONSTRAINTS, LISTEN/NOTIFY/UNLISTEN, CHECKPOINT, WAIT take no snapshot/xmin (pquery.c PlannedStmtRequiresSnapshot; LOCK first in an RR xact no longer fixes its snapshot; table_locks stock test). TOAST indexes use the phased REINDEX CONCURRENTLY. lmgr wait_for_lockers_multiple (collect holders on all rels, then wait). toast.rs: chunks inserted into the valid index + every ready one, value-id check/deletes via the valid index, TOAST rel locked RowExclusive before reading its index list (cached per xact per toast rel, re-read when the lock was newly taken). Stock test ric_toast_concurrent_writers (fails without extra-index inserts); crashtest 20/20. Gaps: each toasted write still scans pg_class; read path finds pg_index by fixed filenode (VACUUM FULL pg_index would break renamed toast reads); no valid toast index → internal error (was: value stayed inline).
 - deps: P2-28, P2-35
 - owns: crates/query indexcmds.rs (reindex_concurrently TOAST branch), crates/storage or wherever toast_save inserts index entries
 - do: from P2-28 slice 2. TOAST indexes still take the blocking rebuild: the phased path hung reindex-concurrently-toast because an idle session that had only run LOCK kept its snapshot xmin. P2-35 since made idle READ COMMITTED blocks drop their xmin (tcop) — check whether LOCK still takes a snapshot (stock: none, utility.c/PlannedStmtRequiresSnapshot) and fix if so. Then enable the phased path for TOAST and make TOAST inserts write into all ready TOAST indexes (stock toast_save_datum loops over toast indexes; the agent built and reverted this: cache the index list per relation to avoid a pg_index scan per toasted tuple).
 - done when: reindex-concurrently-toast passes with the phased path (writers not blocked as in stock's expected output); crashtest -n 20 passes.
 
 ### P2-46 plancache regression: prepared nextval('seq') after the temp sequence is dropped and recreated
-- status: doing (p2-46)
+- status: done
+- note: nextval failure predates P2-42 (plancache passed only because parallel DDL invalidated the plan); P2-42 (62b7db68) added worse bugs. Fixes: regclass constants are plan dependencies (aclchk::collect_funcs → Perms.const_rels, Perms::relids(); prepared stmts, SPI plans, SQL-function cache all use it); utility() no longer rebuilds on the lock hook's latest catalog as if procedural DDL happened (lost CREATE SCHEMA ... CREATE TABLE schema); accept_invalidations no longer moves catalog_base (commit_with fast path installed old-based catalogs over other sessions' commits: a committed schema vanished from the catalog cache, later CREATE SCHEMA hit duplicate key) — shared helper decides "plain committed", also used by indexcmds commit_and_restart and SPI commit. Stock tests: prepare (nextval case), lock_wait_keeps_own_ddl. Gaps: regclass consts collected before constant folding; procedural DDL after the hook took newer catalogs still rebuilt the old way (no repro).
 - deps: —
 - owns: crates/query (plan dependencies / plan_still_valid, prepared statement revalidation)
 - do: found by P2-44. Regress plancache passed at d5280628 (211/243 run) and fails on main after the P2-42 / P2-35 merges: a prepared `nextval('seq')` errors `could not open relation with OID %u` after the temp sequence is dropped and recreated. The sequence OID is a constant in the plan and the plan only tracks relations it checks permissions on (stock: PlannerGlobal.relationOids also collects regclass constants, setrefs.c record_plan_function_dependency / fix_expr_common for OID constants). Bisect d5280628..main to find what changed, then fix the root cause.
@@ -2448,6 +2450,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-46 plancache: regclass constants are plan dependencies; P2-42 catalog-cache bugs fixed (committed DDL could vanish from the session catalog cache)
+- P2-45 REINDEX CONCURRENTLY of TOAST indexes in phases; LOCK etc. take no snapshot
 - P2-38 advisory xact locks from a Gather worker part released when it ends (deadlock-parallel)
 - P2-44 rowtypes_alter: datum version checks in SQL functions (function plan cache), prepared index keys, ranges of composites
 - P2-28 (slice 2) REINDEX / DROP INDEX CONCURRENTLY non-blocking for btree (crashtest 50/50)
