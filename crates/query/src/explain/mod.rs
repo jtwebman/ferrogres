@@ -973,6 +973,20 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
     }
 }
 
+/// createplan.c `is_projection_capable_plan`, of the nodes a Sort's
+/// input can be here: joins and scans.
+fn projection_capable(p: &Plan) -> bool {
+    matches!(
+        p,
+        Plan::NestLoop { .. }
+            | Plan::HashJoin { .. }
+            | Plan::MergeJoin { .. }
+            | Plan::SeqScan { .. }
+            | Plan::IndexScan { .. }
+            | Plan::BitmapHeapScan { .. }
+    )
+}
+
 /// The inner side of hash clause `c` (`outer = inner`).
 pub(crate) fn inner_key(c: &Expr) -> &Expr {
     match c {
@@ -1399,6 +1413,10 @@ pub(crate) struct Ex<'a> {
     /// Subquery scans setrefs.c removes though their subquery has resjunk
     /// columns (`shown_junk`), found by [`Self::junk_trivial`].
     trivial: HashSet<*const Plan>,
+    /// The input of a Sort computing key expressions, and those: stock's
+    /// input computes them (prepare_sort_from_pathkeys adds them to a
+    /// projection-capable input's target list).
+    sort_input: Option<(*const Plan, &'a [Expr])>,
     /// The outer sides of the nested loops whose inner side is being
     /// shown, innermost last (`find_param_referent`'s ancestors).
     nl_outer: RefCell<Vec<(&'a Plan, usize)>>,
@@ -1494,6 +1512,7 @@ impl<'a> Ex<'a> {
             win_args: std::cell::Cell::new(false),
             index_exprs: RefCell::default(),
             trivial: HashSet::new(),
+            sort_input: None,
             nl_outer: RefCell::default(),
             windows: HashMap::new(),
             ctx,
@@ -2701,6 +2720,14 @@ impl<'a> Ex<'a> {
                 if let Some(o) = nl {
                     self.nl_outer.borrow_mut().push((o, lvl));
                 }
+                self.sort_input = match p {
+                    Plan::Sort { exprs, child, .. }
+                        if !exprs.is_empty() && projection_capable(child) =>
+                    {
+                        Some((&**child as *const Plan, &exprs[..]))
+                    }
+                    _ => None,
+                };
                 self.node(c, l, Some(rel), name, top, flags);
                 if nl.is_some() {
                     self.nl_outer.borrow_mut().pop();
@@ -3275,6 +3302,27 @@ impl<'a> Ex<'a> {
             })
             .collect(),
         };
+        let mut items = items;
+        // a Sort's computed keys: its input's (prepare_sort_from_pathkeys),
+        // referenced by the Sort
+        if let Some((input, exprs)) = self.sort_input
+            && std::ptr::eq(input, sh.raw)
+        {
+            items.extend(
+                exprs
+                    .iter()
+                    .map(|e| self.deparse(e, sh.p, sh.lvl, prefix, false)),
+            );
+        }
+        if let Plan::Sort { exprs, child, .. } = sh.p
+            && !exprs.is_empty()
+            && projection_capable(child)
+        {
+            items.extend(
+                (exprs.iter())
+                    .map(|e| format!("({})", self.deparse(e, child, sh.lvl, prefix, false))),
+            );
+        }
         if !items.is_empty() {
             self.out.list("Output", &items);
         }
