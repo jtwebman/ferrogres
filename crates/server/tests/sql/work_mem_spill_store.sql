@@ -60,6 +60,12 @@ begin
                           rows between 10 preceding and 10 following)) s);
   return next (select md5(string_agg(x || ' ' || y, ',')) from (
     select sum(id) over () x, row_number() over (order by t desc) y from big) s);
+  return;
+end;
+$$;
+-- (two functions: each call stays well inside the test's statement timeout)
+create function answers2() returns setof text language plpgsql as $$
+begin
   -- hash aggregates with many groups: GROUP BY, DISTINCT, grouping sets
   set local enable_sort = off;
   return next (select count(*) || ' ' || sum(c) || ' ' || md5(string_agg(t || c, ',' order by t))
@@ -89,8 +95,10 @@ begin
 end;
 $$;
 select * from answers();
+select * from answers2();
 set work_mem = '64kB';
 select * from answers();
+select * from answers2();
 
 -- EXPLAIN ANALYZE's storage lines
 set enable_hashjoin = off;
@@ -155,4 +163,13 @@ move last in w;
 fetch backward 2 from w;
 fetch absolute 20000 from w;
 commit;
+-- a data-modifying CTE's RETURNING rows spill, two scans read them
+create table dml (id int, t text);
+with ins as (insert into dml select id, t from big returning *)
+select count(*), md5(string_agg(a.t, ',' order by a.id)), max(b.id)
+from ins a join (select id from ins where id % 10 = 0) b using (id);
+with d as (delete from dml where id % 2 = 0 returning id, t)
+select (select count(*) from d), (select sum(id) from d where t > 'm'),
+       (select min(t) from d);
+select count(*) from dml;
 select count(*) from pg_ls_tmpdir();
