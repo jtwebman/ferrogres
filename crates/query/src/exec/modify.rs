@@ -1228,6 +1228,11 @@ pub(crate) fn run_into(
 }
 
 fn run_rows(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u64, Vec<Row>)> {
+    with_cols(cx, plan, || run_rows_inner(cx, plan, after))
+}
+
+/// Run `f` with `cx.modified_cols` set to `plan`'s target columns.
+fn with_cols<T>(cx: &ExecCx, plan: &Plan, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let Plan::ModifyTable { attnums, .. } = plan else {
         unreachable!("not a ModifyTable")
     };
@@ -1244,14 +1249,45 @@ fn run_rows(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u64, Ve
     } else {
         cx.modified_cols.replace(attnums.clone())
     };
-    let r = run_rows_inner(cx, plan, after);
+    let r = f();
     cx.modified_cols.replace(saved);
     r
 }
 
-fn run_rows_inner<'c>(
-    cx: &ExecCx<'c>,
+/// A data-modifying WITH query under way: its rows come as its readers
+/// pull them, and the rest when the statement finishes
+/// (nodeModifyTable.c, execMain.c ExecPostprocessPlan).
+pub(crate) struct CteRun<'c> {
     plan: &'c Plan,
+    rows: Rows<'c, 'c>,
+    /// Where its AFTER trigger events queue.
+    pub(crate) after: AfterQueue,
+}
+
+impl<'c> CteRun<'c> {
+    pub(crate) fn start(cx: &ExecCx<'c>, plan: &'c Plan, mut after: AfterQueue) -> Result<Self> {
+        let rows = with_cols(cx, plan, || start_rows(cx, plan, &mut after))?;
+        Ok(CteRun { plan, rows, after })
+    }
+
+    /// Its next RETURNING row; `None` when it is done.
+    pub(crate) fn next(&mut self, cx: &ExecCx<'c>) -> Result<Option<Row>> {
+        let r = match &mut self.rows {
+            Rows::Done(_, rows) => rows.next(),
+            Rows::Plain(p) => with_cols(cx, self.plan, || p.next(cx))?,
+        };
+        if r.is_none()
+            && let Plan::ModifyTable { relid, .. } = self.plan
+        {
+            catalog_written(cx, *relid)?;
+        }
+        Ok(r)
+    }
+}
+
+fn run_rows_inner<'c, 'p>(
+    cx: &ExecCx<'c>,
+    plan: &'p Plan,
     after: &mut AfterQueue,
 ) -> Result<(u64, Vec<Row>)> {
     match start_rows(cx, plan, after)? {
@@ -1269,18 +1305,18 @@ fn run_rows_inner<'c>(
 /// A ModifyTable's RETURNING rows to come: a table's INSERT, UPDATE or
 /// DELETE runs a row at a time, as its reader pulls (`ExecModifyTable`);
 /// MERGE and views run to completion first.
-pub(crate) enum Rows<'c> {
+pub(crate) enum Rows<'c, 'p> {
     Done(u64, std::vec::IntoIter<Row>),
-    Plain(Box<Plain<'c>>),
+    Plain(Box<Plain<'c, 'p>>),
 }
 
 /// A table's INSERT, UPDATE or DELETE under way (`ModifyTableState`).
-pub(crate) struct Plain<'c> {
-    plan: &'c Plan,
-    mt: Mt<'c, 'c>,
+pub(crate) struct Plain<'c, 'p> {
+    plan: &'p Plan,
+    mt: Mt<'c, 'p>,
     node: super::Node,
     ret: Vec<ExprState>,
-    checks: Vec<(&'c str, ExprState)>,
+    checks: Vec<(&'p str, ExprState)>,
     assigned: Vec<bool>,
     updated: Vec<bool>,
     nextras: usize,
@@ -1294,7 +1330,11 @@ pub(crate) struct Plain<'c> {
 
 /// Start ModifyTable `plan`: BEFORE STATEMENT triggers fired, the input
 /// plan initialized (`ExecInitModifyTable`).
-fn start_rows<'c>(cx: &ExecCx<'c>, plan: &'c Plan, after: &mut AfterQueue) -> Result<Rows<'c>> {
+fn start_rows<'c, 'p>(
+    cx: &ExecCx<'c>,
+    plan: &'p Plan,
+    after: &mut AfterQueue,
+) -> Result<Rows<'c, 'p>> {
     let Plan::ModifyTable {
         operation,
         relid,
@@ -1587,7 +1627,7 @@ fn start_rows<'c>(cx: &ExecCx<'c>, plan: &'c Plan, after: &mut AfterQueue) -> Re
     })))
 }
 
-impl<'c> Plain<'c> {
+impl<'c> Plain<'c, '_> {
     /// The next RETURNING row (rows without RETURNING are written on the
     /// way); `None` once the input ran out and AFTER STATEMENT triggers
     /// were queued.

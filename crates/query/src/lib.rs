@@ -1166,12 +1166,19 @@ fn run_datums(
         return Ok(count);
     }
     let mut node = exec::init(cx, &p.plan.plan)?;
+    // PORTAL_ONE_MOD_WITH: the rows are sent once the statement is done
+    // (FillPortalStore), so its AFTER triggers' notices come first
+    let mut held = (!early && p.modifies()).then(Vec::new);
     let mut n = 0;
     while let Some(r) = node.next(cx)? {
         cx.check_cancel()?;
         n += 1;
-        sink(r)?;
+        match &mut held {
+            Some(v) => v.push(r),
+            None => sink(r)?,
+        }
     }
+    held.into_iter().flatten().try_for_each(sink)?;
     Ok(n)
 }
 

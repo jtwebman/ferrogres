@@ -1531,16 +1531,6 @@ impl AfterQueue {
         t
     }
 
-    /// The statement-level events, taken out of the queue.
-    pub(crate) fn take_statement_events(&self) -> Vec<AfterEvent> {
-        let mut all = self.0.borrow_mut();
-        let (stmt, row) = std::mem::take(&mut *all)
-            .into_iter()
-            .partition(|e| e.event & ROW == 0);
-        *all = row;
-        stmt
-    }
-
     /// All the events, taken out of the queue.
     pub(crate) fn take_events(&self) -> Vec<AfterEvent> {
         std::mem::take(&mut *self.0.borrow_mut())

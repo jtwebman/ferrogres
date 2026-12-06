@@ -722,3 +722,57 @@ with with_test as (select 42) insert into with_test select * from with_test;
 select * from with_test;
 drop table with_test;
 
+
+-- data-modifying WITH queries run lazily, as their readers pull rows, and
+-- the rest at the end of the statement, the last one first
+-- (nodeModifyTable.c, execMain.c ExecPostprocessPlan)
+create temp table lazy_z (a int);
+-- nothing reads them: b runs before a
+WITH a AS (INSERT INTO lazy_z VALUES (1)), b AS (INSERT INTO lazy_z VALUES (2))
+SELECT 1;
+select * from lazy_z;
+-- the reader stops early: the rest runs after the other one
+truncate lazy_z;
+WITH t AS (INSERT INTO lazy_z SELECT generate_series(1, 3) RETURNING *),
+     u AS (INSERT INTO lazy_z VALUES (10) RETURNING *)
+(SELECT * FROM t LIMIT 1) UNION ALL SELECT * FROM u;
+select * from lazy_z;
+-- two of them on one table, read in turn
+truncate lazy_z;
+WITH a AS (INSERT INTO lazy_z VALUES (100), (101) RETURNING *),
+     b AS (INSERT INTO lazy_z VALUES (200), (201) RETURNING *)
+SELECT * FROM b UNION ALL SELECT * FROM a;
+select * from lazy_z;
+-- one reading another: rows interleave
+truncate lazy_z;
+insert into lazy_z select generate_series(1, 4);
+WITH RECURSIVE t AS (INSERT INTO lazy_z SELECT a + 10 FROM t2 RETURNING *),
+     t2 AS (UPDATE lazy_z SET a = a + 100 RETURNING *)
+SELECT * FROM t UNION ALL SELECT * FROM t2;
+select * from lazy_z;
+-- a later one read by an earlier one that nothing reads: run first, its
+-- rows are gone by the time the earlier one reads them
+truncate lazy_z;
+WITH RECURSIVE t AS (INSERT INTO lazy_z SELECT a + 10 FROM t2),
+     t2 AS (INSERT INTO lazy_z VALUES (1), (2) RETURNING *)
+SELECT 1;
+select * from lazy_z;
+-- an earlier one read by a later one: rows reach it
+truncate lazy_z;
+WITH t AS (INSERT INTO lazy_z VALUES (1), (2) RETURNING *),
+     t2 AS (INSERT INTO lazy_z SELECT a + 10 FROM t)
+SELECT 1;
+select * from lazy_z;
+-- under an INSERT with a LIMIT
+truncate lazy_z;
+WITH t AS (INSERT INTO lazy_z VALUES (7), (8) RETURNING *)
+INSERT INTO lazy_z SELECT a + 100 FROM t LIMIT 1;
+select * from lazy_z;
+-- a SQL function returning one row of a SELECT that reads one
+create function lazy_f() returns int language sql as $$
+  WITH t AS (INSERT INTO lazy_z VALUES (5), (6) RETURNING *) SELECT a FROM t $$;
+truncate lazy_z;
+select lazy_f();
+select * from lazy_z;
+drop function lazy_f();
+drop table lazy_z;

@@ -604,12 +604,12 @@ impl Col {
 }
 
 /// The column's operators for minmax-multi's range buffer.
-struct ColOps<'a> {
+struct ColOps<'a, 'c> {
     col: &'a Col,
-    cx: &'a ExecCx<'a>,
+    cx: &'a ExecCx<'c>,
 }
 
-impl crate::brinmulti::Ops for ColOps<'_> {
+impl crate::brinmulti::Ops for ColOps<'_, '_> {
     fn lt(&self, a: &Datum, b: &Datum) -> Result<bool> {
         self.col.op(self.cx, self.col.typ, BT_LT, a, b)
     }
@@ -1038,6 +1038,8 @@ fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         worktables: Default::default(),
         instr: None,
         cte_after: Default::default(),
+        cte_runs: Default::default(),
+        select_after: Default::default(),
         modified_cols: Default::default(),
         held: Default::default(),
         param_gen: Default::default(),
