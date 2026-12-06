@@ -16,8 +16,10 @@
 //! Child joins' grouped paths (eager aggregation) are grouped like the
 //! partitions' plain ones.
 //!
-//! ponytail: no parallel paths over partitionwise joins, sub-partitioned
-//! child joins grouped like leaves, no eager aggregation in them.
+//! Sub-partitioned child joins are expanded into their own child joins
+//! (create_ordinary_grouping_paths recursing), their grouped paths too.
+//!
+//! ponytail: no parallel paths over partitionwise joins.
 
 use super::inherit::{child_attno, translate};
 use super::{PARTIAL_VARNO, Sorted, sort_group_col, sort_key};

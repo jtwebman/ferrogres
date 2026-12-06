@@ -23,7 +23,7 @@
 //! partitions are partitionwise themselves, their Appends flattened.
 //!
 //! ponytail: no partial Appends of child joins, no other LATERAL
-//! references or join PlaceHolderVars.
+//! references (PlaceHolderVars with ph_lateral).
 
 use super::*;
 use crate::partition::{Bounds, PartKey};
