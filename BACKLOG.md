@@ -2077,7 +2077,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join hunks regrouped (P1-290's groups are stale); wrong results/errors first; the join cost/order/parameterized-path group (~35 in P1-290's count) cut substantially; P1-300 leftovers: PHVs evaluated at function scans (virtual_scan function-scan columns; join 9541), lateral PHVs at multi-table joins with params (join 9557), lateral PHVs over inheritance parents (Memoize key incl. the expression), lateral FROM-less subqueries (rehomable RESULT case); no new failures in passlist files.
 
 ### P1-305 select_parallel (8) and partition_prune (5) leftovers
-- status: doing (p1-305)
+- status: done. partition_prune passes: parameterized Append beside the Parallel Append, AGG_MIXED keeps the first rollup sorted, top-level UNION ALL flattening gated (flatten_simple_union_all), exec-time pruning with SubPlans, index-cond EXISTS alternative choice. Merge fix: ModifyTable check options / ON CONFLICT WHERE now choose their EXISTS alternative too (EXPLAIN lists the chosen alt). select_parallel leftovers in P1-309.
 - deps: P1-303
 - owns: crates/query/src/plan/ (parallel.rs, setop/union planning), crates/query/src/explain/
 - done when: select_parallel hunks fixed or each named; partition_prune 4972 (top-level UNION ALL planned like stock's flattened appendrel: Subquery Scan kept for leaves with hidden columns, leftmost leaf's copy last in the range table), 2703 (parallel nested loop with inner index scans), 5030 (MixedAggregate), 5054 (Hash Key parentheses), 2095 (exists_to_any in pruning expr); P1-303 ponytails (partial path only when cheapest leaf plan has a Gather on top; InitPlan safety check scope) if needed; stats denial per RTE not per table.
@@ -2089,7 +2089,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: collate.icu.utf8 3552 (Finalize Agg over an Append of Partial Aggs estimates groups from the parent, not its input) and 3526 (one input column serves as group key and plain column over a non-projecting Append; may be covered by P1-297's make_group_input_target change); equivclass 233 (parameterized index scans on expression indexes cost like stock with extra index conds; side-by-side cost check); groupingsets 2396 (cube() over VALUES((select 1)): PHV-wrapped key, separate GROUPING() InitPlan numbered first, InitPlans under the Agg, bare Hash Key); merge join on int8alias without a cmp proc errors like stock ("missing support function"), not "cache lookup failed for function 0".
 
 ### P1-307 multi-level eager aggregation; partition_join leftovers (25); parallel paths over partitionwise joins
-- status: doing (p1-307)
+- status: done. eager_aggregate passes: multi-level eager aggregation, flattened partitionwise agg over partitioned child joins, incremental sort of partly sorted join paths, partitionwise joins with PHVs (translated per partition); partition_join 25 → 22, rest in P1-310.
 - deps: P1-302
 - owns: crates/query/src/plan/ (partwise.rs, partagg.rs, eager aggregation)
 - done when: eager setup recurses into sub-partitioned child joins and partitionwise aggregation flattens the levels (eager_aggregate's 9 eager_agg_tab_ml hunks; the case is switched off today); partition_join's 25 hunks regrouped and the largest groups fixed (LATERAL 6, PHV/COALESCE outputs 4, nested IN 3, merge-join incremental sort 1665, aggregate costs 2069, 1905, parameterized index scan from a unique-ified RHS 1410); parallel paths over partitionwise joins (partagg.rs header shortcut).
@@ -2941,6 +2941,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-307: eager_aggregate passes; partition_join 25→22
+- P1-305: partition_prune passes (+ ModifyTable EXISTS alt choice fix)
 - P2-59: hash/GIN/SP-GiST on per-buffer locks; global writer guard gone
 - P1-304: join 110→99 (Memoize on PHV keys)
 - P1-302: partition_aggregate passes; eager agg in child joins (eager 14→9)
