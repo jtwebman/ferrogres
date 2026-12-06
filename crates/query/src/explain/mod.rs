@@ -1282,7 +1282,8 @@ pub(crate) struct Ex<'a> {
     win_args: std::cell::Cell<bool>,
     /// The indexed expressions of the index-only scan's quals being shown:
     /// stock's INDEX_VAR Vars over a non-Var index column print
-    /// parenthesized (ruleutils.c get_special_variable).
+    /// parenthesized (ruleutils.c get_special_variable), over a relabeled
+    /// column as the bare column.
     index_exprs: RefCell<Vec<*const Expr>>,
     /// Subquery scans setrefs.c removes though their subquery has resjunk
     /// columns (`shown_junk`), found by [`Self::junk_trivial`].
@@ -3451,9 +3452,11 @@ impl<'a> Ex<'a> {
                             Expr::RowCompare(r) => &r.largs,
                             _ => &[],
                         };
+                        // (and a relabeled column: setrefs' indexqual has
+                        // the bare column, fix_indexqual_operand)
                         ix.extend(
                             ops.iter()
-                                .filter(|o| !matches!(cost::strip(o), Expr::Var(_)))
+                                .filter(|o| !matches!(o, Expr::Var(_)))
                                 .map(|o| o as *const Expr),
                         );
                     }

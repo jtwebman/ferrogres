@@ -1350,6 +1350,11 @@ impl<'a> Ex<'a> {
     ) {
         // an index-only scan's INDEX_VAR over an index expression
         if self.index_exprs.borrow().contains(&(e as *const Expr)) {
+            if let Expr::Relabel(_) = e
+                && let v @ Expr::Var(_) = crate::plan::cost::strip(e)
+            {
+                return self.expr_node(buf, v, ctx, lvl, prefix, showimplicit);
+            }
             buf.push('(');
             self.expr_node(buf, e, ctx, lvl, prefix, showimplicit);
             buf.push(')');
