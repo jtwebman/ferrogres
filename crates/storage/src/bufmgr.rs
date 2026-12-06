@@ -1203,9 +1203,10 @@ impl Pool {
         }
     }
 
-    /// Whether this pool holds block `tag` for change.
+    /// Whether this pool holds block `tag` for change (a temporary
+    /// relation's block always: it needs no lock).
     pub(crate) fn holds(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
-        self.held.contains_key(&(rel, fork, blk))
+        rel.backend.is_some() || self.held.contains_key(&(rel, fork, blk))
     }
 
     /// Let go of a block held for change that has no unlogged change
