@@ -970,6 +970,8 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         plan_child(g, &s.subselect)?
     };
     g.nsubplans += 1;
+    // (before the arguments make their own SubPlans)
+    let plan_id = g.nsubplans;
     let ctes = ctes_start..g.ctes.len();
     let mut ids = HashMap::new();
     let mut param_ids = Vec::new();
@@ -1030,7 +1032,7 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         ctes,
         first_col_type: s.subselect.target_list.first().map_or(0, |t| t.expr.typ()),
         plan_name,
-        plan_id: g.nsubplans,
+        plan_id,
         level,
         typ: s.typ,
         typmod: s.typmod,

@@ -3732,6 +3732,17 @@ impl<'a> Estimator<'a> {
                 own(run_condition, &mut v);
                 own(qual, &mut v);
             }
+            // the aggregates' arguments (over the input; stock has them in
+            // the Agg's target list)
+            Plan::Agg { aggs, child, .. } => {
+                for a in aggs {
+                    v.extend(
+                        (a.args.iter().map(|t| &t.expr))
+                            .chain(&a.aggfilter)
+                            .map(|e| (e, &**child, lvl)),
+                    );
+                }
+            }
             Plan::ModifyTable {
                 returning,
                 wcos,
