@@ -563,7 +563,7 @@ fn expr_stats(
             .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "expression is not analyzable"))?;
         let vals: Vec<Option<&Datum>> = d.values[nkeys + i].iter().map(Option::as_ref).collect();
         // the sample is its own population here (tcnt, tcnt)
-        let s = compute(&col, &vals, d.numrows as f64)
+        let s = compute(cat, &col, &vals, d.numrows as f64)
             .unwrap_or_else(|_| compute_trivial_stats(&col, &vals));
         if s.valid {
             let t = statistic_tuple(&col, 0, &s)?;

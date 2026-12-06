@@ -292,6 +292,12 @@ pub(crate) fn lookup_target(c: &Ctx, schema: &str, rel: &str) -> Result<Oid> {
             &t.relname,
         ));
     }
+    // matches stat_utils.c RangeVarCallbackForStats: heap before index
+    let x = c.env.xact;
+    if table != relid {
+        x.lock_relation(cat.db.oid, table, storage::lmgr::SHARE_UPDATE_EXCLUSIVE)?;
+    }
+    x.lock_relation(cat.db.oid, relid, storage::lmgr::SHARE_UPDATE_EXCLUSIVE)?;
     Ok(relid)
 }
 
