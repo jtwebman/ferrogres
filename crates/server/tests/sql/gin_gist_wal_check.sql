@@ -1,5 +1,5 @@
--- P2-3b: what gin_gist_wal.sql left, read through the GIN and GiST
--- indexes, then through seq scans (gin_gist_wal_recovery).
+-- P2-3b: what gin_gist_wal.sql or gin_gist_wal_ours.sql left, read through
+-- the GIN and GiST indexes, then through seq scans (gin_gist_wal_recovery).
 select count(*), sum(id) from g;
 select count(*), sum(id) from p;
 set enable_seqscan = off;

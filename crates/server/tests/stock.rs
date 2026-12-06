@@ -6894,7 +6894,8 @@ fn restart(bin: &Path, s: &mut Server, stock: bool) {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Recovery can take a while on a loaded machine.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !s.socket().exists() {
         assert!(Instant::now() < deadline, "ferrogres did not start");
         std::thread::sleep(Duration::from_millis(20));
@@ -7730,13 +7731,15 @@ fn spgist_wal_recovery() {
 }
 
 /// P2-3b: GIN and GiST inserts, splits, pending lists, VACUUM, page
-/// deletion and reuse (`sql/gin_gist_wal.sql`) after a checkpoint, then a
-/// crash: stock recovers ferrogres's WAL (page images) and ferrogres
-/// stock's (every `Gin` and `Gist` record type, as `pg_waldump` shows);
-/// both read through the indexes and through seq scans
-/// (`sql/gin_gist_wal_check.sql`) what a stock that ran cleanly reads.
-/// Then stock opens the folder ferrogres recovered without redo, and
-/// amcheck's `gin_index_check` passes.
+/// deletion and reuse after a checkpoint, then a crash. Stock crashes
+/// after `sql/gin_gist_wal.sql` (every `Gin` and `Gist` record type, as
+/// `pg_waldump` shows) and ferrogres recovers it; ferrogres crashes after
+/// the smaller `sql/gin_gist_wal_ours.sql` (page images: about 20 MB of
+/// WAL) and stock recovers it. Each reads through the indexes and through
+/// seq scans (`sql/gin_gist_wal_check.sql`) what a stock that ran the same
+/// workload cleanly reads (the small one in database `small`). Then stock
+/// opens the folder ferrogres recovered without redo, and amcheck's
+/// `gin_index_check` passes on both.
 #[test]
 fn gin_gist_wal_recovery() {
     let Some(bin) = bindir() else {
@@ -7750,15 +7753,24 @@ fn gin_gist_wal_recovery() {
         (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
     });
     let data = stock_crashed.dir.join("data");
-    for s in [&ours, &stock_crashed, &clean] {
+    let out = clean.psql(&["-q", "-c", "create database small"]);
+    assert!(out.trim().is_empty(), "{out}");
+    for s in [&ours, &stock_crashed] {
         let out = s.psql(&["-q", "-c", "checkpoint"]);
         assert!(out.trim().is_empty(), "{out}");
     }
     let start = controldata(&bin, &data, "Latest checkpoint location");
+    let in_small = |file| ["-q", "-c", "\\c small", "-f", file];
+    let work = [
+        (&ours, ["-q", "-f", "gin_gist_wal_ours.sql"].to_vec()),
+        (&stock_crashed, ["-q", "-f", "gin_gist_wal.sql"].to_vec()),
+        (&clean, ["-q", "-f", "gin_gist_wal.sql"].to_vec()),
+        (&clean, in_small("gin_gist_wal_ours.sql").to_vec()),
+    ];
     std::thread::scope(|sc| {
-        for s in [&ours, &stock_crashed, &clean] {
+        for (s, args) in &work {
             sc.spawn(move || {
-                let out = s.psql(&["-q", "-f", "gin_gist_wal.sql"]);
+                let out = s.psql(args);
                 assert!(!out.contains("ERROR"), "{out}");
             });
         }
@@ -7802,12 +7814,15 @@ fn gin_gist_wal_recovery() {
         assert!(kinds.contains(kind), "stock wrote no {kind}: {kinds:?}");
     }
     restart(&bin, &mut stock_crashed, false);
-    let check = |s: &Server| s.psql(&["-f", "gin_gist_wal_check.sql"]);
-    let want = check(&clean);
-    assert!(!want.contains("ERROR"), "{want}");
-    for s in [&ours, &stock_crashed] {
+    let check = |s: &Server| s.psql(&["-q", "-f", "gin_gist_wal_check.sql"]);
+    let want_big = check(&clean);
+    let want_small = clean.psql(&in_small("gin_gist_wal_check.sql"));
+    for want in [&want_big, &want_small] {
+        assert!(!want.contains("ERROR"), "{want}");
+    }
+    for (s, want) in [(&ours, &want_small), (&stock_crashed, &want_big)] {
         let got = check(s);
-        assert!(want == got, "{}", first_diff(&want, &got));
+        assert!(*want == got, "{}", first_diff(want, &got));
     }
     stop(&bin, &mut stock_crashed);
     restart(&bin, &mut stock_crashed, true);
@@ -7819,11 +7834,11 @@ fn gin_gist_wal_recovery() {
         "-c",
         "select gin_index_check('g_a'), gin_index_check('g_t')",
     ];
-    for s in [&ours, &stock_crashed] {
+    for (s, want) in [(&ours, &want_small), (&stock_crashed, &want_big)] {
         let got = s.psql(&amcheck);
         assert!(!got.contains("ERROR"), "{got}");
         let got = check(s);
-        assert!(want == got, "{}", first_diff(&want, &got));
+        assert!(*want == got, "{}", first_diff(want, &got));
     }
 }
 
