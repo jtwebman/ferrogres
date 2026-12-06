@@ -26,6 +26,7 @@ pub(crate) const STATISTIC_KIND_CORRELATION: i16 = 3;
 pub(crate) const STATISTIC_KIND_MCELEM: i16 = 4;
 pub(crate) const STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM: i16 = 6;
 pub(crate) const STATISTIC_KIND_BOUNDS_HISTOGRAM: i16 = 7;
+pub(crate) const STATISTIC_KIND_DECHIST: i16 = 5;
 const FLOAT8OID: Oid = 701;
 /// `TextEqualOperator`.
 const TEXT_EQ_OPR: Oid = 98;
@@ -66,6 +67,18 @@ pub(crate) struct Col<'a> {
     compute: Compute,
     eqopr: Oid,
     ltopr: Oid,
+    /// `array_typanalyze`'s element type, when it has equality, comparison
+    /// and hashing.
+    array: Option<ArrayElem>,
+}
+
+/// `ArrayAnalyzeExtraData`.
+struct ArrayElem {
+    typid: Oid,
+    typlen: i16,
+    typalign: u8,
+    eqopr: Oid,
+    cmp: Support,
 }
 
 /// The default btree `<` and `=` of `t` as `get_sort_group_operators`
@@ -130,6 +143,7 @@ pub(crate) fn examine_target<'a>(
             compute: Compute::Range(cat.base_type(att.atttypid)),
             eqopr: 0,
             ltopr: 0,
+            array: None,
         }));
     }
     if custom == Some("ts_typanalyze") {
@@ -139,6 +153,7 @@ pub(crate) fn examine_target<'a>(
             compute: Compute::Tsvector,
             eqopr: 0,
             ltopr: 0,
+            array: None,
         }));
     }
     if ty.typanalyze != 0 && custom != Some("array_typanalyze") {
@@ -158,12 +173,44 @@ pub(crate) fn examine_target<'a>(
     } else {
         Compute::Trivial
     };
+    let array = if custom == Some("array_typanalyze") {
+        array_elem(cat, att.atttypid)?
+    } else {
+        None
+    };
     Ok(Some(Col {
         att,
         target,
         compute,
         eqopr,
         ltopr,
+        array,
+    }))
+}
+
+/// `array_typanalyze`: the element type's equality, comparison and hash
+/// support, if it has all three.
+// matches src/backend/utils/adt/array_typanalyze.c array_typanalyze
+fn array_elem(cat: &CatalogSnapshot, t: Oid) -> Result<Option<ArrayElem>> {
+    let Some(elem) = cat.typ(cat.base_type(t)).map(|ty| ty.typelem).filter(|&e| e != 0) else {
+        return Ok(None);
+    };
+    let (_, eqopr) = std_ops(cat, elem)?;
+    let hashable = cat
+        .default_opclass(elem, storage::hash::HASH_AM_OID)?
+        .is_some();
+    let (Some(ty), Ok(cmp)) = (cat.typ(elem), cat.type_cmp(elem)) else {
+        return Ok(None);
+    };
+    if eqopr == 0 || !hashable {
+        return Ok(None);
+    }
+    Ok(Some(ArrayElem {
+        typid: elem,
+        typlen: ty.typlen,
+        typalign: ty.typalign,
+        eqopr,
+        cmp,
     }))
 }
 
@@ -498,13 +545,149 @@ pub(crate) fn compute(
     vals: &[Option<&Datum>],
     totalrows: f64,
 ) -> Result<Stats> {
-    match &c.compute {
-        Compute::Range(t) => compute_range_stats(cat, c, *t, vals),
-        Compute::Tsvector => Ok(compute_tsvector_stats(c, vals)),
-        Compute::Trivial => Ok(compute_trivial_stats(c, vals)),
-        Compute::Distinct(eq) => compute_distinct_stats(c, *eq, vals, totalrows),
-        Compute::Scalar(cmp) => compute_scalar_stats(c, cmp, vals, totalrows),
+    let mut st = match &c.compute {
+        Compute::Range(t) => compute_range_stats(cat, c, *t, vals)?,
+        Compute::Tsvector => compute_tsvector_stats(c, vals),
+        Compute::Trivial => compute_trivial_stats(c, vals),
+        Compute::Distinct(eq) => compute_distinct_stats(c, *eq, vals, totalrows)?,
+        Compute::Scalar(cmp) => compute_scalar_stats(c, cmp, vals, totalrows)?,
+    };
+    if let Some(ae) = &c.array {
+        compute_array_stats(cat, c, ae, vals, &mut st)?;
     }
+    Ok(st)
+}
+
+/// `compute_array_stats`: after the standard statistics, the most common
+/// elements (lossy counting, each element once per array) and the
+/// histogram of distinct element counts.
+/// ponytail: elements are told apart by their stored value, not the
+/// element type's equality (equal values stored differently count apart).
+// matches src/backend/utils/adt/array_typanalyze.c compute_array_stats
+fn compute_array_stats(
+    cat: &CatalogSnapshot,
+    c: &Col,
+    ae: &ArrayElem,
+    vals: &[Option<&Datum>],
+    st: &mut Stats,
+) -> Result<()> {
+    use std::collections::HashMap;
+    const ARRAY_WIDTH_THRESHOLD: usize = 0x10000;
+    let mut num_mcelem = c.target as usize * 10;
+    let bucket_width = num_mcelem * 1000 / 7;
+    let elem_info = crate::exec::typeio::elem_info(cat, ae.typid)?;
+    // element -> (frequency, delta, last_container)
+    let mut tab: HashMap<Datum, (i64, i64, usize)> = HashMap::new();
+    // distinct element count -> arrays
+    let mut count_tab: HashMap<i64, i64> = HashMap::new();
+    let (mut b_current, mut element_no) = (1i64, 0i64);
+    let (mut analyzed_rows, mut null_elem_cnt) = (0usize, 0usize);
+    for (array_no, v) in vals.iter().enumerate() {
+        let Some(value) = *v else { continue };
+        if value.as_bytes().len() > ARRAY_WIDTH_THRESHOLD {
+            continue;
+        }
+        analyzed_rows += 1;
+        let a = types::array::Array::decode(value.as_bytes(), &elem_info)?;
+        let prev_element_no = element_no;
+        let mut null_present = false;
+        for e in &a.items {
+            let Some(e) = e else {
+                null_present = true;
+                continue;
+            };
+            match tab.get_mut(e) {
+                Some(it) if it.2 == array_no => continue,
+                Some(it) => {
+                    it.0 += 1;
+                    it.2 = array_no;
+                }
+                None => {
+                    tab.insert(e.clone(), (1, b_current - 1, array_no));
+                }
+            }
+            element_no += 1;
+            if element_no % bucket_width as i64 == 0 {
+                // prune_element_hashtable
+                tab.retain(|_, it| it.0 + it.1 > b_current);
+                b_current += 1;
+            }
+        }
+        if null_present {
+            null_elem_cnt += 1;
+        }
+        *count_tab.entry(element_no - prev_element_no).or_insert(0) += 1;
+    }
+    if analyzed_rows == 0 {
+        return Ok(());
+    }
+    let nn = analyzed_rows as f64;
+    let cutoff_freq = 9 * element_no / bucket_width as i64;
+    // (element, frequency)
+    let mut sort_table: Vec<(&Datum, i64)> = (tab.iter())
+        .filter(|it| it.1.0 > cutoff_freq)
+        .map(|(k, it)| (k, it.0))
+        .collect();
+    let mut maxfreq = sort_table.iter().map(|it| it.1).max().unwrap_or(0);
+    let minfreq;
+    if num_mcelem < sort_table.len() {
+        sort_table.sort_by_key(|it| std::cmp::Reverse(it.1));
+        minfreq = sort_table[num_mcelem - 1].1;
+        sort_table.truncate(num_mcelem);
+    } else {
+        num_mcelem = sort_table.len();
+        minfreq = cutoff_freq + 1;
+        if num_mcelem == 0 {
+            maxfreq = minfreq;
+        }
+    }
+    // trackitem_compare_element
+    let mut err = None;
+    sort_table.sort_by(|a, b| match ae.cmp.compare(a.0, b.0) {
+        Ok(r) => r.cmp(&0),
+        Err(e) => {
+            err.get_or_insert(e);
+            Ordering::Equal
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let mut freqs: Vec<f32> = (sort_table.iter())
+        .map(|it| (it.1 as f64 / nn) as f32)
+        .collect();
+    freqs.push((minfreq as f64 / nn) as f32);
+    freqs.push((maxfreq as f64 / nn) as f32);
+    freqs.push((null_elem_cnt as f64 / nn) as f32);
+    let values: Vec<Datum> = sort_table.iter().map(|it| it.0.clone()).collect();
+    let ty = Some((ae.typid, ae.typlen, ae.typalign, c.att.attcollation));
+    st.slots.push((
+        STATISTIC_KIND_MCELEM,
+        ae.eqopr,
+        Some(freqs),
+        Some(values),
+        ty,
+    ));
+    // the distinct element count histogram
+    let mut counts: Vec<(i64, i64)> = count_tab.into_iter().collect();
+    counts.sort_unstable();
+    let num_hist = (c.target as usize).max(2);
+    let mut hist = vec![0f32; num_hist + 1];
+    hist[num_hist] = (element_no as f64 / nn) as f32;
+    let delta = analyzed_rows as i64 - 1;
+    let mut j = 0;
+    let mut frac = counts[0].1 * (num_hist as i64 - 1);
+    for h in hist.iter_mut().take(num_hist) {
+        while frac <= 0 {
+            j += 1;
+            frac += counts[j].1 * (num_hist as i64 - 1);
+        }
+        *h = counts[j].0 as f32;
+        frac -= delta;
+    }
+    st.slots
+        .push((STATISTIC_KIND_DECHIST, ae.eqopr, Some(hist), None, ty));
+    Ok(())
 }
 
 /// Null fraction and width of the sample: (null count, non-null count,
