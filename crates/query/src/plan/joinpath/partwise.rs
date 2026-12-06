@@ -422,6 +422,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             next_param: self.next_param,
             semi_unique: RefCell::default(),
             lateral: self.lateral,
+            direct: self.direct,
             lparams: self.lparams,
             phvs: self.phvs,
             distinct: self.distinct,
@@ -758,7 +759,6 @@ impl<'s, 'a> Solver<'s, 'a> {
         jointype: JoinType,
         masks: &[(usize, u32)],
         semis: &[(usize, &SemiJoin, u32)],
-        ext: &BTreeSet<usize>,
         sjs: (&[Sj], &[SjMask]),
     ) {
         let (Some(pj), Some(a), Some(b)) = (&rels[j].pw, &rels[p1].pw, &rels[p2].pw) else {
@@ -858,7 +858,6 @@ impl<'s, 'a> Solver<'s, 'a> {
                 &mut Vec::new(),
                 masks,
                 semis,
-                ext,
                 sjs,
                 0,
                 1,

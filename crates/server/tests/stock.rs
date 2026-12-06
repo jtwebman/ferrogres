@@ -12686,6 +12686,13 @@ fn join_tlist() {
     difftest_file("join_tlist.sql", include_str!("sql/join_tlist.sql"), 20);
 }
 
+/// `sql/lateral_partial.sql` (P1-295: a join forms while a LATERAL item
+/// still needs a relation outside it, joined later as the outer side).
+#[test]
+fn lateral_partial() {
+    difftest_file("lateral_partial.sql", include_str!("sql/lateral_partial.sql"), 30);
+}
+
 /// `sql/self_join_elim.sql` (P1-233: an inner self-join on a unique key is
 /// one scan; not across outer joins, differing row marks, the result
 /// relation or TABLESAMPLE).
