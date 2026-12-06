@@ -12,7 +12,8 @@ use errors::{Result, report, sqlstate};
 use std::cell::Cell;
 use std::rc::Rc;
 use storage::Oid;
-use storage::buffile::{BufFile, TempFiles};
+use std::sync::Arc;
+use storage::buffile::{BufFile, SharedFile, TempFiles};
 use types::{Datum, Toasted};
 
 /// Where a sort or hash join spills: the session's temporary files and
@@ -24,7 +25,12 @@ pub(crate) struct Spill {
     /// next one to use.
     spcs: Vec<Oid>,
     next: Cell<usize>,
+    /// What a deleted file reports (statistics, `log_temp_files`).
+    report: Report,
+    log_kb: i32,
 }
+
+type Report = Arc<dyn Fn(&str, u64, i32) + Send + Sync>;
 
 impl Spill {
     /// `None` without a session: nothing spills then.
@@ -33,32 +39,34 @@ impl Spill {
             return Ok(None);
         };
         let s = env.session;
+        let hub = s.stats_hub.clone();
+        let db = cx.io.cat.db.oid;
+        let report: Report = Arc::new(move |path: &str, size: u64, log_kb: i32| {
+            if let Some(h) = &hub {
+                h.report_tempfile(db, size);
+            }
+            // matches src/backend/storage/file/fd.c ReportTemporaryFileUsage
+            if log_kb >= 0 && size / 1024 >= log_kb as u64 {
+                // ponytail: the server log is stderr (server::session::log)
+                eprintln!(
+                    "{}",
+                    report!(
+                        Log,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "temporary file: path \"%s\", size %lu",
+                        path,
+                        size
+                    )
+                );
+            }
+        });
         let mut slot = s.temp_files.borrow_mut();
         let t = slot.get_or_insert_with(|| {
-            let hub = s.stats_hub.clone();
-            let db = cx.io.cat.db.oid;
+            let r = report.clone();
             TempFiles::new(
                 cx.cluster.smgr.root(),
                 s.backend_pid,
-                Box::new(move |path, size, log_kb| {
-                    if let Some(h) = &hub {
-                        h.report_tempfile(db, size);
-                    }
-                    // matches src/backend/storage/file/fd.c ReportTemporaryFileUsage
-                    if log_kb >= 0 && size / 1024 >= log_kb as u64 {
-                        // ponytail: the server log is stderr (server::session::log)
-                        eprintln!(
-                            "{}",
-                            report!(
-                                Log,
-                                sqlstate::SUCCESSFUL_COMPLETION,
-                                "temporary file: path \"%s\", size %lu",
-                                path,
-                                size
-                            )
-                        );
-                    }
-                }),
+                Box::new(move |path, size, log_kb| r(path, size, log_kb)),
             )
         });
         let g = env.guc.guc();
@@ -94,6 +102,8 @@ impl Spill {
             space,
             spcs,
             next: Cell::new(0),
+            report,
+            log_kb: g.int("log_temp_files"),
         }))
     }
 
@@ -103,6 +113,8 @@ impl Spill {
             space,
             spcs: vec![0],
             next: Cell::new(0),
+            report: Arc::new(|_, _, _| {}),
+            log_kb: -1,
         }
     }
 
@@ -113,6 +125,16 @@ impl Spill {
         let n = self.next.get();
         self.next.set(n + 1);
         self.space.create(self.spcs[n % self.spcs.len()])
+    }
+
+    /// A temporary file a parallel query's participants share
+    /// (`BufFileCreateFileSet`), in the next temp tablespace.
+    pub(crate) fn shared_file(&self) -> Result<SharedFile> {
+        let n = self.next.get();
+        self.next.set(n + 1);
+        let (report, log_kb) = (self.report.clone(), self.log_kb);
+        let spc = self.spcs[n % self.spcs.len()];
+        (self.space).create_shared(spc, Arc::new(move |p, size| report(p, size, log_kb)))
     }
 }
 
@@ -127,6 +149,11 @@ fn put_u32(b: &mut Vec<u8>, v: u32) {
 
 /// Append `row` to `f`, after `prefix` (a hash value, say).
 pub(crate) fn write_row(f: &mut BufFile, prefix: &[u8], row: &[Option<Datum>]) -> Result<()> {
+    f.write(&encode_row(prefix, row))
+}
+
+/// `row` after `prefix` as [`write_row`] writes it, length word first.
+pub(crate) fn encode_row(prefix: &[u8], row: &[Option<Datum>]) -> Vec<u8> {
     let mut b = Vec::with_capacity(64);
     b.extend_from_slice(&[0; 4]);
     b.extend_from_slice(prefix);
@@ -157,7 +184,7 @@ pub(crate) fn write_row(f: &mut BufFile, prefix: &[u8], row: &[Option<Datum>]) -
     }
     let n = (b.len() - 4) as u32;
     b[..4].copy_from_slice(&n.to_le_bytes());
-    f.write(&b)
+    b
 }
 
 /// `markrunend`: what [`read_row`] takes for the end of a run.
@@ -174,9 +201,14 @@ pub(crate) fn read_row<const N: usize>(f: &mut BufFile) -> Result<Option<([u8; N
     }
     let mut b = vec![0; u32::from_le_bytes(len) as usize];
     f.read(&mut b)?;
+    Ok(Some(decode_row(&b)))
+}
+
+/// A row [`encode_row`] encoded, without its length word.
+pub(crate) fn decode_row<const N: usize>(b: &[u8]) -> ([u8; N], Row) {
     let mut prefix = [0; N];
     prefix.copy_from_slice(&b[..N]);
-    let mut c = Cursor(&b, N);
+    let mut c = Cursor(b, N);
     let ncols = u16::from_le_bytes(c.take(2).try_into().unwrap()) as usize;
     let mut row = Vec::with_capacity(ncols);
     for _ in 0..ncols {
@@ -206,7 +238,7 @@ pub(crate) fn read_row<const N: usize>(f: &mut BufFile) -> Result<Option<([u8; N
             }
         });
     }
-    Ok(Some((prefix, row)))
+    (prefix, row)
 }
 
 struct Cursor<'a>(&'a [u8], usize);

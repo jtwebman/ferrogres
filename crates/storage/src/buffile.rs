@@ -23,6 +23,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 /// `PG_TEMP_FILES_DIR`, `PG_TEMP_FILE_PREFIX`.
 pub const PG_TEMP_FILES_DIR: &str = "pgsql_tmp";
@@ -86,6 +87,34 @@ impl TempFiles {
     // matches src/backend/storage/file/fd.c OpenTemporaryFileInTablespace,
     // TempTablespacePath
     pub fn create(self: &Rc<Self>, spc: Oid) -> Result<BufFile> {
+        let (path, file) = self.open_new(spc)?;
+        self.alive.set(self.alive.get() + 1);
+        Ok(BufFile {
+            space: self.clone(),
+            path,
+            file: Some(file),
+            size: 0,
+            buf: Vec::with_capacity(crate::BLCKSZ),
+            pos: 0,
+            rbuf: Vec::new(),
+            rstart: 0,
+        })
+    }
+
+    /// A [`SharedFile`] in tablespace `spc`, named like this session's
+    /// other temporary files (`BufFileCreateFileSet`).
+    pub fn create_shared(&self, spc: Oid, on_close: SharedOnClose) -> Result<SharedFile> {
+        let (path, _) = self.open_new(spc)?;
+        Ok(SharedFile {
+            root: self.root.clone(),
+            path,
+            st: Default::default(),
+            on_close,
+        })
+    }
+
+    /// A new empty temporary file's path and handle.
+    fn open_new(&self, spc: Oid) -> Result<(String, File)> {
         let dir = match spc {
             0 | DEFAULT_TABLESPACE | GLOBAL_TABLESPACE => format!("base/{PG_TEMP_FILES_DIR}"),
             _ => format!("pg_tblspc/{spc}/{TABLESPACE_VERSION_DIRECTORY}/{PG_TEMP_FILES_DIR}"),
@@ -115,17 +144,7 @@ impl TempFiles {
                     m
                 )
             })?;
-        self.alive.set(self.alive.get() + 1);
-        Ok(BufFile {
-            space: self.clone(),
-            path,
-            file: Some(file),
-            size: 0,
-            buf: Vec::with_capacity(crate::BLCKSZ),
-            pos: 0,
-            rbuf: Vec::new(),
-            rstart: 0,
-        })
+        Ok((path, file))
     }
 }
 
@@ -318,6 +337,140 @@ impl Drop for BufFile {
     }
 }
 
+/// Called with a deleted [`SharedFile`]'s path and size.
+pub type SharedOnClose = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
+/// A temporary file the participants of a parallel query share
+/// (buffile.c's fileset files as sharedtuplestore.c uses them): records
+/// appended by any participant, then read once from the start by all of
+/// them together, each record by one of them (`sts_parallel_scan_next`'s
+/// shared read position). Deleted when the last participant lets go of
+/// it (`SharedFileSetOnDetach`).
+///
+/// ponytail: one file and one lock for all its writers (stock: a file per
+/// participant); no `temp_file_limit` check; the OS file is opened per
+/// block (a hash join has a file per batch).
+pub struct SharedFile {
+    root: PathBuf,
+    path: String,
+    st: Mutex<SharedState>,
+    on_close: SharedOnClose,
+}
+
+#[derive(Default)]
+struct SharedState {
+    /// Bytes on disk, and those written after them.
+    size: u64,
+    wbuf: Vec<u8>,
+    /// The shared read position, and a part of the file read from disk
+    /// from offset `rstart`.
+    rpos: u64,
+    rbuf: Vec<u8>,
+    rstart: u64,
+}
+
+impl SharedFile {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SharedState> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn io_error(&self, msg: &'static str, e: &io::Error) -> PgError {
+        let (code, m) = file_error(e);
+        PgError::new(
+            errors::Severity::Error,
+            code,
+            msg,
+            errors::args![self.path.as_str(), m],
+        )
+    }
+
+    /// `sts_puttuple`: append record `rec`.
+    pub fn append(&self, rec: &[u8]) -> Result<()> {
+        let mut st = self.lock();
+        st.wbuf.extend_from_slice(&(rec.len() as u32).to_le_bytes());
+        st.wbuf.extend_from_slice(rec);
+        if st.wbuf.len() < crate::BLCKSZ {
+            return Ok(());
+        }
+        let r = fs::OpenOptions::new()
+            .append(true)
+            .open(self.root.join(&self.path))
+            .and_then(|mut f| f.write_all(&st.wbuf));
+        r.map_err(|e| self.io_error("could not write to file \"%s\": %m", &e))?;
+        st.size += st.wbuf.len() as u64;
+        st.wbuf.clear();
+        Ok(())
+    }
+
+    /// `sts_parallel_scan_next`: the next record no participant has read.
+    pub fn next_record(&self) -> Result<Option<Vec<u8>>> {
+        let mut st = self.lock();
+        let mut len = [0; 4];
+        if self.read(&mut st, &mut len)? == 0 {
+            return Ok(None);
+        }
+        let mut rec = vec![0; u32::from_le_bytes(len) as usize];
+        let got = self.read(&mut st, &mut rec)?;
+        if got < rec.len() {
+            return Err(error!(
+                sqlstate::DATA_CORRUPTED,
+                "could not read from temporary file: read only %zu of %zu bytes",
+                got as u64,
+                rec.len() as u64
+            ));
+        }
+        Ok(Some(rec))
+    }
+
+    /// Fill `out` from the read position: the bytes read (fewer at the
+    /// end of the file).
+    fn read(&self, st: &mut SharedState, out: &mut [u8]) -> Result<usize> {
+        const CHUNK: u64 = 8 * crate::BLCKSZ as u64;
+        let mut got = 0;
+        while got < out.len() {
+            let pos = st.rpos;
+            let (src, at): (&[u8], u64) = if pos >= st.size {
+                (&st.wbuf, st.size)
+            } else {
+                if pos < st.rstart || pos >= st.rstart + st.rbuf.len() as u64 {
+                    st.rstart = pos;
+                    let n = (st.size - pos).min(CHUNK) as usize;
+                    st.rbuf.resize(n, 0);
+                    let buf = &mut st.rbuf;
+                    let r = File::open(self.root.join(&self.path)).and_then(|mut f| {
+                        f.seek(SeekFrom::Start(pos))?;
+                        f.read_exact(buf)
+                    });
+                    r.map_err(|e| self.io_error("could not read file \"%s\": %m", &e))?;
+                }
+                (&st.rbuf, st.rstart)
+            };
+            let off = (pos - at) as usize;
+            let n = src.len().saturating_sub(off).min(out.len() - got);
+            if n == 0 {
+                break;
+            }
+            out[got..got + n].copy_from_slice(&src[off..off + n]);
+            got += n;
+            st.rpos += n as u64;
+        }
+        Ok(got)
+    }
+}
+
+impl Drop for SharedFile {
+    /// The last participant's `FileClose`: delete it and report its size.
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.root.join(&self.path));
+        let st = self.lock();
+        (self.on_close)(&self.path, st.size + st.wbuf.len() as u64);
+    }
+}
+
 /// `RemovePgTempFiles`: at server start, delete the temporary files left
 /// in `base/pgsql_tmp` and every tablespace's `pgsql_tmp`.
 // matches src/backend/storage/file/fd.c RemovePgTempFiles,
@@ -449,6 +602,60 @@ mod tests {
             fs::read_dir(root.join("base/pgsql_tmp")).unwrap().count(),
             0
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_file_records_from_threads() {
+        let root = std::env::temp_dir().join(format!("buffile-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let t = TempFiles::new(&root, 7, Box::new(|_, _, _| {}));
+        let closed = Arc::new(Mutex::new(0u64));
+        let c = closed.clone();
+        let f = Arc::new(
+            t.create_shared(0, Arc::new(move |_, n| *c.lock().unwrap() = n))
+                .unwrap(),
+        );
+        let path = root.join(f.path());
+        // four writers, records of all sizes (some over a block)
+        std::thread::scope(|s| {
+            for w in 0..4u32 {
+                let f = &f;
+                s.spawn(move || {
+                    for i in 0..500u32 {
+                        let n = (i * 37 % 9000) as usize;
+                        let mut rec = vec![w as u8; n];
+                        rec.push(w as u8);
+                        rec.extend_from_slice(&i.to_le_bytes());
+                        f.append(&rec).unwrap();
+                    }
+                });
+            }
+        });
+        // two readers share the read position: each record read once
+        let seen = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let (f, seen) = (&f, &seen);
+                s.spawn(move || {
+                    while let Some(r) = f.next_record().unwrap() {
+                        let i = u32::from_le_bytes(r[r.len() - 4..].try_into().unwrap());
+                        assert_eq!(r.len() - 5, (i * 37 % 9000) as usize);
+                        seen.lock().unwrap().push((r[r.len() - 5], i));
+                    }
+                });
+            }
+        });
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen.len(), 2000);
+        seen.dedup();
+        assert_eq!(seen.len(), 2000);
+        assert!(path.exists());
+        drop(f);
+        assert!(!path.exists());
+        assert!(*closed.lock().unwrap() > 4 * 500 * 4000);
         let _ = fs::remove_dir_all(&root);
     }
 }

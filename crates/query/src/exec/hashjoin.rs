@@ -16,15 +16,16 @@
 //! chunks as `ExecHashIncreaseNumBatches` does. So EXPLAIN's batch counts
 //! are the real ones and rows come out in stock's order.
 //!
+//! A Parallel Hash's table is the one its participants share ([`phj`]).
+//!
 //! ponytail: no skew buckets (`ExecHashBuildSkewHash`), the hash operators
-//! are taken to be strict (NULL keys never match), and a Parallel Hash
-//! is a private table per participant (loaded with the inner rows all of
-//! them hashed when workers run it), its EXPLAIN numbers replayed by
-//! [`parallel_dims`]. RIGHT/FULL joins return a batch's unmatched
-//! inner rows in stock's bucket order (`ExecScanHashTableForUnmatched`),
-//! those with a NULL key after the first batch's.
+//! are taken to be strict (NULL keys never match). RIGHT/FULL joins return
+//! a batch's unmatched inner rows in stock's bucket order
+//! (`ExecScanHashTableForUnmatched`), those with a NULL key after the
+//! first batch's.
 
 use super::expr::{ExprState, Layout, Row, compile, layout_of, qual_n};
+use super::phj;
 use super::spill::{self, Spill};
 use super::{ExecCx, Node, init};
 use crate::nodes::{Expr, Plan};
@@ -237,12 +238,11 @@ pub struct HashJoin {
     /// Returning the batch's unmatched inner rows (RIGHT/FULL): the rows
     /// in stock's scan order, and the next one.
     tail: Option<(Vec<UnmatchedRef>, usize)>,
-    /// Parallel Hash under EXPLAIN ANALYZE: every keyed inner row's hash
-    /// value and size, for [`parallel_dims`].
-    seen: Option<Vec<(u32, usize)>>,
-    /// A Parallel Hash that workers build with us: the inner rows all
-    /// participants hashed.
-    par: Option<std::sync::Arc<super::parallel::SharedHash>>,
+    /// A Parallel Hash: this participant's side of the shared table.
+    par: Option<phj::Part>,
+    /// Parallel Hash with several batches: this participant's outer rows
+    /// with a NULL key, kept for LEFT/FULL joins (`hj_NullOuterTupleStore`).
+    outer_nulls: Vec<Row>,
 }
 
 /// A row [`HashJoin`] returns unmatched: in the table, or NULL-keyed.
@@ -250,6 +250,64 @@ pub struct HashJoin {
 enum UnmatchedRef {
     Table(usize),
     Null(usize),
+    OuterNull(usize),
+}
+
+/// The table [`HashJoin`] probes: its own, or the shared one's current
+/// batch.
+enum Tab<'t> {
+    Own(&'t Table),
+    Shared(&'t phj::Table),
+}
+
+impl<'t> Tab<'t> {
+    fn of(t: &'t Table, par: &'t Option<phj::Part>) -> Tab<'t> {
+        match par.as_ref().and_then(|p| p.table.as_deref()) {
+            Some(s) => Tab::Shared(s),
+            None => Tab::Own(t),
+        }
+    }
+
+    fn chain(&self, h: u32) -> &'t [usize] {
+        let c = match self {
+            Tab::Own(t) => t.chains.get(&h),
+            Tab::Shared(t) => t.chains.get(&h),
+        };
+        c.map_or(&[], |c| c.as_slice())
+    }
+
+    fn row(&self, j: usize) -> &'t Row {
+        match self {
+            Tab::Own(t) => &t.rows[j],
+            Tab::Shared(t) => &t.rows[j],
+        }
+    }
+
+    fn matched(&self, j: usize) -> bool {
+        match self {
+            Tab::Own(t) => t.matched[j],
+            Tab::Shared(t) => t.matched[j].load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
+/// Set row `j`'s match flag: whether it was set already.
+fn mark(t: &mut Table, par: &Option<phj::Part>, j: usize) -> bool {
+    match par.as_ref().and_then(|p| p.table.as_deref()) {
+        Some(s) => s.matched[j].swap(true, std::sync::atomic::Ordering::Relaxed),
+        None => std::mem::replace(&mut t.matched[j], true),
+    }
+}
+
+/// Rows of hash values `hashes` in the order stock scans buckets
+/// (`hashvalue & (nbuckets - 1)`), each chain newest first.
+fn bucket_order(hashes: &[u32], nbuckets: usize) -> impl Iterator<Item = usize> {
+    let nb = nbuckets as u64 - 1;
+    let mut keyed: Vec<(u64, std::cmp::Reverse<usize>)> = (hashes.iter().enumerate())
+        .map(|(i, &h)| (h as u64 & nb, std::cmp::Reverse(i)))
+        .collect();
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(_, i)| i.0)
 }
 
 /// `ExecHashGetHashValue`: the combined hash of `keys` over `row`, `None`
@@ -340,7 +398,14 @@ impl<'a> HashJoin {
             inner_keys.push((compile(cat, &op.args[1], &il)?, f(rf)?));
         }
         // ExecHashTableCreate
-        let spill = Spill::new(cx)?;
+        let mut spill = Spill::new(cx)?;
+        let par = match cx.shared(hash_plan) {
+            Some(super::parallel::Shared::Hash(h)) => Some(h),
+            // a Parallel Hash the leader runs alone
+            _ if size.0 => Some(Default::default()),
+            _ => None,
+        }
+        .map(|sh| phj::Part::new(sh, spill.take()));
         let cp =
             (cx.io.env.as_ref()).map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
         let (nbuckets, mut nbatch, mut space_allowed) = cp.hash_table_dims(size.1, size.2, None);
@@ -386,11 +451,8 @@ impl<'a> HashJoin {
             nbatch_outstart: nbatch,
             cur: None,
             tail: None,
-            seen: (size.0 && cx.instr.is_some()).then(Vec::new),
-            par: match cx.shared(hash_plan) {
-                Some(super::parallel::Shared::Hash(h)) => Some(h),
-                _ => None,
-            },
+            par,
+            outer_nulls: Vec::new(),
         })
     }
 
@@ -484,40 +546,29 @@ impl<'a> HashJoin {
     /// `MultiExecPrivateHash`: hash the inner side into the table and the
     /// later batches' files.
     fn build(&mut self, mut inner: Node, cx: &ExecCx<'a>) -> Result<()> {
-        if let Some(par) = self.par.clone() {
-            // ponytail: each participant loads all the shared inner rows
-            // into a table of its own (batches and all); one shared table
-            // would save the copies.
-            let keys = &self.inner_keys;
-            let rows = par.build(cx, || {
-                let mut mine = Vec::new();
+        let keep = self.fill_inner();
+        if let Some(p) = &mut self.par {
+            let (keys, nulls) = (&self.inner_keys, &mut self.nulls);
+            p.build(cx, (self.size.1, self.size.2, self.size.3), || {
                 while let Some(r) = inner.next(cx)? {
                     cx.check_cancel()?;
-                    if let Some(h) = hash_value(keys, &r, cx)? {
-                        mine.push((r, h));
+                    match hash_value(keys, &r, cx)? {
+                        Some(h) => return Ok(Some((r, h))),
+                        None if keep => nulls.push(r),
+                        None => {}
                     }
                 }
-                Ok(mine)
+                Ok(None)
             })?;
-            drop(inner);
-            for (r, h) in rows {
-                cx.check_cancel()?;
-                if let Some(s) = &mut self.seen {
-                    s.push((h, hash_tuple_size(&r)));
-                }
-                self.insert(r, h)?;
-                self.t.total_tuples += 1;
-            }
-            return self.built(cx);
+            self.t.total_tuples = p.total_tuples;
+            self.report(cx);
+            return Ok(());
         }
         let keep_nulls = self.fill_inner();
         while let Some(r) = inner.next(cx)? {
             cx.check_cancel()?;
             match hash_value(&self.inner_keys, &r, cx)? {
                 Some(h) => {
-                    if let Some(s) = &mut self.seen {
-                        s.push((h, hash_tuple_size(&r)));
-                    }
                     self.insert(r, h)?;
                     self.t.total_tuples += 1;
                 }
@@ -546,13 +597,8 @@ impl<'a> HashJoin {
             return;
         };
         let t = &self.t;
-        let d = match &self.seen {
-            Some(seen) => {
-                let cp = (cx.io.env.as_ref())
-                    .map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
-                let (_, rows, width, workers) = self.size;
-                parallel_dims(&cp, rows, width, workers, seen)
-            }
+        let d = match &self.par {
+            Some(p) => p.dims(),
             None => Dims {
                 buckets: t.nbuckets,
                 buckets_orig: t.nbuckets_orig,
@@ -576,6 +622,14 @@ impl<'a> HashJoin {
     /// inner rows loaded into the table; false when none is left.
     // matches src/backend/executor/nodeHashjoin.c ExecHashJoinNewBatch
     fn new_batch(&mut self, cx: &ExecCx<'a>) -> Result<bool> {
+        if let Some(p) = &mut self.par {
+            let more = p.new_batch(cx)?;
+            if !more {
+                p.detach();
+            }
+            self.report(cx);
+            return Ok(more);
+        }
         let nbatch = self.t.nbatch;
         if self.curbatch > 0 {
             self.outer_files[self.curbatch] = None;
@@ -616,8 +670,14 @@ impl<'a> HashJoin {
 
     /// `ExecHashJoinOuterGetTuple`: the next outer row of this batch and
     /// its hash value (`None`: a NULL key, only kept for outer joins).
+    // matches src/backend/executor/nodeHashjoin.c ExecHashJoinOuterGetTuple,
+    // ExecParallelHashJoinOuterGetTuple
     fn next_outer(&mut self, cx: &ExecCx<'a>) -> Result<Option<(Row, Option<u32>)>> {
-        if self.curbatch == 0 {
+        let from_plan = match &self.par {
+            Some(p) => p.nbatch == 1,
+            None => self.curbatch == 0,
+        };
+        if from_plan {
             while let Some(r) = self.outer.next(cx)? {
                 match hash_value(&self.outer_keys, &r, cx)? {
                     Some(h) => return Ok(Some((r, Some(h)))),
@@ -625,7 +685,15 @@ impl<'a> HashJoin {
                     None => {}
                 }
             }
+            if let Some(p) = &mut self.par {
+                p.outer_eof = true;
+            }
             return Ok(None);
+        }
+        if let Some(p) = &mut self.par {
+            let r = p.next_outer()?;
+            p.outer_eof = r.is_none();
+            return Ok(r.map(|(r, h)| (r, Some(h))));
         }
         match &mut self.outer_files[self.curbatch] {
             Some(f) => Ok(read_saved(f)?.map(|(h, r)| (r, Some(h)))),
@@ -637,21 +705,28 @@ impl<'a> HashJoin {
     /// bucket by bucket (`hashvalue & (nbuckets - 1)`), each chain newest
     /// first; after the first batch's, the NULL-keyed ones in input order.
     // matches src/backend/executor/nodeHash.c ExecScanHashTableForUnmatched
-    fn unmatched_order(&self) -> Vec<UnmatchedRef> {
+    // matches src/backend/executor/nodeHash.c ExecScanHashTableForUnmatched,
+    // ExecParallelScanHashTableForUnmatched
+    fn unmatched_order(&mut self) -> Vec<UnmatchedRef> {
         if !self.fill_inner() {
             return Vec::new();
         }
-        let nb = self.t.nbuckets as u64 - 1;
-        let mut keyed: Vec<(u64, std::cmp::Reverse<usize>)> = (self.t.hashes.iter().enumerate())
-            .map(|(i, &h)| (h as u64 & nb, std::cmp::Reverse(i)))
-            .collect();
-        keyed.sort_unstable();
+        if let Some(p) = &mut self.par {
+            // (the participant's NULL-keyed rows went first)
+            return match p.prep_unmatched() {
+                true => {
+                    let t = p.table.as_ref().unwrap();
+                    (bucket_order(&t.hashes, t.nbuckets).map(UnmatchedRef::Table)).collect()
+                }
+                false => Vec::new(),
+            };
+        }
         let nulls = if self.curbatch == 0 {
             self.nulls.len()
         } else {
             0
         };
-        (keyed.into_iter().map(|(_, i)| UnmatchedRef::Table(i.0)))
+        (bucket_order(&self.t.hashes, self.t.nbuckets).map(UnmatchedRef::Table))
             .chain((0..nulls).map(UnmatchedRef::Null))
             .collect()
     }
@@ -663,7 +738,29 @@ impl<'a> HashJoin {
             // An empty inner side: nothing to join unless outer rows are
             // kept.
             if self.t.total_tuples == 0 && self.nulls.is_empty() && !fill_outer {
+                if let Some(p) = &mut self.par {
+                    p.skip_to_run(cx)?;
+                }
                 return Ok(None);
+            }
+            if let Some(p) = &mut self.par {
+                let (keys, outer, nulls) = (&self.outer_keys, &mut self.outer, &mut self.outer_nulls);
+                p.partition_outer(cx, || {
+                    while let Some(r) = outer.next(cx)? {
+                        cx.check_cancel()?;
+                        match hash_value(keys, &r, cx)? {
+                            Some(h) => return Ok(Some((r, h))),
+                            None if fill_outer => nulls.push(r),
+                            None => {}
+                        }
+                    }
+                    Ok(None)
+                })?;
+                // PHJ_BUILD_RUN: this participant's NULL-keyed rows, then
+                // the batches
+                let order = (0..self.outer_nulls.len()).map(UnmatchedRef::OuterNull);
+                let order = order.chain((0..self.nulls.len()).map(UnmatchedRef::Null));
+                self.tail = Some((order.collect(), 0));
             }
         }
         loop {
@@ -671,10 +768,19 @@ impl<'a> HashJoin {
                 while *i < order.len() {
                     let u = order[*i];
                     *i += 1;
+                    let tab = Tab::of(&self.t, &self.par);
                     let inner = match u {
-                        UnmatchedRef::Table(j) if !self.t.matched[j] => &self.t.rows[j],
+                        UnmatchedRef::Table(j) if !tab.matched(j) => tab.row(j),
                         UnmatchedRef::Table(_) => continue,
                         UnmatchedRef::Null(j) => &self.nulls[j],
+                        UnmatchedRef::OuterNull(j) => {
+                            let mut row = self.outer_nulls[j].clone();
+                            row.extend(std::iter::repeat_n(None, self.inner_width));
+                            if qual_n(&self.qual, &row, cx, 2)? {
+                                return Ok(Some(row));
+                            }
+                            continue;
+                        }
                     };
                     let mut row = vec![None; self.outer_width];
                     row.extend(inner.iter().cloned());
@@ -705,7 +811,7 @@ impl<'a> HashJoin {
                     continue;
                 };
                 let b = self.t.batch_of(h);
-                if b != self.curbatch {
+                if self.par.is_none() && b != self.curbatch {
                     save(
                         &mut self.outer_files[b],
                         self.spill.as_ref().unwrap(),
@@ -714,19 +820,20 @@ impl<'a> HashJoin {
                     )?;
                     continue;
                 }
-                let n = self.t.chains.get(&h).map_or(0, |c| c.len());
+                let n = Tab::of(&self.t, &self.par).chain(h).len();
                 self.cur = Some((r, h, n, false));
             }
             let (outer, h, left, matched) = self.cur.as_mut().unwrap();
             while *left > 0 {
                 *left -= 1;
-                let j = self.t.chains[h][*left];
+                let tab = Tab::of(&self.t, &self.par);
+                let j = tab.chain(*h)[*left];
                 let mut row = outer.clone();
-                row.extend(self.t.rows[j].iter().cloned());
+                row.extend(tab.row(j).iter().cloned());
                 if qual_n(&self.hashclauses, &row, cx, 0)? && qual_n(&self.joinqual, &row, cx, 1)? {
                     *matched = true;
                     // matches nodeHashjoin.c ExecHashJoinImpl HJ_SCAN_BUCKET
-                    let seen = std::mem::replace(&mut self.t.matched[j], true);
+                    let seen = mark(&mut self.t, &self.par, j);
                     match self.jointype {
                         JoinType::RightSemi if seen => continue,
                         JoinType::Anti => {
@@ -756,233 +863,29 @@ impl<'a> HashJoin {
 
 /// What EXPLAIN ANALYZE shows of a hash table (`HashInstrumentation`).
 #[derive(Debug, PartialEq)]
-struct Dims {
-    buckets: usize,
-    buckets_orig: usize,
-    batches: usize,
-    batches_orig: usize,
-    peak: usize,
+pub(super) struct Dims {
+    pub buckets: usize,
+    pub buckets_orig: usize,
+    pub batches: usize,
+    pub batches_orig: usize,
+    pub peak: usize,
 }
 
-const PTR: usize = 8;
-const HASH_CHUNK_SIZE: usize = 32 * 1024;
-const HASH_CHUNK_HEADER_SIZE: usize = 32;
-const HASH_CHUNK_THRESHOLD: usize = HASH_CHUNK_SIZE / 4;
+pub(super) const PTR: usize = 8;
+pub(super) const HASH_CHUNK_SIZE: usize = 32 * 1024;
+pub(super) const HASH_CHUNK_HEADER_SIZE: usize = 32;
+pub(super) const HASH_CHUNK_THRESHOLD: usize = HASH_CHUNK_SIZE / 4;
 
 /// `HJTUPLE_OVERHEAD + t_len` of a minimal tuple of `r`.
-fn hash_tuple_size(r: &[Option<types::Datum>]) -> usize {
+pub(super) fn hash_tuple_size(r: &[Option<types::Datum>]) -> usize {
     16 + super::sort::mintuple_len(r)
 }
 
 /// `ExecHashGetBucketAndBatch`'s batch number.
-fn batch_of(h: u32, nbuckets: usize, nbatch: usize) -> usize {
+pub(super) fn batch_of(h: u32, nbuckets: usize, nbatch: usize) -> usize {
     if nbatch > 1 {
         h.rotate_right(nbuckets.trailing_zeros()) as usize & (nbatch - 1)
     } else {
         0
-    }
-}
-
-/// A Parallel Hash batch: batch 0's chunk bytes, the others'
-/// `estimated_size`; its rows, those it had before repartitioning
-/// (`old_ntuples`), whether it ran out of room, has a chunk yet, and
-/// bytes preallocated.
-#[derive(Clone, Default)]
-struct PBatch {
-    size: usize,
-    ntuples: usize,
-    old_ntuples: usize,
-    exhausted: bool,
-    one_chunk: bool,
-    prealloc: usize,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Growth {
-    Ok,
-    NeedBatches,
-    NeedBuckets,
-    Disabled,
-}
-
-/// Batch 0 takes a new chunk for a tuple of `size` (`free`: the room
-/// left in the current one).
-fn new_chunk(b: &mut PBatch, free: &mut usize, size: usize) {
-    if size > HASH_CHUNK_THRESHOLD {
-        b.size += size + HASH_CHUNK_HEADER_SIZE;
-    } else {
-        b.size += HASH_CHUNK_SIZE;
-        *free = HASH_CHUNK_SIZE - HASH_CHUNK_HEADER_SIZE - size;
-    }
-    b.one_chunk = true;
-}
-
-/// A Parallel Hash's build, run as one participant of `workers + 1`:
-/// first the combined hash_mem of all of them; past it, two batches per
-/// participant, then doubling while a batch would not fit, until one
-/// batch gets all of its parent's rows (extreme skew).
-// matches src/backend/executor/nodeHash.c MultiExecParallelHash,
-// ExecParallelHashTableInsert, ExecParallelHashTupleAlloc,
-// ExecParallelHashTuplePrealloc, ExecParallelHashIncreaseNumBatches
-fn parallel_dims(
-    cp: &Params,
-    rows: f64,
-    width: i32,
-    workers: u32,
-    tuples: &[(u32, usize)],
-) -> Dims {
-    let (buckets_orig, batches_orig, mut allowed) = cp.hash_table_dims(rows, width, Some(workers));
-    let (mut nbuckets, mut nbatch) = (buckets_orig, batches_orig);
-    let mut batches = vec![PBatch::default(); nbatch];
-    let mut growth = Growth::Ok;
-    let mut free = 0usize;
-    let mut seen: Vec<(u32, usize)> = Vec::new();
-    for &(h, size) in tuples {
-        let size = size.div_ceil(8) * 8;
-        loop {
-            let b = batch_of(h, nbuckets, nbatch);
-            // the fast paths: room in this participant's chunk or preallocation
-            if b == 0 && size <= HASH_CHUNK_THRESHOLD && free >= size {
-                free -= size;
-                batches[0].ntuples += 1;
-                break;
-            }
-            if b != 0 && batches[b].prealloc >= size {
-                batches[b].prealloc -= size;
-                batches[b].ntuples += 1;
-                break;
-            }
-            match growth {
-                Growth::NeedBuckets => {
-                    nbuckets *= 2;
-                    growth = Growth::Ok;
-                    free = 0;
-                    continue;
-                }
-                Growth::NeedBatches => {
-                    free = 0;
-                    let (old_n, old_buckets) = (nbatch, nbuckets);
-                    let old = std::mem::take(&mut batches);
-                    if old_n == 1 {
-                        allowed = cp.hash_mem() as usize;
-                        nbatch = ((workers as usize + 1) * 2).next_power_of_two();
-                        let t = (old[0].ntuples * 2).div_ceil(nbatch);
-                        nbuckets = t.max(1024).next_power_of_two();
-                    } else {
-                        nbatch = old_n * 2;
-                    }
-                    batches = vec![PBatch::default(); nbatch];
-                    // ExecParallelHashRepartitionFirst, ...Rest
-                    for &(h2, s2) in &seen {
-                        let from = batch_of(h2, old_buckets, old_n);
-                        let to = batch_of(h2, nbuckets, nbatch);
-                        if to != 0 {
-                            batches[to].size += s2;
-                        } else if s2 <= HASH_CHUNK_THRESHOLD && free >= s2 {
-                            free -= s2;
-                        } else {
-                            new_chunk(&mut batches[0], &mut free, s2);
-                        }
-                        batches[from].old_ntuples += 1;
-                        batches[to].ntuples += 1;
-                    }
-                    let (mut exhausted, mut skew) = (false, false);
-                    for (i, bt) in batches.iter().enumerate() {
-                        let over = i != 0 && bt.size > allowed;
-                        exhausted |= bt.exhausted || over;
-                        let parent = i % old_n;
-                        if (old[parent].exhausted || over)
-                            && bt.ntuples == batches[parent].old_ntuples
-                        {
-                            skew = true;
-                        }
-                    }
-                    growth = if skew {
-                        Growth::Disabled
-                    } else if exhausted {
-                        Growth::NeedBatches
-                    } else {
-                        Growth::Ok
-                    };
-                    continue;
-                }
-                _ => {}
-            }
-            if b != 0 {
-                let want = size.max(HASH_CHUNK_SIZE - HASH_CHUNK_HEADER_SIZE);
-                let bt = &mut batches[b];
-                if growth != Growth::Disabled
-                    && bt.one_chunk
-                    && bt.size + want + HASH_CHUNK_HEADER_SIZE > allowed
-                {
-                    bt.exhausted = true;
-                    growth = Growth::NeedBatches;
-                    continue;
-                }
-                bt.one_chunk = true;
-                bt.size += want + HASH_CHUNK_HEADER_SIZE;
-                bt.prealloc = want;
-                continue;
-            }
-            if growth != Growth::Disabled {
-                let chunk = if size > HASH_CHUNK_THRESHOLD {
-                    size + HASH_CHUNK_HEADER_SIZE
-                } else {
-                    HASH_CHUNK_SIZE
-                };
-                if batches[0].one_chunk && batches[0].size + chunk > allowed {
-                    batches[0].exhausted = true;
-                    growth = Growth::NeedBatches;
-                    continue;
-                }
-                if nbatch == 1 && batches[0].ntuples + 1 > nbuckets {
-                    growth = Growth::NeedBuckets;
-                    continue;
-                }
-            }
-            new_chunk(&mut batches[0], &mut free, size);
-            batches[0].ntuples += 1;
-            break;
-        }
-        seen.push((h, size));
-    }
-    let biggest = batches.iter().map(|b| b.size).max().unwrap_or(0);
-    Dims {
-        buckets: nbuckets,
-        buckets_orig,
-        batches: nbatch,
-        batches_orig,
-        peak: biggest + nbuckets * PTR,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn p(work_mem_kb: f64) -> Params {
-        Params {
-            work_mem: work_mem_kb,
-            hash_mem_multiplier: 1.0,
-            ..Params::default()
-        }
-    }
-
-    /// join_hash's cases: 20000 int keys (well spread hash values), or
-    /// 20000 rows of one key.
-    #[test]
-    fn batches_as_join_hash_expects() {
-        let spread: Vec<(u32, usize)> = (0..20000u32)
-            .map(|i| (i.wrapping_mul(0x9e37_79b9), 40))
-            .collect();
-        let same: Vec<(u32, usize)> = (0..20000).map(|_| (0x1234_5678, 72)).collect();
-        // planned right: several batches, no growth
-        let d = parallel_dims(&p(192.0), 20000.0, 4, 2, &spread);
-        assert!(d.batches_orig > 1 && d.batches == d.batches_orig, "{d:?}");
-        // underestimated: one batch planned, grows
-        let d = parallel_dims(&p(192.0), 1000.0, 4, 1, &spread);
-        assert!(d.batches_orig == 1 && d.batches > 1, "{d:?}");
-        // skewed: grows once, then gives up
-        assert_eq!(parallel_dims(&p(128.0), 2.0, 38, 1, &same).batches, 4);
     }
 }

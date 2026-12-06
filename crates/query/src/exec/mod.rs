@@ -20,6 +20,7 @@ mod memoize;
 mod mergejoin;
 pub mod modify;
 mod parallel;
+mod phj;
 pub mod pubfuncs;
 pub mod rangefuncs;
 pub mod record;
@@ -126,6 +127,9 @@ pub struct ExecCx<'a> {
     /// The shared state of the parallel-aware nodes of the Gathers
     /// running, by the address of their [`Plan`] node.
     pub(crate) pscans: RefCell<HashMap<usize, parallel::Shared>>,
+    /// The queues of the workers of the Gathers running (gone ones fail
+    /// to upgrade).
+    pub(crate) queues: RefCell<Vec<std::rc::Weak<parallel::Queue>>>,
 }
 
 /// `EPQState`, as far as scans see it: while `scans` is set, a scan of a
@@ -227,6 +231,7 @@ impl<'a> ExecCx<'a> {
             scan_read_only: !plan_writes(&p.plan) && !p.ctes.iter().any(plan_writes),
             epq: Default::default(),
             pscans: Default::default(),
+            queues: Default::default(),
         }
     }
 
@@ -464,6 +469,18 @@ impl ExecCx<'_> {
     /// participants of its Gather, if workers run it.
     pub(crate) fn shared(&self, p: &Plan) -> Option<parallel::Shared> {
         self.pscans.borrow().get(&instr::key(p)).cloned()
+    }
+
+    /// `CHECK_FOR_INTERRUPTS` while waiting for other participants: a
+    /// cancel, and the leader takes in its workers' messages.
+    pub(crate) fn wait_tick(&self) -> Result<()> {
+        let mut qs = self.queues.borrow_mut();
+        qs.retain(|q| q.strong_count() > 0);
+        for q in qs.iter().filter_map(|q| q.upgrade()) {
+            q.pump();
+        }
+        drop(qs);
+        self.check_cancel()
     }
 
     /// `CHECK_FOR_INTERRUPTS` for a query cancel.
