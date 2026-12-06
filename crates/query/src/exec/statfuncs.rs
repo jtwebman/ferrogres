@@ -106,7 +106,13 @@ fn text_arg(a: &[Option<Datum>], i: usize) -> Option<String> {
 /// `pg_stat_reset_single_table_counters` / `..._function_counters`.
 fn reset_one(cx: &FnCx, a: &[Option<Datum>], func: bool) -> Result<Option<Datum>> {
     let env = cx.env()?;
-    if let Some(h) = &env.session.stats_hub {
+    // a missing object has no entry (stock creates it with the object)
+    let exists = if func {
+        cx.io.cat.proc(oid0(a)).is_some()
+    } else {
+        cx.io.cat.rel(oid0(a)).is_some()
+    };
+    if let (true, Some(h)) = (exists, &env.session.stats_hub) {
         // IsSharedRelation: a shared catalog's stats are under database 0
         let shared = !func && cx.io.cat.rel(oid0(a)).is_some_and(|r| r.relisshared);
         let db = if shared {

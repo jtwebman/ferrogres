@@ -392,6 +392,13 @@ impl Drop for Progress {
 pub struct StatsHub {
     store: Mutex<Store>,
     backends: Mutex<HashMap<i32, Backend>>,
+    /// Committed-dropped relations and functions (db, oid, is_func): other
+    /// sessions' pending counts for them are discarded at flush (stock marks
+    /// the shared entry dropped, `pgstat_drop_entry`, and a flush of a
+    /// pending ref to it is skipped).
+    // ponytail: grows by one key per dropped object; prune when no session has
+    // pending counts if it ever matters.
+    dropped: Mutex<HashSet<(Oid, Oid, bool)>>,
 }
 
 impl StatsHub {
@@ -510,8 +517,19 @@ impl StatsHub {
     pub fn reset_db(&self, db: Oid) {
         let ts = now();
         let mut s = self.store();
-        s.tabs.retain(|k, _| k.0 != db);
-        s.funcs.retain(|k, _| k.0 != db);
+        // pgstat_reset_matching_entries: existing entries are zeroed, not removed
+        for (_, e) in s.tabs.iter_mut().filter(|(k, _)| k.0 == db) {
+            *e = TabEntry {
+                stat_reset_time: ts,
+                ..Default::default()
+            };
+        }
+        for (_, e) in s.funcs.iter_mut().filter(|(k, _)| k.0 == db) {
+            *e = FuncEntry {
+                stat_reset_time: ts,
+                ..Default::default()
+            };
+        }
         s.dbs.insert(
             db,
             DbEntry {
@@ -622,10 +640,18 @@ pub struct Local {
     // are counted too; storage keeps no per-session counters.
     pub backend_base: Option<IoView>,
     pub backend_reset: i64,
+    /// `track_counts` is off (set per statement): relation counts go to
+    /// `sink` and are thrown away (`rel->pgstat_enabled` is false).
+    pub no_track: bool,
+    sink: TabStatus,
 }
 
 impl Local {
     fn tab(&mut self, rel: Oid) -> &mut TabStatus {
+        if self.no_track {
+            self.sink = TabStatus::default();
+            return &mut self.sink;
+        }
         self.tabs.entry(rel).or_default()
     }
 
@@ -891,6 +917,7 @@ impl Local {
     ) {
         let db = self.db;
         let mut s = hub.store();
+        let mut dropped = hub.dropped.lock().unwrap();
         for c in &ours.rows.class {
             if base.rel(c.oid).is_none() {
                 s.tabs.remove(&(db, c.oid));
@@ -914,12 +941,14 @@ impl Local {
             if ours.rel(c.oid).is_none() {
                 s.tabs.remove(&(db, c.oid));
                 self.tabs.remove(&c.oid);
+                dropped.insert((stat_db(db, c.oid), c.oid, false));
             }
         }
         for p in &base.rows.proc {
             if ours.proc(p.oid).is_none() {
                 s.funcs.remove(&(db, p.oid));
                 self.funcs.remove(&p.oid);
+                dropped.insert((db, p.oid, true));
             }
         }
     }
@@ -933,9 +962,10 @@ impl Local {
         s.fixed.hits += h;
         s.fixed.reads += r;
         let mut d = DbEntry::default();
+        let dropped = hub.dropped.lock().unwrap();
         for (rel, t) in self.tabs.drain() {
             let l = t.counts;
-            if l == TabCounts::default() {
+            if l == TabCounts::default() || dropped.contains(&(stat_db(db, rel), rel, false)) {
                 continue;
             }
             // pgstat_relation_flush_cb
@@ -971,6 +1001,9 @@ impl Local {
             d.blocks_hit += l.blocks_hit;
         }
         for (f, l) in self.funcs.drain() {
+            if dropped.contains(&(db, f, true)) {
+                continue;
+            }
             let e = s.funcs.entry((db, f)).or_default();
             e.calls += l.calls;
             e.total_time += l.total_time;
