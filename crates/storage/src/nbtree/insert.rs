@@ -167,7 +167,10 @@ fn insert_once(
     let c = x.cluster();
     let itup = form_tuple(&ix.atts, values, htid)?;
     let xid = x.xid()?;
-    let mut pool = c.buffers.lock();
+    // Pages are locked child before parent, left before right, the
+    // metapage last (nbtinsert.c); dropped before the guard is.
+    let _vac = c.btree_vacuum.share(ix.loc);
+    let mut pool = c.buffers.write();
     let mut r = Rel {
         pool: &mut pool,
         c,
@@ -184,9 +187,13 @@ fn insert_once(
             key.scantid = None;
         }
     }
-    let (blk, page, stack) = match r.search(&key, true)? {
-        Some(v) => v,
-        None => r.new_root()?,
+    let (blk, page, stack) = loop {
+        if let Some(v) = r.search(&key, true)? {
+            break v;
+        }
+        if let Some(v) = r.new_root()? {
+            break v;
+        }
     };
     let mut st = InsertState {
         itemsz: maxalign(tuple_size(&itup)),
@@ -314,7 +321,7 @@ fn find_once(
 ) -> Result<Result<Option<Tid>, (TransactionId, u32, Tid)>> {
     let c = x.cluster();
     let itup = form_tuple(&ix.atts, values, (0, 0))?;
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     let mut r = Rel {
         pool: &mut pool,
         c,
@@ -429,9 +436,15 @@ fn pgaddtup(p: &mut [u8], size: usize, t: &[u8], off: u16, newfirstdataitem: boo
 }
 
 impl Rel<'_> {
-    /// `_bt_getroot` on an empty index for writing: a root leaf page.
-    fn new_root(&mut self) -> Result<Descent> {
-        let (mut mp, mut m) = self.meta()?;
+    /// `_bt_getroot` on an empty index for writing: a root leaf page,
+    /// held for change; `None` if someone made the root meanwhile.
+    fn new_root(&mut self) -> Result<Option<Descent>> {
+        let mut mp = self.lock(BTREE_METAPAGE)?;
+        let mut m = read_meta(&mp[..], &self.ix.name)?;
+        if m.root != P_NONE {
+            self.unlock(BTREE_METAPAGE)?;
+            return Ok(None);
+        }
         let (blk, mut p) = self.alloc()?;
         set_prev(&mut p[..], P_NONE);
         set_next(&mut p[..], P_NONE);
@@ -456,8 +469,9 @@ impl Rel<'_> {
                 (2, BTREE_METAPAGE, meta_flags, xlmeta(&mp[..])),
             ],
         )?;
+        self.unlock(BTREE_METAPAGE)?;
         let p = self.read(blk)?;
-        Ok((blk, p, Vec::new()))
+        Ok(Some((blk, p, Vec::new())))
     }
 
     /// `_bt_binsrch_insert`: where on the leaf the new item goes, also
@@ -683,16 +697,18 @@ impl Rel<'_> {
         Ok(None)
     }
 
-    /// `_bt_stepright`.
+    /// `_bt_stepright`: the right sibling locked before the current page
+    /// is let go.
     fn stepright(&mut self, st: &mut InsertState, stack: &[(u32, u16)]) -> Result<()> {
         let mut rblk = opaque_next(&st.page[..]);
         loop {
-            let p = self.read(rblk)?;
+            let p = self.lock(rblk)?;
             if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
                 self.finish_split(rblk, stack)?;
                 continue;
             }
             if !ignore(&p[..]) {
+                self.unlock(st.blk)?;
                 st.blk = rblk;
                 st.page = p;
                 st.bounds_valid = false;
@@ -704,7 +720,9 @@ impl Rel<'_> {
                     "fell off the end of index \"%s\"", &self.ix.name
                 ));
             }
-            rblk = opaque_next(&p[..]);
+            let next = opaque_next(&p[..]);
+            self.unlock(rblk)?;
+            rblk = next;
         }
     }
 
@@ -790,7 +808,8 @@ impl Rel<'_> {
 
     /// `_bt_insertonpg`: put `itup` at `newitemoff` on page `blk`,
     /// splitting it if it doesn't fit. Above the leaves, `cbuf` is the
-    /// child whose split this finishes.
+    /// child whose split this finishes. `blk` and `cbuf` are held for
+    /// change, and let go by the end.
     #[allow(clippy::too_many_arguments)]
     fn insertonpg(
         &mut self,
@@ -845,7 +864,8 @@ impl Rel<'_> {
         let cforce = cbuf.map(|c| self.unlogged(c));
         let mut meta = None;
         if split_only_page {
-            let (mut mp, mut m) = self.meta()?;
+            let mut mp = self.lock(BTREE_METAPAGE)?;
+            let mut m = read_meta(&mp[..], &self.ix.name)?;
             let level = opaque_level(&page[..]);
             if m.fastlevel < level {
                 m.fastroot = blk;
@@ -853,6 +873,8 @@ impl Rel<'_> {
                 write_meta(&mut mp[..], &m);
                 self.write(BTREE_METAPAGE, &mp[..])?;
                 meta = Some(xlmeta(&mp[..]));
+            } else {
+                self.unlock(BTREE_METAPAGE)?;
             }
         }
         if let Some(np) = &nposting {
@@ -892,10 +914,18 @@ impl Rel<'_> {
         if let (Some(c), Some(f)) = (cbuf, cforce) {
             blocks.push((1, c, REGBUF_STANDARD | f, Vec::new()));
         }
+        let has_meta = meta.is_some();
         if let Some(m) = meta {
             blocks.push((2, BTREE_METAPAGE, REGBUF_WILL_INIT | REGBUF_STANDARD, m));
         }
-        self.log(info, main, blocks)
+        self.log(info, main, blocks)?;
+        if has_meta {
+            self.unlock(BTREE_METAPAGE)?;
+        }
+        if let Some(c) = cbuf {
+            self.unlock(c)?;
+        }
+        self.unlock(blk)
     }
 
     fn clear_incomplete_split(&mut self, blk: u32) -> Result<()> {
@@ -906,7 +936,9 @@ impl Rel<'_> {
     }
 
     /// `_bt_split`: move the upper part of page `blk` (with the new item)
-    /// to a new right sibling; returns the new page's block.
+    /// to a new right sibling; returns the new page's block. The old
+    /// right sibling is locked after both halves (left to right) and let
+    /// go after, with `cbuf`; the two halves stay held.
     #[allow(clippy::too_many_arguments)]
     fn split(
         &mut self,
@@ -1061,7 +1093,7 @@ impl Rel<'_> {
         let mut sib = None;
         if !isrightmost {
             let sblk = opaque_next(origpage);
-            let sp = self.read(sblk)?;
+            let sp = self.lock(sblk)?;
             if opaque_prev(&sp[..]) != origblk {
                 return Err(error!(
                     sqlstate::INDEX_CORRUPTED,
@@ -1121,6 +1153,12 @@ impl Rel<'_> {
             XLOG_BTREE_SPLIT_R
         };
         self.log(info, main, blocks)?;
+        if let Some(s) = sblk {
+            self.unlock(s)?;
+        }
+        if let Some(c) = cbuf {
+            self.unlock(c)?;
+        }
         Ok(rblk)
     }
 
@@ -1135,6 +1173,8 @@ impl Rel<'_> {
     }
 
     /// `_bt_insert_parent`: the downlink to the new right page `rblk`.
+    /// Both halves are held for change: the parent is locked before they
+    /// are let go (the right one first).
     fn insert_parent(
         &mut self,
         lblk: u32,
@@ -1144,7 +1184,9 @@ impl Rel<'_> {
         isonly: bool,
     ) -> Result<()> {
         if isroot {
-            return self.newlevel(lblk, rblk);
+            self.newlevel(lblk, rblk)?;
+            self.unlock(rblk)?;
+            return self.unlock(lblk);
         }
         let lp = self.read(lblk)?;
         let fake;
@@ -1168,6 +1210,7 @@ impl Rel<'_> {
                 rblk
             ));
         };
+        self.unlock(rblk)?;
         let sz = maxalign(tuple_size(&new_item));
         self.insertonpg(
             pblk,
@@ -1207,11 +1250,12 @@ impl Rel<'_> {
 
     /// `_bt_finish_split`: insert the missing downlink to the right half
     /// of the split of page `lblk` a crash left (`stack`: the path to
-    /// `lblk`'s parent, empty at the top of a descent).
+    /// `lblk`'s parent, empty at the top of a descent). `lblk` is held
+    /// for change, and let go by the end.
     pub(super) fn finish_split(&mut self, lblk: u32, stack: &[(u32, u16)]) -> Result<()> {
         let lp = self.read(lblk)?;
         let rblk = opaque_next(&lp[..]);
-        let rp = self.read(rblk)?;
+        let rp = self.lock(rblk)?;
         let wasroot = stack.is_empty() && self.meta()?.1.root == lblk;
         let wasonly = is_leftmost(&lp[..]) && is_rightmost(&rp[..]);
         self.insert_parent(lblk, rblk, stack, wasroot, wasonly)
@@ -1220,7 +1264,8 @@ impl Rel<'_> {
     /// `_bt_getstackbuf`: the parent page holding the downlink to `child`,
     /// near offset `start` of page `blk` or to its right; splits of these
     /// pages a crash left are finished first (`parents`: the path to
-    /// `blk`'s parent).
+    /// `blk`'s parent). The page found is held for change; the others
+    /// are let go before their right siblings are locked.
     fn getstackbuf(
         &mut self,
         mut blk: u32,
@@ -1229,7 +1274,7 @@ impl Rel<'_> {
         parents: &[(u32, u16)],
     ) -> Result<Option<(u32, u16, Page)>> {
         loop {
-            let p = self.read(blk)?;
+            let p = self.lock(blk)?;
             if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
                 self.finish_split(blk, parents)?;
                 continue;
@@ -1256,6 +1301,7 @@ impl Rel<'_> {
                     }
                 }
             }
+            self.unlock(blk)?;
             if is_rightmost(&p[..]) {
                 return Ok(None);
             }
@@ -1264,12 +1310,14 @@ impl Rel<'_> {
         }
     }
 
-    /// `_bt_newlevel`: a new root above the split pages.
+    /// `_bt_newlevel`: a new root above the split pages (held for
+    /// change, and kept); the metapage locked last.
     fn newlevel(&mut self, lblk: u32, rblk: u32) -> Result<()> {
         let lforce = self.unlogged(lblk);
         let mut lp = self.read(lblk)?;
         let (rootblk, mut root) = self.alloc()?;
-        let (mut mp, mut m) = self.meta()?;
+        let mut mp = self.lock(BTREE_METAPAGE)?;
+        let mut m = read_meta(&mp[..], &self.ix.name)?;
         let mut left_item = vec![0u8; ITUP_HDR];
         set_t_info(&mut left_item, ITUP_HDR as u16);
         set_downlink(&mut left_item, lblk);
@@ -1316,7 +1364,9 @@ impl Rel<'_> {
                     xlmeta(&mp[..]),
                 ),
             ],
-        )
+        )?;
+        self.unlock(BTREE_METAPAGE)?;
+        self.unlock(rootblk)
     }
 }
 

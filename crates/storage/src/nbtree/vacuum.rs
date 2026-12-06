@@ -57,7 +57,8 @@ pub fn bulk_delete(
 /// moves entries past the scan.
 pub fn all_heap_tids(x: &Transaction, ix: &BtIndex) -> Result<HashSet<Tid>> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let _vac = c.btree_vacuum.exclusive(ix.loc);
+    let mut pool = c.buffers.share();
     let mut out = HashSet::new();
     let n = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
     let mut p = new_page();
@@ -115,7 +116,7 @@ fn rel<'a>(x: &'a Transaction, pool: &'a mut Pool, ix: &'a BtIndex) -> Rel<'a> {
 /// `_bt_vacuum_needs_cleanup`.
 fn needs_cleanup(x: &Transaction, ix: &BtIndex) -> Result<bool> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     let r = rel(x, &mut pool, ix);
     let (mp, _) = r.meta()?;
     let prev = u32_at(&mp[..], META + 24);
@@ -126,6 +127,7 @@ fn needs_cleanup(x: &Transaction, ix: &BtIndex) -> Result<bool> {
 /// `_bt_set_cleanup_info`.
 fn set_cleanup_info(x: &Transaction, ix: &BtIndex, num_delpages: u32) -> Result<()> {
     let c = x.cluster();
+    let _vac = c.btree_vacuum.exclusive(ix.loc);
     let mut pool = c.buffers.lock();
     let mut r = rel(x, &mut pool, ix);
     let (mut mp, _) = r.meta()?;
@@ -187,6 +189,8 @@ fn vacuum_scan(
     prior: Stats,
 ) -> Result<Stats> {
     let c = x.cluster();
+    // (dropped after the pool: no insert meets a page held here)
+    let _vac = c.btree_vacuum.exclusive(ix.loc);
     let mut pool = c.buffers.lock();
     let mut r = rel(x, &mut pool, ix);
     let mut v = Vac {
@@ -427,6 +431,7 @@ fn getstackbuf(
     loop {
         let p = r.read(blk)?;
         if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
+            r.lock(blk)?;
             r.finish_split(blk, &stack[..level])?;
             continue;
         }

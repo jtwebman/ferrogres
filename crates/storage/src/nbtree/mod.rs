@@ -873,7 +873,92 @@ pub(crate) fn binsrch(ix: &BtIndex, key: &ScanInsert, p: &[u8]) -> Result<u16> {
 
 // --- pages through the pool ---
 
-/// An index's pages under the pool lock.
+/// Per-index lock between btree inserts (shared, [`insert`]'s writers)
+/// and VACUUM's scans (exclusive), which take their pages in no order an
+/// insert's could deadlock with: [`vacuum`] still reads a page and writes
+/// it back later, so no insert may run meanwhile. Waiting VACUUMs go
+/// first. ponytail: stock lets inserts run during btree VACUUM
+/// (btvacuumpage's cleanup lock, `_bt_pagedel`'s left-to-right, then up
+/// order); port that to drop this lock.
+#[derive(Default, Debug)]
+pub(crate) struct VacuumLocks {
+    /// (inserters, vacuum running, vacuums waiting) by index.
+    m: std::sync::Mutex<std::collections::HashMap<RelFileLocator, (u32, bool, u32)>>,
+    cv: std::sync::Condvar,
+}
+
+pub(crate) struct VacuumGuard<'a> {
+    l: &'a VacuumLocks,
+    rel: RelFileLocator,
+    excl: bool,
+}
+
+impl VacuumLocks {
+    fn lk(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<RelFileLocator, (u32, bool, u32)>>
+    {
+        self.m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// An insert's share.
+    pub fn share(&self, rel: RelFileLocator) -> VacuumGuard<'_> {
+        let mut m = self.lk();
+        loop {
+            let e = m.entry(rel).or_default();
+            if !e.1 && e.2 == 0 {
+                e.0 += 1;
+                break;
+            }
+            m = self.cv.wait(m).unwrap_or_else(|e| e.into_inner());
+        }
+        VacuumGuard {
+            l: self,
+            rel,
+            excl: false,
+        }
+    }
+
+    /// A VACUUM scan's (or `validate_index`'s) exclusive lock.
+    pub fn exclusive(&self, rel: RelFileLocator) -> VacuumGuard<'_> {
+        let mut m = self.lk();
+        m.entry(rel).or_default().2 += 1;
+        loop {
+            let e = m.get_mut(&rel).unwrap();
+            if !e.1 && e.0 == 0 {
+                e.2 -= 1;
+                e.1 = true;
+                break;
+            }
+            m = self.cv.wait(m).unwrap_or_else(|e| e.into_inner());
+        }
+        VacuumGuard {
+            l: self,
+            rel,
+            excl: true,
+        }
+    }
+}
+
+impl Drop for VacuumGuard<'_> {
+    fn drop(&mut self) {
+        let mut m = self.l.lk();
+        let e = m.get_mut(&self.rel).unwrap();
+        if self.excl {
+            e.1 = false;
+        } else {
+            e.0 -= 1;
+        }
+        if *e == (0, false, 0) {
+            m.remove(&self.rel);
+        }
+        self.l.cv.notify_all();
+    }
+}
+
+/// An index's pages through the pool: copies read under a share lock
+/// ([`Rel::read`]), pages held for change under their exclusive locks
+/// ([`Rel::lock`] to [`Rel::unlock`], or the guard's end).
 pub(crate) struct Rel<'a> {
     pub pool: &'a mut Pool,
     pub c: &'a Cluster,
@@ -913,6 +998,17 @@ impl Rel<'_> {
     pub fn read(&self, blk: u32) -> Result<Page> {
         read_page(self.pool, self.c, self.ix, blk)
     }
+    /// `_bt_getbuf(BT_WRITE)`: page `blk` locked for change from now on;
+    /// a copy of it as locked.
+    pub fn lock(&mut self, blk: u32) -> Result<Page> {
+        (self.pool).lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)?;
+        self.read(blk)
+    }
+    /// `_bt_relbuf` of a page held for change (its changes no record
+    /// covered logged first, as images).
+    pub fn unlock(&mut self, blk: u32) -> Result<()> {
+        (self.c.buffers).unlock(self.pool, self.ix.loc, Fork::Main, blk)
+    }
     pub fn write(&mut self, blk: u32, p: &[u8]) -> Result<()> {
         let dst = (self.pool).page(
             &self.c.smgr,
@@ -924,9 +1020,10 @@ impl Rel<'_> {
         dst.copy_from_slice(p);
         Ok(())
     }
-    /// `_bt_allocbuf`: an initialized page, a recyclable one from the
-    /// index's FSM (`GetFreeIndexPage`) if there is one, else a new one
-    /// at the end of the file.
+    /// `_bt_allocbuf`: an initialized page, held for change: a
+    /// recyclable one from the index's FSM (`GetFreeIndexPage`) if there
+    /// is one free to lock at once (`_bt_conditionallockbuf`), else a new
+    /// one at the end of the file.
     pub fn alloc(&mut self) -> Result<(u32, Page)> {
         let (c, loc) = (self.c, self.ix.loc);
         while let Some(blk) =
@@ -934,11 +1031,17 @@ impl Rel<'_> {
         {
             // RecordUsedIndexPage
             crate::freespace::record(self.pool, c, loc, blk, 0)?;
+            let held = self.pool.holds(loc, Fork::Main, blk);
+            let Some(lp) = (self.pool).try_lock_page(&c.smgr, loc, Fork::Main, blk)? else {
+                continue;
+            };
             let mut p = new_page();
-            self.pool
-                .get(&c.smgr, c.checksums(), loc, Fork::Main, blk, &mut p)?;
+            p.copy_from_slice(&lp[..]);
             if !page::is_new(&p[..]) {
                 if !vacuum::recyclable(c, &p[..], c.oldest_nonremovable(None)) {
+                    if !held {
+                        self.unlock(blk)?;
+                    }
                     continue;
                 }
                 // XLOG_BTREE_REUSE_PAGE (wal_level replica):
@@ -970,7 +1073,9 @@ impl Rel<'_> {
     }
 
     /// `_bt_moveright`; `forupdate` finishes the incomplete splits met
-    /// on the way (`stack`: the path to `blk`'s parent).
+    /// on the way (`stack`: the path to `blk`'s parent). A page held for
+    /// change (the leaf an insert locked) is let go for its right
+    /// sibling's lock (`_bt_relandgetbuf`).
     pub fn moveright(
         &mut self,
         key: &ScanInsert,
@@ -980,18 +1085,37 @@ impl Rel<'_> {
         stack: &[(u32, u16)],
     ) -> Result<(u32, Page)> {
         let cmpval = if key.nextkey { 0 } else { 1 };
+        let held = self.pool.holds(self.ix.loc, Fork::Main, blk);
         loop {
             if is_rightmost(&p[..]) {
                 break;
             }
             if forupdate && opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
-                self.finish_split(blk, stack)?;
+                if held {
+                    // (finish_split lets it go)
+                    self.finish_split(blk, stack)?;
+                    p = self.lock(blk)?;
+                    continue;
+                }
+                // upgrade to the exclusive lock and look again
+                p = self.lock(blk)?;
+                if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
+                    self.finish_split(blk, stack)?;
+                } else {
+                    self.unlock(blk)?;
+                }
                 p = self.read(blk)?;
                 continue;
             }
             if ignore(&p[..]) || compare(self.ix, key, &p[..], P_HIKEY)? >= cmpval {
-                blk = opaque_next(&p[..]);
-                p = self.read(blk)?;
+                let next = opaque_next(&p[..]);
+                if held {
+                    self.unlock(blk)?;
+                    p = self.lock(next)?;
+                } else {
+                    p = self.read(next)?;
+                }
+                blk = next;
                 continue;
             }
             break;
@@ -1008,7 +1132,9 @@ impl Rel<'_> {
     /// `_bt_search` from the fast root: the leaf page for `key` and the
     /// path to it (parent block, downlink offset), root first. `None` for
     /// an empty index. `forupdate` (`BT_WRITE`) finishes incomplete splits
-    /// on the way down; readers follow the right-links instead.
+    /// on the way down, and comes back with the leaf held for change (locked,
+    /// then moved right from as need be); readers follow the right-links
+    /// instead.
     pub fn search(&mut self, key: &ScanInsert, forupdate: bool) -> Result<Option<Descent>> {
         let (_, m) = self.meta()?;
         if m.root == P_NONE {
@@ -1030,6 +1156,11 @@ impl Rel<'_> {
         loop {
             (blk, p) = self.moveright(key, blk, p, forupdate, &stack)?;
             if is_leaf(&p[..]) {
+                if forupdate && !self.pool.holds(self.ix.loc, Fork::Main, blk) {
+                    // BT_WRITE on the leaf, then move right again under it
+                    p = self.lock(blk)?;
+                    continue;
+                }
                 return Ok(Some((blk, p, stack)));
             }
             let off = binsrch(self.ix, key, &p[..])?;

@@ -13,10 +13,18 @@
 //!
 //! Readers ([`Buffers::read`], [`Buffers::share`]) pin a frame, copy its
 //! page under the shared content lock and unpin it: they wait only for a
-//! frame being read in or held by a writer. A writer ([`Buffers::lock`])
-//! takes each page it changes out of its frame (the frame stays pinned and
-//! readers of it wait: the exclusive content lock) and puts it back when
-//! its changes are logged, at the latest when the guard drops.
+//! frame being read in or held by a writer. A writer takes each page it
+//! changes out of its frame (the frame stays pinned and readers of it
+//! wait: the exclusive content lock, `LockBuffer(BUFFER_LOCK_EXCLUSIVE)`)
+//! and puts it back when its changes are logged ([`Buffers::unlock`]), at
+//! the latest when the guard drops. Writers from [`Buffers::write`] run
+//! concurrently: they take page locks in upstream's order (heap: hio.c's;
+//! btree: child before parent, left before right, the metapage last) and
+//! never wait for the writer lock while holding one. Narrow locks of
+//! their own: the relation extension lock (one per fork, around the size
+//! and the new block's frame), the mapping partitions and frame slots
+//! (DROP/TRUNCATE buffer invalidation waits for pages out), and the
+//! frameless-block set (a block held with no frame).
 //!
 //! WAL: every change to a page of a WAL-logged relation is logged before
 //! the page goes back. Code with its own record (heap, btree) calls
@@ -26,13 +34,15 @@
 //! blocks per record), which stock replays whatever the access method.
 //!
 //! Temporary relations' pages are the owning session's local buffers
-//! ([`crate::localbuf`]), never logged nor checkpointed.
+//! ([`crate::localbuf`]), never logged nor checkpointed, and need no
+//! lock: a pool takes its session's out of the table while it uses them.
 //!
-//! ponytail: one writer at a time (the writer lock a [`PoolGuard`] from
-//! [`Buffers::lock`] holds, which also guards the local buffers), so pages
-//! a writer changes need no lock order among writers; concurrent writers
-//! need the access methods' page-lock order audited first (P2-1b follow-up).
-//! A background writer is P2-1c.
+//! ponytail: the access methods whose page-lock order isn't audited yet
+//! (hash, gin, gist, spgist, brin writes; sequences; btree VACUUM, which
+//! excludes inserts per index instead) write through [`Buffers::lock`],
+//! one such writer at a time (the writer lock), concurrently with
+//! [`Buffers::write`] writers, whose pages they never touch. A background
+//! writer is P2-1c.
 
 use crate::localbuf::{LocalBuffers, LocalCounters};
 use crate::xlog::{self, Lsn, Record, Wal};
