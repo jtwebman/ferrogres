@@ -661,7 +661,11 @@ impl Build<'_> {
                 for c in qs {
                     let r = varnos(&c);
                     lhs.extend(r.intersection(&lrels).copied());
-                    if !r.is_empty() && r.is_subset(&rrels) {
+                    // (one a LATERAL subquery of the RHS can filter: it
+                    // runs per outer row anyway, get_baserel_parampathinfo)
+                    if !r.is_empty() && r.is_subset(&rrels)
+                        || self.lat_push(&c).is_some_and(|l| rrels.contains(&l))
+                    {
                         rpool.push(c);
                     } else if j.jointype == JoinType::Semi && !r.is_empty() && r.is_disjoint(&rrels)
                     {
@@ -2371,8 +2375,8 @@ impl<'a> Solver<'_, 'a> {
         s: &JoinSides,
         o: &Path,
         ip: &Path,
-        keys: Vec<Expr>,
-        binary: bool,
+        mut keys: Vec<Expr>,
+        mut binary: bool,
     ) -> Option<Path> {
         if !self.en.memoize || o.est.rows < 2.0 || keys.is_empty() {
             return None;
@@ -2391,6 +2395,36 @@ impl<'a> Solver<'_, 'a> {
         // (lookup_type_cache TYPECACHE_HASH_PROC: never plain RECORD)
         if !keys.iter().all(|k| super::type_hashable(cat, k.typ())) {
             return None;
+        }
+        // paraminfo_get_equal_hashops: an outer query level's Param buried
+        // in a key is a key by itself too (binary mode); here every
+        // PARAM_EXEC Param a key holds is one (InitPlan outputs are SubPlans;
+        // a SubPlan's own output Params, in its test, are not)
+        fn exec_params(e: &Expr, out: &mut Vec<Expr>) {
+            match e {
+                Expr::Param(p) if p.paramkind == ParamKind::Exec => {
+                    if !out.contains(e) {
+                        out.push(e.clone());
+                    }
+                }
+                Expr::SubPlan(sp) => sp.args.iter().for_each(|a| exec_params(a, out)),
+                _ => e.children().into_iter().for_each(|c| exec_params(c, out)),
+            }
+        }
+        let mut params = Vec::new();
+        keys.iter().for_each(|k| exec_params(k, &mut params));
+        for p in params {
+            if cat
+                .default_opclass(p.typ(), HASH_AM_OID)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                if !keys.contains(&p) {
+                    keys.push(p);
+                }
+                binary = true;
+            }
         }
         let calls = clamp_row_est(o.est.rows);
         // a child join's keys are its top parents' columns
@@ -2650,6 +2684,14 @@ impl<'a> Solver<'_, 'a> {
             )
             .ok()?;
             any_param |= own;
+            // (a UNION ALL member's projection: the child rel's reltarget
+            // cost, in cost_index's pathtarget charge)
+            let mut c = c;
+            if let Plan::Result { tlist, .. } = child {
+                let tc = self.est.qual_cost(tlist.iter());
+                c[0] += tc.startup;
+                c[1] += tc.startup + tc.per_tuple * c[2];
+            }
             if i == 0 {
                 startup = c[0];
             }
@@ -3093,8 +3135,12 @@ impl<'a> Solver<'_, 'a> {
                     && let Some(mut mp) = self.memoize_path(s, o, &ci, keys.clone(), true)
                 {
                     if let Shape::Memo(c, m) = &*mp.shape {
+                        // (with the outer query level's Params memoize_path added)
                         let m = Memo {
-                            keys: plan_keys.clone(),
+                            keys: (plan_keys.iter())
+                                .chain(&m.keys[plan_keys.len()..])
+                                .cloned()
+                                .collect(),
                             ..(**m).clone()
                         };
                         mp.shape = Rc::new(Shape::Memo(c.clone(), Rc::new(m)));
@@ -3516,6 +3562,34 @@ impl<'a> Solver<'_, 'a> {
                         pathkeys.clone(),
                     );
                     add_path(plist, p, false);
+                    // consider_parallel_nestloop: and a Memoize over it
+                    // (get_memoize_path, as add_paths)
+                    let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
+                    if !blocked
+                        && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s.orels)
+                        && let Some(mp) = self.memoize_path(s, o, &ip, keys, binary)
+                    {
+                        let e = cp.nestloop_ex(
+                            o.est,
+                            mp.est,
+                            self.rescan(&mp),
+                            rows,
+                            qc,
+                            s.factors,
+                            false,
+                        );
+                        let p = self.join_path(
+                            &s2,
+                            Method::NestParam { rows: s.rows },
+                            o,
+                            &mp,
+                            Vec::new(),
+                            e,
+                            off,
+                            pathkeys.clone(),
+                        );
+                        add_path(plist, p, false);
+                    }
                 }
                 if let Some(m) = matpath {
                     let e = cp.nestloop_ex(
@@ -6710,6 +6784,7 @@ impl Builder<'_> {
                     .cat
                     .amproc(pk.opfamily, t, t, BTORDER_PROC)
                     .map_or(0, |p| p.amproc),
+                opfamily: Some((pk.opfamily, t)),
                 reverse: pk.reverse,
                 nulls_first: pk.nulls_first,
                 collation: Some(pk.coll),
@@ -6828,6 +6903,7 @@ impl Builder<'_> {
                             .map(|((_, _, c), &col)| SortKey {
                                 col,
                                 cmp_proc: 0,
+                                opfamily: None,
                                 reverse: false,
                                 nulls_first: false,
                                 collation: Some(*c),
@@ -6848,6 +6924,7 @@ impl Builder<'_> {
                                     .cat
                                     .amproc(*family, e.typ(), e.typ(), BTORDER_PROC)
                                     .map_or(0, |p| p.amproc),
+                                opfamily: Some((*family, e.typ())),
                                 reverse: false,
                                 nulls_first: false,
                                 collation: Some(*c),

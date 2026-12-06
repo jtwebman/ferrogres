@@ -1021,6 +1021,7 @@ impl Builder<'_> {
                 Some(_) => SortKey {
                     col: col(v),
                     cmp_proc: 0,
+                    opfamily: None,
                     reverse: false,
                     nulls_first: false,
                     collation: Some(v.varcollid),
