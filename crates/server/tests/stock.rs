@@ -9772,6 +9772,49 @@ fn serializable_write_skew() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-50: a bitmap heap scan SIREAD-locks every visible tuple of a page
+/// when it enters the page (promoted to a page lock), so with LIMIT 1 a
+/// concurrent update of a matching tuple the LIMIT didn't return still
+/// makes an rw-conflict: with the write skew on `other`, one of the two
+/// fails. Same replies as stock (also with the heap locks in pg_locks).
+#[test]
+fn serializable_bitmap_limit() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let heap_locks = "select locktype, relation::regclass, page, tuple, mode from pg_locks where mode = 'SIReadLock' and locktype in ('page', 'tuple') order by 1, 2, 3, 4";
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table bm (id int, k int)")),
+        (
+            0,
+            Run("insert into bm select i, 1 from generate_series(1, 20) i"),
+        ),
+        (0, Run("create index bm_k on bm (k)")),
+        (0, Run("create table other (v int)")),
+        (0, Run("set enable_seqscan = off")),
+        (0, Run("set enable_indexscan = off")),
+        (0, Run("begin isolation level serializable")),
+        (1, Run("begin isolation level serializable")),
+        (0, Run("select id from bm where k = 1 limit 1")),
+        (0, Run(heap_locks)),
+        (1, Run("select count(*) from other")),
+        (0, Run("insert into other values (1)")),
+        (1, Run("update bm set k = 2 where id = 20")),
+        (0, Run("commit")),
+        (1, Run("commit")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("could not serialize")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-21 (b): GIN, GiST and hash scans SIREAD-lock index pages (GIN a
 /// posting tree root or entry leaf, GiST the pages read, hash the bucket),
 /// not the table: two serializable transactions that each read one key and
