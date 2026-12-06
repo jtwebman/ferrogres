@@ -17,8 +17,10 @@
 //! in by the caller in [`GinIndex`]; extracting keys from values and
 //! queries (support 2-6) is the caller's business.
 //!
-//! Not done (ponytail): GIN's own WAL records (pages are logged as
-//! full-page images), posting tree page deletion, crash leftovers
+//! WAL: our changed pages go as full-page images (the pool guard);
+//! [`xlog`] replays stock's GIN records.
+//!
+//! Not done (ponytail): GIN's own WAL records, posting tree page deletion, crash leftovers
 //! (incomplete splits are not finished) and compression of large keys.
 //! Writers hold the page pool's lock for a whole insert.
 

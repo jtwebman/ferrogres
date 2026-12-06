@@ -14,7 +14,10 @@
 //! The opclass support functions come in [`GistIndex::ops`]
 //! (`types::gist`).
 //!
-//! Not done (ponytail): WAL (page LSNs are left alone; NSNs we write are
+//! WAL: our changed pages go as full-page images (the pool guard);
+//! [`xlog`] replays stock's GiST records.
+//!
+//! Not done (ponytail): GiST's own WAL records, NSNs (we write
 //! `GistBuildLSN` during a build and 0 after, so stock never follows our
 //! rightlinks), VACUUM/page deletion/the FSM (new pages always extend the
 //! file), LP_DEAD pruning, finishing a stock crash's incomplete split

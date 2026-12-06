@@ -189,15 +189,13 @@ fn delete_posting_item(p: &mut [u8], off: u16) {
 /// list's `PageAddItem` loops).
 fn add_tuples(p: &mut [u8], d: &[u8], n: i32) -> Result<()> {
     let mut at = 0;
-    let mut off = page::max_offset(p) + 1;
     for _ in 0..n {
         let sz = tuple_size(take(d, at, 8)?);
         let t = take(d, at, sz)?;
-        if sz == 0 || !nbtree::add_item(p, t, sz, off) {
+        if sz == 0 || !nbtree::add_item(p, t, sz, page::max_offset(p) + 1) {
             return Err(failed("failed to add item to index page"));
         }
         at += sz;
-        off += 1;
     }
     Ok(())
 }

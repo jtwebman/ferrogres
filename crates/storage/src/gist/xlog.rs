@@ -45,7 +45,12 @@ fn tuples(mut d: &[u8]) -> Result<Vec<&[u8]>> {
 
 /// `PageIndexMultiDelete` of the offsets in `raw`.
 fn delete_offsets(p: &mut [u8], raw: &[u8]) {
-    let mut offs: Vec<u16> = raw.chunks_exact(2).map(|c| u16_at(c, 0)).collect();
+    let mut offs: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
     offs.sort_unstable();
     crate::hash::multi_delete(p, &offs);
 }
@@ -83,12 +88,10 @@ fn page_update(redo: &mut Redo, r: &Rec) -> Result<()> {
             delete_offsets(p, take(data, 0, 2 * ntodelete)?);
             rest = &data[2 * ntodelete..];
         }
-        let mut off = page::max_offset(p) + 1;
         for t in tuples(rest)? {
-            if !nbtree::add_item(p, t, t.len(), off) {
+            if !nbtree::add_item(p, t, t.len(), page::max_offset(p) + 1) {
                 return Err(add_failed(t.len()));
             }
-            off += 1;
         }
     }
     // the left child's follow-right, even if the target page is gone

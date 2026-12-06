@@ -17,10 +17,14 @@
 //! Btree ([`crate::nbtree::xlog`]), Hash, GIN, GiST, SP-GiST and BRIN: what
 //! we write, and what stock's plain DML writes. Anything else is an error naming the record.
 //!
-//! ponytail: no invalid-page bookkeeping (`log_invalid_page`: a page missing
-//! for a record is skipped without checking it was dropped later), FSM
-//! updates and the `pg_control` fields of `XLOG_PARAMETER_CHANGE`; one
-//! timeline.
+//! A page missing for a record is skipped. Stock's crash recovery does the
+//! same: xlogutils.c `log_invalid_page` only remembers it, and
+//! `XLogCheckInvalidPages` runs when archive recovery reaches consistency,
+//! which crash recovery never does (xlogrecovery.c `reachedConsistency`).
+//!
+//! ponytail: crash recovery only (no archive recovery, so no invalid-page
+//! table), no FSM updates nor the `pg_control` fields of
+//! `XLOG_PARAMETER_CHANGE`; one timeline.
 
 use crate::bufmgr::{Pool, Tag};
 use crate::clog::{Clog, FIRST_NORMAL_XID, XACTS_PER_PAGE, XidStatus};
