@@ -915,6 +915,37 @@ fn ncols(p: &Plan) -> usize {
     }
 }
 
+/// Output column `i` of `p` is a Partial Agg's input column passed
+/// through that is no grouping key (stock's partial grouping target has
+/// the keys and the states only).
+fn partial_passthrough(p: &Plan, i: usize) -> bool {
+    match p {
+        Plan::Hash { child, .. }
+        | Plan::Sort { child, .. }
+        | Plan::Gather { child, .. }
+        | Plan::Material { child, .. }
+        | Plan::Memoize { child, .. } => partial_passthrough(child, i),
+        Plan::NestLoop { outer, inner, .. }
+        | Plan::HashJoin { outer, inner, .. }
+        | Plan::MergeJoin { outer, inner, .. } => {
+            let n = outer.layout().len();
+            if i < n {
+                partial_passthrough(outer, i)
+            } else {
+                partial_passthrough(inner, i - n)
+            }
+        }
+        Plan::Agg {
+            split: AggSplit::Initial,
+            group,
+            aggs,
+            layout,
+            ..
+        } => i < layout.len() - aggs.len() && !group.iter().any(|k| k.col == i),
+        _ => false,
+    }
+}
+
 /// A costed table scan's (tuples, rows, relid).
 type RelStat = (f64, f64, storage::Oid);
 
@@ -2672,6 +2703,7 @@ impl<'a> Ex<'a> {
                 (n - k..n)
                     .chain(0..n - k)
                     .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
+                    .filter(|&i| !partial_passthrough(sh.p, i))
                     .collect::<Vec<_>>()
             }
             .into_iter()
@@ -2684,8 +2716,22 @@ impl<'a> Ex<'a> {
                 _ => true,
             })
             .map(|c| {
+                // a Partial Agg's own states: not references
+                let own_partial = matches!(
+                    sh.p,
+                    Plan::Agg {
+                        split: AggSplit::Initial,
+                        ..
+                    }
+                ) && matches!(&*c.expr, Expr::Var(v) if v.varno == PARTIAL_VARNO);
                 if matches!(sh.p, Plan::ProjectSet { .. }) {
                     self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
+                } else if own_partial {
+                    let s = self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
+                    match s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                        Some(s) => s.to_string(),
+                        None => s,
+                    }
                 } else {
                     self.deparse_ref(&c, prefix, false)
                 }

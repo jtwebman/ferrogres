@@ -315,11 +315,11 @@ impl super::Planner<'_, '_> {
 /// An [`super::Planner::agg_one`] plan's grouping, as a Partial Agg and the
 /// parts its Finalize Agg needs.
 pub(super) struct Shape {
-    tlist: Vec<Expr>,
-    qual: Vec<Expr>,
-    group: Vec<SortKey>,
-    aggs: Vec<Aggref>,
-    layout: Vec<(usize, i16)>,
+    pub(super) tlist: Vec<Expr>,
+    pub(super) qual: Vec<Expr>,
+    pub(super) group: Vec<SortKey>,
+    pub(super) aggs: Vec<Aggref>,
+    pub(super) layout: Vec<(usize, i16)>,
     grouped: bool,
 }
 

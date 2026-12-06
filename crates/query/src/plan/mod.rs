@@ -1783,6 +1783,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         group_ecs: Vec::new(),
         lone_quals: Vec::new(),
         partial: None,
+        eager_inputs: Vec::new(),
     };
     let cat = p.cat;
 
@@ -1969,7 +1970,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             || !q.grouping_sets.is_empty()
         {
             let inputs = p.input_paths(child, searched);
-            let mut cands = p.agg(inputs, top_quals)?;
+            let eager = std::mem::take(&mut p.eager_inputs);
+            let mut cands = p.agg(inputs, top_quals, eager)?;
             // create_minmaxagg_path: competes with the plain aggregate
             if let Some(mm) = &minmax {
                 let mut qual = Vec::new();
@@ -2465,6 +2467,9 @@ struct Planner<'a, 'g> {
     /// The lone FROM table's partial path (a parallel seq scan), for
     /// partial aggregation.
     partial: Option<Plan>,
+    /// A join search's grouped paths (eager aggregation: partially
+    /// aggregated rows), cheapest first, with their pathkeys.
+    eager_inputs: Vec<(Plan, Vec<indxpath::PathKey>)>,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their
@@ -4202,6 +4207,7 @@ impl Planner<'_, '_> {
         &self,
         inputs: Vec<(Option<Plan>, Vec<indxpath::PathKey>)>,
         top_quals: Vec<Expr>,
+        eager: Vec<(Plan, Vec<indxpath::PathKey>)>,
     ) -> Result<Vec<(Plan, Sorted)>> {
         let q = self.q;
         let (gpk, k) = self.group_pathkeys();
@@ -4238,6 +4244,9 @@ impl Planner<'_, '_> {
             }
         }
         out.extend(self.partial_agg(&top_quals)?);
+        if !eager.is_empty() && top_quals.is_empty() {
+            out.extend(self.eager_finalize(inputs[0].0.as_ref(), eager)?);
+        }
         out.extend(self.partitionwise_agg(inputs[0].0.as_ref(), &top_quals)?);
         out = self.prune_grouped(out);
         // the sorted ones first (kept on a tie)
@@ -5533,13 +5542,14 @@ impl Planner<'_, '_> {
     ) -> Vec<(Option<Plan>, Vec<indxpath::PathKey>)> {
         let q = self.q;
         let joined = std::mem::take(&mut self.join_inputs);
-        if searched {
-            if !joined.is_empty() && child.as_ref() == Some(&joined[0].0) {
-                return (joined.into_iter())
-                    .map(|(plan, keys)| (Some(plan), keys))
-                    .collect();
-            }
-        } else if let [JoinNode::Rel(r)] = q.jointree.fromlist.as_slice() {
+        if searched && !joined.is_empty() && child.as_ref() == Some(&joined[0].0) {
+            return (joined.into_iter())
+                .map(|(plan, keys)| (Some(plan), keys))
+                .collect();
+        }
+        // (grouped paths go with the join search's)
+        self.eager_inputs.clear();
+        if !searched && let [JoinNode::Rel(r)] = q.jointree.fromlist.as_slice() {
             if let Some(paths) = self.scan_paths.remove(r)
                 && child.as_ref() == Some(&paths[0].0)
             {

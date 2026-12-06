@@ -578,6 +578,13 @@ pub(crate) fn debug_gather(cat: &CatalogSnapshot, env: Option<&Env>, ok: bool, p
 /// pg_proc `array_agg_serialize`.
 const F_ARRAY_AGG_SERIALIZE: Oid = 6294;
 
+/// [`args_send_receive`] where the aggregate's serialization needs it
+/// (array_agg's).
+pub(super) fn args_send_receive_ok(cat: &CatalogSnapshot, a: &crate::nodes::Aggref) -> bool {
+    cat.aggregate(a.aggfnoid)
+        .is_some_and(|ag| ag.aggserialfn != F_ARRAY_AGG_SERIALIZE || args_send_receive(cat, a))
+}
+
 /// parse_agg.c `agg_args_support_sendreceive`: array_agg's serialization
 /// sends its inputs, so they need send/receive functions (and an
 /// anonymous record can't be received).

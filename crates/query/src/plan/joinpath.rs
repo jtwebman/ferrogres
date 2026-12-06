@@ -54,6 +54,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use storage::Oid;
 
+mod eager;
 mod partwise;
 
 /// `join_collapse_limit` / `from_collapse_limit` (their defaults).
@@ -1241,6 +1242,15 @@ enum Shape {
         sort: Option<Vec<Pk>>,
         hash: Option<AggHash>,
     },
+    /// Eager aggregation's Partial Agg of a grouped relation over `child`
+    /// (sorted on the keys first if `sort`; hashed with `hash`).
+    PartialAgg {
+        child: Rc<Shape>,
+        info: Rc<eager::AggInfo>,
+        aggs: Rc<Vec<Aggref>>,
+        sort: bool,
+        hash: Option<AggHash>,
+    },
 }
 
 impl Shape {
@@ -1523,6 +1533,9 @@ struct JoinSides<'p> {
     unique: bool,
     /// The join relation's `consider_parallel`.
     safe: bool,
+    /// The inner side is a grouped relation (eager aggregation): no
+    /// parameterized scans of its relations.
+    grouped_inner: bool,
 }
 
 /// An inheritance parent of a join search: its members' scans (as
@@ -1582,6 +1595,9 @@ struct Solver<'s, 'a> {
     req: &'s HashMap<usize, BTreeSet<usize>>,
     /// The top join relation's partial paths (for partial aggregation).
     top_partial: RefCell<Vec<Path>>,
+    /// Eager aggregation's setup, and the top grouped relation's paths.
+    eager: Option<&'s eager::Setup>,
+    top_grouped: RefCell<Vec<Path>>,
     /// The query's LIMIT with a row count (or an EXISTS subquery's one
     /// row): `tuple_fraction > 0`, so relations `consider_startup`.
     limit: Option<super::cost::LimitArgs>,
@@ -2838,10 +2854,11 @@ impl<'a> Solver<'_, 'a> {
             let matpath =
                 (nest_ok && self.en.nestloop && self.en.material && !self.materializes(&ci))
                     .then(|| cp.material(ci.est));
-            let pps = if matches!(
-                s.jointype,
-                JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
-            ) {
+            let pps = if !s.grouped_inner
+                && matches!(
+                    s.jointype,
+                    JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
+                ) {
                 self.param_paths(s)
             } else {
                 Vec::new()
@@ -3094,6 +3111,11 @@ impl<'a> Solver<'_, 'a> {
             Shape::Dummy(..) => true,
             Shape::PwAppend(..) => false,
             Shape::Unique { child, .. } => self.safe(child),
+            Shape::PartialAgg { child, aggs, .. } => {
+                self.safe(child)
+                    && (aggs.iter())
+                        .all(|a| super::parallel::safe(cat, [&Expr::Aggref(Box::new(a.clone()))]))
+            }
         }
     }
 
@@ -3482,6 +3504,7 @@ impl<'a> Solver<'_, 'a> {
                     factors: None,
                     unique: false,
                     safe,
+                    grouped_inner: false,
                 };
                 let s = self.with_unique(s, &brels, cb.est.rows);
                 self.add_paths(&mut list, &s);
@@ -3564,6 +3587,7 @@ impl<'a> Solver<'_, 'a> {
                 factors: None,
                 unique: false,
                 safe,
+                grouped_inner: false,
             };
             let s = self.with_unique(s, brels, cb.est.rows);
             self.add_paths(list, &s);
@@ -3641,6 +3665,14 @@ impl<'a> Solver<'_, 'a> {
 
     /// The paths of a join problem's result (`standard_join_search`).
     fn solve(&self, p: &Problem) -> Result<Vec<Path>> {
+        self.solve_in(p, false)
+    }
+
+    /// The paths of problem `p`; `top`: the query level's problem (it
+    /// alone gets grouped relations, eager aggregation).
+    fn solve_in(&self, p: &Problem, top: bool) -> Result<Vec<Path>> {
+        let eager = self.eager.filter(|_| top);
+        let mut grouped: HashMap<u32, eager::Grouped> = HashMap::new();
         let base: Vec<(Vec<Path>, Vec<Path>, BTreeSet<usize>)> = p
             .items
             .iter()
@@ -3689,6 +3721,16 @@ impl<'a> Solver<'_, 'a> {
                 _ => None,
             })
             .collect();
+        // the grouped base relations
+        if let Some(st) = eager {
+            for (k, it) in p.items.iter().enumerate() {
+                if let Item::Rel(r) = it
+                    && let Some(g) = self.grouped_base(st, *r, &rels[k].paths, &p.ojs, &semis)
+                {
+                    grouped.insert(1 << k, g);
+                }
+            }
+        }
         let mut pairing = masks.clone();
         for &(k, sj, _) in &semis {
             for &c in &sj.on {
@@ -3790,7 +3832,7 @@ impl<'a> Solver<'_, 'a> {
                 }
             }
             for (r1, r2) in pairs {
-                self.make_join_rel(
+                let made = self.make_join_rel(
                     &mut rels,
                     &mut by_mask,
                     &mut levels[level],
@@ -3801,6 +3843,19 @@ impl<'a> Solver<'_, 'a> {
                     r1,
                     r2,
                 );
+                if let (Some(st), Some((j, restrict))) = (eager, made) {
+                    self.grouped_join(
+                        st,
+                        &mut grouped,
+                        &rels,
+                        j,
+                        r1,
+                        r2,
+                        &restrict,
+                        &p.ojs,
+                        &semis,
+                    );
+                }
             }
             // generate_partitionwise_join_paths and
             // generate_useful_gather_paths of the level's join relations
@@ -3820,6 +3875,9 @@ impl<'a> Solver<'_, 'a> {
                 );
                 self.partitionwise_paths(&mut rel);
                 self.gather_paths(&mut rel);
+                if let Some(st) = eager {
+                    self.grouped_level(st, &mut grouped, &rel, level == n);
+                }
                 rels[j] = rel;
             }
             // nothing legal: clauseless joins of the last level and
@@ -3831,7 +3889,7 @@ impl<'a> Solver<'_, 'a> {
                     for o in 0..levels[1].len() {
                         let (old, o) = (levels[level - 1][i], levels[1][o]);
                         if rels[old].mask & rels[o].mask == 0 {
-                            self.make_join_rel(
+                            let made = self.make_join_rel(
                                 &mut rels,
                                 &mut by_mask,
                                 &mut levels[level],
@@ -3842,6 +3900,19 @@ impl<'a> Solver<'_, 'a> {
                                 old,
                                 o,
                             );
+                            if let (Some(st), Some((j, restrict))) = (eager, made) {
+                                self.grouped_join(
+                                    st,
+                                    &mut grouped,
+                                    &rels,
+                                    j,
+                                    old,
+                                    o,
+                                    &restrict,
+                                    &p.ojs,
+                                    &semis,
+                                );
+                            }
                         }
                     }
                 }
@@ -3855,6 +3926,12 @@ impl<'a> Solver<'_, 'a> {
         };
         let top = &rels[top];
         *self.top_partial.borrow_mut() = top.partial.clone();
+        if eager.is_some()
+            && p.consts.is_empty()
+            && let Some(g) = grouped.remove(&top.mask)
+        {
+            *self.top_grouped.borrow_mut() = g.paths;
+        }
         let mut paths = top.paths.clone();
         if !p.consts.is_empty() {
             let mut relids = BTreeSet::new();
@@ -3929,7 +4006,7 @@ impl<'a> Solver<'_, 'a> {
         (sjs, ojs): (&[Sj], &[SjMask]),
         r1: usize,
         r2: usize,
-    ) {
+    ) -> Option<(usize, Vec<usize>)> {
         let (m1, m2) = (rels[r1].mask, rels[r2].mask);
         let m = m1 | m2;
         // join_is_legal's LATERAL checks.
@@ -3938,7 +4015,7 @@ impl<'a> Solver<'_, 'a> {
         // (stock may join a LATERAL rel's other partners first).
         let jrels: BTreeSet<usize> = &rels[r1].relids | &rels[r2].relids;
         if !self.req(&jrels).is_subset(ext) {
-            return;
+            return None;
         }
         // the semi join this pair does: (LHS, RHS, join, LHS complete)
         let mut special = None;
@@ -3949,7 +4026,7 @@ impl<'a> Solver<'_, 'a> {
                     // a semi join's RHS made unique joins anything; once
                     // joined so, the semi join is done (plain inner joins)
                     if !full && sj.jointype != JoinType::Semi {
-                        return;
+                        return None;
                     }
                     special = Some((a, b, sj, full));
                 }
@@ -3957,9 +4034,9 @@ impl<'a> Solver<'_, 'a> {
         }
         // the LEFT join this pair does, as (LHS, RHS, join)
         let lj = match join_is_legal(ojs, m1, m2) {
-            Err(()) => return,
+            Err(()) => return None,
             Ok(None) => None,
-            Ok(Some(_)) if special.is_some() => return,
+            Ok(Some(_)) if special.is_some() => return None,
             Ok(Some((k, false))) => Some((r1, r2, &sjs[k])),
             Ok(Some((k, true))) => Some((r2, r1, &sjs[k])),
         };
@@ -3967,13 +4044,13 @@ impl<'a> Solver<'_, 'a> {
         if let Some((a, b, _)) = lj
             && !self.req(&rels[a].relids).is_disjoint(&rels[b].relids)
         {
-            return;
+            return None;
         }
         let unique = match special {
             Some((_, b, sj, full)) => {
                 let u = self.unique_paths(&rels[b], sj);
                 if u.is_none() && !full {
-                    return;
+                    return None;
                 }
                 u
             }
@@ -4091,7 +4168,7 @@ impl<'a> Solver<'_, 'a> {
         // populate_joinrel_with_paths: a join proven empty (by any of its
         // constructions) stays so
         if self.is_dummy(&rels[j].paths) {
-            return;
+            return None;
         }
         let empty = match special {
             None if let Some((a, ..)) = lj => self.is_dummy(&rels[a].paths),
@@ -4111,7 +4188,7 @@ impl<'a> Solver<'_, 'a> {
             };
             rels[j].paths = dummy_join(&rels[a].paths, &rels[b].paths, jt, &rels[j].relids);
             rels[j].rows = 0.0;
-            return;
+            return None;
         }
         // an anti join's constant FALSE qual empties its RHS
         if let Some((_, b, sj, _)) = special
@@ -4141,7 +4218,7 @@ impl<'a> Solver<'_, 'a> {
             );
             rels[j].paths = list;
             rels[j].partial = plist;
-            return;
+            return None;
         }
         let Some((a, b, sj, full)) = special else {
             let mut plist = std::mem::take(&mut rels[j].partial);
@@ -4159,6 +4236,7 @@ impl<'a> Solver<'_, 'a> {
                     factors: None,
                     unique: false,
                     safe: rels[j].safe,
+                    grouped_inner: false,
                 };
                 // (stock's dummy SpecialJoinInfo has rel2 on the right
                 // in both directions)
@@ -4170,7 +4248,7 @@ impl<'a> Solver<'_, 'a> {
             }
             rels[j].paths = list;
             rels[j].partial = plist;
-            return;
+            return Some((j, restrict));
         };
         // populate_joinrel_with_paths: SEMI / RIGHT SEMI, then the
         // unique-ified RHS inner joined both ways; ANTI / RIGHT ANTI
@@ -4221,11 +4299,13 @@ impl<'a> Solver<'_, 'a> {
                 factors,
                 unique: false,
                 safe: rels[j].safe,
+                grouped_inner: false,
             };
             let s = self.with_unique(s, rhs, rhs_rows);
             self.add_paths(&mut list, &s);
         }
         rels[j].paths = list;
+        None
     }
 
     /// `create_unique_paths` of a semi join's RHS (`compute_semijoin_info`
@@ -4725,6 +4805,14 @@ impl Planner<'_, '_> {
         {
             members.add(&pk.expr, pk.expr.typ());
         }
+        let eager_setup = eager::setup(
+            self,
+            &clauses,
+            &info,
+            &mut members,
+            &srels,
+            !phvs.is_empty() || !lateral.is_empty(),
+        );
         for &r in &srels {
             self.join_wants.insert(
                 r,
@@ -4790,6 +4878,7 @@ impl Planner<'_, '_> {
         let param_inh = std::mem::take(&mut self.param_inh);
         let empty = super::AttSet::default();
         let mut alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
+        let mut eager_alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let partial;
         let mut kids: Vec<partwise::Kid> = Vec::new();
         // a partitionwise join's partitions are scanned on their own: their
@@ -4892,6 +4981,8 @@ impl Planner<'_, '_> {
                 distinct: &distinct,
                 req: &req,
                 top_partial: RefCell::default(),
+                eager: eager_setup.as_ref(),
+                top_grouped: RefCell::default(),
                 limit: match (q.limit_count.is_some() || q.limit_offset.is_some())
                     .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()))
                 {
@@ -4940,8 +5031,9 @@ impl Planner<'_, '_> {
             };
             (solver.unordered, solver.qp) = (unordered, qp);
             solver.kids = kids.iter().map(|k| solver.kid(k)).collect();
-            let paths = solver.solve(&top)?;
+            let paths = solver.solve_in(&top, true)?;
             partial = (solver.top_partial.take().first()).map(|p| p.shape.clone());
+            let grouped_top = solver.top_grouped.take();
             if upper.is_empty() {
                 let (best, sorted) = solver.ordered(&paths, width);
                 (best, sorted, solver.next_param.get())
@@ -4950,11 +5042,8 @@ impl Planner<'_, '_> {
                 // as the upper query's (add_paths_to_grouping_rel)
                 let ci = cheapest_of(&paths, false);
                 let wanted: Vec<&super::indxpath::PathKey> = upper.iter().flatten().collect();
-                for (i, p) in paths.iter().enumerate() {
-                    if i != ci && p.pathkeys.is_empty() {
-                        continue;
-                    }
-                    let keys = (p.pathkeys.iter())
+                let upper_keys = |p: &Path| -> Vec<super::indxpath::PathKey> {
+                    (p.pathkeys.iter())
                         .map_while(|pk| {
                             wanted
                                 .iter()
@@ -4969,9 +5058,22 @@ impl Planner<'_, '_> {
                                 })
                                 .map(|w| (*w).clone())
                         })
-                        .collect();
+                        .collect()
+                };
+                for (i, p) in paths.iter().enumerate() {
+                    if i != ci && p.pathkeys.is_empty() {
+                        continue;
+                    }
                     let at = if i == ci { 0 } else { alts.len() };
-                    alts.insert(at, (p.shape.clone(), keys));
+                    alts.insert(at, (p.shape.clone(), upper_keys(p)));
+                }
+                // the grouped paths (eager aggregation), cheapest first
+                if !grouped_top.is_empty() {
+                    let gi = cheapest_of(&grouped_top, false);
+                    for (i, p) in grouped_top.iter().enumerate() {
+                        let at = if i == gi { 0 } else { eager_alts.len() };
+                        eager_alts.insert(at, (p.shape.clone(), upper_keys(p)));
+                    }
                 }
                 (paths[ci].clone(), false, solver.next_param.get())
             }
@@ -4991,6 +5093,9 @@ impl Planner<'_, '_> {
             kids: &kids,
         };
         self.join_inputs = (alts.iter())
+            .map(|(shape, keys)| (b.build(shape), keys.clone()))
+            .collect();
+        self.eager_inputs = (eager_alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
             .collect();
         // the cheapest partial path, for partial aggregation
@@ -5320,7 +5425,8 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
         Shape::Dummy(c, _)
         | Shape::Unique { child: c, .. }
         | Shape::Memo(c, _)
-        | Shape::Gather { child: c, .. } => shape_rels(c),
+        | Shape::Gather { child: c, .. }
+        | Shape::PartialAgg { child: c, .. } => shape_rels(c),
         Shape::Join { outer, inner, .. } => &shape_rels(outer) | &shape_rels(inner),
         Shape::PwAppend(_, r) => r.clone(),
     }
@@ -5544,6 +5650,13 @@ impl Builder<'_> {
                 },
                 p => dummy(&p, relids.clone()),
             },
+            Shape::PartialAgg {
+                child,
+                info,
+                aggs,
+                sort,
+                hash,
+            } => self.partial_agg(self.build(child), info, aggs, *sort, hash.as_ref()),
             Shape::Unique {
                 child,
                 keys,
