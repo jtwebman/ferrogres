@@ -1143,9 +1143,17 @@ impl Session {
                 | Stmt::CheckPoint(_)
                 | Stmt::Wait(_)
         );
-        // EXECUTE's snapshot comes before GetCachedPlan's locks
-        // (PortalRunUtility): its restart after a lock wait keeps it
-        self.kept_snapshot = matches!(stmt, Stmt::Execute(_)).then_some(None);
+        // The snapshot of EXECUTE (also in CREATE TABLE AS) and REFRESH
+        // comes before their locks (PortalRunUtility, then GetCachedPlan or
+        // RangeVarGetRelidExtended): a restart after a lock wait keeps it.
+        // (Statements analyzed at parse time lock before it; others read
+        // with a fresh snapshot of their own.)
+        let keep = match stmt {
+            Stmt::Execute(_) | Stmt::RefreshMatView(_) => true,
+            Stmt::CreateTableAs(c) => matches!(*c.query, Stmt::Execute(_)),
+            _ => false,
+        };
+        self.kept_snapshot = keep.then_some(None);
         let r = self.with_query_ctx_retry(|ctx| query::utility::utility(sql, stmt, ctx));
         self.kept_snapshot = None;
         self.no_snapshot = false;

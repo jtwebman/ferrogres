@@ -10842,6 +10842,62 @@ fn cached_plan_revalidation() {
     assert!(bad.is_empty(), "{}", bad.join("\n\n"));
 }
 
+/// P2-63: a utility statement that waited for a lock behind a table
+/// rewrite reads with the snapshot it started with or a new one, as stock
+/// does (PortalRunUtility's snapshot comes before ProcessUtility's locks;
+/// parse analysis locks before it; a rewrite is not MVCC-safe). Same
+/// replies as stock.
+#[test]
+fn utility_lock_wait_snapshot() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let setup = "drop table if exists rw, rw2 cascade; \
+        create table rw (a int, b int); insert into rw values (1, 1), (2, 2); \
+        create materialized view rwm as select a from rw; \
+        deallocate all; prepare rwp as select * from rw";
+    let stmts = [
+        "create table rw2 as select * from rw",
+        "copy rw to stdout",
+        "copy (select * from rw) to stdout",
+        "refresh materialized view rwm",
+        "explain (analyze, costs off, timing off, summary off, buffers off) select * from rw",
+        "ext:create table rw2 as select * from rw",
+        "ext:copy rw to stdout",
+        "create table rw2 as execute rwp",
+        "select * into rw2 from rw",
+    ];
+    let (stock, ours) = both(&bin);
+    let mut bad = Vec::new();
+    for stmt in stmts {
+        let steps = [
+            (0, Run(setup)),
+            (1, Run("begin")),
+            (
+                1,
+                Run("alter table rw alter column b type text using b || 'x'"),
+            ),
+            (0, Blocks(stmt)),
+            (1, Run("commit")),
+            (0, Await),
+            (0, Run("select count(*) from rw2")),
+            (0, Run("select count(*) from rwm")),
+        ];
+        let a = lock_steps(&stock, 2, &steps);
+        let b = lock_steps(&ours, 2, &steps);
+        if a != b {
+            bad.push(format!(
+                "{stmt}:\n--- stock\n{}\n--- ours\n{}",
+                a.join("\n"),
+                b.join("\n")
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
 /// P2-63: a named statement over the extended protocol (Parse once, then
 /// Bind/Execute) locks and rechecks its plan at Bind like stock's
 /// exec_bind_message → GetCachedPlan (CheckCachedPlan, AcquireExecutorLocks,
