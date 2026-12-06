@@ -8553,7 +8553,11 @@ fn advisory_lock_in_worker() {
     ];
     let (stock, ours) = both(&bin);
     let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
-    assert!(a.iter().any(|l| l.contains("t")) && a.iter().any(|l| l.contains("f")), "{}", a.join("\n"));
+    assert!(
+        a.iter().any(|l| l.contains("t")) && a.iter().any(|l| l.contains("f")),
+        "{}",
+        a.join("\n")
+    );
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
