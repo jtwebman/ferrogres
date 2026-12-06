@@ -18,8 +18,12 @@
 //! LATERAL references between partitioned tables (a TABLESAMPLE's) are
 //! the child joins' own: a position's solver reads its partitions'.
 //!
-//! ponytail: one partitioning level, no partial or ordered (Merge) Appends
-//! of child joins, no other LATERAL references or join PlaceHolderVars.
+//! A sub-partitioned partition is a [`Base`] too, its partitions' positions
+//! its position's sub-solvers ([`Kid::sub`]): child joins of partitioned
+//! partitions are partitionwise themselves, their Appends flattened.
+//!
+//! ponytail: no partial Appends of child joins, no other LATERAL
+//! references or join PlaceHolderVars.
 
 use super::*;
 use crate::partition::{Bounds, PartKey};

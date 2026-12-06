@@ -1,14 +1,15 @@
 //! Partitionwise aggregation (planner.c `create_partitionwise_grouping_paths`,
 //! `group_by_has_partkey`; allpaths.c `add_paths_to_append_rel` over the
-//! child grouped rels): a grouped query over a lone partitioned table is
-//! also planned as an Append of each partition's grouping (all of it when
+//! child grouped rels): a grouped query over a lone partitioned table (or a
+//! partitionwise join, its child joins as the partitions) is also planned as an Append of each partition's grouping (all of it when
 //! the GROUP BY has the partition key, else Partial Aggs finalized above).
 //!
 //! Each partition's grouping is planned by [`super::Planner::agg_one`] over
 //! its scan projected to the parent's columns, and then its expressions are
 //! translated to the partition's (`adjust_appendrel_attrs`).
 //!
-//! ponytail: one partitioning level, no parallel (Gather) or join inputs.
+//! ponytail: no parallel (Gather) plans, no eager aggregation inside child
+//! joins, sub-partitioned child joins grouped like leaves.
 
 use super::inherit::{child_attno, translate};
 use super::{PARTIAL_VARNO, Sorted, sort_group_col, sort_key};
