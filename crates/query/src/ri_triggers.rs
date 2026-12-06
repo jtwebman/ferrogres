@@ -198,8 +198,8 @@ pub(crate) fn needed(
                         role,
                         su,
                         &crate::aclchk::Perms {
-                            rels: Vec::new(),
                             funcs,
+                            ..Default::default()
                         },
                     )?;
                 }
@@ -368,7 +368,7 @@ pub(crate) fn run(
         };
         let rels = crate::aclchk::Perms {
             rels: std::mem::take(&mut perms.rels),
-            funcs: Vec::new(),
+            ..Default::default()
         };
         let r = crate::aclchk::check_as(cat, role, su, &rels);
         match who {
@@ -997,7 +997,7 @@ pub(crate) fn initial_check(cx: &ExecCx, con: Oid) -> Result<()> {
     };
     let perms = crate::aclchk::Perms {
         rels: vec![sel(pk_rel, &i.pk), sel(fk_rel, &i.fk)],
-        funcs: Vec::new(),
+        ..Default::default()
     };
     let (role, su) = cx.io.env.map_or((0, true), |e| (e.role, e.superuser));
     if crate::aclchk::check_as(cat, role, su, &perms).is_err() {

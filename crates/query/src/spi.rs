@@ -510,7 +510,7 @@ impl<'a> Spi<'a> {
         let ours = s.catalog.borrow().clone();
         let base = s.catalog_base.borrow().clone();
         let ddl = match (base, ours) {
-            (Some(b), Some(o)) if commit && !Arc::ptr_eq(&b, &o) => Some((b, o)),
+            (Some(b), Some(o)) if commit && !s.catalog_committed() => Some((b, o)),
             _ => None,
         };
         let latest = end.end(self.xact, commit, ddl, types::datetime::current_timestamp());

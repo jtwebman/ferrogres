@@ -266,11 +266,16 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     let mut r = r?;
     // Procedural code the statement ran (an index expression's function)
     // did DDL: the statement built its catalogs on the older ones, so its
-    // changes go on top of the session's.
+    // changes go on top of the session's. Not when the session only took
+    // up committed catalogs at a relation lock (Session::accept_invalidations):
+    // those lack what this statement did before (CREATE SCHEMA's schema
+    // under its elements), and `ours` already builds on what it read.
     let now = ctx.session.catalog.borrow().clone();
+    let accepted = ctx.session.accepted_catalog(ctx.catalog);
     if let (Some(ours), Some(now)) = (&r.catalog, now)
         && ctx.session.xact_restarts.get() == 0
         && !before.is_some_and(|b| std::sync::Arc::ptr_eq(&b, &now))
+        && !accepted.is_some_and(|a| std::sync::Arc::ptr_eq(&a, &now))
     {
         r.catalog = Some(now.reread_changed(ctx.xact, ctx.catalog, ours)?);
     }

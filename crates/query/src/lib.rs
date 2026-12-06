@@ -368,8 +368,13 @@ pub struct Session {
     /// How many times procedural code ended and restarted the transaction
     /// during the running statement (the server catches up afterwards).
     pub xact_restarts: Cell<u32>,
-    /// The committed catalogs the current transaction's started from.
+    /// The committed catalogs the current transaction's started from:
+    /// what its catalog changes are made on (no newer, or committing them
+    /// loses others' commits, `Catalogs::commit_with`).
     pub catalog_base: std::rc::Rc<RefCell<Option<Arc<CatalogSnapshot>>>>,
+    /// Newer committed catalogs the relation lock hook made `catalog`
+    /// ([`Session::accept_invalidations`]); `catalog_base` stays.
+    accepted: std::rc::Rc<RefCell<Option<Arc<CatalogSnapshot>>>>,
     /// Ends the transaction on behalf of procedural COMMIT/ROLLBACK.
     pub xact_end: Option<std::rc::Rc<dyn XactEnd>>,
     /// Search paths procedural code switched to (`SET search_path`),
@@ -653,12 +658,10 @@ impl Session {
     ) -> Option<storage::lmgr::AcceptInvalidations> {
         let end = self.xact_end.clone()?;
         let (cat, base) = (self.catalog.clone(), self.catalog_base.clone());
-        let changed = self.catalog_changed.clone();
+        let (changed, accepted) = (self.catalog_changed.clone(), self.accepted.clone());
+        *accepted.borrow_mut() = None;
         Some(std::rc::Rc::new(move |relid, _waited| {
-            let own = changed.get()
-                || !matches!((&*cat.borrow(), &*base.borrow()),
-                    (Some(c), Some(b)) if Arc::ptr_eq(c, b));
-            if own {
+            if !committed(&cat, &base, &accepted, &changed) {
                 return Ok(false);
             }
             let latest = end.committed()?;
@@ -667,8 +670,10 @@ impl Session {
                 .as_ref()
                 .is_some_and(|c| Arc::ptr_eq(c, &latest))
             {
+                // (not catalog_base: the statement's own catalog changes
+                // build on what it read, which may be older)
                 *cat.borrow_mut() = Some(latest.clone());
-                *base.borrow_mut() = Some(latest.clone());
+                *accepted.borrow_mut() = Some(latest.clone());
             }
             Ok(!Arc::ptr_eq(&stmt, &latest) && rel_changed(&stmt, &latest, relid))
         }))
@@ -678,9 +683,17 @@ impl Session {
     /// that runs on `cat` ([`Session::accept_invalidations`]), if newer.
     pub(crate) fn accepted_catalog(&self, cat: &CatalogSnapshot) -> Option<Arc<CatalogSnapshot>> {
         let c = self.catalog.borrow().clone()?;
-        let committed = !self.catalog_changed.get()
-            && (self.catalog_base.borrow().as_ref()).is_some_and(|b| Arc::ptr_eq(b, &c));
-        (committed && !std::ptr::eq(&*c, cat)).then_some(c)
+        (self.catalog_committed() && !std::ptr::eq(&*c, cat)).then_some(c)
+    }
+
+    /// Whether the session's catalogs have no changes of its transaction.
+    pub(crate) fn catalog_committed(&self) -> bool {
+        committed(
+            &self.catalog,
+            &self.catalog_base,
+            &self.accepted,
+            &self.catalog_changed,
+        )
     }
 
     /// The catalogs procedural code changed to during the last statement.
@@ -690,6 +703,23 @@ impl Session {
         }
         self.catalog.borrow().clone()
     }
+}
+
+/// Whether the session's catalogs `cat` are committed ones, without
+/// changes of its transaction: its base or ones the lock hook took up.
+fn committed(
+    cat: &RefCell<Option<Arc<CatalogSnapshot>>>,
+    base: &RefCell<Option<Arc<CatalogSnapshot>>>,
+    accepted: &RefCell<Option<Arc<CatalogSnapshot>>>,
+    changed: &Cell<bool>,
+) -> bool {
+    let Some(c) = &*cat.borrow() else {
+        return false;
+    };
+    let is = |o: &RefCell<Option<Arc<CatalogSnapshot>>>| {
+        o.borrow().as_ref().is_some_and(|o| Arc::ptr_eq(o, c))
+    };
+    !changed.get() && (is(base) || is(accepted))
 }
 
 /// Whether what a statement writing relation `relid` uses of it (its
@@ -1175,7 +1205,7 @@ fn views_of(cat: &catalog::CatalogSnapshot, p: &aclchk::Perms) -> aclchk::Perms 
             .filter(|r| !r.excluded && cat.rel(r.relid).is_some_and(|c| c.relkind == b'v'))
             .cloned()
             .collect(),
-        funcs: Vec::new(),
+        ..Default::default()
     }
 }
 
