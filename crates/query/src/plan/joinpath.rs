@@ -568,6 +568,12 @@ impl Build<'_> {
 
     /// Whether a conjunct reading level-0 `rels` can join an equivalence
     /// class of `p`'s domain: not on a nullable side.
+    /// process_equivalence: with security quals in the query, a user
+    /// qual (security_level > 0) joins a class only if leakproof.
+    fn secure(&self, c: &Expr) -> bool {
+        super::qual_level(&self.q.rtable) == 0 || !super::clauses::contain_leaked_vars(self.cat, c)
+    }
+
     fn ec_ok(rels: &BTreeSet<usize>, p: &Problem) -> bool {
         let mut nulls = BTreeSet::new();
         nullable_rels(p, &mut nulls);
@@ -612,6 +618,7 @@ impl Build<'_> {
                 let (mut on, mut uniq) = (Vec::new(), Vec::new());
                 for c in onq {
                     let ok = j.jointype == JoinType::Semi
+                        && self.secure(&c)
                         && Self::ec_ok(&level0(&c), p)
                         && Self::ec_ok(&level0(&c), &right);
                     let c = if ok {
@@ -742,7 +749,7 @@ impl Build<'_> {
                 return;
             }
         }
-        let c = if Self::ec_ok(&level0(&c), p) {
+        let c = if Self::ec_ok(&level0(&c), p) && self.secure(&c) {
             match self.ecs.process(self.cat, c, self.domain) {
                 Ok(()) => return,
                 Err(c) => c,

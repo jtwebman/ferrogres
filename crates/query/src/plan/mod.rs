@@ -2734,14 +2734,16 @@ pub(crate) fn qual_level(rtable: &[RangeTblEntry]) -> usize {
 }
 
 /// `restriction_is_securely_promotable`: qual `e` may run before the
-/// relation's other quals (as an index condition).
+/// relation's other quals (as an index condition): at the relation's
+/// lowest level (`baserestrict_min_security`: user quals' without
+/// `securityQuals`), or leakproof.
 pub(crate) fn securely_promotable(
     cat: &CatalogSnapshot,
     sec: &[Expr],
     user: usize,
     e: &Expr,
 ) -> bool {
-    security_level(sec, user, e) == 0 || !clauses::contain_leaked_vars(cat, e)
+    sec.is_empty() || security_level(sec, user, e) == 0 || !clauses::contain_leaked_vars(cat, e)
 }
 
 /// A subquery without grouping, set operations, LIMIT, DISTINCT or window
