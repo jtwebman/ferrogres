@@ -270,6 +270,8 @@ fn rewrite_query(
         q.result_select = Some(crate::rowsecurity::reads_result(&q));
     }
     values_defaults(cat, sp, &mut q)?;
+    // DEFAULTs an auto-updatable view left for its base table
+    let defaults_remaining = values_marker_rte(&q);
     let event = q.command_type;
     let has_ctes = !q.cte_list.is_empty();
     let mut instead = false;
@@ -297,6 +299,11 @@ fn rewrite_query(
             &mut qual_product,
         )?;
         let had_products = !products.is_empty();
+        if let Some(vi) = defaults_remaining {
+            for (pt, _) in &mut products {
+                values_rte_to_nulls(pt, vi);
+            }
+        }
         if !instead && relkind == b'v' && !query_has_instead_trigger(cat, relid, &q) {
             if qual_product.is_some() {
                 return Err(not_updatable_q(
@@ -534,6 +541,54 @@ fn values_defaults(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Res
         }
     }
     Ok(())
+}
+
+fn is_default_marker(e: &Expr) -> bool {
+    matches!(e, Expr::NextValue(n) if n.seqid == 0)
+}
+
+/// The VALUES entry of an INSERT into a view still holding DEFAULT markers
+/// after `values_defaults` (left for the base table of an auto-updatable
+/// view): the `defaults_remaining` case of RewriteQuery.
+fn values_marker_rte(q: &Query) -> Option<usize> {
+    if q.command_type != CmdType::Insert || q.result_relation == 0 {
+        return None;
+    }
+    let RteKind::Relation { relkind: b'v', .. } = q.rtable[q.result_relation - 1].kind else {
+        return None;
+    };
+    q.rtable.iter().position(
+        |r| matches!(&r.kind, RteKind::Values { lists, .. } if lists.iter().flatten().any(is_default_marker)),
+    )
+}
+
+/// `rewriteValuesRTEToNulls`: a rule action's copy of the VALUES entry
+/// `vi` (in its SELECT part for INSERT ... SELECT) gets NULL for each
+/// remaining DEFAULT marker.
+fn values_rte_to_nulls(pt: &mut Query, vi: usize) {
+    let sub = match pt.jointree.fromlist[..] {
+        [JoinNode::Rel(r)] if pt.command_type == CmdType::Insert => {
+            matches!(&pt.rtable[r - 1].kind, RteKind::Subquery(sq) if sq.command_type == CmdType::Select)
+                .then_some(r)
+        }
+        _ => None,
+    };
+    let pt = match sub {
+        Some(r) => match &mut pt.rtable[r - 1].kind {
+            RteKind::Subquery(sq) => &mut **sq,
+            _ => unreachable!(),
+        },
+        None => pt,
+    };
+    if let Some(RteKind::Values { lists, .. }) = pt.rtable.get_mut(vi).map(|r| &mut r.kind) {
+        for e in lists.iter_mut().flatten() {
+            if let Expr::NextValue(n) = e
+                && n.seqid == 0
+            {
+                *e = crate::analyze::null_const(n.type_id);
+            }
+        }
+    }
 }
 
 /// `fireRules`: the actions of `locks` adjusted for `q` (whose target is
