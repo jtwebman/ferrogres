@@ -3,10 +3,12 @@
 //! them needs sorting on the rest. Small groups are batched into one
 //! full sort (at least `MIN_GROUP_SIZE` rows, on all keys); once a batch
 //! passes `MAX_FULL_SORT_GROUP_SIZE` rows the node switches to sorting
-//! one prefix group at a time on the remaining keys only.
+//! one prefix group at a time on the remaining keys only. Both sorts
+//! are bounded by `work_mem` and spill as a Sort's does.
 
 use super::instr::{Extra, GroupInfo};
 use super::sort::Tuplesort;
+use super::spill::{self, Spill};
 use super::{ExecCx, Node, Row, compare};
 use crate::nodes::SortKey;
 use errors::Result;
@@ -36,11 +38,16 @@ pub struct IncSort {
     bound: Option<i64>,
     bound_done: i64,
     status: Status,
-    /// The sorted rows of the last full sort, still to read or to move
-    /// into prefix sorts.
-    full_out: std::vec::IntoIter<Row>,
+    /// The last full sort, its rows still to read or to move into
+    /// prefix sorts.
+    full_out: Option<Tuplesort>,
     prefix_sort: Option<Tuplesort>,
-    prefix_out: std::vec::IntoIter<Row>,
+    prefix_out: Option<Tuplesort>,
+    /// Each sort state's largest space so far (`maxSpace`,
+    /// `isMaxSpaceDisk`, `maxSpaceStatus`: stock reuses one tuplesort per
+    /// kind, so its statistics carry over from group to group).
+    full_max: (bool, u64, u32),
+    prefix_max: (bool, u64, u32),
     n_fullsort_remaining: i64,
     /// The first row of the next group (or the row the group so far is
     /// compared with).
@@ -58,9 +65,11 @@ impl IncSort {
             bound: None,
             bound_done: 0,
             status: Status::LoadFull,
-            full_out: Vec::new().into_iter(),
+            full_out: None,
             prefix_sort: None,
-            prefix_out: Vec::new().into_iter(),
+            prefix_out: None,
+            full_max: (false, 0, 0),
+            prefix_max: (false, 0, 0),
             n_fullsort_remaining: 0,
             group_pivot: None,
             transfer: None,
@@ -78,13 +87,41 @@ impl IncSort {
         Ok(compare(&self.keys[..self.presorted], pivot, tuple)? == Ordering::Equal)
     }
 
+    /// A sort of `keys` like `tuplesort_begin_heap(..., work_mem, ...)`.
+    fn new_sort(keys: &[(SortKey, Support)], cx: &ExecCx) -> Result<Tuplesort> {
+        Ok(Tuplesort::with_mem(
+            keys,
+            spill::work_mem(cx) as i64,
+            Spill::new(cx)?,
+            false,
+        ))
+    }
+
+    /// The next row of a sort being read.
+    fn read(sort: &mut Option<Tuplesort>) -> Result<Option<Row>> {
+        sort.as_mut().map_or(Ok(None), Tuplesort::next)
+    }
+
     /// `tuplesort_performsort` plus `instrumentSortedGroup`.
-    fn perform(sort: &mut Tuplesort, prefix: bool, cx: &ExecCx) -> Result<std::vec::IntoIter<Row>> {
-        let rows = sort.finish()?;
-        let cells: u64 = rows.iter().map(|r| r.len() as u64).sum();
-        // stock's tuplesort accounting, roughly (as for Sort)
-        let kb = 25 + (rows.len() as u64 * 40 + cells * 8) / 1024;
-        let method = if sort.top_n { 1 } else { 2 };
+    fn perform(&mut self, mut sort: Tuplesort, prefix: bool, cx: &ExecCx) -> Result<Tuplesort> {
+        sort.perform()?;
+        // tuplesort_updatemax: disk space outranks memory
+        let (name, disk, kb) = sort.stats();
+        let max = if prefix {
+            &mut self.prefix_max
+        } else {
+            &mut self.full_max
+        };
+        let method = match name {
+            "top-N heapsort" => 1,
+            "quicksort" => 2,
+            "external sort" => 4,
+            _ => 8,
+        };
+        if (disk && !max.0) || (disk == max.0 && kb > max.1) {
+            *max = (disk, kb, method);
+        }
+        let (disk, kb, method) = *max;
         cx.instr(|i| {
             if !matches!(i.extra, Extra::IncSort { .. }) {
                 i.extra = Extra::IncSort {
@@ -98,10 +135,15 @@ impl IncSort {
             let g = if prefix { pre } else { full };
             g.count += 1;
             g.methods |= method;
-            g.total_kb += kb;
-            g.max_kb = g.max_kb.max(kb);
+            if disk {
+                g.total_disk_kb += kb;
+                g.max_disk_kb = g.max_disk_kb.max(kb);
+            } else {
+                g.total_kb += kb;
+                g.max_kb = g.max_kb.max(kb);
+            }
         });
-        Ok(rows.into_iter())
+        Ok(sort)
     }
 
     fn add_bound_done(&mut self, n: i64) {
@@ -115,7 +157,7 @@ impl IncSort {
     fn switch_to_prefix(&mut self, cx: &ExecCx) -> Result<()> {
         let mut sort = match self.prefix_sort.take() {
             Some(s) => s,
-            None => Tuplesort::new(&self.keys[self.presorted..]),
+            None => Self::new_sort(&self.keys[self.presorted..], cx)?,
         };
         if let Some(b) = self.bound {
             sort.set_bound(Some(b - self.bound_done));
@@ -128,7 +170,7 @@ impl IncSort {
                 sort.put(t.clone())?;
                 self.group_pivot = Some(t.clone());
             } else {
-                let t = self.full_out.next().expect("full sort rows");
+                let t = Self::read(&mut self.full_out)?.expect("full sort rows");
                 let pivot = self.group_pivot.get_or_insert_with(|| t.clone());
                 let same = compare(&self.keys[..self.presorted], pivot, &t)? == Ordering::Equal;
                 self.transfer = Some(t.clone());
@@ -147,7 +189,7 @@ impl IncSort {
             self.prefix_sort = Some(sort);
             self.status = Status::LoadPrefix;
         } else {
-            self.prefix_out = Self::perform(&mut sort, true, cx)?;
+            self.prefix_out = Some(self.perform(sort, true, cx)?);
             self.add_bound_done(n);
             self.status = Status::ReadPrefix;
         }
@@ -160,9 +202,9 @@ impl IncSort {
         let mut n: i64 = 0;
         if matches!(self.status, Status::ReadFull | Status::ReadPrefix) {
             let r = if self.status == Status::ReadFull {
-                self.full_out.next()
+                Self::read(&mut self.full_out)?
             } else {
-                self.prefix_out.next()
+                Self::read(&mut self.prefix_out)?
             };
             if r.is_some() || self.outer_done {
                 return Ok(r);
@@ -173,7 +215,7 @@ impl IncSort {
             }
         }
         if self.status == Status::LoadFull {
-            let mut sort = Tuplesort::new(&self.keys);
+            let mut sort = Self::new_sort(&self.keys, cx)?;
             let min_group = match self.bound {
                 Some(b) => {
                     let cur = b - self.bound_done;
@@ -194,7 +236,7 @@ impl IncSort {
             loop {
                 let Some(row) = self.child.next(cx)? else {
                     self.outer_done = true;
-                    self.full_out = Self::perform(&mut sort, false, cx)?;
+                    self.full_out = Some(self.perform(sort, false, cx)?);
                     self.status = Status::ReadFull;
                     break;
                 };
@@ -210,7 +252,7 @@ impl IncSort {
                 } else {
                     self.group_pivot = Some(row);
                     self.add_bound_done(n);
-                    self.full_out = Self::perform(&mut sort, false, cx)?;
+                    self.full_out = Some(self.perform(sort, false, cx)?);
                     self.status = Status::ReadFull;
                     break;
                 }
@@ -218,8 +260,10 @@ impl IncSort {
                     // Probably a large group: sort what we have, then
                     // read the rest of its prefix group into a prefix sort.
                     self.group_pivot = None;
-                    self.full_out = Self::perform(&mut sort, false, cx)?;
-                    if sort.top_n {
+                    let sort = self.perform(sort, false, cx)?;
+                    let top_n = sort.top_n;
+                    self.full_out = Some(sort);
+                    if top_n {
                         n = n.min(self.bound.unwrap() - self.bound_done);
                     }
                     self.n_fullsort_remaining = n;
@@ -244,14 +288,14 @@ impl IncSort {
                     break;
                 }
             }
-            self.prefix_out = Self::perform(&mut sort, true, cx)?;
+            self.prefix_out = Some(self.perform(sort, true, cx)?);
             self.status = Status::ReadPrefix;
             self.add_bound_done(n);
         }
-        Ok(if self.status == Status::ReadFull {
-            self.full_out.next()
+        if self.status == Status::ReadFull {
+            Self::read(&mut self.full_out)
         } else {
-            self.prefix_out.next()
-        })
+            Self::read(&mut self.prefix_out)
+        }
     }
 }

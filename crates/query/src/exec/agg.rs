@@ -13,7 +13,7 @@
 //! Finished groups go through a tuplestore, grouping sets' input too.
 
 use super::expr::{ExprState, Layout, Row, compile};
-use super::sort::{Hll, Tuplesort, hash_uint32, maxalign, mintuple_len, sort_rows};
+use super::sort::{Hll, Tuplesort, hash_uint32, maxalign, mintuple_len};
 use super::spill::{self, Spill};
 use super::tuplehash::{Keys, SimpleHash};
 use super::tuplestore::Tuplestore;
@@ -864,11 +864,14 @@ impl AggRun {
     }
 
     /// An ordered-set aggregate's final function over the group's
-    /// argument rows, sorted (`rows`), with its direct arguments `direct`.
+    /// argument rows as its sort returns them (`next`; `n` of them), with
+    /// its direct arguments `direct`. Rows are read once, forward, as
+    /// orderedsetaggs.c reads its tuplesort.
     fn finish_ordered_set(
         &self,
         kind: OrderedSet,
-        rows: Vec<Row>,
+        next: &mut dyn FnMut() -> Result<Option<Row>>,
+        n: usize,
         direct: &[Option<Datum>],
     ) -> Result<Option<Datum>> {
         let out_of_range = |p: f64| {
@@ -886,16 +889,25 @@ impl AggRun {
                 // hypothetical_rank_common: the hypothetical row sorts before
                 // its peers (after them for cume_dist).
                 let h: Row = direct[direct.len() - self.nargs..].to_vec();
-                let n = rows.len() as i64;
-                let mut before = Vec::new();
-                for r in rows {
+                let (mut rank, mut dups) = (1i64, 0i64);
+                let mut prev: Option<Row> = None;
+                while let Some(r) = next()? {
                     let o = compare(&self.order, &r, &h)?;
                     if o == Ordering::Less || (o == Ordering::Equal && kind == OrderedSet::CumeDist)
                     {
-                        before.push(r);
+                        rank += 1;
+                        if kind == OrderedSet::DenseRank {
+                            // minus the duplicates among the rows before
+                            if let Some(p) = &prev
+                                && compare(&self.order, p, &r)? == Ordering::Equal
+                            {
+                                dups += 1;
+                            }
+                            prev = Some(r);
+                        }
                     }
                 }
-                let rank = before.len() as i64 + 1;
+                let n = n as i64;
                 Ok(Some(match kind {
                     OrderedSet::Rank => Datum::from_i64(rank),
                     OrderedSet::PercentRank => Datum::from_f64(if n == 0 {
@@ -904,24 +916,53 @@ impl AggRun {
                         (rank - 1) as f64 / n as f64
                     }),
                     OrderedSet::CumeDist => Datum::from_f64(rank as f64 / (n + 1) as f64),
-                    _ => {
-                        // minus the duplicates among the rows before
-                        let before = sort_rows(before, &self.order)?;
-                        let mut dups = 0;
-                        for w in before.windows(2) {
-                            if compare(&self.order, &w[0], &w[1])? == Ordering::Equal {
-                                dups += 1;
-                            }
-                        }
-                        Datum::from_i64(rank - dups)
-                    }
+                    _ => Datum::from_i64(rank - dups),
                 }))
             }
+            OrderedSet::Mode => {
+                // (NULL inputs were left out by ordered_set_transition)
+                let one = |v: &Datum| -> Row { vec![Some(v.clone())] };
+                let (mut mode, mut mode_freq) = (None, 0);
+                let (mut last, mut freq): (Option<Datum>, usize) = (None, 0);
+                while let Some(r) = next()? {
+                    let Some(v) = r.into_iter().next().flatten() else {
+                        continue;
+                    };
+                    match &last {
+                        Some(l) if compare(&self.order, &one(&v), &one(l))? == Ordering::Equal => {
+                            freq += 1
+                        }
+                        _ => {
+                            last = Some(v);
+                            freq = 1;
+                        }
+                    }
+                    if freq > mode_freq {
+                        mode.clone_from(&last);
+                        mode_freq = freq;
+                    }
+                }
+                Ok(mode)
+            }
             _ => {
-                // ordered_set_transition: NULL inputs are left out.
-                let vals: Vec<Datum> = rows.into_iter().filter_map(|r| r[0].clone()).collect();
-                let n = vals.len();
-                let at = |i: usize| vals[i].clone();
+                // the values at the row numbers wanted, read in one pass
+                // (tuplesort_skiptuples)
+                let mut pick = |want: &[usize]| -> Result<std::collections::HashMap<usize, Datum>> {
+                    let mut got = std::collections::HashMap::new();
+                    let last = want.iter().copied().max().unwrap_or(0);
+                    let mut i = 0;
+                    while i <= last {
+                        let Some(r) = next()? else { break };
+                        let Some(v) = r.into_iter().next().flatten() else {
+                            continue;
+                        };
+                        if want.contains(&i) {
+                            got.insert(i, v);
+                        }
+                        i += 1;
+                    }
+                    Ok(got)
+                };
                 let lerp = |lo: Datum, hi: Datum, p: f64, interval: bool| -> Result<Datum> {
                     if !interval {
                         let (l, h) = (lo.as_f64(), hi.as_f64());
@@ -935,31 +976,39 @@ impl AggRun {
                     );
                     Ok(interval_pl(interval_mul(interval_mi(h, l)?, p)?, l)?.datum())
                 };
-                match kind {
-                    OrderedSet::Mode => {
-                        if n == 0 {
-                            return Ok(None);
+                /// A percentile's row, or the two rows it lies between.
+                enum Want {
+                    Null,
+                    One(usize),
+                    Lerp(usize, usize, f64),
+                }
+                let want = |p: f64| match kind {
+                    OrderedSet::PercentileCont { .. } => {
+                        let x = p * (n - 1) as f64;
+                        let (first, second) = (x.floor() as usize, x.ceil() as usize);
+                        if second > first {
+                            Want::Lerp(first, second, x - x.floor())
+                        } else {
+                            Want::One(first)
                         }
-                        let one = |v: &Datum| -> Row { vec![Some(v.clone())] };
-                        let (mut mode, mut mode_freq) = (0, 0);
-                        let (mut last, mut freq) = (0, 0);
-                        for i in 0..n {
-                            if freq > 0
-                                && compare(&self.order, &one(&vals[i]), &one(&vals[last]))?
-                                    == Ordering::Equal
-                            {
-                                freq += 1;
-                            } else {
-                                last = i;
-                                freq = 1;
-                            }
-                            if freq > mode_freq {
-                                mode = last;
-                                mode_freq = freq;
-                            }
-                        }
-                        Ok(Some(at(mode)))
                     }
+                    _ => Want::One(((p * n as f64).ceil() as usize).max(1) - 1),
+                };
+                let interval = matches!(kind, OrderedSet::PercentileCont { interval: true, .. });
+                let value = |w: &Want, got: &std::collections::HashMap<usize, Datum>| match *w {
+                    Want::Null => Ok(None),
+                    Want::One(i) => Ok(got.get(&i).cloned()),
+                    Want::Lerp(a, b, f) => match (got.get(&a), got.get(&b)) {
+                        (Some(x), Some(y)) => lerp(x.clone(), y.clone(), f, interval).map(Some),
+                        _ => Ok(None),
+                    },
+                };
+                let rows = |w: &Want| match *w {
+                    Want::Null => vec![],
+                    Want::One(i) => vec![i],
+                    Want::Lerp(a, b, _) => vec![a, b],
+                };
+                match kind {
                     OrderedSet::PercentileDisc { multi: false }
                     | OrderedSet::PercentileCont { multi: false, .. } => {
                         let Some(p) = &direct[0] else {
@@ -972,21 +1021,9 @@ impl AggRun {
                         if n == 0 {
                             return Ok(None);
                         }
-                        if let OrderedSet::PercentileCont { interval, .. } = kind {
-                            let x = p * (n - 1) as f64;
-                            let (first, second) = (x.floor() as usize, x.ceil() as usize);
-                            if first == second {
-                                return Ok(Some(at(first)));
-                            }
-                            return Ok(Some(lerp(
-                                at(first),
-                                at(second),
-                                x - first as f64,
-                                interval,
-                            )?));
-                        }
-                        let row = (p * n as f64).ceil() as usize;
-                        Ok(Some(at(row.max(1) - 1)))
+                        let w = want(p);
+                        let got = pick(&rows(&w))?;
+                        value(&w, &got)
                     }
                     OrderedSet::PercentileDisc { multi: true }
                     | OrderedSet::PercentileCont { multi: true, .. } => {
@@ -1005,32 +1042,25 @@ impl AggRun {
                         };
                         let pa = Array::decode(param.as_bytes(), &f8)?;
                         let elem = self.elem.as_ref().unwrap();
-                        let mut items = Vec::with_capacity(pa.items.len());
+                        let mut wants = Vec::with_capacity(pa.items.len());
                         for p in &pa.items {
                             let Some(p) = p else {
-                                items.push(None);
+                                wants.push(Want::Null);
                                 continue;
                             };
                             let p = p.as_f64();
                             if bad(p) {
                                 return Err(out_of_range(p));
                             }
-                            items.push(Some(match kind {
-                                OrderedSet::PercentileCont { interval, .. } => {
-                                    let x = p * (n - 1) as f64;
-                                    let (first, second) = (x.floor() as usize, x.ceil() as usize);
-                                    if second > first {
-                                        lerp(at(first), at(second), x - x.floor(), interval)?
-                                    } else {
-                                        at(first)
-                                    }
-                                }
-                                _ => at(((p * n as f64).ceil() as usize).max(1) - 1),
-                            }));
+                            wants.push(want(p));
                         }
-                        if items.is_empty() {
+                        if wants.is_empty() {
                             return Ok(Some(Array::empty(elem.typ).build(elem)?));
                         }
+                        let all: Vec<usize> = wants.iter().flat_map(rows).collect();
+                        let got = pick(&all)?;
+                        let items =
+                            (wants.iter().map(|w| value(w, &got))).collect::<Result<_>>()?;
                         Ok(Some(
                             Array {
                                 elemtype: elem.typ,
@@ -1313,8 +1343,13 @@ fn no_partial() -> errors::PgError {
 #[derive(Default)]
 struct Group {
     state: Option<State>,
-    /// Argument rows, when the aggregate sorts or de-duplicates its input.
+    /// The last argument row (presorted DISTINCT).
     rows: Vec<Row>,
+    /// The argument rows, when the aggregate sorts or de-duplicates its
+    /// input (`sortstates`: a tuplesort bounded by `work_mem`), and how
+    /// many.
+    sort: Option<Box<Tuplesort>>,
+    n: usize,
 }
 
 type SortKeys = Vec<(SortKey, Support)>;
@@ -1399,7 +1434,7 @@ impl<'a> AggNode {
             .iter()
             .map(|a| Group {
                 state: Some(a.new_state()),
-                rows: Vec::new(),
+                ..Default::default()
             })
             .collect()
     }
@@ -1436,7 +1471,31 @@ impl<'a> AggNode {
                     a.advance(cx, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
                 }
             } else {
-                g.rows.push(vals);
+                let hypothetical = matches!(
+                    a.ordered_set,
+                    Some((
+                        OrderedSet::Rank
+                            | OrderedSet::DenseRank
+                            | OrderedSet::PercentRank
+                            | OrderedSet::CumeDist,
+                        _
+                    ))
+                );
+                // ordered_set_transition leaves NULL inputs out
+                if a.ordered_set.is_some() && !hypothetical && vals[0].is_none() {
+                    continue;
+                }
+                let sort = match &mut g.sort {
+                    Some(s) => s,
+                    None => g.sort.insert(Box::new(Tuplesort::with_mem(
+                        &a.order,
+                        spill::work_mem(cx) as i64,
+                        Spill::new(cx)?,
+                        vals.len() == 1 && !hypothetical,
+                    ))),
+                };
+                sort.put(vals)?;
+                g.n += 1;
             }
         }
         Ok(())
@@ -1580,20 +1639,22 @@ impl<'a> AggNode {
                     .iter()
                     .map(|e| e.eval(&out, cx, None))
                     .collect::<Result<_>>()?;
-                let rows = sort_rows(g.rows, &a.order)?;
-                let v = a.finish_ordered_set(*kind, rows, &d)?;
+                let mut sort = g.sort.map_or_else(|| Tuplesort::new(&a.order), |s| *s);
+                sort.perform()?;
+                let v = a.finish_ordered_set(*kind, &mut || sort.next(), g.n, &d)?;
                 out.push(v);
                 continue;
             }
             let mut state = g.state.unwrap();
             if !a.order.is_empty() && !a.presorted {
                 // process_ordered_aggregate_{single,multi}
-                let rows = sort_rows(g.rows, &a.order)?;
-                let mut prev: Option<&Row> = None;
-                for r in &rows {
+                let mut sort = g.sort.map_or_else(|| Tuplesort::new(&a.order), |s| *s);
+                sort.perform()?;
+                let mut prev: Option<Row> = None;
+                while let Some(r) = sort.next()? {
                     if a.distinct
-                        && let Some(p) = prev
-                        && compare(&a.order, p, r)? == Ordering::Equal
+                        && let Some(p) = &prev
+                        && compare(&a.order, p, &r)? == Ordering::Equal
                     {
                         continue;
                     }

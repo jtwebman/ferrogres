@@ -110,4 +110,57 @@ select explain_filter('explain (analyze, costs off, timing off, summary off, buf
   select ntile(3) over (order by id) from big');
 select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
   select * from (select id, row_number() over (order by id) rn from big) s where rn <= 3');
+
+-- sorts inside aggregates: ORDER BY / DISTINCT arguments, ordered-set
+-- and hypothetical-set aggregates
+create function aanswers() returns setof text language plpgsql as $$
+begin
+  return next 'a1 ' || (select md5(string_agg(t, ',' order by t desc)) || ' ' || count(distinct t) from big);
+  return next 'a2 ' || (select md5(string_agg(x, ';')) from (
+    select k % 10 g, string_agg(t, ',' order by t) || array_agg(distinct id % 97 order by id % 97)::text x
+    from big group by k % 10 order by 1) s);
+  return next 'a3 ' || (select concat_ws(':',
+      percentile_disc(0.37) within group (order by t),
+      percentile_cont(0.5) within group (order by id),
+      percentile_cont(array[0.25, 0.75, null, 0.5]) within group (order by id * 1.5),
+      percentile_disc(array[0.99, 0.01]) within group (order by t),
+      percentile_cont(0.3) within group (order by make_interval(secs => id)),
+      mode() within group (order by k),
+      rank('m') within group (order by t),
+      dense_rank(500) within group (order by k),
+      percent_rank(20000) within group (order by id),
+      cume_dist('8') within group (order by t)) from big);
+  return next 'a4 ' || (select md5(string_agg(x, ';')) from (
+    select k % 7, concat_ws(':', percentile_disc(0.5) within group (order by t),
+                            mode() within group (order by id % 13),
+                            dense_rank(3) within group (order by k % 5)) x
+    from big group by k % 7 order by 1) s);
+  return next 'a5 ' || (select md5(string_agg(x, ';')) from (
+    select concat_ws(':', a, b, n) x from (
+      select k % 3 a, k % 5 b, count(distinct t) n from big group by rollup (k % 3, k % 5)) q
+    order by 1) r);
+  return;
+end;
+$$;
+reset work_mem;
+select * from aanswers();
+set work_mem = '64kB';
+select * from aanswers();
+
+-- incremental sorts at small work_mem: big presorted groups spill
+create table inc as
+  select g / 5000 as a, (g * 7919) % 40000 as b, md5(g::text) as t from generate_series(1, 40000) g;
+create index on inc (a);
+analyze inc;
+select count(*), md5(string_agg(concat(a, ':', b, ':', t), ','))
+  from (select * from inc order by a, b) s;
+select a, b, t from inc order by a, b limit 3 offset 6990;
+select regexp_replace(ln, 'Groups: \d+', 'Groups: N') from explain_filter(
+  'explain (analyze, costs off, timing off, summary off, buffers off)
+   select * from inc order by a, b') ln;
+select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
+  select * from inc order by a, b limit 7000');
+reset work_mem;
+select count(*), md5(string_agg(concat(a, ':', b, ':', t), ','))
+  from (select * from inc order by a, b) s;
 select count(*) from pg_ls_tmpdir();
