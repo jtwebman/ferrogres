@@ -1,18 +1,32 @@
-//! Aggregation: src/backend/executor/nodeAgg.c (sorted and plain). The
-//! transition and final functions whose state is `internal` or an array
-//! (numeric.c, float.c, varlena.c) run natively here; the others are
+//! Aggregation: src/backend/executor/nodeAgg.c (sorted, plain, hashed).
+//! The transition and final functions whose state is `internal` or an
+//! array (numeric.c, float.c, varlena.c) run natively here; the others are
 //! ordinary built-ins called with nodeAgg.c's NULL rules.
+//!
+//! Hashed aggregation past `hash_mem` spills as stock's does: once the
+//! table's groups (stock's units: bucket array, group key tuples and
+//! per-group states) pass the limit, rows of new groups go to partition
+//! files by their hash bits, and each partition is a batch aggregated
+//! later, spilling again on more bits if need be. ponytail: by-reference
+//! transition values don't count toward the limit (stock counts their
+//! memory context), and each hashed grouping set runs on its own.
+//! Finished groups go through a tuplestore, grouping sets' input too.
 
 use super::expr::{ExprState, Layout, Row, compile};
-use super::sort::sort_rows;
+use super::sort::{Hll, Tuplesort, hash_uint32, maxalign, mintuple_len, sort_rows};
+use super::spill::{self, Spill};
 use super::tuplehash::{Keys, SimpleHash};
+use super::tuplestore::Tuplestore;
 use super::typeio::IoCx;
 use super::{ExecCx, Node, compare};
 use crate::nodes::{AggSets, AggSplit, Aggref, SortKey};
+use crate::plan::cost::Params;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use std::cmp::Ordering;
+use storage::BLCKSZ;
 use storage::Oid;
+use storage::buffile::BufFile;
 use types::array::{Array, Elem};
 use types::{Builtin, Datum, NumericAggState, Support, typoid};
 
@@ -1311,8 +1325,9 @@ type SortKeys = Vec<(SortKey, Support)>;
 pub struct SetsRun {
     /// Per sorted rollup: its keys and each set's number of leading keys.
     sorted: Vec<(SortKeys, Vec<usize>)>,
-    /// Per hashed set: its keys, initial table size and key columns.
-    hashed: Vec<(Keys, u32, Vec<usize>)>,
+    /// Per hashed set: its keys, initial table size, planned partitions
+    /// and key columns.
+    hashed: Vec<(Keys, u32, i32, Vec<usize>)>,
     /// The number of group key columns (the first input columns).
     ngroup: usize,
 }
@@ -1336,6 +1351,7 @@ impl SetsRun {
                             .collect::<Result<_>>()?,
                     ),
                     h.nbuckets,
+                    h.partitions,
                     r.keys.iter().map(|k| k.col).collect(),
                 )),
                 None => run.sorted.push((
@@ -1356,13 +1372,15 @@ pub struct AggNode {
     /// Group keys (the first input columns); empty for plain or hashed
     /// aggregation.
     pub(super) group: Vec<(SortKey, Support)>,
-    /// Hashed aggregation: the keys and the initial table size.
-    pub(super) hash: Option<(Keys, u32)>,
+    /// Hashed aggregation: the keys, the initial table size and the
+    /// planned partitions.
+    pub(super) hash: Option<(Keys, u32, i32)>,
     /// GROUPING() calls: their arguments' group key columns.
     pub(super) grouping: Vec<Vec<usize>>,
     pub(super) sets: Option<SetsRun>,
-    /// Hashed aggregation's result rows, last first.
-    pub(super) out: Option<Vec<Row>>,
+    /// Hashed aggregation's (and grouping sets') result rows, and the
+    /// next one to return.
+    pub(super) out: Option<(Tuplestore, usize)>,
     pub(super) aggs: Vec<AggRun>,
     /// Per aggregate: the earlier one whose transition state it shares.
     pub(super) share: Vec<Option<usize>>,
@@ -1457,76 +1475,92 @@ impl<'a> AggNode {
 
     /// `agg_retrieve_direct` over every phase, then the hashed sets
     /// (`agg_retrieve_hash_table`): all output rows in stock's order.
-    fn run_sets(&mut self, cx: &ExecCx<'a>) -> Result<Vec<Row>> {
-        let mut rows = Vec::new();
+    fn run_sets(&mut self, cx: &ExecCx<'a>) -> Result<Tuplestore> {
+        let mut rows = Tuplestore::new(cx)?;
         while let Some(r) = self.child.next(cx)? {
             cx.check_cancel()?;
-            rows.push(r);
+            rows.put(r)?;
         }
         let s = self.sets.as_ref().unwrap();
-        let mut out = Vec::new();
-        let mut hashed_out = Vec::new();
-        for (keys, nbuckets, cols) in &s.hashed {
-            let mut table = SimpleHash::new(*nbuckets);
-            let mut groups: Vec<(Row, Vec<Group>)> = Vec::new();
-            for r in &rows {
-                let h = keys.hash(r)?;
-                let (g, found) = table.insert(h, groups.len(), |g| keys.equal(&groups[g].0, r))?;
-                if !found {
-                    groups.push((r.clone(), self.new_groups()));
-                }
-                self.advance(&mut groups[g].1, r, cx)?;
-            }
-            for g in table.order() {
-                let (first, states) = std::mem::take(&mut groups[g]);
-                hashed_out.push(self.finish_set(cx, first, states, cols)?);
-            }
+        let mut out = Tuplestore::new(cx)?;
+        let mut hashed_out = Tuplestore::new(cx)?;
+        let mut st = HashStats::default();
+        for (keys, nbuckets, planned, cols) in &s.hashed {
+            let mut next = 0;
+            self.hash_groups(
+                cx,
+                keys,
+                *nbuckets,
+                *planned,
+                &mut || {
+                    next += 1;
+                    rows.get(next - 1)
+                },
+                &mut st,
+                &mut |first, states| hashed_out.put(self.finish_set(cx, first, states, cols)?),
+            )?;
+        }
+        if !s.hashed.is_empty() {
+            st.report(cx);
         }
         for (phase, (keys, lens)) in s.sorted.iter().enumerate() {
             if phase > 0 {
-                rows = sort_rows(rows, keys)?;
+                // the next phase's sort of this phase's input (spills too)
+                let mut sort =
+                    Tuplesort::with_mem(keys, spill::work_mem(cx) as i64, Spill::new(cx)?, false);
+                for i in 0..rows.len() {
+                    sort.put(rows.get(i)?.unwrap())?;
+                }
+                sort.perform()?;
+                rows = Tuplestore::new(cx)?;
+                while let Some(r) = sort.next()? {
+                    rows.put(r)?;
+                }
             }
             let cols =
                 |i: usize| -> Vec<usize> { keys[..lens[i]].iter().map(|k| k.0.col).collect() };
-            if rows.is_empty() {
+            if rows.len() == 0 {
                 for _ in lens.iter().filter(|&&l| l == 0) {
-                    out.push(self.finish_set(
+                    out.put(self.finish_set(
                         cx,
                         vec![None; self.width],
                         self.new_groups(),
                         &[],
-                    )?);
+                    )?)?;
                 }
                 continue;
             }
             let mut states: Vec<Vec<Group>> = lens.iter().map(|_| self.new_groups()).collect();
-            let mut first = rows[0].clone();
-            for (n, r) in rows.iter().enumerate() {
+            let mut first = rows.get(0)?.unwrap();
+            for n in 0..rows.len() {
                 cx.check_cancel()?;
-                if n > 0 && lens[0] > 0 && compare(&keys[..lens[0]], &first, r)? != Ordering::Equal
+                let r = rows.get(n)?.unwrap();
+                if n > 0 && lens[0] > 0 && compare(&keys[..lens[0]], &first, &r)? != Ordering::Equal
                 {
                     // The sets whose group ends here, finest first.
                     for i in 0..lens.len() {
                         if i > 0
                             && (lens[i] == 0
-                                || compare(&keys[..lens[i]], &first, r)? == Ordering::Equal)
+                                || compare(&keys[..lens[i]], &first, &r)? == Ordering::Equal)
                         {
                             break;
                         }
                         let st = std::mem::replace(&mut states[i], self.new_groups());
-                        out.push(self.finish_set(cx, first.clone(), st, &cols(i))?);
+                        out.put(self.finish_set(cx, first.clone(), st, &cols(i))?)?;
                     }
                     first = r.clone();
                 }
                 for st in &mut states {
-                    self.advance(st, r, cx)?;
+                    self.advance(st, &r, cx)?;
                 }
             }
             for (i, st) in states.into_iter().enumerate() {
-                out.push(self.finish_set(cx, first.clone(), st, &cols(i))?);
+                out.put(self.finish_set(cx, first.clone(), st, &cols(i))?)?;
             }
         }
-        out.extend(hashed_out);
+        for i in 0..hashed_out.len() {
+            out.put(hashed_out.get(i)?.unwrap())?;
+        }
         Ok(out)
     }
 
@@ -1575,49 +1609,188 @@ impl<'a> AggNode {
         Ok(out)
     }
 
-    /// `agg_fill_hash_table` + `agg_retrieve_hash_table`, in memory.
-    fn fill_hash_table(&mut self, cx: &ExecCx<'a>) -> Result<Vec<Row>> {
-        let (keys, nbuckets) = self.hash.as_ref().unwrap();
-        let mut table = SimpleHash::new(*nbuckets);
-        let mut groups: Vec<(Row, Vec<Group>)> = Vec::new();
-        while let Some(r) = self.child.next(cx)? {
-            cx.check_cancel()?;
-            let h = keys.hash(&r)?;
-            let (g, found) = table.insert(h, groups.len(), |g| keys.equal(&groups[g].0, &r))?;
-            if !found {
-                groups.push((r.clone(), self.new_groups()));
+    /// The bytes stock charges a new group of `row`: its group key tuple
+    /// (a bump context's MAXALIGNed minimal tuple) and its per-group
+    /// states (`AggStatePerGroupData`).
+    fn entry_bytes(&self, keys: &Keys, row: &[Option<Datum>]) -> f64 {
+        let key: Row = keys.0.iter().map(|k| row[k.0].clone()).collect();
+        let ntrans = self.share.iter().filter(|s| s.is_none()).count();
+        (maxalign(mintuple_len(&key)) + 16 * ntrans) as f64
+    }
+
+    /// Every group of one hashed grouping set over `input`'s rows to
+    /// `emit` (`agg_fill_hash_table`, then `agg_refill_hash_table` for each
+    /// spilled batch, newest first, each emitting its table in its order).
+    // matches src/backend/executor/nodeAgg.c lookup_hash_entries,
+    // hash_agg_check_limits, hash_agg_enter_spill_mode,
+    // hashagg_spill_tuple, hashagg_spill_finish, agg_refill_hash_table,
+    // hash_agg_update_metrics
+    #[allow(clippy::too_many_arguments)]
+    fn hash_groups(
+        &self,
+        cx: &ExecCx<'a>,
+        keys: &Keys,
+        nbuckets: u32,
+        planned: i32,
+        input: &mut dyn FnMut() -> Result<Option<Row>>,
+        st: &mut HashStats,
+        emit: &mut dyn FnMut(Row, Vec<Group>) -> Result<()>,
+    ) -> Result<()> {
+        let cp =
+            (cx.io.env.as_ref()).map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
+        let hash_mem = cp.hash_mem();
+        let spill = Spill::new(cx)?;
+        st.batches = st.batches.max(1);
+        // ExecInitAgg's limits for the planned groups: all of hash_mem
+        // unless planned to spill; the first spill's partitions as planned
+        // (hash_choose_num_partitions of the same estimate)
+        let (first_np, first_bits) = if planned > 0 {
+            (planned as usize, planned.trailing_zeros())
+        } else {
+            (HASHAGG_MIN_PARTITIONS as usize, 2)
+        };
+        let mut mem_limit = if planned > 0 {
+            limit_for(hash_mem, first_np)
+        } else {
+            hash_mem
+        };
+        let mut entrysize = 0.0;
+        let mut batches: Vec<Batch> = Vec::new();
+        let mut source: Option<Batch> = None;
+        loop {
+            // hash_choose_num_buckets with this pass's memory (the plan's
+            // size came from the work_mem it was planned with)
+            let guess = if entrysize > 0.0 {
+                entrysize
+            } else {
+                (TUPLE_HASH_ENTRY + 48) as f64
+            };
+            let cap = (mem_limit / guess / 2.0).max(1.0) as u32;
+            let mut table = SimpleHash::new(nbuckets.min(cap));
+            let mut groups: Vec<(Row, Vec<Group>)> = Vec::new();
+            let mut entry_mem = 0.0;
+            let mut spill_mode = false;
+            let mut out: Option<HashSpill> = None;
+            let (used_bits, card) = source
+                .as_ref()
+                .map_or((0, 0.0), |b| (b.used_bits, b.input_card));
+            loop {
+                cx.check_cancel()?;
+                let (h, r) = match &mut source {
+                    None => match input()? {
+                        Some(r) => (keys.hash(&r)?, r),
+                        None => break,
+                    },
+                    Some(b) => match spill::read_row::<4>(&mut b.file)? {
+                        Some((h, r)) => (u32::from_le_bytes(h), r),
+                        None => break,
+                    },
+                };
+                let g = if spill_mode {
+                    table.lookup(h, |g| keys.equal(&groups[g].0, &r))?
+                } else {
+                    let (g, found) =
+                        table.insert(h, groups.len(), |g| keys.equal(&groups[g].0, &r))?;
+                    if !found {
+                        entry_mem += self.entry_bytes(keys, &r);
+                        groups.push((r.clone(), self.new_groups()));
+                        // hash_agg_check_limits
+                        let meta = (table.buckets() * TUPLE_HASH_ENTRY) as f64;
+                        spill_mode = spill.is_some() && meta + entry_mem > mem_limit;
+                    }
+                    Some(g)
+                };
+                match g {
+                    Some(g) => self.advance(&mut groups[g].1, &r, cx)?,
+                    None => {
+                        if out.is_none() {
+                            let (np, bits) = match &source {
+                                None => (first_np, first_bits),
+                                Some(_) => {
+                                    choose_num_partitions(hash_mem, card, entrysize, used_bits)
+                                }
+                            };
+                            let sp = spill.as_ref().unwrap();
+                            out = Some(HashSpill::new(sp, np, bits, used_bits)?);
+                        }
+                        out.as_mut().unwrap().put(h, &r)?;
+                    }
+                }
             }
-            self.advance(&mut groups[g].1, &r, cx)?;
-        }
-        let ngroups = groups.len() as u64;
-        cx.instr(|i| {
-            i.extra = super::instr::Extra::HashAgg {
-                batches: 1,
-                kb: 24 + ngroups * 64 / 1024,
+            // hash_agg_update_metrics
+            let npart = out.as_ref().map_or(0, |o| o.parts.len());
+            let meta = (table.buckets() * TUPLE_HASH_ENTRY) as f64;
+            let buffers = BUF * (npart + source.is_some() as usize) as f64;
+            st.mem_peak = st.mem_peak.max((meta + entry_mem + buffers) as u64);
+            let disk: u64 = (batches.iter().map(|b| b.file.len()))
+                .chain(source.iter().map(|b| b.file.len()))
+                .chain(out.iter().flat_map(|o| o.parts.iter().map(|f| f.len())))
+                .map(|n| n.div_ceil(BLCKSZ as u64))
+                .sum();
+            st.disk_kb = st.disk_kb.max(disk * (BLCKSZ as u64 / 1024));
+            if !groups.is_empty() {
+                entrysize = TUPLE_HASH_ENTRY as f64 + entry_mem / groups.len() as f64;
             }
-        });
-        let mut out = Vec::with_capacity(groups.len());
-        for g in table.order().into_iter().rev() {
-            let (first, states) = std::mem::take(&mut groups[g]);
-            out.push(self.finish_all(cx, first, states)?);
+            // the batch read is done (LogicalTapeClose)
+            drop(source.take());
+            if let Some(o) = out {
+                st.batches += o.finish(&mut batches)?;
+            }
+            // agg_retrieve_hash_table_in_memory
+            for g in table.order() {
+                let (first, states) = std::mem::take(&mut groups[g]);
+                emit(first, states)?;
+            }
+            drop(groups);
+            let Some(b) = batches.pop() else {
+                return Ok(());
+            };
+            mem_limit = set_limits(hash_mem, entrysize, b.input_card, b.used_bits);
+            source = Some(b);
         }
+    }
+
+    /// `agg_fill_hash_table` + `agg_retrieve_hash_table`.
+    fn fill_hash_table(&mut self, cx: &ExecCx<'a>) -> Result<Tuplestore> {
+        let mut out = Tuplestore::new(cx)?;
+        let mut st = HashStats::default();
+        // (the child is read from inside: take it out of `self`)
+        let mut child = std::mem::replace(
+            &mut self.child,
+            Node::Append {
+                children: Vec::new(),
+                cur: 0,
+            },
+        );
+        let (keys, nbuckets, planned) = self.hash.as_ref().unwrap();
+        let r = self.hash_groups(
+            cx,
+            keys,
+            *nbuckets,
+            *planned,
+            &mut || child.next(cx),
+            &mut st,
+            &mut |first, states| out.put(self.finish_all(cx, first, states)?),
+        );
+        self.child = child;
+        r?;
+        st.report(cx);
         Ok(out)
     }
 
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
-        if self.sets.is_some() {
+        if self.sets.is_some() || self.hash.is_some() {
             if self.out.is_none() {
-                let mut rows = self.run_sets(cx)?;
-                rows.reverse();
-                self.out = Some(rows);
+                let rows = if self.sets.is_some() {
+                    self.run_sets(cx)?
+                } else {
+                    self.fill_hash_table(cx)?
+                };
+                self.out = Some((rows, 0));
             }
-            return Ok(self.out.as_mut().unwrap().pop());
-        }
-        if self.hash.is_some() {
-            if self.out.is_none() {
-                self.out = Some(self.fill_hash_table(cx)?);
-            }
-            return Ok(self.out.as_mut().unwrap().pop());
+            let (rows, next) = self.out.as_mut().unwrap();
+            *next += 1;
+            return rows.get(*next - 1);
         }
         if self.done {
             return Ok(None);
@@ -1661,5 +1834,142 @@ impl<'a> AggNode {
         }
         let out = first.unwrap_or_else(|| vec![None; self.width]);
         Ok(Some(self.finish_all(cx, out, groups)?))
+    }
+}
+
+/// `HASHAGG_MIN_PARTITIONS`, `HASHAGG_MAX_PARTITIONS`,
+/// `HASHAGG_PARTITION_FACTOR`, `HASHAGG_HLL_BIT_WIDTH`.
+const HASHAGG_MIN_PARTITIONS: f64 = 4.0;
+const HASHAGG_MAX_PARTITIONS: f64 = 1024.0;
+const HASHAGG_PARTITION_FACTOR: f64 = 1.5;
+const HASHAGG_HLL_BIT_WIDTH: u32 = 5;
+/// `HASHAGG_READ_BUFFER_SIZE` = `HASHAGG_WRITE_BUFFER_SIZE`.
+const BUF: f64 = BLCKSZ as f64;
+/// `sizeof(TupleHashEntryData)`: a bucket.
+const TUPLE_HASH_ENTRY: usize = 16;
+
+/// `hash_choose_num_partitions`: (partitions, their hash bits).
+fn choose_num_partitions(
+    hash_mem: f64,
+    input_groups: f64,
+    entrysize: f64,
+    used_bits: u32,
+) -> (usize, u32) {
+    let partition_limit = (hash_mem * 0.25 - BUF) / BUF;
+    let mem_wanted = HASHAGG_PARTITION_FACTOR * input_groups * entrysize;
+    let d = (1.0 + mem_wanted / hash_mem)
+        .min(partition_limit)
+        .clamp(HASHAGG_MIN_PARTITIONS, HASHAGG_MAX_PARTITIONS);
+    let mut bits = (d as u32).next_power_of_two().trailing_zeros();
+    if bits + used_bits >= 32 {
+        bits = 32 - used_bits;
+    }
+    (1 << bits, bits)
+}
+
+/// `hash_agg_set_limits`' memory limit with `npartitions` files open.
+fn limit_for(hash_mem: f64, npartitions: usize) -> f64 {
+    let partition_mem = BUF + BUF * npartitions as f64;
+    if hash_mem > 4.0 * partition_mem {
+        hash_mem - partition_mem
+    } else {
+        (hash_mem * 0.75).floor()
+    }
+}
+
+/// `hash_agg_set_limits`: the memory limit for `input_groups` groups.
+// ponytail: no ngroups_limit (our entry size is measured, not planned)
+fn set_limits(hash_mem: f64, entrysize: f64, input_groups: f64, used_bits: u32) -> f64 {
+    if input_groups * entrysize <= hash_mem {
+        return hash_mem;
+    }
+    let np = choose_num_partitions(hash_mem, input_groups, entrysize, used_bits).0;
+    limit_for(hash_mem, np)
+}
+
+/// `HashAggBatch`: a partition to aggregate later.
+struct Batch {
+    file: BufFile,
+    used_bits: u32,
+    input_card: f64,
+}
+
+/// `HashAggSpill`: the partitions rows of groups not in memory go to.
+struct HashSpill {
+    parts: Vec<BufFile>,
+    ntuples: Vec<u64>,
+    hll: Vec<Hll>,
+    shift: u32,
+    mask: u32,
+}
+
+impl HashSpill {
+    /// `hashagg_spill_init`.
+    fn new(spill: &Spill, npartitions: usize, bits: u32, used_bits: u32) -> Result<HashSpill> {
+        let shift = 32 - used_bits - bits;
+        Ok(HashSpill {
+            parts: (0..npartitions)
+                .map(|_| spill.file())
+                .collect::<Result<_>>()?,
+            ntuples: vec![0; npartitions],
+            hll: (0..npartitions)
+                .map(|_| Hll::with_width(HASHAGG_HLL_BIT_WIDTH))
+                .collect(),
+            shift,
+            mask: (npartitions as u32 - 1).checked_shl(shift).unwrap_or(0),
+        })
+    }
+
+    /// `hashagg_spill_tuple`: the hash, then the row.
+    fn put(&mut self, hash: u32, row: &[Option<Datum>]) -> Result<()> {
+        let p = if self.shift < 32 {
+            ((hash & self.mask) >> self.shift) as usize
+        } else {
+            0
+        };
+        self.ntuples[p] += 1;
+        self.hll[p].add(hash_uint32(hash));
+        spill::write_row(&mut self.parts[p], &hash.to_le_bytes(), row)
+    }
+
+    /// `hashagg_spill_finish`: each non-empty partition a batch on
+    /// `batches`; returns how many.
+    fn finish(self, batches: &mut Vec<Batch>) -> Result<u64> {
+        let used_bits = 32 - self.shift;
+        let mut n = 0;
+        for ((mut file, nt), hll) in self.parts.into_iter().zip(self.ntuples).zip(self.hll) {
+            if nt == 0 {
+                continue;
+            }
+            file.rewind()?;
+            batches.push(Batch {
+                file,
+                used_bits,
+                input_card: hll.estimate(),
+            });
+            n += 1;
+        }
+        Ok(n)
+    }
+}
+
+/// `hash_batches_used`, `hash_mem_peak`, `hash_disk_used`.
+#[derive(Default)]
+struct HashStats {
+    batches: u64,
+    mem_peak: u64,
+    disk_kb: u64,
+}
+
+impl HashStats {
+    /// For `show_hashagg_info`.
+    fn report(&self, cx: &ExecCx) {
+        cx.instr(|i| {
+            i.extra = super::instr::Extra::HashAgg {
+                batches: self.batches,
+                kb: self.mem_peak.div_ceil(1024),
+                disk_kb: self.disk_kb,
+            }
+        });
     }
 }

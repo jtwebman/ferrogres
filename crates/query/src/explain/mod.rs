@@ -417,6 +417,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         let mut cx = crate::exec_cx(&prepared, ctx);
         cx.ext_params = ext.clone();
         cx.instr = Some(Instrumentation::new(opts.timing));
+        cx.instrument_ctes()?;
         if ctas.is_some_and(|(i, _)| i.skip_data) {
             // WITH NO DATA: the plan is never run.
         } else if let Plan::ModifyTable { .. } = prepared.plan.plan {
@@ -3233,15 +3234,13 @@ impl<'a> Ex<'a> {
         if !self.opts.analyze {
             return;
         }
-        let Some(i) = self.own_stats(sh) else { return };
-        // ponytail: sized from the row count, not a real tuplestore; it
-        // counts as spilled (tuplestore_get_stats: Disk, in whole blocks)
-        // once that size passes work_mem.
-        let mut kb = 17 + (i.ntuples as u64 * 40) / 1024;
-        let disk = kb > self.ctx.guc.guc().int("work_mem").max(64) as u64;
-        if disk {
-            kb = kb.div_ceil(8) * 8;
+        if let Some(Extra::Storage { disk, bytes }) = self.own_stats(sh).map(|i| i.extra) {
+            self.show_storage_info(disk, bytes);
         }
+    }
+
+    fn show_storage_info(&mut self, disk: bool, bytes: i64) {
+        let kb = (bytes + 1023) / 1024;
         let kind = if disk { "Disk" } else { "Memory" };
         if self.out.format == Format::Text {
             self.out.indent_text();
@@ -3250,7 +3249,7 @@ impl<'a> Ex<'a> {
                 .push_str(&format!("Storage: {kind}  Maximum Storage: {kb}kB\n"));
         } else {
             self.out.text("Storage", kind);
-            self.out.integer("Maximum Storage", Some("kB"), kb as i64);
+            self.out.integer("Maximum Storage", Some("kB"), kb);
         }
     }
 
@@ -3505,8 +3504,13 @@ impl<'a> Ex<'a> {
                 if !q.is_empty() {
                     self.show_count("Rows Removed by Filter", 1, sh);
                 }
-                if matches!(p, Plan::CteScan { .. }) {
-                    self.show_storage(sh);
+                if let Plan::CteScan { cte, .. } = p
+                    && self.opts.analyze
+                    && let Some((disk, bytes)) =
+                        (self.stats.as_ref()).and_then(|s| s.ctes.borrow().get(cte).copied())
+                {
+                    // show_ctescan_info: the store exists, run or not
+                    self.show_storage_info(disk, bytes);
                 }
             }
             Plan::IndexScan {
@@ -3774,26 +3778,42 @@ impl<'a> Ex<'a> {
                     sets.as_ref()
                         .and_then(|s| s.rollups.iter().find_map(|r| r.hashed.as_ref()))
                 });
-                if let Some(h) = hashed
-                    && self.opts.costs
-                    && (h.partitions > 0 || self.out.format != Format::Text)
-                {
-                    self.out
-                        .integer("Planned Partitions", None, h.partitions as i64);
-                }
-                if hashed.is_some()
-                    && let Some(Extra::HashAgg { batches, kb }) =
-                        self.own_stats(sh).map(|i| i.extra)
-                {
-                    if self.out.format == Format::Text {
+                let planned = hashed.filter(|_| self.opts.costs).map(|h| h.partitions);
+                let stats = match self.own_stats(sh).map(|i| i.extra) {
+                    Some(Extra::HashAgg {
+                        batches,
+                        kb,
+                        disk_kb,
+                    }) if hashed.is_some() && self.opts.analyze => Some((batches, kb, disk_kb)),
+                    _ => None,
+                };
+                if self.out.format == Format::Text {
+                    let mut l = String::new();
+                    if let Some(n) = planned.filter(|&n| n > 0) {
+                        l = format!("Planned Partitions: {n}");
+                    }
+                    if let Some((batches, kb, disk_kb)) = stats {
+                        if !l.is_empty() {
+                            l.push_str("  ");
+                        }
+                        l.push_str(&format!("Batches: {batches}  Memory Usage: {kb}kB"));
+                        if batches > 1 {
+                            l.push_str(&format!("  Disk Usage: {disk_kb}kB"));
+                        }
+                    }
+                    if !l.is_empty() {
                         self.out.indent_text();
-                        self.out
-                            .buf
-                            .push_str(&format!("Batches: {batches}  Memory Usage: {kb}kB\n"));
-                    } else {
+                        self.out.buf.push_str(&l);
+                        self.out.buf.push('\n');
+                    }
+                } else {
+                    if let Some(n) = planned {
+                        self.out.integer("Planned Partitions", None, n as i64);
+                    }
+                    if let Some((batches, kb, disk_kb)) = stats {
                         self.out.integer("HashAgg Batches", None, batches as i64);
                         self.out.integer("Peak Memory Usage", Some("kB"), kb as i64);
-                        self.out.integer("Disk Usage", Some("kB"), 0);
+                        self.out.integer("Disk Usage", Some("kB"), disk_kb as i64);
                     }
                 }
                 if has_qual {

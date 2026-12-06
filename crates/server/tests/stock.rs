@@ -12837,6 +12837,19 @@ fn work_mem_spill() {
     );
 }
 
+/// `sql/work_mem_spill_store.sql` (P2-57: tuplestores and hash aggregates
+/// past work_mem spill: Material, CTEs, windows, recursive CTEs, scroll
+/// cursors, hashed grouping; EXPLAIN ANALYZE storage and batch lines);
+/// both protocols.
+#[test]
+fn work_mem_spill_store() {
+    difftest_file(
+        "work_mem_spill_store.sql",
+        include_str!("sql/work_mem_spill_store.sql"),
+        20,
+    );
+}
+
 /// `sql/agg_partial.sql` (P1-267: Finalize Agg combining partial states,
 /// shared transition states, count(x) to count(*), useless GROUP BY
 /// columns, partitionwise aggregation); plans and results, both protocols.

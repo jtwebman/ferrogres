@@ -34,6 +34,12 @@ pub enum Extra {
     HashAgg {
         batches: u64,
         kb: u64,
+        disk_kb: u64,
+    },
+    /// `tuplestore_get_stats`: on disk, and the most bytes used.
+    Storage {
+        disk: bool,
+        bytes: i64,
     },
     /// `MemoizeInstrumentation`.
     Memoize {
@@ -102,6 +108,9 @@ pub struct Instrumentation {
     /// Nodes of copied plan trees (LATERAL, recursive terms) -> originals.
     alias: RefCell<HashMap<usize, usize>>,
     pub trigs: RefCell<Vec<TrigStat>>,
+    /// Each WITH query's store (disk, bytes): every scan of it shows the
+    /// shared one (`show_ctescan_info`).
+    pub ctes: RefCell<HashMap<usize, (bool, i64)>>,
 }
 
 /// A plan node's statistics key.
@@ -117,6 +126,7 @@ impl Instrumentation {
             cur: Cell::new(0),
             alias: RefCell::default(),
             trigs: RefCell::default(),
+            ctes: RefCell::default(),
         }
     }
 
