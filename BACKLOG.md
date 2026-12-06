@@ -2004,6 +2004,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/
 - done when: unique-ified semi-join inner side takes expression keys projected below the Unique/HashAggregate (7; joinpath.rs unique_paths); PHVs in lateral output (11, likely shared with join); exists_to_any via AlternativeSubPlan chosen by cost in setrefs (3); volatility check before SQL-function inlining blocks pull-up (3); FOR UPDATE OF in view deparse (1); lateral VALUES join clause into a parameterized Values Scan (3).
 
+### P1-293 multi-level partitioning in the planner: intermediate partitioned tables as RTEs, recursive child joins and partitionwise aggregation
+- status: doing (p1-293)
+- deps: P1-285
+- owns: crates/query/src/plan/ (inherit.rs, partitionwise join code, partagg.rs)
+- done when: intermediate partitioned tables get RTEs in stock's depth-first order (expand_partitioned_rtentry); child joins at intermediate levels are planned as Appends of their leaves, recursively (try_partitionwise_join); partitionwise aggregation handles the same (partagg.rs); ~11 partition_join + ~6 partition_aggregate hunks. Other P1-285 leftovers: FULL-join subqueries with WHERE pulled up (6, pullup.rs), join PHVs (4) and LATERAL subqueries with PHVs (3), semi joins with a join on the right (3), parallel nestloop with params under debug_parallel_query (partition_join ~5609, parallel.rs plan_safe).
+
+### P1-294 with regress leftovers (22 hunks): lazy DML CTEs, CTE pathkeys, EXPLAIN details
+- status: doing (p1-294)
+- deps: P1-263
+- owns: crates/query (CTE scan / ModifyTable CTE execution, plan, explain)
+- done when: data-modifying CTEs are pulled lazily like stock (run_modify_cte runs them eagerly today; 3 row-order hunks); MATERIALIZED CTE pathkeys passed up (Hash vs Merge Semi Join); the EXPLAIN hunks (Output parens, worktable column order, "*DEPTH*", InitPlan/MERGE SubPlan) fixed; with passes or each leftover is named.
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57, slice 1: temp files + sort + hash join)
 - deps: none
