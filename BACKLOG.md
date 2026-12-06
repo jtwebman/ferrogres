@@ -1907,6 +1907,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/types/src/numeric/agg.rs, partial agg serialization
 - done when: numeric regress passes again (hunks ~3763, ~3784: parallel variance(a) * 1e1000 and the sum-of-squares-overflow case). Stock numeric_avg_serialize / numeric_poly_serialize send NumericVar internals (numericvar_serialize: ndigits, weight, sign, dscale, digits) so sumX2 beyond the numeric datum range survives; deserialize likewise. Check all numeric/int8 partial states.
 
+### P1-277 small-hunk sweep G: window (1), select_distinct (2), incremental_sort (4), sysviews (1)
+- status: doing (p1-277)
+- deps: none
+- owns: planner/explain bits these need (not eager aggregation, P1-270)
+- done when: as many of these files pass as fit: window (Hash Join vs Nested Loop choice), select_distinct (DISTINCT plan Output lists too wide / plan shape), incremental_sort (parallel Partial GroupAggregate under Gather Merge), sysviews (Bump "Caller tuples" context in pg_backend_memory_contexts: only if there is a real place for it).
+
 ### P5-1 DDL latency: ~23 ms per CREATE/DROP TABLE, mostly CatalogSnapshot::new rebuilding
 - status: todo
 - deps: none
