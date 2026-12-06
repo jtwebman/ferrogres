@@ -1123,8 +1123,7 @@ pub fn run_with(
 }
 
 /// What a ModifyTable keeps while it writes rows (`ModifyTableState`).
-struct Mt<'c, 'p, 'a> {
-    cx: &'p ExecCx<'c>,
+struct Mt<'c, 'p> {
     relid: storage::Oid,
     rti: usize,
     main: Rc<Target<'c>>,
@@ -1137,7 +1136,7 @@ struct Mt<'c, 'p, 'a> {
     /// The rows this statement changed (to tell those from rows its
     /// triggers changed).
     mine: HashSet<(storage::Oid, Tid)>,
-    after: &'a mut AfterQueue,
+    after: AfterQueue,
     /// MERGE: a row changed twice is an error, not skipped.
     merge: bool,
     /// RETURNING reads OLD or NEW rows.
@@ -1250,14 +1249,58 @@ fn run_rows(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u64, Ve
     r
 }
 
-fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u64, Vec<Row>)> {
+fn run_rows_inner<'c>(
+    cx: &ExecCx<'c>,
+    plan: &'c Plan,
+    after: &mut AfterQueue,
+) -> Result<(u64, Vec<Row>)> {
+    match start_rows(cx, plan, after)? {
+        Rows::Done(n, rows) => Ok((n, rows.collect())),
+        Rows::Plain(mut p) => {
+            let mut out = Vec::new();
+            while let Some(r) = p.next(cx)? {
+                out.push(r);
+            }
+            Ok((p.count, out))
+        }
+    }
+}
+
+/// A ModifyTable's RETURNING rows to come: a table's INSERT, UPDATE or
+/// DELETE runs a row at a time, as its reader pulls (`ExecModifyTable`);
+/// MERGE and views run to completion first.
+pub(crate) enum Rows<'c> {
+    Done(u64, std::vec::IntoIter<Row>),
+    Plain(Box<Plain<'c>>),
+}
+
+/// A table's INSERT, UPDATE or DELETE under way (`ModifyTableState`).
+pub(crate) struct Plain<'c> {
+    plan: &'c Plan,
+    mt: Mt<'c, 'c>,
+    node: super::Node,
+    ret: Vec<ExprState>,
+    checks: Vec<(&'c str, ExprState)>,
+    assigned: Vec<bool>,
+    updated: Vec<bool>,
+    nextras: usize,
+    sys: bool,
+    result_rtis: Vec<(storage::Oid, usize)>,
+    set_cols: Option<Vec<bool>>,
+    /// The rows written so far.
+    pub(crate) count: u64,
+    done: bool,
+}
+
+/// Start ModifyTable `plan`: BEFORE STATEMENT triggers fired, the input
+/// plan initialized (`ExecInitModifyTable`).
+fn start_rows<'c>(cx: &ExecCx<'c>, plan: &'c Plan, after: &mut AfterQueue) -> Result<Rows<'c>> {
     let Plan::ModifyTable {
         operation,
         relid,
         rti,
         attnums,
         returning,
-        nmarks,
         epq_marks,
         child,
         children,
@@ -1284,10 +1327,11 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
         ));
     }
     if cat.rel(*relid).is_some_and(|r| r.relkind == b'v') {
-        return match merge {
-            Some(m) => run_view_merge(cx, plan, m),
-            None => run_view(cx, plan),
+        let (n, rows) = match merge {
+            Some(m) => run_view_merge(cx, plan, m)?,
+            None => run_view(cx, plan)?,
         };
+        return Ok(Rows::Done(n, rows.into_iter()));
     }
     let main = Rc::new(target(cx, *relid, *operation, None)?);
     // The inheritance children, by OID (ExecInitModifyTable).
@@ -1365,7 +1409,6 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             .map(|(n, e)| Ok((n, compile(cat, e, &layout)?)))
             .collect::<Result<_>>()?;
         let mut mt = Mt {
-            cx,
             relid: *relid,
             rti: *rti,
             main,
@@ -1375,7 +1418,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             conflict: None,
             leaf_conflicts: Vec::new(),
             mine: HashSet::new(),
-            after,
+            after: after.clone(),
             merge: true,
             want_old: uses_old_new(returning),
             old: None,
@@ -1387,7 +1430,17 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             gone: false,
         };
         let key = super::instr::key(plan);
-        return run_merge(&mut mt, m, returning, child, &result_rtis, key, epq_marks);
+        let (n, rows) = run_merge(
+            cx,
+            &mut mt,
+            m,
+            returning,
+            child,
+            &result_rtis,
+            key,
+            epq_marks,
+        )?;
+        return Ok(Rows::Done(n, rows.into_iter()));
     }
     // RETURNING reads the row, then ctid and tableoid.
     let mut layout: Layout = attrs
@@ -1495,8 +1548,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             rt.before_statement_once(cx, after, UPDATE, Some(c))?;
         }
     }
-    let mut mt = Mt {
-        cx,
+    let mt = Mt {
         relid: *relid,
         rti: *rti,
         main,
@@ -1506,7 +1558,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
         conflict,
         leaf_conflicts,
         mine: HashSet::new(),
-        after,
+        after: after.clone(),
         merge: false,
         want_old: uses_old_new(returning),
         old: None,
@@ -1517,117 +1569,181 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
         epq_tid: None,
         gone: false,
     };
-    let mut node = init(cx, child)?;
-    let (mut count, mut out) = (0u64, Vec::new());
-    'rows: while let Some(mut input) = node.next(cx)? {
-        cx.check_cancel()?;
-        cx.epq.latest.set(None);
-        let mut copies = Vec::new();
-        let written = loop {
-            let mut extra_row = Row::new();
-            let (row, old, tableoid) = match operation {
-                CmdType::Insert => {
-                    let mut row: Row = vec![None; attrs.len()];
-                    for (v, &n) in input.into_iter().zip(attnums) {
-                        row[n as usize - 1] = v;
-                    }
-                    (row, None, *relid)
-                }
-                _ => {
-                    let mut row = input;
-                    // the row identity: ctid before the other tables' marks and
-                    // RETURNING's columns; an inheritance tree's tableoid and
-                    // ctid last
-                    let inherited =
-                        (!children.is_empty()).then(|| (row.pop().flatten(), row.pop().flatten()));
-                    extra_row = row.split_off(row.len() - extras.len());
-                    let marks = row.split_off(row.len() - nmarks);
-                    copies = (epq_marks.iter())
-                        .map(|&(r, i, copy)| (r, marks[i].clone(), copy))
-                        .collect();
-                    let (ctid, tableoid) = match inherited {
-                        Some((ctid, tableoid)) => {
-                            (ctid.expect("ctid"), tableoid.expect("tableoid").as_oid())
-                        }
-                        None => (row.pop().flatten().expect("ctid"), *relid),
-                    };
-                    let tid = tid_of(&ctid);
-                    // The old row, with the new values over it (UPDATE), or
-                    // for RETURNING (DELETE).
-                    let row = if *operation == CmdType::Update || !ret.is_empty() {
-                        let Some(mut old) = mt.old_row(tableoid, tid)? else {
-                            continue 'rows;
-                        };
-                        for (v, &a) in row.into_iter().zip(attnums) {
-                            old[a as usize - 1] = v;
-                        }
-                        old
-                    } else {
-                        row
-                    };
-                    (row, Some(tid), tableoid)
-                }
-            };
-            if let Some(w) = mt.write(*operation, row, old, tableoid, &assigned, &updated)? {
-                break (w, extra_row);
-            }
-            let Some(ntid) = mt.epq_tid.take() else {
-                continue 'rows;
-            };
-            // EvalPlanQual (execMain.c): the plan's row again, with the newest
-            // version of the target row in place of the old one; none if it
-            // no longer qualifies.
-            let target_rti = (result_rtis.iter().rev())
-                .find(|r| r.0 == tableoid)
-                .map_or(*rti, |r| r.1);
-            let Some(r) = epq_row(cx, child, &result_rtis, target_rti, ntid, &copies)? else {
-                continue 'rows;
-            };
-            cx.epq.latest.set(Some((tableoid, ntid)));
-            input = r;
+    let node = init(cx, child)?;
+    Ok(Rows::Plain(Box::new(Plain {
+        plan,
+        mt,
+        node,
+        ret,
+        checks,
+        assigned,
+        updated,
+        nextras: extras.len(),
+        sys,
+        result_rtis,
+        set_cols,
+        count: 0,
+        done: false,
+    })))
+}
+
+impl<'c> Plain<'c> {
+    /// The next RETURNING row (rows without RETURNING are written on the
+    /// way); `None` once the input ran out and AFTER STATEMENT triggers
+    /// were queued.
+    pub(crate) fn next(&mut self, cx: &ExecCx<'c>) -> Result<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+        let Plan::ModifyTable {
+            operation,
+            relid,
+            rti,
+            attnums,
+            nmarks,
+            epq_marks,
+            child,
+            children,
+            ..
+        } = self.plan
+        else {
+            unreachable!("not a ModifyTable")
         };
-        cx.epq.latest.set(None);
-        let ((mut r, tid, toid), extra_row) = written;
-        count += 1;
-        if *operation != CmdType::Delete {
-            check_options(cx, &checks, attrs, &mut r, tid, toid)?;
-        }
-        if !ret.is_empty() {
-            let old = mt.old.take();
-            let old_ids = old.as_ref().map(|(_, t, o)| (*t, *o));
-            let mut ext = Row::new();
-            if mt.want_old {
-                let new = (*operation != CmdType::Delete).then_some((&r[..], Some(tid), toid));
-                let old = old
-                    .as_ref()
-                    .map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
-                push_old_new(&mut ext, attrs.len(), old, new);
+        let Plain {
+            mt,
+            node,
+            ret,
+            checks,
+            assigned,
+            updated,
+            nextras,
+            sys,
+            result_rtis,
+            count,
+            ..
+        } = self;
+        let (attrs, sys, nextras) = (mt.main.attrs, *sys, *nextras);
+        'rows: while let Some(mut input) = node.next(cx)? {
+            cx.check_cancel()?;
+            cx.epq.latest.set(None);
+            let mut copies = Vec::new();
+            let written = loop {
+                let mut extra_row = Row::new();
+                let (row, old, tableoid) = match operation {
+                    CmdType::Insert => {
+                        let mut row: Row = vec![None; attrs.len()];
+                        for (v, &n) in input.into_iter().zip(attnums) {
+                            row[n as usize - 1] = v;
+                        }
+                        (row, None, *relid)
+                    }
+                    _ => {
+                        let mut row = input;
+                        // the row identity: ctid before the other tables' marks and
+                        // RETURNING's columns; an inheritance tree's tableoid and
+                        // ctid last
+                        let inherited = (!children.is_empty())
+                            .then(|| (row.pop().flatten(), row.pop().flatten()));
+                        extra_row = row.split_off(row.len() - nextras);
+                        let marks = row.split_off(row.len() - nmarks);
+                        copies = (epq_marks.iter())
+                            .map(|&(r, i, copy)| (r, marks[i].clone(), copy))
+                            .collect();
+                        let (ctid, tableoid) = match inherited {
+                            Some((ctid, tableoid)) => {
+                                (ctid.expect("ctid"), tableoid.expect("tableoid").as_oid())
+                            }
+                            None => (row.pop().flatten().expect("ctid"), *relid),
+                        };
+                        let tid = tid_of(&ctid);
+                        // The old row, with the new values over it (UPDATE), or
+                        // for RETURNING (DELETE).
+                        let row = if *operation == CmdType::Update || !ret.is_empty() {
+                            let Some(mut old) = mt.old_row(cx, tableoid, tid)? else {
+                                continue 'rows;
+                            };
+                            for (v, &a) in row.into_iter().zip(attnums) {
+                                old[a as usize - 1] = v;
+                            }
+                            old
+                        } else {
+                            row
+                        };
+                        (row, Some(tid), tableoid)
+                    }
+                };
+                if let Some(w) = mt.write(cx, *operation, row, old, tableoid, assigned, updated)? {
+                    break (w, extra_row);
+                }
+                let Some(ntid) = mt.epq_tid.take() else {
+                    continue 'rows;
+                };
+                // EvalPlanQual (execMain.c): the plan's row again, with the newest
+                // version of the target row in place of the old one; none if it
+                // no longer qualifies.
+                let target_rti = (result_rtis.iter().rev())
+                    .find(|r| r.0 == tableoid)
+                    .map_or(*rti, |r| r.1);
+                let Some(r) = epq_row(cx, child, &result_rtis, target_rti, ntid, &copies)? else {
+                    continue 'rows;
+                };
+                cx.epq.latest.set(Some((tableoid, ntid)));
+                input = r;
+            };
+            cx.epq.latest.set(None);
+            let ((mut r, tid, toid), extra_row) = written;
+            *count += 1;
+            if *operation != CmdType::Delete {
+                check_options(cx, checks, attrs, &mut r, tid, toid)?;
             }
-            r.push(Some(tid_datum(tid)));
-            r.push(Some(Datum::from_oid(toid)));
-            r.extend(extra_row);
-            r.extend(ext);
-            if sys {
-                let new = (*operation != CmdType::Delete).then_some((tid, toid));
-                mt.push_sys(&mut r, new, old_ids, (tid, toid))?;
+            if !ret.is_empty() {
+                let old = mt.old.take();
+                let old_ids = old.as_ref().map(|(_, t, o)| (*t, *o));
+                let mut ext = Row::new();
+                if mt.want_old {
+                    let new = (*operation != CmdType::Delete).then_some((&r[..], Some(tid), toid));
+                    let old = old
+                        .as_ref()
+                        .map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
+                    push_old_new(&mut ext, attrs.len(), old, new);
+                }
+                r.push(Some(tid_datum(tid)));
+                r.push(Some(Datum::from_oid(toid)));
+                r.extend(extra_row);
+                r.extend(ext);
+                if sys {
+                    let new = (*operation != CmdType::Delete).then_some((tid, toid));
+                    mt.push_sys(cx, &mut r, new, old_ids, (tid, toid))?;
+                }
+                return Ok(Some(
+                    ret.iter()
+                        .map(|e| e.eval(&r, cx, None))
+                        .collect::<Result<Row>>()?,
+                ));
             }
-            out.push(
-                ret.iter()
-                    .map(|e| e.eval(&r, cx, None))
-                    .collect::<Result<Row>>()?,
-            );
         }
-    }
-    // fireASTriggers, then AfterTriggerEndQuery
-    if let Some(rt) = &mt.main.trigs {
-        if let Some(c) = &set_cols {
-            mt.after
-                .add(cx, rt, 0, UPDATE, None, None, Some(c), (None, None))?;
+        self.done = true;
+        // fireASTriggers, then AfterTriggerEndQuery
+        let mt = &mut self.mt;
+        let event = crate::trigger::event_of(*operation);
+        if let Some(rt) = &mt.main.trigs {
+            if let Some(c) = &self.set_cols {
+                mt.after
+                    .add(cx, rt, 0, UPDATE, None, None, Some(c), (None, None))?;
+            }
+            mt.after.add(
+                cx,
+                rt,
+                0,
+                event,
+                None,
+                None,
+                Some(&self.updated),
+                (None, None),
+            )?;
         }
-        mt.after
-            .add(cx, rt, 0, event, None, None, upd, (None, None))?;
+        Ok(None)
     }
-    Ok((count, out))
 }
 
 /// `EvalPlanQual`: the first row of `plan` run again with the scans of the
@@ -1674,8 +1790,9 @@ struct MergeActionState<'p> {
 
 /// MERGE (`ExecMerge`, `ExecMergeMatched`, `ExecMergeNotMatched`): per
 /// joined row, the first action of its kind whose condition holds.
-fn run_merge(
-    mt: &mut Mt,
+fn run_merge<'c>(
+    cx: &ExecCx<'c>,
+    mt: &mut Mt<'c, '_>,
     m: &crate::nodes::MergePlan,
     returning: &[Expr],
     child: &Plan,
@@ -1695,7 +1812,6 @@ fn run_merge(
             .collect()
     };
     use parser::ast::{CmdType as Cmd, MergeMatchKind as K};
-    let cx = mt.cx;
     let cat = cx.io.cat;
     let attrs = mt.main.attrs;
     let (natts, rti) = (attrs.len(), mt.rti);
@@ -1713,7 +1829,7 @@ fn run_merge(
                     true => row[n - 2].as_ref().map_or(mt.relid, |d| d.as_oid()),
                     false => mt.relid,
                 };
-                mt.old_row(toid, tid_of(t))?
+                mt.old_row(cx, toid, tid_of(t))?
             }
             None => None,
         };
@@ -1788,13 +1904,13 @@ fn run_merge(
     }
     if let Some(rt) = &mt.main.trigs {
         if has(Cmd::Insert) {
-            rt.before_statement_once(cx, mt.after, INSERT, None)?;
+            rt.before_statement_once(cx, &mut mt.after, INSERT, None)?;
         }
         if has(Cmd::Update) {
-            rt.before_statement_once(cx, mt.after, UPDATE, Some(&upd_cols))?;
+            rt.before_statement_once(cx, &mut mt.after, UPDATE, Some(&upd_cols))?;
         }
         if has(Cmd::Delete) {
-            rt.before_statement_once(cx, mt.after, DELETE, None)?;
+            rt.before_statement_once(cx, &mut mt.after, DELETE, None)?;
         }
     }
     let mut node = init(cx, child)?;
@@ -1871,7 +1987,7 @@ fn run_merge(
                     ),
                 };
                 let Some((mut r, tid, toid)) =
-                    mt.write(op, row, old, toid, &a.assigned, &a.assigned)?
+                    mt.write(cx, op, row, old, toid, &a.assigned, &a.assigned)?
                 else {
                     if std::mem::take(&mut mt.gone) && kind == K::Matched {
                         // deleted meanwhile: the NOT MATCHED [BY TARGET] actions
@@ -1946,7 +2062,7 @@ fn run_merge(
                     }
                     if sys {
                         let new = (op != CmdType::Delete).then_some((tid, toid));
-                        mt.push_sys(&mut r, new, old_ids, (tid, toid))?;
+                        mt.push_sys(cx, &mut r, new, old_ids, (tid, toid))?;
                     }
                     out.push(
                         ret.iter()
@@ -1998,7 +2114,7 @@ fn run_merge(
     Ok((count, out))
 }
 
-impl<'c> Mt<'c, '_, '_> {
+impl<'c> Mt<'c, '_> {
     /// `ExecInsert` / `ExecUpdate` / `ExecDelete` of one row: `row` is the
     /// new row (the old one for DELETE) in the statement's table's
     /// columns, `old` the old row's tid, `tableoid` the table it is in.
@@ -2006,24 +2122,24 @@ impl<'c> Mt<'c, '_, '_> {
     /// table, or `None` if nothing was written.
     /// The row at `tid` of the table `tableoid` (the statement's own or one
     /// of its inheritance children), in the statement's table's columns.
-    fn old_row(&self, tableoid: storage::Oid, tid: Tid) -> Result<Option<Row>> {
+    fn old_row(&self, cx: &ExecCx, tableoid: storage::Oid, tid: Tid) -> Result<Option<Row>> {
         let t = match self.others.iter().find(|o| o.0 == tableoid) {
             Some((_, t)) => t,
             None => &self.main,
         };
-        Ok(fetch_row(self.cx, t, tid)?.map(|r| match &t.map {
+        Ok(fetch_row(cx, t, tid)?.map(|r| match &t.map {
             Some(map) => to_root(map, &r),
             None => r,
         }))
     }
 
     /// xmin, cmin, xmax and cmax of the tuple at `tid` (what a scan shows).
-    fn sys_values(&self, toid: storage::Oid, tid: Tid) -> Result<[Option<Datum>; 4]> {
+    fn sys_values(&self, cx: &ExecCx, toid: storage::Oid, tid: Tid) -> Result<[Option<Datum>; 4]> {
         let t = match self.others.iter().find(|o| o.0 == toid) {
             Some((_, t)) => t,
             None => &self.main,
         };
-        let Some(h) = storage::heapam::read_tuple(self.cx.cluster, t.loc, tid)? else {
+        let Some(h) = storage::heapam::read_tuple(cx.cluster, t.loc, tid)? else {
             return Ok([None, None, None, None]);
         };
         Ok([
@@ -2038,6 +2154,7 @@ impl<'c> Mt<'c, '_, '_> {
     /// (for DELETE, the deleted one), then OLD's and NEW's.
     fn push_sys(
         &self,
+        cx: &ExecCx,
         r: &mut Row,
         new: Option<(Tid, storage::Oid)>,
         old: Option<(Tid, storage::Oid)>,
@@ -2052,7 +2169,7 @@ impl<'c> Mt<'c, '_, '_> {
         }
         for ids in [Some(main), old, new] {
             match ids {
-                Some((tid, toid)) => r.extend(self.sys_values(toid, tid)?),
+                Some((tid, toid)) => r.extend(self.sys_values(cx, toid, tid)?),
                 None => r.extend([None, None, None, None]),
             }
         }
@@ -2065,12 +2182,13 @@ impl<'c> Mt<'c, '_, '_> {
     /// newest version for the caller's EvalPlanQual.
     fn epq_lock<T>(
         &mut self,
+        cx: &ExecCx,
         t: &Target,
         tid: Tid,
         mode: heapam::LockMode,
         update: bool,
     ) -> Result<Option<T>> {
-        if let Some(ntid) = self.lock_for_trigger(t, tid, mode, update)? {
+        if let Some(ntid) = self.lock_for_trigger(cx, t, tid, mode, update)? {
             self.epq_tid = Some(ntid);
         }
         Ok(None)
@@ -2081,12 +2199,12 @@ impl<'c> Mt<'c, '_, '_> {
     /// command changed it.
     fn lock_for_trigger(
         &mut self,
+        cx: &ExecCx,
         t: &Target,
         tid: Tid,
         mode: heapam::LockMode,
         update: bool,
     ) -> Result<Option<Tid>> {
-        let cx = self.cx;
         let w = cx.wait(&t.rel.relname);
         let policy = storage::lmgr::WaitPolicy::Block;
         let cid = cx.snapshot.curcid;
@@ -2115,6 +2233,7 @@ impl<'c> Mt<'c, '_, '_> {
 
     fn write(
         &mut self,
+        cx: &ExecCx<'c>,
         operation: CmdType,
         row: Row,
         old: Option<Tid>,
@@ -2122,7 +2241,6 @@ impl<'c> Mt<'c, '_, '_> {
         assigned: &[bool],
         updated: &[bool],
     ) -> Result<Option<(Row, Tid, storage::Oid)>> {
-        let cx = self.cx;
         let cat = cx.io.cat;
         let main = self.main.clone();
         let attrs = main.attrs;
@@ -2238,7 +2356,7 @@ impl<'c> Mt<'c, '_, '_> {
                 heapam::LockMode::NoKeyExclusive
             };
             // (trigger.c says "tuple to be updated" for both)
-            match self.lock_for_trigger(t, tid, mode, true)? {
+            match self.lock_for_trigger(cx, t, tid, mode, true)? {
                 Some(ntid) if ntid == tid => {}
                 Some(ntid) => {
                     self.epq_tid = Some(ntid);
@@ -2363,7 +2481,7 @@ impl<'c> Mt<'c, '_, '_> {
                 // ExecBRDeleteTriggers' GetTupleForTrigger
                 if rt.has_before_row(DELETE) {
                     let mode = heapam::LockMode::Exclusive;
-                    match self.lock_for_trigger(t, otid, mode, true)? {
+                    match self.lock_for_trigger(cx, t, otid, mode, true)? {
                         Some(ntid) if ntid == otid => {}
                         Some(ntid) => {
                             self.epq_tid = Some(ntid);
@@ -2399,7 +2517,7 @@ impl<'c> Mt<'c, '_, '_> {
                     return Ok(None);
                 }
                 Err(TmFailure::Updated { .. }) if !cx.xact_snapshot => {
-                    return self.epq_lock(t, otid, heapam::LockMode::Exclusive, true);
+                    return self.epq_lock(cx, t, otid, heapam::LockMode::Exclusive, true);
                 }
                 Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => {
                     self.gone = true;
@@ -2581,7 +2699,7 @@ impl<'c> Mt<'c, '_, '_> {
                     }
                     return Ok(None);
                 }
-                match on_conflict_update(cx, t, c, h, &wrow, self.after, &main)? {
+                match on_conflict_update(cx, t, c, h, &wrow, &mut self.after, &main)? {
                     None => continue,
                     Some(None) => return Ok(None),
                     Some(Some((new, ntid, oldrow))) => {
@@ -2702,7 +2820,7 @@ impl<'c> Mt<'c, '_, '_> {
             // ExecUpdate/ExecDelete's TM_Updated under READ COMMITTED: lock
             // the newest version for EvalPlanQual.
             Err(TmFailure::Updated { .. }) if !cx.xact_snapshot => {
-                return self.epq_lock(t, old.unwrap(), mode, operation == CmdType::Update);
+                return self.epq_lock(cx, t, old.unwrap(), mode, operation == CmdType::Update);
             }
             Err(f) => {
                 return Err(concurrent(
