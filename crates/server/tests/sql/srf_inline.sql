@@ -91,6 +91,30 @@ select distinct c, 1 from si where c = 2 and a > 100;
 explain (costs off) select a from (select * from si order by c, a) s order by b;
 explain (costs off) select distinct on (c) c, a from (select * from si order by a) s order by c, b;
 select distinct on (c) c, a from (select * from si order by a) s order by c, b;
+-- the result needs a projection above the body (check_sql_stmt_retval)
+create function si_setop() returns setof text language sql stable as $$ select 'foo'::varchar union all select 'bar'::varchar $$;
+explain (verbose, costs off) select * from si_setop();
+select * from si_setop();
+create type si_num as (f1 numeric(35,6), f2 numeric(35,2));
+create function si_union() returns setof si_num language sql immutable as 'select 1, 2 union select 3, 4 order by 1';
+explain (verbose, costs off) select * from si_union();
+select * from si_union();
+create function si_sorted() returns setof bigint language sql stable as 'select a from si order by a limit 3';
+explain (verbose, costs off) select * from si_sorted();
+select * from si_sorted();
+create type si_drop as (p int, q int, r text);
+alter type si_drop drop attribute q;
+create function si_dropped() returns setof si_drop language sql stable as 'select a, b from si where a < 3';
+explain (verbose, costs off) select * from si_dropped();
+select * from si_dropped();
+drop function si_setop, si_union, si_sorted, si_dropped;
+drop type si_num, si_drop;
+-- set operations: a sorted UNION serves an ORDER BY prefix; a projection
+-- over a UNION ALL subquery stays a Result
+explain (verbose, costs off) select 1 as a, 2 as b union select 3, 4 order by 1;
+explain (verbose, costs off) select 1 as a, 2 as b union select 3, 4 order by 2;
+explain (verbose, costs off) select x::text from (select 'foo'::varchar union all select 'bar'::varchar) s(x);
+explain (verbose, costs off) select null::int[] union all select null::int[] union all select null::bigint[];
 drop function si_all, si_a, si_atomic, si_tab, si_rec, si_pairs, si_cast, si_poly, si_vol, si_strict, si_secdef, si_set, si_two, si_agg, si_one, si_def;
 drop type si_pair;
 drop table si;
