@@ -1861,7 +1861,29 @@ impl<'a> Ex<'a> {
                 {
                     s.push_str(&format!(" COLLATE {}", self.collation_name(coll)));
                 }
-                if k.reverse {
+                // the type cache's `<` / `>` are its default btree opclass's
+                // (over a binary-coercible input type, maybe): a sort by the
+                // type's own operator in that family names it.
+                // ponytail: as `<` / `>`, the family's own names unread
+                let typ = out_col(child, col, lvl)
+                    .or_else(|| out_col(sh.p, col, sh.lvl))
+                    .map_or(0, |c| c.expr.typ());
+                let strategy = if k.reverse { 5 } else { 1 };
+                // (a merge join's Sort with no comparison function for the
+                // type in the family: the type has its own operator there)
+                let using = (typ == 0 && k.cmp_proc == 0)
+                    || typ != 0
+                        && match self.cat.default_opclass(typ, 403) {
+                            Ok(None) => true,
+                            Ok(Some(o)) => self.cat.opclass(o).is_some_and(|opc| {
+                                opc.opcintype != typ
+                                    && self.cat.amop(opc.opcfamily, typ, typ, strategy).is_some()
+                            }),
+                            Err(_) => false,
+                        };
+                if using {
+                    s.push_str(if k.reverse { " USING >" } else { " USING <" });
+                } else if k.reverse {
                     s.push_str(" DESC");
                 }
                 if k.nulls_first && !k.reverse {

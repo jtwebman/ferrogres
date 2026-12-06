@@ -5773,10 +5773,9 @@ fn merge_clause(
         cat.amproc(family, a, b, BTORDER_PROC)
             .is_some_and(|p| crate::exec::expr::function_support(cat, p.amproc).is_ok())
     };
-    if !(runs(op.oprleft, op.oprright)
-        && runs(op.oprleft, op.oprleft)
-        && runs(op.oprright, op.oprright))
-    {
+    // (the sides' own sort support isn't checked: like stock, a Sort
+    // lacking it fails when it runs, EXPLAIN shows the plan)
+    if !runs(op.oprleft, op.oprright) {
         return None;
     }
     Some(MClause {
