@@ -4649,7 +4649,7 @@ impl Planner<'_, '_> {
         let mut vars: Vec<Var> = Vec::new();
         for v in computed.iter().flat_map(|e| e.vars()) {
             if v.varno != AGG_VARNO
-                && key_col(&v).is_none()
+                && key_col(v).is_none()
                 && !vars
                     .iter()
                     .any(|x| x.varno == v.varno && x.varattno == v.varattno)
