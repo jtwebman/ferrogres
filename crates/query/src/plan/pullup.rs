@@ -1408,8 +1408,9 @@ pub(super) struct UnionLeaf {
 /// (`is_simple_subquery` + `is_safe_append_member`: one relation, no
 /// WHERE), nested UNION ALL subqueries flattened into one list.
 /// ponytail: only leaves reading a table (or a nested such UNION ALL); one
-/// that stays a subquery (DISTINCT, WHERE, a join, FROM-less) or reads an
-/// outer level keeps the whole UNION ALL a subquery scan.
+/// that stays a subquery (DISTINCT, WHERE, a join, FROM-less), reads an
+/// outer level or a partitioned table (its members would lose partition
+/// pruning) keeps the whole UNION ALL a subquery scan.
 pub(super) fn union_all_leaves(cat: &CatalogSnapshot, sq: &Query) -> Option<Vec<UnionLeaf>> {
     let op = sq.set_operations.as_deref()?;
     if sq.command_type != CmdType::Select
@@ -1503,7 +1504,7 @@ fn leaf_query(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
     }
     match &rte.kind {
         RteKind::Relation {
-            relkind: b'r' | b'p' | b'm',
+            relkind: b'r' | b'm',
             ..
         } => {
             let exprs = (tl.into_iter().cloned())

@@ -6399,9 +6399,26 @@ impl Planner<'_, '_> {
                 }
                 // a UNION ALL appendrel (pull_up_simple_union_all)
                 RteKind::Subquery(_) if self.inh.contains_key(&rti) => {
-                    let cat = self.cat;
-                    (self.inh.get_mut(&rti).unwrap())
-                        .retain(|c| inherit::union_member_quals(cat, rti, c, &qual).is_some());
+                    // a member whose quals fold to FALSE, or that its
+                    // CHECK constraints refute, is left out
+                    // (relation_excluded_by_constraints of each member)
+                    let excl = self.g.env.map(|e| e.enable.constraint_exclusion);
+                    let mut keep = Vec::new();
+                    for c in &self.inh[&rti] {
+                        let Some(mq) = inherit::union_member_quals(self.cat, rti, c, &qual) else {
+                            continue;
+                        };
+                        if excl.is_some_and(|x| x != ConstraintExclusion::Off)
+                            && !mq.is_empty()
+                            && partprune::excluded_by_constraints(
+                                self.cat, c.relid, c.relid, c.rti, &mq, false,
+                            )?
+                        {
+                            continue;
+                        }
+                        keep.push(c.clone());
+                    }
+                    self.inh.insert(rti, keep);
                     if qual.iter().any(is_const_false) || self.inh[&rti].is_empty() {
                         let scan = self.inherited_scan(rti, Vec::new())?;
                         return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));

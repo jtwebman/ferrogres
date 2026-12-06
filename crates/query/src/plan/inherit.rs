@@ -164,18 +164,15 @@ pub(super) fn expand_inherited_tables(
                     }
                 })),
                 None => {
-                    let RteKind::Relation { relid, relkind, .. } = q.rte(lrti).kind else {
+                    let RteKind::Relation { relid, .. } = q.rte(lrti).kind else {
                         unreachable!("UNION ALL leaf")
                     };
-                    // (a partitioned table without partitions: no rows)
-                    if relkind != b'p' {
-                        members.push(InhChild {
-                            rti: lrti,
-                            relid,
-                            attmap: Vec::new(),
-                            exprs,
-                        });
-                    }
+                    members.push(InhChild {
+                        rti: lrti,
+                        relid,
+                        attmap: Vec::new(),
+                        exprs,
+                    });
                 }
             }
         }
