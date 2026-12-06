@@ -4492,6 +4492,7 @@ impl Planner<'_, '_> {
         let nodes: Vec<&JoinNode> = from.iter().collect();
         let mut top = b.problem(&nodes, pool, true);
         b.reconsider();
+        throw_back_order(&mut top, &b.oj);
         b.base_clauses(&mut top);
         if b.too_big {
             return None;
@@ -5023,6 +5024,36 @@ fn extract_or_clause(cat: &catalog::CatalogSnapshot, e: &Expr, r: usize) -> Opti
         args: list,
         location: Loc(-1),
     }))
+}
+
+/// The set-aside outer-join clauses come back after the others, LEFT
+/// ones with the outer operand on the left first, then the other LEFT
+/// ones, then FULL ones (matches equivclass.c
+/// reconsider_outer_join_clauses: "any remaining clauses have to be
+/// thrown back").
+fn throw_back_order(p: &mut Problem, oj: &[OjClause]) {
+    let key = |c: &usize| {
+        oj.iter()
+            .find_map(|o| match *o {
+                OjClause::Left {
+                    c: x, outer_left, ..
+                } if x == *c => Some(if outer_left { 1 } else { 2 }),
+                OjClause::Full { c: x, .. } if x == *c => Some(3),
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    for it in &mut p.items {
+        match it {
+            Item::Rel(_) => {}
+            Item::Outer(o) => {
+                o.on.sort_by_key(key);
+                throw_back_order(&mut o.left, oj);
+                throw_back_order(&mut o.right, oj);
+            }
+            Item::Semi(s) => throw_back_order(&mut s.right, oj),
+        }
+    }
 }
 
 fn join_clauses(p: &Problem, inner: &mut Vec<usize>, on: &mut Vec<usize>) {
