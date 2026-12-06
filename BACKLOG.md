@@ -2047,7 +2047,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: appendrel members output computed sort keys so Merge Append sorts on expressions (inherit 1927/1957/1999; expression-index scans per member, min/max over them); Merge Append on a key prefix + Incremental Sort when no member has the full order; inherit 2043 and 3490-3924 and partition_prune 2095/2703/4389 (Parallel Append over UNION ALL)/4426 (nested Merge Append of a sub-partitioned table)/4972-5054 triaged and the largest fixed.
 
 ### P1-300 planner: drop IS NOT NULL quals implied by NOT NULL columns; lateral PHVs in pull-up
-- status: todo
+- status: doing (p1-300)
 - deps: P1-298
 - owns: crates/query/src/plan/ (pullup.rs, qual simplification)
 - done when: `col IS NOT NULL` on a NOT NULL column is dropped everywhere stock drops it (restriction_is_always_true / expr_is_nonnullable; join 5162 One-Time Filter); LATERAL subquery outputs that read another table pull up with lateral PlaceHolderVars (ph_lateral; pullup.rs "no lateral PlaceHolderVars" ponytail near 429 and `rehomable`; join 9541/9557, subselect 2644/2757/2907/2919) unless P1-292 already did it.
@@ -2065,7 +2065,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: hash/gin/gist/spgist/brin writes, sequences and the btree index build take per-buffer content locks (no Buffers::lock() writer guard left); gin and spgist scans handle concurrent splits (right-links / redirects) and brin ranges() tolerates concurrent changes, so their multi-page scans move to share(); btree page deletion follows upstream's lock order (_bt_pagedel, _bt_mark_page_halfdead, _bt_unlink_halfdead_page) so inserts run during btree VACUUM and the per-index VACUUM lock goes; heap insert's CheckForSerializableConflictIn on the relation runs after the target page is locked (old race, not new); pgbench tpcb c=8 vs c=1 re-measured on an idle machine.
 
 ### P2-59 P2-58 leftovers: hash, gin, spgist writers and scans off the writer guard
-- status: todo
+- status: doing (p2-59)
 - deps: P2-58
 - owns: crates/storage (hash, gin, spgist, bufmgr)
 - done when: hash inserts/VACUUM with bucket pins and cleanup locks (hashinsert.c, hashovfl.c, hashpage.c, _hash_squeezebucket), gin inserts + pending list (fast.rs) + VACUUM, spgist inserts + VACUUM on per-buffer locks; gin (right-links), spgist (redirects) and hash (bucket pins, split-in-progress) scans handle concurrent writers so they move to share(); create_database_dir copies with stock's checkpoint-based approach; GiST page deletion + FSM reuse; stress tests like nbtree/gist/brin concurrent_writers; pgbench tpcb c=8 vs c=1 on an idle machine. Only documented Buffers::lock() uses remain.
