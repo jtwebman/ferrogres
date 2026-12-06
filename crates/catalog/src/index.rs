@@ -592,7 +592,12 @@ impl CatalogSnapshot {
             x,
             &mut rows,
             |a| a.attrelid == new,
-            |a, e| e.set("attstattarget", targets.get(&a.attnum).copied().flatten().and_then(int2)),
+            |a, e| {
+                e.set(
+                    "attstattarget",
+                    targets.get(&a.attnum).copied().flatten().and_then(int2),
+                )
+            },
         )?;
         let oi = self.index(old).expect("old index").clone();
         let new_rows = self.update::<PgIndex>(
