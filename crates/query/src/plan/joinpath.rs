@@ -225,9 +225,9 @@ struct Build<'c> {
     /// The join domain being built, and the last one made.
     domain: usize,
     ndomains: usize,
-    /// LATERAL subqueries quals can be pushed into, with the relations
-    /// they read.
-    lat: HashMap<usize, (BTreeSet<usize>, &'c Query)>,
+    /// LATERAL subqueries (and TABLESAMPLE tables: None) quals can be
+    /// pushed into, with the relations they read.
+    lat: HashMap<usize, (BTreeSet<usize>, Option<&'c Query>)>,
     /// The set-aside outer-join clauses.
     oj: Vec<OjClause>,
     /// Restrictions for a join domain from `reconsider_full`.
@@ -271,7 +271,9 @@ impl Build<'_> {
     /// The LATERAL subquery a join conjunct can filter: one it reads
     /// whose other relations the subquery reads already, so it runs per
     /// row of them anyway (a restriction with parameters, which stock gets
-    /// by pulling the subquery up).
+    /// by pulling the subquery up). A LATERAL TABLESAMPLE's table likewise
+    /// (its paths are parameterized by its references:
+    /// `get_baserel_parampathinfo`'s movable join clauses).
     fn lat_push(&self, c: &Expr) -> Option<usize> {
         let r = varnos(c);
         (r.len() > 1).then_some(())?;
@@ -279,13 +281,15 @@ impl Build<'_> {
             self.lat.get(l).is_some_and(|(refs, sub)| {
                 r.iter().all(|x| x == l || refs.contains(x))
                     // (else a Filter on its scan, with parameters)
-                    && if super::subquery_pushdown_safe(sub) {
-                        super::pushdown_safety(self.cat, sub).is_some_and(|s| {
-                            super::qual_pushdown_safe(self.cat, *l, sub, &s, c, false)
-                                == super::wincond::Pushdown::Safe
-                        })
-                    } else {
-                        sub.set_operations.is_none()
+                    && match sub {
+                        None => true,
+                        Some(sub) if super::subquery_pushdown_safe(sub) => {
+                            super::pushdown_safety(self.cat, sub).is_some_and(|s| {
+                                super::qual_pushdown_safe(self.cat, *l, sub, &s, c, false)
+                                    == super::wincond::Pushdown::Safe
+                            })
+                        }
+                        Some(sub) => sub.set_operations.is_none(),
                     }
             })
         })
@@ -1234,7 +1238,12 @@ enum Shape {
     Dummy(Rc<Shape>, BTreeSet<usize>),
     /// A partitionwise join: an Append of child joins, each a shape of
     /// its partition position's solver.
-    PwAppend(Vec<(usize, Rc<Shape>)>, BTreeSet<usize>),
+    /// With merge keys a Merge Append (the children flagged sorted first).
+    PwAppend(
+        Vec<(usize, Rc<Shape>, bool)>,
+        BTreeSet<usize>,
+        Option<Rc<Vec<Pk>>>,
+    ),
     /// A Gather over a partial path; with `merge` keys a Gather Merge
     /// (the child sorted on them first if `sort`).
     Gather {
@@ -1281,10 +1290,8 @@ struct ParamPath {
     disabled: u32,
     /// The nested loop parameters it reads (`NestLoopParam`s).
     params: Vec<(usize, Expr)>,
-    /// The join clauses it enforces (`ppi_clauses`), and the equivalence
-    /// classes of those that are class-made.
+    /// The join clauses it enforces (`ppi_clauses`).
     clauses: Vec<usize>,
-    ecs: Vec<usize>,
 }
 
 /// A `MemoizePath`'s cache keys and estimates.
@@ -1619,6 +1626,9 @@ struct Solver<'s, 'a> {
     /// The partitioning of the last solved problem's (or outer join
     /// item's) relation.
     top_pw: RefCell<Option<Box<partwise::PwJoin>>>,
+    /// The join clauses pushed into LATERAL TABLESAMPLE scans (still join
+    /// clauses for `have_partkey_equi_join`).
+    lat_quals: &'s [Expr],
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -1758,16 +1768,6 @@ impl<'a> Solver<'_, 'a> {
 
     fn member_rels(&self, v: VarKey) -> &BTreeSet<usize> {
         &self.members.0[v].relids
-    }
-
-    /// Class-made clause `c` equates a member of one side with one of the
-    /// other: redundant with any other such clause of its class (stock's
-    /// `parent_ec`), unlike a new member's clause.
-    fn ec_split(&self, c: usize, a: &BTreeSet<usize>, b: &BTreeSet<usize>) -> bool {
-        self.ec.ems.get(&c).is_some_and(|&(x, y)| {
-            let (x, y) = (self.member_rels(x), self.member_rels(y));
-            x.is_subset(a) && y.is_subset(b) || x.is_subset(b) && y.is_subset(a)
-        })
     }
 
     /// The outer and inner Var of merge clause `c`.
@@ -2247,7 +2247,6 @@ impl<'a> Solver<'_, 'a> {
                 !self.ec.of.contains_key(c) && v.contains(&r) && v.is_subset(&jr)
             })
             .collect();
-        let mut ecs = Vec::new();
         for k in 0..self.ec.keys.len() {
             let c = self.ec.join_clause(
                 &self.hashop,
@@ -2258,7 +2257,6 @@ impl<'a> Solver<'_, 'a> {
             );
             if let Some(c) = c {
                 clauses.push(c);
-                ecs.push(k);
             }
         }
         let mut params = Vec::new();
@@ -2302,36 +2300,40 @@ impl<'a> Solver<'_, 'a> {
                     .fold(rows, |n, u| n.min(u.1))
             })
             .fold(f64::INFINITY, f64::min);
-        let found = match self.inh_rels.get(&r) {
-            Some(ir) => {
-                // a member's class-made join clause is built outer member
-                // first (generate_join_implied_equalities)
-                let orient = |e: &Expr, k: usize| match e {
-                    Expr::Op(op)
-                        if op.args.len() == 2
-                            && varnos(&op.args[1]).is_empty()
-                            && !varnos(&op.args[0]).is_empty() =>
-                    {
-                        let ec = &self.ec.ecs[k];
-                        let (l, rr) = (op.args[1].clone(), op.args[0].clone());
-                        match equivclass::eq_op(self.est.cat, &ec.families, l.typ(), rr.typ()) {
-                            Some(o) => equivclass::make_eq(self.est.cat, o, ec.coll, l, rr),
-                            None => e.clone(),
-                        }
-                    }
-                    _ => e.clone(),
-                };
-                let ppi: Vec<Expr> = (clauses.iter().zip(&ppi))
+        // a member's (or a child join's partition's) class-made join
+        // clause is built outer member first (generate_join_implied_equalities
+        // makes it anew for child members)
+        let orient = |e: &Expr, k: usize| match e {
+            Expr::Op(op)
+                if op.args.len() == 2
+                    && varnos(&op.args[1]).is_empty()
+                    && !varnos(&op.args[0]).is_empty() =>
+            {
+                let ec = &self.ec.ecs[k];
+                let (l, rr) = (op.args[1].clone(), op.args[0].clone());
+                match equivclass::eq_op(self.est.cat, &ec.families, l.typ(), rr.typ()) {
+                    Some(o) => equivclass::make_eq(self.est.cat, o, ec.coll, l, rr),
+                    None => e.clone(),
+                }
+            }
+            _ => e.clone(),
+        };
+        let (ppi, ec_clauses) = match self.inh_rels.contains_key(&r) || self.kid.is_some() {
+            true => (
+                (clauses.iter().zip(&ppi))
                     .map(|(c, e)| match self.ec.of.get(c) {
                         Some(&k) => orient(e, k),
                         None => e.clone(),
                     })
-                    .collect();
-                let ec_clauses: Vec<(Expr, usize)> = (ec_clauses.iter())
+                    .collect(),
+                (ec_clauses.iter())
                     .map(|(e, k)| (orient(e, *k), *k))
-                    .collect();
-                self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count)
-            }
+                    .collect(),
+            ),
+            false => (ppi, ec_clauses),
+        };
+        let found = match self.inh_rels.get(&r) {
+            Some(ir) => self.append_param_path(r, ir, &ppi, &ec_clauses, loop_count),
             None => super::indxpath::param_path(
                 self.est.cat,
                 self.env,
@@ -2366,7 +2368,6 @@ impl<'a> Solver<'_, 'a> {
                 disabled,
                 params,
                 clauses,
-                ecs,
             })
         });
         self.ppaths.borrow_mut().insert(key, pp.clone());
@@ -2931,13 +2932,10 @@ impl<'a> Solver<'_, 'a> {
                             pathkeys: Vec::new(),
                         };
                         // create_nestloop_path: the clauses the scan
-                        // enforces leave the join
+                        // enforces leave the join (by rinfo_serial: one
+                        // class-made clause per member pair)
                         let rest: Vec<usize> = (s.quals.iter().copied())
-                            .filter(|c| {
-                                !pp.clauses.contains(c)
-                                    && !(self.ec.of.get(c).is_some_and(|k| pp.ecs.contains(k))
-                                        && self.ec_split(*c, s.orels, s.irels))
-                            })
+                            .filter(|c| !pp.clauses.contains(c))
                             .collect();
                         let s2 = JoinSides { quals: &rest, ..*s };
                         let qc = self
@@ -3218,11 +3216,7 @@ impl<'a> Solver<'_, 'a> {
                         pathkeys: Vec::new(),
                     };
                     let rest: Vec<usize> = (s.quals.iter().copied())
-                        .filter(|c| {
-                            !pp.clauses.contains(c)
-                                && !(self.ec.of.get(c).is_some_and(|k| pp.ecs.contains(k))
-                                    && self.ec_split(*c, s.orels, s.irels))
-                        })
+                        .filter(|c| !pp.clauses.contains(c))
                         .collect();
                     let s2 = JoinSides { quals: &rest, ..*s };
                     let qc = self
@@ -4638,7 +4632,10 @@ impl Planner<'_, '_> {
             lat: (lateral.iter())
                 .filter_map(|(&r, refs)| match &q.rte(r).kind {
                     RteKind::Subquery(sq) if !q.rte(r).security_barrier => {
-                        Some((r, (refs.clone(), &**sq)))
+                        Some((r, (refs.clone(), Some(&**sq))))
+                    }
+                    RteKind::Relation { .. } if q.rte(r).tablesample.is_some() => {
+                        Some((r, (refs.clone(), None)))
                     }
                     _ => None,
                 })
@@ -4921,6 +4918,13 @@ impl Planner<'_, '_> {
                 distinct.insert(r, d);
             }
         }
+        let lat_quals: Vec<Expr> = (lateral.keys())
+            .filter(|&&r| q.rte(r).tablesample.is_some())
+            .filter_map(|r| self.pushed.get(r))
+            .flatten()
+            .filter(|e| varnos(e).len() > 1)
+            .cloned()
+            .collect();
         let mut plans = HashMap::new();
         let mut lparams = HashMap::new();
         for &r in &srels {
@@ -4981,18 +4985,25 @@ impl Planner<'_, '_> {
                 .collect();
             // partitionwise join: its partitioned tables, their
             // partitions' paths and positions
-            let pw = match env.enable.partitionwise_join && lateral.is_empty() && phvs.is_empty() {
+            // (LATERAL references only of partitioned tables' TABLESAMPLEs
+            // to partitioned tables)
+            let part = |r: usize| matches!(q.rte(r).kind, RteKind::Relation { relkind: b'p', .. });
+            let lateral_ok = (lateral.iter()).all(|(&r, refs)| {
+                part(r) && q.rte(r).tablesample.is_some() && refs.iter().all(|&x| part(x))
+            });
+            let pw = match env.enable.partitionwise_join && lateral_ok && phvs.is_empty() {
                 true => self.pw_setup(&srels, &param_inh, &mut plans, &mut scanrels)?,
                 false => None,
             };
+            let lat = (&lateral, &lparams);
             if let Some(setup) = &pw {
-                kids = (0..setup.nparts)
-                    .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req))
-                    .chain(
-                        (setup.extra.iter())
-                            .map(|m| partwise::Kid::with_map(m.clone(), &clauses, &members, &req)),
-                    )
-                    .collect();
+                kids =
+                    (0..setup.nparts)
+                        .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req, lat))
+                        .chain((setup.extra.iter()).map(|m| {
+                            partwise::Kid::with_map(m.clone(), &clauses, &members, &req, lat)
+                        }))
+                        .collect();
             }
             let pruning = env.enable.partition_pruning;
             let inh_rels: HashMap<usize, InhRel> = (param_inh.iter())
@@ -5067,6 +5078,7 @@ impl Planner<'_, '_> {
                     pw: pw.as_ref(),
                     kid: None,
                     top_pw: RefCell::default(),
+                    lat_quals: &lat_quals,
                 };
                 solver.query = (order.iter())
                     .map(|pk| {
@@ -5113,7 +5125,7 @@ impl Planner<'_, '_> {
                     pass += 1;
                     kids2.extend(
                         (want.into_iter())
-                            .map(|m| partwise::Kid::with_map(m, &clauses, &members, &req)),
+                            .map(|m| partwise::Kid::with_map(m, &clauses, &members, &req, lat)),
                     );
                     pvars.borrow_mut().clear();
                     next_param.set(g.nparams);
@@ -5527,7 +5539,7 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
         | Shape::Gather { child: c, .. }
         | Shape::PartialAgg { child: c, .. } => shape_rels(c),
         Shape::Join { outer, inner, .. } => &shape_rels(outer) | &shape_rels(inner),
-        Shape::PwAppend(_, r) => r.clone(),
+        Shape::PwAppend(_, r, _) => r.clone(),
     }
 }
 
@@ -5695,7 +5707,9 @@ impl Builder<'_> {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
             Shape::Param(_, pp) => pp.plan.clone(),
-            Shape::PwAppend(children, relids) => self.pw_append(children, relids),
+            Shape::PwAppend(children, relids, merge) => {
+                self.pw_append(children, relids, merge.as_deref().map(|k| &k[..]))
+            }
             Shape::Gather {
                 child,
                 workers,

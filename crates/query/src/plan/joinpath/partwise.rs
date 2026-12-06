@@ -15,8 +15,11 @@
 //! solvers of positions first met in a join search are made for a second
 //! search ([`Setup::want`]).
 //!
+//! LATERAL references between partitioned tables (a TABLESAMPLE's) are
+//! the child joins' own: a position's solver reads its partitions'.
+//!
 //! ponytail: one partitioning level, no partial or ordered (Merge) Appends
-//! of child joins, no LATERAL references or join PlaceHolderVars.
+//! of child joins, no other LATERAL references or join PlaceHolderVars.
 
 use super::*;
 use crate::partition::{Bounds, PartKey};
@@ -35,6 +38,13 @@ pub(in crate::plan) struct Setup {
     /// done again with them.
     pub want: RefCell<Vec<Vec<(usize, InhChild)>>>,
 }
+
+/// The join search's LATERAL references and the parameters supplying them
+/// (`lateral_relids`, the scans' nested loop parameters).
+pub(in crate::plan) type Lat<'x> = (
+    &'x HashMap<usize, BTreeSet<usize>>,
+    &'x HashMap<usize, Vec<(usize, Expr)>>,
+);
 
 /// A position of a partitioned join: its two inputs' partitions (indexes
 /// into their `kids`) and the solver of its child join.
@@ -59,6 +69,9 @@ pub(in crate::plan) struct Kid {
     pub clauses: Vec<Expr>,
     pub members: Members,
     pub req: HashMap<usize, BTreeSet<usize>>,
+    /// The LATERAL references among its partitions, and their parameters.
+    pub lateral: HashMap<usize, BTreeSet<usize>>,
+    pub lparams: HashMap<usize, Vec<(usize, Expr)>>,
     /// (parent, member) of each partitioned table with a partition here.
     map: Vec<(usize, InhChild)>,
 }
@@ -70,11 +83,12 @@ impl Kid {
         clauses: &[Expr],
         members: &Members,
         req: &HashMap<usize, BTreeSet<usize>>,
+        lat: Lat,
     ) -> Kid {
         let map: Vec<(usize, InhChild)> = (setup.rels.iter())
             .filter_map(|(&r, b)| Some((r, b.kids.get(i)?.clone()?)))
             .collect();
-        Kid::with_map(map, clauses, members, req)
+        Kid::with_map(map, clauses, members, req, lat)
     }
 
     /// A position's solver data for these (parent, partition) pairs.
@@ -83,6 +97,7 @@ impl Kid {
         clauses: &[Expr],
         members: &Members,
         req: &HashMap<usize, BTreeSet<usize>>,
+        lat: Lat,
     ) -> Kid {
         let tr = |e: &Expr| {
             let mut e = e.clone();
@@ -108,6 +123,14 @@ impl Kid {
             ),
             req: (req.iter())
                 .map(|(&c, rs)| (c, rs.iter().map(|&r| rel(r)).collect()))
+                .collect(),
+            lateral: (lat.0.iter())
+                .filter(|(r, _)| rel(**r) != **r)
+                .map(|(&r, refs)| (rel(r), refs.iter().map(|&x| rel(x)).collect()))
+                .collect(),
+            lparams: (lat.1.iter())
+                .filter(|(r, _)| rel(**r) != **r)
+                .map(|(&r, ps)| (rel(r), ps.iter().map(|(id, e)| (*id, tr(e))).collect()))
                 .collect(),
             map,
         }
@@ -245,16 +268,44 @@ impl Planner<'_, '_> {
             else {
                 continue;
             };
-            let (Some((scans, _)), Some(members)) = (param_inh.get(&r), self.inh.get(&r)) else {
+            let Some(members) = self.inh.get(&r) else {
                 continue;
             };
-            // ponytail: no columns computed over the parent's scan (whole
-            // rows, PlaceHolderVars)
-            if self.virt.contains_key(&r)
-                || self.phv_quals.contains_key(&r)
-                || self.q.placeholders.iter().any(|p| p.rti == r)
+            // (a TABLESAMPLE's members: their Sample Scans in its Append)
+            let sampled = self.q.rte(r).tablesample.is_some();
+            let scans = match param_inh.get(&r) {
+                Some((scans, _)) => &scans[..],
+                None if sampled => &[],
+                None => continue,
+            };
+            let samples: Vec<(usize, Plan)> = match plans.get(&r).map(|p| &p[0].0) {
+                Some(Plan::Append { children, .. })
+                    if sampled && children.len() == members.len() =>
+                {
+                    (members.iter().map(|c| c.rti))
+                        .zip(children.iter().cloned())
+                        .collect()
+                }
+                _ if sampled => continue,
+                _ => Vec::new(),
+            };
+            // its PlaceHolderVars are computed by its partitions' scans
+            // (set_append_rel_size translates the reltarget's)
+            // ponytail: not whole rows or VIRTUAL columns
+            let phvs: &[(i16, Expr)] = match self.virt.get(&r) {
+                Some((_, exprs))
+                    if (exprs.iter())
+                        .all(|(a, e)| *a >= PHV_ATTNO && !matches!(e, Expr::Row(_))) =>
+                {
+                    exprs
+                }
+                Some(_) => continue,
+                None => &[],
+            };
+            if self.phv_quals.contains_key(&r)
+                || (sampled && !phvs.is_empty())
                 || (self.upper_needed.get(&r).into_iter().flatten())
-                    .any(|&a| a >= PHV_ATTNO || a == 0)
+                    .any(|&a| a == 0 || a >= PHV_ATTNO && !phvs.iter().any(|(b, _)| *b == a))
             {
                 continue;
             }
@@ -298,9 +349,25 @@ impl Planner<'_, '_> {
                     ..Default::default()
                 };
                 let sr = m.scanrel(self);
-                let paths = indxpath::scan_paths(self.cat, env, &w, &sr)?;
+                let mut paths = indxpath::scan_paths(self.cat, env, &w, &sr)?;
+                if !phvs.is_empty() {
+                    for p in &mut paths {
+                        let scan = std::mem::replace(
+                            &mut p.0,
+                            Plan::Result {
+                                tlist: Vec::new(),
+                                qual: Vec::new(),
+                                child: None,
+                            },
+                        );
+                        p.0 = self.member_phvs(scan, r, &m.c, phvs);
+                    }
+                }
                 plans.insert(m.c.rti, paths);
                 scanrels.insert(m.c.rti, sr);
+            }
+            for (rti, p) in samples {
+                plans.insert(rti, vec![(p, Vec::new(), 0)]);
             }
             let b = Base {
                 scheme: 0,
@@ -398,6 +465,37 @@ impl Planner<'_, '_> {
     }
 }
 
+impl Planner<'_, '_> {
+    /// A partition's scan computing its parent's PlaceHolderVars `phvs`
+    /// (translated) after its columns.
+    fn member_phvs(&self, scan: Plan, r: usize, c: &InhChild, phvs: &[(i16, Expr)]) -> Plan {
+        let mut layout = scan.layout();
+        let mut tlist: Vec<Expr> = (layout.iter())
+            .map(|&(cr, a)| {
+                let att = self.cat.attribute(c.relid, a);
+                crate::analyze::var(
+                    cr,
+                    a,
+                    att.map_or(0, |a| a.atttypid),
+                    att.map_or(-1, |a| a.atttypmod),
+                    att.map_or(0, |a| a.attcollation),
+                )
+            })
+            .collect();
+        for (a, e) in phvs {
+            let mut e = e.clone();
+            translate(&mut e, r, c);
+            tlist.push(e);
+            layout.push((c.rti, *a));
+        }
+        Plan::Project {
+            tlist,
+            layout,
+            child: Box::new(scan),
+        }
+    }
+}
+
 impl<'s, 'a> Solver<'s, 'a> {
     /// The solver of partition position `kd`.
     pub(super) fn kid(&self, kd: &'a Kid) -> Solver<'s, 'a> {
@@ -421,8 +519,9 @@ impl<'s, 'a> Solver<'s, 'a> {
             pvars: self.pvars,
             next_param: self.next_param,
             semi_unique: RefCell::default(),
-            lateral: self.lateral,
-            lparams: self.lparams,
+            lateral: &kd.lateral,
+            lparams: &kd.lparams,
+            lat_quals: self.lat_quals,
             phvs: self.phvs,
             distinct: self.distinct,
             req: &kd.req,
@@ -677,11 +776,26 @@ impl<'s, 'a> Solver<'s, 'a> {
                     || strict && p.nkeys[k].iter().any(|x| same_member(x, e))
             })
         };
-        for &c in quals {
-            if self.mclause[c].is_none() && !self.hashop[c] {
+        // (and the join clauses a LATERAL TABLESAMPLE's scan enforces)
+        let both = &a.relids | &b.relids;
+        let cands = (quals.iter())
+            .map(|&c| (&self.clauses[c], self.mclause[c].is_some(), self.hashop[c]))
+            .chain(
+                (self.lat_quals.iter())
+                    .filter(|e| varnos(e).is_subset(&both))
+                    .map(|e| {
+                        (
+                            e,
+                            merge_clause(cat, e, &mut Members::default()).is_some(),
+                            hashable_op(cat, e),
+                        )
+                    }),
+            );
+        for (e, merges, hashop) in cands {
+            if !merges && !hashop {
                 continue;
             }
-            let Expr::Op(o) = &self.clauses[c] else {
+            let Expr::Op(o) = e else {
                 continue;
             };
             let (l, r) = (varnos(&o.args[0]), varnos(&o.args[1]));
@@ -709,7 +823,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             }
             let fam = key.cols[k1].opfamily;
             let ok = if key.strategy == b'h' {
-                self.hashop[c] && cat.amops_of(o.opno).any(|m| m.amopfamily == fam)
+                hashop && cat.amops_of(o.opno).any(|m| m.amopfamily == fam)
             } else {
                 cat.amops_of(o.opno)
                     .any(|m| m.amopfamily == fam && m.amopstrategy == 3)
@@ -993,7 +1107,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             if self.is_dummy(&k.paths) {
                 continue;
             }
-            live.push((pj.pos[i].2, cheapest(&k.paths)));
+            live.push((pj.pos[i].2, cheapest(&k.paths), &k.paths));
         }
         if live.is_empty() {
             rel.paths = dummy_paths(&rel.paths, &rel.relids);
@@ -1001,39 +1115,165 @@ impl<'s, 'a> Solver<'s, 'a> {
             return;
         }
         let width = cheapest(&rel.paths).est.width;
-        let path = if let [(_, p)] = &live[..] {
+        let total: Vec<(usize, Path, bool)> = (live.iter())
+            .map(|(i, p, _)| (*i, p.clone(), false))
+            .collect();
+        let path = self.pw_append_path(&total, None, rel, width);
+        self.add_path(&mut rel.paths, path);
+        // under a LIMIT, each child's cheapest path for its fraction too
+        // (add_paths_to_append_rel's startup subpaths,
+        // get_cheapest_fractional_path)
+        let tuple_fraction = match self.limit {
+            Some((off, Some(Some(n)))) if !matches!(off, Some(None)) => {
+                Some(n + off.flatten().unwrap_or(0.0))
+            }
+            Some(_) => Some(0.1),
+            None => None,
+        };
+        let pick = |best: &Path, paths: &mut dyn Iterator<Item = &Path>, t: f64| -> Path {
+            let f = match t {
+                t if t >= 1.0 && best.est.rows > 0.0 => t / best.est.rows,
+                t => t,
+            };
+            let cost = |p: &Path| match f {
+                f if f <= 0.0 || f >= 1.0 => p.est.total,
+                f => p.est.startup + f * (p.est.total - p.est.startup),
+            };
+            let mut b = best.clone();
+            for p in paths {
+                if (p.disabled, cost(p)) < (b.disabled, cost(&b)) {
+                    b = p.clone();
+                }
+            }
+            b
+        };
+        if let Some(t) = tuple_fraction {
+            let frac: Vec<(usize, Path, bool)> = (live.iter())
+                .map(|(i, best, paths)| (*i, pick(best, &mut paths.iter(), t), false))
+                .collect();
+            if (frac.iter().zip(&live)).any(|(f, (_, b, _))| !Rc::ptr_eq(&f.1.shape, &b.shape)) {
+                let path = self.pw_append_path(&frac, None, rel, width);
+                self.add_path(&mut rel.paths, path);
+            }
+        }
+        // generate_orderedappend_paths: a Merge Append on each ordering a
+        // child join has, of each child's cheapest path in that order (the
+        // cheapest total, then for a LIMIT the cheapest fractional), else
+        // its cheapest path sorted
+        if live.len() < 2 {
+            return;
+        }
+        let mut orders: Vec<Vec<Pk>> = Vec::new();
+        for (_, _, paths) in &live {
+            for p in paths.iter() {
+                if !p.pathkeys.is_empty() && !orders.contains(&p.pathkeys) {
+                    orders.push(p.pathkeys.clone());
+                }
+            }
+        }
+        for pk in orders {
+            let sorted = |paths: &[Path]| -> Vec<Path> {
+                (paths.iter())
+                    .filter(|p| contained_in(&pk, &p.pathkeys))
+                    .cloned()
+                    .collect()
+            };
+            let kids: Vec<(usize, Path, bool)> = (live.iter())
+                .map(|(i, best, paths)| match sorted(paths) {
+                    s if s.is_empty() => (*i, best.clone(), true),
+                    s => (*i, cheapest(&s), false),
+                })
+                .collect();
+            let path = self.pw_append_path(&kids, Some(&pk), rel, width);
+            self.add_path(&mut rel.paths, path);
+            if let Some(t) = tuple_fraction {
+                let frac: Vec<(usize, Path, bool)> = (live.iter())
+                    .map(|(i, best, paths)| match sorted(paths) {
+                        s if s.is_empty() => (*i, best.clone(), true),
+                        s => (*i, pick(&cheapest(&s), &mut s.iter(), t), false),
+                    })
+                    .collect();
+                if (frac.iter().zip(&kids)).any(|(f, k)| !Rc::ptr_eq(&f.1.shape, &k.1.shape)) {
+                    let path = self.pw_append_path(&frac, Some(&pk), rel, width);
+                    self.add_path(&mut rel.paths, path);
+                }
+            }
+        }
+    }
+
+    /// An Append of child join paths (`create_append_path`, `cost_append`);
+    /// with `merge` keys a Merge Append (`create_merge_append_path`,
+    /// `cost_merge_append`), the children flagged sorted first.
+    fn pw_append_path(
+        &self,
+        live: &[(usize, Path, bool)],
+        merge: Option<&[Pk]>,
+        rel: &JoinRel,
+        width: i32,
+    ) -> Path {
+        let shape = |live: &[(usize, Path, bool)]| {
+            Rc::new(Shape::PwAppend(
+                live.iter()
+                    .map(|(i, p, s)| (*i, p.shape.clone(), *s))
+                    .collect(),
+                rel.relids.clone(),
+                merge.map(|k| Rc::new(k.to_vec())),
+            ))
+        };
+        if let Some(keys) = merge {
+            let cp = self.est.cp;
+            let (mut startup, mut total, mut rows, mut disabled) = (0.0, 0.0, 0.0, 0);
+            for (_, p, sort) in live {
+                let e = match sort {
+                    true => cp.sort(p.est, None),
+                    false => p.est,
+                };
+                disabled += p.disabled + (*sort && !self.en.sort) as u32;
+                (startup, total, rows) = (startup + e.startup, total + e.total, rows + e.rows);
+            }
+            let n = (live.len() as f64).max(2.0);
+            let cmp = 2.0 * cp.cpu_operator_cost;
+            let heap = cmp * n * n.log2();
+            let run = rows * cmp * n.log2() + cp.cpu_tuple_cost * 0.5 * rows;
+            return Path {
+                par_unsafe: true,
+                disabled,
+                est: Est {
+                    startup: heap + startup,
+                    total: heap + run + total,
+                    rows,
+                    width,
+                },
+                shape: shape(live),
+                pathkeys: keys.to_vec(),
+            };
+        }
+        if let [(_, p, _)] = live {
             // (setrefs.c removes an Append of one child: it costs nothing)
             Path {
                 par_unsafe: true,
                 est: Est { width, ..p.est },
-                shape: Rc::new(Shape::PwAppend(
-                    vec![(live[0].0, p.shape.clone())],
-                    rel.relids.clone(),
-                )),
+                shape: shape(live),
                 ..p.clone()
             }
         } else {
             // cost_append
-            let rows: f64 = live.iter().map(|(_, p)| p.est.rows).sum();
-            let total: f64 = live.iter().map(|(_, p)| p.est.total).sum::<f64>()
+            let rows: f64 = live.iter().map(|(_, p, _)| p.est.rows).sum();
+            let total: f64 = live.iter().map(|(_, p, _)| p.est.total).sum::<f64>()
                 + self.est.cp.cpu_tuple_cost * 0.5 * rows;
             Path {
                 par_unsafe: true,
-                disabled: live.iter().map(|(_, p)| p.disabled).sum(),
+                disabled: live.iter().map(|(_, p, _)| p.disabled).sum(),
                 est: Est {
                     startup: live[0].1.est.startup,
                     total,
                     rows,
                     width,
                 },
-                shape: Rc::new(Shape::PwAppend(
-                    live.iter().map(|(i, p)| (*i, p.shape.clone())).collect(),
-                    rel.relids.clone(),
-                )),
+                shape: shape(live),
                 pathkeys: Vec::new(),
             }
-        };
-        self.add_path(&mut rel.paths, path);
+        }
     }
 }
 
@@ -1042,18 +1282,25 @@ impl Builder<'_> {
     /// parent join's columns (child 0's, as the parent's).
     pub(super) fn pw_append(
         &self,
-        children: &[(usize, Rc<Shape>)],
+        children: &[(usize, Rc<Shape>, bool)],
         relids: &BTreeSet<usize>,
+        merge: Option<&[Pk]>,
     ) -> Plan {
         let built: Vec<(&Kid, Plan)> = (children.iter())
-            .map(|(i, s)| {
+            .map(|(i, s, sort)| {
                 let kd = &self.kids[*i];
                 let b = Builder {
                     clauses: &kd.clauses,
                     members: &kd.members,
+                    lparams: &kd.lparams,
                     ..*self
                 };
-                (kd, b.build(s))
+                let p = b.build(s);
+                let p = match (sort, merge) {
+                    (true, Some(keys)) => b.sort(p, keys),
+                    _ => p,
+                };
+                (kd, p)
             })
             .collect();
         let canon: Vec<(usize, i16)> = (built[0].1.layout().into_iter())
@@ -1084,7 +1331,7 @@ impl Builder<'_> {
         if out.len() == 1 {
             return out.pop().unwrap();
         }
-        Plan::Append {
+        let mut append = Plan::Append {
             children: out,
             apprelid: 0,
             relid: 0,
@@ -1094,6 +1341,21 @@ impl Builder<'_> {
             ordered: false,
             parallel: 0,
             aware: None,
+        };
+        // (the merge keys over the parent join's columns; keys it can't
+        // name sort the plain Append instead)
+        if let Some(keys) = merge {
+            match self.sort(append.clone(), keys) {
+                Plan::Sort {
+                    keys: sk, exprs, ..
+                } if exprs.is_empty() && sk.len() == keys.len() => {
+                    if let Plan::Append { merge, .. } = &mut append {
+                        *merge = sk;
+                    }
+                }
+                sorted => return sorted,
+            }
         }
+        append
     }
 }

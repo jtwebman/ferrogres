@@ -3170,10 +3170,19 @@ fn lateral_params<'e>(
     exprs: impl Iterator<Item = &'e mut Expr>,
     own: usize,
 ) -> Vec<(usize, Expr)> {
+    lateral_params_of(g, exprs, |r| r == own)
+}
+
+/// [`lateral_params`] of the relations not `own`.
+fn lateral_params_of<'e>(
+    g: &mut Glob,
+    exprs: impl Iterator<Item = &'e mut Expr>,
+    own: impl Fn(usize) -> bool,
+) -> Vec<(usize, Expr)> {
     let mut params: Vec<(usize, Expr)> = Vec::new();
     for e in exprs {
         crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
-            if v.varlevelsup != 0 || depth != 0 || v.varno == own {
+            if v.varlevelsup != 0 || depth != 0 || own(v.varno) {
                 return None;
             }
             let var = Expr::Var(v.clone());
@@ -6261,7 +6270,35 @@ impl Planner<'_, '_> {
     }
 
     fn scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
-        let (plan, params) = self.rel_scan(rti)?;
+        let (mut plan, mut params) = self.rel_scan(rti)?;
+        // an inheritance parent's LATERAL TABLESAMPLE: its members' samples
+        // (and the join clauses pushed into them) read the nested loop's
+        // parameters
+        if self.inh.contains_key(&rti) && self.q.rte(rti).tablesample.is_some() {
+            fn samples<'p>(p: &'p mut Plan, out: &mut Vec<&'p mut Expr>) {
+                match p {
+                    Plan::SeqScan {
+                        sample: Some(ts),
+                        qual,
+                        ..
+                    } => {
+                        out.extend(qual.iter_mut());
+                        out.extend(ts.exprs_mut());
+                    }
+                    Plan::Append { children, .. } => {
+                        children.iter_mut().for_each(|c| samples(c, out))
+                    }
+                    Plan::Result { child: Some(c), .. } => samples(c, out),
+                    _ => {}
+                }
+            }
+            let mut exprs = Vec::new();
+            samples(&mut plan, &mut exprs);
+            let own: BTreeSet<usize> = self.inh[&rti].iter().map(|c| c.rti).collect();
+            params.extend(lateral_params_of(self.g, exprs.into_iter(), |r| {
+                own.contains(&r)
+            }));
+        }
         if self.virt.contains_key(&rti) {
             if let Some(mut paths) = self.scan_paths.remove(&rti) {
                 for p in &mut paths {
@@ -6644,17 +6681,20 @@ impl Planner<'_, '_> {
                             }
                         }
                         _ => {
-                            let qual = order_qual_clauses(
+                            let mut qual = order_qual_clauses(
                                 self.cat,
                                 qual,
                                 &self.q.rte(rti).security_quals,
                                 qual_level(&self.q.rtable),
                             );
                             let mut sample = self.q.rte(rti).tablesample.clone();
+                            // (a LATERAL TABLESAMPLE's pushed join clauses
+                            // read the parameters too)
                             let params = match &mut sample {
                                 Some(ts) => {
                                     ts.fract = Some(self.sample_fract(ts));
-                                    lateral_params(self.g, ts.exprs_mut(), 0)
+                                    let exprs = qual.iter_mut().chain(ts.exprs_mut());
+                                    lateral_params(self.g, exprs, rti)
                                 }
                                 None => Vec::new(),
                             };

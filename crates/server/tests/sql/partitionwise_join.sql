@@ -92,6 +92,14 @@ EXPLAIN (COSTS OFF) SELECT t1.* FROM plt1_adv t1 WHERE EXISTS (SELECT 1 FROM plt
 EXPLAIN (COSTS OFF) SELECT t1.a, t1.c, t2.a, t2.c FROM plt1_adv t1 FULL JOIN plt2_adv t2 ON (t1.a = t2.a AND t1.c = t2.c) WHERE coalesce(t1.b, 0) < 10 AND coalesce(t2.b, 0) < 10 ORDER BY t1.a, t2.a;
 SELECT t1.a, t1.c, t2.a, t2.c FROM plt1_adv t1 FULL JOIN plt2_adv t2 ON (t1.a = t2.a AND t1.c = t2.c) WHERE coalesce(t1.b, 0) < 10 AND coalesce(t2.b, 0) < 10 ORDER BY t1.a, t2.a;
 DROP TABLE prt1_adv, prt2_adv, plt1_adv, plt2_adv;
+-- P1-285: LATERAL TABLESAMPLE partitions, scan PlaceHolderVars, LIMIT
+EXPLAIN (COSTS OFF) SELECT * FROM prt1 t1 JOIN LATERAL (SELECT * FROM prt1 t2 TABLESAMPLE SYSTEM (t1.a) REPEATABLE(t1.b)) s ON t1.a = s.a;
+SELECT count(*), sum(s.a) FROM prt1 t1 JOIN LATERAL (SELECT * FROM prt1 t2 TABLESAMPLE BERNOULLI (t1.a / 6) REPEATABLE(t1.b)) s ON t1.a = s.a;
+EXPLAIN (COSTS OFF) SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 LEFT JOIN (SELECT b, COALESCE(c, 'x') AS c FROM prt2 WHERE a = 0) t2 ON t1.a = t2.b WHERE t1.c = t2.c ORDER BY t1.a, t2.b;
+SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 LEFT JOIN (SELECT b, COALESCE(c, 'x') AS c FROM prt2 WHERE a = 0) t2 ON t1.a = t2.b WHERE t1.c = t2.c ORDER BY t1.a, t2.b;
+EXPLAIN (COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b ORDER BY t1.a DESC LIMIT 3;
+SELECT t1.a, t2.b FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b ORDER BY t1.a DESC LIMIT 3;
+EXPLAIN (COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1 JOIN prt2 t2 ON t1.a = t2.b LIMIT 1;
 RESET enable_partitionwise_join;
 EXPLAIN (COSTS OFF) SELECT t1.a, t2.b FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a;
 DROP TABLE prt1, prt2;

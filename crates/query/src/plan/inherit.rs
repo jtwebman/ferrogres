@@ -346,7 +346,8 @@ pub(crate) fn translation(
 
 /// A parent column's attnum in the child (system columns are the same).
 pub(crate) fn child_attno(c: &InhChild, attno: i16) -> i16 {
-    if attno > 0 {
+    // (a PlaceHolderVar its scan computes: the child's)
+    if attno > 0 && attno < PHV_ATTNO {
         c.attmap[attno as usize - 1]
     } else {
         attno
@@ -943,15 +944,6 @@ impl Planner<'_, '_> {
         let mut sample = self.q.rte(rti).tablesample.clone();
         if let Some(ts) = &mut sample {
             ts.fract = Some(self.sample_fract(ts));
-        }
-        if sample
-            .as_ref()
-            .is_some_and(|ts| ts.exprs().any(|e| !e.vars().is_empty()))
-        {
-            // ponytail: needs the Append's parameters; partition_join has one.
-            return Err(crate::analyze::not_supported(
-                "LATERAL references in TABLESAMPLE of an inheritance parent",
-            ));
         }
         // the Merge Append's keys: the ORDER BY's columns among `cols`
         let mut merge = Vec::new();
