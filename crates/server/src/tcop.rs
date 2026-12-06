@@ -1901,6 +1901,7 @@ impl Session {
         }
         let stmt = stmts.pop().map(Rc::new);
         let (mut result, mut plan) = (None, None);
+        let cache = Rc::new(query::preparecmds::PlanCache::default());
         if let Some(raw) = &stmt {
             if self.xact.is_aborted() && !is_exit(&raw.stmt) {
                 return Err(aborted());
@@ -1916,8 +1917,12 @@ impl Session {
                 result = Some(query::explain::result_columns(sql, e)?);
             } else if query::handles(&raw.stmt) {
                 // Analysis errors come from Parse, planning's from Bind.
+                // (the first Bind uses this plan while it is good)
                 let (p, types) = self.with_query_ctx_retry(|ctx| {
-                    query::prepare_for_bind_params(sql, raw, ctx, &param_types)
+                    let (p, types) = query::prepare_for_bind_params(sql, raw, ctx, &param_types)?;
+                    let p = Rc::new(p);
+                    cache.keep(ctx, &p);
+                    Ok((p, types))
                 })?;
                 param_types = types;
                 self.notices.extend(p.take_notices());
@@ -1925,13 +1930,14 @@ impl Session {
                     .columns()
                     .filter(|_| !p.rows_simple_only())
                     .map(<[Column]>::to_vec);
-                plan = Some(Rc::new(p));
+                plan = Some(p);
             } else if query::utility::handles_utility(&raw.stmt) {
                 // CREATE TABLE AS analyzes its query at Parse.
                 self.with_query_ctx(|ctx| query::utility::parse_analyze(sql, &raw.stmt, ctx))?;
             }
         }
         let mut entry = Prepared::new(sql.into(), stmt, param_types, result, plan);
+        entry.cache = cache;
         if name.is_empty() {
             self.prepared.insert(name, entry);
         } else {
@@ -2013,18 +2019,7 @@ impl Session {
                 cols.len()
             ));
         }
-        // Planning checks the views read first thing; PortalStart runs
-        // ExecutorStart (which checks all permissions) for plain SELECTs;
-        // other statements start at Execute.
-        if let Some(plan) = p.plan.clone() {
-            self.with_query_ctx(|ctx| query::check_view_permissions(&plan, ctx))?;
-            plan.check_planned()?;
-            if plan.starts_at_bind() {
-                self.with_query_ctx(|ctx| query::check_permissions(&plan, ctx))?;
-            }
-        }
-        // ponytail: text-format parameters only; a Bind always uses the
-        // generic plan (stock plans custom for the first five).
+        // ponytail: text-format parameters only
         let mut params = Vec::new();
         for (i, v) in values.iter().enumerate() {
             if format(param_formats, i) != 0 {
@@ -2060,6 +2055,20 @@ impl Session {
                     )
                 }
             });
+        }
+        // GetCachedPlan: the plan, locked and rechecked (made again on
+        // the catalogs a lock wait took up). Planning checks the views read
+        // first thing; PortalStart runs ExecutorStart (which checks all
+        // permissions) for plain SELECTs; other statements start at Execute.
+        let mut p = p;
+        if p.plan.is_some() {
+            let plan = self.with_query_ctx_retry(|ctx| query::preparecmds::bind_plan(&p, ctx))?;
+            self.with_query_ctx(|ctx| query::check_view_permissions(&plan, ctx))?;
+            plan.check_planned()?;
+            if plan.starts_at_bind() {
+                self.with_query_ctx(|ctx| query::check_permissions(&plan, ctx))?;
+            }
+            p.plan = Some(plan);
         }
         let generation = self.xact.generation;
         self.portals.insert(
