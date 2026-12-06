@@ -2064,6 +2064,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ (partwise.rs, partagg.rs, eager aggregation)
 - done when: child-join sub-solvers run eager aggregation (eager setup translated per partition, grouped paths per child join, finalized in partitionwise aggregation over a join; eager_aggregate 14 hunks); partition_aggregate 1212 (Gather under each partition's Finalize Agg), 1319 (Gather Merge by ORDER BY keys over the grouped rel's partial path, create_ordered_paths), 151 (no partition entries under WHERE 1 = 2); partition_join LATERAL (6), PHV/COALESCE outputs (4), merge-join incremental sort (1665), aggregate costs (2069), 1905, parameterized index scan from a unique-ified RHS (1410).
 
+### P1-303 regex selectivity, ordered Appends under window queries, parallel Append over partitioned UNION ALL members
+- status: doing (p1-303)
+- deps: P1-299
+- owns: crates/query/src/plan/ (selfuncs, inherit.rs, parallel), crates/query/src/ (regex prefix helpers as needed)
+- done when: regex `~`/`~*`/LIKE selectivity uses stock's regex_fixed_prefix / regex_selectivity / prefix_selectivity (inherit 3924), expression-index stats permission on inheritance children mapped to the parent; window queries over inheritance get ordered Appends (inh_scan excludes them; partition_prune 4972 incl. Subquery Scan display); parallel Append over UNION ALL members that are partitioned tables (partition_prune 4389); a sub-partition already in key order gets an ordered Append, not a Merge Append (ponytail in P1-299); equivclass's 4 merge-join hunks with custom alias types if time remains.
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57b, slice 2: tuplestore + HashAgg spill) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
 - deps: none
