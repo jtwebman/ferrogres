@@ -13,7 +13,6 @@
 //! ponytail: no `pg_statistic` rows (P2-9), so column lists are only
 //! validated; relfrozenxid isn't advanced. VACUUM FULL, the inheritance
 //! children of `VACUUM parent` and `VERBOSE` output are left out.
-//! The whole command runs in the statement's transaction, not one per table.
 
 use crate::QueryCtx;
 use crate::analyze::Cx;
@@ -84,7 +83,7 @@ pub(crate) fn run(
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     match stmt {
-        Stmt::Vacuum(v) => exec_vacuum(cx, v, ctx, notices),
+        Stmt::Vacuum(v) => exec_vacuum(cx, v, ctx, notices, true),
         Stmt::CreateTableSpace(c) => create_tablespace(cx, c, ctx, notices).map(|()| None),
         Stmt::DropTableSpace(d) => drop_tablespace(cx, d, ctx, notices).map(|()| None),
         Stmt::CheckPoint(c) => checkpoint(cx, &c.options, ctx).map(|()| None),
@@ -419,6 +418,7 @@ pub(crate) fn exec_vacuum(
     stmt: &ast::VacuumStmt,
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
+    own_ok: bool,
 ) -> Result<Option<CatalogSnapshot>> {
     parse_options(cx, stmt)?;
     // A hostile index expression could call ANALYZE while we run one.
@@ -434,7 +434,7 @@ pub(crate) fn exec_vacuum(
         ));
     }
     ctx.session.in_vacuum.set(true);
-    let r = exec_vacuum_inner(cx, stmt, ctx, notices);
+    let r = exec_vacuum_inner(cx, stmt, ctx, notices, own_ok);
     ctx.session.in_vacuum.set(false);
     r
 }
@@ -446,13 +446,15 @@ fn exec_vacuum_inner(
     stmt: &ast::VacuumStmt,
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
+    own_ok: bool,
 ) -> Result<Option<CatalogSnapshot>> {
     let o = parse_options(cx, stmt)?;
     let cat = cx.cat;
     let stmttype = if o.vacuum { "VACUUM" } else { "ANALYZE" };
     let _ = stmttype;
-    // (relid, column list, is a partition or child found by expansion)
-    let mut rels: Vec<(Oid, &[String], bool)> = Vec::new();
+    // (relid, column list, is a partition or child found by expansion,
+    // the name it was given by)
+    let mut rels: Vec<(Oid, &[String], bool, Option<&str>)> = Vec::new();
     if o.only_database_stats {
         // vacuum(): only vac_update_datfrozenxid
     } else if stmt.rels.is_empty() {
@@ -468,7 +470,7 @@ fn exec_vacuum_inner(
                 warning(w, notices);
                 continue;
             }
-            rels.push((r.oid, &[], false));
+            rels.push((r.oid, &[], false, None));
         }
     } else {
         for vr in &stmt.rels {
@@ -510,17 +512,25 @@ fn exec_vacuum_inner(
                 );
             }
             if allowed {
-                rels.push((relid, &vr.va_cols, false));
+                rels.push((relid, &vr.va_cols, false, Some(&rv.relname)));
             }
             // expand_vacuum_rel: partitions and children, unless ONLY
             if rv.inh {
                 let all = cat.find_all_inheritors(relid);
-                rels.extend(all[1..].iter().map(|&c| (c, &vr.va_cols[..], true)));
+                rels.extend(all[1..].iter().map(|&c| (c, &vr.va_cols[..], true, None)));
             }
         }
     }
+    // vacuum(): VACUUM, and ANALYZE of several relations outside a
+    // transaction block, run each relation in a transaction of its own
+    // (use_own_xacts), so its locks go as soon as it is done.
+    let own_xacts = own_ok
+        && ctx.session.xact_end.is_some()
+        && (o.vacuum || ctx.session.block_state.get() == 0 && rels.len() > 1);
+    let mut latest: Option<std::sync::Arc<CatalogSnapshot>> = None;
     let mut cur: Option<CatalogSnapshot> = None;
-    let set_stats = |cur: &mut Option<CatalogSnapshot>,
+    let set_stats = |cat: &CatalogSnapshot,
+                     cur: &mut Option<CatalogSnapshot>,
                      relid: Oid,
                      pages: i32,
                      tuples: f32,
@@ -533,8 +543,37 @@ fn exec_vacuum_inner(
         }
         Ok(())
     };
-    for (relid, va_cols, child) in rels {
-        let r = cat.rel(relid).unwrap();
+    // vacuum_open_relation: a relation dropped since it was listed is
+    // skipped, with a warning if it was named
+    let gone = |name: Option<&str>, notices: &mut Vec<PgError>| {
+        if let Some(n) = name {
+            let e = if o.vacuum {
+                report!(
+                    Warning,
+                    sqlstate::UNDEFINED_TABLE,
+                    "skipping vacuum of \"%s\" --- relation no longer exists",
+                    n
+                )
+            } else {
+                report!(
+                    Warning,
+                    sqlstate::UNDEFINED_TABLE,
+                    "skipping analyze of \"%s\" --- relation no longer exists",
+                    n
+                )
+            };
+            warning(e, notices);
+        }
+    };
+    for (relid, va_cols, child, name) in rels {
+        if own_xacts {
+            latest = Some(crate::indexcmds::commit_and_restart(ctx, cur.take())?);
+        }
+        let cat = latest.as_deref().unwrap_or(cx.cat);
+        let Some(r) = cat.rel(relid) else {
+            gone(name, notices);
+            continue;
+        };
         // vacuum_rel / analyze_rel check the privileges of what expansion found
         if child && let Some(w) = permitted(cat, ctx, relid, o.vacuum) {
             warning(w, notices);
@@ -555,6 +594,27 @@ fn exec_vacuum_inner(
             }
             continue;
         }
+        // try_relation_open after the lock: the catalogs as the lock
+        // left them (a DROP or rewrite it waited out)
+        if let Some(end) = ctx.session.xact_end.as_ref() {
+            let now = end.committed()?;
+            if own_xacts {
+                *ctx.session.catalog.borrow_mut() = Some(now.clone());
+                *ctx.session.catalog_base.borrow_mut() = Some(now.clone());
+                latest = Some(now);
+            } else if now.rel(relid).is_none()
+                && (ctx.session.catalog_base.borrow().as_ref())
+                    .is_some_and(|b| b.rel(relid).is_some())
+            {
+                gone(name, notices);
+                continue;
+            }
+        }
+        let cat = latest.as_deref().unwrap_or(cx.cat);
+        let Some(r) = cat.rel(relid) else {
+            gone(name, notices);
+            continue;
+        };
         // vacuum_open_relation: a table another session dropped (or
         // rewrote) since the statement's catalog snapshot is skipped. The
         // lock waited out its DROP, so its file is gone by now.
@@ -639,7 +699,7 @@ fn exec_vacuum_inner(
                         h.report_vacuum(cat.db.oid, rel, live, dead, start);
                     }
                     for (id, pages, tuples, vis) in stats {
-                        set_stats(&mut cur, id, pages, tuples, Some(vis))?;
+                        set_stats(cat, &mut cur, id, pages, tuples, Some(vis))?;
                     }
                 }
                 if o.process_main {
@@ -714,7 +774,7 @@ fn exec_vacuum_inner(
                 for t in a.ext {
                     cur = Some(cur.as_ref().unwrap_or(cat).put_statext_data(ctx.xact, t)?);
                 }
-                set_stats(&mut cur, relid, a.pages, a.totalrows as f32, None)?;
+                set_stats(cat, &mut cur, relid, a.pages, a.totalrows as f32, None)?;
             } else if r.relkind == b'p'
                 && let Some(h) = &ctx.session.stats_hub
             {
@@ -730,13 +790,13 @@ fn exec_vacuum_inner(
                         total += crate::analyzestats::count_live_rows(ctx, base, l)?;
                     }
                 }
-                set_stats(&mut cur, relid, -1, total as f32, Some((0, 0)))?;
+                set_stats(cat, &mut cur, relid, -1, total as f32, Some((0, 0)))?;
             }
         }
     }
     if o.vacuum && !o.skip_database_stats {
         cur.as_ref()
-            .unwrap_or(cat)
+            .unwrap_or(latest.as_deref().unwrap_or(cat))
             .vac_update_datfrozenxid(ctx.xact)?;
     }
     Ok(cur)

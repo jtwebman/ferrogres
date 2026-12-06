@@ -1053,8 +1053,11 @@ impl<'a> Spi<'a> {
             ));
         }
         let nonatomic = self.session().nonatomic.replace(self.nonatomic.get());
+        // not top level (IsInTransactionBlock(false))
+        let block = self.session().block_state.replace(3);
         let r = self.with_ctx(|ctx| crate::utility::utility(sql, &raw.stmt, ctx));
         self.session().nonatomic.set(nonatomic);
+        self.session().block_state.set(block);
         // A transition table named in a persistent object: statements
         // analyzed here can't see it, which stock reports specially.
         // (find_expr_references_walker: only objects that store the query)
