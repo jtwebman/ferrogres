@@ -3858,6 +3858,17 @@ impl<'a> Estimator<'a> {
             Plan::Limit { offset, count, .. } => {
                 v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
             }
+            // the aggregates' arguments (over the input): stock's Agg
+            // target list holds the Aggrefs
+            Plan::Agg { aggs, child, .. } => {
+                for a in aggs {
+                    let args = a.args.iter().map(|t| &t.expr);
+                    v.extend(
+                        (a.aggdirectargs.iter().chain(args).chain(&a.aggfilter))
+                            .map(|e| (e, &**child, lvl)),
+                    );
+                }
+            }
             Plan::WindowAgg {
                 funcs,
                 child,
