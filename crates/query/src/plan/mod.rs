@@ -659,6 +659,69 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
     Ok(())
 }
 
+/// `convert_subquery_pathkeys` of WITH query plan `p` read by CTE scan
+/// `rti` (columns `coltypes`): the order of a btree index scan (under a
+/// plain projection), as far as its key columns are among the WITH
+/// query's. (Other plans' orders aren't tracked.)
+fn cte_pathkeys(
+    cat: &CatalogSnapshot,
+    rti: usize,
+    p: &Plan,
+    coltypes: &[(Oid, i32)],
+) -> Vec<indxpath::PathKey> {
+    let mut out = Vec::new();
+    // the scan, and the table column of each output column
+    let (scan, outcols): (&Plan, Vec<i16>) = match p {
+        Plan::Result {
+            tlist,
+            qual,
+            child: Some(c),
+        } if qual.is_empty() => {
+            let Plan::IndexScan { scanrelid, .. } = &**c else {
+                return out;
+            };
+            let col = |e: &Expr| match cost::strip(e) {
+                Expr::Var(v) if v.varno == *scanrelid && v.varlevelsup == 0 => v.varattno,
+                _ => 0,
+            };
+            (c, tlist.iter().map(col).collect())
+        }
+        Plan::IndexScan { cols, .. } => (p, cols.clone()),
+        _ => return out,
+    };
+    let Plan::IndexScan {
+        index, backward, ..
+    } = scan
+    else {
+        return out;
+    };
+    let Some(ind) = cat.index(index.indexid) else {
+        return out;
+    };
+    if outcols.len() != coltypes.len() || cat.rel_am(index.indexid) != indxpath::BTREE_AM_OID {
+        return out;
+    }
+    for i in 0..ind.indnkeyatts as usize {
+        let (Some(pos), Some(opc)) = (
+            outcols.iter().position(|&c| c > 0 && Some(&c) == ind.indkey.get(i)),
+            ind.indclass.get(i).and_then(|&c| cat.opclass(c)),
+        ) else {
+            break;
+        };
+        let opt = ind.indoption.get(i).copied().unwrap_or(0);
+        let collation = ind.indcollation.get(i).copied().unwrap_or(0);
+        let (typ, typmod) = coltypes[pos];
+        out.push(indxpath::PathKey {
+            expr: crate::analyze::var(rti, pos as i16 + 1, typ, typmod, collation),
+            opfamily: opc.opcfamily,
+            collation,
+            reverse: (opt & 1 != 0) != *backward,
+            nulls_first: (opt & 2 != 0) != *backward,
+        });
+    }
+    out
+}
+
 /// `preprocess_groupclause`: GROUP BY items in ORDER BY's order where
 /// that is a prefix, so the grouping sort serves the ORDER BY too.
 fn preprocess_groupclause(q: &Query) -> Vec<SortGroupClause> {
@@ -6691,12 +6754,31 @@ impl Planner<'_, '_> {
                         rows: *wt_rows,
                         qual,
                     },
-                    CtePlan::Scan { id, ncols, .. } => Plan::CteScan {
-                        scanrelid: rti,
-                        cte: *id,
-                        ncols: *ncols,
-                        qual,
-                    },
+                    CtePlan::Scan {
+                        id,
+                        ncols,
+                        coltypes,
+                        ..
+                    } => {
+                        let plan = Plan::CteScan {
+                            scanrelid: rti,
+                            cte: *id,
+                            ncols: *ncols,
+                            qual,
+                        };
+                        // set_cte_pathlist: the WITH query's order as the
+                        // scan's pathkeys (convert_subquery_pathkeys)
+                        let lone = matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
+                        if let Some(Some(cte)) = self.g.ctes.get(*id)
+                            && !lone
+                        {
+                            let keys = cte_pathkeys(self.cat, rti, cte, coltypes);
+                            if !keys.is_empty() {
+                                self.scan_paths.insert(rti, vec![(plan.clone(), keys, 0)]);
+                            }
+                        }
+                        plan
+                    }
                     CtePlan::Inline(_) => unreachable!("inlined CTE reference"),
                 },
                 RteKind::TableFunc(tf) if tf.is_lateral() => {

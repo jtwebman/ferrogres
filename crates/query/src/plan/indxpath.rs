@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use storage::Oid;
 
-const BTREE_AM_OID: Oid = 403;
+pub(crate) const BTREE_AM_OID: Oid = 403;
 /// `BOOL_BTREE_FAM_OID`, `BOOL_HASH_FAM_OID`.
 const BOOL_FAMILIES: [Oid; 2] = [424, 2222];
 /// `BooleanEqualOperator`.
