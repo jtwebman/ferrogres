@@ -108,6 +108,16 @@ pub struct Db {
     pub tablespace: Oid,
 }
 
+/// A pin on a heap page, from [`Cluster::pin`].
+#[derive(Debug)]
+pub struct BufPin {
+    rel: RelFileLocator,
+    blk: u32,
+    /// The shared buffer pinned (`None` for a temporary relation's page,
+    /// or one that couldn't be read).
+    frame: Option<usize>,
+}
+
 /// An opened data folder and the state shared by everyone using it
 /// (upstream's shared memory): page cache, `pg_xact` buffers, xid/OID
 /// counters and running transactions. Share it as `Arc<Cluster>`. It
@@ -156,7 +166,7 @@ pub struct Cluster {
     // ponytail: never shrinks (a few bytes per DROP/TRUNCATE/rewrite);
     // prune entries older than every live catalog snapshot if it matters.
     pub(crate) dropped_files: std::sync::Mutex<std::collections::HashSet<RelFileLocator>>,
-    /// Heap pages someone holds on to (buffer pins: a scan's current
+    /// Temporary relations' heap pages someone holds on to (pins: a scan's current
     /// page, a row an AFTER trigger is running for), by pin count: such a
     /// page can't be pruned (`ConditionalLockBufferForCleanup` fails).
     pins: std::sync::Mutex<std::collections::HashMap<(RelFileLocator, u32), u32>>,
@@ -273,15 +283,31 @@ impl Cluster {
     }
 
     /// Pin heap block `blk` of `rel` (`IncrBufferRefCount`): until
-    /// [`Self::unpin`], on-access pruning leaves it alone.
-    pub fn pin(&self, rel: RelFileLocator, blk: u32) {
+    /// [`Self::unpin`], on-access pruning leaves it alone. A shared block
+    /// is pinned in its buffer descriptor; a temporary one in a table.
+    pub fn pin(&self, rel: RelFileLocator, blk: u32) -> BufPin {
+        if rel.backend.is_none() {
+            let frame = self.buffers.pin_frame(&self.smgr, rel, Fork::Main, blk);
+            return BufPin { rel, blk, frame };
+        }
         let mut m = self.pins.lock().unwrap_or_else(|e| e.into_inner());
         *m.entry((rel, blk)).or_default() += 1;
+        BufPin {
+            rel,
+            blk,
+            frame: None,
+        }
     }
 
-    pub fn unpin(&self, rel: RelFileLocator, blk: u32) {
+    pub fn unpin(&self, pin: BufPin) {
+        if pin.rel.backend.is_none() {
+            if let Some(i) = pin.frame {
+                self.buffers.unpin_frame(i);
+            }
+            return;
+        }
         let mut m = self.pins.lock().unwrap_or_else(|e| e.into_inner());
-        if let std::collections::hash_map::Entry::Occupied(mut e) = m.entry((rel, blk)) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = m.entry((pin.rel, pin.blk)) {
             *e.get_mut() -= 1;
             if *e.get() == 0 {
                 e.remove();
@@ -290,6 +316,9 @@ impl Cluster {
     }
 
     pub(crate) fn pinned(&self, rel: RelFileLocator, blk: u32) -> bool {
+        if rel.backend.is_none() {
+            return self.buffers.pinned(rel, Fork::Main, blk);
+        }
         let m = self.pins.lock().unwrap_or_else(|e| e.into_inner());
         m.contains_key(&(rel, blk))
     }
@@ -377,7 +406,7 @@ impl Cluster {
     /// see `heap::visible`). For MVCC use `Transaction::scan`.
     /// Whether a main-fork block is in the pool (a buffer hit).
     pub fn block_cached(&self, rel: RelFileLocator, blk: u32) -> bool {
-        self.buffers.lock().is_cached(rel, Fork::Main, blk)
+        self.buffers.is_cached(rel, Fork::Main, blk)
     }
 
     pub fn scan(&self, rel: RelFileLocator) -> Result<HeapScan<'_>> {
@@ -397,7 +426,7 @@ impl Cluster {
 
     /// `smgrnblocks` of any fork (0 if it doesn't exist).
     pub fn fork_nblocks(&self, rel: RelFileLocator, fork: Fork) -> Result<u32> {
-        self.buffers.lock().nblocks(&self.smgr, rel, fork)
+        self.buffers.nblocks(&self.smgr, rel, fork)
     }
 }
 

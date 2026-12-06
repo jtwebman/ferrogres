@@ -1,39 +1,50 @@
 //! The shared buffer pool (src/backend/storage/buffer/buf_init.c,
-//! bufmgr.c, freelist.c): `shared_buffers` frames of `BLCKSZ` bytes, each
-//! with a descriptor (tag, dirty, usage count), and a mapping table from
-//! block to frame. Every block read or changed goes through a frame; a
-//! block not in the pool takes a free frame or the clock sweep's victim
-//! (the first frame whose usage count has run down to 0), written out
-//! first if dirty, WAL flushed up to its page LSN before (`FlushBuffer`'s
-//! `XLogFlush`). A checkpoint writes every dirty frame and fsyncs every
-//! file written since the last one ([`Buffers::flush`], `BufferSync`).
+//! bufmgr.c, buf_table.c, freelist.c): `shared_buffers` frames of
+//! `BLCKSZ` bytes. Each frame has a descriptor whose atomic state holds its
+//! pin count, usage count and dirty flag (buf_internals.h `BufferDesc`),
+//! and a content lock over its tag and page. The mapping table from block
+//! to frame is split in `NUM_BUFFER_PARTITIONS` partitions, each with its
+//! own lock. A block not in the pool takes the clock sweep's victim (an
+//! unpinned frame whose usage count has run down to 0, found through an
+//! atomic clock hand), written out first if dirty, WAL flushed up to its
+//! page LSN before (`FlushBuffer`'s `XLogFlush`). A checkpoint writes every
+//! dirty frame and fsyncs every file written since the last one
+//! ([`Buffers::flush`], `BufferSync`).
+//!
+//! Readers ([`Buffers::read`], [`Buffers::share`]) pin a frame, copy its
+//! page under the shared content lock and unpin it: they wait only for a
+//! frame being read in or held by a writer. A writer ([`Buffers::lock`])
+//! takes each page it changes out of its frame (the frame stays pinned and
+//! readers of it wait: the exclusive content lock) and puts it back when
+//! its changes are logged, at the latest when the guard drops.
 //!
 //! WAL: every change to a page of a WAL-logged relation is logged before
-//! the pool lock is let go. Code with its own record (heap, btree) calls
+//! the page goes back. Code with its own record (heap, btree) calls
 //! [`Buffers::log`], which takes full-page images as stock decides them and
 //! stamps `pd_lsn`. Any other page changed under a [`PoolGuard`] is logged
 //! when the guard drops, as `XLOG_FPI` images (`log_newpages`: up to 32
 //! blocks per record), which stock replays whatever the access method.
-//! Pages changed under the current guard are pinned (never a victim)
-//! until then.
 //!
 //! Temporary relations' pages are the owning session's local buffers
 //! ([`crate::localbuf`]), never logged nor checkpointed.
 //!
-//! ponytail: one global lock (pool and mapping table), and readers copy
-//! the page out under it, so a frame needs no refcount or content lock
-//! beyond the guard's pins; per-buffer content locks and a partitioned
-//! mapping lock are P2-1b, a background writer P2-1c, ring buffers for
-//! bulk scans (`BAS_BULKREAD`) later. Callers only see
-//! `with_lock`/`read`/`flush`.
+//! ponytail: one writer at a time (the writer lock a [`PoolGuard`] from
+//! [`Buffers::lock`] holds, which also guards the local buffers), so pages
+//! a writer changes need no lock order among writers; concurrent writers
+//! need the access methods' page-lock order audited first (P2-1b follow-up).
+//! A background writer is P2-1c.
 
 use crate::localbuf::{LocalBuffers, LocalCounters};
 use crate::xlog::{self, Lsn, Record, Wal};
 use crate::{BLCKSZ, Fork, RelFileLocator, Result, Smgr, page};
 use errors::{error, sqlstate};
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
+use std::time::Duration;
 
 pub type Page = Box<[u8; BLCKSZ]>;
 
@@ -41,7 +52,27 @@ pub type Page = Box<[u8; BLCKSZ]>;
 pub const DEFAULT_NBUFFERS: usize = 16384;
 
 /// `BM_MAX_USAGE_COUNT`.
-const MAX_USAGE: u8 = 5;
+const MAX_USAGE: u32 = 5;
+
+/// `NUM_BUFFER_PARTITIONS`.
+const NUM_BUFFER_PARTITIONS: usize = 128;
+
+// The descriptor state word (buf_internals.h): 18 bits of pin count, 4 of
+// usage count, then flags.
+const REFCOUNT_ONE: u32 = 1;
+const REFCOUNT_MASK: u32 = (1 << 18) - 1;
+const USAGE_SHIFT: u32 = 18;
+const USAGE_ONE: u32 = 1 << USAGE_SHIFT;
+const USAGE_MASK: u32 = 0xF << USAGE_SHIFT;
+const BM_DIRTY: u32 = 1 << 22;
+
+fn refcount(s: u32) -> u32 {
+    s & REFCOUNT_MASK
+}
+
+fn usage(s: u32) -> u32 {
+    (s & USAGE_MASK) >> USAGE_SHIFT
+}
 
 /// A pinned local buffer (`Buffer` < 0), from [`Buffers::read_pinned`].
 #[derive(Clone, Copy, Debug)]
@@ -53,15 +84,38 @@ pub(crate) type Tag = (RelFileLocator, Fork, u32);
 
 type SharedWal = Arc<Mutex<Option<Wal>>>;
 
+fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn rd<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wr<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `BufTableHashPartition`.
+fn partition(t: &Tag) -> usize {
+    let h = (t.0.rel ^ t.0.db.rotate_left(11) ^ (t.1 as u32).rotate_left(29))
+        .wrapping_mul(0x9E37_79B1)
+        ^ t.2.wrapping_mul(0x85EB_CA6B);
+    (h ^ (h >> 15)) as usize % NUM_BUFFER_PARTITIONS
+}
+
 pub struct Buffers {
-    inner: Mutex<Pool>,
-    /// The WAL, opened on first use. Lock order: pool, transaction state,
-    /// WAL. The pool holds it too, to flush before writing a victim.
+    /// Made on first use, or by [`Self::set_size`] / [`Self::adopt`].
+    sh: OnceLock<Arc<Shared>>,
+    /// The WAL, opened on first use. Lock order: writer lock, buffer
+    /// mapping partition, frame content, transaction state, WAL. The
+    /// frames hold it too, to flush before writing a victim.
     wal: SharedWal,
     smgr: Smgr,
     /// `pg_control` as read at open, and whether it said "shut down".
     control: Vec<u8>,
     shut_down: bool,
+    checksums: bool,
     pub(crate) wal_settings: xlog::WalSettings,
 }
 
@@ -71,62 +125,52 @@ impl std::fmt::Debug for Buffers {
     }
 }
 
-/// `BufferDesc`: what a frame holds (`None`: free) and its state.
-#[derive(Clone, Copy, Default)]
-struct Desc {
+/// A frame's content, under its content lock: the block it holds and its
+/// page (made on first use). `held`: the page is out, being read in or
+/// changed by a writer (`BM_IO_IN_PROGRESS` / exclusive lock); wait.
+#[derive(Default)]
+struct Slot {
     tag: Option<Tag>,
-    dirty: bool,
-    usage: u8,
+    held: bool,
+    page: Option<Page>,
 }
 
-/// The frames and their mapping table. In a `RefCell` inside the locked
-/// [`Pool`], so a read through `&Pool` keeps the page it read in.
-struct Frames {
-    descs: Vec<Desc>,
-    /// `BufferBlocks`: frame `i` is `blocks[i * BLCKSZ..][..BLCKSZ]`.
-    /// Zeroed lazily by the OS, so untouched frames cost no memory.
-    blocks: Vec<u8>,
-    /// Frames past `NBuffers`, made while every frame is pinned (an index
-    /// build changes all its pages under one guard) and gone when the
-    /// guard drops ([`Frames::shrink`]).
-    // ponytail: stock's builds bypass shared buffers (bulk_write.c);
-    // until ours do, a build bigger than the pool holds it all in memory.
-    extra: Vec<Page>,
-    /// The buffer mapping table (buf_table.c).
-    map: HashMap<Tag, usize>,
-    /// Frames holding nothing (freelist.c's free list).
-    free: Vec<usize>,
-    /// The clock hand (`nextVictimBuffer`).
-    next_victim: usize,
-    /// Fork files written since the last checkpoint, which fsyncs them
-    /// (md.c `register_dirty_segment`).
-    unsynced: HashSet<(RelFileLocator, Fork)>,
-    wal: SharedWal,
-    checksums: bool,
-    counters: IoCounters,
-}
-
-/// The locked pool: the frames, plus the size of each fork including
-/// blocks not yet written.
-pub struct Pool {
-    frames: RefCell<Frames>,
-    nblocks: HashMap<(RelFileLocator, Fork), u32>,
-    /// Pages handed out for change under the current guard, with their
-    /// content as of then or as last logged (`None`: a new block).
-    touched: HashMap<Tag, Option<Page>>,
-    /// `RelationNeedsWAL` by relation: not temp, no init fork (unlogged).
-    logged: HashMap<RelFileLocator, bool>,
-    /// Relations whose touched pages are logged as standard pages, holes
-    /// left out whatever they hold (`log_newpage_range`'s `page_std`).
-    std_pages: HashSet<RelFileLocator>,
+/// What the writer lock guards: the sessions' local buffers.
+#[derive(Default)]
+struct WriterData {
     /// Each session's local buffers, by proc number.
     local: HashMap<u32, LocalBuffers>,
     local_counters: LocalCounters,
-    /// Extending under a `BulkInsertState` (BAS_BULKWRITE), for the
-    /// extends' I/O context.
-    pub(crate) bulk: bool,
-    /// `DataChecksumsEnabled`, for local pages written on eviction.
+}
+
+/// The frames, their descriptors and the mapping table, shared by every
+/// connection.
+struct Shared {
+    /// `BufferDesc.state`.
+    state: Vec<AtomicU32>,
+    slots: Vec<RwLock<Slot>>,
+    /// The buffer mapping table (buf_table.c), by partition.
+    parts: Vec<RwLock<HashMap<Tag, usize>>>,
+    /// The clock hand (`nextVictimBuffer`).
+    next_victim: AtomicUsize,
+    /// Waiting for a held frame to come back (`WaitIO`).
+    io: Mutex<()>,
+    io_cv: Condvar,
+    io_waiters: AtomicUsize,
+    /// The writer lock: taken (`None`) by the [`Pool`] holding it.
+    writer: Mutex<Option<Box<WriterData>>>,
+    writer_cv: Condvar,
+    /// Each fork's size, counting blocks not yet written.
+    nblocks: RwLock<HashMap<(RelFileLocator, Fork), u32>>,
+    /// `RelationNeedsWAL` by relation: not temp, no init fork (unlogged).
+    logged: RwLock<HashMap<RelFileLocator, bool>>,
+    /// Fork files written since the last checkpoint, which fsyncs them
+    /// (md.c `register_dirty_segment`).
+    unsynced: Mutex<HashSet<(RelFileLocator, Fork)>>,
+    counters: Mutex<IoCounters>,
+    wal: SharedWal,
     checksums: bool,
+    smgr: Smgr,
 }
 
 /// Relation block I/O done by the pool.
@@ -176,6 +220,10 @@ thread_local! {
     static RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
 }
 
+fn ring_ctx() -> Option<usize> {
+    RING.with(|r| r.borrow().as_ref().map(|r| r.ctx))
+}
+
 /// Ends the strategy [`vacuum_ring`] began.
 pub struct RingGuard;
 
@@ -204,10 +252,640 @@ pub fn vacuum_ring(limit_kb: i32, nbuffers: usize) -> Option<RingGuard> {
     Some(RingGuard)
 }
 
-/// The locked pool. Dropping it logs the pages changed under it that no
-/// record covered (see the module doc).
+fn copy_page(p: &[u8; BLCKSZ]) -> Page {
+    Box::new(*p)
+}
+
+fn new_page() -> Page {
+    Box::new([0; BLCKSZ])
+}
+
+fn invalid_page(rel: &RelFileLocator, fork: Fork, blk: u32) -> errors::PgError {
+    error!(
+        sqlstate::DATA_CORRUPTED,
+        "invalid page in block %u of relation \"%s\"",
+        blk,
+        rel.path(fork)
+    )
+}
+
+/// What [`Shared::load`] found.
+enum Loaded {
+    /// Someone else put the block in frame `.0` meanwhile (pinned for us).
+    Mapped(usize),
+    /// We read it: into frame `idx` (mapped to the block, held, pinned
+    /// for us; `None`: every frame is pinned, so no frame), `ok` if it
+    /// passed the check a scan makes.
+    Fresh {
+        idx: Option<usize>,
+        page: Page,
+        ok: bool,
+    },
+}
+
+impl Shared {
+    fn new(n: usize, wal: SharedWal, checksums: bool, smgr: Smgr) -> Shared {
+        let n = n.max(16);
+        Shared {
+            state: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            slots: (0..n).map(|_| RwLock::default()).collect(),
+            parts: (0..NUM_BUFFER_PARTITIONS)
+                .map(|_| RwLock::default())
+                .collect(),
+            next_victim: AtomicUsize::new(0),
+            io: Mutex::new(()),
+            io_cv: Condvar::new(),
+            io_waiters: AtomicUsize::new(0),
+            writer: Mutex::new(Some(Box::default())),
+            writer_cv: Condvar::new(),
+            nblocks: RwLock::default(),
+            logged: RwLock::default(),
+            unsynced: Mutex::default(),
+            counters: Mutex::default(),
+            wal,
+            checksums,
+            smgr,
+        }
+    }
+
+    /// `NBuffers`.
+    fn nbuffers(&self) -> usize {
+        self.state.len()
+    }
+
+    fn acquire_writer(&self) -> Box<WriterData> {
+        let mut g = lk(&self.writer);
+        loop {
+            if let Some(w) = g.take() {
+                return w;
+            }
+            g = self.writer_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn release_writer(&self, w: Box<WriterData>) {
+        *lk(&self.writer) = Some(w);
+        self.writer_cv.notify_one();
+    }
+
+    /// `PinBuffer`: one more pin, and a usage count (a strategy only
+    /// starts one).
+    // matches src/backend/storage/buffer/bufmgr.c PinBuffer
+    fn pin(&self, i: usize, ring: bool) {
+        let a = &self.state[i];
+        let mut s = a.load(Ordering::Relaxed);
+        loop {
+            let mut n = s + REFCOUNT_ONE;
+            let u = usage(s);
+            if (ring && u == 0) || (!ring && u < MAX_USAGE) {
+                n += USAGE_ONE;
+            }
+            match a.compare_exchange_weak(s, n, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(x) => s = x,
+            }
+        }
+    }
+
+    /// A pin that leaves the usage count alone (`PinBuffer_Locked`, or
+    /// `IncrBufferRefCount`).
+    fn pin_raw(&self, i: usize) {
+        self.state[i].fetch_add(REFCOUNT_ONE, Ordering::Acquire);
+    }
+
+    /// `UnpinBuffer`.
+    fn unpin(&self, i: usize) {
+        self.state[i].fetch_sub(REFCOUNT_ONE, Ordering::Release);
+    }
+
+    fn dirty(&self, i: usize) -> bool {
+        self.state[i].load(Ordering::Acquire) & BM_DIRTY != 0
+    }
+
+    /// `BufTableLookup` + `PinBuffer`: the frame holding `tag`, pinned.
+    fn lookup_pin(&self, tag: &Tag, ring: bool) -> Option<usize> {
+        let part = rd(&self.parts[partition(tag)]);
+        let &i = part.get(tag)?;
+        self.pin(i, ring);
+        Some(i)
+    }
+
+    fn mapped(&self, tag: &Tag) -> Option<usize> {
+        rd(&self.parts[partition(tag)]).get(tag).copied()
+    }
+
+    /// Wake whoever waits for a frame that came back.
+    fn wake(&self) {
+        fence(Ordering::SeqCst);
+        if self.io_waiters.load(Ordering::SeqCst) > 0 {
+            let _g = lk(&self.io);
+            self.io_cv.notify_all();
+        }
+    }
+
+    /// `WaitIO`: until frame `i` no longer holds `tag` out.
+    fn wait_io(&self, i: usize, tag: &Tag) {
+        self.io_waiters.fetch_add(1, Ordering::SeqCst);
+        let mut g = lk(&self.io);
+        loop {
+            {
+                let s = rd(&self.slots[i]);
+                if !s.held || s.tag != Some(*tag) {
+                    break;
+                }
+            }
+            g = (self.io_cv.wait_timeout(g, Duration::from_millis(1)))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(g);
+        self.io_waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Put back a page taken out of frame `i` (`TerminateBufferIO` /
+    /// releasing the exclusive lock), dirty if `dirty`, and unpin.
+    fn put_back(&self, i: usize, page: Page, dirty: bool) {
+        {
+            let mut s = wr(&self.slots[i]);
+            s.page = Some(page);
+            s.held = false;
+            if dirty {
+                self.state[i].fetch_or(BM_DIRTY, Ordering::Release);
+            }
+        }
+        self.wake();
+        self.unpin(i);
+    }
+
+    /// Put back a page whose block is gone (its read failed, or it was
+    /// dropped): the frame holds nothing after, and is unpinned.
+    fn put_back_invalid(&self, i: usize, tag: Tag, page: Page) {
+        {
+            let mut part = wr(&self.parts[partition(&tag)]);
+            if part.get(&tag) == Some(&i) {
+                part.remove(&tag);
+            }
+            let mut s = wr(&self.slots[i]);
+            if s.tag == Some(tag) {
+                s.tag = None;
+            }
+            s.page = Some(page);
+            s.held = false;
+            self.state[i].fetch_and(!(BM_DIRTY | USAGE_MASK), Ordering::Release);
+        }
+        self.wake();
+        self.unpin(i);
+    }
+
+    fn flush_wal(&self, smgr: &Smgr, lsn: Lsn) -> Result<()> {
+        if let Some(w) = lk(&self.wal).as_mut() {
+            w.flush_to(smgr, lsn)?;
+        }
+        Ok(())
+    }
+
+    /// Write a page with its checksum set (the WAL behind it flushed
+    /// already); its file is fsynced at the next checkpoint.
+    fn write_page(&self, smgr: &Smgr, (rel, fork, blk): Tag, p: &mut [u8; BLCKSZ]) -> Result<()> {
+        if self.checksums && !page::is_new(&p[..]) {
+            page::set_checksum(&mut p[..], blk);
+        }
+        smgr.write_block(&rel, fork, blk, p)?;
+        lk(&self.unsynced).insert((rel, fork));
+        Ok(())
+    }
+
+    /// `FlushBuffer` of frame `i` if it still holds `tag` and is dirty:
+    /// WAL up to the page's LSN first, then the page; the frame is clean
+    /// after. Whether it was written.
+    // matches src/backend/storage/buffer/bufmgr.c FlushBuffer
+    fn flush_frame(&self, smgr: &Smgr, i: usize, tag: Tag) -> Result<bool> {
+        loop {
+            let lsn = {
+                let s = rd(&self.slots[i]);
+                if s.held || s.tag != Some(tag) || !self.dirty(i) {
+                    return Ok(false);
+                }
+                xlog::page_lsn(&s.page.as_ref().unwrap()[..])
+            };
+            self.flush_wal(smgr, lsn)?;
+            let mut s = wr(&self.slots[i]);
+            if s.held || s.tag != Some(tag) || !self.dirty(i) {
+                return Ok(false);
+            }
+            let p = s.page.as_mut().unwrap();
+            if xlog::page_lsn(&p[..]) != lsn {
+                continue;
+            }
+            self.write_page(smgr, tag, p)?;
+            self.state[i].fetch_and(!BM_DIRTY, Ordering::Release);
+            return Ok(true);
+        }
+    }
+
+    /// `ClockSweepTick` until an unpinned frame with no usage left, which
+    /// comes back pinned; `None` once a whole round found every frame
+    /// pinned ("no unpinned buffers available").
+    // matches src/backend/storage/buffer/freelist.c StrategyGetBuffer
+    fn sweep(&self) -> Option<usize> {
+        let n = self.nbuffers();
+        let mut tries = n;
+        loop {
+            let i = self.next_victim.fetch_add(1, Ordering::Relaxed) % n;
+            let a = &self.state[i];
+            let mut s = a.load(Ordering::Relaxed);
+            loop {
+                if refcount(s) != 0 {
+                    tries -= 1;
+                    if tries == 0 {
+                        return None;
+                    }
+                    break;
+                }
+                let (n2, found) = if usage(s) != 0 {
+                    (s - USAGE_ONE, false)
+                } else {
+                    (s + REFCOUNT_ONE, true)
+                };
+                match a.compare_exchange_weak(s, n2, Ordering::Acquire, Ordering::Relaxed) {
+                    Ok(_) if found => return Some(i),
+                    Ok(_) => {
+                        tries = n;
+                        break;
+                    }
+                    Err(x) => s = x,
+                }
+            }
+        }
+    }
+
+    /// `InvalidateVictimBuffer` of frame `i`, pinned by us: its block
+    /// written out if dirty, then unmapped. `None` (and unpinned): someone
+    /// else pinned or dirtied it meanwhile, pick another. Else whether it
+    /// held a block, and if so whether that was written first.
+    // matches src/backend/storage/buffer/bufmgr.c InvalidateVictimBuffer
+    fn evict(&self, smgr: &Smgr, i: usize) -> Result<Option<Option<bool>>> {
+        let mut wrote = false;
+        // (the tag read first: a guard in the `if` would live through it)
+        let tag = rd(&self.slots[i]).tag;
+        if self.dirty(i)
+            && let Some(t) = tag
+        {
+            match self.flush_frame(smgr, i, t) {
+                Ok(w) => wrote = w,
+                Err(e) => {
+                    self.unpin(i);
+                    return Err(e);
+                }
+            }
+        }
+        loop {
+            let Some(t) = rd(&self.slots[i]).tag else {
+                return Ok(Some(wrote.then_some(true)));
+            };
+            let mut part = wr(&self.parts[partition(&t)]);
+            let mut s = wr(&self.slots[i]);
+            if s.tag != Some(t) {
+                continue;
+            }
+            let st = self.state[i].load(Ordering::Acquire);
+            if refcount(st) != 1 || st & BM_DIRTY != 0 || s.held {
+                drop(s);
+                drop(part);
+                self.unpin(i);
+                return Ok(None);
+            }
+            if part.get(&t) == Some(&i) {
+                part.remove(&t);
+            }
+            s.tag = None;
+            return Ok(Some(Some(wrote)));
+        }
+    }
+
+    /// `GetVictimBuffer`: a frame holding nothing, pinned by us, from the
+    /// running strategy's ring if it can be reused (usage count 1 at
+    /// most), else the clock sweep's. `None`: every frame is pinned.
+    // matches src/backend/storage/buffer/bufmgr.c GetVictimBuffer
+    fn victim(&self, smgr: &Smgr) -> Result<Option<usize>> {
+        let ring = RING.with(|r| {
+            r.borrow_mut().as_mut().map(|r| {
+                r.cur = (r.cur + 1) % r.slots.len();
+                (r.ctx, r.cur, r.slots[r.cur])
+            })
+        });
+        // GetBufferFromRing
+        if let Some((ctx, _, Some(b))) = ring {
+            let a = &self.state[b];
+            let s = a.load(Ordering::Relaxed);
+            if refcount(s) == 0
+                && usage(s) <= 1
+                && a.compare_exchange(s, s + REFCOUNT_ONE, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                match self.evict(smgr, b)? {
+                    Some(Some(w)) => {
+                        let c = &mut lk(&self.counters).ctx[ctx];
+                        c.writes += w as u64;
+                        c.reuses += 1;
+                        return Ok(Some(b));
+                    }
+                    // held nothing: take the sweep's
+                    Some(None) => self.unpin(b),
+                    None => {}
+                }
+            }
+        }
+        loop {
+            let Some(i) = self.sweep() else {
+                return Ok(None);
+            };
+            let Some(ev) = self.evict(smgr, i)? else {
+                continue;
+            };
+            let mut cn = lk(&self.counters);
+            match ring {
+                Some((ctx, slot, _)) => {
+                    let c = &mut cn.ctx[ctx];
+                    c.evictions += ev.is_some() as u64;
+                    c.writes += (ev == Some(true)) as u64;
+                    RING.with(|r| {
+                        if let Some(r) = r.borrow_mut().as_mut() {
+                            r.slots[slot] = Some(i);
+                        }
+                    });
+                }
+                None => {
+                    cn.evictions += ev.is_some() as u64;
+                    cn.evict_writes += (ev == Some(true)) as u64;
+                }
+            }
+            return Ok(Some(i));
+        }
+    }
+
+    /// A frame for `tag` (`BufferAlloc`): a victim, mapped to it and held
+    /// for us (pinned, usage count 1). `Err(j)`: frame `j` holds it
+    /// already (pinned for us). `Ok(None)`: every frame is pinned.
+    // matches src/backend/storage/buffer/bufmgr.c BufferAlloc
+    fn alloc(
+        &self,
+        smgr: &Smgr,
+        tag: Tag,
+    ) -> Result<std::result::Result<Option<(usize, Page)>, usize>> {
+        let Some(v) = self.victim(smgr)? else {
+            return Ok(Ok(None));
+        };
+        let mut part = wr(&self.parts[partition(&tag)]);
+        if let Some(&j) = part.get(&tag) {
+            self.pin(j, ring_ctx().is_some());
+            drop(part);
+            self.unpin(v);
+            return Ok(Err(j));
+        }
+        part.insert(tag, v);
+        let page = {
+            let mut s = wr(&self.slots[v]);
+            s.tag = Some(tag);
+            s.held = true;
+            s.page.take().unwrap_or_else(new_page)
+        };
+        let a = &self.state[v];
+        let mut s = a.load(Ordering::Relaxed);
+        while let Err(x) = a.compare_exchange_weak(
+            s,
+            (s & !USAGE_MASK) | USAGE_ONE,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            s = x;
+        }
+        Ok(Ok(Some((v, page))))
+    }
+
+    /// Read `tag` in (`ReadBuffer`'s miss path): see [`Loaded`].
+    fn load(&self, smgr: &Smgr, tag: Tag) -> Result<Loaded> {
+        let (idx, mut page) = match self.alloc(smgr, tag)? {
+            Err(j) => return Ok(Loaded::Mapped(j)),
+            Ok(Some((v, p))) => (Some(v), p),
+            Ok(None) => (None, new_page()),
+        };
+        if let Some(c) = ring_ctx() {
+            lk(&self.counters).ctx[c].reads += 1;
+        }
+        let (rel, fork, blk) = tag;
+        if let Err(e) = smgr.read_block(&rel, fork, blk, &mut page) {
+            if let Some(v) = idx {
+                self.put_back_invalid(v, tag, page);
+            }
+            return Err(e);
+        }
+        let ok = page::verify(&page[..], blk, self.checksums).is_ok();
+        Ok(Loaded::Fresh { idx, page, ok })
+    }
+
+    /// `ReadBuffer` + share lock of a shared block, copied into `buf`:
+    /// whether it was in the pool, and whether it passed the check a scan
+    /// makes (else `buf` has it, and it isn't kept).
+    fn read(&self, smgr: &Smgr, tag: Tag, buf: &mut [u8; BLCKSZ]) -> Result<(bool, bool)> {
+        let ring = ring_ctx();
+        loop {
+            let i = match self.lookup_pin(&tag, ring.is_some()) {
+                Some(i) => {
+                    if let Some(c) = ring {
+                        lk(&self.counters).ctx[c].hits += 1;
+                    }
+                    i
+                }
+                None => match self.load(smgr, tag)? {
+                    Loaded::Mapped(j) => j,
+                    Loaded::Fresh { idx, page, ok } => {
+                        buf.copy_from_slice(&page[..]);
+                        match idx {
+                            Some(v) if ok => self.put_back(v, page, false),
+                            Some(v) => self.put_back_invalid(v, tag, page),
+                            None => {}
+                        }
+                        return Ok((false, ok));
+                    }
+                },
+            };
+            let done = {
+                let s = rd(&self.slots[i]);
+                if s.tag != Some(tag) {
+                    false
+                } else if s.held {
+                    drop(s);
+                    self.wait_io(i, &tag);
+                    false
+                } else {
+                    buf.copy_from_slice(&s.page.as_ref().unwrap()[..]);
+                    true
+                }
+            };
+            self.unpin(i);
+            if done {
+                return Ok((true, true));
+            }
+        }
+    }
+
+    /// `RelationGetNumberOfBlocks`, counting extensions not yet on disk.
+    fn nblocks(&self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> Result<u32> {
+        if let Some(&n) = rd(&self.nblocks).get(&(rel, fork)) {
+            return Ok(n);
+        }
+        // Looked up and stored under one lock, so a checkpoint forgetting
+        // the sizes can't leave one read before its writes behind.
+        let mut m = wr(&self.nblocks);
+        if let Some(&n) = m.get(&(rel, fork)) {
+            return Ok(n);
+        }
+        let n = if fork != Fork::Main && !smgr.exists(&rel, fork) {
+            0
+        } else {
+            smgr.nblocks(&rel, fork)?
+        };
+        m.insert((rel, fork), n);
+        Ok(n)
+    }
+
+    fn set_nblocks(&self, rel: RelFileLocator, fork: Fork, n: u32) {
+        wr(&self.nblocks).insert((rel, fork), n);
+    }
+
+    /// `RelationNeedsWAL` for a relation's files: not temporary, and not
+    /// unlogged (an unlogged relation has an init fork, which is logged).
+    fn needs_wal(&self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> bool {
+        if rel.backend.is_some() {
+            return false;
+        }
+        if fork == Fork::Init {
+            return true;
+        }
+        if let Some(&l) = rd(&self.logged).get(&rel) {
+            return l;
+        }
+        let l = !smgr.exists(&rel, Fork::Init);
+        wr(&self.logged).insert(rel, l);
+        l
+    }
+
+    /// Unmap the blocks `drop` picks: their frames, still holding them.
+    fn unmap_where(&self, drop: &impl Fn(&Tag) -> bool) -> Vec<(Tag, usize)> {
+        let mut gone = Vec::new();
+        for p in &self.parts {
+            wr(p).retain(|t, &mut i| {
+                if drop(t) {
+                    gone.push((*t, i));
+                    return false;
+                }
+                true
+            });
+        }
+        gone
+    }
+
+    /// Forget what frames unmapped by [`Self::unmap_where`] hold,
+    /// unwritten (`InvalidateBuffer`), once no one has them out.
+    fn invalidate(&self, gone: Vec<(Tag, usize)>) {
+        for (t, i) in gone {
+            loop {
+                let mut s = wr(&self.slots[i]);
+                if s.tag != Some(t) {
+                    break;
+                }
+                if s.held {
+                    drop(s);
+                    self.wait_io(i, &t);
+                    continue;
+                }
+                s.tag = None;
+                self.state[i].fetch_and(!(BM_DIRTY | USAGE_MASK), Ordering::Release);
+                break;
+            }
+        }
+    }
+
+    /// The frames holding dirty blocks `pick` picks, by block.
+    fn dirty_frames(&self, pick: &impl Fn(&Tag) -> bool) -> Vec<(Tag, usize)> {
+        let mut v: Vec<(Tag, usize)> = (0..self.nbuffers())
+            .filter(|&i| self.dirty(i))
+            .filter_map(|i| {
+                let t = rd(&self.slots[i]).tag?;
+                pick(&t).then_some((t, i))
+            })
+            .collect();
+        v.sort_by_key(|(t, _)| (t.0.spc, t.0.db, t.0.rel, t.1 as u8, t.2));
+        v
+    }
+
+    /// Forget what the frames hold (after crash recovery, whose blocks
+    /// are all written), keeping their memory.
+    fn reset(&mut self, wal: SharedWal) {
+        for (a, s) in self.state.iter_mut().zip(&mut self.slots) {
+            *a.get_mut() = 0;
+            let s = s.get_mut().unwrap_or_else(|e| e.into_inner());
+            s.tag = None;
+            s.held = false;
+        }
+        for p in &mut self.parts {
+            p.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        *self.next_victim.get_mut() = 0;
+        *self.counters.get_mut().unwrap_or_else(|e| e.into_inner()) = IoCounters::default();
+        self.nblocks
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.logged
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self.writer.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(Box::default());
+        self.wal = wal;
+    }
+}
+
+/// A page a [`Pool`] took out of its frame (`idx`; `None`: every frame
+/// was pinned, so it has none and is written out when let go).
+struct Held {
+    idx: Option<usize>,
+    page: Page,
+    dirty: bool,
+}
+
+/// One connection's use of the pool: the pages it holds for change (out
+/// of their frames, pinned), and, unless made by [`Buffers::share`], the
+/// writer lock.
+pub struct Pool {
+    sh: Arc<Shared>,
+    /// The writer lock's data, once taken.
+    w: RefCell<Option<Box<WriterData>>>,
+    /// Made by [`Buffers::share`]: for reading.
+    share: bool,
+    held: HashMap<Tag, Held>,
+    /// Pages handed out for change under the current guard, with their
+    /// content as of then or as last logged (`None`: a new block).
+    touched: HashMap<Tag, Option<Page>>,
+    /// Relations whose touched pages are logged as standard pages, holes
+    /// left out whatever they hold (`log_newpage_range`'s `page_std`).
+    std_pages: HashSet<RelFileLocator>,
+    /// Extending under a `BulkInsertState` (BAS_BULKWRITE), for the
+    /// extends' I/O context.
+    pub(crate) bulk: bool,
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A guard on the pool. Dropping it logs the pages changed under it that
+/// no record covered (see the module doc) and lets them go.
 pub struct PoolGuard<'a> {
-    pool: MutexGuard<'a, Pool>,
+    pool: Pool,
     b: &'a Buffers,
 }
 
@@ -226,7 +904,8 @@ impl std::ops::DerefMut for PoolGuard<'_> {
 
 impl PoolGuard<'_> {
     /// Log the pages changed so far under this guard that no record
-    /// covered (what dropping it does), so later records follow them.
+    /// covered (what dropping it does), so later records follow them, and
+    /// let them go.
     pub fn log_touched(&mut self) -> Result<()> {
         self.b.log_touched(&mut self.pool)
     }
@@ -243,24 +922,12 @@ impl PoolGuard<'_> {
         fork: Option<Fork>,
     ) -> Result<()> {
         self.log_touched()?;
-        let f = self.pool.frames.get_mut();
-        let mut dirty: Vec<(u8, u32, usize)> = (0..f.descs.len())
-            .filter_map(|i| match f.descs[i].tag {
-                Some((r, fk, b))
-                    if r == rel && fork.is_none_or(|x| x == fk) && f.descs[i].dirty =>
-                {
-                    Some((fk as u8, b, i))
-                }
-                _ => None,
-            })
-            .collect();
-        dirty.sort();
-        for &(_, _, i) in &dirty {
-            f.write_buffer(smgr, i)?;
-        }
-        f.counters.extends = f.counters.extends.saturating_sub(dirty.len() as u64);
-        self.pool
-            .drop_where(|t| t.0 == rel && fork.is_none_or(|x| x == t.1));
+        let ours = |t: &Tag| t.0 == rel && fork.is_none_or(|x| x == t.1);
+        let n = self.pool.write_frames(smgr, &ours)?;
+        let mut c = lk(&self.pool.sh.counters);
+        c.extends = c.extends.saturating_sub(n);
+        drop(c);
+        self.pool.drop_where(ours);
         Ok(())
     }
 
@@ -274,7 +941,7 @@ impl PoolGuard<'_> {
         src: RelFileLocator,
         dst: RelFileLocator,
     ) -> Result<()> {
-        let mut buf: Page = Box::new([0; BLCKSZ]);
+        let mut buf: Page = new_page();
         for fork in [Fork::Main, Fork::Fsm, Fork::Vm, Fork::Init] {
             let n = self.nblocks(smgr, src, fork)?;
             if n > 0 && fork != Fork::Main && !smgr.exists(&dst, fork) {
@@ -299,287 +966,153 @@ impl Drop for PoolGuard<'_> {
         // A failed WAL write sticks in `Wal` and fails the next flush
         // (commit); nothing else can go wrong here.
         let _ = self.b.log_touched(&mut self.pool);
-        let f = self.pool.frames.get_mut();
-        if f.descs.len() > f.nbuffers() {
-            // A failed write leaves the frame for the next guard.
-            let _ = f.shrink(&self.b.smgr);
-        }
-    }
-}
-
-fn copy_page(p: &[u8; BLCKSZ]) -> Page {
-    Box::new(*p)
-}
-
-fn invalid_page(rel: &RelFileLocator, fork: Fork, blk: u32) -> errors::PgError {
-    error!(
-        sqlstate::DATA_CORRUPTED,
-        "invalid page in block %u of relation \"%s\"",
-        blk,
-        rel.path(fork)
-    )
-}
-
-impl Frames {
-    fn new(n: usize, wal: SharedWal, checksums: bool) -> Frames {
-        let n = n.max(16);
-        Frames {
-            descs: vec![Desc::default(); n],
-            blocks: vec![0; n * BLCKSZ],
-            extra: Vec::new(),
-            map: HashMap::with_capacity(n),
-            free: (0..n).rev().collect(),
-            next_victim: 0,
-            unsynced: HashSet::new(),
-            wal,
-            checksums,
-            counters: IoCounters::default(),
-        }
-    }
-
-    /// `NBuffers`.
-    fn nbuffers(&self) -> usize {
-        self.blocks.len() / BLCKSZ
-    }
-
-    fn frame(&self, i: usize) -> &[u8; BLCKSZ] {
-        match i.checked_sub(self.nbuffers()) {
-            Some(x) => &self.extra[x],
-            None => self.blocks[i * BLCKSZ..][..BLCKSZ].try_into().unwrap(),
-        }
-    }
-
-    fn frame_mut(&mut self, i: usize) -> &mut [u8; BLCKSZ] {
-        match i.checked_sub(self.nbuffers()) {
-            Some(x) => &mut self.extra[x],
-            None => (&mut self.blocks[i * BLCKSZ..][..BLCKSZ])
-                .try_into()
-                .unwrap(),
-        }
-    }
-
-    /// Write out and drop the overflow frames, none pinned now.
-    fn shrink(&mut self, smgr: &Smgr) -> Result<()> {
-        while self.descs.len() > self.nbuffers() {
-            let i = self.descs.len() - 1;
-            if self.descs[i].dirty {
-                self.write_buffer(smgr, i)?;
-                self.counters.evict_writes += 1;
-            }
-            if let Some(t) = self.descs[i].tag {
-                self.map.remove(&t);
-                self.counters.evictions += 1;
-            }
-            self.descs.pop();
-            self.extra.pop();
-        }
-        let n = self.descs.len();
-        self.free.retain(|&i| i < n);
-        self.next_victim %= n;
-        Ok(())
-    }
-
-    /// `FlushBuffer`: WAL up to the page's LSN first, then the page with
-    /// its checksum set; the frame is clean after.
-    fn write_buffer(&mut self, smgr: &Smgr, i: usize) -> Result<()> {
-        let (rel, fork, blk) = self.descs[i].tag.expect("a dirty frame holds a block");
-        let lsn = xlog::page_lsn(&self.frame(i)[..]);
-        if let Some(w) = self.wal.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            w.flush_to(smgr, lsn)?;
-        }
-        let checksums = self.checksums;
-        let p = self.frame_mut(i);
-        if checksums && !page::is_new(&p[..]) {
-            page::set_checksum(&mut p[..], blk);
-        }
-        smgr.write_block(&rel, fork, blk, p)?;
-        self.descs[i].dirty = false;
-        self.unsynced.insert((rel, fork));
-        Ok(())
-    }
-
-    /// `StrategyGetBuffer` + `InvalidateVictimBuffer`: a free frame, else
-    /// the clock sweep's first frame with no usage left, written out if
-    /// dirty and forgotten. `pinned`: pages changed under the current
-    /// guard, which stay.
-    // matches src/backend/storage/buffer/freelist.c StrategyGetBuffer
-    fn victim(&mut self, smgr: &Smgr, pinned: &HashMap<Tag, Option<Page>>) -> Result<usize> {
-        // GetBufferFromRing: the next ring slot's frame, if nothing else
-        // is using it (usage count 1 at most), is reused.
-        let ring = RING.with(|r| {
-            r.borrow_mut().as_mut().map(|r| {
-                r.cur = (r.cur + 1) % r.slots.len();
-                (r.ctx, r.cur, r.slots[r.cur])
-            })
-        });
-        let Some((ctx, slot, cand)) = ring else {
-            let (i, ev) = self.victim_raw(smgr, pinned)?;
-            self.counters.evictions += ev.is_some() as u64;
-            self.counters.evict_writes += (ev == Some(true)) as u64;
-            return Ok(i);
-        };
-        if let Some(b) = cand
-            && b < self.nbuffers()
-            && self.descs[b].usage <= 1
-            && let Some(t) = self.descs[b].tag
-            && !pinned.contains_key(&t)
-        {
-            if self.descs[b].dirty {
-                self.write_buffer(smgr, b)?;
-                self.counters.ctx[ctx].writes += 1;
-            }
-            self.counters.ctx[ctx].reuses += 1;
-            self.map.remove(&t);
-            self.descs[b].tag = None;
-            return Ok(b);
-        }
-        let (i, ev) = self.victim_raw(smgr, pinned)?;
-        let c = &mut self.counters.ctx[ctx];
-        c.evictions += ev.is_some() as u64;
-        c.writes += (ev == Some(true)) as u64;
-        RING.with(|r| {
-            if let Some(r) = r.borrow_mut().as_mut() {
-                r.slots[slot] = Some(i);
-            }
-        });
-        Ok(i)
-    }
-
-    /// The clock sweep's victim: its frame and, if it held a block,
-    /// whether it was written out first.
-    fn victim_raw(
-        &mut self,
-        smgr: &Smgr,
-        pinned: &HashMap<Tag, Option<Page>>,
-    ) -> Result<(usize, Option<bool>)> {
-        if let Some(i) = self.free.pop() {
-            return Ok((i, None));
-        }
-        let n = self.descs.len();
-        // Every pinned page is in a frame of its own: all pinned, where
-        // stock fails with "no unpinned buffers available", we grow.
-        if pinned.len() >= n {
-            self.extra.push(Box::new([0; BLCKSZ]));
-            self.descs.push(Desc::default());
-            return Ok((n, None));
-        }
-        let i = loop {
-            let i = self.next_victim;
-            self.next_victim = (i + 1) % n;
-            let d = &mut self.descs[i];
-            if d.tag.is_some_and(|t| pinned.contains_key(&t)) {
-                continue;
-            }
-            if d.usage == 0 {
-                break i;
-            }
-            d.usage -= 1;
-        };
-        let dirty = self.descs[i].dirty;
-        if dirty {
-            self.write_buffer(smgr, i)?;
-        }
-        if let Some(t) = self.descs[i].tag.take() {
-            self.map.remove(&t);
-        }
-        Ok((i, Some(dirty)))
-    }
-
-    /// Put `tag` in frame `i` (from [`Self::victim`]).
-    fn install(&mut self, i: usize, tag: Tag, dirty: bool) {
-        self.descs[i] = Desc {
-            tag: Some(tag),
-            dirty,
-            usage: 1,
-        };
-        self.map.insert(tag, i);
-    }
-
-    /// `ReadBuffer` of a shared block: its frame (read in if need be,
-    /// usage counted) and whether it was a hit. `None` if the disk page
-    /// fails the check a scan makes: then it isn't kept, and `buf` gets it.
-    fn read_in(
-        &mut self,
-        smgr: &Smgr,
-        tag: Tag,
-        pinned: &HashMap<Tag, Option<Page>>,
-        buf: Option<&mut [u8; BLCKSZ]>,
-    ) -> Result<(Option<usize>, bool)> {
-        let ring = RING.with(|r| r.borrow().as_ref().map(|r| r.ctx));
-        if let Some(&i) = self.map.get(&tag) {
-            let d = &mut self.descs[i];
-            // PinBuffer: a strategy only starts a usage count
-            d.usage = match ring {
-                Some(_) => d.usage.max(1),
-                None => (d.usage + 1).min(MAX_USAGE),
-            };
-            if let Some(c) = ring {
-                self.counters.ctx[c].hits += 1;
-            }
-            return Ok((Some(i), true));
-        }
-        let i = self.victim(smgr, pinned)?;
-        if let Some(c) = ring {
-            self.counters.ctx[c].reads += 1;
-        }
-        let (rel, fork, blk) = tag;
-        if let Err(e) = smgr.read_block(&rel, fork, blk, self.frame_mut(i)) {
-            self.free.push(i);
-            return Err(e);
-        }
-        if page::verify(&self.frame(i)[..], blk, self.checksums).is_err() {
-            if let Some(b) = buf {
-                b.copy_from_slice(&self.frame(i)[..]);
-            }
-            self.free.push(i);
-            return Ok((None, false));
-        }
-        self.install(i, tag, false);
-        Ok((Some(i), false))
-    }
-
-    /// Forget the frames of blocks `drop` picks, unwritten
-    /// (`DropRelationBuffers`).
-    fn drop_where(&mut self, drop: impl Fn(&Tag) -> bool) {
-        let (descs, free) = (&mut self.descs, &mut self.free);
-        self.map.retain(|t, &mut i| {
-            if !drop(t) {
-                return true;
-            }
-            descs[i] = Desc::default();
-            free.push(i);
-            false
-        });
+        self.pool.release();
     }
 }
 
 impl Pool {
-    fn with_size(n: usize, wal: SharedWal, checksums: bool) -> Pool {
+    fn new(sh: Arc<Shared>, writer: bool) -> Pool {
+        let w = writer.then(|| sh.acquire_writer());
         Pool {
-            frames: RefCell::new(Frames::new(n, wal, checksums)),
-            nblocks: HashMap::new(),
+            sh,
+            w: RefCell::new(w),
+            share: !writer,
+            held: HashMap::new(),
             touched: HashMap::new(),
-            logged: HashMap::new(),
             std_pages: HashSet::new(),
-            local: HashMap::new(),
-            local_counters: LocalCounters::default(),
             bulk: false,
-            checksums,
+        }
+    }
+
+    /// The writer lock, taken now if this guard doesn't hold it yet.
+    fn wd(&self) -> RefMut<'_, WriterData> {
+        let sh = &self.sh;
+        RefMut::map(self.w.borrow_mut(), |w| {
+            &mut **w.get_or_insert_with(|| sh.acquire_writer())
+        })
+    }
+
+    fn wd_mut(&mut self) -> &mut WriterData {
+        let sh = &self.sh;
+        self.w.get_mut().get_or_insert_with(|| sh.acquire_writer())
+    }
+
+    /// About to change pages: take the writer lock if need be.
+    fn need_writer(&mut self) {
+        debug_assert!(!self.share, "a change through a read-only pool guard");
+        self.wd_mut();
+    }
+
+    /// Put back every page held, then let the writer lock go.
+    fn release(&mut self) {
+        self.return_held();
+        if let Some(w) = self.w.get_mut().take() {
+            self.sh.release_writer(w);
+        }
+    }
+
+    /// Put back the pages taken out of their frames; one with no frame is
+    /// written out now if dirty (an eviction).
+    fn return_held(&mut self) {
+        for (tag, h) in std::mem::take(&mut self.held) {
+            match h.idx {
+                Some(i) => self.sh.put_back(i, h.page, h.dirty),
+                None if h.dirty => {
+                    let mut p = h.page;
+                    // ponytail: a failed write loses the page, as a full
+                    // pool left it no frame (stock errors earlier: "no
+                    // unpinned buffers available").
+                    let lsn = xlog::page_lsn(&p[..]);
+                    let sh = &self.sh;
+                    if sh.flush_wal(&sh.smgr, lsn).is_ok() {
+                        let _ = sh.write_page(&sh.smgr, tag, &mut p);
+                    }
+                    let mut c = lk(&sh.counters);
+                    c.evictions += 1;
+                    c.evict_writes += 1;
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Take block `tag` out of its frame for change (`ReadBuffer` +
+    /// `LockBuffer(BUFFER_LOCK_EXCLUSIVE)`), read in if need be and
+    /// checked like a scan checks it; `new`: a block being added, whose
+    /// content the caller sets.
+    fn hold(&mut self, smgr: &Smgr, tag: Tag, new: bool) -> Result<&mut Held> {
+        if !self.held.contains_key(&tag) {
+            let h = self.take(smgr, tag, new)?;
+            self.held.insert(tag, h);
+        }
+        Ok(self.held.get_mut(&tag).unwrap())
+    }
+
+    fn take(&self, smgr: &Smgr, tag: Tag, new: bool) -> Result<Held> {
+        let sh = &*self.sh;
+        let ring = ring_ctx().is_some();
+        loop {
+            let i = match sh.lookup_pin(&tag, ring) {
+                Some(i) => i,
+                None if new => match sh.alloc(smgr, tag)? {
+                    Err(j) => j,
+                    Ok(Some((v, page))) => {
+                        return Ok(Held {
+                            idx: Some(v),
+                            page,
+                            dirty: true,
+                        });
+                    }
+                    Ok(None) => {
+                        return Ok(Held {
+                            idx: None,
+                            page: new_page(),
+                            dirty: true,
+                        });
+                    }
+                },
+                None => match sh.load(smgr, tag)? {
+                    Loaded::Mapped(j) => j,
+                    Loaded::Fresh { idx, page, ok } => {
+                        if !ok {
+                            if let Some(v) = idx {
+                                sh.put_back_invalid(v, tag, page);
+                            }
+                            return Err(invalid_page(&tag.0, tag.1, tag.2));
+                        }
+                        return Ok(Held {
+                            idx,
+                            page,
+                            dirty: false,
+                        });
+                    }
+                },
+            };
+            let mut s = wr(&sh.slots[i]);
+            if s.tag != Some(tag) {
+                drop(s);
+                sh.unpin(i);
+                continue;
+            }
+            if s.held {
+                drop(s);
+                sh.wait_io(i, &tag);
+                sh.unpin(i);
+                continue;
+            }
+            let page = s.page.take().expect("a frame holding a block has its page");
+            s.held = true;
+            return Ok(Held {
+                idx: Some(i),
+                page,
+                dirty: new,
+            });
         }
     }
 
     /// `RelationGetNumberOfBlocks`, counting extensions not yet on disk.
     pub fn nblocks(&mut self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> Result<u32> {
-        if let Some(&n) = self.nblocks.get(&(rel, fork)) {
-            return Ok(n);
-        }
-        let n = if fork != Fork::Main && !smgr.exists(&rel, fork) {
-            0
-        } else {
-            smgr.nblocks(&rel, fork)?
-        };
-        self.nblocks.insert((rel, fork), n);
-        Ok(n)
+        self.sh.nblocks(smgr, rel, fork)
     }
 
     /// A page to modify (`ReadBuffer` + exclusive lock + `MarkBufferDirty`).
@@ -594,25 +1127,24 @@ impl Pool {
     ) -> Result<&mut [u8; BLCKSZ]> {
         let tag = (rel, fork, blk);
         if let Some(b) = rel.backend {
-            let lb = self.local.entry(b).or_default();
-            return lb.page(smgr, self.checksums, &mut self.local_counters, tag);
+            let checksums = self.sh.checksums;
+            let w = self.wd_mut();
+            let lb = w.local.entry(b).or_default();
+            return lb.page(smgr, checksums, &mut w.local_counters, tag);
         }
-        let f = self.frames.get_mut();
-        let Some(i) = f.read_in(smgr, tag, &self.touched, None)?.0 else {
-            return Err(invalid_page(&rel, fork, blk));
-        };
-        f.descs[i].dirty = true;
+        self.need_writer();
+        self.hold(smgr, tag, false)?;
+        let h = self.held.get_mut(&tag).unwrap();
+        h.dirty = true;
         (self.touched)
             .entry(tag)
-            .or_insert_with(|| Some(copy_page(f.frame(i))));
-        Ok(self.frames.get_mut().frame_mut(i))
+            .or_insert_with(|| Some(copy_page(&h.page)));
+        Ok(&mut h.page)
     }
 
-    /// The frame holding a shared block, if it's in the pool.
+    /// The page of a shared block held for change under this guard.
     fn frame_of(&mut self, tag: &Tag) -> Option<&mut [u8; BLCKSZ]> {
-        let f = self.frames.get_mut();
-        let i = *f.map.get(tag)?;
-        Some(f.frame_mut(i))
+        self.held.get_mut(tag).map(|h| &mut *h.page)
     }
 
     /// `MarkBufferDirty` without a record: the change to a block made under
@@ -625,8 +1157,7 @@ impl Pool {
     /// since.
     pub fn has_unlogged(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
         let tag = (rel, fork, blk);
-        let f = self.frames.borrow();
-        let p = f.map.get(&tag).map(|&i| f.frame(i));
+        let p = self.held.get(&tag).map(|h| &h.page);
         match (self.touched.get(&tag), p) {
             (Some(Some(before)), Some(p)) => before[..] != p[..],
             (Some(None), Some(p)) => !page::is_new(&p[..]),
@@ -643,13 +1174,7 @@ impl Pool {
     /// `RelationNeedsWAL` for a relation's files: not temporary, and not
     /// unlogged (an unlogged relation has an init fork, which is logged).
     pub fn needs_wal(&mut self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> bool {
-        if rel.backend.is_some() {
-            return false;
-        }
-        fork == Fork::Init
-            || *(self.logged)
-                .entry(rel)
-                .or_insert_with(|| !smgr.exists(&rel, Fork::Init))
+        self.sh.needs_wal(smgr, rel, fork)
     }
 
     /// Copy a block into `buf` (`ReadBuffer` + share lock; the block stays
@@ -664,8 +1189,12 @@ impl Pool {
         buf: &mut [u8; BLCKSZ],
     ) -> Result<()> {
         let tag = (rel, fork, blk);
+        if let Some(h) = self.held.get(&tag) {
+            buf.copy_from_slice(&h.page[..]);
+            return Ok(());
+        }
         if let Some(b) = rel.backend {
-            if let Some(p) = self.local.get(&b).and_then(|l| l.lookup(&tag)) {
+            if let Some(p) = self.wd().local.get(&b).and_then(|l| l.lookup(&tag)) {
                 buf.copy_from_slice(&p[..]);
                 return Ok(());
             }
@@ -675,13 +1204,9 @@ impl Pool {
                 Err(_) => Err(invalid_page(&rel, fork, blk)),
             };
         }
-        let mut f = self.frames.borrow_mut();
-        match f.read_in(smgr, tag, &self.touched, None)?.0 {
-            Some(i) => {
-                buf.copy_from_slice(&f.frame(i)[..]);
-                Ok(())
-            }
-            None => Err(invalid_page(&rel, fork, blk)),
+        match self.sh.read(smgr, tag, buf)? {
+            (_, true) => Ok(()),
+            (_, false) => Err(invalid_page(&rel, fork, blk)),
         }
     }
 
@@ -696,41 +1221,40 @@ impl Pool {
         let blk = self.nblocks(smgr, rel, fork)?;
         let tag = (rel, fork, blk);
         if let Some(b) = rel.backend {
-            let lb = self.local.entry(b).or_default();
-            let p = lb.extend(smgr, self.checksums, &mut self.local_counters, tag)?;
+            let checksums = self.sh.checksums;
+            let sh = self.sh.clone();
+            let w = self.wd_mut();
+            let lb = w.local.entry(b).or_default();
+            let p = lb.extend(smgr, checksums, &mut w.local_counters, tag)?;
             init(&mut p[..]);
-            self.nblocks.insert((rel, fork), blk + 1);
+            sh.set_nblocks(rel, fork, blk + 1);
             return Ok((blk, p));
         }
-        let f = self.frames.get_mut();
-        let i = match f.map.get(&tag) {
-            Some(&i) => i,
-            None => {
-                let i = f.victim(smgr, &self.touched)?;
-                f.install(i, tag, true);
-                i
+        self.need_writer();
+        self.hold(smgr, tag, true)?;
+        {
+            let mut c = lk(&self.sh.counters);
+            if self.bulk {
+                c.ctx[CTX_BULKWRITE].extends += 1;
+            } else {
+                c.extends += 1;
             }
-        };
-        f.descs[i].dirty = true;
-        if self.bulk {
-            f.counters.ctx[CTX_BULKWRITE].extends += 1;
-        } else {
-            f.counters.extends += 1;
         }
-        self.nblocks.insert((rel, fork), blk + 1);
+        self.sh.set_nblocks(rel, fork, blk + 1);
         self.touched.insert(tag, None);
-        let p = self.frames.get_mut().frame_mut(i);
-        p.fill(0);
-        init(&mut p[..]);
-        Ok((blk, p))
+        let h = self.held.get_mut(&tag).unwrap();
+        h.dirty = true;
+        h.page.fill(0);
+        init(&mut h.page[..]);
+        Ok((blk, &mut h.page))
     }
 
     /// Whether block `blk` is in the pool (a buffer hit).
     pub fn is_cached(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
         let tag = (rel, fork, blk);
         match rel.backend {
-            Some(b) => self.local.get(&b).is_some_and(|l| l.is_cached(&tag)),
-            None => self.frames.borrow().map.contains_key(&tag),
+            Some(b) => self.wd().local.get(&b).is_some_and(|l| l.is_cached(&tag)),
+            None => self.held.contains_key(&tag) || self.sh.mapped(&tag).is_some(),
         }
     }
 
@@ -741,15 +1265,18 @@ impl Pool {
         if rel.backend.is_some() {
             return self.is_cached(rel, fork, blk);
         }
-        let f = self.frames.borrow();
-        (f.map.get(&(rel, fork, blk))).is_some_and(|&i| f.descs[i].dirty)
+        let tag = (rel, fork, blk);
+        if let Some(h) = self.held.get(&tag) {
+            return h.dirty || h.idx.is_some_and(|i| self.sh.dirty(i));
+        }
+        self.sh.mapped(&tag).is_some_and(|i| self.sh.dirty(i))
     }
 
     /// `NLocBuffer` of session `backend` (0 until its local buffers are
     /// made), after setting its `num_temp_buffers` to `temp_buffers` if
     /// they aren't made yet.
     pub fn local_buffers(&mut self, backend: u32, temp_buffers: i32) -> i32 {
-        let lb = self.local.entry(backend).or_default();
+        let lb = self.wd_mut().local.entry(backend).or_default();
         lb.set_size(temp_buffers.max(1) as usize);
         lb.nloc_buffer() as i32
     }
@@ -757,18 +1284,24 @@ impl Pool {
     /// `AtProcExit_LocalBuffers`: the session is gone, and with it its
     /// temporary relations.
     pub fn drop_local(&mut self, backend: u32) {
-        self.local.remove(&backend);
+        self.wd_mut().local.remove(&backend);
     }
 
     /// Temporary-relation I/O since startup.
     pub fn local_counters(&self) -> LocalCounters {
-        self.local_counters
+        self.wd().local_counters
     }
 
     /// Forget the shared blocks `drop` picks, unwritten.
     fn drop_where(&mut self, drop: impl Fn(&Tag) -> bool) {
-        self.frames.get_mut().drop_where(&drop);
+        let gone = self.sh.unmap_where(&drop);
+        for (t, h) in self.held.extract_if(|t, _| drop(t)) {
+            if let Some(i) = h.idx {
+                self.sh.put_back_invalid(i, t, h.page);
+            }
+        }
         self.touched.retain(|t, _| !drop(t));
+        self.sh.invalidate(gone);
     }
 
     /// Cut one fork to `n` blocks now (`smgrtruncate` after
@@ -784,11 +1317,13 @@ impl Pool {
         if n >= old {
             return Ok(());
         }
-        if let Some(l) = rel.backend.and_then(|b| self.local.get_mut(&b)) {
+        if let Some(b) = rel.backend
+            && let Some(l) = self.wd_mut().local.get_mut(&b)
+        {
             l.drop_rel(rel, Some((fork, n)));
         }
         self.drop_where(|t| t.0 == rel && t.1 == fork && t.2 >= n);
-        self.nblocks.insert((rel, fork), n);
+        self.sh.set_nblocks(rel, fork, n);
         if smgr.exists(&rel, fork) && smgr.nblocks(&rel, fork)? > n {
             smgr.truncate(&rel, fork, n)?;
         }
@@ -797,13 +1332,15 @@ impl Pool {
 
     /// Drop a relation's pages without writing them (`DropRelationBuffers`).
     pub fn forget(&mut self, rel: RelFileLocator) {
-        if let Some(l) = rel.backend.and_then(|b| self.local.get_mut(&b)) {
+        if let Some(b) = rel.backend
+            && let Some(l) = self.wd_mut().local.get_mut(&b)
+        {
             l.drop_rel(rel, None);
         }
         self.drop_where(|t| t.0 == rel);
-        self.nblocks.retain(|t, _| t.0 != rel);
-        self.frames.get_mut().unsynced.retain(|t| t.0 != rel);
-        self.logged.remove(&rel);
+        wr(&self.sh.nblocks).retain(|t, _| t.0 != rel);
+        lk(&self.sh.unsynced).retain(|t| t.0 != rel);
+        wr(&self.sh.logged).remove(&rel);
     }
 
     /// Empty a relation now, not at commit (`RelationTruncate` to 0 blocks
@@ -816,22 +1353,44 @@ impl Pool {
         Ok(())
     }
 
+    /// Write the dirty blocks `pick` picks (WAL flushed up to each page's
+    /// LSN first): the ones this guard holds, then the frames'. How many.
+    fn write_frames(&mut self, smgr: &Smgr, pick: &impl Fn(&Tag) -> bool) -> Result<u64> {
+        let sh = &*self.sh;
+        let mut n = 0;
+        let mut mine: Vec<&Tag> = self.held.keys().filter(|t| pick(t)).collect();
+        mine.sort_by_key(|t| (t.0.spc, t.0.db, t.0.rel, t.1 as u8, t.2));
+        for t in mine.into_iter().copied().collect::<Vec<_>>() {
+            let h = self.held.get_mut(&t).unwrap();
+            if h.dirty || h.idx.is_some_and(|i| sh.dirty(i)) {
+                sh.flush_wal(smgr, xlog::page_lsn(&h.page[..]))?;
+                sh.write_page(smgr, t, &mut h.page)?;
+                h.dirty = false;
+                if let Some(i) = h.idx {
+                    sh.state[i].fetch_and(!BM_DIRTY, Ordering::Release);
+                }
+                n += 1;
+            }
+        }
+        for (t, i) in sh.dirty_frames(pick) {
+            if self.held.contains_key(&t) {
+                continue;
+            }
+            sh.pin_raw(i);
+            let r = sh.flush_frame(smgr, i, t);
+            sh.unpin(i);
+            n += r? as u64;
+        }
+        Ok(n)
+    }
+
     /// Write `db`'s dirty pages (`FlushDatabaseBuffers`), so a copy of
     /// its files sees them (CREATE DATABASE's file copy).
     pub fn flush_db(&mut self, smgr: &Smgr, db: crate::Db) -> Result<()> {
-        let f = self.frames.get_mut();
-        let dirty: Vec<usize> = (0..f.descs.len())
-            .filter(|&i| {
-                let d = &f.descs[i];
-                d.dirty
-                    && d.tag
-                        .is_some_and(|t| t.0.db == db.oid && t.0.spc == db.tablespace)
-            })
-            .collect();
-        for i in dirty {
-            f.write_buffer(smgr, i)?;
-            f.counters.writes += 1;
-        }
+        let n = self.write_frames(smgr, &|t: &Tag| {
+            t.0.db == db.oid && t.0.spc == db.tablespace
+        })?;
+        lk(&self.sh.counters).writes += n;
         Ok(())
     }
 
@@ -839,39 +1398,34 @@ impl Pool {
     /// checkpoint (`BufferSync` + `ProcessSyncRequests`); the WAL must be
     /// flushed already.
     pub(crate) fn write_dirty(&mut self, smgr: &Smgr) -> Result<()> {
-        let f = self.frames.get_mut();
-        let mut dirty: Vec<(Tag, usize)> = (f.descs.iter().enumerate())
-            .filter(|(_, d)| d.dirty)
-            .map(|(i, d)| (d.tag.unwrap(), i))
+        let n = self.write_frames(smgr, &|_: &Tag| true)?;
+        lk(&self.sh.counters).writes += n;
+        let mut files: Vec<_> = std::mem::take(&mut *lk(&self.sh.unsynced))
+            .into_iter()
             .collect();
-        dirty.sort_by_key(|(t, _)| (t.0.rel, t.1 as u8, t.2));
-        for &(_, i) in &dirty {
-            f.write_buffer(smgr, i)?;
-        }
-        f.counters.writes += dirty.len() as u64;
-        let mut files: Vec<_> = std::mem::take(&mut f.unsynced).into_iter().collect();
         files.sort_by_key(|t| (t.0.rel, t.1 as u8));
         for t in &files {
             smgr.sync_rel(&t.0, t.1)?;
         }
-        f.counters.fsyncs += files.len() as u64;
+        lk(&self.sh.counters).fsyncs += files.len() as u64;
         // Every block is on disk now: smgr knows the sizes.
-        self.nblocks.retain(|t, _| t.0.backend.is_some());
+        wr(&self.sh.nblocks).retain(|t, _| t.0.backend.is_some());
         Ok(())
     }
 
     /// Crash recovery's pool (xlogutils.c): `n` frames and no WAL behind
     /// them, so a victim is written at once (what it replays is on disk).
-    pub(crate) fn for_redo(n: usize, checksums: bool) -> Pool {
-        Pool::with_size(n, SharedWal::default(), checksums)
+    pub(crate) fn for_redo(smgr: &Smgr, n: usize, checksums: bool) -> Pool {
+        let sh = Shared::new(n, SharedWal::default(), checksums, smgr.clone());
+        Pool::new(Arc::new(sh), true)
     }
 
-    /// `XLogReadBufferExtended` (recovery only): the frame of block `blk`,
-    /// pinned until [`Self::redo_unpin`]. `zero` (`RBM_ZERO_AND_LOCK`):
-    /// zeroed and dirty; else read in. A block past the end comes back
-    /// only if `zero` or `extend` (`RBM_ZERO_ON_ERROR`): the fork grows to
-    /// it with zeroed, dirty pages. `None`: past the end, else (`Err`) a
-    /// disk page failing its check.
+    /// `XLogReadBufferExtended` (recovery only): block `blk` held until
+    /// [`Self::redo_unpin`]. `zero` (`RBM_ZERO_AND_LOCK`): zeroed and
+    /// dirty; else read in. A block past the end comes back only if `zero`
+    /// or `extend` (`RBM_ZERO_ON_ERROR`): the fork grows to it with
+    /// zeroed, dirty pages. `false`: past the end, else (`Err`) a disk page
+    /// failing its check.
     pub(crate) fn redo_buffer(
         &mut self,
         smgr: &Smgr,
@@ -880,58 +1434,41 @@ impl Pool {
         blk: u32,
         zero: bool,
         extend: bool,
-    ) -> Result<Option<usize>> {
+    ) -> Result<bool> {
         let n = self.nblocks(smgr, rel, fork)?;
-        let f = self.frames.get_mut();
-        let i = if blk >= n || zero {
+        if blk >= n || zero {
             if blk >= n && !zero && !extend {
-                return Ok(None);
+                return Ok(false);
             }
-            let mut i = 0;
             for b in n.min(blk)..=blk {
-                let tag = (rel, fork, b);
-                i = match f.map.get(&tag) {
-                    Some(&i) => i,
-                    None => {
-                        let i = f.victim(smgr, &self.touched)?;
-                        f.install(i, tag, true);
-                        i
-                    }
-                };
-                f.descs[i].dirty = true;
-                f.frame_mut(i).fill(0);
+                let h = self.hold(smgr, (rel, fork, b), true)?;
+                h.dirty = true;
+                h.page.fill(0);
             }
-            self.nblocks.insert((rel, fork), n.max(blk + 1));
-            i
+            self.sh.set_nblocks(rel, fork, n.max(blk + 1));
         } else {
-            (f.read_in(smgr, (rel, fork, blk), &self.touched, None)?.0)
-                .ok_or_else(|| invalid_page(&rel, fork, blk))?
-        };
-        self.touched.insert((rel, fork, blk), None);
-        Ok(Some(i))
-    }
-
-    /// The page in frame `i` (from [`Self::redo_buffer`]), marked dirty
-    /// if `dirty` (`MarkBufferDirty`).
-    pub(crate) fn redo_frame(&mut self, i: usize, dirty: bool) -> &mut [u8; BLCKSZ] {
-        let f = self.frames.get_mut();
-        f.descs[i].dirty |= dirty;
-        f.frame_mut(i)
-    }
-
-    /// The frame of a block [`Self::redo_buffer`] pinned.
-    pub(crate) fn redo_pinned(&mut self, tag: &Tag) -> Option<usize> {
-        self.frames.get_mut().map.get(tag).copied()
-    }
-
-    /// Let go of the frames pinned for the record just replayed; overflow
-    /// frames (more pinned than the pool holds) are written out and go.
-    pub(crate) fn redo_unpin(&mut self, smgr: &Smgr) -> Result<()> {
-        self.touched.clear();
-        let f = self.frames.get_mut();
-        if f.descs.len() > f.nbuffers() {
-            f.shrink(smgr)?;
+            self.hold(smgr, (rel, fork, blk), false)?;
         }
+        Ok(true)
+    }
+
+    /// The page of a block [`Self::redo_buffer`] holds, marked dirty if
+    /// `dirty` (`MarkBufferDirty`).
+    pub(crate) fn redo_frame(&mut self, tag: &Tag, dirty: bool) -> &mut [u8; BLCKSZ] {
+        let h = self.held.get_mut(tag).expect("redo_buffer holds it");
+        h.dirty |= dirty;
+        &mut h.page
+    }
+
+    /// Whether [`Self::redo_buffer`] holds a block.
+    pub(crate) fn redo_pinned(&self, tag: &Tag) -> bool {
+        self.held.contains_key(tag)
+    }
+
+    /// Let go of the blocks held for the record just replayed.
+    pub(crate) fn redo_unpin(&mut self, _smgr: &Smgr) -> Result<()> {
+        self.touched.clear();
+        self.return_held();
         Ok(())
     }
 
@@ -939,37 +1476,47 @@ impl Pool {
     pub fn forget_db(&mut self, db: crate::Db) {
         let ours = |r: &RelFileLocator| r.db == db.oid && r.spc == db.tablespace;
         self.drop_where(|t| ours(&t.0));
-        self.nblocks.retain(|t, _| !ours(&t.0));
-        self.frames.get_mut().unsynced.retain(|t| !ours(&t.0));
-        self.logged.retain(|r, _| !ours(r));
-        for l in self.local.values_mut() {
+        wr(&self.sh.nblocks).retain(|t, _| !ours(&t.0));
+        lk(&self.sh.unsynced).retain(|t| !ours(&t.0));
+        wr(&self.sh.logged).retain(|r, _| !ours(r));
+        for l in self.wd_mut().local.values_mut() {
             l.retain(|r| !ours(r));
         }
+    }
+
+    /// The frames, for [`Buffers::adopt`].
+    fn into_shared(mut self) -> Arc<Shared> {
+        self.release();
+        self.sh.clone()
     }
 }
 
 impl Buffers {
     pub fn new(smgr: Smgr, control: &crate::ControlFile) -> Buffers {
-        let wal = SharedWal::default();
-        let checksums = control.data_checksum_version > 0;
         Buffers {
-            inner: Mutex::new(Pool::with_size(DEFAULT_NBUFFERS, wal.clone(), checksums)),
-            wal,
+            sh: OnceLock::new(),
+            wal: SharedWal::default(),
             smgr,
             control: control.raw.clone(),
             shut_down: control.state == crate::control::DbState::Shutdowned,
+            checksums: control.data_checksum_version > 0,
             wal_settings: Default::default(),
         }
     }
 
+    fn shared(&self) -> &Arc<Shared> {
+        self.sh
+            .get_or_init(|| Arc::new(self.make_shared(DEFAULT_NBUFFERS)))
+    }
+
+    fn make_shared(&self, n: usize) -> Shared {
+        Shared::new(n, self.wal.clone(), self.checksums, self.smgr.clone())
+    }
+
     /// Make the pool `n` frames (`shared_buffers`, at least 16). Only
-    /// before first use: a pool holding pages keeps its size.
+    /// before first use: a pool in use keeps its size.
     pub fn set_size(&self, n: usize) {
-        let mut p = self.lock();
-        let f = p.frames.get_mut();
-        if f.map.is_empty() && f.descs.len() != n.max(16) {
-            *f = Frames::new(n, self.wal.clone(), f.checksums);
-        }
+        let _ = self.sh.set(Arc::new(self.make_shared(n)));
     }
 
     /// Take over crash recovery's pool ([`Pool::for_redo`]): its frames'
@@ -977,33 +1524,41 @@ impl Buffers {
     /// reset under them). A second pool of the same size would get the
     /// freed memory back from malloc and zero all of it.
     pub fn adopt(&self, redo: Pool) {
-        let mut f = redo.frames.into_inner();
-        let n = f.nbuffers();
-        f.descs = vec![Desc::default(); n];
-        f.map.clear();
-        f.free = (0..n).rev().collect();
-        f.next_victim = 0;
-        f.counters = IoCounters::default();
-        f.wal = self.wal.clone();
-        *self.lock().frames.get_mut() = f;
+        let sh = match Arc::try_unwrap(redo.into_shared()) {
+            Ok(mut sh) => {
+                sh.reset(self.wal.clone());
+                sh
+            }
+            Err(sh) => self.make_shared(sh.nbuffers()),
+        };
+        let _ = self.sh.set(Arc::new(sh));
     }
 
     /// The block I/O counts and the WAL's (zeros if it isn't open).
     pub fn io_counters(&self) -> (IoCounters, xlog::WalStats) {
-        let io = {
-            let p = self.lock();
-            IoCounters {
-                local: p.local_counters,
-                ..p.frames.borrow().counters
-            }
+        let local = self.lock().local_counters();
+        let io = IoCounters {
+            local,
+            ..*lk(&self.shared().counters)
         };
-        let wal = (self.wal.lock().unwrap_or_else(|e| e.into_inner()).as_ref()).map(|w| w.stats);
+        let wal = lk(&self.wal).as_ref().map(|w| w.stats);
         (io, wal.unwrap_or_default())
     }
 
+    /// The pool for changing pages: holds the writer lock until dropped.
     pub fn lock(&self) -> PoolGuard<'_> {
         PoolGuard {
-            pool: self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            pool: Pool::new(self.shared().clone(), true),
+            b: self,
+        }
+    }
+
+    /// The pool for reading pages: each read sees one page as of then,
+    /// as writers go on (no writer lock; a temporary relation's page
+    /// takes it for the read).
+    pub fn share(&self) -> PoolGuard<'_> {
+        PoolGuard {
+            pool: Pool::new(self.shared().clone(), false),
             b: self,
         }
     }
@@ -1017,7 +1572,7 @@ impl Buffers {
         begin: bool,
         f: impl FnOnce(&mut Wal, &Smgr) -> Result<R>,
     ) -> Result<R> {
-        let mut g = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = lk(&self.wal);
         if g.is_none() {
             if !self.shut_down {
                 return Err(error!(
@@ -1039,14 +1594,14 @@ impl Buffers {
 
     /// [`crate::Cluster::take_checkpoint_request`].
     pub fn take_checkpoint_request(&self) -> bool {
-        let mut g = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = lk(&self.wal);
         g.as_mut()
             .is_some_and(|w| std::mem::take(&mut w.checkpoint_wanted))
     }
 
     /// Whether the WAL was opened (something was written).
     pub fn wal_open(&self) -> bool {
-        self.wal.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        lk(&self.wal).is_some()
     }
 
     /// `XLogInsert` of a record whose blocks are pages in `pool` (all
@@ -1059,39 +1614,43 @@ impl Buffers {
                 return Ok(0);
             }
         }
-        let f = pool.frames.get_mut();
-        let mut frames = Vec::with_capacity(rec.blocks.len());
+        pool.need_writer();
         for b in &rec.blocks {
-            let tag = (b.rel, b.fork, b.blk);
-            // Changed under this guard, so pinned in the pool.
-            let i = (f.read_in(&self.smgr, tag, &pool.touched, None)?.0)
-                .ok_or_else(|| invalid_page(&b.rel, b.fork, b.blk))?;
-            frames.push(i);
+            // Changed under this guard, so held already.
+            pool.hold(&self.smgr, (b.rel, b.fork, b.blk), false)?;
         }
-        let pages: Vec<&[u8]> = frames.iter().map(|&i| &f.frame(i)[..]).collect();
-        let lsn = self.with_wal(true, |w, smgr| {
-            let bytes = xlog::assemble(rec, &pages, w.redo);
-            w.insert(smgr, bytes)
-        })?;
-        for (b, &i) in rec.blocks.iter().zip(&frames) {
+        let lsn = {
+            let pages: Vec<&[u8]> = (rec.blocks.iter())
+                .map(|b| &pool.held[&(b.rel, b.fork, b.blk)].page[..])
+                .collect();
+            self.with_wal(true, |w, smgr| {
+                let bytes = xlog::assemble(rec, &pages, w.redo);
+                w.insert(smgr, bytes)
+            })?
+        };
+        for b in &rec.blocks {
             if b.flags & xlog::REGBUF_NO_CHANGE != 0 {
                 continue;
             }
-            let p = f.frame_mut(i);
-            if !page::is_new(&p[..]) {
-                xlog::set_page_lsn(&mut p[..], lsn);
+            let tag = (b.rel, b.fork, b.blk);
+            let h = pool.held.get_mut(&tag).unwrap();
+            if !page::is_new(&h.page[..]) {
+                xlog::set_page_lsn(&mut h.page[..], lsn);
             }
-            let logged = copy_page(p);
-            pool.touched.insert((b.rel, b.fork, b.blk), Some(logged));
+            h.dirty = true;
+            let logged = copy_page(&h.page);
+            pool.touched.insert(tag, Some(logged));
         }
         Ok(lsn)
     }
 
     /// Log the pages changed under the guard being dropped that no record
-    /// covered, as `XLOG_FPI` images (`log_newpages`). New blocks that
-    /// stayed all zeros need nothing (replay extends the file).
+    /// covered, as `XLOG_FPI` images (`log_newpages`), and put back the
+    /// pages held. New blocks that stayed all zeros need nothing (replay
+    /// extends the file).
     fn log_touched(&self, pool: &mut Pool) -> Result<()> {
         if pool.touched.is_empty() {
+            pool.return_held();
             return Ok(());
         }
         let touched = std::mem::take(&mut pool.touched);
@@ -1114,7 +1673,7 @@ impl Buffers {
                 let mut rec = Record::new(xlog::RM_XLOG_ID, xlog::XLOG_FPI, 0);
                 for (i, t) in batch.iter().enumerate() {
                     let std_rel = pool.std_pages.contains(&t.0);
-                    let p = pool.frame_of(t).expect("logged pages are pinned");
+                    let p = pool.frame_of(t).expect("logged pages are held");
                     // log_newpage's page_std: safe to leave out the hole
                     // only if it holds nothing.
                     let std = xlog::page_hole(&p[..])
@@ -1128,6 +1687,7 @@ impl Buffers {
         }
         pool.touched.clear();
         pool.std_pages.clear();
+        pool.return_held();
         Ok(())
     }
 
@@ -1157,35 +1717,87 @@ impl Buffers {
         buf: &mut [u8; BLCKSZ],
         pin: bool,
     ) -> Result<(bool, Option<LocalPin>)> {
-        let mut pool = self.lock();
-        let pool = &mut *pool;
         let tag = (rel, fork, blk);
         if let Some(b) = rel.backend {
-            let lb = pool.local.entry(b).or_default();
-            let (hit, slot) = lb.read(
-                smgr,
-                pool.checksums,
-                &mut pool.local_counters,
-                tag,
-                buf,
-                pin,
-            )?;
+            let mut pool = self.lock();
+            let checksums = pool.sh.checksums;
+            let w = pool.wd_mut();
+            let lb = w.local.entry(b).or_default();
+            let (hit, slot) = lb.read(smgr, checksums, &mut w.local_counters, tag, buf, pin)?;
             return Ok((hit, slot.map(|slot| LocalPin { tag, slot })));
         }
-        let f = pool.frames.get_mut();
-        let (i, hit) = f.read_in(smgr, tag, &pool.touched, Some(buf))?;
-        if let Some(i) = i {
-            buf.copy_from_slice(&f.frame(i)[..]);
-        }
-        Ok((hit, None))
+        Ok((self.shared().read(smgr, tag, buf)?.0, None))
     }
 
     /// Let go of a pin [`Self::read_pinned`] gave.
     pub fn unpin(&self, pin: LocalPin) {
         let mut pool = self.lock();
-        if let Some(l) = pool.local.get_mut(&pin.tag.0.backend.unwrap_or_default()) {
+        if let Some(l) = (pool.wd_mut().local).get_mut(&pin.tag.0.backend.unwrap_or_default()) {
             l.unpin(pin.slot, pin.tag);
         }
+    }
+
+    /// [`Pool::nblocks`], without a guard.
+    pub fn nblocks(&self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> Result<u32> {
+        self.shared().nblocks(smgr, rel, fork)
+    }
+
+    /// [`Pool::is_cached`], without a guard.
+    pub fn is_cached(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
+        match rel.backend {
+            Some(_) => self.lock().is_cached(rel, fork, blk),
+            None => self.shared().mapped(&(rel, fork, blk)).is_some(),
+        }
+    }
+
+    /// Pin a shared block's frame (`IncrBufferRefCount`), reading it in if
+    /// need be: until [`Self::unpin_frame`] it stays in the pool and
+    /// [`Self::pinned`] says so. `None` if it can't be read.
+    pub fn pin_frame(
+        &self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+    ) -> Option<usize> {
+        let sh = self.shared();
+        let tag = (rel, fork, blk);
+        loop {
+            if let Some(i) = sh.lookup_pin(&tag, false) {
+                return Some(i);
+            }
+            match sh.load(smgr, tag).ok()? {
+                Loaded::Mapped(j) => return Some(j),
+                Loaded::Fresh {
+                    idx: Some(v),
+                    page,
+                    ok: true,
+                } => {
+                    sh.pin_raw(v);
+                    sh.put_back(v, page, false);
+                    return Some(v);
+                }
+                Loaded::Fresh {
+                    idx: Some(v), page, ..
+                } => {
+                    sh.put_back_invalid(v, tag, page);
+                    return None;
+                }
+                Loaded::Fresh { idx: None, .. } => return None,
+            }
+        }
+    }
+
+    pub fn unpin_frame(&self, i: usize) {
+        self.shared().unpin(i);
+    }
+
+    /// Whether a shared block's frame is pinned by anyone
+    /// (`ConditionalLockBufferForCleanup` failing).
+    pub fn pinned(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
+        let sh = self.shared();
+        sh.mapped(&(rel, fork, blk))
+            .is_some_and(|i| refcount(sh.state[i].load(Ordering::Acquire)) > 0)
     }
 
     /// Write every dirty page (checksum set first), WAL flushed first, and
@@ -1215,17 +1827,22 @@ mod tests {
         }
     }
 
-    /// Blocks go through a 16-frame pool: dirty victims are written
-    /// before their frame is reused and read back as written; pages
-    /// changed under the guard are pinned, the pool growing past them.
-    #[test]
-    fn sweep_evicts_and_writes_back() {
-        let dir = std::env::temp_dir().join(format!("bufmgr-sweep-{}", std::process::id()));
+    fn scratch(name: &str) -> (std::path::PathBuf, Smgr) {
+        let dir = std::env::temp_dir().join(format!("bufmgr-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("base/5")).unwrap();
         let smgr = Smgr::new(&dir);
         smgr.create(&rel(1), Fork::Main).unwrap();
-        let mut pool = Pool::with_size(16, SharedWal::default(), false);
+        (dir, smgr)
+    }
+
+    /// Blocks go through a 16-frame pool: dirty victims are written
+    /// before their frame is reused and read back as written; with every
+    /// frame held, a page is held without one and written when let go.
+    #[test]
+    fn sweep_evicts_and_writes_back() {
+        let (dir, smgr) = scratch("sweep");
+        let mut pool = Pool::for_redo(&smgr, 16, false);
         for b in 0..40u32 {
             let (blk, p) = (pool.extend(&smgr, rel(1), Fork::Main, |p| {
                 page::init(p, 0);
@@ -1235,9 +1852,9 @@ mod tests {
             assert_eq!(blk, b);
             p[201] = 7;
             pool.touched.clear();
+            pool.return_held();
         }
-        assert_eq!(pool.frames.borrow().map.len(), 16);
-        assert!(pool.frames.borrow().counters.evict_writes >= 24);
+        assert!(lk(&pool.sh.counters).evict_writes >= 24);
         let mut buf = [0u8; BLCKSZ];
         for b in 0..40u32 {
             pool.get(&smgr, false, rel(1), Fork::Main, b, &mut buf)
@@ -1247,15 +1864,73 @@ mod tests {
         for b in 0..16u32 {
             pool.page(&smgr, false, rel(1), Fork::Main, b).unwrap();
         }
-        // All 16 pinned: the pool grows, and shrinks back once unpinned.
+        // All 16 held: the 17th has no frame, and is written when let go.
         pool.page(&smgr, false, rel(1), Fork::Main, 20).unwrap()[202] = 9;
-        assert_eq!(pool.frames.borrow().descs.len(), 17);
+        assert!(pool.held[&(rel(1), Fork::Main, 20)].idx.is_none());
         pool.touched.clear();
-        pool.frames.get_mut().shrink(&smgr).unwrap();
-        assert_eq!(pool.frames.borrow().descs.len(), 16);
+        pool.return_held();
         pool.get(&smgr, false, rel(1), Fork::Main, 20, &mut buf)
             .unwrap();
         assert_eq!(buf[202], 9);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Readers on four threads copy pages while a writer changes them
+    /// through a pool too small to hold them all: no read sees a page
+    /// half changed or another block's page.
+    #[test]
+    fn readers_see_whole_pages() {
+        let (dir, smgr) = scratch("concurrent");
+        let sh = Arc::new(Shared::new(16, SharedWal::default(), false, smgr.clone()));
+        const N: u32 = 64;
+        {
+            let mut w = Pool::new(sh.clone(), true);
+            for b in 0..N {
+                w.extend(&smgr, rel(1), Fork::Main, |p| {
+                    page::init(p, 0);
+                    p[100..104].copy_from_slice(&b.to_le_bytes());
+                })
+                .unwrap();
+                w.touched.clear();
+                w.return_held();
+            }
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|k| {
+                let (sh, smgr, stop) = (sh.clone(), smgr.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut buf = Box::new([0u8; BLCKSZ]);
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let b = (n as u32 * 7 + k) % N;
+                        let (_, ok) = sh.read(&smgr, (rel(1), Fork::Main, b), &mut buf).unwrap();
+                        assert!(ok);
+                        assert_eq!(buf[100..104], b.to_le_bytes(), "block {b}");
+                        assert_eq!(buf[300..308], buf[1000..1008], "torn page {b}");
+                        n += 1;
+                    }
+                    n
+                })
+            })
+            .collect();
+        let mut w = Pool::new(sh.clone(), true);
+        for round in 1..=300u64 {
+            for b in (round as u32 % 5..N).step_by(5) {
+                let p = w.page(&smgr, false, rel(1), Fork::Main, b).unwrap();
+                p[300..308].copy_from_slice(&round.to_le_bytes());
+                std::thread::yield_now();
+                p[1000..1008].copy_from_slice(&round.to_le_bytes());
+            }
+            w.touched.clear();
+            w.return_held();
+        }
+        drop(w);
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

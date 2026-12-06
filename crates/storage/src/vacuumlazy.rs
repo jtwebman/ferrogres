@@ -836,16 +836,21 @@ pub fn prune_wanted(c: &Cluster, rel: RelFileLocator, p: &[u8], o: &PruneOpt) ->
 /// of dead tuples removed for good (for `n_dead_tup`).
 pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Result<Option<u64>> {
     const XLOG_HEAP2_PRUNE_ON_ACCESS: u8 = 0x10;
+    let mut copy = Box::new([0u8; BLCKSZ]);
+    if blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
+        return Ok(None);
+    }
+    // The quick test without the writer lock, again under it.
+    c.buffers
+        .share()
+        .get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut copy)?;
+    if !prune_wanted(c, rel, &copy[..], o) {
+        return Ok(None);
+    }
     let mut pool = c.buffers.lock();
-    {
-        let mut copy = Box::new([0u8; BLCKSZ]);
-        if blk >= pool.nblocks(&c.smgr, rel, Fork::Main)? {
-            return Ok(None);
-        }
-        pool.get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut copy)?;
-        if !prune_wanted(c, rel, &copy[..], o) {
-            return Ok(None);
-        }
+    pool.get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut copy)?;
+    if !prune_wanted(c, rel, &copy[..], o) {
+        return Ok(None);
     }
     // visibilitymap_pin: extends the map (vm_extend's smgr invalidation
     // makes the next insert ask the FSM)
@@ -929,7 +934,7 @@ pub fn vacuum_heap(
         crate::clog::FIRST_NORMAL_XID
     };
     let xid = x.xid_if_any().unwrap_or(0);
-    let rel_pages = c.buffers.lock().nblocks(&c.smgr, rel, Fork::Main)?;
+    let rel_pages = c.buffers.nblocks(&c.smgr, rel, Fork::Main)?;
     let mut out = Outcome {
         rel_pages,
         ..Outcome::default()

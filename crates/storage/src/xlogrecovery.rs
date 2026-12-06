@@ -70,7 +70,7 @@ impl<'a> Redo<'a> {
     fn new(smgr: &'a Smgr, control: &ControlFile, nbuffers: usize) -> Redo<'a> {
         Redo {
             smgr,
-            pool: Pool::for_redo(nbuffers, control.data_checksum_version > 0),
+            pool: Pool::for_redo(smgr, nbuffers, control.data_checksum_version > 0),
             clog: Clog::default(),
             next_xid: control.next_xid,
             next_oid: control.next_oid,
@@ -113,10 +113,10 @@ impl<'a> Redo<'a> {
         extend: bool,
     ) -> Result<Option<&mut [u8; BLCKSZ]>> {
         self.create(rel, fork)?;
-        let Some(i) = (self.pool).redo_buffer(self.smgr, rel, fork, blk, zero, extend)? else {
+        if !(self.pool).redo_buffer(self.smgr, rel, fork, blk, zero, extend)? {
             return Ok(None);
-        };
-        let p = self.pool.redo_frame(i, false);
+        }
+        let p = self.pool.redo_frame(&(rel, fork, blk), false);
         if !zero && !extend && page::is_new(&p[..]) {
             return Ok(None);
         }
@@ -222,8 +222,7 @@ impl<'a> Redo<'a> {
             return Ok(());
         };
         if crate::freespace::redo_set(&mut p[..], heap_blk, avail) && !self.hints_logged {
-            let i = self.pool.redo_pinned(&(rel, Fork::Fsm, blk)).unwrap();
-            self.pool.redo_frame(i, true);
+            self.pool.redo_frame(&(rel, Fork::Fsm, blk), true);
         }
         Ok(())
     }
@@ -332,13 +331,13 @@ impl<'a> Redo<'a> {
         // PageSetLSN + MarkBufferDirty for the pages it changed, then
         // UnlockReleaseBuffer.
         for t in std::mem::take(&mut self.handed) {
-            let Some(i) = self.pool.redo_pinned(&t) else {
+            if !self.pool.redo_pinned(&t) {
                 continue;
-            };
-            let p = self.pool.redo_frame(i, false);
+            }
+            let p = self.pool.redo_frame(&t, false);
             if !page::is_new(&p[..]) && xlog::page_lsn(&p[..]) < r.end {
                 xlog::set_page_lsn(&mut p[..], r.end);
-                self.pool.redo_frame(i, true);
+                self.pool.redo_frame(&t, true);
             }
         }
         self.pool.redo_unpin(self.smgr)
@@ -589,8 +588,7 @@ impl<'a> Redo<'a> {
             let byte = page::HEADER_SIZE + rest as usize / 4;
             p[byte] &= !(0xFFu8 << ((rest % 4) * 2));
             p[byte + 1..].fill(0);
-            let i = self.pool.redo_pinned(&(rel, Fork::Vm, blk)).unwrap();
-            self.pool.redo_frame(i, true);
+            self.pool.redo_frame(&(rel, Fork::Vm, blk), true);
         }
         self.truncate(rel, Fork::Vm, blk + 1)
     }
