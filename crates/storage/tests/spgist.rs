@@ -375,3 +375,135 @@ fn concurrent_writers() {
     s.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// VACUUM passes while one writer keeps moving leaf chains (inserts
+/// into full leaf pages: moveLeafs and picksplits leave redirects),
+/// with page jitter. Half the entries count as dead (their TIDs are in
+/// every pass's set). A chain moved during a pass from a page ahead of
+/// it to one behind it leaves a redirect newer than the pass's horizon,
+/// which the pass must follow (`spgAddPendingTID`): after each pass no
+/// dead entry inserted before it began may be left.
+#[test]
+fn vacuum_follows_new_redirects() {
+    let Some(bin) = bin_dir() else {
+        eprintln!("skipping: stock 19.0 binaries not found");
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = root.join(format!("spgist-redir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(Command::new(bin.join("initdb"))
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--no-instructions",
+            "-D",
+        ])
+        .arg(&dir));
+    let s = Stock::at(&bin, dir.clone());
+    s.start();
+    s.psql("create table s (t text); create index s_t on s using spgist (t); checkpoint;");
+    let q = |sql: &str| -> u32 { s.psql(sql).trim().parse().unwrap() };
+    let db = q("select oid from pg_database where datname = 'postgres'");
+    let rel = q("select relfilenode from pg_class where relname = 's_t'");
+    s.stop();
+    let text = Attr {
+        name: "t".into(),
+        typid: 25,
+        len: -1,
+        byval: false,
+        align: b'i',
+        storage: b'x',
+    };
+    let ops: Arc<dyn types::spgist::SpgOpclass> =
+        types::spgist::opclass("spg_text_config").unwrap().into();
+    let ix = Arc::new(SpgIndex {
+        loc: RelFileLocator {
+            spc: storage::smgr::DEFAULT_TABLESPACE,
+            db,
+            rel,
+            backend: None,
+        },
+        name: "s_t".into(),
+        atts: vec![text],
+        key_varlena: true,
+        config: ops.config(),
+        ops,
+        fillfactor: spgist::DEFAULT_FILLFACTOR,
+    });
+    let c = Arc::new(Cluster::open(&dir).unwrap());
+    c.set_shared_buffers(64);
+    c.set_stress_jitter(200);
+    const N: i32 = 40_000;
+    // index entries only; the odd ones are dead
+    let tid = |i: i32| (100_000 + (i / 100) as u32, (i % 100 + 1) as u16);
+    let dead: Arc<HashSet<Tid>> = Arc::new((1..N).step_by(2).map(tid).collect());
+    // entries inserted so far
+    let inserted = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    struct Done(std::sync::mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let writer = {
+        let (c, ix, inserted) = (c.clone(), ix.clone(), inserted.clone());
+        let done = Done(done_tx.clone());
+        std::thread::spawn(move || {
+            let _done = done;
+            for chunk in 0..N / 500 {
+                let x = Transaction::start(&c);
+                // an xid, as every inserter has (the redirects carry it)
+                x.xid().unwrap();
+                for i in chunk * 500..(chunk + 1) * 500 {
+                    let v = Some(Datum::from_bytes(key(i)));
+                    spgist::insert::insert(&x, &ix, &[v], tid(i)).unwrap();
+                    inserted.store(i + 1, Ordering::Release);
+                }
+                x.commit().unwrap();
+            }
+        })
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let vac = {
+        let (c, ix, stop, dead) = (c.clone(), ix.clone(), stop.clone(), dead.clone());
+        let done = Done(done_tx.clone());
+        std::thread::spawn(move || {
+            let _done = done;
+            let mut passes = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let before = inserted.load(Ordering::Acquire);
+                let x = Transaction::start(&c);
+                spgist::vacuum::bulk_delete(&x, &ix, &dead).unwrap();
+                x.commit().unwrap();
+                let left: Vec<Tid> = spgist::scan::search(&c, &ix, &[], &[], false)
+                    .unwrap()
+                    .into_iter()
+                    .map(|h| h.tid)
+                    .filter(|t| {
+                        dead.contains(t) && ((t.0 - 100_000) * 100 + t.1 as u32 - 1) < before as u32
+                    })
+                    .collect();
+                assert!(
+                    left.is_empty(),
+                    "pass {passes} left {} dead entries: {:?}",
+                    left.len(),
+                    &left[..left.len().min(5)]
+                );
+                passes += 1;
+            }
+            passes
+        })
+    };
+    (done_rx.recv_timeout(Duration::from_secs(120))).expect("the writer or VACUUM is stuck");
+    stop.store(true, Ordering::Relaxed);
+    (done_rx.recv_timeout(Duration::from_secs(60))).expect("VACUUM is stuck");
+    writer.join().unwrap();
+    assert!(vac.join().unwrap() > 0);
+    c.shutdown().unwrap();
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
