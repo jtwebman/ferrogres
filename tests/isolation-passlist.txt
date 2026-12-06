@@ -63,6 +63,7 @@ lock-update-traversal
 matview-write-skew
 merge-delete
 merge-insert-update
+merge-join
 merge-match-recheck
 merge-update
 multiple-cic
