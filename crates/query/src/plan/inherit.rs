@@ -1702,7 +1702,7 @@ impl Planner<'_, '_> {
         rti: usize,
         quals: &[Expr],
         wanted: &[super::indxpath::PathKey],
-    ) -> Result<Option<(Vec<super::indxpath::PathKey>, bool, Vec<storage::Oid>)>> {
+    ) -> Result<Option<PartitionOrder>> {
         let RteKind::Relation {
             relid,
             relkind: b'p',
@@ -1915,6 +1915,11 @@ impl Planner<'_, '_> {
         Ok(paths.into_iter().map(|(p, k, _)| (p, k)).collect())
     }
 }
+
+/// [`Planner::partition_pathkeys`]: the partition key's pathkeys, whether
+/// they were cut short, and the sub-partitioned partitions with several
+/// leaves scanned.
+type PartitionOrder = (Vec<super::indxpath::PathKey>, bool, Vec<storage::Oid>);
 
 /// A plan whose rows come out of a sorted Unique (under projections).
 fn is_unique(mut p: &Plan) -> bool {
