@@ -6248,6 +6248,7 @@ impl Planner<'_, '_> {
                 .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
                 .collect();
             est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+            est.group_keys = g.done_levels.iter().map(|l| l.group_keys).collect();
             est.reltarget_cur = Some(&self.upper_needed);
             est.members = g.done_levels.iter().map(|l| &l.members).collect();
             est.members_cur = Some(&self.members);

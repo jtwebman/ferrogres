@@ -211,6 +211,10 @@ pub struct Level {
     /// The level's Result stands for its (degenerate) aggregation:
     /// RESULT_TYPE_UPPER, shown as `Replaces: Aggregate`.
     pub degenerate_group: bool,
+    /// The query's GROUP BY items as written (before
+    /// `remove_useless_groupby_columns`): selfuncs.c examine_simple_variable
+    /// takes a subquery's column as unique only if it is the one.
+    pub group_keys: usize,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -631,6 +635,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         dead_init,
         dead: false,
         degenerate_group: degenerate_grouping(q),
+        group_keys: q.group_clause.len(),
         grouping_sets: !q.grouping_sets.is_empty(),
         members,
         pruned,
@@ -1437,6 +1442,7 @@ fn glob_estimator<'g>(g: &'g Glob) -> Option<crate::explain::Estimator<'g>> {
         .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
         .collect();
     est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+    est.group_keys = g.done_levels.iter().map(|l| l.group_keys).collect();
     est.members = g.done_levels.iter().map(|l| &l.members).collect();
     Some(est)
 }
@@ -6291,6 +6297,7 @@ impl Planner<'_, '_> {
             .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
             .collect();
         est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+        est.group_keys = g.done_levels.iter().map(|l| l.group_keys).collect();
         est.reltarget_cur = Some(&self.upper_needed);
         est.members = g.done_levels.iter().map(|l| &l.members).collect();
         est.members_cur = Some(&self.members);

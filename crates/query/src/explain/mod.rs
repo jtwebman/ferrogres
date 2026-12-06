@@ -1206,7 +1206,7 @@ fn same_var(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-fn subquery_col(p: &Plan, i: usize, lvl: usize) -> SubCol {
+fn subquery_col(p: &Plan, i: usize, lvl: usize, group_keys: Option<usize>) -> SubCol {
     let Some(mut col) = out_col(p, i, lvl) else {
         return SubCol {
             var: Err(false),
@@ -1268,7 +1268,9 @@ fn subquery_col(p: &Plan, i: usize, lvl: usize) -> SubCol {
                 if let Some(k) = key.filter(|&k| k <= group.len()) {
                     width_var = out_col(child, k - 1, lvl).and_then(|c| plain(&c.expr));
                 }
-                break Err(distinct.unwrap_or(group.len() == 1 && key == Some(1)));
+                // (the GROUP BY as written: one item)
+                let one = group_keys.unwrap_or(group.len()) == 1;
+                break Err(distinct.unwrap_or(one && group.len() == 1 && key == Some(1)));
             }
             Plan::Agg { sets: Some(_), .. } => break Err(false),
             Plan::SetOp { .. } | Plan::RecursiveUnion { .. } | Plan::Append { apprelid: 0, .. } => {
@@ -1319,6 +1321,8 @@ pub struct Estimator<'a> {
     /// Per finished query level, and for the one being planned
     /// (`LVL`): the attnums used above each scan (`reltarget`).
     pub(crate) reltargets: Vec<&'a HashMap<usize, crate::plan::AttSet>>,
+    /// Per finished query level: [`crate::plan::Level::group_keys`].
+    pub(crate) group_keys: Vec<usize>,
     pub(crate) reltarget_cur: Option<&'a HashMap<usize, crate::plan::AttSet>>,
     /// Per finished query level, and the current one: its inheritance
     /// members ([`crate::plan::Level::members`]).
@@ -1345,6 +1349,7 @@ impl<'a> Estimator<'a> {
             pruned: HashMap::new(),
             pruned_rtis: HashSet::new(),
             reltargets: Vec::new(),
+            group_keys: Vec::new(),
             reltarget_cur: None,
             members: Vec::new(),
             members_cur: None,
@@ -1504,6 +1509,7 @@ impl<'a> Ex<'a> {
             .collect();
         e.level_ctes = p.levels.iter().map(|l| &l.ctes[..]).collect();
         e.reltargets = p.levels.iter().map(|l| &l.reltarget).collect();
+        e.group_keys = p.levels.iter().map(|l| l.group_keys).collect();
         e.members = p.levels.iter().map(|l| &l.members).collect();
         e.expr_stats_denied = &p.expr_stats_denied;
         let mut ex = Ex {
@@ -4788,7 +4794,7 @@ impl<'a> Estimator<'a> {
             .insert((lvl, rti), (tuples, tuples, 0));
         let cols = (0..n)
             .map(|i| {
-                let c = subquery_col(child, i, l);
+                let c = subquery_col(child, i, l, self.group_keys.get(l).copied());
                 let width = (c.width_var.filter(|_| !cte)).and_then(|v| self.var_width(&v, l));
                 (c.var, width)
             })
