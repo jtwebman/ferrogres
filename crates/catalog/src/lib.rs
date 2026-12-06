@@ -331,21 +331,54 @@ fn to_row<R: Row>(
 /// Read every visible row of a catalog. `desc` is its full descriptor;
 /// tuples are deformed only up to the last column `R` uses.
 fn read<R: Row>(c: &Cluster, loc: RelFileLocator, desc: &[Attr], relname: &str) -> Result<Vec<R>> {
+    read_from(c, &Source::Latest, loc, desc, relname)
+}
+
+/// [`read`] from `src`.
+fn read_from<R: Row>(
+    c: &Cluster,
+    src: &Source,
+    loc: RelFileLocator,
+    desc: &[Attr],
+    relname: &str,
+) -> Result<Vec<R>> {
     let (idx, n) = row_columns::<R>(desc, relname)?;
     let mut out = Vec::new();
-    for t in c.scan(loc)? {
+    for t in src.scan(c, loc)? {
         out.push(to_row(c, &t?, &desc[..n], &idx, relname)?);
     }
     Ok(out)
 }
 
-/// Every visible row of catalog `R`, found and described by `s`.
-fn read_all<R: Row>(c: &Cluster, s: &CatalogSnapshot) -> Result<Vec<R>> {
+/// Where catalog rows are read from: the latest committed ones, or the
+/// ones a transaction sees with a snapshot.
+pub(crate) enum Source<'a> {
+    Latest,
+    In(&'a storage::Transaction, storage::Snapshot),
+}
+
+impl Source<'_> {
+    fn scan<'c>(&'c self, c: &'c Cluster, loc: RelFileLocator) -> Result<storage::HeapScan<'c>> {
+        Ok(match self {
+            Source::Latest => c.scan(loc)?,
+            Source::In(x, snap) => x.scan(loc, snap)?,
+        })
+    }
+}
+
+/// Every visible row of catalog `R` in `src`, found and described by `s`.
+fn read_all<R: Row>(c: &Cluster, src: &Source, s: &CatalogSnapshot) -> Result<Vec<R>> {
     let name = &s
         .rel(R::RELID)
         .ok_or_else(|| lookup_failed(R::RELID))?
         .relname;
-    read(c, s.locator(c, R::RELID)?, &s.tuple_desc(R::RELID), name)
+    read_from(
+        c,
+        src,
+        s.locator(c, R::RELID)?,
+        &s.tuple_desc(R::RELID),
+        name,
+    )
 }
 
 /// Read the catalogs of `db` into `rows` (`database` already there): all
@@ -446,7 +479,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
     macro_rules! reload {
         ($($f:ident),* $(,)?) => {$(
             if changed!($f) {
-                rows.$f = read_all(c, &s)?;
+                rows.$f = read_all(c, &Source::Latest, &s)?;
             }
         )*};
     }
@@ -498,10 +531,10 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         index,
     );
     if changed!(acls) {
-        rows.acls = acl::read_acls(c, &s, None)?;
+        rows.acls = acl::read_acls(c, &Source::Latest, &s, None)?;
     }
     if changed!(subscription) {
-        rows.subscription = read_all(c, &s)?;
+        rows.subscription = read_all(c, &Source::Latest, &s)?;
         rows.subscription.retain(|s| s.subdbid == db.oid);
     }
     if changed!(proc) || changed!(sqlbody) {
@@ -772,25 +805,38 @@ impl CatalogSnapshot {
 
     /// `self` after a commit that changed shared catalogs: pg_database,
     /// pg_authid, pg_auth_members, pg_db_role_setting, pg_subscription
-    /// and the database and tablespace ACLs reread as committed, plus,
-    /// with `changed = Some((base, ours))` (the committing transaction's,
-    /// in this database), the catalogs it changed ([`Self::merge`]).
-    /// `None` if this database is gone.
+    /// and the database and tablespace ACLs reread as committed, or as
+    /// `x` (the committing transaction, before its commit) sees them with
+    /// a new snapshot, plus, with `changed = Some((base, ours))` (the
+    /// committing transaction's, in this database), the catalogs it
+    /// changed ([`Self::merge`]; as committed only). `None` if this
+    /// database is gone.
     // matches src/backend/utils/cache/inval.c: a shared catalog's
     // invalidations reach the backends of every database
     pub fn reread_shared(
         &self,
         c: &Cluster,
+        x: Option<&storage::Transaction>,
         changed: Option<(&CatalogSnapshot, &CatalogSnapshot)>,
     ) -> Result<Option<CatalogSnapshot>> {
         const SHARED_ACLS: &[Oid] = &[PgDatabase::RELID, PG_TABLESPACE_RELID];
+        debug_assert!(x.is_none() || changed.is_none());
+        let src = match x {
+            // its own writes so far too (curcid as in `reread_where`)
+            Some(x) => {
+                let mut snap = x.unregistered_snapshot();
+                snap.curcid = snap.curcid.saturating_add(1);
+                Source::In(x, snap)
+            }
+            None => Source::Latest,
+        };
         let mut rows = self.rows.clone();
         if let Some((b, o)) = changed {
             fill(c, self.db, &mut rows, Some((&b.rows, &o.rows)))?;
         }
         let desc = bootstrap::desc(bootstrap::PG_DATABASE).expect("bootstrap catalog");
         let loc = c.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)?;
-        rows.database = read(c, loc, &desc, "pg_database")?;
+        rows.database = read_from(c, &src, loc, &desc, "pg_database")?;
         let Some(me) = rows.database.iter().find(|d| d.oid == self.db.oid) else {
             return Ok(None);
         };
@@ -799,14 +845,14 @@ impl CatalogSnapshot {
             tablespace: me.dattablespace,
         };
         // shared catalogs: found and described the same in every database
-        rows.authid = read_all(c, self)?;
-        rows.auth_members = read_all(c, self)?;
-        rows.db_role_setting = read_all(c, self)?;
-        rows.subscription = read_all(c, self)?;
+        rows.authid = read_all(c, &src, self)?;
+        rows.auth_members = read_all(c, &src, self)?;
+        rows.db_role_setting = read_all(c, &src, self)?;
+        rows.subscription = read_all(c, &src, self)?;
         rows.subscription.retain(|s| s.subdbid == db.oid);
         rows.acls.retain(|k, _| !SHARED_ACLS.contains(&k.0));
         rows.acls
-            .extend(acl::read_acls(c, self, Some(SHARED_ACLS))?);
+            .extend(acl::read_acls(c, &src, self, Some(SHARED_ACLS))?);
         Ok(Some(CatalogSnapshot::new(db, rows)))
     }
 

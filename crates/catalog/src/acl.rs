@@ -885,6 +885,7 @@ pub(crate) const ACL_CATALOGS: &[(Oid, &str, Option<&str>, &str)] = &[
 /// those `only` names.
 pub(crate) fn read_acls(
     c: &storage::Cluster,
+    src: &crate::Source,
     s: &CatalogSnapshot,
     only: Option<&[Oid]>,
 ) -> Result<std::collections::HashMap<(Oid, Oid, i16), Acl>> {
@@ -900,7 +901,7 @@ pub(crate) fn read_acls(
         };
         let sub = sub.and_then(pos);
         let last = a.max(k).max(sub.unwrap_or(0));
-        for t in c.scan(s.locator(c, relid)?)? {
+        for t in src.scan(c, s.locator(c, relid)?)? {
             let t = t?;
             // The columns before the ACL are not wanted: skip fetching
             // their TOASTed values.

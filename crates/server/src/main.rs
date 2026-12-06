@@ -85,6 +85,9 @@ pub struct Catalogs {
     /// disk that `map` takes up: a snapshot loaded without the lock is
     /// published only if this didn't move meanwhile.
     generation: AtomicU64,
+    /// Held by whoever changes the catalogs `map` holds (commits, in-place
+    /// updates), before `map`'s lock.
+    committing: Mutex<()>,
 }
 
 impl Catalogs {
@@ -133,6 +136,7 @@ impl Catalogs {
     /// Every database's catalogs reload on next use (a prepared
     /// transaction's DDL committed).
     pub fn invalidate_all(&self) {
+        let _one = self.committing.lock().unwrap();
         let mut m = self.map.lock().unwrap();
         self.generation.fetch_add(1, Ordering::Relaxed);
         m.clear();
@@ -146,6 +150,7 @@ impl Catalogs {
         db: Oid,
         rows: &[(Oid, Oid)],
     ) -> Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)> {
+        let _one = self.committing.lock().unwrap();
         let mut m = self.map.lock().unwrap();
         self.generation.fetch_add(1, Ordering::Relaxed);
         let mut out = None;
@@ -175,10 +180,14 @@ impl Catalogs {
     /// the catalogs we changed are reread from disk (which has both) into
     /// the current snapshot (`CatalogSnapshot::merge`).
     /// `shared`: shared catalogs changed, which every snapshot holds, so
-    /// each rereads them (`CatalogSnapshot::reread_shared`). Holding the
-    /// lock across the commit keeps two committers from both thinking
-    /// they're first, and keeps a session whose lock wait the commit ends
-    /// from taking up the catalogs from before it.
+    /// each rereads them (`CatalogSnapshot::reread_shared`): before the
+    /// commit, as `tx` sees them, so that the map's lock is held only
+    /// across the commit itself.
+    /// One committer at a time (`committing`), so none thinks it's first
+    /// when it isn't and nothing changes the catalogs between a reread
+    /// and its commit. The map's lock across the commit keeps a session
+    /// whose lock wait the commit ends from taking up the catalogs from
+    /// before it.
     // ponytail: no catalog locks, so concurrent DDL on the same names can
     // conflict (stock blocks on the unique indexes; P2-4/P2-5).
     pub fn commit(
@@ -188,41 +197,76 @@ impl Catalogs {
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
         shared: bool,
     ) -> Result<(), PgError> {
-        self.commit_with(|| tx.commit(), db, ddl, shared)
+        let _one = self.committing.lock().unwrap();
+        if !shared {
+            return self.publish(|| tx.commit(), db, ddl);
+        }
+        let c = &self.cluster;
+        let have: Vec<_> = (self.map.lock().unwrap().iter())
+            .map(|(&d, s)| (d, s.clone()))
+            .collect();
+        let mut next = HashMap::new();
+        for (d, cur) in have {
+            let from = match &ddl {
+                Some((base, ours)) if d == db => match Arc::ptr_eq(&cur, base) {
+                    true => ours,
+                    false => continue,
+                },
+                _ => &cur,
+            };
+            if let Ok(Some(new)) = from.reread_shared(c, Some(&tx), None) {
+                next.insert(d, (cur, Arc::new(new)));
+            }
+        }
+        let mut m = self.map.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        tx.commit()?;
+        // The rest (loaded meanwhile, failed, or this database's after
+        // someone else's DDL) rereads now, as committed.
+        m.retain(|&d, cur| {
+            if let Some((from, new)) = next.get(&d)
+                && Arc::ptr_eq(cur, from)
+            {
+                *cur = new.clone();
+                return true;
+            }
+            let changed = (ddl.as_ref())
+                .filter(|_| d == db)
+                .map(|(b, o)| (&**b, &**o));
+            match cur.reread_shared(c, None, changed) {
+                Ok(Some(new)) => {
+                    *cur = Arc::new(new);
+                    true
+                }
+                Ok(None) | Err(_) => false,
+            }
+        });
+        Ok(())
     }
 
-    /// [`Catalogs::commit`] with the commit itself done by `commit`.
+    /// [`Catalogs::commit`] without shared catalog changes, the commit
+    /// itself done by `commit`.
     pub fn commit_with(
         &self,
         commit: impl FnOnce() -> storage::Result<()>,
         db: Oid,
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
-        shared: bool,
+    ) -> Result<(), PgError> {
+        let _one = self.committing.lock().unwrap();
+        self.publish(commit, db, ddl)
+    }
+
+    /// `commit`, then database `db`'s changes published (`committing` held).
+    fn publish(
+        &self,
+        commit: impl FnOnce() -> storage::Result<()>,
+        db: Oid,
+        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
     ) -> Result<(), PgError> {
         let mut m = self.map.lock().unwrap();
         self.generation.fetch_add(1, Ordering::Relaxed);
         commit()?;
-        if shared {
-            // Reread only the shared catalogs (and this database's
-            // changes): reloading everything stalled every session.
-            let c = &self.cluster;
-            m.retain(|&d, cur| {
-                let new = match &ddl {
-                    Some((base, ours)) if d == db && Arc::ptr_eq(cur, base) => {
-                        ours.reread_shared(c, None)
-                    }
-                    Some((base, ours)) if d == db => cur.reread_shared(c, Some((base, ours))),
-                    _ => cur.reread_shared(c, None),
-                };
-                match new {
-                    Ok(Some(new)) => {
-                        *cur = Arc::new(new);
-                        true
-                    }
-                    Ok(None) | Err(_) => false,
-                }
-            });
-        } else if let Some((base, ours)) = ddl {
+        if let Some((base, ours)) = ddl {
             match m.get(&db) {
                 Some(cur) if Arc::ptr_eq(cur, &base) => {
                     m.insert(db, ours);
@@ -261,7 +305,7 @@ impl query::XactEnd for EndHook {
     ) -> Result<Arc<CatalogSnapshot>, PgError> {
         if commit {
             self.catalogs
-                .commit_with(|| x.restart(true, start_time), self.db, ddl, false)?;
+                .commit_with(|| x.restart(true, start_time), self.db, ddl)?;
         } else {
             x.restart(false, start_time)?;
         }
@@ -346,6 +390,7 @@ fn start() -> Result<(), PgError> {
             cluster: cluster.clone(),
             map: Mutex::new(HashMap::from([(template1.db.oid, template1)])),
             generation: AtomicU64::new(0),
+            committing: Mutex::new(()),
         }),
         cluster,
         checkpointing: Mutex::new(false),
