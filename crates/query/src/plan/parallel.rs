@@ -321,7 +321,10 @@ impl super::Planner<'_, '_> {
                         && self.cat.aggregate(a.aggfnoid).is_some_and(|ag| {
                             ag.aggcombinefn != 0
                                 && (ag.aggtranstype != INTERNAL
-                                    || (ag.aggserialfn != 0 && ag.aggdeserialfn != 0))
+                                    || (ag.aggserialfn != 0
+                                        && ag.aggdeserialfn != 0
+                                        && (ag.aggserialfn != F_ARRAY_AGG_SERIALIZE
+                                            || args_send_receive(self.cat, a))))
                         });
                 }
                 ok
@@ -566,4 +569,20 @@ pub(crate) fn debug_gather(cat: &CatalogSnapshot, env: Option<&Env>, ok: bool, p
         },
         _ => plan,
     }
+}
+
+/// pg_proc `array_agg_serialize`.
+const F_ARRAY_AGG_SERIALIZE: Oid = 6294;
+
+/// parse_agg.c `agg_args_support_sendreceive`: array_agg's serialization
+/// sends its inputs, so they need send/receive functions (and an
+/// anonymous record can't be received).
+fn args_send_receive(cat: &CatalogSnapshot, a: &crate::nodes::Aggref) -> bool {
+    a.args.iter().all(|t| {
+        let ty = t.expr.typ();
+        ty != 2249 // RECORDOID
+            && cat
+                .typ(ty)
+                .is_some_and(|p| p.typbyval || (p.typsend != 0 && p.typreceive != 0))
+    })
 }
