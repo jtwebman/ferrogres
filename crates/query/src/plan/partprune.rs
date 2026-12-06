@@ -165,7 +165,15 @@ fn mask(
     use crate::exec::expr::{Layout, compile};
     let cat = cx.io.cat;
     let mut eval = |e: &Expr| compile(cat, e, &Layout::new())?.eval(&[], cx, None);
-    let pr = prune(cat, p.relid, rti, &p.quals, target, &mut eval, Some(cx.io.dt))?;
+    let pr = prune(
+        cat,
+        p.relid,
+        rti,
+        &p.quals,
+        target,
+        &mut eval,
+        Some(cx.io.dt),
+    )?;
     Ok(p.parts.iter().map(|o| pr.leaves.contains(o)).collect())
 }
 

@@ -1411,7 +1411,8 @@ impl<'a> Ex<'a> {
                 ..
             } => {
                 used.insert((lvl, *rti));
-                // RETURNING's Vars are the first result relation's
+                // ExplainPreScanNode: RETURNING's Vars are the first result
+                // relation's
                 if let (false, Some(c)) = (returning.is_empty(), children.first()) {
                     used.insert((lvl, c.rti));
                 }
@@ -1434,7 +1435,9 @@ impl<'a> Ex<'a> {
                         .unwrap_or_else(|_| vec![true; children.len()]);
                     fn scans(p: &Plan, lvl: usize, out: &mut HashSet<(usize, usize)>) {
                         out.extend(deparse::scanrelid(p).map(|r| (lvl, r)));
-                        same_level_children(p).into_iter().for_each(|c| scans(c, lvl, out));
+                        same_level_children(p)
+                            .into_iter()
+                            .for_each(|c| scans(c, lvl, out));
                     }
                     for (c, _) in children.iter().zip(&mask).filter(|(_, k)| !**k) {
                         scans(c, lvl, &mut self.pruned_rtis);
@@ -3435,12 +3438,16 @@ impl<'a> Ex<'a> {
                 }
             }
             // show_modifytable_info: the target tables of an inherited
-            // UPDATE/DELETE, those initial pruning left (labeltargets).
+            // UPDATE/DELETE, those initial pruning left (labeltargets;
+            // matches nodeModifyTable.c ExecInitModifyTable's es_unpruned_relids).
             Plan::ModifyTable {
                 operation,
                 children,
                 ..
-            } if children.iter().any(|c| !self.pruned_rtis.contains(&(lvl, c.rti))) => {
+            } if children
+                .iter()
+                .any(|c| !self.pruned_rtis.contains(&(lvl, c.rti))) =>
+            {
                 let op = match operation {
                     CmdType::Update => "Update",
                     CmdType::Delete => "Delete",

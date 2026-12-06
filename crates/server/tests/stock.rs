@@ -5156,6 +5156,30 @@ fn partition_prune() {
     assert!(a == b, "partition_prune.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-283: `sql/partition_prune_runtime.sql` (ModifyTable targets removed
+/// by initial pruning, stable cross-type comparisons, Parallel Append
+/// pruning, MERGE's FROM-less source subquery) through psql: identical
+/// output.
+#[test]
+fn partition_prune_runtime() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "partition_prune_runtime.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "partition_prune_runtime.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("Subplans Removed: 4"), "stock:\n{a}");
+    assert!(
+        a == b,
+        "partition_prune_runtime.sql: {}",
+        first_diff(&a, &b)
+    );
+}
+
 /// P1-219: `sql/append_index_paths.sql` (Append members' own access paths:
 /// parameterized Appends of index scans under nested loops, reparameterized
 /// seq scans, run-time pruning with nested loop params and initplans,

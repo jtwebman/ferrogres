@@ -6244,7 +6244,7 @@ impl Planner<'_, '_> {
                     &qual,
                     partprune::Target::Check,
                     &mut |_| unreachable!("checking evaluates nothing"),
-                None,
+                    None,
                 )?
             } else {
                 Default::default()
@@ -7710,7 +7710,11 @@ fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune
             | Plan::IndexScan { scanrelid, .. }
             | Plan::BitmapHeapScan { scanrelid, .. }
             | Plan::TidScan { scanrelid, .. } => *scanrelid,
-            _ => return crate::explain::plan_children(p).into_iter().find_map(|c| member(c, members)),
+            _ => {
+                return crate::explain::plan_children(p)
+                    .into_iter()
+                    .find_map(|c| member(c, members));
+            }
         };
         members.iter().find(|c| c.rti == r).map(|c| c.relid)
     }
