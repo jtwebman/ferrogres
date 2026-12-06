@@ -5904,8 +5904,24 @@ impl Builder<'_> {
             return;
         };
         let movable = |c: &Expr| {
-            (c.vars().iter()).all(|v| v.varlevelsup > 0 || v.varno == r || outer.contains(&v.varno))
+            let vars = c.vars();
+            (vars.iter()).all(|v| v.varlevelsup > 0 || v.varno == r || outer.contains(&v.varno))
+                && vars.iter().any(|v| v.varlevelsup == 0 && v.varno == r)
                 && !func_volatility(self.cat, c, b'v')
+        };
+        // (a class's clause: the outer member first, create_join_clause)
+        let orient = |c: Expr| match &c {
+            Expr::Op(o)
+                if o.args.len() == 2
+                    && varnos(&o.args[0]) == BTreeSet::from([r])
+                    && varnos(&o.args[1]).is_subset(outer)
+                    && (self.clauses.iter().enumerate()).any(|(i, x)| {
+                        self.ec.of.contains_key(&i) && (*x == c || commute(self.cat, x) == c)
+                    }) =>
+            {
+                commute(self.cat, &c)
+            }
+            _ => c,
         };
         let mut lists: Vec<&mut Vec<Expr>> = match jointype {
             JoinType::Inner => vec![joinqual, qual],
@@ -5917,7 +5933,8 @@ impl Builder<'_> {
                 .into_iter()
                 .partition(|c| movable(c));
             **list = kept;
-            for mut c in moved {
+            for c in moved {
+                let mut c = orient(c);
                 crate::nodes::read::map_vars(&mut c, 0, &mut |v, depth| {
                     if v.varlevelsup != 0 || depth != 0 || v.varno == r {
                         return None;
