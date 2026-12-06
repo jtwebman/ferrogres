@@ -1426,12 +1426,14 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.command_type == CmdType::Merge {
         merge::merge_join(&mut q);
     }
+    // (the sublinks pulled up are folded again below, like stock's
+    // preprocess_expression after pull_up_sublinks)
+    let fold = g.env.and_then(|e| e.fold);
+    let before = fold.map(|_| (q.rtable.clone(), q.jointree.clone()));
     if g.env.is_some() {
         sublinks::pull_up_sublinks(g.cat, &mut q);
     }
     inline_ctes(g, &mut q)?;
-    let fold = g.env.and_then(|e| e.fold);
-    let before = fold.map(|_| (q.rtable.clone(), q.jointree.clone()));
     let mut phv_rels = BTreeSet::new();
     if g.env.is_some() {
         let n0 = q.rtable.len();

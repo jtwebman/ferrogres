@@ -7,16 +7,15 @@
 //! EXISTS (...)` an anti join. The joins stack on top of the FROM list in
 //! the order the conjuncts come; the join search reorders them.
 //!
-//! `NOT IN` becomes an anti join when neither side can be NULL.
+//! `NOT IN` becomes an anti join when neither side can be NULL; `x IN
+//! (VALUES ...)` of constants becomes `x = ANY (array)`.
 //!
 //! ponytail: only the WHERE (not JOIN/ON quals) of a SELECT, UPDATE,
-//! DELETE or MERGE, no
-//! VALUES-to-array conversion (`x IN (VALUES ...)` of constants stays a
-//! subplan), and a subquery is flattened only if it is the IN's own and
+//! DELETE or MERGE, and a subquery is flattened only if it is the IN's own and
 //! simple; a correlated IN subquery that isn't simple stays a subplan.
 
 use super::cost::func_volatility;
-use super::{conjuncts, rels_of, simple_values};
+use super::{conjuncts, rels_of};
 use crate::nodes::read::map_query_vars;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
@@ -46,7 +45,13 @@ pub(super) fn pull_up_sublinks(cat: &CatalogSnapshot, q: &mut Query) {
     conjuncts(w, &mut cs);
     let mut kept = Vec::new();
     let mut joins: Vec<(JoinTree, Option<usize>)> = Vec::new();
-    for c in cs {
+    for mut c in cs {
+        if let Expr::SubLink(s) = &c
+            && s.sub_link_type == SubLinkType::Any
+            && let Some(saop) = values_to_any(cat, s)
+        {
+            c = saop;
+        }
         let made = match &c {
             Expr::SubLink(s) if s.sub_link_type == SubLinkType::Exists => {
                 convert_exists(cat, q, s, false, &available).map(|j| (j, None))
@@ -314,10 +319,6 @@ fn convert_any(
     if upper.is_empty() || !upper.is_subset(available) || func_volatility(cat, test, b'v') {
         return None;
     }
-    // ponytail: convert_VALUES_to_ANY would make it `= ANY (array)`
-    if simple_values(sub).is_some() {
-        return None;
-    }
     let outs: Vec<&TargetEntry> = sub.target_list.iter().filter(|t| !t.resjunk).collect();
     let rti = q.rtable.len() + 1;
     // ponytail: a correlated subquery that won't be flattened stays a
@@ -529,6 +530,77 @@ fn nonnullable(cat: &CatalogSnapshot, q: &Query, nulled: &BTreeSet<usize>, e: &E
         Expr::Relabel(r) => nn(&r.arg),
         _ => false,
     }
+}
+
+/// `convert_VALUES_to_ANY`: `x op ANY (VALUES (c1), (c2), ...)` of two or
+/// more rows that are constants (after folding) is `x op ANY ('{c1,c2}')`.
+fn values_to_any(cat: &CatalogSnapshot, s: &SubLink) -> Option<Expr> {
+    let v = &s.subselect;
+    // (a test folded to a constant already: stock folds after this, so
+    // the array it makes folds to that constant)
+    if let Some(k @ Expr::Const(_)) = &s.testexpr
+        && v.target_list.len() == 1
+        && v.limit_count.is_none()
+        && v.limit_offset.is_none()
+        && let [rte] = &v.rtable[..]
+        && let RteKind::Values { lists, .. } = &rte.kind
+        && lists.len() >= 2
+        && !lists.iter().flatten().any(|e| func_volatility(cat, e, b'v'))
+    {
+        return Some(k.clone());
+    }
+    let Some(Expr::Op(o)) = s.testexpr.as_ref() else {
+        return None;
+    };
+    if o.args.len() != 2
+        || v.target_list.len() > 1
+        || v.limit_count.is_some()
+        || v.limit_offset.is_some()
+        || !v.sort_clause.is_empty()
+        || v.rtable.len() != 1
+    {
+        return None;
+    }
+    let RteKind::Values { lists, .. } = &v.rtable[0].kind else {
+        return None;
+    };
+    if lists.len() < 2 || lists.iter().flatten().any(|e| func_volatility(cat, e, b'v')) {
+        return None;
+    }
+    let rightop = &o.args[1];
+    let mut exprs = Vec::new();
+    for l in lists {
+        let mut value = rightop.clone();
+        sublink_params_to_vars(&mut value, &|id| (id == 1).then(|| l[0].clone()));
+        super::fold_consts(cat, &mut value);
+        if !matches!(value, Expr::Const(_)) {
+            return None;
+        }
+        exprs.push(value);
+    }
+    // make_SAOP_expr
+    let ct = rightop.typ();
+    let at = cat.typ(ct).map_or(0, |t| t.typarray);
+    if at == 0 {
+        return None;
+    }
+    let mut arr = Expr::Array(ArrayExpr {
+        array_typeid: at,
+        array_collid: v.target_list.first()?.expr.collation(),
+        element_typeid: ct,
+        elements: exprs,
+        multidims: false,
+        location: Loc(-1),
+    });
+    super::fold_consts(cat, &mut arr);
+    Some(Expr::ScalarArrayOp(ScalarArrayOpExpr {
+        opno: o.opno,
+        opfuncid: o.opfuncid,
+        use_or: true,
+        inputcollid: o.inputcollid,
+        args: vec![o.args[0].clone(), arr],
+        location: Loc(-1),
+    }))
 }
 
 /// `convert_testexpr`: the sublink's output Params become `f`'s Vars.
