@@ -65,7 +65,7 @@ pub struct BtScan<'a> {
 /// `_bt_getrootheight`: the level of the fast root (0 with no root yet),
 /// for the planner's descent costs.
 pub fn tree_height(c: &Cluster, ix: &BtIndex) -> Result<u32> {
-    let p = read_page(&c.buffers.lock(), c, ix, BTREE_METAPAGE)?;
+    let p = read_page(&c.buffers.share(), c, ix, BTREE_METAPAGE)?;
     let m = read_meta(&p[..], &ix.name)?;
     Ok(if m.root == P_NONE { 0 } else { m.fastlevel })
 }
@@ -158,10 +158,20 @@ impl<'a> BtScan<'a> {
         self
     }
 
+    /// The pool to read pages through: a serializable scan's excludes
+    /// writers, so a leaf's SIREAD lock is in place before any insert
+    /// into it (stock holds the leaf's share lock meanwhile).
+    fn pool(&self) -> crate::bufmgr::PoolGuard<'_> {
+        match self.ssi {
+            Some(_) => self.c.buffers.lock(),
+            None => self.c.buffers.share(),
+        }
+    }
+
     /// Page `blk`; a leaf gets its SIREAD lock while the pages are locked,
     /// so no insert slips in between.
     fn page(&self, blk: u32) -> Result<Page> {
-        let pool = self.c.buffers.lock();
+        let pool = self.pool();
         let p = read_page(&pool, &self.c, &self.ix, blk)?;
         if self.ssi.is_some() && blk != BTREE_METAPAGE && is_leaf(&p[..]) {
             crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, Some(blk));
@@ -238,7 +248,7 @@ impl<'a> BtScan<'a> {
             anynullkeys: false,
         };
         let found = {
-            let mut pool = self.c.buffers.lock();
+            let mut pool = self.pool();
             let mut r = Rel {
                 pool: &mut pool,
                 c: &self.c,

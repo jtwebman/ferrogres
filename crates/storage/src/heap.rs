@@ -898,7 +898,7 @@ pub struct HeapScan<'a> {
     /// cursor's FETCHes.
     pin: Option<crate::bufmgr::LocalPin>,
     /// The block we hold a pin on (the page being read).
-    pinned: Option<u32>,
+    pinned: Option<crate::BufPin>,
 }
 
 impl<'a> HeapScan<'a> {
@@ -960,8 +960,8 @@ impl<'a> HeapScan<'a> {
 
     /// Let go of the page we were on (`ReleaseBuffer`).
     fn unpin(&mut self) {
-        if let Some(b) = self.pinned.take() {
-            self.cluster.unpin(self.rel, b);
+        if let Some(p) = self.pinned.take() {
+            self.cluster.unpin(p);
         }
     }
 
@@ -1000,8 +1000,7 @@ impl<'a> HeapScan<'a> {
             c.buffers
                 .read(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
         }
-        c.pin(self.rel, blkno);
-        self.pinned = Some(blkno);
+        self.pinned = Some(c.pin(self.rel, blkno));
         self.max_off = if page::is_new(&self.page[..]) {
             0
         } else {

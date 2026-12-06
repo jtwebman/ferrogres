@@ -28,7 +28,7 @@ fn offsets(offs: &[u16]) -> Vec<u8> {
 // ponytail: aborted inserts only; real dead-tuple collection is VACUUM's
 // heap pass (P2-9).
 pub fn dead_heap_tids(c: &Cluster, rel: RelFileLocator) -> Result<HashSet<Tid>> {
-    let nblocks = c.buffers.lock().nblocks(&c.smgr, rel, Fork::Main)?;
+    let nblocks = c.buffers.nblocks(&c.smgr, rel, Fork::Main)?;
     let mut out = HashSet::new();
     let mut p = new_page();
     for blk in 0..nblocks {

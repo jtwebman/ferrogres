@@ -1746,12 +1746,10 @@ impl AfterQueue {
                     _ => Vec::new(),
                 },
             };
-            for &(l, b) in &pins {
-                cx.cluster.pin(l, b);
-            }
+            let pins: Vec<_> = pins.iter().map(|&(l, b)| cx.cluster.pin(l, b)).collect();
             let r = Self::fire_one(cx, &e, &trans, &mut q);
-            for &(l, b) in &pins {
-                cx.cluster.unpin(l, b);
+            for p in pins {
+                cx.cluster.unpin(p);
             }
             r?;
         }

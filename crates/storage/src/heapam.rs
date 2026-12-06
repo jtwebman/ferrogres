@@ -90,7 +90,7 @@ fn tuple_on(p: &[u8], tid: Tid) -> Result<HeapTuple> {
 
 /// The tuple at `tid` whatever its visibility, `None` if there is none.
 pub fn read_tuple(c: &Cluster, rel: RelFileLocator, tid: Tid) -> Result<Option<HeapTuple>> {
-    if tid.0 >= c.buffers.lock().nblocks(&c.smgr, rel, Fork::Main)? {
+    if tid.0 >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
         return Ok(None);
     }
     let mut buf = Box::new([0u8; BLCKSZ]);
@@ -112,7 +112,7 @@ pub fn hot_search(
     (blk, off): Tid,
     mut visible: impl FnMut(&HeapTuple) -> Result<bool>,
 ) -> Result<Option<HeapTuple>> {
-    if blk >= c.buffers.lock().nblocks(&c.smgr, rel, Fork::Main)? {
+    if blk >= c.buffers.nblocks(&c.smgr, rel, Fork::Main)? {
         return Ok(None);
     }
     let mut p = Box::new([0u8; BLCKSZ]);

@@ -45,7 +45,7 @@ pub fn heap_scan(
 ) -> Result<ScanStats> {
     let c = x.cluster();
     let oldest: TransactionId = c.removable_horizon(rel, x.top_xid_if_any().unwrap_or(0));
-    let nblocks = c.buffers.lock().nblocks(&c.smgr, rel, Fork::Main)?;
+    let nblocks = c.buffers.nblocks(&c.smgr, rel, Fork::Main)?;
     let mut stats = ScanStats::default();
     let mut p = new_page();
     for blk in 0..nblocks {
