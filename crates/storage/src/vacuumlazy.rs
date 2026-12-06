@@ -96,6 +96,11 @@ pub fn vm_status(pool: &crate::bufmgr::Pool, c: &Cluster, rel: RelFileLocator, b
     (p[page::HEADER_SIZE + rest as usize / 4] >> ((rest % 4) * 2)) & 3
 }
 
+/// `VM_ALL_VISIBLE(rel, blk)`.
+pub fn vm_all_visible(c: &Cluster, rel: RelFileLocator, blk: u32) -> bool {
+    vm_status(&c.buffers.lock(), c, rel, blk) & VM_ALL_VISIBLE != 0
+}
+
 /// `visibilitymap_pin` + `visibilitymap_set`: the map block, extended
 /// (zero pages, initialized when used) as needed.
 fn vm_set(
@@ -905,7 +910,13 @@ pub fn vacuum_heap(
     bulk_delete: &mut dyn FnMut(&std::collections::HashSet<Tid>) -> Result<()>,
 ) -> Result<Outcome> {
     let c = x.cluster();
-    let oldest = c.oldest_nonremovable(Some(x));
+    // vacuum_get_cutoffs: GetOldestNonRemovableTransactionId(rel), only
+    // ours for a temporary relation (temp_oldest_nonremovable)
+    let oldest = if rel.backend.is_some() {
+        c.removable_horizon(rel, x.top_xid_if_any().unwrap_or(0))
+    } else {
+        c.oldest_nonremovable(Some(x))
+    };
     // vacuum_get_cutoffs
     let freeze_limit = if params.freeze {
         oldest
