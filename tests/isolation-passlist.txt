@@ -81,6 +81,9 @@ partition-key-update-2
 partition-key-update-3
 partition-key-update-4
 plpgsql-toast
+predicate-gin
+predicate-gist
+predicate-hash
 predicate-lock-hot-tuple
 project-manager
 propagate-lock-delete
