@@ -6205,6 +6205,7 @@ impl Planner<'_, '_> {
                     &qual,
                     partprune::Target::Planner,
                     &mut |_| unreachable!("the planner prunes with constants only"),
+                    None,
                 )?;
                 self.inh
                     .get_mut(&rti)
@@ -6243,6 +6244,7 @@ impl Planner<'_, '_> {
                     &qual,
                     partprune::Target::Check,
                     &mut |_| unreachable!("checking evaluates nothing"),
+                None,
                 )?
             } else {
                 Default::default()

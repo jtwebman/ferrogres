@@ -2431,6 +2431,7 @@ impl<'a> Solver<'_, 'a> {
                 &quals,
                 super::partprune::Target::Check,
                 &mut |_| unreachable!("checking evaluates nothing"),
+                None,
             )
             .ok()?;
             if (rt.mutable || rt.exec_param) && !rt.contradictory {
