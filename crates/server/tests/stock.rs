@@ -3034,6 +3034,72 @@ fn createdb_no_stall() {
     );
 }
 
+/// Shared-catalog DDL (roles, ALTER DATABASE) doesn't stall other
+/// sessions (P1-144): each commit once dropped every database's catalog
+/// snapshot, and the next query anywhere reloaded it under the global
+/// Catalogs mutex. Sessions in another database still see each change as
+/// soon as its commit returns.
+#[test]
+fn shared_ddl_no_stall() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    let mut c = difftest::Session::connect(config(&ours)).unwrap();
+    c.run("create database nostall_db", None, false, false);
+    let mut other = config(&ours);
+    other.dbname = "nostall_db".into();
+    let mut v = difftest::Session::connect(other).unwrap();
+    let has_row = |o: difftest::client::Outcome| o.msgs.iter().any(|m| matches!(m, B::DataRow(_)));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let worst = std::thread::scope(|s| {
+        let probe = s.spawn(|| {
+            let mut p = difftest::Session::connect(config(&ours)).unwrap();
+            p.run("select 1", None, false, false);
+            let mut worst = Duration::ZERO;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let t = Instant::now();
+                p.run("select count(*) from pg_class", None, false, false);
+                worst = worst.max(t.elapsed());
+            }
+            worst
+        });
+        for i in 0..20 {
+            c.run(&format!("create role nostall_r{i}"), None, false, false);
+            let q = format!("select 1 from pg_roles where rolname = 'nostall_r{i}'");
+            assert!(has_row(v.run(&q, None, false, false)), "role {i} not seen");
+            c.run(
+                &format!("alter database nostall_db connection limit {i}"),
+                None,
+                false,
+                false,
+            );
+            let q = format!("select 1 from pg_database where datconnlimit = {i}");
+            assert!(has_row(v.run(&q, None, false, false)), "limit {i} not seen");
+            c.run(
+                &format!("alter role nostall_r{i} createdb"),
+                None,
+                false,
+                false,
+            );
+            let q =
+                format!("select 1 from pg_roles where rolname = 'nostall_r{i}' and rolcreatedb");
+            assert!(
+                has_row(v.run(&q, None, false, false)),
+                "createdb {i} not seen"
+            );
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        probe.join().unwrap()
+    });
+    eprintln!("worst probe {worst:?}");
+    assert!(
+        worst < Duration::from_millis(50),
+        "a trivial query took {worst:?} while roles and databases changed"
+    );
+}
+
 /// Other sessions in the database: CREATE DATABASE from it and DROP
 /// DATABASE wait 5 s, then fail with stock's DETAIL; FORCE ends them.
 #[test]
