@@ -2540,8 +2540,10 @@ pub enum Plan {
         /// Arguments are over the input row (the first columns of `layout`).
         aggs: Vec<Aggref>,
         /// GROUPING() calls (after the aggregates in the output, as
-        /// `(AGG_VARNO, -1 - i)`): the group key columns of their arguments.
-        grouping: Vec<Vec<usize>>,
+        /// `(AGG_VARNO, -1 - i)`): the group key columns of their arguments,
+        /// with the argument as written where it isn't the group key
+        /// expression itself (EXPLAIN shows it: setrefs.c leaves it).
+        grouping: Vec<Vec<(usize, Option<Expr>)>>,
         /// Grouping sets: then `group` is every group key (each set's
         /// columns not in it come out NULL) and `hashed` is None.
         sets: Option<Box<AggSets>>,

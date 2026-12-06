@@ -1177,6 +1177,9 @@ pub(crate) struct Ex<'a> {
     /// function it computes prints bare, one from below parenthesized
     /// (get_variable).
     cur_window: std::cell::Cell<*const Plan>,
+    /// Deparsing a window function's arguments: an aggregate they read is
+    /// the child's output column, parenthesized (get_variable).
+    win_args: std::cell::Cell<bool>,
     /// The indexed expressions of the index-only scan's quals being shown:
     /// stock's INDEX_VAR Vars over a non-Var index column print
     /// parenthesized (ruleutils.c get_special_variable).
@@ -1271,6 +1274,7 @@ impl<'a> Ex<'a> {
             printed: HashSet::new(),
             minmax_levels: HashSet::new(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
+            win_args: std::cell::Cell::new(false),
             index_exprs: RefCell::default(),
             trivial: HashSet::new(),
             windows: HashMap::new(),
@@ -1692,6 +1696,16 @@ impl<'a> Ex<'a> {
         let sh = shown(child, lvl);
         keys.map(|(col, sk)| {
             let mut s = match out_col(child, col, lvl).or_else(|| out_col(sh.p, col, sh.lvl)) {
+                // a group key over a ProjectSet: its tlist entry, a bare SRF
+                // call unparenthesized
+                Some(c)
+                    if group
+                        && sk.is_none()
+                        && matches!(sh.p, Plan::ProjectSet { .. })
+                        && !matches!(child, Plan::Sort { .. }) =>
+                {
+                    self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
+                }
                 // a Group Key over an aggregating child names its aggregate
                 // as that child's tlist has it (show_sort_group_keys)
                 Some(c)
@@ -2013,7 +2027,13 @@ impl<'a> Ex<'a> {
                     ("Aggregate".into(), "Aggregate", Some("Plain"), None)
                 }
                 // create_group_path: grouping without aggregates
-                Plan::Agg { aggs, hashed, .. } if aggs.is_empty() && hashed.is_none() => {
+                // (GROUPING() makes it an Agg: parseCheckAggregates sets hasAggs)
+                Plan::Agg {
+                    aggs,
+                    hashed,
+                    grouping,
+                    ..
+                } if aggs.is_empty() && grouping.is_empty() && hashed.is_none() => {
                     ("Group".into(), "Group", None, None)
                 }
                 Plan::Agg {
@@ -4544,7 +4564,7 @@ impl<'a> Estimator<'a> {
                 layout,
                 split,
                 child,
-                ..
+                grouping,
             } => {
                 let input = self.est(child, lvl);
                 let mut trans = QualCost::default();
@@ -4705,7 +4725,7 @@ impl<'a> Estimator<'a> {
                         rows: ng,
                         width: input.width,
                     }
-                } else if aggs.is_empty() {
+                } else if aggs.is_empty() && grouping.is_empty() {
                     // cost_group
                     let ng = self.groups(child, lvl, group.iter().map(|k| k.col), input.rows);
                     Est {

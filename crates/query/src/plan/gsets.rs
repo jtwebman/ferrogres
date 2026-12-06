@@ -91,6 +91,21 @@ pub(super) fn preprocess(
     Ok(d)
 }
 
+/// The first rollup's groupClause (sortgrouprefs) of `q`'s grouping
+/// sets: what `group_pathkeys` sorts on (standard_qp_callback).
+pub(super) fn first_rollup(q: &crate::nodes::Query) -> Vec<u32> {
+    let gsets = crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, None)
+        .unwrap_or_default();
+    let unsortable: Vec<u32> = (q.group_clause.iter())
+        .filter(|g| g.sortop == 0)
+        .map(|g| g.tle_sort_group_ref)
+        .collect();
+    preprocess(gsets, &unsortable, &[], &q.sort_clause)
+        .ok()
+        .and_then(|d| d.rollups.into_iter().next())
+        .map_or_else(Vec::new, |r| r.clause)
+}
+
 /// `extract_rollup_sets`: the fewest chains of sets ordered by inclusion
 /// (each chain smallest first, the empty sets in the first one).
 fn extract_rollup_sets(sets: Vec<Vec<u32>>) -> Vec<Vec<Vec<u32>>> {
@@ -292,19 +307,23 @@ impl super::Planner<'_, '_> {
         &self,
         input: Plan,
         aggs: Vec<Aggref>,
-        grouping: Vec<Vec<usize>>,
+        grouping: Vec<Vec<(usize, Option<Expr>)>>,
         layout: Vec<(usize, i16)>,
         tlist: Vec<Expr>,
         qual: Vec<Expr>,
         ordered: bool,
+        pos: &[usize],
+        (presorted, cheapest): (bool, bool),
     ) -> Result<Vec<(Plan, super::Sorted)>> {
         let (q, cat) = (self.q, self.cat);
         let gc = &q.group_clause;
-        let col = |r: u32| {
+        // a sortgroupref's GROUP BY item, and its input column
+        let gci = |r: u32| {
             gc.iter()
                 .position(|g| g.tle_sort_group_ref == r)
                 .unwrap_or(0)
         };
+        let col = |r: u32| pos[gci(r)];
         let procs: Vec<Option<(Oid, Oid)>> = gc
             .iter()
             .map(|g| super::group_hash_procs(cat, g.eqop, super::sgc_type(q, g)))
@@ -360,7 +379,8 @@ impl super::Planner<'_, '_> {
         let can_sort = !d.rollups.is_empty() || unsortable.is_empty();
         let can_hash = !gc.is_empty() && !ordered && d.any_hashable;
         let mut out: Vec<(Vec<Rollup>, bool)> = Vec::new();
-        if can_sort && !d.rollups.is_empty() {
+        // (an input that isn't the cheapest is used only presorted)
+        if can_sort && !d.rollups.is_empty() && (presorted || cheapest) {
             // The input sorted for the first rollup (is_sorted).
             if can_hash && d.any_hashable {
                 let mut rollups: Vec<Rollup> = Vec::new();
@@ -416,7 +436,7 @@ impl super::Planner<'_, '_> {
                 out.push((d.rollups.clone(), true));
             }
         }
-        if can_hash {
+        if can_hash && cheapest {
             // The cheapest (unsorted) input: everything hashed.
             let fits = entry * total_groups <= hash_mem || d.rollups.is_empty();
             if fits && d.rollups.iter().all(|r| r.hashable) {
@@ -465,10 +485,10 @@ impl super::Planner<'_, '_> {
         }
         // create_groupingsets_plan
         let key = |r: u32| -> Result<SortKey> {
-            let c = col(r);
-            if gc[c].sortop != 0 {
-                let e = &q.target_list[super::sort_group_col(&q.target_list, &gc[c])].expr;
-                super::sort_key(cat, &gc[c], c, Some(e.collation()))
+            let (i, c) = (gci(r), col(r));
+            if gc[i].sortop != 0 {
+                let e = &q.target_list[super::sort_group_col(&q.target_list, &gc[i])].expr;
+                super::sort_key(cat, &gc[i], c, Some(e.collation()))
             } else {
                 Ok(SortKey {
                     col: c,
@@ -479,6 +499,12 @@ impl super::Planner<'_, '_> {
                 })
             }
         };
+        // group_pathkeys' GROUP BY items
+        let first: Vec<SortGroupClause> = (first_rollup(q).iter())
+            .filter_map(|&r| gc.iter().find(|g| g.tle_sort_group_ref == r))
+            .cloned()
+            .collect();
+        let sort_refs: Vec<u32> = self.sort_refs(&first).into_iter().map(|k| k.0).collect();
         let group = (gc.iter())
             .map(|g| key(g.tle_sort_group_ref))
             .collect::<Result<Vec<_>>>()?;
@@ -507,7 +533,7 @@ impl super::Planner<'_, '_> {
                     .map(|&x| key(x))
                     .collect::<Result<Vec<_>>>()?;
                 let hashed = if r.is_hashed {
-                    let procs = r.clause.iter().map(|&x| procs[col(x)].unwrap()).collect();
+                    let procs = r.clause.iter().map(|&x| procs[gci(x)].unwrap()).collect();
                     let nbuckets = match &est {
                         Some(e) => e.cp.hashagg_buckets_in(
                             entry as usize,
@@ -528,7 +554,13 @@ impl super::Planner<'_, '_> {
                 let sort = !r.is_hashed && !first_sort;
                 if !r.is_hashed && first_sort {
                     first_sort = false;
-                    input_keys = Some(keys.clone());
+                    input_keys = Some(
+                        sort_refs
+                            .iter()
+                            .filter(|x| r.clause.contains(x))
+                            .map(|&x| key(x))
+                            .collect::<Result<Vec<_>>>()?,
+                    );
                 }
                 ar.push(AggRollup {
                     keys,
@@ -543,30 +575,14 @@ impl super::Planner<'_, '_> {
             let by = one_sorted.then(|| {
                 (rollups[0].clause.iter())
                     .take_while(|r| common.contains(r))
-                    .map(|&x| gc[col(x)].clone())
+                    .map(|&x| gc[gci(x)].clone())
                     .collect::<Vec<_>>()
             });
-            let child = match input_keys.filter(|k| sorted_input && !k.is_empty()) {
-                Some(mut keys) => Plan::Sort {
-                    keys: {
-                        // group_pathkeys: a key equal to an earlier one is redundant
-                        let Plan::Result { tlist: it, .. } = &input else {
-                            unreachable!()
-                        };
-                        let mut seen: Vec<&SortKey> = Vec::new();
-                        let all = std::mem::take(&mut keys);
-                        for k in &all {
-                            if !seen.iter().any(|s| {
-                                it[s.col] == it[k.col]
-                                    && (s.cmp_proc, s.reverse, s.nulls_first)
-                                        == (k.cmp_proc, k.reverse, k.nulls_first)
-                            }) {
-                                seen.push(k);
-                                keys.push(k.clone());
-                            }
-                        }
-                        keys
-                    },
+            // make_ordered_path: sorted on group_pathkeys (the first
+            // rollup's keys, without redundant ones) unless it is already
+            let child = match input_keys.filter(|k| sorted_input && !presorted && !k.is_empty()) {
+                Some(keys) => Plan::Sort {
+                    keys,
                     exprs: Vec::new(),
                     presorted: 0,
                     child: Box::new(input.clone()),

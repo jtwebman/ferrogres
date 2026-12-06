@@ -4930,6 +4930,14 @@ fn groupingsets() {
     assert!(sum.statements > 150, "{sum:?}");
 }
 
+/// `sql/gsets_plans.sql` (P1-269: grouping sets over presorted inputs,
+/// GROUPING() arguments' SubPlans, group input column order, SRF keys,
+/// window arguments over aggregates); plans and results, both protocols.
+#[test]
+fn gsets_plans() {
+    difftest_file("gsets_plans.sql", include_str!("sql/gsets_plans.sql"), 15);
+}
+
 /// P1-68: `sql/explainanalyze.sql` (EXPLAIN ANALYZE across node types and
 /// formats, memory sizes masked) through `difftest`, simple protocol: zero
 /// differences.
