@@ -385,6 +385,7 @@ pub(super) fn is_simple(cat: &CatalogSnapshot, sub: &Query) -> bool {
         && sub.limit_offset.is_none()
         && sub.limit_count.is_none()
         && sub.locked.is_empty()
+        && sub.row_marks.is_empty()
         && sub.cte_list.is_empty()
         && !sub
             .target_list
