@@ -1066,6 +1066,7 @@ fn lock_for_change<'c>(
 ) -> Result<Result<(PoolGuard<'c>, HeapTuple, bool), TmFailure>> {
     let c = x.cluster();
     let cid = x.command_id(true);
+    x.set_oldest_member();
     // kept across a start over: we stay at the head of the line
     let mut tuplock = TupLock::of(x, rel, tid, mode);
     loop {
@@ -1206,6 +1207,7 @@ pub fn lock_tuple(
 ) -> Result<Result<(), TmFailure>> {
     let c = x.cluster();
     x.command_id(true);
+    x.set_oldest_member();
     let mut first = true;
     let mut tuplock = TupLock::of(x, rel, tid, mode);
     let mut skip_tuple_lock = false;

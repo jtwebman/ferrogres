@@ -591,6 +591,9 @@ pub struct Transaction {
     pub(crate) sxact: Cell<Option<u64>>,
     /// [`Transaction::stable_latest_xid`]'s value once read (0: not yet).
     stable_xid: Cell<TransactionId>,
+    /// `OldestMemberMXactId` of our backend: the next multixact at our
+    /// first row lock, update or delete; we are a member of none older.
+    oldest_member: Cell<Option<u32>>,
 }
 
 /// One level of a transaction (`TransactionStateData`'s xid parts).
@@ -658,6 +661,15 @@ impl Transaction {
             accessed_temp: Cell::new(false),
             sxact: Cell::new(None),
             stable_xid: Cell::new(0),
+            oldest_member: Cell::new(None),
+        }
+    }
+
+    /// `MultiXactIdSetOldestMember`: before an operation that may put our
+    /// xid in a multixact.
+    pub(crate) fn set_oldest_member(&self) {
+        if self.oldest_member.get().is_none() {
+            self.oldest_member.set(Some(self.cluster.multixact_counters().next));
         }
     }
 
@@ -1496,6 +1508,7 @@ impl Transaction {
         self.last_subid.set(1);
         self.cid.set(FIRST_COMMAND_ID);
         self.cid_used.set(false);
+        self.oldest_member.set(None);
         *self.combos.borrow_mut() = Combos::default();
         self.done.set(false);
         self.start_time.set(start_time);
@@ -1586,10 +1599,8 @@ impl Transaction {
                 commit_rels: self.pending_rels(true, 0),
                 abort_rels: self.pending_rels(false, 0),
                 locks: locks.clone(),
-                // AtPrepare_MultiXact. ponytail: the oldest multixact, not
-                // the next one at the transaction's first row lock (we
-                // don't track that): keeps more multixacts readable.
-                oldest_member: Some(c.multixact_counters().oldest),
+                // AtPrepare_MultiXact
+                oldest_member: self.oldest_member.get(),
                 pred_xact: pred.as_ref().map(|p| p.0),
                 pred_locks: pred.map(|p| p.1).unwrap_or_default(),
             }
