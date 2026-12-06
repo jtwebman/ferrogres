@@ -6202,7 +6202,26 @@ impl Planner<'_, '_> {
     }
 
     fn scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
-        let (plan, params) = self.rel_scan(rti)?;
+        let (mut plan, mut params) = self.rel_scan(rti)?;
+        // an inheritance parent's LATERAL TABLESAMPLE: its members' samples
+        // read the nested loop's parameters
+        if self.inh.contains_key(&rti) && self.q.rte(rti).tablesample.is_some() {
+            fn samples<'p>(p: &'p mut Plan, out: &mut Vec<&'p mut Expr>) {
+                match p {
+                    Plan::SeqScan {
+                        sample: Some(ts), ..
+                    } => out.extend(ts.exprs_mut()),
+                    Plan::Append { children, .. } => {
+                        children.iter_mut().for_each(|c| samples(c, out))
+                    }
+                    Plan::Result { child: Some(c), .. } => samples(c, out),
+                    _ => {}
+                }
+            }
+            let mut exprs = Vec::new();
+            samples(&mut plan, &mut exprs);
+            params.extend(lateral_params(self.g, exprs.into_iter(), 0));
+        }
         if self.virt.contains_key(&rti) {
             if let Some(mut paths) = self.scan_paths.remove(&rti) {
                 for p in &mut paths {

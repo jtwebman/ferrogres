@@ -834,15 +834,6 @@ impl Planner<'_, '_> {
         if let Some(ts) = &mut sample {
             ts.fract = Some(self.sample_fract(ts));
         }
-        if sample
-            .as_ref()
-            .is_some_and(|ts| ts.exprs().any(|e| !e.vars().is_empty()))
-        {
-            // ponytail: needs the Append's parameters; partition_join has one.
-            return Err(crate::analyze::not_supported(
-                "LATERAL references in TABLESAMPLE of an inheritance parent",
-            ));
-        }
         // the Merge Append's keys: the ORDER BY's columns among `cols`
         let mut merge = Vec::new();
         if let Some((w, clauses)) = order
