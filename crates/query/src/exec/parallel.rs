@@ -940,6 +940,9 @@ impl SharedHash {
                 }
             }
         }
+        // ponytail: the leader doesn't read its queues while it waits
+        // here, so a worker still building that fills its queue with
+        // notices holds the build up until a cancel.
         let attach = {
             let mut st = self.lock();
             st.attached += usize::from(!st.done);

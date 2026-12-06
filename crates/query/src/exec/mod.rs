@@ -459,13 +459,13 @@ impl ExecCx<'_> {
         }
     }
 
-    /// `CHECK_FOR_INTERRUPTS` for a query cancel.
     /// The state parallel-aware node `p` shares with the other
     /// participants of its Gather, if workers run it.
     pub(crate) fn shared(&self, p: &Plan) -> Option<parallel::Shared> {
         self.pscans.borrow().get(&instr::key(p)).cloned()
     }
 
+    /// `CHECK_FOR_INTERRUPTS` for a query cancel.
     pub fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(AtOrd::Relaxed) {
             return Err(error!(
