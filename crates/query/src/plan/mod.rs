@@ -4037,7 +4037,11 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
     // create_ordered_paths' apply_projection_to_path), the merge keys
     // naming its columns.
     if qual.is_empty()
-        && let Some(Plan::Gather { child: sorted, merge, .. }) = child.as_deref_mut()
+        && let Some(Plan::Gather {
+            child: sorted,
+            merge,
+            ..
+        }) = child.as_deref_mut()
         && !merge.is_empty()
     {
         let vars = srf_input_vars(&tlist);
@@ -4046,10 +4050,17 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
                 .position(|v| v.varno == RESULT_VARNO && v.varattno == a)
         };
         let keys: Option<Vec<SortKey>> = (merge.iter())
-            .map(|k| Some(SortKey { col: pos(k.col as i16 + 1)?, ..k.clone() }))
+            .map(|k| {
+                Some(SortKey {
+                    col: pos(k.col as i16 + 1)?,
+                    ..k.clone()
+                })
+            })
             .collect();
         if let Some(keys) = keys
-            && vars.iter().all(|v| v.varno == RESULT_VARNO && v.varlevelsup == 0)
+            && vars
+                .iter()
+                .all(|v| v.varno == RESULT_VARNO && v.varlevelsup == 0)
         {
             for e in tlist.iter_mut() {
                 crate::nodes::read::map_vars(e, 0, &mut |v, d| {
@@ -4062,7 +4073,14 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
                 });
             }
             *merge = keys;
-            let inner = std::mem::replace(&mut **sorted, Plan::Result { tlist: Vec::new(), qual: Vec::new(), child: None });
+            let inner = std::mem::replace(
+                &mut **sorted,
+                Plan::Result {
+                    tlist: Vec::new(),
+                    qual: Vec::new(),
+                    child: None,
+                },
+            );
             **sorted = Plan::Result {
                 tlist: vars.into_iter().map(Expr::Var).collect(),
                 qual: Vec::new(),
@@ -4330,7 +4348,10 @@ fn make_sort_input_target(
             let Expr::Var(o) = out_var(col, &me) else {
                 unreachable!()
             };
-            Some(Expr::Var(Var { varlevelsup: d, ..o }))
+            Some(Expr::Var(Var {
+                varlevelsup: d,
+                ..o
+            }))
         });
     }
     let plan = Plan::Result {

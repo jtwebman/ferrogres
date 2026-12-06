@@ -877,9 +877,10 @@ fn reorders_result(tlist: &[Expr], c: &Plan) -> bool {
     let layout = c.layout();
     matches!(pass_through_scan(c), Plan::Result { .. })
         && !(tlist.len() == layout.len()
-            && tlist.iter().zip(&layout).all(
-                |(e, &(n, a))| matches!(e, Expr::Var(v) if (v.varno, v.varattno) == (n, a)),
-            ))
+            && tlist
+                .iter()
+                .zip(&layout)
+                .all(|(e, &(n, a))| matches!(e, Expr::Var(v) if (v.varno, v.varattno) == (n, a))))
 }
 
 fn shown(p: &Plan, lvl: usize) -> Shown<'_> {
@@ -1988,6 +1989,11 @@ impl<'a> Ex<'a> {
                         && !through_append(child, k.ctx) =>
                 {
                     self.deparse(&k.expr, k.ctx, k.lvl, prefix, true)
+                }
+                // a constant sort column of the child's tlist is shown as
+                // it is (ruleutils.c: a Const needs no parentheses)
+                Some(c) if sk.is_some() && matches!(*c.expr, Expr::Const(_)) => {
+                    self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
                 }
                 // a collation-only RelabelType (COLLATE in ORDER BY) shows its argument
                 Some(mut c) if sk.is_some() => {
