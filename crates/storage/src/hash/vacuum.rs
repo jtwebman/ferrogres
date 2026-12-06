@@ -33,7 +33,7 @@ pub fn dead_heap_tids(c: &Cluster, rel: RelFileLocator) -> Result<HashSet<Tid>> 
     let mut p = new_page();
     for blk in 0..nblocks {
         c.buffers
-            .lock()
+            .share()
             .get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut p)?;
         if page::is_new(&p[..]) {
             continue;
@@ -61,7 +61,7 @@ pub fn dead_heap_tids(c: &Cluster, rel: RelFileLocator) -> Result<HashSet<Tid>> 
 /// heap rows and those splits left behind, squeezing the buckets.
 pub fn bulk_delete(x: &Transaction, ix: &HashIndex, dead: &HashSet<Tid>) -> Result<Stats> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut r = Rel {
         pool: &mut pool,
         c,
@@ -70,39 +70,47 @@ pub fn bulk_delete(x: &Transaction, ix: &HashIndex, dead: &HashSet<Tid>) -> Resu
         name: &ix.name,
         xid: x.xid_if_any().unwrap_or(0),
     };
-    let (_, m) = r.meta()?;
-    let (orig_maxbucket, orig_ntuples) = (m.maxbucket, m.ntuples);
+    let (_, mut cm) = r.meta()?;
+    let (orig_maxbucket, orig_ntuples) = (cm.maxbucket, cm.ntuples);
     let mut stats = Stats::default();
     let mut cur_bucket = 0;
     let mut cur_maxbucket = orig_maxbucket;
     let mut cb = |t: Tid| dead.contains(&t);
-    loop {
+    let (mut mp, mut m) = loop {
         while cur_bucket <= cur_maxbucket {
-            let (_, m) = r.meta()?;
-            let blk = m.bucket_to_blkno(cur_bucket);
-            let p = r.read(blk, LH_BUCKET_PAGE)?;
+            let blk = cm.bucket_to_blkno(cur_bucket);
+            // out-wait the scans of the bucket
+            let pin = r.pin(blk)?;
+            let p = r.cleanup_lock(blk, LH_BUCKET_PAGE, &pin)?;
             let f = flag(&p[..]);
             let split_cleanup =
                 f & LH_BUCKET_BEING_SPLIT == 0 && f & LH_BUCKET_NEEDS_SPLIT_CLEANUP != 0;
+            // split since our copy of the metapage: its masks are needed
+            // to tell which tuples the split moved
+            if split_cleanup && prev(&p[..]) > cm.maxbucket {
+                cm = r.meta()?.1;
+            }
             bucketcleanup(
                 &mut r,
                 cur_bucket,
                 blk,
-                (m.maxbucket, m.highmask, m.lowmask),
+                (cm.maxbucket, cm.highmask, cm.lowmask),
                 Some(&mut stats),
                 split_cleanup,
                 Some(&mut cb),
             )?;
+            drop(pin);
             cur_bucket += 1;
         }
-        let (_, m) = r.meta()?;
+        let (mp, m) = r.meta_lock()?;
         if cur_maxbucket != m.maxbucket {
             cur_maxbucket = m.maxbucket;
+            cm = m;
+            r.unlock(HASH_METAPAGE)?;
             continue;
         }
-        break;
-    }
-    let (mut mp, mut m) = r.meta()?;
+        break (mp, m);
+    };
     if orig_maxbucket == m.maxbucket && orig_ntuples == m.ntuples {
         m.ntuples = stats.num_index_tuples;
     } else {
@@ -115,13 +123,17 @@ pub fn bulk_delete(x: &Transaction, ix: &HashIndex, dead: &HashSet<Tid>) -> Resu
         m.ntuples.to_le_bytes().to_vec(),
         vec![(0, HASH_METAPAGE, REGBUF_STANDARD, vec![])],
     )?;
+    r.unlock(HASH_METAPAGE)?;
     Ok(stats)
 }
 
 /// `hashbucketcleanup`: drop the tuples of bucket `cur_bucket` (primary
 /// page `bucket_blk`) the callback names and, with `split_cleanup`, those
 /// a split copied to another bucket; then squeeze the bucket if anything
-/// went.
+/// went and no one else has it pinned. Called with the primary page
+/// cleanup-locked (and pinned by the caller till the end), which it lets
+/// go. The chain's pages are locked in turn, the next before the last
+/// one goes, so a scan that started behind us never gets ahead.
 pub(crate) fn bucketcleanup(
     r: &mut Rel,
     cur_bucket: u32,
@@ -133,13 +145,8 @@ pub(crate) fn bucketcleanup(
 ) -> Result<()> {
     let mut blk = bucket_blk;
     let mut bucket_dirty = false;
+    let mut p = r.read(bucket_blk, LH_BUCKET_PAGE)?;
     loop {
-        let flags = if blk == bucket_blk {
-            LH_BUCKET_PAGE
-        } else {
-            LH_OVERFLOW_PAGE
-        };
-        let mut p = r.read(blk, flags)?;
         let mut deletable = Vec::new();
         for off in 1..=page::max_offset(&p[..]) {
             let t = item(&p[..], off);
@@ -186,7 +193,13 @@ pub(crate) fn bucketcleanup(
         if nextblk == INVALID_BLOCK {
             break;
         }
-        blk = nextblk;
+        let np = r.lock(nextblk, LH_OVERFLOW_PAGE)?;
+        r.unlock(blk)?;
+        (blk, p) = (nextblk, np);
+    }
+    if blk != bucket_blk {
+        r.unlock(blk)?;
+        r.lock(bucket_blk, LH_BUCKET_PAGE)?;
     }
     if split_cleanup {
         let mut p = r.read(bucket_blk, LH_BUCKET_PAGE)?;
@@ -198,26 +211,36 @@ pub(crate) fn bucketcleanup(
             vec![(0, bucket_blk, REGBUF_STANDARD, vec![])],
         )?;
     }
-    if bucket_dirty {
-        squeezebucket(r, cur_bucket, bucket_blk)?;
+    // squeezing reorders the chain's tuples: not under a scan
+    if bucket_dirty && r.cleanup_ok(bucket_blk, 1) {
+        squeezebucket(r, cur_bucket, bucket_blk)
+    } else {
+        r.unlock(bucket_blk)
     }
-    Ok(())
 }
 
 /// `_hash_squeezebucket`: move tuples from the end of the bucket chain to
 /// the free space nearer its start, freeing the overflow pages emptied.
+/// Called with the primary page cleanup-locked, which it lets go. The
+/// write page is locked all along (the next one before the last goes),
+/// so inserts and scans that came after stay behind it; the read page
+/// is past it.
 fn squeezebucket(r: &mut Rel, bucket: u32, bucket_blk: u32) -> Result<()> {
     let _ = bucket;
     let mut wblk = bucket_blk;
     let mut wp = r.read(wblk, LH_BUCKET_PAGE)?;
     if next(&wp[..]) == INVALID_BLOCK {
-        return Ok(());
+        return r.unlock(wblk);
     }
-    let mut rblk;
+    let mut rblk = INVALID_BLOCK;
     let mut rp = wp.clone();
     loop {
-        rblk = next(&rp[..]);
-        rp = r.read(rblk, LH_OVERFLOW_PAGE)?;
+        let n = next(&rp[..]);
+        if rblk != INVALID_BLOCK {
+            r.unlock(rblk)?;
+        }
+        rblk = n;
+        rp = r.lock(rblk, LH_OVERFLOW_PAGE)?;
         if next(&rp[..]) == INVALID_BLOCK {
             break;
         }
@@ -235,6 +258,11 @@ fn squeezebucket(r: &mut Rel, bucket: u32, bucket_blk: u32) -> Result<()> {
                 let itemsz = t.len().next_multiple_of(8);
                 while free_space_multi(&wp[..], itups.len() + 1) < all_tups_size + itemsz {
                     let next_w = next(&wp[..]);
+                    let next_wp = if next_w != rblk {
+                        Some(r.lock(next_w, LH_OVERFLOW_PAGE)?)
+                    } else {
+                        None
+                    };
                     let mut moved = false;
                     if !itups.is_empty() {
                         let offs = pgaddmultitup(r, &mut wp[..], &itups)?;
@@ -258,11 +286,12 @@ fn squeezebucket(r: &mut Rel, bucket: u32, bucket_blk: u32) -> Result<()> {
                         r.log(XLOG_HASH_MOVE_PAGE_CONTENTS, main, blocks)?;
                         moved = true;
                     }
-                    if next_w == rblk {
-                        return Ok(());
-                    }
+                    r.unlock(wblk)?;
+                    let Some(nwp) = next_wp else {
+                        return r.unlock(rblk);
+                    };
                     wblk = next_w;
-                    wp = r.read(wblk, LH_OVERFLOW_PAGE)?;
+                    wp = nwp;
                     itups.clear();
                     deletable.clear();
                     all_tups_size = 0;
@@ -280,17 +309,20 @@ fn squeezebucket(r: &mut Rel, bucket: u32, bucket_blk: u32) -> Result<()> {
         let prev_r = prev(&rp[..]);
         freeovflpage(r, bucket_blk, rblk, wblk, &itups)?;
         if prev_r == wblk {
-            return Ok(());
+            return r.unlock(wblk);
         }
         rblk = prev_r;
-        rp = r.read(rblk, LH_OVERFLOW_PAGE)?;
+        rp = r.lock(rblk, LH_OVERFLOW_PAGE)?;
         wp = r.read(wblk, LH_BUCKET_PAGE | LH_OVERFLOW_PAGE)?;
     }
 }
 
 /// `_hash_freeovflpage`: unchain overflow page `ovflblk`, put `itups` on
 /// the write page `wblk`, mark the page free in its bitmap; returns the
-/// block that followed it.
+/// block that followed it. Called with `ovflblk` and `wblk` locked (the
+/// bucket cleanup-locked before); lets go of all it locked and
+/// `ovflblk`, keeps `wblk`. Locks: the chain's pages, a bitmap page,
+/// the metapage.
 fn freeovflpage(
     r: &mut Rel,
     bucket_blk: u32,
@@ -301,16 +333,16 @@ fn freeovflpage(
     let op = r.read(ovflblk, LH_OVERFLOW_PAGE)?;
     let (nextblk, prevblk) = (next(&op[..]), prev(&op[..]));
     let mut prevp = if prevblk != INVALID_BLOCK && prevblk != wblk {
-        Some(r.read(prevblk, LH_BUCKET_PAGE | LH_OVERFLOW_PAGE)?)
+        Some(r.lock(prevblk, LH_BUCKET_PAGE | LH_OVERFLOW_PAGE)?)
     } else {
         None
     };
     let mut nextp = if nextblk != INVALID_BLOCK {
-        Some(r.read(nextblk, LH_OVERFLOW_PAGE)?)
+        Some(r.lock(nextblk, LH_OVERFLOW_PAGE)?)
     } else {
         None
     };
-    let (mut mp, mut m) = r.meta()?;
+    let (_, m) = r.meta()?;
     let ovflbitno = m.ovflblkno_to_bitno(ovflblk)?;
     let bitmappage = ovflbitno >> m.bmpg_shift();
     let bitmapbit = ovflbitno & m.bmpg_mask();
@@ -321,7 +353,8 @@ fn freeovflpage(
         ));
     }
     let mapblk = m.mapp[bitmappage as usize];
-    let mut mapp = r.read(mapblk, LH_BITMAP_PAGE)?;
+    let mut mapp = r.lock(mapblk, LH_BITMAP_PAGE)?;
+    let (mut mp, mut m) = r.meta_lock()?;
     let mut wp = r.read(wblk, LH_BUCKET_PAGE | LH_OVERFLOW_PAGE)?;
     let offs = pgaddmultitup(r, &mut wp[..], itups)?;
     let mut op = new_page();
@@ -395,11 +428,20 @@ fn freeovflpage(
         ));
     }
     r.log(XLOG_HASH_SQUEEZE_PAGE, main, blocks)?;
+    if prevp.is_some() {
+        r.unlock(prevblk)?;
+    }
+    r.unlock(ovflblk)?;
+    if nextp.is_some() {
+        r.unlock(nextblk)?;
+    }
+    r.unlock(mapblk)?;
+    r.unlock(HASH_METAPAGE)?;
     Ok(nextblk)
 }
 
 /// `_hash_vacuum_one_page`: drop the LP_DEAD items of page `blk` (an
-/// insert looking for room).
+/// insert looking for room, with it locked and cleanup-OK).
 pub(crate) fn vacuum_one_page(r: &mut Rel, blk: u32, p: &mut Page) -> Result<()> {
     let deletable: Vec<u16> = (1..=page::max_offset(&p[..]))
         .filter(|&o| item_dead(&p[..], o))
@@ -407,7 +449,7 @@ pub(crate) fn vacuum_one_page(r: &mut Rel, blk: u32, p: &mut Page) -> Result<()>
     if deletable.is_empty() {
         return Ok(());
     }
-    let (mut mp, mut m) = r.meta()?;
+    let (mut mp, mut m) = r.meta_lock()?;
     multi_delete(&mut p[..], &deletable);
     clear_flag(&mut p[..], LH_PAGE_HAS_DEAD_TUPLES);
     m.ntuples -= deletable.len() as f64;
@@ -425,5 +467,6 @@ pub(crate) fn vacuum_one_page(r: &mut Rel, blk: u32, p: &mut Page) -> Result<()>
             (0, blk, REGBUF_STANDARD, vec![]),
             (1, HASH_METAPAGE, REGBUF_STANDARD, vec![]),
         ],
-    )
+    )?;
+    r.unlock(HASH_METAPAGE)
 }

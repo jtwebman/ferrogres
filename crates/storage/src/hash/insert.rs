@@ -53,6 +53,7 @@ pub(crate) fn init(r: &mut Rel, num_tuples: f64, procid: Oid, fillfactor: usize)
         initbuf(&mut p[..], m.maxbucket, i, LH_BUCKET_PAGE, false);
         r.put(blk, &p[..])?;
         r.log_newpage(blk)?;
+        r.unlock(blk)?;
     }
     let bm = num_buckets + 1;
     let mut p = r.newbuf(bm)?;
@@ -127,7 +128,7 @@ pub fn build(
     for (hash, tid) in rows {
         let mut pool = c.buffers.write();
         let mut r = rel(&mut pool, c, ix, Fork::Main, xid);
-        doinsert(&mut r, &form_tuple(hash, tid), sorted)?;
+        doinsert(&mut r, &form_tuple(hash, tid), sorted, None)?;
     }
     Ok(n)
 }
@@ -135,13 +136,9 @@ pub fn build(
 /// `hashinsert`: index heap row `tid` under hash code `hash`.
 pub fn insert(x: &Transaction, ix: &HashIndex, hash: u32, tid: Tid) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut r = rel(&mut pool, c, ix, Fork::Main, x.xid_if_any().unwrap_or(0));
-    // matches hashinsert.c _hash_doinsert: conflict on the primary bucket page
-    let (_, m) = r.meta()?;
-    let bucket = m.bucket_to_blkno(m.bucket_of(hash));
-    crate::predicate::check_conflict_in(x, &ix.loc, None, Some(bucket))?;
-    doinsert(&mut r, &form_tuple(hash, tid), false)
+    doinsert(&mut r, &form_tuple(hash, tid), false, Some(x))
 }
 
 /// `_hash_pgaddtup`: put `itup` on `p` in hash order (at the end if
@@ -166,31 +163,43 @@ pub(crate) fn pgaddmultitup(r: &Rel, p: &mut [u8], itups: &[Vec<u8>]) -> Result<
     itups.iter().map(|t| pgaddtup(r, p, t, false)).collect()
 }
 
-/// `_hash_doinsert`.
-pub(crate) fn doinsert(r: &mut Rel, itup: &[u8], sorted: bool) -> Result<()> {
+/// `_hash_doinsert`: the primary bucket page locked (and pinned until
+/// the end), then the chain's pages one at a time (none locked while
+/// waiting for the next), the metapage last; `ssi`'s conflict check on
+/// the bucket once it is locked.
+pub(crate) fn doinsert(
+    r: &mut Rel,
+    itup: &[u8],
+    sorted: bool,
+    ssi: Option<&Transaction>,
+) -> Result<()> {
     let hashkey = tuple_hash(itup);
-    let (_, m) = r.meta()?;
-    let bucket_blk = m.bucket_to_blkno(m.bucket_of(hashkey));
+    let (_, bucket_blk, bucket_pin, mut p, _) = r.bucket_page(hashkey, true)?;
+    if let Some(x) = ssi {
+        crate::predicate::check_conflict_in(x, &r.loc, None, Some(bucket_blk))?;
+    }
     let mut blk = bucket_blk;
-    let mut p = r.read(blk, LH_BUCKET_PAGE)?;
     // ponytail: a bucket stock left half split isn't finished first
     // (_hash_finish_split); the insert still goes to the right bucket.
     while free_space(&p[..]) < TUPLE_SIZE {
-        if flag(&p[..]) & LH_PAGE_HAS_DEAD_TUPLES != 0 {
+        if flag(&p[..]) & LH_PAGE_HAS_DEAD_TUPLES != 0
+            && r.cleanup_ok(blk, (blk == bucket_blk) as u32)
+        {
             super::vacuum::vacuum_one_page(r, blk, &mut p)?;
             if free_space(&p[..]) >= TUPLE_SIZE {
                 break;
             }
         }
         let nextblk = next(&p[..]);
+        r.unlock(blk)?;
         if nextblk != INVALID_BLOCK {
             blk = nextblk;
-            p = r.read(blk, LH_OVERFLOW_PAGE)?;
+            p = r.lock(blk, LH_OVERFLOW_PAGE)?;
         } else {
             (blk, p) = addovflpage(r, blk)?;
         }
     }
-    let (mut mp, mut m) = r.meta()?;
+    let (mut mp, mut m) = r.meta_lock()?;
     let off = pgaddtup(r, &mut p[..], itup, sorted)?;
     r.put(blk, &p[..])?;
     m.ntuples += 1.0;
@@ -204,6 +213,9 @@ pub(crate) fn doinsert(r: &mut Rel, itup: &[u8], sorted: bool) -> Result<()> {
             (1, HASH_METAPAGE, REGBUF_STANDARD, vec![]),
         ],
     )?;
+    r.unlock(HASH_METAPAGE)?;
+    r.unlock(blk)?;
+    drop(bucket_pin);
     if do_expand {
         expandtable(r)?;
     }
@@ -216,24 +228,29 @@ fn firstfreebit(map: u32) -> u32 {
 }
 
 /// `_hash_addovflpage`: a new overflow page chained after the last page
-/// of the bucket chain that `blk` is on; its block and (empty) page.
+/// of the bucket chain that `blk` (not locked) is on; its block and
+/// (empty) page, locked. Locks: the chain's last page, then a bitmap
+/// page, then the metapage (let go while a bitmap page is locked).
 pub(crate) fn addovflpage(r: &mut Rel, mut blk: u32) -> Result<(u32, Page)> {
-    let mut p = r.read(blk, LH_BUCKET_PAGE | LH_OVERFLOW_PAGE)?;
+    let mut p = r.lock(blk, LH_BUCKET_PAGE | LH_OVERFLOW_PAGE)?;
     while next(&p[..]) != INVALID_BLOCK {
-        blk = next(&p[..]);
-        p = r.read(blk, LH_OVERFLOW_PAGE)?;
+        let n = next(&p[..]);
+        r.unlock(blk)?;
+        blk = n;
+        p = r.lock(blk, LH_OVERFLOW_PAGE)?;
     }
-    let (mut mp, mut m) = r.meta()?;
+    let (mut mp, mut m) = r.meta_lock()?;
     let orig_firstfree = m.firstfree;
     let shift = m.bmpg_shift();
     let mut i = orig_firstfree >> shift;
     let mut bit = orig_firstfree & m.bmpg_mask();
     let mut j = (bit / 32) as usize;
     bit &= !31;
-    let splitnum = m.ovflpoint as usize;
+    let mut splitnum;
     let mut found = None;
     let mut last_bit;
     'pages: loop {
+        splitnum = m.ovflpoint as usize;
         let max_ovflpg = m.spares[splitnum].wrapping_sub(1);
         let last_page = max_ovflpg >> shift;
         last_bit = max_ovflpg & m.bmpg_mask();
@@ -246,10 +263,13 @@ pub(crate) fn addovflpage(r: &mut Rel, mut blk: u32) -> Result<(u32, Page)> {
         } else {
             m.bmpg_mask()
         };
-        let mappage = r.read(mapblk, LH_BITMAP_PAGE)?;
+        // not the metapage while reading a bitmap page
+        r.unlock(HASH_METAPAGE)?;
+        let mappage = r.lock(mapblk, LH_BITMAP_PAGE)?;
         while bit <= last_inpage {
             let w = bitmap_word(&mappage[..], j);
             if w != ALL_SET {
+                (mp, m) = r.meta_lock()?;
                 bit += firstfreebit(w);
                 let bmbit = bit;
                 bit += i << shift;
@@ -259,9 +279,11 @@ pub(crate) fn addovflpage(r: &mut Rel, mut blk: u32) -> Result<(u32, Page)> {
             j += 1;
             bit += 32;
         }
+        r.unlock(mapblk)?;
         i += 1;
         j = 0;
         bit = 0;
+        (mp, m) = r.meta_lock()?;
     }
     let mut newmap = None;
     let ovflblk = if found.is_some() {
@@ -282,8 +304,10 @@ pub(crate) fn addovflpage(r: &mut Rel, mut blk: u32) -> Result<(u32, Page)> {
     let mut op = r.newbuf(ovflblk)?;
     let mut blocks = Vec::new();
     let mut map_block = None;
+    let mut map_unlock = None;
     let bmpage_found = found.is_some();
     if let Some((mapblk, mut mappage, bmbit)) = found {
+        map_unlock = Some(mapblk);
         set_bit(&mut mappage[..], bmbit, true);
         r.put(mapblk, &mappage[..])?;
         map_block = Some((2, mapblk, REGBUF_STANDARD, bmbit.to_le_bytes().to_vec()));
@@ -332,38 +356,47 @@ pub(crate) fn addovflpage(r: &mut Rel, mut blk: u32) -> Result<(u32, Page)> {
         m.firstfree.to_le_bytes().to_vec(),
     ));
     r.log(XLOG_HASH_ADD_OVFL_PAGE, main, blocks)?;
+    r.unlock(blk)?;
+    if let Some(mapblk) = map_unlock {
+        r.unlock(mapblk)?;
+    }
+    r.unlock(HASH_METAPAGE)?;
+    if let Some((nb, _)) = newmap {
+        r.unlock(nb)?;
+    }
     Ok((ovflblk, op))
 }
 
 /// `_hash_expandtable`: split one bucket if the fill factor says so.
+/// The metapage first, then a cleanup lock on the old bucket taken only
+/// if free (a scan or insert there: no split this time), then the new
+/// bucket's page, which no one can be using.
 fn expandtable(r: &mut Rel) -> Result<()> {
     loop {
-        let (mut mp, mut m) = r.meta()?;
-        if m.ntuples <= m.ffactor as f64 * (m.maxbucket as f64 + 1.0) {
-            return Ok(());
-        }
-        if m.maxbucket >= 0x7FFFFFFE {
-            return Ok(());
+        let (mut mp, mut m) = r.meta_lock()?;
+        if m.ntuples <= m.ffactor as f64 * (m.maxbucket as f64 + 1.0) || m.maxbucket >= 0x7FFFFFFE {
+            return r.unlock(HASH_METAPAGE);
         }
         let new_bucket = m.maxbucket + 1;
         let old_bucket = new_bucket & m.lowmask;
         let start_oblk = m.bucket_to_blkno(old_bucket);
-        let mut op = r.read(start_oblk, LH_BUCKET_PAGE)?;
-        if flag(&op[..]) & LH_BUCKET_BEING_SPLIT != 0 {
-            // ponytail: no _hash_finish_split; the index stops growing
-            // from that bucket (scans and inserts stay right)
-            return Ok(());
+        // _hash_getbuf_with_condlock_cleanup
+        let opin = r.pin(start_oblk)?;
+        let Some(mut op) = r.try_lock(start_oblk, LH_BUCKET_PAGE)? else {
+            return r.unlock(HASH_METAPAGE);
+        };
+        if !r.cleanup_ok(start_oblk, 1) || flag(&op[..]) & LH_BUCKET_BEING_SPLIT != 0 {
+            // ponytail: no _hash_finish_split of a split a crash left
+            // half done; the index stops growing from that bucket (scans
+            // and inserts stay right)
+            r.unlock(start_oblk)?;
+            return r.unlock(HASH_METAPAGE);
         }
+        let masks = (m.maxbucket, m.highmask, m.lowmask);
         if flag(&op[..]) & LH_BUCKET_NEEDS_SPLIT_CLEANUP != 0 {
-            super::vacuum::bucketcleanup(
-                r,
-                old_bucket,
-                start_oblk,
-                (m.maxbucket, m.highmask, m.lowmask),
-                None,
-                true,
-                None,
-            )?;
+            r.unlock(HASH_METAPAGE)?;
+            super::vacuum::bucketcleanup(r, old_bucket, start_oblk, masks, None, true, None)?;
+            drop(opin);
             continue;
         }
         let start_nblk = m.bucket_to_blkno(new_bucket);
@@ -371,10 +404,17 @@ fn expandtable(r: &mut Rel) -> Result<()> {
         if spare_ndx > m.ovflpoint {
             let to_add = get_totalbuckets(spare_ndx) - new_bucket;
             if !alloc_buckets(r, start_nblk, to_add)? {
-                return Ok(());
+                r.unlock(start_oblk)?;
+                return r.unlock(HASH_METAPAGE);
             }
         }
         let mut np = r.newbuf(start_nblk)?;
+        let npin = r.pin(start_nblk)?;
+        if !r.cleanup_ok(start_nblk, 1) {
+            r.unlock(start_oblk)?;
+            r.unlock(start_nblk)?;
+            return r.unlock(HASH_METAPAGE);
+        }
         m.maxbucket = new_bucket;
         let mut meta_data = Vec::new();
         let mut flags = 0u8;
@@ -412,7 +452,10 @@ fn expandtable(r: &mut Rel) -> Result<()> {
                 (2, HASH_METAPAGE, REGBUF_STANDARD, meta_data),
             ],
         )?;
-        return splitbucket(r, old_bucket, new_bucket, start_oblk, start_nblk, masks);
+        r.unlock(HASH_METAPAGE)?;
+        splitbucket(r, old_bucket, new_bucket, start_oblk, start_nblk, masks)?;
+        drop((opin, npin));
+        return Ok(());
     }
 }
 
@@ -427,11 +470,13 @@ fn alloc_buckets(r: &mut Rel, first: u32, n: u32) -> Result<bool> {
     let mut p = new_page();
     unused_page(&mut p[..]);
     if r.nblocks()? > last {
+        (r.pool).lock_page(&r.c.smgr, r.loc, r.fork, last)?;
         r.put(last, &p[..])?;
     } else {
         r.extend_to(last, &p[..])?;
     }
     r.log_newpage(last)?;
+    r.unlock(last)?;
     Ok(true)
 }
 
@@ -446,7 +491,11 @@ fn log_split_page(r: &mut Rel, blk: u32) -> Result<()> {
 
 /// `_hash_splitbucket`: copy the tuples of bucket `obucket` that now map
 /// to `nbucket` there (marked moved by split), finish the split and clean
-/// the old bucket.
+/// the old bucket if no one else has it pinned. Called with both primary
+/// pages locked and pinned (pins the caller keeps till the end, so no
+/// cleanup runs in either meanwhile). The old bucket's pages are read
+/// one by one (inserts there go on: they only add tuples that stay);
+/// the new bucket's current page stays locked until full.
 fn splitbucket(
     r: &mut Rel,
     obucket: u32,
@@ -458,6 +507,7 @@ fn splitbucket(
     // the old bucket's SIREAD locks cover the new one
     crate::predicate::page_split(r.c, &r.loc, bucket_oblk, bucket_nblk);
     let mut op = r.read(bucket_oblk, LH_BUCKET_PAGE)?;
+    r.unlock(bucket_oblk)?;
     let mut nblk = bucket_nblk;
     let mut np = r.read(nblk, LH_BUCKET_PAGE)?;
     let mut itups: Vec<Vec<u8>> = Vec::new();
@@ -479,6 +529,7 @@ fn splitbucket(
                 pgaddmultitup(r, &mut np[..], &itups)?;
                 r.put(nblk, &np[..])?;
                 log_split_page(r, nblk)?;
+                r.unlock(nblk)?;
                 itups.clear();
                 all_tups_size = 0;
                 (nblk, np) = addovflpage(r, nblk)?;
@@ -491,12 +542,14 @@ fn splitbucket(
             pgaddmultitup(r, &mut np[..], &itups)?;
             r.put(nblk, &np[..])?;
             log_split_page(r, nblk)?;
+            r.unlock(nblk)?;
             break;
         }
         op = r.read(oblk, LH_OVERFLOW_PAGE)?;
     }
-    let mut op = r.read(bucket_oblk, LH_BUCKET_PAGE)?;
-    let mut np = r.read(bucket_nblk, LH_BUCKET_PAGE)?;
+    // the lower-numbered bucket first
+    let mut op = r.lock(bucket_oblk, LH_BUCKET_PAGE)?;
+    let mut np = r.lock(bucket_nblk, LH_BUCKET_PAGE)?;
     let oflag = flag(&op[..]) & !LH_BUCKET_BEING_SPLIT | LH_BUCKET_NEEDS_SPLIT_CLEANUP;
     let nflag = flag(&np[..]) & !LH_BUCKET_BEING_POPULATED;
     set_flag(&mut op[..], oflag);
@@ -513,6 +566,10 @@ fn splitbucket(
             (1, bucket_nblk, REGBUF_STANDARD, vec![]),
         ],
     )?;
+    r.unlock(bucket_nblk)?;
+    if !r.cleanup_ok(bucket_oblk, 1) {
+        return r.unlock(bucket_oblk);
+    }
     super::vacuum::bucketcleanup(
         r,
         obucket,

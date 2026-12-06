@@ -37,13 +37,13 @@
 //! ([`crate::localbuf`]), never logged nor checkpointed, and need no
 //! lock: a pool takes its session's out of the table while it uses them.
 //!
-//! ponytail: hash, gin and spgist writes, VACUUMs and scans still go
+//! ponytail: gin and spgist writes, VACUUMs and scans still go
 //! through [`Buffers::lock`], one such writer at a time (the writer lock),
 //! concurrently with [`Buffers::write`] writers, whose pages they never
 //! touch. Their scans hold the lock too: they read several pages without
-//! the AM's concurrency handling (hash bucket pins and cleanup locks, gin
-//! rightlinks and the pending list's cleanup, spgist redirects), so the
-//! lock is what keeps their writers out. `create_database_dir` holds it
+//! the AM's concurrency handling (gin rightlinks and the pending list's
+//! cleanup, spgist redirects), so the lock is what keeps their writers
+//! out. `create_database_dir` holds it
 //! while copying. A background writer is P2-1c.
 
 use crate::localbuf::{LocalBuffers, LocalCounters};
@@ -1211,6 +1211,22 @@ impl Pool {
         rel.backend.is_some() || self.held.contains_key(&(rel, fork, blk))
     }
 
+    /// `IsBufferCleanupOK` of a block held for change: no one else has
+    /// its frame pinned (`pins`: the pins of ours on it besides the hold,
+    /// as [`Buffers::pin_frame`] gave). A temporary relation's block
+    /// always; one held without a frame never.
+    pub(crate) fn cleanup_ok(&self, rel: RelFileLocator, fork: Fork, blk: u32, pins: u32) -> bool {
+        if rel.backend.is_some() {
+            return true;
+        }
+        match self.held.get(&(rel, fork, blk)) {
+            Some(Held { idx: Some(i), .. }) => {
+                refcount(self.sh.state[*i].load(Ordering::Acquire)) == 1 + pins
+            }
+            _ => false,
+        }
+    }
+
     /// Let go of a block held for change that has no unlogged change
     /// (unlogged hints such as the FSM's, or a new page still zero);
     /// false (and kept) if it has one. Temporary relations' blocks have
@@ -1892,13 +1908,31 @@ impl Buffers {
             }
         }
         pool.need_writer();
+        // A block registered only for its cleanup lock (REGBUF_NO_CHANGE:
+        // hash's primary bucket page, pinned but not locked by the writer)
+        // isn't taken: a copy does for the record.
+        let mut copies: HashMap<Tag, Page> = HashMap::new();
         for b in &rec.blocks {
+            let tag = (b.rel, b.fork, b.blk);
+            if b.flags & xlog::REGBUF_NO_CHANGE != 0 && !pool.held.contains_key(&tag) {
+                let mut p = new_page();
+                let checksums = pool.sh.checksums;
+                pool.get(&self.smgr, checksums, b.rel, b.fork, b.blk, &mut p)?;
+                copies.insert(tag, p);
+                continue;
+            }
             // Changed under this guard, so held already.
-            pool.hold(&self.smgr, (b.rel, b.fork, b.blk), false)?;
+            pool.hold(&self.smgr, tag, false)?;
         }
         let lsn = {
             let pages: Vec<&[u8]> = (rec.blocks.iter())
-                .map(|b| &pool.held[&(b.rel, b.fork, b.blk)].page[..])
+                .map(|b| {
+                    let tag = (b.rel, b.fork, b.blk);
+                    match copies.get(&tag) {
+                        Some(p) => &p[..],
+                        None => &pool.held[&tag].page[..],
+                    }
+                })
                 .collect();
             self.with_wal(true, |w, smgr| {
                 let bytes = xlog::assemble(rec, &pages, w.redo);
