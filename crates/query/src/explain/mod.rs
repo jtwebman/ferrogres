@@ -4566,7 +4566,6 @@ impl<'a> Estimator<'a> {
                 grouped,
                 grouping,
                 child,
-                grouping,
             } => {
                 let input = self.est(child, lvl);
                 let mut trans = QualCost::default();
