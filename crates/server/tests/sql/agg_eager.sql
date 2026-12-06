@@ -75,4 +75,17 @@ reset max_parallel_workers_per_gather;
 reset min_parallel_table_scan_size;
 reset parallel_tuple_cost;
 reset parallel_setup_cost;
+-- a VIRTUAL column nulled by an outer join as the key: not pushed down
+create table ev (a int, c int generated always as (42) virtual, d int generated always as (a % 3) virtual);
+insert into ev select g % 7 from generate_series(1, 100) g;
+analyze ev;
+explain (costs off)
+select ev.c, count(*) from ea1 t1 left join ev on t1.b = ev.a group by ev.c;
+select ev.c, count(*) from ea1 t1 left join ev on t1.b = ev.a group by ev.c order by 1;
+select ev.d, count(*), sum(t1.c) from ea1 t1 left join ev on t1.b = ev.a group by ev.d order by 1;
+set enable_eager_aggregate = off;
+select ev.c, count(*) from ea1 t1 left join ev on t1.b = ev.a group by ev.c order by 1;
+select ev.d, count(*), sum(t1.c) from ea1 t1 left join ev on t1.b = ev.a group by ev.d order by 1;
+reset enable_eager_aggregate;
+drop table ev;
 drop table ea1, ea2, ea3;

@@ -168,7 +168,11 @@ pub(super) fn setup(
         else {
             return None;
         };
-        if v.varlevelsup != 0 || !equal_image(cat, v.vartype, v.varcollid) {
+        // a VIRTUAL column's Var is stock's PlaceHolderVar over its
+        // expansion (read above an outer join nulling it): not a Var
+        let virt = matches!(&q.rte(v.varno).kind, RteKind::Relation { relid, .. }
+            if cat.attribute(*relid, v.varattno).is_some_and(|a| a.attgenerated == b'v'));
+        if v.varlevelsup != 0 || virt || !equal_image(cat, v.vartype, v.varcollid) {
             return None;
         }
         // get_eclass_for_sortgroupclause
