@@ -384,6 +384,7 @@ impl super::Planner<'_, '_> {
                     qual,
                     level,
                     projects,
+                    wholerow,
                 } => Plan::SubqueryScan {
                     scanrelid: *scanrelid,
                     ncols: *ncols,
@@ -391,6 +392,7 @@ impl super::Planner<'_, '_> {
                     qual: qual.clone(),
                     level: *level,
                     projects: *projects,
+                    wholerow: *wholerow,
                 },
                 // (SS_charge_for_initplans: a parallel-unsafe InitPlan
                 // leaves the leaf no partial paths)

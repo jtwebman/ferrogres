@@ -1188,6 +1188,7 @@ impl Planner<'_, '_> {
                     level: Some(level),
                     projects: sub.target_list.iter().any(|t| t.resjunk)
                         || !sub.row_marks.is_empty(),
+                    wholerow: false,
                 };
                 if paths.is_empty() {
                     params.extend(pp);

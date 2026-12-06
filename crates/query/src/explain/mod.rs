@@ -910,7 +910,10 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 child,
                 level,
                 projects,
-            } if qual.is_empty() && (!projects || (junk && std::ptr::eq(p, raw))) => {
+                wholerow,
+            } if qual.is_empty()
+                && (!projects || (junk && !wholerow && std::ptr::eq(p, raw))) =>
+            {
                 // a projection of just the scan's columns, in order, is
                 // the subquery's own (set operation inputs: their
                 // computed columns show as computed there)
@@ -3183,25 +3186,19 @@ impl<'a> Ex<'a> {
                 // a CTE or working table scan's small tlist is its
                 // reltarget, in that order (build_path_tlist), a whole-row
                 // Var (`usize::MAX` here) included
+                // (likewise a subquery scan returning its whole row)
                 let scan = pass_through_scan(sh.p);
-                if let Plan::CteScan { scanrelid, .. } | Plan::WorkTableScan { scanrelid, .. } =
-                    scan
+                if let Plan::CteScan { scanrelid, .. }
+                | Plan::WorkTableScan { scanrelid, .. }
+                | Plan::SubqueryScan { scanrelid, .. } = scan
                     && let Some(r) = self.reltargets.get(sh.lvl).and_then(|m| m.get(scanrelid))
+                    && (r.contains(&0) || !matches!(scan, Plan::SubqueryScan { .. }))
                 {
                     if r.contains(&0) {
                         cols.push(usize::MAX);
                     }
                     let attno = |i: usize| if i == usize::MAX { 0 } else { i as i16 + 1 };
                     cols.sort_by_key(|&i| r.iter().position(|&a| a == attno(i)));
-                } else if let Plan::SubqueryScan { scanrelid, .. } = scan
-                    && let Some(r) = self.reltargets.get(sh.lvl).and_then(|m| m.get(scanrelid))
-                    && let Some(whole) = r.iter().position(|&a| a == 0)
-                {
-                    // (a subquery scan's whole row: where its reltarget has it)
-                    let before =
-                        |i: &usize| r.iter().position(|&a| a == *i as i16 + 1) < Some(whole);
-                    let at = cols.iter().filter(|i| before(i)).count();
-                    cols.insert(at, usize::MAX);
                 }
                 cols.into_iter().map(|i| (i, scan)).collect::<Vec<_>>()
             }

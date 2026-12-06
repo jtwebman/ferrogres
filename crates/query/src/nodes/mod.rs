@@ -2349,6 +2349,10 @@ pub enum Plan {
         /// than the subquery's own (junk columns, or the projection above
         /// returns others), so EXPLAIN shows it even without quals.
         projects: bool,
+        /// Its whole row is read above (a `ROW_MARK_COPY` mark): stock's
+        /// scan returns it, so never trivial (createplan.c
+        /// use_physical_tlist refuses whole-row Vars).
+        wholerow: bool,
     },
     /// With `params` (a LATERAL inner side), each outer row sets them
     /// (expressions over the outer row) and the inner side runs again.

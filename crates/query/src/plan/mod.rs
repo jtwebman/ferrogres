@@ -2232,6 +2232,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     qual: Vec::new(),
                     level: None,
                     projects: false,
+                    wholerow: false,
                 })),
             },
             Some(Vec::new()),
@@ -6173,6 +6174,10 @@ impl Planner<'_, '_> {
                 })
             {
                 uses.push(((r.wholerow.0, 0), true));
+                // (not its columns: a subquery scan returns them all)
+                if matches!(q.rte(r.wholerow.0).kind, RteKind::Subquery(_)) {
+                    return;
+                }
             }
             for v in e.vars() {
                 if !(ret && v.varno == q.result_relation) {
@@ -7687,24 +7692,25 @@ impl Planner<'_, '_> {
                                 self.subquery_order(rti, &sub, std::slice::from_ref(gc));
                         }
                     }
+                    // (its whole row as a ROW_MARK_COPY mark is its own
+                    // projection; its whole row needed above: stock's scan
+                    // returns that too)
+                    let wholerow = self.upper_needed.get(&rti).is_some_and(|s| s.contains(&0))
+                        || self.q.target_list.iter().any(|t| {
+                            t.resjunk
+                                && (t.resname.as_deref()).is_some_and(|n| n.starts_with("wholerow"))
+                                && t.expr.vars().iter().any(|v| v.varno == rti)
+                        });
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,
                         ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
                         child: Box::new(child),
                         qual,
                         level: Some(level),
-                        // (its whole row as a ROW_MARK_COPY mark is its
-                        // own projection; its whole row needed above:
-                        // stock's scan returns that too)
-                        projects: sub.target_list.iter().any(|t| t.resjunk)
-                            || !sub.row_marks.is_empty()
-                            || self.upper_needed.get(&rti).is_some_and(|s| s.contains(&0))
-                            || self.q.target_list.iter().any(|t| {
-                                t.resjunk
-                                    && (t.resname.as_deref())
-                                        .is_some_and(|n| n.starts_with("wholerow"))
-                                    && t.expr.vars().iter().any(|v| v.varno == rti)
-                            }),
+                        projects: wholerow
+                            || sub.target_list.iter().any(|t| t.resjunk)
+                            || !sub.row_marks.is_empty(),
+                        wholerow,
                     };
                     // convert_subquery_pathkeys: a joined subquery's path
                     // keeps its ORDER BY as pathkeys on its output columns
@@ -8017,6 +8023,7 @@ impl Planner<'_, '_> {
                 qual: Vec::new(),
                 level,
                 projects: false,
+                wholerow: false,
             })),
         }
     }
