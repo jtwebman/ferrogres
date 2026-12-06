@@ -2736,6 +2736,10 @@ impl<'a> Ex<'a> {
             } => return self.physical_cols(lvl, *scanrelid, *ncols),
             _ => return None,
         };
+        // (an inheritance member: not RELOPT_BASEREL)
+        if (self.p.levels.get(lvl)).is_some_and(|l| l.members.contains(&rti)) {
+            return None;
+        }
         let needed = self.reltargets.get(lvl).and_then(|r| r.get(&rti));
         // a bitmap scan returning nothing stays so
         if matches!(sh.p, Plan::BitmapHeapScan { .. }) && needed.is_none_or(|n| n.is_empty()) {

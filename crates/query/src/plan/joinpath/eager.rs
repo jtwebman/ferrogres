@@ -240,6 +240,38 @@ pub(super) fn setup(
     })
 }
 
+impl Setup {
+    /// This setup over partition position `kd`'s partitions
+    /// (`adjust_appendrel_attrs` of the parent's `RelAggInfo`).
+    pub(super) fn for_kid(&self, kd: &partwise::Kid) -> Option<Setup> {
+        let var = |v: &Var| match kd.to_child(&Expr::Var(v.clone())) {
+            Expr::Var(v) => Some(v),
+            _ => None,
+        };
+        let rel = |r: usize| kd.fwd(r, 0).0;
+        let rels = |rs: &BTreeSet<usize>| rs.iter().map(|&r| rel(r)).collect();
+        Some(Setup {
+            aggs: (self.aggs.iter())
+                .map(
+                    |(a, rs)| match kd.to_child(&Expr::Aggref(Box::new(a.clone()))) {
+                        Expr::Aggref(a) => Some((*a, rels(rs))),
+                        _ => None,
+                    },
+                )
+                .collect::<Option<_>>()?,
+            tlist_vars: self.tlist_vars.iter().map(|&(r, a)| kd.fwd(r, a)).collect(),
+            groups: (self.groups.iter())
+                .map(|(v, sc, ec)| Some((var(v)?, sc.clone(), *ec)))
+                .collect::<Option<_>>()?,
+            cols: (self.cols.iter())
+                .map(|(v, up, by)| Some((var(v)?, *up, rels(by))))
+                .collect::<Option<_>>()?,
+            min_group_size: self.min_group_size,
+            parallel: self.parallel,
+        })
+    }
+}
+
 /// The aggregate can be split (`hasNonPartialAggs` / `hasNonSerialAggs`,
 /// `numOrderedAggs`) and its state is of bounded size (`aggtransspace`,
 /// `is_partial_agg_memory_risky`).
@@ -298,10 +330,15 @@ impl Solver<'_, '_> {
         ojs: &[Sj],
         semis: &[(usize, &SemiJoin, u32)],
     ) -> Option<AggInfo> {
+        // (a child relation's: as its parent's)
+        let prels: BTreeSet<usize> = match self.kid {
+            Some(kd) => relids.iter().map(|&r| kd.to_parent_rel(r)).collect(),
+            None => relids.clone(),
+        };
         // not nullable by an outer join done above it
         for sj in ojs {
-            if !sj.syn_r.is_disjoint(relids)
-                && !(sj.syn_l.is_subset(relids) && sj.syn_r.is_subset(relids))
+            if !sj.syn_r.is_disjoint(&prels)
+                && !(sj.syn_l.is_subset(&prels) && sj.syn_r.is_subset(&prels))
             {
                 return None;
             }
@@ -310,7 +347,7 @@ impl Solver<'_, '_> {
         for (_, sj, _) in semis {
             let mut rhs = BTreeSet::new();
             problem_rels(&sj.right, &mut rhs);
-            if !rhs.is_disjoint(relids) && !sj.lhs.is_subset(relids) {
+            if !rhs.is_disjoint(&prels) && !sj.lhs.is_subset(&prels) {
                 return None;
             }
         }
@@ -330,10 +367,7 @@ impl Solver<'_, '_> {
                 let group = st.groups.iter().find(|(g, _, ec)| {
                     (g.varno, g.varattno) == (v.varno, v.varattno)
                         || (g.vartype == v.vartype
-                            && ec.is_some_and(|k| {
-                                (self.ec.ecs[k].members.iter())
-                                    .any(|m| same_member(&m.expr, &Expr::Var(v.clone())))
-                            }))
+                            && ec.is_some_and(|k| self.ec_has(k, &Expr::Var(v.clone()))))
                 });
                 let sgc = if let Some((_, sc, _)) = group {
                     sc.clone()
@@ -394,10 +428,7 @@ impl Solver<'_, '_> {
             let e = Expr::Var(v.clone());
             let known_equal = exprs.iter().any(|x| {
                 matches!(x, Expr::Var(w) if w.varno != v.varno)
-                    && self.ec.ecs.iter().any(|ec| {
-                        ec.members.iter().any(|m| same_member(&m.expr, x))
-                            && ec.members.iter().any(|m| same_member(&m.expr, &e))
-                    })
+                    && (0..self.ec.keys.len()).any(|k| self.ec_has(k, x) && self.ec_has(k, &e))
             });
             if !known_equal {
                 exprs.push(e);
@@ -405,6 +436,11 @@ impl Solver<'_, '_> {
         }
         let refs: Vec<&Expr> = exprs.iter().collect();
         self.est.num_groups(&refs, rows, LVL).0
+    }
+
+    /// Class `k` has member `e` (over this solver's relations).
+    fn ec_has(&self, k: usize, e: &Expr) -> bool {
+        (self.ec.keys[k].iter()).any(|&m| same_member(&self.members.0[m].expr, e))
     }
 
     /// `is_var_in_aggref_only`.
@@ -873,14 +909,14 @@ impl Solver<'_, '_> {
     pub(super) fn grouped_level(
         &self,
         st: &Setup,
-        grouped: &mut HashMap<u32, Grouped>,
+        g: Option<&mut Grouped>,
         rel: &JoinRel,
         top: bool,
     ) {
         if top {
             return;
         }
-        let Some(g) = grouped.get_mut(&rel.mask) else {
+        let Some(g) = g else {
             return;
         };
         if g.at != rel.relids || !g.info.useful || !g.paths.is_empty() {
@@ -970,6 +1006,84 @@ impl Planner<'_, '_> {
         input: Option<&Plan>,
         eager: Vec<(Plan, Vec<super::super::indxpath::PathKey>)>,
     ) -> Result<Vec<(Plan, super::super::Sorted)>> {
+        let Some((shape, tlist, hashed)) = self.eager_shape(input)? else {
+            return Ok(Vec::new());
+        };
+        let gc = self.group_clause();
+        let project = |child: Plan| project(child, &tlist);
+        let can_sort = !gc.is_empty() && gc.iter().all(|g| g.sortop != 0);
+        let mut out = Vec::new();
+        for (i, (plan, keys)) in eager.iter().enumerate() {
+            let (presorted, sorted) = self.eager_presorted(keys);
+            let incremental = presorted > 0 && self.incremental_sort();
+            if !can_sort || !(sorted || i == 0 || incremental) {
+                continue;
+            }
+            let mut child = project(plan.clone());
+            if !sorted {
+                child = Plan::Sort {
+                    keys: shape.group.clone(),
+                    exprs: Vec::new(),
+                    presorted: if incremental { presorted } else { 0 },
+                    child: Box::new(child),
+                };
+            }
+            out.push((shape.finalize(child, None), Some(gc.clone())));
+        }
+        if let Some(h) = hashed {
+            out.push((shape.finalize(project(eager[0].0.clone()), Some(h)), None));
+        }
+        Ok(out)
+    }
+
+    /// The partially grouped rows of grouped paths `eager` themselves (a
+    /// partition's, for partial partitionwise aggregation), projected to
+    /// [`Self::eager_shape`]'s `tlist`: the cheapest and the sorted ones.
+    pub(in crate::plan) fn eager_partial(
+        &self,
+        tlist: &[Expr],
+        eager: &[(Plan, Vec<super::super::indxpath::PathKey>)],
+    ) -> Vec<(Plan, super::super::Sorted)> {
+        let gc = self.group_clause();
+        let mut out = Vec::new();
+        for (i, (plan, keys)) in eager.iter().enumerate() {
+            let sorted = self.eager_presorted(keys).1;
+            if sorted || i == 0 {
+                out.push((project(plan.clone(), tlist), sorted.then(|| gc.clone())));
+            }
+        }
+        out
+    }
+
+    /// A plain partial grouping `plan` projected to [`Self::eager_shape`]'s
+    /// `tlist` (in an Append with grouped paths' rows).
+    pub(in crate::plan) fn eager_project(&self, plan: Plan, tlist: &[Expr]) -> Plan {
+        project(plan, tlist)
+    }
+
+    /// How many of the GROUP BY's pathkeys lead `keys`, and whether all.
+    fn eager_presorted(&self, keys: &[super::super::indxpath::PathKey]) -> (usize, bool) {
+        use super::super::sort_group_col;
+        let q = self.q;
+        let needed: Option<Vec<super::super::indxpath::PathKey>> = (self.group_clause().iter())
+            .map(|sc| {
+                let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
+                super::super::keyed(self.cat, &q.target_list, sc, e).map(|k| k.0)
+            })
+            .collect();
+        let nd = needed.as_deref().unwrap_or_default();
+        let presorted = nd.iter().zip(keys).take_while(|(a, b)| a == b).count();
+        (presorted, needed.is_some() && presorted == nd.len())
+    }
+
+    /// The Finalize Agg over partially grouped rows of the grouped
+    /// relations' target (`RelAggInfo.target`: the group keys, the columns
+    /// the projection reads outside aggregates, the states): its shape,
+    /// the target over the plain grouping's columns, and its hashing.
+    pub(in crate::plan) fn eager_shape(
+        &self,
+        input: Option<&Plan>,
+    ) -> Result<Option<(super::super::partagg::Shape, Vec<Expr>, Option<AggHash>)>> {
         use super::super::partagg::to_partial;
         use super::super::sort_group_col;
         let q = self.q;
@@ -985,7 +1099,7 @@ impl Planner<'_, '_> {
             _ => None,
         });
         let Some((_, mut shape)) = template.into_iter().find_map(|(p, _)| to_partial(p)) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         // the grouped paths' partial states are the aggregates in this order
         let mut aggs: Vec<Aggref> = Vec::new();
@@ -1003,7 +1117,7 @@ impl Planner<'_, '_> {
             });
         }
         if aggs != shape.aggs {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         // the Finalize Agg's input: the group keys (in agg_one's order),
         // the columns the projection reads outside aggregates, the states
@@ -1035,7 +1149,7 @@ impl Planner<'_, '_> {
                 .cloned();
             match v {
                 Some(v) => tlist.push(Expr::Var(v)),
-                None => return Ok(Vec::new()),
+                None => return Ok(None),
             }
         }
         for (j, a) in shape.aggs.iter().enumerate() {
@@ -1051,38 +1165,7 @@ impl Planner<'_, '_> {
         layout.extend(&keep);
         layout.extend_from_slice(&shape.layout[nin..]);
         shape.layout = layout;
-        let project = |child: Plan| project(child, &tlist);
-        let can_sort = !gc.is_empty() && gc.iter().all(|g| g.sortop != 0);
-        let needed: Option<Vec<super::super::indxpath::PathKey>> = (gc.iter())
-            .map(|sc| {
-                let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
-                super::super::keyed(self.cat, &q.target_list, sc, e).map(|k| k.0)
-            })
-            .collect();
-        let mut out = Vec::new();
-        for (i, (plan, keys)) in eager.iter().enumerate() {
-            let nd = needed.as_deref().unwrap_or_default();
-            let presorted = nd.iter().zip(keys).take_while(|(a, b)| a == b).count();
-            let sorted = needed.is_some() && presorted == nd.len();
-            let incremental = presorted > 0 && self.incremental_sort();
-            if !can_sort || !(sorted || i == 0 || incremental) {
-                continue;
-            }
-            let mut child = project(plan.clone());
-            if !sorted {
-                child = Plan::Sort {
-                    keys: shape.group.clone(),
-                    exprs: Vec::new(),
-                    presorted: if incremental { presorted } else { 0 },
-                    child: Box::new(child),
-                };
-            }
-            out.push((shape.finalize(child, None), Some(gc.clone())));
-        }
-        if let Some(h) = hashed {
-            out.push((shape.finalize(project(eager[0].0.clone()), Some(h)), None));
-        }
-        Ok(out)
+        Ok(Some((shape, tlist, hashed)))
     }
 }
 

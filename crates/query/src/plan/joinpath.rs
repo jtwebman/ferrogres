@@ -1573,6 +1573,9 @@ struct JoinRel {
     safe: bool,
     /// Its partitioning, if partitionwise joinable.
     pw: Option<Box<partwise::PwJoin>>,
+    /// A child relation's grouped relation (eager aggregation; a parent's
+    /// are by mask in the join search).
+    grouped: Option<Box<eager::Grouped>>,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -3815,6 +3818,7 @@ impl<'a> Solver<'_, 'a> {
                 partial,
                 safe,
                 pw,
+                grouped: None,
             });
         }
         // the items each clause reads
@@ -3843,7 +3847,8 @@ impl<'a> Solver<'_, 'a> {
                 _ => None,
             })
             .collect();
-        // the grouped base relations
+        // the grouped base relations (and their partitions')
+        let mut kid_grouped = Vec::new();
         if let Some(st) = eager {
             for (k, it) in p.items.iter().enumerate() {
                 if let Item::Rel(r) = it
@@ -3856,6 +3861,7 @@ impl<'a> Solver<'_, 'a> {
                     )
                 {
                     grouped.insert(1 << k, g);
+                    kid_grouped.push((k, self.grouped_kids_base(&rels[k], &p.ojs, &semis)));
                 }
             }
         }
@@ -3956,6 +3962,11 @@ impl<'a> Solver<'_, 'a> {
                     && !legal_joinclause(a)
                     && !legal_joinclause(b)
         };
+        for (k, gs) in kid_grouped {
+            if let Some(pw) = rels[k].pw.as_deref_mut() {
+                pw.set_grouped(gs);
+            }
+        }
         for level in 2..=n {
             levels.push(Vec::new());
             let mut pairs: Vec<(usize, usize)> = Vec::new();
@@ -4040,12 +4051,14 @@ impl<'a> Solver<'_, 'a> {
                         partial: Vec::new(),
                         safe: false,
                         pw: None,
+                        grouped: None,
                     },
                 );
                 self.partitionwise_paths(&mut rel);
                 self.gather_paths(&mut rel);
                 if let Some(st) = eager {
-                    self.grouped_level(st, &mut grouped, &rel, level == n);
+                    self.grouped_level(st, grouped.get_mut(&rel.mask), &rel, level == n);
+                    self.grouped_kids_level(&mut rel, level == n);
                 }
                 rels[j] = rel;
             }
@@ -4408,6 +4421,7 @@ impl<'a> Solver<'_, 'a> {
                     partial: Vec::new(),
                     safe,
                     pw,
+                    grouped: None,
                 });
                 by_mask.insert(m, rels.len() - 1);
                 level.push(rels.len() - 1);
@@ -5374,6 +5388,9 @@ impl Planner<'_, '_> {
         let mut eager_alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let partial;
         let pw_top;
+        // (each child join's grouped paths, as eager_alts)
+        let mut pw_eager: Vec<(usize, Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)>)> =
+            Vec::new();
         let mut kids: Vec<partwise::Kid> = Vec::new();
         // (the merged positions' solvers a search wanted: for the next one)
         let mut kids2: Vec<partwise::Kid> = Vec::new();
@@ -5421,12 +5438,18 @@ impl Planner<'_, '_> {
                 false => None,
             };
             let lat = (&lateral, &lparams, &direct, &const_ecs[..]);
+            // (eager aggregation's setup over each position's partitions)
+            let with_eager = |mut k: partwise::Kid| {
+                k.eager = eager_setup.as_ref().and_then(|s| s.for_kid(&k));
+                k
+            };
             if let Some(setup) = &pw {
                 kids = (0..setup.nparts)
                     .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req, lat))
                     .chain((setup.extra.iter()).map(|m| {
                         partwise::Kid::with_map(setup, m.clone(), &clauses, &members, &req, lat)
                     }))
+                    .map(with_eager)
                     .collect();
             }
             let pruning = env.enable.partition_pruning;
@@ -5557,7 +5580,9 @@ impl Planner<'_, '_> {
                     pass += 1;
                     kids2.extend((want.into_iter()).map(|m| {
                         let setup = pw.as_ref().expect("partitionwise");
-                        partwise::Kid::with_map(setup, m, &clauses, &members, &req, lat)
+                        with_eager(partwise::Kid::with_map(
+                            setup, m, &clauses, &members, &req, lat,
+                        ))
                     }));
                     pvars.borrow_mut().clear();
                     pairs.borrow_mut().clear();
@@ -5606,6 +5631,19 @@ impl Planner<'_, '_> {
                         }
                         let at = if i == ci { 0 } else { alts.len() };
                         alts.insert(at, (p.shape.clone(), upper_keys(p)));
+                    }
+                    if let Some((.., gs)) = &pw_top {
+                        for (i, ps) in gs {
+                            let mut alts = Vec::new();
+                            if !ps.is_empty() {
+                                let gi = cheapest_of(ps, false);
+                                for (j, p) in ps.iter().enumerate() {
+                                    let at = if j == gi { 0 } else { alts.len() };
+                                    alts.insert(at, (p.shape.clone(), upper_keys(p)));
+                                }
+                            }
+                            pw_eager.push((*i, alts));
+                        }
                     }
                     // the grouped paths (eager aggregation), cheapest first
                     if !grouped_top.is_empty() {
@@ -5675,7 +5713,16 @@ impl Planner<'_, '_> {
             .collect();
         // the cheapest partial path, for partial aggregation
         self.partial = partial.map(|s| b.build(&s));
-        self.pw_input = pw_top.map(|(s, keys, colls)| (b.build(&s), keys, colls));
+        self.pw_input = pw_top.map(|(s, keys, colls, _)| {
+            let eager = (pw_eager.iter())
+                .map(|(i, alts)| {
+                    (alts.iter())
+                        .map(|(shape, keys)| (b.pw_child(*i, shape), keys.clone()))
+                        .collect()
+                })
+                .collect();
+            (b.build(&s), keys, colls, eager)
+        });
         let plan = b.build(&best.shape);
         self.g.nparams = next_param.get();
         Ok(plan)

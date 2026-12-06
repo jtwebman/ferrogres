@@ -276,7 +276,7 @@ impl super::Planner<'_, '_> {
                 .collect()
         })
         .flatten();
-        self.pw_agg_paths(per, full, &gc, input, top_quals, pper)
+        self.pw_agg_paths(per, full, &gc, input, top_quals, pper, None)
     }
 
     /// The partitionwise plans of a grouped query over a partitionwise
@@ -285,9 +285,12 @@ impl super::Planner<'_, '_> {
     /// partitions.
     fn join_pw_agg(&self, input: Option<&Plan>, top_quals: &[Expr]) -> Result<Vec<(Plan, Sorted)>> {
         let q = self.q;
-        let Some((Plan::Append { children, .. }, keys, colls)) = &self.pw_input else {
+        let Some((Plan::Append { children, .. }, keys, colls, eager)) = &self.pw_input else {
             return Ok(Vec::new());
         };
+        // (each child join's grouped plans, unless its children were
+        // flattened into it)
+        let eager = (eager.len() == children.len() && top_quals.is_empty()).then_some(eager);
         let groups: Vec<Expr> = (q.group_clause.iter())
             .map(|sc| {
                 q.target_list[sort_group_col(&q.target_list, sc)]
@@ -312,8 +315,14 @@ impl super::Planner<'_, '_> {
             return Ok(Vec::new());
         }
         let gc = self.group_clause();
+        // (partial: with grouped paths, every partition's partial rows are
+        // the grouped target, the Finalize Agg over that)
+        let reduced = match eager {
+            Some(e) if !full && e.iter().any(|c| !c.is_empty()) => self.eager_shape(input)?,
+            _ => None,
+        };
         let mut per = Vec::new();
-        for child in children {
+        for (ci, child) in children.iter().enumerate() {
             // (each child join projected to the parent join's columns)
             let Plan::Project { tlist, layout, .. } = child else {
                 return Ok(Vec::new());
@@ -350,13 +359,30 @@ impl super::Planner<'_, '_> {
                         Some((p, _)) => plan = p,
                         None => continue,
                     }
+                    if let Some((_, tlist, _)) = &reduced {
+                        plan = self.eager_project(plan, tlist);
+                    }
                 }
                 translate_plan(&mut plan, &map);
                 cands.push((plan, sorted));
             }
+            // its grouped rel's paths: Finalize Aggs over them, or (partial)
+            // themselves (create_partial_grouping_paths' eager_agg_rel)
+            if let Some(e) = eager.map(|e| &e[ci]).filter(|e| !e.is_empty()) {
+                let more = match &reduced {
+                    Some((_, tlist, _)) => self.eager_partial(tlist, e),
+                    None if full => self.eager_finalize(Some(child), e.clone())?,
+                    None => Vec::new(),
+                };
+                for (mut plan, sorted) in more {
+                    translate_plan(&mut plan, &map);
+                    cands.push((plan, sorted));
+                }
+            }
             per.push(cands);
         }
-        self.pw_agg_paths(per, full, &gc, input, top_quals, None)
+        let shape = reduced.map(|r| r.0);
+        self.pw_agg_paths(per, full, &gc, input, top_quals, None, shape)
     }
 
     /// The Append (and Merge Append) of the partitions' groupings `per`
@@ -372,11 +398,12 @@ impl super::Planner<'_, '_> {
         input: Option<&Plan>,
         top_quals: &[Expr],
         pper: Option<Vec<Plan>>,
+        shape: Option<Shape>,
     ) -> Result<Vec<(Plan, Sorted)>> {
         if per.is_empty() || per.iter().any(|c| c.is_empty()) {
             return Ok(Vec::new());
         }
-        let mut out = self.pw_agg_plans(&per, full, gc, input, top_quals)?;
+        let mut out = self.pw_agg_plans(&per, full, gc, input, top_quals, shape)?;
         if let Some(pp) = pper {
             out.extend(self.parallel_pw_agg(pp, &per, gc, input, top_quals)?);
         }
@@ -481,6 +508,7 @@ impl super::Planner<'_, '_> {
         gc: &[SortGroupClause],
         input: Option<&Plan>,
         top_quals: &[Expr],
+        shape: Option<Shape>,
     ) -> Result<Vec<(Plan, Sorted)>> {
         let q = self.q;
         // allpaths.c add_paths_to_append_rel: the cheapest of each, and
@@ -547,12 +575,26 @@ impl super::Planner<'_, '_> {
             return Ok(out);
         }
         // Finalize over the Append of partial groupings (as parallel.rs)
-        let template = self.agg_one(gc, input.cloned(), top_quals.to_vec(), (&[], true), true)?;
-        let Some((_, shape)) = template.into_iter().find_map(|(p, _)| to_partial(p)) else {
-            return Ok(Vec::new());
+        let shape = match shape {
+            Some(s) => s,
+            None => {
+                let template =
+                    self.agg_one(gc, input.cloned(), top_quals.to_vec(), (&[], true), true)?;
+                let Some((_, shape)) = template.into_iter().find_map(|(p, _)| to_partial(p)) else {
+                    return Ok(Vec::new());
+                };
+                shape
+            }
         };
         let group = shape.group.clone();
+        // (a partial grouping may be projected to the grouped target)
         let hashed = per[0].iter().find_map(|(p, _)| match p {
+            Plan::Result { child: Some(c), .. } => match &**c {
+                Plan::Agg {
+                    hashed: Some(h), ..
+                } => Some(h.clone()),
+                _ => None,
+            },
             Plan::Agg {
                 hashed: Some(h), ..
             } => Some(h.clone()),
@@ -944,6 +986,7 @@ fn translate_plan(p: &mut Plan, map: &[(usize, InhChild)]) {
             exprs.iter_mut().for_each(tr);
             translate_plan(child, map);
         }
+        Plan::Gather { child, .. } => translate_plan(child, map),
         _ => {}
     }
 }

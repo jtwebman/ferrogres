@@ -187,6 +187,9 @@ pub struct Level {
     pub phv_rels: BTreeSet<usize>,
     /// The level's query has grouping sets.
     pub grouping_sets: bool,
+    /// The inheritance members scanned (`RELOPT_OTHER_MEMBER_REL`s: never
+    /// a physical target list, `use_physical_tlist`).
+    pub members: BTreeSet<usize>,
     /// InitPlans of the security quals of relations join removal took
     /// away: stock made them first (`SS_process_sublinks`), so they stay
     /// attached to the level's top node, unused. Also those of quals
@@ -330,6 +333,8 @@ struct Glob<'a> {
     /// The finished level's [`Level::attr_needed`].
     last_attr_needed: AttrNeeded,
     last_join_order: JoinOrder,
+    /// The finished level's [`Level::members`].
+    last_members: BTreeSet<usize>,
     /// Per level being planned: its [`Level::dead_init`].
     level_dead: Vec<Vec<SubPlan>>,
     /// Per level being planned: the levels of its subquery RTEs.
@@ -477,6 +482,7 @@ fn plan_inner<'a>(
         last_reltarget: HashMap::new(),
         last_attr_needed: HashMap::new(),
         last_join_order: JoinOrder::default(),
+        last_members: BTreeSet::new(),
         last_phv_rels: BTreeSet::new(),
         level_dead: Vec::new(),
         level_subs: Vec::new(),
@@ -556,6 +562,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let phv_rels = std::mem::take(&mut g.last_phv_rels);
     let attr_needed = std::mem::take(&mut g.last_attr_needed);
     let join_order = std::mem::take(&mut g.last_join_order);
+    let members = std::mem::take(&mut g.last_members);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
     // (parents of one table are expanded in range table order, so each
     // takes the first member entry an earlier one didn't)
@@ -607,6 +614,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         dead: false,
         degenerate_group: degenerate_grouping(q),
         grouping_sets: !q.grouping_sets.is_empty(),
+        members,
     });
     let level = g.done_levels.len() - 1;
     let mut plan = plan;
@@ -2472,6 +2480,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     p.g.last_phv_rels = phv_rels;
     p.g.last_attr_needed = std::mem::take(&mut p.attr_needed);
     p.g.last_join_order = std::mem::take(&mut p.join_order);
+    p.g.last_members = (p.inh.values().flatten())
+        .map(|c| c.rti)
+        .filter(|r| !p.inh.contains_key(r))
+        .collect();
     Ok((plan, q.rtable.clone()))
 }
 
@@ -2813,8 +2825,15 @@ struct Planner<'a, 'g> {
     /// A partitionwise join search's top join: the Append of its child
     /// joins' cheapest paths (each projected to its columns), its
     /// partition key expressions (`partexprs`) and their collations, for
-    /// partitionwise aggregation.
-    pw_input: Option<(Plan, Vec<Vec<Expr>>, Vec<Oid>)>,
+    /// partitionwise aggregation; and each live child join's grouped
+    /// plans (eager aggregation, as `eager_inputs`, projected the same).
+    #[allow(clippy::type_complexity)]
+    pw_input: Option<(
+        Plan,
+        Vec<Vec<Expr>>,
+        Vec<Oid>,
+        Vec<Vec<(Plan, Vec<indxpath::PathKey>)>>,
+    )>,
     /// The partitioned leaves of each UNION ALL appendrel.
     union_parts: inherit::UnionParts,
 }
