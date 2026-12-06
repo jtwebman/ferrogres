@@ -1094,7 +1094,7 @@ fn compute_range_stats(
         valid: true,
         nullfrac,
         width: (total_width / non_null_cnt as f64) as i32,
-        distinct: (-1.0 * (1.0 - nullfrac as f64)) as f32,
+        distinct: (-(1.0 - nullfrac as f64)) as f32,
         slots,
     })
 }
@@ -1152,7 +1152,7 @@ fn compute_tsvector_stats(c: &Col, vals: &[Option<&Datum>]) -> Stats {
     let track_len = sort_table.len();
     let minfreq;
     if num_mcelem < track_len {
-        sort_table.sort_by(|a, b| b.1.cmp(&a.1));
+        sort_table.sort_by_key(|t| std::cmp::Reverse(t.1));
         minfreq = sort_table[num_mcelem - 1].1;
         sort_table.truncate(num_mcelem);
     } else {
@@ -1180,7 +1180,7 @@ fn compute_tsvector_stats(c: &Col, vals: &[Option<&Datum>]) -> Stats {
         valid: true,
         nullfrac,
         width: (total_width / nn) as i32,
-        distinct: (-1.0 * (1.0 - nullfrac as f64)) as f32,
+        distinct: (-(1.0 - nullfrac as f64)) as f32,
         slots: vec![(
             STATISTIC_KIND_MCELEM,
             TEXT_EQ_OPR,

@@ -430,6 +430,7 @@ fn mcv_build(d: &Data, totalrows: f64, stattarget: usize) -> Result<Option<Vec<u
 
 /// `BuildRelationExtStatistics`: the pg_statistic_ext_data rows (not
 /// inherited) and the WARNINGs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
