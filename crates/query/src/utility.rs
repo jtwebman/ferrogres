@@ -1969,6 +1969,7 @@ pub(crate) fn expr_references(cat: &CatalogSnapshot, e: &Expr) -> Result<Vec<(Oi
                 }
             }
             Expr::NextValue(n) => add(PG_CLASS, n.seqid),
+            Expr::Collate(c) => add(PG_COLLATION, c.coll_oid),
             _ => {}
         }
         for c in e.children() {
