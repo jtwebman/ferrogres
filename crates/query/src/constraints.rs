@@ -197,11 +197,6 @@ pub(crate) fn describe(cat: &CatalogSnapshot, relid: Oid, expr: Expr) -> Result<
 /// `cookConstraint`: `raw` over table `relid` (which `cx.cat` has), as a
 /// boolean expression.
 pub(crate) fn cook_check(cx: &Cx, relid: Oid, raw: &ast::Node) -> Result<Cooked> {
-    // make_parsestate(NULL): errors carry no position
-    let cx = &Cx {
-        sql: "",
-        ..cx.with_cat(cx.cat)
-    };
     let cat = cx.cat;
     let mut ps = ParseState::new(cx);
     let ns = ps.add_relation(&rangevar_of(cat, relid))?;
@@ -953,7 +948,8 @@ pub(crate) fn add_check_rec(
     let inner = Cx {
         cat,
         sp: cx.sp,
-        sql: cx.sql,
+        // ALTER TABLE ADD CONSTRAINT: AddRelationNewConstraints gets no query string
+        sql: "",
         params: None,
         warnings: Default::default(),
         opened: Default::default(),

@@ -1482,7 +1482,9 @@ fn alter_table_rec(
                 };
                 tab.cur = tab.cur.drop_not_null(ctx.xact, relid, attnum, true)?;
                 ctx.xact.command_counter_increment()?;
-                passes[OLD_CONSTR].insert(0, Work::ReAddNotNull {
+                passes[OLD_CONSTR].insert(
+                    0,
+                    Work::ReAddNotNull {
                         attnum,
                         name,
                         comment,
