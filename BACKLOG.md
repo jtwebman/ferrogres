@@ -1975,7 +1975,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: leaves that stay subqueries (DISTINCT, WHERE, joins, FROM-less, LATERAL) become subquery members of the appendrel (union 1593/1632, join LATERAL UNION ALL hunks); partitioned leaves flatten while keeping run-time pruning (partition_prune ab_q6); Merge Append on ORDER BY expressions of a UNION ALL (inherit 1999/2101-2135).
 
 ### P1-288 subselect regress (51 hunks): triage, wrong results first, then the biggest plan-shape groups
-- status: doing (p1-288)
+- status: done. subselect 51 → 28: lateral WITH rescans per outer row (wrong result), NOT IN anti joins (convert_ANY_sublink_to_join under_not), VALUES to ANY, ON-clause sublinks pulled up, SubPlan equalities in ECs, set-op leaf sort keys, CTE fixes (contain_outer_selfref, cte_info by id), EXPLAIN pass-through constants bare (parens kept under grouping sets: PHV). Leftovers in P1-292.
 - deps: none
 - owns: crates/query/src/plan/ (subselect/sublink code), crates/query/src/exec/ only for SubPlan fixes
 - done when: subselect hunks grouped by cause in a note; any wrong-result or error hunk fixed; the largest plan-shape group(s) fixed; hunk count down substantially without new failures in passlist files.
@@ -1993,7 +1993,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join hunks grouped by cause in a note (P1-266's groups are stale); any wrong-result or error hunk fixed; the two largest plan-shape groups fixed; hunk count down substantially without new failures in passlist files.
 
 ### P1-291 small-file sweep: sysviews, sqljson_jsontable, returning, window, select_distinct, updatable_views (1-5 hunks each)
-- status: doing (p1-291)
+- status: done. sysviews and updatable_views pass (window, select_distinct already did): SubPlan filter costs in scan paths (cost_subplan), InitPlan quals non-leaky for security-barrier pushdown, Bump caller-tuples context for open sort cursors, EXPLAIN names for childless parents. sqljson_jsontable → P1-295, returning → P1-296.
 - deps: none
 - owns: whatever each hunk needs (small, focused commits per file)
 - done when: each listed file passes (or its leftover is a named backlog task); no new failures in passlist files.
@@ -2005,7 +2005,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: unique-ified semi-join inner side takes expression keys projected below the Unique/HashAggregate (7; joinpath.rs unique_paths); PHVs in lateral output (11, likely shared with join); exists_to_any via AlternativeSubPlan chosen by cost in setrefs (3); volatility check before SQL-function inlining blocks pull-up (3); FOR UPDATE OF in view deparse (1); lateral VALUES join clause into a parameterized Values Scan (3).
 
 ### P1-293 multi-level partitioning in the planner: intermediate partitioned tables as RTEs, recursive child joins and partitionwise aggregation
-- status: doing (p1-293)
+- status: done. Intermediate partitioned RTEs in depth-first order (inh_mid), recursive partitionwise child joins (Appends flattened), partitionwise aggregation over multi-level and over partitionwise joins, semi joins over partitioned joins; partition_join 40 → 34, partition_aggregate 20 → 14. Leftovers in P1-297.
 - deps: P1-285
 - owns: crates/query/src/plan/ (inherit.rs, partitionwise join code, partagg.rs)
 - done when: intermediate partitioned tables get RTEs in stock's depth-first order (expand_partitioned_rtentry); child joins at intermediate levels are planned as Appends of their leaves, recursively (try_partitionwise_join); partitionwise aggregation handles the same (partagg.rs); ~11 partition_join + ~6 partition_aggregate hunks. Other P1-285 leftovers: FULL-join subqueries with WHERE pulled up (6, pullup.rs), join PHVs (4) and LATERAL subqueries with PHVs (3), semi joins with a join on the right (3), parallel nestloop with params under debug_parallel_query (partition_join ~5609, parallel.rs plan_safe).
@@ -2851,6 +2851,9 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-293: multi-level partitionwise joins/agg; partition_join 40→34, partition_aggregate 20→14
+- P1-291: sysviews, updatable_views pass (SubPlan costs, InitPlan pushdown)
+- P1-288: subselect 51→28; lateral WITH rescan wrong result fixed
 - P1-290: join 142→124 (join tlists per level, outer-join reduction, memoize keys)
 - P2-55: heap/VM/FSM/btree writers on per-buffer content locks (no global writer guard for them)
 - P1-285: partition_join 46→40; LATERAL TABLESAMPLE/2448 errors fixed
