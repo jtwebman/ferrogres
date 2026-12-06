@@ -32,8 +32,18 @@ pub(crate) fn inline_query(
         inline_expr(cat, sp, dt, e, &mut Vec::new())?;
     }
     for rte in &mut q.rtable {
-        if let RteKind::Subquery(sq) = &mut rte.kind {
-            inline_query(cat, sp, dt, sq)?;
+        match &mut rte.kind {
+            RteKind::Subquery(sq) => inline_query(cat, sp, dt, sq)?,
+            // preprocess_function_rtes' eval_const_expressions (a function
+            // returning a set is inline_srfs')
+            RteKind::Function { functions, .. } => {
+                for f in functions {
+                    if matches!(&f.funcexpr, Expr::Func(fe) if !fe.funcretset) {
+                        inline_expr(cat, sp, dt, &mut f.funcexpr, &mut Vec::new())?;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     for c in &mut q.cte_list {
@@ -269,7 +279,7 @@ fn inline_function(
         || p.proretset
         || p.prokind != b'f'
         || p.prorettype == catalog::pseudo::RECORD
-        || cat.typ(rettype).is_none_or(|t| t.typrelid != 0)
+        || cat.typ(rettype).is_none()
         || args.len() != p.pronargs as usize
     {
         return Ok(None);
@@ -384,8 +394,13 @@ fn inline_function(
     }
     let body = query.target_list[0].expr.clone();
     let bt = body.typ();
-    // A VOID function inlines only as a redirection to another VOID expression.
-    if rettype == crate::exec::typeio::oid::VOID && bt != rettype {
+    // A VOID function inlines only as a redirection to another VOID
+    // expression; a composite one only as an expression of its type (not
+    // a row of columns).
+    if (rettype == crate::exec::typeio::oid::VOID
+        || cat.typ(rettype).is_some_and(|t| t.typrelid != 0))
+        && bt != rettype
+    {
         return Ok(None);
     }
     let Some(mut new) = cx.coerce_to_target_type(
