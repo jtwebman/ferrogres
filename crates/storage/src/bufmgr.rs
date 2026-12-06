@@ -236,12 +236,19 @@ impl PoolGuard<'_> {
     /// the file without shared buffers: they count no extends and the next
     /// read of them is a read, not a hit.
     // matches src/backend/storage/smgr/bulk_write.c smgr_bulk_flush
-    pub fn bulk_flush(&mut self, smgr: &Smgr, rel: RelFileLocator, fork: Option<Fork>) -> Result<()> {
+    pub fn bulk_flush(
+        &mut self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Option<Fork>,
+    ) -> Result<()> {
         self.log_touched()?;
         let f = self.pool.frames.get_mut();
         let mut dirty: Vec<(u8, u32, usize)> = (0..f.descs.len())
             .filter_map(|i| match f.descs[i].tag {
-                Some((r, fk, b)) if r == rel && fork.is_none_or(|x| x == fk) && f.descs[i].dirty => {
+                Some((r, fk, b))
+                    if r == rel && fork.is_none_or(|x| x == fk) && f.descs[i].dirty =>
+                {
                     Some((fk as u8, b, i))
                 }
                 _ => None,
