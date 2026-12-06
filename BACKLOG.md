@@ -2131,7 +2131,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: hash inserts/VACUUM with bucket pins and cleanup locks (hashinsert.c, hashovfl.c, hashpage.c, _hash_squeezebucket), gin inserts + pending list (fast.rs) + VACUUM, spgist inserts + VACUUM on per-buffer locks; gin (right-links), spgist (redirects) and hash (bucket pins, split-in-progress) scans handle concurrent writers so they move to share(); create_database_dir copies with stock's checkpoint-based approach; GiST page deletion + FSM reuse; stress tests like nbtree/gist/brin concurrent_writers; pgbench tpcb c=8 vs c=1 on an idle machine. Only documented Buffers::lock() uses remain.
 
 ### P2-60 GiST page deletion with FSM reuse; GIN pending-list wait; narrow-race test coverage
-- status: todo
+- status: doing (p2-60)
 - deps: P2-59
 - owns: crates/storage (gist, gin/fast.rs, tests)
 - done when: GiST VACUUM deletes empty leaf pages and recycles them through the FSM (gistvacuum.c gistdeletepage, gistPageRecyclable; new pages reuse FSM pages instead of always extending); GIN pending-list cleanup waits for pinned pages properly (LockBufferForCleanup-style wait, not the 50µs sleep loop); stress tests reliably catch the SP-GiST newly-made-redirect race, the hash split-cleanup race and the GIN parent-lock break (fail rather than hang).
