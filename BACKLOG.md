@@ -1859,7 +1859,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: PG19 eager aggregation (pushing partial aggregation below joins: optimizer/path/allpaths.c / prep/prepagg.c eager agg, enable_eager_aggregate) matches eager_aggregate.
 
 ### P1-271 stats_ext regress (10 hunks): extended statistics in selectivity estimates
-- status: doing (p1-271)
+- status: done (stats_ext passes; inherit 17 → 14, partition_join 55 → 53)
+- note: inheritance parents sized from members (set_append_rel_size) and use inherited column/ndistinct/MCV/dependency stats (Plan::Append.relid; 0 for the single-child virtual_scan wrapper of a plain table, giving it the OID broke planner_sweep); virtual generated columns expanded in stats expressions; array MCELEM/DECHIST built by ANALYZE and used for = ANY / <> ALL / @> / &&; rebuilt stats objects skip the schema CREATE check; set-aside outer-join clauses come back in stock order; partitionwise child-join memoize estimates over the top parent. Stock test extstats_inherit. Left: array filter cost assumes 10 elements (estimate_array_length needs column stats in cost), = ALL / <> ANY containment selectivity, index-expression / extended stats for a parent's own clauses, extra Result for projections over partitioned GROUP BY.
 - deps: none
 - owns: crates/query/src/planner/ selectivity (clausesel / extended stats use), statistics code
 - done when: stats_ext estimates match: functional dependencies, ndistinct for GROUP BY estimates, MCV lists applied in clauselist selectivity (statistics/extended_stats.c statext_clauselist_selectivity, dependencies.c, mvdistinct.c estimate_multivariate_ndistinct).
@@ -2648,6 +2649,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-271 inherited/extended/array stats in estimates; stats_ext passes
 - P1-268 RESULT entries + remove_useless_result_rtes; join 159 → 143
 - P1-272 ModifyTable EXPLAIN naming, MERGE by ctid, rule VALUES DEFAULT wrong result
 - P2-3b slice 3 GIN/GiST redo of stock WAL, torn-record header check
