@@ -20,8 +20,11 @@
 //! WAL: our changed pages go as full-page images (the pool guard);
 //! [`xlog`] replays stock's GIN records.
 //!
-//! Not done (ponytail): GIN's own WAL records, posting tree page deletion, crash leftovers
-//! (incomplete splits are not finished) and compression of large keys.
+//! Inserts finish the incomplete splits a stock crash left
+//! (`ginFinishOldSplit`, [`btree`]); searches follow the rightlinks.
+//!
+//! Not done (ponytail): GIN's own WAL records, posting tree page deletion
+//! and compression of large keys.
 //! Writers hold the page pool's lock for a whole insert.
 
 pub mod btree;

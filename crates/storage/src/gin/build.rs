@@ -177,7 +177,7 @@ impl Rel<'_> {
     /// `ginEntryInsert`: add `items` (sorted, distinct) under `key`.
     pub(crate) fn entry_insert(&mut self, key: &Key, items: &[Tid]) -> Result<()> {
         let t = Tree::Entry(key);
-        let mut stack = self.find_leaf(&t)?;
+        let mut stack = self.find_leaf_insert(&t)?;
         let leaf = stack.len() - 1;
         let (found, off) = self.locate_leaf_entry(key, &stack[leaf].page[..])?;
         stack[leaf].off = off;

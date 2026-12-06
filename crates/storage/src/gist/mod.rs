@@ -20,8 +20,7 @@
 //! Not done (ponytail): GiST's own WAL records, NSNs (we write
 //! `GistBuildLSN` during a build and 0 after, so stock never follows our
 //! rightlinks), VACUUM/page deletion/the FSM (new pages always extend the
-//! file), LP_DEAD pruning, finishing a stock crash's incomplete split
-//! (an error), the buffering build (`buffering = on` builds by inserts),
+//! file), LP_DEAD pruning, the buffering build (`buffering = on` builds by inserts),
 //! and `TOAST_INDEX_HACK` compression of big keys. Writers hold the page
 //! pool's lock for a whole insert, and a scan reads the whole index it
 //! needs under the lock at once, so no concurrent split is ever seen.

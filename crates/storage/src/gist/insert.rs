@@ -6,6 +6,8 @@
 //!
 //! With the pool lock held for the whole insert there are no concurrent
 //! splits, so stock's LSN/NSN retry checks never fire and are left out.
+//! A split a stock crash left without its downlinks (`F_FOLLOW_RIGHT`) is
+//! finished when the descent meets it (`gistfixsplit`).
 
 use super::split::SplitPage;
 use super::*;
@@ -57,7 +59,14 @@ impl Rel<'_> {
             }
             let page = self.read(st[cur].blkno)?;
             if follow_right(&page[..]) {
-                return Err(incomplete_split());
+                // a crash left the split of this page without its
+                // downlinks: insert them, then go on from the parent
+                let Some(parent) = st[cur].parent else {
+                    return Err(incomplete_split());
+                };
+                self.fixsplit(&mut st, cur, freespace, is_build)?;
+                cur = parent;
+                continue;
             }
             if is_deleted(&page[..]) && st[cur].parent.is_some() {
                 cur = st[cur].parent.unwrap();
@@ -381,6 +390,69 @@ impl Rel<'_> {
         st[at].downlinkoffnum = INVALID_OFF;
         st[at].retry_from_parent = true;
         Ok(())
+    }
+
+    /// `gistfixsplit`: finish the incomplete split of `st[at]`: a
+    /// downlink for each page of its rightlink chain, into the parent.
+    fn fixsplit(
+        &mut self,
+        st: &mut Vec<Stk>,
+        at: usize,
+        freespace: usize,
+        is_build: bool,
+    ) -> Result<()> {
+        // stock: ereport(LOG); ponytail: goes to the server's stderr
+        let m = errors::report!(
+            Log,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "fixing incomplete split in index \"%s\", block %u",
+            &self.ix.name,
+            st[at].blkno
+        );
+        eprintln!("{m}");
+        let mut splitinfo = Vec::new();
+        let mut blk = st[at].blkno;
+        loop {
+            let p = self.read(blk)?;
+            let dl = self.formdownlink(st, at, blk, &p[..])?;
+            splitinfo.push((blk, dl));
+            if !follow_right(&p[..]) {
+                break;
+            }
+            blk = rightlink(&p[..]);
+        }
+        self.finishsplit(st, at, splitinfo, freespace, is_build)
+    }
+
+    /// `gistformdownlink`: the union of page `p`'s (block `blk`) tuples,
+    /// as a downlink to it. An empty page gets a copy of the downlink of
+    /// `st[at]`, the page that was split.
+    fn formdownlink(
+        &mut self,
+        st: &mut Vec<Stk>,
+        at: usize,
+        blk: u32,
+        p: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut dl: Option<Vec<u8>> = None;
+        for i in 1..=page::max_offset(p) {
+            let t = nbtree::item(p, i);
+            dl = Some(match dl {
+                None => t[..tuple_size(t)].to_vec(),
+                Some(d) => self.ix.get_adjusted(&d, t)?.unwrap_or(d),
+            });
+        }
+        let mut dl = match dl {
+            Some(d) => d,
+            None => {
+                self.find_correct_parent(st, at)?;
+                let pp = self.read(st[st[at].parent.unwrap()].blkno)?;
+                let t = nbtree::item(&pp[..], st[at].downlinkoffnum);
+                t[..tuple_size(t)].to_vec()
+            }
+        };
+        set_downlink(&mut dl, blk);
+        Ok(dl)
     }
 
     /// `gistFindCorrectParent`: make `st[child].parent` the page holding
