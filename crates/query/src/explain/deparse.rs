@@ -765,7 +765,7 @@ impl<'a> Ex<'a> {
         match def {
             // get_variable: a reference to a child's computed output
             // column is parenthesized.
-            Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, false)),
+            Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, true)),
             Def::Aggref(a, ctx, lvl) => {
                 let paren = self.win_args.replace(false);
                 if paren {
