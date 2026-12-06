@@ -1170,6 +1170,9 @@ pub(crate) struct Ex<'a> {
     /// The expression a SubPlan argument Param stands for (its field names).
     param_refs: RefCell<HashMap<usize, (Expr, &'a Plan, usize)>>,
     printed: HashSet<usize>,
+    /// SubPlans in a hash join's inner hash keys, for its Hash node to
+    /// show (stock's Hash evaluates them, and shows them first).
+    hash_sps: HashMap<*const Plan, Vec<&'a SubPlan>>,
     /// Levels with MIN/MAX InitPlans: their childless `Result` is the
     /// one made for them (`RESULT_TYPE_MINMAX`).
     minmax_levels: HashSet<usize>,
@@ -1272,6 +1275,7 @@ impl<'a> Ex<'a> {
             params: RefCell::default(),
             param_refs: RefCell::default(),
             printed: HashSet::new(),
+            hash_sps: HashMap::new(),
             minmax_levels: HashSet::new(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
             win_args: std::cell::Cell::new(false),
@@ -2234,6 +2238,24 @@ impl<'a> Ex<'a> {
                 }
                 sps.push(sp);
             }
+        }
+        if let Plan::HashJoin {
+            hashclauses, inner, ..
+        } = p
+        {
+            let mut keys = Vec::new();
+            for c in hashclauses {
+                if let Expr::Op(op) = c
+                    && let Some(k) = op.args.get(1)
+                {
+                    subplans(k, &mut keys);
+                }
+            }
+            sps.retain(|sp| !keys.iter().any(|k| k.plan_id == sp.plan_id));
+            self.hash_sps.insert(&**inner as *const Plan, keys);
+        }
+        if let Some(keys) = self.hash_sps.remove(&(raw as *const Plan)) {
+            sps.extend(keys);
         }
         if self.opts.verbose {
             self.show_tlist(&sh, flags);
