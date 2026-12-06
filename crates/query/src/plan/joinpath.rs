@@ -33,8 +33,9 @@
 //! (`generate_join_implied_equalities`), and a path's pathkey has the class
 //! members of its relation.
 //!
-//! ponytail: FULL joins are never reordered with other joins, no
-//! parameterized join relations, no `have_join_order_restriction` for
+//! ponytail: FULL joins are never reordered with other joins, a join
+//! relation is parameterized only by the LATERAL references it leaves
+//! open (no parameterized join paths otherwise), no `have_join_order_restriction` for
 //! semi and anti joins (a clauseless join one needs is tried only when a
 //! level has no other join), no incremental sort, ORDER BY's order is used only without
 //! LIMIT, and problems of more than eight items (or with LATERAL
@@ -980,8 +981,9 @@ impl Flat<'_> {
             && size <= COLLAPSE_LIMIT
             && *n + size - 1 <= COLLAPSE_LIMIT
             // (a LATERAL reference out of the nullable side only into the
-            // LHS, from a nullable side that is one relation: no
-            // parameterized join relations)
+            // LHS, from a nullable side that is one relation)
+            // ponytail: stock flattens the others too, joining the LATERAL
+            // relation's other partners inside the nullable side first
             && (syn_r.iter())
                 .filter_map(|x| self.lateral.get(x))
                 .all(|refs| {
