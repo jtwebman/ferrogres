@@ -302,6 +302,9 @@ struct Glob<'a> {
     /// The next query planned is an EXISTS subquery: it needs one row
     /// (make_subplan `tuple_fraction = 1.0`).
     exists: bool,
+    /// The next query planned may plan for this LIMIT's rows (a UNION ALL
+    /// leaf under a LIMIT: set_subquery_pathlist's `tuple_fraction`).
+    limit_hint: Option<cost::LimitArgs>,
     /// `parallelModeOK` ([`parallel::mode_ok`]).
     parallel_ok: bool,
 }
@@ -434,6 +437,7 @@ fn plan_inner<'a>(
         level_subs: Vec::new(),
         run_conds: Vec::new(),
         exists: false,
+        limit_hint: None,
         parallel_ok: parallel::mode_ok(cat, env, q),
     };
     let (plan, _) = plan_query(&mut g, q)?;
@@ -1361,6 +1365,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let recursive = g.recursive.take();
     let run_conds = std::mem::take(&mut g.run_conds);
     let exists = std::mem::take(&mut g.exists);
+    let limit_hint = std::mem::take(&mut g.limit_hint);
     let mut q = q.clone();
     wholerow::null_whole_rows(g.cat, &mut q);
     let extras = returning_extras_block(&q);
@@ -1777,7 +1782,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         param_inh: HashMap::new(),
         virt: HashMap::new(),
         run_conds,
-        exists,
+        limit_hint: limit_hint.or(exists.then_some((None, Some(Some(1.0))))),
         scan_order: Vec::new(),
         join_inputs: Vec::new(),
         partial_paths: Vec::new(),
@@ -2446,8 +2451,9 @@ struct Planner<'a, 'g> {
     virt: HashMap<usize, VirtScan>,
     /// Run conditions on the window functions of output columns.
     run_conds: Vec<(usize, wincond::RunCond)>,
-    /// An EXISTS subquery: plan for its first row, just like a LIMIT 1.
-    exists: bool,
+    /// Plan for these rows when the query has no LIMIT of its own (an
+    /// EXISTS subquery: its first row, like a LIMIT 1).
+    limit_hint: Option<cost::LimitArgs>,
     /// The ORDER BY / window clauses the lone FROM item's rows come
     /// sorted on (its path's pathkeys, `convert_subquery_pathkeys` for a
     /// subquery).
@@ -5561,7 +5567,7 @@ impl Planner<'_, '_> {
         };
         let limit = (!q.has_window_funcs && (q.limit_count.is_some() || q.limit_offset.is_some()))
             .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()))
-            .or(self.exists.then_some((None, Some(Some(1.0)))));
+            .or(self.limit_hint);
         let width = q
             .target_list
             .iter()
@@ -6664,6 +6670,27 @@ impl Planner<'_, '_> {
 
     fn set_op_leaf(&mut self, sq: &Query, tlist: &[Expr]) -> Result<Plan> {
         self.g.choose_plan_name("setop", true);
+        // a UNION ALL flattened into an appendrel (flatten_simple_union_all)
+        // under a LIMIT and nothing else passes its tuple_fraction to the
+        // members (set_subquery_pathlist; add_paths_to_append_rel's
+        // startup Append of their cheapest fractional paths)
+        fn simple_union_all(op: &SetOperationStmt, top: &SetOperationStmt) -> bool {
+            op.op == SetOpKind::Union
+                && op.all
+                && op.col_types == top.col_types
+                && [&op.larg, &op.rarg].into_iter().all(|c| match c {
+                    SetOpChild::Op(o) => simple_union_all(o, top),
+                    SetOpChild::Leaf(_) => true,
+                })
+        }
+        let q = self.q;
+        if (q.limit_count.is_some() || q.limit_offset.is_some())
+            && q.sort_clause.is_empty()
+            && q.set_operations.as_deref().is_some_and(|op| simple_union_all(op, op))
+        {
+            let l = cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref());
+            self.g.limit_hint = l.1.is_some().then_some(l);
+        }
         let (p, _, level) = plan_child(self.g, sq)?;
         let n = sq.target_list.iter().filter(|t| !t.resjunk).count();
         Ok(Self::set_op_output(p, n, Some(level), tlist))

@@ -4910,7 +4910,7 @@ impl Planner<'_, '_> {
                 {
                     Some(l) if l.1.is_some() => Some(l),
                     Some(_) => None,
-                    None => self.exists.then_some((None, Some(Some(1.0)))),
+                    None => self.limit_hint,
                 },
                 kids: Vec::new(),
                 pw: pw.as_ref(),
