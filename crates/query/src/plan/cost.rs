@@ -1081,6 +1081,8 @@ pub struct ColStat {
     /// `acl_ok`): only leakproof operators see the values in them
     /// (`statistic_proc_security_check`).
     pub acl_denied: bool,
+    /// The statistics are the inheritance tree's (`stainherit`).
+    pub inh: bool,
 }
 
 impl ColStat {
@@ -1092,8 +1094,18 @@ impl ColStat {
             pages: 0.0,
             relid,
             attno,
-            stats: super::selfuncs::col_stats(cat, relid, attno),
+            stats: super::selfuncs::col_stats(cat, relid, attno, false),
             acl_denied: false,
+            inh: false,
+        }
+    }
+
+    /// The same column with its inheritance tree's statistics.
+    pub fn inherited(self, cat: &CatalogSnapshot) -> ColStat {
+        ColStat {
+            inh: true,
+            stats: super::selfuncs::col_stats(cat, self.relid, self.attno, true),
+            ..self
         }
     }
 
@@ -1557,7 +1569,7 @@ pub(crate) fn selectivity_with_index_exprs(
         // then the expressions of extended statistics objects (their
         // statistics are the object's, `ColStat::of` the expression's
         // position)
-        let stats = super::extstats::statlist(cat, relid, v.varno);
+        let stats = super::extstats::statlist(cat, relid, v.varno, false);
         for st in stats
             .iter()
             .filter(|s| s.kind == super::extstats::EXPRESSIONS)
@@ -2335,11 +2347,15 @@ fn expr_numdistinct(cat: &CatalogSnapshot, e: &Expr, rel: RelInfo) -> Option<(Gr
     if info.4 == 0 {
         return None;
     }
-    let stats = super::extstats::statlist(cat, info.4, v.varno);
+    let inh = info.3.inh;
+    let stats = super::extstats::statlist(cat, info.4, v.varno, inh);
     let (oid, pos) = (stats.iter())
         .filter(|s| s.kind == super::extstats::EXPRESSIONS)
         .find_map(|s| Some((s.oid, s.exprs.iter().position(|x| strip(x) == e)?)))?;
-    let st = ColStat::of(cat, oid, pos as i16 + 1, info.1, false);
+    let mut st = ColStat::of(cat, oid, pos as i16 + 1, info.1, false);
+    if inh {
+        st = st.inherited(cat);
+    }
     st.stats?;
     let Expr::Var(dummy) = crate::analyze::var(0, 0, e.typ(), e.typmod(), 0) else {
         return None;
@@ -2376,8 +2392,8 @@ pub(crate) fn multivariate_bucketsize(
                 .collect();
             let single = (rels.len() == 1).then(|| *rels.first().unwrap());
             let rel = single.and_then(|r| Some((r, table(r)?)));
-            let Some((r, relid)) =
-                rel.filter(|&(r, relid)| !super::extstats::statlist(cat, relid, r).is_empty())
+            let Some((r, relid)) = rel
+                .filter(|&(r, relid)| !super::extstats::statlist(cat, relid, r, false).is_empty())
             else {
                 other.push(k);
                 continue;
@@ -2430,11 +2446,11 @@ fn multivariate_ndistinct(
     rest: &[usize],
 ) -> Option<(f64, Vec<usize>)> {
     use super::extstats::{NDISTINCT, StatInfo};
-    let (varno, _, _, _, relid) = vars[*rest.first()?].1?;
+    let (varno, _, _, col, relid) = vars[*rest.first()?].1?;
     if relid == 0 {
         return None;
     }
-    let stats = super::extstats::statlist(cat, relid, varno);
+    let stats = super::extstats::statlist(cat, relid, varno, col.inh);
     let in_keys = |st: &StatInfo, i: usize| match vars[i].0 {
         GroupItem::Var(v) => v.varattno > 0 && st.keys.contains(&v.varattno),
         GroupItem::Expr(_) => false,
@@ -2455,7 +2471,7 @@ fn multivariate_ndistinct(
         }
     }
     let st = best?;
-    let d = cat.statext_data(st.oid, false)?.get(2)?.as_ref()?;
+    let d = cat.statext_data(st.oid, st.inh)?.get(2)?.as_ref()?;
     let items = types::pgstats::ndistinct_deserialize(d.as_bytes()).ok()?;
     let offset = if st.exprs.is_empty() {
         0

@@ -2429,6 +2429,7 @@ impl<'a> Solver<'_, 'a> {
         let plan = Plan::Append {
             children: out,
             apprelid: r,
+            relid: ir.relid,
             cols: cols.clone(),
             prune,
             merge: Vec::new(),

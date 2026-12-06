@@ -7,9 +7,7 @@
 //! `mcv_combine_selectivities`) and selfuncs.c
 //! `estimate_multivariate_ndistinct`.
 //!
-//! ponytail: only the objects' non-inherited data (`stxdinherit` false:
-//! ANALYZE doesn't build inherited statistics yet); MCV values are
-//! compared with the operator's built-in function, without collation (an
+//! ponytail: MCV values are compared with the operator's built-in function, without collation (an
 //! operator without one matches nothing).
 
 use super::cost::{self, ColInfo};
@@ -34,14 +32,22 @@ pub(crate) struct StatInfo {
     /// The columns, ascending (a `Bitmapset`).
     pub keys: Vec<i16>,
     pub exprs: Vec<Expr>,
+    /// The data is the inheritance tree's (`stxdinherit`).
+    pub inh: bool,
 }
 
 /// `get_relation_statistics`: the built kinds of `relid`'s statistics
-/// objects, their expressions over `varno`.
-pub(crate) fn statlist(cat: &CatalogSnapshot, relid: Oid, varno: usize) -> Vec<StatInfo> {
+/// objects, their expressions over `varno` (with `inh`, the data of the
+/// inheritance tree).
+pub(crate) fn statlist(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    varno: usize,
+    inh: bool,
+) -> Vec<StatInfo> {
     let mut out = Vec::new();
     for st in cat.statexts_of(relid) {
-        let Some(d) = cat.statext_data(st.oid, false) else {
+        let Some(d) = cat.statext_data(st.oid, inh) else {
             continue;
         };
         let mut exprs = match &st.stxexprs {
@@ -67,6 +73,7 @@ pub(crate) fn statlist(cat: &CatalogSnapshot, relid: Oid, varno: usize) -> Vec<S
                     kind,
                     keys: keys.clone(),
                     exprs: exprs.clone(),
+                    inh,
                 });
             }
         }
@@ -76,9 +83,14 @@ pub(crate) fn statlist(cat: &CatalogSnapshot, relid: Oid, varno: usize) -> Vec<S
 
 /// `statext_expressions_load`: the pg_statistic row of expression `pos`
 /// of statistics object `stxoid`.
-pub(crate) fn expression_stats(cat: &CatalogSnapshot, stxoid: Oid, pos: usize) -> Option<Tuple> {
+pub(crate) fn expression_stats(
+    cat: &CatalogSnapshot,
+    stxoid: Oid,
+    pos: usize,
+    inh: bool,
+) -> Option<Tuple> {
     cat.statext(stxoid)?;
-    let d = cat.statext_data(stxoid, false)?.get(5)?.as_ref()?;
+    let d = cat.statext_data(stxoid, inh)?.get(5)?.as_ref()?;
     let typid = crate::statsext_import::statistic_typid(cat);
     let elem = crate::exec::typeio::elem_info(cat, typid).ok()?;
     let a = types::array::Array::decode(d.as_bytes(), &elem).ok()?;
@@ -86,8 +98,8 @@ pub(crate) fn expression_stats(cat: &CatalogSnapshot, stxoid: Oid, pos: usize) -
     catalog::record::deform(cat, item).ok().map(|r| r.vals)
 }
 
-fn mcv_load(cat: &CatalogSnapshot, stxoid: Oid) -> Option<McvList> {
-    let d = cat.statext_data(stxoid, false)?.get(4)?.as_ref()?;
+fn mcv_load(cat: &CatalogSnapshot, st: &StatInfo) -> Option<McvList> {
+    let d = cat.statext_data(st.oid, st.inh)?.get(4)?.as_ref()?;
     types::pgmcv::mcv_deserialize(d.as_bytes()).ok()
 }
 
@@ -382,7 +394,7 @@ impl ExtRel<'_> {
                 done[i] = true;
                 *c = None;
             }
-            let Some(mcv) = mcv_load(cat, st.oid) else {
+            let Some(mcv) = mcv_load(cat, st) else {
                 continue;
             };
             let freqs = |m: &[bool]| {
@@ -690,7 +702,7 @@ impl ExtRel<'_> {
             if nmatched + nexprs < 2 {
                 continue;
             }
-            let Some(d) = cat.statext_data(st.oid, false).and_then(|d| d[3].as_ref()) else {
+            let Some(d) = cat.statext_data(st.oid, st.inh).and_then(|d| d[3].as_ref()) else {
                 continue;
             };
             let Ok(items) = types::pgstats::dependencies_deserialize(d.as_bytes()) else {

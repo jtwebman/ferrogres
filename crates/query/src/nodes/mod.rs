@@ -1851,6 +1851,14 @@ impl Query {
         &self.rtable[rti - 1]
     }
 
+    /// The table of range table entry `rti` (0 if not a relation).
+    pub fn rte_relid(&self, rti: usize) -> storage::Oid {
+        match self.rte(rti).kind {
+            RteKind::Relation { relid, .. } => relid,
+            _ => 0,
+        }
+    }
+
     /// This query's own expressions, not those of queries nested in its
     /// range table or WITH list (`query_tree_walker`'s expression part).
     pub fn exprs(&self) -> Vec<&Expr> {
@@ -2423,10 +2431,12 @@ pub enum Plan {
     /// Append") with its first partial child (`first_partial_path`; the
     /// children before it are non-partial). A partitionwise join's
     /// (`apprelid` 0, each child a [`Plan::Project`] to the parent join's
-    /// columns): `cols` are the join's relations (`apprelids`).
+    /// columns): `cols` are the join's relations (`apprelids`). `relid`:
+    /// the inheritance parent's table (0 if none).
     Append {
         children: Vec<Plan>,
         apprelid: usize,
+        relid: storage::Oid,
         cols: Vec<i16>,
         prune: Option<Box<AppendPrune>>,
         merge: Vec<SortKey>,

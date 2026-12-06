@@ -236,6 +236,7 @@ impl super::Planner<'_, '_> {
         let append = |children: Vec<Plan>, parallel, aware| Plan::Append {
             children,
             apprelid: rti,
+            relid: self.q.rte_relid(rti),
             cols: cols.to_vec(),
             prune: None,
             merge: Vec::new(),

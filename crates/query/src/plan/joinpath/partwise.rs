@@ -900,6 +900,7 @@ impl Builder<'_> {
         Plan::Append {
             children: out,
             apprelid: 0,
+            relid: 0,
             cols: relids.iter().map(|&r| r as i16).collect(),
             prune: None,
             merge: Vec::new(),
