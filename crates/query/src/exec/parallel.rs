@@ -153,9 +153,12 @@ fn shared_states(cat: &catalog::CatalogSnapshot, p: &Plan) -> Option<Vec<Shared>
 /// `TBMIterator`).
 #[derive(Default)]
 pub(crate) struct SharedBitmap {
-    pub pages: std::sync::OnceLock<Result<Vec<(u32, Vec<u16>)>>>,
+    pub pages: std::sync::OnceLock<Result<BitmapPages>>,
     pub next: std::sync::atomic::AtomicUsize,
 }
+
+/// A bitmap's heap pages in order, each with its offsets.
+pub(crate) type BitmapPages = Vec<(u32, Vec<u16>)>;
 
 /// A Parallel Append's shared state (`ParallelAppendState`): the next
 /// subplan to hand out and which are finished.
