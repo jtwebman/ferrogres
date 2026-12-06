@@ -818,14 +818,15 @@ fn computes_over_nonprojecting(tlist: &[Expr], c: &Plan) -> bool {
 }
 
 fn shown(p: &Plan, lvl: usize) -> Shown<'_> {
-    shown_junk(p, lvl, false)
+    shown_junk(p, lvl, false, false)
 }
 
 /// [`shown`]; `junk`: a subquery scan at `p` whose parent takes a physical
 /// target list is trivial though its subquery has resjunk columns
 /// (plancat.c build_physical_tlist keeps them; setrefs.c
-/// trivial_subqueryscan).
-fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool) -> Shown<'_> {
+/// trivial_subqueryscan). `physical`: the parent takes a physical target
+/// list, so a trivial subquery scan shows its subquery's target list.
+fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown<'_> {
     let raw = p;
     let mut proj = None;
     let mut quals = Vec::new();
@@ -858,6 +859,12 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool) -> Shown<'_> {
                     folded.push((p, lvl));
                     lvl = *l;
                     top = Some(&**child);
+                    // a physical target list made the scan trivial
+                    // (use_physical_tlist, trivial_subqueryscan): the
+                    // subquery's target list is shown, not the one above
+                    if physical {
+                        proj = None;
+                    }
                 }
                 p = child;
             }
@@ -1906,7 +1913,13 @@ impl<'a> Ex<'a> {
         top: bool,
         flags: u8,
     ) {
-        let sh = shown_junk(raw, lvl, self.trivial.contains(&(raw as *const Plan)));
+        let physical = !top && flags & (CP_EXACT_TLIST | CP_SMALL_TLIST) == 0;
+        let sh = shown_junk(
+            raw,
+            lvl,
+            self.trivial.contains(&(raw as *const Plan)),
+            physical,
+        );
         let est = match sh.folded.first() {
             Some((
                 Plan::SubqueryScan {
@@ -2368,7 +2381,7 @@ impl<'a> Ex<'a> {
         out: &mut HashSet<*const Plan>,
     ) {
         let junk = !top && flags & (CP_EXACT_TLIST | CP_SMALL_TLIST) == 0;
-        let sh = shown_junk(raw, lvl, junk);
+        let sh = shown_junk(raw, lvl, junk, junk);
         if let Some((Plan::SubqueryScan { projects: true, .. }, _)) = sh.folded.first() {
             out.insert(raw);
         }
@@ -2399,11 +2412,11 @@ impl<'a> Ex<'a> {
     fn child_flags(&self, p: &'a Plan, flags: u8, lvl: usize) -> Vec<u8> {
         // use_physical_tlist's CP_LABEL_TLIST test: the sort/group columns
         // must be distinct plain Vars (else no physical tlist below)
-        let label = |child: &'a Plan, cols: &[SortKey]| {
+        let label = |child: &'a Plan, cols: Vec<usize>| {
             let mut seen = Vec::new();
             let ok =
-                cols.iter().all(
-                    |k| match out_col(child, k.col, lvl).as_ref().map(|c| &*c.expr) {
+                cols.into_iter().all(
+                    |k| match out_col(child, k, lvl).as_ref().map(|c| &*c.expr) {
                         Some(Expr::Var(v)) if v.varno < RESULT_VARNO && v.varlevelsup == 0 => {
                             let k = (v.varno, v.varattno);
                             !seen.contains(&k) && {
@@ -2441,15 +2454,28 @@ impl<'a> Ex<'a> {
             Plan::Limit { .. } | Plan::LockRows { .. } => vec![flags],
             // create_gather_plan
             Plan::Gather { .. } => vec![CP_EXACT_TLIST],
+            // hashed DISTINCT: every output column is a DISTINCT key (a
+            // duplicate one too, which group drops as redundant)
+            Plan::Agg {
+                layout,
+                aggs,
+                child,
+                ..
+            } if layout.is_empty() && aggs.is_empty() => {
+                vec![label(child, (0..ncols(child)).collect())]
+            }
             Plan::Agg { group, child, .. } => {
-                vec![label(child, group)]
+                vec![label(child, group.iter().map(|k| k.col).collect())]
             }
             Plan::Unique { keys, child } => {
-                vec![flags | label(child, keys)]
+                vec![flags | label(child, keys.iter().map(|k| k.col).collect())]
             }
             Plan::SetOp {
                 keys, left, right, ..
-            } => vec![flags | label(left, keys), flags | label(right, keys)],
+            } => vec![
+                flags | label(left, keys.iter().map(|k| k.col).collect()),
+                flags | label(right, keys.iter().map(|k| k.col).collect()),
+            ],
             Plan::WindowAgg { .. } => vec![CP_LABEL_TLIST | CP_SMALL_TLIST],
             // a gating Result (`create_scan_plan` resets the flags) or one
             // over a ProjectSet (`create_projection_plan`)

@@ -351,7 +351,31 @@ impl super::Planner<'_, '_> {
         }
         let gc = self.group_clause();
         let can_sort = gc.iter().all(|g| g.sortop != 0);
-        let simple = self.agg_one(&gc, Some(partial), top_quals.to_vec(), (&[], true), true)?;
+        // every partial path of the input (the cheapest first) in each
+        // useful group key order (create_partial_grouping_paths)
+        let mut inputs: Vec<(Plan, Vec<super::indxpath::PathKey>)> = vec![(partial, Vec::new())];
+        for (plan, keys) in &self.partial_paths {
+            if *plan == inputs[0].0 {
+                inputs[0].1 = keys.clone();
+            } else if !keys.is_empty() {
+                inputs.push((plan.clone(), keys.clone()));
+            }
+        }
+        let (gpk, k) = self.group_pathkeys();
+        let mut simple = Vec::new();
+        for (i, (plan, keys)) in inputs.iter().enumerate() {
+            for (j, order) in self.group_orderings(&gpk, k, keys).iter().enumerate() {
+                let from = (&keys[..], i == 0);
+                let plans = self.agg_one(
+                    order,
+                    Some(plan.clone()),
+                    top_quals.to_vec(),
+                    from,
+                    i == 0 && j == 0,
+                )?;
+                simple.extend(plans);
+            }
+        }
         // (partial plan, sorted on the group keys)
         let mut partials: Vec<(Plan, bool)> = Vec::new();
         let mut shape = None;
@@ -374,7 +398,13 @@ impl super::Planner<'_, '_> {
             let nin = layout.len() - aggs.len();
             let mut playout = layout[..nin].to_vec();
             playout.extend((1..=aggs.len() as i16).map(|j| (PARTIAL_VARNO, j)));
-            shape.get_or_insert((tlist, qual, group.clone(), aggs.clone(), layout, grouped));
+            let first =
+                shape.get_or_insert((tlist, qual, group.clone(), aggs.clone(), layout, grouped));
+            // ponytail: one Finalize step for all, so only the partials
+            // grouping like the first (no reordered group keys)
+            if first.2 != group {
+                continue;
+            }
             partials.push((
                 Plan::Agg {
                     group,
@@ -394,8 +424,8 @@ impl super::Planner<'_, '_> {
             return Ok(Vec::new());
         };
         let gather = |child: Plan, merge: Vec<SortKey>| Plan::Gather {
+            workers: crate::explain::partial_workers(&child),
             child: Box::new(child),
-            workers,
             single_copy: false,
             invisible: false,
             merge,

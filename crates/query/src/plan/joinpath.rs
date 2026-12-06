@@ -4729,7 +4729,13 @@ impl Planner<'_, '_> {
             self.join_wants.insert(
                 r,
                 super::indxpath::Want {
-                    pathkeys: order.clone(),
+                    // query_pathkeys: a grouped or DISTINCT query's
+                    // (standard_qp_callback)
+                    pathkeys: if order.is_empty() {
+                        upper_qp.clone()
+                    } else {
+                        order.clone()
+                    },
                     unordered: upper.clone(),
                     ..Default::default()
                 },
@@ -4942,7 +4948,14 @@ impl Planner<'_, '_> {
             solver.kids = kids.iter().map(|k| solver.kid(k)).collect();
             let paths = solver.solve(&top)?;
             partial = (solver.top_partial.take().first()).map(|p| p.shape.clone());
-            if upper.is_empty() {
+            // window functions with no window ORDER BY / PARTITION BY:
+            // every path goes up (create_window_paths, as
+            // pathkeys_count_contained_in(NIL, ..) holds for all), the
+            // WindowAgg's startup decides under a LIMIT
+            let win_all = upper.is_empty()
+                && q.has_window_funcs
+                && !(q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some());
+            if upper.is_empty() && !win_all {
                 let (best, sorted) = solver.ordered(&paths, width);
                 (best, sorted, solver.next_param.get())
             } else {
@@ -4951,7 +4964,7 @@ impl Planner<'_, '_> {
                 let ci = cheapest_of(&paths, false);
                 let wanted: Vec<&super::indxpath::PathKey> = upper.iter().flatten().collect();
                 for (i, p) in paths.iter().enumerate() {
-                    if i != ci && p.pathkeys.is_empty() {
+                    if i != ci && p.pathkeys.is_empty() && !win_all {
                         continue;
                     }
                     let keys = (p.pathkeys.iter())
