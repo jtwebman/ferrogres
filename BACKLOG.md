@@ -1902,7 +1902,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: isolation specs prepared-transactions and prepared-transactions-cic pass (harness sets max_prepared_transactions like upstream's isolation temp config; predicate locks and rw-conflicts survive PREPARE: predicate.c AtPrepare_PredicateLocks / PostPrepare / predicatelock_twophase_recover). Also: prepared xacts' locks in pg_locks, tuple locks carried over, max_prepared_transactions enforced on restore, session+xact lock check at PREPARE, COMMIT PREPARED without reloading every catalog, prepare record's own oldest multixact member, stats records.
 
 ### P1-276 numeric: parallel variance() overflows ("value overflows numeric format") after P1-267 partial-state serialization (wrong result)
-- status: doing (p1-276)
+- status: done (numeric passes again)
+- note: NumericAggState::serialize/deserialize write raw NumericVar fields (numericvar_serialize layout: N, sumX, sumX2 for variance states, maxScale, maxScaleCount, NaN/+Inf/-Inf counts); covers avg/sum/var/stddev and int8 states. Other native states checked (interval, float, string_agg, array_agg, int8 avg): no range limit. agg_partial extended with huge/tiny numerics and int8/int4 limits.
 - deps: none
 - owns: crates/types/src/numeric/agg.rs, partial agg serialization
 - done when: numeric regress passes again (hunks ~3763, ~3784: parallel variance(a) * 1e1000 and the sum-of-squares-overflow case). Stock numeric_avg_serialize / numeric_poly_serialize send NumericVar internals (numericvar_serialize: ndigits, weight, sign, dscale, digits) so sumX2 beyond the numeric datum range survives; deserialize likewise. Check all numeric/int8 partial states.
@@ -2686,6 +2687,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-276 parallel numeric variance overflow fixed (wrong result from P1-267)
 - P2-53 in-place catalog updates published at once, survive rollback
 - P1-274 zero-key sorted Agg, constant GROUP BY keys dropped
 - P1-273 DML subquery/sublink pull-up; merge passes; view RETURNING ctid error fixed
