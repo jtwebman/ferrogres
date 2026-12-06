@@ -1613,6 +1613,9 @@ struct Solver<'s, 'a> {
     pw: Option<&'s partwise::Setup>,
     /// The partition position this solver joins (a child join's).
     kid: Option<&'a partwise::Kid>,
+    /// The partitioning of the last solved problem's (or outer join
+    /// item's) relation.
+    top_pw: RefCell<Option<Box<partwise::PwJoin>>>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -3429,12 +3432,18 @@ impl<'a> Solver<'_, 'a> {
             && (l.is_subset(a) && r.is_subset(b) || l.is_subset(b) && r.is_subset(a))
     }
 
+    /// The paths of an outer join item; its partitioning (if
+    /// partitionwise) goes to `top_pw`.
     fn outer_join(&self, oj: &OuterJoin) -> Result<(Vec<Path>, Vec<Path>)> {
         let l = self.side(&oj.left)?;
+        let lpw = self.top_pw.take();
         let r = self.side(&oj.right)?;
+        let rpw = self.top_pw.take();
+        let sides = ((lpw, l.2.clone()), (rpw, r.2.clone()));
         let (mut list, plist) = self.outer_join_paths(oj, l, r)?;
         if self.pw.is_some() {
-            self.outer_partitionwise(oj, &mut list)?;
+            let pw = self.outer_partitionwise(oj, sides, &mut list)?;
+            *self.top_pw.borrow_mut() = pw;
         }
         Ok((list, plist))
     }
@@ -3681,18 +3690,27 @@ impl<'a> Solver<'_, 'a> {
     fn solve_in(&self, p: &Problem, top: bool) -> Result<Vec<Path>> {
         let eager = self.eager.filter(|_| top);
         let mut grouped: HashMap<u32, eager::Grouped> = HashMap::new();
-        let base: Vec<(Vec<Path>, Vec<Path>, BTreeSet<usize>)> = p
-            .items
-            .iter()
-            .map(|it| self.item(it))
+        // (an outer join item's partitioning comes with its paths)
+        let base: Vec<_> = (p.items.iter())
+            .map(|it| Ok((self.item(it)?, self.top_pw.take())))
             .collect::<Result<_>>()?;
         let mut rels: Vec<JoinRel> = Vec::new();
         let mut by_mask: HashMap<u32, usize> = HashMap::new();
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
-        for (k, (paths, partial, relids)) in base.into_iter().enumerate() {
+        for (k, ((paths, partial, relids), opw)) in base.into_iter().enumerate() {
             by_mask.insert(1 << k, rels.len());
             levels[1].push(rels.len());
             let safe = matches!(p.items[k], Item::Rel(r) if self.rel_safe(r));
+            let pw = match (&p.items[k], opw) {
+                (Item::Outer(_), Some(mut pw)) => {
+                    for c in pw.kids.iter_mut().flatten() {
+                        c.mask = 1 << k;
+                    }
+                    Some(pw)
+                }
+                (Item::Outer(_), None) => None,
+                (it, _) => self.base_pw(it, 1 << k)?,
+            };
             rels.push(JoinRel {
                 mask: 1 << k,
                 rows: cheapest(&paths).est.rows,
@@ -3700,7 +3718,7 @@ impl<'a> Solver<'_, 'a> {
                 paths,
                 partial,
                 safe,
-                pw: self.base_pw(&p.items[k], 1 << k)?,
+                pw,
             });
         }
         // the items each clause reads
@@ -3936,6 +3954,8 @@ impl<'a> Solver<'_, 'a> {
                 "failed to build any %d-way joins", n as i32
             ));
         };
+        // (variable-free conjuncts aren't in the child joins)
+        *self.top_pw.borrow_mut() = rels[top].pw.take().filter(|_| p.consts.is_empty());
         let top = &rels[top];
         *self.top_partial.borrow_mut() = top.partial.clone();
         if eager.is_some()
@@ -5029,6 +5049,7 @@ impl Planner<'_, '_> {
                 kids: Vec::new(),
                 pw: pw.as_ref(),
                 kid: None,
+                top_pw: RefCell::default(),
             };
             solver.query = (order.iter())
                 .map(|pk| {

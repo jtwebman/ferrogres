@@ -171,7 +171,7 @@ pub(super) struct PwJoin {
     nkeys: Vec<Vec<Expr>>,
     /// Per partition: the child join (or child table), None if pruned or
     /// (a join) proven empty.
-    kids: Vec<Option<JoinRel>>,
+    pub kids: Vec<Option<JoinRel>>,
     /// Per partition: the inputs' partitions and its solver.
     pos: Vec<Pos>,
     /// A base table's.
@@ -415,6 +415,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             kids: Vec::new(),
             pw: None,
             kid: Some(kd),
+            top_pw: RefCell::default(),
         }
     }
 
@@ -527,10 +528,23 @@ impl<'s, 'a> Solver<'s, 'a> {
                     keys.push(ok.clone());
                     nkeys.push(on.clone());
                 }
-                // ponytail: no COALESCE(outer, inner) key
+                // (and COALESCE(outer, inner) of each pair, for USING
+                // columns)
                 JoinType::Full => {
                     keys.push(Vec::new());
-                    nkeys.push(cat2(&cat2(ok, ik), &cat2(on, inn)));
+                    let mut n = cat2(&cat2(ok, ik), &cat2(on, inn));
+                    for x in cat2(ok, on) {
+                        for y in cat2(ik, inn) {
+                            n.push(Expr::Coalesce(CoalesceExpr {
+                                coalescetype: x.typ(),
+                                coalescecollid: x.collation(),
+                                args: vec![x.clone(), y],
+                                location: Loc(-1),
+                                syn: Syn(0, 0, 0),
+                            }));
+                        }
+                    }
+                    nkeys.push(n);
                 }
                 _ => {
                     keys.push(ok.clone());
@@ -724,39 +738,38 @@ impl<'s, 'a> Solver<'s, 'a> {
     }
 
     /// A FULL (or unflattened LEFT / RIGHT) join item of two partitioned
-    /// tables: its partitionwise paths added to `list` (the join's).
-    pub(super) fn outer_partitionwise(&self, oj: &OuterJoin, list: &mut Vec<Path>) -> Result<()> {
-        fn one(p: &Problem) -> Option<(&Item, usize)> {
-            match &p.items[..] {
-                [it @ Item::Rel(r)] if p.ojs.is_empty() && p.consts.is_empty() => Some((it, *r)),
-                _ => None,
-            }
-        }
-        let (Some((li, lr)), Some((ri, rr))) = (one(&oj.left), one(&oj.right)) else {
-            return Ok(());
+    /// sides (`sides`: their partitionings and relations): its
+    /// partitionwise paths added to `list` (the join's), its partitioning
+    /// returned.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn outer_partitionwise(
+        &self,
+        oj: &OuterJoin,
+        sides: (
+            (Option<Box<PwJoin>>, BTreeSet<usize>),
+            (Option<Box<PwJoin>>, BTreeSet<usize>),
+        ),
+        list: &mut Vec<Path>,
+    ) -> Result<Option<Box<PwJoin>>> {
+        let ((Some(lpw), lrels), (Some(rpw), rrels)) = sides else {
+            return Ok(None);
         };
-        let wrap = |pw, r| JoinRel {
+        let wrap = |pw, relids| JoinRel {
             mask: 0,
-            relids: BTreeSet::from([r]),
+            relids,
             rows: 0.0,
             paths: Vec::new(),
             partial: Vec::new(),
             safe: false,
-            pw,
+            pw: Some(pw),
         };
-        let (l, r) = (
-            wrap(self.base_pw(li, 1)?, lr),
-            wrap(self.base_pw(ri, 2)?, rr),
-        );
-        if l.pw.is_none() || r.pw.is_none() {
-            return Ok(());
-        }
+        let (l, r) = (wrap(lpw, lrels), wrap(rpw, rrels));
         let (a, b, jt) = match oj.jointype {
             JoinType::Right => (&r, &l, JoinType::Left),
             jt => (&l, &r, jt),
         };
         let Some(mut pj) = self.joinrel_pw(a, b, jt, &oj.on) else {
-            return Ok(());
+            return Ok(None);
         };
         let (pl, pr) = (l.pw.as_deref().unwrap(), r.pw.as_deref().unwrap());
         for i in 0..pj.kids.len() {
@@ -783,7 +796,7 @@ impl<'s, 'a> Solver<'s, 'a> {
                 continue;
             }
             let (Some(kl), Some(kr)) = (kl, kr) else {
-                return Ok(());
+                return Ok(None);
             };
             let kid = &self.kids[k];
             let side = |k: &JoinRel| (k.paths.clone(), Vec::new(), k.relids.clone());
@@ -791,7 +804,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             pj.kids[i] = Some(JoinRel {
                 mask: 0,
                 relids: &kl.relids | &kr.relids,
-                rows: 0.0,
+                rows: cheapest(&paths).est.rows,
                 paths,
                 partial: Vec::new(),
                 safe: false,
@@ -800,7 +813,7 @@ impl<'s, 'a> Solver<'s, 'a> {
         }
         let mut rel = JoinRel {
             mask: 0,
-            relids: BTreeSet::from([lr, rr]),
+            relids: &l.relids | &r.relids,
             rows: 0.0,
             paths: std::mem::take(list),
             partial: Vec::new(),
@@ -809,7 +822,7 @@ impl<'s, 'a> Solver<'s, 'a> {
         };
         self.partitionwise_paths(&mut rel);
         *list = rel.paths;
-        Ok(())
+        Ok(rel.pw)
     }
 
     /// `generate_partitionwise_join_paths`: an Append of the child joins'
