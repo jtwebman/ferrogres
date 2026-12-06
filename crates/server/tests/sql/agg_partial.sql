@@ -13,6 +13,19 @@ explain (costs off) select sum(a), avg(a), sum(n), avg(n), stddev(f), avg(i) fro
 select sum(a), avg(a), sum(n), avg(n), round(stddev(f)::numeric, 6), avg(i) from ap;
 select b, sum(a), avg(n), variance(n), count(*) from ap group by b order by b;
 select length(string_agg(c, ',')), cardinality(array_agg(b)) from ap;
+-- numeric states beyond the datum range survive serialization (P1-276)
+create table apn (a numeric, i int8, j int4);
+insert into apn select 1e1000 * (g % 5), 9223372036854775807 - g % 3, 2147483647 from generate_series(1, 2000) g;
+insert into apn values (3e-500), (-3e-500), (4e-500 - 1e-16383), (0), ('NaN');
+analyze apn;
+explain (costs off) select variance(a) from apn;
+select trim_scale(variance(a) * 1e1000), trim_scale(var_pop(a) * 1e1000) from apn where a <> 'NaN';
+select round(stddev(a) / 1e1000, 6), round(avg(a) / 1e1000, 6) from apn where a <> 'NaN';
+select sum(a) > 0, avg(a) = 'NaN' from apn;
+select sum(i) > 0, avg(i), avg(j), variance(i), stddev_pop(j), sum(j) from apn;
+select variance(a) from (select 1e1000 * g a from generate_series(1, 2000) g) s;
+select variance(a) from (select g * 1e-5000 a from generate_series(1, 2000) g) s;
+drop table apn;
 -- a combine function returning NULL
 begin;
 create function balkifnull(int8, int8) returns int8 parallel safe strict

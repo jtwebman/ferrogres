@@ -142,41 +142,52 @@ impl NumericAggState {
         }
     }
 
-    /// `numeric_avg_serialize` / `numeric_serialize`: the counts, then the
-    /// sums as numerics (in-process only, so any layout will do).
+    /// `numeric_avg_serialize` / `numeric_serialize` (numeric.c): N, the sums
+    /// as raw NumericVars (so values beyond the numeric datum range
+    /// survive), maxScale, maxScaleCount, NaN, +Inf, -Inf counts; sumX2 only
+    /// for the variance states. Big-endian like pq_sendint.
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        let mut b = vec![self.calc_sum_x2 as u8];
-        b.extend_from_slice(&self.max_scale.to_le_bytes());
+        let mut b = self.n.to_be_bytes().to_vec();
+        var_serialize(&mut b, &self.sum_x);
+        if self.calc_sum_x2 {
+            var_serialize(&mut b, &self.sum_x2);
+        }
+        b.extend_from_slice(&self.max_scale.to_be_bytes());
         for v in [
-            self.n,
             self.max_scale_count,
             self.nan_count,
             self.pinf_count,
             self.ninf_count,
         ] {
-            b.extend_from_slice(&v.to_le_bytes());
+            b.extend_from_slice(&v.to_be_bytes());
         }
-        let x = make_result(&self.sum_x)?;
-        b.extend_from_slice(&(x.len() as u32).to_le_bytes());
-        b.extend_from_slice(&x);
-        b.extend_from_slice(&make_result(&self.sum_x2)?);
         Ok(b)
     }
 
-    /// The inverse of [`serialize`](Self::serialize).
+    /// `numeric_avg_deserialize` / `numeric_deserialize`: a buffer longer
+    /// than the fixed tail after sumX carries sumX2.
     pub fn deserialize(b: &[u8]) -> Self {
-        let i64_at = |i: usize| i64::from_le_bytes(b[5 + 8 * i..13 + 8 * i].try_into().unwrap());
-        let xlen = u32::from_le_bytes(b[45..49].try_into().unwrap()) as usize;
+        let mut p = b;
+        let n = take_i64(&mut p);
+        let sum_x = var_deserialize(&mut p);
+        let calc_sum_x2 = p.len() > 36;
+        let sum_x2 = if calc_sum_x2 {
+            var_deserialize(&mut p)
+        } else {
+            Var::zero()
+        };
+        let max_scale = i32::from_be_bytes(p[..4].try_into().unwrap());
+        p = &p[4..];
         NumericAggState {
-            calc_sum_x2: b[0] != 0,
-            max_scale: i32::from_le_bytes(b[1..5].try_into().unwrap()),
-            n: i64_at(0),
-            max_scale_count: i64_at(1),
-            nan_count: i64_at(2),
-            pinf_count: i64_at(3),
-            ninf_count: i64_at(4),
-            sum_x: num(&b[49..49 + xlen]).var(),
-            sum_x2: num(&b[49 + xlen..]).var(),
+            calc_sum_x2,
+            n,
+            sum_x,
+            sum_x2,
+            max_scale,
+            max_scale_count: take_i64(&mut p),
+            nan_count: take_i64(&mut p),
+            pinf_count: take_i64(&mut p),
+            ninf_count: take_i64(&mut p),
         }
     }
 
@@ -266,4 +277,44 @@ pub fn int8_avg(count: i64, sum: i64) -> Result<Option<Vec<u8>>> {
         &make_result(&Var::from_i64(count))?,
     )
     .map(Some)
+}
+
+fn take_i64(p: &mut &[u8]) -> i64 {
+    let v = i64::from_be_bytes(p[..8].try_into().unwrap());
+    *p = &p[8..];
+    v
+}
+
+fn take_i32(p: &mut &[u8]) -> i32 {
+    let v = i32::from_be_bytes(p[..4].try_into().unwrap());
+    *p = &p[4..];
+    v
+}
+
+/// `numericvar_serialize`: ndigits, weight, sign, dscale, then the digits.
+fn var_serialize(b: &mut Vec<u8>, v: &Var) {
+    for x in [v.digits.len() as i32, v.weight, v.sign as i32, v.dscale] {
+        b.extend_from_slice(&x.to_be_bytes());
+    }
+    for d in &v.digits {
+        b.extend_from_slice(&d.to_be_bytes());
+    }
+}
+
+/// `numericvar_deserialize`.
+fn var_deserialize(p: &mut &[u8]) -> Var {
+    let nd = take_i32(p) as usize;
+    let weight = take_i32(p);
+    let sign = take_i32(p) as u16;
+    let dscale = take_i32(p);
+    let digits = (0..nd)
+        .map(|i| i16::from_be_bytes([p[2 * i], p[2 * i + 1]]))
+        .collect();
+    *p = &p[2 * nd..];
+    Var {
+        weight,
+        sign,
+        dscale,
+        digits,
+    }
 }
