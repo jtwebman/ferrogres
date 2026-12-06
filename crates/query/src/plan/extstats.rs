@@ -55,6 +55,7 @@ pub(crate) fn statlist(
             None => vec![],
         };
         for e in &mut exprs {
+            crate::generated::expand_in_expr(cat, relid, e);
             super::indxpath::set_varno(e, varno);
             super::fold_consts(cat, e);
         }
