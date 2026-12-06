@@ -3211,6 +3211,7 @@ fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
     if let Plan::Append {
         children,
         apprelid,
+        relid,
         cols,
         ..
     } = p
@@ -3231,6 +3232,7 @@ fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
                 child: Some(Box::new(dummy(c, relids))),
             }],
             apprelid: *apprelid,
+            relid: *relid,
             cols: cols.clone(),
             prune: None,
             merge: Vec::new(),
@@ -5742,6 +5744,7 @@ impl Planner<'_, '_> {
             return Plan::Append {
                 children,
                 apprelid: rti,
+                relid: self.q.rte_relid(rti),
                 cols: keep.iter().map(|&i| out[i]).collect(),
                 prune: prune.clone(),
                 merge: Vec::new(),
@@ -5757,6 +5760,8 @@ impl Planner<'_, '_> {
                 child: Some(Box::new(scan)),
             }],
             apprelid: rti,
+            // a plain table's scan computing them: no inheritance tree
+            relid: 0,
             cols: out.clone(),
             prune: None,
             merge: Vec::new(),
@@ -6523,6 +6528,7 @@ impl Planner<'_, '_> {
             _ => Plan::Append {
                 children,
                 apprelid: 0,
+                relid: 0,
                 cols: Vec::new(),
                 prune: None,
                 merge,
@@ -6599,6 +6605,7 @@ impl Planner<'_, '_> {
                 Plan::Append {
                     children,
                     apprelid: 0,
+                    relid: 0,
                     cols: Vec::new(),
                     prune: None,
                     merge: Vec::new(),
@@ -6656,6 +6663,7 @@ impl Planner<'_, '_> {
                     Err(sorted) => Plan::Append {
                         children: sorted,
                         apprelid: 0,
+                        relid: 0,
                         cols: Vec::new(),
                         prune: None,
                         merge: keys.clone(),

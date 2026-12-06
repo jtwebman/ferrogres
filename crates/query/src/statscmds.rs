@@ -377,7 +377,11 @@ pub(crate) fn create_statistics_as(
         };
         (ns, nm.to_string())
     };
-    check_schema_create(made.as_ref().unwrap_or(cat), ctx, namespace)?;
+    // a rebuild skips the check (matches tablecmds.c ATExecAddStatistics:
+    // check_rights is !is_rebuild)
+    if owner.is_none() {
+        check_schema_create(made.as_ref().unwrap_or(cat), ctx, namespace)?;
+    }
     if cat.statext_by_name(&name, namespace).is_some() {
         if s.if_not_exists {
             notices.push(PgError::new(

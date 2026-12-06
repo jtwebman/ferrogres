@@ -629,6 +629,7 @@ impl Planner<'_, '_> {
         Plan::Append {
             children,
             apprelid: rti,
+            relid: self.q.rte_relid(rti),
             cols: Vec::new(),
             prune,
             merge,
@@ -820,6 +821,7 @@ impl Planner<'_, '_> {
             aware: None,
             children,
             apprelid: rti,
+            relid: self.q.rte_relid(rti),
             cols: cols.clone(),
             prune: None,
             merge,

@@ -3271,9 +3271,9 @@ impl Rel<'_, '_> {
         // in neither the type nor uniqueness (selfuncs.c
         // get_variable_numdistinct)
         let stats = if ix.keys[col] != 0 {
-            super::selfuncs::col_stats(self.cat, self.r.relid, ix.keys[col])
+            super::selfuncs::col_stats(self.cat, self.r.relid, ix.keys[col], false)
         } else {
-            super::selfuncs::col_stats(self.cat, ix.oid, col as i16 + 1)
+            super::selfuncs::col_stats(self.cat, ix.oid, col as i16 + 1, false)
         };
         let stadistinct = stats.map_or(0.0, |s| s.1);
         if stadistinct > 0.0 {

@@ -1588,6 +1588,8 @@ struct Solver<'s, 'a> {
     /// Per partition position, its solver (partitionwise joins).
     kids: Vec<Solver<'s, 'a>>,
     pw: Option<&'s partwise::Setup>,
+    /// The partition position this solver joins (a child join's).
+    kid: Option<&'a partwise::Kid>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -2160,7 +2162,13 @@ impl<'a> Solver<'_, 'a> {
             return None;
         }
         let calls = clamp_row_est(o.est.rows);
-        let refs: Vec<&Expr> = keys.iter().collect();
+        // a child join's keys are its top parents' columns
+        // (get_memoize_path: paraminfo_get_equal_hashops of outerrel->top_parent)
+        let parent_keys: Vec<Expr> = match self.kid {
+            Some(kd) => keys.iter().map(|k| kd.to_parent(k)).collect(),
+            None => keys.clone(),
+        };
+        let refs: Vec<&Expr> = parent_keys.iter().collect();
         let (nd, default) = self.est.num_groups(&refs, calls, LVL);
         let ndistinct = if default { calls } else { nd };
         let est = Est {
@@ -2250,7 +2258,16 @@ impl<'a> Solver<'_, 'a> {
         }
         let loop_count = (req.iter())
             .map(|x| {
-                let rows = self.est.est(self.plan_of(*x, 0), LVL).rows;
+                // a child join's inner paths are parameterized by the
+                // outer partition's top parent (reparameterize_path_by_child
+                // runs at createplan): its rows
+                let top = self.kid.map_or(*x, |kd| kd.to_parent_rel(*x));
+                let top = if self.plans.contains_key(&top) {
+                    top
+                } else {
+                    *x
+                };
+                let rows = self.est.est(self.plan_of(top, 0), LVL).rows;
                 (self.semi_unique.borrow().iter())
                     .filter(|(rhs, _)| rhs.contains(x) && !rhs.contains(&r))
                     .fold(rows, |n, u| n.min(u.1))
@@ -2429,6 +2446,7 @@ impl<'a> Solver<'_, 'a> {
         let plan = Plan::Append {
             children: out,
             apprelid: r,
+            relid: ir.relid,
             cols: cols.clone(),
             prune,
             merge: Vec::new(),
@@ -4491,6 +4509,7 @@ impl Planner<'_, '_> {
         let nodes: Vec<&JoinNode> = from.iter().collect();
         let mut top = b.problem(&nodes, pool, true);
         b.reconsider();
+        throw_back_order(&mut top, &b.oj);
         b.base_clauses(&mut top);
         if b.too_big {
             return None;
@@ -4863,6 +4882,7 @@ impl Planner<'_, '_> {
                 },
                 kids: Vec::new(),
                 pw: pw.as_ref(),
+                kid: None,
             };
             solver.query = (order.iter())
                 .map(|pk| {
@@ -5022,6 +5042,36 @@ fn extract_or_clause(cat: &catalog::CatalogSnapshot, e: &Expr, r: usize) -> Opti
         args: list,
         location: Loc(-1),
     }))
+}
+
+/// The set-aside outer-join clauses come back after the others, LEFT
+/// ones with the outer operand on the left first, then the other LEFT
+/// ones, then FULL ones (matches equivclass.c
+/// reconsider_outer_join_clauses: "any remaining clauses have to be
+/// thrown back").
+fn throw_back_order(p: &mut Problem, oj: &[OjClause]) {
+    let key = |c: &usize| {
+        oj.iter()
+            .find_map(|o| match *o {
+                OjClause::Left {
+                    c: x, outer_left, ..
+                } if x == *c => Some(if outer_left { 1 } else { 2 }),
+                OjClause::Full { c: x, .. } if x == *c => Some(3),
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    for it in &mut p.items {
+        match it {
+            Item::Rel(_) => {}
+            Item::Outer(o) => {
+                o.on.sort_by_key(key);
+                throw_back_order(&mut o.left, oj);
+                throw_back_order(&mut o.right, oj);
+            }
+            Item::Semi(s) => throw_back_order(&mut s.right, oj),
+        }
+    }
 }
 
 fn join_clauses(p: &Problem, inner: &mut Vec<usize>, on: &mut Vec<usize>) {

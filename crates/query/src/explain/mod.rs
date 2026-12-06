@@ -737,7 +737,8 @@ struct Shown<'a> {
     /// each is in.
     folded: Vec<(&'a Plan, usize)>,
     /// A folded Append's member: stock planned it with `CP_EXACT_TLIST`.
-    exact: bool,
+    /// The Append.
+    exact: Option<&'a Plan>,
 }
 
 fn has_vars(e: &Expr) -> bool {
@@ -830,7 +831,7 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool) -> Shown<'_> {
     let mut quals = Vec::new();
     let mut top = None;
     let mut folded = Vec::new();
-    let mut exact = false;
+    let mut exact = None;
     loop {
         match p {
             Plan::Result {
@@ -872,7 +873,7 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool) -> Shown<'_> {
                 prune: None,
                 ..
             } if *apprelid > 0 && children.len() == 1 => {
-                exact = true;
+                exact = Some(p);
                 p = &children[0]
             }
             _ => break,
@@ -1053,6 +1054,9 @@ pub struct Estimator<'a> {
     /// (level, rti) → (tuples, rows, relid) of costed table scans
     /// (relid 0: function, subquery and CTE scans).
     rels: RefCell<HashMap<(usize, usize), RelStat>>,
+    /// The entries of `rels` that are appendrel parents (their
+    /// inheritance tree's statistics).
+    inh_rels: RefCell<HashSet<(usize, usize)>>,
     /// (level, rti) of costed subquery and CTE scans → the subquery's
     /// level and columns.
     subqs: RefCell<HashMap<(usize, usize), SubqueryCols>>,
@@ -1079,6 +1083,7 @@ impl<'a> Estimator<'a> {
             memo: RefCell::default(),
             rel_rows: RefCell::default(),
             rels: RefCell::default(),
+            inh_rels: RefCell::default(),
             subqs: RefCell::default(),
             roots: HashSet::new(),
             pruned: HashMap::new(),
@@ -1902,7 +1907,7 @@ impl<'a> Ex<'a> {
         };
         let top = top || sh.lvl != lvl;
         // a query level's top node returns its exact target list
-        let flags = if top || sh.exact {
+        let flags = if top || sh.exact.is_some() {
             CP_EXACT_TLIST
         } else {
             flags
@@ -2348,7 +2353,7 @@ impl<'a> Ex<'a> {
             out.insert(raw);
         }
         let top = top || sh.lvl != lvl;
-        let flags = if top || sh.exact {
+        let flags = if top || sh.exact.is_some() {
             CP_EXACT_TLIST
         } else {
             flags
@@ -3810,7 +3815,10 @@ impl<'a> Estimator<'a> {
         };
         let table = |varno: usize| {
             let r = rels.get(&(lvl, varno))?;
-            (r.2 != 0).then(|| (r.2, r.0, self.expr_stats_denied.contains(&r.2)))
+            // ponytail: no index expressions or extended statistics for
+            // an appendrel parent's own clauses
+            (r.2 != 0 && !self.inh_rels.borrow().contains(&(lvl, varno)))
+                .then(|| (r.2, r.0, self.expr_stats_denied.contains(&r.2)))
         };
         cost::selectivity_with_index_exprs(self.cat, quals, &table, &col)
     }
@@ -3860,6 +3868,10 @@ impl<'a> Estimator<'a> {
         v: &Var,
     ) -> Option<cost::ColStat> {
         let r = rels.get(&(lvl, v.varno))?;
+        if self.inh_rels.borrow().contains(&(lvl, v.varno)) {
+            let st = cost::ColStat::of(self.cat, r.2, v.varattno, r.0, false);
+            return Some(st.inherited(self.cat));
+        }
         if r.2 != 0 {
             let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
             return Some(cost::ColStat::of(self.cat, r.2, v.varattno, r.0, unique));
@@ -3885,7 +3897,8 @@ impl<'a> Estimator<'a> {
             Some(r) if r.2 != 0 => {
                 st.relid = r.2;
                 st.attno = v.varattno;
-                st.stats = crate::plan::selfuncs::col_stats(self.cat, r.2, v.varattno);
+                st.inh = self.inh_rels.borrow().contains(&(lvl, v.varno));
+                st.stats = crate::plan::selfuncs::col_stats(self.cat, r.2, v.varattno, st.inh);
             }
             Some(_) if v.varattno > 0 => {
                 let subqs = self.subqs.borrow();
@@ -3960,6 +3973,43 @@ impl<'a> Estimator<'a> {
             .1
             .get(v.varattno as usize - 1)?
             .1
+    }
+
+    /// `set_append_rel_size`: an inheritance parent's relation `rti` (its
+    /// columns' statistics its tree's): its members' tuples and rows.
+    fn append_rel(&self, children: &'a [Plan], lvl: usize, rti: usize, relid: storage::Oid) {
+        fn size(ex: &Estimator, p: &Plan, lvl: usize) -> Option<(f64, f64)> {
+            let sh = shown(p, lvl);
+            match sh.p {
+                Plan::SeqScan { scanrelid, .. }
+                | Plan::TidScan { scanrelid, .. }
+                | Plan::IndexScan { scanrelid, .. }
+                | Plan::BitmapHeapScan { scanrelid, .. } => {
+                    let r = *ex.rels.borrow().get(&(sh.lvl, *scanrelid))?;
+                    Some((r.0, r.1))
+                }
+                Plan::Sort { child, .. }
+                | Plan::Material { child, .. }
+                | Plan::Gather { child, .. } => size(ex, child, lvl),
+                Plan::Append { children, .. } => (children.iter())
+                    .map(|c| size(ex, c, lvl))
+                    .try_fold((0.0, 0.0), |a, s| s.map(|s| (a.0 + s.0, a.1 + s.1))),
+                _ => None,
+            }
+        }
+        let mut tuples = 0.0;
+        let mut rows = 0.0;
+        for c in children {
+            let Some((t, r)) = size(self, c, lvl) else {
+                return;
+            };
+            tuples += t;
+            rows += r;
+        }
+        self.rels
+            .borrow_mut()
+            .insert((lvl, rti), (tuples, rows, relid));
+        self.inh_rels.borrow_mut().insert((lvl, rti));
     }
 
     /// The rows of `p`'s relation: a partial plan's estimate is per
@@ -4951,6 +5001,17 @@ impl<'a> Estimator<'a> {
                 }
             }
         };
+        if let Plan::Append {
+            children,
+            apprelid,
+            relid,
+            ..
+        } = sh.exact.unwrap_or(p)
+            && *apprelid > 0
+            && *relid != 0
+        {
+            self.append_rel(children, lvl, *apprelid, *relid);
+        }
         let quals_done = matches!(
             p,
             Plan::SeqScan { .. }
@@ -5335,9 +5396,10 @@ impl<'a> Estimator<'a> {
                 if let Some(s) = st.filter(|s| s.stats.is_some()) {
                     use crate::analyzestats::{STATISTIC_KIND_HISTOGRAM, STATISTIC_KIND_MCV};
                     use crate::plan::selfuncs::slot;
-                    if let Some(m) = slot(self.cat, s.relid, s.attno, STATISTIC_KIND_MCV) {
+                    if let Some(m) = slot(self.cat, s.relid, s.attno, s.inh, STATISTIC_KIND_MCV) {
                         mcv_freq = m.numbers.first().copied().unwrap_or(0.0);
-                    } else if slot(self.cat, s.relid, s.attno, STATISTIC_KIND_HISTOGRAM).is_some()
+                    } else if slot(self.cat, s.relid, s.attno, s.inh, STATISTIC_KIND_HISTOGRAM)
+                        .is_some()
                         && let Some(r) = rel.filter(|r| r.0 > 0.0)
                     {
                         mcv_freq = 1.0 / r.0;

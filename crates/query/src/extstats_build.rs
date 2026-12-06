@@ -75,10 +75,14 @@ pub(crate) fn entries(
     }
     let base = &cat.columns(relid)[0];
     for st in cat.statexts_of(relid) {
-        let exprs = match &st.stxexprs {
+        let mut exprs = match &st.stxexprs {
             Some(s) => crate::nodes::read::string_to_list(s)?,
             None => vec![],
         };
+        // matches extended_stats.c fetch_statentries_for_relation
+        for e in &mut exprs {
+            crate::generated::expand_in_expr(cat, relid, e);
+        }
         let mut skip = false;
         let mut attstats = Vec::new();
         for &k in &st.stxkeys {

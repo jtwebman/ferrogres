@@ -207,6 +207,7 @@ impl super::Planner<'_, '_> {
         let append = |children: Vec<Plan>, merge: Vec<SortKey>| Plan::Append {
             children,
             apprelid: 0,
+            relid: 0,
             cols: Vec::new(),
             prune: None,
             merge,

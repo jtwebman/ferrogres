@@ -1081,6 +1081,8 @@ pub struct ColStat {
     /// `acl_ok`): only leakproof operators see the values in them
     /// (`statistic_proc_security_check`).
     pub acl_denied: bool,
+    /// The statistics are the inheritance tree's (`stainherit`).
+    pub inh: bool,
 }
 
 impl ColStat {
@@ -1092,8 +1094,18 @@ impl ColStat {
             pages: 0.0,
             relid,
             attno,
-            stats: super::selfuncs::col_stats(cat, relid, attno),
+            stats: super::selfuncs::col_stats(cat, relid, attno, false),
             acl_denied: false,
+            inh: false,
+        }
+    }
+
+    /// The same column with its inheritance tree's statistics.
+    pub fn inherited(self, cat: &CatalogSnapshot) -> ColStat {
+        ColStat {
+            inh: true,
+            stats: super::selfuncs::col_stats(cat, self.relid, self.attno, true),
+            ..self
         }
     }
 
@@ -1357,6 +1369,9 @@ fn scalararraysel(cat: &CatalogSnapshot, s: &ScalarArrayOpExpr, col: ColInfo) ->
         .and_then(|o| cat.proc(o.oprrest))
         .map_or("", |p| p.proname.as_str());
     let (eq, neq) = (rest == "eqsel", rest == "neqsel");
+    if let Some(sel) = scalararraysel_containment(cat, s, col) {
+        return sel;
+    }
     let elems: Vec<Expr> = match strip(&s.args[1]) {
         Expr::Const(c) => {
             if c.value.is_none() {
@@ -1423,6 +1438,48 @@ fn scalararraysel(cat: &CatalogSnapshot, s: &ScalarArrayOpExpr, col: ColInfo) ->
         s1 = disjoint;
     }
     s1.clamp(0.0, 1.0)
+}
+
+/// `scalararraysel_containment`: `const =/<> ANY/ALL (array column)` as
+/// `column @> ARRAY[const]` (`= ANY`, `<> ALL`, the latter inverted), if
+/// the operator is the element type's default equality or its negator.
+/// ponytail: `= ALL` and `<> ANY` (`mcelem_array_contained_selec`) keep
+/// the per-element estimate.
+// matches src/backend/utils/adt/array_selfuncs.c scalararraysel_containment
+fn scalararraysel_containment(
+    cat: &CatalogSnapshot,
+    s: &ScalarArrayOpExpr,
+    col: ColInfo,
+) -> Option<f64> {
+    let right = strip(&s.args[1]);
+    let rels: std::collections::BTreeSet<usize> = (right.vars().into_iter())
+        .filter(|v| v.varlevelsup == 0)
+        .map(|v| v.varno)
+        .collect();
+    if rels.len() != 1 {
+        return None;
+    }
+    let Expr::Const(c) = strip(&s.args[0]) else {
+        return None;
+    };
+    let elemtype = cat.element_type(cat.base_type(right.typ()));
+    let (_, eqopr, _) = crate::analyze::sort_group_ops(cat, elemtype).ok()?;
+    let is_eq = eqopr != 0 && s.opno == eqopr;
+    let is_neq = eqopr != 0 && !is_eq && cat.oper(s.opno).is_some_and(|o| o.oprnegate == eqopr);
+    if !is_eq && !is_neq {
+        return None;
+    }
+    let Some(v) = &c.value else { return Some(0.0) };
+    // `<>`: ANY and ALL swap, the result inverted
+    if s.use_or == is_neq {
+        return None;
+    }
+    let st = match right {
+        Expr::Var(v) => col(v),
+        _ => None,
+    };
+    let sel = super::selfuncs::array_contain_overlap(cat, st, elemtype, vec![v.clone()], true)?;
+    Some((if is_neq { 1.0 - sel } else { sel }).clamp(0.0, 1.0))
 }
 
 /// `clauselist_selectivity`: the product, except that a lower and an
@@ -1557,7 +1614,7 @@ pub(crate) fn selectivity_with_index_exprs(
         // then the expressions of extended statistics objects (their
         // statistics are the object's, `ColStat::of` the expression's
         // position)
-        let stats = super::extstats::statlist(cat, relid, v.varno);
+        let stats = super::extstats::statlist(cat, relid, v.varno, false);
         for st in stats
             .iter()
             .filter(|s| s.kind == super::extstats::EXPRESSIONS)
@@ -1803,8 +1860,8 @@ fn pattern_sel(
     flip((prefixsel * rest_selec).clamp(0.0, 1.0))
 }
 
-/// array_selfuncs.c `arraycontsel` without statistics.
-fn arraycontsel(cat: &CatalogSnapshot, opno: Oid, args: &[Expr]) -> f64 {
+/// array_selfuncs.c `arraycontsel` (`<@` without statistics).
+fn arraycontsel(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo) -> f64 {
     const OVERLAP: Oid = 2750;
     const CONTAINS: Oid = 2751;
     const CONTAINED: Oid = 2752;
@@ -1838,6 +1895,14 @@ fn arraycontsel(cat: &CatalogSnapshot, opno: Oid, args: &[Expr]) -> f64 {
     }
     if op == CONTAINED {
         return DEFAULT_CONTAIN_SEL;
+    }
+    let st = match strip(var) {
+        Expr::Var(v) => col(v),
+        _ => None,
+    };
+    let elems: Vec<Datum> = items.iter().flatten().cloned().collect();
+    if let Some(s) = super::selfuncs::array_contain_overlap(cat, st, et, elems, op == CONTAINS) {
+        return s;
     }
     let mut distinct: Vec<Datum> = Vec::new();
     for d in items.into_iter().flatten() {
@@ -2091,7 +2156,7 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         }
         "regexeqsel" | "icregexeqsel" | "prefixsel" => DEFAULT_MATCH_SEL,
         "regexnesel" | "icregexnesel" => 1.0 - DEFAULT_MATCH_SEL,
-        "arraycontsel" => arraycontsel(cat, opno, args),
+        "arraycontsel" => arraycontsel(cat, opno, args, col),
         "tsmatchsel" => tsmatchsel(args),
         "matchingsel" => 0.010,
         "areasel" => 0.005,
@@ -2335,11 +2400,15 @@ fn expr_numdistinct(cat: &CatalogSnapshot, e: &Expr, rel: RelInfo) -> Option<(Gr
     if info.4 == 0 {
         return None;
     }
-    let stats = super::extstats::statlist(cat, info.4, v.varno);
+    let inh = info.3.inh;
+    let stats = super::extstats::statlist(cat, info.4, v.varno, inh);
     let (oid, pos) = (stats.iter())
         .filter(|s| s.kind == super::extstats::EXPRESSIONS)
         .find_map(|s| Some((s.oid, s.exprs.iter().position(|x| strip(x) == e)?)))?;
-    let st = ColStat::of(cat, oid, pos as i16 + 1, info.1, false);
+    let mut st = ColStat::of(cat, oid, pos as i16 + 1, info.1, false);
+    if inh {
+        st = st.inherited(cat);
+    }
     st.stats?;
     let Expr::Var(dummy) = crate::analyze::var(0, 0, e.typ(), e.typmod(), 0) else {
         return None;
@@ -2376,8 +2445,8 @@ pub(crate) fn multivariate_bucketsize(
                 .collect();
             let single = (rels.len() == 1).then(|| *rels.first().unwrap());
             let rel = single.and_then(|r| Some((r, table(r)?)));
-            let Some((r, relid)) =
-                rel.filter(|&(r, relid)| !super::extstats::statlist(cat, relid, r).is_empty())
+            let Some((r, relid)) = rel
+                .filter(|&(r, relid)| !super::extstats::statlist(cat, relid, r, false).is_empty())
             else {
                 other.push(k);
                 continue;
@@ -2430,11 +2499,11 @@ fn multivariate_ndistinct(
     rest: &[usize],
 ) -> Option<(f64, Vec<usize>)> {
     use super::extstats::{NDISTINCT, StatInfo};
-    let (varno, _, _, _, relid) = vars[*rest.first()?].1?;
+    let (varno, _, _, col, relid) = vars[*rest.first()?].1?;
     if relid == 0 {
         return None;
     }
-    let stats = super::extstats::statlist(cat, relid, varno);
+    let stats = super::extstats::statlist(cat, relid, varno, col.inh);
     let in_keys = |st: &StatInfo, i: usize| match vars[i].0 {
         GroupItem::Var(v) => v.varattno > 0 && st.keys.contains(&v.varattno),
         GroupItem::Expr(_) => false,
@@ -2455,7 +2524,7 @@ fn multivariate_ndistinct(
         }
     }
     let st = best?;
-    let d = cat.statext_data(st.oid, false)?.get(2)?.as_ref()?;
+    let d = cat.statext_data(st.oid, st.inh)?.get(2)?.as_ref()?;
     let items = types::pgstats::ndistinct_deserialize(d.as_bytes()).ok()?;
     let offset = if st.exprs.is_empty() {
         0
