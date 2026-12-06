@@ -7,7 +7,6 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 ## Resume here (lead handoff 2026-12-05)
 
 - main: regress **229/243**, isolation **135/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
-- **Resume (2026-12-06, lead stopped at usage limit):** done but unmerged, merge next with full stock: `p1-300` (join 115→111, subselect 14→10), `p1-301` (aggregates passes; EC merge change may overlap P1-296's), `p1-303` (inherit passes; on p1-299, rebase onto main). Stopped mid-task, check `git log main..<branch>` in their worktrees and resume: `p1-302` (from p1-297), `p1-304` (from p1-300), `p1-305` (from p1-303), `p2-59` (from p2-58, concurrency: needs full isolation before merge). Verify at next full run that rowsecurity's \dp policy order passes (short-schedule artifact suspected).
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -2048,13 +2047,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: appendrel members output computed sort keys so Merge Append sorts on expressions (inherit 1927/1957/1999; expression-index scans per member, min/max over them); Merge Append on a key prefix + Incremental Sort when no member has the full order; inherit 2043 and 3490-3924 and partition_prune 2095/2703/4389 (Parallel Append over UNION ALL)/4426 (nested Merge Append of a sub-partitioned table)/4972-5054 triaged and the largest fixed.
 
 ### P1-300 planner: drop IS NOT NULL quals implied by NOT NULL columns; lateral PHVs in pull-up
-- status: doing (p1-300)
+- status: done. Lateral PHVs in pull-up: LATERAL outputs reading another rel are evaluated at one plain table of the subquery (nestloop params, pushed join clauses as params, Memoize keys via extract_lateral_vars_from_PHVs, min_righthand for scan-evaluated PHVs); IS NOT NULL on NOT NULL columns dropped in member quals; join 115 → 111, subselect 14 → 10; stock test lateral_phv. Leftovers in P1-304.
 - deps: P1-298
 - owns: crates/query/src/plan/ (pullup.rs, qual simplification)
 - done when: `col IS NOT NULL` on a NOT NULL column is dropped everywhere stock drops it (restriction_is_always_true / expr_is_nonnullable; join 5162 One-Time Filter); LATERAL subquery outputs that read another table pull up with lateral PlaceHolderVars (ph_lateral; pullup.rs "no lateral PlaceHolderVars" ponytail near 429 and `rehomable`; join 9541/9557, subselect 2644/2757/2907/2919) unless P1-292 already did it.
 
 ### P1-301 small-file sweep 2: groupingsets (2), equivclass (4), collate.icu.utf8 (4), aggregates (6), memoize (6)
-- status: doing (p1-301)
+- status: done. aggregates passes; ANALYZE sorts with the column's ICU collation (wrong ndistinct/MCVs before), MIN/MAX InitPlan costs, parallel UNION ALL aggregation, a = b same-table selectivity 0.005, cross-type merge joins, GROUPING() InitPlans under the Agg, view deparse of coerced USING columns; equivclass 4 → 1, groupingsets 2 → 1; stock test small_plans2. Leftovers in P1-306.
 - deps: none
 - owns: whatever each hunk needs (small, focused commits per file)
 - done when: each listed file passes or its leftover is a named backlog task; no new failures in passlist files.
@@ -2066,7 +2065,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: child-join sub-solvers run eager aggregation (eager setup translated per partition, grouped paths per child join, finalized in partitionwise aggregation over a join; eager_aggregate 14 hunks); partition_aggregate 1212 (Gather under each partition's Finalize Agg), 1319 (Gather Merge by ORDER BY keys over the grouped rel's partial path, create_ordered_paths), 151 (no partition entries under WHERE 1 = 2); partition_join LATERAL (6), PHV/COALESCE outputs (4), merge-join incremental sort (1665), aggregate costs (2069), 1905, parameterized index scan from a unique-ified RHS (1410).
 
 ### P1-303 regex selectivity, ordered Appends under window queries, parallel Append over partitioned UNION ALL members
-- status: doing (p1-303)
+- status: done. Regex/LIKE selectivity like stock (patternsel, regex_fixed_prefix, prefix_selectivity; no-stats clamp), expression-index stats denial mapped to inheritance children, ordered Appends under window queries, parallel Append over top-level UNION ALL (union_gather), ordered Append for in-order sub-partitions; inherit passes, partition_prune 6 → 5, select_parallel 9 → 8. Leftovers in P1-305.
 - deps: P1-299
 - owns: crates/query/src/plan/ (selfuncs, inherit.rs, parallel), crates/query/src/ (regex prefix helpers as needed)
 - done when: regex `~`/`~*`/LIKE selectivity uses stock's regex_fixed_prefix / regex_selectivity / prefix_selectivity (inherit 3924), expression-index stats permission on inheritance children mapped to the parent; window queries over inheritance get ordered Appends (inh_scan excludes them; partition_prune 4972 incl. Subquery Scan display); parallel Append over UNION ALL members that are partitioned tables (partition_prune 4389); a sub-partition already in key order gets an ordered Append, not a Merge Append (ponytail in P1-299); equivclass's 4 merge-join hunks with custom alias types if time remains.
@@ -2918,6 +2917,9 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-303: inherit passes; regex selectivity; parallel UNION ALL
+- P1-301: aggregates passes; ANALYZE ICU collation stats fixed
+- P1-300: lateral PHV pull-up; join 115→111, subselect 14→10
 - P2-57 slice 2: tuplestore spill (CTE/Material/window/worktable), HashAgg spill
 - P1-297: partition_aggregate 14→3, partition_join 34→25
 - P1-299: Merge Append on expressions; inherit 8→1; wrong-result key remap fixed
