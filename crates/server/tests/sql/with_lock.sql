@@ -1,0 +1,14 @@
+create table wl (a int primary key, b text);
+insert into wl select g, 'r' || g from generate_series(1, 5) g;
+explain (costs off) with c as (select * from wl where a < 4 for update) select * from c;
+with c as (select * from wl where a < 4 for update) select * from c order by a;
+explain (costs off) with c as (select * from wl for share) select * from c where a = 2;
+explain (costs off) with c as (select * from wl for update) select * from c x join c y using (a);
+explain (costs off) with c as not materialized (select * from wl for update) select * from c x join c y using (a);
+explain (costs off) with c as (select * from wl where b is not null) select * from c where a = 2;
+explain (costs off) with c as (select a, random() r from wl) select a from c where a = 2;
+explain (costs off) with c as materialized (select * from wl) select * from c where a = 2;
+explain (costs off) with c as not materialized (select * from wl) select * from c x join c y using (a) where a = 2;
+explain (costs off) with c as (select * from wl) select * from c x join c y using (a) where a = 2;
+explain (verbose, costs off) select * from (select a from wl for update) ss where a = 1;
+explain (verbose, costs off) with x as (select * from (select a from wl for update) ss) select * from x where a = 1;

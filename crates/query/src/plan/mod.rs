@@ -578,6 +578,39 @@ fn has_volatile(cat: &CatalogSnapshot, q: &Query) -> bool {
     found
 }
 
+// matches src/backend/optimizer/plan/subselect.c contain_dml: not a plain
+// SELECT, or has row marks (FOR UPDATE/SHARE), anywhere inside.
+fn contain_dml(q: &Query) -> bool {
+    if q.command_type != CmdType::Select || !q.row_marks.is_empty() {
+        return true;
+    }
+    let mut found = q
+        .rtable
+        .iter()
+        .any(|r| matches!(&r.kind, RteKind::Subquery(sq) if contain_dml(sq)))
+        || q.cte_list.iter().any(|c| contain_dml(&c.query));
+    for e in q.exprs() {
+        walk_expr(e, 0, &mut |e, _| {
+            if let Expr::SubLink(s) = e
+                && contain_dml(&s.subselect)
+            {
+                found = true;
+            }
+            !found
+        });
+    }
+    found
+}
+
+/// SS_process_ctes's test for copying a WITH item into its references.
+fn cte_inlinable(cat: &CatalogSnapshot, cte: &CommonTableExpr) -> bool {
+    (cte.materialized == CteMaterialize::Never
+        || (cte.materialized == CteMaterialize::Default && cte.refcount == 1))
+        && !cte.recursive
+        && !contain_dml(&cte.query)
+        && !has_volatile(cat, &cte.query)
+}
+
 /// The query's WITH items: inlined, or planned once (SS_process_ctes).
 fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
     let cur = g.level();
@@ -587,12 +620,7 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
         if cte.refcount == 0 && !cte.recursive && !dml {
             continue;
         }
-        let inline = !dml
-            && !cte.recursive
-            && (cte.materialized == CteMaterialize::Never
-                || (cte.materialized == CteMaterialize::Default && cte.refcount == 1))
-            && !has_volatile(g.cat, &cte.query);
-        if inline {
+        if cte_inlinable(g.cat, cte) {
             g.cte_levels[cur].push((
                 cte.ctename.clone(),
                 CtePlan::Inline(Box::new(cte.query.clone())),
@@ -6450,7 +6478,8 @@ impl Planner<'_, '_> {
                         child: Box::new(child),
                         qual,
                         level: Some(level),
-                        projects: sub.target_list.iter().any(|t| t.resjunk),
+                        projects: sub.target_list.iter().any(|t| t.resjunk)
+                            || !sub.row_marks.is_empty(),
                     };
                     // convert_subquery_pathkeys: a joined subquery's path
                     // keeps its ORDER BY as pathkeys on its output columns
@@ -7583,14 +7612,7 @@ fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
             self_reference: false,
         } => {
             let c = q.cte_list.iter().find(|c| &c.ctename == ctename)?;
-            let inlined = c.query.command_type == CmdType::Select
-                && !c.recursive
-                && match c.materialized {
-                    CteMaterialize::Always => false,
-                    CteMaterialize::Never => true,
-                    CteMaterialize::Default => c.refcount == 1,
-                };
-            if inlined {
+            if cte_inlinable(cat, c) {
                 return None;
             }
             (c.coltypes.iter().zip(&c.coltypmods).zip(&c.colcollations))
