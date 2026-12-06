@@ -278,8 +278,12 @@ impl Ecs {
                     }
                     made.push(e);
                 }
-                // broken (no operator): the sources as written
-                out.extend(if broken { ec.sources } else { made });
+                // broken (no operator): the clauses made so far, then the
+                // sources as written (generate_base_implied_equalities_broken)
+                out.extend(made);
+                if broken {
+                    out.extend(ec.sources);
+                }
                 continue;
             }
             // generate_base_implied_equalities_no_const

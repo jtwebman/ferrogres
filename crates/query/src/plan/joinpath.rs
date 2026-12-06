@@ -5204,6 +5204,9 @@ fn commute(cat: &catalog::CatalogSnapshot, c: &Expr) -> Expr {
     let mut e = c.clone();
     if let Expr::Op(o) = &mut e
         && let Some(com) = cat.oper(o.opno).map(|op| op.oprcom)
+        // no commutator: as written (a cross-type EC clause stock
+        // can't build the other way round, generate_join_implied_equalities_broken)
+        && com != 0
     {
         o.opno = com;
         o.opfuncid = cat.oper(com).map_or(0, |op| op.oprcode);
