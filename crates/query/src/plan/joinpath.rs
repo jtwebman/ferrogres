@@ -1855,6 +1855,9 @@ struct Solver<'s, 'a> {
     direct: &'s HashMap<usize, BTreeSet<usize>>,
     /// [`JoinSearch::const_ecs`].
     const_ecs: &'s [BTreeSet<usize>],
+    /// The members, btree families and collation of the classes with a
+    /// constant (a unique-ified semi join key in one is redundant).
+    const_classes: &'s [(Vec<Expr>, Vec<Oid>, Oid)],
     /// Their scans' parameters.
     lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
     /// A table computing lateral PlaceHolderVars: its Memoize cache keys
@@ -5292,10 +5295,27 @@ impl<'a> Solver<'_, 'a> {
             if !(all_btree || all_hash) {
                 return None;
             }
-            // (a column twice is one key: make_pathkeys_for_sortclauses
-            // drops the redundant one)
-            if !(keys.iter()).any(|k| same_member(&k.0, v)) {
-                keys.push((v.clone(), family, procs, o.inputcollid));
+            // matches planner.c create_unique_paths: a key the classes make
+            // redundant (equated to a constant or to an earlier key) is
+            // dropped (make_pathkeys_for_sortclauses)
+            let coll = o.inputcollid;
+            let redundant = family.is_some_and(|f| {
+                let in_const = self.const_classes.iter().any(|(ms, fams, c)| {
+                    fams.contains(&f) && *c == coll && ms.iter().any(|m| same_member(m, v))
+                });
+                let m = self.members.find(v);
+                in_const
+                    || keys.iter().any(|k| {
+                        k.1 == Some(f)
+                            && k.3 == coll
+                            && m.is_some_and(|m| {
+                                (self.members.find(&k.0))
+                                    .is_some_and(|mk| self.closure(&[mk], None, f, coll).contains(&m))
+                            })
+                    })
+            });
+            if !redundant && !(keys.iter()).any(|k| same_member(&k.0, v)) {
+                keys.push((v.clone(), family, procs, coll));
             }
         }
         if keys.is_empty() {
@@ -6255,6 +6275,10 @@ impl Planner<'_, '_> {
             let hashop: Vec<bool> = clauses.iter().map(|c| hashable_op(cat, c)).collect();
             let pvars = RefCell::default();
             let next_param = Cell::new(g.nparams);
+            let const_classes: Vec<_> = (self.group_ecs.iter())
+                .filter(|(ms, _, _)| ms.iter().any(|m| m.vars().is_empty()))
+                .cloned()
+                .collect();
             let mut pass = 0;
             loop {
                 let mut solver = Solver {
@@ -6280,6 +6304,7 @@ impl Planner<'_, '_> {
                     lateral: &lateral,
                     direct: &direct,
                     const_ecs: &const_ecs,
+                    const_classes: &const_classes,
                     lparams: &lparams,
                     lkeys: &self.phv_keys,
                     phvs: &phvs,

@@ -3098,15 +3098,25 @@ impl<'a> Ex<'a> {
         }
         // (down to the join)
         let mut j = p;
-        while let Plan::Hash { child, .. }
-        | Plan::Material { child, .. }
-        | Plan::Memoize { child, .. }
-        | Plan::Sort { child, .. }
-        | Plan::Gather { child, .. }
-        | Plan::Unique { child, .. }
-        | Plan::Project { child, .. } = j
-        {
-            j = child;
+        loop {
+            j = match j {
+                Plan::Hash { child, .. }
+                | Plan::Material { child, .. }
+                | Plan::Memoize { child, .. }
+                | Plan::Sort { child, .. }
+                | Plan::Gather { child, .. }
+                | Plan::Unique { child, .. }
+                | Plan::Project { child, .. } => child,
+                // a hashed unique-ification (create_unique_paths): the
+                // input's target
+                Plan::Agg {
+                    layout,
+                    aggs,
+                    child,
+                    ..
+                } if layout.is_empty() && aggs.is_empty() => child,
+                _ => break,
+            };
         }
         if !matches!(
             j,
