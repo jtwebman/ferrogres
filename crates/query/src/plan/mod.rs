@@ -177,7 +177,8 @@ pub struct Level {
     pub grouping_sets: bool,
     /// InitPlans of the security quals of relations join removal took
     /// away: stock made them first (`SS_process_sublinks`), so they stay
-    /// attached to the level's top node, unused.
+    /// attached to the level's top node, unused. Also those of quals
+    /// pushed down into subqueries (attached here, read below).
     pub dead_init: Vec<SubPlan>,
     /// A subquery that no SubqueryScan in its parent's plan reads (never
     /// planned or dummy): its range table is not in stock's flat one,
@@ -2850,6 +2851,13 @@ fn has_subplan(e: &Expr) -> bool {
     matches!(e, Expr::SubPlan(_)) || e.children().into_iter().any(has_subplan)
 }
 
+/// clauses.c `contain_subplans` after SS_process_sublinks: SubPlans that
+/// aren't InitPlans (those are a Param there).
+fn has_correlated_subplan(e: &Expr) -> bool {
+    matches!(e, Expr::SubPlan(sp) if !crate::explain::is_init_plan(sp))
+        || e.children().into_iter().any(has_correlated_subplan)
+}
+
 /// `order_qual_clauses`: the order a scan evaluates its quals in, by
 /// security level (`sec`: the relation's `securityQuals`), then cheapest
 /// first (stable); SubPlans last (ponytail: their cost is EXPLAIN's to
@@ -3125,10 +3133,6 @@ fn qual_pushdown_safe(
 ) -> wincond::Pushdown {
     use wincond::Pushdown;
     // (SubLinks that became initplans are fine: stock's are Params)
-    fn has_correlated_subplan(e: &Expr) -> bool {
-        matches!(e, Expr::SubPlan(sp) if !crate::explain::is_init_plan(sp))
-            || e.children().into_iter().any(has_correlated_subplan)
-    }
     if has_correlated_subplan(c)
         || has_sublink(c)
         || (s.volatile && cost::func_volatility(cat, c, b'v'))
@@ -3235,13 +3239,15 @@ fn subquery_push_qual(cat: &CatalogSnapshot, sub: &mut Query, rti: usize, c: &Ex
 
 /// `set_subquery_pathlist`'s qual pushdown: the quals of `qual` safe to
 /// run inside subquery `sub` (range table entry `rti`) go into it; the
-/// others stay on the Subquery Scan.
+/// others stay on the Subquery Scan. The InitPlans of pushed quals go to
+/// `inits`: they stay this level's (stock pushes their Params).
 fn push_into_subquery(
     cat: &CatalogSnapshot,
     rti: usize,
     sub: &Query,
     qual: Vec<Expr>,
     barrier: bool,
+    inits: &mut Vec<SubPlan>,
 ) -> (Query, Vec<Expr>, Vec<(usize, wincond::RunCond)>) {
     let mut sub = sub.clone();
     let mut run_conds = Vec::new();
@@ -3251,7 +3257,18 @@ fn push_into_subquery(
     let mut above = Vec::new();
     for c in qual {
         match qual_pushdown_safe(cat, rti, &sub, &safety, &c, barrier) {
-            wincond::Pushdown::Safe => subquery_push_qual(cat, &mut sub, rti, &c),
+            wincond::Pushdown::Safe => {
+                walk_expr(&c, 0, &mut |e, _| {
+                    if let Expr::SubPlan(sp) = e
+                        && crate::explain::is_init_plan(sp)
+                        && !inits.iter().any(|i| i.plan_id == sp.plan_id)
+                    {
+                        inits.push((**sp).clone());
+                    }
+                    true
+                });
+                subquery_push_qual(cat, &mut sub, rti, &c)
+            }
             wincond::Pushdown::RunCond
                 if !wincond::check_and_push_window_quals(cat, &sub, &c, &mut run_conds) => {}
             _ => above.push(c),
@@ -6877,28 +6894,14 @@ impl Planner<'_, '_> {
                 RteKind::Subquery(sub) => {
                     self.g
                         .choose_plan_name(&self.q.rte(rti).eref.aliasname, false);
-                    let orig = qual.clone();
                     let (sub, qual, run_conds) = push_into_subquery(
                         self.cat,
                         rti,
                         sub,
                         qual,
                         self.q.rte(rti).security_barrier,
+                        self.g.level_dead.last_mut().expect("level"),
                     );
-                    // the InitPlans of pushed quals stay this level's
-                    // (stock pushes their output Params)
-                    let dead = self.g.level_dead.last_mut().expect("level");
-                    for c in orig.iter().filter(|c| !qual.contains(c)) {
-                        walk_expr(c, 0, &mut |e, _| {
-                            if let Expr::SubPlan(sp) = e
-                                && crate::explain::is_init_plan(sp)
-                                && !dead.iter().any(|d| d.plan_id == sp.plan_id)
-                            {
-                                dead.push((**sp).clone());
-                            }
-                            true
-                        });
-                    }
                     self.g.run_conds = run_conds;
                     let (child, pp, level) = plan_child(self.g, &sub)?;
                     self.g.level_subs.last_mut().expect("level").push(level);

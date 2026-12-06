@@ -870,7 +870,14 @@ impl Planner<'_, '_> {
                 self.union_subs.insert(c.rti, vec![(plan, Vec::new())]);
                 continue;
             }
-            let (sub, mq, run_conds) = super::push_into_subquery(self.cat, c.rti, sub, mq, false);
+            let (sub, mq, run_conds) = super::push_into_subquery(
+                self.cat,
+                c.rti,
+                sub,
+                mq,
+                false,
+                self.g.level_dead.last_mut().expect("level"),
+            );
             let mut sorted = sub.clone();
             sorted.sort_clause = sub.distinct_clause.clone();
             let variants = match ordered
