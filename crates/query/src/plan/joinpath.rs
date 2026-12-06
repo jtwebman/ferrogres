@@ -2367,6 +2367,61 @@ impl<'a> Solver<'_, 'a> {
         }
     }
 
+    /// A LATERAL join relation's path is parameterized by the outer side:
+    /// the join clauses movable into it go to its own quals
+    /// (`get_joinrel_parampathinfo`, `join_clause_is_movable_into`); the
+    /// path, and the clauses left to the join of `s`.
+    fn into_lateral_join(&self, s: &JoinSides, ci: Path) -> (Path, Vec<usize>) {
+        let Shape::Join {
+            method,
+            jointype,
+            outer,
+            inner,
+            conds,
+            joinqual,
+            qual,
+            unique,
+            req,
+        } = &*ci.shape
+        else {
+            return (ci, s.quals.to_vec());
+        };
+        if !matches!(s.jointype, JoinType::Inner | JoinType::Semi) {
+            return (ci, s.quals.to_vec());
+        }
+        let need = self.req(s.irels);
+        let (moved, rest): (Vec<usize>, Vec<usize>) = s.quals.iter().partition(|&&c| {
+            let v = self.req_rels(c);
+            v.is_subset(s.jrels) && !v.is_disjoint(s.irels) && !v.is_disjoint(&need)
+        });
+        if moved.is_empty() {
+            return (ci, rest);
+        }
+        let (mut joinqual, mut qual) = (joinqual.clone(), qual.clone());
+        match jointype {
+            JoinType::Inner | JoinType::Semi => joinqual.extend(&moved),
+            _ => qual.extend(&moved),
+        }
+        let shape = Shape::Join {
+            method: method.clone(),
+            jointype: *jointype,
+            outer: outer.clone(),
+            inner: inner.clone(),
+            conds: conds.clone(),
+            joinqual,
+            qual,
+            unique: *unique,
+            req: req | &need,
+        };
+        (
+            Path {
+                shape: Rc::new(shape),
+                ..ci
+            },
+            rest,
+        )
+    }
+
     /// `get_memoize_path`: a Memoize over inner path `ip` for outer path
     /// `o`, caching by `keys` (`binary`: compared bytewise). ponytail:
     /// never for semi or anti joins (no parameterized paths for them).
@@ -3120,7 +3175,8 @@ impl<'a> Solver<'_, 'a> {
             if matches!(s.jointype, JoinType::Right | JoinType::Full) {
                 return;
             }
-            let ci = cheapest(s.inner);
+            let (ci, rest) = self.into_lateral_join(s, cheapest(s.inner));
+            let s = &JoinSides { quals: &rest, ..*s };
             let qc = self
                 .est
                 .qual_cost(self.exprs(s.quals).into_iter().chain(self.exprs(s.filter)));
