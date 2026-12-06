@@ -1848,7 +1848,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: FROM-less subqueries and single-row VALUES become RESULT entries and are removed like prepjointree.c pull_up_simple_values / is_simple_subquery / remove_useless_result_rtes; join hunks 5236/5277/5309 (functions in FROM) and the ~28 RTE_RESULT hunks match; check with/subselect/union for the same pattern.
 
 ### P1-269 groupingsets regress (15 hunks)
-- status: doing (p1-269)
+- status: done (groupingsets 16 → 5, subselect 53 → 52)
+- note: rollup pathkeys from the first rollup (standard_qp_callback), WHERE-constant keys dropped, index orders offered, consider_groupingsets_paths over cheapest + presorted inputs, disabled nodes counted; GROUPING() keeps its args' SubPlans, GroupAggregate when GROUPING() present; Agg input key order (make_group_input_target), Agg under ProjectSet order (split_pathtarget_at_srfs), SRF hash key and window agg-arg deparse. Stock test gsets_plans. Left: 2252 (P2-52), 2396/2543/2560 VALUES wrapping (P1-275), 2419 zero-key Agg (P1-274) + unused InitPlan from GROUPING() arg; ProjectSet/WindowAgg output `(sum(a))` parens.
 - deps: P1-267
 - owns: crates/query/src/planner/ grouping sets
 - done when: groupingsets matches: rollups use sorted input/index order (4), GROUPING(subplan) numbering and Group vs GroupAggregate (4), VALUES pulled up under grouping sets / initplans (4, may need P1-268), window sort key deparse, SRF hash key parens, VALUES output order.
@@ -1890,6 +1891,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - deps: P2-52
 - owns: crates/catalog, crates/query/src/vacuum.rs
 - done when: `BEGIN; ANALYZE t; ROLLBACK;` then EXPLAIN estimates from the in-place-updated reltuples like stock (heap_inplace_update is non-transactional; vac_update_relstats). Today the session falls back to its committed snapshot, which never saw the in-place change. Check VACUUM's relfrozenxid/relpages and datfrozenxid too.
+
+### P2-54 two-phase commit leftovers: SSI and isolation specs, pg_locks, limits
+- status: todo
+- deps: P2-3b slice 4
+- owns: crates/storage twophase/xact, predicate locks, scripts/isolation.sh
+- done when: isolation specs prepared-transactions and prepared-transactions-cic pass (harness sets max_prepared_transactions like upstream's isolation temp config; predicate locks and rw-conflicts survive PREPARE: predicate.c AtPrepare_PredicateLocks / PostPrepare / predicatelock_twophase_recover). Also: prepared xacts' locks in pg_locks, tuple locks carried over, max_prepared_transactions enforced on restore, session+xact lock check at PREPARE, COMMIT PREPARED without reloading every catalog, prepare record's own oldest multixact member, stats records.
 
 ### P1-274 sorted Agg with zero keys: GROUP BY keys all constant must return no rows on empty input
 - status: doing (p1-274)
@@ -2558,7 +2565,8 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-3b crash recovery, slice 2 — remaining rmgrs and corners
-- status: doing (p2-3b, slice 4) (slices 2, 3 done; left: 2PC records, zstd FPIs, PARAMETER_CHANGE pg_control fields, pg_xact/pg_multixact segment removal on truncate, FSM in redo; our GIN/GiST inserts refuse to finish a split stock left incomplete)
+- status: todo (slices 2-4 done; left: zstd FPIs (Q4), GIN/GiST split completion of a split stock left incomplete; 2PC leftovers in P2-54)
+- note (slice 4): two-phase commit: PREPARE/COMMIT/ROLLBACK PREPARED, pg_prepared_xacts, stock-format records and pg_twophase files (checkpoint/shutdown), restore at startup and in recovery with locks held; PREPARE refuses temp objects/LISTEN/relmap changes. Data-loss bugs fixed: prepare record lacked multixact info (stock let an UPDATE overwrite rows our prepared xact held FOR SHARE), commit/abort file lists padded as one block (stock would delete wrong files at ROLLBACK PREPARED). SLRU truncate redo removes pg_xact/pg_multixact segments, PARAMETER_CHANGE writes pg_control, FSM updated in heap redo. ON COMMIT DELETE ROWS truncates only if temp objects were used. Stock tests twophase_wal_recovery, we_recover_slru_truncation, fsm_redo_matches_stock. prepared_xacts regress passes.
 - note (slice 3): redo for all 14 stock Gin/Gist record types (storage gin/xlog.rs, gist/xlog.rs; Redo::restored/page_or_restored). Our GIN/GiST writes were already WAL-logged as XLOG_FPI (8 KB per change: WAL volume is a Phase 5 item). Torn tail: reader validates the record header before reserving continuation pages; storage test recovery_stops_at_a_torn_record. Invalid-page bookkeeping not needed: crash recovery never reaches consistency checks in stock either (documented in xlogrecovery.rs). Stock test gin_gist_wal_recovery (~22 MB WAL our side).
 - deps: P2-3a
 - owns: crates/storage (xlogrecovery, rmgr redo fns)
@@ -2656,6 +2664,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-269 grouping sets plans; groupingsets 16 → 5
+- P2-3b slice 4 two-phase commit + recovery (2 data-loss bugs fixed), SLRU truncate/PARAMETER_CHANGE/FSM redo; prepared_xacts passes
 - P1-271 inherited/extended/array stats in estimates; stats_ext passes
 - P1-268 RESULT entries + remove_useless_result_rtes; join 159 → 143
 - P1-272 ModifyTable EXPLAIN naming, MERGE by ctid, rule VALUES DEFAULT wrong result
