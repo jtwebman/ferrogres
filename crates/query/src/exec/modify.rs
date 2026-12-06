@@ -619,6 +619,9 @@ fn target<'c>(
     }
     check_writable(rel)?;
     let loc = cat.locator(cx.cluster, relid)?;
+    if rel.relisshared && catalog::is_reread_shared(relid) {
+        cx.xact.note_shared_catalogs();
+    }
     let fillfactor = (rel.reloptions.iter().flatten())
         .find_map(|o| o.strip_prefix("fillfactor=")?.parse().ok())
         .unwrap_or(100);
