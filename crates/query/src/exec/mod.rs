@@ -517,6 +517,9 @@ pub enum Node {
             Option<storage::RelFileLocator>,
             String,
         )>,
+        /// The whole rows EvalPlanQual reuses (`ROW_MARK_COPY`): (range
+        /// table index, column).
+        copies: Vec<(usize, usize)>,
         /// The rows locked for the row returned last (`WHERE CURRENT OF`
         /// reads the row mark's ctid, execCurrent.c `execCurrentOf`): the
         /// mark's table, the member the row is in, its tid.
@@ -1193,7 +1196,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             exprs: quals(exprs, &layout_of(&child.layout()))?,
             width: child.layout().len(),
         },
-        Plan::LockRows { marks, child } => Node::LockRows {
+        Plan::LockRows {
+            marks,
+            copies,
+            child,
+        } => Node::LockRows {
+            copies: copies.clone(),
             last: Vec::new(),
             plan: child.clone(),
             child: Box::new(init(cx, child)?),
@@ -2028,6 +2036,7 @@ impl<'a> Node {
             Node::LockRows {
                 child,
                 marks,
+                copies,
                 last,
                 plan,
             } => 'row: loop {
@@ -2074,6 +2083,9 @@ impl<'a> Node {
                         } else {
                             map.by_rti.insert(m.rti, Some(l.2));
                         }
+                    }
+                    for &(r, c) in copies.iter() {
+                        map.by_copy.insert(r, row[c].clone());
                     }
                     let saved = cx.epq.scans.replace(Some(map));
                     let r = init(cx, plan).and_then(|mut n| n.next(cx));

@@ -1363,6 +1363,21 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             q.target_list
                 .push(junk(m.rti, -1, tid, format!("ctid{}", i + 1)));
         }
+        // the whole rows of the relations that aren't tables (ROW_MARK_COPY)
+        let mut in_tree = BTreeSet::new();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| rels_of(n, &mut in_tree));
+        for r in in_tree {
+            if let Some(expr) = copy_mark(cat, &q, r) {
+                q.target_list.push(TargetEntry {
+                    expr,
+                    resname: Some("wholerow".into()),
+                    ..junk(r, -1, 0, String::new())
+                });
+            }
+        }
         // expand_inherited_rtentry adds the tableoids after all the ctids
         for (i, m) in q.row_marks.iter().enumerate() {
             if is_inh_parent(cat, &q.rtable[m.rti - 1].kind) {
@@ -4330,8 +4345,17 @@ impl Planner<'_, '_> {
                         }
                     })
                     .collect();
+                let copies = (q.target_list.iter().enumerate())
+                    .filter_map(|(i, t)| match &t.expr {
+                        Expr::Row(r) if t.resjunk && t.resname.as_deref() == Some("wholerow") => {
+                            Some((r.wholerow.0, i))
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 plan = Plan::LockRows {
                     marks,
+                    copies,
                     child: Box::new(plan),
                 };
             }

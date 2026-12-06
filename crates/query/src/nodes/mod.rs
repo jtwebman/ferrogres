@@ -2504,6 +2504,9 @@ pub enum Plan {
     /// deleted meanwhile or (SKIP LOCKED) locked.
     LockRows {
         marks: Vec<LockMark>,
+        /// The whole rows of relations that aren't tables (`ROW_MARK_COPY`)
+        /// EvalPlanQual reuses: (range table index, column).
+        copies: Vec<(usize, usize)>,
         child: Box<Plan>,
     },
     /// Aggregation (`Agg`, nodeAgg.c). The child's rows are the group key

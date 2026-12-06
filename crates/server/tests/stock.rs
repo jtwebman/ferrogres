@@ -8848,6 +8848,59 @@ fn epq_rowtype_alter() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-48 (isolation eval-plan-qual, MERGE from VALUES): EvalPlanQual
+/// rechecks reuse the row the plan produced for every relation that isn't
+/// a table (ROW_MARK_COPY): VALUES, subqueries, functions (also WITH
+/// ORDINALITY, ROWS FROM, LATERAL), in UPDATE, MERGE and SELECT FOR
+/// UPDATE. A volatile function there isn't called again. Same replies as
+/// stock.
+#[test]
+fn epq_copy_marks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let reset = "drop table if exists cm_acc; drop sequence if exists cm_seq; \
+        create table cm_acc (id text primary key, bal int); \
+        insert into cm_acc values ('checking', 600), ('savings', 600); \
+        create sequence cm_seq";
+    // each case: the concurrent update commits while `stmt` waits
+    let cases: &[&'static str] = &[
+        "merge into cm_acc using (values ('checking', 610), ('savings', 620)) v(id, bal) \
+         on v.id = cm_acc.id when matched then update set bal = v.bal \
+         when not matched then insert values ('unmatched', -1)",
+        "update cm_acc set bal = s.v from (select nextval('cm_seq') v) s returning id, bal",
+        "merge into cm_acc using (select id, nextval('cm_seq') v from (values ('checking'), ('savings')) x(id)) s \
+         on s.id = cm_acc.id when matched then update set bal = s.v \
+         when not matched then insert values ('unmatched', -1) returning cm_acc.*",
+        "update cm_acc set bal = f.v from nextval('cm_seq') f(v) returning id, bal",
+        "update cm_acc set bal = f.v + f.o from nextval('cm_seq') with ordinality f(v, o) returning id, bal",
+        "update cm_acc set bal = f.a + f.b from rows from (nextval('cm_seq'), nextval('cm_seq')) f(a, b) returning id, bal",
+        "update cm_acc set bal = f.v from (values (1), (2)) x(k), lateral (select nextval('cm_seq') + x.k - x.k v) f \
+         where x.k = 1 returning id, bal",
+        "update cm_acc set bal = f.v from (values (1), (2)) x(k), \
+         lateral nextval(('cm_seq' || repeat('', x.k))::regclass) f(v) where x.k = 1 returning id, bal",
+        "select a.id, a.bal, s.v from cm_acc a, (select nextval('cm_seq') v) s order by a.id for update of a",
+    ];
+    let mut steps: Vec<(usize, Lk)> = Vec::new();
+    for stmt in cases {
+        steps.extend([
+            (0, Run(reset)),
+            (1, Run("begin")),
+            (1, Run("update cm_acc set bal = bal + 100")),
+            (0, Blocks(stmt)),
+            (1, Run("commit")),
+            (0, Await),
+            (0, Run("select * from cm_acc order by id")),
+            (0, Run("select last_value, is_called from cm_seq")),
+        ]);
+    }
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, &steps), lock_steps(&ours, 2, &steps));
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-26: a TOAST table renamed under allow_system_table_mods still works
 /// (its index is found through pg_index); writing or deleting an
 /// out-of-line value takes RowExclusiveLock on the TOAST table, so a
