@@ -257,10 +257,33 @@ impl<'a> Reader<'a> {
                 errors::args![total as u32, hi(start), lo(start)],
             )));
         }
-        let mut rec = Vec::with_capacity(total);
+        // ValidXLogRecordHeader, as soon as the header is read (before a
+        // garbage length sends us reading on).
+        let header = |rec: &[u8]| {
+            let rmid = rec[17];
+            if rmid > crate::xlog::RM_MAX_BUILTIN_ID && rmid < 128 {
+                return Some(log(
+                    "invalid resource manager ID %u at %X/%08X",
+                    errors::args![rmid as u32, hi(start), lo(start)],
+                ));
+            }
+            let xl_prev = u64_at(rec, 8);
+            if prev.is_some_and(|p| p != xl_prev) {
+                return Some(log(
+                    "record with incorrect prev-link %X/%08X at %X/%08X",
+                    errors::args![hi(xl_prev), lo(xl_prev), hi(start), lo(start)],
+                ));
+            }
+            None
+        };
+        let mut rec = Vec::with_capacity(total.min(XLOG_BLCKSZ as usize));
         let take = total.min(XLOG_BLCKSZ as usize - at);
         rec.extend_from_slice(&p[at..at + take]);
         let mut cur = start + take as u64;
+        let mut checked = rec.len() >= RECORD_HEADER;
+        if checked && let Some(e) = header(&rec) {
+            return Ok(Err(e));
+        }
         while rec.len() < total {
             // cur is a page start: the record continues there.
             let p = match self.page(cur)? {
@@ -285,22 +308,14 @@ impl<'a> Reader<'a> {
             let take = (total - rec.len()).min(XLOG_BLCKSZ as usize - at);
             rec.extend_from_slice(&p[at..at + take]);
             cur += (at + take) as u64;
+            if !checked && rec.len() >= RECORD_HEADER {
+                checked = true;
+                if let Some(e) = header(&rec) {
+                    return Ok(Err(e));
+                }
+            }
         }
-        // ValidXLogRecordHeader, ValidXLogRecord
-        let rmid = rec[17];
-        if rmid > crate::xlog::RM_MAX_BUILTIN_ID && rmid < 128 {
-            return Ok(Err(log(
-                "invalid resource manager ID %u at %X/%08X",
-                errors::args![rmid as u32, hi(start), lo(start)],
-            )));
-        }
-        let xl_prev = u64_at(&rec, 8);
-        if prev.is_some_and(|p| p != xl_prev) {
-            return Ok(Err(log(
-                "record with incorrect prev-link %X/%08X at %X/%08X",
-                errors::args![hi(xl_prev), lo(xl_prev), hi(start), lo(start)],
-            )));
-        }
+        // ValidXLogRecord
         if record_crc(&rec) != u32_at(&rec, 20) {
             return Ok(Err(log(
                 "incorrect resource manager data checksum in record at %X/%08X",

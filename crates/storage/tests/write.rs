@@ -783,6 +783,125 @@ fn we_recover_our_crash() {
     assert!(!log.contains("redo starts at"), "{log}");
 }
 
+/// The records after the last checkpoint of a crashed folder, and the WAL
+/// segment size.
+fn records_after_checkpoint(dir: &Path) -> (Vec<storage::xlogreader::Rec>, u64) {
+    let smgr = storage::Smgr::new(dir);
+    let control = storage::ControlFile::read(&smgr).unwrap();
+    let mut reader = storage::xlogreader::Reader::new(&smgr, &control);
+    let ckpt = reader.read(control.checkpoint, None).unwrap().unwrap();
+    let (mut pos, mut prev, mut out) = (ckpt.end, Some(ckpt.lsn), Vec::new());
+    while let Ok(r) = reader.read(pos, prev).unwrap() {
+        (pos, prev) = (r.end, Some(r.lsn));
+        out.push(r);
+    }
+    (out, reader.seg_size())
+}
+
+/// Tear the WAL at `mid` as a crash in the middle of writing it would:
+/// the bytes from there to the end of the segment are zeros.
+fn tear(dir: &Path, mid: u64, seg_size: u64) {
+    use std::io::{Seek, Write};
+    let segno = mid / seg_size;
+    let per_id = 0x1_0000_0000 / seg_size;
+    let name = format!("{:08X}{:08X}{:08X}", 1, segno / per_id, segno % per_id);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("pg_wal").join(name))
+        .unwrap();
+    f.seek(std::io::SeekFrom::Start(mid % seg_size)).unwrap();
+    f.write_all(&vec![0; (seg_size - mid % seg_size) as usize])
+        .unwrap();
+}
+
+/// P2-3b: the crash tore the last WAL record. Recovery stops cleanly at
+/// the last complete record (xlogreader.c: a record failing its checks is
+/// the end of WAL), the torn transaction counts as never committed, and
+/// new WAL continues from there: first a commit record cut in half within
+/// a page, then a heap insert carrying a page image (so spanning WAL
+/// pages) cut in half, its commit lost with it. Stock then opens the folder
+/// with no redo and sees the same rows.
+#[test]
+fn recovery_stops_at_a_torn_record() {
+    let Some(s) = Stock::init("torn") else { return };
+    s.start();
+    s.psql("create table t (id int, name text)");
+    s.psql("insert into t select g, 'stock' from generate_series(1, 100) g");
+    s.psql("vacuum t");
+    let t = describe(&s);
+    s.stop();
+    let ins = |c: &Arc<Cluster>, ids: std::ops::RangeInclusive<i32>, name: &str| -> u32 {
+        let x = Transaction::start(c);
+        for i in ids {
+            let row = t.row(&[Some(&i.to_string()), Some(name)]);
+            heapam::insert(&x, t.loc, &t.desc, &row).unwrap();
+        }
+        let xid = x.xid().unwrap();
+        x.commit().unwrap();
+        xid
+    };
+    let startup = |log: &mut Vec<String>| {
+        let c = Cluster::startup(&s.dir, Default::default(), 16384, &mut |m| {
+            log.push(m.message.render())
+        })
+        .unwrap();
+        Arc::new(c)
+    };
+
+    // A commit record torn within its page.
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    ins(&c, 1001..=1010, "a");
+    c.checkpoint().unwrap();
+    ins(&c, 2001..=2010, "b");
+    let torn = ins(&c, 3001..=3001, "torn commit");
+    std::mem::forget(c);
+    let (recs, seg_size) = records_after_checkpoint(&s.dir);
+    let last = recs.last().unwrap();
+    assert_eq!((last.rmid, last.xid), (storage::xlog::RM_XACT_ID, torn));
+    tear(&s.dir, last.lsn + (last.end - last.lsn) / 2, seg_size);
+    let mut log = Vec::new();
+    let c = startup(&mut log);
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with("incorrect resource manager data checksum")),
+        "{log:?}"
+    );
+    assert!(log.iter().any(|l| l.starts_with("redo done at")), "{log:?}");
+    assert_eq!(name_counts(&c, &t), "a|10\nb|10\nstock|100\n");
+
+    // A record of a committed transaction spanning two WAL pages, its
+    // second page never written.
+    ins(&c, 3501..=3510, "c");
+    let torn = ins(&c, 4001..=4300, "torn insert");
+    std::mem::forget(c);
+    let (recs, seg_size) = records_after_checkpoint(&s.dir);
+    let page = |l: u64| l / 8192;
+    let r = (recs.iter())
+        .find(|r| r.xid == torn && page(r.lsn) != page(r.end - 1))
+        .unwrap();
+    tear(&s.dir, (page(r.lsn) + 1) * 8192, seg_size);
+    let mut log = Vec::new();
+    let c = startup(&mut log);
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with("invalid magic number 0000")),
+        "{log:?}"
+    );
+    assert!(log.iter().any(|l| l.starts_with("redo done at")), "{log:?}");
+    assert_eq!(name_counts(&c, &t), "a|10\nb|10\nc|10\nstock|100\n");
+    ins(&c, 5001..=5001, "later");
+    c.shutdown().unwrap();
+    drop(c);
+
+    s.start();
+    assert_eq!(
+        s.psql("select name, count(*) from t group by name order by name"),
+        "a|10\nb|10\nc|10\nlater|1\nstock|100\n"
+    );
+    let log = std::fs::read_to_string(s.dir.join("server.log")).unwrap();
+    assert!(!log.contains("redo starts at"), "{log}");
+}
+
 /// P2-3a: stock crashes (immediate stop) after heap writes, committed and
 /// aborted, with a checkpoint in between; we recover the folder.
 #[test]

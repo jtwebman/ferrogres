@@ -68,7 +68,7 @@ pub(crate) fn posting_item(p: &[u8], i: u16) -> (u32, Tid) {
     let at = DATA_START + (i as usize - 1) * POSTING_ITEM;
     (read_tid(p, at).0, read_tid(p, at + 4))
 }
-fn set_posting_item_block(p: &mut [u8], i: u16, blk: u32) {
+pub(crate) fn set_posting_item_block(p: &mut [u8], i: u16, blk: u32) {
     let at = DATA_START + (i as usize - 1) * POSTING_ITEM;
     p[at..at + 2].copy_from_slice(&((blk >> 16) as u16).to_le_bytes());
     p[at + 2..at + 4].copy_from_slice(&(blk as u16).to_le_bytes());
@@ -79,11 +79,11 @@ fn write_posting_item(p: &mut [u8], at: usize, (child, key): (u32, Tid)) {
     write_tid(p, at + 4, key);
 }
 /// `GinDataPageSetDataSize`.
-fn set_data_size(p: &mut [u8], size: usize) {
+pub(crate) fn set_data_size(p: &mut [u8], size: usize) {
     page::set_lower(p, (DATA_START + size) as u16);
 }
 /// `GinDataPageAddPostingItem` (`off` 0 = at the end).
-fn add_posting_item(p: &mut [u8], it: (u32, Tid), off: u16) {
+pub(crate) fn add_posting_item(p: &mut [u8], it: (u32, Tid), off: u16) {
     let maxoff = opaque_maxoff(p);
     let off = if off == 0 { maxoff + 1 } else { off };
     let at = DATA_START + (off as usize - 1) * POSTING_ITEM;
