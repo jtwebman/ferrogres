@@ -235,6 +235,11 @@ enum CtePlan {
         id: usize,
         ncols: usize,
         wt: Option<usize>,
+        /// (type, typmod) of each column
+        coltypes: Vec<(Oid, i32)>,
+        /// A recursive item's working table rows: 10 x the non-recursive
+        /// term's, set once that is planned (`set_cte_size_estimates`).
+        wt_rows: f64,
     },
 }
 
@@ -563,6 +568,10 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
                 id,
                 ncols: cte.coltypes.len(),
                 wt,
+                coltypes: (cte.coltypes.iter().copied())
+                    .zip(cte.coltypmods.iter().copied())
+                    .collect(),
+                wt_rows: 10.0,
             },
         ));
         g.recursive = wt;
@@ -5863,10 +5872,18 @@ impl Planner<'_, '_> {
                     levelsup,
                     self_reference,
                 } => match self.g.cte(*levelsup, ctename)? {
-                    CtePlan::Scan { ncols, wt, .. } if *self_reference => Plan::WorkTableScan {
+                    CtePlan::Scan {
+                        ncols,
+                        wt,
+                        coltypes,
+                        wt_rows,
+                        ..
+                    } if *self_reference => Plan::WorkTableScan {
                         scanrelid: rti,
                         wt: wt.expect("recursive CTE"),
                         ncols: *ncols,
+                        coltypes: coltypes.clone(),
+                        rows: *wt_rows,
                         qual,
                     },
                     CtePlan::Scan { id, ncols, .. } => Plan::CteScan {
@@ -6471,6 +6488,21 @@ impl Planner<'_, '_> {
             Some(op.col_types.clone())
         };
         let nonrec = Box::new(self.set_op_child(&op.larg, &op.larg_tlist)?);
+        // the recursive term is planned against the working table's size
+        if let Some(est) = self.estimator() {
+            let rows = est.est(&nonrec, LVL).rows * 10.0;
+            for (_, c) in self.g.cte_levels.iter_mut().flatten() {
+                if let CtePlan::Scan {
+                    wt: Some(w),
+                    wt_rows,
+                    ..
+                } = c
+                    && *w == wt
+                {
+                    *wt_rows = rows;
+                }
+            }
+        }
         let start = self.g.ctes.len();
         let rec = Box::new(self.set_op_child(&op.rarg, &op.rarg_tlist)?);
         Ok(Plan::RecursiveUnion {

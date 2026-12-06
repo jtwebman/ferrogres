@@ -2468,6 +2468,10 @@ pub enum Plan {
         scanrelid: usize,
         wt: usize,
         ncols: usize,
+        /// (type, typmod) of each column, for the width estimate
+        coltypes: Vec<(Oid, i32)>,
+        /// Estimated rows (10 x the non-recursive term's)
+        rows: f64,
         qual: Vec<Expr>,
     },
     /// `nonrec`, then `rec` over and over with the previous round's rows as

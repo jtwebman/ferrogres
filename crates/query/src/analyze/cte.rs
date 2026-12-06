@@ -837,9 +837,15 @@ fn walk_stmt(s: &Stmt, v: &mut dyn RawVisitor) -> Result<()> {
         Some(r) => targets(&r.exprs, v),
         None => Ok(()),
     };
+    // raw_expression_tree_walker: a DML statement's own WITH list
+    let with = |w: &Option<ast::WithClause>, v: &mut dyn RawVisitor| match w {
+        Some(w) => w.ctes.iter().try_for_each(|c| walk_stmt(&c.ctequery, v)),
+        None => Ok(()),
+    };
     match s {
         Stmt::Select(s) => walk_select(s, v),
         Stmt::Insert(i) => {
+            with(&i.with_clause, v)?;
             v.range_var(&i.relation)?;
             if let Some(s) = &i.select_stmt {
                 walk_select(s, v)?;
@@ -847,6 +853,7 @@ fn walk_stmt(s: &Stmt, v: &mut dyn RawVisitor) -> Result<()> {
             returning(&i.returning_clause, v)
         }
         Stmt::Update(u) => {
+            with(&u.with_clause, v)?;
             v.range_var(&u.relation)?;
             targets(&u.target_list, v)?;
             for t in &u.from_clause {
@@ -858,6 +865,7 @@ fn walk_stmt(s: &Stmt, v: &mut dyn RawVisitor) -> Result<()> {
             returning(&u.returning_clause, v)
         }
         Stmt::Delete(d) => {
+            with(&d.with_clause, v)?;
             v.range_var(&d.relation)?;
             for t in &d.using_clause {
                 walk_table_ref(t, v)?;
@@ -868,6 +876,7 @@ fn walk_stmt(s: &Stmt, v: &mut dyn RawVisitor) -> Result<()> {
             returning(&d.returning_clause, v)
         }
         Stmt::Merge(m) => {
+            with(&m.with_clause, v)?;
             v.range_var(&m.relation)?;
             walk_table_ref(&m.source_relation, v)?;
             walk_node(&m.join_condition, v)?;
