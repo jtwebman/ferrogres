@@ -2083,7 +2083,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: select_parallel hunks fixed or each named; partition_prune 4972 (top-level UNION ALL planned like stock's flattened appendrel: Subquery Scan kept for leaves with hidden columns, leftmost leaf's copy last in the range table), 2703 (parallel nested loop with inner index scans), 5030 (MixedAggregate), 5054 (Hash Key parentheses), 2095 (exists_to_any in pruning expr); P1-303 ponytails (partial path only when cheapest leaf plan has a Gather on top; InitPlan safety check scope) if needed; stats denial per RTE not per table.
 
 ### P1-306 P1-301 leftovers: grouping input without repeated columns over Appends, Finalize Agg group estimate, equivclass costing, groupingsets PHV keys
-- status: todo
+- status: doing (p1-306)
 - deps: P1-301
 - owns: crates/query/src/plan/
 - done when: collate.icu.utf8 3552 (Finalize Agg over an Append of Partial Aggs estimates groups from the parent, not its input) and 3526 (one input column serves as group key and plain column over a non-projecting Append; may be covered by P1-297's make_group_input_target change); equivclass 233 (parameterized index scans on expression indexes cost like stock with extra index conds; side-by-side cost check); groupingsets 2396 (cube() over VALUES((select 1)): PHV-wrapped key, separate GROUPING() InitPlan numbered first, InitPlans under the Agg, bare Hash Key); merge join on int8alias without a cmp proc errors like stock ("missing support function"), not "cache lookup failed for function 0".
