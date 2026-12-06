@@ -4083,6 +4083,46 @@ fn catalog_dml() {
     }
 }
 
+/// `sql/inplace_stats.sql` (P2-53: ANALYZE / VACUUM / CREATE INDEX's
+/// in-place pg_class updates show at once and survive ROLLBACK [TO
+/// SAVEPOINT]), then a second session's view while an ANALYZE's
+/// transaction is open and after its rollback, through `difftest`: zero
+/// differences.
+#[test]
+fn inplace_stats() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let connect = || {
+        let a = difftest::Session::connect(config(&stock)).unwrap();
+        let b = difftest::Session::connect(config(&ours)).unwrap();
+        (a, b)
+    };
+    let mut first = connect();
+    let mut second = connect();
+    let peek = "explain select * from ip; explain select * from ip where a < 6000; \
+                select reltuples from pg_class where oid = 'ip'::regclass;";
+    for (one, name, sql) in [
+        (
+            true,
+            "inplace_stats.sql",
+            include_str!("sql/inplace_stats.sql"),
+        ),
+        (false, "second session, open", peek),
+        (true, "rollback", &format!("rollback; {peek}")),
+        (false, "second session, after", peek),
+    ] {
+        let (a, b) = if one { &mut first } else { &mut second };
+        let script = difftest::split::split(sql);
+        let sum = difftest::compare(a, b, &script, name, &opts, &mut out).unwrap();
+        assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    }
+}
+
 /// `sql/rowcompare_index.sql` (P1-197: row comparisons as btree index
 /// conditions: truncated / commuted rows, NULLs, DESC and NULLS FIRST
 /// columns, cross-type operators, index, index-only and bitmap scans,
