@@ -10,7 +10,7 @@ use crate::analyze::var;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 const OIDOID: storage::Oid = 26;
 const BOOLOID: storage::Oid = 16;
@@ -396,10 +396,13 @@ pub(crate) fn child_attno(c: &InhChild, attno: i16) -> i16 {
 }
 
 /// `apply_child_basequals` for a UNION ALL member: the parent's quals
-/// over it, const-simplified (TRUE ones dropped, ANDs flattened); None
-/// if one is FALSE or NULL (the member is left out).
+/// over it, const-simplified (TRUE ones dropped, ANDs flattened, NullTests
+/// of NOT NULL columns of `level`'s tables no outer join nulls, which a
+/// member reads laterally: `expr_is_nonnullable`); None if one is FALSE
+/// or NULL (the member is left out).
 pub(super) fn union_member_quals(
     cat: &CatalogSnapshot,
+    level: &Query,
     rti: usize,
     c: &InhChild,
     quals: &[Expr],
@@ -409,8 +412,22 @@ pub(super) fn union_member_quals(
         let mut q = q.clone();
         translate(&mut q, rti, c);
         super::fold_consts(cat, &mut q);
-        // (rti 0: only the AND/OR simplification)
-        super::reduce_nulltests(cat, c.relid, 0, &mut q);
+        // (a table member's own NOT NULL columns; rti 0: only the AND/OR
+        // simplification)
+        let mut own = 0;
+        match &level.rte(c.rti).kind {
+            RteKind::Subquery(sub) => member_nulltests(cat, &mut q, c, level, sub),
+            RteKind::Relation {
+                relid,
+                relkind,
+                inh,
+                ..
+            } if !inh || *relkind == b'p' || !cat.rel(*relid).is_some_and(|r| r.relhassubclass) => {
+                own = c.rti
+            }
+            _ => {}
+        }
+        super::reduce_nulltests(cat, c.relid, own, &mut q);
         match &q {
             Expr::Const(k) if k.value.as_ref().is_some_and(|d| d.as_bool()) => {}
             Expr::Const(_) => return None,
@@ -418,6 +435,59 @@ pub(super) fn union_member_quals(
         }
     }
     Some(out)
+}
+
+/// `expr_is_nonnullable` of a Var of `q` at level 0: a NOT NULL column of
+/// a table without inheritance children (preprocess_relation_rtes) that no
+/// outer join of `q` nulls.
+fn var_nonnullable(cat: &CatalogSnapshot, q: &Query, v: &Var) -> bool {
+    let mut nulls = BTreeSet::new();
+    for n in &q.jointree.fromlist {
+        super::nullable(n, &mut nulls);
+    }
+    v.varattno > 0
+        && !nulls.contains(&v.varno)
+        && match q.rtable.get(v.varno.wrapping_sub(1)).map(|e| &e.kind) {
+            Some(&RteKind::Relation {
+                relid,
+                relkind,
+                inh,
+                ..
+            }) => {
+                (!inh || relkind == b'p' || !cat.rel(relid).is_some_and(|r| r.relhassubclass))
+                    && cat
+                        .attribute(relid, v.varattno)
+                        .is_some_and(|a| cat.att_not_null_valid(a))
+            }
+            _ => false,
+        }
+}
+
+/// NullTests of member columns (of `sub`) that are NOT NULL columns, of
+/// the member's own tables or of `level`'s it reads laterally, are
+/// constant (apply_child_basequals' eval_const_expressions).
+fn member_nulltests(cat: &CatalogSnapshot, e: &mut Expr, c: &InhChild, level: &Query, sub: &Query) {
+    if let Expr::NullTest(n) = e
+        && !n.argisrow
+        && let Expr::Var(v) = &*n.arg
+        && v.varno == c.rti
+        && v.varlevelsup == 0
+        && let Some(t) = sub.target_list.iter().find(|t| t.resno == v.varattno)
+        && let Expr::Var(lv) = &t.expr
+        && match lv.varlevelsup {
+            0 => var_nonnullable(cat, sub, lv),
+            1 => var_nonnullable(cat, level, lv),
+            _ => false,
+        }
+    {
+        *e = super::clauses::bool_const(Some(
+            n.nulltesttype == parser::ast::NullTestType::IsNotNull,
+        ));
+        return;
+    }
+    for x in e.children_mut() {
+        member_nulltests(cat, x, c, level, sub);
+    }
 }
 
 /// The member columns parent columns `attnos` read: their attnums, or a
@@ -867,7 +937,7 @@ impl Planner<'_, '_> {
             let RteKind::Subquery(sub) = &rte.kind else {
                 continue;
             };
-            let mq = union_member_quals(self.cat, rti, &c, qual).unwrap_or_default();
+            let mq = union_member_quals(self.cat, q, rti, &c, qual).unwrap_or_default();
             // a RESULT member (a pulled-up FROM-less leaf): a Result
             // computing its columns, the quals its One-Time Filter
             if sub.jointree.fromlist.is_empty()
@@ -1092,7 +1162,9 @@ impl Planner<'_, '_> {
                                 q
                             })
                             .collect(),
-                        false => union_member_quals(self.cat, rti, c, &qual).unwrap_or_default(),
+                        false => {
+                            union_member_quals(self.cat, self.q, rti, c, &qual).unwrap_or_default()
+                        }
                     },
                     sample: sample.clone(),
                 };

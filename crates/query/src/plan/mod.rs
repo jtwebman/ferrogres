@@ -7063,7 +7063,8 @@ impl Planner<'_, '_> {
                     let excl = self.g.env.map(|e| e.enable.constraint_exclusion);
                     let mut keep = Vec::new();
                     for c in &self.inh[&rti] {
-                        let Some(mq) = inherit::union_member_quals(self.cat, rti, c, &qual) else {
+                        let Some(mq) = inherit::union_member_quals(self.cat, self.q, rti, c, &qual)
+                        else {
                             continue;
                         };
                         if excl.is_some_and(|x| x != ConstraintExclusion::Off)
