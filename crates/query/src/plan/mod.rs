@@ -5445,6 +5445,20 @@ impl Planner<'_, '_> {
             }
             let ret = self.target_returning(e);
             let phv = self.join_placeholder_expr(e);
+            // a ROW_MARK_COPY junk column: stock's is the whole-row Var
+            // (preprocess_rowmarks), in the reltarget as such
+            if let Expr::Row(r) = e
+                && r.wholerow.0 > 0
+                && (q.target_list.iter()).any(|t| {
+                    t.resjunk
+                        && std::ptr::eq(&t.expr, e)
+                        && t.resname.as_deref() == Some("wholerow")
+                })
+            {
+                *count.entry((r.wholerow.0, 0)).or_default() += 1;
+                *non_phv.entry((r.wholerow.0, 0)).or_default() += 1;
+                occ.push((r.wholerow.0, 0));
+            }
             for v in e.vars() {
                 if !(ret && v.varno == q.result_relation) {
                     *count.entry((v.varno, v.varattno)).or_default() += 1;
