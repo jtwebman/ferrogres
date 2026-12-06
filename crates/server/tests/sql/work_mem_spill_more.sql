@@ -48,4 +48,22 @@ fetch backward 3 from hs;
 fetch first from hs;
 close h;
 close hs;
+
+-- set-returning functions in FROM keep their rows in tuplestores
+create function srf(n int) returns setof text language plpgsql as $$
+begin
+  for i in 1..n loop
+    return next md5(i::text);
+  end loop;
+end;
+$$;
+select count(*), sum(g), md5(string_agg(g::text, ',')) from generate_series(1, 200000) g;
+select count(*), sum(a), sum(b), sum(o), md5(string_agg(concat(a, b, o), ','))
+  from rows from (generate_series(1, 30000), generate_series(1, 50000, 2)) with ordinality as x(a, b, o);
+select count(*), md5(string_agg(s, ',')) from srf(30000) s;
+select count(*), sum(x.g) from (select k from big where id <= 30) s,
+  lateral (select g from generate_series(1, 3000) g where g % 1000 = s.k % 1000) x;
+select count(*), sum(x.g) from (select k from big where id <= 30) s,
+  lateral generate_series(s.k, 20000, 7) x(g);
+select * from generate_series(1, 100000) g order by g desc limit 3;
 select count(*) from pg_ls_tmpdir();
