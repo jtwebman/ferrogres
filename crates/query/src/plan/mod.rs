@@ -4358,7 +4358,10 @@ impl Planner<'_, '_> {
                         let c = (gc.iter())
                             .position(|c| c.tle_sort_group_ref == *r)
                             .unwrap_or(0);
-                        (pos[c], (gc_groups.get(c) != Some(&a)).then(|| a.clone()))
+                        // (no key at all: every one was redundant; GROUPING()
+                        // is 0 without grouping sets)
+                        let col = pos.get(c).copied().unwrap_or(0);
+                        (col, (gc_groups.get(c) != Some(&a)).then(|| a.clone()))
                     })
                     .collect()
             })
