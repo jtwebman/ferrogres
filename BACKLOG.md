@@ -2107,10 +2107,22 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: top-level UNION ALL always flattens (flatten_simple_union_all) once the appendrel path has Parallel Append over leaves (partition_prune 4389, select_parallel 1199), LIMIT passed down to leaves (union 1731) and partition_prune runtime is back to ~4 s; CREATE INDEX with a custom btree operator class works (select_parallel 1416, int4_custom_ops); select_parallel 1261 (Result below Gather Merge, scan column order); EXPLAIN ANALYZE lists an index scan's own SubPlan under the scan (2095 gap).
 
 ### P1-310 partition_join leftovers (22): LATERAL via ph_lateral over partitions, single-case hunks, parent column widths
-- status: todo
+- status: doing (p1-310)
 - deps: P1-307, P1-308
 - owns: crates/query/src/plan/ (pullup.rs, partwise.rs)
 - done when: partition_join's LATERAL hunks (lateral refs carried through PHVs over partitioned rels; P1-300 did plain tables); 2549 (extra Materialize above a LATERAL subquery in DELETE), 1710 (Result under Sort), 1905 (outer-join reordering with an empty rel), 834 (Merge Append on a PHV expression), 781/939 (parameterized index scan through a PHV in a child join), 3656, multi-level TABLESAMPLE; partitioned parents' column widths as the children's weighted average (set_append_rel_size); parallel paths over partitionwise joins.
+
+### P1-311 subselect (9), memoize (2), groupingsets (1) leftovers after P1-306/P1-308
+- status: doing (p1-311)
+- deps: P1-306, P1-308
+- owns: crates/query/src/plan/ (sublinks.rs, pullup.rs, gsets.rs), crates/query/src/explain
+- done when: subselect, memoize and groupingsets pass: memoize 688 (subquery whose only outer ref is unused is still lateral → Memoize), 722 (Join Filter on the inner semi join); groupingsets 2396 (VALUES/RESULT entries pulled up under grouping sets, InitPlans under the Agg, GROUPING() InitPlan numbered first); de-duplicated semi join Group Key `(t1.b)` parens; subselect's remaining hunks. Also int8alias merge join error (planner must pick the merge join stock picks).
+
+### P2-61 isolation leftovers (4): FOR UPDATE plan shapes, rowtypes-alter
+- status: doing (p2-61)
+- deps: P2-48
+- owns: crates/query/src/plan (row-mark subquery handling, pullup under FOR UPDATE), composite datum type check
+- done when: eval-plan-qual (LockRows over a LEFT JOIN of VALUES/Result entries: stock pulls them up; ours hashes them), eval-plan-qual-dropped-column (Subquery Scan on s over unnamed_subquery), eval-plan-qual-resjunk (Subquery Scan on v over a view with ORDER BY), rowtypes-alter (`row type of datum tuple was altered after the datum's creation`) pass under ISOLATION_SPECS=... scripts/isolation.sh; P2-48's EPQ recheck results unchanged (stock test).
 
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57c, slice 3) (slice 2 done: Tuplestore (exec/tuplestore.rs) with temp-file spill for CTE scans incl. lazy DML CTEs, recursive worktables, Material, window partitions; read pointers, mark/restore, random access; random-access external sort ('external sort'); HashAgg spill partitions (EXPLAIN Planned Partitions/Batches/Disk Usage real); Storage lines real incl. never-executed CTE scans; stock test work_mem_spill_store. Next slice: scroll cursor Portal store, function scans via tuplestore, lazy window partition reads with trim, HashAgg by-ref transition state accounting and group limit, hashed grouping sets spilled together (batch counts), sorts inside aggregates and Incremental Sort external) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
@@ -2137,7 +2149,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: GiST VACUUM deletes empty leaf pages and recycles them through the FSM (gistvacuum.c gistdeletepage, gistPageRecyclable; new pages reuse FSM pages instead of always extending); GIN pending-list cleanup waits for pinned pages properly (LockBufferForCleanup-style wait, not the 50µs sleep loop); stress tests reliably catch the SP-GiST newly-made-redirect race, the hash split-cleanup race and the GIN parent-lock break (fail rather than hang).
 
 ### P4-6 real parallel workers: Gather/Gather Merge start worker threads
-- status: doing (p4-6, slice 1)
+- status: doing (p4-6b, slice 2) (slice 1 on branch p4-6, merging: worker threads for Gather/Gather Merge over Parallel Seq Scan, shared block allocator, row queues, CONTEXT: parallel worker, Workers Launched real, per-worker EXPLAIN lines, worker pids for temp files)
 - deps: none
 - owns: crates/query/src/exec (Gather, parallel scans, parallel hash), session/worker plumbing
 - done when: Gather launches max_parallel_workers_per_gather worker threads sharing the scan (parallel seq/index/bitmap scan state, Parallel Hash shared table, parallel append), "Workers Launched" real, `CONTEXT: parallel worker` on worker errors, per-worker EXPLAIN ANALYZE stats; select_parallel's 6 worker hunks. Threads, not processes (CLAUDE.md).
