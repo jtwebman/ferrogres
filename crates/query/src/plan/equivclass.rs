@@ -206,9 +206,9 @@ impl Ecs {
         match (find(&i1, t1), find(&i2, t2)) {
             (Some(a), Some(b)) if a == b => self.0[a].sources.push(c),
             (Some(a), Some(b)) => {
-                let (a, b) = (a.min(b), a.max(b));
+                // the left item's class takes the right one's members
                 let ec2 = self.0.remove(b);
-                let ec1 = &mut self.0[a];
+                let ec1 = &mut self.0[if b < a { a - 1 } else { a }];
                 ec1.members.extend(ec2.members);
                 ec1.sources.extend(ec2.sources);
                 ec1.sources.push(c);
