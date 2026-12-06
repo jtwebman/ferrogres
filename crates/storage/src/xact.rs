@@ -669,7 +669,8 @@ impl Transaction {
     /// xid in a multixact.
     pub(crate) fn set_oldest_member(&self) {
         if self.oldest_member.get().is_none() {
-            self.oldest_member.set(Some(self.cluster.multixact_counters().next));
+            self.oldest_member
+                .set(Some(self.cluster.multixact_counters().next));
         }
     }
 

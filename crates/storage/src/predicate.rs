@@ -1123,11 +1123,14 @@ const F_RO_UNSAFE: u32 = 0x100;
 const F_SUMMARY_IN: u32 = 0x200;
 const F_SUMMARY_OUT: u32 = 0x400;
 
+/// A prepared transaction's (xmin, flags) and SIREAD lock targets.
+pub(crate) type PrepareRecords = ((TransactionId, u32), Vec<[u32; 4]>);
+
 /// `AtPrepare_PredicateLocks`: our xmin and flags, and our SIREAD lock
 /// targets (db, relfilenode, block, offset), for the PREPARE record.
 /// Stock names relations by OID, so stock restoring our file locks the
 /// wrong relations: it misses conflicts, nothing worse.
-pub(crate) fn at_prepare(x: &Transaction) -> Option<((TransactionId, u32), Vec<[u32; 4]>)> {
+pub(crate) fn at_prepare(x: &Transaction) -> Option<PrepareRecords> {
     let id = x.sxact.get()?;
     let st = x.cluster().predicate.lock();
     let s = st.sx(id)?;

@@ -147,7 +147,14 @@ impl State {
         };
         // subtransactions' xid locks went at their commit (xact.c
         // CommitSubTransaction): only the top xid's is held
-        lock(&mut b, [self.xid, 0, 0], 0, TAG_TRANSACTION, 1, EXCLUSIVE_LOCK);
+        lock(
+            &mut b,
+            [self.xid, 0, 0],
+            0,
+            TAG_TRANSACTION,
+            1,
+            EXCLUSIVE_LOCK,
+        );
         for &((a, k1, k2, k4), mode) in &self.locks {
             match k4 {
                 0 => lock(&mut b, [a, k1, 0], 0, TAG_RELATION, 1, mode),
