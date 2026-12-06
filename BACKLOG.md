@@ -1993,7 +1993,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Gather launches max_parallel_workers_per_gather worker threads sharing the scan (parallel seq/index/bitmap scan state, Parallel Hash shared table, parallel append), "Workers Launched" real, `CONTEXT: parallel worker` on worker errors, per-worker EXPLAIN ANALYZE stats; select_parallel's 6 worker hunks. Threads, not processes (CLAUDE.md).
 
 ### P2-55 concurrent writers in the buffer pool: remove the global Buffers::lock() writer guard
-- status: todo
+- status: doing (p2-55)
 - deps: P2-1b
 - owns: crates/storage (bufmgr, access methods' page locking order)
 - done when: page-changing operations take per-buffer content locks in upstream's order (heap update old/new page order, btree split/parent locks, VM/FSM pages, toast) instead of one global writer guard; temp-table pages and gin/gist/spgist/brin/IOS-VM read paths use share(); a multi-writer stress unit test plus crashtest and the full isolation suite pass; pgbench tpcb c=8 scales above c=1.
