@@ -815,19 +815,50 @@ fn epq_scan(cx: &ExecCx, plan: &Plan) -> Result<Option<Node>> {
     };
     // EvalPlanQualFetchRowMark (execMain.c) for ROW_MARK_COPY: the stored
     // whole row, deformed with the row type as it is now
-    // (ExecStoreHeapTupleDatum, heaptuple.c heap_datum_check)
-    if let Plan::FunctionScan {
-        scanrelid,
-        qual,
-        child: None,
-        ..
-    } = plan
-        && let Some(d) = map.by_copy.get(scanrelid)
+    // (ExecStoreHeapTupleDatum, heaptuple.c heap_datum_check); a LATERAL
+    // function's after each row of its input
+    let copy = match plan {
+        Plan::FunctionScan {
+            scanrelid,
+            qual,
+            child,
+            ..
+        }
+        | Plan::TableFuncScan {
+            scanrelid,
+            qual,
+            child,
+            ..
+        } => Some((scanrelid, qual, child.as_deref())),
+        Plan::ValuesScan {
+            scanrelid, qual, ..
+        }
+        | Plan::SubqueryScan {
+            scanrelid, qual, ..
+        }
+        | Plan::CteScan {
+            scanrelid, qual, ..
+        } => Some((scanrelid, qual, None)),
+        _ => None,
+    };
+    if let Some((scanrelid, qual, child)) = copy
+        && let Some(d) = map.by_copy.get(scanrelid).cloned()
     {
-        let rows = match d {
-            Some(d) => vec![record::deform_io(&cx.io, d)?.vals],
-            None => Vec::new(),
-        };
+        drop(scans);
+        let mut rows = Vec::new();
+        if let Some(d) = d {
+            let vals = record::deform_io(&cx.io, &d)?.vals;
+            match child {
+                None => rows.push(vals),
+                Some(c) => {
+                    let mut n = init(cx, c)?;
+                    while let Some(mut r) = n.next(cx)? {
+                        r.extend(vals.iter().cloned());
+                        rows.push(r);
+                    }
+                }
+            }
+        }
         let l = layout_of(&plan.layout());
         return Ok(Some(Node::WorkTableScan {
             rows: Rc::new(rows),
