@@ -1395,6 +1395,41 @@ impl<'s, 'a> Solver<'s, 'a> {
         }
     }
 
+    /// The last solved problem's join relation, if partitioned, for
+    /// partitionwise aggregation: an Append of its child joins' cheapest
+    /// paths, its partition key expressions (`partexprs`) and their
+    /// collations.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn pw_input(&self) -> Option<(Rc<Shape>, Vec<Vec<Expr>>, Vec<Oid>)> {
+        let pj = self.top_pw.take()?;
+        if !pj.partitioned() {
+            return None;
+        }
+        let mut live = Vec::new();
+        let mut relids = BTreeSet::new();
+        for (i, k) in pj.kids.iter().enumerate() {
+            let Some(k) = k else { continue };
+            if k.paths.is_empty() {
+                return None;
+            }
+            if self.is_dummy(&k.paths) {
+                continue;
+            }
+            let kd = self.kids.get(pj.pos[i].2)?.kid?;
+            relids.extend(k.relids.iter().map(|&r| kd.to_parent_rel(r)));
+            live.push((pj.pos[i].2, cheapest(&k.paths).shape.clone(), false));
+        }
+        if live.is_empty() || relids.len() < 2 {
+            return None;
+        }
+        let colls = self.base(&pj).key.cols.iter().map(|c| c.collation).collect();
+        Some((
+            Rc::new(Shape::PwAppend(live, relids, None)),
+            pj.keys.clone(),
+            colls,
+        ))
+    }
+
     /// An Append of child join paths (`create_append_path`, `cost_append`);
     /// with `merge` keys a Merge Append (`create_merge_append_path`,
     /// `cost_merge_append`), the children flagged sorted first.

@@ -4941,6 +4941,7 @@ impl Planner<'_, '_> {
         let mut alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let mut eager_alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let partial;
+        let pw_top;
         let mut kids: Vec<partwise::Kid> = Vec::new();
         // (the merged positions' solvers a search wanted: for the next one)
         let mut kids2: Vec<partwise::Kid> = Vec::new();
@@ -5133,6 +5134,7 @@ impl Planner<'_, '_> {
                     continue;
                 }
                 partial = (solver.top_partial.take().first()).map(|p| p.shape.clone());
+                pw_top = solver.pw_input();
                 // window functions with no window ORDER BY / PARTITION BY:
                 // every path goes up (create_window_paths, as
                 // pathkeys_count_contained_in(NIL, ..) holds for all), the
@@ -5209,6 +5211,7 @@ impl Planner<'_, '_> {
             .collect();
         // the cheapest partial path, for partial aggregation
         self.partial = partial.map(|s| b.build(&s));
+        self.pw_input = pw_top.map(|(s, keys, colls)| (b.build(&s), keys, colls));
         Ok(b.build(&best.shape))
     }
 }

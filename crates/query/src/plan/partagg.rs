@@ -109,10 +109,13 @@ impl super::Planner<'_, '_> {
             ..
         }) = input
         else {
-            return Ok(Vec::new());
+            return self.join_pw_agg(input, top_quals);
         };
         let rti = *apprelid;
-        if rti == 0 || !merge.is_empty() {
+        if rti == 0 {
+            return self.join_pw_agg(input, top_quals);
+        }
+        if !merge.is_empty() {
             return Ok(Vec::new());
         }
         let RteKind::Relation {
@@ -181,7 +184,7 @@ impl super::Planner<'_, '_> {
                 cands.push((plan, sorted));
             }
             for (p, _) in &mut cands {
-                translate_plan(p, rti, c);
+                translate_plan(p, &[(rti, c.clone())]);
             }
             Ok(cands)
         };
@@ -242,6 +245,97 @@ impl super::Planner<'_, '_> {
                 self.partial_level(x, first, &leaves, cols, rti, &gc, top_quals, &leaf_cands)?;
             per.push(cands);
         }
+        self.pw_agg_paths(per, full, &gc, input, top_quals)
+    }
+
+    /// The partitionwise plans of a grouped query over a partitionwise
+    /// join (`create_partitionwise_grouping_paths` over a partitioned join
+    /// rel): `pw_input`'s child joins grouped like a partitioned table's
+    /// partitions.
+    fn join_pw_agg(&self, input: Option<&Plan>, top_quals: &[Expr]) -> Result<Vec<(Plan, Sorted)>> {
+        let q = self.q;
+        let Some((Plan::Append { children, .. }, keys, colls)) = &self.pw_input else {
+            return Ok(Vec::new());
+        };
+        let groups: Vec<Expr> = (q.group_clause.iter())
+            .map(|sc| {
+                q.target_list[sort_group_col(&q.target_list, sc)]
+                    .expr
+                    .clone()
+            })
+            .collect();
+        // group_by_has_partkey over the join's partexprs
+        let full = keys.iter().zip(colls).all(|(ks, &kc)| {
+            ks.iter().any(|k| {
+                groups.iter().any(|g| {
+                    let coll = g.collation();
+                    let g: &Expr = match g {
+                        Expr::Relabel(r) => &r.arg,
+                        g => g,
+                    };
+                    strip_loc(g) == strip_loc(k) && (kc == 0 || coll == 0 || kc == coll)
+                })
+            })
+        });
+        if !full && !self.can_partial_agg_pw() {
+            return Ok(Vec::new());
+        }
+        let gc = self.group_clause();
+        let mut per = Vec::new();
+        for child in children {
+            // (each child join projected to the parent join's columns)
+            let Plan::Project { tlist, layout, .. } = child else {
+                return Ok(Vec::new());
+            };
+            let mut map: Vec<(usize, InhChild)> = Vec::new();
+            for (&(r, _), e) in layout.iter().zip(tlist) {
+                let Expr::Var(v) = e else {
+                    return Ok(Vec::new());
+                };
+                if v.varno == r || map.iter().any(|m| m.0 == r) {
+                    continue;
+                }
+                let (pr, cr) = (q.rte_relid(r), q.rte_relid(v.varno));
+                map.push((
+                    r,
+                    InhChild {
+                        rti: v.varno,
+                        relid: cr,
+                        attmap: super::inherit::translation(self.cat, pr, cr)?,
+                        exprs: Vec::new(),
+                    },
+                ));
+            }
+            let mut cands = Vec::new();
+            for (mut plan, sorted) in
+                self.agg_one(&gc, Some(child.clone()), top_quals.to_vec(), (&[], true), true)?
+            {
+                if !full {
+                    match to_partial(plan) {
+                        Some((p, _)) => plan = p,
+                        None => continue,
+                    }
+                }
+                translate_plan(&mut plan, &map);
+                cands.push((plan, sorted));
+            }
+            per.push(cands);
+        }
+        self.pw_agg_paths(per, full, &gc, input, top_quals)
+    }
+
+    /// The Append (and Merge Append) of the partitions' groupings `per`
+    /// (Partial Aggs finalized above it when not `full`; `input`: the
+    /// grouping's input over the parent's columns).
+    fn pw_agg_paths(
+        &self,
+        per: Vec<Vec<(Plan, Sorted)>>,
+        full: bool,
+        gc: &[SortGroupClause],
+        input: Option<&Plan>,
+        top_quals: &[Expr],
+    ) -> Result<Vec<(Plan, Sorted)>> {
+        let q = self.q;
         if per.is_empty() || per.iter().any(|c| c.is_empty()) {
             return Ok(Vec::new());
         }
@@ -253,7 +347,7 @@ impl super::Planner<'_, '_> {
         let sorted: Option<Vec<Plan>> = (per.iter())
             .map(|cs| {
                 let s: Vec<Plan> = (cs.iter())
-                    .filter(|c| c.1.as_deref() == Some(&gc[..]))
+                    .filter(|c| c.1.as_deref() == Some(gc))
                     .map(|c| c.0.clone())
                     .collect();
                 (!s.is_empty()).then(|| self.cheapest_plan(s))
@@ -300,12 +394,12 @@ impl super::Planner<'_, '_> {
                         sort_key(self.cat, sc, col, Some(coll))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                out.push((pass(append(s, keys)), Some(gc.clone())));
+                out.push((pass(append(s, keys)), Some(gc.to_vec())));
             }
             return Ok(out);
         }
         // Finalize over the Append of partial groupings (as parallel.rs)
-        let template = self.agg_one(&gc, input.cloned(), top_quals.to_vec(), (&[], true), true)?;
+        let template = self.agg_one(gc, input.cloned(), top_quals.to_vec(), (&[], true), true)?;
         let Some((_, shape)) = template.into_iter().find_map(|(p, _)| to_partial(p)) else {
             return Ok(Vec::new());
         };
@@ -333,12 +427,12 @@ impl super::Planner<'_, '_> {
             if let Some(s) = sorted {
                 out.push((
                     shape.finalize(append(s, group.clone()), None),
-                    Some(gc.clone()),
+                    Some(gc.to_vec()),
                 ));
             }
             out.push((
                 shape.finalize(sort(append(cheapest.clone(), Vec::new())), None),
-                Some(gc.clone()),
+                Some(gc.to_vec()),
             ));
         }
         if let Some(h) = hashed {
@@ -397,7 +491,7 @@ impl super::Planner<'_, '_> {
         let mut out = self.agg_one(gc, Some(proj), top_quals.to_vec(), (&[], true), true)?;
         let shape = (out.iter()).find_map(|(p, _)| to_partial(p.clone()).map(|s| s.1));
         for (p, _) in &mut out {
-            translate_plan(p, rti, x);
+            translate_plan(p, &[(rti, x.clone())]);
         }
         let shape = match shape {
             Some(s) if self.can_partial_agg_pw() => s,
@@ -464,7 +558,7 @@ impl super::Planner<'_, '_> {
         // (a Finalize Agg's expressions show as over its first input's:
         // the first leaf's)
         for (p, _) in &mut out[nfull..] {
-            translate_plan(p, rti, first);
+            translate_plan(p, &[(rti, first.clone())]);
         }
         Ok(out)
     }
@@ -603,11 +697,15 @@ fn clear_loc(e: &mut Expr) {
 /// A partition's grouping plan, built over its scan projected to parent
 /// table `rti`'s columns ([`Plan::Project`]): its expressions and column
 /// names translated to partition `c`'s, the projection dropped.
-fn translate_plan(p: &mut Plan, rti: usize, c: &InhChild) {
-    let tr = |e: &mut Expr| translate(e, rti, c);
+fn translate_plan(p: &mut Plan, map: &[(usize, InhChild)]) {
+    let tr = |e: &mut Expr| {
+        for (rti, c) in map {
+            translate(e, *rti, c);
+        }
+    };
     let tr_layout = |l: &mut Vec<(usize, i16)>| {
         for (r, a) in l.iter_mut() {
-            if *r == rti {
+            if let Some((_, c)) = map.iter().find(|m| m.0 == *r) {
                 (*r, *a) = (c.rti, child_attno(c, *a));
             }
         }
@@ -627,7 +725,7 @@ fn translate_plan(p: &mut Plan, rti: usize, c: &InhChild) {
         Plan::Result { tlist, qual, child } => {
             tlist.iter_mut().chain(qual.iter_mut()).for_each(tr);
             if let Some(ch) = child {
-                translate_plan(ch, rti, c);
+                translate_plan(ch, map);
             }
         }
         Plan::Agg {
@@ -643,11 +741,11 @@ fn translate_plan(p: &mut Plan, rti: usize, c: &InhChild) {
                 *a = *t;
             }
             tr_layout(layout);
-            translate_plan(child, rti, c);
+            translate_plan(child, map);
         }
         Plan::Sort { exprs, child, .. } => {
             exprs.iter_mut().for_each(tr);
-            translate_plan(child, rti, c);
+            translate_plan(child, map);
         }
         _ => {}
     }

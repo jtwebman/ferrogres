@@ -1831,6 +1831,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         lone_quals: Vec::new(),
         partial: None,
         eager_inputs: Vec::new(),
+        pw_input: None,
     };
     let cat = p.cat;
 
@@ -2524,6 +2525,11 @@ struct Planner<'a, 'g> {
     /// A join search's grouped paths (eager aggregation: partially
     /// aggregated rows), cheapest first, with their pathkeys.
     eager_inputs: Vec<(Plan, Vec<indxpath::PathKey>)>,
+    /// A partitionwise join search's top join: the Append of its child
+    /// joins' cheapest paths (each projected to its columns), its
+    /// partition key expressions (`partexprs`) and their collations, for
+    /// partitionwise aggregation.
+    pw_input: Option<(Plan, Vec<Vec<Expr>>, Vec<Oid>)>,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their
