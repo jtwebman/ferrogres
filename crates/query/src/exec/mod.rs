@@ -587,9 +587,9 @@ pub enum Node {
             Option<storage::RelFileLocator>,
             String,
         )>,
-        /// The whole rows EvalPlanQual reuses (`ROW_MARK_COPY`): (range
-        /// table index, column).
-        copies: Vec<(usize, usize)>,
+        /// The other relations' marks EvalPlanQual reuses
+        /// ([`Plan::LockRows`]).
+        copies: Vec<(usize, usize, bool)>,
         /// The rows locked for the row returned last (`WHERE CURRENT OF`
         /// reads the row mark's ctid, execCurrent.c `execCurrentOf`): the
         /// mark's table, the member the row is in, its tid.
@@ -2266,8 +2266,13 @@ impl<'a> Node {
                             map.by_rti.insert(m.rti, Some(l.2));
                         }
                     }
-                    for &(r, c) in copies.iter() {
-                        map.by_copy.insert(r, row[c].clone());
+                    for &(r, c, copy) in copies.iter() {
+                        if copy {
+                            map.by_copy.insert(r, row[c].clone());
+                        } else {
+                            let tid = |d: &Datum| types::tid::tid_parts(d.as_bytes());
+                            map.by_rti.insert(r, row[c].as_ref().map(tid));
+                        }
                     }
                     let saved = cx.epq.scans.replace(Some(map));
                     let r = init(cx, plan).and_then(|mut n| n.next(cx));

@@ -782,6 +782,10 @@ impl<'a> Spi<'a> {
             ));
         }
         crate::aclchk::check_as(cat, self.env.role, self.env.superuser, perms)?;
+        // AcquireExecutorLocks: the plan's relations, at each run; a lock
+        // not held yet takes up committed catalog changes
+        // (matches src/backend/utils/cache/plancache.c AcquireExecutorLocks)
+        self.with_ctx_nosnap(|ctx| crate::lockcmds::lock_query(ctx, query, None))?;
         let snap = self.next_snapshot()?;
         let mut cx = ExecCx::new(
             self.xact.cluster(),

@@ -416,6 +416,7 @@ pub(super) fn ungather(cat: &CatalogSnapshot, p: &Plan) -> Option<Plan> {
             qual,
             level,
             projects,
+            wholerow,
         } => Plan::SubqueryScan {
             scanrelid: *scanrelid,
             ncols: *ncols,
@@ -423,6 +424,7 @@ pub(super) fn ungather(cat: &CatalogSnapshot, p: &Plan) -> Option<Plan> {
             qual: qual.clone(),
             level: *level,
             projects: *projects,
+            wholerow: *wholerow,
         },
         // (SS_charge_for_initplans: a parallel-unsafe InitPlan
         // leaves the leaf no partial paths)

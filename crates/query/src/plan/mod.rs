@@ -2034,14 +2034,28 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             q.target_list
                 .push(junk(m.rti, -1, tid, format!("ctid{}", i + 1)));
         }
-        // the whole rows of the relations that aren't tables (ROW_MARK_COPY)
+        // the other relations: an unlocked table's ctid (ROW_MARK_REFERENCE),
+        // the whole row of one that isn't a table (ROW_MARK_COPY)
         let mut in_tree = BTreeSet::new();
         q.jointree
             .fromlist
             .iter()
             .for_each(|n| rels_of(n, &mut in_tree));
+        let mut marked: Vec<usize> = q.row_marks.iter().map(|m| m.rti).collect();
         for r in in_tree {
-            if let Some(expr) = copy_mark(cat, &q, r) {
+            if marked.contains(&r) {
+                continue;
+            }
+            if let RteKind::Relation {
+                relkind: b'r' | b'p',
+                ..
+            } = q.rte(r).kind
+            {
+                marked.push(r);
+                let name = format!("ctid{}", marked.len());
+                q.target_list.push(junk(r, -1, tid, name));
+            } else if let Some(expr) = copy_mark(cat, &q, r) {
+                marked.push(r);
                 q.target_list.push(TargetEntry {
                     expr,
                     resname: Some("wholerow".into()),
@@ -2050,11 +2064,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             }
         }
         // expand_inherited_rtentry adds the tableoids after all the ctids
-        for (i, m) in q.row_marks.iter().enumerate() {
-            if is_inh_parent(cat, &q.rtable[m.rti - 1].kind) {
+        for (i, &r) in marked.iter().enumerate() {
+            if is_inh_parent(cat, &q.rtable[r - 1].kind) {
                 let oid = types::typoid::OID;
                 q.target_list
-                    .push(junk(m.rti, -6, oid, format!("tableoid{}", i + 1)));
+                    .push(junk(r, -6, oid, format!("tableoid{}", i + 1)));
             }
         }
         renumber_junk(&mut q.target_list);
@@ -2218,6 +2232,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     qual: Vec::new(),
                     level: None,
                     projects: false,
+                    wholerow: false,
                 })),
             },
             Some(Vec::new()),
@@ -2375,6 +2390,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         }
         // create_degenerate_grouping_paths: HAVING without GROUP BY or
         // aggregates yields one row (or none) and never reads the input.
+        let plain = !degenerate_grouping(q)
+            && !q.has_aggs
+            && q.group_clause.is_empty()
+            && q.having_qual.is_none()
+            && q.grouping_sets.is_empty()
+            && q.distinct_clause.is_empty()
+            && !q.has_window_funcs;
         let cands = if degenerate_grouping(q) {
             vec![(
                 Plan::Result {
@@ -2477,7 +2499,18 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 let junk = post.is_none() && q.target_list.iter().any(|t| t.resjunk);
                 mark_projecting_scan(&mut plan, junk);
             }
-            out.push((p.push_target(project_set(cat, plan)?), hashed, post));
+            let mut plan = p.push_target(project_set(cat, plan)?);
+            // apply_scanjoin_target_to_paths: a parallel-safe final target
+            // is computed below the Gather, in the workers (ponytail: not
+            // below a Gather Merge, whose Sort can't project)
+            if plain
+                && post.is_none()
+                && matches!(&plan, Plan::Result { child: Some(c), .. }
+                    if matches!(&**c, Plan::Gather { merge, .. } if merge.is_empty()))
+            {
+                plan = project_below_gather(cat, plan);
+            }
+            out.push((plan, hashed, post));
         }
         out
     };
@@ -5810,10 +5843,22 @@ impl Planner<'_, '_> {
                         }
                     })
                     .collect();
+                // (an inheritance parent's members aren't found by its ctid)
+                let n = q.row_marks.len();
                 let copies = (q.target_list.iter().enumerate())
                     .filter_map(|(i, t)| match &t.expr {
                         Expr::Row(r) if t.resjunk && t.resname.as_deref() == Some("wholerow") => {
-                            Some((r.wholerow.0, i))
+                            Some((r.wholerow.0, i, true))
+                        }
+                        Expr::Var(v)
+                            if t.resjunk
+                                && (t.resname.as_deref())
+                                    .and_then(|s| s.strip_prefix("ctid"))
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .is_some_and(|k| k > n)
+                                && !is_inh_parent(cat, &q.rte(v.varno).kind) =>
+                        {
+                            Some((v.varno, i, false))
                         }
                         _ => None,
                     })
@@ -6309,6 +6354,10 @@ impl Planner<'_, '_> {
                 })
             {
                 uses.push(((r.wholerow.0, 0), true));
+                // (not its columns: a subquery scan returns them all)
+                if matches!(q.rte(r.wholerow.0).kind, RteKind::Subquery(_)) {
+                    return;
+                }
             }
             for v in e.vars() {
                 if !(ret && v.varno == q.result_relation) {
@@ -7823,24 +7872,25 @@ impl Planner<'_, '_> {
                                 self.subquery_order(rti, &sub, std::slice::from_ref(gc));
                         }
                     }
+                    // (its whole row as a ROW_MARK_COPY mark is its own
+                    // projection; its whole row needed above: stock's scan
+                    // returns that too)
+                    let wholerow = self.upper_needed.get(&rti).is_some_and(|s| s.contains(&0))
+                        || self.q.target_list.iter().any(|t| {
+                            t.resjunk
+                                && (t.resname.as_deref()).is_some_and(|n| n.starts_with("wholerow"))
+                                && t.expr.vars().iter().any(|v| v.varno == rti)
+                        });
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,
                         ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
                         child: Box::new(child),
                         qual,
                         level: Some(level),
-                        // (its whole row as a ROW_MARK_COPY mark is its
-                        // own projection; its whole row needed above:
-                        // stock's scan returns that too)
-                        projects: sub.target_list.iter().any(|t| t.resjunk)
-                            || !sub.row_marks.is_empty()
-                            || self.upper_needed.get(&rti).is_some_and(|s| s.contains(&0))
-                            || self.q.target_list.iter().any(|t| {
-                                t.resjunk
-                                    && (t.resname.as_deref())
-                                        .is_some_and(|n| n.starts_with("wholerow"))
-                                    && t.expr.vars().iter().any(|v| v.varno == rti)
-                            }),
+                        projects: wholerow
+                            || sub.target_list.iter().any(|t| t.resjunk)
+                            || !sub.row_marks.is_empty(),
+                        wholerow,
                     };
                     // convert_subquery_pathkeys: a joined subquery's path
                     // keeps its ORDER BY as pathkeys on its output columns
@@ -8153,6 +8203,7 @@ impl Planner<'_, '_> {
                 qual: Vec::new(),
                 level,
                 projects: false,
+                wholerow: false,
             })),
         }
     }
