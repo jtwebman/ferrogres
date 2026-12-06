@@ -530,18 +530,7 @@ pub(crate) struct Rel<'a> {
 }
 
 /// A buffer pin ([`Rel::pin`]), let go when dropped.
-pub(crate) struct Pin<'a> {
-    b: &'a crate::bufmgr::Buffers,
-    i: Option<usize>,
-}
-
-impl Drop for Pin<'_> {
-    fn drop(&mut self) {
-        if let Some(i) = self.i {
-            self.b.unpin_frame(i);
-        }
-    }
-}
+pub(crate) type Pin<'a> = crate::bufmgr::BlockPin<'a>;
 
 impl<'a> Rel<'a> {
     /// A copy of block `blk` (`_hash_getbuf` + `_hash_checkpage(flags)`).
@@ -637,22 +626,8 @@ impl<'a> Rel<'a> {
     /// writer has a bucket's primary page pinned, nobody gets its cleanup
     /// lock (squeezes, split cleanups, splits of it wait or give up).
     pub fn pin(&self, blk: u32) -> Result<Pin<'a>> {
-        let b = &self.c.buffers;
-        if self.loc.backend.is_some() {
-            return Ok(Pin { b, i: None });
-        }
-        for _ in 0..1000 {
-            if let Some(i) = b.pin_frame(&self.c.smgr, self.loc, self.fork, blk) {
-                return Ok(Pin { b, i: Some(i) });
-            }
-            // the read's error, if that's why; else every frame is pinned
-            self.read(blk, 0)?;
-            std::thread::yield_now();
-        }
-        Err(error!(
-            sqlstate::INTERNAL_ERROR,
-            "no unpinned buffers available"
-        ))
+        let c: &'a Cluster = self.c;
+        c.buffers.pin_block(&c.smgr, self.loc, self.fork, blk)
     }
 
     /// `IsBufferCleanupOK` of block `blk`, held, which we have `pins`

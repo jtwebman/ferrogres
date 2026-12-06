@@ -5,10 +5,13 @@
 //! [`Rel::insert_cleanup`] moves it into the entry tree and deletes its
 //! pages. Scans read the list ([`super::scan::pending_rows`]).
 //!
-//! Writers hold the page pool's lock throughout, so there is no
-//! concurrent cleanup or insert to step around (the metapage page lock,
-//! the re-check of a flushed page's maxoff). Changed pages are WAL-logged
-//! as full-page images like every other GIN write, not as
+//! Concurrency as stock's: an insert locks the metapage, then the tail
+//! page (a new sublist is written and logged first, the metapage let go
+//! meanwhile). One cleanup at a time (the metapage's page lock); it moves
+//! a batch into the tree unlocked, then with the metapage locked reads
+//! the batch's last page again for rows added meanwhile and deletes the
+//! batch's pages, none of them pinned by a scan. Changed pages are
+//! WAL-logged as full-page images like every other GIN write, not as
 //! `XLOG_GIN_INSERT_LISTPAGE` etc.
 
 use super::*;
@@ -18,6 +21,8 @@ use crate::freespace;
 const PAGE_FREESIZE: usize = BLCKSZ - maxalign(page::HEADER_SIZE) - maxalign(OPAQUE);
 /// `GinListPageSize`.
 const LIST_PAGE_SIZE: usize = BLCKSZ - page::HEADER_SIZE - maxalign(OPAQUE);
+/// `GIN_NDELETE_AT_ONCE`.
+const GIN_NDELETE_AT_ONCE: usize = 16;
 
 /// `PageGetExactFreeSpace`.
 fn exact_free(p: &[u8]) -> u32 {
@@ -48,7 +53,7 @@ pub fn insert(
     let sumsize: usize = tuples.iter().map(|t| t.len()).sum();
     let need = sumsize + tuples.len() * 4;
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut rel = Rel {
         pool: &mut pool,
         c,
@@ -59,25 +64,42 @@ pub fn insert(
     // matches ginfast.c ginHeapTupleFastInsert: a pending-list row could
     // belong anywhere in the index, and every scan locks the metapage
     rel.conflict_in(GIN_METAPAGE_BLKNO)?;
-    let mut mp = rel.read(GIN_METAPAGE_BLKNO)?;
+    // the metapage, then the tail page; a sublist is made (and logged)
+    // before, with the metapage let go
+    let mut separate = need > LIST_PAGE_SIZE;
+    if !separate {
+        let m = read_meta(&rel.lock(GIN_METAPAGE_BLKNO)?[..]);
+        if m.head == INVALID_BLOCK || need > m.tail_free_size as usize {
+            separate = true;
+            rel.unlock(GIN_METAPAGE_BLKNO)?;
+        }
+    }
+    let sublist = if separate {
+        Some(rel.make_sublist(&tuples)?)
+    } else {
+        None
+    };
+    let mut mp = rel.lock(GIN_METAPAGE_BLKNO)?;
     let mut m = read_meta(&mp[..]);
-    if need > LIST_PAGE_SIZE || m.head == INVALID_BLOCK || need > m.tail_free_size as usize {
-        let (head, tail, tail_free, npages) = rel.make_sublist(&tuples)?;
+    let mut tail = None;
+    if let Some((head, sub_tail, tail_free, npages)) = sublist {
         if m.head == INVALID_BLOCK {
             m.head = head;
             m.n_pending_pages = npages;
             m.n_pending_heap_tuples = 1;
         } else {
-            let mut tp = rel.read(m.tail)?;
+            let mut tp = rel.lock(m.tail)?;
+            tail = Some(m.tail);
             set_rightlink(&mut tp[..], head);
             rel.write(m.tail, &tp[..])?;
             m.n_pending_pages += npages;
             m.n_pending_heap_tuples += 1;
         }
-        m.tail = tail;
+        m.tail = sub_tail;
         m.tail_free_size = tail_free;
     } else {
-        let mut tp = rel.read(m.tail)?;
+        let mut tp = rel.lock(m.tail)?;
+        tail = Some(m.tail);
         let first = page::max_offset(&tp[..]) + 1;
         let n = opaque_maxoff(&tp[..]) + 1;
         set_opaque_maxoff(&mut tp[..], n);
@@ -92,8 +114,14 @@ pub fn insert(
     }
     write_meta(&mut mp[..], &m);
     rel.write(GIN_METAPAGE_BLKNO, &mp[..])?;
+    let mut changed = vec![GIN_METAPAGE_BLKNO];
+    changed.extend(tail);
+    rel.log_pages(&changed)?;
+    for b in changed {
+        rel.unlock(b)?;
+    }
     if m.n_pending_pages as usize * PAGE_FREESIZE > cleanup_kb * 1024 {
-        rel.insert_cleanup(false, true, work_mem_kb)?;
+        rel.insert_cleanup(false, true, false, work_mem_kb)?;
     }
     Ok(())
 }
@@ -108,7 +136,7 @@ fn add_failed(ix: &GinIndex) -> errors::PgError {
 /// `ginInsertCleanup(must_empty_list = true, fill_fsm = true)` as
 /// `gin_clean_pending_list` calls it: the number of list pages deleted.
 pub fn clean_pending_list(c: &Cluster, ix: &GinIndex, work_mem_kb: usize) -> Result<u32> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut rel = Rel {
         pool: &mut pool,
         c,
@@ -116,7 +144,7 @@ pub fn clean_pending_list(c: &Cluster, ix: &GinIndex, work_mem_kb: usize) -> Res
         stats: None,
         x: None,
     };
-    rel.insert_cleanup(true, true, work_mem_kb)
+    rel.insert_cleanup(true, true, true, work_mem_kb)
 }
 
 /// `GetMemoryChunkSpace` of an aset.c `palloc(size)` (64-bit).
@@ -149,9 +177,9 @@ struct Accum {
 }
 
 impl Accum {
-    fn add_page(&mut self, ix: &GinIndex, p: &[u8]) -> Result<()> {
+    fn add_page(&mut self, ix: &GinIndex, p: &[u8], first: u16) -> Result<()> {
         let start = self.pairs.len();
-        for off in 1..=page::max_offset(p) {
+        for off in first..=page::max_offset(p) {
             let t = nbtree::item(p, off);
             self.pairs.push((tuple_key(ix, t)?, read_tid(t, 0)));
         }
@@ -226,6 +254,8 @@ impl Rel<'_> {
             set_opaque_maxoff(&mut p[..], 1);
         }
         self.write(blk, &p[..])?;
+        // logged before the list links to it
+        self.unlock(blk)?;
         Ok(exact_free(&p[..]))
     }
 
@@ -263,53 +293,90 @@ impl Rel<'_> {
         Ok((head, tail, free, npages + 1))
     }
 
-    /// `shiftList`: delete the list pages before `new_head`; returns how
-    /// many.
-    fn shift_list(&mut self, new_head: u32, fill_fsm: bool) -> Result<u32> {
+    /// `shiftList`, with the metapage locked: delete the list pages
+    /// before `new_head`, `GIN_NDELETE_AT_ONCE` at a time, each batch
+    /// logged with the metapage; counts them into `deleted`. A page to
+    /// delete must have no pins (a scan reading the list pins the page
+    /// it is on and the next: [`super::scan::pending_rows`]); if one has,
+    /// `false`, the batch let go: the caller lets the metapage go and
+    /// tries again (waiting with the metapage would block the scan).
+    fn shift_list(&mut self, new_head: u32, fill_fsm: bool, deleted: &mut u32) -> Result<bool> {
+        let loc = self.ix.loc;
         let mut mp = self.read(GIN_METAPAGE_BLKNO)?;
         let mut m = read_meta(&mp[..]);
-        let (mut blk, mut n, mut heap_tuples) = (m.head, 0u32, 0i64);
-        let mut freed = Vec::new();
-        while blk != new_head {
-            let mut p = self.read(blk)?;
-            heap_tuples += opaque_maxoff(&p[..]) as i64;
-            let next = rightlink(&p[..]);
-            set_flags(&mut p[..], GIN_DELETED);
-            self.write(blk, &p[..])?;
-            freed.push(blk);
-            n += 1;
-            blk = next;
-        }
-        m.head = blk;
-        m.n_pending_pages = m.n_pending_pages.saturating_sub(n);
-        m.n_pending_heap_tuples = (m.n_pending_heap_tuples - heap_tuples).max(0);
-        if blk == INVALID_BLOCK {
-            m.tail = INVALID_BLOCK;
-            m.tail_free_size = 0;
-            m.n_pending_pages = 0;
-            m.n_pending_heap_tuples = 0;
-        }
-        write_meta(&mut mp[..], &m);
-        self.write(GIN_METAPAGE_BLKNO, &mp[..])?;
-        if fill_fsm {
-            for b in freed {
-                // RecordFreeIndexPage
-                freespace::record(self.pool, self.c, self.ix.loc, b, BLCKSZ - 1)?;
+        while m.head != new_head {
+            let (mut blk, mut heap_tuples) = (m.head, 0i64);
+            let mut batch: Vec<(u32, Page)> = Vec::new();
+            while batch.len() < GIN_NDELETE_AT_ONCE && blk != new_head {
+                let p = self.lock(blk)?;
+                if !self.pool.cleanup_ok(loc, Fork::Main, blk, 0) {
+                    self.unlock(blk)?;
+                    for (b, _) in batch {
+                        self.unlock(b)?;
+                    }
+                    return Ok(false);
+                }
+                heap_tuples += opaque_maxoff(&p[..]) as i64;
+                let next = rightlink(&p[..]);
+                batch.push((blk, p));
+                blk = next;
+            }
+            let n = batch.len() as u32;
+            m.head = blk;
+            m.n_pending_pages = m.n_pending_pages.saturating_sub(n);
+            m.n_pending_heap_tuples = (m.n_pending_heap_tuples - heap_tuples).max(0);
+            if blk == INVALID_BLOCK {
+                m.tail = INVALID_BLOCK;
+                m.tail_free_size = 0;
+                m.n_pending_pages = 0;
+                m.n_pending_heap_tuples = 0;
+            }
+            write_meta(&mut mp[..], &m);
+            self.write(GIN_METAPAGE_BLKNO, &mp[..])?;
+            let mut logged = vec![GIN_METAPAGE_BLKNO];
+            for (b, p) in &mut batch {
+                set_flags(&mut p[..], GIN_DELETED);
+                self.write(*b, &p[..])?;
+                logged.push(*b);
+            }
+            self.log_pages(&logged)?;
+            for (b, _) in &batch {
+                self.unlock(*b)?;
+            }
+            *deleted += n;
+            if fill_fsm {
+                for (b, _) in batch {
+                    // RecordFreeIndexPage
+                    freespace::record(self.pool, self.c, loc, b, BLCKSZ - 1)?;
+                }
             }
         }
-        Ok(n)
+        Ok(true)
     }
 
     /// `ginInsertCleanup`: move the pending list into the entry tree, in
     /// batches of about `work_mem_kb`, deleting its pages; returns the
     /// number of pages deleted (`pages_deleted`). Without
     /// `must_empty_list`, stop after the tail page seen at the start.
+    /// One cleanup at a time (the metapage's page lock): with `force`
+    /// (VACUUM, `gin_clean_pending_list`) wait for one running, else
+    /// leave the list to it. Inserts into the list go on: a batch's
+    /// last page is read again with the metapage locked for rows added
+    /// meanwhile.
     pub(crate) fn insert_cleanup(
         &mut self,
         must_empty_list: bool,
         fill_fsm: bool,
+        force: bool,
         work_mem_kb: usize,
     ) -> Result<u32> {
+        let Some(_cleanup) = self
+            .c
+            .buffers
+            .page_lock(self.ix.loc, GIN_METAPAGE_BLKNO, force)
+        else {
+            return Ok(0);
+        };
         let m = read_meta(&self.read(GIN_METAPAGE_BLKNO)?[..]);
         if m.head == INVALID_BLOCK {
             return Ok(0);
@@ -321,18 +388,40 @@ impl Rel<'_> {
         loop {
             let p = self.read(blk)?;
             last |= blk == finish && !must_empty_list;
-            acc.add_page(self.ix, &p[..])?;
-            let next = rightlink(&p[..]);
-            if next == INVALID_BLOCK
+            acc.add_page(self.ix, &p[..], 1)?;
+            if rightlink(&p[..]) == INVALID_BLOCK
                 || (flags(&p[..]) & GIN_LIST_FULLROW != 0 && acc.mem >= work_mem_kb * 1024)
             {
+                let mut maxoff = page::max_offset(&p[..]);
                 self.insert_ba(std::mem::take(&mut acc).pairs)?;
-                deleted += self.shift_list(next, fill_fsm)?;
+                let next = loop {
+                    self.lock(GIN_METAPAGE_BLKNO)?;
+                    // rows added to the page while it was unlocked (an
+                    // insert adds no row continuing on a next page)
+                    let p = self.read(blk)?;
+                    if page::max_offset(&p[..]) != maxoff {
+                        let mut more = Accum::default();
+                        more.add_page(self.ix, &p[..], maxoff + 1)?;
+                        self.insert_ba(more.pairs)?;
+                        maxoff = page::max_offset(&p[..]);
+                    }
+                    let next = rightlink(&p[..]);
+                    let done = self.shift_list(next, fill_fsm, &mut deleted)?;
+                    self.unlock(GIN_METAPAGE_BLKNO)?;
+                    if done {
+                        break next;
+                    }
+                    // ponytail: polls for the scans' pins to go, as
+                    // LockBufferForCleanup would wait
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                };
                 if next == INVALID_BLOCK || last {
                     break;
                 }
+                blk = next;
+            } else {
+                blk = rightlink(&p[..]);
             }
-            blk = next;
         }
         if fill_fsm && deleted > 0 {
             // IndexFreeSpaceMapVacuum

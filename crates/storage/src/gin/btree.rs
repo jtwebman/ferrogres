@@ -119,7 +119,7 @@ fn rightmost_tuple(p: &[u8]) -> &[u8] {
 
 impl Rel<'_> {
     /// `isMoveRight`.
-    fn is_move_right(&self, t: &Tree, p: &[u8]) -> Result<bool> {
+    pub(crate) fn is_move_right(&self, t: &Tree, p: &[u8]) -> Result<bool> {
         if is_rightmost(p) {
             return Ok(false);
         }
@@ -208,17 +208,56 @@ impl Rel<'_> {
         Ok(self.descend(t, false)?.0)
     }
 
-    /// `ginFindLeafPage` for an insert: finishes each incomplete split
-    /// it meets (`ginFinishOldSplit`), then descends again.
+    /// `ginFindLeafPage` for an insert: the path from the root to the
+    /// leaf for `t` (the levels above as copies), the leaf locked
+    /// (`ginTraverseLock`) and moved right over concurrent splits with
+    /// lock coupling (`ginStepRight`). Each incomplete split it meets is
+    /// finished (`ginFinishOldSplit`), then it descends again.
     pub(crate) fn find_leaf_insert(&mut self, t: &Tree) -> Result<Vec<Level>> {
-        loop {
-            let (mut stack, incomplete) = self.descend(t, true)?;
-            if !incomplete {
-                return Ok(stack);
+        'descend: loop {
+            let (mut stack, _) = self.descend(t, true)?;
+            let lv = stack.len() - 1;
+            stack[lv].page = self.lock(stack[lv].blk)?;
+            loop {
+                let blk = stack[lv].blk;
+                if blk != t.root() && flags(&stack[lv].page[..]) & GIN_INCOMPLETE_SPLIT != 0 {
+                    let l = self.finish_split(t, &mut stack, lv)?;
+                    self.unlock(stack[l].blk)?;
+                    continue 'descend;
+                }
+                if blk == t.root() || !self.is_move_right(t, &stack[lv].page[..])? {
+                    break;
+                }
+                let next = rightlink(&stack[lv].page[..]);
+                let np = self.step_right(&stack[lv].page[..], next)?;
+                self.unlock(blk)?;
+                stack[lv] = Level {
+                    blk: next,
+                    off: 0,
+                    page: np,
+                };
             }
-            let level = stack.len() - 1;
-            self.finish_split(t, &mut stack, level)?;
+            if !is_leaf(&stack[lv].page[..]) {
+                // stopped at an incomplete split someone else finished
+                // meanwhile, or the root grew
+                self.unlock(stack[lv].blk)?;
+                continue;
+            }
+            return Ok(stack);
         }
+    }
+
+    /// `ginStepRight`: lock `next`, the right sibling of locked page `p`
+    /// (the caller lets `p` go after).
+    fn step_right(&mut self, p: &[u8], next: u32) -> Result<Page> {
+        let np = self.lock(next)?;
+        if is_leaf(&np[..]) != is_leaf(p) || is_data(&np[..]) != is_data(p) {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "right sibling of GIN page is of different type"
+            ));
+        }
+        Ok(np)
     }
 
     /// The descent of `ginFindLeafPage`. With `stop`, it ends early at a
@@ -427,10 +466,12 @@ impl Rel<'_> {
         Rc::Split(lpage, rpage)
     }
 
-    /// `ginPlaceToPage`: put `payload` on `stack[level]` (an internal
-    /// level also gets the downlink at its offset moved to `updateblk`,
-    /// and `child`'s INCOMPLETE_SPLIT flag cleared). `true` when done,
-    /// `false` when a non-root page split and its parent needs a downlink.
+    /// `ginPlaceToPage`: put `payload` on locked page `stack[level]` (an
+    /// internal level also gets the downlink at its offset moved to
+    /// `updateblk`, and locked child `stack[c]`'s INCOMPLETE_SPLIT flag
+    /// cleared in the same record). `true` when done, `false` when a
+    /// non-root page split and its parent needs a downlink. The page
+    /// stays locked; new pages are logged with it and let go.
     fn place_to_page(
         &mut self,
         t: &Tree,
@@ -442,6 +483,8 @@ impl Rel<'_> {
     ) -> Result<bool> {
         let rc = self.begin_place(t, &stack[level], payload, updateblk)?;
         let blk = stack[level].blk;
+        let mut logged = vec![blk];
+        logged.extend(child.map(|c| stack[c].blk));
         match rc {
             Rc::NoWork => Ok(true),
             Rc::Insert(np) => {
@@ -450,6 +493,7 @@ impl Rel<'_> {
                 if let Some(c) = child {
                     self.clear_incomplete(stack, c)?;
                 }
+                self.log_pages(&logged)?;
                 Ok(true)
             }
             Rc::Split(mut lpage, mut rpage) => {
@@ -463,8 +507,10 @@ impl Rel<'_> {
                 if leaf && !root {
                     crate::predicate::page_split(self.c, &self.ix.loc, blk, rblk);
                 }
+                let mut new = vec![rblk];
                 if root {
                     let lblk = self.alloc()?;
+                    new.push(lblk);
                     if leaf {
                         crate::predicate::page_split(self.c, &self.ix.loc, blk, lblk);
                         crate::predicate::page_split(self.c, &self.ix.loc, blk, rblk);
@@ -493,6 +539,11 @@ impl Rel<'_> {
                 }
                 if let Some(c) = child {
                     self.clear_incomplete(stack, c)?;
+                }
+                logged.extend(&new);
+                self.log_pages(&logged)?;
+                for b in new {
+                    self.unlock(b)?;
                 }
                 Ok(root)
             }
@@ -545,34 +596,52 @@ impl Rel<'_> {
         Ok(())
     }
 
-    /// `ginFinishSplit`: insert downlinks up the stack until a level
-    /// takes one without splitting.
-    fn finish_split(&mut self, t: &Tree, stack: &mut [Level], mut level: usize) -> Result<()> {
+    /// `ginFinishSplit`: locked page `stack[level]` split; insert its
+    /// downlink, locking each parent while holding the child and moving
+    /// right with lock coupling (or searching from the root,
+    /// `ginFindParents`, when the parent is to no one's right: the root
+    /// split), up the stack until a level takes one without splitting.
+    /// Returns where `stack[level]` is now (the levels above it may have
+    /// been replaced), still locked; the pages above are let go.
+    fn finish_split(&mut self, t: &Tree, stack: &mut Vec<Level>, level: usize) -> Result<usize> {
+        let mut orig = level;
+        let mut child = level;
         loop {
-            let parent = level - 1;
-            let child_blk = stack[level].blk;
+            let child_blk = stack[child].blk;
+            let mut parent = child - 1;
+            stack[parent].page = self.lock(stack[parent].blk)?;
             loop {
-                let off =
-                    self.find_child_ptr(t, &stack[parent].page[..], child_blk, stack[parent].off);
+                // an incomplete split of the parent goes first
+                if parent > 0 && flags(&stack[parent].page[..]) & GIN_INCOMPLETE_SPLIT != 0 {
+                    let np = self.finish_split(t, stack, parent)?;
+                    orig = orig + np - parent;
+                    (parent, child) = (np, np + 1);
+                }
+                let p = &stack[parent].page[..];
+                let off = self.find_child_ptr(t, p, child_blk, stack[parent].off);
                 if off != 0 {
                     stack[parent].off = off;
                     break;
                 }
-                let next = rightlink(&stack[parent].page[..]);
-                if next == INVALID_BLOCK {
-                    return Err(error!(
-                        sqlstate::INTERNAL_ERROR,
-                        "failed to re-find parent key in index \"%s\" for split pages %u/%u",
-                        &self.ix.name,
-                        child_blk,
-                        rightlink(&stack[level].page[..])
-                    ));
+                if is_rightmost(p) {
+                    self.unlock(stack[parent].blk)?;
+                    let path = self.find_parents(t, child_blk)?;
+                    let n = path.len();
+                    stack.splice(0..child, path);
+                    orig = orig + n - child;
+                    (parent, child) = (n - 1, n);
+                    break;
                 }
-                stack[parent].page = self.read(next)?;
-                stack[parent].blk = next;
-                stack[parent].off = 0;
+                let next = rightlink(p);
+                let np = self.step_right(p, next)?;
+                self.unlock(stack[parent].blk)?;
+                stack[parent] = Level {
+                    blk: next,
+                    off: 0,
+                    page: np,
+                };
             }
-            let cp = &stack[level].page[..];
+            let cp = &stack[child].page[..];
             let mut payload = if t.is_data() {
                 Payload::Internal {
                     child: child_blk,
@@ -586,26 +655,99 @@ impl Rel<'_> {
             };
             let updateblk = rightlink(cp);
             let done =
-                self.place_to_page(t, stack, parent, &mut payload, updateblk, Some(level))?;
-            level = parent;
+                self.place_to_page(t, stack, parent, &mut payload, updateblk, Some(child))?;
+            if child != orig {
+                self.unlock(child_blk)?;
+            }
+            child = parent;
             if done {
-                return Ok(());
+                if child != orig {
+                    self.unlock(stack[child].blk)?;
+                }
+                return Ok(orig);
             }
         }
     }
 
-    /// `ginInsertValue`.
+    /// `ginFindParents`: the parent of `child`, searched level by level
+    /// from the root, each level from its leftmost page rightwards
+    /// (finishing the incomplete splits met); the path to it, the root
+    /// (a copy) and the parent (locked), or just the root if it is the
+    /// parent.
+    fn find_parents(&mut self, t: &Tree, child: u32) -> Result<Vec<Level>> {
+        let root = t.root();
+        let root_page = self.read(root)?;
+        let root_level = || Level {
+            blk: root,
+            off: 0,
+            page: root_page.clone(),
+        };
+        let mut blk = root;
+        loop {
+            let mut p = self.lock(blk)?;
+            if is_leaf(&p[..]) {
+                self.unlock(blk)?;
+                return Err(error!(sqlstate::INTERNAL_ERROR, "Lost path"));
+            }
+            if blk != root && flags(&p[..]) & GIN_INCOMPLETE_SPLIT != 0 {
+                p = self.finish_old_split(t, root_level(), blk, p)?;
+            }
+            let leftmost = self.child_at(&p[..], 1, t.is_data());
+            loop {
+                let off = self.find_child_ptr(t, &p[..], child, 0);
+                if off != 0 {
+                    let found = Level { blk, off, page: p };
+                    return Ok(if blk == root {
+                        vec![found]
+                    } else {
+                        vec![root_level(), found]
+                    });
+                }
+                let next = rightlink(&p[..]);
+                if next == INVALID_BLOCK {
+                    self.unlock(blk)?;
+                    break;
+                }
+                let np = self.step_right(&p[..], next)?;
+                self.unlock(blk)?;
+                (blk, p) = (next, np);
+                if flags(&p[..]) & GIN_INCOMPLETE_SPLIT != 0 {
+                    p = self.finish_old_split(t, root_level(), blk, p)?;
+                }
+            }
+            blk = leftmost;
+        }
+    }
+
+    /// `ginFinishOldSplit` of locked page `blk` (`p`) that
+    /// [`Self::find_parents`] met, its parent taken to be the root (a
+    /// wrong guess searches again); its page after, still locked.
+    fn finish_old_split(&mut self, t: &Tree, root: Level, blk: u32, p: Page) -> Result<Page> {
+        let mut s = vec![
+            root,
+            Level {
+                blk,
+                off: 0,
+                page: p,
+            },
+        ];
+        let l = self.finish_split(t, &mut s, 1)?;
+        Ok(s.swap_remove(l).page)
+    }
+
+    /// `ginInsertValue`: put `payload` on the locked leaf at the end of
+    /// `stack`, finishing a split it causes; lets the leaf go.
     pub(crate) fn insert_value(
         &mut self,
         t: &Tree,
-        stack: &mut [Level],
+        stack: &mut Vec<Level>,
         payload: &mut Payload,
     ) -> Result<()> {
-        let leaf = stack.len() - 1;
+        let mut leaf = stack.len() - 1;
         if !self.place_to_page(t, stack, leaf, payload, INVALID_BLOCK, None)? {
-            self.finish_split(t, stack, leaf)?;
+            leaf = self.finish_split(t, stack, leaf)?;
         }
-        Ok(())
+        self.unlock(stack[leaf].blk)
     }
 
     // --- posting trees ---
@@ -631,6 +773,8 @@ impl Rel<'_> {
         // the entry leaf's SIREAD locks now cover the key's posting tree too
         crate::predicate::page_split(self.c, &self.ix.loc, entryblk, blk);
         self.write(blk, &tmp[..])?;
+        // logged before the entry leaf that will point to it
+        self.unlock(blk)?;
         if let Some(s) = self.stats.as_mut() {
             s.n_data_pages += 1;
         }

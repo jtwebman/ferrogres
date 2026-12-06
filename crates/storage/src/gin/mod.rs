@@ -17,15 +17,23 @@
 //! in by the caller in [`GinIndex`]; extracting keys from values and
 //! queries (support 2-6) is the caller's business.
 //!
-//! WAL: our changed pages go as full-page images (the pool guard);
-//! [`xlog`] replays stock's GIN records.
+//! WAL: our changed pages go as full-page images, logged before each
+//! page lock goes (a split's pages, or a downlink with the child's
+//! cleared INCOMPLETE_SPLIT flag, in one record; new pages before the
+//! page linking to them); [`xlog`] replays stock's GIN records.
 //!
-//! Inserts finish the incomplete splits a stock crash left
-//! (`ginFinishOldSplit`, [`btree`]); searches follow the rightlinks.
+//! Concurrency (gin/README): writers run concurrently on per-page locks
+//! ([`crate::bufmgr::Buffers::write`]). An insert descends on page
+//! copies, locks the leaf and moves right with lock coupling, and on a
+//! split locks each parent while holding the child (child before
+//! parent, left before right), finishing the incomplete splits it meets
+//! (`ginFinishOldSplit`, [`btree`]). Scans read page copies
+//! ([`crate::bufmgr::Buffers::share`]) and follow rightlinks: entry and
+//! posting tree pages are never deleted, so a copy's links stay good.
+//! The pending list's protocol is in [`fast`].
 //!
 //! Not done (ponytail): GIN's own WAL records, posting tree page deletion
 //! and compression of large keys.
-//! Writers hold the page pool's lock for a whole insert.
 
 pub mod btree;
 pub mod build;
@@ -501,6 +509,7 @@ impl Rel<'_> {
             None => Ok(()),
         }
     }
+    /// Change block `blk` to `p` (locked from now on, if it wasn't).
     pub fn write(&mut self, blk: u32, p: &[u8]) -> Result<()> {
         let dst = (self.pool).page(
             &self.c.smgr,
@@ -512,8 +521,26 @@ impl Rel<'_> {
         dst.copy_from_slice(p);
         Ok(())
     }
+    /// `LockBuffer(GIN_EXCLUSIVE)`: block `blk` held, its page read.
+    pub fn lock(&mut self, blk: u32) -> Result<Page> {
+        (self.pool).lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)?;
+        self.read(blk)
+    }
+    /// `UnlockReleaseBuffer` of a block held, its changes logged first.
+    pub fn unlock(&mut self, blk: u32) -> Result<()> {
+        self.c
+            .buffers
+            .unlock(self.pool, self.ix.loc, Fork::Main, blk)
+    }
+    /// Log the changes of held blocks `blks` as one record (a split's
+    /// pages, a downlink with the child's cleared INCOMPLETE_SPLIT flag),
+    /// keeping them held.
+    pub fn log_pages(&mut self, blks: &[u32]) -> Result<()> {
+        (self.c.buffers).log_changed(self.pool, self.ix.loc, Fork::Main, blks)
+    }
     /// `GinNewBuffer`: a recyclable page the free space map knows of,
-    /// else a new page at the end of the file (initialized by the caller).
+    /// locked if free and still recyclable under the lock, else a new
+    /// page at the end of the file; held, initialized by the caller.
     pub fn alloc(&mut self) -> Result<u32> {
         let loc = self.ix.loc;
         let c = self.c;
@@ -522,11 +549,23 @@ impl Rel<'_> {
             crate::freespace::get_page_with_free_space(self.pool, c, loc, BLCKSZ / 2)?
         {
             crate::freespace::record(self.pool, c, loc, blk, 0)?;
+            // a stale entry for a page of ours in use
+            if self.pool.holds(loc, Fork::Main, blk) {
+                continue;
+            }
+            // ConditionalLockBuffer + GinPageIsRecyclable
+            if (self.pool)
+                .try_lock_page(&c.smgr, loc, Fork::Main, blk)?
+                .is_none()
+            {
+                continue;
+            }
             let mut p = new_page();
             (self.pool).get(&c.smgr, c.checksums(), loc, Fork::Main, blk, &mut p)?;
             if recyclable(&p[..]) {
                 return Ok(blk);
             }
+            self.unlock(blk)?;
         }
         let (blk, _) = self
             .pool

@@ -20,7 +20,7 @@ pub enum Walk<'a> {
 /// serializable transaction `ssi` (if any) reads them: it SIREAD-locks
 /// the key's posting tree root, else its entry leaf page (`startScanEntry`).
 pub fn entry_tids(c: &Cluster, ix: &GinIndex, key: &Key, ssi: Option<u64>) -> Result<Vec<Tid>> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     let rel = Rel {
         pool: &mut pool,
         c,
@@ -28,26 +28,16 @@ pub fn entry_tids(c: &Cluster, ix: &GinIndex, key: &Key, ssi: Option<u64>) -> Re
         stats: None,
         x: None,
     };
-    let stack = rel.find_leaf(&Tree::Entry(key))?;
-    let Level {
-        blk, page: leaf, ..
-    } = &stack[stack.len() - 1];
-    let (found, off) = rel.locate_leaf_entry(key, &leaf[..])?;
-    let t = found.then(|| nbtree::item(&leaf[..], off));
     let lock = |b| crate::predicate::lock_page(c, ssi, &ix.loc, Some(b));
-    match t {
+    let (_, leaf) = rel.scan_leaf(key, ssi.is_some(), &lock)?;
+    let (found, off) = rel.locate_leaf_entry(key, &leaf[..])?;
+    match found.then(|| nbtree::item(&leaf[..], off)) {
         Some(t) if is_posting_tree(t) => {
             lock(tuple_block(t));
             rel.posting_tree_tids(tuple_block(t))
         }
-        Some(t) => {
-            lock(*blk);
-            read_posting(ix, t)
-        }
-        None => {
-            lock(*blk);
-            Ok(Vec::new())
-        }
+        Some(t) => read_posting(ix, t),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -65,7 +55,7 @@ pub fn matching_tids(
     if matches!(walk, Walk::Partial(_)) && start.cat != GIN_CAT_NORM_KEY {
         return Ok(Vec::new());
     }
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     let rel = Rel {
         pool: &mut pool,
         c,
@@ -73,11 +63,8 @@ pub fn matching_tids(
         stats: None,
         x: None,
     };
-    let stack = rel.find_leaf(&Tree::Entry(start))?;
-    let lv = &stack[stack.len() - 1];
     let lock = |b| crate::predicate::lock_page(c, ssi, &ix.loc, Some(b));
-    lock(lv.blk);
-    let mut page = lv.page.clone();
+    let (_, mut page) = rel.scan_leaf(start, ssi.is_some(), &lock)?;
     let (_, mut off) = rel.locate_leaf_entry(start, &page[..])?;
     let mut out: Vec<Tid> = Vec::new();
     loop {
@@ -129,6 +116,33 @@ pub fn matching_tids(
 }
 
 impl Rel<'_> {
+    /// The entry leaf for `key` (`ginFindLeafPage` in search mode: page
+    /// copies, rightlinks followed past concurrent splits). With `ssi`,
+    /// each leaf is read after `lock` SIREAD-locks it, so an insert into
+    /// it either shows or conflicts (stock locks it holding the page's
+    /// share lock).
+    fn scan_leaf(&self, key: &Key, ssi: bool, lock: &dyn Fn(u32)) -> Result<(u32, Page)> {
+        let t = Tree::Entry(key);
+        'descend: loop {
+            let Level { mut blk, page, .. } = self.find_leaf(&t)?.pop().unwrap();
+            if !ssi {
+                return Ok((blk, page));
+            }
+            loop {
+                lock(blk);
+                let p = self.read(blk)?;
+                if !is_leaf(&p[..]) {
+                    // the root split
+                    continue 'descend;
+                }
+                if !self.is_move_right(&t, &p[..])? {
+                    return Ok((blk, p));
+                }
+                blk = rightlink(&p[..]);
+            }
+        }
+    }
+
     /// `scanPostingTree`: every TID of the posting tree at `root`.
     fn posting_tree_tids(&self, root: u32) -> Result<Vec<Tid>> {
         let mut p = self.read(root)?;
@@ -152,14 +166,39 @@ impl Rel<'_> {
 /// The fast-update pending list: each heap row's entries (in list
 /// order, a row's entries sorted), oldest row first. `ssi` SIREAD-locks
 /// the metapage, which every pending-list insert conflicts on.
+///
+/// Read before the entry tree (a cleanup moves rows there before it
+/// deletes their list pages). The page read is pinned, and the next one
+/// before it is let go (`scanGetCandidate`'s lock coupling): a cleanup
+/// deletes no pinned page, and none past one, so the list read stays
+/// whole.
 pub fn pending_rows(c: &Cluster, ix: &GinIndex, ssi: Option<u64>) -> Result<Vec<(Tid, Vec<Key>)>> {
-    let pool = c.buffers.lock();
+    let pool = c.buffers.share();
     crate::predicate::lock_page(c, ssi, &ix.loc, Some(GIN_METAPAGE_BLKNO));
-    let meta = read_meta(&read_page(&pool, c, ix, GIN_METAPAGE_BLKNO)?[..]);
+    let head = |pool: &Pool| -> Result<u32> {
+        Ok(read_meta(&read_page(pool, c, ix, GIN_METAPAGE_BLKNO)?[..]).head)
+    };
+    let pin = |blk| c.buffers.pin_block(&c.smgr, ix.loc, Fork::Main, blk);
+    // the head, pinned while it still is the head
+    let mut blk = head(&pool)?;
+    let mut pinned = None;
+    while blk != INVALID_BLOCK {
+        let p = pin(blk)?;
+        let again = head(&pool)?;
+        if again == blk {
+            pinned = Some(p);
+            break;
+        }
+        blk = again;
+    }
     let mut out: Vec<(Tid, Vec<Key>)> = Vec::new();
-    let mut blk = meta.head;
     while blk != INVALID_BLOCK {
         let p = read_page(&pool, c, ix, blk)?;
+        // a cleanup deletes no page a scan has pinned, nor one past it
+        debug_assert!(
+            flags(&p[..]) & (GIN_LIST | GIN_DELETED) == GIN_LIST,
+            "pending list page {blk} read after its deletion"
+        );
         if flags(&p[..]) & GIN_DELETED == 0 {
             for off in 1..=page::max_offset(&p[..]) {
                 let t = nbtree::item(&p[..], off);
@@ -172,6 +211,11 @@ pub fn pending_rows(c: &Cluster, ix: &GinIndex, ssi: Option<u64>) -> Result<Vec<
             }
         }
         blk = rightlink(&p[..]);
+        if blk != INVALID_BLOCK {
+            let next = pin(blk)?;
+            pinned = Some(next);
+        }
     }
+    drop(pinned);
     Ok(out)
 }
