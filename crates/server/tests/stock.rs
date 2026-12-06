@@ -12919,6 +12919,14 @@ fn param_join() {
     difftest_file("param_join.sql", include_str!("sql/param_join.sql"), 20);
 }
 
+/// `sql/join_leftovers.sql` (P1-312: gating Result for variable-free quals
+/// of a nested join problem, foreign key join selectivity, outer join
+/// commuting, GROUP BY () without aggregates, semi join unique-ification).
+#[test]
+fn join_leftovers() {
+    difftest_file("join_leftovers.sql", include_str!("sql/join_leftovers.sql"), 20);
+}
+
 /// `sql/modify_row_layout.sql` (P1-296: UPDATE/DELETE junk columns in
 /// stock's order, read by the executor where the planner put them; join
 /// output columns in the join relation's order).
