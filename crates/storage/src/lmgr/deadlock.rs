@@ -123,9 +123,9 @@ fn graph(
                     add(h, true);
                 }
             }
-            // an owner already holding a lock here went ahead of the
+            // a backend already holding a lock here went ahead of the
             // queue ([`Entry::blocked`])
-            if e.held_by(o) == 0 {
+            if !e.granted.iter().any(|g| pid_of(&g.0) == Some(pid)) {
                 for &(w, m) in &e.waiting[..pos] {
                     if bit(m) & c != 0 {
                         add(w, false);
@@ -266,13 +266,13 @@ pub(super) fn simple_deadlock(
     lt: &LockTable,
     e: &Entry,
     owner: u64,
-    peer: u64,
+    own: &[u64],
     tag: RelTag,
     mode: i32,
 ) -> Option<PgError> {
     let held = e.held_by(owner);
     let &(o, m) = (e.waiting.iter())
-        .filter(|w| w.0 != owner && w.0 != peer)
+        .filter(|w| !own.contains(&w.0))
         .find(|w| CONFLICTS[w.1 as usize] & held != 0)?;
     if CONFLICTS[mode as usize] & e.held_by(o) == 0 {
         return None;

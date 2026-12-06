@@ -318,25 +318,23 @@ impl Entry {
             .map_or(0, |g| g.1)
     }
 
-    /// Whether `owner` must wait for `mode`: someone else holds a
-    /// conflicting mode, or (lock.c's `waitMask` test) one of the first
-    /// `ahead` waiters wants one. An owner already holding a lock here
-    /// goes ahead of the queue (ProcSleep puts it before the waiters its
-    /// locks block); so does one whose `peer` holds one (the same backend:
-    /// a session lock taken while the transaction holds the mode, as
-    /// `LockRelationIdForSession` in DefineIndex).
-    /// `peer` is another owner of the same backend (a session's advisory
-    /// locks and its transaction's), which never conflicts with `owner`.
-    fn blocked(&self, owner: u64, peer: u64, mode: i32, ahead: usize) -> bool {
+    /// Whether an owner of backend `own` (its owners: the transaction's,
+    /// its session locks', [`LockTable::own`]) must wait for `mode`: an
+    /// owner of another backend holds a conflicting mode, or (lock.c's
+    /// `waitMask` test) one of the first `ahead` waiters wants one. A
+    /// backend never waits for itself (lock.c `LockCheckConflicts` leaves
+    /// out its own holdings). A backend already holding a lock here goes
+    /// ahead of the queue (ProcSleep puts it before the waiters its locks
+    /// block), as a session lock taken while the transaction holds the
+    /// mode (`LockRelationIdForSession` in DefineIndex).
+    fn blocked(&self, own: &[u64], mode: i32, ahead: usize) -> bool {
         let c = CONFLICTS[mode as usize];
-        self.granted
-            .iter()
-            .any(|&(o, m)| o != owner && o != peer && m & c != 0)
-            || (self.held_by(owner) == 0
-                && self.held_by(peer) == 0
+        let others = |o: &u64| !own.contains(o);
+        self.granted.iter().any(|(o, m)| others(o) && m & c != 0)
+            || (!self.granted.iter().any(|(o, _)| !others(o))
                 && self.waiting[..ahead]
                     .iter()
-                    .any(|&(o, m)| o != owner && o != peer && bit(m) & c != 0))
+                    .any(|(o, m)| others(o) && bit(*m) & c != 0))
     }
 
     fn grant(&mut self, owner: u64, mode: i32) {
@@ -378,6 +376,18 @@ impl LockTable {
 
     fn set_pid(&self, owner: u64, pid: i32) {
         self.procs().insert(owner, (pid, None));
+    }
+
+    /// The owners of `owner`'s backend: itself, `peer` (0: none) and every
+    /// owner with the same pid (its session locks, its transaction).
+    fn own(&self, owner: u64, peer: u64) -> Vec<u64> {
+        let procs = self.procs();
+        let pid = procs.get(&owner).map_or(0, |p| p.0);
+        let mut v = vec![owner, peer];
+        if pid != 0 {
+            v.extend((procs.iter()).filter(|p| p.1.0 == pid).map(|p| *p.0));
+        }
+        v
     }
 
     /// The pid `owner` runs in (0 if not named).
@@ -701,9 +711,10 @@ impl Transaction {
     fn acquire_as(&self, owner: u64, peer: u64, tag: RelTag, mode: i32, wait: bool) -> Result<Got> {
         assert!((ACCESS_SHARE..=ACCESS_EXCLUSIVE).contains(&mode));
         let lt = &self.cluster().locks;
+        let own = lt.own(owner, peer);
         let mut m = lt.lock();
         let e = m.entry(tag).or_default();
-        let got = if !e.blocked(owner, peer, mode, e.waiting.len()) {
+        let got = if !e.blocked(&own, mode, e.waiting.len()) {
             e.grant(owner, mode);
             Got::Now
         } else if !wait {
@@ -711,7 +722,7 @@ impl Transaction {
                 m.remove(&tag);
             }
             return Ok(Got::No);
-        } else if let Some(err) = deadlock::simple_deadlock(lt, e, owner, peer, tag, mode) {
+        } else if let Some(err) = deadlock::simple_deadlock(lt, e, owner, &own, tag, mode) {
             if e.unused() {
                 m.remove(&tag);
             }
@@ -729,7 +740,7 @@ impl Transaction {
             loop {
                 let e = m.get_mut(&tag).unwrap();
                 let pos = e.waiting.iter().position(|q| q.0 == owner).unwrap();
-                if !e.blocked(owner, peer, mode, pos) {
+                if !e.blocked(&own, mode, pos) {
                     e.waiting.remove(pos);
                     e.grant(owner, mode);
                     break;
@@ -819,12 +830,13 @@ impl Transaction {
         let owner = self.lock_owner;
         let lt = &self.cluster().locks;
         let c = CONFLICTS[mode as usize];
+        let own = lt.own(owner, peer);
         let holding = |m: &HashMap<RelTag, Entry>, among: Option<&[u64]>| -> Vec<u64> {
             let mut v: Vec<u64> = (rels.iter())
                 .filter_map(|&(db, relid)| m.get(&(db, relid, 0, 0)))
                 .flat_map(|e| e.granted.iter())
                 .filter(|&&(o, mk)| {
-                    o != owner && o != peer && mk & c != 0 && among.is_none_or(|a| a.contains(&o))
+                    !own.contains(&o) && mk & c != 0 && among.is_none_or(|a| a.contains(&o))
                 })
                 .map(|g| g.0)
                 .collect();

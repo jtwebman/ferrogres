@@ -3569,6 +3569,56 @@ fn ric_dic_concurrent_writers() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-49: a REINDEX CONCURRENTLY whose index expression drops another
+/// index never waits for its own session's locks: dropping an index the
+/// REINDEX works on fails as in use (the relations are pinned while the
+/// copies are built), dropping one it doesn't touch goes ahead. Same
+/// replies as stock (create_index regress).
+#[test]
+fn ric_self_lock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let state = "select c.relname, i.indisvalid from pg_index i \
+                 join pg_class c on c.oid = i.indexrelid where i.indrelid = 'rs'::regclass \
+                 order by 1";
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table rs (i int)")),
+        (0, Run("insert into rs values (1)")),
+        (
+            0,
+            Run("create function rs_f() returns void language plpgsql as \
+                 'begin drop index if exists public.rs_ind2; end'"),
+        ),
+        (
+            0,
+            Run(
+                "create function rs_im(int) returns int language plpgsql immutable as \
+                 'begin perform public.rs_f(); return $1; end'",
+            ),
+        ),
+        (0, Run("create index rs_ind1 on rs (rs_im(i))")),
+        (0, Run("create index rs_ind2 on rs (i)")),
+        (0, Run("reindex table concurrently rs")),
+        (0, Run(state)),
+        (0, Run("reindex index concurrently rs_ind2")),
+        (0, Run("reindex index concurrently rs_ind1")),
+        (0, Run("reindex index concurrently rs_ind2")),
+        (0, Run(state)),
+        (0, Run("drop table rs")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 1, steps), lock_steps(&ours, 1, steps));
+    assert!(
+        a.iter().any(|l| l.contains("being used by active queries")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-45: REINDEX TABLE CONCURRENTLY rebuilds a TOAST index in phases
 /// too, blocking no writer: an out-of-line value written once the new
 /// TOAST index is ready (and not committed when it is validated) goes
