@@ -2353,6 +2353,10 @@ pub enum Plan {
         /// than the subquery's own (junk columns, or the projection above
         /// returns others), so EXPLAIN shows it even without quals.
         projects: bool,
+        /// Its whole row is read above (a `ROW_MARK_COPY` mark): stock's
+        /// scan returns it, so never trivial (createplan.c
+        /// use_physical_tlist refuses whole-row Vars).
+        wholerow: bool,
     },
     /// With `params` (a LATERAL inner side), each outer row sets them
     /// (expressions over the outer row) and the inner side runs again.
@@ -2547,9 +2551,11 @@ pub enum Plan {
     /// deleted meanwhile or (SKIP LOCKED) locked.
     LockRows {
         marks: Vec<LockMark>,
-        /// The whole rows of relations that aren't tables (`ROW_MARK_COPY`)
-        /// EvalPlanQual reuses: (range table index, column).
-        copies: Vec<(usize, usize)>,
+        /// The other relations' marks EvalPlanQual reuses: (range table
+        /// index, column, copy): the whole row of one that isn't a table
+        /// (`ROW_MARK_COPY`), else an unlocked table's ctid
+        /// (`ROW_MARK_REFERENCE`).
+        copies: Vec<(usize, usize, bool)>,
         child: Box<Plan>,
     },
     /// Aggregation (`Agg`, nodeAgg.c). The child's rows are the group key

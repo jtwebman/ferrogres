@@ -1138,7 +1138,7 @@ impl Rel<'_, '_> {
             let bt = if is_gin || is_gist || is_hash || is_brin {
                 None
             } else {
-                let Ok(bt) = cat.btree(env.cluster, id) else {
+                let Ok(bt) = crate::partsupport::btree(cat, env.cluster, id) else {
                     continue;
                 };
                 Some(bt)

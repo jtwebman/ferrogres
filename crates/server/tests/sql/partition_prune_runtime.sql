@@ -72,3 +72,22 @@ reset parallel_tuple_cost;
 reset min_parallel_table_scan_size;
 reset max_parallel_workers_per_gather;
 drop table ab;
+
+-- P1-309: an index condition's SubPlan used by exec-time pruning: under
+-- ANALYZE the first index scan built its scan keys and shows it; an
+-- uncorrelated SubPlan gives no exec-time pruning
+create table asp_i4 (f1 int);
+insert into asp_i4 values (0), (123456), (-123456), (2147483647), (-2147483647);
+create table asptab (id int primary key) partition by range (id);
+create table asptab0 partition of asptab for values from (0) to (1);
+create table asptab1 partition of asptab for values from (1) to (2);
+explain (analyze, costs off, timing off, summary off, buffers off)
+select * from
+  (select exists (select 1 from asp_i4 tinner where f1 = touter.f1) as b
+   from asp_i4 touter) ss,
+  asptab
+where asptab.id > ss.b::int;
+explain (costs off)
+select * from asptab where id = (null::int in (select f1 from asp_i4))::int;
+select * from asptab where id = (null::int in (select f1 from asp_i4))::int;
+drop table asptab, asp_i4;

@@ -738,6 +738,21 @@ fn subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
     }
 }
 
+/// The SubPlans of an index condition's scan keys (the copies whose
+/// recheck alternatives [`subplans`] lists): ExecInitIndexScan builds them
+/// after the recheck qual when the plan runs (EXPLAIN ANALYZE).
+fn scan_key_subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
+    if let Expr::SubPlan(sp) = e
+        && sp.alt.is_some()
+        && !out.iter().any(|o| o.plan_id == sp.plan_id)
+    {
+        out.push(sp);
+    }
+    for c in e.children() {
+        scan_key_subplans(c, out);
+    }
+}
+
 /// The SubPlans of an Append's exec-time pruning steps (InitPlans are
 /// their level's).
 fn prune_subplans(p: &Plan) -> Vec<&SubPlan> {
@@ -868,7 +883,19 @@ fn computes_over_nonprojecting(tlist: &[Expr], c: &Plan) -> bool {
             | Plan::Limit { .. }
             | Plan::LockRows { .. }
             | Plan::Material { .. }
-    ) && tlist.iter().any(|e| !matches!(e, Expr::Var(_)))
+    ) && (tlist.iter().any(|e| !matches!(e, Expr::Var(_))) || reorders_result(tlist, c))
+}
+
+/// A projection of a Sort's columns over a Result, not all of them in
+/// order (createplan.c `tlist_same_exprs` fails: it stays a Result).
+fn reorders_result(tlist: &[Expr], c: &Plan) -> bool {
+    let layout = c.layout();
+    matches!(pass_through_scan(c), Plan::Result { .. })
+        && !(tlist.len() == layout.len()
+            && tlist
+                .iter()
+                .zip(&layout)
+                .all(|(e, &(n, a))| matches!(e, Expr::Var(v) if (v.varno, v.varattno) == (n, a))))
 }
 
 fn shown(p: &Plan, lvl: usize) -> Shown<'_> {
@@ -910,7 +937,8 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 child,
                 level,
                 projects,
-            } if qual.is_empty() && (!projects || (junk && std::ptr::eq(p, raw))) => {
+                wholerow,
+            } if qual.is_empty() && (!projects || (junk && !wholerow && std::ptr::eq(p, raw))) => {
                 // a projection of just the scan's columns, in order, is
                 // the subquery's own (set operation inputs: their
                 // computed columns show as computed there)
@@ -2012,6 +2040,16 @@ impl<'a> Ex<'a> {
                 {
                     self.deparse(&k.expr, k.ctx, k.lvl, prefix, true)
                 }
+                // a constant sort column of the child's tlist is shown as
+                // it is (ruleutils.c: a Const needs no parentheses; under
+                // grouping sets it is a nullable grouped column)
+                Some(c)
+                    if sk.is_some()
+                        && matches!(*c.expr, Expr::Const(_))
+                        && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets) =>
+                {
+                    self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
+                }
                 // a collation-only RelabelType (COLLATE in ORDER BY) shows its argument
                 Some(mut c) if sk.is_some() => {
                     if let Expr::Relabel(r) = &*c.expr
@@ -2554,10 +2592,21 @@ impl<'a> Ex<'a> {
         // computing them.
         let exprs = self.node_exprs(&sh);
         let mut sps = Vec::new();
+        let mut found = Vec::new();
         for &(e, ctx, l) in &exprs {
             let mut here = Vec::new();
             subplans(e, &mut here);
-            for sp in here {
+            found.extend(here.into_iter().map(|sp| (sp, ctx, l)));
+        }
+        if self.opts.analyze {
+            for &(e, ctx, l) in &exprs {
+                let mut here = Vec::new();
+                scan_key_subplans(e, &mut here);
+                found.extend(here.into_iter().map(|sp| (sp, ctx, l)));
+            }
+        }
+        for (sp, ctx, l) in found {
+            {
                 for (id, a) in sp.par_params.iter().zip(&sp.args) {
                     let s = self.referent(a, ctx, l);
                     self.params.borrow_mut().insert(*id, s);
@@ -2592,7 +2641,7 @@ impl<'a> Ex<'a> {
         if !here.is_empty() {
             let mut below = HashSet::new();
             for (c, l, _) in self.children(&sh) {
-                self.subtree_subplans(c, l, &mut below);
+                self.subtree_subplans(c, l, self.opts.analyze, &mut below);
             }
             for sp in here.into_iter().filter(|sp| !below.contains(&sp.plan_id)) {
                 for (id, a) in sp.par_params.iter().zip(&sp.args) {
@@ -2635,6 +2684,7 @@ impl<'a> Ex<'a> {
             let t = self.ctx.guc.guc().bool("track_io_timing");
             show_buffer_usage(&mut self.out, blocks, t);
         }
+        self.show_workers(&sh);
         if let Plan::NestLoop { params, outer, .. } = p {
             for (id, e) in params {
                 let s = self.referent(e, outer, lvl);
@@ -3204,25 +3254,19 @@ impl<'a> Ex<'a> {
                 // a CTE or working table scan's small tlist is its
                 // reltarget, in that order (build_path_tlist), a whole-row
                 // Var (`usize::MAX` here) included
+                // (likewise a subquery scan returning its whole row)
                 let scan = pass_through_scan(sh.p);
-                if let Plan::CteScan { scanrelid, .. } | Plan::WorkTableScan { scanrelid, .. } =
-                    scan
+                if let Plan::CteScan { scanrelid, .. }
+                | Plan::WorkTableScan { scanrelid, .. }
+                | Plan::SubqueryScan { scanrelid, .. } = scan
                     && let Some(r) = self.reltargets.get(sh.lvl).and_then(|m| m.get(scanrelid))
+                    && (r.contains(&0) || !matches!(scan, Plan::SubqueryScan { .. }))
                 {
                     if r.contains(&0) {
                         cols.push(usize::MAX);
                     }
                     let attno = |i: usize| if i == usize::MAX { 0 } else { i as i16 + 1 };
                     cols.sort_by_key(|&i| r.iter().position(|&a| a == attno(i)));
-                } else if let Plan::SubqueryScan { scanrelid, .. } = scan
-                    && let Some(r) = self.reltargets.get(sh.lvl).and_then(|m| m.get(scanrelid))
-                    && let Some(whole) = r.iter().position(|&a| a == 0)
-                {
-                    // (a subquery scan's whole row: where its reltarget has it)
-                    let before =
-                        |i: &usize| r.iter().position(|&a| a == *i as i16 + 1) < Some(whole);
-                    let at = cols.iter().filter(|i| before(i)).count();
-                    cols.insert(at, usize::MAX);
                 }
                 cols.into_iter().map(|i| (i, scan)).collect::<Vec<_>>()
             }
@@ -3549,6 +3593,90 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// What each parallel worker did of the node: VERBOSE's `actual`
+    /// line and buffers, and its sort (ExplainNode's per-worker details,
+    /// `show_sort_info`, ExplainOpenWorker / ExplainFlushWorkersState).
+    // matches src/backend/commands/explain.c ExplainOpenWorker, ExplainCloseWorker
+    fn show_workers(&mut self, sh: &Shown<'a>) {
+        let Some(i) = self.own_stats(sh) else { return };
+        if i.workers.is_empty() {
+            return;
+        }
+        let text = self.out.format == Format::Text;
+        let verbose = self.opts.verbose;
+        self.out.open_group("Workers", Some("Workers"), false);
+        for (n, w) in i.workers.iter().enumerate() {
+            let ran = w.nloops > 0.0;
+            let sort = match &w.extra {
+                Extra::Sort {
+                    method,
+                    space_type,
+                    kb,
+                } => Some((*method, *space_type, *kb)),
+                _ => None,
+            };
+            if !(verbose && ran) && sort.is_none() {
+                continue;
+            }
+            self.out.open_group("Worker", None, true);
+            let start = self.out.buf.len();
+            if text {
+                self.out.indent_text();
+                self.out.buf.push_str(&format!("Worker {n}:  "));
+                self.out.indent += 1;
+            } else {
+                self.out.integer("Worker Number", None, n as i64);
+            }
+            if verbose && ran {
+                let nl = w.nloops;
+                let (su, tot) = (w.startup * 1000.0 / nl, w.total * 1000.0 / nl);
+                let rows = w.ntuples / nl;
+                if text {
+                    self.out.indent_text();
+                    self.out.buf.push_str("actual ");
+                    if self.opts.timing {
+                        self.out.buf.push_str(&format!("time={su:.3}..{tot:.3} "));
+                    }
+                    self.out
+                        .buf
+                        .push_str(&format!("rows={rows:.2} loops={nl:.0}\n"));
+                } else {
+                    if self.opts.timing {
+                        self.out.float("Actual Startup Time", Some("ms"), su, 3);
+                        self.out.float("Actual Total Time", Some("ms"), tot, 3);
+                    }
+                    self.out.float("Actual Rows", None, rows, 2);
+                    self.out.float("Actual Loops", None, nl, 0);
+                }
+            }
+            if let Some((method, space_type, kb)) = sort {
+                if text {
+                    self.out.indent_text();
+                    self.out
+                        .buf
+                        .push_str(&format!("Sort Method: {method}  {space_type}: {kb}kB\n"));
+                } else {
+                    self.out.text("Sort Method", method);
+                    self.out.integer("Sort Space Used", Some("kB"), kb as i64);
+                    self.out.text("Sort Space Type", space_type);
+                }
+            }
+            if self.opts.buffers && verbose && ran {
+                let t = self.ctx.guc.guc().bool("track_io_timing");
+                show_buffer_usage(&mut self.out, w.blocks, t);
+            }
+            if text {
+                // (no line of its own: drop the "Worker N:" prefix)
+                while self.out.buf.len() > start && !self.out.buf.ends_with('\n') {
+                    self.out.buf.pop();
+                }
+                self.out.indent -= 1;
+            }
+            self.out.close_group("Worker", true);
+        }
+        self.out.close_group("Workers", false);
+    }
+
     /// ` (actual time=.. rows=.. loops=..)` or ` (never executed)`.
     fn show_actual(&mut self, sh: &Shown<'a>) {
         let timing = self.opts.timing;
@@ -3788,22 +3916,31 @@ impl<'a> Ex<'a> {
                 }
                 // show_tidbitmap_info
                 if self.opts.analyze {
-                    let (pages, lossy) = self
-                        .own_stats(sh)
-                        .map_or((0.0, 0.0), |i| (i.exact_pages, i.lossy_pages));
-                    if self.out.format != Format::Text {
-                        self.out.float("Exact Heap Blocks", None, pages, 0);
-                        self.out.float("Lossy Heap Blocks", None, lossy, 0);
-                    } else if pages > 0.0 || lossy > 0.0 {
-                        self.out.indent_text();
-                        self.out.buf.push_str("Heap Blocks:");
-                        if pages > 0.0 {
-                            self.out.buf.push_str(&format!(" exact={pages:.0}"));
+                    // the leader's own pages, then each worker's
+                    // (ponytail: no "Worker N:" groups under VERBOSE)
+                    let i = self.own_stats(sh).unwrap_or_default();
+                    let w = |f: fn(&Instr) -> f64| i.workers.iter().map(f).sum::<f64>();
+                    let mut all = vec![(
+                        i.exact_pages - w(|w| w.exact_pages),
+                        i.lossy_pages - w(|w| w.lossy_pages),
+                    )];
+                    let text = self.out.format == Format::Text;
+                    all.extend((i.workers.iter()).map(|w| (w.exact_pages, w.lossy_pages)));
+                    for (n, (pages, lossy)) in all.into_iter().enumerate() {
+                        if !text && n == 0 {
+                            self.out.float("Exact Heap Blocks", None, pages, 0);
+                            self.out.float("Lossy Heap Blocks", None, lossy, 0);
+                        } else if text && (pages > 0.0 || lossy > 0.0) {
+                            self.out.indent_text();
+                            self.out.buf.push_str("Heap Blocks:");
+                            if pages > 0.0 {
+                                self.out.buf.push_str(&format!(" exact={pages:.0}"));
+                            }
+                            if lossy > 0.0 {
+                                self.out.buf.push_str(&format!(" lossy={lossy:.0}"));
+                            }
+                            self.out.buf.push('\n');
                         }
-                        if lossy > 0.0 {
-                            self.out.buf.push_str(&format!(" lossy={lossy:.0}"));
-                        }
-                        self.out.buf.push('\n');
                     }
                 }
             }
@@ -3885,8 +4022,8 @@ impl<'a> Ex<'a> {
                 }
                 self.out.integer("Workers Planned", None, *workers as i64);
                 if self.opts.analyze {
-                    // ponytail: the leader runs the plan alone (no workers)
-                    self.out.integer("Workers Launched", None, 0);
+                    let n = self.own_stats(sh).map_or(0, |i| i.launched);
+                    self.out.integer("Workers Launched", None, n as i64);
                 }
                 if merge.is_empty() && (*single_copy || self.out.format != Format::Text) {
                     self.out.boolean("Single Copy", *single_copy);
@@ -4455,16 +4592,20 @@ impl<'a> Estimator<'a> {
         }
     }
 
-    /// The ids of the SubPlans the nodes from `p` down use.
-    fn subtree_subplans(&self, p: &'a Plan, lvl: usize, out: &mut HashSet<usize>) {
+    /// The ids of the SubPlans the nodes from `p` down use (`keys`: their
+    /// index scan keys' too, [`scan_key_subplans`]).
+    fn subtree_subplans(&self, p: &'a Plan, lvl: usize, keys: bool, out: &mut HashSet<usize>) {
         let sh = shown(p, lvl);
         let mut sps = Vec::new();
         for e in self.node_exprs(&sh) {
             subplans(e.0, &mut sps);
+            if keys {
+                scan_key_subplans(e.0, &mut sps);
+            }
         }
         out.extend(sps.iter().map(|s| s.plan_id));
         for (c, l, _) in self.children(&sh) {
-            self.subtree_subplans(c, l, out);
+            self.subtree_subplans(c, l, keys, out);
         }
     }
 

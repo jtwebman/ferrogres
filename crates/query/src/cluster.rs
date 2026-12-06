@@ -387,7 +387,7 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
             rows.push(row(&t?)?);
         }
         if index != 0 {
-            let bt = cat.btree(c, index)?;
+            let bt = crate::partsupport::btree(cat, c, index)?;
             let ind = cat.index(index).unwrap();
             // tuplesort_begin_cluster: the index's keys, sorted as stock's
             // tuplesort does (radix sort, abbreviated keys): equal keys
@@ -420,7 +420,7 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
             rows = crate::exec::sort::sort_rows(rows, &keys)?;
         }
     } else {
-        let bt = cat.btree(c, index)?;
+        let bt = crate::partsupport::btree(cat, c, index)?;
         for r in BtScan::new(c, &bt, Vec::new(), false) {
             crate::indexcmds::ctx_check_cancel(ctx)?;
             let (tid, _) = r?;

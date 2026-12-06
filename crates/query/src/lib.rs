@@ -389,6 +389,9 @@ pub struct Session {
     /// The temporary files sorts and hash joins spill to, made on first
     /// use ([`exec::spill`]).
     pub(crate) temp_files: RefCell<Option<std::rc::Rc<storage::buffile::TempFiles>>>,
+    /// A parallel worker's session (`IsParallelWorker`): it starts no
+    /// workers of its own.
+    pub(crate) parallel_worker: bool,
 }
 
 /// What `pg_signal_backend` sends.

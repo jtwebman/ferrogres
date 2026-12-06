@@ -7,6 +7,8 @@ use crate::nodes::Plan;
 use errors::Result;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Node-specific detail lines (`show_sort_info`, `show_hash_info`, ...).
@@ -90,6 +92,33 @@ pub struct Instr {
     // per-session ones); those print as 0.
     pub blocks: (i64, i64),
     pub extra: Extra,
+    /// Gather: the workers its last run launched (`nworkers_launched`).
+    pub launched: u32,
+    /// What each parallel worker counted of this node, by worker number
+    /// (`worker_instrument`); the totals above include it.
+    pub workers: Vec<Instr>,
+}
+
+impl Instr {
+    /// `InstrAggNode`: add a parallel worker's statistics.
+    // matches src/backend/executor/instrument.c InstrAggNode
+    pub fn add(&mut self, o: &Instr) {
+        self.ntuples += o.ntuples;
+        self.nloops += o.nloops;
+        self.startup += o.startup;
+        self.total += o.total;
+        self.nfiltered1 += o.nfiltered1;
+        self.nfiltered2 += o.nfiltered2;
+        self.heap_fetches += o.heap_fetches;
+        self.searches += o.searches;
+        self.exact_pages += o.exact_pages;
+        self.lossy_pages += o.lossy_pages;
+        for (a, b) in self.merged.iter_mut().zip(o.merged) {
+            *a += b;
+        }
+        self.blocks.0 += o.blocks.0;
+        self.blocks.1 += o.blocks.1;
+    }
 }
 
 /// One trigger's firings (`TriggerInstrumentation`).
@@ -114,7 +143,15 @@ pub struct Instrumentation {
     /// Each WITH query's store (disk, bytes): every scan of it shows the
     /// shared one (`show_ctescan_info`).
     pub ctes: RefCell<HashMap<usize, (bool, i64)>>,
+    /// Parallel workers' statistics not yet added ([`Late`]).
+    pub(crate) late: Rc<RefCell<Vec<Late>>>,
 }
+
+/// A parallel worker's statistics as it ended: its number, the leader's
+/// keys of the plan below the Gather and the worker's, in pre-order, and
+/// the worker's statistics by its keys (`ExecParallelRetrieveInstrumentation`
+/// adds them when the Gather shuts down; ours when they are read).
+pub(crate) type Late = (usize, Arc<Vec<usize>>, Vec<usize>, HashMap<usize, Instr>);
 
 /// A plan node's statistics key.
 pub fn key(p: &Plan) -> usize {
@@ -130,6 +167,52 @@ impl Instrumentation {
             alias: RefCell::default(),
             trigs: RefCell::default(),
             ctes: RefCell::default(),
+            late: Rc::default(),
+        }
+    }
+
+    /// Add the parallel workers' statistics that came in.
+    // matches src/backend/executor/execParallel.c ExecParallelRetrieveInstrumentation
+    fn absorb(&self) {
+        let late = std::mem::take(&mut *self.late.borrow_mut());
+        for (n, keys, wkeys, map) in late {
+            let to: HashMap<usize, usize> = wkeys.into_iter().zip(keys.iter().copied()).collect();
+            for (k, w) in map {
+                self.with(to.get(&k).copied().unwrap_or(k), |dst| {
+                    dst.add(&w);
+                    // show_hash_info: the most any participant saw
+                    // (ExecHashAccumInstrumentation)
+                    if let Extra::Hash {
+                        buckets,
+                        buckets_orig,
+                        batches,
+                        batches_orig,
+                        kb,
+                    } = w.extra
+                    {
+                        dst.extra = match std::mem::take(&mut dst.extra) {
+                            Extra::Hash {
+                                buckets: b,
+                                buckets_orig: bo,
+                                batches: n,
+                                batches_orig: no,
+                                kb: k,
+                            } => Extra::Hash {
+                                buckets: b.max(buckets),
+                                buckets_orig: bo.max(buckets_orig),
+                                batches: n.max(batches),
+                                batches_orig: no.max(batches_orig),
+                                kb: k.max(kb),
+                            },
+                            _ => w.extra.clone(),
+                        };
+                    }
+                    if dst.workers.len() <= n {
+                        dst.workers.resize_with(n + 1, Instr::default);
+                    }
+                    dst.workers[n] = w;
+                });
+            }
         }
     }
 
@@ -158,7 +241,13 @@ impl Instrumentation {
         }
     }
 
+    /// Every node's statistics (a parallel worker's, for its leader).
+    pub(crate) fn take_all(&self) -> HashMap<usize, Instr> {
+        std::mem::take(&mut self.map.borrow_mut())
+    }
+
     pub fn get(&self, p: &Plan) -> Option<Instr> {
+        self.absorb();
         self.map.borrow().get(&key(p)).cloned()
     }
 

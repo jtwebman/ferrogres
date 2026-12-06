@@ -31,7 +31,7 @@ use types::{Datum, OutputConfig};
 
 /// A procedural language's entry points (its call handler, validator and
 /// inline handler).
-pub trait ProcLanguage: std::fmt::Debug {
+pub trait ProcLanguage: std::fmt::Debug + Sync {
     /// Call function `f` with `args` (evaluated, in parameter order). The
     /// rows (one row of one value for a scalar result; all rows for a set
     /// unless `!set`, when the first will do) and whether they are whole
@@ -782,6 +782,10 @@ impl<'a> Spi<'a> {
             ));
         }
         crate::aclchk::check_as(cat, self.env.role, self.env.superuser, perms)?;
+        // AcquireExecutorLocks: the plan's relations, at each run; a lock
+        // not held yet takes up committed catalog changes
+        // (matches src/backend/utils/cache/plancache.c AcquireExecutorLocks)
+        self.with_ctx_nosnap(|ctx| crate::lockcmds::lock_query(ctx, query, None))?;
         let snap = self.next_snapshot()?;
         let mut cx = ExecCx::new(
             self.xact.cluster(),

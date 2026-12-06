@@ -233,7 +233,10 @@ impl super::Planner<'_, '_> {
         let consider = self.g.parallel_ok
             && parent
             && (members.iter()).all(|c| {
-                rel_consider_parallel(self.cat, self.q.rte(c.rti), &[]) && safe(self.cat, &c.exprs)
+                // (a subquery member: nothing to check but its columns)
+                (matches!(self.q.rte(c.rti).kind, RteKind::Subquery(_))
+                    || rel_consider_parallel(self.cat, self.q.rte(c.rti), &[]))
+                    && safe(self.cat, &c.exprs)
             });
         if !consider || np.is_empty() {
             return None;
@@ -250,7 +253,9 @@ impl super::Planner<'_, '_> {
             parallel,
             aware,
         };
-        let ties: Vec<usize> = (0..np.len()).collect();
+        // (by range table index: the leftmost UNION ALL leaf's member
+        // entry comes last)
+        let ties: Vec<usize> = members.iter().map(|c| c.rti).collect();
         self.append_partials(np, partial, &ties, &append)
     }
 
@@ -353,55 +358,14 @@ impl super::Planner<'_, '_> {
 }
 
 impl super::Planner<'_, '_> {
-    /// A top-level UNION ALL flattened into an appendrel
-    /// (flatten_simple_union_all) of subquery members `children` (each a
-    /// projection of its leaf's Subquery Scan): add_paths_to_append_rel's
-    /// partial Append of the members' partial paths (a leaf planned under
-    /// a Gather, the Gather taken off; set_subquery_pathlist), and
+    /// A UNION ALL planned as a set operation (one
+    /// flatten_simple_union_all leaves alone) over leaves `children` (each
+    /// a projection of its leaf's Subquery Scan): add_paths_to_append_rel's
+    /// partial Append of the leaves' partial paths ([`ungather`]), and
     /// generate_gather_paths' Gather over it.
-    /// ponytail: a leaf's partial path is only seen when its cheapest
-    /// plan is a Gather.
     pub(super) fn union_gather(&self, children: &[Plan]) -> Option<Plan> {
         if !self.g.parallel_ok {
             return None;
-        }
-        // the leaf's plan with its top Gather taken off
-        fn ungather(cat: &CatalogSnapshot, p: &Plan) -> Option<Plan> {
-            Some(match p {
-                Plan::Result {
-                    tlist,
-                    qual,
-                    child: Some(c),
-                } => Plan::Result {
-                    tlist: tlist.clone(),
-                    qual: qual.clone(),
-                    child: Some(Box::new(ungather(cat, c)?)),
-                },
-                Plan::SubqueryScan {
-                    scanrelid,
-                    ncols,
-                    child,
-                    qual,
-                    level,
-                    projects,
-                } => Plan::SubqueryScan {
-                    scanrelid: *scanrelid,
-                    ncols: *ncols,
-                    child: Box::new(ungather(cat, child)?),
-                    qual: qual.clone(),
-                    level: *level,
-                    projects: *projects,
-                },
-                // (SS_charge_for_initplans: a parallel-unsafe InitPlan
-                // leaves the leaf no partial paths)
-                Plan::Gather {
-                    child,
-                    single_copy: false,
-                    merge,
-                    ..
-                } if merge.is_empty() && init_plans_safe(cat, child) => (**child).clone(),
-                _ => return None,
-            })
         }
         let partial: Vec<Option<Plan>> = children.iter().map(|c| ungather(self.cat, c)).collect();
         let append = |children: Vec<Plan>, parallel, aware| Plan::Append {
@@ -429,6 +393,49 @@ impl super::Planner<'_, '_> {
             merge: Vec::new(),
         })
     }
+}
+
+/// A UNION ALL leaf's partial path: its plan with its top Gather taken
+/// off (set_subquery_pathlist's partial paths of the subquery's final rel).
+/// ponytail: only seen when the leaf's cheapest plan is a Gather.
+pub(super) fn ungather(cat: &CatalogSnapshot, p: &Plan) -> Option<Plan> {
+    Some(match p {
+        Plan::Result {
+            tlist,
+            qual,
+            child: Some(c),
+        } => Plan::Result {
+            tlist: tlist.clone(),
+            qual: qual.clone(),
+            child: Some(Box::new(ungather(cat, c)?)),
+        },
+        Plan::SubqueryScan {
+            scanrelid,
+            ncols,
+            child,
+            qual,
+            level,
+            projects,
+            wholerow,
+        } => Plan::SubqueryScan {
+            scanrelid: *scanrelid,
+            ncols: *ncols,
+            child: Box::new(ungather(cat, child)?),
+            qual: qual.clone(),
+            level: *level,
+            projects: *projects,
+            wholerow: *wholerow,
+        },
+        // (SS_charge_for_initplans: a parallel-unsafe InitPlan
+        // leaves the leaf no partial paths)
+        Plan::Gather {
+            child,
+            single_copy: false,
+            merge,
+            ..
+        } if merge.is_empty() && init_plans_safe(cat, child) => (**child).clone(),
+        _ => return None,
+    })
 }
 
 /// The InitPlans a plan's scans and projections read are parallel safe.
