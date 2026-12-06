@@ -3266,6 +3266,11 @@ fn has_srf(e: &Expr) -> bool {
     matches!(e, Expr::Func(f) if f.funcretset) || e.children().into_iter().any(has_srf)
 }
 
+/// `e` is a set-returning call itself.
+fn bottom_srf_call(e: &Expr) -> bool {
+    matches!(e, Expr::Func(f) if f.funcretset) || matches!(e, Expr::Op(o) if o.opretset)
+}
+
 /// The set-returning calls in `e` that have none in their arguments.
 fn bottom_srfs<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     match e {
@@ -3305,6 +3310,53 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
     };
     if !tlist.iter().any(has_srf) {
         return Ok(Plan::Result { tlist, qual, child });
+    }
+    // An Agg returns the first ProjectSet's input target
+    // (split_pathtarget_at_srfs): the columns the SRFs read, by nesting
+    // level, then those the rest reads, in the order they come up.
+    if qual.is_empty()
+        && let Some(agg) = child.take_if(|c| matches!(&**c, Plan::Agg { layout, .. } if !layout.is_empty()))
+    {
+        fn walk(e: &Expr, cur: &mut Vec<Var>, levels: &mut Vec<Vec<Var>>) -> usize {
+            match e {
+                Expr::Var(v) => {
+                    cur.push(v.clone());
+                    0
+                }
+                _ if bottom_srf_call(e) => {
+                    let mut inner = Vec::new();
+                    let d = (e.children().into_iter())
+                        .map(|c| walk(c, &mut inner, levels))
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    if levels.len() <= d {
+                        levels.resize(d + 1, Vec::new());
+                    }
+                    levels[d].extend(inner);
+                    d
+                }
+                _ => (e.children().into_iter())
+                    .map(|c| walk(c, cur, levels))
+                    .max()
+                    .unwrap_or(0),
+            }
+        }
+        let (mut top, mut levels) = (Vec::new(), vec![Vec::new()]);
+        for e in &tlist {
+            walk(e, &mut top, &mut levels);
+        }
+        let mut vars: Vec<Var> = Vec::new();
+        for v in levels.into_iter().skip(1).flatten().chain(top) {
+            if !vars.iter().any(|x| x.varno == v.varno && x.varattno == v.varattno) {
+                vars.push(v);
+            }
+        }
+        child = Some(Box::new(Plan::Project {
+            layout: vars.iter().map(|v| (v.varno, v.varattno)).collect(),
+            tlist: vars.into_iter().map(Expr::Var).collect(),
+            child: agg,
+        }));
     }
     // no FROM: the SRFs run over a one-row empty Result, as in stock
     let mut qual = Some(qual);
