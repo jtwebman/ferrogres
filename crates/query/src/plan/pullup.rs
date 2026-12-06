@@ -116,9 +116,11 @@ fn collect(q: &Query, n: &JoinNode, s: Slot, out: &mut Vec<Slot>) {
     }
 }
 
-/// `pull_up_subqueries` of a plain SELECT.
+/// `pull_up_subqueries` (prepjointree.c `pull_up_subqueries_recurse`) of
+/// a SELECT, UPDATE, DELETE or MERGE: the result relation is a table
+/// entry, never a subquery, so only the other FROM items are flattened.
 pub(super) fn pull_up_subqueries(cat: &CatalogSnapshot, q: &mut Query) {
-    if q.command_type != CmdType::Select
+    if q.command_type == CmdType::Insert
         || q.set_operations.is_some()
         || !q.row_marks.is_empty()
         || !q.locked.is_empty()
@@ -287,7 +289,10 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     let RteKind::Subquery(sub) = &rte.kind else {
         return;
     };
-    if rte.security_barrier {
+    // ponytail: a MERGE into a view with INSTEAD OF triggers reads the
+    // view's columns by its entry ([`super::merge`]), so it stays; stock
+    // flattens it and reads the old row as ROW(...)
+    if rte.security_barrier || q.command_type == CmdType::Merge && s.rti == q.merge_target() {
         return;
     }
     let mut sub = (**sub).clone();

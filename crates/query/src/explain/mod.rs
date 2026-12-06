@@ -3706,6 +3706,7 @@ impl<'a> Estimator<'a> {
                 returning,
                 wcos,
                 on_conflict,
+                merge,
                 ..
             } => {
                 v.extend(
@@ -3713,6 +3714,14 @@ impl<'a> Estimator<'a> {
                         .filter_map(|w| w.qual.as_ref())
                         .map(|e| (e, p, lvl)),
                 );
+                // mergeActionLists / mergeJoinConditions
+                for m in merge.iter() {
+                    for a in &m.actions {
+                        v.extend(a.qual.iter().map(|e| (e, p, lvl)));
+                        v.extend(a.target_list.iter().map(|t| (&t.expr, p, lvl)));
+                    }
+                    v.extend(m.join_condition.iter().map(|e| (e, p, lvl)));
+                }
                 own(returning, &mut v);
                 // onConflictSet / onConflictWhere
                 if let Some(oc) = on_conflict {

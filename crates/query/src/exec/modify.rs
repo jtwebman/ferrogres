@@ -2773,8 +2773,9 @@ fn ensure_target<'c>(
 
 /// INSERT, UPDATE or DELETE on a view with INSTEAD OF triggers
 /// (`ExecIRInsertTriggers` and friends): the triggers do the writing.
-/// UPDATE and DELETE rows end with the old row (the rewriter's junk
-/// columns; `ExecModifyTable`'s wholerow attribute).
+/// UPDATE rows start with the SET columns; UPDATE and DELETE rows then
+/// have the old row (`ExecModifyTable`'s wholerow attribute), the row
+/// marks and RETURNING's columns of other relations.
 fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     let Plan::ModifyTable {
         operation,
@@ -2784,6 +2785,7 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         returning,
         child,
         wcos,
+        nmarks,
         ..
     } = plan
     else {
@@ -2803,8 +2805,7 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         .collect();
     layout.insert((*rti, -1), n);
     layout.insert((*rti, -6), n + 1);
-    // then the FROM/USING tables' columns RETURNING reads, which come
-    // before the old row (whole_row_junk, instead_target)
+    // then the FROM/USING tables' columns RETURNING reads
     let extras = match operation {
         CmdType::Insert => Vec::new(),
         _ => crate::analyze::returning_extras(*rti, returning),
@@ -2827,25 +2828,30 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     rt.before_statement(cx, event, None)?;
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
-    while let Some(input) = node.next(cx)? {
+    while let Some(mut input) = node.next(cx)? {
         cx.check_cancel()?;
-        let extra: Row = match operation {
-            CmdType::Insert => Vec::new(),
-            _ => input[input.len() - n - nx..input.len() - n].to_vec(),
-        };
-        let (mut new, old) = match operation {
+        let (mut new, old, extra) = match operation {
             CmdType::Insert => {
                 let mut row: Row = vec![None; n];
                 for (v, &a) in input.into_iter().zip(attnums) {
                     row[a as usize - 1] = v;
                 }
-                (Some(row), None)
+                (Some(row), None, Vec::new())
             }
-            CmdType::Update => (
-                Some(input[..n].to_vec()),
-                Some(input[input.len() - n..].to_vec()),
-            ),
-            _ => (None, Some(input[input.len() - n..].to_vec())),
+            _ => {
+                let extra = input.split_off(input.len() - nx);
+                input.truncate(input.len() - nmarks);
+                let whole = input.pop().flatten().expect("the old row");
+                let old = super::record::deform_io(&cx.io, &whole)?.vals;
+                let new = (*operation == CmdType::Update).then(|| {
+                    let mut row = old.clone();
+                    for (v, &a) in input.into_iter().zip(attnums) {
+                        row[a as usize - 1] = v;
+                    }
+                    row
+                });
+                (new, Some(old), extra)
+            }
         };
         if !rt.before_row(cx, INSTEAD, event, old.as_ref(), new.as_mut(), None)? {
             continue;

@@ -103,9 +103,9 @@ fn view_marker(cat: &catalog::CatalogSnapshot, q: &mut Query, rti: usize) -> Exp
     var(rti, n as i16, BOOL, -1, 0)
 }
 
-/// Join the target to the source (outer joins for NOT MATCHED actions)
-/// and make the target list the ModifyTable reads (see [`MergePlan`]).
-pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Query) -> MergePlan {
+/// The join type the actions need, and whether there are NOT MATCHED BY
+/// SOURCE actions.
+fn merge_jointype(q: &Query) -> (JoinType, bool) {
     let mut have = [false; 3];
     for a in &q.merge_action_list {
         if a.command != Cmd::Nothing {
@@ -120,6 +120,15 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
         (false, true) => JoinType::Right,
         (false, false) => JoinType::Inner,
     };
+    (jointype, by_source)
+}
+
+/// `transform_MERGE_to_join`, before the pull-ups: the target joins the
+/// source (outer joins for NOT MATCHED actions) under a `*MERGE*` join
+/// entry. The join condition stays for the executor only with NOT MATCHED
+/// BY SOURCE actions (it tells them from MATCHED ones).
+pub(super) fn merge_join(q: &mut Query) {
+    let (jointype, by_source) = merge_jointype(q);
     q.rtable.push(RangeTblEntry {
         kind: RteKind::Join {
             jointype,
@@ -136,25 +145,38 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
         tablesample: None,
     });
     let joinrti = q.rtable.len();
-    let rti = q.merge_target();
     let source = q.jointree.fromlist.remove(0);
-    let marker = if by_source {
-        source_marker(q, &source)
-    } else {
-        None
+    let cond = match by_source {
+        true => q.merge_join_condition.clone(),
+        false => q.merge_join_condition.take(),
     };
-    let cond = q.merge_join_condition.take();
     q.jointree = FromExpr {
         fromlist: vec![JoinNode::Join(Box::new(JoinTree {
             jointype,
-            larg: JoinNode::Rel(rti),
+            larg: JoinNode::Rel(q.merge_target()),
             rarg: source,
-            quals: cond.clone(),
+            quals: cond,
             rtindex: joinrti,
             info: Default::default(),
         }))],
         quals: None,
     };
+}
+
+/// The rest of `transform_MERGE_to_join` and preprocess_targetlist, after
+/// the pull-ups flattened the source ([`merge_join`] made the join): the
+/// target list the ModifyTable reads (see [`MergePlan`]).
+pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Query) -> MergePlan {
+    let (_, by_source) = merge_jointype(q);
+    let rti = q.merge_target();
+    // (with NOT MATCHED BY SOURCE actions the join is an outer one, which
+    // the pull-ups keep)
+    let source = match &q.jointree.fromlist[..] {
+        [JoinNode::Join(j)] if by_source => Some(j.rarg.clone()),
+        _ => None,
+    };
+    let marker = source.and_then(|s| source_marker(q, &s));
+    let cond = q.merge_join_condition.take();
     let actions = std::mem::take(&mut q.merge_action_list);
     let join_condition = (by_source && marker.is_none()).then_some(cond).flatten();
 
