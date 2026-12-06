@@ -1980,6 +1980,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ (subselect/sublink code), crates/query/src/exec/ only for SubPlan fixes
 - done when: subselect hunks grouped by cause in a note; any wrong-result or error hunk fixed; the largest plan-shape group(s) fixed; hunk count down substantially without new failures in passlist files.
 
+### P1-289 P1-287 leftovers: partitioned UNION ALL leaves with run-time pruning, InitPlan quals pushdown, ORDER BY expression Merge Append
+- status: todo
+- deps: P1-287
+- owns: crates/query/src/plan/ (pullup.rs, inherit.rs, mod.rs qual_pushdown_safe), crates/query/src/exec/ (Append pruning)
+- done when: partitioned leaves flatten with several prune groups per Append (AppendPrune holds one relid today; executor mask and "Subplans Removed"; partition_prune ab_q6/4232/4270); qual_pushdown_safe accepts InitPlan Params like stock (only real SubPlans refuse); Append outputs computed ORDER BY keys for Merge Append (inherit 1927/1957/1999); top-level UNION ALL ORDER BY picks Sort vs Incremental Sort like stock (inherit 2101-2135); LATERAL leaves stock pulls up (join 10236/10268/10845/10879); Memoize missing on join 5085/5123.
+
+### P1-290 join regress round 2 (143 hunks): triage again, wrong results first, then the largest groups
+- status: doing (p1-290)
+- deps: none
+- owns: crates/query/src/plan/ (join paths, analyzejoins.rs, costing as needed)
+- done when: join hunks grouped by cause in a note (P1-266's groups are stale); any wrong-result or error hunk fixed; the two largest plan-shape groups fixed; hunk count down substantially without new failures in passlist files.
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57, slice 1: temp files + sort + hash join)
 - deps: none
@@ -2154,7 +2166,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: that query returns stock's rows; audited guards match upstream; stock test 0 diffs.
 
 ### P1-180 self-join elimination
-- status: todo
+- status: done (superseded by P1-233)
 - deps: —
 - owns: crates/query (plan: analyzejoins.rs)
 - do: analyzejoins.c remove_useless_self_joins / enable_self_join_elimination (~42 hunks in join's self-join section): EC-derived self-join clauses, rewrite the removed rel's Vars to the kept one, `x = x` → `x IS NOT NULL`, rowmark transfer, outer-join side checks.
