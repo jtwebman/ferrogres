@@ -2011,6 +2011,36 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         if relkind == b'f' {
             return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
         }
+        let mut children = p.inh.remove(&q.result_relation).unwrap_or_default();
+        if !children.is_empty()
+            && matches!(q.command_type, CmdType::Update | CmdType::Delete)
+            && let Plan::Result {
+                tlist,
+                child: Some(c),
+                ..
+            } = &mut plan
+            && matches!(&**c, Plan::Dummy { relids, .. } if relids.len() == 1)
+            && tlist.len() == q.target_list.len()
+        {
+            // grouping_planner: every member was excluded, so the parent is
+            // the one target. Its row identity columns: a partitioned
+            // table's (all partitions pruned, expand_partitioned_rtentry)
+            // are its own ctid; an inheritance tree's are NULL (setrefs.c,
+            // ROWID_VARs of a childless Result).
+            children.clear();
+            let rowid = |name: &str| {
+                (q.target_list.iter())
+                    .position(|t| t.resjunk && t.resname.as_deref() == Some(name))
+            };
+            if let (Some(oid), Some(ctid)) = (rowid("tableoid"), rowid("ctid")) {
+                if relkind == b'p' {
+                    tlist.remove(oid);
+                } else {
+                    tlist[oid] = crate::analyze::null_const(26);
+                    tlist[ctid] = crate::analyze::null_const(27);
+                }
+            }
+        }
         plan = Plan::ModifyTable {
             operation: q.command_type,
             relid,
@@ -2026,7 +2056,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             epq_marks,
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
-            children: p.inh.remove(&q.result_relation).unwrap_or_default(),
+            children,
             on_conflict: match &q.on_conflict {
                 Some(oc) => Some(Box::new(OnConflictPlan {
                     action: oc.action,

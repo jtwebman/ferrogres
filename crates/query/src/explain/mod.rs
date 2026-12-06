@@ -5002,8 +5002,11 @@ impl<'a> Estimator<'a> {
             let tc = self.qual_cost(tl.iter());
             e.startup += tc.startup;
             e.total += tc.startup + tc.per_tuple * e.rows;
-            // a dummy scan has an empty reltarget
-            if !matches!(p, Plan::Dummy { relids, .. } if relids.len() == 1) {
+            // a dummy scan has an empty reltarget (set_dummy_rel_pathlist),
+            // kept unless a projection computes something
+            if !matches!(p, Plan::Dummy { relids, .. } if relids.len() == 1)
+                || tl.iter().any(|e| !matches!(e, Expr::Var(_)))
+            {
                 // an Agg's grouping columns are its input's
                 let tl: Vec<Expr> = match p {
                     Plan::Agg { group, child, .. } => (tl.iter())
