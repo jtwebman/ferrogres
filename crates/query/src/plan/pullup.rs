@@ -1412,8 +1412,7 @@ pub(super) struct UnionLeaf {
 /// WHERE), nested UNION ALL subqueries flattened into one list; a leaf
 /// that doesn't pull up is a subquery member. The leaves are range table
 /// entries of `sq`'s level.
-/// ponytail: a leaf reading an outer level or a partitioned table (its
-/// members would lose partition pruning) stays a subquery member.
+/// ponytail: a leaf reading an outer level stays a subquery member.
 pub(super) fn union_all_leaves(cat: &CatalogSnapshot, sq: &Query) -> Option<Vec<UnionLeaf>> {
     let op = sq.set_operations.as_deref()?;
     if sq.command_type != CmdType::Select
@@ -1560,6 +1559,11 @@ fn pulled_leaf(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
     match &rte.kind {
         RteKind::Relation {
             relkind: b'r' | b'm',
+            ..
+        }
+        | RteKind::Relation {
+            relkind: b'p',
+            inh: true,
             ..
         } => {
             let exprs = (tl.into_iter().cloned())

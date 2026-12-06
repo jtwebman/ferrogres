@@ -2508,13 +2508,14 @@ impl<'a> Solver<'_, 'a> {
             )
             .ok()?;
             if (rt.mutable || rt.exec_param) && !rt.contradictory {
-                prune = Some(Box::new(AppendPrune {
+                prune = vec![AppendPrune {
                     relid: ir.relid,
+                    rti: r,
                     quals,
                     parts: ir.members.iter().map(|(c, _)| c.relid).collect(),
                     initial: rt.mutable,
                     exec: rt.exec_param,
-                }));
+                }];
             }
         }
         let plan = Plan::Append {

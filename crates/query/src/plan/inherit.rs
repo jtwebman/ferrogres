@@ -15,9 +15,14 @@ use std::collections::HashMap;
 const OIDOID: storage::Oid = 26;
 const BOOLOID: storage::Oid = 16;
 
-/// Each inheritance parent's scanned members, and each partitioned
-/// table's sub-partitioned partitions (at any depth).
-type Expanded = (HashMap<usize, Vec<InhChild>>, HashMap<usize, Vec<InhChild>>);
+/// Each inheritance parent's scanned members, each partitioned
+/// table's sub-partitioned partitions (at any depth), and each UNION ALL
+/// appendrel's partitioned leaves.
+type Expanded = (
+    HashMap<usize, Vec<InhChild>>,
+    HashMap<usize, Vec<InhChild>>,
+    UnionParts,
+);
 
 /// Add the member tables of each inheritance parent to `q`'s range table
 /// (`expand_inherited_rtentry`; `inh` is only kept if `relhassubclass`,
@@ -160,11 +165,38 @@ pub(super) fn expand_inherited_tables(
     // a UNION ALL appendrel's members: its leaves' tables, an inheritance
     // parent's members in its place (accumulate_append_subpath flattens
     // the nested Appends)
+    let mut parts = UnionParts::new();
     for (rti, kids) in unions {
         let mut members = Vec::new();
         for (lrti, exprs) in kids {
+            let partitioned = match q.rte(lrti).kind {
+                RteKind::Relation {
+                    relid,
+                    relkind: b'p',
+                    ..
+                } => Some(relid),
+                _ => None,
+            };
             match out.remove(&lrti) {
+                // (a partitioned table without partitions has no members)
+                None if partitioned.is_some() => {}
                 Some(cs) => members.extend(cs.iter().map(|c| {
+                    if let Some(relid) = partitioned {
+                        let part = UnionPart {
+                            leaf: InhChild {
+                                rti: lrti,
+                                relid,
+                                attmap: Vec::new(),
+                                exprs: exprs.clone(),
+                            },
+                            members: Vec::new(),
+                        };
+                        let ps = parts.entry(rti).or_default();
+                        if ps.last().is_none_or(|p| p.leaf.rti != lrti) {
+                            ps.push(part);
+                        }
+                        ps.last_mut().unwrap().members.push(c.rti);
+                    }
                     InhChild {
                         rti: c.rti,
                         relid: c.relid,
@@ -221,8 +253,21 @@ pub(super) fn expand_inherited_tables(
         q.target_list[at..].rotate_left(2);
         super::renumber_junk(&mut q.target_list);
     }
-    Ok((out, mid_out))
+    Ok((out, mid_out, parts))
 }
+
+/// A partitioned UNION ALL leaf flattened into its appendrel: `leaf` is
+/// its table with the appendrel's columns over it, `members` the range
+/// table entries of its partitions among the appendrel's members. It
+/// prunes them itself (`prune_append_rel_partitions` of the child
+/// appendrel, a `PartitionedRelPruneInfo` of the Append).
+pub(super) struct UnionPart {
+    pub leaf: InhChild,
+    pub members: Vec<usize>,
+}
+
+/// Per UNION ALL appendrel: its partitioned leaves.
+pub(super) type UnionParts = HashMap<usize, Vec<UnionPart>>;
 
 /// A UNION ALL appendrel parent and its leaves (each a range table index
 /// and the parent's columns over it).
@@ -524,6 +569,76 @@ impl MemberScan {
 }
 
 impl Planner<'_, '_> {
+    /// `set_append_rel_size` of the partitioned leaves of UNION ALL
+    /// appendrel `rti` with its quals `qual`: plan-time pruning of their
+    /// partitions (`prune_append_rel_partitions`), and the run-time
+    /// pruning each leaf gives the Append (make_partition_pruneinfo), with
+    /// its members' range table entries.
+    pub(super) fn prune_union_parts(
+        &mut self,
+        rti: usize,
+        qual: &[Expr],
+    ) -> Result<Vec<(AppendPrune, Vec<usize>)>> {
+        use super::partprune::{Target, prune};
+        let mut out = Vec::new();
+        if qual.is_empty() || !self.g.env.is_some_and(|e| e.enable.partition_pruning) {
+            return Ok(out);
+        }
+        let Some(parts) = self.union_parts.get(&rti) else {
+            return Ok(out);
+        };
+        let mut gone = Vec::new();
+        for part in parts {
+            let leaf = &part.leaf;
+            let Some(mq) = union_member_quals(self.cat, rti, leaf, qual) else {
+                continue;
+            };
+            if mq.is_empty() {
+                continue;
+            }
+            let none = &mut |_: &Expr| unreachable!("the planner prunes with constants only");
+            let p = prune(
+                self.cat,
+                leaf.relid,
+                leaf.rti,
+                &mq,
+                Target::Planner,
+                none,
+                None,
+            )?;
+            let kept: Vec<usize> = (self.inh[&rti].iter())
+                .filter(|c| part.members.contains(&c.rti) && p.leaves.contains(&c.relid))
+                .map(|c| c.rti)
+                .collect();
+            gone.extend(part.members.iter().filter(|m| !kept.contains(m)));
+            let rt = prune(
+                self.cat,
+                leaf.relid,
+                leaf.rti,
+                &mq,
+                Target::Check,
+                none,
+                None,
+            )?;
+            if (rt.mutable || rt.exec_param) && !rt.contradictory {
+                let pr = AppendPrune {
+                    relid: leaf.relid,
+                    rti: leaf.rti,
+                    quals: mq,
+                    parts: Vec::new(),
+                    initial: rt.mutable,
+                    exec: rt.exec_param,
+                };
+                out.push((pr, kept));
+            }
+        }
+        self.inh
+            .get_mut(&rti)
+            .unwrap()
+            .retain(|c| !gone.contains(&c.rti));
+        Ok(out)
+    }
+
     /// A member's scan parts: `cols` and `qual` over its columns
     /// (`set_append_rel_size`'s translated `baserestrictinfo`).
     fn member_scan(
@@ -862,10 +977,25 @@ impl Planner<'_, '_> {
                 && !c.exprs.is_empty()
                 && c.exprs.iter().all(|e| e.vars().is_empty())
             {
-                let plan = Plan::Result {
-                    tlist: Vec::new(),
-                    qual: mq,
-                    child: None,
+                // (create_resultscan_plan: the volatile quals are its own
+                // resconstantqual, under the others' gating Result)
+                let (vol, one): (Vec<Expr>, Vec<Expr>) =
+                    (mq.into_iter()).partition(|e| super::cost::func_volatility(self.cat, e, b'v'));
+                let plan = match (one.is_empty(), vol.is_empty()) {
+                    (false, false) => Plan::Result {
+                        tlist: Vec::new(),
+                        qual: one,
+                        child: Some(Box::new(Plan::Result {
+                            tlist: Vec::new(),
+                            qual: vol,
+                            child: None,
+                        })),
+                    },
+                    _ => Plan::Result {
+                        tlist: Vec::new(),
+                        qual: if vol.is_empty() { one } else { vol },
+                        child: None,
+                    },
                 };
                 self.union_subs.insert(c.rti, vec![(plan, Vec::new())]);
                 continue;
@@ -1044,11 +1174,11 @@ impl Planner<'_, '_> {
                     let project = |sub: &Plan| {
                         let ncols = match sub {
                             Plan::SubqueryScan { ncols, .. } => ncols,
-                            Plan::Result { qual, .. } => {
+                            Plan::Result { qual, child, .. } => {
                                 return Plan::Result {
                                     tlist: tlist.clone(),
                                     qual: qual.clone(),
-                                    child: None,
+                                    child: child.clone(),
                                 };
                             }
                             _ => unreachable!("subquery member"),
@@ -1166,7 +1296,7 @@ impl Planner<'_, '_> {
             apprelid: rti,
             relid: self.q.rte_relid(rti),
             cols: cols.clone(),
-            prune: None,
+            prune: Vec::new(),
             merge,
             ordered,
         };

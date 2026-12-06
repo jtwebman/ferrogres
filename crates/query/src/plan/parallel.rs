@@ -259,7 +259,7 @@ impl super::Planner<'_, '_> {
             apprelid: rti,
             relid: self.q.rte_relid(rti),
             cols: cols.to_vec(),
-            prune: None,
+            prune: Vec::new(),
             merge: Vec::new(),
             ordered: false,
             parallel,

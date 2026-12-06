@@ -611,9 +611,9 @@ impl Planner<'_, '_> {
                             apprelid: 1..,
                             merge,
                             parallel: 0,
-                            prune: None,
+                            prune,
                             ..
-                        } if merge.is_empty() => children,
+                        } if merge.is_empty() && prune.is_empty() => children,
                         p => vec![p],
                     };
                 }
@@ -641,7 +641,7 @@ impl Planner<'_, '_> {
             apprelid: c.rti,
             relid: c.relid,
             cols,
-            prune: None,
+            prune: Vec::new(),
             merge: Vec::new(),
             ordered: false,
             parallel: 0,
@@ -1676,7 +1676,7 @@ impl Builder<'_> {
             apprelid: 0,
             relid: 0,
             cols: relids.iter().map(|&r| r as i16).collect(),
-            prune: None,
+            prune: Vec::new(),
             merge: Vec::new(),
             ordered: false,
             parallel: 0,

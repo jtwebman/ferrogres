@@ -2444,7 +2444,7 @@ pub enum Plan {
         apprelid: usize,
         relid: storage::Oid,
         cols: Vec<i16>,
-        prune: Option<Box<AppendPrune>>,
+        prune: Vec<AppendPrune>,
         merge: Vec<SortKey>,
         ordered: bool,
         parallel: u32,
@@ -2717,15 +2717,19 @@ pub struct ScanCost {
 /// Run-time pruning of a partitioned table's Append (`PartitionPruneInfo`):
 /// its quals use stable functions or Params, so the executor prunes again
 /// when it starts (initial pruning) and, with `PARAM_EXEC` values, at
-/// each (re)scan (exec-time pruning).
+/// each (re)scan (exec-time pruning). An Append has one per partitioned
+/// table it scans (a UNION ALL of several: make_partition_pruneinfo's
+/// `prunerelinfos`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppendPrune {
     /// The partitioned table.
     pub relid: Oid,
-    /// Its scan's quals (over its columns, as Vars of the Append's
-    /// `apprelid`).
+    /// Its range table entry (the Append's `apprelid` unless it is a
+    /// UNION ALL leaf).
+    pub rti: usize,
+    /// Its scan's quals (over its columns, as Vars of `rti`).
     pub quals: Vec<Expr>,
-    /// Per child: the partition it scans.
+    /// Per child: the partition it scans (0: not this table's, kept).
     pub parts: Vec<Oid>,
     /// Initial pruning can remove children (some quals have stable
     /// functions or external Params), not only exec-time pruning.

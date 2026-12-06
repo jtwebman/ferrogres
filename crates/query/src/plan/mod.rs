@@ -1919,7 +1919,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
-    let (inh, inh_mid) = expand_inherited_tables(g.cat, &mut q, g.env)?;
+    let (inh, inh_mid, union_parts) = expand_inherited_tables(g.cat, &mut q, g.env)?;
     let q = &q;
     let mut p = Planner {
         cat: g.cat,
@@ -1953,6 +1953,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         eager_inputs: Vec::new(),
         union_subs: HashMap::new(),
         pw_input: None,
+        union_parts,
     };
     let cat = p.cat;
 
@@ -2658,6 +2659,8 @@ struct Planner<'a, 'g> {
     /// partition key expressions (`partexprs`) and their collations, for
     /// partitionwise aggregation.
     pw_input: Option<(Plan, Vec<Vec<Expr>>, Vec<Oid>)>,
+    /// The partitioned leaves of each UNION ALL appendrel.
+    union_parts: inherit::UnionParts,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their
@@ -2838,11 +2841,9 @@ fn ec_order(cat: &CatalogSnapshot, quals: Vec<Expr>) -> Vec<Expr> {
             && o.args.len() == 2
             && cat.oper(o.opno).is_some_and(|op| op.oprcanmerge)
             && !cost::func_volatility(cat, e, b'v')
-            && !has_sub(e)
+            && !has_sublink(e)
+            && !has_correlated_subplan(e)
     };
-    fn has_sub(e: &Expr) -> bool {
-        matches!(e, Expr::SubPlan(_) | Expr::SubLink(_)) || e.children().into_iter().any(has_sub)
-    }
     let (ec, rest): (Vec<Expr>, Vec<Expr>) = quals.into_iter().partition(is_ec);
     rest.into_iter().chain(ec).collect()
 }
@@ -3441,8 +3442,8 @@ fn fully_sorted_on_top(p: &Plan) -> bool {
 /// createplan.c `is_projection_capable_plan`), and the scan is returned.
 fn unwrap_virtual(p: Plan, tlist: &mut [Expr], qual: &mut [Expr]) -> Plan {
     // (an inheritance parent's members compute them: their Vars differ)
-    let is_virt = matches!(&p, Plan::Append { apprelid, children, prune: None, .. }
-        if *apprelid > 0 && matches!(children.as_slice(),
+    let is_virt = matches!(&p, Plan::Append { apprelid, children, prune, .. }
+        if prune.is_empty() && *apprelid > 0 && matches!(children.as_slice(),
             [Plan::Result { tlist: vt, child: Some(_), .. }]
                 if vt.iter().all(|e| e.vars().iter().all(|v| v.varno == *apprelid))));
     if !is_virt {
@@ -3531,7 +3532,7 @@ fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
             apprelid: *apprelid,
             relid: *relid,
             cols: cols.clone(),
-            prune: None,
+            prune: Vec::new(),
             merge: Vec::new(),
             ordered: false,
             parallel: 0,
@@ -6374,7 +6375,7 @@ impl Planner<'_, '_> {
             // a plain table's scan computing them: no inheritance tree
             relid: 0,
             cols: out.clone(),
-            prune: None,
+            prune: Vec::new(),
             merge: Vec::new(),
             ordered: false,
             parallel: 0,
@@ -6695,6 +6696,7 @@ impl Planner<'_, '_> {
                 let mut scan = self.inh_scan(rti, qual.clone())?;
                 let pr = AppendPrune {
                     relid,
+                    rti,
                     quals: qual,
                     parts: Vec::new(),
                     initial: rt.mutable,
@@ -6727,6 +6729,7 @@ impl Planner<'_, '_> {
                     // CHECK constraints refute, is left out
                     // (relation_excluded_by_constraints of each member)
                     let excl = self.g.env.map(|e| e.enable.constraint_exclusion);
+                    let prune = self.prune_union_parts(rti, &qual)?;
                     let mut keep = Vec::new();
                     for c in &self.inh[&rti] {
                         let Some(mq) = inherit::union_member_quals(self.cat, rti, c, &qual) else {
@@ -6749,7 +6752,21 @@ impl Planner<'_, '_> {
                         let scan = self.inherited_scan(rti, Vec::new())?;
                         return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
                     }
-                    return Ok((self.inh_scan(rti, qual)?, params));
+                    let mut scan = self.inh_scan(rti, qual)?;
+                    // (setrefs.c removes an Append of one member, its pruning too)
+                    if self.inh[&rti].len() > 1 {
+                        for (pr, rtis) in &prune {
+                            let members: Vec<InhChild> = (self.inh[&rti].iter())
+                                .filter(|c| rtis.contains(&c.rti))
+                                .cloned()
+                                .collect();
+                            attach_prune(&mut scan, rti, &members, pr);
+                            if let Some(p) = self.partial.as_mut() {
+                                attach_prune(p, rti, &members, pr);
+                            }
+                        }
+                    }
+                    return Ok((scan, params));
                 }
                 // A partitioned table without partitions, or with ONLY:
                 // nothing to scan (set_rel_size → set_dummy_rel_pathlist).
@@ -7331,7 +7348,7 @@ impl Planner<'_, '_> {
                 apprelid: 0,
                 relid: 0,
                 cols: Vec::new(),
-                prune: None,
+                prune: Vec::new(),
                 merge,
                 ordered: false,
                 parallel: 0,
@@ -7408,7 +7425,7 @@ impl Planner<'_, '_> {
                     apprelid: 0,
                     relid: 0,
                     cols: Vec::new(),
-                    prune: None,
+                    prune: Vec::new(),
                     merge: Vec::new(),
                     ordered: false,
                     parallel: 0,
@@ -7472,7 +7489,7 @@ impl Planner<'_, '_> {
                         apprelid: 0,
                         relid: 0,
                         cols: Vec::new(),
-                        prune: None,
+                        prune: Vec::new(),
                         merge: keys.clone(),
                         ordered: false,
                         parallel: 0,
@@ -8231,9 +8248,9 @@ fn is_inh_parent(cat: &CatalogSnapshot, k: &RteKind) -> bool {
         if relkind == b'p' || cat.rel(relid).is_some_and(|c| c.relhassubclass))
 }
 
-/// Sets `pr` as the run-time pruning of each Append of parent `rti`'s
-/// `members` in `p` (through a Gather), each child's partition found from
-/// the member table it scans.
+/// Adds `pr` to the run-time pruning of each Append of parent `rti` in
+/// `p` (through a Gather), each child's partition found from the member
+/// table of `members` it scans (0: none, the child stays).
 fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune) {
     fn member(p: &Plan, members: &[InhChild]) -> Option<Oid> {
         let r = match p {
@@ -8255,13 +8272,15 @@ fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune
             children,
             prune,
             ..
-        } if *apprelid == rti && prune.is_none() => {
-            let parts: Option<Vec<Oid>> = children.iter().map(|c| member(c, members)).collect();
-            if let Some(parts) = parts {
-                *prune = Some(Box::new(AppendPrune {
+        } if *apprelid == rti && !prune.iter().any(|g| g.rti == pr.rti) => {
+            let parts: Vec<Oid> = (children.iter())
+                .map(|c| member(c, members).unwrap_or(0))
+                .collect();
+            if parts.iter().any(|&o| o != 0) {
+                prune.push(AppendPrune {
                     parts,
                     ..pr.clone()
-                }));
+                });
             }
         }
         Plan::Gather { child, .. } => attach_prune(child, rti, members, pr),
