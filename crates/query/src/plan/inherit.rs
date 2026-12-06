@@ -1293,18 +1293,17 @@ impl Planner<'_, '_> {
         // plain Append ordered (backwards for the descending order)
         let mut want = order.map(|o| o.0).filter(|w| !w.pathkeys.is_empty());
         let (mut asc, mut desc) = (false, false);
-        let mut nested = Vec::new();
-        if let Some(w) = want
-            && let Some((pk, partial, subs)) = self.partition_pathkeys(rti, &qual, &w.pathkeys)?
-            // (a sub-partitioned partition's Merge Append needs keys)
-            && (subs.is_empty() || !merge.is_empty())
-        {
-            nested = subs;
+        let (mut nested, mut in_order) = (Vec::new(), Vec::new());
+        // (asc, desc): partition pathkeys `pk` (cut short: `partial`) give
+        // order `wanted` forwards or backwards
+        let direction = |pk: &[super::indxpath::PathKey],
+                         partial: bool,
+                         wanted: &[super::indxpath::PathKey]| {
             let within = |a: &[super::indxpath::PathKey], b: &[super::indxpath::PathKey]| {
                 a.len() <= b.len() && a == &b[..a.len()]
             };
             let fits = |pp: &[super::indxpath::PathKey]| {
-                within(&w.pathkeys, pp) || (!partial && within(pp, &w.pathkeys))
+                within(wanted, pp) || (!partial && within(pp, wanted))
             };
             let flipped: Vec<_> = (pk.iter())
                 .map(|k| super::indxpath::PathKey {
@@ -1313,12 +1312,38 @@ impl Planner<'_, '_> {
                     ..k.clone()
                 })
                 .collect();
-            asc = fits(&pk);
-            desc = !asc && fits(&flipped);
+            let asc = fits(pk);
+            (asc, !asc && fits(&flipped))
+        };
+        if let Some(w) = want
+            && let Some((pk, partial, subs)) = self.partition_pathkeys(rti, &qual, &w.pathkeys)?
+            // (a sub-partitioned partition's Merge Append needs keys)
+            && (subs.is_empty() || !merge.is_empty())
+        {
+            (asc, desc) = direction(&pk, partial, &w.pathkeys);
+            // a sub-partitioned partition in key order too: its own
+            // ordered Append (generate_orderedappend_paths of the child)
+            let mids = self.inh_mid.get(&rti).map_or(&[][..], |m| &m[..]);
+            for &o in &subs {
+                let Some(mid) = mids.iter().find(|m| m.relid == o) else {
+                    continue;
+                };
+                let mut keys = w.pathkeys.clone();
+                keys.iter_mut()
+                    .for_each(|k| translate(&mut k.expr, rti, mid));
+                if let Some((pk2, partial2, subs2)) =
+                    self.part_order(o, mid.rti, rti, &[], &keys)?
+                    && subs2.is_empty()
+                    && direction(&pk2, partial2, &keys) == (asc, desc)
+                {
+                    in_order.push(o);
+                }
+            }
+            nested = subs;
         }
         // (an ordered Append's members sort on expressions themselves,
         // unless a nested Merge Append needs them)
-        if (asc || desc) && !mexprs.is_empty() && nested.is_empty() {
+        if (asc || desc) && !mexprs.is_empty() && nested.iter().all(|o| in_order.contains(o)) {
             merge.clear();
             mexprs.clear();
         }
@@ -1510,17 +1535,13 @@ impl Planner<'_, '_> {
             else {
                 continue;
             };
+            let keys = (&merge[..len.min(merge.len())], &mexprs[..]);
+            let subs = (&nested[..], &in_order[..], desc);
             let (total, startup) = match nested.is_empty() {
                 true => (total, startup),
                 false => (
-                    self.nest_subpartitions(rti, &cols, &nested, total, (&merge[..len], &mexprs))?,
-                    self.nest_subpartitions(
-                        rti,
-                        &cols,
-                        &nested,
-                        startup,
-                        (&merge[..len], &mexprs),
-                    )?,
+                    self.nest_subpartitions(rti, &cols, subs, total, keys)?,
+                    self.nest_subpartitions(rti, &cols, subs, startup, keys)?,
                 ),
             };
             let differ = total != startup;
@@ -1800,6 +1821,19 @@ impl Planner<'_, '_> {
         else {
             return Ok(None);
         };
+        self.part_order(relid, rti, rti, quals, wanted)
+    }
+
+    /// [`Self::partition_pathkeys`] of partitioned table `relid`, its key
+    /// over entry `krti`, of appendrel `rti`.
+    fn part_order(
+        &self,
+        relid: storage::Oid,
+        krti: usize,
+        rti: usize,
+        quals: &[Expr],
+        wanted: &[super::indxpath::PathKey],
+    ) -> Result<Option<PartitionOrder>> {
         let key = crate::partition::part_key(self.cat, relid)?;
         let desc = crate::partition::part_desc(self.cat, &key, relid)?;
         let Some(b) = &desc.bounds else {
@@ -1820,9 +1854,8 @@ impl Planner<'_, '_> {
             match n {
                 0 => {}
                 1 => live.push(i),
-                // a sub-partitioned partition's own Merge Append inside
-                // the ordered Append (ponytail: not its own ordered Append
-                // when its partitions are in key order too)
+                // a sub-partitioned partition's own Merge Append (or
+                // ordered Append) inside the ordered Append
                 _ => {
                     live.push(i);
                     nested.push(o);
@@ -1861,9 +1894,9 @@ impl Planner<'_, '_> {
         for k in &key.cols {
             let mut expr = match &k.expr {
                 Some(e) => e.clone(),
-                None => var(rti, k.attnum, k.typid, k.typmod, k.typcoll),
+                None => var(krti, k.attnum, k.typid, k.typmod, k.typcoll),
             };
-            set_varno(&mut expr, rti);
+            set_varno(&mut expr, krti);
             let pk = super::indxpath::PathKey {
                 expr,
                 opfamily: k.opfamily,
@@ -1902,12 +1935,14 @@ impl Planner<'_, '_> {
     /// sub-partitioned partitions `nested`'s leaves merged by their own
     /// Merge Append (`generate_orderedappend_paths` keeps a child rel's
     /// MergeAppend path: get_singleton_append_subpath), on `merge` over
-    /// the members' columns `cols` and computed keys `mexprs`.
+    /// the members' columns `cols` and computed keys `mexprs`; those
+    /// `in_order` appended by their own ordered Append (backwards if
+    /// `desc`).
     fn nest_subpartitions(
         &self,
         rti: usize,
         cols: &[i16],
-        nested: &[storage::Oid],
+        (nested, in_order, desc): (&[storage::Oid], &[storage::Oid], bool),
         children: Vec<Plan>,
         (merge, mexprs): (&[SortKey], &[Expr]),
     ) -> Result<Vec<Plan>> {
@@ -1925,6 +1960,25 @@ impl Planner<'_, '_> {
                 out.extend(kids);
                 return;
             };
+            if in_order.contains(&groups[g].0) {
+                let mut kids = kids;
+                if desc {
+                    kids.reverse();
+                }
+                out.push(Plan::Append {
+                    children: kids,
+                    apprelid: mid.rti,
+                    relid: mid.relid,
+                    cols: child_attnos(mid, cols),
+                    prune: Vec::new(),
+                    merge: Vec::new(),
+                    exprs: Vec::new(),
+                    ordered: true,
+                    parallel: 0,
+                    aware: None,
+                });
+                return;
+            }
             out.push(Plan::Append {
                 children: kids,
                 apprelid: mid.rti,

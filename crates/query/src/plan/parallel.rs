@@ -221,7 +221,7 @@ impl super::Planner<'_, '_> {
         partial: Vec<Option<Plan>>,
         cols: &[i16],
     ) -> Option<Plan> {
-        let env = self.g.env?;
+        self.g.env?;
         let members = self.inh.get(&rti)?;
         // set_rel_consider_parallel of the parent and each member
         // (a UNION ALL parent is a subquery: only its quals and its
@@ -238,6 +238,34 @@ impl super::Planner<'_, '_> {
         if !consider || np.is_empty() {
             return None;
         }
+        let append = |children: Vec<Plan>, parallel, aware| Plan::Append {
+            children,
+            apprelid: rti,
+            relid: self.q.rte_relid(rti),
+            cols: cols.to_vec(),
+            prune: Vec::new(),
+            merge: Vec::new(),
+            exprs: Vec::new(),
+            ordered: false,
+            parallel,
+            aware,
+        };
+        let ties: Vec<usize> = (0..np.len()).collect();
+        self.append_partials(np, partial, &ties, &append)
+    }
+
+    /// [`Self::partial_append`]'s paths over members' cheapest paths `np`
+    /// and cheapest partial paths `partial`, `append` making the Append;
+    /// `ties`: each member's rank on equal costs (its relids,
+    /// append_*_cost_compare's bms_compare).
+    fn append_partials(
+        &self,
+        np: Vec<&Plan>,
+        partial: Vec<Option<Plan>>,
+        ties: &[usize],
+        append: &dyn Fn(Vec<Plan>, u32, Option<usize>) -> Plan,
+    ) -> Option<Plan> {
+        let env = self.g.env?;
         // (the estimator memoizes by address: plans costed in place)
         type Cost = (u32, f64, f64);
         let cost_of = |est: &crate::explain::Estimator, p: &Plan| -> Cost {
@@ -253,7 +281,7 @@ impl super::Planner<'_, '_> {
         // pg_leftmost_one_pos32(# children) + 1
         let log_workers = (u32::BITS - (np.len() as u32).leading_zeros()).min(max_workers);
         // create_append_path's orders: non-partial by total cost, partial
-        // by startup cost, both descending (members in order on ties)
+        // by startup cost, both descending (`ties` order on ties)
         let sort = |mut v: Vec<(usize, Cost)>, total: bool| -> Vec<usize> {
             let key = |c: Cost| {
                 if total {
@@ -265,7 +293,7 @@ impl super::Planner<'_, '_> {
             v.sort_by(|a, b| {
                 (key(b.1).partial_cmp(&key(a.1)))
                     .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.0.cmp(&b.0))
+                    .then(ties[a.0].cmp(&ties[b.0]))
             });
             v.into_iter().map(|x| x.0).collect()
         };
@@ -275,18 +303,6 @@ impl super::Planner<'_, '_> {
                 .map(|&i| crate::explain::partial_workers(partial[i].as_ref().unwrap()))
                 .max()
                 .unwrap_or(0)
-        };
-        let append = |children: Vec<Plan>, parallel, aware| Plan::Append {
-            children,
-            apprelid: rti,
-            relid: self.q.rte_relid(rti),
-            cols: cols.to_vec(),
-            prune: Vec::new(),
-            merge: Vec::new(),
-            exprs: Vec::new(),
-            ordered: false,
-            parallel,
-            aware,
         };
         let mut cands = Vec::new();
         if pc.iter().all(Option::is_some) {
@@ -333,6 +349,114 @@ impl super::Planner<'_, '_> {
             _ => 0,
         };
         cands.into_iter().nth(best)
+    }
+}
+
+impl super::Planner<'_, '_> {
+    /// A top-level UNION ALL flattened into an appendrel
+    /// (flatten_simple_union_all) of subquery members `children` (each a
+    /// projection of its leaf's Subquery Scan): add_paths_to_append_rel's
+    /// partial Append of the members' partial paths (a leaf planned under
+    /// a Gather, the Gather taken off; set_subquery_pathlist), and
+    /// generate_gather_paths' Gather over it.
+    /// ponytail: a leaf's partial path is only seen when its cheapest
+    /// plan is a Gather.
+    pub(super) fn union_gather(&self, children: &[Plan]) -> Option<Plan> {
+        if !self.g.parallel_ok {
+            return None;
+        }
+        // the leaf's plan with its top Gather taken off
+        fn ungather(cat: &CatalogSnapshot, p: &Plan) -> Option<Plan> {
+            Some(match p {
+                Plan::Result {
+                    tlist,
+                    qual,
+                    child: Some(c),
+                } => Plan::Result {
+                    tlist: tlist.clone(),
+                    qual: qual.clone(),
+                    child: Some(Box::new(ungather(cat, c)?)),
+                },
+                Plan::SubqueryScan {
+                    scanrelid,
+                    ncols,
+                    child,
+                    qual,
+                    level,
+                    projects,
+                } => Plan::SubqueryScan {
+                    scanrelid: *scanrelid,
+                    ncols: *ncols,
+                    child: Box::new(ungather(cat, child)?),
+                    qual: qual.clone(),
+                    level: *level,
+                    projects: *projects,
+                },
+                // (SS_charge_for_initplans: a parallel-unsafe InitPlan
+                // leaves the leaf no partial paths)
+                Plan::Gather {
+                    child,
+                    single_copy: false,
+                    merge,
+                    ..
+                } if merge.is_empty() && init_plans_safe(cat, child) => (**child).clone(),
+                _ => return None,
+            })
+        }
+        let partial: Vec<Option<Plan>> = children.iter().map(|c| ungather(self.cat, c)).collect();
+        let append = |children: Vec<Plan>, parallel, aware| Plan::Append {
+            children,
+            apprelid: 0,
+            relid: 0,
+            cols: Vec::new(),
+            prune: Vec::new(),
+            merge: Vec::new(),
+            exprs: Vec::new(),
+            ordered: false,
+            parallel,
+            aware,
+        };
+        // (the leftmost leaf's member entry comes last in the range table)
+        let ties: Vec<usize> = (0..children.len())
+            .map(|i| if i == 0 { children.len() } else { i })
+            .collect();
+        let p = self.append_partials(children.iter().collect(), partial, &ties, &append)?;
+        Some(Plan::Gather {
+            workers: p.parallel_workers(),
+            child: Box::new(p),
+            single_copy: false,
+            invisible: false,
+            merge: Vec::new(),
+        })
+    }
+}
+
+/// The InitPlans a plan's scans and projections read are parallel safe.
+/// ponytail: looks at scan quals and Result/Append nodes only.
+fn init_plans_safe(cat: &CatalogSnapshot, p: &Plan) -> bool {
+    let ok = |es: &[Expr]| {
+        let mut ok = true;
+        for e in es {
+            walk_expr(e, 0, &mut |e, _| {
+                if let Expr::SubPlan(sp) = e
+                    && crate::explain::is_init_plan(sp)
+                {
+                    ok &= plan_safe(cat, &sp.plan);
+                }
+                ok
+            });
+        }
+        ok
+    };
+    match p {
+        Plan::Result { tlist, qual, child } => {
+            ok(tlist) && ok(qual) && child.as_deref().is_none_or(|c| init_plans_safe(cat, c))
+        }
+        Plan::Append { children, .. } => children.iter().all(|c| init_plans_safe(cat, c)),
+        Plan::SeqScan { qual, .. }
+        | Plan::IndexScan { qual, .. }
+        | Plan::BitmapHeapScan { qual, .. } => ok(qual),
+        _ => true,
     }
 }
 

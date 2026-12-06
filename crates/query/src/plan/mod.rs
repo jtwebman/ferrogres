@@ -430,8 +430,10 @@ pub fn plan_with(
 /// The tables of `q` whose expression index statistics its user may not
 /// use: no table-wide SELECT for the user checking it (matches
 /// selfuncs.c all_rows_selectable with no columns).
-// ponytail: by table, not range table entry; no securityQuals test, and
-// inheritance children aren't mapped to their parent's privileges.
+// Inheritance children are checked on their parent (the descendants of a
+// denied table are denied too).
+// ponytail: by table, not range table entry (a child also named on its
+// own is denied with its parent); no securityQuals test.
 fn expr_stats_denied(cat: &CatalogSnapshot, q: &Query, env: &indxpath::Env) -> Vec<Oid> {
     if env.role == 0 || env.superuser {
         return Vec::new();
@@ -446,8 +448,12 @@ fn expr_stats_denied(cat: &CatalogSnapshot, q: &Query, env: &indxpath::Env) -> V
         let ok = cat.is_superuser(user)
             || cat.pg_class_aclmask(r.relid, user, catalog::ACL_SELECT, catalog::MaskHow::All)
                 == catalog::ACL_SELECT;
-        if !ok && !out.contains(&r.relid) {
-            out.push(r.relid);
+        if !ok {
+            for c in cat.find_all_inheritors(r.relid) {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
         }
     }
     out
@@ -4276,7 +4282,7 @@ fn has_pathkeys(mut p: &Plan) -> bool {
             Plan::Agg { group, hashed, .. } => return hashed.is_none() && !group.is_empty(),
             Plan::SetOp { hashed, .. } => return hashed.is_none(),
             Plan::Gather { merge, .. } if !merge.is_empty() => return true,
-            Plan::Append { merge, .. } if !merge.is_empty() => return true,
+            Plan::Append { merge, ordered, .. } if !merge.is_empty() || *ordered => return true,
             Plan::Limit { child, .. }
             | Plan::LockRows { child, .. }
             | Plan::Unique { child, .. } => child,
@@ -4418,6 +4424,18 @@ impl SetOpOrder {
             })
             .collect()
     }
+}
+
+/// `is_simple_union_all_recurse`: only UNION ALLs, with `top`'s column
+/// types.
+fn simple_union_all(op: &SetOperationStmt, top: &SetOperationStmt) -> bool {
+    op.op == SetOpKind::Union
+        && op.all
+        && op.col_types == top.col_types
+        && [&op.larg, &op.rarg].into_iter().all(|c| match c {
+            SetOpChild::Op(o) => simple_union_all(o, top),
+            SetOpChild::Leaf(_) => true,
+        })
 }
 
 /// A set operation leaf that can be planned a second time, sorted, without
@@ -6131,7 +6149,6 @@ impl Planner<'_, '_> {
         }
         let simple = q.command_type == CmdType::Select
             && (matches!(q.rte(*rti).kind, RteKind::Relation { .. }) || self.union_rel(*rti))
-            && !(self.inh.contains_key(rti) && q.has_window_funcs)
             && !q.has_aggs
             && q.group_clause.is_empty()
             && q.having_qual.is_none()
@@ -6915,10 +6932,15 @@ impl Planner<'_, '_> {
         // a join search's member: its members' scans, for parameterized
         // Appends (add_paths_to_append_rel's parameterized paths)
         let mut scans = (want.is_none() && self.join_wants.contains_key(&rti)).then(Vec::new);
+        // the wanted order's clauses: the first window's, else ORDER BY's
+        let order = match &want {
+            Some(w) if q.has_window_funcs => self.clauses_of(&w.pathkeys),
+            _ => q.sort_clause.clone(),
+        };
         let (mut cands, partial) = self.inherited_scans(
             rti,
             qual.clone(),
-            want.as_ref().map(|w| (w, &q.sort_clause[..])),
+            want.as_ref().map(|w| (w, &order[..])),
             scans.as_mut(),
         )?;
         // generate_useful_gather_paths: a Gather over the cheapest partial
@@ -7015,7 +7037,7 @@ impl Planner<'_, '_> {
         let best = self.ordered_cheaper(&cands[0], &cands[1..]);
         if best > 0 {
             self.presorted = true;
-            self.scan_order = q.sort_clause.clone();
+            self.scan_order = order;
         }
         Ok(cands.swap_remove(best))
     }
@@ -7568,15 +7590,6 @@ impl Planner<'_, '_> {
         // under a LIMIT and nothing else passes its tuple_fraction to the
         // members (set_subquery_pathlist; add_paths_to_append_rel's
         // startup Append of their cheapest fractional paths)
-        fn simple_union_all(op: &SetOperationStmt, top: &SetOperationStmt) -> bool {
-            op.op == SetOpKind::Union
-                && op.all
-                && op.col_types == top.col_types
-                && [&op.larg, &op.rarg].into_iter().all(|c| match c {
-                    SetOpChild::Op(o) => simple_union_all(o, top),
-                    SetOpChild::Leaf(_) => true,
-                })
-        }
         let q = self.q;
         if (q.limit_count.is_some() || q.limit_offset.is_some())
             && q.sort_clause.is_empty()
@@ -7924,6 +7937,17 @@ impl Planner<'_, '_> {
                 }
             };
             if op.all {
+                // a top-level UNION ALL (flatten_simple_union_all): its
+                // Gather over a Parallel Append, if cheaper
+                if std::ptr::eq(op, self.q.set_operations.as_deref().unwrap_or(op))
+                    && simple_union_all(op, op)
+                    && let Plan::Append { children, .. } = &plan
+                    && let Some(g) = self.union_gather(children)
+                {
+                    let cands = [plan, g];
+                    let i = self.cheapest_index(&cands, tree_disabled);
+                    return Ok(cands.into_iter().nth(i).unwrap());
+                }
                 return Ok(plan);
             }
             // generate_union_paths: hashed and sorted, the cheaper
