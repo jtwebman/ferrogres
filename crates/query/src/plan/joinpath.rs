@@ -1613,6 +1613,9 @@ struct Solver<'s, 'a> {
     pw: Option<&'s partwise::Setup>,
     /// The partition position this solver joins (a child join's).
     kid: Option<&'a partwise::Kid>,
+    /// The partitioning of the last solved problem's (or outer join
+    /// item's) relation.
+    top_pw: RefCell<Option<Box<partwise::PwJoin>>>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -3429,12 +3432,18 @@ impl<'a> Solver<'_, 'a> {
             && (l.is_subset(a) && r.is_subset(b) || l.is_subset(b) && r.is_subset(a))
     }
 
+    /// The paths of an outer join item; its partitioning (if
+    /// partitionwise) goes to `top_pw`.
     fn outer_join(&self, oj: &OuterJoin) -> Result<(Vec<Path>, Vec<Path>)> {
         let l = self.side(&oj.left)?;
+        let lpw = self.top_pw.take();
         let r = self.side(&oj.right)?;
+        let rpw = self.top_pw.take();
+        let sides = ((lpw, l.2.clone()), (rpw, r.2.clone()));
         let (mut list, plist) = self.outer_join_paths(oj, l, r)?;
         if self.pw.is_some() {
-            self.outer_partitionwise(oj, &mut list)?;
+            let pw = self.outer_partitionwise(oj, sides, &mut list)?;
+            *self.top_pw.borrow_mut() = pw;
         }
         Ok((list, plist))
     }
@@ -3681,18 +3690,27 @@ impl<'a> Solver<'_, 'a> {
     fn solve_in(&self, p: &Problem, top: bool) -> Result<Vec<Path>> {
         let eager = self.eager.filter(|_| top);
         let mut grouped: HashMap<u32, eager::Grouped> = HashMap::new();
-        let base: Vec<(Vec<Path>, Vec<Path>, BTreeSet<usize>)> = p
-            .items
-            .iter()
-            .map(|it| self.item(it))
+        // (an outer join item's partitioning comes with its paths)
+        let base: Vec<_> = (p.items.iter())
+            .map(|it| Ok((self.item(it)?, self.top_pw.take())))
             .collect::<Result<_>>()?;
         let mut rels: Vec<JoinRel> = Vec::new();
         let mut by_mask: HashMap<u32, usize> = HashMap::new();
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
-        for (k, (paths, partial, relids)) in base.into_iter().enumerate() {
+        for (k, ((paths, partial, relids), opw)) in base.into_iter().enumerate() {
             by_mask.insert(1 << k, rels.len());
             levels[1].push(rels.len());
             let safe = matches!(p.items[k], Item::Rel(r) if self.rel_safe(r));
+            let pw = match (&p.items[k], opw) {
+                (Item::Outer(_), Some(mut pw)) => {
+                    for c in pw.kids.iter_mut().flatten() {
+                        c.mask = 1 << k;
+                    }
+                    Some(pw)
+                }
+                (Item::Outer(_), None) => None,
+                (it, _) => self.base_pw(it, 1 << k)?,
+            };
             rels.push(JoinRel {
                 mask: 1 << k,
                 rows: cheapest(&paths).est.rows,
@@ -3700,7 +3718,7 @@ impl<'a> Solver<'_, 'a> {
                 paths,
                 partial,
                 safe,
-                pw: self.base_pw(&p.items[k], 1 << k)?,
+                pw,
             });
         }
         // the items each clause reads
@@ -3936,6 +3954,8 @@ impl<'a> Solver<'_, 'a> {
                 "failed to build any %d-way joins", n as i32
             ));
         };
+        // (variable-free conjuncts aren't in the child joins)
+        *self.top_pw.borrow_mut() = rels[top].pw.take().filter(|_| p.consts.is_empty());
         let top = &rels[top];
         *self.top_partial.borrow_mut() = top.partial.clone();
         if eager.is_some()
@@ -4917,6 +4937,8 @@ impl Planner<'_, '_> {
         let mut eager_alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let partial;
         let mut kids: Vec<partwise::Kid> = Vec::new();
+        // (the merged positions' solvers a search wanted: for the next one)
+        let mut kids2: Vec<partwise::Kid> = Vec::new();
         // a partitionwise join's partitions are scanned on their own: their
         // reltargets (for their widths)
         if env.enable.partitionwise_join {
@@ -4988,63 +5010,52 @@ impl Planner<'_, '_> {
                 .collect();
             est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
             est.reltarget_cur = Some(&self.upper_needed);
-            let hashop = clauses.iter().map(|c| hashable_op(cat, c)).collect();
+            let hashop: Vec<bool> = clauses.iter().map(|c| hashable_op(cat, c)).collect();
             let pvars = RefCell::default();
             let next_param = Cell::new(g.nparams);
-            let mut solver = Solver {
-                est: &est,
-                plans: &plans,
-                clauses: &clauses,
-                hashop,
-                mclause,
-                members: &members,
-                ec: &info,
-                joinclauses,
-                query: Vec::new(),
-                unordered: Vec::new(),
-                qp: Vec::new(),
-                en: env.enable,
-                env,
-                scanrels: &scanrels,
-                inh_rels: &inh_rels,
-                ppaths: RefCell::default(),
-                pvars: &pvars,
-                next_param: &next_param,
-                semi_unique: RefCell::default(),
-                lateral: &lateral,
-                lparams: &lparams,
-                phvs: &phvs,
-                distinct: &distinct,
-                req: &req,
-                top_partial: RefCell::default(),
-                eager: eager_setup.as_ref(),
-                top_grouped: RefCell::default(),
-                limit: match (q.limit_count.is_some() || q.limit_offset.is_some())
-                    .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()))
-                {
-                    Some(l) if l.1.is_some() => Some(l),
-                    Some(_) => None,
-                    None => self.limit_hint,
-                },
-                kids: Vec::new(),
-                pw: pw.as_ref(),
-                kid: None,
-            };
-            solver.query = (order.iter())
-                .map(|pk| {
-                    let k = members.find(&pk.expr)?;
-                    Some(Pk {
-                        vars: solver.closure(&[k], None, pk.opfamily, pk.collation),
-                        opfamily: pk.opfamily,
-                        coll: pk.collation,
-                        reverse: pk.reverse,
-                        nulls_first: pk.nulls_first,
-                    })
-                })
-                .collect::<Option<_>>()
-                .unwrap_or_default();
-            let pks = |keys: &[super::indxpath::PathKey]| -> Option<Vec<Pk>> {
-                (keys.iter())
+            let mut pass = 0;
+            loop {
+                let mut solver = Solver {
+                    est: &est,
+                    plans: &plans,
+                    clauses: &clauses,
+                    hashop: hashop.clone(),
+                    mclause: mclause.clone(),
+                    members: &members,
+                    ec: &info,
+                    joinclauses: joinclauses.clone(),
+                    query: Vec::new(),
+                    unordered: Vec::new(),
+                    qp: Vec::new(),
+                    en: env.enable,
+                    env,
+                    scanrels: &scanrels,
+                    inh_rels: &inh_rels,
+                    ppaths: RefCell::default(),
+                    pvars: &pvars,
+                    next_param: &next_param,
+                    semi_unique: RefCell::default(),
+                    lateral: &lateral,
+                    lparams: &lparams,
+                    phvs: &phvs,
+                    distinct: &distinct,
+                    req: &req,
+                    top_partial: RefCell::default(),
+                    eager: eager_setup.as_ref(),
+                    top_grouped: RefCell::default(),
+                    limit: match (q.limit_count.is_some() || q.limit_offset.is_some())
+                        .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()))
+                    {
+                        Some(l) if l.1.is_some() => Some(l),
+                        Some(_) => None,
+                        None => self.limit_hint,
+                    },
+                    kids: Vec::new(),
+                    pw: pw.as_ref(),
+                    kid: None,
+                    top_pw: RefCell::default(),
+                };
+                solver.query = (order.iter())
                     .map(|pk| {
                         let k = members.find(&pk.expr)?;
                         Some(Pk {
@@ -5055,72 +5066,101 @@ impl Planner<'_, '_> {
                             nulls_first: pk.nulls_first,
                         })
                     })
-                    .collect()
-            };
-            let unordered = (upper.iter())
-                .map(|set| pks(set).unwrap_or_default())
-                .collect();
-            let qp = if solver.query.is_empty() {
-                pks(&upper_qp).unwrap_or_default()
-            } else {
-                solver.query.clone()
-            };
-            (solver.unordered, solver.qp) = (unordered, qp);
-            solver.kids = kids.iter().map(|k| solver.kid(k)).collect();
-            let paths = solver.solve_in(&top, true)?;
-            partial = (solver.top_partial.take().first()).map(|p| p.shape.clone());
-            // window functions with no window ORDER BY / PARTITION BY:
-            // every path goes up (create_window_paths, as
-            // pathkeys_count_contained_in(NIL, ..) holds for all), the
-            // WindowAgg's startup decides under a LIMIT
-            let win_all = upper.is_empty()
-                && q.has_window_funcs
-                && !(q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some());
-            let grouped_top = solver.top_grouped.take();
-            if upper.is_empty() && !win_all {
-                let (best, sorted) = solver.ordered(&paths, width);
-                (best, sorted, solver.next_param.get())
-            } else {
-                // every path goes up, cheapest total first, its pathkeys
-                // as the upper query's (add_paths_to_grouping_rel)
-                let ci = cheapest_of(&paths, false);
-                let wanted: Vec<&super::indxpath::PathKey> = upper.iter().flatten().collect();
-                let upper_keys = |p: &Path| -> Vec<super::indxpath::PathKey> {
-                    (p.pathkeys.iter())
-                        .map_while(|pk| {
-                            wanted
-                                .iter()
-                                .find(|w| {
-                                    w.opfamily == pk.opfamily
-                                        && w.collation == pk.coll
-                                        && w.reverse == pk.reverse
-                                        && w.nulls_first == pk.nulls_first
-                                        && members
-                                            .find(&w.expr)
-                                            .is_some_and(|k| pk.vars.contains(&k))
-                                })
-                                .map(|w| (*w).clone())
+                    .collect::<Option<_>>()
+                    .unwrap_or_default();
+                let pks = |keys: &[super::indxpath::PathKey]| -> Option<Vec<Pk>> {
+                    (keys.iter())
+                        .map(|pk| {
+                            let k = members.find(&pk.expr)?;
+                            Some(Pk {
+                                vars: solver.closure(&[k], None, pk.opfamily, pk.collation),
+                                opfamily: pk.opfamily,
+                                coll: pk.collation,
+                                reverse: pk.reverse,
+                                nulls_first: pk.nulls_first,
+                            })
                         })
                         .collect()
                 };
-                for (i, p) in paths.iter().enumerate() {
-                    if i != ci && p.pathkeys.is_empty() && !win_all {
-                        continue;
-                    }
-                    let at = if i == ci { 0 } else { alts.len() };
-                    alts.insert(at, (p.shape.clone(), upper_keys(p)));
+                let unordered = (upper.iter())
+                    .map(|set| pks(set).unwrap_or_default())
+                    .collect();
+                let qp = if solver.query.is_empty() {
+                    pks(&upper_qp).unwrap_or_default()
+                } else {
+                    solver.query.clone()
+                };
+                (solver.unordered, solver.qp) = (unordered, qp);
+                solver.kids = kids.iter().chain(&kids2).map(|k| solver.kid(k)).collect();
+                let paths = solver.solve_in(&top, true)?;
+                // merged positions first met: search again with their solvers
+                let want = solver.pw.map(|s| s.want.take()).unwrap_or_default();
+                if !want.is_empty() && pass < 4 {
+                    drop(solver);
+                    pass += 1;
+                    kids2.extend(
+                        (want.into_iter())
+                            .map(|m| partwise::Kid::with_map(m, &clauses, &members, &req)),
+                    );
+                    pvars.borrow_mut().clear();
+                    next_param.set(g.nparams);
+                    continue;
                 }
-                // the grouped paths (eager aggregation), cheapest first
-                if !grouped_top.is_empty() {
-                    let gi = cheapest_of(&grouped_top, false);
-                    for (i, p) in grouped_top.iter().enumerate() {
-                        let at = if i == gi { 0 } else { eager_alts.len() };
-                        eager_alts.insert(at, (p.shape.clone(), upper_keys(p)));
+                partial = (solver.top_partial.take().first()).map(|p| p.shape.clone());
+                // window functions with no window ORDER BY / PARTITION BY:
+                // every path goes up (create_window_paths, as
+                // pathkeys_count_contained_in(NIL, ..) holds for all), the
+                // WindowAgg's startup decides under a LIMIT
+                let win_all = upper.is_empty()
+                    && q.has_window_funcs
+                    && !(q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some());
+                let grouped_top = solver.top_grouped.take();
+                break if upper.is_empty() && !win_all {
+                    let (best, sorted) = solver.ordered(&paths, width);
+                    (best, sorted, solver.next_param.get())
+                } else {
+                    // every path goes up, cheapest total first, its pathkeys
+                    // as the upper query's (add_paths_to_grouping_rel)
+                    let ci = cheapest_of(&paths, false);
+                    let wanted: Vec<&super::indxpath::PathKey> = upper.iter().flatten().collect();
+                    let upper_keys = |p: &Path| -> Vec<super::indxpath::PathKey> {
+                        (p.pathkeys.iter())
+                            .map_while(|pk| {
+                                wanted
+                                    .iter()
+                                    .find(|w| {
+                                        w.opfamily == pk.opfamily
+                                            && w.collation == pk.coll
+                                            && w.reverse == pk.reverse
+                                            && w.nulls_first == pk.nulls_first
+                                            && members
+                                                .find(&w.expr)
+                                                .is_some_and(|k| pk.vars.contains(&k))
+                                    })
+                                    .map(|w| (*w).clone())
+                            })
+                            .collect()
+                    };
+                    for (i, p) in paths.iter().enumerate() {
+                        if i != ci && p.pathkeys.is_empty() && !win_all {
+                            continue;
+                        }
+                        let at = if i == ci { 0 } else { alts.len() };
+                        alts.insert(at, (p.shape.clone(), upper_keys(p)));
                     }
-                }
-                (paths[ci].clone(), false, solver.next_param.get())
+                    // the grouped paths (eager aggregation), cheapest first
+                    if !grouped_top.is_empty() {
+                        let gi = cheapest_of(&grouped_top, false);
+                        for (i, p) in grouped_top.iter().enumerate() {
+                            let at = if i == gi { 0 } else { eager_alts.len() };
+                            eager_alts.insert(at, (p.shape.clone(), upper_keys(p)));
+                        }
+                    }
+                    (paths[ci].clone(), false, solver.next_param.get())
+                };
             }
         };
+        kids.append(&mut kids2);
         self.g.nparams = nparams;
         self.presorted = sorted;
         let b = Builder {

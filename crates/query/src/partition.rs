@@ -1988,6 +1988,8 @@ pub(crate) fn partition_check(cat: &CatalogSnapshot, relid: Oid) -> Result<Optio
 struct PartMap {
     merged_indexes: Vec<i32>,
     merged: Vec<bool>,
+    /// A remapped partition's merged index before (`did_remapping`: any).
+    old_indexes: Vec<i32>,
 }
 
 impl PartMap {
@@ -1995,12 +1997,12 @@ impl PartMap {
         PartMap {
             merged_indexes: vec![-1; n],
             merged: vec![false; n],
+            old_indexes: vec![-1; n],
         }
     }
 }
 
 // matches src/backend/partitioning/partbounds.c merge_matching_partitions
-// (did_remapping / old_indexes only fix the merged bounds, not kept)
 fn merge_matching(o: &mut PartMap, i: &mut PartMap, oi: usize, ii: usize, next: &mut i32) -> i32 {
     let (om, im) = (o.merged_indexes[oi], i.merged_indexes[ii]);
     let (omd, imd) = (o.merged[oi], i.merged[ii]);
@@ -2013,11 +2015,13 @@ fn merge_matching(o: &mut PartMap, i: &mut PartMap, oi: usize, ii: usize, next: 
                 o.merged[oi] = true;
                 i.merged_indexes[ii] = om;
                 i.merged[ii] = true;
+                i.old_indexes[ii] = im;
                 return om;
             }
             i.merged[ii] = true;
             o.merged_indexes[oi] = im;
             o.merged[oi] = true;
+            o.old_indexes[oi] = om;
             return im;
         }
         return -1;
@@ -2071,7 +2075,13 @@ struct Merger {
     i: PartMap,
     next: i32,
     default_index: i32,
+    null_index: i32,
     jt: MergeJoin,
+    /// The merged bounds so far (`merged_datums`, `merged_kinds`,
+    /// `merged_indexes`).
+    datums: Vec<Vec<Datum>>,
+    kinds: Vec<Vec<i32>>,
+    indexes: Vec<i32>,
 }
 
 impl Merger {
@@ -2135,6 +2145,87 @@ impl Merger {
         }
     }
 
+    /// A merged partition's bound (unless it is the default one).
+    fn add(&mut self, m: i32, datum: Vec<Datum>) {
+        if m >= 0 && m != self.default_index {
+            self.datums.push(datum);
+            self.indexes.push(m);
+        }
+    }
+
+    // matches partbounds.c add_merged_range_bounds
+    fn add_range(&mut self, key: &PartKey, m: i32, lb: &RBound, ub: &RBound) -> Result<()> {
+        if m < 0 || m == self.default_index {
+            return Ok(());
+        }
+        let higher = match (self.datums.last(), self.kinds.last()) {
+            (Some(d), Some(k)) => {
+                let prev = RBound {
+                    index: 0,
+                    datums: d.clone(),
+                    kind: k.clone(),
+                    lower: false,
+                };
+                rbound_cmp(key, &lb.datums, &lb.kind, false, &prev)? > 0
+            }
+            _ => true,
+        };
+        if higher {
+            self.datums.push(lb.datums.clone());
+            self.kinds.push(lb.kind.clone());
+            self.indexes.push(-1);
+        }
+        self.datums.push(ub.datums.clone());
+        self.kinds.push(ub.kind.clone());
+        self.indexes.push(m);
+        Ok(())
+    }
+
+    /// `fix_merged_indexes` + `generate_matching_part_pairs` +
+    /// `build_merged_partition_bounds`: the pairs in merged order and the
+    /// merged bounds, whose indexes are positions in the pairs.
+    fn finish(mut self, range: bool) -> (Vec<PartPair>, Bounds) {
+        let mut new = vec![-1; self.next as usize];
+        for map in [&self.o, &self.i] {
+            for (k, &old) in map.old_indexes.iter().enumerate() {
+                if old >= 0 {
+                    new[old as usize] = map.merged_indexes[k];
+                }
+            }
+        }
+        for m in &mut self.indexes {
+            if *m >= 0 && new[*m as usize] >= 0 {
+                *m = new[*m as usize];
+            }
+        }
+        let pairs = self.pairs();
+        // (a merged index left unused by remapping: positions shift)
+        let mut at = vec![-1; self.next as usize];
+        let mut n = 0;
+        for (m, slot) in at.iter_mut().enumerate() {
+            let used = (self.o.merged_indexes.iter())
+                .chain(&self.i.merged_indexes)
+                .any(|&x| x == m as i32);
+            if used {
+                *slot = n;
+                n += 1;
+            }
+        }
+        let pos = |m: i32| if m < 0 { -1 } else { at[m as usize] };
+        let mut indexes: Vec<i32> = self.indexes.iter().map(|&m| pos(m)).collect();
+        if range {
+            indexes.push(-1);
+        }
+        let b = Bounds {
+            datums: self.datums,
+            kind: self.kinds,
+            indexes,
+            null_index: pos(self.null_index),
+            default_index: pos(self.default_index),
+        };
+        (pairs, b)
+    }
+
     /// `generate_matching_part_pairs`.
     fn pairs(&self) -> Vec<PartPair> {
         let mut out = vec![(None, None); self.next as usize];
@@ -2184,8 +2275,8 @@ fn next_range_part(b: &Bounds, live: &[bool], pos: &mut usize) -> Option<(usize,
 /// `partition_bounds_merge` (list and range): the pairs of outer and inner
 /// partitions (bound order indexes) to join, in merged order; None if
 /// partitionwise join can't be done. `olive` / `ilive`: the partitions
-/// neither pruned nor empty (`is_dummy_partition`). ponytail: the merged
-/// bounds themselves aren't built (no partitionwise joins above).
+/// neither pruned nor empty (`is_dummy_partition`). Also the merged
+/// bounds, their indexes positions in the pairs.
 pub(crate) fn bounds_merge(
     key: &PartKey,
     ob: &Bounds,
@@ -2193,14 +2284,18 @@ pub(crate) fn bounds_merge(
     olive: &[bool],
     ilive: &[bool],
     jt: MergeJoin,
-) -> Result<Option<Vec<PartPair>>> {
+) -> Result<Option<(Vec<PartPair>, Bounds)>> {
     let dummy = |live: &[bool], i: i32| i < 0 || !live.get(i as usize).copied().unwrap_or(false);
     let mut m = Merger {
         o: PartMap::new(olive.len()),
         i: PartMap::new(ilive.len()),
         next: 0,
         default_index: -1,
+        null_index: -1,
         jt,
+        datums: Vec::new(),
+        kinds: Vec::new(),
+        indexes: Vec::new(),
     };
     let (odef, idef) = (ob.default_index, ib.default_index);
     let ohd = odef != -1 && !dummy(olive, odef);
@@ -2229,21 +2324,31 @@ pub(crate) fn bounds_merge(
                 };
                 if c == 0 {
                     let (oi, ii) = (ob.indexes[op] as usize, ib.indexes[ip] as usize);
-                    if merge_matching(&mut m.o, &mut m.i, oi, ii, &mut m.next) == -1 {
+                    let mi = merge_matching(&mut m.o, &mut m.i, oi, ii, &mut m.next);
+                    if mi == -1 {
                         return Ok(None);
                     }
+                    m.add(mi, ob.datums[op].clone());
                     op += 1;
                     ip += 1;
                 } else if c < 0 {
                     let oi = ob.indexes[op] as usize;
-                    if (ihd || jt.outer) && m.outer_part(ohd, ihd, oi, idu) == -1 {
-                        return Ok(None);
+                    if ihd || jt.outer {
+                        let mi = m.outer_part(ohd, ihd, oi, idu);
+                        if mi == -1 {
+                            return Ok(None);
+                        }
+                        m.add(mi, ob.datums[op].clone());
                     }
                     op += 1;
                 } else {
                     let ii = ib.indexes[ip] as usize;
-                    if (ohd || jt.full) && m.inner_part(ohd, ihd, ii, odu) == -1 {
-                        return Ok(None);
+                    if ohd || jt.full {
+                        let mi = m.inner_part(ohd, ihd, ii, odu);
+                        if mi == -1 {
+                            return Ok(None);
+                        }
+                        m.add(mi, ib.datums[ip].clone());
                     }
                     ip += 1;
                 }
@@ -2256,14 +2361,14 @@ pub(crate) fn bounds_merge(
             let ci = inull && m.i.merged_indexes[in_i] == -1;
             if co && !ci {
                 if jt.outer {
-                    merge_with_dummy(&mut m.o, on_i, &mut m.next);
+                    m.null_index = merge_with_dummy(&mut m.o, on_i, &mut m.next);
                 }
             } else if !co && ci {
                 if jt.full {
-                    merge_with_dummy(&mut m.i, in_i, &mut m.next);
+                    m.null_index = merge_with_dummy(&mut m.i, in_i, &mut m.next);
                 }
             } else if co && ci && jt.outer {
-                merge_matching(&mut m.o, &mut m.i, on_i, in_i, &mut m.next);
+                m.null_index = merge_matching(&mut m.o, &mut m.i, on_i, in_i, &mut m.next);
             }
         }
         b'r' => {
@@ -2288,11 +2393,25 @@ pub(crate) fn bounds_merge(
                     }
                 };
                 if overlap {
-                    let (oi, _, oub) = o.take().unwrap();
-                    let (ii, _, iub) = i.take().unwrap();
-                    if merge_matching(&mut m.o, &mut m.i, oi, ii, &mut m.next) == -1 {
+                    let (oi, olb, oub) = o.take().unwrap();
+                    let (ii, ilb, iub) = i.take().unwrap();
+                    let mi = merge_matching(&mut m.o, &mut m.i, oi, ii, &mut m.next);
+                    if mi == -1 {
                         return Ok(None);
                     }
+                    // get_merged_range_bounds
+                    let (lb, ub) = match (jt.outer, jt.full) {
+                        (false, _) => (
+                            if lbc > 0 { &olb } else { &ilb },
+                            if ubc < 0 { &oub } else { &iub },
+                        ),
+                        (true, false) => (&olb, &oub),
+                        (true, true) => (
+                            if lbc < 0 { &olb } else { &ilb },
+                            if ubc > 0 { &oub } else { &iub },
+                        ),
+                    };
+                    m.add_range(key, mi, lb, ub)?;
                     o = next_range_part(ob, olive, &mut opos);
                     i = next_range_part(ib, ilive, &mut ipos);
                     if ubc > 0
@@ -2311,15 +2430,23 @@ pub(crate) fn bounds_merge(
                         return Ok(None);
                     }
                 } else if ubc < 0 {
-                    let oi = o.as_ref().unwrap().0;
-                    if (ihd || jt.outer) && m.outer_part(ohd, ihd, oi, idu) == -1 {
-                        return Ok(None);
+                    let (oi, lb, ub) = o.take().unwrap();
+                    if ihd || jt.outer {
+                        let mi = m.outer_part(ohd, ihd, oi, idu);
+                        if mi == -1 {
+                            return Ok(None);
+                        }
+                        m.add_range(key, mi, &lb, &ub)?;
                     }
                     o = next_range_part(ob, olive, &mut opos);
                 } else {
-                    let ii = i.as_ref().unwrap().0;
-                    if (ohd || jt.full) && m.inner_part(ohd, ihd, ii, odu) == -1 {
-                        return Ok(None);
+                    let (ii, lb, ub) = i.take().unwrap();
+                    if ohd || jt.full {
+                        let mi = m.inner_part(ohd, ihd, ii, odu);
+                        if mi == -1 {
+                            return Ok(None);
+                        }
+                        m.add_range(key, mi, &lb, &ub)?;
                     }
                     i = next_range_part(ib, ilive, &mut ipos);
                 }
@@ -2333,5 +2460,5 @@ pub(crate) fn bounds_merge(
     if m.next == 0 {
         return Ok(None);
     }
-    Ok(Some(m.pairs()))
+    Ok(Some(m.finish(key.strategy == b'r')))
 }
