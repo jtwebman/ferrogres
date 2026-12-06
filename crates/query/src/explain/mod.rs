@@ -287,7 +287,12 @@ fn show_scan_io(out: &mut Out, (hits, reads): (i64, i64)) {
     out.integer("Prefetch Capacity", None, 1);
     out.integer("I/O Count", None, reads);
     out.integer("I/O Waits", None, 0);
-    out.float("Average I/O Size", None, if reads > 0 { 1.0 } else { 0.0 }, 3);
+    out.float(
+        "Average I/O Size",
+        None,
+        if reads > 0 { 1.0 } else { 0.0 },
+        3,
+    );
     out.float("Average I/Os In Progress", None, 0.0, 3);
 }
 
@@ -394,7 +399,10 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     };
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
     let plan_b1 = blocks();
-    let plan_blocks = ((plan_b1.0 - plan_b0.0).max(0), (plan_b1.1 - plan_b0.1).max(0));
+    let plan_blocks = (
+        (plan_b1.0 - plan_b0.0).max(0),
+        (plan_b1.1 - plan_b0.1).max(0),
+    );
     let io_timing = ctx.guc.guc().bool("track_io_timing");
     let params = Params::from_guc(&ctx.guc.guc());
     let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext.clone());
@@ -507,13 +515,20 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     }
     // ExplainPrintPlan: the query id (compute_query_id = on only; `auto`
     // needs a module that asks for it and `regress` hides it).
-    if opts.verbose && ctx.guc.guc().show_opt("compute_query_id").is_some_and(|v| v == "on") {
+    if opts.verbose
+        && ctx
+            .guc
+            .guc()
+            .show_opt("compute_query_id")
+            .is_some_and(|v| v == "on")
+    {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         // ponytail: hash of the statement text, not a jumble of its tree
         // (queryjumblefuncs.c): same text same id, constants not ignored.
         sql.hash(&mut h);
-        ex.out.integer("Query Identifier", None, (h.finish() as i64) | 1);
+        ex.out
+            .integer("Query Identifier", None, (h.finish() as i64) | 1);
     }
     // Planning: buffer and/or memory usage
     let plan_bufs = opts.buffers && peek_buffer_usage(&ex.out, plan_blocks);
@@ -1369,8 +1384,9 @@ impl<'a> Ex<'a> {
                 ..
             } if *apprelid > 0 && (children.len() > 1 || prune.is_some()) => {
                 used.insert((lvl, *apprelid));
-                // ExecDoInitialPruning, as ExecutorStart does it
-                if let Some(pr) = prune.as_ref().filter(|pr| pr.initial) {
+                // ExecDoInitialPruning, as ExecutorStart does it (not for
+                // GENERIC_PLAN: EXEC_FLAG_EXPLAIN_GENERIC, parameters unknown)
+                if let Some(pr) = prune.as_ref().filter(|pr| pr.initial && !self.opts.generic) {
                     let mut cx = crate::copy::bare_cx(self.ctx);
                     cx.ext_params = self.ext_params.clone();
                     let mask = crate::plan::partprune::initial_mask(&cx, pr, *apprelid)
@@ -2757,15 +2773,22 @@ impl<'a> Ex<'a> {
             return;
         }
         let Some(i) = self.own_stats(sh) else { return };
-        // ponytail: sized from the row count, not a real tuplestore
-        let kb = 17 + (i.ntuples as u64 * 40) / 1024;
+        // ponytail: sized from the row count, not a real tuplestore; it
+        // counts as spilled (tuplestore_get_stats: Disk, in whole blocks)
+        // once that size passes work_mem.
+        let mut kb = 17 + (i.ntuples as u64 * 40) / 1024;
+        let disk = kb > self.ctx.guc.guc().int("work_mem").max(64) as u64;
+        if disk {
+            kb = kb.div_ceil(8) * 8;
+        }
+        let kind = if disk { "Disk" } else { "Memory" };
         if self.out.format == Format::Text {
             self.out.indent_text();
             self.out
                 .buf
-                .push_str(&format!("Storage: Memory  Maximum Storage: {kb}kB\n"));
+                .push_str(&format!("Storage: {kind}  Maximum Storage: {kb}kB\n"));
         } else {
-            self.out.text("Storage", "Memory");
+            self.out.text("Storage", kind);
             self.out.integer("Maximum Storage", Some("kB"), kb as i64);
         }
     }
@@ -3411,6 +3434,11 @@ impl<'a> Ex<'a> {
                     && self.minmax_levels.contains(&sh.lvl);
                 if minmax {
                     self.out.text("Replaces", "MinMaxAggregate");
+                } else if matches!(p, Plan::Result { child: None, .. })
+                    && self.p.levels[sh.lvl].degenerate_group
+                {
+                    // show_result_replacement_info, RESULT_TYPE_UPPER
+                    self.out.text("Replaces", "Aggregate");
                 }
                 // create_minmaxagg_plan: HAVING is the resconstantqual
                 let (one, rest): (Vec<At<'a>>, Vec<At<'a>>) = own(qual)
