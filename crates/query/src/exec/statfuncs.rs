@@ -442,6 +442,19 @@ fn tracks_io_op(bk: &str, obj: usize, ctx: usize, op: usize) -> bool {
 /// evictions (and the writes they took) and WAL writes; the checkpointer's
 /// relation writes and fsyncs.
 fn io_count(bk: &str, obj: usize, ctx: usize, op: usize, v: &IoView) -> i64 {
+    // op: 0 evict, 2 hit, 3 reuse, 5 extend, 6 read, 7 write
+    if bk == "client backend" && obj == 0 && matches!(ctx, 0 | 1 | 4) {
+        let i = match op {
+            2 => 0,
+            6 => 1,
+            5 => 2,
+            3 => 3,
+            0 => 4,
+            7 => 5,
+            _ => return 0,
+        };
+        return v.ctx[ctx][i];
+    }
     match (bk, obj, ctx, op) {
         ("client backend", 0, 3, 2) => v.hits,
         ("client backend", 0, 3, 6) => v.reads,
@@ -605,16 +618,17 @@ fn stat_lock(cx: &FnCx, _: &[Option<Datum>]) -> Result<super::funcs::Rows> {
         "advisory",
         "applytransaction",
     ];
-    let Some((f, _)) = fixed(cx)? else {
+    let Some((f, cur)) = fixed(cx)? else {
         return empty();
     };
+    let exceeded = cur.since(&f.lock_base).fastpath_exceeded;
     let rows: Vec<_> = (NAMES.iter())
         .map(|n| {
             Ok(vec![
                 txt(n),
                 i8d(0),
                 Some(Datum::from_f64(0.0)),
-                i8d(0),
+                i8d(if *n == "relation" { exceeded } else { 0 }),
                 ts(f.reset[4]),
             ])
         })

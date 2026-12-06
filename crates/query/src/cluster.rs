@@ -458,6 +458,8 @@ fn rebuild_relation(
     for r in &rows {
         heapam::insert_rewrite(x, st.new, &desc, r)?;
     }
+    // rewriteheap.c writes through smgr_bulk_write, not shared buffers
+    x.cluster().bulk_flush(st.new)?;
     x.command_counter_increment()?;
     crate::tablecmds::note_created(ctx, relid)?;
     // copy_table_data's statistics

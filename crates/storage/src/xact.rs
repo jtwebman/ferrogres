@@ -520,6 +520,9 @@ pub struct Transaction {
     pub(crate) retry_wanted: Cell<bool>,
     /// Calls of [`Transaction::xid`]: every write makes one.
     writes: Cell<u64>,
+    /// Catalog row writes for pg_stat: (relation, 0 insert / 1 update / 2
+    /// delete, nest level + 1). The session drains it into its pgstat.
+    catalog_stats: RefCell<Vec<(Oid, u8, usize)>>,
     /// Inheritance children lists read before a wait asked for a retry
     /// ([`Transaction::pin_inh_for_retry`]).
     pub(crate) inh_pins: RefCell<HashMap<Oid, Vec<Oid>>>,
@@ -588,6 +591,7 @@ impl Transaction {
             retry_any_wait: Cell::new(false),
             retry_wanted: Cell::new(false),
             writes: Cell::new(0),
+            catalog_stats: RefCell::default(),
             inh_pins: RefCell::default(),
             accessed_temp: Cell::new(false),
             sxact: Cell::new(None),
@@ -741,6 +745,49 @@ impl Transaction {
         let l = self.levels.borrow();
         l.last()
             .is_some_and(|l| l.xid == Some(xid) || l.children.binary_search(&xid).is_ok())
+    }
+
+    /// `LockAcquireExtended`'s fast-path test for a weak relation lock on
+    /// a relation of this database: a backend keeps 16 fast-path slots per
+    /// group of relations, and a lock wanting one when its group is full
+    /// is counted in `pg_stat_lock.fastpath_exceeded`.
+    // matches src/backend/storage/lmgr/lock.c LockAcquireExtended
+    pub(crate) fn count_fastpath_exceeded(&self, tag: crate::lmgr::RelTag, mode: i32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        const SLOTS_PER_GROUP: usize = 16;
+        if tag.3 != 0 || tag.0 == 0 || mode > crate::lmgr::ROW_EXCLUSIVE {
+            return;
+        }
+        let locks = &self.cluster.locks;
+        let groups = match locks.fp_groups.load(Relaxed) {
+            0 => 4,
+            n => n as u64,
+        };
+        let group = |rel: Oid| (rel as u64 * 49157) & (groups - 1);
+        let g = group(tag.1);
+        // each relation holding a weak lock has a slot, until the group is full
+        let mut rels: Vec<Oid> = (self.rel_locks.borrow().iter())
+            .filter(|l| l.0.0 != 0 && l.0.3 == 0 && l.1 <= crate::lmgr::ROW_EXCLUSIVE)
+            .filter(|l| group(l.0.1) == g)
+            .map(|l| l.0.1)
+            .collect();
+        rels.sort_unstable();
+        rels.dedup();
+        if rels.len() >= SLOTS_PER_GROUP {
+            locks.fastpath_exceeded.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// `pgstat_count_heap_insert/update/delete` of a catalog write
+    /// (kind 0/1/2): queued for the session's pgstat.
+    pub fn count_catalog_write(&self, rel: Oid, kind: u8) {
+        let nest = self.nest_level() + 1;
+        self.catalog_stats.borrow_mut().push((rel, kind, nest));
+    }
+
+    /// The queued catalog writes (see [`Transaction::count_catalog_write`]).
+    pub fn take_catalog_stats(&self) -> Vec<(Oid, u8, usize)> {
+        std::mem::take(&mut *self.catalog_stats.borrow_mut())
     }
 
     /// `GetCurrentTransactionNestLevel` - 1: 0 at top level.

@@ -154,6 +154,19 @@ pub struct Store {
     pub fixed: Fixed,
 }
 
+/// The shared catalogs (`BKI_SHARED_RELATION`), their indexes and TOAST
+/// tables: their entries are under database 0 (`IsSharedRelation`).
+const SHARED_RELS: [Oid; 46] = [
+    1213, 1214, 1232, 1233, 1260, 1261, 1262, 2396, 2397, 2671, 2672, 2676, 2677, 2694, 2695, 2697,
+    2698, 2846, 2847, 2964, 2965, 2966, 2967, 3592, 3593, 4060, 4061, 4177, 4178, 4183, 4184, 4185,
+    4186, 6000, 6001, 6002, 6100, 6114, 6115, 6243, 6244, 6245, 6246, 6247, 6302, 6303,
+];
+
+/// The database a relation's stats entry is under.
+fn stat_db(db: Oid, rel: Oid) -> Oid {
+    if SHARED_RELS.contains(&rel) { 0 } else { db }
+}
+
 /// The block I/O and WAL counts the statistics report, cumulative since
 /// the cluster was opened (a reset records the counts as the new base).
 #[derive(Default, Clone, Copy, Debug)]
@@ -173,6 +186,11 @@ pub struct IoView {
     pub wal_bytes: i64,
     /// Temporary-relation I/O: evictions, hits, extends, reads, writes.
     pub local: [i64; 5],
+    /// Strategy contexts (bulkread 0, bulkwrite 1, vacuum 4): hits, reads,
+    /// extends, reuses, evictions, writes.
+    pub ctx: [[i64; 6]; 5],
+    /// Relation locks that wanted a fast-path slot and found none.
+    pub fastpath_exceeded: i64,
 }
 
 impl IoView {
@@ -198,6 +216,10 @@ impl IoView {
                 io.local.reads as i64,
                 io.local.writes as i64,
             ],
+            fastpath_exceeded: c.fastpath_exceeded() as i64,
+            ctx: io.ctx.map(|c| {
+                [c.hits, c.reads, c.extends, c.reuses, c.evictions, c.writes].map(|n| n as i64)
+            }),
         }
     }
 
@@ -215,6 +237,8 @@ impl IoView {
             wal_records: self.wal_records - b.wal_records,
             wal_bytes: self.wal_bytes - b.wal_bytes,
             local: std::array::from_fn(|i| self.local[i] - b.local[i]),
+            ctx: std::array::from_fn(|c| std::array::from_fn(|i| self.ctx[c][i] - b.ctx[c][i])),
+            fastpath_exceeded: self.fastpath_exceeded - b.fastpath_exceeded,
         }
     }
 }
@@ -237,6 +261,7 @@ pub struct Fixed {
     pub reads: i64,
     pub io_base: IoView,
     pub wal_base: IoView,
+    pub lock_base: IoView,
 }
 
 impl Default for Fixed {
@@ -251,6 +276,7 @@ impl Default for Fixed {
             reads: 0,
             io_base: IoView::default(),
             wal_base: IoView::default(),
+            lock_base: IoView::default(),
         }
     }
 }
@@ -396,7 +422,7 @@ impl StatsHub {
     pub fn report_vacuum(&self, db: Oid, rel: Oid, live: Counter, dead: Counter, start: i64) {
         let ts = now();
         let mut s = self.store();
-        let e = s.tabs.entry((db, rel)).or_default();
+        let e = s.tabs.entry((stat_db(db, rel), rel)).or_default();
         if live >= 0 {
             e.live_tuples = live;
         }
@@ -420,7 +446,7 @@ impl StatsHub {
     ) {
         let ts = now();
         let mut s = self.store();
-        let e = s.tabs.entry((db, rel)).or_default();
+        let e = s.tabs.entry((stat_db(db, rel), rel)).or_default();
         e.live_tuples = live;
         e.dead_tuples = dead;
         if reset {
@@ -454,6 +480,7 @@ impl StatsHub {
                     };
                 }
                 "wal" => f.wal_base = cur,
+                "lock" => f.lock_base = cur,
                 _ => {}
             }
         }
@@ -674,6 +701,18 @@ impl Local {
     /// `pgstat_count_heap_delete`.
     pub fn count_delete(&mut self, rel: Oid, nest: usize) {
         self.level(rel, nest).del += 1;
+    }
+
+    /// Apply the catalog writes a transaction queued
+    /// ([`storage::Transaction::take_catalog_stats`]).
+    pub fn apply_catalog(&mut self, w: Vec<(Oid, u8, usize)>) {
+        for (rel, kind, nest) in w {
+            match kind {
+                0 => self.count_insert(rel, nest, 1),
+                1 => self.count_update(rel, nest, false, false),
+                _ => self.count_delete(rel, nest),
+            }
+        }
     }
 
     /// `pgstat_count_truncate`.
@@ -900,7 +939,7 @@ impl Local {
                 continue;
             }
             // pgstat_relation_flush_cb
-            let e = s.tabs.entry((db, rel)).or_default();
+            let e = s.tabs.entry((stat_db(db, rel), rel)).or_default();
             e.numscans += l.numscans;
             if l.numscans > 0 && ts > e.lastscan {
                 e.lastscan = ts;

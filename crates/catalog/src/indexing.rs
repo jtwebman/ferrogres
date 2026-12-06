@@ -21,6 +21,7 @@ impl CatalogSnapshot {
         values: &[Option<Datum>],
     ) -> Result<Tid> {
         let tid = heapam::insert(x, loc, desc, values)?;
+        x.count_catalog_write(relid, 0);
         self.index_insert(x, relid, loc, values, tid)?;
         Ok(tid)
     }
@@ -38,6 +39,7 @@ impl CatalogSnapshot {
     ) -> Result<Result<Tid, TmFailure>> {
         let r = heapam::update(x, loc, tid, desc, values)?;
         if let Ok(new) = r {
+            x.count_catalog_write(relid, 1);
             self.index_insert(x, relid, loc, values, new)?;
         }
         Ok(r)

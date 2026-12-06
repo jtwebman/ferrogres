@@ -272,6 +272,10 @@ pub(crate) struct LockTable {
     next_owner: AtomicU64,
     /// The last speculative insertion token handed out.
     spec_token: AtomicU32,
+    /// `pg_stat_lock.fastpath_exceeded` of relation locks, and
+    /// `FastPathLockGroupsPerBackend` (0: not set, stock's default).
+    pub(crate) fastpath_exceeded: AtomicU64,
+    pub(crate) fp_groups: AtomicU32,
     /// Lock owners' backend pids (`PGPROC.pid`) and the xid each waits
     /// for in [`Transaction::xact_wait`], if any.
     procs: Mutex<HashMap<u64, (i32, Option<TransactionId>)>>,
@@ -640,6 +644,7 @@ impl Transaction {
         if (self.rel_locks.borrow().iter()).any(|l| l.0 == tag && l.1 == mode) {
             return Ok(Got::Now);
         }
+        self.count_fastpath_exceeded(tag, mode);
         let got = self.acquire_as(self.lock_owner, peer, tag, mode, wait)?;
         if got != Got::No {
             let depth = self.nest_level();

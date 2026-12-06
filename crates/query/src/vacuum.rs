@@ -194,6 +194,8 @@ struct Opts {
     only_database_stats: bool,
     /// PARALLEL: -1 when not given.
     nworkers: i32,
+    /// BUFFER_USAGE_LIMIT in kB: -1 when not given.
+    ring_kb: i32,
 }
 
 /// `ExecVacuum`'s option parsing and sanity checks.
@@ -291,6 +293,7 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
         truncate,
         only_database_stats,
         nworkers,
+        ring_kb: ring_size,
     };
     if full && nworkers > 0 {
         return Err(error!(
@@ -809,6 +812,13 @@ fn lazy_vacuum_rel(
     let mut istats: Vec<Option<(u32, f64)>> = vec![None; indexes.len()];
     // btree: all of btbulkdelete's stats, for btvacuumcleanup
     let mut btstats: Vec<Option<storage::nbtree::vacuum::Stats>> = vec![None; indexes.len()];
+    // GetAccessStrategy(BAS_VACUUM): BUFFER_USAGE_LIMIT, else the GUC
+    let ring_kb = if o.ring_kb >= 0 {
+        o.ring_kb
+    } else {
+        ctx.guc.guc().int("vacuum_buffer_usage_limit")
+    };
+    let _ring = storage::bufmgr::vacuum_ring(ring_kb, ctx.guc.guc().int("shared_buffers") as usize);
     let out = {
         let mut bulk = |gone: &std::collections::HashSet<storage::Tid>| -> Result<()> {
             for (k, &(i, am)) in indexes.iter().enumerate() {

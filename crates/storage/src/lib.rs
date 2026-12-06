@@ -242,6 +242,21 @@ impl Cluster {
         self.buffers.set_size(n)
     }
 
+    /// `InitializeFastPathLocks`: `FastPathLockGroupsPerBackend` for this
+    /// `max_locks_per_transaction`.
+    pub fn set_max_locks_per_transaction(&self, n: i32) {
+        let mut groups = 1u32;
+        while groups < 1024 && n as u32 > groups * 16 {
+            groups *= 2;
+        }
+        (self.locks.fp_groups).store(groups, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `pg_stat_lock.fastpath_exceeded` of relation locks since startup.
+    pub fn fastpath_exceeded(&self) -> u64 {
+        (self.locks.fastpath_exceeded).load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// [`bufmgr::Pool::local_buffers`].
     pub fn local_buffers(&self, backend: u32, temp_buffers: i32) -> i32 {
         self.buffers.lock().local_buffers(backend, temp_buffers)
@@ -367,6 +382,12 @@ impl Cluster {
     /// `RelationGetNumberOfBlocks`: the main fork's length in blocks.
     pub fn nblocks(&self, rel: RelFileLocator) -> Result<u32> {
         self.fork_nblocks(rel, Fork::Main)
+    }
+
+    /// Write out a relation just rebuilt through the pool and drop its
+    /// blocks ([`bufmgr::PoolGuard::bulk_flush`]).
+    pub fn bulk_flush(&self, rel: RelFileLocator) -> Result<()> {
+        self.buffers.lock().bulk_flush(&self.smgr, rel, None)
     }
 
     /// `smgrnblocks` of any fork (0 if it doesn't exist).
