@@ -6515,12 +6515,12 @@ impl Planner<'_, '_> {
                 cands[0] = g;
             }
         }
-        // a UNION ALL appendrel in a join search: its Merge Appends on the
-        // keys merge joins could use (generate_orderedappend_paths over
-        // the pathkeys useful for merging)
+        // an appendrel (UNION ALL or inheritance) in a join search: its
+        // Merge Appends on the keys merge joins could use
+        // (generate_orderedappend_paths over the pathkeys useful for
+        // merging)
         if want.is_none()
             && cands.len() == 1
-            && self.union_rel(rti)
             && let Some(jw) = self.join_wants.get(&rti)
         {
             let own = |e: &Expr| matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0);
