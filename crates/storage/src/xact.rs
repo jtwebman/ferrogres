@@ -1632,7 +1632,8 @@ impl Transaction {
         }
         // PostPrepare_*: nothing of it is this session's any more.
         self.done.set(true);
-        self.rel_locks.borrow_mut().clear();
+        // what wasn't handed to the dummy owner (weak catalog locks) goes
+        self.release_locks(0);
         self.pending_deletes.borrow_mut().clear();
         self.levels.take();
         crate::predicate::post_prepare(&self);
