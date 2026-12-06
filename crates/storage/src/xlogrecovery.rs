@@ -11,7 +11,7 @@
 //! a victim is written out at once (its records are on disk already, so
 //! there is no WAL to flush). What is still dirty is written and fsynced
 //! at the end. The resource managers
-//! replayed: XLOG, Transaction, Storage, CLOG, Database (file copy, drop), RelMap,
+//! replayed: XLOG, Transaction (two-phase too: [`crate::twophase`]), Storage, CLOG, Database (file copy, drop), RelMap,
 //! MultiXact ([`crate::multixact`]), Sequence ([`crate::sequence`]),
 //! Standby (nothing to do outside hot standby), Heap ([`crate::heapam_xlog`]),
 //! Btree ([`crate::nbtree::xlog`]), Hash, GIN, GiST, SP-GiST and BRIN: what
@@ -23,8 +23,7 @@
 //! which crash recovery never does (xlogrecovery.c `reachedConsistency`).
 //!
 //! ponytail: crash recovery only (no archive recovery, so no invalid-page
-//! table), no FSM updates nor the `pg_control` fields of
-//! `XLOG_PARAMETER_CHANGE`; one timeline.
+//! table); one timeline.
 
 use crate::bufmgr::{Pool, Tag};
 use crate::clog::{Clog, FIRST_NORMAL_XID, XACTS_PER_PAGE, XidStatus};

@@ -467,11 +467,12 @@ impl Xact {
         }
     }
 
-    /// The next `commit_command` commits the top transaction.
+    /// The next `commit_command` commits (or prepares) the top
+    /// transaction: deferred triggers and ON COMMIT actions run first.
     pub fn commit_pending(&self) -> bool {
         match self.block() {
-            Started | End => true,
-            SubCommit => self.stack[0].block == End,
+            Started | End | Prepare => true,
+            SubCommit => matches!(self.stack[0].block, End | Prepare),
             _ => false,
         }
     }
