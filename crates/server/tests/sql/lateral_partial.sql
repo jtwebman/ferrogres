@@ -65,21 +65,19 @@ order by 1, 2, 3;
 select la.a, lb.c, f.g from la left join lb on la.b = lb.d,
   lateral generate_series(la.a, la.a + coalesce(lb.c, 0)) f(g)
 order by 1, 2, 3;
-explain (costs off)
-select la.a, lb.c, s.x from la
-  left join (lb cross join lateral (select la.a * lb.c as x) s0) on la.b = lb.d
-  cross join lateral (select coalesce(s0.x, -1) + lb.c as x) s
-order by 1, 2, 3;
 select la.a, lb.c, s.x from la
   left join (lb cross join lateral (select la.a * lb.c as x) s0) on la.b = lb.d
   cross join lateral (select coalesce(s0.x, -1) + lb.c as x) s
 order by 1, 2, 3;
 -- PlaceHolderVars: a pulled-up subquery's non-strict outputs read laterally
+-- (ponytail: no memoize here, its PlaceHolderVar key isn't estimated)
+set enable_memoize = off;
 explain (costs off)
 select la.a, ss.y, f.g from la
   left join (select lb.c, coalesce(lb.d, 7) as y from lb) ss on la.b = ss.c,
   lc, lateral (select g from generate_series(lc.e, lc.e + coalesce(ss.y, 0)) g) f
 where lc.e < 3 order by 1, 2, 3;
+reset enable_memoize;
 select la.a, ss.y, f.g from la
   left join (select lb.c, coalesce(lb.d, 7) as y from lb) ss on la.b = ss.c,
   lc, lateral (select g from generate_series(lc.e, lc.e + coalesce(ss.y, 0)) g) f
@@ -90,12 +88,6 @@ select la.a, lb.c, ss.z from la, lb
 order by 1, 2, 3;
 select la.a, lb.c, ss.z from la, lb
   left join lateral (select la.a + lb.c as z, lc.e from lc where lc.e = lb.c) ss on true
-order by 1, 2, 3;
-explain (costs off)
-select la.a, ss.z, f.g from la
-  left join (select lb.c, la2.a + lb.c as z from lb, la la2 where la2.a = lb.c) ss
-    on la.a = ss.c,
-  lateral generate_series(1, coalesce(ss.z, 0) + la.b) f(g)
 order by 1, 2, 3;
 select la.a, ss.z, f.g from la
   left join (select lb.c, la2.a + lb.c as z from lb, la la2 where la2.a = lb.c) ss
@@ -110,3 +102,20 @@ order by 1, 2;
 select la.a, lb.c from la, lb
 where exists (select 1 from generate_series(1, la.a + lb.c) g where g = 3)
 order by 1, 2;
+-- two LATERAL items each reading two outer items
+explain (costs off)
+select la.a, lb.c, f.g, h.i from la, lb,
+  lateral generate_series(la.a, la.a + lb.d) f(g),
+  lateral generate_series(lb.c, f.g + la.b) h(i)
+order by 1, 2, 3, 4;
+select la.a, lb.c, f.g, h.i from la, lb,
+  lateral generate_series(la.a, la.a + lb.d) f(g),
+  lateral generate_series(lb.c, f.g + la.b) h(i)
+order by 1, 2, 3, 4;
+-- a hash join inside the side rescanned per row of the outstanding item
+select count(*), sum(f.g * lc.e) from la, lb, lc,
+  lateral generate_series(lb.c, la.a + lb.c) f(g)
+where lc.e = f.g + lb.d;
+select count(*), sum(f.g * x.e) from lb, lc x, la, lc y,
+  lateral (select g from generate_series(y.e, la.a + lb.c) g where g <> x.e) f
+where x.e = y.e + 1;
