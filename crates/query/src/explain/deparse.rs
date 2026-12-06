@@ -475,18 +475,25 @@ impl<'a> Ex<'a> {
             // stock's PlaceHolderVar, shown as its expression.
             return Def::Expr(c);
         } else if let Some(Plan::Append { children, cols, .. }) = find(ctx, &|p| {
-            matches!(p, Plan::Append { apprelid, relid, cols, .. }
+            let mid = |rti: usize| {
+                (self.p.levels.get(lvl))
+                    .and_then(|l| l.rtes.get(rti.wrapping_sub(1)))
+                    .is_some_and(|r| r.mid)
+            };
+            matches!(p, Plan::Append { apprelid, relid, cols, children, prune, .. }
                 if *apprelid == varno && cols.contains(&attno)
-                    && (*relid == 0 || self.p.levels.get(lvl)
-                        .and_then(|l| l.rtes.get(varno.wrapping_sub(1)))
-                        .is_some_and(|r| r.mid)))
+                    && (*relid == 0 || mid(varno)
+                        || (prune.is_empty() && matches!(children.as_slice(),
+                            [Plan::Append { apprelid: a, .. }] if mid(*a)))))
         }) && let Some(i) = cols.iter().position(|&c| c == attno)
             && let Some(c) = children.first().and_then(|ch| out_col(ch, i, lvl))
         {
             // A UNION ALL appendrel's column, or a sub-partitioned
             // partition's: its first member's (set_dummy_tlist_references,
             // the Append's outer plan; get_variable maps a member's Var up
-            // only to a top parent among the Append's apprelids)
+            // only to a top parent among the Append's apprelids); also
+            // through an Append of just a sub-partitioned partition
+            // (setrefs.c removes it)
             return Def::Expr(c);
         } else if attno >= PHV_ATTNO
             && let Some(app @ Plan::Append { children, cols, .. }) = find(

@@ -12884,7 +12884,9 @@ fn ec_setop_p1279() {
 }
 
 /// `sql/merge_append.sql` (P1-183: Merge Append, ordered appends of
-/// inheritance and partitioned tables, ordered UNION ALL).
+/// inheritance and partitioned tables, ordered UNION ALL; P1-303: a
+/// sub-partition's own ordered Append, windows over ordered Appends,
+/// parallel UNION ALL).
 #[test]
 fn merge_append() {
     difftest_file("merge_append.sql", include_str!("sql/merge_append.sql"), 20);
