@@ -1508,8 +1508,7 @@ fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
             && v.varattno == t.resno && v.location.0 < 0)
     };
     let delete = q.command_type == CmdType::Delete;
-    q.target_list
-        .retain(|t| t.resjunk || !(delete || plain(t)));
+    q.target_list.retain(|t| t.resjunk || !(delete || plain(t)));
     let row = Expr::Row(RowExpr {
         args: (cat.columns(view).iter())
             .map(|a| crate::analyze::var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation))
@@ -2044,6 +2043,19 @@ fn rewrite_target_view(
             resorigcol: 0,
             resjunk: true,
         });
+        // then RETURNING's columns of the other relations (whole_row_junk)
+        for v in crate::analyze::returning_extras(new, q.returning_list.iter().map(|t| &t.expr)) {
+            let n = tl.len() as i16 + 1;
+            tl.push(TargetEntry {
+                expr: Expr::Var(v),
+                resno: n,
+                resname: None,
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: true,
+            });
+        }
     }
     q.target_list = tl;
     q.result_relation = new;

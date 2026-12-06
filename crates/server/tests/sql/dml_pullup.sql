@@ -88,6 +88,8 @@ SELECT * FROM base ORDER BY id;
 -- auto-updatable view with a subquery in FROM and EXISTS
 CREATE VIEW av AS SELECT * FROM base WHERE id IN (SELECT id FROM other);
 UPDATE av SET v = 'auto' FROM (SELECT 1 AS k) s WHERE av.id = s.k RETURNING *;
+UPDATE av SET v = 'auto2' FROM other o WHERE av.id = o.id RETURNING *;
+DELETE FROM av USING other o WHERE av.id = o.id AND o.w = 'none' RETURNING av.v, o.w;
 DELETE FROM av WHERE EXISTS (SELECT 1 FROM other WHERE other.id = av.id AND w = 'zzz') RETURNING *;
 SELECT * FROM base ORDER BY id;
 -- inheritance target and subquery source

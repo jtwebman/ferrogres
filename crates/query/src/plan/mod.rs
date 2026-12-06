@@ -1327,7 +1327,10 @@ fn returning_extras_block(q: &Query) -> Option<usize> {
     let end = q.target_list.len();
     let block = q.target_list.get(end.checked_sub(want.len())?..end)?;
     (block.iter().zip(&want))
-        .all(|(t, v)| t.resjunk && matches!(&t.expr, Expr::Var(w) if (w.varno, w.varattno) == (v.varno, v.varattno)))
+        .all(|(t, v)| {
+            t.resjunk
+                && matches!(&t.expr, Expr::Var(w) if (w.varno, w.varattno) == (v.varno, v.varattno))
+        })
         .then_some(want.len())
 }
 
@@ -1358,6 +1361,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let mut q = q.clone();
     wholerow::null_whole_rows(g.cat, &mut q);
     let extras = returning_extras_block(&q);
+    debug_assert!(
+        extras.is_some(),
+        "RETURNING columns not at the end of the target list"
+    );
     plan_ctes(g, &q)?;
     if q.command_type == CmdType::Merge {
         merge::merge_join(&mut q);
