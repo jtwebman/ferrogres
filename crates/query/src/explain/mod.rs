@@ -866,8 +866,7 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 // a projection of just the scan's columns, in order, is
                 // the subquery's own (set operation inputs: their
                 // computed columns show as computed there)
-                if *scanrelid == SETOP_VARNO
-                    && let Some((t, _, _)) = proj
+                if let Some((t, _, _)) = proj
                     && t.len() == *ncols
                     && (t.iter().enumerate()).all(|(i, e)| {
                         matches!(e, Expr::Var(v) if v.varno == *scanrelid && v.varattno as usize == i + 1)
