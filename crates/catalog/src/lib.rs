@@ -1180,6 +1180,19 @@ impl CatalogSnapshot {
         }
         self.inheritance_parents(child).first().copied()
     }
+    /// `get_partition_ancestors`: parent, grandparent, ...; a partition
+    /// whose detach is pending counts as having no parent (whatever the
+    /// snapshot), so the list ends there.
+    pub fn partition_ancestors(&self, mut relid: Oid) -> Vec<Oid> {
+        let mut out = Vec::new();
+        while self.pending_detach(relid).is_none()
+            && let Some(p) = self.partition_parent(relid)
+        {
+            out.push(p);
+            relid = p;
+        }
+        out
+    }
     /// The direct parents of `child`, by `inhseqno`. A partition whose
     /// detach is pending still has its parent, whatever the snapshot
     /// (partition.c get_partition_parent(relid, true),

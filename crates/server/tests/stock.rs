@@ -8356,7 +8356,7 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
         match step {
             Lk::Run(sql) => {
                 tx[i].send(sql.into()).unwrap();
-                out.push(format!("{i}: {sql}")); if std::env::var("LKDBG").is_ok() { eprintln!("{i}: {sql}"); }
+                out.push(format!("{i}: {sql}"));
                 out.extend(reply(i));
             }
             Lk::Blocks(sql) => {
@@ -9761,10 +9761,16 @@ fn detach_partition_pending_gaps() {
         // (4) its bound still counts
         (0, Run("create table dcx partition of dc for values in (2)")),
         (0, Run("create table dcy (a int)")),
-        (0, Run("alter table dc attach partition dcy for values in (2)")),
+        (
+            0,
+            Run("alter table dc attach partition dcy for values in (2)"),
+        ),
         (0, Run("alter table dc detach partition dc2 finalize")),
         (0, Run("update dc2 set a = 5")),
-        (0, Run("alter table dc attach partition dcy for values in (2)")),
+        (
+            0,
+            Run("alter table dc attach partition dcy for values in (2)"),
+        ),
         // (3) DROP of a partition locks the default partition
         (0, Run("create table dd (a int) partition by list (a)")),
         (0, Run("create table dd1 partition of dd for values in (1)")),
@@ -9783,7 +9789,10 @@ fn detach_partition_pending_gaps() {
             1,
             Run("select relname from pg_class where relname = 'dq1' for update"),
         ),
-        (0, Blocks("alter table dq detach partition dq1 concurrently")),
+        (
+            0,
+            Blocks("alter table dq detach partition dq1 concurrently"),
+        ),
         (1, Run("create table dqz (a int)")),
         (1, Run("commit")),
         (0, Await),

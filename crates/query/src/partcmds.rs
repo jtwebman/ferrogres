@@ -884,7 +884,12 @@ pub(crate) fn detach_partition(
         ));
     }
     let lcx = sub_cx(cx, &latest);
-    detach_finalize(&lcx, ctx, &latest, parent, child, true, false)
+    let done = detach_finalize(&lcx, ctx, &latest, parent, child, true, false)?;
+    // The second transaction ends here too (like VACUUM's last relation):
+    // the statement's own commit would put `done` over catalogs newer
+    // than `latest`, dropping DDL others committed meanwhile.
+    let now = crate::indexcmds::commit_and_restart(ctx, Some(done))?;
+    Ok(CatalogSnapshot::new(now.db, now.rows.clone()))
 }
 
 /// `DetachPartitionFinalize` (with `RemoveInheritance` first): the

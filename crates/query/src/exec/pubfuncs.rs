@@ -5,7 +5,7 @@
 use super::funcs::{FnCx, Native, Rows};
 use crate::publicationcmds::{
     PartOpt, all_publication_relations, all_schema_relations, included_relations,
-    is_publishable_class, partition_ancestors, table_publishable_in,
+    is_publishable_class, table_publishable_in,
 };
 use errors::{Result, error, sqlstate};
 use storage::Oid;
@@ -80,7 +80,8 @@ fn publication_tables(cx: &FnCx, a: &[Option<Datum>], target: Option<Oid>) -> Re
         let all = infos.clone();
         infos.retain(|(rel, _)| {
             !(cat.rel(*rel).is_some_and(|r| r.relispartition)
-                && partition_ancestors(cat, *rel)
+                && cat
+                    .partition_ancestors(*rel)
                     .iter()
                     .any(|anc| all.iter().any(|(r, _)| r == anc)))
         });

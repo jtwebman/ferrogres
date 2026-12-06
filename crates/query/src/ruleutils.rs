@@ -1489,16 +1489,6 @@ fn get_partition_constraintdef(io: &IoCx, relid: Oid) -> Result<Option<String>> 
     )))
 }
 
-/// `get_partition_ancestors`: parent, grandparent, ...
-fn partition_ancestors(cat: &CatalogSnapshot, mut relid: Oid) -> Vec<Oid> {
-    let mut out = Vec::new();
-    while let Some(p) = cat.partition_parent(relid) {
-        out.push(p);
-        relid = p;
-    }
-    out
-}
-
 /// `check_rel_can_be_partition`: a partition, or a partitioned table or
 /// index.
 fn can_be_partition(cat: &CatalogSnapshot, relid: Oid) -> bool {
@@ -2209,7 +2199,7 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
             let id = a[0].as_ref().map(|d| d.as_oid());
             let rows: Vec<Result<Vec<Option<Datum>>>> = match id {
                 Some(i) if can_be_partition(cat, i) => std::iter::once(i)
-                    .chain(partition_ancestors(cat, i))
+                    .chain(cat.partition_ancestors(i))
                     .map(|o| Ok(vec![Some(Datum::from_oid(o))]))
                     .collect(),
                 _ => Vec::new(),
@@ -2225,8 +2215,8 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
                     .find_all_inheritors(root)
                     .into_iter()
                     .map(|o| {
-                        let level = partition_ancestors(cat, o)
-                            .iter()
+                        let ancestors = cat.partition_ancestors(o);
+                        let level = (ancestors.iter())
                             .position(|&p| p == root)
                             .map_or(0, |n| n + 1);
                         let leaf = cat
@@ -2234,7 +2224,7 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
                             .is_some_and(|r| !matches!(r.relkind, b'p' | b'I'));
                         Ok(vec![
                             Some(Datum::from_oid(o)),
-                            cat.partition_parent(o).map(Datum::from_oid),
+                            ancestors.first().copied().map(Datum::from_oid),
                             Some(Datum::from_bool(leaf)),
                             Some(Datum::from_i32(level as i32)),
                         ])
@@ -2374,7 +2364,7 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
             if !can_be_partition(cat, id) {
                 return Ok(None);
             }
-            let root = partition_ancestors(cat, id).last().copied().unwrap_or(id);
+            let root = cat.partition_ancestors(id).last().copied().unwrap_or(id);
             Ok(Some(Datum::from_oid(root)))
         }),
         _ => return None,
