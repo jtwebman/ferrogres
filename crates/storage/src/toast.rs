@@ -1083,12 +1083,57 @@ fn save_datum(
             })?;
         }
     }
+    Ok(pointer_bytes(&External {
+        rawsize,
+        extinfo,
+        valueid,
+        toastrelid: t.toastrelid,
+    }))
+}
+
+/// A whole external pointer datum (`VARTAG_ONDISK`).
+fn pointer_bytes(e: &External) -> Vec<u8> {
     let mut p = vec![0x01, 18];
-    p.extend_from_slice(&rawsize.to_le_bytes());
-    p.extend_from_slice(&extinfo.to_le_bytes());
-    p.extend_from_slice(&valueid.to_le_bytes());
-    p.extend_from_slice(&t.toastrelid.to_le_bytes());
-    Ok(p)
+    p.extend_from_slice(&e.rawsize.to_le_bytes());
+    p.extend_from_slice(&e.extinfo.to_le_bytes());
+    p.extend_from_slice(&e.valueid.to_le_bytes());
+    p.extend_from_slice(&e.toastrelid.to_le_bytes());
+    p
+}
+
+/// `toast_tuple_init`'s UPDATE case: per column, the old version's
+/// external pointer if the new value is that same stored value (read from
+/// it and left unchanged). The new version points at it too, and it is
+/// not deleted with the old one.
+pub(crate) fn unchanged_externals(
+    old: &HeapTuple,
+    desc: &[Attr],
+    values: &[Option<Datum>],
+) -> Result<Vec<Option<External>>> {
+    let mut out = vec![None; values.len()];
+    if old.infomask & heap::HEAP_HASEXTERNAL == 0 {
+        return Ok(out);
+    }
+    let mut ptrs = Vec::new();
+    let vals = old.deform_with(desc, &mut |p| {
+        ptrs.push(*p);
+        Ok(Vec::new())
+    })?;
+    let mut ptrs = ptrs.into_iter();
+    for (i, v) in vals.iter().enumerate() {
+        let Some(Datum::Toasted(t)) = v else { continue };
+        if t.chunk_id.is_none() {
+            continue;
+        }
+        let p = ptrs.next();
+        if let (Some(p), Some(Some(Datum::Toasted(n)))) = (p, values.get(i))
+            && n.chunk_id == Some(p.valueid)
+            && n.toastrelid == p.toastrelid
+        {
+            out[i] = Some(p);
+        }
+    }
+    Ok(out)
 }
 
 /// Values that were read from a tuple as stored inline compressed
@@ -1131,6 +1176,7 @@ pub(crate) fn toast_tuple(
     values: &[Option<Datum>],
     kept: Vec<Option<Vec<u8>>>,
     rewrite: bool,
+    reuse: &[Option<External>],
 ) -> Result<Vec<u8>> {
     let tgt = target(x, rel, desc.len())?;
     let has_nulls = values.iter().any(Option::is_none);
@@ -1141,7 +1187,14 @@ pub(crate) fn toast_tuple(
         .iter()
         .zip(values)
         .zip(kept)
-        .map(|((a, v), k)| match v {
+        .enumerate()
+        .map(|(i, ((a, v), k))| match v {
+            // the old version's pointer, kept (TOASTCOL_IGNORE)
+            Some(_) if reuse.get(i).is_some_and(Option::is_some) => Col {
+                flags: TOASTCOL_IGNORE,
+                size: TOAST_POINTER_SIZE,
+                cell: Cell::External(pointer_bytes(reuse[i].as_ref().unwrap())),
+            },
             Some(_) if k.is_some() => {
                 let k = k.unwrap();
                 Col {
