@@ -31,6 +31,17 @@ fn func_parallel(cat: &CatalogSnapshot, f: Oid) -> u8 {
 /// the worst of its functions' `proparallel` and its other constructs.
 pub(crate) fn hazard(cat: &CatalogSnapshot, e: &Expr) -> u8 {
     let mut max = SAFE;
+    // an uncorrelated SubPlan's output Params, safe in its test
+    // expression (`safe_param_ids`)
+    let mut safe_params = Vec::new();
+    walk_expr(e, 0, &mut |e, _| {
+        if let Expr::SubPlan(sp) = e
+            && sp.par_params.is_empty()
+        {
+            safe_params.extend(sp.param_ids.iter().copied());
+        }
+        true
+    });
     walk_expr(e, 0, &mut |e, _| {
         let h = match e {
             Expr::Func(f) => func_parallel(cat, f.funcid),
@@ -41,8 +52,13 @@ pub(crate) fn hazard(cat: &CatalogSnapshot, e: &Expr) -> u8 {
             Expr::NextValue(_) => UNSAFE,
             // an InitPlan's value (the leader computes it), an uncorrelated
             // (hashed) subplan
-            Expr::SubPlan(sp) if sp.par_params.is_empty() => SAFE,
+            Expr::SubPlan(sp) if sp.par_params.is_empty() && plan_safe(cat, &sp.plan) => SAFE,
             Expr::CoerceToDomain(_) | Expr::SubLink(_) | Expr::SubPlan(_) => RESTRICTED,
+            Expr::Param(p)
+                if p.paramkind == ParamKind::Exec && safe_params.contains(&p.paramid) =>
+            {
+                SAFE
+            }
             Expr::Param(p) if p.paramkind != ParamKind::Extern => RESTRICTED,
             _ => SAFE,
         };
