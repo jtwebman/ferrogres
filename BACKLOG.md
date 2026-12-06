@@ -2492,7 +2492,7 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-3b crash recovery, slice 2 — remaining rmgrs and corners
-- status: todo (slice 2 done; left: GIN/GiST redo, 2PC records, zstd FPIs, PARAMETER_CHANGE pg_control fields, pg_xact/pg_multixact segment removal on truncate, FSM in redo, invalid-page bookkeeping, bounded memory, torn-record test)
+- status: doing (p2-3b, slice 3: GIN/GiST redo, torn record, invalid pages) (slice 2 done; left: GIN/GiST redo, 2PC records, zstd FPIs, PARAMETER_CHANGE pg_control fields, pg_xact/pg_multixact segment removal on truncate, FSM in redo, invalid-page bookkeeping, bounded memory, torn-record test)
 - deps: P2-3a
 - owns: crates/storage (xlogrecovery, rmgr redo fns)
 - do: redo for records stock emits that we don't yet replay (clear error today): dbase CREATE_WAL_LOG, RELMAP, GIN, GiST, sequence, btree page deletion/META_CLEANUP, multixact, 2PC; compressed FPIs (pglz/lz4/zstd as built); FSM updates during redo; invalid-page bookkeeping (xlogutils.c); clog truncate; PARAMETER_CHANGE; a record torn at the end of WAL; CHECKPOINT options. Bound memory: replayed pages go through bufmgr eviction instead of all held until the end (with P2-1).
