@@ -8,8 +8,13 @@
 //! its scan projected to the parent's columns, and then its expressions are
 //! translated to the partition's (`adjust_appendrel_attrs`).
 //!
-//! ponytail: no parallel (Gather) plans, no eager aggregation inside child
-//! joins, sub-partitioned child joins grouped like leaves.
+//! With parallel query, a Parallel Append of the full groupings, or of
+//! Partial Aggs over the partitions' partial scans, is Gathered.
+//!
+//! ponytail: no per-partition parallel groupings (a Gather under each
+//! partition's Finalize), no parallel paths over partitionwise joins or
+//! sub-partitioned tables grouped at mixed levels, no eager aggregation
+//! inside child joins, sub-partitioned child joins grouped like leaves.
 
 use super::inherit::{child_attno, translate};
 use super::{PARTIAL_VARNO, Sorted, sort_group_col, sort_key};
