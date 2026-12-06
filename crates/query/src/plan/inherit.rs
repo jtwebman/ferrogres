@@ -458,9 +458,58 @@ impl Planner<'_, '_> {
         else {
             return plan;
         };
+        // a scan computing PlaceHolderVars (`virtual_scan`): the projection
+        // is the scan's
+        if let Plan::Append {
+            apprelid,
+            cols,
+            children,
+            ..
+        } = &*c
+            && qual.is_empty()
+            && *apprelid > 0
+            && !self.inh.contains_key(apprelid)
+            && let [
+                Plan::Result {
+                    tlist: inner,
+                    qual: iq,
+                    child: Some(scan),
+                },
+            ] = children.as_slice()
+            && iq.is_empty()
+        {
+            let mut ok = true;
+            let tlist: Vec<Expr> = (tlist.iter().cloned())
+                .map(|mut e| {
+                    crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+                        if v.varno != *apprelid || v.varlevelsup != d {
+                            return None;
+                        }
+                        let i = cols.iter().position(|&a| a == v.varattno);
+                        ok &= i.is_some();
+                        Some(crate::nodes::read::level_copy(&inner[i?], d))
+                    });
+                    e
+                })
+                .collect();
+            if ok {
+                let mut c = (*c).clone();
+                if let Plan::Append { children, cols, .. } = &mut c {
+                    *cols = Vec::new();
+                    *children = vec![Plan::Result {
+                        tlist,
+                        qual: Vec::new(),
+                        child: Some(scan.clone()),
+                    }];
+                }
+                return c;
+            }
+        }
         let rti = match &*c {
             Plan::Append { apprelid, cols, .. }
                 if *apprelid > 0
+                    // (not a scan computing PlaceHolderVars)
+                    && self.inh.contains_key(apprelid)
                     && qual.is_empty()
                     // a projection that only passes the columns through
                     // isn't one

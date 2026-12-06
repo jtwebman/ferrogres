@@ -382,9 +382,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     // RTE_RESULT)
     let sole = s.path.steps.is_empty() && q.jointree.fromlist.len() == 1;
     if empty && s.vanish.is_none() && !sole {
-        // stays a FROM-less subquery: stock's RTE_RESULT
-        q.rtable[s.rti - 1].kind = RteKind::Subquery(Box::new(sub));
-        return;
+        return keep_result(q, s, sub);
     }
     // where each PlaceHolderVar is evaluated (`ph_eval_at`), in the
     // subquery's range table (FROM-less: in ours, the relation it
@@ -410,7 +408,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         let e = &sub.target_list.iter().find(|t| t.resno == a).unwrap().expr;
         // ponytail: no lateral PlaceHolderVars (`ph_lateral`)
         if !level_varnos(e, 1).is_empty() {
-            return;
+            return keep_result(q, s, sub);
         }
         let r = match sibling {
             Some(Some(r)) => plain_table(q.rte(r)).then_some(Some(r)),
@@ -438,7 +436,9 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         };
         // ponytail: one table or a join evaluates it; stock also evaluates
         // them at RTE_RESULTs, and reads them in quals
-        let Some(r) = r else { return };
+        let Some(r) = r else {
+            return keep_result(q, s, sub);
+        };
         eval_at.push((a, r));
     }
     let top = s.path.steps.is_empty();
@@ -450,7 +450,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             super::nullable(n, &mut nulls);
         }
         if !level_varnos(w, 1).is_disjoint(&nulls) {
-            return;
+            return keep_result(q, s, sub);
         }
     }
     if quals && !s.accepts && !empty {
@@ -468,7 +468,7 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             matches!(node_at(q, &pp), JoinNode::Join(j) if j.quals.is_some())
         };
         if (quals || parent_quals) && s.vanish == Some(false) {
-            return;
+            return keep_result(q, s, sub);
         }
     }
 
@@ -611,6 +611,101 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     }
 }
 
+/// A FROM-less subquery that stays: stock's RTE_RESULT (under a FromExpr
+/// with its WHERE). The reads of its outputs above the outer join nulling
+/// it (and in FULL JOIN quals under that) are its PlaceHolderVars and stay
+/// Vars of it; the others read the outputs themselves
+/// (`pullup_replace_vars_callback`).
+fn keep_result(q: &mut Query, s: &Slot, sub: Query) {
+    // (one with a FROM list stays as it was)
+    if !sub.jointree.fromlist.is_empty() {
+        return;
+    }
+    // ponytail: a lateral item under the nulling join counts as above it
+    let rti = s.rti;
+    let hide = usize::MAX - 1;
+    if let Some(n) = &s.nulling {
+        let inside = std::mem::replace(node_at(q, n), JoinNode::Rel(usize::MAX));
+        map_query_vars(q, 0, &mut |v, d| renumber(v, d, rti, hide));
+        *node_at(q, n) = inside;
+        for e in full_join_quals(node_at(q, n)) {
+            crate::nodes::read::map_vars(e, 0, &mut |v, d| renumber(v, d, rti, hide));
+        }
+    }
+    map_query_vars(q, 0, &mut |v, d| {
+        if v.varno != rti || v.varlevelsup != d {
+            return None;
+        }
+        Some(level_copy(&result_output(&sub, v.varattno)?, d))
+    });
+    map_query_vars(q, 0, &mut |v, d| renumber(v, d, hide, rti));
+    q.rtable[rti - 1].kind = RteKind::Subquery(Box::new(sub));
+    compact_result(q, rti);
+}
+
+/// Only the outputs of RESULT entry `rti` still read stay, renumbered (a
+/// RESULT's columns are its PlaceHolderVars).
+fn compact_result(q: &mut Query, rti: usize) {
+    let Some(read) = reads_of(q, rti) else { return };
+    let RteKind::Subquery(sub) = &mut q.rtable[rti - 1].kind else {
+        return;
+    };
+    let mut map = Vec::new();
+    sub.target_list.retain(|t| read.contains(&t.resno));
+    for (i, t) in sub.target_list.iter_mut().enumerate() {
+        map.push((t.resno, i as i16 + 1));
+        t.resno = i as i16 + 1;
+    }
+    map_query_vars(q, 0, &mut |v, d| {
+        if v.varno != rti || v.varlevelsup != d {
+            return None;
+        }
+        let (_, a) = map.iter().find(|m| m.0 == v.varattno)?;
+        Some(Expr::Var(Var {
+            varattno: *a,
+            ..v.clone()
+        }))
+    });
+}
+
+/// The attnums of `rti` read (at any depth) in `q`; `None` for a
+/// whole-row reference.
+fn reads_of(q: &Query, rti: usize) -> Option<BTreeSet<i16>> {
+    let mut out = Some(BTreeSet::new());
+    walk_query(q, 0, &mut |e, d| {
+        if let Expr::Var(v) = e
+            && v.varno == rti
+            && v.varlevelsup == d
+            && let Some(s) = &mut out
+        {
+            if v.varattno <= 0 {
+                out = None;
+            } else {
+                s.insert(v.varattno);
+            }
+        }
+        true
+    });
+    out
+}
+
+/// `v` (at depth `d`) of entry `from` as one of entry `to`.
+fn renumber(v: &Var, d: u32, from: usize, to: usize) -> Option<Expr> {
+    (v.varno == from && v.varlevelsup == d).then(|| {
+        Expr::Var(Var {
+            varno: to,
+            ..v.clone()
+        })
+    })
+}
+
+/// Output `a` of FROM-less `sub`, in the terms of the query above.
+fn result_output(sub: &Query, a: i16) -> Option<Expr> {
+    let mut e = sub.target_list.iter().find(|t| t.resno == a)?.expr.clone();
+    adjust_levels(&mut e, -1, 1);
+    Some(e)
+}
+
 /// `applyRelabelType`'s stripping of a relabeling under a relabeling.
 fn collapse_relabels(e: &mut Expr) {
     for c in e.children_mut() {
@@ -734,4 +829,375 @@ pub(super) fn pull_up_constant_functions(cat: &CatalogSnapshot, q: &mut Query) {
         });
         q.jointree.fromlist.remove(i);
     }
+}
+
+/// A RESULT entry at `n`: a simple FROM-less subquery with no WHERE that
+/// stayed one (stock's RTE_RESULT; its columns are PlaceHolderVars
+/// evaluated there), not read whole (`get_result_relid`).
+fn result_rel(cat: &CatalogSnapshot, q: &Query, n: &JoinNode) -> Option<usize> {
+    let JoinNode::Rel(r) = n else { return None };
+    let rte = q.rte(*r);
+    let RteKind::Subquery(sub) = &rte.kind else {
+        return None;
+    };
+    (sub.jointree.fromlist.is_empty()
+        && sub.jointree.quals.is_none()
+        && !rte.security_barrier
+        && is_simple(cat, sub)
+        && reads_of(q, *r).is_some())
+    .then_some(*r)
+}
+
+fn node_ref<'a>(q: &'a Query, p: &Path) -> &'a JoinNode {
+    let mut n = &q.jointree.fromlist[p.top];
+    for &r in &p.steps {
+        let JoinNode::Join(j) = n else {
+            unreachable!("join tree path")
+        };
+        n = if r { &j.rarg } else { &j.larg };
+    }
+    n
+}
+
+/// `find_dependent_phvs_in_jointree`: something at or under `n` (a qual,
+/// a LATERAL item) reads RESULT entry `r`'s columns.
+fn node_reads(q: &Query, n: &JoinNode, r: usize) -> bool {
+    let mut found = false;
+    let mut f = |e: &Expr, d: u32| {
+        if let Expr::Var(v) = e
+            && v.varno == r
+            && v.varlevelsup == d
+        {
+            found = true;
+        }
+        !found
+    };
+    fn quals<'a>(n: &'a JoinNode, out: &mut Vec<&'a Expr>) {
+        if let JoinNode::Join(j) = n {
+            quals(&j.larg, out);
+            quals(&j.rarg, out);
+            out.extend(&j.quals);
+        }
+    }
+    let mut es = Vec::new();
+    quals(n, &mut es);
+    let mut rels = BTreeSet::new();
+    rels_of(n, &mut rels);
+    for &t in &rels {
+        let rte = q.rte(t);
+        es.extend(rte.tablesample.iter().flat_map(|t| t.exprs()));
+        match &rte.kind {
+            RteKind::Subquery(sub) => walk_query(sub, 1, &mut f),
+            RteKind::Function { functions, .. } => es.extend(functions.iter().map(|f| &f.funcexpr)),
+            RteKind::Values { lists, .. } => es.extend(lists.iter().flatten()),
+            RteKind::TableFunc(tf) => es.extend(tf.exprs()),
+            _ => {}
+        }
+    }
+    for e in es {
+        walk_expr(e, 0, &mut f);
+    }
+    found
+}
+
+/// Where quals of the node at `p` can go if it goes away (the
+/// `parent_quals` of `remove_useless_results_recurse`): the top WHERE
+/// (`None`) or the quals of a join.
+fn qual_home(q: &Query, p: &Path) -> Option<Option<Path>> {
+    let mut pp = p.clone();
+    let Some(side) = pp.steps.pop() else {
+        return Some(None);
+    };
+    let JoinNode::Join(j) = node_ref(q, &pp) else {
+        unreachable!()
+    };
+    match (j.jointype, side) {
+        (JoinType::Inner, _) | (JoinType::Left, true) | (JoinType::Right, false) => Some(Some(pp)),
+        (JoinType::Left, false) | (JoinType::Right, true) => qual_home(q, &pp),
+        _ => None,
+    }
+}
+
+/// Join placeholder `i`, Var `(rti, attno)`, evaluated at RESULT entry
+/// `r`, becomes a column of it; false if `r` isn't one.
+pub(super) fn result_column(q: &mut Query, r: usize, rti: usize, attno: i16, i: usize) -> bool {
+    let RteKind::Subquery(sub) = &q.rte(r).kind else {
+        return false;
+    };
+    if !sub.jointree.fromlist.is_empty() || sub.set_operations.is_some() {
+        return false;
+    }
+    let sub = (**sub).clone();
+    let mut e = q.placeholders.remove(i).expr;
+    crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+        if v.varno != r || v.varlevelsup != d {
+            return None;
+        }
+        Some(level_copy(&result_output(&sub, v.varattno)?, d))
+    });
+    let resno = sub.target_list.len() as i16 + 1;
+    let v = crate::analyze::var(r, resno, e.typ(), e.typmod(), e.collation());
+    adjust_levels(&mut e, 1, 0);
+    let RteKind::Subquery(sub) = &mut q.rtable[r - 1].kind else {
+        unreachable!()
+    };
+    sub.target_list.push(TargetEntry {
+        expr: e,
+        resno,
+        resname: None,
+        ressortgroupref: 0,
+        resorigtbl: 0,
+        resorigcol: 0,
+        resjunk: false,
+    });
+    map_query_vars(q, 0, &mut |w, d| {
+        (w.varno == rti && w.varattno == attno && w.varlevelsup == d).then(|| level_copy(&v, d))
+    });
+    compact_result(q, r);
+    true
+}
+
+/// [`remove_result_refs`] can move RESULT entry `r`'s columns to `at`.
+// ponytail: no lateral PlaceHolderVars (`ph_lateral`) at a scan or join
+fn rehomable(cat: &CatalogSnapshot, q: &Query, r: usize, at: &JoinNode, nulled: bool) -> bool {
+    if result_rel(cat, q, at).is_some() || !nulled {
+        return true;
+    }
+    let mut rels = BTreeSet::new();
+    rels_of(at, &mut rels);
+    let (Some(read), RteKind::Subquery(sub)) = (reads_of(q, r), &q.rte(r).kind) else {
+        return false;
+    };
+    // a join's is read only above the join search
+    let join = !matches!(at, JoinNode::Rel(t) if plain_table(q.rte(*t)));
+    read.iter().all(|&a| {
+        result_output(sub, a).is_some_and(|e| level_varnos(&e, 0).is_subset(&rels))
+            && !(join && super::wholerow::reads_below(q, usize::MAX, r, a))
+    })
+}
+
+/// The node at `p` is on the nullable side of an outer join above it.
+fn nulled(q: &Query, p: &Path) -> bool {
+    let mut n = &q.jointree.fromlist[p.top];
+    for &side in &p.steps {
+        let JoinNode::Join(j) = n else {
+            unreachable!("join tree path")
+        };
+        if matches!(
+            (j.jointype, side),
+            (JoinType::Left, true) | (JoinType::Right, false) | (JoinType::Full, _)
+        ) {
+            return true;
+        }
+        n = if side { &j.rarg } else { &j.larg };
+    }
+    false
+}
+
+/// The first RESULT entry (in `remove_useless_results_recurse`'s order)
+/// that can go: the join at a path and the side it is on.
+fn removable(cat: &CatalogSnapshot, q: &Query, n: &JoinNode, p: Path) -> Option<(Path, bool)> {
+    let JoinNode::Join(j) = n else { return None };
+    for (side, arg) in [(false, &j.larg), (true, &j.rarg)] {
+        let mut c = p.clone();
+        c.steps.push(side);
+        if let Some(f) = removable(cat, q, arg, c) {
+            return Some(f);
+        }
+    }
+    let quals_ok = || j.quals.is_none() || qual_home(q, &p).is_some();
+    // each row of the other side joins exactly one row, null-extended or
+    // not; only its PlaceHolderVars could tell (`find_dependent_phvs`)
+    let unread = |r: usize| j.quals.is_none() || reads_of(q, r).is_some_and(|s| s.is_empty());
+    let nl = nulled(q, &p);
+    let l = result_rel(cat, q, &j.larg).filter(|&l| rehomable(cat, q, l, &j.rarg, nl));
+    let r = result_rel(cat, q, &j.rarg).filter(|&r| rehomable(cat, q, r, &j.larg, nl));
+    let side = match j.jointype {
+        JoinType::Inner if !quals_ok() => None,
+        JoinType::Inner => match (l, r) {
+            (Some(l), _) if !node_reads(q, &j.rarg, l) => Some(false),
+            (_, Some(_)) => Some(true),
+            _ => None,
+        },
+        JoinType::Left => r.filter(|&r| unread(r)).map(|_| true),
+        JoinType::Right => l.filter(|&l| unread(l)).map(|_| false),
+        JoinType::Semi if quals_ok() => r.map(|_| true),
+        _ => None,
+    };
+    side.map(|s| (p, s))
+}
+
+/// prepjointree.c `remove_useless_result_rtes`: RESULT entries go from
+/// the join tree where joining their one row changes nothing; their
+/// PlaceHolderVars are evaluated at what stays (`remove_result_refs`).
+pub(super) fn remove_useless_result_rtes(cat: &CatalogSnapshot, q: &mut Query) {
+    if q.command_type != CmdType::Select || !q.row_marks.is_empty() || !q.grouping_sets.is_empty() {
+        return;
+    }
+    'outer: loop {
+        let many = q.jointree.fromlist.len() > 1;
+        for i in 0..q.jointree.fromlist.len() {
+            let p = Path {
+                top: i,
+                steps: Vec::new(),
+            };
+            if let Some((p, side)) = removable(cat, q, &q.jointree.fromlist[i], p) {
+                remove_from_join(q, &p, side);
+                continue 'outer;
+            }
+            if let Some(r) = result_rel(cat, q, &q.jointree.fromlist[i]).filter(|_| many)
+                && !(q.jointree.fromlist.iter().enumerate())
+                    .any(|(k, n)| k != i && node_reads(q, n, r))
+            {
+                let mut rest = q.jointree.fromlist.clone();
+                rest.remove(i);
+                let rest = from_node(rest);
+                if rehomable(cat, q, r, &rest, false) {
+                    q.jointree.fromlist.remove(i);
+                    remove_result_refs(q, r, &rest, false);
+                    continue 'outer;
+                }
+            }
+        }
+        break;
+    }
+    // a lone RESULT: the query is FROM-less
+    if let [n] = q.jointree.fromlist.as_slice()
+        && let Some(r) = result_rel(cat, q, n)
+        && let RteKind::Subquery(sub) = &q.rte(r).kind
+    {
+        let sub = (**sub).clone();
+        map_query_vars(q, 0, &mut |v, d| {
+            if v.varno != r || v.varlevelsup != d {
+                return None;
+            }
+            Some(level_copy(&result_output(&sub, v.varattno)?, d))
+        });
+        q.jointree.fromlist.clear();
+        if let RteKind::Subquery(dead) = &mut q.rtable[r - 1].kind {
+            dead.target_list.clear();
+        }
+    }
+}
+
+/// The join at `p` becomes its side other than the RESULT entry on
+/// `side`; an inner or semi join's quals go to the parent.
+fn remove_from_join(q: &mut Query, p: &Path, side: bool) {
+    let home = qual_home(q, p);
+    let JoinNode::Join(j) = std::mem::replace(node_at(q, p), JoinNode::Rel(0)) else {
+        unreachable!()
+    };
+    let j = *j;
+    let (keep, gone) = if side {
+        (j.larg, j.rarg)
+    } else {
+        (j.rarg, j.larg)
+    };
+    let JoinNode::Rel(r) = gone else {
+        unreachable!()
+    };
+    let mut wq = Vec::new();
+    if let Some(w) = j
+        .quals
+        .filter(|_| matches!(j.jointype, JoinType::Inner | JoinType::Semi))
+    {
+        super::conjuncts(w, &mut wq);
+    }
+    *node_at(q, p) = keep.clone();
+    // its columns in the join's own quals aren't nulled yet
+    if let RteKind::Subquery(sub) = &q.rte(r).kind {
+        let sub = (**sub).clone();
+        for e in &mut wq {
+            crate::nodes::read::map_vars(e, 0, &mut |v, d| {
+                if v.varno != r || v.varlevelsup != d {
+                    return None;
+                }
+                Some(level_copy(&result_output(&sub, v.varattno)?, d))
+            });
+        }
+    }
+    match home {
+        _ if wq.is_empty() => {}
+        Some(None) => add_top_quals(q, wq, &mut 0),
+        Some(Some(h)) => {
+            let JoinNode::Join(g) = node_at(q, &h) else {
+                unreachable!()
+            };
+            prepend(&mut g.quals, wq);
+        }
+        None => unreachable!("removable checked the quals' home"),
+    }
+    let nl = nulled(q, p);
+    remove_result_refs(q, r, &keep, nl);
+}
+
+/// `remove_result_refs`: RESULT entry `r`'s columns (PlaceHolderVars) are
+/// evaluated at `at` instead: another RESULT's columns, else
+/// PlaceHolderVars of `at`'s relations
+/// ([`super::wholerow::place_join_placeholders`] places them).
+fn remove_result_refs(q: &mut Query, r: usize, at: &JoinNode, nulled: bool) {
+    let RteKind::Subquery(sub) = &mut q.rtable[r - 1].kind else {
+        return;
+    };
+    let sub = std::mem::replace(&mut **sub, crate::analyze::empty_query(CmdType::Select));
+    let mut rels = BTreeSet::new();
+    rels_of(at, &mut rels);
+    for p in &mut q.placeholders {
+        if p.eval_at.remove(&r) {
+            p.eval_at.extend(&rels);
+        }
+    }
+    let read = reads_of(q, r).unwrap_or_default();
+    let mut new = Vec::new();
+    for t in sub.target_list.iter().filter(|t| read.contains(&t.resno)) {
+        let e = &t.expr;
+        let v = match at {
+            JoinNode::Rel(o)
+                if matches!(&q.rte(*o).kind,
+                    RteKind::Subquery(s) if s.jointree.fromlist.is_empty()) =>
+            {
+                let RteKind::Subquery(s) = &mut q.rtable[o - 1].kind else {
+                    unreachable!()
+                };
+                let resno = s.target_list.len() as i16 + 1;
+                s.target_list.push(TargetEntry { resno, ..t.clone() });
+                crate::analyze::var(*o, resno, e.typ(), e.typmod(), e.collation())
+            }
+            // not nulled: the expression itself (ponytail: stock keeps the
+            // PlaceHolderVar, shown in parentheses above where it's computed)
+            _ if !nulled => result_output(&sub, t.resno).unwrap(),
+            // the table's scan's
+            JoinNode::Rel(o) if plain_table(q.rte(*o)) => {
+                let attno = PHV_ATTNO
+                    + (q.placeholders.iter())
+                        .filter(|p| p.rti == *o && p.eval_at.is_empty())
+                        .count() as i16;
+                q.placeholders.push(PlaceHolder {
+                    rti: *o,
+                    attno,
+                    expr: result_output(&sub, t.resno).unwrap(),
+                    eval_at: BTreeSet::new(),
+                });
+                crate::analyze::var(*o, attno, e.typ(), e.typmod(), e.collation())
+            }
+            _ => {
+                let attno = PHV_ATTNO + q.placeholders.iter().filter(|p| p.rti == r).count() as i16;
+                q.placeholders.push(PlaceHolder {
+                    rti: r,
+                    attno,
+                    expr: result_output(&sub, t.resno).unwrap(),
+                    eval_at: rels.clone(),
+                });
+                crate::analyze::var(r, attno, e.typ(), e.typmod(), e.collation())
+            }
+        };
+        new.push((t.resno, v));
+    }
+    map_query_vars(q, 0, &mut |v, d| {
+        if v.varno != r || v.varlevelsup != d {
+            return None;
+        }
+        let (_, n) = new.iter().find(|n| n.0 == v.varattno)?;
+        Some(level_copy(n, d))
+    });
 }

@@ -1657,6 +1657,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     if g.env.is_some() {
         outerjoin::reduce_outer_joins(g.cat, &mut q);
+        pullup::remove_useless_result_rtes(g.cat, &mut q);
         let sje = g.env.is_some_and(|e| e.enable.self_join_elimination);
         let sec: Vec<Vec<Expr>> = q.rtable.iter().map(|r| r.security_quals.clone()).collect();
         analyzejoins::remove_useless_joins(g.cat, &mut q, sje);
