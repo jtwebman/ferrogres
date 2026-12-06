@@ -1963,13 +1963,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the two LATERAL hunks that error (TABLESAMPLE one, 2448) run like stock (errors first: they are failures); then multi-level partitioning RTEs for intermediate partitioned tables (9 partition_join + 6 partition_aggregate hunks), FULL-join subqueries with WHERE not pulled up (6), PHV/COALESCE subquery outputs (5), semi joins / nested IN (3), redundant child Join Filter (4), ordered/fractional child-join Appends (3).
 
 ### P1-286 FOR UPDATE over a UNION ALL subquery in FROM must error like stock
-- status: doing (p1-286)
+- status: done. CheckSelectLocking recurses into FROM subqueries and views; FOR UPDATE over UNION ALL subqueries errors like stock.
 - deps: none
 - owns: crates/query/src/analyze (row mark checks)
 - done when: `SELECT ... FROM (SELECT ... UNION ALL SELECT ...) s FOR UPDATE` raises "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT" like stock (analyze.c transformLockingClause / CheckSelectLocking recursing into subqueries; also DISTINCT/GROUP BY/aggregates/window in the subquery). Found by P1-282.
 
 ### P1-287 UNION ALL appendrel leftovers: subquery members, partitioned members with run-time pruning
-- status: doing (p1-287)
+- status: done. UNION ALL leaves that don't pull up become subquery members (DISTINCT/WHERE/joins/LATERAL; quals pushed in, LATERAL refs as nestloop params), FROM-less leaves Result members, Merge Append for GROUP BY/DISTINCT over a lone appendrel; union passes, inherit 12 → 11. Leftovers in P1-289.
 - deps: P1-282
 - owns: crates/query/src/plan/ (pullup.rs, inherit.rs)
 - done when: leaves that stay subqueries (DISTINCT, WHERE, joins, FROM-less, LATERAL) become subquery members of the appendrel (union 1593/1632, join LATERAL UNION ALL hunks); partitioned leaves flatten while keeping run-time pruning (partition_prune ab_q6); Merge Append on ORDER BY expressions of a UNION ALL (inherit 1999/2101-2135).
@@ -2017,7 +2017,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: data-modifying CTEs are pulled lazily like stock (run_modify_cte runs them eagerly today; 3 row-order hunks); MATERIALIZED CTE pathkeys passed up (Hash vs Merge Semi Join); the EXPLAIN hunks (Output parens, worktable column order, "*DEPTH*", InitPlan/MERGE SubPlan) fixed; with passes or each leftover is named.
 
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
-- status: doing (p2-57, slice 1: temp files + sort + hash join)
+- status: todo (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
 - deps: none
 - owns: crates/query/src/exec (hash join batching, sort, tuplestore, hashagg), temp file storage
 - done when: a hash join larger than work_mem runs in real batches through temp files (nodeHashjoin.c / nodeHash.c batching, buffile.c), sorts past work_mem use external merge (tuplesort.c), Material/CTE/WindowAgg tuplestores spill (tuplestore.c), HashAggregate spills (nodeAgg.c hash spill); EXPLAIN's batch counts / "Disk" / "external merge" labels become the real values (today P1-262 and P1-284 estimate them while everything stays in memory). Production memory bound: today a big join or sort can exhaust memory. Check temp_file_limit and log_temp_files.
@@ -2041,7 +2041,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: hunks grouped by cause; wrong results first (pruning that drops rows is data-visible); plan-time and run-time (initial/exec) pruning match stock for the largest groups (Subplans Removed counts, pruning with stable functions/params, Append vs Merge Append, nested partitioning).
 
 ### P1-284 parallel hash join and parallel plans: join_hash (15), select_parallel (13)
-- status: doing (p1-284)
+- status: done. Hash batch/bucket accounting in EXPLAIN ANALYZE (now real via P2-57), SubPlan ids before arguments, SubPlans under Hash/Agg in EXPLAIN, parallel-safe InitPlan outputs and uncorrelated SubPlan Params, projection under Gather; join_hash passes, select_parallel 13 → 9, memoize 9 → 6.
 - deps: none
 - owns: crates/query/src/plan/ parallel paths, executor Hash/Gather
 - done when: hunks grouped by cause; wrong results first; Parallel Hash / Parallel Hash Join paths, batch counts and EXPLAIN ANALYZE hash stats, select_parallel plan shapes match stock for the largest groups.
@@ -2827,6 +2827,10 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-287: UNION ALL subquery members of appendrels; union passes
+- P2-57 slice 1: temp files, external sort, batched hash joins (real EXPLAIN spill numbers)
+- P1-286: FOR UPDATE checks recurse into subqueries/views
+- P1-284: parallel hash/plans; join_hash passes, select_parallel 13→9
 - P2-1b: concurrent buffer pool readers (atomic descriptors, partitioned mapping, content locks); -S -c 8 ~2x; isolation 135/139
 - P1-282: UNION ALL in FROM as appendrel; union 5→2, equivclass 7→4
 - P1-283: run-time pruning on Parallel Append, lazy nested-loop inner; partition_prune 27→11
