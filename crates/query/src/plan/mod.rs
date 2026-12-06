@@ -6723,7 +6723,19 @@ impl Planner<'_, '_> {
     }
 
     fn scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
+        // a table computing lateral PlaceHolderVars: its paths are
+        // parameterized by them, the join clauses pushed into it read the
+        // parameters (index conditions too)
+        let mut pre = Vec::new();
+        if matches!(self.q.rte(rti).kind, RteKind::Relation { .. })
+            && !self.inh.contains_key(&rti)
+            && !self.phv_lateral(rti).is_empty()
+            && let Some(qs) = self.pushed.get_mut(&rti)
+        {
+            pre = lateral_params(self.g, qs.iter_mut(), rti);
+        }
         let (mut plan, mut params) = self.rel_scan(rti)?;
+        params.splice(0..0, pre);
         // an inheritance parent's LATERAL TABLESAMPLE: its members' samples
         // (and the join clauses pushed into them) read the nested loop's
         // parameters
@@ -6753,24 +6765,19 @@ impl Planner<'_, '_> {
             }));
         }
         if self.virt.contains_key(&rti) {
-            if let Some(mut paths) = self.scan_paths.remove(&rti) {
-                for p in &mut paths {
-                    p.0 = self.virtual_scan(rti, p.0.clone());
+            fn tlists<'p>(p: &'p mut Plan, out: &mut Vec<&'p mut Expr>) {
+                match p {
+                    Plan::Append { children, .. } => {
+                        children.iter_mut().for_each(|c| tlists(c, out))
+                    }
+                    Plan::Result { tlist, .. } => out.extend(tlist.iter_mut()),
+                    _ => {}
                 }
-                self.scan_paths.insert(rti, paths);
             }
             let mut plan = self.virtual_scan(rti, plan);
+            let mut phv_params = Vec::new();
             // lateral PlaceHolderVars read the nested loop's parameters
             if !self.phv_lateral(rti).is_empty() {
-                fn tlists<'p>(p: &'p mut Plan, out: &mut Vec<&'p mut Expr>) {
-                    match p {
-                        Plan::Append { children, .. } => {
-                            children.iter_mut().for_each(|c| tlists(c, out))
-                        }
-                        Plan::Result { tlist, .. } => out.extend(tlist.iter_mut()),
-                        _ => {}
-                    }
-                }
                 // (the keys: a PlaceHolderVar not reading the table itself
                 // by its expression, else by its lateral references)
                 let mut keys: Vec<Expr> = params.iter().map(|p| p.1.clone()).collect();
@@ -6792,12 +6799,32 @@ impl Planner<'_, '_> {
                 self.phv_keys.insert(rti, keys);
                 let mut exprs = Vec::new();
                 tlists(&mut plan, &mut exprs);
-                let mut own = BTreeSet::from([rti]);
-                own.extend(self.inh.get(&rti).into_iter().flatten().map(|c| c.rti));
-                params.extend(lateral_params_of(self.g, exprs.into_iter(), |r| {
-                    own.contains(&r)
-                }));
+                phv_params = lateral_params(self.g, exprs.into_iter(), rti);
             }
+            // (the other paths' read the same parameters)
+            if let Some(mut paths) = self.scan_paths.remove(&rti) {
+                for p in &mut paths {
+                    p.0 = self.virtual_scan(rti, p.0.clone());
+                    let mut exprs = Vec::new();
+                    tlists(&mut p.0, &mut exprs);
+                    for e in exprs {
+                        crate::nodes::read::map_vars(e, 0, &mut |v, d| {
+                            let var = Expr::Var(v.clone());
+                            let (id, _) = phv_params.iter().find(|(_, x)| d == 0 && *x == var)?;
+                            Some(Expr::Param(Param {
+                                paramkind: ParamKind::Exec,
+                                paramid: *id,
+                                paramtype: var.typ(),
+                                paramtypmod: var.typmod(),
+                                paramcollid: var.collation(),
+                                location: Loc(-1),
+                            }))
+                        });
+                    }
+                }
+                self.scan_paths.insert(rti, paths);
+            }
+            params.extend(phv_params);
             return Ok((plan, params));
         }
         Ok((plan, params))
@@ -7110,7 +7137,6 @@ impl Planner<'_, '_> {
                     match self.g.env {
                         Some(env)
                             if self.q.rte(rti).tablesample.is_none()
-                                && self.phv_lateral(rti).is_empty()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
                                     || workers > 0
                                     // a TID scan is a path too (parameterized
@@ -7184,9 +7210,6 @@ impl Planner<'_, '_> {
                             let mut sample = self.q.rte(rti).tablesample.clone();
                             // (a LATERAL TABLESAMPLE's pushed join clauses
                             // read the parameters too)
-                            // (and a table computing lateral PlaceHolderVars:
-                            // its paths are parameterized by them)
-                            // ponytail: a plain Seq Scan, no index paths
                             if let Some(ts) = &mut sample {
                                 ts.fract = Some(self.sample_fract(ts));
                             }
