@@ -1774,22 +1774,29 @@ fn restriction_const(args: &[Expr]) -> std::result::Result<(&Expr, &Const), ()> 
     }
 }
 
-/// like_support.c `patternsel` for LIKE / ILIKE (`negate`: NOT LIKE):
-/// `like_fixed_prefix`, `like_selectivity` of the rest, and with
-/// statistics the histogram, MCVs and `prefix_selectivity`.
+/// The pattern kinds of like_support.c's `Pattern_Type`.
+#[derive(Clone, Copy, PartialEq)]
+enum Pat {
+    Like,
+    Regex,
+    Prefix,
+}
+
+/// like_support.c `patternsel_common` (`negate`: the not-match operator,
+/// `opno` its negator): `pattern_fixed_prefix` and the selectivity of
+/// the rest, and with statistics the histogram, MCVs and
+/// `prefix_selectivity`.
 #[allow(clippy::too_many_arguments)]
 fn pattern_sel(
     cat: &CatalogSnapshot,
     opno: Oid,
     args: &[Expr],
+    pat: Pat,
     ci: bool,
     negate: bool,
     col: ColInfo,
     eq: &dyn Fn() -> f64,
 ) -> f64 {
-    const FIXED_CHAR_SEL: f64 = 0.20;
-    const ANY_CHAR_SEL: f64 = 0.9;
-    const FULL_WILDCARD_SEL: f64 = 5.0;
     let flip = |s: f64| if negate { 1.0 - s } else { s };
     let Ok((var, c)) = restriction_const(args) else {
         return flip(DEFAULT_MATCH_SEL);
@@ -1807,7 +1814,59 @@ fn pattern_sel(
     } else {
         p
     };
-    // like_fixed_prefix
+    let (prefix, exact, rest_selec) = match pat {
+        Pat::Like => like_fixed_prefix(p, ci),
+        Pat::Prefix => (p.to_vec(), false, 1.0),
+        // regex_fixed_prefix
+        Pat::Regex => {
+            let mut cache = types::regexp::RegexCache::new();
+            match types::regexp::regexp_fixed_prefix(&mut cache, p, ci) {
+                Err(_) => return flip(DEFAULT_MATCH_SEL),
+                Ok(None) => (Vec::new(), false, regex_selectivity(p, 0)),
+                Ok(Some((s, true))) => (s, true, 1.0),
+                Ok(Some((s, false))) => {
+                    let r = regex_selectivity(p, s.len());
+                    (s, false, r)
+                }
+            }
+        }
+    };
+    if let Expr::Var(var) = strip(var)
+        && !args[0].vars().is_empty()
+        && let Some(s) = super::selfuncs::patternsel(
+            cat,
+            opno,
+            var,
+            col(var),
+            v,
+            (&prefix, exact),
+            rest_selec,
+            negate,
+        )
+    {
+        return s;
+    }
+    if exact {
+        return flip(eq());
+    }
+    // prefix_selectivity without a histogram
+    let prefixsel = if !prefix.is_empty() {
+        DEFAULT_MATCH_SEL
+    } else {
+        1.0
+    };
+    flip((prefixsel * rest_selec).clamp(0.0001, 0.9999))
+}
+
+const FIXED_CHAR_SEL: f64 = 0.20;
+const CHAR_RANGE_SEL: f64 = 0.25;
+const ANY_CHAR_SEL: f64 = 0.9;
+const FULL_WILDCARD_SEL: f64 = 5.0;
+const PARTIAL_WILDCARD_SEL: f64 = 2.0;
+
+/// like_support.c `like_fixed_prefix` / `like_fixed_prefix_ci` (C ctype)
+/// and `like_selectivity` of the rest: (prefix, exact, rest_selec).
+fn like_fixed_prefix(p: &[u8], ci: bool) -> (Vec<u8>, bool, f64) {
     let mut pos = 0;
     let mut prefix = Vec::new();
     while pos < p.len() {
@@ -1846,32 +1905,96 @@ fn pattern_sel(
         }
         i += 1;
     }
-    let rest_selec = f64::min(sel, 1.0);
-    if let Expr::Var(var) = strip(var)
-        && !args[0].vars().is_empty()
-        && let Some(s) = super::selfuncs::patternsel(
-            cat,
-            opno,
-            var,
-            col(var),
-            v,
-            (&prefix, exact),
-            rest_selec,
-            negate,
-        )
-    {
-        return s;
-    }
-    if exact {
-        return flip(eq());
-    }
-    // prefix_selectivity without a histogram
-    let prefixsel = if !prefix.is_empty() {
-        DEFAULT_MATCH_SEL
+    (prefix, exact, f64::min(sel, 1.0))
+}
+
+/// like_support.c `regex_selectivity`: a pattern without a trailing `$`
+/// has a trailing wildcard; the fixed prefix's characters are discounted.
+fn regex_selectivity(p: &[u8], fixed_prefix_len: usize) -> f64 {
+    let n = p.len();
+    let mut sel = if n > 0 && p[n - 1] == b'$' && (n == 1 || p[n - 2] != b'\\') {
+        regex_selectivity_sub(&p[..n - 1])
     } else {
-        1.0
+        regex_selectivity_sub(p) * FULL_WILDCARD_SEL
     };
-    flip((prefixsel * rest_selec).clamp(0.0, 1.0))
+    if fixed_prefix_len > 0 {
+        let prefixsel = FIXED_CHAR_SEL.powi(fixed_prefix_len as i32);
+        if prefixsel > 0.0 {
+            sel /= prefixsel;
+        }
+    }
+    sel.clamp(0.0, 1.0)
+}
+
+/// like_support.c `regex_selectivity_sub`.
+fn regex_selectivity_sub(p: &[u8]) -> f64 {
+    let mut sel = 1.0;
+    let (mut depth, mut paren_pos) = (0, 0);
+    let mut pos = 0;
+    while pos < p.len() {
+        let top = depth == 0;
+        match p[pos] {
+            b'(' => {
+                if top {
+                    paren_pos = pos;
+                }
+                depth += 1;
+            }
+            b')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    sel *= regex_selectivity_sub(&p[paren_pos + 1..pos]);
+                }
+            }
+            b'|' if top => {
+                sel += regex_selectivity_sub(&p[pos + 1..]);
+                break;
+            }
+            b'[' => {
+                pos += 1;
+                let neg = p.get(pos) == Some(&b'^');
+                if neg {
+                    pos += 1;
+                }
+                if p.get(pos) == Some(&b']') {
+                    pos += 1;
+                }
+                while pos < p.len() && p[pos] != b']' {
+                    pos += 1;
+                }
+                if top {
+                    sel *= if neg {
+                        1.0 - CHAR_RANGE_SEL
+                    } else {
+                        CHAR_RANGE_SEL
+                    };
+                }
+            }
+            b'.' if top => sel *= ANY_CHAR_SEL,
+            b'*' | b'?' | b'+' if top => sel *= PARTIAL_WILDCARD_SEL,
+            b'{' => {
+                while pos < p.len() && p[pos] != b'}' {
+                    pos += 1;
+                }
+                if top {
+                    sel *= PARTIAL_WILDCARD_SEL;
+                }
+            }
+            b'\\' => {
+                pos += 1;
+                if pos >= p.len() {
+                    break;
+                }
+                if top {
+                    sel *= FIXED_CHAR_SEL;
+                }
+            }
+            _ if top && !matches!(p[pos], b'.' | b'*' | b'?' | b'+') => sel *= FIXED_CHAR_SEL,
+            _ => {}
+        }
+        pos += 1;
+    }
+    f64::min(sel, 1.0)
 }
 
 /// array_selfuncs.c `arraycontsel` (`<@` without statistics).
@@ -2186,15 +2309,24 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
                 .or_else(|| tid_ineq_sel(rest, args, col))
                 .unwrap_or(DEFAULT_INEQ_SEL)
         }
-        "likesel" | "iclikesel" => {
-            pattern_sel(cat, opno, args, rest == "iclikesel", false, col, &eq)
+        "likesel" | "iclikesel" | "regexeqsel" | "icregexeqsel" | "prefixsel" => {
+            let pat = match rest {
+                "likesel" | "iclikesel" => Pat::Like,
+                "prefixsel" => Pat::Prefix,
+                _ => Pat::Regex,
+            };
+            let ci = rest.starts_with("ic");
+            pattern_sel(cat, opno, args, pat, ci, false, col, &eq)
         }
-        "nlikesel" | "icnlikesel" => {
+        "nlikesel" | "icnlikesel" | "regexnesel" | "icregexnesel" => {
+            let pat = if rest.ends_with("likesel") {
+                Pat::Like
+            } else {
+                Pat::Regex
+            };
             let neg = cat.oper(opno).map_or(0, |o| o.oprnegate);
-            pattern_sel(cat, neg, args, rest == "icnlikesel", true, col, &eq)
+            pattern_sel(cat, neg, args, pat, rest.starts_with("ic"), true, col, &eq)
         }
-        "regexeqsel" | "icregexeqsel" | "prefixsel" => DEFAULT_MATCH_SEL,
-        "regexnesel" | "icregexnesel" => 1.0 - DEFAULT_MATCH_SEL,
         "arraycontsel" => arraycontsel(cat, opno, args, col),
         "tsmatchsel" => tsmatchsel(args),
         "matchingsel" => 0.010,
@@ -2596,6 +2728,19 @@ fn multivariate_ndistinct(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regex_selectivity_matches_stock() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        // 'a1$': two fixed characters, anchored at the end
+        assert!(close(regex_selectivity(b"a1$", 0), 0.04));
+        // '^abc' with prefix "abc": the prefix's characters discounted
+        assert!(close(regex_selectivity(b"^abc", 3), 1.0));
+        // 'x(a|b)[^c].*y': alternatives summed in the group
+        let want = 0.2 * 0.4 * 0.75 * 0.9 * 2.0 * 0.2 * 5.0;
+        assert!(close(regex_selectivity(b"x(a|b)[^c].*y", 0), want));
+        assert!(close(regex_selectivity(b"a|b", 0), 1.0));
+    }
 
     // Stock's estimates for `t(a int, b text)`, never analyzed (1270 rows).
     #[test]

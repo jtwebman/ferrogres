@@ -417,8 +417,10 @@ pub fn plan_with(
 /// The tables of `q` whose expression index statistics its user may not
 /// use: no table-wide SELECT for the user checking it (matches
 /// selfuncs.c all_rows_selectable with no columns).
-// ponytail: by table, not range table entry; no securityQuals test, and
-// inheritance children aren't mapped to their parent's privileges.
+// Inheritance children are checked on their parent (the descendants of a
+// denied table are denied too).
+// ponytail: by table, not range table entry (a child also named on its
+// own is denied with its parent); no securityQuals test.
 fn expr_stats_denied(cat: &CatalogSnapshot, q: &Query, env: &indxpath::Env) -> Vec<Oid> {
     if env.role == 0 || env.superuser {
         return Vec::new();
@@ -433,8 +435,12 @@ fn expr_stats_denied(cat: &CatalogSnapshot, q: &Query, env: &indxpath::Env) -> V
         let ok = cat.is_superuser(user)
             || cat.pg_class_aclmask(r.relid, user, catalog::ACL_SELECT, catalog::MaskHow::All)
                 == catalog::ACL_SELECT;
-        if !ok && !out.contains(&r.relid) {
-            out.push(r.relid);
+        if !ok {
+            for c in cat.find_all_inheritors(r.relid) {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
         }
     }
     out
