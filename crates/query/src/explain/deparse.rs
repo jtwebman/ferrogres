@@ -557,6 +557,26 @@ impl<'a> Ex<'a> {
     /// `c` is a FROM-less subquery's constant read by `ctx` (level `lvl`),
     /// the trivial SubqueryScan shown as a Result, in a grouping sets
     /// query: a PlaceHolderVar there.
+    /// The Const a child's output column `c` is, through the Vars that
+    /// pass it up.
+    pub(super) fn const_col(&self, c: &Col<'a>) -> Option<Col<'a>> {
+        let mut c = Col {
+            expr: c.expr.clone(),
+            ctx: c.ctx,
+            lvl: c.lvl,
+        };
+        loop {
+            match &*c.expr {
+                Expr::Const(_) => return Some(c),
+                Expr::Var(v) => match self.resolve(v.varno, v.varattno, c.ctx, c.lvl) {
+                    Def::Expr(k) => c = k,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
     fn phv_const(&self, lvl: usize, ctx: &Plan, c: &Col) -> bool {
         matches!(ctx, Plan::SubqueryScan { .. })
             && matches!(&*c.expr, Expr::Const(_))

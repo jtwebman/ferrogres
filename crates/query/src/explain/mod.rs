@@ -700,6 +700,22 @@ pub(crate) fn is_init_plan(sp: &SubPlan) -> bool {
     sp.par_params.is_empty() && !matches!(sp.sub_link_type, SubLinkType::Any | SubLinkType::All)
 }
 
+/// An Append (whose tlist has Vars, not its children's Consts) on the
+/// way from `from` down its first children to `to`.
+fn through_append(from: &Plan, to: &Plan) -> bool {
+    let mut p = from;
+    while !std::ptr::eq(p, to) {
+        if matches!(p, Plan::Append { .. }) {
+            return true;
+        }
+        match plan_children(p).first() {
+            Some(c) => p = c,
+            None => return false,
+        }
+    }
+    false
+}
+
 /// The SubPlans in `e` (and in their arguments and test expressions).
 fn subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
     if let Expr::SubPlan(sp) = e
@@ -1828,6 +1844,16 @@ impl<'a> Ex<'a> {
                             || !matches!(*c.expr, Expr::Var(_))) =>
                 {
                     self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
+                }
+                // a constant of the child's own tlist stays one (setrefs.c
+                // set_dummy_tlist_references, search_indexed_tlist_for_non_var);
+                // a RESULT relation's is a pulled-up output (a PlaceHolderVar)
+                Some(c)
+                    if let Some(k) = self.const_col(&c)
+                        && !matches!(k.ctx, Plan::Result { child: None, .. })
+                        && !through_append(child, k.ctx) =>
+                {
+                    self.deparse(&k.expr, k.ctx, k.lvl, prefix, true)
                 }
                 // a collation-only RelabelType (COLLATE in ORDER BY) shows its argument
                 Some(mut c) if sk.is_some() => {

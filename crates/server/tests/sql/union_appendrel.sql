@@ -90,4 +90,19 @@ EXECUTE upq (2);
 RESET plan_cache_mode;
 EXPLAIN (COSTS OFF) SELECT * FROM (SELECT a, b FROM ua1 UNION ALL SELECT 1, 1) s WHERE a = random() AND b = (SELECT 1);
 DROP TABLE upt, upt_empty;
+-- top-level UNION ALL ORDER BY: members with repeated or constant keys
+-- sorted (incrementally on the leading ones), volatile leaves stay subqueries
+CREATE TABLE uso (a int, b int, c int);
+INSERT INTO uso SELECT i / 10, i, i % 7 FROM generate_series(1, 5000) i;
+CREATE INDEX ON uso (a, b);
+CREATE INDEX ON uso (c);
+VACUUM ANALYZE uso;
+EXPLAIN (COSTS OFF) SELECT a, b FROM uso UNION ALL SELECT a, a FROM uso ORDER BY a, b;
+EXPLAIN (COSTS OFF) SELECT a, b, a + b AS x FROM uso UNION ALL SELECT 42, 42, c FROM uso ORDER BY a, b;
+EXPLAIN (COSTS OFF) SELECT a, b FROM uso UNION ALL SELECT a, (random() * 0)::int FROM uso ORDER BY a, b;
+SELECT * FROM (SELECT a, b FROM uso UNION ALL SELECT a, a FROM uso ORDER BY a, b) s WHERE a = 3;
+DROP TABLE uso;
+EXPLAIN (COSTS OFF) SELECT a, b FROM ua1 UNION ALL SELECT 42, 42 FROM ua1 ORDER BY a, b;
+EXPLAIN (COSTS OFF) SELECT a, b FROM ua1 UNION ALL SELECT a, (random() * 0)::int FROM ua1 ORDER BY a, b;
+SELECT a, b FROM ua1 UNION ALL SELECT a, a FROM ua1 ORDER BY a, b;
 DROP TABLE ua1, ua2, ua2c, ua3, uo;

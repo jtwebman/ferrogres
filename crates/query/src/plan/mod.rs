@@ -3423,15 +3423,16 @@ fn is_dummy_plan(p: &Plan) -> bool {
     }
 }
 
-/// A plan whose order comes from a full Sort at its top (under
-/// projections): no sorted path of its own.
-fn fully_sorted_on_top(p: &Plan) -> bool {
+/// A plan whose order comes from a Sort (or Incremental Sort) at its top
+/// (under projections): no sorted path of its own (the sort is
+/// create_merge_append_plan's).
+fn sorted_on_top(p: &Plan) -> bool {
     match p {
         Plan::SubqueryScan { child, .. }
         | Plan::Result {
             child: Some(child), ..
-        } => fully_sorted_on_top(child),
-        Plan::Sort { presorted, .. } => *presorted == 0,
+        } => sorted_on_top(child),
+        Plan::Sort { .. } => true,
         _ => false,
     }
 }
@@ -7203,8 +7204,56 @@ impl Planner<'_, '_> {
             // (is_safe_append_member: one relation, no WHERE).
             let member = !by.appendrel
                 || (matches!(sq.jointree.fromlist.as_slice(), [JoinNode::Rel(_)])
-                    && sq.jointree.quals.is_none());
+                    && sq.jointree.quals.is_none()
+                    && sublinks::is_simple(self.cat, &sq));
             let keys = indxpath::sort_pathkeys(self.cat, &sq.target_list, &clauses, &quals);
+            // An appendrel member's redundant keys (create_merge_append_plan):
+            // the set operation's order over its paths' (the keys up to
+            // the first redundant one), an incremental sort on that prefix.
+            // ponytail: the prefix's order comes from planning the leaf
+            // with the ORDER BY, used if no costlier than the cheapest plan
+            // (stock reads the cheapest path's pathkeys)
+            if by.appendrel
+                && member
+                && simple_setop_leaf(&sq)
+                && keys.as_ref().is_some_and(|k| k.len() < clauses.len())
+            {
+                // (a constant key is redundant too: EC_MUST_BE_REDUNDANT)
+                let n = (0..clauses.len())
+                    .take_while(|&i| {
+                        let e = &sq.target_list[sort_group_col(&sq.target_list, &clauses[i])];
+                        if e.expr.vars().is_empty() {
+                            return false;
+                        }
+                        let ks = indxpath::sort_pathkeys(
+                            self.cat,
+                            &sq.target_list,
+                            &clauses[..=i],
+                            &quals,
+                        );
+                        ks.is_some_and(|ks| ks.len() == i + 1)
+                    })
+                    .count();
+                let mut child = cheap.clone();
+                let mut presorted = 0;
+                if n > 0 && self.incremental_sort() {
+                    sq.sort_clause = clauses;
+                    let p = self.set_op_leaf(&sq, tlist)?;
+                    // (only when it is the cheapest path anyway)
+                    let cands = [p, cheap.clone()];
+                    if !sorted_on_top(&cands[0]) && self.cheapest_index(&cands, tree_disabled) == 0
+                    {
+                        let [p, _] = cands;
+                        (child, presorted) = (p, n);
+                    }
+                }
+                return Ok(Some(Plan::Sort {
+                    keys: by.sort_keys(self.cat)?,
+                    exprs: Vec::new(),
+                    presorted,
+                    child: Box::new(child),
+                }));
+            }
             if member && keys.is_none_or(|k| k.len() < clauses.len()) {
                 return Ok(None);
             }
@@ -7361,7 +7410,7 @@ impl Planner<'_, '_> {
         };
         // add_paths_to_append_rel's all_child_pathkeys: a Merge Append
         // only when some child has a sorted path of its own
-        if sorted.iter().all(fully_sorted_on_top) {
+        if sorted.iter().all(sorted_on_top) {
             return Ok(plain);
         }
         let merged = append(sorted, by.sort_keys(self.cat)?);
