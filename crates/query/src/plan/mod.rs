@@ -6895,6 +6895,13 @@ fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
     }
     // (type, typmod, collation) of each column; None: a dropped one
     let cols: Vec<Option<(Oid, i32, Oid)>> = match &rte.kind {
+        // (one without FROM stock pulls up into a Result, unmarked; ours
+        // computes the same row again)
+        RteKind::Subquery(sq)
+            if sq.jointree.fromlist.is_empty() && sublinks::is_simple(cat, sq) =>
+        {
+            return None;
+        }
         RteKind::Subquery(sq) => (sq.target_list.iter())
             .filter(|t| !t.resjunk)
             .map(|t| Some((t.expr.typ(), t.expr.typmod(), t.expr.collation())))
