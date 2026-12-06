@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **211/243** (plancache fixed by P2-46: confirm at next regress run), isolation **130/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **211/243** (plancache fixed by P2-46: confirm at next regress run), isolation **133/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -1693,7 +1693,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: plancache passes (FERRO_SCHEDULE with test_setup + plancache); stock test for the case.
 
 ### P2-47 vacuum/visibility isolation specs: horizons (index-only Heap Fetches), cluster-toast-value-reuse, vacuum-concurrent-drop
-- status: doing (p2-47)
+- status: done
+- note: horizons was not a wrong result (index-only scans always read the heap via the snapshot): Heap Fetches counted when the VM bit is clear (indexscan.rs); temp tables use their own cleanup horizon for index kill-marking (xact.rs) and VACUUM (vacuumlazy.rs). cluster-toast-value-reuse: bug was UPDATE re-toasting untouched values; now keeps the old pointer when the new value is the same stored value (types::Toasted.toastrelid; toast.rs, heapam.rs). vacuum-concurrent-drop: vacuum.rs runs VACUUM (and multi-rel ANALYZE outside a block) one transaction per relation, re-reads catalogs after the lock, upstream WARNING for named dropped rels, silent skip for children; VACUUM commits the last rel itself. spi.rs: utility from functions is not top level (REINDEX partitioned from a function now errors as upstream). Gaps: btree page recycling uses the cluster-wide horizon for temp tables; partcmds.rs DETACH CONCURRENTLY final catalogs go through the statement commit after a restart (same weakness fixed here for VACUUM); index-only scans never skip the heap (speed, Phase 5; needs SSI heap page locks then).
 - deps: —
 - owns: crates/storage (visibilitymap, heap pruning/vacuum horizons, toast on CLUSTER rewrite), crates/query (VACUUM/ANALYZE relation list, index-only scan instrumentation)
 - do: horizons: index-only scans report `Heap Fetches` 0 where stock 2 (fresh inserts not all-visible; old RR snapshot keeps deleted rows) — find whether only the counter is missing or the VM is set all-visible too early (would let index-only scans return deleted rows: correctness). cluster-toast-value-reuse: CLUSTER rewrite should give toasted values new chunk ids (stock: chunk_ids_preserved 0 rows; we 1). vacuum-concurrent-drop: VACUUM/ANALYZE of a table/partition dropped concurrently should WARN `skipping vacuum of "%s" --- relation no longer exists` / `skipping analyze ...` (vacuum.c vacuum_open_relation, expand_vacuum_rel); we ERROR `relation does not exist` and the partitioned ANALYZE deadlocks.
@@ -2465,6 +2466,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-47 horizons / cluster-toast-value-reuse / vacuum-concurrent-drop pass (UPDATE keeps unchanged TOAST values; VACUUM per-relation xacts)
 - P2-21 (b) SSI page locks for GIN/GiST/hash (predicate-gin/gist/hash pass)
 - P2-46 plancache: regclass constants are plan dependencies; P2-42 catalog-cache bugs fixed (committed DDL could vanish from the session catalog cache)
 - P2-45 REINDEX CONCURRENTLY of TOAST indexes in phases; LOCK etc. take no snapshot

@@ -8,6 +8,7 @@ async-notify
 classroom-scheduling
 cluster-conflict
 cluster-conflict-partition
+cluster-toast-value-reuse
 create-trigger
 ddl-dependency-locking
 deadlock-hard
@@ -38,6 +39,7 @@ fk-snapshot
 fk-snapshot-2
 fk-snapshot-3
 freeze-the-dead
+horizons
 index-only-bitmapscan
 index-only-scan
 inherit-temp
@@ -125,6 +127,7 @@ two-ids
 type-ddl-locking
 update-conflict-out
 update-locked-tuple
+vacuum-concurrent-drop
 vacuum-conflict
 vacuum-no-cleanup-lock
 vacuum-skip-locked
