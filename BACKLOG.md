@@ -1881,7 +1881,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pull_up_subqueries / pull_up_sublinks also run for UPDATE/DELETE/MERGE as in prepjointree.c (today both return early unless SELECT): view subqueries flatten under DML (per-table ctid row marks, not `joinview.*`), INSTEAD OF trigger UPDATE emits SET columns + ROW(...) + row marks, MERGE source `s.ctid` not `s.*`, EXISTS → semi join under DML. Hunks: returning 2, merge 1826, updatable_views EXISTS hunk + INSTEAD OF outputs.
 
 ### P2-52 a session's own direct catalog UPDATE is invisible to its planner (stale session catalog)
-- status: doing (p2-52)
+- status: done
+- note: CatalogSnapshot::reread_where (catalog crate) rereads at curcid+1 (the post-CommandCounterIncrement view, where stock applies CacheInvalidateHeapTuple) so a statement's own catalog DML shows from the next command; pg_statistic / pg_statistic_ext_data are reread too (statistic.rs scan_statistics / scan_statext_data). Rollback / savepoint restore already worked. Stock test catalog_dml. groupingsets 2252 fixed. Gap: in-place ANALYZE stats vs rollback (P2-53).
 - deps: none
 - owns: crates/query/src/exec/modify.rs (catalog_written), crates/server/src/tcop.rs
 - done when: `CREATE TABLE AS ...; ANALYZE; UPDATE pg_class SET reltuples = 10 WHERE ...;` then EXPLAIN in the same session estimates from 10 rows, as stock does (heap_update on a catalog sends an invalidation; CommandCounterIncrement processes it). New sessions already see it. groupingsets hunk 2252. Check other direct catalog DML (pg_attribute, pg_statistic) the same way.
@@ -2664,6 +2665,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-52 session sees its own catalog DML at once; stats catalogs reread
 - P1-269 grouping sets plans; groupingsets 16 → 5
 - P2-3b slice 4 two-phase commit + recovery (2 data-loss bugs fixed), SLRU truncate/PARAMETER_CHANGE/FSM redo; prepared_xacts passes
 - P1-271 inherited/extended/array stats in estimates; stats_ext passes
