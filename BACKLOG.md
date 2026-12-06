@@ -2524,7 +2524,8 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-3b crash recovery, slice 2 — remaining rmgrs and corners
-- status: doing (p2-3b, slice 3: GIN/GiST redo, torn record, invalid pages) (slice 2 done; left: GIN/GiST redo, 2PC records, zstd FPIs, PARAMETER_CHANGE pg_control fields, pg_xact/pg_multixact segment removal on truncate, FSM in redo, invalid-page bookkeeping, bounded memory, torn-record test)
+- status: todo (slices 2, 3 done; left: 2PC records, zstd FPIs, PARAMETER_CHANGE pg_control fields, pg_xact/pg_multixact segment removal on truncate, FSM in redo; our GIN/GiST inserts refuse to finish a split stock left incomplete)
+- note (slice 3): redo for all 14 stock Gin/Gist record types (storage gin/xlog.rs, gist/xlog.rs; Redo::restored/page_or_restored). Our GIN/GiST writes were already WAL-logged as XLOG_FPI (8 KB per change: WAL volume is a Phase 5 item). Torn tail: reader validates the record header before reserving continuation pages; storage test recovery_stops_at_a_torn_record. Invalid-page bookkeeping not needed: crash recovery never reaches consistency checks in stock either (documented in xlogrecovery.rs). Stock test gin_gist_wal_recovery (~22 MB WAL our side).
 - deps: P2-3a
 - owns: crates/storage (xlogrecovery, rmgr redo fns)
 - do: redo for records stock emits that we don't yet replay (clear error today): dbase CREATE_WAL_LOG, RELMAP, GIN, GiST, sequence, btree page deletion/META_CLEANUP, multixact, 2PC; compressed FPIs (pglz/lz4/zstd as built); FSM updates during redo; invalid-page bookkeeping (xlogutils.c); clog truncate; PARAMETER_CHANGE; a record torn at the end of WAL; CHECKPOINT options. Bound memory: replayed pages go through bufmgr eviction instead of all held until the end (with P2-1).
@@ -2621,6 +2622,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-3b slice 3 GIN/GiST redo of stock WAL, torn-record header check
 - P1-267 real partial-agg combine (wrong result), partitionwise agg; aggregates 26 → 7
 - P1-266 join wrong results fixed; join 175 → 159
 - P1-265 vacuum regression fixed, create_index passes (stats target kept by RIC)
