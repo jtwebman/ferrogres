@@ -1372,17 +1372,22 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let input = layout_of(&layout[..width]);
             let f = |p, c: Option<Oid>| expr::collated_support(cat, p, c.unwrap_or(0));
             let hash = match hashed {
-                Some(h) => Some((
-                    tuplehash::Keys(
-                        (group.iter().zip(&h.procs))
-                            .map(|(k, &(hf, eq))| {
-                                Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
-                            })
-                            .collect::<Result<_>>()?,
-                    ),
-                    h.nbuckets,
-                    h.partitions,
-                )),
+                Some(h) => Some(agg::HashPlan {
+                    sets: vec![agg::Hashed {
+                        keys: tuplehash::Keys(
+                            (group.iter().zip(&h.procs))
+                                .map(|(k, &(hf, eq))| {
+                                    Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
+                                })
+                                .collect::<Result<_>>()?,
+                        ),
+                        nbuckets: h.nbuckets,
+                        groups: h.groups,
+                        cols: Vec::new(),
+                    }],
+                    planned: h.partitions,
+                    entry: h.entry,
+                }),
                 None => None,
             };
             let sets = match sets {

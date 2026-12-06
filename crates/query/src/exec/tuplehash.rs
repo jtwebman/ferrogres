@@ -121,6 +121,12 @@ impl SimpleHash {
         }
     }
 
+    /// `SH_RESET`: empty, the same size.
+    pub fn reset(&mut self) {
+        self.data.iter_mut().for_each(|b| *b = None);
+        self.members = 0;
+    }
+
     /// `SH_INSERT_HASH`: the group of the entry equal to the new row
     /// (`eq` tells whether group `g` matches it), else `new` inserted;
     /// with whether it was found.
@@ -208,13 +214,13 @@ impl SimpleHash {
         Ok(None)
     }
 
-    /// `SH_START_ITERATE` + `SH_ITERATE`: the groups in stock's order
-    /// (backwards from the first empty bucket, wrapping around).
     /// The bucket array's size.
     pub fn buckets(&self) -> usize {
         self.data.len()
     }
 
+    /// `SH_START_ITERATE` + `SH_ITERATE`: the groups in stock's order
+    /// (backwards from the first empty bucket, wrapping around).
     pub fn order(&self) -> Vec<usize> {
         let size = self.data.len();
         let start = self.data.iter().position(Option::is_none).unwrap_or(0);

@@ -547,6 +547,8 @@ impl super::Planner<'_, '_> {
                         procs,
                         nbuckets,
                         partitions,
+                        groups: r.num_groups,
+                        entry: entry as usize,
                     })
                 } else {
                     None

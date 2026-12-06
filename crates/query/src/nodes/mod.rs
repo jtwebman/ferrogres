@@ -2159,6 +2159,10 @@ pub struct AggHash {
     pub nbuckets: u32,
     /// `hash_planned_partitions` (EXPLAIN's "Planned Partitions").
     pub partitions: i32,
+    /// The planner's group estimate (`Agg.numGroups`) and
+    /// `hash_agg_entry_size` (0: none), for the executor's limits.
+    pub groups: f64,
+    pub entry: usize,
 }
 
 /// The grouping sets of a [`Plan::Agg`] (`Agg.groupingSets` + `chain`):
