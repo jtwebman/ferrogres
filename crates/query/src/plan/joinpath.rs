@@ -3888,7 +3888,7 @@ impl<'a> Solver<'_, 'a> {
                     )
                 {
                     grouped.insert(1 << k, g);
-                    kid_grouped.push((k, self.grouped_kids_base(&rels[k], &p.ojs, &semis)));
+                    kid_grouped.push(k);
                 }
             }
         }
@@ -3989,10 +3989,8 @@ impl<'a> Solver<'_, 'a> {
                     && !legal_joinclause(a)
                     && !legal_joinclause(b)
         };
-        for (k, gs) in kid_grouped {
-            if let Some(pw) = rels[k].pw.as_deref_mut() {
-                pw.set_grouped(gs);
-            }
+        for k in kid_grouped {
+            self.set_kids_grouped(&mut rels[k], &p.ojs, &semis);
         }
         for level in 2..=n {
             levels.push(Vec::new());
@@ -5421,7 +5419,7 @@ impl Planner<'_, '_> {
         let partial;
         let pw_top;
         // (each child join's grouped paths, as eager_alts)
-        let mut pw_eager: Vec<(usize, Vec<Alt>)> = Vec::new();
+        let mut pw_eager: Vec<(Vec<usize>, Vec<Alt>)> = Vec::new();
         let mut kids: Vec<partwise::Kid> = Vec::new();
         // (the merged positions' solvers a search wanted: for the next one)
         let mut kids2: Vec<partwise::Kid> = Vec::new();
@@ -5471,7 +5469,7 @@ impl Planner<'_, '_> {
             let lat = (&lateral, &lparams, &direct, &const_ecs[..]);
             // (eager aggregation's setup over each position's partitions)
             let with_eager = |mut k: partwise::Kid| {
-                k.eager = eager_setup.as_ref().and_then(|s| s.for_kid(&k));
+                k.set_eager(eager_setup.as_ref());
                 k
             };
             if let Some(setup) = &pw {
@@ -5676,7 +5674,7 @@ impl Planner<'_, '_> {
                                     alts.insert(at, (p.shape.clone(), upper_keys(p)));
                                 }
                             }
-                            pw_eager.push((*i, alts));
+                            pw_eager.push((i.clone(), alts));
                         }
                     }
                     // the grouped paths (eager aggregation), cheapest first
@@ -5751,7 +5749,7 @@ impl Planner<'_, '_> {
             let eager = (pw_eager.iter())
                 .map(|(i, alts)| {
                     (alts.iter())
-                        .map(|(shape, keys)| (b.pw_child(*i, shape), keys.clone()))
+                        .map(|(shape, keys)| (b.pw_child(i, shape), keys.clone()))
                         .collect()
                 })
                 .collect();
