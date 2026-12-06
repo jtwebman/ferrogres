@@ -2390,6 +2390,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         }
         // create_degenerate_grouping_paths: HAVING without GROUP BY or
         // aggregates yields one row (or none) and never reads the input.
+        let plain = !degenerate_grouping(q)
+            && !q.has_aggs
+            && q.group_clause.is_empty()
+            && q.having_qual.is_none()
+            && q.grouping_sets.is_empty()
+            && q.distinct_clause.is_empty()
+            && !q.has_window_funcs;
         let cands = if degenerate_grouping(q) {
             vec![(
                 Plan::Result {
@@ -2492,7 +2499,18 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 let junk = post.is_none() && q.target_list.iter().any(|t| t.resjunk);
                 mark_projecting_scan(&mut plan, junk);
             }
-            out.push((p.push_target(project_set(cat, plan)?), hashed, post));
+            let mut plan = p.push_target(project_set(cat, plan)?);
+            // apply_scanjoin_target_to_paths: a parallel-safe final target
+            // is computed below the Gather, in the workers (ponytail: not
+            // below a Gather Merge, whose Sort can't project)
+            if plain
+                && post.is_none()
+                && matches!(&plan, Plan::Result { child: Some(c), .. }
+                    if matches!(&**c, Plan::Gather { merge, .. } if merge.is_empty()))
+            {
+                plan = project_below_gather(cat, plan);
+            }
+            out.push((plan, hashed, post));
         }
         out
     };
