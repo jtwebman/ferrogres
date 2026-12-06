@@ -1940,7 +1940,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a GROUP BY whose keys are all dropped as constants (WHERE-constant or InitPlan value) plans a GroupAggregate with no Group Key that returns no rows on empty input (planner.c / nodeAgg.c AGG_SORTED with numCols 0), not a plain Agg (one row). aggregates hunk 1887, groupingsets 2419. Check that empty input gives zero rows.
 
 ### P1-275 single-row VALUES pull-up under grouping sets wraps constants as placeholders
-- status: doing (p1-275)
+- status: done (groupingsets 4 → 2)
+- note: premise was wrong: (values ...) t(a,b) is an RTE_SUBQUERY and stock wraps with REPLACE_WRAP_ALL under grouping sets (pull_up_simple_subquery); only EXPLAIN differed (stock strips PHVs in setrefs fix_scan_expr). deparse.rs phv_const prints the bare constant when the Var resolves to a constant of a FROM-less sub-level, the node is the folded SubqueryScan, the level has grouping sets and exactly one non-*GROUP* relation (narrow heuristic; a broader version broke join 4691). Left: 2396/2419 unused InitPlans from GROUPING()/PHV args (make_subplan SS_process_sublinks on outer params).
 - deps: P1-268
 - owns: crates/query/src/plan/pullup.rs
 - done when: pull_up_simple_values uses no PHV wrapping (REPLACE_WRAP_NONE) like stock; groupingsets 2396/2543/2560 match (`(1 < 2)` not `((1) < (2))`).
@@ -2699,6 +2700,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-275 grouping-set VALUES constants deparse; groupingsets 4 → 2
 - P1-276 parallel numeric variance overflow fixed (wrong result from P1-267)
 - P2-53 in-place catalog updates published at once, survive rollback
 - P1-274 zero-key sorted Agg, constant GROUP BY keys dropped
