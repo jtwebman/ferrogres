@@ -2041,7 +2041,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a hash join larger than work_mem runs in real batches through temp files (nodeHashjoin.c / nodeHash.c batching, buffile.c), sorts past work_mem use external merge (tuplesort.c), Material/CTE/WindowAgg tuplestores spill (tuplestore.c), HashAggregate spills (nodeAgg.c hash spill); EXPLAIN's batch counts / "Disk" / "external merge" labels become the real values (today P1-262 and P1-284 estimate them while everything stays in memory). Production memory bound: today a big join or sort can exhaust memory. Check temp_file_limit and log_temp_files.
 
 ### P2-58 P2-55 leftovers: remaining index writers off the writer guard, btree deletion lock order, SSI insert check order
-- status: todo
+- status: doing (p2-58)
 - deps: P2-55
 - owns: crates/storage (hash, gin, gist, spgist, brin, sequence, nbtree build/vacuum)
 - done when: hash/gin/gist/spgist/brin writes, sequences and the btree index build take per-buffer content locks (no Buffers::lock() writer guard left); gin and spgist scans handle concurrent splits (right-links / redirects) and brin ranges() tolerates concurrent changes, so their multi-page scans move to share(); btree page deletion follows upstream's lock order (_bt_pagedel, _bt_mark_page_halfdead, _bt_unlink_halfdead_page) so inserts run during btree VACUUM and the per-index VACUUM lock goes; heap insert's CheckForSerializableConflictIn on the relation runs after the target page is locked (old race, not new); pgbench tpcb c=8 vs c=1 re-measured on an idle machine.
