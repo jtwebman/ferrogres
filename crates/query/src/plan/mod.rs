@@ -4164,13 +4164,17 @@ impl Planner<'_, '_> {
             .collect();
         let gsets = !q.grouping_sets.is_empty();
         // The columns read above the Agg other than through group keys,
-        // and the aggregates' arguments.
-        let mut found = Vec::new();
+        // and the aggregates' and GROUPING()s' arguments (make_group_input_target:
+        // PVC_RECURSE_AGGREGATES).
+        let (mut found, mut found_gfs) = (Vec::new(), Vec::new());
         let mut computed: Vec<Expr> = Vec::new();
         for e in &upper {
-            computed.push(upper_expr(e, &groups, &mut found, &mut Vec::new(), gsets));
+            computed.push(upper_expr(e, &groups, &mut found, &mut found_gfs, gsets));
         }
         computed.extend(found.into_iter().map(|a| Expr::Aggref(Box::new(a))));
+        for a in found_gfs.iter().flat_map(|g| &g.args) {
+            computed.push(upper_expr(a, &groups, &mut Vec::new(), &mut Vec::new(), gsets));
+        }
         let mut vars: Vec<Var> = Vec::new();
         for v in computed.iter().flat_map(|e| e.vars()) {
             if v.varno != AGG_VARNO
@@ -4207,15 +4211,15 @@ impl Planner<'_, '_> {
             );
         }
         let k = groups.len();
-        let grouping: Vec<Vec<usize>> = gfs
+        let grouping: Vec<Vec<(usize, Option<Expr>)>> = gfs
             .iter()
             .map(|g| {
-                g.refs
-                    .iter()
-                    .map(|r| {
-                        (gc.iter())
+                (g.refs.iter().zip(&g.args))
+                    .map(|(r, a)| {
+                        let c = (gc.iter())
                             .position(|c| c.tle_sort_group_ref == *r)
-                            .unwrap_or(0)
+                            .unwrap_or(0);
+                        (c, (groups.get(c) != Some(&a)).then(|| a.clone()))
                     })
                     .collect()
             })

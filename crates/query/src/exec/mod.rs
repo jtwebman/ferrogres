@@ -1340,7 +1340,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                         .collect::<Result<_>>()?,
                 },
                 hash,
-                grouping: grouping.clone(),
+                grouping: (grouping.iter())
+                    .map(|g| g.iter().map(|a| a.0).collect())
+                    .collect(),
                 sets,
                 out: None,
                 aggs: aggs

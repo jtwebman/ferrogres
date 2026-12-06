@@ -2008,7 +2008,13 @@ impl<'a> Ex<'a> {
                     ("Aggregate".into(), "Aggregate", Some("Plain"), None)
                 }
                 // create_group_path: grouping without aggregates
-                Plan::Agg { aggs, hashed, .. } if aggs.is_empty() && hashed.is_none() => {
+                // (GROUPING() makes it an Agg: parseCheckAggregates sets hasAggs)
+                Plan::Agg {
+                    aggs,
+                    hashed,
+                    grouping,
+                    ..
+                } if aggs.is_empty() && grouping.is_empty() && hashed.is_none() => {
                     ("Group".into(), "Group", None, None)
                 }
                 Plan::Agg {
@@ -4494,7 +4500,7 @@ impl<'a> Estimator<'a> {
                 layout,
                 split,
                 child,
-                ..
+                grouping,
             } => {
                 let input = self.est(child, lvl);
                 let mut trans = QualCost::default();
@@ -4655,7 +4661,7 @@ impl<'a> Estimator<'a> {
                         rows: ng,
                         width: input.width,
                     }
-                } else if aggs.is_empty() {
+                } else if aggs.is_empty() && grouping.is_empty() {
                     // cost_group
                     let ng = self.groups(child, lvl, group.iter().map(|k| k.col), input.rows);
                     Est {

@@ -292,7 +292,7 @@ impl super::Planner<'_, '_> {
         &self,
         input: Plan,
         aggs: Vec<Aggref>,
-        grouping: Vec<Vec<usize>>,
+        grouping: Vec<Vec<(usize, Option<Expr>)>>,
         layout: Vec<(usize, i16)>,
         tlist: Vec<Expr>,
         qual: Vec<Expr>,

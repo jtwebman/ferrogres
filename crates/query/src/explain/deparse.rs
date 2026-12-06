@@ -46,7 +46,7 @@ enum Def<'a> {
     Aggref(&'a Aggref, &'a Plan, usize),
     Window(&'a WindowFunc, &'a Plan, usize),
     /// An Agg's GROUPING(): its arguments' columns of the Agg's input.
-    Grouping(&'a [usize], &'a Plan, usize),
+    Grouping(&'a [(usize, Option<Expr>)], &'a Plan, usize),
 }
 
 /// The plan's children at the same query level.
@@ -780,11 +780,13 @@ impl<'a> Ex<'a> {
             }
             Def::Grouping(cols, ctx, lvl) => {
                 buf.push_str("GROUPING(");
-                for (i, &c) in cols.iter().enumerate() {
+                for (i, (c, arg)) in cols.iter().enumerate() {
                     if i > 0 {
                         buf.push_str(", ");
                     }
-                    if let Some(c) = out_col(ctx, c, lvl) {
+                    if let Some(a) = arg {
+                        self.expr(buf, a, ctx, lvl, prefix, true);
+                    } else if let Some(c) = out_col(ctx, *c, lvl) {
                         self.expr(buf, &c.expr, c.ctx, c.lvl, prefix, true);
                     }
                 }
