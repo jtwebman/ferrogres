@@ -12755,6 +12755,14 @@ fn lateral_partial() {
     );
 }
 
+/// `sql/param_join.sql` (P1-308: parameterized join paths: a LEFT join's
+/// nullable side or a star schema's fact table joined under a nested loop
+/// as a join needing the outer side's rows).
+#[test]
+fn param_join() {
+    difftest_file("param_join.sql", include_str!("sql/param_join.sql"), 20);
+}
+
 /// `sql/modify_row_layout.sql` (P1-296: UPDATE/DELETE junk columns in
 /// stock's order, read by the executor where the planner put them; join
 /// output columns in the join relation's order).

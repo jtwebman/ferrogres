@@ -56,6 +56,7 @@ use std::rc::Rc;
 use storage::Oid;
 
 mod eager;
+mod param;
 mod partwise;
 
 /// `join_collapse_limit` / `from_collapse_limit` (their defaults).
@@ -1296,6 +1297,9 @@ enum Shape {
         qual: Vec<usize>,
         /// `inner_unique`, with the join's `SemiAntiJoinFactors`.
         unique: Option<(f64, f64)>,
+        /// A parameterized join's required outer relations: their Vars in
+        /// its quals are an upper nested loop's parameters.
+        req: BTreeSet<usize>,
     },
     /// Proven empty (a constant FALSE inner join clause).
     Dummy(Rc<Shape>, BTreeSet<usize>),
@@ -1377,6 +1381,117 @@ type HashParts<'a> = (
     Vec<&'a Expr>,
     cost::SemiCost,
 );
+
+/// A parameterized path of a relation (one with `param_info`): its
+/// required outer relations (`PATH_REQ_OUTER`, no LATERAL ones) and the
+/// clauses it enforces (`get_param_path_clause_serials`).
+#[derive(Clone)]
+struct PPath {
+    path: Path,
+    req: BTreeSet<usize>,
+    serials: Rc<BTreeSet<usize>>,
+}
+
+/// A relation's parameterized paths, and its join's row counts per
+/// parameterization (`ppilist`'s `ppi_rows`).
+#[derive(Default)]
+struct ParamRel {
+    paths: Vec<PPath>,
+    ppi: Vec<(BTreeSet<usize>, f64)>,
+}
+
+/// `add_path` of a parameterized path (pathnode.c): a path goes when
+/// another is no worse in cost, pathkeys, rows and parallel safety and
+/// needs no more outer relations. `unparam`: the relation's other paths,
+/// which only remove (their outer relations are none).
+fn add_ppath(list: &mut Vec<PPath>, new: PPath, unparam: &[Path]) {
+    use std::cmp::Ordering::*;
+    let none = BTreeSet::new();
+    // add_path's comparison of `new` and `old`: (remove old, accept new)
+    let cmp = |new: &Path, nreq: &BTreeSet<usize>, old: &Path, oreq: &BTreeSet<usize>| {
+        // bms_subset_compare: Less = `new` needs a subset
+        let outer = match (nreq.is_subset(oreq), oreq.is_subset(nreq)) {
+            (true, true) => Some(Equal),
+            (true, false) => Some(Less),
+            (false, true) => Some(Greater),
+            _ => None,
+        };
+        let (Some(costcmp), Some(keyscmp)) = (
+            compare(new, old, FUZZ, false),
+            compare_pathkeys(&new.pathkeys, &old.pathkeys),
+        ) else {
+            return (false, true);
+        };
+        let new_wins = matches!(outer, Some(Equal | Less))
+            && new.est.rows <= old.est.rows
+            && new.par_unsafe <= old.par_unsafe;
+        let old_wins = matches!(outer, Some(Equal | Greater))
+            && new.est.rows >= old.est.rows
+            && new.par_unsafe >= old.par_unsafe;
+        match (costcmp, keyscmp) {
+            (Equal, Equal) if outer == Some(Equal) => {
+                let remove = if new.par_unsafe != old.par_unsafe {
+                    !new.par_unsafe && old.par_unsafe
+                } else if new.est.rows != old.est.rows {
+                    new.est.rows < old.est.rows
+                } else {
+                    compare(new, old, 1.0000000001, false) == Some(Less)
+                };
+                (remove, remove)
+            }
+            (Equal, Equal) => (new_wins, !old_wins),
+            (Equal, Less) | (Less, Equal | Less) => (new_wins, true),
+            (Equal, Greater) | (Greater, Equal | Greater) => (false, !old_wins),
+            _ => (false, true),
+        }
+    };
+    if unparam
+        .iter()
+        .any(|u| !cmp(&new.path, &new.req, u, &none).1)
+    {
+        return;
+    }
+    let mut insert_at = 0;
+    let mut i = 0;
+    while i < list.len() {
+        let old = &list[i];
+        let (remove, accept) = cmp(&new.path, &new.req, &old.path, &old.req);
+        if !accept {
+            return;
+        }
+        if remove {
+            list.remove(i);
+            continue;
+        }
+        if new.path.disabled > old.path.disabled
+            || (new.path.disabled == old.path.disabled && new.path.est.total >= old.path.est.total)
+        {
+            insert_at = i + 1;
+        }
+        i += 1;
+    }
+    list.insert(insert_at, new);
+}
+
+/// [`Solver::left_paths`]'s parameterized paths: the join's, the sides'
+/// (LHS, RHS), `param_source_rels` and the problem's LEFT joins.
+type LeftParam<'x> = (
+    &'x mut ParamRel,
+    &'x [PPath],
+    &'x [PPath],
+    &'x BTreeSet<usize>,
+    &'x [Sj],
+);
+
+/// Class-made join clauses by who made them first: a join's restriction
+/// list (`joins`; [`Builder::joined`] orients them), else a parameterized
+/// join, its outer relations' member first (`first`: that member's
+/// relations).
+#[derive(Default)]
+struct EcMade {
+    joins: std::collections::HashSet<usize>,
+    first: HashMap<usize, BTreeSet<usize>>,
+}
 
 /// Parameterized paths by (relation, required outer relations).
 type ParamPaths = HashMap<(usize, BTreeSet<usize>), Option<Rc<ParamPath>>>;
@@ -1536,6 +1651,7 @@ fn dummy_join(a: &[Path], b: &[Path], jointype: JoinType, relids: &BTreeSet<usiz
             joinqual: Vec::new(),
             qual: Vec::new(),
             unique: None,
+            req: BTreeSet::new(),
         }),
         est: Est {
             width: ca.est.width + cb.est.width,
@@ -1595,6 +1711,8 @@ struct JoinRel {
     /// A child relation's grouped relation (eager aggregation; a parent's
     /// are by mask in the join search).
     grouped: Option<Box<eager::Grouped>>,
+    /// Its parameterized paths.
+    param: ParamRel,
 }
 
 /// What one `add_paths_to_joinrel` call joins.
@@ -1711,6 +1829,12 @@ struct Solver<'s, 'a> {
     /// Each join relation's first pair of input relations
     /// ([`super::JoinOrder`]).
     pairs: &'s RefCell<Vec<(BTreeSet<usize>, BTreeSet<usize>)>>,
+    /// The join clauses of the problem being joined (for parameterized
+    /// paths).
+    /// `None`: no parameterized join paths here.
+    joininfo: RefCell<Option<param::JoinInfo>>,
+    /// [`EcMade`].
+    ec_made: &'s RefCell<EcMade>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -2106,7 +2230,7 @@ impl<'a> Solver<'_, 'a> {
     /// (`consider_index_join_outer_rels`), within the outer side.
     /// ponytail: no unions of clauses' outer relations (an index on
     /// columns joined to two other tables uses one of them).
-    fn param_paths(&self, s: &JoinSides) -> Vec<(usize, Rc<ParamPath>)> {
+    fn param_paths(&self, s: &JoinSides) -> Vec<(usize, BTreeSet<usize>, Rc<ParamPath>)> {
         let Some(&r) = s.irels.first() else {
             return Vec::new();
         };
@@ -2137,7 +2261,7 @@ impl<'a> Solver<'_, 'a> {
             }
         }
         reqs.into_iter()
-            .filter_map(|req| Some((r, self.param_path(r, req, s)?)))
+            .filter_map(|req| Some((r, req.clone(), self.param_path(r, req, s.quals)?)))
             .collect()
     }
 
@@ -2319,7 +2443,7 @@ impl<'a> Solver<'_, 'a> {
     /// The cheapest parameterized index scan of `r` given `req`'s rows
     /// (`get_baserel_parampathinfo`: the join clauses movable into it,
     /// one per equivalence class; `get_loop_count`).
-    fn param_path(&self, r: usize, req: BTreeSet<usize>, s: &JoinSides) -> Option<Rc<ParamPath>> {
+    fn param_path(&self, r: usize, req: BTreeSet<usize>, quals: &[usize]) -> Option<Rc<ParamPath>> {
         let key = (r, req);
         if let Some(p) = self.ppaths.borrow().get(&key) {
             return p.clone();
@@ -2327,7 +2451,7 @@ impl<'a> Solver<'_, 'a> {
         let req = &key.1;
         let rset = BTreeSet::from([r]);
         let jr: BTreeSet<usize> = req | &rset;
-        let mut clauses: Vec<usize> = (s.quals.iter().copied())
+        let mut clauses: Vec<usize> = (quals.iter().copied())
             .filter(|c| {
                 let v = varnos(&self.clauses[*c]);
                 !self.ec.of.contains_key(c) && v.contains(&r) && v.is_subset(&jr)
@@ -2644,6 +2768,7 @@ impl<'a> Solver<'_, 'a> {
                     .collect(),
                 qual: s.filter.to_vec(),
                 unique: if s.unique { s.factors } else { None },
+                req: BTreeSet::new(),
             }),
         }
     }
@@ -3057,7 +3182,7 @@ impl<'a> Solver<'_, 'a> {
                         );
                         self.add_path(list, p);
                     }
-                    for (r, pp) in &pps {
+                    for (r, _, pp) in &pps {
                         let ip = Path {
                             par_unsafe: false,
                             disabled: pp.disabled,
@@ -3341,7 +3466,7 @@ impl<'a> Solver<'_, 'a> {
                     );
                     add_path(plist, p, false);
                 }
-                for (r, pp) in &pps {
+                for (r, _, pp) in &pps {
                     let ip = Path {
                         par_unsafe: false,
                         disabled: pp.disabled,
@@ -3641,6 +3766,7 @@ impl<'a> Solver<'_, 'a> {
                 &oj.on,
                 &oj.filter,
                 rows,
+                None,
             );
         } else {
             let safe = jrels.iter().all(|&r| self.rel_safe(r))
@@ -3707,6 +3833,7 @@ impl<'a> Solver<'_, 'a> {
                     joinqual: oj.on.clone(),
                     qual: oj.filter.clone(),
                     unique: None,
+                    req: BTreeSet::new(),
                 }),
             });
         }
@@ -3724,6 +3851,7 @@ impl<'a> Solver<'_, 'a> {
         on: &[usize],
         filter: &[usize],
         rows: f64,
+        mut param: Option<LeftParam>,
     ) {
         let cb = cheapest(b);
         let safe = jrels.iter().all(|&r| self.rel_safe(r))
@@ -3752,6 +3880,13 @@ impl<'a> Solver<'_, 'a> {
             };
             let s = self.with_unique(s, brels, cb.est.rows);
             self.add_paths(list, &s);
+            if let Some((pr, app, bpp, src, sjs)) = &mut param {
+                let (op, ip) = match jointype {
+                    JoinType::Left => (*app, *bpp),
+                    _ => (*bpp, *app),
+                };
+                self.param_join_paths(pr, list, &s, op, ip, src, sjs);
+            }
             if safe {
                 let (op, ip) = if jointype == JoinType::Left {
                     (ap, bp)
@@ -3873,7 +4008,31 @@ impl<'a> Solver<'_, 'a> {
                 safe,
                 pw,
                 grouped: None,
+                param: ParamRel::default(),
             });
+        }
+        // the base relations' parameterized paths
+        let prels: BTreeSet<usize> = (p.items.iter().zip(&rels))
+            .filter(|(it, _)| !matches!(it, Item::Semi(_)))
+            .flat_map(|(_, r)| r.relids.iter().copied())
+            .collect();
+        *self.joininfo.borrow_mut() = (self.lateral.is_empty() && self.kid.is_none()).then(|| {
+            (p.clauses.iter().map(|&c| (c, None)))
+                .chain(
+                    (p.ojs.iter().enumerate())
+                        .flat_map(|(k, sj)| sj.on.iter().map(move |&c| (c, Some(k)))),
+                )
+                .collect()
+        });
+        if self.joininfo.borrow().is_some() {
+            for (k, it) in p.items.iter().enumerate() {
+                if let Item::Rel(r) = it
+                    && (self.scanrels.contains_key(r) || self.inh_rels.contains_key(r))
+                    && !self.is_dummy(&rels[k].paths)
+                {
+                    rels[k].param.paths = self.base_ppaths(*r, &prels, &p.ojs, &rels[k].paths);
+                }
+            }
         }
         // the items each clause reads
         let item_mask = |r: &BTreeSet<usize>| {
@@ -4106,10 +4265,19 @@ impl<'a> Solver<'_, 'a> {
                         safe: false,
                         pw: None,
                         grouped: None,
+                        param: ParamRel::default(),
                     },
                 );
                 self.partitionwise_paths(&mut rel);
                 self.gather_paths(&mut rel);
+                // (add_path: an unparameterized path may beat a
+                // parameterized one; an empty relation has none)
+                let pp = std::mem::take(&mut rel.param.paths);
+                if !self.is_dummy(&rel.paths) {
+                    for p in pp {
+                        add_ppath(&mut rel.param.paths, p, &rel.paths);
+                    }
+                }
                 if let Some(st) = eager {
                     self.grouped_level(st, grouped.get_mut(&rel.mask), &rel, level == n);
                     self.grouped_kids_level(&mut rel, level == n);
@@ -4198,6 +4366,7 @@ impl<'a> Solver<'_, 'a> {
                     joinqual,
                     qual,
                     unique,
+                    req,
                 } = &*best.shape
                 {
                     // (an outer join's result is filtered, not its ON)
@@ -4222,6 +4391,7 @@ impl<'a> Solver<'_, 'a> {
                         joinqual: add(joinqual, on),
                         qual: add(qual, !on),
                         unique: *unique,
+                        req: req.clone(),
                     });
                 }
             }
@@ -4333,6 +4503,11 @@ impl<'a> Solver<'_, 'a> {
             .collect();
         let (fwd, rev) =
             self.lateral_legal(&rels[r1].relids, &rels[r2].relids, m, &items, ojs, semis)?;
+        // (the problem's relations outside semi joins' RHSs)
+        let prels: BTreeSet<usize> = (items.iter().enumerate())
+            .filter(|(k, _)| !semis.iter().any(|s| s.0 == *k))
+            .flat_map(|(_, r)| r.iter().copied())
+            .collect();
         // the semi join this pair does: (LHS, RHS, join, LHS complete)
         let mut special = None;
         for &(k, sj, lhs) in semis {
@@ -4418,6 +4593,8 @@ impl<'a> Solver<'_, 'a> {
                 &rels[r2].relids,
             ));
         }
+        (self.ec_made.borrow_mut().joins)
+            .extend(restrict.iter().filter(|c| self.ec.of.contains_key(c)));
         // the sides (outer first), join type and join clauses of a
         // partitionwise join (build_joinrel_partition_info)
         let (pw_l, pw_r, pw_jt, pw_quals) = match special {
@@ -4476,6 +4653,7 @@ impl<'a> Solver<'_, 'a> {
                     safe,
                     pw,
                     grouped: None,
+                    param: ParamRel::default(),
                 });
                 by_mask.insert(m, rels.len() - 1);
                 level.push(rels.len() - 1);
@@ -4516,6 +4694,7 @@ impl<'a> Solver<'_, 'a> {
             };
             rels[j].paths = dummy_join(&rels[a].paths, &rels[b].paths, jt, &rels[j].relids);
             rels[j].rows = 0.0;
+            rels[j].param = ParamRel::default();
             return None;
         }
         // an anti join's constant FALSE qual empties its RHS
@@ -4535,6 +4714,12 @@ impl<'a> Solver<'_, 'a> {
                 false => rels[b].paths.clone(),
             };
             let mut plist = std::mem::take(&mut rels[j].partial);
+            let mut pr = std::mem::take(&mut rels[j].param);
+            let src = self.param_source(&rels[j].relids, &prels, sjs);
+            let bpp = match self.const_false(&sj.on) {
+                true => &[],
+                false => &rels[b].param.paths[..],
+            };
             self.left_paths(
                 (&mut list, &mut plist),
                 (&rels[a].paths, &rels[a].relids, &rels[a].partial),
@@ -4543,9 +4728,11 @@ impl<'a> Solver<'_, 'a> {
                 &sj.on,
                 &restrict,
                 rows,
+                Some((&mut pr, &rels[a].param.paths, bpp, &src, sjs)),
             );
             rels[j].paths = list;
             rels[j].partial = plist;
+            rels[j].param = pr;
             if self.const_false(&sj.on) {
                 return None;
             }
@@ -4554,6 +4741,8 @@ impl<'a> Solver<'_, 'a> {
         }
         let Some((a, b, sj, full)) = special else {
             let mut plist = std::mem::take(&mut rels[j].partial);
+            let mut pr = std::mem::take(&mut rels[j].param);
+            let src = self.param_source(&rels[j].relids, &prels, sjs);
             for (a, b) in [(r1, r2), (r2, r1)] {
                 let s = JoinSides {
                     jointype: JoinType::Inner,
@@ -4574,12 +4763,17 @@ impl<'a> Solver<'_, 'a> {
                 // in both directions)
                 let s = self.with_unique(s, &rels[r2].relids, rels[r2].rows);
                 self.add_paths(&mut list, &s);
+                if self.joininfo.borrow().is_some() {
+                    let (op, ip) = (&rels[a].param.paths, &rels[b].param.paths);
+                    self.param_join_paths(&mut pr, &mut list, &s, op, ip, &src, sjs);
+                }
                 if rels[j].safe {
                     self.add_partial(&mut plist, &s, &rels[a].partial, &rels[b].partial);
                 }
             }
             rels[j].paths = list;
             rels[j].partial = plist;
+            rels[j].param = pr;
             return Some((j, restrict, eager::Kind::Inner));
         };
         // populate_joinrel_with_paths: SEMI / RIGHT SEMI, then the
@@ -5463,6 +5657,9 @@ impl Planner<'_, '_> {
         }
         let pairs = RefCell::new(Vec::new());
         let virt = |r: usize, p: Plan| self.virtual_scan(r, p);
+        // (the orientation of class-made clauses a parameterized join
+        // made first: create_join_clause's, kept in ec_derives)
+        let ec_made: RefCell<EcMade> = RefCell::default();
         let (best, sorted, nparams) = {
             let g = &*self.g;
             let mut scanrels: HashMap<usize, ScanRel> = (param_scans.iter())
@@ -5595,6 +5792,8 @@ impl Planner<'_, '_> {
                     top_pw: RefCell::default(),
                     lat_quals: &lat_quals,
                     pairs: &pairs,
+                    joininfo: RefCell::default(),
+                    ec_made: &ec_made,
                 };
                 solver.query = (order.iter())
                     .map(|pk| {
@@ -5651,6 +5850,7 @@ impl Planner<'_, '_> {
                         ))
                     }));
                     pvars.borrow_mut().clear();
+                    *ec_made.borrow_mut() = EcMade::default();
                     pairs.borrow_mut().clear();
                     next_param.set(g.nparams);
                     continue;
@@ -5757,6 +5957,7 @@ impl Planner<'_, '_> {
             })
             .collect();
         let next_param = Cell::new(nparams);
+        let (pending, bpvars) = (RefCell::default(), RefCell::default());
         let b = Builder {
             next_param: &next_param,
             partial: &partial_idx,
@@ -5770,6 +5971,9 @@ impl Planner<'_, '_> {
             phv_only: &self.phv_only,
             scan_only: &self.scan_only,
             kids: &kids,
+            pending: &pending,
+            pvars: &bpvars,
+            ec_made: &ec_made,
         };
         self.join_inputs = (alts.iter())
             .map(|(shape, keys)| (b.build(shape), keys.clone()))
@@ -6147,6 +6351,13 @@ struct Builder<'b> {
     partial: &'b BTreeSet<usize>,
     /// The next executor parameter.
     next_param: &'b Cell<usize>,
+    /// The nested loop parameters the plans built so far read that no
+    /// nested loop supplies yet (`curOuterParams`).
+    pending: &'b RefCell<Vec<(usize, Expr)>>,
+    /// The parameter of each outer Var a parameterized join's quals read.
+    pvars: &'b RefCell<Vec<(Var, usize)>>,
+    /// [`EcMade`].
+    ec_made: &'b RefCell<EcMade>,
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
@@ -6321,6 +6532,49 @@ impl Builder<'_> {
         ids.iter().map(|&i| self.clauses[i].clone()).collect()
     }
 
+    /// Class-made clause `e` with the member reading `first` first.
+    fn made_first(&self, e: &Expr, first: &BTreeSet<usize>) -> Expr {
+        match e {
+            Expr::Op(op) if op.args.len() == 2 && !varnos(&op.args[0]).is_subset(first) => {
+                commute(self.cat, e)
+            }
+            _ => e.clone(),
+        }
+    }
+
+    /// `replace_nestloop_params` of a parameterized join's clause `e`: the
+    /// Vars of `req` become parameters (one per Var) an upper nested loop
+    /// sets.
+    fn parameterize(&self, e: &mut Expr, req: &BTreeSet<usize>) {
+        crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
+            if v.varlevelsup != 0 || depth != 0 || !req.contains(&v.varno) {
+                return None;
+            }
+            let mut pv = self.pvars.borrow_mut();
+            let id = match pv.iter().find(|(x, _)| x == v) {
+                Some(&(_, id)) => id,
+                None => {
+                    let id = self.next_param.get();
+                    self.next_param.set(id + 1);
+                    pv.push((v.clone(), id));
+                    id
+                }
+            };
+            let mut pending = self.pending.borrow_mut();
+            if !pending.iter().any(|(i, _)| *i == id) {
+                pending.push((id, Expr::Var(v.clone())));
+            }
+            Some(Expr::Param(Param {
+                paramkind: ParamKind::Exec,
+                paramid: id,
+                paramtype: v.vartype,
+                paramtypmod: v.vartypmod,
+                paramcollid: v.varcollid,
+                location: Loc(-1),
+            }))
+        });
+    }
+
     /// The clauses `ids` of an inner join of `o` and `i`; a join clause
     /// of an equivalence class has the side with the first relation in
     /// the range table first (stock builds it when the first of the two
@@ -6341,6 +6595,9 @@ impl Builder<'_> {
                 let (Some(_), Expr::Op(op)) = (self.ec.of.get(&c), e) else {
                     return e.clone();
                 };
+                if !ordered && let Some(first) = self.ec_made.borrow().first.get(&c) {
+                    return self.made_first(e, first);
+                }
                 let mut left_in_a = varnos(&op.args[0]).is_subset(a);
                 // check_index_predicates of the lower relation, when it
                 // has a partial index, made the clause first, with the
@@ -6435,7 +6692,10 @@ impl Builder<'_> {
     fn build(&self, s: &Shape) -> Plan {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
-            Shape::Param(_, pp) => pp.plan.clone(),
+            Shape::Param(_, pp) => {
+                self.pending.borrow_mut().extend(pp.params.iter().cloned());
+                pp.plan.clone()
+            }
             Shape::PwAppend(children, relids, merge) => {
                 self.pw_append(children, relids, merge.as_deref().map(|k| &k[..]))
             }
@@ -6598,6 +6858,7 @@ impl Builder<'_> {
                 joinqual: joinqual_ids,
                 qual: qual_ids,
                 unique,
+                req,
             } => {
                 let outer = self.build(so);
                 let inner = self.build(si);
@@ -6627,6 +6888,17 @@ impl Builder<'_> {
                     }
                     joinqual = self.joined(joinqual_ids, &o, &i, false);
                     qual = self.joined(qual_ids, &o, &i, false);
+                }
+                // a parameterized join's clauses read the upper nested
+                // loop's parameters (replace_nestloop_params)
+                if !req.is_empty() {
+                    let ids = joinqual_ids.iter().chain(qual_ids);
+                    for (e, c) in joinqual.iter_mut().chain(qual.iter_mut()).zip(ids) {
+                        if let Some(first) = self.ec_made.borrow().first.get(c) {
+                            *e = self.made_first(&self.clauses[*c], first);
+                        }
+                        self.parameterize(e, req);
+                    }
                 }
                 let join = match method {
                     Method::Hash { parallel, size, .. } => Plan::HashJoin {
@@ -6687,11 +6959,11 @@ impl Builder<'_> {
                         }
                     }
                     Method::Nest | Method::NestMat | Method::NestParam { .. } => {
-                        let mut params = match si.unmemo() {
-                            Shape::Param(_, pp) => pp.params.clone(),
+                        let o = shape_rels(so);
+                        let mut params: Vec<(usize, Expr)> = match si.unmemo() {
+                            Shape::Param(..) => Vec::new(),
                             _ => {
                                 // the LATERAL references the outer side supplies
-                                let o = shape_rels(so);
                                 (shape_rels(si).iter())
                                     .filter_map(|r| self.lparams.get(r))
                                     .flatten()
@@ -6700,6 +6972,22 @@ impl Builder<'_> {
                                     .collect()
                             }
                         };
+                        // identify_current_nestloop_params: those of the
+                        // parameterized paths inside the inner side that
+                        // the outer side supplies
+                        let mut pending = self.pending.borrow_mut();
+                        let mut k = 0;
+                        while k < pending.len() {
+                            if phv_varnos(&pending[k].1, self.phvs).is_subset(&o) {
+                                let p = pending.remove(k);
+                                if !params.iter().any(|(id, _)| *id == p.0) {
+                                    params.push(p);
+                                }
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        drop(pending);
                         let mut inner = inner;
                         if *method == Method::Nest
                             && let Shape::Rel(r, _) = &**si
