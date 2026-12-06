@@ -1345,6 +1345,24 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             while let Plan::Sort { child, .. } = input_plan {
                 input_plan = child;
             }
+            // A group key column the aggregates read: the planner doesn't
+            // repeat it as an input column (add_new_columns_to_pathtarget).
+            let mut input = input;
+            let outs = input_plan.layout();
+            for i in 0..group.len() {
+                let key = match input_plan {
+                    Plan::Result { tlist, .. } => match tlist.get(i) {
+                        Some(crate::nodes::Expr::Var(v)) if v.varlevelsup == 0 => {
+                            Some((v.varno, v.varattno))
+                        }
+                        _ => None,
+                    },
+                    _ => outs.get(i).copied(),
+                };
+                if let Some(key) = key {
+                    input.entry(key).or_insert(i);
+                }
+            }
             let aggs: Vec<crate::nodes::Aggref> = match input_plan {
                 Plan::Result { tlist, .. } if aggs.iter().any(|a| !a.aggdirectargs.is_empty()) => {
                     let keys = &tlist[..group.len().min(tlist.len())];

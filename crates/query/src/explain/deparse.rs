@@ -521,6 +521,17 @@ impl<'a> Ex<'a> {
                 ctx: app,
                 lvl,
             });
+        } else if attno >= PHV_ATTNO
+            && let Some(Plan::Append { children, cols, .. }) = find(
+                ctx,
+                &|p| matches!(p, Plan::Append { apprelid, cols, .. } if *apprelid == varno && cols.contains(&attno)),
+            )
+            && let Some(i) = cols.iter().position(|&c| c == attno)
+            && let Some(c) = children.first().and_then(|ch| out_col(ch, i, lvl))
+            && !matches!(&*c.expr, Expr::Var(_))
+        {
+            // a PlaceHolderVar the members' scans compute: its expression
+            return Def::Expr(c);
         }
         Def::Rte(lvl, varno)
     }

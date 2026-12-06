@@ -687,8 +687,15 @@ impl Build<'_> {
                 })));
             }
             JoinNode::Join(j) if j.jointype == JoinType::Inner => {
-                self.flatten(&j.larg, p, pool);
-                self.flatten(&j.rarg, p, pool);
+                // (an empty RESULT entry joins nothing: a FromExpr of the
+                // other side, [`super::pullup`])
+                let empty = |n: &JoinNode| matches!(n, JoinNode::Rel(r) if super::pullup::empty_result(self.q.rte(*r)));
+                if !empty(&j.larg) {
+                    self.flatten(&j.larg, p, pool);
+                }
+                if !empty(&j.rarg) || empty(&j.larg) {
+                    self.flatten(&j.rarg, p, pool);
+                }
                 let mut on = Vec::new();
                 if let Some(q) = j.quals.clone() {
                     conjuncts(q, &mut on);
@@ -6267,12 +6274,13 @@ impl Builder<'_> {
         let mut sk = Vec::new();
         for pk in keys {
             let ms = &self.members.0;
-            let found = pk.vars.iter().find_map(|&v| match &ms[v].expr {
-                Expr::Var(x) => {
-                    let col = layout.iter().position(|l| *l == (x.varno, x.varattno))?;
-                    Some((col, v))
-                }
-                _ => None,
+            // (prepare_sort_from_pathkeys: the first output column that
+            // is a member)
+            let found = layout.iter().enumerate().find_map(|(col, l)| {
+                let v = pk.vars.iter().find(
+                    |&&v| matches!(&ms[v].expr, Expr::Var(x) if (x.varno, x.varattno) == *l),
+                )?;
+                Some((col, *v))
             });
             let found = found.or_else(|| {
                 let v = *pk.vars.iter().find(|&&v| {

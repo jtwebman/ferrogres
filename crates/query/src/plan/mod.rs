@@ -4841,9 +4841,22 @@ impl Planner<'_, '_> {
                 gsets,
             ));
         }
+        // (add_new_columns_to_pathtarget: a group key column isn't
+        // repeated; the aggregates read it as the key column)
+        let key_col = |v: &Var| {
+            (!gsets && v.varlevelsup == 0)
+                .then(|| {
+                    groups.iter().position(|g| {
+                        matches!(g, Expr::Var(x) if x.varlevelsup == 0
+                            && (x.varno, x.varattno) == (v.varno, v.varattno))
+                    })
+                })
+                .flatten()
+        };
         let mut vars: Vec<Var> = Vec::new();
         for v in computed.iter().flat_map(|e| e.vars()) {
             if v.varno != AGG_VARNO
+                && key_col(v).is_none()
                 && !vars
                     .iter()
                     .any(|x| x.varno == v.varno && x.varattno == v.varattno)
