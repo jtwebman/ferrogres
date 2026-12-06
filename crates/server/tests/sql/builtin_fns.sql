@@ -52,3 +52,12 @@ SELECT pg_read_file('../x');
 SELECT pg_ls_dir('no_such_dir', true, false);
 SELECT count(*) > 0 FROM pg_timezone_abbrevs;
 SELECT count(*) > 0 FROM pg_get_backend_memory_contexts() WHERE level = 1;
+-- an open cursor's sort shows its bump context (sysviews)
+BEGIN;
+DECLARE cur CURSOR FOR SELECT left(a,10), b
+  FROM (VALUES (repeat('a', 512 * 1024), 1), (repeat('b', 512), 2)) v(a,b) ORDER BY v.a DESC;
+FETCH 1 FROM cur;
+SELECT type, name, total_bytes > 0, total_nblocks, free_bytes > 0, free_chunks
+FROM pg_backend_memory_contexts WHERE name = 'Caller tuples';
+ROLLBACK;
+SELECT count(*) FROM pg_backend_memory_contexts WHERE name = 'Caller tuples';

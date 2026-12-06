@@ -466,6 +466,23 @@ pub(crate) fn holds(ctx: &QueryCtx, relid: Oid) -> bool {
     (ctx.session.cursors.borrow().values()).any(|c| !c.held && c.portal.state.holds(relid))
 }
 
+/// Whether an open cursor of the running transaction may still read from
+/// a Sort (its tuplesort's "Caller tuples" context stays alive,
+/// tuplesort.c `tuplesort_begin_common`).
+pub(crate) fn sort_alive(session: &Session) -> bool {
+    fn has_sort(p: &crate::nodes::Plan) -> bool {
+        matches!(p, crate::nodes::Plan::Sort { .. })
+            || crate::explain::plan_children(p).into_iter().any(has_sort)
+    }
+    let g = session.xact_gen.get();
+    (session.cursors.borrow().values()).any(|c| {
+        !c.held
+            && c.xact_gen == g
+            && c.portal.node.is_some()
+            && has_sort(&c.portal.prepared.plan.plan)
+    })
+}
+
 /// Whether a SQL cursor named `name` is open (`GetPortalByName`), for
 /// protocol portals sharing its name space.
 pub fn cursor_exists(ctx: &QueryCtx, name: &str) -> bool {

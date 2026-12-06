@@ -781,6 +781,9 @@ pub struct SubPlan {
     /// `useHashTable`: an uncorrelated ANY is answered by probing a hash
     /// table of the subquery's rows.
     pub use_hash_table: bool,
+    /// What it costs once and per evaluation (`cost_subplan`), for the
+    /// scan paths' qual costs.
+    pub cost: crate::plan::cost::QualCost,
 }
 
 impl RowExpr {
