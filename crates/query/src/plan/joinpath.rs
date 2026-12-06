@@ -2667,7 +2667,9 @@ impl<'a> Solver<'_, 'a> {
             let rels = BTreeSet::from([rel]);
             op.args.iter().any(|a| {
                 varnos(a) == rels
-                    && matches!(cost::strip(a), Expr::Var(v) if v.varattno > 0
+                    && matches!(cost::strip(a), Expr::Var(v)
+                        // (ctid: a TID scan's, ec_member_matches_ctid)
+                        if v.varattno == -1 || v.varattno > 0
                         && indexed_col(self.est.cat, sr.relid, v.varattno, &self.ec.ecs[k].families))
             })
         };
