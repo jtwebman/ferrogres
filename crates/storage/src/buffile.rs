@@ -19,7 +19,7 @@ use crate::smgr::{
 use errors::{PgError, Result, error, sqlstate};
 use std::cell::Cell;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -30,6 +30,11 @@ pub const PG_TEMP_FILE_PREFIX: &str = "pgsql_tmp";
 /// Called with a deleted temporary file's path and size, and the
 /// `log_temp_files` threshold.
 pub type OnClose = Box<dyn Fn(&str, u64, i32)>;
+
+/// How many temporary files a session keeps open for writing at once
+/// (fd.c's VFD cache closes and reopens files past `max_files_per_process`;
+/// a hash join may have thousands of batch files).
+const MAX_OPEN: usize = 64;
 
 /// A session's temporary files (fd.c's per-backend state).
 pub struct TempFiles {
@@ -43,6 +48,8 @@ pub struct TempFiles {
     limit_kb: Cell<i32>,
     /// `log_temp_files` in kB, -1 for off.
     log_kb: Cell<i32>,
+    /// [`BufFile`]s not yet dropped.
+    alive: Cell<usize>,
     /// Called with a deleted file's path and size
     /// (`ReportTemporaryFileUsage`: statistics and `log_temp_files`).
     on_close: OnClose,
@@ -57,6 +64,7 @@ impl TempFiles {
             used: Cell::new(0),
             limit_kb: Cell::new(-1),
             log_kb: Cell::new(-1),
+            alive: Cell::new(0),
             on_close,
         })
     }
@@ -106,10 +114,11 @@ impl TempFiles {
                     m
                 )
             })?;
+        self.alive.set(self.alive.get() + 1);
         Ok(BufFile {
             space: self.clone(),
             path,
-            file,
+            file: Some(file),
             size: 0,
             buf: Vec::with_capacity(crate::BLCKSZ),
             reader: None,
@@ -123,7 +132,9 @@ pub struct BufFile {
     space: Rc<TempFiles>,
     /// Relative to the data folder, as `log_temp_files` prints it.
     path: String,
-    file: File,
+    /// The handle writes go through; closed after each block while the
+    /// session has more than [`MAX_OPEN`] files, reopened for the next.
+    file: Option<File>,
     /// Bytes on disk (`fileSize`).
     size: u64,
     /// Written, not yet on disk.
@@ -169,9 +180,19 @@ impl BufFile {
                 "temporary file size exceeds \"temp_file_limit\" (%dkB)", limit
             ));
         }
-        self.file
+        if self.file.is_none() {
+            let f = fs::OpenOptions::new()
+                .append(true)
+                .open(self.space.root.join(&self.path))
+                .map_err(|e| self.io_error("could not open file \"%s\": %m", &e))?;
+            self.file = Some(f);
+        }
+        (self.file.as_mut().unwrap())
             .write_all(&self.buf)
             .map_err(|e| self.io_error("could not write to file \"%s\": %m", &e))?;
+        if self.space.alive.get() > MAX_OPEN {
+            self.file = None;
+        }
         self.size += self.buf.len() as u64;
         self.space.used.set(total);
         self.buf.clear();
@@ -191,11 +212,8 @@ impl BufFile {
     /// Done writing: read from the start (`BufFileSeek(file, 0, 0, SEEK_SET)`).
     pub fn rewind(&mut self) -> Result<()> {
         self.flush()?;
-        let mut f = self
-            .file
-            .try_clone()
-            .map_err(|e| self.io_error("could not read file \"%s\": %m", &e))?;
-        f.seek(SeekFrom::Start(0))
+        self.file = None;
+        let f = File::open(self.space.root.join(&self.path))
             .map_err(|e| self.io_error("could not read file \"%s\": %m", &e))?;
         self.reader = Some(BufReader::with_capacity(crate::BLCKSZ, f));
         Ok(())
@@ -233,6 +251,8 @@ impl Drop for BufFile {
     /// `FileClose` of a temporary file: delete it and report its size.
     fn drop(&mut self) {
         self.reader = None;
+        self.file = None;
+        self.space.alive.set(self.space.alive.get() - 1);
         let _ = fs::remove_file(self.space.root.join(&self.path));
         let used = &self.space.used;
         used.set(used.get().saturating_sub(self.size));
@@ -323,6 +343,23 @@ mod tests {
             "ERROR:  temporary file size exceeds \"temp_file_limit\" (16kB)"
         );
         drop(f);
+
+        // past MAX_OPEN files, handles are reopened per block
+        t.set_limits(-1, -1);
+        let mut many: Vec<BufFile> = (0..100).map(|_| t.create(0).unwrap()).collect();
+        for (i, f) in many.iter_mut().enumerate() {
+            f.write(&data[..9000 + i]).unwrap();
+            f.write(&data[..9000]).unwrap();
+            assert!(f.file.is_none());
+        }
+        for (i, f) in many.iter_mut().enumerate() {
+            f.rewind().unwrap();
+            let mut back = vec![0; 18000 + i];
+            assert!(f.read(&mut back).unwrap());
+            assert_eq!(&back[9000 + i..], &data[..9000]);
+        }
+        drop(many);
+        assert_eq!(t.used(), 0);
 
         // leftovers go at startup
         fs::write(root.join("base/pgsql_tmp/pgsql_tmp9.3"), b"x").unwrap();

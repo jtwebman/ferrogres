@@ -76,6 +76,9 @@ select count(*), md5(string_agg(t, ',')) from big
   where not exists (select 1 from big2 where big2.id = big.id);
 select count(*), md5(string_agg(t, ',')) from big
   where exists (select 1 from big3 where big3.id = big.id);
+-- an error while probing a later batch: its files go too
+select count(*) from big join big2 on big.id = big2.id and big.k / (big2.id - 30000) >= 0;
+select count(*) from pg_ls_tmpdir();
 reset enable_mergejoin;
 reset enable_nestloop;
 select count(*) from pg_ls_tmpdir();
