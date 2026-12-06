@@ -1820,6 +1820,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         lone_quals: Vec::new(),
         partial: None,
         eager_inputs: Vec::new(),
+        union_subs: HashMap::new(),
     };
     let cat = p.cat;
 
@@ -2510,6 +2511,10 @@ struct Planner<'a, 'g> {
     /// A join search's grouped paths (eager aggregation: partially
     /// aggregated rows), cheapest first, with their pathkeys.
     eager_inputs: Vec<(Plan, Vec<indxpath::PathKey>)>,
+    /// A UNION ALL appendrel's subquery members, planned: their Subquery
+    /// Scans by member range table index (cheapest first, then sorted
+    /// ones), with their pathkeys.
+    union_subs: HashMap<usize, Vec<(Plan, Vec<indxpath::PathKey>)>>,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their
@@ -3862,6 +3867,7 @@ fn has_pathkeys(mut p: &Plan) -> bool {
             Plan::Agg { group, hashed, .. } => return hashed.is_none() && !group.is_empty(),
             Plan::SetOp { hashed, .. } => return hashed.is_none(),
             Plan::Gather { merge, .. } if !merge.is_empty() => return true,
+            Plan::Append { merge, .. } if !merge.is_empty() => return true,
             Plan::Limit { child, .. }
             | Plan::LockRows { child, .. }
             | Plan::Unique { child, .. } => child,
@@ -5622,9 +5628,10 @@ impl Planner<'_, '_> {
         // A grouped or DISTINCT query over one table: its scan paths
         // sorted usefully for the grouping all go up (`input_paths`).
         let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
+        // (a UNION ALL appendrel too: its Merge Appends, inh_scan)
         if q.command_type == CmdType::Select
-            && matches!(q.rte(*rti).kind, RteKind::Relation { .. })
-            && !self.inh.contains_key(rti)
+            && (matches!(q.rte(*rti).kind, RteKind::Relation { .. }) && !self.inh.contains_key(rti)
+                || self.union_rel(*rti))
             && !q.has_window_funcs
             && (grouped || !q.distinct_clause.is_empty())
         {
@@ -6316,45 +6323,55 @@ impl Planner<'_, '_> {
             && self.union_rel(rti)
             && let Some(jw) = self.join_wants.get(&rti)
         {
-            let mut keys: Vec<(Expr, Oid)> = Vec::new();
+            let own = |e: &Expr| matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0);
+            let mut orders: Vec<Vec<indxpath::PathKey>> = Vec::new();
             for (e, f) in &jw.merge {
-                if matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0)
-                    && !keys.iter().any(|(x, g)| x == e && g == f)
-                {
-                    keys.push((e.clone(), *f));
-                }
-            }
-            let en = self.g.env.map(|e| e.enable).unwrap_or_default();
-            let mut paths: indxpath::ScanPaths = vec![(cands[0].clone(), Vec::new(), 0)];
-            for (e, fam) in keys {
-                let t = e.typ();
-                let (Some(lt), Some(eq)) =
-                    (self.cat.amop(fam, t, t, 1), self.cat.amop(fam, t, t, 3))
-                else {
-                    continue;
-                };
                 let pk = indxpath::PathKey {
                     collation: e.collation(),
-                    expr: e,
-                    opfamily: fam,
+                    expr: e.clone(),
+                    opfamily: *f,
                     reverse: false,
                     nulls_first: false,
                 };
+                if own(e) && !orders.iter().any(|o| o[..] == [pk.clone()]) {
+                    orders.push(vec![pk]);
+                }
+            }
+            // a grouped or DISTINCT query's order (upper_want)
+            if !jw.pathkeys.is_empty()
+                && jw.pathkeys.iter().all(|k| own(&k.expr))
+                && !orders.contains(&jw.pathkeys)
+            {
+                orders.push(jw.pathkeys.clone());
+            }
+            let en = self.g.env.map(|e| e.enable).unwrap_or_default();
+            let mut paths: indxpath::ScanPaths = vec![(cands[0].clone(), Vec::new(), 0)];
+            'orders: for pks in orders {
+                let mut scs = Vec::new();
+                for pk in &pks {
+                    let t = pk.expr.typ();
+                    let strategy = if pk.reverse { 5 } else { 1 };
+                    let (Some(lt), Some(eq)) = (
+                        self.cat.amop(pk.opfamily, t, t, strategy),
+                        self.cat.amop(pk.opfamily, t, t, 3),
+                    ) else {
+                        continue 'orders;
+                    };
+                    scs.push(SortGroupClause {
+                        tle_sort_group_ref: 0,
+                        eqop: eq.amopopr,
+                        sortop: lt.amopopr,
+                        nulls_first: pk.nulls_first,
+                    });
+                }
                 let w = indxpath::Want {
-                    pathkeys: vec![pk.clone()],
+                    pathkeys: pks.clone(),
                     ..Default::default()
                 };
-                let sc = SortGroupClause {
-                    tle_sort_group_ref: 0,
-                    eqop: eq.amopopr,
-                    sortop: lt.amopopr,
-                    nulls_first: false,
-                };
-                let (more, _) =
-                    self.inherited_scans(rti, qual.clone(), Some((&w, &[sc][..])), None)?;
+                let (more, _) = self.inherited_scans(rti, qual.clone(), Some((&w, &scs)), None)?;
                 for p in more.into_iter().skip(1) {
                     let d = tree_disabled(&p, &en);
-                    paths.push((p, vec![pk.clone()], d));
+                    paths.push((p, pks.clone(), d));
                 }
             }
             if paths.len() > 1 {
@@ -6522,6 +6539,7 @@ impl Planner<'_, '_> {
                         };
                         if excl.is_some_and(|x| x != ConstraintExclusion::Off)
                             && !mq.is_empty()
+                            && c.relid != 0
                             && partprune::excluded_by_constraints(
                                 self.cat, c.relid, c.relid, c.rti, &mq, false,
                             )?
@@ -6531,11 +6549,12 @@ impl Planner<'_, '_> {
                         keep.push(c.clone());
                     }
                     self.inh.insert(rti, keep);
+                    let params = self.plan_subquery_members(rti, &qual)?;
                     if qual.iter().any(is_const_false) || self.inh[&rti].is_empty() {
                         let scan = self.inherited_scan(rti, Vec::new())?;
                         return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
                     }
-                    self.inh_scan(rti, qual)?
+                    return Ok((self.inh_scan(rti, qual)?, params));
                 }
                 // A partitioned table without partitions, or with ONLY:
                 // nothing to scan (set_rel_size → set_dummy_rel_pathlist).

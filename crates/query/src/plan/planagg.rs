@@ -43,7 +43,11 @@ pub(super) fn preprocess_minmax_aggregates(g: &mut Glob, q: &Query) -> Result<Op
     let ok = match &rte.kind {
         RteKind::Relation { .. } => true,
         RteKind::Subquery(sq) => {
-            !rte.security_barrier && super::pullup::union_all_leaves(g.cat, sq).is_some()
+            // ponytail: not with subquery members
+            !rte.security_barrier
+                && super::pullup::union_all_leaves(g.cat, sq).is_some_and(|ls| {
+                    (ls.iter()).all(|l| matches!(l.rte.kind, RteKind::Relation { .. }))
+                })
         }
         _ => false,
     };

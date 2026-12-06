@@ -52,10 +52,18 @@ EXPLAIN (COSTS OFF) SELECT min(x), max(x) FROM (SELECT a + 1 AS x FROM ua1 UNION
 SELECT min(x), max(x) FROM (SELECT a + 1 AS x FROM ua1 UNION ALL SELECT a * 2 FROM ua2) s;
 -- aggregates and grouping above it
 SELECT b, count(*), sum(a) FROM (SELECT a, b FROM ua1 UNION ALL SELECT a, b FROM ua2) s GROUP BY b ORDER BY b;
--- leaves that stay subqueries keep the subquery scan (ponytail: stock
--- makes them subquery members of the appendrel)
+-- P1-287: leaves that stay subqueries are subquery members, FROM-less
+-- ones RESULT members (pull_up_union_leaf_queries)
 SELECT * FROM (SELECT DISTINCT b FROM ua1 UNION ALL SELECT a FROM ua2) s WHERE b < 3 ORDER BY 1;
 SELECT * FROM (SELECT a FROM ua1 WHERE a < 3 UNION ALL SELECT a FROM ua2 WHERE a < 7) s ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT DISTINCT b FROM (SELECT DISTINCT b, a % 3 AS m FROM ua1 UNION ALL SELECT DISTINCT b, a % 5 FROM ua2) s WHERE m = 1;
+SELECT DISTINCT b FROM (SELECT DISTINCT b, a % 3 AS m FROM ua1 UNION ALL SELECT DISTINCT b, a % 5 FROM ua2) s WHERE m = 1;
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT a, b FROM ua1 WHERE b = 5 UNION ALL SELECT 3, 4) s WHERE a < 20 ORDER BY 1, 2;
+SELECT * FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT a, b FROM ua1 WHERE b = 5 UNION ALL SELECT 3, 4) s WHERE a < 20 ORDER BY 1, 2;
+SELECT count(*) FROM (SELECT 1 AS a UNION ALL SELECT 2) s;
+EXPLAIN (COSTS OFF) SELECT u.f, s.v FROM uo u, LATERAL (SELECT u.f AS v UNION ALL SELECT b FROM ua1 WHERE a = u.f) s ORDER BY 1, 2;
+SELECT u.f, s.v FROM uo u, LATERAL (SELECT u.f AS v UNION ALL SELECT b FROM ua1 WHERE a = u.f) s ORDER BY 1, 2;
+SELECT u.f, s.v FROM uo u LEFT JOIN LATERAL (SELECT u.f + 1 AS v UNION ALL SELECT DISTINCT b FROM ua2 WHERE a = u.f) s ON true ORDER BY 1, 2;
 -- whole-row references keep it too
 SELECT s FROM (SELECT a, t FROM ua1 UNION ALL SELECT a, t FROM ua2) s WHERE a IN (1, 3) ORDER BY 1;
 -- a mixed-type UNION ALL is no appendrel

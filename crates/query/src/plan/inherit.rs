@@ -164,8 +164,10 @@ pub(super) fn expand_inherited_tables(
                     }
                 })),
                 None => {
-                    let RteKind::Relation { relid, .. } = q.rte(lrti).kind else {
-                        unreachable!("UNION ALL leaf")
+                    // (relid 0: a subquery member)
+                    let relid = match q.rte(lrti).kind {
+                        RteKind::Relation { relid, .. } => relid,
+                        _ => 0,
                     };
                     members.push(InhChild {
                         rti: lrti,
@@ -241,7 +243,12 @@ fn add_union_leaves(cat: &CatalogSnapshot, q: &mut Query) -> Vec<UnionRel> {
             continue;
         }
         let mut kids = Vec::new();
-        for l in leaves {
+        for mut l in leaves {
+            // a subquery member: its outer references come one level
+            // closer (pull_up_simple_union_all)
+            if let RteKind::Subquery(lq) = &mut l.rte.kind {
+                adjust_query_levels(lq, -1, 1);
+            }
             q.rtable.push(RangeTblEntry {
                 perm: None,
                 ..l.rte
@@ -570,7 +577,15 @@ impl Planner<'_, '_> {
             if whr.is_some_and(|w| std::ptr::eq(w, e)) {
                 let mut cs = Vec::new();
                 super::conjuncts(e.clone(), &mut cs);
-                cs.iter().filter(|c| !qual.contains(c)).for_each(&mut add);
+                // (a lone UNION ALL appendrel's own WHERE quals are all
+                // pushed into it, though rewritten: `x = x` as a NOT NULL
+                // test)
+                let lone = self.union_rel(rti)
+                    && matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
+                cs.iter()
+                    .filter(|c| !qual.contains(c))
+                    .filter(|c| !(lone && c.vars().iter().all(|v| v.varno == rti)))
+                    .for_each(&mut add);
             } else {
                 add(e);
             }
@@ -787,6 +802,101 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// The subquery members of UNION ALL appendrel `rti` planned with
+    /// the parent's quals over them (`set_append_rel_size` →
+    /// `set_subquery_pathlist` of each member: quals pushed into the
+    /// subquery where safe, else the scan's filter), into `union_subs`;
+    /// the values a nested loop above must supply (LATERAL references).
+    /// A DISTINCT member is also planned sorted on its DISTINCT columns
+    /// when the query could use an order (the subquery's sorted path).
+    pub(super) fn plan_subquery_members(
+        &mut self,
+        rti: usize,
+        qual: &[Expr],
+    ) -> Result<Vec<(usize, Expr)>> {
+        let q = self.q;
+        let ordered = !q.sort_clause.is_empty()
+            || !q.distinct_clause.is_empty()
+            || !q.group_clause.is_empty()
+            || self.join_wants.contains_key(&rti);
+        let mut params: Vec<(usize, Expr)> = Vec::new();
+        for c in self.inh[&rti].clone() {
+            let rte = q.rte(c.rti);
+            let RteKind::Subquery(sub) = &rte.kind else {
+                continue;
+            };
+            let mq = union_member_quals(self.cat, rti, &c, qual).unwrap_or_default();
+            // a RESULT member (a pulled-up FROM-less leaf): a Result
+            // computing its columns, the quals its One-Time Filter
+            if sub.jointree.fromlist.is_empty()
+                && !c.exprs.is_empty()
+                && c.exprs.iter().all(|e| e.vars().is_empty())
+            {
+                let plan = Plan::Result {
+                    tlist: Vec::new(),
+                    qual: mq,
+                    child: None,
+                };
+                self.union_subs.insert(c.rti, vec![(plan, Vec::new())]);
+                continue;
+            }
+            let (sub, mq, run_conds) = super::push_into_subquery(self.cat, c.rti, sub, mq, false);
+            let mut sorted = sub.clone();
+            sorted.sort_clause = sub.distinct_clause.clone();
+            let variants = match ordered
+                && !sub.distinct_clause.is_empty()
+                && sub.sort_clause.is_empty()
+                && sub.limit_count.is_none()
+                && sub.limit_offset.is_none()
+            {
+                true => vec![sub, sorted],
+                false => vec![sub],
+            };
+            let mut paths: Vec<(Plan, Vec<super::indxpath::PathKey>)> = Vec::new();
+            for sub in variants {
+                self.g.choose_plan_name(&rte.eref.aliasname, false);
+                self.g.run_conds = run_conds.clone();
+                let (child, pp, level) = super::plan_child(self.g, &sub)?;
+                self.g.level_subs.last_mut().expect("level").push(level);
+                let mut pp: Vec<(usize, Expr)> = pp.into_iter().map(|(e, id)| (id, e)).collect();
+                let mut mq = mq.clone();
+                for (id, e) in super::lateral_params(self.g, mq.iter_mut(), c.rti) {
+                    match pp.iter().find(|(_, x)| *x == e) {
+                        Some(&(same, _)) => {
+                            (mq.iter_mut()).for_each(|q| super::renumber_param(q, id, same))
+                        }
+                        None => pp.push((id, e)),
+                    }
+                }
+                // its order: the ORDER BY, or a sorted DISTINCT's columns
+                let mut keyed = sub.clone();
+                if keyed.sort_clause.is_empty() && is_unique(&child) {
+                    keyed.sort_clause = keyed.distinct_clause.clone();
+                }
+                let keys = self.subquery_pathkeys(c.rti, &keyed);
+                // (the sorted plan when the cheapest is already sorted)
+                if paths.iter().any(|(_, k)| *k == keys) {
+                    continue;
+                }
+                let plan = Plan::SubqueryScan {
+                    scanrelid: c.rti,
+                    ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
+                    child: Box::new(child),
+                    qual: mq,
+                    level: Some(level),
+                    projects: sub.target_list.iter().any(|t| t.resjunk)
+                        || !sub.row_marks.is_empty(),
+                };
+                if paths.is_empty() {
+                    params.extend(pp);
+                }
+                paths.push((plan, keys));
+            }
+            self.union_subs.insert(c.rti, paths);
+        }
+        Ok(params)
+    }
+
     /// An inheritance parent's scan: an Append of its member tables'
     /// scans, each with the pushed-down quals translated
     /// (`set_append_rel_size` + `create_append_plan`). A scan that reads
@@ -896,6 +1006,45 @@ impl Planner<'_, '_> {
         let members = self.inh[&rti]
             .iter()
             .map(|c| {
+                // a subquery member: its planned scan, projected to the
+                // parent's columns
+                if let Some(subs) = self.union_subs.get(&c.rti) {
+                    let tlist: Vec<Expr> = cols
+                        .iter()
+                        .map(|&a| c.exprs[a as usize - 1].clone())
+                        .collect();
+                    let project = |sub: &Plan| {
+                        let ncols = match sub {
+                            Plan::SubqueryScan { ncols, .. } => ncols,
+                            Plan::Result { qual, .. } => {
+                                return Plan::Result {
+                                    tlist: tlist.clone(),
+                                    qual: qual.clone(),
+                                    child: None,
+                                };
+                            }
+                            _ => unreachable!("subquery member"),
+                        };
+                        let exact = tlist.len() == *ncols
+                            && (tlist.iter().zip(1..)).all(|(e, i)| {
+                                matches!(e, Expr::Var(v) if v.varno == c.rti && v.varattno == i)
+                            });
+                        let mut plan = sub.clone();
+                        if !exact {
+                            plan = Plan::Result {
+                                tlist: tlist.clone(),
+                                qual: Vec::new(),
+                                child: Some(Box::new(plan)),
+                            };
+                            super::mark_projecting_scan(&mut plan, false);
+                        }
+                        plan
+                    };
+                    let paths = (subs.iter())
+                        .map(|(p, k)| (project(p), k.clone()))
+                        .collect();
+                    return Ok((paths, None));
+                }
                 let seq = Plan::SeqScan {
                     parallel: 0,
                     scanrelid: c.rti,
@@ -1316,5 +1465,16 @@ impl Planner<'_, '_> {
             .for_each(|k| translate(&mut k.expr, rti, c));
         let paths = super::indxpath::scan_paths(self.cat, env, &w, &sr)?;
         Ok(paths.into_iter().map(|(p, k, _)| (p, k)).collect())
+    }
+}
+
+/// A plan whose rows come out of a sorted Unique (under projections).
+fn is_unique(mut p: &Plan) -> bool {
+    loop {
+        match p {
+            Plan::Unique { .. } => return true,
+            Plan::Result { child: Some(c), .. } => p = c,
+            _ => return false,
+        }
     }
 }
