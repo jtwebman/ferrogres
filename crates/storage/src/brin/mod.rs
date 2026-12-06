@@ -833,7 +833,7 @@ pub fn build_empty_table(x: &Transaction, ix: &BrinIndex, ppr: u32, natts: usize
 /// The line pointer count of heap page `blk` (0 past the end): the
 /// tuples a lossy bitmap page stands for.
 pub fn heap_max_offset(c: &Cluster, loc: RelFileLocator, blk: u32) -> Result<u16> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     if blk >= pool.nblocks(&c.smgr, loc, Fork::Main)? {
         return Ok(0);
     }
@@ -844,13 +844,13 @@ pub fn heap_max_offset(c: &Cluster, loc: RelFileLocator, blk: u32) -> Result<u16
 
 /// `pagesPerRange` from the metapage.
 pub fn pages_per_range(c: &Cluster, ix: &BrinIndex) -> Result<u32> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     Ok(Op::new(&mut pool, c, ix, 0)?.ppr)
 }
 
 /// `brinGetStats`: (pagesPerRange, lastRevmapPage).
 pub fn stats(c: &Cluster, ix: &BrinIndex) -> Result<(u32, u32)> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     let op = Op::new(&mut pool, c, ix, 0)?;
     Ok((op.ppr, op.last_revmap))
 }

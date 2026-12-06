@@ -276,7 +276,8 @@ fn read(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, a: Addr) -> Result<Op
 
 /// Change FSM page `a` with `f` (extending the fork to it if `extend`)
 /// as a hint: not WAL-logged. `None` if it's past the end and not
-/// extended.
+/// extended. The page is locked only meanwhile (unless the caller held
+/// it already): one FSM page at a time, as fsm_set_and_search's.
 fn modify<R>(
     pool: &mut Pool,
     c: &Cluster,
@@ -287,13 +288,17 @@ fn modify<R>(
 ) -> Result<Option<R>> {
     let blk = physical(a);
     let n = pool.nblocks(&c.smgr, rel, Fork::Fsm)?;
+    let was_held = pool.holds(rel, Fork::Fsm, blk);
     if blk >= n {
         if !extend {
             return Ok(None);
         }
         // fsm_extend: zero pages up to and including blk
         for _ in n..=blk {
-            pool.extend(&c.smgr, rel, Fork::Fsm, |_| {})?;
+            let (b, _) = pool.extend(&c.smgr, rel, Fork::Fsm, |_| {})?;
+            if b != blk {
+                pool.unlock_unlogged(rel, Fork::Fsm, b);
+            }
         }
     }
     let logged = pool.has_unlogged(rel, Fork::Fsm, blk);
@@ -304,6 +309,9 @@ fn modify<R>(
     let r = f(&mut p[..]);
     if !logged {
         pool.skip_wal(rel, Fork::Fsm, blk);
+    }
+    if !was_held {
+        pool.unlock_unlogged(rel, Fork::Fsm, blk);
     }
     Ok(Some(r))
 }
@@ -546,7 +554,7 @@ pub fn prepare_truncate(
 /// The free space recorded for each heap block below `nblocks`
 /// (`pg_freespacemap`'s `pg_freespace`).
 pub fn recorded_all(c: &Cluster, rel: RelFileLocator, nblocks: u32) -> Result<Vec<usize>> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     (0..nblocks)
         .map(|b| recorded(&mut pool, c, rel, b))
         .collect()

@@ -171,6 +171,8 @@ pub struct Cluster {
     /// page, a row an AFTER trigger is running for), by pin count: such a
     /// page can't be pruned (`ConditionalLockBufferForCleanup` fails).
     pins: std::sync::Mutex<std::collections::HashMap<(RelFileLocator, u32), u32>>,
+    /// Btree inserts vs VACUUM, per index ([`nbtree::VacuumLocks`]).
+    pub(crate) btree_vacuum: nbtree::VacuumLocks,
 }
 
 impl Cluster {
@@ -201,6 +203,7 @@ impl Cluster {
             target_blocks: Default::default(),
             dropped_files: Default::default(),
             pins: Default::default(),
+            btree_vacuum: Default::default(),
         })
     }
 
@@ -275,12 +278,12 @@ impl Cluster {
 
     /// [`bufmgr::Pool::local_buffers`].
     pub fn local_buffers(&self, backend: u32, temp_buffers: i32) -> i32 {
-        self.buffers.lock().local_buffers(backend, temp_buffers)
+        self.buffers.share().local_buffers(backend, temp_buffers)
     }
 
     /// [`bufmgr::Pool::drop_local`].
     pub fn drop_local_buffers(&self, backend: u32) {
-        self.buffers.lock().drop_local(backend)
+        self.buffers.share().drop_local(backend)
     }
 
     /// Pin heap block `blk` of `rel` (`IncrBufferRefCount`): until

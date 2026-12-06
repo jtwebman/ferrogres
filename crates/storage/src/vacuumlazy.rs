@@ -41,7 +41,7 @@ const XLHP_VM_ALL_FROZEN: u16 = 1 << 9;
 /// `VISIBILITYMAP_ALL_VISIBLE`, `VISIBILITYMAP_ALL_FROZEN`.
 pub const VM_ALL_VISIBLE: u8 = 1;
 pub const VM_ALL_FROZEN: u8 = 2;
-const VM_PER_PAGE: u32 = (BLCKSZ as u32 - page::HEADER_SIZE as u32) * 4;
+pub(crate) const VM_PER_PAGE: u32 = (BLCKSZ as u32 - page::HEADER_SIZE as u32) * 4;
 
 /// `SKIP_PAGES_THRESHOLD`, `BYPASS_THRESHOLD_PAGES`,
 /// `REL_TRUNCATE_MINIMUM`, `REL_TRUNCATE_FRACTION`.
@@ -98,7 +98,7 @@ pub fn vm_status(pool: &crate::bufmgr::Pool, c: &Cluster, rel: RelFileLocator, b
 
 /// `VM_ALL_VISIBLE(rel, blk)`.
 pub fn vm_all_visible(c: &Cluster, rel: RelFileLocator, blk: u32) -> bool {
-    vm_status(&c.buffers.lock(), c, rel, blk) & VM_ALL_VISIBLE != 0
+    vm_status(&c.buffers.share(), c, rel, blk) & VM_ALL_VISIBLE != 0
 }
 
 /// `visibilitymap_pin` + `visibilitymap_set`: the map block, extended
@@ -113,7 +113,10 @@ fn vm_set(
     let (map_blk, rest) = (blk / VM_PER_PAGE, blk % VM_PER_PAGE);
     let n = pool.nblocks(&c.smgr, rel, Fork::Vm)?;
     for _ in n..=map_blk {
-        pool.extend(&c.smgr, rel, Fork::Vm, |_| {})?;
+        let (b, _) = pool.extend(&c.smgr, rel, Fork::Vm, |_| {})?;
+        if b != map_blk {
+            pool.unlock_unlogged(rel, Fork::Vm, b);
+        }
     }
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Vm, map_blk)?;
     if page::is_new(&p[..]) {
@@ -847,7 +850,7 @@ pub fn prune_opt(c: &Cluster, rel: RelFileLocator, blk: u32, o: &PruneOpt) -> Re
     if !prune_wanted(c, rel, &copy[..], o) {
         return Ok(None);
     }
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     pool.get(&c.smgr, c.checksums(), rel, Fork::Main, blk, &mut copy)?;
     if !prune_wanted(c, rel, &copy[..], o) {
         return Ok(None);
@@ -897,7 +900,8 @@ fn vm_pin(
     let n = pool.nblocks(&c.smgr, rel, Fork::Vm)?;
     if map_blk >= n {
         for _ in n..=map_blk {
-            pool.extend(&c.smgr, rel, Fork::Vm, |_| {})?;
+            let (b, _) = pool.extend(&c.smgr, rel, Fork::Vm, |_| {})?;
+            pool.unlock_unlogged(rel, Fork::Vm, b);
         }
         c.forget_target_block(rel);
     }
@@ -957,7 +961,7 @@ pub fn vacuum_heap(
         if next_unskippable.is_none_or(|n| blk > n) {
             let mut n = next_unskippable.map_or(0, |n| n + 1).max(blk);
             {
-                let pool = c.buffers.lock();
+                let pool = c.buffers.share();
                 loop {
                     let bits = vm_status(&pool, c, rel, n);
                     if bits & VM_ALL_VISIBLE == 0 || n == rel_pages - 1 || !skipwithvm {
@@ -979,7 +983,9 @@ pub fn vacuum_heap(
             next_unskippable = Some(n);
         }
         out.scanned_pages += 1;
-        let mut pool = c.buffers.lock();
+        // one heap page (then its map page, one FSM page at a time) per
+        // pool, as lazy_scan_heap holds one buffer
+        let mut pool = c.buffers.write();
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
         // lazy_scan_new_or_empty
         if page::is_new(&p[..]) {
@@ -1100,7 +1106,7 @@ pub fn vacuum_heap(
         }
     }
     {
-        let mut pool = c.buffers.lock();
+        let mut pool = c.buffers.write();
         crate::freespace::vacuum_range(&mut pool, c, rel, 0, rel_pages)?;
     }
     out.do_index_cleanup = params.nindexes > 0 && do_index_cleanup;
@@ -1138,7 +1144,7 @@ fn vacuum_heap_pass2(
     xid: TransactionId,
 ) -> Result<()> {
     for (&blk, offs) in dead {
-        let mut pool = c.buffers.lock();
+        let mut pool = c.buffers.write();
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
         let (all_visible, all_frozen, newest) = would_be_all_visible(c, &p[..], blk, offs, oldest)?;
         for &o in offs {

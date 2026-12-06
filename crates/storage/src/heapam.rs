@@ -13,6 +13,12 @@
 //! the xmax as a multixact ([`crate::multixact`]).
 //!
 //! Lock order: the page pool, then the transaction state, then `pg_xact`.
+//! Pages are held for change ([`crate::bufmgr::Buffers::write`]: their
+//! exclusive content locks) in upstream's order: heap pages (two only in
+//! an update: the lower block first, or the other one only if it is free
+//! at once), then their visibility map pages by block, then one FSM page
+//! at a time; a heap page that won't take the tuple is let go before the
+//! next one is tried (hio.c `RelationGetBufferForTuple`).
 
 use crate::bufmgr::{Pool, PoolGuard};
 use crate::heap::{
@@ -229,7 +235,8 @@ struct Placed {
 }
 
 /// Put a prepared tuple on block `blk` (`RelationPutHeapTuple`), set its
-/// ctid; `None` if it doesn't fit.
+/// ctid; `None` if it doesn't fit. `clear_vm`: clear the page's
+/// all-visible bits now (else the caller does).
 fn put(
     pool: &mut Pool,
     c: &Cluster,
@@ -237,16 +244,22 @@ fn put(
     blk: u32,
     t: &[u8],
     xid: TransactionId,
+    clear_vm: bool,
 ) -> Result<Option<Placed>> {
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
-    if page::heap_free_space(&p[..]) < t.len().next_multiple_of(8) {
+    let free = page::heap_free_space(pool.lock_page(&c.smgr, rel, Fork::Main, blk)?);
+    if free < t.len().next_multiple_of(8) {
         return Ok(None);
     }
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
     let off = page::add_heap_item(&mut p[..], t).expect("free space was checked");
     let at = page::item_id(&p[..], off).off as usize;
     put_ctid(&mut p[at..], (blk, off));
     page::set_prunable(&mut p[..], xid);
-    let (cleared, vm) = clear_all_visible(pool, c, rel, blk)?;
+    let (cleared, vm) = if clear_vm {
+        clear_all_visible(pool, c, rel, blk)?
+    } else {
+        (false, None)
+    };
     Ok(Some(Placed {
         tid: (blk, off),
         cleared,
@@ -288,6 +301,8 @@ const MAX_BUFFERS_TO_EXTEND_BY: u32 = 64;
 /// With a [`BulkInsert`] the pages left from the last bulk extension come
 /// before the FSM and the relation grows by several pages at once.
 /// `num_pages`: how many pages the caller expects to need (heap_multi_insert).
+/// `other`: the block an update holds its old version on
+/// (`otherBuffer`), kept; `clear_vm` as for [`put`].
 #[allow(clippy::too_many_arguments)]
 fn put_anywhere(
     pool: &mut Pool,
@@ -298,6 +313,8 @@ fn put_anywhere(
     save: usize,
     mut bi: Option<&mut BulkInsert>,
     num_pages: u32,
+    other: Option<u32>,
+    clear_vm: bool,
 ) -> Result<Placed> {
     let use_fsm = bi.as_ref().is_none_or(|b| !b.skip_fsm);
     let len = t.len().next_multiple_of(8);
@@ -324,19 +341,34 @@ fn put_anywhere(
         if blk >= n {
             break;
         }
-        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
+        // Lock order: with the old version's page held, a lower block
+        // only if it is free now. ponytail: else extend (stock lets the
+        // old page go and takes both in order, the old tuple marked
+        // locked meanwhile); a busy page costs a new one.
+        let p = match other {
+            Some(o) if blk < o => match pool.try_lock_page(&c.smgr, rel, Fork::Main, blk)? {
+                Some(p) => p,
+                None => break,
+            },
+            _ => pool.lock_page(&c.smgr, rel, Fork::Main, blk)?,
+        };
         if page::is_new(&p[..]) {
+            let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
             page::init(&mut p[..], 0);
         }
-        let free = page::heap_free_space(&p[..]);
+        let free = page::heap_free_space(pool.lock_page(&c.smgr, rel, Fork::Main, blk)?);
         if need <= free
-            && let Some(placed) = put(pool, c, rel, blk, t, xid)?
+            && let Some(placed) = put(pool, c, rel, blk, t, xid, clear_vm)?
         {
             c.set_target_block(rel, blk);
             if let Some(b) = bi {
                 b.current = Some(blk);
             }
             return Ok(placed);
+        }
+        // LockBuffer(buffer, BUFFER_LOCK_UNLOCK) before the FSM
+        if other != Some(blk) {
+            c.buffers.unlock(pool, rel, Fork::Main, blk)?;
         }
         if let Some(b) = bi.as_deref_mut()
             && let Some(nf) = b.next_free
@@ -367,10 +399,11 @@ fn put_anywhere(
     let r = pool
         .extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))
         .map(|(blk, _)| blk);
-    // the other new pages stay zeroed until used
+    // the other new pages stay zeroed until used (and unlocked)
     let r = r.and_then(|blk| {
         for _ in 1..extend_by {
-            pool.extend(&c.smgr, rel, Fork::Main, |_| {})?;
+            let (b, _) = pool.extend(&c.smgr, rel, Fork::Main, |_| {})?;
+            pool.unlock_unlogged(rel, Fork::Main, b);
         }
         Ok(blk)
     });
@@ -395,7 +428,7 @@ fn put_anywhere(
         b.current = Some(blk);
     }
     c.set_target_block(rel, blk);
-    Ok(put(pool, c, rel, blk, t, xid)?.expect("a tuple fits an empty page"))
+    Ok(put(pool, c, rel, blk, t, xid, clear_vm)?.expect("a tuple fits an empty page"))
 }
 
 // heapam_xlog.h
@@ -538,7 +571,7 @@ fn insert_opts(
         &[],
     )?;
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     // Only relation-level SIREAD locks matter to a new tuple; checked with
     // the pages locked, so no scan slips in between.
     crate::predicate::check_conflict_in(x, &rel, None, None)?;
@@ -551,6 +584,8 @@ fn insert_opts(
         x.target_page_free_space(rel),
         bi,
         1,
+        None,
+        true,
     )?;
     if token != 0 {
         // RelationPutHeapTuple leaves the token in place
@@ -568,7 +603,7 @@ fn insert_opts(
 pub fn finish_speculative(x: &Transaction, rel: RelFileLocator, tid: Tid) -> Result<()> {
     let xid = x.xid()?;
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     tuple_on(&p[..], tid)?;
     let at = page::item_id(&p[..], tid.1).off as usize;
@@ -593,7 +628,7 @@ pub fn abort_speculative(
 ) -> Result<()> {
     let xid = x.xid()?;
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     let mut t = tuple_on(&p[..], tid)?;
     if t.xmin != xid {
@@ -659,7 +694,7 @@ pub fn insert_multi(
         .map(|r| prepare(x, rel, desc, r, cid, 0, false, &[]))
         .collect::<Result<Vec<_>>>()?;
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     crate::predicate::check_conflict_in(x, &rel, None, None)?;
     let save = x.target_page_free_space(rel);
     let mut out = Vec::with_capacity(tups.len());
@@ -681,6 +716,8 @@ pub fn insert_multi(
             save,
             Some(bi),
             (npages - npages_used).max(1),
+            None,
+            true,
         )?;
         starting_empty = at.tid.1 == 1;
         let blk = at.tid.0;
@@ -693,11 +730,14 @@ pub fn insert_multi(
             if page::heap_free_space(&p[..]) < tups[i].len().next_multiple_of(8) + save {
                 break;
             }
-            let at = put(&mut pool, c, rel, blk, &tups[i], xid)?.expect("free space was checked");
+            let at =
+                put(&mut pool, c, rel, blk, &tups[i], xid, true)?.expect("free space was checked");
             log_insert(&mut pool, c, rel, at, &tups[i], xid, false)?;
             out.push(at.tid);
             i += 1;
         }
+        // the page is full: let it (and its map page) go
+        pool.log_touched()?;
     }
     Ok(out)
 }
@@ -1016,7 +1056,7 @@ fn locked_tuple<'c>(
     rel: RelFileLocator,
     tid: Tid,
 ) -> Result<(PoolGuard<'c>, HeapTuple)> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     let t = tuple_on(&p[..], tid)?;
     Ok((pool, t))
@@ -1605,9 +1645,11 @@ pub fn update_wait(
             t[18..20].copy_from_slice(&im2.to_le_bytes());
         };
         set_im2(&mut newtup, hot_ok, heap::HEAP_ONLY_TUPLE);
-        let same = put(&mut pool, c, rel, tid.0, &newtup, xid)?;
+        // (the map bits of both pages are cleared below, map pages in
+        // block order)
+        let same = put(&mut pool, c, rel, tid.0, &newtup, xid, false)?;
         set_im2(&mut newtup, hot_ok && same.is_some(), heap::HEAP_ONLY_TUPLE);
-        let new_at = match same {
+        let mut new_at = match same {
             Some(t) => t,
             None => put_anywhere(
                 &mut pool,
@@ -1618,9 +1660,16 @@ pub fn update_wait(
                 x.target_page_free_space(rel),
                 None,
                 1,
+                Some(tid.0),
+                false,
             )?,
         };
         let new_tid = new_at.tid;
+        let vm_page = |b: u32| b / crate::vacuumlazy::VM_PER_PAGE;
+        let new_first = vm_page(new_tid.0) <= vm_page(tid.0);
+        if new_first {
+            (new_at.cleared, new_at.vm) = clear_all_visible(&mut pool, c, rel, new_tid.0)?;
+        }
         set_xmax(x, &mut old, xid, cid, mode, new_tid)?;
         if hot_ok && new_tid.0 == tid.0 {
             old.infomask2 |= HEAP_HOT_UPDATED;
@@ -1634,6 +1683,9 @@ pub fn update_wait(
         }
         page::set_prunable(&mut p[..], xid);
         let (old_cleared, old_vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
+        if !new_first {
+            (new_at.cleared, new_at.vm) = clear_all_visible(&mut pool, c, rel, new_tid.0)?;
+        }
         let cleared = (old_cleared, old_vm);
         log_update(
             &mut pool,
@@ -1779,7 +1831,7 @@ pub fn inplace_update(
     let c = x.cluster();
     let mut tuplock = TupLock::new(x, rel, tid, crate::lmgr::EXCLUSIVE);
     tuplock.acquire(WaitPolicy::Block, relname)?;
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     let old = tuple_on(&p[..], tid)?;
     // matches src/backend/access/heap/heapam.c heap_inplace_lock
@@ -1879,13 +1931,13 @@ pub fn init_block(
     fork: Fork,
     fill: impl FnOnce(&mut [u8]),
 ) -> Result<u32> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     Ok(pool.extend(&c.smgr, rel, fork, fill)?.0)
 }
 
 /// `visibilitymap_count`: heap pages marked all-visible and all-frozen.
 pub fn visibilitymap_count(c: &Cluster, rel: RelFileLocator) -> Result<(u32, u32)> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     let n = pool.nblocks(&c.smgr, rel, Fork::Vm)?;
     let (mut visible, mut frozen) = (0, 0);
     let mut p = Box::new([0u8; BLCKSZ]);

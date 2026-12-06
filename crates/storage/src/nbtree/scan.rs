@@ -158,20 +158,17 @@ impl<'a> BtScan<'a> {
         self
     }
 
-    /// The pool to read pages through: a serializable scan's excludes
-    /// writers, so a leaf's SIREAD lock is in place before any insert
-    /// into it (stock holds the leaf's share lock meanwhile).
-    fn pool(&self) -> crate::bufmgr::PoolGuard<'_> {
-        match self.ssi {
-            Some(_) => self.c.buffers.lock(),
-            None => self.c.buffers.share(),
-        }
-    }
-
-    /// Page `blk`; a leaf gets its SIREAD lock while the pages are locked,
-    /// so no insert slips in between.
+    /// Page `blk`; a serializable scan's leaf gets its SIREAD lock with
+    /// the page locked, so no insert into it slips in between (stock
+    /// holds the leaf's share lock meanwhile; ours is the exclusive one).
     fn page(&self, blk: u32) -> Result<Page> {
-        let pool = self.pool();
+        let mut pool = match self.ssi {
+            Some(_) => self.c.buffers.write(),
+            None => self.c.buffers.share(),
+        };
+        if self.ssi.is_some() {
+            pool.lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)?;
+        }
         let p = read_page(&pool, &self.c, &self.ix, blk)?;
         if self.ssi.is_some() && blk != BTREE_METAPAGE && is_leaf(&p[..]) {
             crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, Some(blk));
@@ -248,15 +245,22 @@ impl<'a> BtScan<'a> {
             anynullkeys: false,
         };
         let found = {
-            let mut pool = self.pool();
+            let mut pool = match self.ssi {
+                Some(_) => self.c.buffers.write(),
+                None => self.c.buffers.share(),
+            };
             let mut r = Rel {
                 pool: &mut pool,
                 c: &self.c,
                 ix: &self.ix,
                 xid: 0,
             };
-            let found = r.search(&key, false)?;
-            if let Some((blk, _, _)) = &found {
+            let mut found = r.search(&key, false)?;
+            if let Some((blk, p, _)) = &mut found {
+                if self.ssi.is_some() {
+                    // the SIREAD lock with the leaf locked (see [`Self::page`])
+                    *p = r.lock(*blk)?;
+                }
                 crate::predicate::lock_page(&self.c, self.ssi, &self.ix.loc, Some(*blk));
             }
             found
@@ -409,7 +413,8 @@ impl<'a> BtScan<'a> {
         }
         let killed = std::mem::take(&mut self.killed);
         let (c, ix) = (&self.c, &self.ix);
-        let mut pool = c.buffers.lock();
+        let mut pool = c.buffers.write();
+        pool.lock_page(&c.smgr, ix.loc, Fork::Main, self.cur)?;
         let p = read_page(&pool, c, ix, self.cur)?;
         let maxoff = page::max_offset(&p[..]);
         let mut dead = Vec::new();
