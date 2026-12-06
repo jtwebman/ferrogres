@@ -1391,7 +1391,16 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     let merge =
         (q.command_type == CmdType::Merge).then(|| merge::transform_merge_to_join(g.cat, &mut q));
-    if merge.is_some() {
+    // (not into a view with INSTEAD OF triggers: no EvalPlanQual there)
+    if merge.is_some()
+        && matches!(
+            q.rte(q.result_relation).kind,
+            RteKind::Relation {
+                relkind: b'r' | b'p',
+                ..
+            }
+        )
+    {
         // preprocess_rowmarks for MERGE: the source's tables' ctids
         // (ROW_MARK_REFERENCE) and the whole rows of its other relations
         // (ROW_MARK_COPY), before the target's ctid. ponytail: not an
