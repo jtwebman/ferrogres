@@ -941,11 +941,13 @@ impl<'a> Ex<'a> {
                     .and_then(|l| l.rtes.get(varno.wrapping_sub(1)));
                 let refname = match &alias {
                     Some(a) => Some(a.clone()),
-                    None => self
-                        .names
-                        .get(&(lvl, varno))
-                        .cloned()
-                        .or_else(|| rte.and_then(|r| r.refname.clone())),
+                    // (a scan initial pruning removed has no name:
+                    // ExplainPreScanNode doesn't reach it)
+                    None => self.names.get(&(lvl, varno)).cloned().or_else(|| {
+                        (!self.pruned_rtis.contains(&(lvl, varno)))
+                            .then(|| rte.and_then(|r| r.refname.clone()))
+                            .flatten()
+                    }),
                 };
                 let attname = match attno {
                     0 => None,

@@ -4049,7 +4049,7 @@ fn has_pathkeys(mut p: &Plan) -> bool {
             Plan::Agg { group, hashed, .. } => return hashed.is_none() && !group.is_empty(),
             Plan::SetOp { hashed, .. } => return hashed.is_none(),
             Plan::Gather { merge, .. } if !merge.is_empty() => return true,
-            Plan::Append { merge, .. } if !merge.is_empty() => return true,
+            Plan::Append { merge, ordered, .. } if !merge.is_empty() || *ordered => return true,
             Plan::Limit { child, .. }
             | Plan::LockRows { child, .. }
             | Plan::Unique { child, .. } => child,
@@ -5818,7 +5818,6 @@ impl Planner<'_, '_> {
         }
         let simple = q.command_type == CmdType::Select
             && (matches!(q.rte(*rti).kind, RteKind::Relation { .. }) || self.union_rel(*rti))
-            && !(self.inh.contains_key(rti) && q.has_window_funcs)
             && !q.has_aggs
             && q.group_clause.is_empty()
             && q.having_qual.is_none()
@@ -6496,10 +6495,15 @@ impl Planner<'_, '_> {
         // a join search's member: its members' scans, for parameterized
         // Appends (add_paths_to_append_rel's parameterized paths)
         let mut scans = (want.is_none() && self.join_wants.contains_key(&rti)).then(Vec::new);
+        // the wanted order's clauses: the first window's, else ORDER BY's
+        let order = match &want {
+            Some(w) if q.has_window_funcs => self.clauses_of(&w.pathkeys),
+            _ => q.sort_clause.clone(),
+        };
         let (mut cands, partial) = self.inherited_scans(
             rti,
             qual.clone(),
-            want.as_ref().map(|w| (w, &q.sort_clause[..])),
+            want.as_ref().map(|w| (w, &order[..])),
             scans.as_mut(),
         )?;
         // generate_useful_gather_paths: a Gather over the cheapest partial
@@ -6596,7 +6600,7 @@ impl Planner<'_, '_> {
         let best = self.ordered_cheaper(&cands[0], &cands[1..]);
         if best > 0 {
             self.presorted = true;
-            self.scan_order = q.sort_clause.clone();
+            self.scan_order = order;
         }
         Ok(cands.swap_remove(best))
     }
