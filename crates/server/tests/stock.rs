@@ -5577,7 +5577,9 @@ fn stops_on_disconnect() {
     let pid = srv.child.as_ref().unwrap().id();
     let (mut s, mut r) = srv.connect();
     until_ready(&mut r);
-    F::Query("SELECT i FROM generate_series(1, 1000000000) i".into())
+    // (a target-list SRF: ProjectSet streams; a FROM function scan is
+    // materialized first, ExecMakeTableFunctionResult)
+    F::Query("SELECT generate_series(1, 1000000000) AS i".into())
         .write(&mut s)
         .unwrap();
     // Streaming: rows arrive while the statement is still running.
