@@ -2799,6 +2799,15 @@ impl<'a> Ex<'a> {
                     }
                     let attno = |i: usize| if i == usize::MAX { 0 } else { i as i16 + 1 };
                     cols.sort_by_key(|&i| r.iter().position(|&a| a == attno(i)));
+                } else if let Plan::SubqueryScan { scanrelid, .. } = scan
+                    && let Some(r) = self.reltargets.get(sh.lvl).and_then(|m| m.get(scanrelid))
+                    && let Some(whole) = r.iter().position(|&a| a == 0)
+                {
+                    // (a subquery scan's whole row: where its reltarget has it)
+                    let before =
+                        |i: &usize| r.iter().position(|&a| a == *i as i16 + 1) < Some(whole);
+                    let at = cols.iter().filter(|i| before(i)).count();
+                    cols.insert(at, usize::MAX);
                 }
                 cols.into_iter().map(|i| (i, scan)).collect::<Vec<_>>()
             }

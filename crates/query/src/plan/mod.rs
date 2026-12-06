@@ -6683,8 +6683,11 @@ impl Planner<'_, '_> {
                         child: Box::new(child),
                         qual,
                         level: Some(level),
+                        // (its whole row needed above: stock's scan returns
+                        // that too)
                         projects: sub.target_list.iter().any(|t| t.resjunk)
-                            || !sub.row_marks.is_empty(),
+                            || !sub.row_marks.is_empty()
+                            || self.upper_needed.get(&rti).is_some_and(|s| s.contains(&0)),
                     };
                     // convert_subquery_pathkeys: a joined subquery's path
                     // keeps its ORDER BY as pathkeys on its output columns
