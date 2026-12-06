@@ -770,6 +770,16 @@ fn choose_alternatives(est: &crate::explain::Estimator, p: &mut Plan, level: usi
         | Plan::Gather { child, .. }
         | Plan::WindowAgg { child, .. } => (vec![], vec![], vec![&mut **child]),
         Plan::Append { children, .. } => (vec![], vec![], children.iter_mut().collect()),
+        Plan::ModifyTable { child, .. } => (vec![], vec![], vec![&mut **child]),
+        Plan::SetOp { left, right, .. } => (vec![], vec![], vec![&mut **left, &mut **right]),
+        Plan::RecursiveUnion { nonrec, rec, .. } => {
+            (vec![], vec![], vec![&mut **nonrec, &mut **rec])
+        }
+        Plan::ProjectSet { qual, child, .. } => (
+            vec![qual],
+            vec![],
+            child.iter_mut().map(|c| &mut **c).collect(),
+        ),
         _ => (vec![], vec![], vec![]),
     };
     for e in quals.into_iter().flatten() {
@@ -3196,8 +3206,26 @@ pub(crate) fn security_level(sec: &[Expr], user: usize, e: &Expr) -> usize {
             || matches!(s, Expr::Bool(b) if b.boolop == BoolExprType::And
                 && b.args.iter().any(|a| part_of(a, e)))
     }
-    sec.iter()
-        .position(|s| part_of(s, e))
+    // a scan qual's EXISTS SubPlans had their alternative chosen
+    // (choose_alternatives); the securityQuals copy still holds both
+    fn chosen(e: &Expr, take_alt: bool) -> Expr {
+        let mut e = e.clone();
+        fn walk(e: &mut Expr, take_alt: bool) {
+            if let Expr::SubPlan(sp) = e
+                && let Some(alt) = sp.alt.take()
+                && take_alt
+            {
+                **sp = *alt;
+            }
+            e.children_mut().into_iter().for_each(|c| walk(c, take_alt));
+        }
+        walk(&mut e, take_alt);
+        e
+    }
+    (sec.iter().position(|s| part_of(s, e)))
+        .or_else(|| {
+            (sec.iter()).position(|s| part_of(&chosen(s, false), e) || part_of(&chosen(s, true), e))
+        })
         .unwrap_or(sec.len().max(user))
 }
 
