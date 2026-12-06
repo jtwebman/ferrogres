@@ -66,4 +66,48 @@ select count(*), sum(x.g) from (select k from big where id <= 30) s,
 select count(*), sum(x.g) from (select k from big where id <= 30) s,
   lateral generate_series(s.k, 20000, 7) x(g);
 select * from generate_series(1, 100000) g order by g desc limit 3;
+
+-- window partitions read as far as the frames need, trimmed behind them
+create function wanswers() returns setof text language plpgsql as $$
+begin
+  return next 'w1 ' || (select md5(string_agg(concat_ws(':', a, b, c, d, e, f, g), ',')) from (
+    select row_number() over w a, rank() over w b, dense_rank() over w c,
+           lag(t) over w d, lead(id, 2) over w e, sum(id) over w f,
+           first_value(id) over w g
+    from big window w as (order by k, id rows between 3 preceding and 1 following)) s);
+  return next 'w2 ' || (select md5(string_agg(concat_ws(':', a, b, c, d), ',')) from (
+    select sum(id) over w a, count(*) over w b, last_value(t) over w c,
+           nth_value(id, 2) over w d
+    from big window w as (partition by k % 4 order by k range between 2 preceding and 1 following)) s);
+  return next 'w3 ' || (select md5(string_agg(concat_ws(':', a, b, c), ',')) from (
+    select sum(id) over w a, min(t) over w b, first_value(t) over w c
+    from big window w as (order by k groups between 1 preceding and 2 following exclude ties)) s);
+  return next 'w4 ' || (select md5(string_agg(concat_ws(':', a, b, c, d), ',')) from (
+    select percent_rank() over w a, cume_dist() over w b, ntile(7) over (partition by k % 3 order by k, id) c,
+           sum(id) over (partition by k % 3 order by id rows between unbounded preceding and current row) d
+    from big window w as (partition by k % 3 order by k)) s);
+  return next 'w5 ' || (select md5(string_agg(concat_ws(':', a, b, c), ',')) from (
+    select lag(id, k % 5) over w a, sum(id) over w b, last_value(id) over w c
+    from big window w as (order by id rows between 2 preceding and 2 following exclude current row)) s);
+  return next 'w6 ' || (select count(*) || ' ' || md5(string_agg(concat_ws(':', id, rn), ',')) from (
+    select id, row_number() over (partition by k % 5 order by id) rn from big) s where rn <= 3);
+  return next 'w7 ' || (select count(*) || ' ' || sum(c) from (
+    select id, count(*) over (order by id) c from big) s where c <= 100);
+  return;
+end;
+$$;
+reset work_mem;
+select * from wanswers();
+set work_mem = '64kB';
+select * from wanswers();
+select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
+  select sum(id) over (order by id rows between 3 preceding and 1 following) from big');
+select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
+  select row_number() over (partition by k % 2 order by id), lag(t, 2) over (partition by k % 2 order by id) from big');
+select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
+  select sum(id) over (order by k range between 1 preceding and current row) from big');
+select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
+  select ntile(3) over (order by id) from big');
+select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
+  select * from (select id, row_number() over (order by id) rn from big) s where rn <= 3');
 select count(*) from pg_ls_tmpdir();
