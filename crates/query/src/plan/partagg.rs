@@ -368,6 +368,7 @@ impl super::Planner<'_, '_> {
             cols: Vec::new(),
             prune: Vec::new(),
             merge,
+            exprs: Vec::new(),
             ordered: false,
             parallel: 0,
             aware: None,

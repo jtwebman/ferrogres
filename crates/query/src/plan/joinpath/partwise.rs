@@ -1678,6 +1678,7 @@ impl Builder<'_> {
             cols: relids.iter().map(|&r| r as i16).collect(),
             prune: Vec::new(),
             merge: Vec::new(),
+            exprs: Vec::new(),
             ordered: false,
             parallel: 0,
             aware: None,

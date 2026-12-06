@@ -2438,7 +2438,10 @@ pub enum Plan {
     /// children before it are non-partial). A partitionwise join's
     /// (`apprelid` 0, each child a [`Plan::Project`] to the parent join's
     /// columns): `cols` are the join's relations (`apprelids`). `relid`:
-    /// the inheritance parent's table (0 if none).
+    /// the inheritance parent's table (0 if none). `exprs`: a Merge
+    /// Append's computed sort keys (over the parent's columns), which each
+    /// child returns after `cols` (prepare_sort_from_pathkeys's resjunk
+    /// columns); not in the layout.
     Append {
         children: Vec<Plan>,
         apprelid: usize,
@@ -2446,6 +2449,7 @@ pub enum Plan {
         cols: Vec<i16>,
         prune: Vec<AppendPrune>,
         merge: Vec<SortKey>,
+        exprs: Vec<Expr>,
         ordered: bool,
         parallel: u32,
         aware: Option<usize>,

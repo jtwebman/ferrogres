@@ -941,6 +941,7 @@ impl Planner<'_, '_> {
             cols: Vec::new(),
             prune,
             merge,
+            exprs: Vec::new(),
             ordered,
             parallel: 0,
             aware: None,
@@ -1111,8 +1112,11 @@ impl Planner<'_, '_> {
         if let Some(ts) = &mut sample {
             ts.fract = Some(self.sample_fract(ts));
         }
-        // the Merge Append's keys: the ORDER BY's columns among `cols`
-        let mut merge = Vec::new();
+        // the Merge Append's keys: the ORDER BY's columns among `cols`,
+        // or expressions over them each member computes after its columns
+        // (prepare_sort_from_pathkeys's resjunk sort columns, the EC
+        // members translated per child as add_child_rel_equivalences does)
+        let (mut merge, mut mexprs) = (Vec::new(), Vec::<Expr>::new());
         if let Some((w, clauses)) = order
             && w.pathkeys.len() == clauses.len()
         {
@@ -1121,10 +1125,36 @@ impl Planner<'_, '_> {
                     Expr::Var(v) if v.varno == rti && v.varlevelsup == 0 => {
                         cols.iter().position(|&a| a == v.varattno)
                     }
+                    e if !e.vars().is_empty()
+                        && (e.vars().iter()).all(|v| {
+                            v.varno == rti && v.varlevelsup == 0 && cols.contains(&v.varattno)
+                        })
+                        && {
+                            let mut ok = true;
+                            walk_expr(e, 0, &mut |x, _| {
+                                ok &= !matches!(
+                                    x,
+                                    Expr::SubPlan(_)
+                                        | Expr::SubLink(_)
+                                        | Expr::Aggref(_)
+                                        | Expr::WindowFunc(_)
+                                ) && !crate::tablecmds::is_volatile(self.cat, x);
+                                ok
+                            });
+                            ok
+                        } =>
+                    {
+                        let i = mexprs.iter().position(|x| x == e).unwrap_or_else(|| {
+                            mexprs.push(e.clone());
+                            mexprs.len() - 1
+                        });
+                        Some(cols.len() + i)
+                    }
                     _ => None,
                 };
                 let Some(col) = col else {
                     merge.clear();
+                    mexprs.clear();
                     break;
                 };
                 merge.push(super::sort_key(
@@ -1157,6 +1187,11 @@ impl Planner<'_, '_> {
                 .collect();
             asc = fits(&pk);
             desc = !asc && fits(&flipped);
+        }
+        // (an ordered Append's members sort on expressions themselves)
+        if (asc || desc) && !mexprs.is_empty() {
+            merge.clear();
+            mexprs.clear();
         }
         if merge.is_empty() && !asc && !desc {
             want = None;
@@ -1298,6 +1333,7 @@ impl Planner<'_, '_> {
             cols: cols.clone(),
             prune: Vec::new(),
             merge,
+            exprs: Vec::new(),
             ordered,
         };
         let mut out = vec![append(
@@ -1327,6 +1363,21 @@ impl Planner<'_, '_> {
         let (mut total, mut startup) = (Vec::new(), Vec::new());
         for (c, paths) in self.inh[&rti].iter().zip(&members) {
             let keys = member_keys(c);
+            let keyed;
+            let paths = match mexprs.is_empty() {
+                true => paths,
+                false => {
+                    keyed = (paths.iter())
+                        .map(|(p, k)| {
+                            (
+                                self.with_key_cols(rti, c, &cols, &mexprs, p.clone()),
+                                k.clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    &keyed
+                }
+            };
             let sorted: Vec<(&Plan, (u32, f64, f64))> = (paths.iter())
                 .filter(|(_, pk)| pk.len() >= keys.len() && pk[..keys.len()] == keys[..])
                 .map(|(p, _)| {
@@ -1375,7 +1426,8 @@ impl Planner<'_, '_> {
                 });
                 match best {
                     Some(s) => Some(s.0.clone()),
-                    // ponytail: no Merge Append on expression keys
+                    // an ordered Append's member: its Sort computes
+                    // expression keys
                     None if merge.is_empty() => {
                         expr_sort.as_ref().map(|(keys, exprs)| Plan::Sort {
                             keys: keys.clone(),
@@ -1414,9 +1466,68 @@ impl Planner<'_, '_> {
             if desc {
                 children.reverse();
             }
-            out.push(append(children, keys.clone(), asc || desc));
+            let mut a = append(children, keys.clone(), asc || desc);
+            if let Plan::Append { exprs, .. } = &mut a {
+                exprs.clone_from(&mexprs);
+            }
+            out.push(a);
         }
         Ok((out, partial))
+    }
+
+    /// Member path `p` of appendrel `rti` returning its columns `cols`
+    /// and then the Merge Append's computed keys `keys` translated to the
+    /// member (prepare_sort_from_pathkeys adds them to its tlist).
+    fn with_key_cols(
+        &self,
+        rti: usize,
+        c: &InhChild,
+        cols: &[i16],
+        keys: &[Expr],
+        p: Plan,
+    ) -> Plan {
+        let extra = keys.iter().map(|e| {
+            let mut e = e.clone();
+            translate(&mut e, rti, c);
+            e
+        });
+        match p {
+            Plan::Result {
+                mut tlist,
+                qual,
+                child,
+            } => {
+                tlist.extend(extra);
+                Plan::Result { tlist, qual, child }
+            }
+            p => {
+                let mut tlist: Vec<Expr> = cols
+                    .iter()
+                    .map(|&a| match c.exprs.is_empty() {
+                        false => c.exprs[a as usize - 1].clone(),
+                        true => {
+                            let attno = child_attno(c, a);
+                            let att = self.cat.attribute(c.relid, attno);
+                            var(
+                                c.rti,
+                                attno,
+                                att.map_or(0, |a| a.atttypid),
+                                att.map_or(-1, |a| a.atttypmod),
+                                att.map_or(0, |a| a.attcollation),
+                            )
+                        }
+                    })
+                    .collect();
+                tlist.extend(extra);
+                let mut plan = Plan::Result {
+                    tlist,
+                    qual: Vec::new(),
+                    child: Some(Box::new(p)),
+                };
+                super::mark_projecting_scan(&mut plan, false);
+                plan
+            }
+        }
     }
 
     /// A member's cheapest partial path (`create_plain_partial_paths` for

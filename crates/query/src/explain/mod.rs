@@ -802,12 +802,20 @@ fn projects_append(tlist: &[Expr], qual: &[Expr], child: &Plan) -> bool {
     if tlist.iter().any(|e| !matches!(e, Expr::Var(_))) && union_all(child) {
         return true;
     }
-    let Plan::Append { apprelid, cols, .. } = child else {
+    let Plan::Append {
+        apprelid,
+        cols,
+        exprs,
+        ..
+    } = child
+    else {
         return false;
     };
+    // (a Merge Append's computed keys pass through too)
     *apprelid > 0
         && !(qual.is_empty()
-            && tlist.len() == cols.len()
+            && tlist.len() == cols.len() + exprs.len()
+            && tlist[cols.len()..] == exprs[..]
             && tlist.iter().zip(cols).all(
                 |(e, &a)| matches!(e, Expr::Var(v) if v.varno == *apprelid && v.varattno == a),
             ))
@@ -2883,8 +2891,16 @@ impl<'a> Ex<'a> {
                 ..
             } = sh.p =>
             {
+                // a Merge Append's computed key: a reference to it
+                let keys = match &**c {
+                    Plan::Append { exprs, .. } => &exprs[..],
+                    _ => &[],
+                };
                 (tlist.iter())
-                    .map(|e| self.deparse(e, c, sh.lvl, prefix, false))
+                    .map(|e| match keys.contains(e) {
+                        true => format!("({})", self.deparse(e, c, sh.lvl, prefix, false)),
+                        false => self.deparse(e, c, sh.lvl, prefix, false),
+                    })
                     .collect()
             }
             None if let Plan::Result {
