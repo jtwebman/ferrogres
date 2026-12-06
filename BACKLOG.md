@@ -2058,6 +2058,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: whatever each hunk needs (small, focused commits per file)
 - done when: each listed file passes or its leftover is a named backlog task; no new failures in passlist files.
 
+### P1-302 eager aggregation inside partitionwise child joins; partition_aggregate/partition_join leftovers
+- status: doing (p1-302)
+- deps: P1-297
+- owns: crates/query/src/plan/ (partwise.rs, partagg.rs, eager aggregation)
+- done when: child-join sub-solvers run eager aggregation (eager setup translated per partition, grouped paths per child join, finalized in partitionwise aggregation over a join; eager_aggregate 14 hunks); partition_aggregate 1212 (Gather under each partition's Finalize Agg), 1319 (Gather Merge by ORDER BY keys over the grouped rel's partial path, create_ordered_paths), 151 (no partition entries under WHERE 1 = 2); partition_join LATERAL (6), PHV/COALESCE outputs (4), merge-join incremental sort (1665), aggregate costs (2069), 1905, parameterized index scan from a unique-ified RHS (1410).
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57b, slice 2: tuplestore + HashAgg spill) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
 - deps: none
