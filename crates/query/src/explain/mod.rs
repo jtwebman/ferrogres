@@ -818,14 +818,15 @@ fn computes_over_nonprojecting(tlist: &[Expr], c: &Plan) -> bool {
 }
 
 fn shown(p: &Plan, lvl: usize) -> Shown<'_> {
-    shown_junk(p, lvl, false)
+    shown_junk(p, lvl, false, false)
 }
 
 /// [`shown`]; `junk`: a subquery scan at `p` whose parent takes a physical
 /// target list is trivial though its subquery has resjunk columns
 /// (plancat.c build_physical_tlist keeps them; setrefs.c
-/// trivial_subqueryscan).
-fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool) -> Shown<'_> {
+/// trivial_subqueryscan). `physical`: the parent takes a physical target
+/// list, so a trivial subquery scan shows its subquery's target list.
+fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown<'_> {
     let raw = p;
     let mut proj = None;
     let mut quals = Vec::new();
@@ -858,10 +859,12 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool) -> Shown<'_> {
                     folded.push((p, lvl));
                     lvl = *l;
                     top = Some(&**child);
-                    // the scan's own target list was the subquery's
-                    // (trivial_subqueryscan): the projection above it
-                    // is not shown, the subquery's is
-                    proj = None;
+                    // a physical target list made the scan trivial
+                    // (use_physical_tlist, trivial_subqueryscan): the
+                    // subquery's target list is shown, not the one above
+                    if physical {
+                        proj = None;
+                    }
                 }
                 p = child;
             }
@@ -1910,7 +1913,13 @@ impl<'a> Ex<'a> {
         top: bool,
         flags: u8,
     ) {
-        let sh = shown_junk(raw, lvl, self.trivial.contains(&(raw as *const Plan)));
+        let physical = !top && flags & (CP_EXACT_TLIST | CP_SMALL_TLIST) == 0;
+        let sh = shown_junk(
+            raw,
+            lvl,
+            self.trivial.contains(&(raw as *const Plan)),
+            physical,
+        );
         let est = match sh.folded.first() {
             Some((
                 Plan::SubqueryScan {
@@ -2372,7 +2381,7 @@ impl<'a> Ex<'a> {
         out: &mut HashSet<*const Plan>,
     ) {
         let junk = !top && flags & (CP_EXACT_TLIST | CP_SMALL_TLIST) == 0;
-        let sh = shown_junk(raw, lvl, junk);
+        let sh = shown_junk(raw, lvl, junk, junk);
         if let Some((Plan::SubqueryScan { projects: true, .. }, _)) = sh.folded.first() {
             out.insert(raw);
         }
