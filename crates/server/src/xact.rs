@@ -953,25 +953,55 @@ impl Xact {
             ));
         }
         let db = self.storage.as_ref().map_or(0, |s| s.db);
+        // the predicate lock records name relations by OID
+        let by_node: std::collections::HashMap<Oid, Oid> = match self.catalog()? {
+            Some(cat) => (cat.rows.class.iter())
+                .filter(|r| r.relfilenode != 0)
+                .map(|r| (r.relfilenode, r.oid))
+                .collect(),
+            None => std::collections::HashMap::new(),
+        };
+        // AtPrepare_PgStat, and the stats drops of the header
+        self.stats_catalog();
+        let (tabstats, (commit_stats, abort_stats)) = match &self.stats {
+            Some((l, _)) => {
+                let l = l.borrow();
+                let drops = (self.ddl.as_ref())
+                    .map(|(base, ours)| l.transactional_drops(base, ours))
+                    .unwrap_or_default();
+                (l.at_prepare(), drops)
+            }
+            None => std::default::Default::default(),
+        };
         if let Some(tx) = self.tx.take() {
-            // the predicate lock records name relations by OID
-            let by_node: std::collections::HashMap<Oid, Oid> = match self.catalog()? {
-                Some(cat) => (cat.rows.class.iter())
-                    .filter(|r| r.relfilenode != 0)
-                    .map(|r| (r.relfilenode, r.oid))
-                    .collect(),
-                None => std::collections::HashMap::new(),
+            let args = storage::twophase::PrepareArgs {
+                gid: &gid,
+                owner,
+                db,
+                catalog_changes: self.did_ddl(),
+                rel_oid: &|n| by_node.get(&n).copied(),
+                tabstats,
+                commit_stats,
+                abort_stats,
             };
-            tx.prepare(&gid, owner, db, self.did_ddl(), &|n| {
-                by_node.get(&n).copied()
-            })?;
+            if let Err(e) = tx.prepare(args) {
+                // rolled back: counted as an abort (AbortTransaction)
+                if let (Some((l, h)), Some((base, ours))) = (&self.stats, self.ddl.take()) {
+                    l.borrow_mut().objects_changed(h, false, &base, &ours);
+                }
+                self.stats_end(false);
+                return Err(e);
+            }
         }
         guc.end_nest_level(true, 1);
         self.generation += 1;
         self.snapshot = None;
         self.ddl = None;
         self.shared_ddl = false;
-        self.stats_end(true);
+        // PostPrepare_PgStat
+        if let Some((l, _)) = &self.stats {
+            l.borrow_mut().post_prepare();
+        }
         Ok(())
     }
 
@@ -993,9 +1023,14 @@ impl Xact {
             .as_ref()
             .and_then(|t| t.top_xid_if_any())
             .unwrap_or(0);
-        let ddl = (s.cluster).finish_prepared(gid, commit, user, superuser, s.db, own)?;
-        if commit && ddl {
+        let f = (s.cluster).finish_prepared(gid, commit, user, superuser, s.db, own)?;
+        if commit && f.catalog_changes {
             s.catalogs.invalidate_all();
+        }
+        if let Some((l, h)) = &self.stats {
+            let mut l = l.borrow_mut();
+            l.execute_drops(h, &f.drops);
+            l.twophase_finish(commit, &f.tabstats);
         }
         Ok(())
     }

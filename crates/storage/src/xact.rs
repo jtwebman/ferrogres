@@ -1534,16 +1534,17 @@ impl Transaction {
     /// `gid` (`owner`: the user, `db`: its database) and flushed; its xid
     /// keeps running and its locks stay held, by a dummy owner, until
     /// [`Cluster::finish_prepared`]. On error it is rolled back.
-    /// `catalog_changes`: it changed catalogs. `rel_oid`: the relation
-    /// (OID) of a relfilenode of `db`, as stock's records name them.
-    pub fn prepare(
-        self,
-        gid: &str,
-        owner: Oid,
-        db: Oid,
-        catalog_changes: bool,
-        rel_oid: &dyn Fn(Oid) -> Option<Oid>,
-    ) -> Result<()> {
+    pub fn prepare(self, args: crate::twophase::PrepareArgs<'_>) -> Result<()> {
+        let crate::twophase::PrepareArgs {
+            gid,
+            owner,
+            db,
+            catalog_changes,
+            rel_oid,
+            tabstats,
+            commit_stats,
+            abort_stats,
+        } = args;
         let c = self.cluster.clone();
         if let Err(e) = crate::predicate::pre_commit(&self) {
             let _ = self.finish(false);
@@ -1612,6 +1613,9 @@ impl Transaction {
                 oldest_member: self.oldest_member.get(),
                 pred_xact: pred.as_ref().map(|p| p.0),
                 pred_locks: pred.map(|p| p.1).unwrap_or_default(),
+                commit_stats,
+                abort_stats,
+                tabstats,
             }
             .build();
             // EndPrepare: XLOG_XACT_PREPARE, flushed.

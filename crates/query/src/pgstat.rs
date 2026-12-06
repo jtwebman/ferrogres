@@ -24,6 +24,11 @@ use storage::Oid;
 
 pub type Counter = i64;
 
+use storage::twophase::{StatsItem, TabStat2pc};
+/// pgstat_kind.h `PGSTAT_KIND_RELATION`, `PGSTAT_KIND_FUNCTION`.
+const PGSTAT_KIND_RELATION: i32 = 2;
+const PGSTAT_KIND_FUNCTION: i32 = 3;
+
 /// `PgStat_TableCounts`.
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
 pub struct TabCounts {
@@ -864,6 +869,115 @@ impl Local {
                 c.tuples_updated += top.upd;
                 c.tuples_deleted += top.del;
                 c.delta_dead_tuples += top.ins + top.upd;
+            }
+        }
+    }
+
+    /// `AtPrepare_PgStat_Relations`: the transaction's pending table
+    /// counts for the PREPARE record (its subtransactions all ended).
+    pub fn at_prepare(&self) -> Vec<TabStat2pc> {
+        let mut v: Vec<TabStat2pc> = (self.tabs.iter())
+            .filter_map(|(&id, t)| {
+                let l = t.trans.first()?;
+                Some(TabStat2pc {
+                    ins: l.ins,
+                    upd: l.upd,
+                    del: l.del,
+                    ins_pre: l.ins_pre,
+                    upd_pre: l.upd_pre,
+                    del_pre: l.del_pre,
+                    id,
+                    shared: SHARED_RELS.contains(&id),
+                    truncdropped: l.truncdropped,
+                })
+            })
+            .collect();
+        v.sort_by_key(|t| t.id);
+        v
+    }
+
+    /// `PostPrepare_PgStat`: the transaction's counts are the prepared
+    /// transaction's now (counted by whoever finishes it).
+    pub fn post_prepare(&mut self) {
+        for t in self.tabs.values_mut() {
+            t.trans.clear();
+        }
+        self.snap = None;
+    }
+
+    /// COMMIT/ROLLBACK PREPARED in this session (`FinishPreparedTransaction`):
+    /// the prepared transaction's table counts (`pgstat_twophase_postcommit`
+    /// / `_postabort`), its commit or rollback counted (`AtEOXact_PgStat`).
+    pub fn twophase_finish(&mut self, commit: bool, recs: &[TabStat2pc]) {
+        for r in recs {
+            let c = &mut self.tab(r.id).counts;
+            let (mut ins, mut upd, mut del) = (r.ins, r.upd, r.del);
+            if commit {
+                c.truncdropped = r.truncdropped;
+                if r.truncdropped {
+                    c.delta_live_tuples = 0;
+                    c.delta_dead_tuples = 0;
+                }
+                c.delta_live_tuples += ins - del;
+                c.delta_dead_tuples += upd + del;
+                c.changed_tuples += ins + upd + del;
+            } else {
+                if r.truncdropped {
+                    (ins, upd, del) = (r.ins_pre, r.upd_pre, r.del_pre);
+                }
+                c.delta_dead_tuples += ins + upd;
+            }
+            c.tuples_inserted += ins;
+            c.tuples_updated += upd;
+            c.tuples_deleted += del;
+        }
+        self.snap = None;
+        if commit {
+            self.xact_commit += 1;
+        } else {
+            self.xact_rollback += 1;
+        }
+    }
+
+    /// `pgstat_get_transactional_drops`: the stats entries of the objects
+    /// a transaction dropped (gone at commit) and created (gone at abort),
+    /// its catalogs having gone from `base` to `ours`.
+    pub fn transactional_drops(
+        &self,
+        base: &catalog::CatalogSnapshot,
+        ours: &catalog::CatalogSnapshot,
+    ) -> (Vec<StatsItem>, Vec<StatsItem>) {
+        let db = self.db;
+        let items = |from: &catalog::CatalogSnapshot, to: &catalog::CatalogSnapshot| {
+            let rels = (from.rows.class.iter())
+                .filter(|c| to.rel(c.oid).is_none())
+                .map(|c| (PGSTAT_KIND_RELATION, stat_db(db, c.oid), c.oid as u64));
+            let procs = (from.rows.proc.iter())
+                .filter(|p| to.proc(p.oid).is_none())
+                .map(|p| (PGSTAT_KIND_FUNCTION, db, p.oid as u64));
+            rels.chain(procs).collect()
+        };
+        (items(base, ours), items(ours, base))
+    }
+
+    /// `pgstat_execute_transactional_drops`.
+    pub fn execute_drops(&mut self, hub: &StatsHub, drops: &[StatsItem]) {
+        let mut s = hub.store();
+        let mut dropped = hub.dropped.lock().unwrap();
+        for &(kind, db, objid) in drops {
+            let oid = objid as Oid;
+            match kind {
+                PGSTAT_KIND_RELATION => {
+                    s.tabs.remove(&(db, oid));
+                    self.tabs.remove(&oid);
+                    dropped.insert((db, oid, false));
+                }
+                PGSTAT_KIND_FUNCTION => {
+                    s.funcs.remove(&(db, oid));
+                    self.funcs.remove(&oid);
+                    dropped.insert((db, oid, true));
+                }
+                _ => {}
             }
         }
     }
