@@ -2231,7 +2231,7 @@ fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<RowTemplates
             row_typeid: *typ,
             row_format: parser::ast::CoercionForm::ImplicitCast,
             colnames: names.clone(),
-            wholerow: Default::default(),
+            wholerow: Syn(v.varno, 0, v.varlevelsup),
             location: Loc(-1),
         });
         return;

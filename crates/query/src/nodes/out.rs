@@ -23,6 +23,11 @@ pub(crate) struct Out<'a> {
     /// Columns of the next query's entries read elsewhere (a NOTHING
     /// action shares its parse state with the rule's WHERE).
     extra_selected: Vec<(usize, i16)>,
+    /// Writing a view's or rule's queries: a table's whole-row reference
+    /// goes back to the whole-row Var it was, like stock stores it (the
+    /// reader expands it to the relation's columns of the day,
+    /// `rewrite::expand_whole_row_vars`).
+    whole_row_vars: bool,
 }
 
 impl std::ops::Deref for Out<'_> {
@@ -480,6 +485,7 @@ fn node(s: &mut Out, e: &Expr) {
                 b(a.multidims)
             );
         }
+        Expr::Row(r) if let Some(v) = stored_whole_row(s, r) => node(s, &Expr::Var(v)),
         Expr::Row(r) => {
             s.push_str("{ROWEXPR :args ");
             list(s, &r.args, node);
@@ -1780,6 +1786,39 @@ fn grouping_set(s: &mut Out, g: &GroupingSet) {
     s.push_str(" :location -1}");
 }
 
+/// The whole-row Var of a table the analyzer expanded into `r`
+/// (`makeWholeRowVar`), when writing view/rule queries and `r` still is
+/// just that row.
+fn stored_whole_row(s: &Out, r: &RowExpr) -> Option<Var> {
+    let Syn(rti, _, up) = r.wholerow;
+    let ok = s.whole_row_vars
+        && !s.levels.is_empty()
+        && rti > 0
+        && r.row_typeid != catalog::pseudo::RECORD
+        && r.row_format == parser::ast::CoercionForm::ImplicitCast
+        && r.args.iter().enumerate().all(|(i, a)| match a {
+            Expr::Var(v) => {
+                v.varno == rti
+                    && v.varlevelsup == up
+                    && v.varattno as usize == i + 1
+                    && v.varreturningtype == ReturningType::Default
+            }
+            Expr::Const(c) => c.value.is_none(),
+            _ => false,
+        });
+    let first = r.args.iter().find_map(|a| match a {
+        Expr::Var(v) => Some(v),
+        _ => None,
+    })?;
+    ok.then(|| Var {
+        varattno: 0,
+        vartype: r.row_typeid,
+        vartypmod: -1,
+        varcollid: 0,
+        ..first.clone()
+    })
+}
+
 /// `nodeToString` of a Query of a SQL-standard function body (`RETURN`
 /// if `is_return`).
 pub fn query_to_string(
@@ -1829,6 +1868,7 @@ pub fn rule_actions_to_string(
     let mut s = Out {
         cat: Some(cat),
         rule: true,
+        whole_row_vars: true,
         ..Out::default()
     };
     list(&mut s, actions, |s, a| match a {
@@ -1864,6 +1904,7 @@ pub fn rule_actions_to_string(
 pub fn actions_to_string(cat: &catalog::CatalogSnapshot, qs: &[Query]) -> String {
     let mut s = Out {
         cat: Some(cat),
+        whole_row_vars: true,
         ..Out::default()
     };
     list(&mut s, qs, |s, q| query(s, q, false));
