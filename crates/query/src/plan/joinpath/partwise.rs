@@ -643,6 +643,7 @@ impl Planner<'_, '_> {
             cols,
             prune: Vec::new(),
             merge: Vec::new(),
+            exprs: Vec::new(),
             ordered: false,
             parallel: 0,
             aware: None,
