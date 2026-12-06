@@ -417,6 +417,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         let mut cx = crate::exec_cx(&prepared, ctx);
         cx.ext_params = ext.clone();
         cx.instr = Some(Instrumentation::new(opts.timing));
+        cx.instrument_ctes()?;
         if ctas.is_some_and(|(i, _)| i.skip_data) {
             // WITH NO DATA: the plan is never run.
         } else if let Plan::ModifyTable { .. } = prepared.plan.plan {
@@ -3114,10 +3115,12 @@ impl<'a> Ex<'a> {
         if !self.opts.analyze {
             return;
         }
-        let Some(Extra::Storage { disk, bytes }) = self.own_stats(sh).map(|i| i.extra) else {
-            return;
-        };
-        // show_storage_info
+        if let Some(Extra::Storage { disk, bytes }) = self.own_stats(sh).map(|i| i.extra) {
+            self.show_storage_info(disk, bytes);
+        }
+    }
+
+    fn show_storage_info(&mut self, disk: bool, bytes: i64) {
         let kb = (bytes + 1023) / 1024;
         let kind = if disk { "Disk" } else { "Memory" };
         if self.out.format == Format::Text {
@@ -3382,8 +3385,13 @@ impl<'a> Ex<'a> {
                 if !q.is_empty() {
                     self.show_count("Rows Removed by Filter", 1, sh);
                 }
-                if matches!(p, Plan::CteScan { .. }) {
-                    self.show_storage(sh);
+                if let Plan::CteScan { cte, .. } = p
+                    && self.opts.analyze
+                    && let Some((disk, bytes)) =
+                        (self.stats.as_ref()).and_then(|s| s.ctes.borrow().get(cte).copied())
+                {
+                    // show_ctescan_info: the store exists, run or not
+                    self.show_storage_info(disk, bytes);
                 }
             }
             Plan::IndexScan {

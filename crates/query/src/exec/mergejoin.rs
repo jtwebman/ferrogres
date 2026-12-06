@@ -225,12 +225,21 @@ impl<'a> MergeJoin {
         {
             self.keep(r.clone(), cx)?;
             self.pos += 1;
+        } else {
+            self.note_storage(cx);
         }
         Ok(r)
     }
 
     fn keep(&mut self, r: Row, cx: &ExecCx<'a>) -> Result<()> {
         self.buf.put(r)?;
+        self.note_storage(cx);
+        Ok(())
+    }
+
+    /// A Material inner's Storage line: its tuplestore exists from its
+    /// first execution on, rows or not (`show_material_info`).
+    fn note_storage(&mut self, cx: &ExecCx<'a>) {
         if self.material
             && let Some(i) = &cx.instr
         {
@@ -239,7 +248,6 @@ impl<'a> MergeJoin {
                 i.extra = instr::Extra::Storage { disk, bytes }
             });
         }
-        Ok(())
     }
 
     /// `ExecMarkPos` on the current inner row (+ `MarkInnerTuple`); the

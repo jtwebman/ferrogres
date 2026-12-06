@@ -173,6 +173,16 @@ pub struct CteState {
     done: bool,
 }
 
+impl CteState {
+    /// EXPLAIN ANALYZE: the store's statistics as they are now, for WITH
+    /// query `id`.
+    fn note_storage(&mut self, cx: &ExecCx, id: usize) {
+        if let (Some(i), Some(t)) = (&cx.instr, &mut self.rows) {
+            i.ctes.borrow_mut().insert(id, t.stats());
+        }
+    }
+}
+
 impl<'a> ExecCx<'a> {
     /// The state for a statement planned as `p`.
     pub fn new(
@@ -241,11 +251,30 @@ impl<'a> ExecCx<'a> {
         }
     }
 
+    /// EXPLAIN ANALYZE starts: every WITH query's store exists, as
+    /// ExecInitCteScan makes it, so a scan never run shows one too.
+    pub fn instrument_ctes(&self) -> Result<()> {
+        for (id, c) in self.ctes.iter().enumerate() {
+            let mut st = c.borrow_mut();
+            if st.rows.is_none() {
+                st.rows = Some(tuplestore::Tuplestore::new(self)?);
+            }
+            st.note_storage(self, id);
+        }
+        Ok(())
+    }
+
     /// Forget the rows of WITH queries `ids` (they read parameters that
     /// changed).
     pub fn reset_ctes(&self, ids: std::ops::Range<usize>) {
         for i in ids {
-            *self.ctes[i].borrow_mut() = CteState::default();
+            // (ExecReScanCteScan: tuplestore_clear, which keeps its stats)
+            let mut st = self.ctes[i].borrow_mut();
+            st.node = None;
+            st.done = false;
+            if let Some(t) = &mut st.rows {
+                t.clear();
+            }
         }
     }
 
@@ -354,6 +383,7 @@ impl<'a> ExecCx<'a> {
                     st.node = None;
                 }
             }
+            st.note_storage(self, id);
         }
     }
 }
@@ -2080,15 +2110,7 @@ impl<'a> Node {
             Node::MergeAppend(m) => m.next(cx),
             Node::SetOp(s) => s.next(cx),
             Node::CteScan { cte, pos, qual: q } => loop {
-                let r = cx.cte_row(*cte, *pos)?;
-                if cx.instr.is_some()
-                    && let Some(t) = &mut cx.ctes[*cte].borrow_mut().rows
-                {
-                    // show_ctescan_info: the shared store's
-                    let (disk, bytes) = t.stats();
-                    cx.instr(|i| i.extra = instr::Extra::Storage { disk, bytes });
-                }
-                let Some(r) = r else {
+                let Some(r) = cx.cte_row(*cte, *pos)? else {
                     return Ok(None);
                 };
                 *pos += 1;
@@ -2499,6 +2521,7 @@ impl<'a> NestLoop {
         while let Some(r) = n.next(cx)? {
             self.push_inner(r, cx)?;
         }
+        self.note_storage(cx);
         Ok(())
     }
 
@@ -2506,6 +2529,13 @@ impl<'a> NestLoop {
     fn push_inner(&mut self, r: Row, cx: &ExecCx<'a>) -> Result<()> {
         self.inner.put(r)?;
         self.inner_matched.push(false);
+        self.note_storage(cx);
+        Ok(())
+    }
+
+    /// A Material inner's Storage line: its tuplestore exists from its
+    /// first execution on, rows or not (`show_material_info`).
+    fn note_storage(&mut self, cx: &ExecCx<'a>) {
         if self.material
             && let Some(i) = &cx.instr
         {
@@ -2514,7 +2544,6 @@ impl<'a> NestLoop {
                 i.extra = instr::Extra::Storage { disk, bytes }
             });
         }
-        Ok(())
     }
 
     fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
@@ -2626,7 +2655,10 @@ impl<'a> NestLoop {
                 {
                     match n.next(cx)? {
                         Some(r) => self.push_inner(r, cx)?,
-                        None => self.lazy = None,
+                        None => {
+                            self.lazy = None;
+                            self.note_storage(cx);
+                        }
                     }
                 }
                 if self.pos >= self.inner.len() {

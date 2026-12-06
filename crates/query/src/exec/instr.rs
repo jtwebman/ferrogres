@@ -108,6 +108,9 @@ pub struct Instrumentation {
     /// Nodes of copied plan trees (LATERAL, recursive terms) -> originals.
     alias: RefCell<HashMap<usize, usize>>,
     pub trigs: RefCell<Vec<TrigStat>>,
+    /// Each WITH query's store (disk, bytes): every scan of it shows the
+    /// shared one (`show_ctescan_info`).
+    pub ctes: RefCell<HashMap<usize, (bool, i64)>>,
 }
 
 /// A plan node's statistics key.
@@ -123,6 +126,7 @@ impl Instrumentation {
             cur: Cell::new(0),
             alias: RefCell::default(),
             trigs: RefCell::default(),
+            ctes: RefCell::default(),
         }
     }
 
