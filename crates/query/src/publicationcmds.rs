@@ -265,16 +265,6 @@ fn is_table_publication(cat: &CatalogSnapshot, pubid: Oid) -> bool {
     (cat.rows.publication_rel.iter()).any(|r| r.prpubid == pubid && !r.prexcept)
 }
 
-/// `get_partition_ancestors`: parent, grandparent, ...
-pub(crate) fn partition_ancestors(cat: &CatalogSnapshot, mut relid: Oid) -> Vec<Oid> {
-    let mut out = Vec::new();
-    while let Some(p) = cat.partition_parent(relid) {
-        out.push(p);
-        relid = p;
-    }
-    out
-}
-
 /// `GetTopMostAncestorInPublication`: the topmost ancestor (the list's
 /// last, since it is ordered parent first) published by `pubid`, and its level.
 pub(crate) fn topmost_ancestor_in_publication(
@@ -303,7 +293,7 @@ pub(crate) fn table_publishable_in(cat: &CatalogSnapshot, relid: Oid, p: &PgPubl
         return false;
     }
     let ancestors = if rel.relispartition {
-        partition_ancestors(cat, relid)
+        cat.partition_ancestors(relid)
     } else {
         Vec::new()
     };
@@ -493,7 +483,7 @@ fn build_pubdesc(cat: &CatalogSnapshot, rel: &PgClass) -> PubDesc {
     };
     merge(&mut pubs, schema_publications(cat, rel.relnamespace));
     let ancestors = if rel.relispartition {
-        partition_ancestors(cat, rel.oid)
+        cat.partition_ancestors(rel.oid)
     } else {
         Vec::new()
     };

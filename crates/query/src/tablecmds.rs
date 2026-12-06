@@ -614,7 +614,10 @@ pub(crate) fn alter_table(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
-    alter_table_rec(cx, stmt, ctx, notices, false, false)
+    let restarts = ctx.session.xact_restarts.get();
+    let r = alter_table_rec(cx, stmt, ctx, notices, false, false)?;
+    // DETACH CONCURRENTLY committed its catalogs itself
+    Ok(r.filter(|_| ctx.session.xact_restarts.get() == restarts))
 }
 
 /// `cmd` on inheritance child `child` of the table being altered

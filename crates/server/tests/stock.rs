@@ -9727,6 +9727,98 @@ fn detach_partition_concurrently() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-51: a partition whose detach is pending is still attached: its
+/// constraint applies to writes on it, and its bound counts in the
+/// overlap check of a new partition. DROP of a partition locks the
+/// default partition. The second transaction of DETACH CONCURRENTLY
+/// keeps catalogs another session committed meanwhile. Same replies as
+/// stock.
+#[test]
+fn detach_partition_pending_gaps() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table dc (a int) partition by list (a)")),
+        (0, Run("create table dc1 partition of dc for values in (1)")),
+        (0, Run("create table dc2 partition of dc for values in (2)")),
+        (0, Run("insert into dc values (1), (2)")),
+        // a cancelled detach leaves dc2 pending
+        (0, Run("begin")),
+        (0, Run("select * from dc order by a")),
+        (1, Run("set lock_timeout = '200ms'")),
+        (1, Run("alter table dc detach partition dc2 concurrently")),
+        (1, Run("reset lock_timeout")),
+        (0, Run("commit")),
+        (0, Run("select * from dc order by a")),
+        // (1) its partition constraint still applies
+        (0, Run("update dc2 set a = 5")),
+        (0, Run("insert into dc2 values (7)")),
+        (0, Run("update dc2 set a = 2")),
+        (0, Run("select * from dc2 order by a")),
+        // (4) its bound still counts
+        (0, Run("create table dcx partition of dc for values in (2)")),
+        (0, Run("create table dcy (a int)")),
+        (
+            0,
+            Run("alter table dc attach partition dcy for values in (2)"),
+        ),
+        (0, Run("alter table dc detach partition dc2 finalize")),
+        (0, Run("update dc2 set a = 5")),
+        (
+            0,
+            Run("alter table dc attach partition dcy for values in (2)"),
+        ),
+        // (3) DROP of a partition locks the default partition
+        (0, Run("create table dd (a int) partition by list (a)")),
+        (0, Run("create table dd1 partition of dd for values in (1)")),
+        (0, Run("create table dddef partition of dd default")),
+        (1, Run("begin")),
+        (1, Run("lock table dddef in access share mode")),
+        (0, Blocks("drop table dd1")),
+        (1, Run("commit")),
+        (0, Await),
+        // (2) DDL committed while DETACH CONCURRENTLY's second transaction
+        // waited (on dq1's pg_class row) survives
+        (0, Run("create table dq (a int) partition by list (a)")),
+        (0, Run("create table dq1 partition of dq for values in (1)")),
+        (1, Run("begin")),
+        (
+            1,
+            Run("select relname from pg_class where relname = 'dq1' for update"),
+        ),
+        (
+            0,
+            Blocks("alter table dq detach partition dq1 concurrently"),
+        ),
+        (1, Run("create table dqz (a int)")),
+        (1, Run("commit")),
+        (0, Await),
+        (2, Run("select count(*) from dqz")),
+        (2, Run("select count(*) from dq")),
+        (
+            2,
+            Run("select relname, relispartition from pg_class where relname like 'dq%' order by 1"),
+        ),
+        (0, Run("select count(*) from dqz")),
+    ];
+    let (stock, ours) = both(&bin);
+    let run = |srv| {
+        let mut v = lock_steps(srv, 3, steps);
+        v.retain(|l| !l.contains("on virtual transaction"));
+        v
+    };
+    let (a, b) = (run(&stock), run(&ours));
+    assert!(
+        a.iter().filter(|l| l.contains("blocks: true")).count() == 2,
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-21: SERIALIZABLE is SSI. Write skew (each reads what the other
 /// writes) fails one COMMIT with 40001, whether the reads are seq scans
 /// (relation SIREAD locks) or index scans (btree page and tuple locks,
