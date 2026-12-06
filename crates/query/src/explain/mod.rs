@@ -5328,7 +5328,8 @@ impl<'a> Estimator<'a> {
                     } else if *split == AggSplit::Initial {
                         self.partial_groups(child, lvl, group, input.rows)
                     } else {
-                        self.groups(child, lvl, cols, input.rows)
+                        (self.partitionwise_final_groups(child, lvl, group))
+                            .unwrap_or_else(|| self.groups(child, lvl, cols, input.rows))
                     };
                     let startup = input.total
                         + trans.startup
@@ -5365,7 +5366,9 @@ impl<'a> Estimator<'a> {
                 } else {
                     let ng = match split {
                         AggSplit::Initial => self.partial_groups(child, lvl, group, input.rows),
-                        _ => self.groups(child, lvl, group.iter().map(|k| k.col), input.rows),
+                        _ => (self.partitionwise_final_groups(child, lvl, group)).unwrap_or_else(
+                            || self.groups(child, lvl, group.iter().map(|k| k.col), input.rows),
+                        ),
                     };
                     let total = input.total
                         + trans.startup
@@ -6342,6 +6345,92 @@ impl<'a> Estimator<'a> {
         cost::num_groups(self.cat, &refs, input_rows, &|v| {
             self.group_rel(&rels, lvl, v)
         })
+    }
+
+    /// A Finalize Agg's groups over an Append of the Partial Aggs of one
+    /// partitioned table's partitions (partitionwise aggregation): the
+    /// grouped rel's estimate, from the parent's statistics and rows
+    /// (create_ordinary_grouping_paths' `dNumGroups`), not its input's.
+    fn partitionwise_final_groups(
+        &self,
+        child: &'a Plan,
+        lvl: usize,
+        group: &[SortKey],
+    ) -> Option<f64> {
+        let mut c = child;
+        while let Plan::Sort { child, .. } = c {
+            c = child;
+        }
+        let Plan::Append {
+            children,
+            apprelid: 0,
+            ..
+        } = c
+        else {
+            return None;
+        };
+        // each member: a Partial Agg over a partition's scan
+        let (mut tuples, mut rows, mut parent) = (0.0, 0.0, None);
+        let mut first = None;
+        for m in children {
+            let Plan::Agg {
+                split: AggSplit::Initial,
+                child,
+                ..
+            } = m
+            else {
+                return None;
+            };
+            let mut s: &Plan = child;
+            loop {
+                match s {
+                    Plan::Result { child: Some(x), .. }
+                    | Plan::Project { child: x, .. }
+                    | Plan::Sort { child: x, .. } => s = x,
+                    _ => break,
+                }
+            }
+            let (Plan::SeqScan { scanrelid, .. }
+            | Plan::IndexScan { scanrelid, .. }
+            | Plan::BitmapHeapScan { scanrelid, .. }
+            | Plan::TidScan { scanrelid, .. }) = s
+            else {
+                return None;
+            };
+            let r = *self.rels.borrow().get(&(lvl, *scanrelid))?;
+            let p = self.cat.partition_parent(r.2)?;
+            if *parent.get_or_insert(p) != p {
+                return None;
+            }
+            first.get_or_insert((*scanrelid, r.2));
+            tuples += r.0;
+            rows += r.1;
+        }
+        let (parent, (rti, relid)) = (parent?, first?);
+        // the keys as the parent's Vars
+        let mut keys = Vec::new();
+        for k in group {
+            let col = group_col(&children[0], k.col, lvl)?;
+            let Expr::Var(v) = cost::strip(&col.expr) else {
+                return None;
+            };
+            if v.varno != rti {
+                return None;
+            }
+            let name = &self.cat.attribute(relid, v.varattno)?.attname;
+            let pa = self.cat.attribute_by_name(parent, name)?;
+            keys.push(Expr::Var(Var {
+                varno: usize::MAX,
+                varattno: pa.attnum,
+                ..v.clone()
+            }));
+        }
+        let exprs: Vec<&Expr> = keys.iter().collect();
+        let st = |v: &Var| {
+            let st = cost::ColStat::of(self.cat, parent, v.varattno, tuples, false);
+            Some((v.varno, tuples, rows, st.inherited(self.cat), parent))
+        };
+        Some(cost::num_groups(self.cat, &exprs, rows, &st))
     }
 
     /// [`Self::groups`] of a Partial Agg's keys (eager aggregation): a key
