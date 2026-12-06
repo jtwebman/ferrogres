@@ -1932,7 +1932,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: union: sorted vs hashed SetOp choice (Disabled: true line, SetOp vs HashSetOp, Append of function scans), equivclass: cross-type EC members kept in index conds like stock (`(ff = '42'::bigint) AND (ff = '42'::bigint)`), join filters from ECs; files pass or hunk counts down substantially.
 
 ### P1-280 partitionwise joins: partition_join (53), plus partitionwise agg/eager agg over joins (partition_aggregate 20, eager_aggregate 14)
-- status: doing (p1-280)
+- status: done. Partitionwise FULL joins over joins (COALESCE keys), merged bounds for N-way joins, scheme kept on failed bounds, column-vs-expression join selectivity; partition_join 53 → 46. Leftovers in P1-285.
 - deps: none
 - owns: crates/query/src/plan/ partitionwise join code (joinrels.c try_partitionwise_join equivalents)
 - done when: partition_join hunks grouped by cause; wrong results first; partitionwise join path generation (matching partition bounds, partition_bounds_merge for unequal bounds, child joins, outer joins) matches stock for the largest groups; partitionwise aggregation over join rels and grouped child joins if reached. Hunk counts down without new failures.
@@ -1945,13 +1945,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: CTEs are inlined only under stock's rules (subselect.c SS_process_ctes: not when the CTE query has row marks (FOR UPDATE/SHARE), is recursive, has side effects / volatile functions, is referenced more than once unless NOT MATERIALIZED, or is MATERIALIZED); the subselect hunk P1-277 saw matches; a stock test shows the locked rows and EXPLAIN match stock.
 
 ### P1-282 UNION ALL in FROM as an appendrel (pull_up_simple_union_all): union 5 hunks, equivclass 6
-- status: doing (p1-282)
+- status: done. Simple UNION ALL in FROM becomes an appendrel (flattened Appends, member projections, parameterized member index scans, Merge Append); union 5 → 2, equivclass 7 → 4. Leftovers in P1-287.
 - deps: none
 - owns: crates/query/src/plan/pullup.rs (union-all pull-up), appendrel planning
 - done when: a simple UNION ALL subquery in FROM becomes an appendrel like prepjointree.c pull_up_simple_union_all / is_simple_union_all: nested and inheritance Appends flatten into one Append, child projections go into the leaves, children get parameterized index scans under a nested loop, Merge Append serves ORDER BY / merge joins. union 1161/1203/1593/1632/1670, equivclass 210/233/264/304/340/366; check subselect/with/join for the same pattern.
 
 ### P2-56 btree: finish an incomplete page split left by a stock crash (today refused)
-- status: doing (p2-56)
+- status: done. _bt_finish_split on insert (moveright forupdate, getstackbuf) and in VACUUM; old code silently lost downlinks after a stock crash.
 - deps: P2-3b slice 5
 - owns: crates/storage/src/nbtree
 - done when: an insert reaching a btree page with BTP_INCOMPLETE_SPLIT finishes the split like nbtinsert.c _bt_finish_split / _bt_getstackbuf / _bt_insert_parent instead of "has an incomplete page split; REINDEX it with stock postgres"; stock test built like gin_gist_incomplete_split (cut stock WAL after a leaf split record), stock amcheck bt_index_check passes afterwards.
@@ -1993,7 +1993,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: page-changing operations take per-buffer content locks in upstream's order (heap update old/new page order, btree split/parent locks, VM/FSM pages, toast) instead of one global writer guard; temp-table pages and gin/gist/spgist/brin/IOS-VM read paths use share(); a multi-writer stress unit test plus crashtest and the full isolation suite pass; pgbench tpcb c=8 scales above c=1.
 
 ### P1-283 partition_prune regress (27 hunks)
-- status: doing (p1-283)
+- status: done. Run-time pruning on Parallel Append, stable cross-type comparisons prune at execution, ModifyTable EXPLAIN skips pruned targets, MERGE result RTEs, nested loop reads its inner lazily; partition_prune 27 → 11.
 - deps: none
 - owns: crates/query/src/plan/ partition pruning (partprune.c equivalents), executor run-time pruning
 - done when: hunks grouped by cause; wrong results first (pruning that drops rows is data-visible); plan-time and run-time (initial/exec) pruning match stock for the largest groups (Subplans Removed counts, pruning with stable functions/params, Append vs Merge Append, nested partitioning).
@@ -2785,6 +2785,10 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-282: UNION ALL in FROM as appendrel; union 5→2, equivclass 7→4
+- P1-283: run-time pruning on Parallel Append, lazy nested-loop inner; partition_prune 27→11
+- P1-280: partitionwise FULL/N-way joins; partition_join 53→46
+- P2-56: btree finishes incomplete splits (no more lost downlinks)
 - P2-3b slice 5 GIN/GiST finish stock-crash incomplete splits (GIN used to ignore the flag)
 - P1-270 eager aggregation; eager_aggregate 22 → 14
 - P1-281 FOR UPDATE CTEs / IN sublinks keep their row locks
