@@ -1951,6 +1951,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/storage (bufmgr, access methods' page locking order)
 - done when: page-changing operations take per-buffer content locks in upstream's order (heap update old/new page order, btree split/parent locks, VM/FSM pages, toast) instead of one global writer guard; temp-table pages and gin/gist/spgist/brin/IOS-VM read paths use share(); a multi-writer stress unit test plus crashtest and the full isolation suite pass; pgbench tpcb c=8 scales above c=1.
 
+### P1-283 partition_prune regress (27 hunks)
+- status: doing (p1-283)
+- deps: none
+- owns: crates/query/src/plan/ partition pruning (partprune.c equivalents), executor run-time pruning
+- done when: hunks grouped by cause; wrong results first (pruning that drops rows is data-visible); plan-time and run-time (initial/exec) pruning match stock for the largest groups (Subplans Removed counts, pruning with stable functions/params, Append vs Merge Append, nested partitioning).
+
+### P1-284 parallel hash join and parallel plans: join_hash (15), select_parallel (13)
+- status: doing (p1-284)
+- deps: none
+- owns: crates/query/src/plan/ parallel paths, executor Hash/Gather
+- done when: hunks grouped by cause; wrong results first; Parallel Hash / Parallel Hash Join paths, batch counts and EXPLAIN ANALYZE hash stats, select_parallel plan shapes match stock for the largest groups.
+
 ### P5-1 DDL latency: ~23 ms per CREATE/DROP TABLE, mostly CatalogSnapshot::new rebuilding
 - status: todo
 - deps: none
@@ -2632,7 +2644,7 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-3b crash recovery, slice 2 — remaining rmgrs and corners
-- status: todo (slices 2-4 done; left: zstd FPIs (Q4), GIN/GiST split completion of a split stock left incomplete; 2PC leftovers in P2-54)
+- status: doing (p2-3b5, slice 5: GIN/GiST split completion) (slices 2-4 done; left: zstd FPIs (Q4), GIN/GiST split completion of a split stock left incomplete; 2PC leftovers in P2-54)
 - note (slice 4): two-phase commit: PREPARE/COMMIT/ROLLBACK PREPARED, pg_prepared_xacts, stock-format records and pg_twophase files (checkpoint/shutdown), restore at startup and in recovery with locks held; PREPARE refuses temp objects/LISTEN/relmap changes. Data-loss bugs fixed: prepare record lacked multixact info (stock let an UPDATE overwrite rows our prepared xact held FOR SHARE), commit/abort file lists padded as one block (stock would delete wrong files at ROLLBACK PREPARED). SLRU truncate redo removes pg_xact/pg_multixact segments, PARAMETER_CHANGE writes pg_control, FSM updated in heap redo. ON COMMIT DELETE ROWS truncates only if temp objects were used. Stock tests twophase_wal_recovery, we_recover_slru_truncation, fsm_redo_matches_stock. prepared_xacts regress passes.
 - note (slice 3): redo for all 14 stock Gin/Gist record types (storage gin/xlog.rs, gist/xlog.rs; Redo::restored/page_or_restored). Our GIN/GiST writes were already WAL-logged as XLOG_FPI (8 KB per change: WAL volume is a Phase 5 item). Torn tail: reader validates the record header before reserving continuation pages; storage test recovery_stops_at_a_torn_record. Invalid-page bookkeeping not needed: crash recovery never reaches consistency checks in stock either (documented in xlogrecovery.rs). Stock test gin_gist_wal_recovery (~22 MB WAL our side).
 - deps: P2-3a
