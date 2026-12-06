@@ -364,6 +364,7 @@ impl super::Planner<'_, '_> {
                 hashed,
                 aggs,
                 layout,
+                grouped,
                 child,
                 ..
             }) = child.map(|c| *c)
@@ -373,7 +374,7 @@ impl super::Planner<'_, '_> {
             let nin = layout.len() - aggs.len();
             let mut playout = layout[..nin].to_vec();
             playout.extend((1..=aggs.len() as i16).map(|j| (PARTIAL_VARNO, j)));
-            shape.get_or_insert((tlist, qual, group.clone(), aggs.clone(), layout));
+            shape.get_or_insert((tlist, qual, group.clone(), aggs.clone(), layout, grouped));
             partials.push((
                 Plan::Agg {
                     group,
@@ -383,12 +384,13 @@ impl super::Planner<'_, '_> {
                     sets: None,
                     layout: playout,
                     split: AggSplit::Initial,
+                    grouped,
                     child,
                 },
                 sorted.is_some(),
             ));
         }
-        let Some((tlist, qual, group, aggs, layout)) = shape else {
+        let Some((tlist, qual, group, aggs, layout, grouped)) = shape else {
             return Ok(Vec::new());
         };
         let gather = |child: Plan, merge: Vec<SortKey>| Plan::Gather {
@@ -419,6 +421,7 @@ impl super::Planner<'_, '_> {
                 sets: None,
                 layout: flayout.clone(),
                 split: AggSplit::Final,
+                grouped,
                 child: Box::new(child),
             })),
         };

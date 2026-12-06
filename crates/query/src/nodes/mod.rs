@@ -2544,6 +2544,10 @@ pub enum Plan {
         layout: Vec<(usize, i16)>,
         /// Partial / Finalize aggregation (`aggsplit`).
         split: AggSplit,
+        /// `AGG_SORTED` with no `group` keys (every GROUP BY key was
+        /// redundant, planner.c `processed_groupClause`): one group, but no
+        /// row at all for no input (unlike plain aggregation).
+        grouped: bool,
         child: Box<Plan>,
     },
     /// The rows of a parallel plan (nodeGather.c; with `merge` keys

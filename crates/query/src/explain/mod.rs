@@ -2023,7 +2023,7 @@ impl<'a> Ex<'a> {
                     "Plain" => ("Aggregate".into(), "Aggregate", Some("Plain"), None),
                     _ => ("GroupAggregate".into(), "Aggregate", Some("Sorted"), None),
                 },
-                Plan::Agg { group, .. } if group.is_empty() => {
+                Plan::Agg { group, grouped, .. } if group.is_empty() && !grouped => {
                     ("Aggregate".into(), "Aggregate", Some("Plain"), None)
                 }
                 // create_group_path: grouping without aggregates
@@ -4572,8 +4572,9 @@ impl<'a> Estimator<'a> {
                 sets,
                 layout,
                 split,
-                child,
+                grouped,
                 grouping,
+                child,
             } => {
                 let input = self.est(child, lvl);
                 let mut trans = QualCost::default();
@@ -4691,7 +4692,7 @@ impl<'a> Estimator<'a> {
                         e.rows += a.rows;
                     }
                     e
-                } else if group.is_empty() {
+                } else if group.is_empty() && !grouped {
                     let startup = input.total
                         + trans.startup
                         + trans.per_tuple * input.rows

@@ -3598,6 +3598,23 @@ fn const_sort_key(q: &Query, sc: &SortGroupClause) -> bool {
         )
 }
 
+/// A sort key that is a constant as far as this query level goes
+/// (equivclass.c `get_eclass_for_sort_expr` marks its class
+/// `ec_has_const`): no Vars of this level (sublinks' queries included),
+/// nothing volatile, set-returning, aggregate or window.
+fn const_expr(cat: &CatalogSnapshot, e: &Expr) -> bool {
+    let mut ok = sublinks::level_varnos(e, 0).is_empty() && !cost::func_volatility(cat, e, b'v');
+    walk_expr(e, 0, &mut |x, d| {
+        ok &= d > 0
+            || !matches!(
+                x,
+                Expr::Aggref(_) | Expr::WindowFunc(_) | Expr::GroupingFunc(_)
+            ) && !matches!(x, Expr::Func(f) if f.funcretset);
+        ok
+    });
+    ok
+}
+
 /// The target list position of a sort or group clause's expression.
 pub(crate) fn sort_group_col(tlist: &[TargetEntry], sc: &SortGroupClause) -> usize {
     tlist
@@ -4404,7 +4421,10 @@ impl Planner<'_, '_> {
                         let c = (gc.iter())
                             .position(|c| c.tle_sort_group_ref == *r)
                             .unwrap_or(0);
-                        (pos[c], (gc_groups.get(c) != Some(&a)).then(|| a.clone()))
+                        // (no key at all: every one was redundant; GROUPING()
+                        // is 0 without grouping sets)
+                        let col = pos.get(c).copied().unwrap_or(0);
+                        (col, (gc_groups.get(c) != Some(&a)).then(|| a.clone()))
                     })
                     .collect()
             })
@@ -4551,6 +4571,7 @@ impl Planner<'_, '_> {
             out.push((
                 top(Plan::Agg {
                     split: crate::nodes::AggSplit::Simple,
+                    grouped: false,
                     group: group.clone(),
                     hashed: Some(AggHash {
                         procs,
@@ -4604,6 +4625,8 @@ impl Planner<'_, '_> {
                 (
                     top(Plan::Agg {
                         split: crate::nodes::AggSplit::Simple,
+                        // every GROUP BY key redundant: still AGG_SORTED
+                        grouped: gc.is_empty() && !q.group_clause.is_empty(),
                         group,
                         hashed: None,
                         aggs,
@@ -4643,12 +4666,10 @@ impl Planner<'_, '_> {
         }
         // make_pathkeys_for_sortclauses: keys that are constant, or that a
         // WHERE clause equates to a constant, are redundant.
-        // ponytail: the WHERE clause only without grouping or windows.
+        // ponytail: the WHERE clause only without grouping sets or windows.
         let mut quals = Vec::new();
         if q.set_operations.is_none()
-            && !q.has_aggs
             && !q.has_window_funcs
-            && q.group_clause.is_empty()
             && q.grouping_sets.is_empty()
             && let Some(w) = &q.jointree.quals
         {
@@ -4671,7 +4692,11 @@ impl Planner<'_, '_> {
                 }) else {
                     continue;
                 };
-                if seen.contains(&(pk.opfamily, c)) {
+                // EC_MUST_BE_REDUNDANT (not under grouping sets, which
+                // null the key)
+                let has_const = q.grouping_sets.is_empty()
+                    && self.group_ecs[c].0.iter().any(|m| const_expr(cat, m));
+                if has_const || seen.contains(&(pk.opfamily, c)) {
                     ec_dup.insert(sc.tle_sort_group_ref);
                 } else {
                     seen.push((pk.opfamily, c));
@@ -5099,6 +5124,7 @@ impl Planner<'_, '_> {
         };
         Plan::Agg {
             split: crate::nodes::AggSplit::Simple,
+            grouped: false,
             group,
             hashed: Some(AggHash {
                 procs,
@@ -5528,13 +5554,27 @@ impl Planner<'_, '_> {
     }
 
     /// `processed_groupClause`: GROUP BY without the keys an equivalence
-    /// class makes equal to an earlier one (`pathkey_is_redundant`).
+    /// class makes equal to an earlier one or to a constant
+    /// (`pathkey_is_redundant`). All of them can go: the grouping is then
+    /// still `AGG_SORTED`, with no keys (no input, no row).
     fn group_clause(&self) -> Vec<SortGroupClause> {
         let (q, cat) = (self.q, self.cat);
         let mut out: Vec<SortGroupClause> = Vec::new();
         let mut seen: Vec<indxpath::PathKey> = Vec::new();
+        // grouping sets keep every key (planner.c: processed_groupClause
+        // is parse->groupClause there)
+        let gsets = !q.grouping_sets.is_empty();
+        // WHERE equalities to constants (the lone-relation case has no
+        // equivalence classes)
+        let mut quals = Vec::new();
+        if !gsets && let Some(w) = &q.jointree.quals {
+            conjuncts(w.clone(), &mut quals);
+        }
         for sc in &q.group_clause {
             let e = &q.target_list[sort_group_col(&q.target_list, sc)].expr;
+            if !gsets && sc.sortop != 0 && const_expr(cat, e) {
+                continue;
+            }
             if let Some((pk, _, _)) = keyed(cat, &q.target_list, sc, e) {
                 let class = |x: &Expr| {
                     (self.group_ecs.iter()).position(|(ms, fams, coll)| {
@@ -5544,6 +5584,13 @@ impl Planner<'_, '_> {
                     })
                 };
                 let c = class(&pk.expr);
+                // EC_MUST_BE_REDUNDANT: the class holds a constant
+                if !gsets
+                    && (c.is_some_and(|c| self.group_ecs[c].0.iter().any(|m| const_expr(cat, m)))
+                        || indxpath::const_pathkey(cat, &quals, &pk))
+                {
+                    continue;
+                }
                 if c.is_some()
                     && seen
                         .iter()
