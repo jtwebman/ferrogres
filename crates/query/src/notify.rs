@@ -69,6 +69,8 @@ struct Listener {
 #[derive(Default)]
 pub struct NotifyHub {
     l: Mutex<HashMap<i32, Listener>>,
+    /// Bytes used on the queue's head page (`QUEUE_POS_OFFSET`).
+    head_off: Mutex<usize>,
 }
 
 impl NotifyHub {
@@ -110,7 +112,20 @@ impl NotifyHub {
     }
 
     /// `ProcessCompletedNotifies`: deliver the committed notifications.
-    pub fn send(&self, pid: i32, db: u32, items: Vec<(String, String)>) {
+    /// Returns how many queue pages it zeroed (`asyncQueueAddEntries`: an
+    /// entry that doesn't fit on the head page starts a new, zeroed one).
+    pub fn send(&self, pid: i32, db: u32, items: Vec<(String, String)>) -> i64 {
+        let mut zeroed = 0;
+        let mut off = self.head_off.lock().unwrap();
+        for (chan, payload) in &items {
+            let n = entry_size(chan, payload);
+            if *off + n > 8192 {
+                zeroed += 1;
+                *off = 0;
+            }
+            *off += n;
+        }
+        drop(off);
         let mut m = self.l.lock().unwrap();
         for (chan, payload) in items {
             for e in m.values_mut().filter(|e| e.db == db) {
@@ -119,6 +134,7 @@ impl NotifyHub {
                 }
             }
         }
+        zeroed
     }
 
     /// `asyncQueueReadAllNotifications`: what is waiting for `pid`.
@@ -151,7 +167,8 @@ impl NotifyState {
     /// The transaction committed: apply its LISTENs and UNLISTENs, then
     /// hand its notifications to the listeners (`PreCommit_Notify`,
     /// `ProcessCompletedNotifies`).
-    pub fn commit(&mut self, hub: &NotifyHub, pid: i32, db: u32) {
+    /// Returns the queue pages zeroed.
+    pub fn commit(&mut self, hub: &NotifyHub, pid: i32, db: u32) -> i64 {
         self.level = 0;
         for (a, _) in std::mem::take(&mut self.actions) {
             match a {
@@ -170,9 +187,10 @@ impl NotifyState {
             }
         }
         let items = std::mem::take(&mut self.pending);
-        if !items.is_empty() {
-            hub.send(pid, db, items.into_iter().map(|e| (e.0, e.1)).collect());
+        if items.is_empty() {
+            return 0;
         }
+        hub.send(pid, db, items.into_iter().map(|e| (e.0, e.1)).collect())
     }
 
     /// The transaction aborted.

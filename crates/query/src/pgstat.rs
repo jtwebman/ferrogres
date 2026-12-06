@@ -254,6 +254,8 @@ pub struct Fixed {
     /// lock, recovery_prefetch and wal, then of each SLRU.
     pub reset: [i64; 7],
     pub slru_reset: [i64; 8],
+    /// `blks_zeroed` of each SLRU the sessions flushed.
+    pub slru_zeroed: [i64; 8],
     pub ckpt_requested: i64,
     pub ckpt_performed: i64,
     /// Block hits and reads the sessions flushed (since the last reset).
@@ -270,6 +272,7 @@ impl Default for Fixed {
         Fixed {
             reset: [t; 7],
             slru_reset: [t; 8],
+            slru_zeroed: [0; 8],
             ckpt_requested: 0,
             ckpt_performed: 0,
             hits: 0,
@@ -392,6 +395,13 @@ impl Drop for Progress {
 pub struct StatsHub {
     store: Mutex<Store>,
     backends: Mutex<HashMap<i32, Backend>>,
+    /// Committed-dropped relations and functions (db, oid, is_func): other
+    /// sessions' pending counts for them are discarded at flush (stock marks
+    /// the shared entry dropped, `pgstat_drop_entry`, and a flush of a
+    /// pending ref to it is skipped).
+    // ponytail: grows by one key per dropped object; prune when no session has
+    // pending counts if it ever matters.
+    dropped: Mutex<HashSet<(Oid, Oid, bool)>>,
 }
 
 impl StatsHub {
@@ -486,6 +496,7 @@ impl StatsHub {
         }
         if kind == Some("slru") || kind.is_none() {
             f.slru_reset = [ts; 8];
+            f.slru_zeroed = [0; 8];
         }
     }
 
@@ -494,8 +505,14 @@ impl StatsHub {
         let ts = now();
         let mut s = self.store();
         match name {
-            Some(i) => s.fixed.slru_reset[i] = ts,
-            None => s.fixed.slru_reset = [ts; 8],
+            Some(i) => {
+                s.fixed.slru_reset[i] = ts;
+                s.fixed.slru_zeroed[i] = 0;
+            }
+            None => {
+                s.fixed.slru_reset = [ts; 8];
+                s.fixed.slru_zeroed = [0; 8];
+            }
         }
     }
 
@@ -506,12 +523,42 @@ impl StatsHub {
         s.fixed.ckpt_performed += 1;
     }
 
+    /// `pgstat_copy_relation_stats`: relation `new` takes `old`'s shared
+    /// counts (REINDEX CONCURRENTLY's swap).
+    pub fn copy_tab(&self, db: Oid, old: Oid, new: Oid) {
+        let mut s = self.store();
+        let e = s.tabs.get(&(db, old)).copied().unwrap_or_default();
+        s.tabs.insert((db, new), e);
+    }
+
+    /// `pgstat_drop_relation` of relations dropped outside the catalog
+    /// diff (REINDEX CONCURRENTLY's dead indexes).
+    pub fn drop_rels(&self, db: Oid, rels: &[Oid]) {
+        let mut s = self.store();
+        let mut dropped = self.dropped.lock().unwrap();
+        for &r in rels {
+            s.tabs.remove(&(db, r));
+            dropped.insert((db, r, false));
+        }
+    }
+
     /// `pgstat_reset_counters`: every entry of database `db`.
     pub fn reset_db(&self, db: Oid) {
         let ts = now();
         let mut s = self.store();
-        s.tabs.retain(|k, _| k.0 != db);
-        s.funcs.retain(|k, _| k.0 != db);
+        // pgstat_reset_matching_entries: existing entries are zeroed, not removed
+        for (_, e) in s.tabs.iter_mut().filter(|(k, _)| k.0 == db) {
+            *e = TabEntry {
+                stat_reset_time: ts,
+                ..Default::default()
+            };
+        }
+        for (_, e) in s.funcs.iter_mut().filter(|(k, _)| k.0 == db) {
+            *e = FuncEntry {
+                stat_reset_time: ts,
+                ..Default::default()
+            };
+        }
         s.dbs.insert(
             db,
             DbEntry {
@@ -591,6 +638,8 @@ struct Snap {
     store: Store,
     /// Cache mode: keys looked up (found or not).
     seen: HashSet<Key>,
+    /// Cache mode: the fixed-amount stats, copied at the first access.
+    fixed: Option<Fixed>,
 }
 
 /// A session's pending statistics and stats snapshot.
@@ -622,10 +671,20 @@ pub struct Local {
     // are counted too; storage keeps no per-session counters.
     pub backend_base: Option<IoView>,
     pub backend_reset: i64,
+    /// `track_counts` is off (set per statement): relation counts go to
+    /// `sink` and are thrown away (`rel->pgstat_enabled` is false).
+    pub no_track: bool,
+    /// `pgstat_count_slru_page_zeroed`, not yet flushed.
+    slru_zeroed: [i64; 8],
+    sink: TabStatus,
 }
 
 impl Local {
     fn tab(&mut self, rel: Oid) -> &mut TabStatus {
+        if self.no_track {
+            self.sink = TabStatus::default();
+            return &mut self.sink;
+        }
         self.tabs.entry(rel).or_default()
     }
 
@@ -664,6 +723,18 @@ impl Local {
     pub fn count_index_scan(&mut self, index: Oid, n: Counter) {
         self.count_scan(index, n);
         self.count_blocks(index, 2 * n as u32, 0);
+    }
+
+    /// The session's pending counts of relations dropped without a catalog diff.
+    pub fn forget_tabs(&mut self, rels: &[Oid]) {
+        for r in rels {
+            self.tabs.remove(r);
+        }
+    }
+
+    /// `pgstat_count_slru_page_zeroed` for SLRU `i` of [`SLRU_NAMES`].
+    pub fn count_slru_zeroed(&mut self, i: usize, n: i64) {
+        self.slru_zeroed[i] += n;
     }
 
     /// `pgstat_count_heap_scan` / `pgstat_count_index_scan`.
@@ -859,6 +930,7 @@ impl Local {
             && self.funcs.is_empty()
             && self.xact_commit == 0
             && self.xact_rollback == 0
+            && self.slru_zeroed == [0; 8]
         {
             return;
         }
@@ -891,6 +963,7 @@ impl Local {
     ) {
         let db = self.db;
         let mut s = hub.store();
+        let mut dropped = hub.dropped.lock().unwrap();
         for c in &ours.rows.class {
             if base.rel(c.oid).is_none() {
                 s.tabs.remove(&(db, c.oid));
@@ -914,12 +987,14 @@ impl Local {
             if ours.rel(c.oid).is_none() {
                 s.tabs.remove(&(db, c.oid));
                 self.tabs.remove(&c.oid);
+                dropped.insert((stat_db(db, c.oid), c.oid, false));
             }
         }
         for p in &base.rows.proc {
             if ours.proc(p.oid).is_none() {
                 s.funcs.remove(&(db, p.oid));
                 self.funcs.remove(&p.oid);
+                dropped.insert((db, p.oid, true));
             }
         }
     }
@@ -932,10 +1007,19 @@ impl Local {
         let (h, r) = std::mem::take(&mut self.io_pend);
         s.fixed.hits += h;
         s.fixed.reads += r;
+        for (a, b) in s
+            .fixed
+            .slru_zeroed
+            .iter_mut()
+            .zip(self.slru_zeroed.iter_mut())
+        {
+            *a += std::mem::take(b);
+        }
         let mut d = DbEntry::default();
+        let dropped = hub.dropped.lock().unwrap();
         for (rel, t) in self.tabs.drain() {
             let l = t.counts;
-            if l == TabCounts::default() {
+            if l == TabCounts::default() || dropped.contains(&(stat_db(db, rel), rel, false)) {
                 continue;
             }
             // pgstat_relation_flush_cb
@@ -971,6 +1055,9 @@ impl Local {
             d.blocks_hit += l.blocks_hit;
         }
         for (f, l) in self.funcs.drain() {
+            if dropped.contains(&(db, f, true)) {
+                continue;
+            }
             let e = s.funcs.entry((db, f)).or_default();
             e.calls += l.calls;
             e.total_time += l.total_time;
@@ -1023,6 +1110,7 @@ impl Local {
             taken: None,
             store: Store::default(),
             seen: HashSet::new(),
+            fixed: None,
         });
         if mode == Consistency::Snapshot {
             if snap.taken.is_none() {
@@ -1039,6 +1127,36 @@ impl Local {
             return v;
         }
         get(&snap.store)
+    }
+
+    /// `pgstat_snapshot_fixed`: the fixed-amount stats, copied at the first
+    /// access unless `stats_fetch_consistency` is none (the other modes keep
+    /// the copy until the snapshot is cleared).
+    pub fn fetch_fixed(&mut self, hub: &StatsHub, mode: Consistency) -> Fixed {
+        if mode == Consistency::None {
+            self.snap = None;
+            return hub.store().fixed.clone();
+        }
+        if self.snap.as_ref().is_some_and(|s| s.mode != mode) {
+            self.snap = None;
+        }
+        let snap = self.snap.get_or_insert_with(|| Snap {
+            mode,
+            taken: None,
+            store: Store::default(),
+            seen: HashSet::new(),
+            fixed: None,
+        });
+        if mode == Consistency::Snapshot {
+            if snap.taken.is_none() {
+                snap.store = hub.store().clone();
+                snap.taken = Some(now());
+            }
+            return snap.store.fixed.clone();
+        }
+        snap.fixed
+            .get_or_insert_with(|| hub.store().fixed.clone())
+            .clone()
     }
 
     /// `pgstat_fetch_stat_tabentry`.

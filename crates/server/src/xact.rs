@@ -785,7 +785,13 @@ impl Xact {
         self.stats_end(r.is_ok());
         if let (Some((n, h, pid)), Some(s)) = (&self.notify, &self.storage) {
             match r {
-                Ok(()) => n.borrow_mut().commit(h, *pid, s.db),
+                Ok(()) => {
+                    let z = n.borrow_mut().commit(h, *pid, s.db);
+                    if let Some((l, _)) = &self.stats {
+                        // SLRU_NAMES[3] is "notify"
+                        l.borrow_mut().count_slru_zeroed(3, z);
+                    }
+                }
                 Err(_) => n.borrow_mut().abort(),
             }
         }

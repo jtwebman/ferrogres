@@ -666,6 +666,7 @@ fn report_active(sess: &Session, q: &str) {
     let now = types::datetime::current_timestamp();
     let idle = sess.xact.status() == wire::TransactionStatus::Idle;
     let app = sess.guc.str("application_name").to_string();
+    sess.query.stats.borrow_mut().no_track = !sess.guc.bool("track_counts");
     sess.shared.stats.set_backend(sess.pid, |b| {
         b.state = "active";
         b.query = q.to_string();
