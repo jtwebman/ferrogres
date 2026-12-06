@@ -6382,13 +6382,11 @@ impl<'a> Estimator<'a> {
                 return None;
             };
             let mut s: &Plan = child;
-            loop {
-                match s {
-                    Plan::Result { child: Some(x), .. }
-                    | Plan::Project { child: x, .. }
-                    | Plan::Sort { child: x, .. } => s = x,
-                    _ => break,
-                }
+            while let Plan::Result { child: Some(x), .. }
+            | Plan::Project { child: x, .. }
+            | Plan::Sort { child: x, .. } = s
+            {
+                s = x;
             }
             let (Plan::SeqScan { scanrelid, .. }
             | Plan::IndexScan { scanrelid, .. }

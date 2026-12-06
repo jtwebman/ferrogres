@@ -2268,7 +2268,12 @@ impl<'a> Solver<'_, 'a> {
         let mut params = Vec::new();
         keys.iter().for_each(|k| exec_params(k, &mut params));
         for p in params {
-            if cat.default_opclass(p.typ(), HASH_AM_OID).ok().flatten().is_some() {
+            if cat
+                .default_opclass(p.typ(), HASH_AM_OID)
+                .ok()
+                .flatten()
+                .is_some()
+            {
                 if !keys.contains(&p) {
                     keys.push(p);
                 }
