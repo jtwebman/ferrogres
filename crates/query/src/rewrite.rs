@@ -1478,42 +1478,34 @@ fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
     let RteKind::Relation { relid: view, .. } = q.rtable[rti - 1].kind else {
         unreachable!()
     };
-    let mut rte = q.rtable[rti - 1].clone();
-    rte.alias = None;
+    // the copy is the target; the original entry is expanded and read
+    let rte = q.rtable[rti - 1].clone();
     q.rtable.push(rte);
     let new = q.rtable.len();
-    // RETURNING reads the row the trigger returned, as the view's.
-    let returning = std::mem::take(&mut q.returning_list);
-    let wcos = std::mem::take(&mut q.with_check_options);
-    map_query_vars(q, 0, &mut |v, d| {
-        (v.varno == rti && v.varlevelsup == d).then(|| {
-            Expr::Var(Var {
-                varno: new,
-                ..v.clone()
+    q.result_relation = new;
+    // RETURNING (and the check options of views above) read the row the
+    // trigger returned, as the view's.
+    let to_new = |e: &mut Expr| {
+        map_vars(e, 0, &mut |v, d| {
+            (v.varno == rti && v.varlevelsup == d).then(|| {
+                Expr::Var(Var {
+                    varno: new,
+                    ..v.clone()
+                })
             })
         })
-    });
-    q.returning_list = returning;
-    q.with_check_options = wcos;
-    fn retarget(n: &mut JoinNode, from: usize, to: usize) {
-        match n {
-            JoinNode::Rel(r) if *r == from => *r = to,
-            JoinNode::Join(j) => {
-                retarget(&mut j.larg, from, to);
-                retarget(&mut j.rarg, from, to);
-            }
-            _ => {}
-        }
-    }
-    for n in &mut q.jointree.fromlist {
-        retarget(n, rti, new);
-    }
+    };
+    (q.returning_list.iter_mut().map(|t| &mut t.expr)).for_each(to_new);
+    (q.with_check_options
+        .iter_mut()
+        .filter_map(|w| w.qual.as_mut()))
+    .for_each(to_new);
     q.target_list
         .retain(|t| !(t.resjunk && t.resname.as_deref() == Some("ctid")));
     for a in cat.columns(view) {
         let resno = q.target_list.len() as i16 + 1;
         q.target_list.push(TargetEntry {
-            expr: crate::analyze::var(new, a.attnum, a.atttypid, a.atttypmod, a.attcollation),
+            expr: crate::analyze::var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation),
             resno,
             resname: Some("wholerow".into()),
             ressortgroupref: 0,
