@@ -159,6 +159,7 @@ replica_identity
 roleattributes
 rowsecurity
 rowtypes
+rowtypes_alter
 rules
 sanity_check
 security_label
@@ -172,6 +173,7 @@ sequence
 spgist
 sqljson
 sqljson_queryfuncs
+stats
 stats_rewrite
 strings
 subscription
