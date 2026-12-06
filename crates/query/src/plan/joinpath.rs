@@ -2488,6 +2488,14 @@ impl<'a> Solver<'_, 'a> {
             )
             .ok()?;
             any_param |= own;
+            // (a UNION ALL member's projection: the child rel's reltarget
+            // cost, in cost_index's pathtarget charge)
+            let mut c = c;
+            if let Plan::Result { tlist, .. } = child {
+                let tc = self.est.qual_cost(tlist.iter());
+                c[0] += tc.startup;
+                c[1] += tc.startup + tc.per_tuple * c[2];
+            }
             if i == 0 {
                 startup = c[0];
             }
