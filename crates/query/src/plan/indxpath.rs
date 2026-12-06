@@ -734,14 +734,18 @@ fn const_exprs(cat: &CatalogSnapshot, quals: &[Expr]) -> Vec<(Expr, Vec<Oid>, Oi
         if o.kind != OpKind::Op || o.args.len() != 2 {
             continue;
         }
-        let side = if cost::is_pseudo_constant(cat, &o.args[1]) {
+        // (an outer query's Var, in a query not planned yet, is a Param)
+        let pseudo = |e: &Expr| {
+            e.vars().iter().all(|v| v.varlevelsup > 0) && !cost::func_volatility(cat, e, b'v')
+        };
+        let side = if pseudo(&o.args[1]) {
             &o.args[0]
-        } else if cost::is_pseudo_constant(cat, &o.args[0]) {
+        } else if pseudo(&o.args[0]) {
             &o.args[1]
         } else {
             continue;
         };
-        if side.vars().is_empty() || cost::func_volatility(cat, side, b'v') {
+        if pseudo(side) || cost::func_volatility(cat, side, b'v') {
             continue;
         }
         let fams: Vec<Oid> = cat
