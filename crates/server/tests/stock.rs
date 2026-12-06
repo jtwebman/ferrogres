@@ -805,6 +805,33 @@ fn create_view_sweep() {
     }
 }
 
+/// `sql/view_whole_row.sql` (P1-261: whole-row references in views and
+/// rules stay whole-row Vars, so columns added later show up; their
+/// deparse and EXPLAIN) through `difftest`: zero differences.
+#[test]
+fn view_whole_row() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/view_whole_row.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "view_whole_row.sql",
+        &Default::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements > 40, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/secbarrier.sql` (P1-104: security_barrier views: their quals run
 /// before user quals that aren't leakproof in SELECT, UPDATE and DELETE,
 /// nested barrier views, leakproof quals pushed down and used as index
