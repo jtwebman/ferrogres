@@ -1962,6 +1962,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/
 - done when: the two LATERAL hunks that error (TABLESAMPLE one, 2448) run like stock (errors first: they are failures); then multi-level partitioning RTEs for intermediate partitioned tables (9 partition_join + 6 partition_aggregate hunks), FULL-join subqueries with WHERE not pulled up (6), PHV/COALESCE subquery outputs (5), semi joins / nested IN (3), redundant child Join Filter (4), ordered/fractional child-join Appends (3).
 
+### P1-286 FOR UPDATE over a UNION ALL subquery in FROM must error like stock
+- status: todo
+- deps: none
+- owns: crates/query/src/analyze (row mark checks)
+- done when: `SELECT ... FROM (SELECT ... UNION ALL SELECT ...) s FOR UPDATE` raises "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT" like stock (analyze.c transformLockingClause / CheckSelectLocking recursing into subqueries; also DISTINCT/GROUP BY/aggregates/window in the subquery). Found by P1-282.
+
+### P1-287 UNION ALL appendrel leftovers: subquery members, partitioned members with run-time pruning
+- status: todo
+- deps: P1-282
+- owns: crates/query/src/plan/ (pullup.rs, inherit.rs)
+- done when: leaves that stay subqueries (DISTINCT, WHERE, joins, FROM-less, LATERAL) become subquery members of the appendrel (union 1593/1632, join LATERAL UNION ALL hunks); partitioned leaves flatten while keeping run-time pruning (partition_prune ab_q6); Merge Append on ORDER BY expressions of a UNION ALL (inherit 1999/2101-2135).
+
 ### P2-55 concurrent writers in the buffer pool: remove the global Buffers::lock() writer guard
 - status: todo
 - deps: P2-1b
@@ -2661,7 +2673,8 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-3b crash recovery, slice 2 — remaining rmgrs and corners
-- status: doing (p2-3b5, slice 5: GIN/GiST split completion) (slices 2-4 done; left: zstd FPIs (Q4), GIN/GiST split completion of a split stock left incomplete; 2PC leftovers in P2-54)
+- status: todo (slices 2-5 done; left: zstd FPIs (Q4))
+- note (slice 5): GiST insert descent finishes F_FOLLOW_RIGHT splits (gistfixsplit/gistformdownlink) instead of erroring; GIN inserts stop at GIN_INCOMPLETE_SPLIT pages (was ignored: could fail with 'failed to re-find parent key' or leave a page without downlink), finish them and re-descend from the root (ginFinishOldSplit). Searches already followed rightlinks. Stock test gin_gist_incomplete_split (stock WAL cut after a leaf split record; fails on old code). Gaps: internal-page incomplete splits untested; GIN parent-not-found still errors where stock calls ginFindParents.
 - note (slice 4): two-phase commit: PREPARE/COMMIT/ROLLBACK PREPARED, pg_prepared_xacts, stock-format records and pg_twophase files (checkpoint/shutdown), restore at startup and in recovery with locks held; PREPARE refuses temp objects/LISTEN/relmap changes. Data-loss bugs fixed: prepare record lacked multixact info (stock let an UPDATE overwrite rows our prepared xact held FOR SHARE), commit/abort file lists padded as one block (stock would delete wrong files at ROLLBACK PREPARED). SLRU truncate redo removes pg_xact/pg_multixact segments, PARAMETER_CHANGE writes pg_control, FSM updated in heap redo. ON COMMIT DELETE ROWS truncates only if temp objects were used. Stock tests twophase_wal_recovery, we_recover_slru_truncation, fsm_redo_matches_stock. prepared_xacts regress passes.
 - note (slice 3): redo for all 14 stock Gin/Gist record types (storage gin/xlog.rs, gist/xlog.rs; Redo::restored/page_or_restored). Our GIN/GiST writes were already WAL-logged as XLOG_FPI (8 KB per change: WAL volume is a Phase 5 item). Torn tail: reader validates the record header before reserving continuation pages; storage test recovery_stops_at_a_torn_record. Invalid-page bookkeeping not needed: crash recovery never reaches consistency checks in stock either (documented in xlogrecovery.rs). Stock test gin_gist_wal_recovery (~22 MB WAL our side).
 - deps: P2-3a
@@ -2760,6 +2773,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-3b slice 5 GIN/GiST finish stock-crash incomplete splits (GIN used to ignore the flag)
 - P1-270 eager aggregation; eager_aggregate 22 → 14
 - P1-281 FOR UPDATE CTEs / IN sublinks keep their row locks
 - P1-279 union 11 → 5, equivclass 11 → 7
