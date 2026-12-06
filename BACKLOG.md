@@ -2029,7 +2029,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join output columns follow the join rel's reltarget built from the first pair that formed it (build_joinrel_tlist order), not outer-then-inner (join ~9 hunks, subselect, with, returning); inheritance parents' row-mark tableoid columns come after RETURNING columns and row identity (expand_inherited_rtentry; exec/modify.rs nmarks); returning passes.
 
 ### P1-297 P1-293 leftovers: FULL-join subqueries with WHERE pulled up, parallel partitionwise aggregation, child-join eager aggregation
-- status: todo
+- status: doing (p1-297)
 - deps: P1-293
 - owns: crates/query/src/plan/ (pullup.rs, partagg.rs, partwise.rs)
 - done when: FULL-join subqueries with a WHERE pull up (pullup.rs needs FromExpr nodes inside joins; partition_join 6 hunks); parallel partitionwise aggregation (Parallel Append + Gather; partition_aggregate leftovers); eager aggregation inside child joins (eager_aggregate 14); Merge Append sort key from the first matching output column (Builder::sort; partition_join 1410) plus parameterized index scan from a unique-ified right side; intermediate Append costs like stock (3-level FULL join picks partitionwise); parallel nestloop with params under debug_parallel_query (partition_join ~5609).
