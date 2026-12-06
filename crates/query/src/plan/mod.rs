@@ -1780,6 +1780,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         exists,
         scan_order: Vec::new(),
         join_inputs: Vec::new(),
+        partial_paths: Vec::new(),
         group_ecs: Vec::new(),
         lone_quals: Vec::new(),
         partial: None,
@@ -2454,6 +2455,9 @@ struct Planner<'a, 'g> {
     /// A join search's final paths for a grouped or DISTINCT query,
     /// cheapest total first, with their pathkeys as the upper query's.
     join_inputs: Vec<(Plan, Vec<indxpath::PathKey>)>,
+    /// The lone table's partial paths with their pathkeys, cheapest
+    /// first (its `partial_pathlist`, for partial aggregation).
+    partial_paths: Vec<(Plan, Vec<indxpath::PathKey>)>,
     /// The top join domain's equivalence classes: their members and
     /// btree opfamilies.
     /// (members, opfamilies, collation): a key matches a class only under
@@ -5613,6 +5617,10 @@ impl Planner<'_, '_> {
             if let Some(paths) = self.scan_paths.remove(r)
                 && child.as_ref() == Some(&paths[0].0)
             {
+                self.partial_paths = (paths.iter())
+                    .filter(|p| crate::explain::partial_workers(&p.0) > 0)
+                    .map(|(plan, keys, _)| (plan.clone(), keys.clone()))
+                    .collect();
                 return (paths.into_iter())
                     .filter(|p| crate::explain::partial_workers(&p.0) == 0)
                     .map(|(plan, keys, _)| (Some(plan), keys))
