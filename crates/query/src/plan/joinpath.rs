@@ -6395,6 +6395,7 @@ impl Builder<'_> {
                     .cat
                     .amproc(pk.opfamily, t, t, BTORDER_PROC)
                     .map_or(0, |p| p.amproc),
+                opfamily: Some((pk.opfamily, t)),
                 reverse: pk.reverse,
                 nulls_first: pk.nulls_first,
                 collation: Some(pk.coll),
@@ -6510,6 +6511,7 @@ impl Builder<'_> {
                             .map(|((_, _, c), &col)| SortKey {
                                 col,
                                 cmp_proc: 0,
+                                opfamily: None,
                                 reverse: false,
                                 nulls_first: false,
                                 collation: Some(*c),
@@ -6530,6 +6532,7 @@ impl Builder<'_> {
                                     .cat
                                     .amproc(*family, e.typ(), e.typ(), BTORDER_PROC)
                                     .map_or(0, |p| p.amproc),
+                                opfamily: Some((*family, e.typ())),
                                 reverse: false,
                                 nulls_first: false,
                                 collation: Some(*c),

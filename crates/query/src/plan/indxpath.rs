@@ -1480,6 +1480,7 @@ impl Rel<'_, '_> {
             sk.push(SortKey {
                 col: col.unwrap_or(0),
                 cmp_proc: self.cat.amproc(k.opfamily, t, t, 1).map_or(0, |p| p.amproc),
+                opfamily: Some((k.opfamily, t)),
                 reverse: k.reverse,
                 nulls_first: k.nulls_first,
                 collation: Some(k.collation),

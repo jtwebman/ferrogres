@@ -4226,6 +4226,7 @@ pub(crate) fn sort_key(
     Ok(SortKey {
         col,
         cmp_proc: cmp.amproc,
+        opfamily: None,
         reverse: strategy == 5,
         nulls_first: sc.nulls_first,
         collation,
@@ -5203,6 +5204,7 @@ impl Planner<'_, '_> {
                 SortKey {
                     col: pos[i],
                     cmp_proc: 0,
+                    opfamily: None,
                     reverse: false,
                     nulls_first: false,
                     // hashing under a nondeterministic collation needs it
@@ -5435,6 +5437,7 @@ impl Planner<'_, '_> {
                     .map(|c| SortKey {
                         col: sort_group_col(tl, c),
                         cmp_proc: 0,
+                        opfamily: None,
                         reverse: false,
                         nulls_first: false,
                         collation: Some(tl[sort_group_col(tl, c)].expr.collation()),
@@ -5781,6 +5784,7 @@ impl Planner<'_, '_> {
                 .map(|c| SortKey {
                     col: sort_group_col(tl, c),
                     cmp_proc: 0,
+                    opfamily: None,
                     reverse: false,
                     nulls_first: false,
                     collation: Some(tl[sort_group_col(tl, c)].expr.collation()),
@@ -8087,6 +8091,7 @@ impl Planner<'_, '_> {
                     .map(|col| SortKey {
                         col,
                         cmp_proc: 0,
+                        opfamily: None,
                         reverse: false,
                         nulls_first: false,
                         collation: op.col_collations.get(col).copied(),
@@ -8160,6 +8165,7 @@ impl Planner<'_, '_> {
                 .map(|col| SortKey {
                     col,
                     cmp_proc: 0,
+                    opfamily: None,
                     reverse: false,
                     nulls_first: false,
                     collation: op.col_collations.get(col).copied(),

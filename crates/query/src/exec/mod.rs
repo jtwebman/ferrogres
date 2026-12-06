@@ -1715,6 +1715,17 @@ fn sort_fns(cat: &catalog::CatalogSnapshot, keys: &[SortKey]) -> Result<Vec<(Sor
 /// A sort key with its comparison function. varstr_cmp's check_collation_set
 /// fails when two rows are compared with no collation (bttextcmp, bpcharcmp).
 pub(crate) fn sort_fn(cat: &catalog::CatalogSnapshot, k: &SortKey) -> Result<(SortKey, Support)> {
+    // matches src/backend/utils/sort/sortsupport.c FinishSortSupportFunction
+    // (ponytail: fails at the first comparison, not when the sort starts)
+    if let (0, Some((family, typ))) = (k.cmp_proc, k.opfamily) {
+        let f = Support::new(move |_| {
+            Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "missing support function %d(%u,%u) in opfamily %u", 1, typ, typ, family
+            ))
+        });
+        return Ok((k.clone(), f));
+    }
     if k.collation == Some(0) && matches!(k.cmp_proc, 360 | 1078) {
         let f = Support::new(|_| {
             Err(error!(
