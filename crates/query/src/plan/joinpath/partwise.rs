@@ -638,7 +638,10 @@ impl<'s, 'a> Solver<'s, 'a> {
         for (x, y) in pairs {
             let k = match (x, y) {
                 (Some(x), Some(y)) => {
-                    match (self.pos_map(pa, x, &a.relids), self.pos_map(pb, y, &b.relids)) {
+                    match (
+                        self.pos_map(pa, x, &a.relids),
+                        self.pos_map(pb, y, &b.relids),
+                    ) {
                         (Some(m1), Some(m2)) => {
                             let m: Vec<_> = m1.into_iter().chain(m2).collect();
                             self.find_kid(m).unwrap_or_else(|| {
@@ -783,10 +786,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             pos
         } else if pj.merged {
             let find = |p: &PwJoin, cj: &JoinRel| {
-                (p.kids.iter()).position(|c| {
-                    c.as_ref()
-                        .is_some_and(|c| c.relids.is_subset(&cj.relids))
-                })
+                (p.kids.iter())
+                    .position(|c| c.as_ref().is_some_and(|c| c.relids.is_subset(&cj.relids)))
             };
             let mut pos = Vec::new();
             for (i, cj) in pj.kids.iter().enumerate() {

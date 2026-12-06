@@ -2139,7 +2139,11 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
                     _ => 0.0,
                 };
                 let st = col(v);
-                let nf = if nd2 > 0.0 { super::selfuncs::nullfrac(st) } else { 0.0 };
+                let nf = if nd2 > 0.0 {
+                    super::selfuncs::nullfrac(st)
+                } else {
+                    0.0
+                };
                 (1.0 - nf) / numdistinct(v, st).max(nd2)
             }
             vs => {
