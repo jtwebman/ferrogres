@@ -124,6 +124,7 @@ name
 namespace
 nls
 numa
+numeric
 numerology
 object_address
 oid
