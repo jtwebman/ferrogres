@@ -385,7 +385,11 @@ fn convert_any(
     }
     let test = s.testexpr.as_ref()?;
     let upper = level_varnos(test, 0);
-    if upper.is_empty() || !upper.is_subset(available) || func_volatility(cat, test, b'v') {
+    if upper.is_empty()
+        || !upper.is_subset(available)
+        || s.volatile_test
+        || func_volatility(cat, test, b'v')
+    {
         return None;
     }
     let outs: Vec<&TargetEntry> = sub.target_list.iter().filter(|t| !t.resjunk).collect();

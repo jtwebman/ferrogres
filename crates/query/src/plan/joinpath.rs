@@ -5304,6 +5304,7 @@ impl Planner<'_, '_> {
                     })
                     .collect::<Option<_>>()
                     .unwrap_or_default();
+                drop_redundant(&mut solver.query);
                 let pks = |keys: &[super::indxpath::PathKey]| -> Option<Vec<Pk>> {
                     (keys.iter())
                         .map(|pk| {
@@ -5316,7 +5317,11 @@ impl Planner<'_, '_> {
                                 nulls_first: pk.nulls_first,
                             })
                         })
-                        .collect()
+                        .collect::<Option<Vec<Pk>>>()
+                        .map(|mut v| {
+                            drop_redundant(&mut v);
+                            v
+                        })
                 };
                 let unordered = (upper.iter())
                     .map(|set| pks(set).unwrap_or_default())
@@ -5830,6 +5835,17 @@ pub(super) fn with_phvs(
         layout,
         child: Box::new(join),
     }
+}
+
+/// matches pathkeys.c pathkey_is_redundant: a key on a class an earlier
+/// key has sorts nothing more.
+fn drop_redundant(pks: &mut Vec<Pk>) {
+    let mut seen: Vec<Vec<VarKey>> = Vec::new();
+    pks.retain(|p| {
+        let new = !seen.contains(&p.vars);
+        seen.push(p.vars.clone());
+        new
+    });
 }
 
 /// `child` with `extra` computed after its columns (a unique-ified semi

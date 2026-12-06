@@ -921,6 +921,7 @@ impl<'a> Reader<'a> {
                     subselect: Box::new(subselect),
                     sub_link_id,
                     out_col: 0,
+                    volatile_test: false,
                     typ,
                     typmod,
                     collid,

@@ -236,6 +236,7 @@ impl ParseState<'_> {
             subselect: Box::new(q),
             sub_link_id: 0,
             out_col: 0,
+            volatile_test: false,
             typ,
             typmod,
             collid,

@@ -742,6 +742,10 @@ pub struct SubLink {
     /// its Params): the output column this stands for; 0 for the sublink
     /// itself.
     pub out_col: usize,
+    /// `testexpr` called a volatile function before SQL functions were
+    /// inlined: stock decides pull-up before inlining
+    /// (`convert_ANY_sublink_to_join` before `preprocess_expression`).
+    pub volatile_test: bool,
     /// Result type, typmod and collation (`exprType` etc.; fixed at
     /// analysis because ARRAY's can fail).
     pub typ: Oid,
