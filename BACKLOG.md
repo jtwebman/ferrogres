@@ -1914,6 +1914,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: planner/explain bits these need (not eager aggregation, P1-270)
 - done when: as many of these files pass as fit: window (Hash Join vs Nested Loop choice), select_distinct (DISTINCT plan Output lists too wide / plan shape), incremental_sort (parallel Partial GroupAggregate under Gather Merge), sysviews (Bump "Caller tuples" context in pg_backend_memory_contexts: only if there is a real place for it).
 
+### P1-278 collate.icu.utf8 leftovers (12 hunks): view dependency descriptions, test_memoize_bytehash, group key display
+- status: doing (p1-278)
+- deps: none
+- owns: catalog dependency recording/description, regress test functions, small explain fixes
+- done when: `view collate_dep_test3 depends on collation test0` (stock records a view's dependencies on its rewrite rule, not per column: getObjectDescription of the pg_rewrite dependency), test_memoize_bytehash / regress.c helpers implemented, `Group Key: (test3cs.x)::text` display; as many collate.icu.utf8 hunks as fit.
+
+### P1-279 union (11) + equivclass (11): set-op path choice, EC-derived redundant clauses
+- status: doing (p1-279)
+- deps: none
+- owns: crates/query/src/plan/ set-op planning, equivclass
+- done when: union: sorted vs hashed SetOp choice (Disabled: true line, SetOp vs HashSetOp, Append of function scans), equivclass: cross-type EC members kept in index conds like stock (`(ff = '42'::bigint) AND (ff = '42'::bigint)`), join filters from ECs; files pass or hunk counts down substantially.
+
 ### P5-1 DDL latency: ~23 ms per CREATE/DROP TABLE, mostly CatalogSnapshot::new rebuilding
 - status: todo
 - deps: none
