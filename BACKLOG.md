@@ -1840,7 +1840,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: hunks grouped by cause in a note; wrong results fixed first; largest group(s) fixed; hunk counts down without new failures in passlist files.
 
 ### P1-268 planner: RTE_RESULT for FROM-less subqueries / single-row VALUES, remove_useless_result_rtes (join ~28 hunks)
-- status: todo
+- status: doing (p1-268)
 - deps: P1-266 (done)
 - owns: crates/query/src/planner/ (prepjointree)
 - done when: FROM-less subqueries and single-row VALUES become RESULT entries and are removed like prepjointree.c pull_up_simple_values / is_simple_subquery / remove_useless_result_rtes; join hunks 5236/5277/5309 (functions in FROM) and the ~28 RTE_RESULT hunks match; check with/subselect/union for the same pattern.
@@ -1856,6 +1856,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - deps: P1-267, P1-266
 - owns: crates/query/src/planner/
 - done when: PG19 eager aggregation (pushing partial aggregation below joins: optimizer/path/allpaths.c / prep/prepagg.c eager agg, enable_eager_aggregate) matches eager_aggregate.
+
+### P1-271 stats_ext regress (10 hunks): extended statistics in selectivity estimates
+- status: doing (p1-271)
+- deps: none
+- owns: crates/query/src/planner/ selectivity (clausesel / extended stats use), statistics code
+- done when: stats_ext estimates match: functional dependencies, ndistinct for GROUP BY estimates, MCV lists applied in clauselist selectivity (statistics/extended_stats.c statext_clauselist_selectivity, dependencies.c, mvdistinct.c estimate_multivariate_ndistinct).
+
+### P1-272 ModifyTable EXPLAIN: target naming and per-relation lines (updatable_views 12, inherit 17, returning 3, merge 4)
+- status: doing (p1-272)
+- deps: none
+- owns: crates/query/src/explain/, rewrite/ModifyTable plan fields as needed
+- done when: `Update on rw_view1 rw_view1_1` vs `Update on rw_view1` alias order after view/rule rewrite matches (ruleutils/explain unique alias assignment order follows the rtable as stock builds it); per-target `Update on child` lines appear only where stock prints them (explain.c show_modifytable_info: only when more than one target or the target is not the nominal relation); returning/merge ModifyTable hunks.
 
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
