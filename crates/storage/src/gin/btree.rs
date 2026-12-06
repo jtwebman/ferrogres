@@ -202,12 +202,42 @@ impl Rel<'_> {
             .unwrap_or(0)
     }
 
-    /// `ginFindLeafPage`: the path from the root to the leaf for `t`.
+    /// `ginFindLeafPage` in search mode: the path from the root to the
+    /// leaf for `t`.
     pub(crate) fn find_leaf(&self, t: &Tree) -> Result<Vec<Level>> {
+        Ok(self.descend(t, false)?.0)
+    }
+
+    /// `ginFindLeafPage` for an insert: finishes each incomplete split
+    /// it meets (`ginFinishOldSplit`), then descends again.
+    pub(crate) fn find_leaf_insert(&mut self, t: &Tree) -> Result<Vec<Level>> {
+        loop {
+            let (mut stack, incomplete) = self.descend(t, true)?;
+            if !incomplete {
+                return Ok(stack);
+            }
+            let level = stack.len() - 1;
+            self.finish_split(t, &mut stack, level)?;
+        }
+    }
+
+    /// The descent of `ginFindLeafPage`. With `stop`, it ends early at a
+    /// non-root page with an incomplete split (the last level; `true`).
+    fn descend(&self, t: &Tree, stop: bool) -> Result<(Vec<Level>, bool)> {
         let mut blk = t.root();
         let mut stack: Vec<Level> = Vec::new();
+        let incomplete =
+            |blk: u32, p: &[u8]| stop && blk != t.root() && flags(p) & GIN_INCOMPLETE_SPLIT != 0;
         loop {
             let mut p = self.read(blk)?;
+            if incomplete(blk, &p[..]) {
+                stack.push(Level {
+                    blk,
+                    off: 0,
+                    page: p,
+                });
+                return Ok((stack, true));
+            }
             while blk != t.root() && self.is_move_right(t, &p[..])? {
                 let next = rightlink(&p[..]);
                 if next == INVALID_BLOCK {
@@ -221,6 +251,14 @@ impl Rel<'_> {
                     ));
                 }
                 (blk, p) = (next, np);
+                if incomplete(blk, &p[..]) {
+                    stack.push(Level {
+                        blk,
+                        off: 0,
+                        page: p,
+                    });
+                    return Ok((stack, true));
+                }
             }
             if is_leaf(&p[..]) {
                 stack.push(Level {
@@ -228,7 +266,7 @@ impl Rel<'_> {
                     off: 0,
                     page: p,
                 });
-                return Ok(stack);
+                return Ok((stack, false));
             }
             let (child, off) = self.find_child_page(t, &p[..])?;
             stack.push(Level { blk, off, page: p });
@@ -617,7 +655,7 @@ impl Rel<'_> {
                 return Ok(());
             }
             let t = Tree::Data(root, items[cur]);
-            let mut stack = self.find_leaf(&t)?;
+            let mut stack = self.find_leaf_insert(&t)?;
             self.insert_value(&t, &mut stack, &mut payload)?;
         }
     }

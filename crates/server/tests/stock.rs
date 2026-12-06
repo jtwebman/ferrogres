@@ -8013,6 +8013,172 @@ fn gin_gist_wal_recovery() {
     }
 }
 
+/// P2-3b slice 5: splits a stock crash left half done. Stock fills a GIN
+/// entry tree (`g1_a`), a GIN posting tree (`g2_b`) and a GiST index
+/// (`p_pt`); for each, after a checkpoint it inserts more and stops with
+/// `-m immediate`, its WAL is cut right after the first non-root leaf
+/// split record (before the downlink insert), and stock recovers: the
+/// split page keeps `incomplete_split` / `follow_right` (pageinspect).
+/// Ferrogres then reads through the indexes what seq scans read and
+/// inserts past the split pages, finishing the splits; stock then finds
+/// no unfinished split, amcheck's `gin_index_check` passes and its index
+/// scans agree with its seq scans.
+#[test]
+fn gin_gist_incomplete_split() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, true, next_tag());
+    let data = s.dir.join("data");
+    let ok = |s: &Server, sql: &str| {
+        let out = s.psql(&["-qtA", "-c", sql]);
+        assert!(!out.contains("ERROR"), "{sql}: {out}");
+        out.trim().to_string()
+    };
+    ok(&s, "create extension pageinspect; create extension amcheck");
+    ok(
+        &s,
+        "create table g1 (id int, a int[]) with (autovacuum_enabled = off);
+         insert into g1 select i, array[i, i + 100000] from generate_series(1, 5000) i;
+         create index g1_a on g1 using gin (a) with (fastupdate = off);
+         create table g2 (id int, b int[]) with (autovacuum_enabled = off);
+         insert into g2 select i, array[0, i % 10] from generate_series(1, 50000) i;
+         create index g2_b on g2 using gin (b) with (fastupdate = off);
+         create table p (id int, pt point) with (autovacuum_enabled = off);
+         insert into p select i, point(i % 100, i / 100) from generate_series(1, 5000) i;
+         create index p_pt on p using gist (pt)",
+    );
+    // (index, its split record in pg_waldump, the inserts that split it)
+    let work = [
+        (
+            "g1_a",
+            "isrootsplit: F isdata: F isleaf: T",
+            "insert into g1 select i, array[i, i + 100000] from generate_series(5001, 10000) i",
+        ),
+        (
+            "g2_b",
+            "isrootsplit: F isdata: T isleaf: T",
+            "insert into g2 select i, array[0, i % 10] from generate_series(50001, 100000) i",
+        ),
+        (
+            "p_pt",
+            "PAGE_SPLIT",
+            "insert into p select i, point(i % 100 + 0.5, i / 100) from generate_series(5001, 10000) i",
+        ),
+    ];
+    // pages of `ix` with an unfinished split
+    let unfinished = |s: &Server, ix: &str| {
+        let (info, flag, from) = if ix == "p_pt" {
+            ("gist_page_opaque_info", "follow_right", 0)
+        } else {
+            ("gin_page_opaque_info", "incomplete_split", 1)
+        };
+        ok(
+            s,
+            &format!(
+                "select count(*) from generate_series({from}, pg_relation_size('{ix}') / 8192 - 1) b
+                 where '{flag}' = any(({info}(get_raw_page('{ix}', b::int))).flags)"
+            ),
+        )
+    };
+    for (ix, pat, sql) in work {
+        ok(&s, "checkpoint");
+        let start = controldata(&bin, &data, "Latest checkpoint location");
+        let fnode = ok(&s, &format!("select pg_relation_filenode('{ix}')"));
+        ok(&s, sql);
+        let st = Command::new(bin.join("pg_ctl"))
+            .arg("-D")
+            .arg(&data)
+            .args(["-m", "immediate", "-w", "stop"])
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+        let dump = waldump(&bin, &data, &start);
+        let lines: Vec<&str> = dump.lines().collect();
+        let rel = format!("/{fnode} blk ");
+        // not a root split: the split page (first block) isn't block 0
+        let at = lines
+            .iter()
+            .position(|l| {
+                let first = l.split("blkref #1: rel ").nth(1).and_then(|r| {
+                    let b = r.split(" blk ").nth(1)?;
+                    b.split(|c: char| !c.is_ascii_digit()).next()
+                });
+                l.contains(pat) && l.contains(&rel) && first.is_some_and(|b| b != "0")
+            })
+            .unwrap_or_else(|| panic!("no {pat} of {ix} in\n{dump}"));
+        let next = lines[at + 1].split("lsn: ").nth(1).unwrap();
+        cut_wal(&data, next.split(',').next().unwrap());
+        restart(&bin, &mut s, true);
+        assert_eq!(unfinished(&s, ix), "1", "{}", lines[at]);
+    }
+    let check = |s: &Server| {
+        let q = "select count(*), sum(id) from g1 where a @> array[4000];
+                 select count(*), sum(id) from g1 where a && array[100, 4999, 104000, 100001];
+                 select count(*), sum(id) from g1 where a @> array[7001];
+                 select count(*), sum(id) from g2 where b @> array[0];
+                 select count(*), sum(id) from g2 where b @> array[3];
+                 select count(*), sum(id) from p where pt <@ box(point(10, 10), point(40, 90));
+                 select count(*), sum(id) from p where pt <@ box(point(0, 0), point(100, 200))";
+        let idx = ok(s, &format!("set enable_seqscan = off; {q}"));
+        let seq = ok(
+            s,
+            &format!("set enable_indexscan = off; set enable_bitmapscan = off; {q}"),
+        );
+        assert_eq!(idx, seq);
+        idx
+    };
+    let before = check(&s);
+    stop(&bin, &mut s);
+    restart(&bin, &mut s, false);
+    assert_eq!(check(&s), before);
+    ok(
+        &s,
+        "insert into g1 select i, array[i, i + 100000] from generate_series(1, 10000) i;
+         insert into g2 select i, array[0, i % 10] from generate_series(1, 2000) i;
+         insert into p select i, point(i % 100 + 0.25, i / 100) from generate_series(1, 10000) i",
+    );
+    let after = check(&s);
+    assert_ne!(after, before);
+    stop(&bin, &mut s);
+    restart(&bin, &mut s, true);
+    for ix in ["g1_a", "g2_b", "p_pt"] {
+        assert_eq!(unfinished(&s, ix), "0", "{ix}");
+    }
+    ok(
+        &s,
+        "select gin_index_check('g1_a'), gin_index_check('g2_b')",
+    );
+    assert_eq!(check(&s), after);
+}
+
+/// Cut `data`'s WAL at `lsn` (`X/Y`), as if a crash came before the
+/// record there was written: zero the rest of its segment and remove the
+/// later ones.
+fn cut_wal(data: &Path, lsn: &str) {
+    use std::os::unix::fs::FileExt;
+    let (hi, lo) = lsn.split_once('/').unwrap();
+    let lsn = u64::from_str_radix(hi, 16).unwrap() << 32 | u64::from_str_radix(lo, 16).unwrap();
+    let seg_size = 16u64 << 20;
+    let segno = lsn / seg_size;
+    let name = format!("{:08X}{:08X}{:08X}", 1, segno / 256, segno % 256);
+    let wal = data.join("pg_wal");
+    for e in std::fs::read_dir(&wal).unwrap().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.len() == 24 && n.chars().all(|c| c.is_ascii_hexdigit()) && n > name {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let off = lsn % seg_size;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(wal.join(&name))
+        .unwrap();
+    f.write_all_at(&vec![0u8; (seg_size - off) as usize], off)
+        .unwrap();
+}
+
 /// `sql/brin.sql` (P4-5: BRIN minmax and inclusion opclasses: builds,
 /// inserts, bitmap scans, summarize and desummarize functions, VACUUM,
 /// REINDEX, TRUNCATE, plans, errors) through `difftest`, simple and
