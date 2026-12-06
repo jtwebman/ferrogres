@@ -4019,7 +4019,12 @@ impl<'a> Estimator<'a> {
             }
             // the aggregates' arguments (over the input): stock's Agg
             // target list holds the Aggrefs
-            Plan::Agg { aggs, child, .. } => {
+            Plan::Agg {
+                aggs,
+                grouping,
+                child,
+                ..
+            } => {
                 for a in aggs {
                     let args = a.args.iter().map(|t| &t.expr);
                     v.extend(
@@ -4027,6 +4032,9 @@ impl<'a> Estimator<'a> {
                             .map(|e| (e, &**child, lvl)),
                     );
                 }
+                // and the GROUPING() arguments as written (its InitPlans)
+                let written = grouping.iter().flatten().filter_map(|(_, e)| e.as_ref());
+                v.extend(written.map(|e| (e, &**child, lvl)));
             }
             Plan::WindowAgg {
                 funcs,
