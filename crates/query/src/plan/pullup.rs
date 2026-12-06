@@ -1122,6 +1122,69 @@ fn removable(cat: &CatalogSnapshot, q: &Query, n: &JoinNode, p: Path) -> Option<
     side.map(|s| (p, s))
 }
 
+/// The paths of the relations in the join tree.
+fn rel_paths(n: &JoinNode, p: Path, out: &mut Vec<(Path, usize)>) {
+    match n {
+        JoinNode::Rel(r) => out.push((p, *r)),
+        JoinNode::Join(j) => {
+            for (side, arg) in [(false, &j.larg), (true, &j.rarg)] {
+                let mut c = p.clone();
+                c.steps.push(side);
+                rel_paths(arg, c, out);
+            }
+        }
+    }
+}
+
+/// A kept FROM-less subquery's WHERE (stock's FromExpr over a RESULT)
+/// goes up where the parent takes quals, leaving a RESULT entry
+/// (`remove_useless_results_recurse`'s single-child FromExpr).
+fn hoist_result_quals(cat: &CatalogSnapshot, q: &mut Query) {
+    let mut rels = Vec::new();
+    for (i, n) in q.jointree.fromlist.iter().enumerate() {
+        let p = Path {
+            top: i,
+            steps: Vec::new(),
+        };
+        rel_paths(n, p, &mut rels);
+    }
+    for (p, r) in rels {
+        let rte = q.rte(r);
+        let RteKind::Subquery(sub) = &rte.kind else {
+            continue;
+        };
+        let Some(w) = &sub.jointree.quals else {
+            continue;
+        };
+        if !sub.jointree.fromlist.is_empty()
+            || rte.security_barrier
+            || !is_simple(cat, sub)
+            || !level_varnos(w, 0).is_empty()
+        {
+            continue;
+        }
+        let Some(home) = qual_home(q, &p) else {
+            continue;
+        };
+        let RteKind::Subquery(sub) = &mut q.rtable[r - 1].kind else {
+            unreachable!()
+        };
+        let mut w = sub.jointree.quals.take().unwrap();
+        adjust_levels(&mut w, -1, 1);
+        let mut wq = Vec::new();
+        super::conjuncts(w, &mut wq);
+        match home {
+            None => add_top_quals(q, wq, &mut 0),
+            Some(h) => {
+                let JoinNode::Join(g) = node_at(q, &h) else {
+                    unreachable!()
+                };
+                prepend(&mut g.quals, wq);
+            }
+        }
+    }
+}
+
 /// prepjointree.c `remove_useless_result_rtes`: RESULT entries go from
 /// the join tree where joining their one row changes nothing; their
 /// PlaceHolderVars are evaluated at what stays (`remove_result_refs`).
@@ -1129,6 +1192,7 @@ pub(super) fn remove_useless_result_rtes(cat: &CatalogSnapshot, q: &mut Query) {
     if q.command_type != CmdType::Select || !q.row_marks.is_empty() || !q.grouping_sets.is_empty() {
         return;
     }
+    hoist_result_quals(cat, q);
     'outer: loop {
         let many = q.jointree.fromlist.len() > 1;
         for i in 0..q.jointree.fromlist.len() {
@@ -1241,6 +1305,19 @@ fn remove_result_refs(q: &mut Query, r: usize, at: &JoinNode, nulled: bool) {
         if p.eval_at.remove(&r) {
             p.eval_at.extend(&rels);
         }
+    }
+    // one now evaluated at one RESULT entry is a column of it (so that
+    // entry has dependent PlaceHolderVars)
+    let mut i = 0;
+    while i < q.placeholders.len() {
+        let p = &q.placeholders[i];
+        let (rti, attno) = (p.rti, p.attno);
+        if let [o] = p.eval_at.iter().copied().collect::<Vec<_>>()[..]
+            && result_column(q, o, rti, attno, i)
+        {
+            continue;
+        }
+        i += 1;
     }
     let read = reads_of(q, r).unwrap_or_default();
     let mut new = Vec::new();
