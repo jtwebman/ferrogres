@@ -302,6 +302,9 @@ struct Glob<'a> {
     /// The next query planned is an EXISTS subquery: it needs one row
     /// (make_subplan `tuple_fraction = 1.0`).
     exists: bool,
+    /// The next query planned may plan for this LIMIT's rows (a UNION ALL
+    /// leaf under a LIMIT: set_subquery_pathlist's `tuple_fraction`).
+    limit_hint: Option<cost::LimitArgs>,
     /// `parallelModeOK` ([`parallel::mode_ok`]).
     parallel_ok: bool,
 }
@@ -434,6 +437,7 @@ fn plan_inner<'a>(
         level_subs: Vec::new(),
         run_conds: Vec::new(),
         exists: false,
+        limit_hint: None,
         parallel_ok: parallel::mode_ok(cat, env, q),
     };
     let (plan, _) = plan_query(&mut g, q)?;
@@ -1361,6 +1365,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let recursive = g.recursive.take();
     let run_conds = std::mem::take(&mut g.run_conds);
     let exists = std::mem::take(&mut g.exists);
+    let limit_hint = std::mem::take(&mut g.limit_hint);
     let mut q = q.clone();
     wholerow::null_whole_rows(g.cat, &mut q);
     let extras = returning_extras_block(&q);
@@ -1777,7 +1782,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         param_inh: HashMap::new(),
         virt: HashMap::new(),
         run_conds,
-        exists,
+        limit_hint: limit_hint.or(exists.then_some((None, Some(Some(1.0))))),
         scan_order: Vec::new(),
         join_inputs: Vec::new(),
         partial_paths: Vec::new(),
@@ -2446,8 +2451,9 @@ struct Planner<'a, 'g> {
     virt: HashMap<usize, VirtScan>,
     /// Run conditions on the window functions of output columns.
     run_conds: Vec<(usize, wincond::RunCond)>,
-    /// An EXISTS subquery: plan for its first row, just like a LIMIT 1.
-    exists: bool,
+    /// Plan for these rows when the query has no LIMIT of its own (an
+    /// EXISTS subquery: its first row, like a LIMIT 1).
+    limit_hint: Option<cost::LimitArgs>,
     /// The ORDER BY / window clauses the lone FROM item's rows come
     /// sorted on (its path's pathkeys, `convert_subquery_pathkeys` for a
     /// subquery).
@@ -2734,14 +2740,16 @@ pub(crate) fn qual_level(rtable: &[RangeTblEntry]) -> usize {
 }
 
 /// `restriction_is_securely_promotable`: qual `e` may run before the
-/// relation's other quals (as an index condition).
+/// relation's other quals (as an index condition): at the relation's
+/// lowest level (`baserestrict_min_security`: user quals' without
+/// `securityQuals`), or leakproof.
 pub(crate) fn securely_promotable(
     cat: &CatalogSnapshot,
     sec: &[Expr],
     user: usize,
     e: &Expr,
 ) -> bool {
-    security_level(sec, user, e) == 0 || !clauses::contain_leaked_vars(cat, e)
+    sec.is_empty() || security_level(sec, user, e) == 0 || !clauses::contain_leaked_vars(cat, e)
 }
 
 /// A subquery without grouping, set operations, LIMIT, DISTINCT or window
@@ -3858,16 +3866,7 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
 /// The disabled nodes of a whole plan (`disabled_nodes`), for plans whose
 /// inputs differ too (a Merge Append's sorted children).
 fn tree_disabled(p: &Plan, en: &indxpath::Enable) -> u32 {
-    let own = crate::explain::node_disabled(p, en) as u32
-        + match p {
-            Plan::Agg {
-                hashed: Some(_), ..
-            }
-            | Plan::SetOp {
-                hashed: Some(_), ..
-            } => !en.hashagg as u32,
-            _ => 0,
-        };
+    let own = crate::explain::node_disabled(p, en) as u32;
     own + (crate::explain::plan_children(p).into_iter())
         .map(|c| tree_disabled(c, en))
         .sum::<u32>()
@@ -5568,7 +5567,7 @@ impl Planner<'_, '_> {
         };
         let limit = (!q.has_window_funcs && (q.limit_count.is_some() || q.limit_offset.is_some()))
             .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()))
-            .or(self.exists.then_some((None, Some(Some(1.0)))));
+            .or(self.limit_hint);
         let width = q
             .target_list
             .iter()
@@ -6671,6 +6670,29 @@ impl Planner<'_, '_> {
 
     fn set_op_leaf(&mut self, sq: &Query, tlist: &[Expr]) -> Result<Plan> {
         self.g.choose_plan_name("setop", true);
+        // a UNION ALL flattened into an appendrel (flatten_simple_union_all)
+        // under a LIMIT and nothing else passes its tuple_fraction to the
+        // members (set_subquery_pathlist; add_paths_to_append_rel's
+        // startup Append of their cheapest fractional paths)
+        fn simple_union_all(op: &SetOperationStmt, top: &SetOperationStmt) -> bool {
+            op.op == SetOpKind::Union
+                && op.all
+                && op.col_types == top.col_types
+                && [&op.larg, &op.rarg].into_iter().all(|c| match c {
+                    SetOpChild::Op(o) => simple_union_all(o, top),
+                    SetOpChild::Leaf(_) => true,
+                })
+        }
+        let q = self.q;
+        if (q.limit_count.is_some() || q.limit_offset.is_some())
+            && q.sort_clause.is_empty()
+            && q.set_operations
+                .as_deref()
+                .is_some_and(|op| simple_union_all(op, op))
+        {
+            let l = cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref());
+            self.g.limit_hint = l.1.is_some().then_some(l);
+        }
         let (p, _, level) = plan_child(self.g, sq)?;
         let n = sq.target_list.iter().filter(|t| !t.resjunk).count();
         Ok(Self::set_op_output(p, n, Some(level), tlist))
@@ -6984,16 +7006,22 @@ impl Planner<'_, '_> {
             }
             if can_sort || cands.is_empty() {
                 let keys = self.set_op_keys(op)?;
+                // no columns: no Sort (generate_union_paths)
+                let child = if keys.is_empty() {
+                    plan
+                } else {
+                    Plan::Sort {
+                        keys: keys.clone(),
+                        exprs: Vec::new(),
+                        presorted: 0,
+                        child: Box::new(plan),
+                    }
+                };
                 cands.insert(
                     0,
                     Plan::Unique {
-                        keys: keys.clone(),
-                        child: Box::new(Plan::Sort {
-                            keys,
-                            exprs: Vec::new(),
-                            presorted: 0,
-                            child: Box::new(plan),
-                        }),
+                        keys,
+                        child: Box::new(child),
                     },
                 );
             }
@@ -7051,7 +7079,7 @@ impl Planner<'_, '_> {
         let mut right = self.set_op_child(&op.rarg, &op.rarg_tlist)?;
         // build_setop_child_paths: the inputs' cheapest sorted plans
         let (mut sleft, mut sright) = (None, None);
-        if can_sort && self.g.env.is_some() {
+        if can_sort && self.g.env.is_some() && !op.group_clauses.is_empty() {
             let by = SetOpOrder::of(op);
             sleft = self.sorted_set_op_child(&op.larg, &op.larg_tlist, &by, &left)?;
             sright = self.sorted_set_op_child(&op.rarg, &op.rarg_tlist, &by, &right)?;
@@ -7117,6 +7145,10 @@ impl Planner<'_, '_> {
         }
         if can_sort {
             let sorted = |child: Plan, s: Option<Plan>| {
+                // empty pathkeys: any input is sorted
+                if keys.is_empty() {
+                    return Box::new(child);
+                }
                 Box::new(s.unwrap_or_else(|| Plan::Sort {
                     keys: keys.clone(),
                     exprs: Vec::new(),

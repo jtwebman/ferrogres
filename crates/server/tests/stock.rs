@@ -12413,6 +12413,18 @@ fn setop_plans() {
     difftest_file("setop_plans.sql", include_str!("sql/setop_plans.sql"), 20);
 }
 
+/// `sql/ec_setop_p1279.sql` (P1-279: zero-column set ops, broken
+/// cross-type equivalence classes, leaky quals under RLS, UNION ALL leaves
+/// under a LIMIT); results and plans, both protocols.
+#[test]
+fn ec_setop_p1279() {
+    difftest_file(
+        "ec_setop_p1279.sql",
+        include_str!("sql/ec_setop_p1279.sql"),
+        40,
+    );
+}
+
 /// `sql/merge_append.sql` (P1-183: Merge Append, ordered appends of
 /// inheritance and partitioned tables, ordered UNION ALL).
 #[test]

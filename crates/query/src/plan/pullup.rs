@@ -127,6 +127,8 @@ pub(super) fn pull_up_subqueries(cat: &CatalogSnapshot, q: &mut Query) {
     {
         return;
     }
+    // a query of a lone one-row VALUES (e.g. a set operation's leaf)
+    simple_values_to_result(cat, q);
     const_functions_to_results(cat, q);
     let mut tried = BTreeSet::new();
     // where the next subquery WHERE goes among the top-level conjuncts
