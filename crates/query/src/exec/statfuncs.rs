@@ -282,7 +282,8 @@ fn fixed(cx: &FnCx) -> Result<Option<(Fixed, IoView)>> {
     let Some(hub) = &env.session.stats_hub else {
         return Ok(None);
     };
-    let f = hub.store().fixed.clone();
+    let mode = Consistency::from_guc(env.guc.guc().get("stats_fetch_consistency"));
+    let f = env.session.stats.borrow_mut().fetch_fixed(hub, mode);
     let cur = IoView::of(env.xact.cluster(), f.hits, f.reads);
     Ok(Some((f, cur)))
 }
@@ -580,10 +581,10 @@ fn stat_slru(cx: &FnCx, _: &[Option<Datum>]) -> Result<super::funcs::Rows> {
     let Some((f, _)) = fixed(cx)? else {
         return empty();
     };
-    let rows: Vec<_> = (SLRU_NAMES.iter().zip(f.slru_reset))
-        .map(|(n, t)| {
-            let mut r = vec![txt(n)];
-            r.extend((0..7).map(|_| i8d(0)));
+    let rows: Vec<_> = (SLRU_NAMES.iter().zip(f.slru_reset).zip(f.slru_zeroed))
+        .map(|((n, t), z)| {
+            let mut r = vec![txt(n), i8d(z)];
+            r.extend((0..6).map(|_| i8d(0)));
             r.push(ts(t));
             Ok(r)
         })
