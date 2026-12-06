@@ -257,7 +257,7 @@ impl Disk {
     /// `writetup_heap`: the row and a trailing length word.
     fn write(&mut self, row: &[Option<types::Datum>]) -> Result<()> {
         let off = self.f.len();
-        if self.rows % SPARSE == 0 {
+        if self.rows.is_multiple_of(SPARSE) {
             self.sparse.push(off);
         }
         spill::write_row(&mut self.f, &[], row)?;
@@ -324,14 +324,15 @@ mod tests {
         let row = |i: usize| -> Row {
             vec![
                 Some(Datum::from_i32(i as i32)),
-                (i % 7 != 0).then(|| Datum::from_bytes(format!("r{}", i * 31).into_bytes())),
+                (!i.is_multiple_of(7))
+                    .then(|| Datum::from_bytes(format!("r{}", i * 31).into_bytes())),
             ]
         };
         let mut t = Tuplestore::with_mem(64 * 1024, Some(Spill::for_test(space.clone())));
         for i in 0..100 {
             t.put(row(i)).unwrap();
         }
-        assert_eq!(t.stats().0, false);
+        assert!(!t.stats().0);
         t.trim(40);
         assert!(t.get(39).is_err());
         assert_eq!(t.get(40).unwrap(), Some(row(40)));
