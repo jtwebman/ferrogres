@@ -2655,6 +2655,7 @@ pub(crate) fn run_call(
         ctes: Vec::new(),
         nworktables: 0,
         cte_info: Vec::new(),
+        cte_params: Vec::new(),
         levels: Vec::new(),
         expr_stats_denied: Vec::new(),
     };

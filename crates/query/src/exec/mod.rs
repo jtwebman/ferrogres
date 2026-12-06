@@ -79,6 +79,8 @@ pub struct ExecCx<'a> {
     pub(crate) root: *const Plan,
     /// The materialized WITH queries' plans and their rows so far.
     pub cte_plans: &'a [Plan],
+    /// [`crate::plan::Planned::cte_params`].
+    pub cte_params: &'a [Vec<usize>],
     pub ctes: Vec<RefCell<CteState>>,
     /// The working tables of recursive unions.
     pub worktables: RefCell<Vec<Rc<Vec<Row>>>>,
@@ -188,6 +190,7 @@ impl<'a> ExecCx<'a> {
             ext_params: Vec::new(),
             root: &p.plan,
             cte_plans: &p.ctes,
+            cte_params: &p.cte_params,
             ctes: p.ctes.iter().map(|_| Default::default()).collect(),
             worktables: RefCell::new((0..p.nworktables).map(|_| Rc::default()).collect()),
             instr: None,
@@ -2454,13 +2457,17 @@ impl<'a> NestLoop {
                     Some(r) => {
                         if let Some(p) = &self.inner_plan {
                             // nestloop params: run the LATERAL side for this row.
-                            // ponytail: materialized WITH queries inside it are
-                            // not reset per row (SubPlan does that); add a CTE
-                            // range to NestLoop if one reads the parameters.
                             for (id, e) in &self.params {
                                 let v = e.eval(&r, cx, None)?;
                                 cx.params.borrow_mut()[*id] = v;
                                 cx.param_gen.set(cx.param_gen.get() + 1);
+                            }
+                            // ExecReScanCteScan: WITH queries reading them
+                            // start over (their chgParam)
+                            for (c, ps) in cx.cte_params.iter().enumerate() {
+                                if self.params.iter().any(|(id, _)| ps.contains(id)) {
+                                    cx.reset_ctes(c..c + 1);
+                                }
                             }
                             if let (Some((keys, floats, cache)), Plan::Memoize { child, .. }) =
                                 (&mut self.memo, p)

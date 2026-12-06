@@ -7,21 +7,25 @@
 //! EXISTS (...)` an anti join. The joins stack on top of the FROM list in
 //! the order the conjuncts come; the join search reorders them.
 //!
-//! ponytail: only the WHERE (not JOIN/ON quals) of a SELECT, UPDATE,
-//! DELETE or MERGE, no `NOT IN` (PG 19 proves non-nullness first), no
-//! VALUES-to-array conversion (`x IN (VALUES ...)` of constants stays a
-//! subplan), and a subquery is flattened only if it is the IN's own and
+//! `NOT IN` becomes an anti join when neither side can be NULL; `x IN
+//! (VALUES ...)` of constants becomes `x = ANY (array)`.
+//!
+//! ponytail: only the WHERE and ON quals of a SELECT, UPDATE, DELETE or
+//! MERGE (the pulled-up subqueries' own quals aren't searched again), and a subquery is flattened only if it is the IN's own and
 //! simple; a correlated IN subquery that isn't simple stays a subplan.
 
 use super::cost::func_volatility;
-use super::{conjuncts, rels_of, simple_values};
+use super::{conjuncts, rels_of};
 use crate::nodes::read::map_query_vars;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use parser::ast::{BoolExprType, JoinType};
 use std::collections::BTreeSet;
+use storage::Oid;
 
-/// `pull_up_sublinks` on `q`'s WHERE.
+const BTREE_AM_OID: Oid = 403;
+
+/// `pull_up_sublinks` on `q`'s WHERE and JOIN/ON quals.
 pub(super) fn pull_up_sublinks(cat: &CatalogSnapshot, q: &mut Query) {
     if q.command_type == CmdType::Insert
         || q.set_operations.is_some()
@@ -29,29 +33,109 @@ pub(super) fn pull_up_sublinks(cat: &CatalogSnapshot, q: &mut Query) {
     {
         return;
     }
-    let Some(w) = q.jointree.quals.take() else {
-        return;
-    };
-    let mut available = BTreeSet::new();
-    for n in &q.jointree.fromlist {
+    let mut fromlist = std::mem::take(&mut q.jointree.fromlist);
+    let (mut available, mut nulled) = (BTreeSet::new(), BTreeSet::new());
+    for n in &mut fromlist {
+        jointree_recurse(cat, q, n);
         rels_of(n, &mut available);
         join_rtis(n, &mut available);
+        super::nullable(n, &mut nulled);
     }
+    let w = q.jointree.quals.take();
+    let (joins, kept) = convert_quals(cat, q, w, &available, &nulled);
+    if !joins.is_empty() {
+        let mut top = from_node(fromlist);
+        stack(&mut top, joins);
+        fromlist = vec![top];
+    }
+    q.jointree.fromlist = fromlist;
+    q.jointree.quals = kept;
+    // pull_up_subqueries, in join tree order
+    let mut rtis = Vec::new();
+    for n in &q.jointree.fromlist {
+        semi_rtis(q, n, &mut rtis);
+    }
+    for rti in rtis {
+        pull_up_simple_subquery(cat, q, rti);
+    }
+}
+
+/// `pull_up_sublinks_jointree_recurse` of a join's ON quals: an inner
+/// join's new joins go above it, an outer join's into its nullable side
+/// (reading only that side).
+fn jointree_recurse(cat: &CatalogSnapshot, q: &mut Query, n: &mut JoinNode) {
+    let JoinNode::Join(j) = n else { return };
+    jointree_recurse(cat, q, &mut j.larg);
+    jointree_recurse(cat, q, &mut j.rarg);
+    let mut nulled = BTreeSet::new();
+    super::nullable(&j.larg, &mut nulled);
+    super::nullable(&j.rarg, &mut nulled);
+    let side = |n: &JoinNode| {
+        let mut r = BTreeSet::new();
+        rels_of(n, &mut r);
+        join_rtis(n, &mut r);
+        r
+    };
+    let available = match j.jointype {
+        JoinType::Inner => &side(&j.larg) | &side(&j.rarg),
+        JoinType::Left => side(&j.rarg),
+        JoinType::Right => side(&j.larg),
+        _ => return,
+    };
+    let (joins, kept) = convert_quals(cat, q, j.quals.take(), &available, &nulled);
+    j.quals = kept;
+    match j.jointype {
+        JoinType::Inner => stack(n, joins),
+        JoinType::Left => stack(&mut j.rarg, joins),
+        _ => stack(&mut j.larg, joins),
+    }
+}
+
+/// `j->larg = *jtlink; *jtlink = j`: each join on top of the last.
+fn stack(link: &mut JoinNode, joins: Vec<JoinTree>) {
+    for mut j in joins {
+        j.larg = std::mem::replace(link, JoinNode::Rel(0));
+        *link = JoinNode::Join(Box::new(j));
+    }
+}
+
+/// `pull_up_sublinks_qual_recurse` (top-level AND only): the joins the
+/// convertible sublinks of `quals` become, and the rest of `quals`.
+/// `nulled`: the relations outer joins below the quals null.
+fn convert_quals(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    quals: Option<Expr>,
+    available: &BTreeSet<usize>,
+    nulled: &BTreeSet<usize>,
+) -> (Vec<JoinTree>, Option<Expr>) {
+    let Some(w) = quals else {
+        return (Vec::new(), None);
+    };
     let mut cs = Vec::new();
     conjuncts(w, &mut cs);
     let mut kept = Vec::new();
-    let mut joins: Vec<(JoinTree, Option<usize>)> = Vec::new();
-    for c in cs {
+    let mut joins = Vec::new();
+    for mut c in cs {
+        if let Expr::SubLink(s) = &c
+            && s.sub_link_type == SubLinkType::Any
+            && let Some(saop) = values_to_any(cat, s)
+        {
+            c = saop;
+        }
         let made = match &c {
             Expr::SubLink(s) if s.sub_link_type == SubLinkType::Exists => {
-                convert_exists(cat, q, s, false, &available).map(|j| (j, None))
+                convert_exists(cat, q, s, false, available)
             }
             Expr::SubLink(s) if s.sub_link_type == SubLinkType::Any => {
-                convert_any(cat, q, s, &available).map(|(j, rti)| (j, Some(rti)))
+                convert_any(cat, q, s, false, available, nulled)
             }
             Expr::Bool(b) if b.boolop == BoolExprType::Not => match &b.args[0] {
                 Expr::SubLink(s) if s.sub_link_type == SubLinkType::Exists => {
-                    convert_exists(cat, q, s, true, &available).map(|j| (j, None))
+                    convert_exists(cat, q, s, true, available)
+                }
+                Expr::SubLink(s) if s.sub_link_type == SubLinkType::Any => {
+                    convert_any(cat, q, s, true, available, nulled)
                 }
                 _ => None,
             },
@@ -62,24 +146,21 @@ pub(super) fn pull_up_sublinks(cat: &CatalogSnapshot, q: &mut Query) {
             None => kept.push(c),
         }
     }
-    if joins.is_empty() {
-        q.jointree.quals = Some(and_of(kept));
-        return;
+    (joins, (!kept.is_empty()).then(|| and_of(kept)))
+}
+
+/// The IN subqueries (semi or anti joins' right sides that are subquery
+/// entries) under `n`, in join tree order.
+fn semi_rtis(q: &Query, n: &JoinNode, out: &mut Vec<usize>) {
+    let JoinNode::Join(j) = n else { return };
+    semi_rtis(q, &j.larg, out);
+    if matches!(j.jointype, JoinType::Semi | JoinType::Anti)
+        && let JoinNode::Rel(r) = j.rarg
+        && matches!(q.rte(r).kind, RteKind::Subquery(_))
+    {
+        out.push(r);
     }
-    // j->larg = *jtlink1; *jtlink1 = j: each join on top of the last
-    let mut top = from_node(std::mem::take(&mut q.jointree.fromlist));
-    let mut anys = Vec::new();
-    for (mut j, any) in joins {
-        j.larg = top;
-        anys.extend(any);
-        top = JoinNode::Join(Box::new(j));
-    }
-    q.jointree.fromlist = vec![top];
-    q.jointree.quals = (!kept.is_empty()).then(|| and_of(kept));
-    // pull_up_subqueries, in join tree order
-    for rti in anys {
-        pull_up_simple_subquery(cat, q, rti);
-    }
+    semi_rtis(q, &j.rarg, out);
 }
 
 /// The join range table entries under `n`.
@@ -284,25 +365,27 @@ fn convert_exists(
     })
 }
 
-/// `convert_ANY_sublink_to_join` (never under NOT): the subquery becomes
-/// a range table entry; the join and that entry's rtindex.
+/// `convert_ANY_sublink_to_join` (`under_not`: NOT IN, an anti join,
+/// only if nothing on either side can be NULL): the subquery becomes a
+/// range table entry; the join and that entry's rtindex.
 fn convert_any(
     cat: &CatalogSnapshot,
     q: &mut Query,
     s: &SubLink,
+    under_not: bool,
     available: &BTreeSet<usize>,
-) -> Option<(JoinTree, usize)> {
+    nulled: &BTreeSet<usize>,
+) -> Option<JoinTree> {
     let sub = &s.subselect;
+    if under_not && (!testexpr_not_nullable(cat, q, s, nulled) || !outputs_not_nullable(cat, sub)) {
+        return None;
+    }
     if !query_level_varnos(sub, 1).is_subset(available) {
         return None;
     }
     let test = s.testexpr.as_ref()?;
     let upper = level_varnos(test, 0);
     if upper.is_empty() || !upper.is_subset(available) || func_volatility(cat, test, b'v') {
-        return None;
-    }
-    // ponytail: convert_VALUES_to_ANY would make it `= ANY (array)`
-    if simple_values(sub).is_some() {
         return None;
     }
     let outs: Vec<&TargetEntry> = sub.target_list.iter().filter(|t| !t.resjunk).collect();
@@ -337,17 +420,264 @@ fn convert_any(
             colnames,
         },
     ));
-    Some((
-        JoinTree {
-            jointype: JoinType::Semi,
-            larg: JoinNode::Rel(0),
-            rarg: JoinNode::Rel(rti),
-            quals: Some(quals),
-            rtindex: 0,
-            info: Default::default(),
+    let rtindex = if under_not { add_antijoin_rte(q) } else { 0 };
+    Some(JoinTree {
+        jointype: if under_not {
+            JoinType::Anti
+        } else {
+            JoinType::Semi
         },
-        rti,
-    ))
+        larg: JoinNode::Rel(0),
+        rarg: JoinNode::Rel(rti),
+        quals: Some(quals),
+        rtindex,
+        info: Default::default(),
+    })
+}
+
+/// `sublink_testexpr_is_not_nullable`: the NOT IN's comparisons are
+/// operators of a btree or hash family (`op_is_safe_index_member`) between
+/// non-nullable outer expressions and the bare subquery outputs.
+fn testexpr_not_nullable(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    s: &SubLink,
+    nulled: &BTreeSet<usize>,
+) -> bool {
+    let safe = |opno: Oid| {
+        cat.amops_of(opno)
+            .any(|a| a.amopmethod == BTREE_AM_OID || a.amopmethod == super::HASH_AM_OID)
+    };
+    let mut pairs: Vec<(&Expr, &Expr)> = Vec::new();
+    let op = |e: &Expr| matches!(e, Expr::Op(o) if o.args.len() == 2 && safe(o.opno));
+    let Some(test) = s.testexpr.as_ref() else {
+        return false;
+    };
+    match test {
+        Expr::Op(o) if op(test) => pairs.push((&o.args[0], &o.args[1])),
+        Expr::Bool(b) if b.boolop != BoolExprType::Not => {
+            for a in &b.args {
+                let Expr::Op(o) = a else { return false };
+                if !op(a) {
+                    return false;
+                }
+                pairs.push((&o.args[0], &o.args[1]));
+            }
+        }
+        Expr::RowCompare(rc) if rc.opnos.iter().all(|&o| safe(o)) => {
+            pairs.extend(rc.largs.iter().zip(&rc.rargs));
+        }
+        _ => return false,
+    }
+    // every inner operand a possibly-relabeled sublink Param
+    let bare = |mut e: &Expr| {
+        while let Expr::Relabel(r) = e {
+            e = &r.arg;
+        }
+        matches!(e, Expr::Param(p) if p.paramkind == ParamKind::Sublink)
+    };
+    pairs
+        .iter()
+        .all(|(l, r)| bare(r) && nonnullable(cat, q, nulled, &flatten_aliases(q, l)))
+}
+
+/// `query_outputs_are_not_nullable`: every output column of `sub` is
+/// provably non-NULL (NOT NULL columns not nulled by outer joins, or Vars
+/// a strict WHERE / inner ON qual rejects NULLs of).
+fn outputs_not_nullable(cat: &CatalogSnapshot, sub: &Query) -> bool {
+    if sub.set_operations.is_some() || !sub.grouping_sets.is_empty() {
+        return false;
+    }
+    let mut nulled = BTreeSet::new();
+    (sub.jointree.fromlist.iter()).for_each(|n| super::nullable(n, &mut nulled));
+    let mut safe_vars: Option<Vec<(usize, i16)>> = None;
+    for t in sub.target_list.iter().filter(|t| !t.resjunk) {
+        let mut e = &t.expr;
+        while let Expr::Relabel(r) = e {
+            e = &r.arg;
+        }
+        let e = flatten_aliases(sub, e);
+        if nonnullable(cat, sub, &nulled, &e) {
+            continue;
+        }
+        let Expr::Var(v) = &e else { return false };
+        if v.varlevelsup != 0 {
+            return false;
+        }
+        let vars = safe_vars.get_or_insert_with(|| {
+            let mut quals = Vec::new();
+            safe_quals(&sub.jointree.fromlist, &mut quals);
+            quals.extend(sub.jointree.quals.iter().cloned());
+            (quals.iter())
+                .flat_map(|q| {
+                    super::outerjoin::nonnullable_of(cat, sub, Some(&flatten_aliases(sub, q)))
+                })
+                .collect()
+        });
+        if !vars.contains(&(v.varno, v.varattno)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `find_subquery_safe_quals`: the ON quals of joins not below the
+/// nullable side of an outer join.
+fn safe_quals(list: &[JoinNode], out: &mut Vec<Expr>) {
+    for n in list {
+        let JoinNode::Join(j) = n else { continue };
+        match j.jointype {
+            JoinType::Inner => {
+                safe_quals(std::slice::from_ref(&j.larg), out);
+                safe_quals(std::slice::from_ref(&j.rarg), out);
+                out.extend(j.quals.iter().cloned());
+            }
+            JoinType::Left | JoinType::Semi | JoinType::Anti => {
+                safe_quals(std::slice::from_ref(&j.larg), out)
+            }
+            JoinType::Right => safe_quals(std::slice::from_ref(&j.rarg), out),
+            _ => {}
+        }
+    }
+}
+
+/// `flatten_join_alias_vars` and `flatten_group_exprs` of `e`.
+fn flatten_aliases(q: &Query, e: &Expr) -> Expr {
+    let mut e = e.clone();
+    crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+        if v.varlevelsup != d || v.varattno <= 0 {
+            return None;
+        }
+        let k = v.varattno as usize - 1;
+        let x = match &q.rte(v.varno).kind {
+            RteKind::Group { exprs } => exprs.get(k)?,
+            RteKind::Join { aliasvars, .. } => aliasvars.get(k)?,
+            _ => return None,
+        };
+        Some(crate::nodes::read::level_copy(&flatten_aliases(q, x), d))
+    });
+    e
+}
+
+/// `expr_is_nonnullable`: a NOT NULL column (`var_is_nonnullable`: of a
+/// relation without inheritance children, not nulled by an outer join of
+/// `q`'s, in `nulled`) or an expression of such that can't be NULL.
+fn nonnullable(cat: &CatalogSnapshot, q: &Query, nulled: &BTreeSet<usize>, e: &Expr) -> bool {
+    let nn = |e: &Expr| nonnullable(cat, q, nulled, e);
+    match e {
+        Expr::Var(v) => {
+            if v.varlevelsup != 0
+                || nulled.contains(&v.varno)
+                || v.varreturningtype != ReturningType::Default
+                || v.varattno == 0
+            {
+                return false;
+            }
+            if v.varattno < 0 {
+                return true;
+            }
+            let RteKind::Relation {
+                relid,
+                relkind,
+                inh,
+            } = q.rte(v.varno).kind
+            else {
+                return false;
+            };
+            if inh && relkind != b'p' && cat.rel(relid).is_some_and(|r| r.relhassubclass) {
+                return false;
+            }
+            cat.attribute(relid, v.varattno).is_some_and(|a| {
+                cat.att_not_null_valid(a) && !(relkind == b'p' && a.attgenerated == b'v')
+            })
+        }
+        Expr::Const(k) => k.value.is_some(),
+        Expr::Coalesce(c) => c.args.iter().any(nn),
+        Expr::MinMax(m) => m.args.iter().any(nn),
+        Expr::Case(c) => nn(&c.defresult) && c.args.iter().all(|w| nn(&w.result)),
+        Expr::Array(_) | Expr::NullTest(_) | Expr::BooleanTest(_) => true,
+        Expr::Relabel(r) => nn(&r.arg),
+        _ => false,
+    }
+}
+
+/// `convert_VALUES_to_ANY`: `x op ANY (VALUES (c1), (c2), ...)` of two or
+/// more rows that are constants (after folding) is `x op ANY ('{c1,c2}')`.
+fn values_to_any(cat: &CatalogSnapshot, s: &SubLink) -> Option<Expr> {
+    let v = &s.subselect;
+    // (a test folded to a constant already: stock folds after this, so
+    // the array it makes folds to that constant)
+    if let Some(k @ Expr::Const(_)) = &s.testexpr
+        && v.target_list.len() == 1
+        && v.limit_count.is_none()
+        && v.limit_offset.is_none()
+        && let [rte] = &v.rtable[..]
+        && let RteKind::Values { lists, .. } = &rte.kind
+        && lists.len() >= 2
+        && !lists
+            .iter()
+            .flatten()
+            .any(|e| func_volatility(cat, e, b'v'))
+    {
+        return Some(k.clone());
+    }
+    let Some(Expr::Op(o)) = s.testexpr.as_ref() else {
+        return None;
+    };
+    if o.args.len() != 2
+        || v.target_list.len() > 1
+        || v.limit_count.is_some()
+        || v.limit_offset.is_some()
+        || !v.sort_clause.is_empty()
+        || v.rtable.len() != 1
+    {
+        return None;
+    }
+    let RteKind::Values { lists, .. } = &v.rtable[0].kind else {
+        return None;
+    };
+    if lists.len() < 2
+        || lists
+            .iter()
+            .flatten()
+            .any(|e| func_volatility(cat, e, b'v'))
+    {
+        return None;
+    }
+    let rightop = &o.args[1];
+    let mut exprs = Vec::new();
+    for l in lists {
+        let mut value = rightop.clone();
+        sublink_params_to_vars(&mut value, &|id| (id == 1).then(|| l[0].clone()));
+        super::fold_consts(cat, &mut value);
+        if !matches!(value, Expr::Const(_)) {
+            return None;
+        }
+        exprs.push(value);
+    }
+    // make_SAOP_expr
+    let ct = rightop.typ();
+    let at = cat.typ(ct).map_or(0, |t| t.typarray);
+    if at == 0 {
+        return None;
+    }
+    let mut arr = Expr::Array(ArrayExpr {
+        array_typeid: at,
+        array_collid: v.target_list.first()?.expr.collation(),
+        element_typeid: ct,
+        elements: exprs,
+        multidims: false,
+        location: Loc(-1),
+    });
+    super::fold_consts(cat, &mut arr);
+    Some(Expr::ScalarArrayOp(ScalarArrayOpExpr {
+        opno: o.opno,
+        opfuncid: o.opfuncid,
+        use_or: true,
+        inputcollid: o.inputcollid,
+        args: vec![o.args[0].clone(), arr],
+        location: Loc(-1),
+    }))
 }
 
 /// `convert_testexpr`: the sublink's output Params become `f`'s Vars.
@@ -415,7 +745,12 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
     merge_level(q, &mut sub);
     let tlist = std::mem::take(&mut sub.target_list);
     let rarg = from_node(std::mem::take(&mut sub.jointree.fromlist));
-    let Some(j) = find_semi(&mut q.jointree.fromlist[0], rti) else {
+    let Some(j) = q
+        .jointree
+        .fromlist
+        .iter_mut()
+        .find_map(|n| find_semi(n, rti))
+    else {
         return;
     };
     j.rarg = rarg;
@@ -439,8 +774,8 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
 /// The semi join whose right side is `rti`.
 fn find_semi(n: &mut JoinNode, rti: usize) -> Option<&mut JoinTree> {
     let JoinNode::Join(j) = n else { return None };
-    if j.jointype == JoinType::Semi && j.rarg == JoinNode::Rel(rti) {
+    if matches!(j.jointype, JoinType::Semi | JoinType::Anti) && j.rarg == JoinNode::Rel(rti) {
         return Some(j);
     }
-    find_semi(&mut j.larg, rti)
+    find_semi(&mut j.larg, rti).or_else(|| find_semi(&mut j.rarg, rti))
 }

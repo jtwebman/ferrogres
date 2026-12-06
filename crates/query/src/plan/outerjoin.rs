@@ -113,7 +113,7 @@ fn is_virtual(cat: &CatalogSnapshot, q: &Query, v: &VarId) -> bool {
         if cat.attribute(*relid, v.1).is_some_and(|a| a.attgenerated == b'v'))
 }
 
-fn nonnullable_of(cat: &CatalogSnapshot, q: &Query, e: Option<&Expr>) -> Vec<VarId> {
+pub(super) fn nonnullable_of(cat: &CatalogSnapshot, q: &Query, e: Option<&Expr>) -> Vec<VarId> {
     let mut out = Vec::new();
     if let Some(e) = e {
         nonnullable(cat, q, e, true, &mut out);
@@ -185,6 +185,54 @@ pub(super) fn reduce_outer_joins(cat: &CatalogSnapshot, q: &mut Query) {
         q.jointree.quals = strip_quals(q.jointree.quals.take(), &anti);
     }
     q.jointree.fromlist = fromlist;
+    // matches initsplan.c restriction_is_always_true: `x IS NOT NULL` of a
+    // NOT NULL column no outer join nulls any more
+    fn on_quals(cat: &CatalogSnapshot, q: &Query, n: &mut JoinNode) {
+        let JoinNode::Join(j) = n else { return };
+        on_quals(cat, q, &mut j.larg);
+        on_quals(cat, q, &mut j.rarg);
+        let mut nulled = BTreeSet::new();
+        super::nullable(&j.larg, &mut nulled);
+        super::nullable(&j.rarg, &mut nulled);
+        j.quals = drop_true_nulltests(cat, q, &nulled, j.quals.take());
+    }
+    let mut fromlist = std::mem::take(&mut q.jointree.fromlist);
+    let mut nulled = BTreeSet::new();
+    for n in &mut fromlist {
+        on_quals(cat, q, n);
+        super::nullable(n, &mut nulled);
+    }
+    let w = q.jointree.quals.take();
+    q.jointree.quals = drop_true_nulltests(cat, q, &nulled, w);
+    q.jointree.fromlist = fromlist;
+}
+
+/// A NOT NULL column (or a system column) of a table without inheritance
+/// children, not nulled by an outer join (`nulled`).
+fn notnull_col(cat: &CatalogSnapshot, q: &Query, nulled: &BTreeSet<usize>, v: &VarId) -> bool {
+    !nulled.contains(&v.0)
+        && (v.1 < 0
+            || matches!(&q.rte(v.0).kind, RteKind::Relation { relid, inh, relkind }
+                if !(*inh && *relkind != b'p'
+                    && cat.rel(*relid).is_some_and(|c| c.relhassubclass))
+                    && cat.attribute(*relid, v.1).is_some_and(|a| cat.att_not_null_valid(a))))
+}
+
+fn drop_true_nulltests(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    nulled: &BTreeSet<usize>,
+    quals: Option<Expr>,
+) -> Option<Expr> {
+    let mut cs = Vec::new();
+    super::conjuncts(quals?, &mut cs);
+    cs.retain(|c| {
+        !matches!(c, Expr::NullTest(n)
+            if n.nulltesttype == NullTestType::IsNotNull && !n.argisrow
+                && matches!(&*n.arg, Expr::Var(v) if v.varlevelsup == 0 && v.varattno != 0
+                    && notnull_col(cat, q, nulled, &(v.varno, v.varattno))))
+    });
+    (!cs.is_empty()).then(|| super::sublinks::and_of(cs))
 }
 
 /// matches prepjointree.c `remove_redundant_nullability_quals`: an
@@ -251,17 +299,9 @@ fn pass2(
         super::nullable(&j.rarg, &mut nested);
         // has_notnull_forced_var: a NOT NULL column (or a system column)
         // of a table on the nullable side
-        let notnull = |v: &VarId| {
-            !nested.contains(&v.0)
-                && (v.1 < 0
-                    || matches!(&q.rte(v.0).kind, RteKind::Relation { relid, inh, relkind }
-                        if !(*inh && *relkind != b'p'
-                            && cat.rel(*relid).is_some_and(|c| c.relhassubclass))
-                            && cat.attribute(*relid, v.1).is_some_and(|a| cat.att_not_null_valid(a))))
-        };
         if forced
             .iter()
-            .any(|v| r.contains(&v.0) && (nnv.contains(v) || notnull(v)))
+            .any(|v| r.contains(&v.0) && (nnv.contains(v) || notnull_col(cat, q, &nested, v)))
         {
             jt = JoinType::Anti;
             anti.extend(r.iter().copied());

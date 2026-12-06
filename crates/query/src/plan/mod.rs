@@ -107,6 +107,9 @@ pub struct Planned {
     pub nworktables: usize,
     /// Per materialized WITH query: its plan name and query level.
     pub cte_info: Vec<(String, usize)>,
+    /// Per materialized WITH query: the `PARAM_EXEC` parameters of outer
+    /// levels it reads (its `extParam`): a rescan that changes one resets it.
+    pub cte_params: Vec<Vec<usize>>,
     /// What EXPLAIN shows of each query level, in the order the levels
     /// were planned (the statement's own level is last).
     pub levels: Vec<Level>,
@@ -315,6 +318,10 @@ struct Glob<'a> {
     limit_hint: Option<cost::LimitArgs>,
     /// `parallelModeOK` ([`parallel::mode_ok`]).
     parallel_ok: bool,
+    /// Every (level, parameter) [`Glob::param_for`] handed out, in order.
+    param_log: Vec<(usize, usize)>,
+    /// [`Planned::cte_params`].
+    cte_params: Vec<Vec<usize>>,
 }
 
 impl Glob<'_> {
@@ -335,6 +342,7 @@ impl Glob<'_> {
                 id
             }
         };
+        self.param_log.push((lvl, id));
         Expr::Param(Param {
             paramkind: ParamKind::Exec,
             paramid: id,
@@ -448,6 +456,8 @@ fn plan_inner<'a>(
         exists: false,
         limit_hint: None,
         parallel_ok: parallel::mode_ok(cat, env, q),
+        param_log: Vec::new(),
+        cte_params: Vec::new(),
     };
     let (plan, _) = plan_query(&mut g, q)?;
     let plan = parallel::debug_gather(cat, env, g.parallel_ok, plan);
@@ -461,6 +471,7 @@ fn plan_inner<'a>(
             .collect(),
         nworktables: g.nworktables,
         cte_info: g.cte_info,
+        cte_params: g.cte_params,
         levels: g.done_levels,
         expr_stats_denied: Vec::new(),
     })
@@ -623,7 +634,39 @@ fn cte_inlinable(cat: &CatalogSnapshot, cte: &CommonTableExpr) -> bool {
         || (cte.materialized == CteMaterialize::Default && cte.refcount == 1))
         && !cte.recursive
         && !contain_dml(&cte.query)
+        && (cte.refcount <= 1 || !outer_selfref(&cte.query, 1))
         && !has_volatile(cat, &cte.query)
+}
+
+/// `contain_outer_selfref`: `q` (`depth` levels below the WITH item's
+/// query, counting it) reads a recursive WITH query's working table from
+/// outside it.
+fn outer_selfref(q: &Query, depth: u32) -> bool {
+    let mut found = q.rtable.iter().any(|r| match &r.kind {
+        RteKind::Cte {
+            self_reference: true,
+            levelsup,
+            ..
+        } => *levelsup >= depth,
+        RteKind::Subquery(sq) => outer_selfref(sq, depth + 1),
+        _ => false,
+    }) || q
+        .cte_list
+        .iter()
+        .any(|c| outer_selfref(&c.query, depth + 1));
+    for e in q.exprs() {
+        // (a sublink's own sublinks: in the recursion)
+        walk_expr(e, 0, &mut |e, d| {
+            if let Expr::SubLink(s) = e
+                && d == 0
+                && outer_selfref(&s.subselect, depth + 1)
+            {
+                found = true;
+            }
+            !found
+        });
+    }
+    found
 }
 
 /// The query's WITH items: inlined, or planned once (SS_process_ctes).
@@ -644,6 +687,9 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
         }
         let id = g.ctes.len();
         g.ctes.push(None);
+        g.cte_params.push(Vec::new());
+        // (by id: the WITH items planned inside this one come after it)
+        g.cte_info.push((String::new(), 0));
         let wt = cte.recursive.then(|| {
             g.nworktables += 1;
             g.nworktables - 1
@@ -662,9 +708,18 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
         ));
         g.recursive = wt;
         let name = g.choose_plan_name(&cte.ctename, false);
+        let logged = g.param_log.len();
         let (p, _, level) = plan_child(g, &cte.query)?;
         g.ctes[id] = Some(p);
-        g.cte_info.push((name, level));
+        // the parameters of levels outside the item's own
+        let mut ext: Vec<usize> = (g.param_log[logged..].iter())
+            .filter(|&&(l, _)| l <= cur)
+            .map(|&(_, p)| p)
+            .collect();
+        ext.sort_unstable();
+        ext.dedup();
+        g.cte_params[id] = ext;
+        g.cte_info[id] = (name, level);
         g.level_ctes[cur].push(id);
     }
     Ok(())
@@ -1418,12 +1473,14 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.command_type == CmdType::Merge {
         merge::merge_join(&mut q);
     }
+    // (the sublinks pulled up are folded again below, like stock's
+    // preprocess_expression after pull_up_sublinks)
+    let fold = g.env.and_then(|e| e.fold);
+    let before = fold.map(|_| (q.rtable.clone(), q.jointree.clone()));
     if g.env.is_some() {
         sublinks::pull_up_sublinks(g.cat, &mut q);
     }
     inline_ctes(g, &mut q)?;
-    let fold = g.env.and_then(|e| e.fold);
-    let before = fold.map(|_| (q.rtable.clone(), q.jointree.clone()));
     let mut phv_rels = BTreeSet::new();
     if g.env.is_some() {
         let n0 = q.rtable.len();

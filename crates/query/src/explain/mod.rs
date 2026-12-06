@@ -866,8 +866,7 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 // a projection of just the scan's columns, in order, is
                 // the subquery's own (set operation inputs: their
                 // computed columns show as computed there)
-                if *scanrelid == SETOP_VARNO
-                    && let Some((t, _, _)) = proj
+                if let Some((t, _, _)) = proj
                     && t.len() == *ncols
                     && (t.iter().enumerate()).all(|(i, e)| {
                         matches!(e, Expr::Var(v) if v.varno == *scanrelid && v.varattno as usize == i + 1)
@@ -2391,7 +2390,10 @@ impl<'a> Ex<'a> {
         // members, then SubPlans.
         let mut kids: Vec<Kid<'a>> = Vec::new();
         if top {
-            for &id in &self.p.levels[lvl].ctes {
+            // (and those of the levels of folded Subquery Scans:
+            // clean_up_removed_plan_level keeps their InitPlans)
+            let levels: Vec<usize> = (sh.folded.iter().map(|&(_, l)| l)).chain([lvl]).collect();
+            for &id in levels.iter().flat_map(|&l| &self.p.levels[l].ctes) {
                 if self.printed.insert(usize::MAX - id) {
                     let (name, l) = &self.p.cte_info[id];
                     kids.push((
@@ -2889,8 +2891,32 @@ impl<'a> Ex<'a> {
                         ..
                     }
                 ) && matches!(&*c.expr, Expr::Var(v) if v.varno == PARTIAL_VARNO);
+                // matches setrefs.c set_dummy_tlist_references: a
+                // non-projecting node keeps its input's Consts as Consts
+                // (not a PlaceHolderVar's: a join's Project computes those)
+                fn source(p: &Plan) -> Option<&Plan> {
+                    match p {
+                        Plan::Sort { child, .. }
+                        | Plan::Material { child, .. }
+                        | Plan::Unique { child, .. }
+                        | Plan::Limit { child, .. }
+                        | Plan::LockRows { child, .. }
+                        | Plan::Gather { child, .. } => source(child),
+                        Plan::SetOp { left, .. } => source(left),
+                        Plan::Result { .. } => Some(p),
+                        _ => None,
+                    }
+                }
+                // (in a grouping sets query a grouped constant is a
+                // PlaceHolderVar, flatten_group_exprs: a reference)
+                let own_const = matches!(&*c.expr, Expr::Const(_))
+                    && !matches!(sh.p, Plan::Result { .. })
+                    && source(sh.p).is_some()
+                    && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets);
                 if matches!(sh.p, Plan::ProjectSet { .. }) {
                     self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
+                } else if own_const {
+                    self.deparse(&c.expr, c.ctx, c.lvl, prefix, false)
                 } else if own_partial {
                     let s = self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
                     match s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
