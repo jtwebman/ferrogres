@@ -272,7 +272,9 @@ fn start() -> Result<(), PgError> {
     let cluster =
         Arc::new(Cluster::startup(&data_dir, wal, nbuffers, &mut |m| log(&m)).map_err(fatal)?);
     cluster.set_max_locks_per_transaction(guc.int("max_locks_per_transaction"));
-    cluster.set_max_prepared_xacts(guc.int("max_prepared_transactions"));
+    (cluster)
+        .set_max_prepared_xacts(guc.int("max_prepared_transactions"))
+        .map_err(fatal)?;
     runtime_gucs(&mut guc, &data_dir, &cluster);
     let port = guc.int("port") as u16;
     let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);

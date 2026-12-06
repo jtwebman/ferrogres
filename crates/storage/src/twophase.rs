@@ -405,6 +405,17 @@ pub(crate) fn read_dir(
     Ok(out)
 }
 
+fn too_many(max: i32) -> PgError {
+    error!(
+        sqlstate::OUT_OF_MEMORY,
+        "maximum number of prepared transactions reached"
+    )
+    .hint(
+        "Increase \"max_prepared_transactions\" (currently %d).",
+        errors::args![max],
+    )
+}
+
 impl TwoPhase {
     fn list(&self) -> std::sync::MutexGuard<'_, Vec<GlobalXact>> {
         self.list.lock().unwrap_or_else(|e| e.into_inner())
@@ -412,9 +423,14 @@ impl TwoPhase {
 }
 
 impl Cluster {
-    /// `max_prepared_transactions`.
-    pub fn set_max_prepared_xacts(&self, n: i32) {
+    /// `max_prepared_transactions`; at startup, an error if more
+    /// transactions were restored (`PrepareRedoAdd` finding no free slot).
+    pub fn set_max_prepared_xacts(&self, n: i32) -> Result<()> {
         self.twophase.max.store(n, Ordering::Relaxed);
+        if self.twophase.list().len() > n.max(0) as usize {
+            return Err(too_many(n));
+        }
+        Ok(())
     }
 
     /// The prepared transactions' lock owners, with their xids.
@@ -465,14 +481,7 @@ impl Cluster {
             ));
         }
         if list.len() >= max as usize {
-            return Err(error!(
-                sqlstate::OUT_OF_MEMORY,
-                "maximum number of prepared transactions reached"
-            )
-            .hint(
-                "Increase \"max_prepared_transactions\" (currently %d).",
-                errors::args![max],
-            ));
+            return Err(too_many(max));
         }
         let (fxid, info, lock_owner, state, prepare_end) = f()?;
         list.push(GlobalXact {
