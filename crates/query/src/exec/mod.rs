@@ -2422,7 +2422,7 @@ impl<'a> NestLoop {
         while let Some(r) = n.next(cx)? {
             self.inner.push(r);
         }
-        self.inner_matched = vec![false; self.inner.len()];
+        self.inner_matched.resize(self.inner.len(), false);
         Ok(())
     }
 
@@ -2455,9 +2455,6 @@ impl<'a> NestLoop {
             if self.cur.is_none() {
                 match self.outer.next(cx)? {
                     Some(r) => {
-                        if let Some(mut n) = self.lazy.take() {
-                            self.load(&mut n, cx)?;
-                        }
                         if let Some(p) = &self.inner_plan {
                             // nestloop params: run the LATERAL side for this row.
                             // ponytail: materialized WITH queries inside it are
@@ -2526,7 +2523,23 @@ impl<'a> NestLoop {
                 }
             }
             let outer = self.cur.as_ref().unwrap();
-            while self.pos < self.inner.len() {
+            loop {
+                // the first pass reads the inner side as it goes, as
+                // stock's rescanned inner (a Material) does
+                if self.pos == self.inner.len()
+                    && let Some(n) = &mut self.lazy
+                {
+                    match n.next(cx)? {
+                        Some(r) => {
+                            self.inner.push(r);
+                            self.inner_matched.push(false);
+                        }
+                        None => self.lazy = None,
+                    }
+                }
+                if self.pos >= self.inner.len() {
+                    break;
+                }
                 cx.check_cancel()?;
                 let j = self.pos;
                 self.pos += 1;
@@ -2539,7 +2552,7 @@ impl<'a> NestLoop {
                     // matched outer row, semi joins stop at the first match.
                     match self.jointype {
                         JoinType::Anti => break,
-                        JoinType::Semi => self.pos = self.inner.len(),
+                        JoinType::Semi => self.pos = usize::MAX,
                         _ => {}
                     }
                     if qual_n(&self.qual, &row, cx, 2)? {

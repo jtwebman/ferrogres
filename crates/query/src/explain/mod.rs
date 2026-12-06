@@ -1122,6 +1122,9 @@ pub struct Estimator<'a> {
     pub(crate) roots: HashSet<*const Plan>,
     /// Per Append with initial pruning: the children that survive it.
     pruned: HashMap<*const Plan, Vec<bool>>,
+    /// (level, rti) of the relations initial pruning removed
+    /// (`es_unpruned_relids`' complement).
+    pruned_rtis: HashSet<(usize, usize)>,
     /// Per finished query level, and for the one being planned
     /// (`LVL`): the attnums used above each scan (`reltarget`).
     pub(crate) reltargets: Vec<&'a HashMap<usize, crate::plan::AttSet>>,
@@ -1145,6 +1148,7 @@ impl<'a> Estimator<'a> {
             subqs: RefCell::default(),
             roots: HashSet::new(),
             pruned: HashMap::new(),
+            pruned_rtis: HashSet::new(),
             reltargets: Vec::new(),
             reltarget_cur: None,
             expr_stats_denied: &[],
@@ -1458,8 +1462,18 @@ impl<'a> Ex<'a> {
             Plan::SubqueryScan { scanrelid, .. } if *scanrelid != SETOP_VARNO => {
                 used.insert((lvl, *scanrelid));
             }
-            Plan::ModifyTable { rti, .. } => {
+            Plan::ModifyTable {
+                rti,
+                returning,
+                children,
+                ..
+            } => {
                 used.insert((lvl, *rti));
+                // ExplainPreScanNode: RETURNING's Vars are the first result
+                // relation's
+                if let (false, Some(c)) = (returning.is_empty(), children.first()) {
+                    used.insert((lvl, c.rti));
+                }
             }
             // A one-partition Append is removed (setrefs.c), the parent
             // with it.
@@ -1477,6 +1491,15 @@ impl<'a> Ex<'a> {
                     cx.ext_params = self.ext_params.clone();
                     let mask = crate::plan::partprune::initial_mask(&cx, pr, *apprelid)
                         .unwrap_or_else(|_| vec![true; children.len()]);
+                    fn scans(p: &Plan, lvl: usize, out: &mut HashSet<(usize, usize)>) {
+                        out.extend(deparse::scanrelid(p).map(|r| (lvl, r)));
+                        same_level_children(p)
+                            .into_iter()
+                            .for_each(|c| scans(c, lvl, out));
+                    }
+                    for (c, _) in children.iter().zip(&mask).filter(|(_, k)| !**k) {
+                        scans(c, lvl, &mut self.pruned_rtis);
+                    }
                     self.pruned.insert(p as *const Plan, mask);
                 }
             }
@@ -3520,12 +3543,16 @@ impl<'a> Ex<'a> {
                 }
             }
             // show_modifytable_info: the target tables of an inherited
-            // UPDATE/DELETE.
+            // UPDATE/DELETE, those initial pruning left (labeltargets;
+            // matches nodeModifyTable.c ExecInitModifyTable's es_unpruned_relids).
             Plan::ModifyTable {
                 operation,
                 children,
                 ..
-            } if !children.is_empty() => {
+            } if children
+                .iter()
+                .any(|c| !self.pruned_rtis.contains(&(lvl, c.rti))) =>
+            {
                 let op = match operation {
                     CmdType::Update => "Update",
                     CmdType::Delete => "Delete",
@@ -3534,7 +3561,10 @@ impl<'a> Ex<'a> {
                 };
                 self.out
                     .open_group("Target Tables", Some("Target Tables"), false);
-                for c in children {
+                let kept: Vec<&InhChild> = (children.iter())
+                    .filter(|c| !self.pruned_rtis.contains(&(lvl, c.rti)))
+                    .collect();
+                for c in kept {
                     self.out.open_group("Target Table", None, true);
                     let text = self.out.format == Format::Text;
                     if text {

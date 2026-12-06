@@ -92,6 +92,10 @@ struct Gen<'a> {
     contradictory: bool,
     mutable: bool,
     exec_param: bool,
+    /// The session's date/time settings, for a stable cross-type
+    /// comparison function (`timestamp_cmp_timestamptz`); `None` when
+    /// planning, which evaluates nothing.
+    dt: Option<&'a types::DateTimeConfig>,
 }
 
 /// What the scan's quals leave of a partition tree.
@@ -119,6 +123,7 @@ pub(crate) fn prune(
     quals: &[Expr],
     target: Target,
     eval: &mut dyn FnMut(&Expr) -> Result<Option<Datum>>,
+    dt: Option<&types::DateTimeConfig>,
 ) -> Result<Pruned> {
     let mut out = Pruned {
         leaves: Vec::new(),
@@ -126,7 +131,7 @@ pub(crate) fn prune(
         exec_param: false,
         contradictory: false,
     };
-    level(cat, root, root, rti, quals, target, eval, &mut out)?;
+    level(cat, root, root, rti, quals, target, eval, dt, &mut out)?;
     Ok(out)
 }
 
@@ -160,7 +165,15 @@ fn mask(
     use crate::exec::expr::{Layout, compile};
     let cat = cx.io.cat;
     let mut eval = |e: &Expr| compile(cat, e, &Layout::new())?.eval(&[], cx, None);
-    let pr = prune(cat, p.relid, rti, &p.quals, target, &mut eval)?;
+    let pr = prune(
+        cat,
+        p.relid,
+        rti,
+        &p.quals,
+        target,
+        &mut eval,
+        Some(cx.io.dt),
+    )?;
     Ok(p.parts.iter().map(|o| pr.leaves.contains(o)).collect())
 }
 
@@ -173,6 +186,7 @@ fn level(
     quals: &[Expr],
     target: Target,
     eval: &mut dyn FnMut(&Expr) -> Result<Option<Datum>>,
+    dt: Option<&types::DateTimeConfig>,
     out: &mut Pruned,
 ) -> Result<()> {
     let key = crate::partition::part_key(cat, rel)?;
@@ -211,6 +225,7 @@ fn level(
         contradictory: false,
         mutable: false,
         exec_param: false,
+        dt,
     };
     let nparts = desc.oids.len();
     let parts: Vec<usize> = if quals.is_empty() {
@@ -242,7 +257,7 @@ fn level(
         if desc.is_leaf[p] {
             out.leaves.push(desc.oids[p]);
         } else {
-            level(cat, root, desc.oids[p], rti, quals, target, eval, out)?;
+            level(cat, root, desc.oids[p], rti, quals, target, eval, dt, out)?;
         }
     }
     Ok(())
@@ -601,6 +616,14 @@ impl Gen<'_> {
         true
     }
 
+    /// A comparison function that reads the session's date/time settings
+    /// (`timestamp_cmp_timestamptz`: stable, so only for run-time pruning).
+    fn session_support(&self, f: Oid) -> Option<Support> {
+        let dt = self.dt?.clone();
+        let cx = types::builtin_cx(&self.cat.proc(f)?.prosrc)?;
+        Some(Support::new(move |a| cx(a, &dt)))
+    }
+
     fn volatility(&self, f: Oid) -> u8 {
         self.cat.proc(f).map_or(b'v', |p| p.provolatile)
     }
@@ -743,7 +766,7 @@ impl Gen<'_> {
                         } else {
                             self.cat.cmp_support(p.amproc, op_righttype)
                         };
-                        f.ok().flatten()
+                        f.ok().flatten().or_else(|| self.session_support(p.amproc))
                     })
                 };
                 let Some(cmpfn) = cmpfn else {

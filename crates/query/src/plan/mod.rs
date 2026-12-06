@@ -6318,6 +6318,7 @@ impl Planner<'_, '_> {
                     &qual,
                     partprune::Target::Planner,
                     &mut |_| unreachable!("the planner prunes with constants only"),
+                    None,
                 )?;
                 self.inh
                     .get_mut(&rti)
@@ -6356,22 +6357,27 @@ impl Planner<'_, '_> {
                     &qual,
                     partprune::Target::Check,
                     &mut |_| unreachable!("checking evaluates nothing"),
+                    None,
                 )?
             } else {
                 Default::default()
             };
             // (setrefs.c removes an Append of one member, its pruning too)
             if (rt.mutable || rt.exec_param) && !rt.contradictory && self.inh[&rti].len() > 1 {
-                let parts: Vec<Oid> = self.inh[&rti].iter().map(|c| c.relid).collect();
                 let mut scan = self.inh_scan(rti, qual.clone())?;
-                if let Plan::Append { prune, .. } = &mut scan {
-                    *prune = Some(Box::new(AppendPrune {
-                        relid,
-                        quals: qual,
-                        parts,
-                        initial: rt.mutable,
-                        exec: rt.exec_param,
-                    }));
+                let pr = AppendPrune {
+                    relid,
+                    quals: qual,
+                    parts: Vec::new(),
+                    initial: rt.mutable,
+                    exec: rt.exec_param,
+                };
+                // every Append of the members (a Parallel Append under a
+                // Gather too, its children in cost order)
+                let members = &self.inh[&rti];
+                attach_prune(&mut scan, rti, members, &pr);
+                if let Some(p) = self.partial.as_mut() {
+                    attach_prune(p, rti, members, &pr);
                 }
                 return Ok((scan, Vec::new()));
             }
@@ -7832,4 +7838,42 @@ fn function_columns(
 fn is_inh_parent(cat: &CatalogSnapshot, k: &RteKind) -> bool {
     matches!(*k, RteKind::Relation { relkind, relid, inh: true, .. }
         if relkind == b'p' || cat.rel(relid).is_some_and(|c| c.relhassubclass))
+}
+
+/// Sets `pr` as the run-time pruning of each Append of parent `rti`'s
+/// `members` in `p` (through a Gather), each child's partition found from
+/// the member table it scans.
+fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune) {
+    fn member(p: &Plan, members: &[InhChild]) -> Option<Oid> {
+        let r = match p {
+            Plan::SeqScan { scanrelid, .. }
+            | Plan::IndexScan { scanrelid, .. }
+            | Plan::BitmapHeapScan { scanrelid, .. }
+            | Plan::TidScan { scanrelid, .. } => *scanrelid,
+            _ => {
+                return crate::explain::plan_children(p)
+                    .into_iter()
+                    .find_map(|c| member(c, members));
+            }
+        };
+        members.iter().find(|c| c.rti == r).map(|c| c.relid)
+    }
+    match p {
+        Plan::Append {
+            apprelid,
+            children,
+            prune,
+            ..
+        } if *apprelid == rti && prune.is_none() => {
+            let parts: Option<Vec<Oid>> = children.iter().map(|c| member(c, members)).collect();
+            if let Some(parts) = parts {
+                *prune = Some(Box::new(AppendPrune {
+                    parts,
+                    ..pr.clone()
+                }));
+            }
+        }
+        Plan::Gather { child, .. } => attach_prune(child, rti, members, pr),
+        _ => {}
+    }
 }
