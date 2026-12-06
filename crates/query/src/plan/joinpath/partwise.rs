@@ -45,12 +45,14 @@ pub(in crate::plan) struct Setup {
 
 /// The join search's LATERAL references and the parameters supplying them
 /// (`lateral_relids`, the scans' nested loop parameters,
-/// `direct_lateral_relids`, and the constant classes' relations).
+/// `direct_lateral_relids`, and the constant classes' relations), and its
+/// join PlaceHolderVars.
 pub(in crate::plan) type Lat<'x> = (
     &'x HashMap<usize, BTreeSet<usize>>,
     &'x HashMap<usize, Vec<(usize, Expr)>>,
     &'x HashMap<usize, BTreeSet<usize>>,
     &'x [BTreeSet<usize>],
+    &'x [JoinPhv],
 );
 
 /// A position of a partitioned join: its two inputs' partitions (indexes
@@ -85,6 +87,9 @@ pub(in crate::plan) struct Kid {
     pub lparams: HashMap<usize, Vec<(usize, Expr)>>,
     pub direct: HashMap<usize, BTreeSet<usize>>,
     pub const_ecs: Vec<BTreeSet<usize>>,
+    /// The join PlaceHolderVars over its partitions (their Vars the
+    /// parents', `adjust_appendrel_attrs` of the expressions).
+    pub phvs: Vec<JoinPhv>,
     /// (parent, member) of each partitioned table with a partition here.
     map: Vec<(usize, InhChild)>,
     /// Its sub-partitioned partitions' positions (their child joins'
@@ -160,6 +165,9 @@ impl Kid {
             const_ecs: (lat.3.iter())
                 .map(|rs| rs.iter().map(|&r| rel(r)).collect())
                 .collect(),
+            phvs: (lat.4.iter())
+                .map(|(r, a, e, at)| (*r, *a, tr(e), at.iter().map(|&x| rel(x)).collect()))
+                .collect(),
             map,
             sub: Vec::new(),
             eager: None,
@@ -176,7 +184,13 @@ impl Kid {
                     .filter(|(_, c)| setup.rels.contains_key(&c.rti))
                     .filter_map(|(_, c)| Some((c.rti, setup.rels[&c.rti].kids.get(j)?.clone()?)))
                     .collect();
-                let lat = (&kid.lateral, &kid.lparams, &kid.direct, &kid.const_ecs[..]);
+                let lat = (
+                    &kid.lateral,
+                    &kid.lparams,
+                    &kid.direct,
+                    &kid.const_ecs[..],
+                    &kid.phvs[..],
+                );
                 Kid::with_map(setup, m, &kid.clauses, &kid.members, &kid.req, lat)
             })
             .collect();
@@ -754,7 +768,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             lparams: &kd.lparams,
             lkeys: self.lkeys,
             lat_quals: self.lat_quals,
-            phvs: self.phvs,
+            phvs: &kd.phvs,
             distinct: self.distinct,
             req: &kd.req,
             top_partial: RefCell::default(),
@@ -1783,6 +1797,7 @@ impl Builder<'_> {
             clauses: &kd.clauses,
             members: &kd.members,
             lparams: &kd.lparams,
+            phvs: &kd.phvs,
             kids: &kd.sub,
             ..*self
         };
@@ -1836,6 +1851,7 @@ impl Builder<'_> {
                     clauses: &kd.clauses,
                     members: &kd.members,
                     lparams: &kd.lparams,
+                    phvs: &kd.phvs,
                     kids: &kd.sub,
                     ..*self
                 };

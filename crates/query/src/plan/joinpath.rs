@@ -3745,12 +3745,13 @@ impl<'a> Solver<'_, 'a> {
     }
 
     /// The cheapest of the final relation's paths in ORDER BY order
-    /// (`create_ordered_paths` + `set_cheapest`), and whether it is
-    /// sorted already; the final width is `width`.
-    fn ordered(&self, paths: &[Path], width: i32) -> (Path, bool) {
+    /// (`create_ordered_paths` + `set_cheapest`), and how many ORDER BY
+    /// keys it is sorted on already (all: no sort; some: an incremental
+    /// sort); the final width is `width`.
+    fn ordered(&self, paths: &[Path], width: i32) -> (Path, usize) {
         let ci = cheapest_of(paths, false);
         if self.query.is_empty() && self.limit.is_none() {
-            return (paths[ci].clone(), false);
+            return (paths[ci].clone(), 0);
         }
         // a LIMIT bounds the sort (`limit_tuples`)
         let limit_tuples = match self.limit {
@@ -3760,19 +3761,32 @@ impl<'a> Solver<'_, 'a> {
             _ => None,
         };
         let mut fl: Vec<Path> = Vec::new();
-        let mut sorted: Vec<(*const Shape, bool)> = Vec::new();
+        let mut sorted: Vec<(*const Shape, usize)> = Vec::new();
         for (i, p) in paths.iter().enumerate() {
-            let is_sorted = self.query.len() <= p.pathkeys.len()
-                && self
-                    .query
-                    .iter()
-                    .zip(&p.pathkeys)
-                    .all(|(q, k)| same_ec(k, q));
-            if !is_sorted && i != ci {
+            // pathkeys_count_contained_in
+            let n = (self.query.iter().zip(&p.pathkeys))
+                .take_while(|(q, k)| same_ec(k, q))
+                .count();
+            let is_sorted = n == self.query.len();
+            // (the cheapest sorted, any with presorted keys incrementally)
+            let incremental = n > 0 && self.en.incremental_sort;
+            if !is_sorted && i != ci && !incremental {
                 continue;
             }
             let mut cand = p.clone();
-            if !is_sorted {
+            if !is_sorted && incremental {
+                // (each class's first member: cost_incremental_sort)
+                let owned: Vec<Expr> = (self.query[..n].iter())
+                    .map(|pk| self.first_member(pk))
+                    .collect();
+                let exprs: Vec<&Expr> = owned.iter().collect();
+                let (groups, _) = self.est.num_groups(&exprs, p.est.rows.max(2.0), LVL);
+                let input = Est { width, ..p.est };
+                cand.est = self
+                    .est
+                    .cp
+                    .incremental_sort(input, Some(groups), limit_tuples);
+            } else if !is_sorted {
                 cand.est = self.est.cp.sort(Est { width, ..p.est }, limit_tuples);
                 cand.disabled += !self.en.sort as u32;
             }
@@ -3781,20 +3795,19 @@ impl<'a> Solver<'_, 'a> {
             if let Some((off, cnt)) = self.limit {
                 cand.est = self.est.cp.limit(cand.est, off, cnt);
             }
-            sorted.push((Rc::as_ptr(&p.shape), is_sorted));
+            sorted.push((Rc::as_ptr(&p.shape), n));
             add_path(&mut fl, cand, self.limit.is_some());
         }
         let best = cheapest(&fl);
-        let is_sorted = sorted
-            .iter()
-            .any(|&(s, y)| y && s == Rc::as_ptr(&best.shape))
-            && !self.query.is_empty();
+        let n = (sorted.iter())
+            .find(|&&(s, _)| s == Rc::as_ptr(&best.shape))
+            .map_or(0, |&(_, n)| n);
         // the chosen path itself, not its LIMIT
         let best = (paths.iter())
             .find(|p| Rc::ptr_eq(&p.shape, &best.shape))
             .cloned()
             .unwrap_or(best);
-        (best, is_sorted)
+        (best, n)
     }
 
     /// The paths of a join problem's result (`standard_join_search`).
@@ -5462,11 +5475,11 @@ impl Planner<'_, '_> {
             let lateral_ok = (lateral.iter()).all(|(&r, refs)| {
                 part(r) && q.rte(r).tablesample.is_some() && refs.iter().all(|&x| part(x))
             });
-            let pw = match env.enable.partitionwise_join && lateral_ok && phvs.is_empty() {
+            let pw = match env.enable.partitionwise_join && lateral_ok {
                 true => self.pw_setup(&srels, &param_inh, &mut plans, &mut scanrels)?,
                 false => None,
             };
-            let lat = (&lateral, &lparams, &direct, &const_ecs[..]);
+            let lat = (&lateral, &lparams, &direct, &const_ecs[..], &phvs[..]);
             // (eager aggregation's setup over each position's partitions)
             let with_eager = |mut k: partwise::Kid| {
                 k.set_eager(eager_setup.as_ref());
@@ -5632,8 +5645,16 @@ impl Planner<'_, '_> {
                     && !(q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some());
                 let grouped_top = solver.top_grouped.take();
                 break if upper.is_empty() && !win_all {
-                    let (best, sorted) = solver.ordered(&paths, width);
-                    (best, sorted, solver.next_param.get())
+                    let (best, n) = solver.ordered(&paths, width);
+                    // (all ORDER BY keys, else how many of `order`'s: the
+                    // pathkeys match them one to one unless some dropped)
+                    let all = !solver.query.is_empty() && n == solver.query.len();
+                    let n = if solver.query.len() == order.len() {
+                        n
+                    } else {
+                        0
+                    };
+                    (best, (all, n), solver.next_param.get())
                 } else {
                     // every path goes up, cheapest total first, its pathkeys
                     // as the upper query's (add_paths_to_grouping_rel)
@@ -5685,7 +5706,7 @@ impl Planner<'_, '_> {
                             eager_alts.insert(at, (p.shape.clone(), upper_keys(p)));
                         }
                     }
-                    (paths[ci].clone(), false, solver.next_param.get())
+                    (paths[ci].clone(), (false, 0), solver.next_param.get())
                 };
             }
         };
@@ -5714,7 +5735,11 @@ impl Planner<'_, '_> {
                 .map(|(a, b)| (expand(a), expand(b))),
         );
         (jo.phv_at).extend(phvs.iter().map(|p| ((p.0, p.1), p.3.clone())));
-        self.presorted = sorted;
+        self.presorted = sorted.0;
+        // (partly sorted: an incremental sort's presorted keys)
+        if !sorted.0 && sorted.1 > 0 {
+            self.scan_order = self.clauses_of(&order[..sorted.1]);
+        }
         // (check_index_predicates runs for these)
         let partial_idx: BTreeSet<usize> = (srels.iter().copied())
             .filter(|&r| {
