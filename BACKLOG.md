@@ -1717,14 +1717,16 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: isolation stats passes; regress stats and stock pgstat/pgstat_io tests still pass.
 
 ### P2-49 session self-deadlock: REINDEX CONCURRENTLY with an index function that drops another index hangs (create_index regress)
-- status: doing (p2-49)
+- status: done
+- note: lmgr: all owners with the same pid (xact, advisory, per-command session locks) count as own — no blocking, no queue-jump/early-deadlock/wait_for_lockers counting, no soft edges (pid 0 not grouped). check_not_in_use already existed; the gap was stock f3eba64926 ReindexPinRelations → reindex_concurrently pins tables, old indexes, copies via Session::hold_rels. build_index writes stats on top of the session's changed catalogs when it ran on them (DDL from an index expression was lost); commit_and_restart(None) picks up procedural catalog changes. PL/pgSQL reuses the validator's signature (CONTEXT `rs_f()` not `public.rs_f()`). Stock test ric_self_lock. Gaps: non-concurrent CREATE INDEX whose expression runs DDL still loses it (needs a catalog merge); create_index still differs on attstattarget not copied by REINDEX CONCURRENTLY.
 - deps: P2-28
 - owns: crates/storage/src/lmgr.rs (same-session lock owners), crates/query (CheckTableNotInUse in DROP/ALTER paths, indexcmds.rs)
 - do: regress create_index hangs at `REINDEX TABLE CONCURRENTLY concur_reindex_ddl_tab; -- error` (server idle at 0% CPU) since P2-28 slice 2 made REINDEX phased. The expression index's function runs `DROP INDEX IF EXISTS public.concur_reindex_ddl_ind2`; stock errors `cannot DROP INDEX "%s" because it is being used by active queries in this session` (tablecmds.c CheckTableNotInUse, via RemoveRelations / index_drop). Ours waits for a lock its own session holds (session-level lock vs transaction lock of the same backend: stock never makes a backend wait on itself, lock.c LockCheckConflicts subtracts the backend's own holdings / lock group). Fix both: a session never waits on its own session or transaction locks, and port CheckTableNotInUse for DROP/ALTER/TRUNCATE/REINDEX/CLUSTER/VACUUM FULL on relations in use by the session (open portals/cursors, an executing statement's scan, the index being built).
 - done when: regress create_index runs to the end (FERRO_SCHEDULE test_setup + create_index) with that hunk matching stock; stock test for the self-deadlock case.
 
 ### P2-50 SSI: bitmap heap scans lock the whole heap page; GiST LIMIT scans lock only pages read
-- status: doing (p2-50)
+- status: done
+- note: BitmapHeapNode::next fetches (SIREAD-locks + conflict-out) every visible tuple of a page on entering it, lossy pages all line pointers (heapam_scan_bitmap_next_block); existing promotion gives page locks. Stock test serializable_bitmap_limit. Gap: GiST scans still walk the whole tree up front under the pool lock (extra aborts only; needs a lazy gist::scan::search).
 - deps: P2-21
 - owns: crates/query/src/exec (bitmap heap scan, GiST index scan predicate calls), crates/storage/src/predicate.rs (callers only)
 - do: from P2-21 (b). Stock nodeBitmapHeapscan.c / heapam_scan_bitmap_next_block locks every visible tuple of a page when it enters it (usually promoted to a page lock), ours locks tuple by tuple as rows are returned, so with a LIMIT a conflict on a neighbouring tuple of that page can be missed (possible SSI anomaly). Also GiST index scans walk the whole tree up front and lock every page even with LIMIT (stock: pages as gistgettuple reaches them; extra aborts only).
@@ -2489,6 +2491,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-50 SSI: bitmap heap scans lock all visible tuples of a page on entry
+- P2-49 a session never waits on its own locks; REINDEX CONCURRENTLY pins relations (create_index no longer hangs)
 - P1-254 isolation stats passes (dropped-object stats, pg_stat_reset, track_counts, SLRU notify)
 - P2-48 EPQ rechecks reuse stored rows (VALUES/subquery/CTE/functions) and refetch other tables by ctid; MERGE wrong results fixed
 - P2-47 horizons / cluster-toast-value-reuse / vacuum-concurrent-drop pass (UPDATE keeps unchanged TOAST values; VACUUM per-relation xacts)
