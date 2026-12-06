@@ -5530,7 +5530,12 @@ impl Planner<'_, '_> {
             rels_of(n, &mut rels);
         }
         for &r in &rels {
-            if let RteKind::Relation { relid, .. } = q.rte(r).kind {
+            let relid = match q.rte(r).kind {
+                RteKind::Relation { relid, .. } => relid,
+                _ if self.union_rel(r) => 0,
+                _ => continue,
+            };
+            {
                 // an inheritance parent's pages are its members'
                 // ponytail: before pruning and constraint exclusion
                 let members: Vec<Oid> = match self.inh.get(&r) {
@@ -5577,7 +5582,7 @@ impl Planner<'_, '_> {
             return;
         }
         let simple = q.command_type == CmdType::Select
-            && matches!(q.rte(*rti).kind, RteKind::Relation { .. })
+            && (matches!(q.rte(*rti).kind, RteKind::Relation { .. }) || self.union_rel(*rti))
             && !(self.inh.contains_key(rti) && q.has_window_funcs)
             && !q.has_aggs
             && q.group_clause.is_empty()
@@ -6251,6 +6256,60 @@ impl Planner<'_, '_> {
                 cands[0] = g;
             }
         }
+        // a UNION ALL appendrel in a join search: its Merge Appends on the
+        // keys merge joins could use (generate_orderedappend_paths over
+        // the pathkeys useful for merging)
+        if want.is_none()
+            && cands.len() == 1
+            && self.union_rel(rti)
+            && let Some(jw) = self.join_wants.get(&rti)
+        {
+            let mut keys: Vec<(Expr, Oid)> = Vec::new();
+            for (e, f) in &jw.merge {
+                if matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0)
+                    && !keys.iter().any(|(x, g)| x == e && g == f)
+                {
+                    keys.push((e.clone(), *f));
+                }
+            }
+            let en = self.g.env.map(|e| e.enable).unwrap_or_default();
+            let mut paths: indxpath::ScanPaths = vec![(cands[0].clone(), Vec::new(), 0)];
+            for (e, fam) in keys {
+                let t = e.typ();
+                let (Some(lt), Some(eq)) =
+                    (self.cat.amop(fam, t, t, 1), self.cat.amop(fam, t, t, 3))
+                else {
+                    continue;
+                };
+                let pk = indxpath::PathKey {
+                    collation: e.collation(),
+                    expr: e,
+                    opfamily: fam,
+                    reverse: false,
+                    nulls_first: false,
+                };
+                let w = indxpath::Want {
+                    pathkeys: vec![pk.clone()],
+                    ..Default::default()
+                };
+                let sc = SortGroupClause {
+                    tle_sort_group_ref: 0,
+                    eqop: eq.amopopr,
+                    sortop: lt.amopopr,
+                    nulls_first: false,
+                };
+                let (more, _) =
+                    self.inherited_scans(rti, qual.clone(), Some((&w, &[sc][..])), None)?;
+                for p in more.into_iter().skip(1) {
+                    let d = tree_disabled(&p, &en);
+                    paths.push((p, vec![pk.clone()], d));
+                }
+            }
+            if paths.len() > 1 {
+                paths[0].2 = tree_disabled(&paths[0].0, &en);
+                self.scan_paths.insert(rti, paths);
+            }
+        }
         if let Some(scans) = scans
             && scans.len() == self.inh[&rti].len()
         {
@@ -6265,6 +6324,11 @@ impl Planner<'_, '_> {
             self.scan_order = q.sort_clause.clone();
         }
         Ok(cands.swap_remove(best))
+    }
+
+    /// A UNION ALL subquery pulled up into an appendrel.
+    fn union_rel(&self, rti: usize) -> bool {
+        matches!(self.q.rte(rti).kind, RteKind::Subquery(_)) && self.inh.contains_key(&rti)
     }
 
     fn rel_scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
@@ -6391,6 +6455,34 @@ impl Planner<'_, '_> {
                     ..
                 } => return Err(crate::foreigncmds::fdw_routine_error(self.cat, *relid)),
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
+                    self.inh_scan(rti, qual)?
+                }
+                // a UNION ALL appendrel (pull_up_simple_union_all)
+                RteKind::Subquery(_) if self.inh.contains_key(&rti) => {
+                    // a member whose quals fold to FALSE, or that its
+                    // CHECK constraints refute, is left out
+                    // (relation_excluded_by_constraints of each member)
+                    let excl = self.g.env.map(|e| e.enable.constraint_exclusion);
+                    let mut keep = Vec::new();
+                    for c in &self.inh[&rti] {
+                        let Some(mq) = inherit::union_member_quals(self.cat, rti, c, &qual) else {
+                            continue;
+                        };
+                        if excl.is_some_and(|x| x != ConstraintExclusion::Off)
+                            && !mq.is_empty()
+                            && partprune::excluded_by_constraints(
+                                self.cat, c.relid, c.relid, c.rti, &mq, false,
+                            )?
+                        {
+                            continue;
+                        }
+                        keep.push(c.clone());
+                    }
+                    self.inh.insert(rti, keep);
+                    if qual.iter().any(is_const_false) || self.inh[&rti].is_empty() {
+                        let scan = self.inherited_scan(rti, Vec::new())?;
+                        return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
+                    }
                     self.inh_scan(rti, qual)?
                 }
                 // A partitioned table without partitions, or with ONLY:

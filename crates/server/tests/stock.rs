@@ -12773,6 +12773,19 @@ fn setop_plans() {
     difftest_file("setop_plans.sql", include_str!("sql/setop_plans.sql"), 20);
 }
 
+/// `sql/union_appendrel.sql` (P1-282: UNION ALL subqueries in FROM as
+/// appendrels: flattened Appends, member projections and quals,
+/// parameterized member paths, Merge Appends); results and plans, both
+/// protocols.
+#[test]
+fn union_appendrel() {
+    difftest_file(
+        "union_appendrel.sql",
+        include_str!("sql/union_appendrel.sql"),
+        40,
+    );
+}
+
 /// `sql/ec_setop_p1279.sql` (P1-279: zero-column set ops, broken
 /// cross-type equivalence classes, leaky quals under RLS, UNION ALL leaves
 /// under a LIMIT); results and plans, both protocols.

@@ -1397,3 +1397,145 @@ fn remove_result_refs(q: &mut Query, r: usize, at: &JoinNode, nulled: bool) {
         Some(level_copy(n, d))
     });
 }
+
+/// A leaf of a UNION ALL appendrel: the table its pulled-up query reads
+/// and the set operation's columns as expressions over it (varno 1).
+pub(super) struct UnionLeaf {
+    pub rte: RangeTblEntry,
+    pub exprs: Vec<Expr>,
+}
+
+/// prepjointree.c `is_simple_union_all` + `pull_up_simple_union_all` /
+/// `pull_up_union_leaf_queries`: a FROM subquery that is only UNION ALLs
+/// of leaves with the set operation's column types, each leaf pulled up
+/// (`is_simple_subquery` + `is_safe_append_member`: one relation, no
+/// WHERE), nested UNION ALL subqueries flattened into one list.
+/// ponytail: only leaves reading a table (or a nested such UNION ALL); one
+/// that stays a subquery (DISTINCT, WHERE, a join, FROM-less), reads an
+/// outer level or a partitioned table (its members would lose partition
+/// pruning) keeps the whole UNION ALL a subquery scan.
+pub(super) fn union_all_leaves(cat: &CatalogSnapshot, sq: &Query) -> Option<Vec<UnionLeaf>> {
+    let op = sq.set_operations.as_deref()?;
+    if sq.command_type != CmdType::Select
+        || !sq.sort_clause.is_empty()
+        || sq.limit_offset.is_some()
+        || sq.limit_count.is_some()
+        || !sq.row_marks.is_empty()
+        || !sq.locked.is_empty()
+        || !sq.cte_list.is_empty()
+    {
+        return None;
+    }
+    let leaves = setop_leaves(cat, sq, op)?;
+    // the query's columns are the set operation's, in order
+    let n = sq.target_list.iter().filter(|t| !t.resjunk).count();
+    (n == op.col_types.len()).then_some(leaves)
+}
+
+/// `is_simple_union_all_recurse` + `pull_up_union_leaf_queries`.
+fn setop_leaves(
+    cat: &CatalogSnapshot,
+    sq: &Query,
+    op: &SetOperationStmt,
+) -> Option<Vec<UnionLeaf>> {
+    if op.op != SetOpKind::Union || !op.all {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (c, tlist) in [(&op.larg, &op.larg_tlist), (&op.rarg, &op.rarg_tlist)] {
+        let kids = match c {
+            SetOpChild::Leaf(r) => {
+                let RteKind::Subquery(lq) = &sq.rte(*r).kind else {
+                    return None;
+                };
+                leaf_query(cat, lq)?
+            }
+            SetOpChild::Op(o) => setop_leaves(cat, sq, o)?,
+        };
+        for k in kids {
+            // tlist_same_datatypes
+            if k.exprs.len() != op.col_types.len()
+                || (k.exprs.iter().zip(&op.col_types)).any(|(e, &t)| e.typ() != t)
+            {
+                return None;
+            }
+            let exprs = (tlist.iter().cloned())
+                .map(|mut e| {
+                    crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+                        (v.varno == SETOP_VARNO && v.varlevelsup == d)
+                            .then(|| k.exprs[v.varattno as usize - 1].clone())
+                    });
+                    e
+                })
+                .collect();
+            out.push(UnionLeaf { rte: k.rte, exprs });
+        }
+    }
+    Some(out)
+}
+
+/// A UNION ALL leaf query pulled up into an appendrel member.
+fn leaf_query(cat: &CatalogSnapshot, lq: &Query) -> Option<Vec<UnionLeaf>> {
+    if lq.set_operations.is_some() {
+        return union_all_leaves(cat, lq);
+    }
+    if !is_simple(cat, lq) || !lq.row_marks.is_empty() || lq.jointree.quals.is_some() {
+        return None;
+    }
+    let [JoinNode::Rel(r)] = lq.jointree.fromlist.as_slice() else {
+        return None;
+    };
+    let tl: Vec<&Expr> = (lq.target_list.iter())
+        .filter(|t| !t.resjunk)
+        .map(|t| &t.expr)
+        .collect();
+    let mut outer = false;
+    for e in &tl {
+        walk_expr(e, 0, &mut |e, d| {
+            outer |= match e {
+                Expr::Var(v) => v.varlevelsup != d || v.varno != *r || v.varattno == 0,
+                Expr::SubLink(_) | Expr::SubPlan(_) => true,
+                _ => false,
+            };
+            !outer
+        });
+    }
+    let rte = lq.rte(*r);
+    if outer || rte.security_barrier || !rte.security_quals.is_empty() || rte.tablesample.is_some()
+    {
+        return None;
+    }
+    match &rte.kind {
+        RteKind::Relation {
+            relkind: b'r' | b'm',
+            ..
+        } => {
+            let exprs = (tl.into_iter().cloned())
+                .map(|mut e| {
+                    super::inherit::set_varno(&mut e, 1);
+                    e
+                })
+                .collect();
+            Some(vec![UnionLeaf {
+                rte: rte.clone(),
+                exprs,
+            }])
+        }
+        RteKind::Subquery(inner) if inner.set_operations.is_some() => {
+            let kids = union_all_leaves(cat, inner)?;
+            let compose = |k: UnionLeaf| {
+                let exprs = (tl.iter().copied().cloned())
+                    .map(|mut e| {
+                        crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+                            (v.varlevelsup == d).then(|| k.exprs[v.varattno as usize - 1].clone())
+                        });
+                        e
+                    })
+                    .collect();
+                UnionLeaf { rte: k.rte, exprs }
+            };
+            Some(kids.into_iter().map(compose).collect())
+        }
+        _ => None,
+    }
+}

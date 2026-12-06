@@ -439,6 +439,15 @@ impl<'a> Ex<'a> {
             // A VIRTUAL column computed at its scan (`virtual_scan`):
             // stock's PlaceHolderVar, shown as its expression.
             return Def::Expr(c);
+        } else if let Some(Plan::Append { children, cols, .. }) = find(
+            ctx,
+            &|p| matches!(p, Plan::Append { apprelid, relid: 0, cols, .. } if *apprelid == varno && cols.contains(&attno)),
+        ) && let Some(i) = cols.iter().position(|&c| c == attno)
+            && let Some(c) = children.first().and_then(|ch| out_col(ch, i, lvl))
+        {
+            // A UNION ALL appendrel's column: its first member's
+            // (set_dummy_tlist_references, the Append's outer plan)
+            return Def::Expr(c);
         } else if attno >= PHV_ATTNO
             && let Some(app @ Plan::Append { children, cols, .. }) = find(
                 ctx,

@@ -60,6 +60,7 @@ impl super::Planner<'_, '_> {
                 rti: usize::MAX / 4,
                 relid: oid,
                 attmap: super::inherit::translation(self.cat, relid, oid)?,
+                exprs: Vec::new(),
             };
             let tg: Vec<Expr> = (groups.iter())
                 .map(|g| {

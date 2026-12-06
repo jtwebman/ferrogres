@@ -2732,6 +2732,10 @@ pub struct InhChild {
     /// Per parent attnum (1-based index): the child's attnum, 0 for a
     /// dropped column (`translated_vars`).
     pub attmap: Vec<i16>,
+    /// A UNION ALL appendrel member's (`attmap` empty): per parent
+    /// column, the expression over the member computing it (the pulled-up
+    /// leaf's output, `translated_vars`).
+    pub exprs: Vec<Expr>,
 }
 
 impl Plan {

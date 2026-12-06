@@ -35,11 +35,19 @@ pub(super) fn preprocess_minmax_aggregates(g: &mut Glob, q: &Query) -> Result<Op
     {
         return Ok(None);
     }
-    // exactly one table (ponytail: no flattened UNION ALL appendrel)
+    // exactly one table, or a UNION ALL appendrel (of tables)
     let [JoinNode::Rel(rti)] = q.jointree.fromlist.as_slice() else {
         return Ok(None);
     };
-    if !matches!(q.rte(*rti).kind, RteKind::Relation { .. }) {
+    let rte = q.rte(*rti);
+    let ok = match &rte.kind {
+        RteKind::Relation { .. } => true,
+        RteKind::Subquery(sq) => {
+            !rte.security_barrier && super::pullup::union_all_leaves(g.cat, sq).is_some()
+        }
+        _ => false,
+    };
+    if !ok {
         return Ok(None);
     }
     // ponytail: stock also copes with initplans in the quals; here any

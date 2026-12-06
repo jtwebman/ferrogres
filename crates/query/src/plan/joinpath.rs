@@ -4989,8 +4989,11 @@ impl Planner<'_, '_> {
             let inh_rels: HashMap<usize, InhRel> = (param_inh.iter())
                 .filter(|(r, _)| !self.virt.contains_key(r))
                 .filter_map(|(&rti, (scans, quals))| {
-                    let RteKind::Relation { relid, relkind, .. } = q.rte(rti).kind else {
-                        return None;
+                    let (relid, relkind) = match q.rte(rti).kind {
+                        RteKind::Relation { relid, relkind, .. } => (relid, relkind),
+                        // a UNION ALL appendrel
+                        RteKind::Subquery(_) => (0, 0),
+                        _ => return None,
                     };
                     let members = (scans.iter())
                         .map(|m| (m.c.clone(), m.scanrel(self)))
