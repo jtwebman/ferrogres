@@ -2011,13 +2011,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: intermediate partitioned tables get RTEs in stock's depth-first order (expand_partitioned_rtentry); child joins at intermediate levels are planned as Appends of their leaves, recursively (try_partitionwise_join); partitionwise aggregation handles the same (partagg.rs); ~11 partition_join + ~6 partition_aggregate hunks. Other P1-285 leftovers: FULL-join subqueries with WHERE pulled up (6, pullup.rs), join PHVs (4) and LATERAL subqueries with PHVs (3), semi joins with a join on the right (3), parallel nestloop with params under debug_parallel_query (partition_join ~5609, parallel.rs plan_safe).
 
 ### P1-294 with regress leftovers (22 hunks): lazy DML CTEs, CTE pathkeys, EXPLAIN details
-- status: doing (p1-294)
+- status: done. with passes: data-modifying CTEs run lazily (row-at-a-time table ModifyTable; unread ones finish at statement end, last first, like ExecPostprocessPlan; SELECTs with DML CTEs hold rows until done so trigger notices come first), MATERIALIZED CTE pathkeys from ORDER BY, EXPLAIN CTE/worktable column order, *DEPTH*, SubPlans under Aggregate args, whole-row outputs. Left: MERGE … RETURNING and view DML inside WITH still run fully on first pull; CTE pathkeys only from ORDER BY.
 - deps: P1-263
 - owns: crates/query (CTE scan / ModifyTable CTE execution, plan, explain)
 - done when: data-modifying CTEs are pulled lazily like stock (run_modify_cte runs them eagerly today; 3 row-order hunks); MATERIALIZED CTE pathkeys passed up (Hash vs Merge Semi Join); the EXPLAIN hunks (Output parens, worktable column order, "*DEPTH*", InitPlan/MERGE SubPlan) fixed; with passes or each leftover is named.
 
 ### P1-295 partially satisfied LATERAL joins (sqljson_jsontable row order)
-- status: doing (p1-295)
+- status: done. Partially satisfied LATERAL joins: create_lateral_join_info (transitive lateral_relids + direct map), join_is_legal lateral checks incl. min_join_parameterization, have_dangerous_phv adapted, per-pair join order restrictions, const ECs as join clauses, Memoize keys with upper params; sqljson_jsontable passes, join 124 → 120; stock test lateral_partial. Partitionwise child joins get translated direct/const_ecs maps (merge fix). Left: LEFT JOIN flattening with multi-item nullable side + lateral ref out, PHV Memoize key estimates, var-less PHV eval_at, join clause into lateral function scan, FROM-less lateral subquery under outer join keeps a Result.
 - deps: none
 - owns: crates/query/src/plan/joinpath.rs (make_join_rel lateral checks)
 - done when: a join may form while a LATERAL rel still needs a rel outside it, like stock (join_is_legal / have_dangerous_phv / lateral_relids handling in joinrels.c); sqljson_jsontable's last hunk passes; no join.out regressions.
@@ -2863,6 +2863,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-295: partial LATERAL joins; sqljson_jsontable passes, join 124→120
+- P1-294: with passes; lazy data-modifying CTEs
 - P1-293: multi-level partitionwise joins/agg; partition_join 40→34, partition_aggregate 20→14
 - P1-291: sysviews, updatable_views pass (SubPlan costs, InitPlan pushdown)
 - P1-288: subselect 51→28; lateral WITH rescan wrong result fixed
