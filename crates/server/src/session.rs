@@ -373,13 +373,11 @@ fn run<S: Read + Write>(
     }));
     query.stats.borrow_mut().db = db.oid;
     let _listener = Unlisten(shared, pid);
-    query.xact_end = Some(Box::new(crate::EndHook {
+    query.xact_end = Some(std::rc::Rc::new(crate::EndHook {
         catalogs: shared.catalogs.clone(),
         db: db.oid,
         dbname: database.clone(),
     }));
-    let (cats, dbo, dbn) = (shared.catalogs.clone(), db.oid, database.clone());
-    query.latest_catalog = Some(Box::new(move || cats.get(dbo, &dbn)));
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
     let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;
     shared.sessions.lock().unwrap().insert(

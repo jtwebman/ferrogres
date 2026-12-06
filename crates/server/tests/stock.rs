@@ -8110,8 +8110,12 @@ fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
         let mut s = difftest::Session::connect(config(srv)).unwrap();
         threads.push(std::thread::spawn(move || {
             for sql in qr {
-                let o = s.run(&sql, None, false, false);
-                let ordered = difftest::diff::ordered(&sql);
+                // "ext:": over the extended protocol
+                let (sql, ext) = sql
+                    .strip_prefix("ext:")
+                    .map_or((sql.as_str(), false), |q| (q, true));
+                let o = s.run(sql, None, ext, false);
+                let ordered = difftest::diff::ordered(sql);
                 if at
                     .send(difftest::diff::render(&o, ordered, &Default::default()))
                     .is_err()
@@ -9059,7 +9063,8 @@ fn alter_table_lock_levels() {
 
 /// P2-40: an INSERT through a partitioned parent locks each partition a
 /// row reaches (RowExclusiveLock), so TRUNCATE of that leaf waits for it
-/// while other leaves stay free; ATTACH PARTITION takes only
+/// while other leaves stay free; an INSERT that waited for TRUNCATE of
+/// its leaf writes the new file (P2-42: it starts over); ATTACH PARTITION takes only
 /// ShareUpdateExclusiveLock on the parent, and an INSERT that waited for
 /// the default partition rechecks its narrowed constraint. ALTER INDEX
 /// ... ATTACH PARTITION locks the tables and the index. Same replies as
@@ -9088,6 +9093,18 @@ fn partition_routing_locks() {
         (0, Run("commit")),
         (1, Await),
         (0, Run("select count(*) from pt1")),
+        // an insert that waited for TRUNCATE of its leaf writes the new file
+        (1, Run("begin")),
+        (1, Run("truncate pt1")),
+        (0, Blocks("insert into pt values (3, 't')")),
+        (1, Run("commit")),
+        (0, Await),
+        (1, Run("begin")),
+        (1, Run("truncate pt1")),
+        (0, Blocks("ext:insert into pt values (4, 'e')")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from pt1 order by a")),
         (0, Run("begin")),
         (0, Run("insert into pt values (50, 'y')")),
         (1, Run("truncate pt1")),
