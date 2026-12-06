@@ -98,7 +98,7 @@ pub(crate) fn member_rti(p: &Plan) -> Option<usize> {
     find(p, &|p| scanrelid(p).is_some()).and_then(scanrelid)
 }
 
-fn scanrelid(p: &Plan) -> Option<usize> {
+pub(super) fn scanrelid(p: &Plan) -> Option<usize> {
     match p {
         Plan::SeqScan { scanrelid, .. }
         | Plan::IndexScan { scanrelid, .. }
