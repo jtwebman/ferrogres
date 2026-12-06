@@ -1910,13 +1910,15 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: numeric regress passes again (hunks ~3763, ~3784: parallel variance(a) * 1e1000 and the sum-of-squares-overflow case). Stock numeric_avg_serialize / numeric_poly_serialize send NumericVar internals (numericvar_serialize: ndigits, weight, sign, dscale, digits) so sumX2 beyond the numeric datum range survives; deserialize likewise. Check all numeric/int8 partial states.
 
 ### P1-277 small-hunk sweep G: window (1), select_distinct (2), incremental_sort (4), sysviews (1)
-- status: doing (p1-277)
+- status: done (window, select_distinct, incremental_sort pass; sysviews skipped)
+- note: window: all join paths go up to the window step (create_window_paths); trivial Subquery Scan shows its own Output under a physical-tlist parent (trivial_subqueryscan; narrowed after it broke rowsecurity); hashed DISTINCT counts repeated columns for use_physical_tlist; partial DISTINCT and partial agg try sorted partial index paths (distinct_orders helper); scans in joins aim for GROUP BY/DISTINCT order without ORDER BY; ORDER BY over a sorted UNION reuses leading keys (Incremental Sort). Left: partial agg keeps only paths matching the first group-key order (ponytail); sysviews fake memory contexts; FOR UPDATE CTE (P1-281).
 - deps: none
 - owns: planner/explain bits these need (not eager aggregation, P1-270)
 - done when: as many of these files pass as fit: window (Hash Join vs Nested Loop choice), select_distinct (DISTINCT plan Output lists too wide / plan shape), incremental_sort (parallel Partial GroupAggregate under Gather Merge), sysviews (Bump "Caller tuples" context in pg_backend_memory_contexts: only if there is a real place for it).
 
 ### P1-278 collate.icu.utf8 leftovers (12 hunks): view dependency descriptions, test_memoize_bytehash, group key display
-- status: doing (p1-278)
+- status: done (collate.icu.utf8 12 → 5)
+- note: test_memoize_bytehash is a SQL support function: function_support evaluates SQL support fns (partsupport::sql_support); CollateExpr records the rule → collation dependency (find_expr_references_walker); wrong result fixed: HAVING x = 'abc' COLLATE ci over a cs GROUP BY dropped the key (indxpath::const_exprs ignored collation); Var deparse showimplicit for child output columns; semi-join unique HashAggregate key shows the collation cast. Left 5: partitionwise-aggregate plan shape (P1-280).
 - deps: none
 - owns: catalog dependency recording/description, regress test functions, small explain fixes
 - done when: `view collate_dep_test3 depends on collation test0` (stock records a view's dependencies on its rewrite rule, not per column: getObjectDescription of the pg_rewrite dependency), test_memoize_bytehash / regress.c helpers implemented, `Group Key: (test3cs.x)::text` display; as many collate.icu.utf8 hunks as fit.
@@ -2743,6 +2745,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-278 collate.icu 12 → 5; collation-aware constant group key (wrong result)
+- P1-277 window, select_distinct, incremental_sort pass
 - P2-54 SSI across PREPARE/restart, 2PC stats; prepared-transactions-cic + stats specs pass
 - P1-275 grouping-set VALUES constants deparse; groupingsets 4 → 2
 - P1-276 parallel numeric variance overflow fixed (wrong result from P1-267)
