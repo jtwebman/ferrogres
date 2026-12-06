@@ -58,6 +58,11 @@ pub struct Redo<'a> {
     twophase: Vec<(u64, Vec<u8>, bool)>,
     /// What replay has to say, for the log.
     warnings: Vec<PgError>,
+    /// The last `XLOG_PARAMETER_CHANGE`'s settings, in `pg_control`'s
+    /// order: wal_level, wal_log_hints, MaxConnections,
+    /// max_worker_processes, max_wal_senders, max_prepared_xacts,
+    /// max_locks_per_xact, track_commit_timestamp.
+    params: Option<[u32; 8]>,
 }
 
 impl<'a> Redo<'a> {
@@ -79,6 +84,7 @@ impl<'a> Redo<'a> {
             handed: Vec::new(),
             twophase: Vec::new(),
             warnings: Vec::new(),
+            params: None,
         }
     }
 
@@ -347,7 +353,24 @@ impl<'a> Redo<'a> {
                     }
                 }
             }
-            // NOOP, SWITCH, BACKUP_END, PARAMETER_CHANGE, RESTORE_POINT,
+            XLOG_PARAMETER_CHANGE => {
+                // xl_parameter_change {MaxConnections, max_worker_processes,
+                // max_wal_senders, max_prepared_xacts, max_locks_per_xact,
+                // wal_level, wal_log_hints, track_commit_timestamp}
+                let m = &r.main;
+                let i = |at| u32_at(m, at);
+                self.params = Some([
+                    i(20),
+                    m[24] as u32,
+                    i(0),
+                    i(4),
+                    i(8),
+                    i(12),
+                    i(16),
+                    m[25] as u32,
+                ]);
+            }
+            // NOOP, SWITCH, BACKUP_END, RESTORE_POINT,
             // FPW_CHANGE, END_OF_RECOVERY, ASSIGN_LSN, OVERWRITE_CONTRECORD,
             // CHECKPOINT_REDO, LOGICAL_DECODING_STATUS_CHANGE.
             _ => {}
@@ -640,6 +663,7 @@ impl<'a> Redo<'a> {
 }
 
 const XLOG_FPI_FOR_HINT: u8 = 0xA0;
+const XLOG_PARAMETER_CHANGE: u8 = 0x60;
 
 /// `AdvanceNextFullTransactionIdPastXid`.
 pub(crate) fn advance_xid(next_xid: &mut u64, xid: u32) {
@@ -808,6 +832,18 @@ pub fn recover(
     };
     let mut wal = wal.at(smgr, end, last)?;
     wal.settings = settings;
+    if let Some(p) = redo.params {
+        // xlog_redo's ControlFile update for XLOG_PARAMETER_CHANGE: from
+        // `wal_level` (offset 180) on, booleans in their first byte.
+        for (k, v) in p.into_iter().enumerate() {
+            let at = 180 + 4 * k;
+            if k == 1 || k == 7 {
+                wal.control[at] = v as u8;
+            } else {
+                wal.control[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
     let (next_xid, next_oid) = (redo.next_xid, redo.next_oid);
     wal.set_multi(redo.multi);
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)?;

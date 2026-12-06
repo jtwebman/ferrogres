@@ -8436,9 +8436,11 @@ fn twophase_wal_recovery() {
 /// `pg_resetwal`, freezes every database after a checkpoint, which
 /// truncates `pg_xact` and `pg_multixact/offsets` (`CLOG_TRUNCATE`,
 /// `XLOG_MULTIXACT_TRUNCATE_ID`); it crashes, and the removed segments are
-/// put back as if it crashed before unlinking them. Ferrogres's recovery
-/// removes them again and keeps the rest; then stock opens the folder with
-/// no redo and sees the same rows.
+/// put back as if it crashed before unlinking them, and `pg_control`'s
+/// max_connections as before the `XLOG_PARAMETER_CHANGE` of the restart
+/// in between. Ferrogres's recovery removes the segments again, keeps the
+/// rest, and takes the setting from the record; then stock opens the
+/// folder with no redo and sees the same rows.
 #[test]
 fn we_recover_slru_truncation() {
     let Some(bin) = bindir() else {
@@ -8484,8 +8486,25 @@ fn we_recover_slru_truncation() {
         let a = a.join().unwrap();
         assert!(!a.contains("ERROR") && !b.contains("ERROR"), "{a}{b}");
     });
-    let out = s.psql(&["-c", "checkpoint"]);
-    assert!(!out.contains("ERROR"), "{out}");
+    // A crash, and a restart with max_connections changed: after its
+    // end-of-recovery checkpoint stock logs XLOG_PARAMETER_CHANGE.
+    let immediate = || {
+        let st = Command::new(bin.join("pg_ctl"))
+            .arg("-D")
+            .arg(&data)
+            .args(["-m", "immediate", "-w", "stop"])
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    };
+    immediate();
+    {
+        use std::io::Write;
+        let conf = data.join("postgresql.conf");
+        let mut f = std::fs::OpenOptions::new().append(true).open(conf).unwrap();
+        writeln!(f, "max_connections = 50").unwrap();
+    }
+    restart(&bin, &mut s, true);
     let old = ["pg_xact/0000", "pg_multixact/offsets/0000"];
     let saved: Vec<Vec<u8>> = old
         .iter()
@@ -8508,17 +8527,20 @@ fn we_recover_slru_truncation() {
         "-c",
         "select count(*) from t",
     ];
-    let st = Command::new(bin.join("pg_ctl"))
-        .arg("-D")
-        .arg(&data)
-        .args(["-m", "immediate", "-w", "stop"])
-        .output()
-        .unwrap();
-    assert!(st.status.success());
+    immediate();
     for (f, b) in old.iter().zip(&saved) {
         std::fs::write(data.join(f), b).unwrap();
     }
+    // pg_control as if the crash came before XLogReportParameters wrote it
+    let ctl = data.join("global/pg_control");
+    let mut c = std::fs::read(&ctl).unwrap();
+    assert_eq!(c[188..192], 50i32.to_le_bytes());
+    c[188..192].copy_from_slice(&100i32.to_le_bytes());
+    let crc = types::digest::crc32c(&c[..308]) as u32;
+    c[308..312].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&ctl, &c).unwrap();
     restart(&bin, &mut s, false);
+    assert_eq!(controldata(&bin, &data, "max_connections setting"), "50");
     for f in old {
         assert!(!data.join(f).exists(), "recovery kept {f}");
     }
