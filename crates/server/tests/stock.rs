@@ -5362,6 +5362,25 @@ fn prepare() {
         "stock:\n{a}"
     );
     assert!(a == b, "prepare.sql: {}", first_diff(&a, &b));
+    // P2-46 (plancache.sql): a plan depends on the relation a regclass
+    // constant names, so recreating the sequence replans it.
+    let args = [
+        "-c",
+        "create temp sequence seq",
+        "-c",
+        "prepare p2 as select nextval('seq')",
+        "-c",
+        "execute p2",
+        "-c",
+        "drop sequence seq",
+        "-c",
+        "create temp sequence seq",
+        "-c",
+        "execute p2",
+    ];
+    let (a, b) = (stock.psql(&args), ours.psql(&args));
+    assert!(!a.contains("ERROR"), "stock:\n{a}");
+    assert!(a == b, "regclass dependency: {}", first_diff(&a, &b));
 }
 
 /// P1-95: `sql/like_collate.sql` (CREATE TABLE ... LIKE with every INCLUDING
