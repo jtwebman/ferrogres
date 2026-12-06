@@ -343,6 +343,12 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 .map(|t| &t.expr)
             {
                 Some(Expr::Var(v)) if v.varlevelsup == 0 && cols.insert((v.varno, v.varattno)) => {}
+                // a FROM-less one: a RESULT entry, every read of it a
+                // PlaceHolderVar (`REPLACE_WRAP_ALL`)
+                _ if sub.jointree.fromlist.is_empty() => {
+                    q.rtable[s.rti - 1].kind = RteKind::Subquery(Box::new(sub));
+                    return;
+                }
                 _ => return,
             }
         }
