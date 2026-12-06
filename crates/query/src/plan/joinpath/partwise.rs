@@ -44,10 +44,13 @@ pub(in crate::plan) struct Setup {
 }
 
 /// The join search's LATERAL references and the parameters supplying them
-/// (`lateral_relids`, the scans' nested loop parameters).
+/// (`lateral_relids`, the scans' nested loop parameters,
+/// `direct_lateral_relids`, and the constant classes' relations).
 pub(in crate::plan) type Lat<'x> = (
     &'x HashMap<usize, BTreeSet<usize>>,
     &'x HashMap<usize, Vec<(usize, Expr)>>,
+    &'x HashMap<usize, BTreeSet<usize>>,
+    &'x [BTreeSet<usize>],
 );
 
 /// A position of a partitioned join: its two inputs' partitions (indexes
@@ -80,6 +83,8 @@ pub(in crate::plan) struct Kid {
     /// The LATERAL references among its partitions, and their parameters.
     pub lateral: HashMap<usize, BTreeSet<usize>>,
     pub lparams: HashMap<usize, Vec<(usize, Expr)>>,
+    pub direct: HashMap<usize, BTreeSet<usize>>,
+    pub const_ecs: Vec<BTreeSet<usize>>,
     /// (parent, member) of each partitioned table with a partition here.
     map: Vec<(usize, InhChild)>,
     /// Its sub-partitioned partitions' positions (their child joins'
@@ -145,6 +150,13 @@ impl Kid {
                 .filter(|(r, _)| rel(**r) != **r)
                 .map(|(&r, ps)| (rel(r), ps.iter().map(|(id, e)| (*id, tr(e))).collect()))
                 .collect(),
+            direct: (lat.2.iter())
+                .filter(|(r, _)| rel(**r) != **r)
+                .map(|(&r, refs)| (rel(r), refs.iter().map(|&x| rel(x)).collect()))
+                .collect(),
+            const_ecs: (lat.3.iter())
+                .map(|rs| rs.iter().map(|&r| rel(r)).collect())
+                .collect(),
             map,
             sub: Vec::new(),
         };
@@ -160,7 +172,7 @@ impl Kid {
                     .filter(|(_, c)| setup.rels.contains_key(&c.rti))
                     .filter_map(|(_, c)| Some((c.rti, setup.rels[&c.rti].kids.get(j)?.clone()?)))
                     .collect();
-                let lat = (&kid.lateral, &kid.lparams);
+                let lat = (&kid.lateral, &kid.lparams, &kid.direct, &kid.const_ecs[..]);
                 Kid::with_map(setup, m, &kid.clauses, &kid.members, &kid.req, lat)
             })
             .collect();
@@ -714,6 +726,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             next_param: self.next_param,
             semi_unique: RefCell::default(),
             lateral: &kd.lateral,
+            direct: &kd.direct,
+            const_ecs: &kd.const_ecs,
             lparams: &kd.lparams,
             lat_quals: self.lat_quals,
             phvs: self.phvs,
@@ -1074,7 +1088,6 @@ impl<'s, 'a> Solver<'s, 'a> {
         jointype: JoinType,
         masks: &[(usize, u32)],
         semis: &[(usize, &SemiJoin, u32)],
-        ext: &BTreeSet<usize>,
         sjs: (&[Sj], &[SjMask]),
     ) {
         let (Some(pj), Some(a), Some(b)) = (&rels[j].pw, &rels[p1].pw, &rels[p2].pw) else {
@@ -1174,7 +1187,6 @@ impl<'s, 'a> Solver<'s, 'a> {
                 &mut Vec::new(),
                 masks,
                 semis,
-                ext,
                 sjs,
                 0,
                 1,

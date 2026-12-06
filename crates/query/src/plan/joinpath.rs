@@ -33,8 +33,9 @@
 //! (`generate_join_implied_equalities`), and a path's pathkey has the class
 //! members of its relation.
 //!
-//! ponytail: FULL joins are never reordered with other joins, no
-//! parameterized join relations, no `have_join_order_restriction` for
+//! ponytail: FULL joins are never reordered with other joins, a join
+//! relation is parameterized only by the LATERAL references it leaves
+//! open (no parameterized join paths otherwise), no `have_join_order_restriction` for
 //! semi and anti joins (a clauseless join one needs is tried only when a
 //! level has no other join), no incremental sort, ORDER BY's order is used only without
 //! LIMIT, and problems of more than eight items (or with LATERAL
@@ -171,8 +172,12 @@ pub(super) struct JoinSearch {
     /// Equivalence classes over several relations, without constants.
     ecs: Vec<Ec>,
     /// The relations reading other relations of the level (LATERAL), and
-    /// those they read (`lateral_relids`).
+    /// those they read, directly or not (`lateral_relids`).
     lateral: HashMap<usize, BTreeSet<usize>>,
+    /// Those they read directly (`direct_lateral_relids`).
+    direct: HashMap<usize, BTreeSet<usize>>,
+    /// The relations of each equivalence class with a constant.
+    const_ecs: Vec<BTreeSet<usize>>,
     /// The relations a clause needs when they aren't the ones it reads
     /// (`required_relids`, see [`Flat::delay`]).
     req: HashMap<usize, BTreeSet<usize>>,
@@ -980,8 +985,9 @@ impl Flat<'_> {
             && size <= COLLAPSE_LIMIT
             && *n + size - 1 <= COLLAPSE_LIMIT
             // (a LATERAL reference out of the nullable side only into the
-            // LHS, from a nullable side that is one relation: no
-            // parameterized join relations)
+            // LHS, from a nullable side that is one relation)
+            // ponytail: stock flattens the others too, joining the LATERAL
+            // relation's other partners inside the nullable side first
             && (syn_r.iter())
                 .filter_map(|x| self.lateral.get(x))
                 .all(|refs| {
@@ -1327,6 +1333,7 @@ struct ParamPath {
 }
 
 /// A `MemoizePath`'s cache keys and estimates.
+#[derive(Clone)]
 struct Memo {
     keys: Vec<Expr>,
     binary: bool,
@@ -1635,6 +1642,10 @@ struct Solver<'s, 'a> {
     semi_unique: RefCell<Vec<(BTreeSet<usize>, f64)>>,
     /// `lateral_relids` of the LATERAL relations.
     lateral: &'s HashMap<usize, BTreeSet<usize>>,
+    /// Their `direct_lateral_relids`.
+    direct: &'s HashMap<usize, BTreeSet<usize>>,
+    /// [`JoinSearch::const_ecs`].
+    const_ecs: &'s [BTreeSet<usize>],
     /// Their scans' parameters.
     lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
     phvs: &'s [JoinPhv],
@@ -2823,15 +2834,30 @@ impl<'a> Solver<'_, 'a> {
             let qc = self
                 .est
                 .qual_cost(self.exprs(s.quals).into_iter().chain(self.exprs(s.filter)));
-            // innerrel->lateral_vars as cache keys
+            // innerrel->lateral_vars as cache keys (get_memoize_path: none
+            // for a join relation); one the outer side doesn't have is the
+            // parameter an upper nested loop sets
             let mut keys: Vec<Expr> = Vec::new();
-            for (_, e) in (s.irels.iter())
-                .filter_map(|r| self.lparams.get(r))
-                .flatten()
-                .filter(|(_, e)| phv_varnos(e, self.phvs).is_subset(s.orels))
-            {
-                if !keys.contains(e) {
-                    keys.push(e.clone());
+            let mut plan_keys: Vec<Expr> = Vec::new();
+            if s.irels.len() == 1 {
+                for (id, e) in (s.irels.iter())
+                    .filter_map(|r| self.lparams.get(r))
+                    .flatten()
+                {
+                    if !keys.contains(e) {
+                        keys.push(e.clone());
+                        plan_keys.push(match phv_varnos(e, self.phvs).is_subset(s.orels) {
+                            true => e.clone(),
+                            false => Expr::Param(Param {
+                                paramkind: ParamKind::Exec,
+                                paramid: *id,
+                                paramtype: e.typ(),
+                                paramtypmod: e.typmod(),
+                                paramcollid: e.collation(),
+                                location: Loc(-1),
+                            }),
+                        });
+                    }
                 }
             }
             for o in s.outer {
@@ -2859,8 +2885,15 @@ impl<'a> Solver<'_, 'a> {
                 self.add_path(list, p);
                 // (a unique inner side needs a parameterized path)
                 if !s.unique
-                    && let Some(mp) = self.memoize_path(s, o, &ci, keys.clone(), true)
+                    && let Some(mut mp) = self.memoize_path(s, o, &ci, keys.clone(), true)
                 {
+                    if let Shape::Memo(c, m) = &*mp.shape {
+                        let m = Memo {
+                            keys: plan_keys.clone(),
+                            ..(**m).clone()
+                        };
+                        mp.shape = Rc::new(Shape::Memo(c.clone(), Rc::new(m)));
+                    }
                     let e = cp.nestloop_ex(
                         o.est,
                         mp.est,
@@ -3833,20 +3866,48 @@ impl<'a> Solver<'_, 'a> {
             let m = (keys.iter()).fold(0, |m, &k| m | item_mask(self.member_rels(k)));
             pairing.push((NO_CLAUSE, m));
         }
-        // LATERAL references restrict the join order like join clauses
-        // (have_join_order_restriction)
-        for (r, refs) in self.lateral {
-            let mut all = refs.clone();
-            all.insert(*r);
-            let m = item_mask(&all);
-            if m.count_ones() > 1 {
-                pairing.push((NO_CLAUSE, m));
+        for rs in self.const_ecs {
+            pairing.push((NO_CLAUSE, item_mask(rs)));
+        }
+        // the items of each direct LATERAL reference: they may be joined
+        // whatever else (have_join_order_restriction)
+        let mut lat_pairs = Vec::new();
+        for (&r, refs) in self.direct {
+            for &x in refs {
+                let m = item_mask(&BTreeSet::from([r, x]));
+                if m.count_ones() > 1 {
+                    lat_pairs.push(m);
+                }
             }
         }
-        let mut prels = BTreeSet::new();
-        problem_rels(p, &mut prels);
-        let ext = self.req(&prels);
         let n = rels.len();
+        let item_rels: Vec<BTreeSet<usize>> = rels.iter().map(|r| r.relids.clone()).collect();
+        let items: Vec<&BTreeSet<usize>> = item_rels.iter().collect();
+        let mask_rels = |m: u32| -> BTreeSet<usize> {
+            (0..n)
+                .filter(|&k| m & 1 << k != 0)
+                .flat_map(|k| item_rels[k].iter().copied())
+                .collect()
+        };
+        // has_join_restriction's LATERAL test: a base relation reading or
+        // read by another, a join still needing one (lateral_relids)
+        let lat_restricted = |m: u32| match p.items[m.trailing_zeros() as usize] {
+            _ if self.lateral.is_empty() => false,
+            Item::Rel(r) if m.count_ones() == 1 => {
+                self.lateral.contains_key(&r) || self.lateral.values().any(|v| v.contains(&r))
+            }
+            _ => !self.req(&mask_rels(m)).is_empty(),
+        };
+        // a join PlaceHolderVar's relations: has_join_restriction (part
+        // of its ph_eval_at) and have_join_order_restriction (both in it)
+        let phv_restricted = |m: u32| {
+            let rs = mask_rels(m);
+            (self.phvs.iter()).any(|p| rs.is_subset(&p.3) && rs != p.3)
+        };
+        let phv_pair = |a: u32, b: u32| {
+            let rs = mask_rels(a | b);
+            (self.phvs.iter()).any(|p| rs.is_subset(&p.3))
+        };
         let joinclause = |a: u32, b: u32| {
             pairing
                 .iter()
@@ -3855,15 +3916,30 @@ impl<'a> Solver<'_, 'a> {
         // has_legal_joinclause
         let legal_joinclause = |m: u32| {
             (0..n).any(|k| {
-                m & 1 << k == 0 && joinclause(m, 1 << k) && join_is_legal(&ojs, m, 1 << k).is_ok()
+                m & 1 << k == 0
+                    && joinclause(m, 1 << k)
+                    && join_is_legal(&ojs, m, 1 << k).is_ok()
+                    && (self.lateral_legal(
+                        &mask_rels(m),
+                        items[k],
+                        m | 1 << k,
+                        &items,
+                        &ojs,
+                        &semis,
+                    ))
+                    .is_some()
             })
         };
         let has_joininfo = |m: u32| {
             pairing.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0)
                 || has_join_restriction(&ojs, m)
+                || lat_restricted(m)
+                || phv_restricted(m)
         };
         let relevant = |a: u32, b: u32| {
             joinclause(a, b)
+                || lat_pairs.iter().any(|&pm| pm & a != 0 && pm & b != 0)
+                || phv_pair(a, b)
                 || have_join_order_restriction(&ojs, a, b)
                     && !legal_joinclause(a)
                     && !legal_joinclause(b)
@@ -3921,7 +3997,6 @@ impl<'a> Solver<'_, 'a> {
                     &mut levels[level],
                     &pairing,
                     &semis,
-                    &ext,
                     (&p.ojs, &ojs),
                     r1,
                     r2,
@@ -3977,7 +4052,6 @@ impl<'a> Solver<'_, 'a> {
                                 &mut levels[level],
                                 &pairing,
                                 &semis,
-                                &ext,
                                 (&p.ojs, &ojs),
                                 old,
                                 o,
@@ -4076,6 +4150,86 @@ impl<'a> Solver<'_, 'a> {
         Ok(paths)
     }
 
+    /// `join_is_legal`'s LATERAL checks of joining `a` and `b` (`m`: their
+    /// items; `items`: the relations of each item): references one way
+    /// only, made by a nested loop with the referencer inside; whether
+    /// `b` reads `a` and `a` reads `b`.
+    fn lateral_legal(
+        &self,
+        a: &BTreeSet<usize>,
+        b: &BTreeSet<usize>,
+        m: u32,
+        items: &[&BTreeSet<usize>],
+        ojs: &[SjMask],
+        semis: &[(usize, &SemiJoin, u32)],
+    ) -> Option<(bool, bool)> {
+        if self.lateral.is_empty() {
+            return Some((false, false));
+        }
+        let fwd = !self.req(b).is_disjoint(a);
+        let rev = !self.req(a).is_disjoint(b);
+        if fwd && rev {
+            return None;
+        }
+        // (an indirect reference only: join what it goes through first)
+        let direct = |x: &BTreeSet<usize>, y: &BTreeSet<usize>| {
+            (y.iter())
+                .filter_map(|r| self.direct.get(r))
+                .any(|d| !d.is_disjoint(x))
+        };
+        if fwd && !direct(a, b) || rev && !direct(b, a) {
+            return None;
+        }
+        // a LATERAL reference the join leaves open must be supplyable by
+        // a relation that can join it later: not on the inner side of an
+        // outer join with it, nor reading it (min_join_parameterization)
+        let jrels: BTreeSet<usize> = a | b;
+        let open = self.req(&jrels);
+        if open.is_empty() {
+            return Some((fwd, rev));
+        }
+        let rels_of = |mask: u32| -> BTreeSet<usize> {
+            (items.iter().enumerate())
+                .filter(|&(k, _)| mask & 1 << k != 0)
+                .flat_map(|(_, r)| r.iter().copied())
+                .collect()
+        };
+        let mut plus = m;
+        loop {
+            let before = plus;
+            for sj in ojs {
+                if sj.min_l & plus != 0 {
+                    plus |= sj.min_r;
+                }
+            }
+            for &(k, _, lhs) in semis {
+                if lhs & plus != 0 {
+                    plus |= 1 << k;
+                }
+            }
+            let have = rels_of(plus);
+            for (k, it) in items.iter().enumerate() {
+                if !self.req(it).is_disjoint(&have) {
+                    plus |= 1 << k;
+                }
+            }
+            if plus == before {
+                break;
+            }
+        }
+        if !rels_of(plus).is_disjoint(&open) {
+            return None;
+        }
+        // have_dangerous_phv: a parameter one nested loop can't supply
+        // (a join PlaceHolderVar partly inside the join)
+        let split = (jrels.iter())
+            .filter_map(|r| self.lparams.get(r))
+            .flatten()
+            .map(|(_, e)| phv_varnos(e, self.phvs))
+            .any(|v| !v.is_disjoint(&jrels) && !v.is_subset(&jrels));
+        (!split).then_some((fwd, rev))
+    }
+
     /// `make_join_rel` of `r1` and `r2` (`join_is_legal`: a semi or anti
     /// join's RHS joins only relations having its `min_lefthand`, or, made
     /// unique, any relation). `masks`: the items each clause reads (a semi
@@ -4088,21 +4242,18 @@ impl<'a> Solver<'_, 'a> {
         level: &mut Vec<usize>,
         masks: &[(usize, u32)],
         semis: &[(usize, &SemiJoin, u32)],
-        ext: &BTreeSet<usize>,
         (sjs, ojs): (&[Sj], &[SjMask]),
         r1: usize,
         r2: usize,
     ) -> Option<(usize, Vec<usize>, eager::Kind)> {
         let (m1, m2) = (rels[r1].mask, rels[r2].mask);
         let m = m1 | m2;
-        // join_is_legal's LATERAL checks.
-        // ponytail: no parameterized join relations: a join is made only
-        // once it has what its LATERAL references read from the problem
-        // (stock may join a LATERAL rel's other partners first).
-        let jrels: BTreeSet<usize> = &rels[r1].relids | &rels[r2].relids;
-        if !self.req(&jrels).is_subset(ext) {
-            return None;
-        }
+        let items: Vec<&BTreeSet<usize>> = (rels.iter())
+            .take_while(|r| r.mask.count_ones() == 1)
+            .map(|r| &r.relids)
+            .collect();
+        let (fwd, rev) =
+            self.lateral_legal(&rels[r1].relids, &rels[r2].relids, m, &items, ojs, semis)?;
         // the semi join this pair does: (LHS, RHS, join, LHS complete)
         let mut special = None;
         for &(k, sj, lhs) in semis {
@@ -4129,6 +4280,13 @@ impl<'a> Solver<'_, 'a> {
         // (its LHS can't read its RHS)
         if let Some((a, b, _)) = lj
             && !self.req(&rels[a].relids).is_disjoint(&rels[b].relids)
+        {
+            return None;
+        }
+        // a semi join's LHS can't read its RHS, nor can its RHS made
+        // unique read or be read by the other side
+        if let Some((a, b, _, full)) = special
+            && (!full && (fwd || rev) || !self.req(&rels[a].relids).is_disjoint(&rels[b].relids))
         {
             return None;
         }
@@ -4241,7 +4399,7 @@ impl<'a> Solver<'_, 'a> {
             }
         };
         if self.pw.is_some() {
-            self.try_partitionwise_join(rels, pw_l, pw_r, j, pw_jt, masks, semis, ext, (sjs, ojs));
+            self.try_partitionwise_join(rels, pw_l, pw_r, j, pw_jt, masks, semis, (sjs, ojs));
         }
         // a semi or anti join's variable-free quals are its join's
         if let Some((_, _, sj, _)) = special {
@@ -4708,6 +4866,17 @@ impl Planner<'_, '_> {
                 (es, ec.families.clone(), ec.coll)
             })
             .collect();
+        // (have_relevant_eclass_joinclause counts a class with a constant)
+        let const_ecs: Vec<BTreeSet<usize>> = (b.ecs.0.iter())
+            .filter(|ec| ec.has_const())
+            .map(|ec| {
+                ec.members
+                    .iter()
+                    .flat_map(|m| m.relids.iter().copied())
+                    .collect()
+            })
+            .filter(|r: &BTreeSet<usize>| r.len() > 1)
+            .collect();
         b.base_clauses(&mut top);
         if b.too_big {
             return None;
@@ -4729,12 +4898,37 @@ impl Planner<'_, '_> {
         };
         let top = f.problem(top);
         let req = f.req;
+        // create_lateral_join_info: a join PlaceHolderVar's LATERAL
+        // references count (indirectly) for each of its relations; then
+        // the transitive closure
+        let direct = lateral.clone();
+        for p in q.placeholders.iter().filter(|p| p.eval_at.len() > 1) {
+            let refs: BTreeSet<usize> = (level0(&p.expr).into_iter())
+                .filter(|r| all.contains(r) && !p.eval_at.contains(r))
+                .collect();
+            if !refs.is_empty() {
+                for r in p.eval_at.intersection(&all) {
+                    lateral.entry(*r).or_default().extend(&refs);
+                }
+            }
+        }
+        for &k in &all {
+            if let Some(lk) = lateral.get(&k).cloned() {
+                for (r, v) in lateral.iter_mut() {
+                    if v.contains(&k) {
+                        v.extend(lk.iter().filter(|x| *x != r));
+                    }
+                }
+            }
+        }
         Some(JoinSearch {
             top,
             clauses: b.clauses,
             rels,
             ecs: b.ecs.0,
             lateral,
+            direct,
+            const_ecs,
             req,
         })
     }
@@ -4952,6 +5146,8 @@ impl Planner<'_, '_> {
             rels: srels,
             ecs,
             lateral,
+            direct,
+            const_ecs,
             req,
         } = s;
         self.extract_restriction_or_clauses(&top, &clauses, &lateral);
@@ -5190,7 +5386,7 @@ impl Planner<'_, '_> {
                 true => self.pw_setup(&srels, &param_inh, &mut plans, &mut scanrels)?,
                 false => None,
             };
-            let lat = (&lateral, &lparams);
+            let lat = (&lateral, &lparams, &direct, &const_ecs[..]);
             if let Some(setup) = &pw {
                 kids = (0..setup.nparts)
                     .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req, lat))
@@ -5254,6 +5450,8 @@ impl Planner<'_, '_> {
                     next_param: &next_param,
                     semi_unique: RefCell::default(),
                     lateral: &lateral,
+                    direct: &direct,
+                    const_ecs: &const_ecs,
                     lparams: &lparams,
                     phvs: &phvs,
                     distinct: &distinct,
