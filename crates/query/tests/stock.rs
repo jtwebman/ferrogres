@@ -924,8 +924,21 @@ fn ours() -> Option<(&'static Stock, &'static Ours)> {
     Some((s, o.as_ref()?))
 }
 
-/// Our answer, rendered like [`Client::query`].
+/// Our answer, rendered like [`Client::query`], on a connection-sized
+/// stack (server/src/main.rs gives each connection thread 64MB; debug
+/// builds overflow the 2MB test thread).
 fn answer(o: &Ours, sql: &str, cancel: bool) -> String {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn_scoped(s, || answer_on_stack(o, sql, cancel))
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+}
+
+fn answer_on_stack(o: &Ours, sql: &str, cancel: bool) -> String {
     let role = o.cat.authid_by_name("postgres").unwrap().oid;
     let sp = o.cat.search_path("\"$user\", public", role, None).unwrap();
     let flag = AtomicBool::new(cancel);
