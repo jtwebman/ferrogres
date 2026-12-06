@@ -68,6 +68,7 @@ mod likesupport;
 mod merge;
 mod outerjoin;
 mod parallel;
+mod partagg;
 pub(crate) mod partprune;
 pub(crate) mod planagg;
 mod pullup;
@@ -624,6 +625,136 @@ fn preprocess_groupclause(q: &Query) -> Vec<SortGroupClause> {
         out.push(gc.clone());
     }
     out
+}
+
+/// clauses.c `simplify_aggref` with int8.c `int8inc_support`: count(x) of
+/// a never-NULL `x` (a constant, or a NOT NULL column no outer join
+/// nulls) becomes count(*).
+fn simplify_count(cat: &CatalogSnapshot, q: &Query, nulls: &BTreeSet<usize>, e: &mut Expr) {
+    const F_COUNT_ANY: Oid = 2147;
+    const F_COUNT_: Oid = 2803;
+    for c in e.children_mut() {
+        simplify_count(cat, q, nulls, c);
+    }
+    let Expr::Aggref(a) = e else {
+        return;
+    };
+    if a.aggfnoid != F_COUNT_ANY
+        || a.args.len() != 1
+        || !a.aggdistinct.is_empty()
+        || !a.aggorder.is_empty()
+        || a.agglevelsup != 0
+    {
+        return;
+    }
+    let nonnull = match &a.args[0].expr {
+        Expr::Const(c) => c.value.is_some(),
+        Expr::Var(v) => {
+            v.varlevelsup == 0
+                && v.varattno > 0
+                && !nulls.contains(&v.varno)
+                && matches!(q.rte(v.varno).kind, RteKind::Relation { relid, .. }
+                    if cat.attribute(relid, v.varattno).is_some_and(|at| cat.att_not_null_valid(at)))
+        }
+        _ => false,
+    };
+    if nonnull {
+        a.aggfnoid = F_COUNT_;
+        a.aggargtypes = Vec::new();
+        a.args = Vec::new();
+        a.aggstar = true;
+        a.location = Loc(-1);
+    }
+}
+
+/// initsplan.c `remove_useless_groupby_columns`: drop the GROUP BY columns
+/// of a table that some of its other GROUP BY columns are a unique key of
+/// (a unique, immediate, non-partial index on NOT NULL columns, or NULLS
+/// NOT DISTINCT outside an outer join's nullable side); the index with the
+/// fewest columns wins.
+fn remove_useless_groupby_columns(cat: &CatalogSnapshot, q: &mut Query) {
+    if q.group_clause.len() < 2 {
+        return;
+    }
+    // per table: its GROUP BY Vars (attno, eqop, collation)
+    let mut cols: HashMap<usize, Vec<(i16, Oid, Oid)>> = HashMap::new();
+    for sc in &q.group_clause {
+        if let Expr::Var(v) = &q.target_list[sort_group_col(&q.target_list, sc)].expr
+            && v.varlevelsup == 0
+        {
+            cols.entry(v.varno)
+                .or_default()
+                .push((v.varattno, sc.eqop, v.varcollid));
+        }
+    }
+    let mut nulls = BTreeSet::new();
+    for n in &q.jointree.fromlist {
+        nullable(n, &mut nulls);
+    }
+    let mut surplus: HashSet<(usize, i16)> = HashSet::new();
+    for (&rti, gcols) in &cols {
+        let attnos: BTreeSet<i16> = gcols.iter().map(|c| c.0).collect();
+        if attnos.len() < 2 {
+            continue;
+        }
+        let RteKind::Relation { relid, relkind, .. } = q.rte(rti).kind else {
+            continue;
+        };
+        // an inheritance child may repeat a key; a partition can't
+        if relkind != b'p' && is_inh_parent(cat, &q.rte(rti).kind) {
+            continue;
+        }
+        let mut best: Option<BTreeSet<i16>> = None;
+        for ind in cat.indexes_of(relid) {
+            if !ind.indisunique
+                || !ind.indimmediate
+                || ind.indpred.is_some()
+                || ind.indexprs.is_some()
+            {
+                continue;
+            }
+            let mut keys = BTreeSet::new();
+            let ok = (0..ind.indnkeyatts as usize).all(|i| {
+                let attno = ind.indkey[i];
+                let notnull = cat
+                    .attribute(relid, attno)
+                    .is_some_and(|a| cat.att_not_null_valid(a));
+                if (!ind.indnullsnotdistinct || nulls.contains(&rti)) && !notnull {
+                    return false;
+                }
+                let Some(family) = ind.indclass.get(i).and_then(|oc| cat.opclass(*oc)) else {
+                    return false;
+                };
+                let coll = ind.indcollation.get(i).copied().unwrap_or(0);
+                keys.insert(attno);
+                gcols.iter().any(|&(a, eqop, c)| {
+                    a == attno
+                        && analyzejoins::merge_family(cat, eqop, family.opcfamily)
+                        && analyzejoins::collations_agree(cat, coll, c)
+                })
+            });
+            // a proper subset of the GROUP BY columns
+            if ok
+                && keys.len() < attnos.len()
+                && keys.is_subset(&attnos)
+                && best.as_ref().is_none_or(|b| keys.len() < b.len())
+            {
+                best = Some(keys);
+            }
+        }
+        if let Some(b) = best {
+            surplus.extend(attnos.difference(&b).map(|&a| (rti, a)));
+        }
+    }
+    if surplus.is_empty() {
+        return;
+    }
+    let tlist = &q.target_list;
+    q.group_clause
+        .retain(|sc| match &tlist[sort_group_col(tlist, sc)].expr {
+            Expr::Var(v) => v.varlevelsup > 0 || !surplus.contains(&(v.varno, v.varattno)),
+            _ => true,
+        });
 }
 
 /// `find_having_conflicts` (planner.c): the HAVING conjuncts that tell
@@ -1215,6 +1346,20 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             }
         }
     }
+    // (before the sublinks' outer aggregates come up as this level's)
+    if q.has_aggs {
+        let mut nulls = BTreeSet::new();
+        for n in &q.jointree.fromlist {
+            nullable(n, &mut nulls);
+        }
+        let mut tl = std::mem::take(&mut q.target_list);
+        let mut hv = q.having_qual.take();
+        for e in tl.iter_mut().map(|t| &mut t.expr).chain(hv.as_mut()) {
+            simplify_count(g.cat, &q, &nulls, e);
+        }
+        q.target_list = tl;
+        q.having_qual = hv;
+    }
     for e in q.exprs_mut() {
         replace_correlation(g, e);
     }
@@ -1227,6 +1372,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     having_to_where(g.cat, &mut q);
     if q.grouping_sets.is_empty() {
         q.group_clause = preprocess_groupclause(&q);
+        remove_useless_groupby_columns(g.cat, &mut q);
     }
     // preprocess_targetlist: UPDATE computes only the columns it sets and
     // DELETE none, then the row's identity (the executor fetches the old
@@ -3578,17 +3724,49 @@ fn fuzzy_better(a: &Path, b: &Path, fuzz: f64, startup: bool) -> Option<Option<b
 /// `add_path` among plans with the same row estimate, whose pathkeys
 /// are the grouping's (`sorted`) or none.
 fn add_path(list: &mut Vec<(usize, Path)>, new: (usize, Path), startup: bool) {
+    let sorted = |i: usize| {
+        if i == new.0 {
+            new.1.sorted
+        } else {
+            list.iter().find(|k| k.0 == i).is_some_and(|k| k.1.sorted)
+        }
+    };
+    let keys: Vec<(usize, bool)> = list.iter().map(|k| (k.0, sorted(k.0))).collect();
+    let n = new.1.sorted;
+    add_path_by(
+        list,
+        new,
+        |o| {
+            let o = keys.iter().find(|k| k.0 == o).is_some_and(|k| k.1);
+            Some((n != o).then_some(n))
+        },
+        startup,
+    );
+}
+
+/// `add_path`, with `cmp_keys(old)` comparing the new path's pathkeys to
+/// old path `old`'s (`compare_pathkeys`): None if different, Some(None)
+/// if equal, Some(Some(true)) if the new ones are better.
+fn add_path_by(
+    list: &mut Vec<(usize, Path)>,
+    new: (usize, Path),
+    cmp_keys: impl Fn(usize) -> Option<Option<bool>>,
+    startup: bool,
+) {
     let n = new.1;
     let mut accept = true;
     let mut i = 0;
     while i < list.len() {
         let old = list[i].1;
-        // compare_pathkeys: Some(true) = new's are better
-        let keys = (n.sorted != old.sorted).then_some(n.sorted);
         let mut remove = false;
-        match fuzzy_better(&n, &old, 1.01, startup) {
-            None => {}
-            Some(None) => match keys {
+        let cost = fuzzy_better(&n, &old, 1.01, startup);
+        let keys = match cost {
+            None => None,
+            Some(_) => cmp_keys(list[i].0),
+        };
+        match (cost, keys) {
+            (None, _) | (_, None) => {}
+            (Some(None), Some(keys)) => match keys {
                 Some(true) => remove = true,
                 Some(false) => accept = false,
                 None => {
@@ -3599,8 +3777,8 @@ fn add_path(list: &mut Vec<(usize, Path)>, new: (usize, Path), startup: bool) {
                     }
                 }
             },
-            Some(Some(true)) => remove = keys != Some(false),
-            Some(Some(false)) => accept = keys == Some(true),
+            (Some(Some(true)), Some(keys)) => remove = keys != Some(false),
+            (Some(Some(false)), Some(keys)) => accept = keys == Some(true),
         }
         if remove {
             list.remove(i);
@@ -3679,6 +3857,13 @@ fn upper_expr(
         *c = upper_expr(c, groups, aggs, gfs, gsets);
     }
     out
+}
+
+fn strip_relabel(mut e: &Expr) -> &Expr {
+    while let Expr::Relabel(r) = e {
+        e = &r.arg;
+    }
+    e
 }
 
 /// The pathkey of one sort clause over `e`, with the clause and expression.
@@ -3811,9 +3996,56 @@ impl Planner<'_, '_> {
             }
         }
         out.extend(self.partial_agg(&top_quals)?);
+        out.extend(self.partitionwise_agg(inputs[0].0.as_ref(), &top_quals)?);
+        out = self.prune_grouped(out);
         // the sorted ones first (kept on a tie)
         out.sort_by_key(|c| c.1.is_none());
         Ok(out)
+    }
+
+    /// The grouped rel's `add_path`: grouping plans another one beats on
+    /// cost (fuzzily) without worse pathkeys are dropped.
+    fn prune_grouped(&self, cands: Vec<(Plan, Sorted)>) -> Vec<(Plan, Sorted)> {
+        let Some(est) = self.estimator() else {
+            return cands;
+        };
+        let en = self.g.env.unwrap().enable;
+        let startup = self.q.limit_count.is_some();
+        let keys = |c: &Sorted| c.clone().unwrap_or_default();
+        let mut kept: Vec<(usize, Path)> = Vec::new();
+        for (i, (p, s)) in cands.iter().enumerate() {
+            let e = est.est(p, LVL);
+            let new = Path {
+                disabled: upper_disabled(p, &en),
+                startup: e.startup,
+                total: e.total,
+                sorted: s.as_ref().is_some_and(|k| !k.is_empty()),
+            };
+            let nk = keys(s);
+            add_path_by(
+                &mut kept,
+                (i, new),
+                |o| {
+                    // compare_pathkeys: a prefix is worse
+                    let ok = keys(&cands[o].1);
+                    if nk == ok {
+                        Some(None)
+                    } else if nk.starts_with(&ok) {
+                        Some(Some(true))
+                    } else if ok.starts_with(&nk) {
+                        Some(Some(false))
+                    } else {
+                        None
+                    }
+                },
+                startup,
+            );
+        }
+        let keep: HashSet<usize> = kept.iter().map(|k| k.0).collect();
+        (cands.into_iter().enumerate())
+            .filter(|(i, _)| keep.contains(i))
+            .map(|(_, c)| c)
+            .collect()
     }
 
     /// `get_useful_group_keys_orderings` (`group_keys_reorder_by_pathkeys`):
@@ -4002,11 +4234,12 @@ impl Planner<'_, '_> {
         for (_, sc, e) in &agg_keys {
             let col = if let Some(i) = groups.iter().position(|g| *g == e) {
                 i
-            } else if let Expr::Var(v) = e
+            } else if let Expr::Var(v) = strip_relabel(e)
                 && let Some(i) = vars
                     .iter()
                     .position(|x| x.varno == v.varno && x.varattno == v.varattno)
             {
+                // find_ec_member_matching_expr looks through RelabelTypes
                 k + i
             } else if let Some(i) = input_tlist[k + vars.len()..].iter().position(|x| x == e) {
                 k + vars.len() + i

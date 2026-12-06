@@ -800,9 +800,6 @@ pub struct NestLoop {
     tail: Option<usize>,
 }
 
-/// pg_proc `any_value(anyelement)`.
-const ANY_VALUE: storage::Oid = 6291;
-
 /// `ExecInitNode`.
 pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     cx.start(plan)?;
@@ -1262,14 +1259,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             child,
         } => {
             let width = layout.len() - aggs.len() - grouping.len();
-            // With the Partial Agg below run alone (no workers), it has
-            // finished each aggregate and returns one row per group: the
-            // Finalize Agg passes it on (any_value of its column).
+            // A Finalize Agg combines the Partial Agg's state columns
+            // (nodeAgg.c DO_AGGSPLIT_COMBINE: the one argument).
             let finals;
             let aggs = if *split == crate::nodes::AggSplit::Final {
                 finals = (aggs.iter().enumerate())
                     .map(|(j, a)| crate::nodes::Aggref {
-                        aggfnoid: ANY_VALUE,
                         args: vec![crate::nodes::TargetEntry {
                             expr: crate::analyze::var(
                                 crate::nodes::PARTIAL_VARNO,
@@ -1285,13 +1280,10 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                             resorigcol: 0,
                             resjunk: false,
                         }],
-                        aggargtypes: vec![a.aggtype],
                         aggorder: Vec::new(),
                         aggdistinct: Vec::new(),
                         aggfilter: None,
-                        aggstar: false,
                         aggdirectargs: Vec::new(),
-                        aggkind: b'n',
                         ..a.clone()
                     })
                     .collect::<Vec<_>>();
@@ -1353,8 +1345,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 out: None,
                 aggs: aggs
                     .iter()
-                    .map(|a| agg::AggRun::new(&cx.io, a, &input))
+                    .map(|a| agg::AggRun::new_split(&cx.io, a, &input, *split))
                     .collect::<Result<_>>()?,
+                share: agg::shared_trans(cat, aggs),
                 width,
                 pending: None,
                 done: false,

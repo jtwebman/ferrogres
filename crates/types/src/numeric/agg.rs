@@ -142,6 +142,44 @@ impl NumericAggState {
         }
     }
 
+    /// `numeric_avg_serialize` / `numeric_serialize`: the counts, then the
+    /// sums as numerics (in-process only, so any layout will do).
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        let mut b = vec![self.calc_sum_x2 as u8];
+        b.extend_from_slice(&self.max_scale.to_le_bytes());
+        for v in [
+            self.n,
+            self.max_scale_count,
+            self.nan_count,
+            self.pinf_count,
+            self.ninf_count,
+        ] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let x = make_result(&self.sum_x)?;
+        b.extend_from_slice(&(x.len() as u32).to_le_bytes());
+        b.extend_from_slice(&x);
+        b.extend_from_slice(&make_result(&self.sum_x2)?);
+        Ok(b)
+    }
+
+    /// The inverse of [`serialize`](Self::serialize).
+    pub fn deserialize(b: &[u8]) -> Self {
+        let i64_at = |i: usize| i64::from_le_bytes(b[5 + 8 * i..13 + 8 * i].try_into().unwrap());
+        let xlen = u32::from_le_bytes(b[45..49].try_into().unwrap()) as usize;
+        NumericAggState {
+            calc_sum_x2: b[0] != 0,
+            max_scale: i32::from_le_bytes(b[1..5].try_into().unwrap()),
+            n: i64_at(0),
+            max_scale_count: i64_at(1),
+            nan_count: i64_at(2),
+            pinf_count: i64_at(3),
+            ninf_count: i64_at(4),
+            sum_x: num(&b[49..49 + xlen]).var(),
+            sum_x2: num(&b[49 + xlen..]).var(),
+        }
+    }
+
     /// NaN / infinity outcome of a sum, if any.
     fn special_sum(&self) -> Option<Vec<u8>> {
         if self.nan_count > 0 || (self.pinf_count > 0 && self.ninf_count > 0) {

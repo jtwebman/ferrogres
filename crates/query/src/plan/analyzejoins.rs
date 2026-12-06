@@ -34,13 +34,13 @@ pub(super) struct JoinCol<'e> {
 }
 
 /// `collations_agree_on_equality`.
-fn collations_agree(cat: &CatalogSnapshot, a: Oid, b: Oid) -> bool {
+pub(super) fn collations_agree(cat: &CatalogSnapshot, a: Oid, b: Oid) -> bool {
     a == 0 || b == 0 || a == b || !(nondeterministic(cat, a) || nondeterministic(cat, b))
 }
 
 /// Whether `opno` is the equality of btree opfamily `family` (in its
 /// `mergeopfamilies`).
-fn merge_family(cat: &CatalogSnapshot, opno: Oid, family: Oid) -> bool {
+pub(super) fn merge_family(cat: &CatalogSnapshot, opno: Oid, family: Oid) -> bool {
     cat.amops_of(opno).any(|a| {
         a.amopmethod == BTREE_AM_OID && a.amopstrategy == BT_EQUAL && a.amopfamily == family
     })

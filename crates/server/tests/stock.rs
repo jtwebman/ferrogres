@@ -11736,6 +11736,14 @@ fn parallel_plans() {
     );
 }
 
+/// `sql/agg_partial.sql` (P1-267: Finalize Agg combining partial states,
+/// shared transition states, count(x) to count(*), useless GROUP BY
+/// columns, partitionwise aggregation); plans and results, both protocols.
+#[test]
+fn agg_partial() {
+    difftest_file("agg_partial.sql", include_str!("sql/agg_partial.sql"), 40);
+}
+
 /// `sql/setop_plans.sql` (P1-177: quals pushed into set-operation leaves,
 /// DISTINCT and grouped subqueries); results and plans, both protocols.
 #[test]

@@ -8,7 +8,7 @@ use super::sort::sort_rows;
 use super::tuplehash::{Keys, SimpleHash};
 use super::typeio::IoCx;
 use super::{ExecCx, Node, compare};
-use crate::nodes::{AggSets, Aggref, SortKey};
+use crate::nodes::{AggSets, AggSplit, Aggref, SortKey};
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use std::cmp::Ordering;
@@ -101,7 +101,9 @@ pub(super) enum State {
     Numeric(NumericAggState),
     Float([f64; 3]),
     Interval(types::datetime::timestamp::IntervalAggState),
-    Str(Option<Vec<u8>>),
+    /// string_agg's buffer: every input after its delimiter, and the first
+    /// delimiter's length (`cursor`), dropped at the end.
+    Str(Option<(Vec<u8>, usize)>),
     Arr(ArrayBuild),
     Json(Option<super::jsonfuncs::AggState>),
 }
@@ -227,6 +229,10 @@ pub struct AggRun {
     /// Moving-aggregate mode (windows): the inverse transition function
     /// and whether it's strict.
     pub(super) inv: Option<(Call, bool)>,
+    /// `Initial`: [`finish`](Self::finish) returns the serialized state;
+    /// `Final`: [`advance`](Self::advance) combines such a state (the one
+    /// argument) into the group's.
+    split: AggSplit,
 }
 
 /// The `internal` pseudo-type.
@@ -322,7 +328,13 @@ fn float_overflow() -> errors::PgError {
 impl AggRun {
     /// `ExecInitAgg`'s per-aggregate setup; `layout` is the input row's.
     pub fn new(io: &IoCx, a: &Aggref, layout: &Layout) -> Result<AggRun> {
-        Self::build(io, a, layout, false)
+        Self::build(io, a, layout, false, AggSplit::Simple)
+    }
+
+    /// For a Partial (`Initial`) or Finalize (`Final`) Agg; a `Final`
+    /// one's `a` has the partial state column as its one argument.
+    pub fn new_split(io: &IoCx, a: &Aggref, layout: &Layout, split: AggSplit) -> Result<AggRun> {
+        Self::build(io, a, layout, false, split)
     }
 
     /// For a window aggregate: with `moving`, the moving-aggregate
@@ -335,15 +347,21 @@ impl AggRun {
         moving: bool,
     ) -> Result<AggRun> {
         if moving
-            && let Ok(r) = Self::build(io, a, layout, true)
+            && let Ok(r) = Self::build(io, a, layout, true, AggSplit::Simple)
             && r.inv.is_some()
         {
             return Ok(r);
         }
-        Self::build(io, a, layout, false)
+        Self::build(io, a, layout, false, AggSplit::Simple)
     }
 
-    fn build(io: &IoCx, a: &Aggref, layout: &Layout, moving: bool) -> Result<AggRun> {
+    fn build(
+        io: &IoCx,
+        a: &Aggref,
+        layout: &Layout,
+        moving: bool,
+        split: AggSplit,
+    ) -> Result<AggRun> {
         let cat = io.cat;
         let agg = cat.aggregate(a.aggfnoid).ok_or_else(|| {
             error!(
@@ -409,7 +427,12 @@ impl AggRun {
         let trans = match proc_src(cat, transfn) {
             // The rows are kept and sorted (ordered_set_transition[_multi]).
             _ if ordered_set.is_some() => Trans::IntSum,
-            "int2_sum" | "int4_sum" => Trans::IntSum,
+            // (finalizing, only when combined by int8pl)
+            "int2_sum" | "int4_sum"
+                if split != AggSplit::Final || proc_src(cat, agg.aggcombinefn) == "int8pl" =>
+            {
+                Trans::IntSum
+            }
             "int2_avg_accum" | "int4_avg_accum" => Trans::IntAvg,
             "numeric_avg_accum" | "int8_avg_accum" => Trans::Numeric { x2: false },
             "numeric_accum" | "int2_accum" | "int4_accum" | "int8_accum" => {
@@ -454,6 +477,13 @@ impl AggRun {
                     // An internal state only works natively.
                     return Err(not_implemented(cat, transfn));
                 }
+                // A Finalize Agg advances by the combine function, over
+                // two states.
+                let (transfn, argtypes) = if split == AggSplit::Final {
+                    (agg.aggcombinefn, &[transtype][..])
+                } else {
+                    (transfn, &a.aggargtypes[..])
+                };
                 let builtin = cat
                     .collated_builtin(transfn, a.inputcollid)
                     .or(plain_builtin(cat, transfn).map(Support::from));
@@ -466,7 +496,7 @@ impl AggRun {
                 };
                 let call = if f.is_none() || !strict {
                     let mut types = vec![transtype];
-                    types.extend(&a.aggargtypes);
+                    types.extend(argtypes);
                     Some(Call::new(cat, transfn, &types, transtype, a.inputcollid)?)
                 } else {
                     None
@@ -621,7 +651,12 @@ impl AggRun {
                 .as_ref()
                 .map(|f| compile(cat, f, layout))
                 .transpose()?,
-            argtype: a.aggargtypes.first().copied().unwrap_or(0),
+            // int2/int4_sum's combine function adds int8 states
+            argtype: if split == AggSplit::Final {
+                typoid::INT8
+            } else {
+                a.aggargtypes.first().copied().unwrap_or(0)
+            },
             order,
             distinct: !a.aggdistinct.is_empty(),
             presorted: a.aggpresorted,
@@ -629,6 +664,7 @@ impl AggRun {
             init,
             fin,
             inv,
+            split,
         })
     }
 
@@ -692,6 +728,9 @@ impl AggRun {
 
     /// `advance_transition_function` for one input row's arguments.
     pub(super) fn advance(&self, cx: &ExecCx, st: &mut State, a: &[Option<Datum>]) -> Result<()> {
+        if self.split == AggSplit::Final && !matches!(st, State::Value { .. }) {
+            return self.combine(st, &a[0]);
+        }
         let io = &cx.io;
         match (&self.trans, st) {
             (Trans::Generic { f, call, strict }, State::Value { v, no_value }) => {
@@ -786,17 +825,12 @@ impl AggRun {
                 }
             }
             (Trans::StringAgg, State::Str(s)) => {
+                // string_agg_transfn: the delimiter, then the value
                 if let Some(x) = &a[0] {
-                    match s {
-                        // The first value: no delimiter before it.
-                        None => *s = Some(x.as_bytes().to_vec()),
-                        Some(buf) => {
-                            if let Some(d) = &a[1] {
-                                buf.extend_from_slice(d.as_bytes());
-                            }
-                            buf.extend_from_slice(x.as_bytes());
-                        }
-                    }
+                    let d = a[1].as_ref().map_or(&[][..], |d| d.as_bytes());
+                    let (buf, _) = s.get_or_insert_with(|| (Vec::new(), d.len()));
+                    buf.extend_from_slice(d);
+                    buf.extend_from_slice(x.as_bytes());
                 }
             }
             (Trans::ArrayAgg { elem, arrays }, State::Arr(b)) => {
@@ -999,8 +1033,114 @@ impl AggRun {
         }
     }
 
+    /// The combine function of a state other than a plain value (those
+    /// run through [`Trans::Generic`] / [`Trans::IntSum`]), over partial
+    /// state `p` from [`serialize`](Self::serialize).
+    fn combine(&self, st: &mut State, p: &Option<Datum>) -> Result<()> {
+        let Some(p) = p else {
+            return Ok(());
+        };
+        let b = p.as_bytes();
+        let i64_at = |i: usize| i64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap());
+        match st {
+            State::IntAvg { count, sum } => {
+                // int4_avg_combine
+                *count += i64_at(0);
+                *sum = sum.wrapping_add(i64_at(1));
+            }
+            State::Numeric(s) => s.combine(&NumericAggState::deserialize(b)),
+            State::Float(t) => {
+                // float8_combine
+                let [n1, sx1, sxx1] = *t;
+                let [n2, sx2, sxx2] = [0, 1, 2].map(|i| f64::from_bits(i64_at(i) as u64));
+                if n1 == 0.0 {
+                    *t = [n2, sx2, sxx2];
+                } else if n2 != 0.0 {
+                    let n = n1 + n2;
+                    let sx = sx1 + sx2;
+                    if sx.is_infinite() && !sx1.is_infinite() && !sx2.is_infinite() {
+                        return Err(float_overflow());
+                    }
+                    let tmp = sx1 / n1 - sx2 / n2;
+                    let sxx = sxx1 + sxx2 + n1 * n2 * tmp * tmp / n;
+                    if sxx.is_infinite() && !sxx1.is_infinite() && !sxx2.is_infinite() {
+                        return Err(float_overflow());
+                    }
+                    *t = [n, sx, sxx];
+                }
+            }
+            State::Interval(s) => s.combine(
+                &types::datetime::timestamp::IntervalAggState::deserialize(b)?,
+            )?,
+            State::Str(s) => {
+                // string_agg_combine: the cursor is the first state's
+                let cur = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+                match s {
+                    None => *s = Some((b[4..].to_vec(), cur)),
+                    Some((buf, _)) => buf.extend_from_slice(&b[4..]),
+                }
+            }
+            State::Arr(st) => {
+                // array_agg_combine / array_agg_array_combine
+                let Trans::ArrayAgg { elem, arrays } = &self.trans else {
+                    return Err(no_partial());
+                };
+                let arr = Array::decode(b, elem)?;
+                let o = ArrayBuild {
+                    n: arr.dims[0],
+                    dims: arr.dims[1..].to_vec(),
+                    lbs: arr.lbounds[1..].to_vec(),
+                    items: Some(arr.items),
+                };
+                match &mut st.items {
+                    None => *st = o,
+                    Some(items) => {
+                        if *arrays && (st.dims != o.dims || st.lbs != o.lbs) {
+                            return Err(error!(
+                                sqlstate::ARRAY_SUBSCRIPT_ERROR,
+                                "cannot accumulate arrays of different dimensionality"
+                            ));
+                        }
+                        items.extend(o.items.unwrap());
+                        st.n += o.n;
+                    }
+                }
+            }
+            _ => return Err(no_partial()),
+        }
+        Ok(())
+    }
+
+    /// A Partial Agg's output: the group's transition state as a datum
+    /// (`serialfn`), for [`combine`](Self::combine).
+    fn serialize(&self, st: State) -> Result<Option<Datum>> {
+        let bytes = |b: Vec<u8>| Some(Datum::from_bytes(b));
+        let le = |v: &[i64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        Ok(match st {
+            State::Value { v, .. } => v,
+            State::IntAvg { count, sum } => bytes(le(&[count, sum])),
+            State::Numeric(s) => bytes(s.serialize()?),
+            State::Float(t) => bytes(le(&t.map(|f| f.to_bits() as i64))),
+            State::Interval(s) => bytes(s.serialize()),
+            State::Str(s) => s.map(|(b, cur)| {
+                let mut out = (cur as u32).to_le_bytes().to_vec();
+                out.extend(b);
+                Datum::from_bytes(out)
+            }),
+            State::Arr(b) => match (&self.trans, b.items.is_some()) {
+                (_, false) => None,
+                (Trans::ArrayAgg { elem, .. }, true) => b.finish(elem)?,
+                _ => return Err(no_partial()),
+            },
+            State::Json(_) => return Err(no_partial()),
+        })
+    }
+
     /// `finalize_aggregate`.
     pub(super) fn finish(&self, cx: &ExecCx, st: State) -> Result<Option<Datum>> {
+        if self.split == AggSplit::Initial {
+            return self.serialize(st);
+        }
         let bytes = |r: Option<Vec<u8>>| r.map(Datum::from_bytes);
         Ok(match (&self.fin, st) {
             (Final::None, State::Value { v, .. }) => v,
@@ -1044,7 +1184,7 @@ impl AggRun {
             }
             (Final::IntervalAvg, State::Interval(s)) => s.avg()?.map(|i| i.datum()),
             (Final::IntervalSum, State::Interval(s)) => s.sum()?.map(|i| i.datum()),
-            (Final::StringAgg, State::Str(s)) => bytes(s),
+            (Final::StringAgg, State::Str(s)) => bytes(s.map(|(b, cur)| b[cur..].to_vec())),
             (Final::ArrayAgg, State::Arr(b)) => {
                 let Trans::ArrayAgg { elem, .. } = &self.trans else {
                     unreachable!()
@@ -1094,6 +1234,64 @@ fn not_implemented(cat: &CatalogSnapshot, f: Oid) -> errors::PgError {
     error!(
         sqlstate::FEATURE_NOT_SUPPORTED,
         "function %s is not implemented yet", name
+    )
+}
+
+/// prepagg.c `find_compatible_agg` + `find_compatible_trans`: per
+/// aggregate, an earlier one with the same inputs and the same transition
+/// function, state type, combine function and initial value, whose
+/// transition state it reuses (its final function only reads the state).
+pub(super) fn shared_trans(cat: &CatalogSnapshot, aggs: &[Aggref]) -> Vec<Option<usize>> {
+    let same_input = |a: &Aggref, b: &Aggref| {
+        a.inputcollid == b.inputcollid
+            && a.aggstar == b.aggstar
+            && a.aggkind == b.aggkind
+            && a.args == b.args
+            && a.aggorder == b.aggorder
+            && a.aggdistinct == b.aggdistinct
+            && a.aggfilter == b.aggfilter
+    };
+    let volatile = |a: &Aggref| {
+        let mut v = false;
+        for t in &a.args {
+            v |= crate::tablecmds::is_volatile(cat, &t.expr);
+        }
+        v || a
+            .aggfilter
+            .as_ref()
+            .is_some_and(|f| crate::tablecmds::is_volatile(cat, f))
+    };
+    let mut out = vec![None; aggs.len()];
+    for (i, a) in aggs.iter().enumerate() {
+        let Some(ag) = cat.aggregate(a.aggfnoid) else {
+            continue;
+        };
+        if a.aggkind != b'n' || ag.aggfinalmodify == b'w' || volatile(a) {
+            continue;
+        }
+        // ponytail: initial values compared as text, not as datums
+        out[i] = (0..i).find(|&j| {
+            out[j].is_none()
+                && same_input(a, &aggs[j])
+                && cat.aggregate(aggs[j].aggfnoid).is_some_and(|o| {
+                    o.aggtransfn == ag.aggtransfn
+                        && o.aggtranstype == ag.aggtranstype
+                        && o.aggcombinefn == ag.aggcombinefn
+                        && o.aggserialfn == ag.aggserialfn
+                        && o.agginitval == ag.agginitval
+                        && o.aggfinalmodify != b'w'
+                })
+        });
+    }
+    out
+}
+
+/// An aggregate state with no combine function (the planner only splits
+/// aggregates that have one).
+fn no_partial() -> errors::PgError {
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "aggregate state cannot be combined"
     )
 }
 
@@ -1166,6 +1364,8 @@ pub struct AggNode {
     /// Hashed aggregation's result rows, last first.
     pub(super) out: Option<Vec<Row>>,
     pub(super) aggs: Vec<AggRun>,
+    /// Per aggregate: the earlier one whose transition state it shares.
+    pub(super) share: Vec<Option<usize>>,
     /// Input row width.
     pub(super) width: usize,
     /// The first row of the next group, already read.
@@ -1186,7 +1386,10 @@ impl<'a> AggNode {
 
     /// `advance_aggregates` for input row `r`.
     fn advance(&self, groups: &mut [Group], r: &Row, cx: &ExecCx<'a>) -> Result<()> {
-        for (a, g) in self.aggs.iter().zip(groups) {
+        for ((a, g), share) in self.aggs.iter().zip(groups).zip(&self.share) {
+            if share.is_some() {
+                continue;
+            }
             if let Some(f) = &a.filter
                 && !f.eval(r, cx, None)?.is_some_and(|v| v.as_bool())
             {
@@ -1328,7 +1531,14 @@ impl<'a> AggNode {
     /// `finalize_aggregates`: `out` (the group's first row) and then the
     /// aggregates' results.
     fn finish(&self, cx: &ExecCx<'a>, mut out: Row, groups: Vec<Group>) -> Result<Row> {
-        for (a, g) in self.aggs.iter().zip(groups) {
+        // the advanced states others share
+        let mut kept: Vec<Option<State>> = vec![None; self.aggs.len()];
+        for (i, (a, g)) in self.aggs.iter().zip(groups).enumerate() {
+            if let Some(j) = self.share[i] {
+                let state = kept[j].clone().unwrap();
+                out.push(a.finish(cx, state)?);
+                continue;
+            }
             if let Some((kind, direct)) = &a.ordered_set {
                 let d: Row = direct
                     .iter()
@@ -1354,6 +1564,9 @@ impl<'a> AggNode {
                     a.advance(cx, &mut state, &r[..a.nargs])?;
                     prev = Some(r);
                 }
+            }
+            if self.share.contains(&Some(i)) {
+                kept[i] = Some(state.clone());
             }
             out.push(a.finish(cx, state)?);
         }
