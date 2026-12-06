@@ -927,6 +927,18 @@ pub(crate) fn inner_key(c: &Expr) -> &Expr {
 }
 
 /// The number of output columns of `p`.
+/// The node under `p`'s nodes that return their child's columns as they
+/// are.
+fn pass_through_scan(mut p: &Plan) -> &Plan {
+    loop {
+        p = match p {
+            Plan::Sort { child, exprs, .. } if exprs.is_empty() => child,
+            Plan::Material { child, .. } | Plan::Hash { child, .. } => child,
+            _ => return p,
+        }
+    }
+}
+
 fn ncols(p: &Plan) -> usize {
     match p {
         Plan::Result { tlist, .. } => tlist.len(),
@@ -2769,11 +2781,20 @@ impl<'a> Ex<'a> {
                         .map(|s| (cols, s)),
                     _ => None,
                 };
-                (n - k..n)
+                let mut cols = (n - k..n)
                     .chain(0..n - k)
                     .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
                     .filter(|&i| !partial_passthrough(sh.p, i))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                // a CTE or working table scan's small tlist is its
+                // reltarget, in that order (build_path_tlist)
+                if let Plan::CteScan { scanrelid, .. } | Plan::WorkTableScan { scanrelid, .. } =
+                    pass_through_scan(sh.p)
+                    && let Some(r) = self.reltargets.get(sh.lvl).and_then(|m| m.get(scanrelid))
+                {
+                    cols.sort_by_key(|&i| r.iter().position(|&a| a == i as i16 + 1));
+                }
+                cols
             }
             .into_iter()
             .filter_map(|i| out_col(sh.p, i, sh.lvl))
