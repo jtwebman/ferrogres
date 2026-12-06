@@ -6667,6 +6667,11 @@ impl Planner<'_, '_> {
         // (build_base_rel_tlists), then the PlaceHolderVars
         // (add_placeholders_to_base_rels)
         let mut out = out.clone();
+        // (a PlaceHolderVar only the scan's own quals read isn't returned:
+        // add_placeholders_to_base_rels, ph_needed within ph_eval_at)
+        if out.len() > 1 {
+            out.retain(|&a| a < PHV_ATTNO || !self.scan_only.contains(&(rti, a)));
+        }
         if let Some(up) = self.upper_needed.get(&rti) {
             out.sort_by_key(|a| {
                 let phv = match exprs.iter().find(|e| e.0 == *a) {

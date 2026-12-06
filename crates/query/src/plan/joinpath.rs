@@ -1679,6 +1679,8 @@ struct Solver<'s, 'a> {
     phvs: &'s [JoinPhv],
     /// The query's PlaceHolderVars (scan and join ones).
     placeholders: &'a [PlaceHolder],
+    /// A table's scan computing PlaceHolderVars (`Planner::virtual_scan`).
+    virt: &'s dyn Fn(usize, Plan) -> Plan,
     /// The relations `innerrel_is_unique` may prove distinct.
     distinct: &'s HashMap<usize, Distinct<'a>>,
     /// [`JoinSearch::req`].
@@ -2431,7 +2433,8 @@ impl<'a> Solver<'_, 'a> {
                     | Plan::TidScan { cost, .. } => *cost,
                     _ => ScanCost::default(),
                 };
-                (plan, [c.startup, c.total, c.rows], disabled)
+                // (a scan computing PlaceHolderVars: their projection)
+                ((self.virt)(r, plan), [c.startup, c.total, c.rows], disabled)
             }),
         };
         // (not `self.est.est`: that memoizes by address)
@@ -5439,10 +5442,13 @@ impl Planner<'_, '_> {
             }
         }
         let pairs = RefCell::new(Vec::new());
+        let virt = |r: usize, p: Plan| self.virtual_scan(r, p);
         let (best, sorted, nparams) = {
             let g = &*self.g;
             let mut scanrels: HashMap<usize, ScanRel> = (param_scans.iter())
-                .filter(|(r, _)| !self.virt.contains_key(r))
+                // (ponytail: a table computing lateral PlaceHolderVars has
+                // no parameterized paths; their parameters would clash)
+                .filter(|(r, _)| !self.virt.contains_key(r) || self.phv_lateral(**r).is_empty())
                 .map(|(&rti, (relid, cols, quals))| {
                     let sr = ScanRel {
                         rti,
@@ -5542,6 +5548,7 @@ impl Planner<'_, '_> {
                     lkeys: &self.phv_keys,
                     phvs: &phvs,
                     placeholders: &q.placeholders,
+                    virt: &virt,
                     distinct: &distinct,
                     req: &req,
                     top_partial: RefCell::default(),
