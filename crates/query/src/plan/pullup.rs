@@ -411,7 +411,9 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             return keep_result(q, s, sub);
         }
         let r = match sibling {
-            Some(Some(r)) => plain_table(q.rte(r)).then_some(Some(r)),
+            Some(Some(r)) => (plain_table(q.rte(r))
+                || result_rel(cat, q, &JoinNode::Rel(r)).is_some())
+            .then_some(Some(r)),
             Some(None) => None,
             None => {
                 let used = &level_varnos(e, 0) & &subrels;
@@ -426,7 +428,12 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 } else {
                     &used
                 };
+                let kept = (sub.jointree.fromlist.iter())
+                    .find_map(|n| kept_result(cat, &sub, n))
+                    .filter(|_| level_varnos(e, 0).is_empty());
                 match at.iter().collect::<Vec<_>>().as_slice() {
+                    // a constant: a column of a RESULT entry that stays
+                    _ if kept.is_some() => Some(kept.map(|r| r + q.rtable.len())),
                     [r] if plain_table(sub.rte(**r)) => Some(Some(**r + q.rtable.len())),
                     // a join's, read only above the join search
                     [_, _, ..] if !full.contains(&a) && !reads_below(q, s, a) => Some(None),
@@ -491,6 +498,26 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     let mut phvs = Vec::new();
     for (a, r) in eval_at {
         let e = tlist.iter().find(|t| t.resno == a).unwrap().expr.clone();
+        // a RESULT entry's column
+        if let Some(r) = r
+            && let RteKind::Subquery(rs) = &mut q.rtable[r - 1].kind
+        {
+            let resno = rs.target_list.len() as i16 + 1;
+            let v = crate::analyze::var(r, resno, e.typ(), e.typmod(), e.collation());
+            let mut e = e;
+            adjust_levels(&mut e, 1, 0);
+            rs.target_list.push(TargetEntry {
+                expr: e,
+                resno,
+                resname: None,
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: false,
+            });
+            phvs.push((a, v));
+            continue;
+        }
         // a join's: the Var of the subquery's entry, no scan reads it
         let (r, scope) = match r {
             Some(r) => (r, BTreeSet::new()),
@@ -652,10 +679,21 @@ fn compact_result(q: &mut Query, rti: usize) {
     };
     let mut map = Vec::new();
     sub.target_list.retain(|t| read.contains(&t.resno));
+    let old = std::mem::take(&mut q.rtable[rti - 1].eref.colnames);
+    let RteKind::Subquery(sub) = &mut q.rtable[rti - 1].kind else {
+        unreachable!()
+    };
+    let mut names = Vec::new();
     for (i, t) in sub.target_list.iter_mut().enumerate() {
         map.push((t.resno, i as i16 + 1));
+        names.push(
+            (old.get(t.resno as usize - 1).cloned())
+                .or_else(|| t.resname.clone())
+                .unwrap_or_else(|| "?column?".into()),
+        );
         t.resno = i as i16 + 1;
     }
+    q.rtable[rti - 1].eref.colnames = names;
     map_query_vars(q, 0, &mut |v, d| {
         if v.varno != rti || v.varlevelsup != d {
             return None;
@@ -955,6 +993,28 @@ pub(super) fn result_column(q: &mut Query, r: usize, rti: usize, attno: i16, i: 
     });
     compact_result(q, r);
     true
+}
+
+/// A RESULT entry of `q` at or under `n` that `remove_useless_result_rtes`
+/// keeps: the preserved side of an outer join, not nulled in `n`.
+fn kept_result(cat: &CatalogSnapshot, q: &Query, n: &JoinNode) -> Option<usize> {
+    let JoinNode::Join(j) = n else { return None };
+    let keeps = |arg: &JoinNode, side: bool| match (j.jointype, side) {
+        (JoinType::Left | JoinType::Semi | JoinType::Anti, false) | (JoinType::Right, true) => {
+            result_rel(cat, q, arg)
+        }
+        _ => None,
+    };
+    keeps(&j.larg, false)
+        .or_else(|| keeps(&j.rarg, true))
+        .or_else(|| match j.jointype {
+            JoinType::Inner => {
+                kept_result(cat, q, &j.larg).or_else(|| kept_result(cat, q, &j.rarg))
+            }
+            JoinType::Left | JoinType::Semi | JoinType::Anti => kept_result(cat, q, &j.larg),
+            JoinType::Right => kept_result(cat, q, &j.rarg),
+            _ => None,
+        })
 }
 
 /// [`remove_result_refs`] can move RESULT entry `r`'s columns to `at`.
