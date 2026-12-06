@@ -64,7 +64,6 @@ struct Setup {
     guc: guc::Guc,
     role: Oid,
     superuser: bool,
-    backend_pid: i32,
     proc_number: u32,
     db: Oid,
     pl: Option<&'static dyn crate::spi::ProcLanguage>,
@@ -575,7 +574,6 @@ fn setup(
         guc: env.guc.guc().clone(),
         role: env.role,
         superuser: env.superuser,
-        backend_pid: session.backend_pid,
         proc_number: session.proc_number,
         db: session.stats.borrow().db,
         pl: session.pl,
@@ -631,7 +629,6 @@ fn run_worker(
         mut guc,
         role,
         superuser,
-        backend_pid,
         proc_number,
         db,
         pl,
@@ -646,7 +643,9 @@ fn run_worker(
         bound,
     } = s;
     let xact = Transaction::parallel_worker(&cluster, &xact);
-    let mut session = crate::Session::new(backend_pid);
+    // (its own process number: the leader's would share its temp files)
+    let pid = -1 - cluster.worker_ids.fetch_add(1, Ordering::Relaxed);
+    let mut session = crate::Session::new(pid);
     session.parallel_worker = true;
     session.proc_number = proc_number;
     session.pl = pl;

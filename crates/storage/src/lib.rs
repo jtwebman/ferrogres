@@ -176,6 +176,9 @@ pub struct Cluster {
     /// Parallel workers running (bgworker.c `parallel_register_count -
     /// parallel_terminate_count`), against `max_parallel_workers`.
     pub parallel_workers: std::sync::atomic::AtomicU32,
+    /// Parallel workers started so far: each gets its own (negative)
+    /// process number, which names its temporary files.
+    pub worker_ids: std::sync::atomic::AtomicI32,
 }
 
 impl Cluster {
@@ -208,6 +211,7 @@ impl Cluster {
             pins: Default::default(),
             btree_vacuum: Default::default(),
             parallel_workers: Default::default(),
+            worker_ids: Default::default(),
         })
     }
 

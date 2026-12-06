@@ -177,6 +177,33 @@ impl Instrumentation {
             for (k, w) in map {
                 self.with(to.get(&k).copied().unwrap_or(k), |dst| {
                     dst.add(&w);
+                    // show_hash_info: the most any participant saw
+                    // (ExecHashAccumInstrumentation)
+                    if let Extra::Hash {
+                        buckets,
+                        buckets_orig,
+                        batches,
+                        batches_orig,
+                        kb,
+                    } = w.extra
+                    {
+                        dst.extra = match std::mem::take(&mut dst.extra) {
+                            Extra::Hash {
+                                buckets: b,
+                                buckets_orig: bo,
+                                batches: n,
+                                batches_orig: no,
+                                kb: k,
+                            } => Extra::Hash {
+                                buckets: b.max(buckets),
+                                buckets_orig: bo.max(buckets_orig),
+                                batches: n.max(batches),
+                                batches_orig: no.max(batches_orig),
+                                kb: k.max(kb),
+                            },
+                            _ => w.extra.clone(),
+                        };
+                    }
                     if dst.workers.len() <= n {
                         dst.workers.resize_with(n + 1, Instr::default);
                     }

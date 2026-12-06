@@ -55,6 +55,14 @@ select * from pexplain('select count(*) from psmall s, pbig p where p.b = s.a an
 reset enable_hashjoin;
 reset enable_mergejoin;
 reset enable_material;
+-- workers spill to temporary files of their own
+set work_mem = '64kB';
+set enable_parallel_hash = off;
+explain (costs off) select count(*) from pbig r join pbig s using (a);
+select count(*) from pbig r join pbig s using (a);
+select sum(a), count(*) from (select a from pbig where b < 50 order by c) s;
+reset work_mem;
+reset enable_parallel_hash;
 -- errors and notices in a worker
 set parallel_leader_participation = off;
 select * from pexplain('select count(*) from pbig');
