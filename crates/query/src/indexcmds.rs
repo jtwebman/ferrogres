@@ -1087,7 +1087,7 @@ fn build_concurrently(ctx: &QueryCtx, snap: CatalogSnapshot, heap: Oid, index: O
 /// `CommitTransactionCommand` + `StartTransactionCommand` inside the
 /// statement: commit `x` with catalogs `ours` (if changed) and go on in a
 /// new transaction. Returns the committed catalogs.
-fn commit_and_restart(
+pub(crate) fn commit_and_restart(
     ctx: &QueryCtx,
     ours: Option<CatalogSnapshot>,
 ) -> Result<std::sync::Arc<CatalogSnapshot>> {

@@ -444,6 +444,13 @@ fn prune(session: &Session, x: &Transaction) {
         .retain(|_, c| c.held || c.xact_gen == g && x.subid_live(c.subid));
 }
 
+/// Whether a cursor of the running transaction may still read with its
+/// snapshot (a registered snapshot: `SnapshotResetXmin` keeps the xmin).
+pub fn cursors_hold_snapshot(session: &Session) -> bool {
+    let g = session.xact_gen.get();
+    (session.cursors.borrow().values()).any(|c| !c.held && c.xact_gen == g)
+}
+
 /// Drop the cursors of ended transactions and rolled-back
 /// subtransactions now, letting go of their buffer pins (the resource
 /// owner release of `AbortTransaction`/`AbortSubTransaction`); run before

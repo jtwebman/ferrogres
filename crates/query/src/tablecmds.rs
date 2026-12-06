@@ -485,7 +485,7 @@ enum Work<'a> {
         fires: u8,
     },
     /// ATTACH PARTITION (`true`) or DETACH PARTITION.
-    Partition(&'a ast::PartitionCmd, bool),
+    Partition(&'a ast::PartitionCmd, T),
     AlterConstraint(&'a ast::ATAlterConstraint),
     ReplicaIdentity(&'a ast::ReplicaIdentityStmt),
     ColumnOption(altertable::ColOpt<'a>),
@@ -722,9 +722,11 @@ fn alter_table_lock_level(cmds: &[ast::AlterTableCmd]) -> i32 {
         // (an INSERT through the parent may route with its old partition
         // descriptor: partition::Router locks the leaf and rechecks the
         // default partition)
-        T::AttachPartition => SHARE_UPDATE_EXCLUSIVE,
-        // Kept stronger than stock: DETACH ... CONCURRENTLY / FINALIZE (a
-        // plain detach here, P2-35).
+        T::AttachPartition | T::DetachPartitionFinalize => SHARE_UPDATE_EXCLUSIVE,
+        T::DetachPartition => match &cmd.def {
+            Some(Node::PartitionCmd(pc)) if pc.concurrent => SHARE_UPDATE_EXCLUSIVE,
+            _ => ACCESS_EXCLUSIVE,
+        },
         _ => ACCESS_EXCLUSIVE,
     };
     cmds.iter()
@@ -791,6 +793,21 @@ fn alter_table_rec(
     // ATTypedTableRecursion: what ALTER TYPE does to the typed tables
     let mut typed: Vec<(Oid, ast::AlterTableCmd)> = Vec::new();
     for cmd in &stmt.cmds {
+        // matches tablecmds.c ATPrepCmd: only FINALIZE on a partition
+        // pending detach
+        if rel.relispartition
+            && cmd.subtype != T::DetachPartitionFinalize
+            && cat.pending_detach(relid).is_some()
+        {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot alter partition \"%s\" with an incomplete detach", &rel.relname
+            )
+            .hint(
+                "Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation.",
+                vec![],
+            ));
+        }
         let part_cmd = matches!(
             cmd.subtype,
             T::AttachPartition | T::DetachPartition | T::DetachPartitionFinalize
@@ -1328,12 +1345,12 @@ fn alter_table_rec(
                 Some(Node::RangeVar(rv)) => (MISC, Work::Inherit(rv, cmd.subtype == T::AddInherit)),
                 _ => return Err(not_supported("this ALTER TABLE subcommand")),
             },
-            T::AttachPartition | T::DetachPartition => match &cmd.def {
-                Some(Node::PartitionCmd(pc)) => {
-                    (MISC, Work::Partition(pc, cmd.subtype == T::AttachPartition))
+            T::AttachPartition | T::DetachPartition | T::DetachPartitionFinalize => {
+                match &cmd.def {
+                    Some(Node::PartitionCmd(pc)) => (MISC, Work::Partition(pc, cmd.subtype)),
+                    _ => return Err(not_supported("this ALTER TABLE subcommand")),
                 }
-                _ => return Err(not_supported("DETACH PARTITION CONCURRENTLY")),
-            },
+            }
             T::EnableTrig
             | T::EnableAlwaysTrig
             | T::EnableReplicaTrig
@@ -2744,10 +2761,13 @@ fn exec_cmd<'a>(
             }
             tab.cur = tab.cur.change_owner(x, relid, owner)?;
         }
-        Work::Partition(pc, attach) => {
-            tab.cur = match attach {
-                true => crate::partcmds::attach_partition(cx, ctx, &tab.cur, relid, pc)?,
-                false => crate::partcmds::detach_partition(cx, ctx, &tab.cur, relid, pc)?,
+        Work::Partition(pc, subtype) => {
+            let finalize = subtype == T::DetachPartitionFinalize;
+            tab.cur = match subtype {
+                T::AttachPartition => {
+                    crate::partcmds::attach_partition(cx, ctx, &tab.cur, relid, pc)?
+                }
+                _ => crate::partcmds::detach_partition(cx, ctx, &tab.cur, relid, pc, finalize)?,
             };
         }
         Work::Inherit(rv, add) => {

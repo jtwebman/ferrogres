@@ -1008,16 +1008,12 @@ pub(crate) fn detach_fks(
     ctx: &QueryCtx,
     mut cat: CatalogSnapshot,
     part: Oid,
+    check: bool,
 ) -> Result<CatalogSnapshot> {
     let x = ctx.xact;
-    let refs: Vec<PgConstraint> = (cat.rows.constraint.iter())
-        .filter(|c| c.confrelid == part && c.contype == b'f' && c.conparentid != 0)
-        .cloned()
-        .collect();
-    for r in &refs {
-        let mut ecx = crate::copy::bare_cx(ctx);
-        ecx.io.cat = &cat;
-        crate::ri_triggers::partition_remove_check(&ecx, r.oid)?;
+    let refs = parented_fk_refs(&cat, part);
+    if check {
+        check_no_fk_refs(ctx, &cat, part)?;
     }
     let fks = fks_of(&cat, part);
     let ids: Vec<Oid> = fks.iter().map(|f| f.oid).collect();
@@ -1031,14 +1027,40 @@ pub(crate) fn detach_fks(
             cat = cat.detach_triggers(x, &[i, u])?;
         }
         x.command_counter_increment()?;
+        // DetachPartitionFinalize: table_open(confrelid, ShareRowExclusiveLock)
+        crate::lockcmds::lock_rel(ctx, f.confrelid, storage::lmgr::SHARE_ROW_EXCLUSIVE)?;
         let base = NewForeignKey::from_row(cat.constraint(f.oid).unwrap());
         cat = recurse_referenced(ctx, cat, &base, &f.conname, f.oid, (0, 0))?;
     }
     for r in &refs {
+        // RemoveConstraintById locks the referencing table
+        crate::lockcmds::lock_rel(ctx, r.conrelid, storage::lmgr::ACCESS_EXCLUSIVE)?;
         cat = cat.drop_constraint(x, r.oid)?;
         x.command_counter_increment()?;
     }
     Ok(cat)
+}
+
+/// `GetParentedForeignKeyRefs`: the inherited foreign keys referencing
+/// partition `part`.
+fn parented_fk_refs(cat: &CatalogSnapshot, part: Oid) -> Vec<PgConstraint> {
+    (cat.rows.constraint.iter())
+        .filter(|c| c.confrelid == part && c.contype == b'f' && c.conparentid != 0)
+        .cloned()
+        .collect()
+}
+
+/// `ATDetachCheckNoForeignKeyRefs`: no row references partition `part`
+/// through an inherited foreign key; the referencing tables stay
+/// ShareLocked (no new references) until commit.
+pub(crate) fn check_no_fk_refs(ctx: &QueryCtx, cat: &CatalogSnapshot, part: Oid) -> Result<()> {
+    for r in parented_fk_refs(cat, part) {
+        crate::lockcmds::lock_rel(ctx, r.conrelid, storage::lmgr::SHARE)?;
+        let mut ecx = crate::copy::bare_cx(ctx);
+        ecx.io.cat = cat;
+        crate::ri_triggers::partition_remove_check(&ecx, r.oid)?;
+    }
+    Ok(())
 }
 
 /// CREATE TABLE's FOREIGN KEYs, after the table and its indexes: valid

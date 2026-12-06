@@ -878,6 +878,12 @@ impl Transaction {
         Ok(())
     }
 
+    /// `SnapshotResetXmin` once no snapshot is left: until its next one,
+    /// the transaction holds back no horizon and no WaitForOlderSnapshots.
+    pub fn reset_xmin(&self) {
+        (self.cluster.transam.lock().xmins).retain(|e| e.0 != self.lock_owner);
+    }
+
     /// `GetSnapshotData` (`GetTransactionSnapshot` / `GetLatestSnapshot`):
     /// the caller decides when to take a new one.
     pub fn snapshot(&self) -> Snapshot {
