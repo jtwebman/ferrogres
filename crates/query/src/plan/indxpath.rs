@@ -68,6 +68,8 @@ pub struct Enable {
     pub partition_pruning: bool,
     /// `enable_partitionwise_join`.
     pub partitionwise_join: bool,
+    /// `enable_partitionwise_aggregate`.
+    pub partitionwise_aggregate: bool,
     pub constraint_exclusion: ConstraintExclusion,
     /// `ignore_system_indexes` (`IgnoreSystemIndexes`).
     pub ignore_system_indexes: bool,
@@ -104,6 +106,7 @@ impl Default for Enable {
             memoize: true,
             partition_pruning: true,
             partitionwise_join: false,
+            partitionwise_aggregate: false,
             constraint_exclusion: ConstraintExclusion::Partition,
             ignore_system_indexes: false,
         }
@@ -179,6 +182,7 @@ impl<'a> Env<'a> {
                 memoize: g.bool("enable_memoize"),
                 partition_pruning: g.bool("enable_partition_pruning"),
                 partitionwise_join: g.bool("enable_partitionwise_join"),
+                partitionwise_aggregate: g.bool("enable_partitionwise_aggregate"),
                 constraint_exclusion: match g.get("constraint_exclusion").as_deref() {
                     Some("on") => ConstraintExclusion::On,
                     Some("off") => ConstraintExclusion::Off,

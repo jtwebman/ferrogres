@@ -2012,6 +2012,8 @@ impl<'a> Ex<'a> {
                 }
             };
         let pname = match p {
+            // (a sorted split grouping without aggregates is a Group path)
+            Plan::Agg { .. } if pname == "Group" => pname,
             Plan::Agg {
                 split: AggSplit::Initial,
                 ..

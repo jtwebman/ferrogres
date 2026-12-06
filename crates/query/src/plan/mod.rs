@@ -68,6 +68,7 @@ mod likesupport;
 mod merge;
 mod outerjoin;
 mod parallel;
+mod partagg;
 pub(crate) mod partprune;
 pub(crate) mod planagg;
 mod pullup;
@@ -3963,6 +3964,7 @@ impl Planner<'_, '_> {
             }
         }
         out.extend(self.partial_agg(&top_quals)?);
+        out.extend(self.partitionwise_agg(inputs[0].0.as_ref(), &top_quals)?);
         // the sorted ones first (kept on a tie)
         out.sort_by_key(|c| c.1.is_none());
         Ok(out)

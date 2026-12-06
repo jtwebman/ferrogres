@@ -2827,12 +2827,8 @@ impl Plan {
                 cols.iter().map(|&a| (*apprelid, a)).collect()
             }
             // a partitionwise join's: each child projected to the parent
-            // join's columns
-            Plan::Append { children, .. }
-                if matches!(children.first(), Some(Plan::Project { .. })) =>
-            {
-                children[0].layout()
-            }
+            // join's columns; a partitionwise grouping's: its children's
+            Plan::Append { children, .. } if !children.is_empty() => children[0].layout(),
             Plan::Dummy { layout, .. } | Plan::Project { layout, .. } => layout.clone(),
             Plan::Result { tlist, .. } => (1..=tlist.len() as i16)
                 .map(|a| (RESULT_VARNO, a))

@@ -131,6 +131,13 @@ pub(super) fn result_col(mut ctx: &Plan, attno: i16, lvl: usize) -> Option<Col<'
             | Plan::Hash { child, .. }
             | Plan::Memoize { child, .. }
             | Plan::Gather { child, .. } => child,
+            // a partitionwise grouping's Append: its first child's
+            // (set_deparse_plan's outer_plan of an Append)
+            Plan::Append {
+                apprelid: 0,
+                children,
+                ..
+            } if !children.is_empty() => &children[0],
             Plan::Result { .. } => break,
             _ => return None,
         };
