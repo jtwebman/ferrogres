@@ -116,6 +116,36 @@ impl Catalogs {
         self.map.lock().unwrap().clear();
     }
 
+    /// In-place updates of `rows` in database `db` show in every loaded
+    /// snapshot at once, committed or not (`CatalogSnapshot::reread_inplace`).
+    /// Returns `db`'s snapshot before and after, if it changed.
+    pub fn inplace(
+        &self,
+        db: Oid,
+        rows: &[(Oid, Oid)],
+    ) -> Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)> {
+        let mut m = self.map.lock().unwrap();
+        let mut out = None;
+        let mut failed = Vec::new();
+        for (&d, cur) in m.iter_mut() {
+            match cur.reread_inplace(&self.cluster, None, db, rows) {
+                Ok(Some(new)) => {
+                    let new = Arc::new(new);
+                    if d == db {
+                        out = Some((cur.clone(), new.clone()));
+                    }
+                    *cur = new;
+                }
+                Ok(None) => {}
+                Err(_) => failed.push(d),
+            }
+        }
+        for d in failed {
+            m.remove(&d);
+        }
+        out
+    }
+
     /// Commit `tx` and make its catalog changes what new statements see.
     /// `ddl`: database `db`'s catalogs changed from `base` to `ours`; if
     /// someone else's DDL committed since `base`, ours doesn't have it, so

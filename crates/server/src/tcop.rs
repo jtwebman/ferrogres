@@ -1074,6 +1074,8 @@ impl Session {
             self.catalog = c;
             self.search_path = None;
         }
+        // in-place catalog updates (VACUUM, ANALYZE) show to all at once
+        self.xact.inplace_done();
         r
     }
 

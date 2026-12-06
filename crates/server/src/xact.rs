@@ -121,6 +121,12 @@ pub struct Xact {
     /// This transaction changed shared catalogs (pg_database,
     /// pg_db_role_setting): every database's catalogs reload after commit.
     shared_ddl: bool,
+    /// Catalog rows this transaction updated in place, as (catalog, oid):
+    /// reread when a savepoint rollback restores older catalogs.
+    inplace: Vec<(Oid, Oid)>,
+    /// The published catalogs before and after our last in-place update
+    /// went into them ([`Xact::inplace_done`]).
+    inplace_swap: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
     /// `stmtStartTimestamp` (a timestamptz): set by the caller before
     /// each command; an implicit transaction starts at it.
     pub stmt_start: i64,
@@ -186,6 +192,23 @@ fn no_tx() -> PgError {
     error!(sqlstate::INTERNAL_ERROR, "no storage transaction is open")
 }
 
+/// `ours` with the in-place updated `rows` as `tx` sees them.
+fn reread_inplace(
+    ours: &mut Arc<CatalogSnapshot>,
+    s: &Storage,
+    tx: &Transaction,
+    rows: &[(Oid, Oid)],
+) {
+    if rows.is_empty() {
+        return;
+    }
+    match ours.reread_inplace(&s.cluster, Some(tx), s.db, rows) {
+        Ok(Some(n)) => *ours = Arc::new(n),
+        Ok(None) => {}
+        Err(e) => crate::session::log(&e),
+    }
+}
+
 fn unexpected(func: &str, b: Block) -> ! {
     // elog(FATAL, "%s: unexpected state %s"): a bug, not a user error.
     panic!("{func}: unexpected state {b:?}")
@@ -220,6 +243,8 @@ impl Xact {
             snapshot: None,
             ddl: None,
             shared_ddl: false,
+            inplace: Vec::new(),
+            inplace_swap: None,
             stmt_start: 0,
             prepare: None,
         }
@@ -316,8 +341,42 @@ impl Xact {
         base: Arc<CatalogSnapshot>,
         ours: impl Into<Arc<CatalogSnapshot>>,
     ) {
+        let base = match &self.inplace_swap {
+            Some((old, new)) if Arc::ptr_eq(&base, old) => new.clone(),
+            _ => base,
+        };
         let base = self.ddl.take().map_or(base, |(b, _)| b);
         self.ddl = Some((base, ours.into()));
+    }
+
+    /// In-place catalog updates (`Transaction::take_inplace`) show at
+    /// once, as stock's immediate invalidation (heapam.c
+    /// `heap_inplace_update_and_unlock`): in the published catalogs, so
+    /// other sessions see them and so does this one after a rollback, and
+    /// in this transaction's own.
+    pub fn inplace_done(&mut self) {
+        let (Some(tx), Some(s)) = (&self.tx, &self.storage) else {
+            return;
+        };
+        let rows = tx.take_inplace();
+        if rows.is_empty() {
+            return;
+        }
+        if let Some((old, new)) = s.catalogs.inplace(s.db, &rows) {
+            // so that the commit still finds the catalogs it started from
+            // published (`Catalogs::commit`'s fast path)
+            let levels = self.stack.iter_mut().filter_map(|l| l.ddl.as_mut());
+            for (b, _) in self.ddl.iter_mut().chain(levels) {
+                if Arc::ptr_eq(b, &old) {
+                    *b = new.clone();
+                }
+            }
+            self.inplace_swap = Some((old, new));
+        }
+        if let Some((_, ours)) = &mut self.ddl {
+            reread_inplace(ours, s, tx, &rows);
+        }
+        self.inplace.extend(rows);
     }
 
     fn cur(&self) -> &Level {
@@ -765,6 +824,8 @@ impl Xact {
         self.snapshot = None;
         self.ddl = None;
         self.shared_ddl = false;
+        self.inplace.clear();
+        self.inplace_swap = None;
     }
 
     /// `CommitTransaction`: commit the storage transaction and publish its
@@ -842,6 +903,7 @@ impl Xact {
     /// committed catalogs.
     fn abort_transaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(false, 1);
+        self.inplace_done();
         if let Some((n, _, _)) = &self.notify {
             n.borrow_mut().abort();
         }
@@ -977,6 +1039,7 @@ impl Xact {
     /// the level until cleanup.
     fn abort_subtransaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(false, self.cur().guc_level);
+        self.inplace_done();
         if self.cur().started {
             self.stats_sub_end(false);
             self.notify_sub(Some(false));
@@ -988,6 +1051,10 @@ impl Xact {
             crate::session::log(&e);
         }
         self.ddl = l.ddl.clone();
+        // the catalogs it restores don't have our in-place updates since
+        if let (Some(tx), Some(s), Some((_, ours))) = (&self.tx, &self.storage, &mut self.ddl) {
+            reread_inplace(ours, s, tx, &self.inplace);
+        }
     }
 
     /// `CleanupSubTransaction`: pop.

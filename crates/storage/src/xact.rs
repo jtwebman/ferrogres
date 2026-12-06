@@ -577,6 +577,10 @@ pub struct Transaction {
     /// Catalog row writes for pg_stat: (relation, 0 insert / 1 update / 2
     /// delete, nest level + 1). The session drains it into its pgstat.
     catalog_stats: RefCell<Vec<(Oid, u8, usize)>>,
+    /// Catalog rows updated in place, as (catalog, row oid): their
+    /// invalidation goes out at once, not at commit (inval.c
+    /// `CacheInvalidateHeapTupleInplace`). The session drains it.
+    inplace: RefCell<Vec<(Oid, Oid)>>,
     /// Inheritance children lists read before a wait asked for a retry
     /// ([`Transaction::pin_inh_for_retry`]).
     pub(crate) inh_pins: RefCell<HashMap<Oid, Vec<Oid>>>,
@@ -649,6 +653,7 @@ impl Transaction {
             retry_wanted: Cell::new(false),
             writes: Cell::new(0),
             catalog_stats: RefCell::default(),
+            inplace: RefCell::default(),
             inh_pins: RefCell::default(),
             accessed_temp: Cell::new(false),
             sxact: Cell::new(None),
@@ -858,6 +863,17 @@ impl Transaction {
     /// The queued catalog writes (see [`Transaction::count_catalog_write`]).
     pub fn take_catalog_stats(&self) -> Vec<(Oid, u8, usize)> {
         std::mem::take(&mut *self.catalog_stats.borrow_mut())
+    }
+
+    /// `CacheInvalidateHeapTupleInplace`: row `oid` of catalog `rel` was
+    /// updated in place (queued for the session, [`Self::take_inplace`]).
+    pub fn note_inplace(&self, rel: Oid, oid: Oid) {
+        self.inplace.borrow_mut().push((rel, oid));
+    }
+
+    /// The rows noted by [`Self::note_inplace`] since the last call.
+    pub fn take_inplace(&self) -> Vec<(Oid, Oid)> {
+        std::mem::take(&mut *self.inplace.borrow_mut())
     }
 
     /// `GetCurrentTransactionNestLevel` - 1: 0 at top level.

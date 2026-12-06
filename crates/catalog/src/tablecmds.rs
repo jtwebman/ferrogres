@@ -149,7 +149,13 @@ impl CatalogSnapshot {
                 false => heapam::Inplace::LengthDiffers,
             };
             match how {
-                heapam::Inplace::Done => {}
+                // heap_inplace_update_and_unlock: CacheInvalidateHeapTupleInplace
+                heapam::Inplace::Done => {
+                    let oid = desc.iter().position(|a| a.name == "oid");
+                    if let Some(Some(d)) = oid.map(|i| &vals[i]) {
+                        x.note_inplace(R::RELID, d.as_oid());
+                    }
+                }
                 heapam::Inplace::LengthDiffers => {
                     self.tuple_update(x, R::RELID, loc, tid, &desc, &vals)?
                         .map_err(tuple_failed)?;

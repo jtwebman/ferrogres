@@ -685,6 +685,72 @@ impl CatalogSnapshot {
         Ok(hit.then(|| CatalogSnapshot::new(self.db, rows)))
     }
 
+    /// `self` after in-place updates in database `db` of `rows` ((catalog,
+    /// oid), [`storage::Transaction::take_inplace`]): those `pg_class` (if
+    /// `self` is `db`'s) and `pg_database` rows reread as `x` sees them
+    /// after its current command, or as committed if `x` is `None`;
+    /// `None` if none differ. Rows `self` lacks stay out.
+    // matches src/backend/access/heap/heapam.c heap_inplace_update_and_unlock
+    // (AtInplace_Inval: the invalidation goes out at once, so the change
+    // neither waits for nor goes away with the transaction)
+    pub fn reread_inplace(
+        &self,
+        c: &Cluster,
+        x: Option<&storage::Transaction>,
+        db: Oid,
+        rows: &[(Oid, Oid)],
+    ) -> Result<Option<CatalogSnapshot>> {
+        /// The rows of `oids` that differ from `have`'s.
+        fn fresh<R: Row + PartialEq>(
+            s: &CatalogSnapshot,
+            c: &Cluster,
+            x: Option<&storage::Transaction>,
+            have: &[R],
+            oids: &[Oid],
+            key: fn(&R) -> Oid,
+        ) -> Result<Vec<R>> {
+            let mut out = Vec::new();
+            if oids.is_empty() {
+                return Ok(out);
+            }
+            let desc = s.tuple_desc(R::RELID);
+            let relname = s.rel(R::RELID).map_or("", |r| r.relname.as_str());
+            let (idx, n) = row_columns::<R>(&desc, relname)?;
+            let loc = s.locator(c, R::RELID)?;
+            let scan = match x {
+                Some(x) => {
+                    let mut snap = x.snapshot();
+                    snap.curcid = snap.curcid.saturating_add(1);
+                    x.scan(loc, &snap)?
+                }
+                None => c.scan(loc)?,
+            };
+            for t in scan {
+                let r: R = to_row(c, &t?, &desc[..n], &idx, relname)?;
+                if oids.contains(&key(&r)) && have.iter().any(|h| key(h) == key(&r) && *h != r) {
+                    out.push(r);
+                }
+            }
+            Ok(out)
+        }
+        let pick =
+            |rel: Oid| -> Vec<Oid> { (rows.iter().filter(|r| r.0 == rel).map(|r| r.1)).collect() };
+        let class = match self.db.oid == db {
+            true => pick(PgClass::RELID),
+            false => Vec::new(),
+        };
+        let class = fresh(self, c, x, &self.rows.class, &class, |r| r.oid)?;
+        let dbs = pick(PgDatabase::RELID);
+        let dbs = fresh(self, c, x, &self.rows.database, &dbs, |r| r.oid)?;
+        if class.is_empty() && dbs.is_empty() {
+            return Ok(None);
+        }
+        let mut new = self.rows.clone();
+        tablecmds::swap_in(&mut new.class, class, |r| r.oid);
+        tablecmds::swap_in(&mut new.database, dbs, |r| r.oid);
+        Ok(Some(CatalogSnapshot::new(self.db, new)))
+    }
+
     /// The catalogs after a DDL commit when someone else's DDL committed
     /// since ours started: `self` (the latest published snapshot) with
     /// fresh copies of the catalogs our transaction changed, i.e. those
