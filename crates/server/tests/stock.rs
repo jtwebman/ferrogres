@@ -9148,6 +9148,70 @@ fn partition_routing_locks() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-42: a statement that waited for a table lock sees what the holder
+/// committed (lmgr.c LockRelationOid's AcceptInvalidationMessages): a new
+/// column and unique index at parse time, in both protocols, and a unique
+/// index or check constraint made on the leaf partition an INSERT routes
+/// to (locked at execution: the INSERT starts over). Same replies as stock.
+#[test]
+fn lock_wait_sees_ddl() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table lw (a int)")),
+        (0, Run("insert into lw values (1)")),
+        (1, Run("begin")),
+        (1, Run("alter table lw add column b int default 7")),
+        (0, Blocks("select * from lw")),
+        (1, Run("commit")),
+        (0, Await),
+        (1, Run("begin")),
+        (1, Run("alter table lw add column c text default 'x'")),
+        (0, Blocks("ext:select * from lw")),
+        (1, Run("commit")),
+        (0, Await),
+        (1, Run("begin")),
+        (1, Run("create unique index lwi on lw (a)")),
+        (0, Blocks("insert into lw values (1)")),
+        (1, Run("commit")),
+        (0, Await),
+        (
+            0,
+            Run("create table lp (a int, b text) partition by list (a)"),
+        ),
+        (
+            0,
+            Run("create table lp1 partition of lp for values in (1, 2)"),
+        ),
+        (0, Run("insert into lp values (1, 'x')")),
+        (1, Run("begin")),
+        (1, Run("create unique index lp1i on lp1 (a)")),
+        (0, Blocks("insert into lp values (1, 'y')")),
+        (1, Run("commit")),
+        (0, Await),
+        (1, Run("begin")),
+        (
+            1,
+            Run("alter table lp1 add constraint lp1c check (b <> 'z')"),
+        ),
+        (0, Blocks("ext:insert into lp values (2, 'z')")),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select * from lp order by a")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-21: SERIALIZABLE is SSI. Write skew (each reads what the other
 /// writes) fails one COMMIT with 40001, whether the reads are seq scans
 /// (relation SIREAD locks) or index scans (btree page and tuple locks,
