@@ -4989,20 +4989,12 @@ impl Planner<'_, '_> {
             };
             let lat = (&lateral, &lparams);
             if let Some(setup) = &pw {
-                kids =
-                    (0..setup.nparts)
-                        .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req, lat))
-                        .chain((setup.extra.iter()).map(|m| {
-                            partwise::Kid::with_map(
-                                setup,
-                                m.clone(),
-                                &clauses,
-                                &members,
-                                &req,
-                                lat,
-                            )
-                        }))
-                        .collect();
+                kids = (0..setup.nparts)
+                    .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req, lat))
+                    .chain((setup.extra.iter()).map(|m| {
+                        partwise::Kid::with_map(setup, m.clone(), &clauses, &members, &req, lat)
+                    }))
+                    .collect();
             }
             let pruning = env.enable.partition_pruning;
             let inh_rels: HashMap<usize, InhRel> = (param_inh.iter())
@@ -5122,13 +5114,10 @@ impl Planner<'_, '_> {
                 if !want.is_empty() && pass < 4 {
                     drop(solver);
                     pass += 1;
-                    kids2.extend(
-                        (want.into_iter())
-                            .map(|m| {
-                                let setup = pw.as_ref().expect("partitionwise");
-                                partwise::Kid::with_map(setup, m, &clauses, &members, &req, lat)
-                            }),
-                    );
+                    kids2.extend((want.into_iter()).map(|m| {
+                        let setup = pw.as_ref().expect("partitionwise");
+                        partwise::Kid::with_map(setup, m, &clauses, &members, &req, lat)
+                    }));
                     pvars.borrow_mut().clear();
                     next_param.set(g.nparams);
                     continue;

@@ -295,10 +295,7 @@ pub(crate) fn partition_leaves(
 
 /// A partitioned table's partitions, in bound order, each sub-partitioned
 /// one followed by its own (depth first), with whether it is one.
-fn partition_tree(
-    cat: &CatalogSnapshot,
-    relid: storage::Oid,
-) -> Result<Vec<(storage::Oid, bool)>> {
+fn partition_tree(cat: &CatalogSnapshot, relid: storage::Oid) -> Result<Vec<(storage::Oid, bool)>> {
     let key = crate::partition::part_key(cat, relid)?;
     let desc = crate::partition::part_desc(cat, &key, relid)?;
     let mut out = Vec::new();

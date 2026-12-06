@@ -359,7 +359,11 @@ impl Planner<'_, '_> {
                 .collect();
             let mids = self.inh_mid.get(&r).map_or(&[][..], |m| &m[..]);
             let mut kids: Vec<Option<InhChild>> = (desc.oids.iter())
-                .map(|o| (members.iter().chain(mids)).find(|c| c.relid == *o).cloned())
+                .map(|o| {
+                    (members.iter().chain(mids))
+                        .find(|c| c.relid == *o)
+                        .cloned()
+                })
                 .collect();
             let want = self.join_wants.get(&r).cloned().unwrap_or_default();
             for m in scans {
@@ -1422,7 +1426,13 @@ impl<'s, 'a> Solver<'s, 'a> {
         if live.is_empty() || relids.len() < 2 {
             return None;
         }
-        let colls = self.base(&pj).key.cols.iter().map(|c| c.collation).collect();
+        let colls = self
+            .base(&pj)
+            .key
+            .cols
+            .iter()
+            .map(|c| c.collation)
+            .collect();
         Some((
             Rc::new(Shape::PwAppend(live, relids, None)),
             pj.keys.clone(),

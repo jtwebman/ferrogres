@@ -457,14 +457,13 @@ impl<'a> Ex<'a> {
             // A VIRTUAL column computed at its scan (`virtual_scan`):
             // stock's PlaceHolderVar, shown as its expression.
             return Def::Expr(c);
-        } else if let Some(Plan::Append { children, cols, .. }) = find(
-            ctx,
-            &|p| matches!(p, Plan::Append { apprelid, relid, cols, .. }
+        } else if let Some(Plan::Append { children, cols, .. }) = find(ctx, &|p| {
+            matches!(p, Plan::Append { apprelid, relid, cols, .. }
                 if *apprelid == varno && cols.contains(&attno)
                     && (*relid == 0 || self.p.levels.get(lvl)
                         .and_then(|l| l.rtes.get(varno.wrapping_sub(1)))
-                        .is_some_and(|r| r.mid))),
-        ) && let Some(i) = cols.iter().position(|&c| c == attno)
+                        .is_some_and(|r| r.mid)))
+        }) && let Some(i) = cols.iter().position(|&c| c == attno)
             && let Some(c) = children.first().and_then(|ch| out_col(ch, i, lvl))
         {
             // A UNION ALL appendrel's column, or a sub-partitioned

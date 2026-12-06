@@ -39,6 +39,9 @@ fn group_by_has_partkey(groups: &[Expr], rti: usize, key: &crate::partition::Par
     })
 }
 
+/// A member scan's candidate groupings (full, else partial).
+type LeafCands<'x> = &'x dyn Fn(&Plan, bool) -> Result<Vec<(Plan, Sorted)>>;
+
 impl super::Planner<'_, '_> {
     /// Whether a table partitioned below top table `relid` (range table
     /// index `rti`) isn't grouped by its own partition key (`groups`: the
@@ -307,9 +310,13 @@ impl super::Planner<'_, '_> {
                 ));
             }
             let mut cands = Vec::new();
-            for (mut plan, sorted) in
-                self.agg_one(&gc, Some(child.clone()), top_quals.to_vec(), (&[], true), true)?
-            {
+            for (mut plan, sorted) in self.agg_one(
+                &gc,
+                Some(child.clone()),
+                top_quals.to_vec(),
+                (&[], true),
+                true,
+            )? {
                 if !full {
                     match to_partial(plan) {
                         Some((p, _)) => plan = p,
@@ -458,7 +465,7 @@ impl super::Planner<'_, '_> {
         rti: usize,
         gc: &[SortGroupClause],
         top_quals: &[Expr],
-        leaf_cands: &dyn Fn(&Plan, bool) -> Result<Vec<(Plan, Sorted)>>,
+        leaf_cands: LeafCands,
     ) -> Result<Vec<(Plan, Sorted)>> {
         let xcols: Vec<i16> = cols.iter().map(|&a| child_attno(x, a)).collect();
         let xapp = Plan::Append {
