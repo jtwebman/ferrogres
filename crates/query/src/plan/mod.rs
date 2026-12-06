@@ -6256,6 +6256,60 @@ impl Planner<'_, '_> {
                 cands[0] = g;
             }
         }
+        // a UNION ALL appendrel in a join search: its Merge Appends on the
+        // keys merge joins could use (generate_orderedappend_paths over
+        // the pathkeys useful for merging)
+        if want.is_none()
+            && cands.len() == 1
+            && self.union_rel(rti)
+            && let Some(jw) = self.join_wants.get(&rti)
+        {
+            let mut keys: Vec<(Expr, Oid)> = Vec::new();
+            for (e, f) in &jw.merge {
+                if matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0)
+                    && !keys.iter().any(|(x, g)| x == e && g == f)
+                {
+                    keys.push((e.clone(), *f));
+                }
+            }
+            let en = self.g.env.map(|e| e.enable).unwrap_or_default();
+            let mut paths: indxpath::ScanPaths = vec![(cands[0].clone(), Vec::new(), 0)];
+            for (e, fam) in keys {
+                let t = e.typ();
+                let (Some(lt), Some(eq)) =
+                    (self.cat.amop(fam, t, t, 1), self.cat.amop(fam, t, t, 3))
+                else {
+                    continue;
+                };
+                let pk = indxpath::PathKey {
+                    collation: e.collation(),
+                    expr: e,
+                    opfamily: fam,
+                    reverse: false,
+                    nulls_first: false,
+                };
+                let w = indxpath::Want {
+                    pathkeys: vec![pk.clone()],
+                    ..Default::default()
+                };
+                let sc = SortGroupClause {
+                    tle_sort_group_ref: 0,
+                    eqop: eq.amopopr,
+                    sortop: lt.amopopr,
+                    nulls_first: false,
+                };
+                let (more, _) =
+                    self.inherited_scans(rti, qual.clone(), Some((&w, &[sc][..])), None)?;
+                for p in more.into_iter().skip(1) {
+                    let d = tree_disabled(&p, &en);
+                    paths.push((p, vec![pk.clone()], d));
+                }
+            }
+            if paths.len() > 1 {
+                paths[0].2 = tree_disabled(&paths[0].0, &en);
+                self.scan_paths.insert(rti, paths);
+            }
+        }
         if let Some(scans) = scans
             && scans.len() == self.inh[&rti].len()
         {
