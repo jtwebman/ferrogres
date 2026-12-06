@@ -69,6 +69,16 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .collect();
             Ok(Box::new(rows.into_iter()))
         }),
+        // matches src/backend/utils/adt/xid.c xid_age
+        "xid_age" => Scalar(|cx, a| {
+            let xid = a[0].as_ref().unwrap().as_oid();
+            // permanent xids are infinitely old
+            if xid < 3 {
+                return Ok(Some(Datum::from_i32(i32::MAX)));
+            }
+            let now = xact(cx)?.stable_latest_xid();
+            Ok(Some(Datum::from_i32(now.wrapping_sub(xid) as i32)))
+        }),
         "pg_xact_status" => Scalar(|cx, a| {
             let x = xact(cx)?;
             let c = x.cluster();

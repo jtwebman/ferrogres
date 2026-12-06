@@ -191,6 +191,47 @@ impl CatalogSnapshot {
         Ok(())
     }
 
+    /// `vac_update_datfrozenxid`: advance this database's
+    /// `pg_database.datfrozenxid` in place to the oldest `relfrozenxid`
+    /// of its tables (never backwards, unless it's in the future).
+    /// The row is written even if unchanged, so a GRANT updating it is
+    /// waited for as stock's `systable_inplace_update_begin`.
+    // matches src/backend/commands/vacuum.c vac_update_datfrozenxid
+    // ponytail: datminmxid is left alone, no LockDatabaseFrozenIds, no
+    // pg_xact truncation; rewriting an unchanged row costs a WAL record
+    // (stock cancels).
+    pub fn vac_update_datfrozenxid(&self, x: &Transaction) -> Result<()> {
+        use storage::xact::xid_precedes;
+        let c = x.cluster();
+        let mut new = c.oldest_nonremovable(Some(x));
+        let last_sane = c.next_full_xid() as u32;
+        for r in &self.rows.class {
+            let f = r.relfrozenxid;
+            if !matches!(r.relkind, b'r' | b'm' | b't') || f < 3 {
+                continue;
+            }
+            if xid_precedes(last_sane, f) {
+                return Ok(());
+            }
+            if xid_precedes(f, new) {
+                new = f;
+            }
+        }
+        let db = self.db.oid;
+        self.update_with::<crate::PgDatabase>(
+            x,
+            |d| d.oid == db,
+            |d, e| {
+                let old = d.datfrozenxid;
+                if old != new && (xid_precedes(old, new) || xid_precedes(last_sane, old)) {
+                    e.set("datfrozenxid", oid(new));
+                }
+            },
+            true,
+        )?;
+        Ok(())
+    }
+
     /// `SetRelationHasSubclass(parent, true)`, if not set yet.
     pub(crate) fn set_has_subclass(
         &self,

@@ -192,6 +192,7 @@ struct Opts {
     truncate: Option<bool>,
     /// ONLY_DATABASE_STATS: no relation is processed.
     only_database_stats: bool,
+    skip_database_stats: bool,
     /// PARALLEL: -1 when not given.
     nworkers: i32,
 }
@@ -290,6 +291,7 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
         index_cleanup,
         truncate,
         only_database_stats,
+        skip_database_stats,
         nworkers,
     };
     if full && nworkers > 0 {
@@ -728,6 +730,11 @@ fn exec_vacuum_inner(
                 set_stats(&mut cur, relid, -1, total as f32, Some((0, 0)))?;
             }
         }
+    }
+    if o.vacuum && !o.skip_database_stats {
+        cur.as_ref()
+            .unwrap_or(cat)
+            .vac_update_datfrozenxid(ctx.xact)?;
     }
     Ok(cur)
 }
