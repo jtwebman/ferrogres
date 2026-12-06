@@ -163,75 +163,29 @@ fn find_class(
     Ok(found)
 }
 
-/// The valid index of TOAST table `toast` by `pg_index`
-/// (`toast_get_valid_index`), for a TOAST table whose name was changed
-/// (allow_system_table_mods): its index isn't then `<name>_index`.
+/// The index of TOAST table `toast` by `pg_index`, for a TOAST table whose
+/// name was changed (allow_system_table_mods): its index isn't then
+/// `<name>_index`. The first two `pg_index` columns are `indexrelid` and
+/// `indrelid`.
 fn toast_index_oid(c: &Cluster, db: Db, toast: Oid) -> Result<Option<Oid>> {
-    let v = toast_indexes(c, db, toast, None)?;
-    Ok(v.iter().find(|i| i.1).or(v.first()).map(|i| i.0))
-}
-
-/// The indexes of TOAST table `toast` by `pg_index`: `(indexrelid,
-/// indisvalid, indisready && indislive)`; as `snap` sees them, or (`None`)
-/// the latest usable row versions. REINDEX CONCURRENTLY makes a second one
-/// for a while.
-fn toast_indexes(
-    c: &Cluster,
-    db: Db,
-    toast: Oid,
-    snap: Option<(&Transaction, &crate::Snapshot)>,
-) -> Result<Vec<(Oid, bool, bool)>> {
     const PG_INDEX: Oid = 2610;
-    let att = |name: &str, typid: Oid, len: i16, align: u8| Attr {
+    let att = |name: &str| Attr {
         name: name.into(),
-        typid,
-        len,
+        typid: 26,
+        len: 4,
         byval: true,
-        align,
+        align: b'i',
         storage: b'p',
     };
-    // the leading pg_index columns, up to indislive
-    let mut desc = vec![att("indexrelid", 26, 4, b'i'), att("indrelid", 26, 4, b'i')];
-    desc.extend(["indnatts", "indnkeyatts"].map(|n| att(n, 21, 2, b's')));
-    desc.extend(
-        [
-            "indisunique",
-            "indnullsnotdistinct",
-            "indisprimary",
-            "indisexclusion",
-            "indimmediate",
-            "indisclustered",
-            "indisvalid",
-            "indcheckxmin",
-            "indisready",
-            "indislive",
-        ]
-        .map(|n| att(n, 16, 1, b'c')),
-    );
+    let desc = [att("indexrelid"), att("indrelid")];
     let loc = c.locator(Some(db), PG_INDEX, "pg_index", PG_INDEX, 0)?;
-    let tuples: Vec<HeapTuple> = match snap {
-        Some((x, s)) => x.scan(loc, s)?.collect::<Result<_>>()?,
-        None => {
-            let mut v = Vec::new();
-            for t in HeapScan::new(c, loc, Vis::Toast)? {
-                let t = t?;
-                if class_version_ok(c, &t)? {
-                    v.push(t);
-                }
-            }
-            v
-        }
-    };
-    let mut out = Vec::new();
-    for t in tuples {
-        let v = t.deform_with(&desc, &mut |_| Ok(Vec::new()))?;
-        let get = |i: usize| v[i].as_ref().ok_or_else(nested);
-        if get(1)?.as_oid() == toast {
-            let ready = get(12)?.as_bool() && get(13)?.as_bool();
-            out.push((get(0)?.as_oid(), get(10)?.as_bool(), ready));
+    for t in HeapScan::new(c, loc, Vis::Toast)? {
+        let v = t?.deform_with(&desc, &mut |_| Ok(Vec::new()))?;
+        if v[1].as_ref().ok_or_else(nested)?.as_oid() == toast {
+            return Ok(Some(v[0].as_ref().ok_or_else(nested)?.as_oid()));
         }
     }
-    Ok(out)
+    Ok(None)
 }
 
 /// The file (`relfilenode`, `reltablespace`) of relation `relid` in
@@ -670,36 +624,6 @@ struct ToastRelAndIndex {
     toast: RelFileLocator,
     toastrelid: Oid,
     index: BtIndex,
-    /// The index's OID, the database and the temp backend.
-    index_oid: Oid,
-    db: Db,
-    backend: Option<u32>,
-    /// The TOAST table's other ready indexes (REINDEX CONCURRENTLY's
-    /// copy, or the old index until it dies), read after the table's lock.
-    others: std::cell::OnceCell<Vec<BtIndex>>,
-}
-
-/// [`ToastRelAndIndex::others`]: `toast_save_datum` inserts into every
-/// ready index of the TOAST table (`toast_open_indexes`).
-fn other_indexes(x: &Transaction, t: &ToastRelAndIndex) -> Result<Vec<BtIndex>> {
-    let snap = x.snapshot();
-    let ids: Vec<Oid> = toast_indexes(x.cluster(), t.db, t.toastrelid, Some((x, &snap)))?
-        .into_iter()
-        .filter(|&(o, _, ready)| ready && o != t.index_oid)
-        .map(|i| i.0)
-        .collect();
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for r in class_rows(x, t.db)?.iter().filter(|r| ids.contains(&r.oid)) {
-        out.push(BtIndex {
-            loc: locator_of(x.cluster(), my_xid(x), t.db, r, t.backend)?,
-            name: r.name.clone(),
-            ..t.index.clone()
-        });
-    }
-    Ok(out)
 }
 
 /// The TOAST table `toast` of `rows` and its index (named
@@ -753,10 +677,6 @@ fn toast_index(
     Ok(ToastRelAndIndex {
         toast: locator_of(c, xid, db, toast, backend)?,
         toastrelid: toast.oid,
-        index_oid: index.oid,
-        db,
-        backend,
-        others: std::cell::OnceCell::new(),
         index: BtIndex {
             loc: locator_of(c, xid, db, index, backend)?,
             name: index.name.clone(),
@@ -1028,18 +948,13 @@ fn save_datum(
             Some(Datum::from_bytes(chunk)),
         ];
         let tid = crate::heapam::insert(x, t.toast, &desc, &vals)?;
-        if t.others.get().is_none() {
-            let _ = t.others.set(other_indexes(x, t)?);
-        }
-        for ix in std::iter::once(&t.index).chain(t.others.get().unwrap()) {
-            nbtree::insert::insert(x, ix, t.toast, &vals[..2], tid, true, &|| {
-                error!(
-                    sqlstate::UNIQUE_VIOLATION,
-                    "duplicate key value violates unique constraint \"%s\"",
-                    ix.name.as_str()
-                )
-            })?;
-        }
+        nbtree::insert::insert(x, &t.index, t.toast, &vals[..2], tid, true, &|| {
+            error!(
+                sqlstate::UNIQUE_VIOLATION,
+                "duplicate key value violates unique constraint \"%s\"",
+                t.index.name.as_str()
+            )
+        })?;
     }
     let mut p = vec![0x01, 18];
     p.extend_from_slice(&rawsize.to_le_bytes());

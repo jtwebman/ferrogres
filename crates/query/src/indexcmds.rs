@@ -3554,12 +3554,18 @@ fn reindex_all(
     }
     // btree indexes of permanent tables build in phases
     // ([`reindex_concurrently`]); the others the plain way, below.
-    // ponytail: btree only, as CREATE INDEX CONCURRENTLY.
+    // ponytail: btree only, as CREATE INDEX CONCURRENTLY. TOAST indexes too
+    // go the plain way: TOAST writes insert into one index only, and the
+    // phased build's WaitForOlderSnapshots would wait for every
+    // transaction that ran a statement (our xmin stays until it ends), so
+    // reindex-concurrently-toast's REINDEX behind an idle LOCK would hang.
     let (phased, indexes): (Vec<_>, Vec<_>) = indexes.into_iter().partition(|&(i, _)| {
         concurrent
             && ctx.session.xact_end.is_some()
             && cat.rel_am(i) == crate::analyze::BTREE_AM_OID
-            && cat.rel(i).is_some_and(|r| r.relpersistence != b't')
+            && cat
+                .rel(i)
+                .is_some_and(|r| r.relpersistence != b't' && r.relnamespace != 99)
     });
     let _pinned = concurrent.then(|| {
         let mut v: Vec<Oid> = indexes.iter().map(|&(i, _)| heap(i)).collect();
