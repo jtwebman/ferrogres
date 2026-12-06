@@ -1172,6 +1172,9 @@ pub(crate) struct Ex<'a> {
     /// function it computes prints bare, one from below parenthesized
     /// (get_variable).
     cur_window: std::cell::Cell<*const Plan>,
+    /// Deparsing a window function's arguments: an aggregate they read is
+    /// the child's output column, parenthesized (get_variable).
+    win_args: std::cell::Cell<bool>,
     /// The indexed expressions of the index-only scan's quals being shown:
     /// stock's INDEX_VAR Vars over a non-Var index column print
     /// parenthesized (ruleutils.c get_special_variable).
@@ -1266,6 +1269,7 @@ impl<'a> Ex<'a> {
             printed: HashSet::new(),
             minmax_levels: HashSet::new(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
+            win_args: std::cell::Cell::new(false),
             index_exprs: RefCell::default(),
             trivial: HashSet::new(),
             windows: HashMap::new(),

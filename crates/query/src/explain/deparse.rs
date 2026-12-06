@@ -766,7 +766,17 @@ impl<'a> Ex<'a> {
             // get_variable: a reference to a child's computed output
             // column is parenthesized.
             Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, false)),
-            Def::Aggref(a, ctx, lvl) => self.aggref(buf, a, ctx, lvl, prefix),
+            Def::Aggref(a, ctx, lvl) => {
+                let paren = self.win_args.replace(false);
+                if paren {
+                    buf.push('(');
+                }
+                self.aggref(buf, a, ctx, lvl, prefix);
+                if paren {
+                    buf.push(')');
+                }
+                self.win_args.set(paren);
+            }
             Def::Window(w, wctx, wlvl) => {
                 // computed by the node shown, or below it (parenthesized)
                 let own = std::ptr::eq(self.cur_window.get(), wctx);
@@ -779,6 +789,10 @@ impl<'a> Ex<'a> {
                 }
             }
             Def::Grouping(cols, ctx, lvl) => {
+                let paren = self.win_args.replace(false);
+                if paren {
+                    buf.push('(');
+                }
                 buf.push_str("GROUPING(");
                 for (i, (c, arg)) in cols.iter().enumerate() {
                     if i > 0 {
@@ -791,6 +805,10 @@ impl<'a> Ex<'a> {
                     }
                 }
                 buf.push(')');
+                if paren {
+                    buf.push(')');
+                }
+                self.win_args.set(paren);
             }
             Def::Rte(lvl, varno) => {
                 let rte = self
@@ -1064,6 +1082,7 @@ impl<'a> Ex<'a> {
     ) {
         let fname = funcname.map_or_else(|| self.func_name(w.winfnoid), str::to_string);
         let _ = write!(buf, "{fname}(");
+        let saved = self.win_args.replace(true);
         if w.winstar {
             buf.push('*');
         } else if is_json_objectagg {
@@ -1080,6 +1099,7 @@ impl<'a> Ex<'a> {
             self.expr(buf, f, ctx, lvl, prefix, false);
             buf.push(')');
         }
+        self.win_args.set(saved);
         let _ = write!(buf, " OVER {}", quote(&self.window_name(w.winref)));
     }
 
