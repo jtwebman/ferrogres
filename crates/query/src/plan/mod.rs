@@ -695,6 +695,19 @@ fn choose_alternatives(est: &crate::explain::Estimator, p: &mut Plan, level: usi
             pick_index(e, rows * 2.0);
         }
     }
+    // setrefs.c ModifyTable: check options with num_exec 1 (fix_scan_list),
+    // ON CONFLICT's WHERE as a qual (fix_join_expr, NUM_EXEC_QUAL)
+    if let Plan::ModifyTable {
+        wcos, on_conflict, ..
+    } = p
+    {
+        for e in wcos.iter_mut().filter_map(|w| w.qual.as_mut()) {
+            pick(e, 1.0);
+        }
+        if let Some(e) = on_conflict.as_mut().and_then(|oc| oc.where_clause.as_mut()) {
+            pick(e, rows * 2.0);
+        }
+    }
     // run-time pruning steps run once per (re)scan (register_partpruneinfo)
     if let Plan::Append { prune, .. } = p {
         for e in prune.iter_mut().flat_map(|pr| &mut pr.quals) {
