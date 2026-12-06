@@ -15,34 +15,68 @@ use super::{PARTIAL_VARNO, Sorted, sort_group_col, sort_key};
 use crate::nodes::*;
 use errors::Result;
 
-impl super::Planner<'_, '_> {
-    /// `group_by_has_partkey`: every partition key column of table `rti`
-    /// is a GROUP BY expression (under the key's collation).
-    fn group_by_has_partkey(&self, rti: usize, key: &crate::partition::PartKey) -> bool {
-        let q = self.q;
-        let groups: Vec<&Expr> = (q.group_clause.iter())
-            .map(|sc| &q.target_list[sort_group_col(&q.target_list, sc)].expr)
-            .collect();
-        key.cols.iter().all(|k| {
-            let pe = match &k.expr {
-                Some(e) => {
-                    let mut e = e.clone();
-                    super::inherit::set_varno(&mut e, rti);
-                    e
-                }
-                None => crate::analyze::var(rti, k.attnum, k.typid, k.typmod, k.typcoll),
+/// `group_by_has_partkey`: every partition key column of the table at
+/// range table index `rti` is one of `groups` (under the key's collation).
+fn group_by_has_partkey(groups: &[Expr], rti: usize, key: &crate::partition::PartKey) -> bool {
+    key.cols.iter().all(|k| {
+        let pe = match &k.expr {
+            Some(e) => {
+                let mut e = e.clone();
+                super::inherit::set_varno(&mut e, rti);
+                e
+            }
+            None => crate::analyze::var(rti, k.attnum, k.typid, k.typmod, k.typcoll),
+        };
+        groups.iter().any(|g| {
+            let coll = g.collation();
+            let g: &Expr = match g {
+                Expr::Relabel(r) => &r.arg,
+                g => g,
             };
-            groups.iter().any(|g| {
-                let coll = g.collation();
-                let g: &Expr = match g {
-                    Expr::Relabel(r) => &r.arg,
-                    g => g,
-                };
-                // (equal() but for the Vars' locations)
-                strip_loc(g) == strip_loc(&pe)
-                    && (k.collation == 0 || coll == 0 || k.collation == coll)
-            })
+            // (equal() but for the Vars' locations)
+            strip_loc(g) == strip_loc(&pe) && (k.collation == 0 || coll == 0 || k.collation == coll)
         })
+    })
+}
+
+impl super::Planner<'_, '_> {
+    /// Whether a table partitioned below top table `relid` (range table
+    /// index `rti`) isn't grouped by its own partition key (`groups`: the
+    /// GROUP BY over the top table); stock then mixes full and partial
+    /// levels.
+    fn mixed_levels(
+        &self,
+        rti: usize,
+        relid: storage::Oid,
+        groups: &[Expr],
+        desc: &crate::partition::PartDesc,
+    ) -> Result<bool> {
+        for (&oid, &leaf) in desc.oids.iter().zip(&desc.is_leaf) {
+            if leaf {
+                continue;
+            }
+            // (its columns under a range table index of its own)
+            let c = InhChild {
+                rti: usize::MAX / 4,
+                relid: oid,
+                attmap: super::inherit::translation(self.cat, relid, oid)?,
+            };
+            let tg: Vec<Expr> = (groups.iter())
+                .map(|g| {
+                    let mut g = g.clone();
+                    translate(&mut g, rti, &c);
+                    g
+                })
+                .collect();
+            let key = crate::partition::part_key(self.cat, oid)?;
+            let sub = crate::partition::part_desc(self.cat, &key, oid)?;
+            if !group_by_has_partkey(&tg, c.rti, &key)
+                || self.mixed_levels(rti, relid, groups, &sub)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The partitionwise plans of a grouped query over a lone partitioned
@@ -90,10 +124,21 @@ impl super::Planner<'_, '_> {
         };
         let key = crate::partition::part_key(self.cat, relid)?;
         let desc = crate::partition::part_desc(self.cat, &key, relid)?;
-        if desc.is_leaf.iter().any(|l| !l) {
+        let groups: Vec<Expr> = (q.group_clause.iter())
+            .map(|sc| {
+                q.target_list[sort_group_col(&q.target_list, sc)]
+                    .expr
+                    .clone()
+            })
+            .collect();
+        let full = group_by_has_partkey(&groups, rti, &key);
+        // Sub-partitioned tables: stock's Appends flatten into one when
+        // every level groups fully, or the top one partially.
+        // ponytail: no mix of full and partial levels (it needs the
+        // sub-partitioned tables' range table entries)
+        if full && self.mixed_levels(rti, relid, &groups, &desc)? {
             return Ok(Vec::new());
         }
-        let full = self.group_by_has_partkey(rti, &key);
         if !full && !self.can_partial_agg_pw() {
             return Ok(Vec::new());
         }

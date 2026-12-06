@@ -3724,17 +3724,49 @@ fn fuzzy_better(a: &Path, b: &Path, fuzz: f64, startup: bool) -> Option<Option<b
 /// `add_path` among plans with the same row estimate, whose pathkeys
 /// are the grouping's (`sorted`) or none.
 fn add_path(list: &mut Vec<(usize, Path)>, new: (usize, Path), startup: bool) {
+    let sorted = |i: usize| {
+        if i == new.0 {
+            new.1.sorted
+        } else {
+            list.iter().find(|k| k.0 == i).is_some_and(|k| k.1.sorted)
+        }
+    };
+    let keys: Vec<(usize, bool)> = list.iter().map(|k| (k.0, sorted(k.0))).collect();
+    let n = new.1.sorted;
+    add_path_by(
+        list,
+        new,
+        |o| {
+            let o = keys.iter().find(|k| k.0 == o).is_some_and(|k| k.1);
+            Some((n != o).then_some(n))
+        },
+        startup,
+    );
+}
+
+/// `add_path`, with `cmp_keys(old)` comparing the new path's pathkeys to
+/// old path `old`'s (`compare_pathkeys`): None if different, Some(None)
+/// if equal, Some(Some(true)) if the new ones are better.
+fn add_path_by(
+    list: &mut Vec<(usize, Path)>,
+    new: (usize, Path),
+    cmp_keys: impl Fn(usize) -> Option<Option<bool>>,
+    startup: bool,
+) {
     let n = new.1;
     let mut accept = true;
     let mut i = 0;
     while i < list.len() {
         let old = list[i].1;
-        // compare_pathkeys: Some(true) = new's are better
-        let keys = (n.sorted != old.sorted).then_some(n.sorted);
         let mut remove = false;
-        match fuzzy_better(&n, &old, 1.01, startup) {
-            None => {}
-            Some(None) => match keys {
+        let cost = fuzzy_better(&n, &old, 1.01, startup);
+        let keys = match cost {
+            None => None,
+            Some(_) => cmp_keys(list[i].0),
+        };
+        match (cost, keys) {
+            (None, _) | (_, None) => {}
+            (Some(None), Some(keys)) => match keys {
                 Some(true) => remove = true,
                 Some(false) => accept = false,
                 None => {
@@ -3745,8 +3777,8 @@ fn add_path(list: &mut Vec<(usize, Path)>, new: (usize, Path), startup: bool) {
                     }
                 }
             },
-            Some(Some(true)) => remove = keys != Some(false),
-            Some(Some(false)) => accept = keys == Some(true),
+            (Some(Some(true)), Some(keys)) => remove = keys != Some(false),
+            (Some(Some(false)), Some(keys)) => accept = keys == Some(true),
         }
         if remove {
             list.remove(i);
@@ -3964,10 +3996,59 @@ impl Planner<'_, '_> {
             }
         }
         out.extend(self.partial_agg(&top_quals)?);
-        out.extend(self.partitionwise_agg(inputs[0].0.as_ref(), &top_quals)?);
+        let pw = self.partitionwise_agg(inputs[0].0.as_ref(), &top_quals)?;
+        if !pw.is_empty() {
+            out.extend(pw);
+            out = self.prune_grouped(out);
+        }
         // the sorted ones first (kept on a tie)
         out.sort_by_key(|c| c.1.is_none());
         Ok(out)
+    }
+
+    /// The grouped rel's `add_path`: grouping plans another one beats on
+    /// cost (fuzzily) without worse pathkeys are dropped.
+    fn prune_grouped(&self, cands: Vec<(Plan, Sorted)>) -> Vec<(Plan, Sorted)> {
+        let Some(est) = self.estimator() else {
+            return cands;
+        };
+        let en = self.g.env.unwrap().enable;
+        let startup = self.q.limit_count.is_some();
+        let keys = |c: &Sorted| c.clone().unwrap_or_default();
+        let mut kept: Vec<(usize, Path)> = Vec::new();
+        for (i, (p, s)) in cands.iter().enumerate() {
+            let e = est.est(p, LVL);
+            let new = Path {
+                disabled: upper_disabled(p, &en),
+                startup: e.startup,
+                total: e.total,
+                sorted: s.as_ref().is_some_and(|k| !k.is_empty()),
+            };
+            let nk = keys(s);
+            add_path_by(
+                &mut kept,
+                (i, new),
+                |o| {
+                    // compare_pathkeys: a prefix is worse
+                    let ok = keys(&cands[o].1);
+                    if nk == ok {
+                        Some(None)
+                    } else if nk.starts_with(&ok) {
+                        Some(Some(true))
+                    } else if ok.starts_with(&nk) {
+                        Some(Some(false))
+                    } else {
+                        None
+                    }
+                },
+                startup,
+            );
+        }
+        let keep: HashSet<usize> = kept.iter().map(|k| k.0).collect();
+        (cands.into_iter().enumerate())
+            .filter(|(i, _)| keep.contains(i))
+            .map(|(_, c)| c)
+            .collect()
     }
 
     /// `get_useful_group_keys_orderings` (`group_keys_reorder_by_pathkeys`):
