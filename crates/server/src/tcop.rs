@@ -640,6 +640,20 @@ impl Session {
         if self.xact_started {
             self.xact.commit_command(&mut self.guc)?;
             self.xact_started = false;
+            // snapmgr.c SnapshotResetXmin: an idle READ COMMITTED
+            // transaction block keeps no snapshot (unless a cursor or a
+            // protocol portal still reads with one)
+            if let Ok(tx) = self.xact.tx()
+                && self.xact.is_block()
+                && self.portals.is_empty()
+                && !query::portalcmds::cursors_hold_snapshot(&self.query)
+                && matches!(
+                    self.guc.get("transaction_isolation").as_deref(),
+                    Some("read committed" | "read uncommitted")
+                )
+            {
+                tx.reset_xmin();
+            }
         }
         Ok(())
     }
@@ -1002,6 +1016,8 @@ impl Session {
         });
         // after the lock wait settings: a DEFERRABLE one may wait
         let snapshot = self.xact.statement_snapshot(xact_snapshot, serializable)?;
+        // a DETACH CONCURRENTLY the snapshot sees: the partition is gone
+        let catalog = (self.catalog).for_snapshot(self.xact.tx()?.cluster(), &snapshot);
         let read_only = self.guc.bool("transaction_read_only");
         let output = query::output_config(&self.guc);
         let dt = self.datetime_config();
@@ -1013,7 +1029,7 @@ impl Session {
             read_only,
             role,
             superuser: self.superuser,
-            catalog: &self.catalog,
+            catalog: &catalog,
             search_path: &self.search_path.as_ref().unwrap().2,
             output,
             cancel: &self.flags.cancel,

@@ -423,9 +423,6 @@ fn execute(
     all: bool,
     spill: &mut AfterQueue,
 ) -> Result<(u64, Vec<Row>)> {
-    let cat = cx.io.cat;
-    crate::rewrite::rewrite(cat, cx.io.sp, cx.io.dt, None, &mut q)?;
-    let planned = crate::plan::plan(cat, &q)?;
     cx.xact.command_counter_increment()?;
     let mut snap = if fresh || !cx.xact_snapshot {
         cx.xact.snapshot()
@@ -433,6 +430,11 @@ fn execute(
         cx.snapshot.clone()
     };
     snap.curcid = cx.xact.command_id(false);
+    // a partition pending detach is gone for the RI query's snapshot
+    // (find_inheritance_children_extended with the pushed snapshot)
+    let cat = (cx.io.cat.nodetached_for(cx.cluster, &snap)).map_or(cx.io.cat, |c| &**c);
+    crate::rewrite::rewrite(cat, cx.io.sp, cx.io.dt, None, &mut q)?;
+    let planned = crate::plan::plan(cat, &q)?;
     let io = IoCx {
         cat,
         sp: cx.io.sp,

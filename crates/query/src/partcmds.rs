@@ -805,17 +805,107 @@ pub(crate) fn attach_partition(
     Ok(snap)
 }
 
-/// ALTER TABLE ... DETACH PARTITION (`ATExecDetachPartition`,
-/// `DetachPartitionFinalize`).
+/// ALTER TABLE ... DETACH PARTITION [CONCURRENTLY | FINALIZE]
+/// (`ATExecDetachPartition`, `ATExecDetachPartitionFinalize`).
+///
+/// CONCURRENTLY: a first transaction marks the pg_inherits row detach
+/// pending and commits (snapshots taken from then on leave the partition
+/// out, [`CatalogSnapshot::for_snapshot`]); a second one waits for every
+/// transaction that may still use the parent's old partition list, then
+/// finishes as FINALIZE does. A cancel meanwhile leaves the detach
+/// pending, for FINALIZE.
+// matches src/backend/commands/tablecmds.c ATExecDetachPartition,
+// ATExecDetachPartitionFinalize
 pub(crate) fn detach_partition(
     cx: &Cx,
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     parent: Oid,
     cmd: &ast::PartitionCmd,
+    finalize: bool,
 ) -> Result<CatalogSnapshot> {
+    use storage::lmgr::{ACCESS_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE};
+    let x = ctx.xact;
     let child = named_rel(cx, cat, &cmd.name)?;
-    if !cat.inheritance_parents(child).contains(&parent) {
+    if finalize {
+        crate::lockcmds::lock_rel(ctx, child, ACCESS_EXCLUSIVE)?;
+        // the second transaction of a canceled DETACH CONCURRENTLY may
+        // not have waited: queries with older snapshots go first
+        x.wait_for_older_snapshots(ctx.snapshot.xmin)?;
+        return detach_finalize(cx, ctx, cat, parent, child, true, true);
+    }
+    // a concurrent detach needs our own transactions (none embedded)
+    let concurrent = cmd.concurrent && ctx.session.xact_end.is_some();
+    let key = part::part_key(cat, parent)?;
+    if let Some(def) = part::part_desc(cat, &key, parent)?.default_oid() {
+        if cmd.concurrent {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot detach partitions concurrently when a default partition exists"
+            ));
+        }
+        crate::lockcmds::lock_rel(ctx, def, ACCESS_EXCLUSIVE)?;
+    }
+    let mode = match concurrent {
+        true => SHARE_UPDATE_EXCLUSIVE,
+        false => ACCESS_EXCLUSIVE,
+    };
+    crate::lockcmds::lock_rel(ctx, child, mode)?;
+    if !concurrent {
+        return detach_finalize(cx, ctx, cat, parent, child, false, true);
+    }
+    let marked = cat.mark_inherit_detached(x, child, parent)?;
+    x.command_counter_increment()?;
+    // ATDetachCheckNoForeignKeyRefs: from the commit on, RI queries leave
+    // the partition out, so no new reference can appear
+    crate::fkeys::check_no_fk_refs(ctx, &marked, child)?;
+    let name = |o: Oid| cat.rel(o).map_or(String::new(), |r| r.relname.clone());
+    let (parent_name, child_name) = (name(parent), name(child));
+    crate::indexcmds::commit_and_restart(ctx, Some(marked))?;
+    // WaitForLockersMultiple: everyone who may have planned with the
+    // partition is done (without taking the lock: that would block new
+    // queries)
+    crate::lockcmds::wait_for_lockers(ctx, parent, ACCESS_EXCLUSIVE, 0)?;
+    crate::lockcmds::lock_rel(ctx, parent, SHARE_UPDATE_EXCLUSIVE)?;
+    crate::lockcmds::lock_rel(ctx, child, ACCESS_EXCLUSIVE)?;
+    let latest = ctx.session.xact_end.as_ref().unwrap().committed()?;
+    *ctx.session.catalog.borrow_mut() = Some(latest.clone());
+    *ctx.session.catalog_base.borrow_mut() = Some(latest.clone());
+    if latest.rel(parent).is_none() {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "partitioned table \"%s\" was removed concurrently", parent_name
+        ));
+    }
+    if latest.rel(child).is_none() {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "partition \"%s\" was removed concurrently", child_name
+        ));
+    }
+    let lcx = sub_cx(cx, &latest);
+    detach_finalize(&lcx, ctx, &latest, parent, child, true, false)
+}
+
+/// `DetachPartitionFinalize` (with `RemoveInheritance` first): the
+/// partition's pg_inherits row (`pending`: expected to be marked detach
+/// pending), bound, identity, attached indexes, cloned triggers and
+/// inherited foreign keys stop being its parent's. `check_fks`:
+/// `ATDetachCheckNoForeignKeyRefs` too.
+fn detach_finalize(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    parent: Oid,
+    child: Oid,
+    pending: bool,
+    check_fks: bool,
+) -> Result<CatalogSnapshot> {
+    let is_partition = cat.inheritance_parents(child).contains(&parent)
+        || cat
+            .pending_detach(child)
+            .is_some_and(|i| i.inhparent == parent);
+    if !is_partition {
         return Err(error!(
             sqlstate::UNDEFINED_TABLE,
             "relation \"%s\" is not a partition of relation \"%s\"",
@@ -823,20 +913,8 @@ pub(crate) fn detach_partition(
             cat.rel(parent).map_or("", |r| r.relname.as_str())
         ));
     }
-    if cmd.concurrent {
-        // matches src/backend/commands/tablecmds.c DetachAddConstraintIfNeeded's
-        // caller ATExecDetachPartition. ponytail: no two-transaction
-        // protocol or pending state; the detach completes in one step.
-        let key = part::part_key(cat, parent)?;
-        if part::part_desc(cat, &key, parent)?.default_oid().is_some() {
-            return Err(error!(
-                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "cannot detach partitions concurrently when a default partition exists"
-            ));
-        }
-    }
     let x = ctx.xact;
-    let mut snap = cat.detach_partition(x, child, parent)?;
+    let mut snap = cat.detach_partition(x, child, parent, pending)?;
     x.command_counter_increment()?;
     // the partition's identity columns stop being identity, in its own
     // partitions too (the sequence stays the parent's)
@@ -881,6 +959,6 @@ pub(crate) fn detach_partition(
         snap = crate::typecmds::perform_deletion(&sub, ctx, &roots, false, &mut Vec::new())?;
         x.command_counter_increment()?;
     }
-    snap = crate::fkeys::detach_fks(ctx, snap, child)?;
+    snap = crate::fkeys::detach_fks(ctx, snap, child, check_fks)?;
     Ok(snap)
 }

@@ -369,7 +369,9 @@ impl CatalogSnapshot {
         parent: Oid,
         deptype: u8,
     ) -> Result<Option<CatalogSnapshot>> {
-        if !self.inheritance_parents(child).contains(&parent) {
+        // (also a partition pending detach, whatever the snapshot)
+        let row = |i: &crate::PgInherits| i.inhrelid == child && i.inhparent == parent;
+        if !self.rows.inherits.iter().any(row) {
             return Ok(None);
         }
         let mut rows = self.rows.clone();

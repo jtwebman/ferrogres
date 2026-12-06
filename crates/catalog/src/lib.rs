@@ -270,6 +270,12 @@ pub struct CatalogSnapshot {
     ts: std::sync::OnceLock<types::tsearch::config::TsCache>,
     /// What comparing records needs without the catalog, built on first use.
     record_dir: std::sync::OnceLock<std::sync::Arc<typecmp::RecordDir>>,
+    /// Partitions pending detach are left out of the inheritance lookups
+    /// (a snapshot that sees the detach: [`CatalogSnapshot::for_snapshot`]).
+    omit_detached: bool,
+    /// This snapshot with `omit_detached`, built on first use
+    /// (relcache's `rd_partdesc_nodetached`).
+    nodetached: std::sync::OnceLock<std::sync::Arc<CatalogSnapshot>>,
 }
 
 fn ix<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Ix<K> {
@@ -312,12 +318,14 @@ fn to_row<R: Row>(
 ) -> Result<R> {
     let vals = t.deform(c, desc)?;
     let picked: Vec<Option<Datum>> = idx.iter().map(|&i| vals[i].clone()).collect();
-    R::from_values(&picked).map_err(|col| {
+    let mut r = R::from_values(&picked).map_err(|col| {
         error!(
             sqlstate::INTERNAL_ERROR,
             "unexpected null value in cached tuple for catalog %s column %s", relname, col
         )
-    })
+    })?;
+    r.set_xmin(t.xmin);
+    Ok(r)
 }
 
 /// Read every visible row of a catalog. `desc` is its full descriptor;
@@ -851,8 +859,54 @@ impl CatalogSnapshot {
             io_procs,
             ts: Default::default(),
             record_dir: Default::default(),
+            omit_detached: false,
+            nodetached: Default::default(),
             rows,
         }
+    }
+
+    /// The catalogs as a statement with snapshot `snap` sees them: a
+    /// partition whose pending detach committed before `snap` was taken
+    /// is no longer its parent's (pg_inherits.c
+    /// find_inheritance_children_extended's `omit_detached` with the
+    /// active snapshot; partdesc.c RelationGetPartitionDesc). `self` when
+    /// nothing is pending or every pending detach is still running for
+    /// `snap`.
+    // ponytail: all pending detaches are left out together once one is
+    // visible (stock decides per pg_inherits row); only one per parent
+    // can exist, so this differs only for two parents at once. Also, stock
+    // routes REPEATABLE READ inserts into a pending partition whatever the
+    // snapshot (execPartition.c); a snapshot newer than the mark doesn't here.
+    pub fn for_snapshot(
+        self: &std::sync::Arc<Self>,
+        c: &Cluster,
+        snap: &storage::Snapshot,
+    ) -> std::sync::Arc<CatalogSnapshot> {
+        (self.nodetached_for(c, snap).cloned()).unwrap_or_else(|| self.clone())
+    }
+
+    /// [`Self::for_snapshot`]'s other catalogs, if not `self`.
+    pub fn nodetached_for(
+        &self,
+        c: &Cluster,
+        snap: &storage::Snapshot,
+    ) -> Option<&std::sync::Arc<CatalogSnapshot>> {
+        let visible = (self.rows.inherits.iter())
+            .any(|i| i.inhdetachpending && !snap.xid_in_snapshot(c, i.xmin));
+        if self.omit_detached || !visible {
+            return None;
+        }
+        Some(self.nodetached.get_or_init(|| {
+            let mut s = CatalogSnapshot::new(self.db, self.rows.clone());
+            s.omit_detached = true;
+            std::sync::Arc::new(s)
+        }))
+    }
+
+    /// The pg_inherits row of `child` under `parent` if its detach is
+    /// pending (`PartitionHasPendingDetach`), whatever the snapshot.
+    pub fn pending_detach(&self, child: Oid) -> Option<&PgInherits> {
+        list(&self.rows.inherits, &self.inh_rel, &child).find(|i| i.inhdetachpending)
     }
 
     /// Where a relation's files are (`RelationInitPhysicalAddr`).
@@ -1051,6 +1105,7 @@ impl CatalogSnapshot {
             return Vec::new();
         }
         let mut v: Vec<Oid> = list(&self.rows.inherits, &self.inh_parent, &parent)
+            .filter(|i| !(self.omit_detached && i.inhdetachpending))
             .map(|i| i.inhrelid)
             .collect();
         v.sort_unstable();
@@ -1119,7 +1174,9 @@ impl CatalogSnapshot {
     }
     /// The direct parents of `child`, by `inhseqno`.
     pub fn inheritance_parents(&self, child: Oid) -> Vec<Oid> {
-        let mut v: Vec<&PgInherits> = list(&self.rows.inherits, &self.inh_rel, &child).collect();
+        let mut v: Vec<&PgInherits> = list(&self.rows.inherits, &self.inh_rel, &child)
+            .filter(|i| !(self.omit_detached && i.inhdetachpending))
+            .collect();
         v.sort_by_key(|i| i.inhseqno);
         v.into_iter().map(|i| i.inhparent).collect()
     }
@@ -1131,6 +1188,9 @@ impl CatalogSnapshot {
     /// those and types created or dropped. Anything else replans, which
     /// is more often than stock (a new function, say), never less.
     pub fn plan_still_valid(&self, now: &CatalogSnapshot, rels: &[Oid]) -> bool {
+        if self.omit_detached != now.omit_detached {
+            return false;
+        }
         let (a, b) = (&self.rows, &now.rows);
         macro_rules! same {
             ($($f:ident),* $(,)?) => { $(a.$f == b.$f)&&* };

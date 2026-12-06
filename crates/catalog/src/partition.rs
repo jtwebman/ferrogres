@@ -10,8 +10,8 @@
 use crate::ddl::*;
 use crate::rows::make_array;
 use crate::tablecmds::swap_in;
-use crate::{CatalogSnapshot, PgPartitionedTable};
-use errors::Result;
+use crate::{CatalogSnapshot, PgInherits, PgPartitionedTable};
+use errors::{Result, error, sqlstate};
 use storage::{Oid, Transaction};
 use types::Datum;
 
@@ -159,12 +159,36 @@ impl CatalogSnapshot {
     /// `DetachPartitionFinalize`): the pg_inherits row and dependency go,
     /// `relpartbound` is cleared, and a default partition is no longer
     /// its parent's.
+    /// `expect_pending`: the second part of a concurrent detach or
+    /// FINALIZE (pg_inherits.c DeleteInheritsTuple's
+    /// `expect_detach_pending`).
     pub fn detach_partition(
         &self,
         x: &Transaction,
         child: Oid,
         parent: Oid,
+        expect_pending: bool,
     ) -> Result<CatalogSnapshot> {
+        let name = self.rel(child).map_or("", |r| r.relname.as_str());
+        let pending = self.pending_detach(child).is_some();
+        if pending && !expect_pending {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot detach partition \"%s\"", name
+            )
+            .detail(
+                "The partition is being detached concurrently or has an unfinished detach.",
+                vec![],
+            )
+            .hint(FINALIZE_HINT, vec![]));
+        }
+        if !pending && expect_pending {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot complete detaching partition \"%s\"", name
+            )
+            .detail("There's no pending concurrent detach.", vec![]));
+        }
         let snap = self
             .remove_inheritance_as(x, child, parent, b'a')?
             .unwrap_or_else(|| CatalogSnapshot::new(self.db, self.rows.clone()));
@@ -182,4 +206,54 @@ impl CatalogSnapshot {
         }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
+
+    /// DETACH ... CONCURRENTLY's first transaction (tablecmds.c
+    /// `MarkInheritDetached`): `child`'s pg_inherits row under `parent`
+    /// is marked detach pending; no other partition of `parent` may be.
+    pub fn mark_inherit_detached(
+        &self,
+        x: &Transaction,
+        child: Oid,
+        parent: Oid,
+    ) -> Result<CatalogSnapshot> {
+        let rel = |o: Oid| self.rel(o).map_or("", |r| r.relname.as_str());
+        for i in self.rows.inherits.iter().filter(|i| i.inhparent == parent) {
+            if i.inhdetachpending {
+                let nsp = (self.rel(parent))
+                    .and_then(|r| self.namespace(r.relnamespace))
+                    .map_or("", |n| n.nspname.as_str());
+                return Err(error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "partition \"%s\" already pending detach in partitioned table \"%s.%s\"",
+                    rel(i.inhrelid),
+                    nsp,
+                    rel(parent)
+                )
+                .hint(FINALIZE_HINT, vec![]));
+            }
+        }
+        let mut new = self.update::<PgInherits>(
+            x,
+            |i| i.inhrelid == child && i.inhparent == parent,
+            |_, e| e.set("inhdetachpending", boolean(true)),
+        )?;
+        if new.is_empty() {
+            return Err(error!(
+                sqlstate::UNDEFINED_TABLE,
+                "relation \"%s\" is not a partition of relation \"%s\"",
+                rel(child),
+                rel(parent)
+            ));
+        }
+        let xid = x.xid()?;
+        for i in &mut new {
+            i.xmin = xid;
+        }
+        let mut rows = self.rows.clone();
+        swap_in(&mut rows.inherits, new, |i| (i.inhrelid, i.inhparent));
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
 }
+
+const FINALIZE_HINT: &str =
+    "Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation.";

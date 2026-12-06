@@ -15,6 +15,8 @@ pub trait Row: Sized {
     /// Build from values in `COLUMNS` order. `Err` names the column that
     /// was NULL (or malformed) but shouldn't be.
     fn from_values(v: &[Option<Datum>]) -> Result<Self, &'static str>;
+    /// The row version's `xmin`, for rows that keep it.
+    fn set_xmin(&mut self, _xmin: u32) {}
 }
 
 /// A column value as a Rust type. `None` = NULL or malformed.
@@ -377,8 +379,36 @@ PgPartitionedTable = 3350; {
     partclass: Vec<Oid>, partcollation: Vec<Oid>, partexprs: Option<String>,
 });
 
-catalog_row!(/// `pg_inherits`.
-PgInherits = 2611; { inhrelid: Oid, inhparent: Oid, inhseqno: i32, inhdetachpending: bool });
+/// `pg_inherits`. `xmin`: the row version's (whether a pending detach is
+/// visible to a snapshot, pg_inherits.c find_inheritance_children_extended);
+/// 0 for rows this snapshot built itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PgInherits {
+    pub inhrelid: Oid,
+    pub inhparent: Oid,
+    pub inhseqno: i32,
+    pub inhdetachpending: bool,
+    pub xmin: u32,
+}
+
+impl Row for PgInherits {
+    const RELID: Oid = 2611;
+    const COLUMNS: &'static [&'static str] =
+        &["inhrelid", "inhparent", "inhseqno", "inhdetachpending"];
+    fn from_values(v: &[Option<Datum>]) -> Result<Self, &'static str> {
+        let f = |i: usize| v.get(i).and_then(|d| d.as_ref());
+        Ok(PgInherits {
+            inhrelid: FromDatum::from_datum(f(0)).ok_or("inhrelid")?,
+            inhparent: FromDatum::from_datum(f(1)).ok_or("inhparent")?,
+            inhseqno: FromDatum::from_datum(f(2)).ok_or("inhseqno")?,
+            inhdetachpending: FromDatum::from_datum(f(3)).ok_or("inhdetachpending")?,
+            xmin: 0,
+        })
+    }
+    fn set_xmin(&mut self, xmin: u32) {
+        self.xmin = xmin;
+    }
+}
 
 catalog_row!(/// `pg_collation`.
 PgCollation = 3456; {

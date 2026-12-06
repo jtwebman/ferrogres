@@ -9212,6 +9212,94 @@ fn lock_wait_sees_ddl() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-35: ALTER TABLE ... DETACH PARTITION CONCURRENTLY marks the
+/// partition detach pending and commits, then waits for the parent's
+/// lockers: READ COMMITTED statements from then on skip the partition,
+/// a REPEATABLE READ snapshot from before still sees it. A detach stopped
+/// while waiting (lock_timeout) stays pending: no second detach, no ALTER
+/// of the partition, until FINALIZE. Not allowed in a transaction block.
+/// Same replies as stock.
+#[test]
+fn detach_partition_concurrently() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let parts = "select relname, relispartition, relpartbound is null from pg_class where relname like 'dp_' order by 1";
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table dp (a int) partition by list (a)")),
+        (0, Run("create table dp1 partition of dp for values in (1)")),
+        (0, Run("create table dp2 partition of dp for values in (2)")),
+        (0, Run("create table dp3 partition of dp for values in (3)")),
+        (0, Run("create table dp4 partition of dp for values in (4)")),
+        (0, Run("insert into dp values (1), (2), (3), (4)")),
+        (0, Run("begin")),
+        (0, Run("alter table dp detach partition dp4 concurrently")),
+        (0, Run("rollback")),
+        // READ COMMITTED: gone as soon as the mark commits
+        (0, Run("begin")),
+        (0, Run("select * from dp order by a")),
+        (
+            1,
+            Blocks("alter table dp detach partition dp2 concurrently"),
+        ),
+        (0, Run("select * from dp order by a")),
+        (0, Run(parts)),
+        (0, Run("insert into dp values (2)")),
+        (0, Run("rollback")),
+        (1, Await),
+        (0, Run(parts)),
+        // REPEATABLE READ from before the mark: still there
+        (0, Run("begin isolation level repeatable read")),
+        (0, Run("select * from dp order by a")),
+        (
+            1,
+            Blocks("alter table dp detach partition dp3 concurrently"),
+        ),
+        (0, Run("select * from dp order by a")),
+        (0, Run("insert into dp values (3)")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("select * from dp3 order by a")),
+        // stopped while waiting: pending until FINALIZE
+        (0, Run("begin")),
+        (0, Run("select * from dp order by a")),
+        (1, Run("set lock_timeout = '200ms'")),
+        (1, Run("alter table dp detach partition dp1 concurrently")),
+        (1, Run("reset lock_timeout")),
+        (0, Run("commit")),
+        (0, Run("select * from dp order by a")),
+        (0, Run("select * from pg_partition_tree('dp1')")),
+        (1, Run("alter table dp detach partition dp4 concurrently")),
+        (1, Run("alter table dp detach partition dp1")),
+        (1, Run("alter table dp1 add column b int")),
+        (1, Run("alter table dp detach partition dp4 finalize")),
+        (1, Run("alter table dp detach partition dp1 finalize")),
+        (0, Run(parts)),
+        (
+            0,
+            Run("select count(*) from pg_inherits where inhparent = 'dp'::regclass"),
+        ),
+    ];
+    let (stock, ours) = both(&bin);
+    // (stock's lock timeout names the virtual transaction it waited for;
+    // ours has no such context)
+    let run = |srv| {
+        let mut v = lock_steps(srv, 2, steps);
+        v.retain(|l| !l.contains("on virtual transaction"));
+        v
+    };
+    let (a, b) = (run(&stock), run(&ours));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true"))
+            && a.iter().any(|l| l.contains("already pending detach")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-21: SERIALIZABLE is SSI. Write skew (each reads what the other
 /// writes) fails one COMMIT with 40001, whether the reads are seq scans
 /// (relation SIREAD locks) or index scans (btree page and tuple locks,

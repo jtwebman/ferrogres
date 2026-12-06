@@ -2145,6 +2145,15 @@ fn drop_table(
                 )
             });
         }
+        // RangeVarCallbackForDropRelation: a partition's parent first, also
+        // while its detach is pending (a query may still list it;
+        // get_partition_parent(relid, true))
+        if rel.relispartition
+            && let Some(p) = (cat.inheritance_parents(relid).first().copied())
+                .or_else(|| cat.pending_detach(relid).map(|i| i.inhparent))
+        {
+            crate::lockcmds::lock_rel(ctx, p, storage::lmgr::ACCESS_EXCLUSIVE)?;
+        }
         crate::lockcmds::lock_rel(ctx, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
         // heap_drop_with_catalog: the TOAST table too
         if rel.reltoastrelid != 0 {
