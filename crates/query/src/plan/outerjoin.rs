@@ -9,7 +9,7 @@
 //! (`remove_redundant_nullability_quals`).
 //!
 //! ponytail: a RIGHT join reduced to an anti join isn't (stock swaps RIGHT
-//! joins to LEFT first); SubPlans in quals prove nothing.
+//! joins to LEFT first).
 
 use super::rels_of;
 use crate::nodes::*;
@@ -21,15 +21,39 @@ type VarId = (usize, i16);
 
 /// `find_nonnullable_vars` (top-level semantics): the level-0 Vars a
 /// qual can't be true (or, for `top`, not false-or-null) for when NULL.
-fn nonnullable(cat: &CatalogSnapshot, e: &Expr, top: bool, out: &mut Vec<VarId>) {
+fn nonnullable(cat: &CatalogSnapshot, q: &Query, e: &Expr, top: bool, out: &mut Vec<VarId>) {
     let strict = |f: u32| cat.proc(f).is_some_and(|p| p.proisstrict);
     let all = |args: &[Expr], out: &mut Vec<VarId>| {
         for a in args {
-            nonnullable(cat, a, false, out);
+            nonnullable(cat, q, a, false, out);
         }
     };
     match e {
+        // matches clauses.c find_nonnullable_rels_walker: a PlaceHolderVar
+        // is as strict as its expression, and like a Var of its relation
+        // when its syntactic scope is one relation
+        Expr::Var(v) if v.varlevelsup == 0 && v.varattno >= PHV_ATTNO => {
+            if let Some(ph) =
+                (q.placeholders.iter()).find(|p| p.rti == v.varno && p.attno == v.varattno)
+            {
+                nonnullable(cat, q, &ph.expr, top, out);
+                match ph.eval_at.len() {
+                    0 => out.push((v.varno, v.varattno)),
+                    1 => out.extend(ph.eval_at.first().map(|&r| (r, v.varattno))),
+                    _ => {}
+                }
+            }
+        }
         Expr::Var(v) if v.varlevelsup == 0 => out.push((v.varno, v.varattno)),
+        // an ANY / ROWCOMPARE SubPlan's test expression (its sublink's
+        // lefthand side)
+        Expr::SubPlan(sp)
+            if top && matches!(sp.sub_link_type, SubLinkType::Any | SubLinkType::RowCompare) =>
+        {
+            if let Some(t) = &sp.testexpr {
+                nonnullable(cat, q, t, top, out)
+            }
+        }
         Expr::Func(f) if strict(f.funcid) => all(&f.args, out),
         Expr::Op(o) if o.kind == OpKind::Op && strict(o.opfuncid) => all(&o.args, out),
         // matches clauses.c is_strict_saop: a non-empty constant array
@@ -43,14 +67,14 @@ fn nonnullable(cat: &CatalogSnapshot, e: &Expr, top: bool, out: &mut Vec<VarId>)
         Expr::Bool(b) => match b.boolop {
             BoolExprType::And if top => {
                 for a in &b.args {
-                    nonnullable(cat, a, true, out);
+                    nonnullable(cat, q, a, true, out);
                 }
             }
             BoolExprType::And | BoolExprType::Or => {
                 let mut acc: Option<Vec<VarId>> = None;
                 for a in &b.args {
                     let mut sub = Vec::new();
-                    nonnullable(cat, a, top, &mut sub);
+                    nonnullable(cat, q, a, top, &mut sub);
                     acc = Some(match acc {
                         None => sub,
                         Some(prev) => prev.into_iter().filter(|v| sub.contains(v)).collect(),
@@ -60,13 +84,13 @@ fn nonnullable(cat: &CatalogSnapshot, e: &Expr, top: bool, out: &mut Vec<VarId>)
             }
             BoolExprType::Not => all(&b.args, out),
         },
-        Expr::Relabel(r) => nonnullable(cat, &r.arg, top, out),
-        Expr::CoerceViaIO(r) => nonnullable(cat, &r.arg, top, out),
-        Expr::ConvertRowtype(r) => nonnullable(cat, &r.arg, top, out),
-        Expr::ArrayCoerce(r) => nonnullable(cat, &r.arg, top, out),
-        Expr::Collate(r) => nonnullable(cat, &r.arg, top, out),
+        Expr::Relabel(r) => nonnullable(cat, q, &r.arg, top, out),
+        Expr::CoerceViaIO(r) => nonnullable(cat, q, &r.arg, top, out),
+        Expr::ConvertRowtype(r) => nonnullable(cat, q, &r.arg, top, out),
+        Expr::ArrayCoerce(r) => nonnullable(cat, q, &r.arg, top, out),
+        Expr::Collate(r) => nonnullable(cat, q, &r.arg, top, out),
         Expr::NullTest(n) if top && n.nulltesttype == NullTestType::IsNotNull && !n.argisrow => {
-            nonnullable(cat, &n.arg, false, out)
+            nonnullable(cat, q, &n.arg, false, out)
         }
         Expr::BooleanTest(b)
             if top
@@ -75,7 +99,7 @@ fn nonnullable(cat: &CatalogSnapshot, e: &Expr, top: bool, out: &mut Vec<VarId>)
                     BoolTestType::IsTrue | BoolTestType::IsFalse | BoolTestType::IsNotUnknown
                 ) =>
         {
-            nonnullable(cat, &b.arg, false, out)
+            nonnullable(cat, q, &b.arg, false, out)
         }
         _ => {}
     }
@@ -92,7 +116,7 @@ fn is_virtual(cat: &CatalogSnapshot, q: &Query, v: &VarId) -> bool {
 fn nonnullable_of(cat: &CatalogSnapshot, q: &Query, e: Option<&Expr>) -> Vec<VarId> {
     let mut out = Vec::new();
     if let Some(e) = e {
-        nonnullable(cat, e, true, &mut out);
+        nonnullable(cat, q, e, true, &mut out);
     }
     out.retain(|v| !is_virtual(cat, q, v));
     out
@@ -120,7 +144,7 @@ fn forced_null_var(e: &Expr) -> Option<VarId> {
         _ => return None,
     };
     match &**arg {
-        Expr::Var(v) if v.varlevelsup == 0 => Some((v.varno, v.varattno)),
+        Expr::Var(v) if v.varlevelsup == 0 && v.varattno < PHV_ATTNO => Some((v.varno, v.varattno)),
         _ => None,
     }
 }

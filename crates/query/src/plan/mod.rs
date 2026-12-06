@@ -114,6 +114,9 @@ pub struct Planned {
     pub expr_stats_denied: Vec<Oid>,
 }
 
+/// [`Level::attr_needed`].
+pub type AttrNeeded = HashMap<(usize, i16), Vec<BTreeSet<usize>>>;
+
 /// Attnums in the order they were first added (`reltarget->exprs`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AttSet(Vec<i16>);
@@ -161,6 +164,9 @@ pub struct Level {
     /// Per range table entry: the attnums used above its scan (`reltarget`,
     /// what `set_rel_width` sizes the scan by).
     pub reltarget: HashMap<usize, AttSet>,
+    /// Per column read in the join search: the relation sets it is needed
+    /// at (`attr_needed`; an empty set: above the join search).
+    pub attr_needed: AttrNeeded,
     /// Range table entries pulled up into a grouping sets query: stock
     /// wraps their outputs in PlaceHolderVars (`REPLACE_WRAP_ALL`).
     pub phv_rels: BTreeSet<usize>,
@@ -292,6 +298,8 @@ struct Glob<'a> {
     last_reltarget: HashMap<usize, AttSet>,
     /// The finished level's [`Level::phv_rels`].
     last_phv_rels: BTreeSet<usize>,
+    /// The finished level's [`Level::attr_needed`].
+    last_attr_needed: AttrNeeded,
     /// Per level being planned: its [`Level::dead_init`].
     level_dead: Vec<Vec<SubPlan>>,
     /// Per level being planned: the levels of its subquery RTEs.
@@ -432,6 +440,7 @@ fn plan_inner<'a>(
         merge_level: None,
         multiexpr: HashMap::new(),
         last_reltarget: HashMap::new(),
+        last_attr_needed: HashMap::new(),
         last_phv_rels: BTreeSet::new(),
         level_dead: Vec::new(),
         level_subs: Vec::new(),
@@ -506,6 +515,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     }
     let reltarget = std::mem::take(&mut g.last_reltarget);
     let phv_rels = std::mem::take(&mut g.last_phv_rels);
+    let attr_needed = std::mem::take(&mut g.last_attr_needed);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
     for (i, r) in rtable.iter().enumerate() {
         if let RteKind::Relation {
@@ -542,6 +552,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         rtes,
         ctes,
         reltarget,
+        attr_needed,
         phv_rels,
         dead_init,
         dead: false,
@@ -1801,6 +1812,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         phv_quals: HashMap::new(),
         inh,
         upper_needed: HashMap::new(),
+        attr_needed: HashMap::new(),
         phv_only: HashSet::new(),
         scan_only: HashSet::new(),
         want: None,
@@ -2184,6 +2196,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     p.g.last_reltarget = std::mem::take(&mut p.upper_needed);
     p.g.last_phv_rels = phv_rels;
+    p.g.last_attr_needed = std::mem::take(&mut p.attr_needed);
     Ok((plan, q.rtable.clone()))
 }
 
@@ -2457,6 +2470,8 @@ struct Planner<'a, 'g> {
     inh: HashMap<usize, Vec<InhChild>>,
     /// Attnums used above each relation's scan (`reltarget`).
     upper_needed: HashMap<usize, AttSet>,
+    /// [`Level::attr_needed`].
+    attr_needed: AttrNeeded,
     /// The columns only join PlaceHolderVars read above the scans: the
     /// join computing them doesn't return them.
     phv_only: HashSet<(usize, i16)>,

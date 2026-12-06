@@ -1252,6 +1252,9 @@ pub(crate) struct Ex<'a> {
     /// Subquery scans setrefs.c removes though their subquery has resjunk
     /// columns (`shown_junk`), found by [`Self::junk_trivial`].
     trivial: HashSet<*const Plan>,
+    /// The outer sides of the nested loops whose inner side is being
+    /// shown, innermost last (`find_param_referent`'s ancestors).
+    nl_outer: RefCell<Vec<(&'a Plan, usize)>>,
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
@@ -1343,6 +1346,7 @@ impl<'a> Ex<'a> {
             win_args: std::cell::Cell::new(false),
             index_exprs: RefCell::default(),
             trivial: HashSet::new(),
+            nl_outer: RefCell::default(),
             windows: HashMap::new(),
             ctx,
             stats: None,
@@ -2454,7 +2458,17 @@ impl<'a> Ex<'a> {
                     "Inner" => rescan.map_or(saved, |r| r * saved),
                     _ => saved,
                 };
+                let nl = match p {
+                    Plan::NestLoop { outer, .. } if rel == "Inner" => Some(&**outer),
+                    _ => None,
+                };
+                if let Some(o) = nl {
+                    self.nl_outer.borrow_mut().push((o, lvl));
+                }
                 self.node(c, l, Some(rel), name, top, flags);
+                if nl.is_some() {
+                    self.nl_outer.borrow_mut().pop();
+                }
             }
             self.mult = saved;
             self.out.close_group("Plans", false);
@@ -2703,6 +2717,55 @@ impl<'a> Ex<'a> {
         )
     }
 
+    /// The relations a join reads (or a node returning a join's rows), for
+    /// [`crate::plan::Level::attr_needed`]; `None` for any other node.
+    fn join_rels(p: &Plan) -> Option<BTreeSet<usize>> {
+        fn rels(p: &Plan, out: &mut BTreeSet<usize>) -> bool {
+            match p {
+                Plan::NestLoop { outer, inner, .. }
+                | Plan::HashJoin { outer, inner, .. }
+                | Plan::MergeJoin { outer, inner, .. } => rels(outer, out) && rels(inner, out),
+                Plan::Hash { child, .. }
+                | Plan::Material { child, .. }
+                | Plan::Memoize { child, .. }
+                | Plan::Sort { child, .. }
+                | Plan::Gather { child, .. }
+                | Plan::Unique { child, .. }
+                | Plan::Project { child, .. } => rels(child, out),
+                Plan::Agg {
+                    layout,
+                    aggs,
+                    child,
+                    ..
+                } if layout.is_empty() && aggs.is_empty() => rels(child, out),
+                Plan::Append { apprelid, .. } if *apprelid > 0 => out.insert(*apprelid) || true,
+                Plan::FunctionScan { child: Some(_), .. }
+                | Plan::TableFuncScan { child: Some(_), .. } => false,
+                p => deparse::scanrelid(p).is_some_and(|r| out.insert(r) || true),
+            }
+        }
+        // (down to the join)
+        let mut j = p;
+        while let Plan::Hash { child, .. }
+        | Plan::Material { child, .. }
+        | Plan::Memoize { child, .. }
+        | Plan::Sort { child, .. }
+        | Plan::Gather { child, .. }
+        | Plan::Unique { child, .. }
+        | Plan::Project { child, .. } = j
+        {
+            j = child;
+        }
+        if !matches!(
+            j,
+            Plan::NestLoop { .. } | Plan::HashJoin { .. } | Plan::MergeJoin { .. }
+        ) {
+            return None;
+        }
+        let mut out = BTreeSet::new();
+        rels(j, &mut out).then_some(out)
+    }
+
     /// `show_plan_tlist`.
     fn show_tlist(&mut self, sh: &Shown<'a>, flags: u8) {
         if matches!(sh.p, Plan::Append { .. } | Plan::RecursiveUnion { .. })
@@ -2720,9 +2783,19 @@ impl<'a> Ex<'a> {
             }
             return;
         }
+        let jrels = Self::join_rels(sh.p);
+        // (a join only the columns needed above it: build_joinrel_tlist)
+        let needed_above = |v: &Var, lvl: usize| match (&jrels, self.p.levels.get(lvl)) {
+            (Some(j), Some(l)) if lvl == sh.lvl && v.varlevelsup == 0 => {
+                (l.attr_needed.get(&(v.varno, v.varattno)))
+                    .is_none_or(|ws| ws.iter().any(|w| w.is_empty() || !w.is_subset(j)))
+            }
+            _ => true,
+        };
         let items: Vec<String> = match sh.proj {
             Some((tl, ctx, l)) => tl
                 .iter()
+                .filter(|e| !matches!(e, Expr::Var(v) if !needed_above(v, l)))
                 .map(|e| {
                     (self.own_column(e, ctx, l, sh.p, prefix))
                         .unwrap_or_else(|| self.deparse_top(e, ctx, l, prefix))
@@ -2806,6 +2879,7 @@ impl<'a> Ex<'a> {
                 }
                 _ => true,
             })
+            .filter(|c| !matches!(&*c.expr, Expr::Var(v) if !needed_above(v, c.lvl)))
             .map(|c| {
                 // a Partial Agg's own states: not references
                 let own_partial = matches!(
@@ -2991,8 +3065,13 @@ impl<'a> Ex<'a> {
             return;
         };
         let prefix = self.rtable_size > 1 || self.opts.verbose;
+        // (the keys are the nested loop's parameters: its outer side's)
+        let ctx = match self.nl_outer.borrow().last() {
+            Some(&(o, l)) if l == lvl => o,
+            _ => p,
+        };
         let k: Vec<String> = (keys.iter())
-            .map(|e| self.deparse(e, p, lvl, prefix, false))
+            .map(|e| self.deparse(e, ctx, lvl, prefix, false))
             .collect();
         self.out.text("Cache Key", &k.join(", "));
         self.out
