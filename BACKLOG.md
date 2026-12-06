@@ -1773,7 +1773,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks match; stock test.
 
 ### P1-259 planner: inline SQL set-returning functions in FROM (inline_set_returning_function)
-- status: doing (p1-259)
+- status: done (rangefuncs passes with P1-255/258)
+- note: inline.rs already inlined SRFs; gap was bodies needing a non-in-place coercion (set ops, ORDER/GROUP BY cols, dropped cols): fit_result wraps the body as `unnamed_subquery` with an outer coercing projection (functions.c coerce_fn_result_column / tlist_coercion_finished). Also: ORDER BY on a prefix of a sorted set op adds no Sort (top_set_op); only real UNION ALL subqueries flatten (mark_projecting_scan, projects_append); EXPLAIN dedups duplicate column names (make_colname_unique) and hides implicit array casts. srf_inline stock test extended. Gaps: join hunks need inlining/folding of non-set functions in FROM (mki8/mki4/f_immutable_int4: stock shows Function Call and drops the RTE); set-op hashed vs sorted ignores final ORDER BY cost.
 - deps: —
 - owns: crates/query/src/plan (prep / function RTE inlining)
 - do: from P1-255. Stock replaces a FROM call of a simple LANGUAGE sql SRF (single SELECT, not volatile... see clauses.c inline_set_returning_function conditions) with its body as a subquery, so EXPLAIN shows the body's plan; we show a Function Scan. rangefuncs hunks ~2130, ~2324; likely others in the plan-shape files.
@@ -2560,6 +2561,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-259 SRF inlining with coercing projection; rangefuncs passes
 - P1-260 stats_import passes: inherited ANALYZE pass, range/multirange/tsvector stats, restore-function locks
 - P1-258 SQL functions run every rule-rewritten query (with command counter steps)
 - P1-257 alter_table: pg_locks shows all held locks; RENAME/reloption lock levels; VALIDATE CONSTRAINT fixes (26 → 2 hunks)
