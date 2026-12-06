@@ -3839,22 +3839,31 @@ impl<'a> Ex<'a> {
                 }
                 // show_tidbitmap_info
                 if self.opts.analyze {
-                    let (pages, lossy) = self
-                        .own_stats(sh)
-                        .map_or((0.0, 0.0), |i| (i.exact_pages, i.lossy_pages));
-                    if self.out.format != Format::Text {
-                        self.out.float("Exact Heap Blocks", None, pages, 0);
-                        self.out.float("Lossy Heap Blocks", None, lossy, 0);
-                    } else if pages > 0.0 || lossy > 0.0 {
-                        self.out.indent_text();
-                        self.out.buf.push_str("Heap Blocks:");
-                        if pages > 0.0 {
-                            self.out.buf.push_str(&format!(" exact={pages:.0}"));
+                    // the leader's own pages, then each worker's
+                    // (ponytail: no "Worker N:" groups under VERBOSE)
+                    let i = self.own_stats(sh).unwrap_or_default();
+                    let w = |f: fn(&Instr) -> f64| i.workers.iter().map(f).sum::<f64>();
+                    let mut all = vec![(
+                        i.exact_pages - w(|w| w.exact_pages),
+                        i.lossy_pages - w(|w| w.lossy_pages),
+                    )];
+                    let text = self.out.format == Format::Text;
+                    all.extend((i.workers.iter()).map(|w| (w.exact_pages, w.lossy_pages)));
+                    for (n, (pages, lossy)) in all.into_iter().enumerate() {
+                        if !text && n == 0 {
+                            self.out.float("Exact Heap Blocks", None, pages, 0);
+                            self.out.float("Lossy Heap Blocks", None, lossy, 0);
+                        } else if text && (pages > 0.0 || lossy > 0.0) {
+                            self.out.indent_text();
+                            self.out.buf.push_str("Heap Blocks:");
+                            if pages > 0.0 {
+                                self.out.buf.push_str(&format!(" exact={pages:.0}"));
+                            }
+                            if lossy > 0.0 {
+                                self.out.buf.push_str(&format!(" lossy={lossy:.0}"));
+                            }
+                            self.out.buf.push('\n');
                         }
-                        if lossy > 0.0 {
-                            self.out.buf.push_str(&format!(" lossy={lossy:.0}"));
-                        }
-                        self.out.buf.push('\n');
                     }
                 }
             }

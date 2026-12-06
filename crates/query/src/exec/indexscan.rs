@@ -1052,6 +1052,8 @@ pub struct BitmapHeapNode {
     tids: Option<std::iter::Peekable<std::collections::btree_set::IntoIter<Tid>>>,
     /// The visible rows left on the page being read.
     page: std::vec::IntoIter<Row>,
+    /// A Parallel Bitmap Heap Scan's shared bitmap and page iterator.
+    par: Option<std::sync::Arc<super::parallel::SharedBitmap>>,
 }
 
 impl BitmapHeapNode {
@@ -1082,11 +1084,57 @@ impl BitmapHeapNode {
                 .collect::<Result<_>>()?,
             tids: None,
             page: Vec::new().into_iter(),
+            par: match cx.shared(plan) {
+                Some(super::parallel::Shared::Bitmap(b)) => Some(b),
+                _ => None,
+            },
         })
     }
 
+    /// The next heap page of the bitmap and its offsets (0: all of a
+    /// lossy page's), `None` at the end. In a parallel scan the first
+    /// participant builds the bitmap (`BitmapShouldInitializeSharedState`)
+    /// and each page goes to one participant (`tbm_shared_iterate`).
+    // matches src/backend/executor/nodeBitmapHeapscan.c BitmapTableScanSetup
+    fn next_page(&mut self, cx: &ExecCx) -> Result<Option<(u32, Vec<u16>)>> {
+        let Some(par) = &self.par else {
+            let tids = self.tids.as_mut().unwrap();
+            let Some(&(blk, _)) = tids.peek() else {
+                return Ok(None);
+            };
+            let mut offs = Vec::new();
+            while let Some((_, o)) = tids.next_if(|t| t.0 == blk) {
+                offs.push(o);
+            }
+            return Ok(Some((blk, offs)));
+        };
+        let pages = par.pages.get_or_init(|| {
+            let set = self.tree.exec(cx)?;
+            let mut pages: Vec<(u32, Vec<u16>)> = Vec::new();
+            for (blk, off) in set {
+                match pages.last_mut() {
+                    Some((b, offs)) if *b == blk => offs.push(off),
+                    _ => pages.push((blk, vec![off])),
+                }
+            }
+            Ok(pages)
+        });
+        let pages = pages.as_ref().map_err(|e| e.clone())?;
+        let i = par.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some((blk, offs)) = pages.get(i) else {
+            return Ok(None);
+        };
+        // (heapam_scan_bitmap_next_block's stats, per page read)
+        let lossy = offs.contains(&0);
+        cx.instr(|i| match lossy {
+            true => i.lossy_pages += 1.0,
+            false => i.exact_pages += 1.0,
+        });
+        Ok(Some((*blk, offs.clone())))
+    }
+
     pub fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
-        if self.tids.is_none() {
+        if self.tids.is_none() && self.par.is_none() {
             let set = self.tree.exec(cx)?;
             let lossy: BTreeSet<u32> = set.iter().filter(|t| t.1 == 0).map(|t| t.0).collect();
             let pages = set
@@ -1106,14 +1154,9 @@ impl BitmapHeapNode {
                 // heapam_scan_bitmap_next_block: on entering a page, fetch
                 // (SIREAD-lock, conflict-out check) every visible tuple of
                 // it before returning any row
-                let tids = self.tids.as_mut().unwrap();
-                let Some(&(blk, _)) = tids.peek() else {
+                let Some((blk, mut offs)) = self.next_page(cx)? else {
                     return Ok(None);
                 };
-                let mut offs = Vec::new();
-                while let Some((_, o)) = tids.next_if(|t| t.0 == blk) {
-                    offs.push(o);
-                }
                 if offs.contains(&0) {
                     // a lossy page: every line pointer on it
                     offs = (1..=self.heap.max_offset(cx, blk)?).collect();
