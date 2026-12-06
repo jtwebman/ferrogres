@@ -5672,6 +5672,15 @@ impl<'a> Estimator<'a> {
             && *relid != 0
         {
             self.append_rel(children, lvl, *apprelid, *relid);
+        } else if let Plan::Append { apprelid, .. } = sh.exact.unwrap_or(p)
+            && *apprelid > 0
+        {
+            // a UNION ALL appendrel: no statistics, but its size
+            // (set_append_rel_size: rel->tuples = parent_rows)
+            // (not a table's own scan wrapped in a one-child Append)
+            (self.rels.borrow_mut())
+                .entry((lvl, *apprelid))
+                .or_insert((e.rows, e.rows, 0));
         }
         let quals_done = matches!(
             p,

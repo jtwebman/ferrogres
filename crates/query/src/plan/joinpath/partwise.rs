@@ -755,6 +755,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             lkeys: self.lkeys,
             lat_quals: self.lat_quals,
             phvs: self.phvs,
+            placeholders: self.placeholders,
+            virt: self.virt,
             distinct: self.distinct,
             req: &kd.req,
             top_partial: RefCell::default(),

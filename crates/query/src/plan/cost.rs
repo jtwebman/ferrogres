@@ -2242,6 +2242,16 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
                 }
             };
         }
+        // both sides read the one relation: a restriction clause that
+        // get_restriction_variable can't split (eqsel_internal's default)
+        let rels: std::collections::BTreeSet<usize> = (args.iter())
+            .flat_map(|a| a.vars())
+            .filter(|v| v.varlevelsup == 0)
+            .map(|v| v.varno)
+            .collect();
+        if rels.len() == 1 {
+            return flip(DEFAULT_EQ_SEL);
+        }
         let vars: Vec<&Var> = args
             .iter()
             .filter_map(|a| match strip(a) {

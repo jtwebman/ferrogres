@@ -202,6 +202,24 @@ pub(super) fn phv_varnos(e: &Expr, phvs: &[JoinPhv]) -> BTreeSet<usize> {
     out
 }
 
+/// `e` with each PlaceHolderVar replaced by its expression, recursively
+/// (pull_var_clause's PVC_RECURSE_PLACEHOLDERS).
+pub(super) fn expand_phvs(e: &mut Expr, ph: &[PlaceHolder]) {
+    if let Expr::Var(v) = e
+        && v.varlevelsup == 0
+        && v.varattno >= PHV_ATTNO
+        && let Some(p) = ph
+            .iter()
+            .find(|p| (p.rti, p.attno) == (v.varno, v.varattno))
+    {
+        *e = p.expr.clone();
+        return expand_phvs(e, ph);
+    }
+    e.children_mut()
+        .into_iter()
+        .for_each(|c| expand_phvs(c, ph));
+}
+
 fn item_rels(it: &Item, out: &mut BTreeSet<usize>) {
     match it {
         Item::Rel(r) => {
@@ -1663,6 +1681,10 @@ struct Solver<'s, 'a> {
     /// (joinpath.c `extract_lateral_vars_from_PHVs`).
     lkeys: &'s HashMap<usize, Vec<Expr>>,
     phvs: &'s [JoinPhv],
+    /// The query's PlaceHolderVars (scan and join ones).
+    placeholders: &'a [PlaceHolder],
+    /// A table's scan computing PlaceHolderVars (`Planner::virtual_scan`).
+    virt: &'s dyn Fn(usize, Plan) -> Plan,
     /// The relations `innerrel_is_unique` may prove distinct.
     distinct: &'s HashMap<usize, Distinct<'a>>,
     /// [`JoinSearch::req`].
@@ -2241,13 +2263,9 @@ impl<'a> Solver<'_, 'a> {
         if keys.iter().any(|k| func_volatility(cat, k, b'v')) {
             return None;
         }
-        // memoize_add_cache_key: the key types need a hash function
-        if !keys.iter().all(|k| {
-            cat.default_opclass(k.typ(), HASH_AM_OID)
-                .ok()
-                .flatten()
-                .is_some()
-        }) {
+        // paraminfo_get_equal_hashops: the key types need a hash function
+        // (lookup_type_cache TYPECACHE_HASH_PROC: never plain RECORD)
+        if !keys.iter().all(|k| super::type_hashable(cat, k.typ())) {
             return None;
         }
         let calls = clamp_row_est(o.est.rows);
@@ -2257,6 +2275,14 @@ impl<'a> Solver<'_, 'a> {
             Some(kd) => keys.iter().map(|k| kd.to_parent(k)).collect(),
             None => keys.clone(),
         };
+        // (estimate_num_groups: PlaceHolderVars by their expressions,
+        // PVC_RECURSE_PLACEHOLDERS)
+        let parent_keys: Vec<Expr> = (parent_keys.into_iter())
+            .map(|mut k| {
+                expand_phvs(&mut k, self.placeholders);
+                k
+            })
+            .collect();
         let refs: Vec<&Expr> = parent_keys.iter().collect();
         let (nd, default) = self.est.num_groups(&refs, calls, LVL);
         let ndistinct = if default { calls } else { nd };
@@ -2411,7 +2437,8 @@ impl<'a> Solver<'_, 'a> {
                     | Plan::TidScan { cost, .. } => *cost,
                     _ => ScanCost::default(),
                 };
-                (plan, [c.startup, c.total, c.rows], disabled)
+                // (a scan computing PlaceHolderVars: their projection)
+                ((self.virt)(r, plan), [c.startup, c.total, c.rows], disabled)
             }),
         };
         // (not `self.est.est`: that memoizes by address)
@@ -5435,10 +5462,13 @@ impl Planner<'_, '_> {
             }
         }
         let pairs = RefCell::new(Vec::new());
+        let virt = |r: usize, p: Plan| self.virtual_scan(r, p);
         let (best, sorted, nparams) = {
             let g = &*self.g;
             let mut scanrels: HashMap<usize, ScanRel> = (param_scans.iter())
-                .filter(|(r, _)| !self.virt.contains_key(r))
+                // (ponytail: a table computing lateral PlaceHolderVars has
+                // no parameterized paths; their parameters would clash)
+                .filter(|(r, _)| !self.virt.contains_key(r) || self.phv_lateral(**r).is_empty())
                 .map(|(&rti, (relid, cols, quals))| {
                     let sr = ScanRel {
                         rti,
@@ -5545,6 +5575,8 @@ impl Planner<'_, '_> {
                     lparams: &lparams,
                     lkeys: &self.phv_keys,
                     phvs: &phvs,
+                    placeholders: &q.placeholders,
+                    virt: &virt,
                     distinct: &distinct,
                     req: &req,
                     top_partial: RefCell::default(),
