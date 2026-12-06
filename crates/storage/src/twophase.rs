@@ -145,9 +145,9 @@ impl State {
             b.u32(mode as u32);
             pad(b);
         };
-        for &x in std::iter::once(&self.xid).chain(&self.subxids) {
-            lock(&mut b, [x, 0, 0], 0, TAG_TRANSACTION, 1, EXCLUSIVE_LOCK);
-        }
+        // subtransactions' xid locks went at their commit (xact.c
+        // CommitSubTransaction): only the top xid's is held
+        lock(&mut b, [self.xid, 0, 0], 0, TAG_TRANSACTION, 1, EXCLUSIVE_LOCK);
         for &((a, k1, k2, k4), mode) in &self.locks {
             match k4 {
                 0 => lock(&mut b, [a, k1, 0], 0, TAG_RELATION, 1, mode),
@@ -415,6 +415,13 @@ impl Cluster {
     /// `max_prepared_transactions`.
     pub fn set_max_prepared_xacts(&self, n: i32) {
         self.twophase.max.store(n, Ordering::Relaxed);
+    }
+
+    /// The prepared transactions' lock owners, with their xids.
+    pub(crate) fn prepared_lock_owners(&self) -> std::collections::HashMap<u64, TransactionId> {
+        (self.twophase.list().iter())
+            .map(|g| (g.lock_owner, g.info.xid))
+            .collect()
     }
 
     /// `pg_prepared_xact()`.

@@ -945,6 +945,9 @@ impl CatalogSnapshot {
         if stored {
             self.create_rel_storage(x, loc(relid), persistence)?;
         }
+        // matches src/backend/catalog/heap.c heap_create_with_catalog: the
+        // new relation is AccessExclusiveLock'ed until the end
+        x.lock_relation(self.db.oid, relid, storage::lmgr::ACCESS_EXCLUSIVE)?;
         let toast = stored && needs_toast_table(&atts, &typmods, encoding);
 
         // Defaults and constraints get their OIDs before the toast table.

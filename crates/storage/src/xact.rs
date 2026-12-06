@@ -1548,7 +1548,13 @@ impl Transaction {
             drop(levels);
             let mut locks: Vec<(crate::lmgr::RelTag, i32)> = Vec::new();
             for l in self.rel_locks.borrow().iter() {
-                if !locks.contains(&(l.0, l.1)) {
+                // Stock's catalog code releases its weak catalog locks at
+                // table_close; ours are held to the end, but a prepared
+                // transaction keeps (and records) none, like stock's.
+                // ponytail: an explicit LOCK TABLE of a catalog in these
+                // modes is dropped too.
+                let catalog = l.0.3 == 0 && l.0.1 < 10000 && l.1 <= crate::lmgr::ROW_EXCLUSIVE;
+                if !catalog && !locks.contains(&(l.0, l.1)) {
                     locks.push((l.0, l.1));
                 }
             }

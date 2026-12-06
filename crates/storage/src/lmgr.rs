@@ -513,24 +513,34 @@ pub enum LockTag {
 /// One holder or waiter of a lock (`LockInstanceData`, one per mode).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockInstance {
+    /// 0 for a prepared transaction.
     pub pid: i32,
     pub tag: LockTag,
     pub mode: i32,
     pub granted: bool,
+    /// The xid of the prepared transaction holding it (its vxid is
+    /// `-1/<xid>`).
+    pub prepared: Option<TransactionId>,
 }
 
 impl Cluster {
-    /// `GetLockStatusData` for the backends with a pid: relation and
-    /// advisory locks held and awaited, each running xid held in
-    /// ExclusiveLock by its backend, and `XactLockTableWait`'s waiters
-    /// wanting ShareLock on the xid.
+    /// `GetLockStatusData` for the backends with a pid and the prepared
+    /// transactions: relation and advisory locks held and awaited, each
+    /// running xid held in ExclusiveLock by its backend, and
+    /// `XactLockTableWait`'s waiters wanting ShareLock on the xid.
     pub fn lock_status(&self) -> Vec<LockInstance> {
         let procs = self.locks.procs().clone();
+        let prepared = self.prepared_lock_owners();
+        // (pid, prepared xid) of a lock owner
+        let who = |o: &u64| match procs.get(o) {
+            Some(&(pid, _)) => Some((pid, None)),
+            None => prepared.get(o).map(|&x| (0, Some(x))),
+        };
         let mut out = Vec::new();
         for (tag, e) in self.locks.lock().iter() {
             let tag = LockTag::Rel(*tag);
             for &(o, mask) in &e.granted {
-                let Some(&(pid, _)) = procs.get(&o) else {
+                let Some((pid, prepared)) = who(&o) else {
                     continue;
                 };
                 for mode in (ACCESS_SHARE..=ACCESS_EXCLUSIVE).filter(|&m| mask & bit(m) != 0) {
@@ -539,6 +549,7 @@ impl Cluster {
                         tag,
                         mode,
                         granted: true,
+                        prepared,
                     });
                 }
             }
@@ -549,18 +560,24 @@ impl Cluster {
                         tag,
                         mode,
                         granted: false,
+                        prepared: None,
                     });
                 }
             }
         }
         for (o, xid) in self.running_xids() {
-            if let Some(&(pid, _)) = procs.get(&o) {
+            // a prepared transaction's subtransactions all ended: their
+            // xid locks went at subcommit (xact.c CommitSubTransaction)
+            if let Some((pid, prepared)) = who(&o)
+                && prepared.is_none_or(|p| p == xid)
+            {
                 let tag = LockTag::Xid(xid);
                 out.push(LockInstance {
                     pid,
                     tag,
                     mode: EXCLUSIVE,
                     granted: true,
+                    prepared,
                 });
             }
         }
@@ -572,6 +589,7 @@ impl Cluster {
                     tag,
                     mode: SHARE,
                     granted: false,
+                    prepared: None,
                 });
             }
         }

@@ -1687,8 +1687,14 @@ fn other_backend_locks(
                     r[6] = Some(Datum::from_oid(xid));
                 }
             }
-            r[10] = text("1/1");
-            r[11] = Some(Datum::from_i32(l.pid));
+            // a prepared transaction's: INVALID_PROC_NUMBER/xid, no pid
+            match l.prepared {
+                Some(xid) => r[10] = text(&format!("-1/{xid}")),
+                None => {
+                    r[10] = text("1/1");
+                    r[11] = Some(Datum::from_i32(l.pid));
+                }
+            }
             r[12] = text(crate::lockcmds::mode_name(l.mode));
             r[13] = Some(Datum::from_bool(l.granted));
             r[14] = Some(Datum::from_bool(false));
