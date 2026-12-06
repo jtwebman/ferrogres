@@ -3,20 +3,23 @@
 //! `is_simple_subquery` / `jointree_contains_lateral_outer_refs`): a
 //! simple subquery's relations join the level, its WHERE goes to the
 //! nearest place that filters the same rows, and its outputs replace the
-//! Vars that read it. A FROM-less one under an inner join vanishes
-//! (`remove_useless_result_rtes`).
+//! Vars that read it. A FROM-less one under an inner join vanishes; one
+//! elsewhere (and a constant function in FROM, `pull_up_constant_function`)
+//! is a RESULT entry: a FROM-less subquery entry `*RESULT*` whose columns
+//! are its PlaceHolderVars. After outer-join reduction
+//! `remove_useless_result_rtes` drops the RESULT entries whose one row
+//! changes nothing, moving their PlaceHolderVars to what stays.
 //!
 //! An output read above the outer join nulling it (or in a FULL JOIN's
 //! quals) that isn't a strict expression of the subquery's own Vars
 //! becomes a PlaceHolderVar (`pullup_replace_vars_callback`): a column of
-//! the table that evaluates it ([`PlaceHolder`]); a FROM-less one there
-//! stays a subquery (stock's RTE_RESULT, shown as a Result).
+//! the table or RESULT entry that evaluates it ([`PlaceHolder`]).
 //!
-//! ponytail: PlaceHolderVars are evaluated at one plain table only (not
-//! at joins or RTE_RESULTs, no lateral ones), else the subquery stays a
-//! subquery scan, as does one with a WHERE on the preserved side of an
-//! outer join (no FromExpr nodes in our join tree), and whole-row
-//! references.
+//! ponytail: PlaceHolderVars are evaluated at one plain table or RESULT
+//! entry, or a join read only above the join search (no lateral ones),
+//! else the subquery stays a subquery scan, as does one with a WHERE on
+//! the preserved side of an outer join (no FromExpr nodes in our join
+//! tree), and whole-row references.
 
 use super::rels_of;
 use super::sublinks::{and_of, from_node, is_simple, level_varnos, merge_level};
@@ -1166,6 +1169,17 @@ fn hoist_result_quals(cat: &CatalogSnapshot, q: &mut Query) {
         let Some(home) = qual_home(q, &p) else {
             continue;
         };
+        // ponytail: a LATERAL WHERE only onto a join over what it reads
+        let lat = level_varnos(w, 1);
+        if let Some(h) = &home
+            && !lat.is_empty()
+        {
+            let mut under = BTreeSet::new();
+            rels_of(node_ref(q, h), &mut under);
+            if !lat.is_subset(&under) {
+                continue;
+            }
+        }
         let RteKind::Subquery(sub) = &mut q.rtable[r - 1].kind else {
             unreachable!()
         };
