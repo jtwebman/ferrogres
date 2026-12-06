@@ -3182,6 +3182,30 @@ fn unwrap_virtual(p: Plan, tlist: &mut [Expr], qual: &mut [Expr]) -> Plan {
 
 /// The empty stand-in for `p`, which reads `relids`.
 fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
+    // a RESULT entry's: its Result, gated (no `Replaces`; its outputs are
+    // PlaceHolderVars)
+    if let Plan::SubqueryScan {
+        child, qual: sq, ..
+    } = p
+        && sq.is_empty()
+        && let Plan::Result {
+            tlist,
+            qual,
+            child: None,
+        } = &**child
+        && qual.is_empty()
+        && relids.len() == 1
+    {
+        let mut p = p.clone();
+        if let Plan::SubqueryScan { child, .. } = &mut p {
+            **child = Plan::Result {
+                tlist: tlist.clone(),
+                qual: vec![clauses::bool_const(Some(false))],
+                child: None,
+            };
+        }
+        return p;
+    }
     // a scan computing VIRTUAL columns ([`Planner::virtual_scan`]): the
     // empty rel still emits its PlaceHolderVars
     if let Plan::Append {
