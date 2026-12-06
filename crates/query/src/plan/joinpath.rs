@@ -4729,7 +4729,13 @@ impl Planner<'_, '_> {
             self.join_wants.insert(
                 r,
                 super::indxpath::Want {
-                    pathkeys: order.clone(),
+                    // query_pathkeys: a grouped or DISTINCT query's
+                    // (standard_qp_callback)
+                    pathkeys: if order.is_empty() {
+                        upper_qp.clone()
+                    } else {
+                        order.clone()
+                    },
                     unordered: upper.clone(),
                     ..Default::default()
                 },
