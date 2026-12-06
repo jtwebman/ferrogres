@@ -120,6 +120,9 @@ struct Sj {
     delay_upper: bool,
     /// ON conjuncts evaluated at the join.
     on: Vec<usize>,
+    /// It had ON conjuncts (some may have become constant TRUE in
+    /// `reconsider_outer_join_clauses`): they join its sides.
+    pairs: bool,
 }
 
 /// Items joined in any order, and the clauses between them.
@@ -131,6 +134,31 @@ struct Problem {
     consts: Vec<usize>,
     /// Its LEFT joins (after [`Flat`]).
     ojs: Vec<Sj>,
+    /// The join domain it is the top of (0: none).
+    domain: usize,
+}
+
+/// A set-aside outer-join clause `outervar = innervar`
+/// (`OuterJoinClauseInfo`) of a LEFT or RIGHT join (`outer_left`: its
+/// left operand is the non-nullable side's) or a FULL join.
+#[derive(Clone, Copy)]
+enum OjClause {
+    Left {
+        c: usize,
+        outer_left: bool,
+        /// The nullable side's join domain.
+        domain: usize,
+        /// The outer operand is on a lower outer join's nullable side:
+        /// stock clones the clause (identity 3) and throws it back as is.
+        keep: bool,
+    },
+    Full {
+        c: usize,
+        /// The join domains of the clause's left and right operands, and
+        /// whether the operand is on no lower outer join's nullable side.
+        l: (usize, bool),
+        r: (usize, bool),
+    },
 }
 
 /// A query level's join problem and its clauses.
@@ -199,6 +227,10 @@ struct Build<'c> {
     /// LATERAL subqueries quals can be pushed into, with the relations
     /// they read.
     lat: HashMap<usize, (BTreeSet<usize>, &'c Query)>,
+    /// The set-aside outer-join clauses.
+    oj: Vec<OjClause>,
+    /// Restrictions for a join domain from `reconsider_full`.
+    later: Vec<(usize, Expr)>,
 }
 
 /// The relations on the nullable side of an outer join (or an anti
@@ -284,18 +316,254 @@ impl Build<'_> {
         for c in own {
             self.distribute(&mut p, c);
         }
+        // (its classes give their restrictions back after
+        // reconsider_outer_join_clauses: [`Build::base_clauses`])
         if new_domain {
-            for c in self.ecs.base_clauses(self.cat, self.domain) {
-                if level0(&c).is_empty() {
-                    let i = self.add(c);
-                    p.consts.push(i);
-                } else {
-                    self.place(&mut p, c);
-                }
-            }
+            p.domain = self.domain;
         }
         self.domain = saved;
         p
+    }
+
+    /// `generate_base_implied_equalities` of the join domains in `p`, the
+    /// lowest first.
+    fn base_clauses(&mut self, p: &mut Problem) {
+        for it in &mut p.items {
+            match it {
+                Item::Rel(_) => {}
+                Item::Outer(o) => {
+                    self.base_clauses(&mut o.left);
+                    self.base_clauses(&mut o.right);
+                }
+                Item::Semi(s) => self.base_clauses(&mut s.right),
+            }
+        }
+        if p.domain == 0 {
+            return;
+        }
+        let later: Vec<Expr> = (self.later.iter())
+            .filter(|l| l.0 == p.domain)
+            .map(|l| l.1.clone())
+            .collect();
+        for c in self
+            .ecs
+            .base_clauses(self.cat, p.domain)
+            .into_iter()
+            .chain(later)
+        {
+            if level0(&c).is_empty() {
+                let i = self.add(c);
+                p.consts.push(i);
+            } else {
+                self.place(p, c);
+            }
+        }
+    }
+
+    /// The set-aside clause of an outer join of `left` and `right`, if
+    /// conjunct `c` relates an expression of each side
+    /// (`distribute_qual_to_rels`' `left_join_clauses` /
+    /// `right_join_clauses` / `full_join_clauses`), with operands on no
+    /// lower outer join's nullable side of their own (as class members).
+    fn oj_clause(
+        &self,
+        jointype: JoinType,
+        c: usize,
+        (left, lrels): (&Problem, &BTreeSet<usize>),
+        (right, rrels): (&Problem, &BTreeSet<usize>),
+    ) -> Option<OjClause> {
+        let e = &self.clauses[c];
+        equivclass::candidate(self.cat, e)?;
+        let Expr::Op(o) = e else { return None };
+        let (a, b) = (level0(&o.args[0]), level0(&o.args[1]));
+        if a.is_empty() || b.is_empty() || !a.is_disjoint(&b) {
+            return None;
+        }
+        let ok = Self::ec_ok;
+        match jointype {
+            JoinType::Full => {
+                let (l, r) = if a.is_subset(lrels) && b.is_subset(rrels) {
+                    ((left.domain, ok(&a, left)), (right.domain, ok(&b, right)))
+                } else if a.is_subset(rrels) && b.is_subset(lrels) {
+                    ((right.domain, ok(&a, right)), (left.domain, ok(&b, left)))
+                } else {
+                    return None;
+                };
+                Some(OjClause::Full { c, l, r })
+            }
+            JoinType::Left | JoinType::Right => {
+                let (nonnull, nonnull_rels, nullable, nullable_rels) = match jointype {
+                    JoinType::Left => (left, lrels, right, rrels),
+                    _ => (right, rrels, left, lrels),
+                };
+                let (outer, inner, outer_left) =
+                    if a.is_subset(nonnull_rels) && b.is_disjoint(nonnull_rels) {
+                        (a, b, true)
+                    } else if b.is_subset(nonnull_rels) && a.is_disjoint(nonnull_rels) {
+                        (b, a, false)
+                    } else {
+                        return None;
+                    };
+                (inner.is_subset(nullable_rels) && ok(&inner, nullable)).then_some(())?;
+                Some(OjClause::Left {
+                    c,
+                    outer_left,
+                    domain: nullable.domain,
+                    keep: !ok(&outer, nonnull),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// `reconsider_outer_join_clauses`: a LEFT join's clause
+    /// `outervar = innervar` whose outervar a class equates to constants
+    /// gives `innervar = constant` to the nullable side's join domain,
+    /// repeatedly; the clause becomes constant TRUE, which still joins the
+    /// two sides. (FULL joins: [`Build::reconsider_full`].)
+    // matches src/backend/optimizer/path/equivclass.c reconsider_outer_join_clauses
+    fn reconsider(&mut self) {
+        loop {
+            let mut found = false;
+            let mut k = 0;
+            while k < self.oj.len() {
+                let OjClause::Left {
+                    c,
+                    outer_left,
+                    domain,
+                    keep,
+                } = self.oj[k]
+                else {
+                    k += 1;
+                    continue;
+                };
+                if !self.reconsider_left(c, outer_left, domain) {
+                    k += 1;
+                    continue;
+                }
+                found = true;
+                self.oj.remove(k);
+                if !keep {
+                    self.clauses[c] = super::clauses::bool_const(Some(true));
+                }
+            }
+            if !found {
+                break;
+            }
+        }
+    }
+
+    /// equivclass.c `reconsider_outer_join_clause`.
+    fn reconsider_left(&mut self, c: usize, outer_left: bool, domain: usize) -> bool {
+        let cat = self.cat;
+        let e = self.clauses[c].clone();
+        let Some(families) = equivclass::candidate(cat, &e) else {
+            return false;
+        };
+        let Expr::Op(o) = &e else { return false };
+        let Some(op) = cat.oper(o.opno) else {
+            return false;
+        };
+        let (outer, inner, inner_typ) = if outer_left {
+            (&o.args[0], &o.args[1], op.oprright)
+        } else {
+            (&o.args[1], &o.args[0], op.oprleft)
+        };
+        let Some(ec) = self.ecs.0.iter().find(|ec| {
+            ec.has_const()
+                && ec.coll == o.inputcollid
+                && ec.families == families
+                && ec.members.iter().any(|m| equivclass::same(outer, &m.expr))
+        }) else {
+            return false;
+        };
+        let made: Vec<Expr> = (ec.members.iter())
+            .filter(|m| m.is_const)
+            .filter_map(|m| {
+                let op = equivclass::eq_op(cat, &ec.families, inner_typ, m.typ)?;
+                Some(equivclass::make_eq(
+                    cat,
+                    op,
+                    ec.coll,
+                    inner.clone(),
+                    m.expr.clone(),
+                ))
+            })
+            .collect();
+        let mut matched = false;
+        for e in made {
+            matched |= self.ecs.process(cat, e, domain).is_ok();
+        }
+        matched
+    }
+
+    /// equivclass.c `reconsider_full_join_clause`, for a qual
+    /// `COALESCE(leftvar, rightvar) = constant` above a FULL join with the
+    /// clause `leftvar = rightvar` (a merged FULL JOIN USING column): the
+    /// sides get `leftvar = constant` and `rightvar = constant`; the qual
+    /// (stock drops the COALESCE member) and the clause go.
+    fn reconsider_full(&mut self, q: &Expr) -> bool {
+        let cat = self.cat;
+        let Some(families) = equivclass::candidate(cat, q) else {
+            return false;
+        };
+        let Expr::Op(qo) = q else { return false };
+        let Some(qop) = cat.oper(qo.opno) else {
+            return false;
+        };
+        let (coal, k, k_typ) = match (&qo.args[0], &qo.args[1]) {
+            (Expr::Coalesce(x), k) if level0(k).is_empty() => (x, k, qop.oprright),
+            (k, Expr::Coalesce(x)) if level0(k).is_empty() => (x, k, qop.oprleft),
+            _ => return false,
+        };
+        let [cfirst, csecond] = coal.args.as_slice() else {
+            return false;
+        };
+        let Some(i) = self.oj.iter().position(|oc| match *oc {
+            OjClause::Full { c, .. } => matches!(&self.clauses[c], Expr::Op(o)
+                if o.inputcollid == qo.inputcollid
+                    && equivclass::same(&o.args[0], cfirst)
+                    && equivclass::same(&o.args[1], csecond)
+                    && equivclass::candidate(cat, &self.clauses[c]).as_ref() == Some(&families)),
+            _ => false,
+        }) else {
+            return false;
+        };
+        let OjClause::Full { c, l, r } = self.oj[i] else {
+            return false;
+        };
+        let Expr::Op(o) = self.clauses[c].clone() else {
+            return false;
+        };
+        let Some(op) = cat.oper(o.opno) else {
+            return false;
+        };
+        let mut matched = true;
+        let mut later = Vec::new();
+        for (var, typ, (domain, native)) in
+            [(&o.args[0], op.oprleft, l), (&o.args[1], op.oprright, r)]
+        {
+            matched &= equivclass::eq_op(cat, &families, typ, k_typ).is_some_and(|eq| {
+                let e = equivclass::make_eq(cat, eq, qo.inputcollid, var.clone(), k.clone());
+                // (on a lower outer join's nullable side: no class member;
+                // the restriction filters that join, as stock's nulled
+                // member's would)
+                if native {
+                    self.ecs.process(cat, e, domain).is_ok()
+                } else {
+                    later.push((domain, e));
+                    true
+                }
+            });
+        }
+        if matched {
+            self.later.extend(later);
+        }
+        if matched {
+            self.oj.remove(i);
+            self.clauses[c] = super::clauses::bool_const(Some(true));
+        }
+        matched
     }
 
     /// Whether a conjunct reading level-0 `rels` can join an equivalence
@@ -409,6 +677,44 @@ impl Build<'_> {
                 }
                 let left = self.problem(&[&j.larg], lpool, j.jointype != JoinType::Left);
                 let right = self.problem(&[&j.rarg], rpool, j.jointype != JoinType::Right);
+                for &c in &on {
+                    if let Some(oc) =
+                        self.oj_clause(j.jointype, c, (&left, &lrels), (&right, &rrels))
+                    {
+                        self.oj.push(oc);
+                    }
+                }
+                // a LEFT join on our nullable side that commutes out of it
+                // (identity 3: our clauses read its LHS, not its RHS) has
+                // its clauses cloned by stock (`commute_above_r`): they stay
+                let nullable = match j.jointype {
+                    JoinType::Left => Some(&right),
+                    JoinType::Right => Some(&left),
+                    _ => None,
+                };
+                let ours: BTreeSet<usize> =
+                    on.iter().flat_map(|&c| varnos(&self.clauses[c])).collect();
+                for it in nullable.iter().flat_map(|p| &p.items) {
+                    let Item::Outer(lo) = it else { continue };
+                    let (lo_l, lo_r) = match lo.jointype {
+                        JoinType::Left => (&lo.left, &lo.right),
+                        JoinType::Right => (&lo.right, &lo.left),
+                        _ => continue,
+                    };
+                    let (mut lr, mut rr) = (BTreeSet::new(), BTreeSet::new());
+                    problem_rels(lo_l, &mut lr);
+                    problem_rels(lo_r, &mut rr);
+                    if ours.is_disjoint(&lr) || !ours.is_disjoint(&rr) {
+                        continue;
+                    }
+                    for oc in &mut self.oj {
+                        if let OjClause::Left { c, keep, .. } = oc
+                            && lo.on.contains(c)
+                        {
+                            *keep = true;
+                        }
+                    }
+                }
                 p.items.push(Item::Outer(Box::new(OuterJoin {
                     jointype: j.jointype,
                     left,
@@ -425,6 +731,9 @@ impl Build<'_> {
     /// `distribute_qual_to_rels` of a conjunct with variables: into an
     /// equivalence class if it can, else [`Build::place`].
     fn distribute(&mut self, p: &mut Problem, c: Expr) {
+        if self.reconsider_full(&c) {
+            return;
+        }
         if let Some(l) = self.lat_push(&c) {
             let mut nulls = BTreeSet::new();
             nullable_rels(p, &mut nulls);
@@ -604,6 +913,12 @@ impl Flat<'_> {
             clause_rels,
             strict_rels,
         } = o;
+        // (the constant TRUE replacements of reconsider_outer_join_clauses
+        // only join the sides: extract_actual_join_clauses drops them)
+        let pairs = !on.is_empty();
+        let on: Vec<usize> = (on.into_iter())
+            .filter(|&c| !matches!(&self.clauses[c], Expr::Const(k) if k.value.as_ref().is_some_and(|d| d.as_bool())))
+            .collect();
         // a RIGHT join is a LEFT join turned around
         let (left, right, jointype) = match jointype {
             JoinType::Right => (right, left, JoinType::Left),
@@ -693,6 +1008,7 @@ impl Flat<'_> {
             min_r,
             delay_upper: false,
             on,
+            pairs,
         };
         for p in [l, r] {
             out.items.extend(p.items);
@@ -3364,7 +3680,7 @@ impl<'a> Solver<'_, 'a> {
         // an outer join's ON conjuncts need its min_lefthand and
         // min_righthand (they go to its join only)
         for (sj, m) in p.ojs.iter().zip(&ojs) {
-            if !sj.on.is_empty() {
+            if sj.pairs {
                 pairing.push((NO_CLAUSE, m.min_l | m.min_r));
             }
         }
@@ -4169,9 +4485,13 @@ impl Planner<'_, '_> {
                     _ => None,
                 })
                 .collect(),
+            oj: Vec::new(),
+            later: Vec::new(),
         };
         let nodes: Vec<&JoinNode> = from.iter().collect();
-        let top = b.problem(&nodes, pool, true);
+        let mut top = b.problem(&nodes, pool, true);
+        b.reconsider();
+        b.base_clauses(&mut top);
         if b.too_big {
             return None;
         }
