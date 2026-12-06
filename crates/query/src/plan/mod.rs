@@ -197,6 +197,9 @@ pub struct RteName {
     /// (inherit.rs): the index of its unused member entry, where stock's
     /// scan of that member takes its name (else 0).
     pub member: usize,
+    /// A sub-partitioned partition (an appendrel parent that is itself a
+    /// child): its Append's columns show as its first member's.
+    pub mid: bool,
 }
 
 impl RteName {
@@ -231,6 +234,14 @@ impl RteName {
             group: matches!(rte.kind, RteKind::Group { .. }),
             security_quals: rte.security_quals.clone(),
             member: 0,
+            mid: matches!(
+                rte.kind,
+                RteKind::Relation {
+                    relkind: b'p',
+                    inh: false,
+                    ..
+                }
+            ),
         }
     }
 }
@@ -536,6 +547,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
             group: false,
             security_quals: Vec::new(),
             member: 0,
+            mid: false,
         });
     }
     g.done_levels.push(Level {

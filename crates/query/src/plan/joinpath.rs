@@ -4992,7 +4992,14 @@ impl Planner<'_, '_> {
                     (0..setup.nparts)
                         .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req, lat))
                         .chain((setup.extra.iter()).map(|m| {
-                            partwise::Kid::with_map(m.clone(), &clauses, &members, &req, lat)
+                            partwise::Kid::with_map(
+                                setup,
+                                m.clone(),
+                                &clauses,
+                                &members,
+                                &req,
+                                lat,
+                            )
                         }))
                         .collect();
             }
@@ -5116,7 +5123,10 @@ impl Planner<'_, '_> {
                     pass += 1;
                     kids2.extend(
                         (want.into_iter())
-                            .map(|m| partwise::Kid::with_map(m, &clauses, &members, &req, lat)),
+                            .map(|m| {
+                                let setup = pw.as_ref().expect("partitionwise");
+                                partwise::Kid::with_map(setup, m, &clauses, &members, &req, lat)
+                            }),
                     );
                     pvars.borrow_mut().clear();
                     next_param.set(g.nparams);
