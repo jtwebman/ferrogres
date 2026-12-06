@@ -112,6 +112,7 @@ skip-locked
 skip-locked-2
 skip-locked-3
 skip-locked-4
+stats
 subxid-overflow
 tablespace-dependency-locking
 temp-schema-cleanup

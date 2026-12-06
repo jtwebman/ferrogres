@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **211/243** (plancache fixed by P2-46: confirm at next regress run), isolation **133/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **211/243** (plancache fixed by P2-46: confirm at next regress run), isolation **134/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -1701,14 +1701,16 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the 3 specs pass under scripts/isolation.sh.
 
 ### P2-48 EvalPlanQual rechecks reuse stored rows of non-table relations (MERGE ... USING VALUES wrong result)
-- status: doing (p2-48)
+- status: done
+- note: copy_mark (ROW_MARK_COPY) for VALUES, subqueries (P2-41 pull-up condition dropped: we never pull up in DML/FOR UPDATE; simple FROM-less subquery excepted), non-inlined CTEs, transition tables, JSON_TABLE, all FROM functions (function_columns ~ get_expr_result_type), ROWS FROM, ORDINALITY; MERGE gets copies (before target ctid) and src.ctid (ROW_MARK_REFERENCE: other tables refetched by ctid in UPDATE/DELETE/MERGE rechecks — MERGE USING table had the same wrong result); LockRows.copies for FOR UPDATE. epq_scan returns stored rows (LATERAL functions per outer row); MERGE strips copies before WHEN/RETURNING. No copies for MERGE into INSTEAD OF views. Stock test epq_copy_marks. Gaps: copied rel on nullable side stored as NULL row not NULL; inheritance parents among other rels still rescanned; unlocked tables in FOR UPDATE rescanned; EXPLAIN VERBOSE shows extra copy columns (check regress EXPLAIN hunks).
 - deps: P2-41
 - owns: crates/query (plan copy_mark / ModifyTable.copy_marks, exec epq_scan, MERGE recheck)
 - do: from P2-41's gaps, now a confirmed wrong result: isolation eval-plan-qual permutation `updateformergevalues mergevalues c1 c2 read` — MERGE INTO accounts USING (VALUES ('checking',610),('savings',620)) after a concurrent UPDATE commits leaves savings at 700 and inserts ('unmatched',-1); stock updates both. Stock reuses the stored whole-row of every non-table relation in the recheck (ROW_MARK_COPY: VALUES, subqueries, CTEs, functions returning base types/record, ROWS FROM, ORDINALITY, LATERAL), and MERGE's recheck uses them too (nodeModifyTable.c ExecMergeMatched EvalPlanQual path, execMain.c EvalPlanQualFetchRowMark). P2-41 did this only for named-composite FROM functions in UPDATE/DELETE.
 - done when: that permutation matches (eval-plan-qual may still differ in EXPLAIN shape only); stock test for MERGE+VALUES and UPDATE ... FROM (subquery with volatile fn) rechecks.
 
 ### P1-254 isolation stats spec: function stats of uncommitted / other sessions shown too early
-- status: doing (p1-254)
+- status: done
+- note: pgstat hub records committed drops; pending counts for dropped rels/functions discarded at flush; pg_stat_reset zeroes entries (sets reset time); single-object reset of missing object no-op; track_counts read per statement (report_active), off → discarded sink; pg_stat_slru notify blks_zeroed from a modelled queue head (notify.rs); fixed stats snapshotted per stats_fetch_consistency (Local::fetch_fixed); REINDEX CONCURRENTLY copies stats to the new index, drops the old entry. Gaps (ponytail): dropped-object set grows; session-pending counts not moved on REINDEX CONCURRENTLY; track_counts not refreshed on Bind/Execute alone; other SLRU columns 0.
 - deps: P1-253
 - owns: crates/query stats functions, session pgstat pending/flush
 - do: isolation stats (expected stats_1.out variant): pg_stat_get_function_calls for test_stat_func returns 1 where stock returns NULL in steps before the counts are flushed/committed (pgstat_function.c: pending function counts are only visible after pgstat_report_stat flush at transaction end / stats_fetch_consistency snapshot rules, pgstat.c pgstat_fetch_entry + stats_fetch_consistency none/cache/snapshot). Read the spec's steps and match when counts become visible to the own and other sessions, then check the remaining hunks of the spec the same way.
@@ -2473,6 +2475,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-254 isolation stats passes (dropped-object stats, pg_stat_reset, track_counts, SLRU notify)
+- P2-48 EPQ rechecks reuse stored rows (VALUES/subquery/CTE/functions) and refetch other tables by ctid; MERGE wrong results fixed
 - P2-47 horizons / cluster-toast-value-reuse / vacuum-concurrent-drop pass (UPDATE keeps unchanged TOAST values; VACUUM per-relation xacts)
 - P2-21 (b) SSI page locks for GIN/GiST/hash (predicate-gin/gist/hash pass)
 - P2-46 plancache: regclass constants are plan dependencies; P2-42 catalog-cache bugs fixed (committed DDL could vanish from the session catalog cache)
