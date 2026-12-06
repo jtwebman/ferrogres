@@ -1999,7 +1999,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each listed file passes (or its leftover is a named backlog task); no new failures in passlist files.
 
 ### P1-292 P1-288 leftovers: subselect (30 hunks)
-- status: todo
+- status: doing (p1-292)
 - deps: P1-288
 - owns: crates/query/src/plan/
 - done when: unique-ified semi-join inner side takes expression keys projected below the Unique/HashAggregate (7; joinpath.rs unique_paths); PHVs in lateral output (11, likely shared with join); exists_to_any via AlternativeSubPlan chosen by cost in setrefs (3); volatility check before SQL-function inlining blocks pull-up (3); FOR UPDATE OF in view deparse (1); lateral VALUES join clause into a parameterized Values Scan (3).
