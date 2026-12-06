@@ -2006,8 +2006,13 @@ impl<'a> Ex<'a> {
                     self.deparse(&k.expr, k.ctx, k.lvl, prefix, true)
                 }
                 // a constant sort column of the child's tlist is shown as
-                // it is (ruleutils.c: a Const needs no parentheses)
-                Some(c) if sk.is_some() && matches!(*c.expr, Expr::Const(_)) => {
+                // it is (ruleutils.c: a Const needs no parentheses; under
+                // grouping sets it is a nullable grouped column)
+                Some(c)
+                    if sk.is_some()
+                        && matches!(*c.expr, Expr::Const(_))
+                        && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets) =>
+                {
                     self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
                 }
                 // a collation-only RelabelType (COLLATE in ORDER BY) shows its argument
