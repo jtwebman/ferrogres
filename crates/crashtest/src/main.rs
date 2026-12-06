@@ -383,7 +383,7 @@ fn verify_keyed(table: &str, ids: &[i64], k: &Keyed, bad: &mut Vec<String>) {
 }
 
 /// Indexes checked for heap-vs-index agreement: (name, table, qual, gin).
-const INDEXES: [(&str, &str, &str, bool); 8] = [
+const INDEXES: [(&str, &str, &str, bool); 9] = [
     ("accounts_pkey", "accounts", "id >= 0", false),
     ("log_pkey", "log", "id >= 0", false),
     ("hot_pkey", "hot", "id >= 0", false),
@@ -391,6 +391,7 @@ const INDEXES: [(&str, &str, &str, bool); 8] = [
     ("docs_k", "docs", "k >= 0", false),
     ("docs_tags", "docs", "tags @> '{t3}'", true),
     ("docs_bh", "docs", "body = repeat(md5('5'), 6)", false),
+    ("docs_bs", "docs", "body >= repeat(md5('5'), 6)", false),
     ("side_v", "side", "v >= ''", false),
 ];
 
@@ -662,6 +663,7 @@ CREATE TABLE docs (id bigint PRIMARY KEY, k int NOT NULL, tags text[], body text
 CREATE INDEX docs_k ON docs (k);
 CREATE INDEX docs_tags ON docs USING gin (tags);
 CREATE INDEX docs_bh ON docs USING hash (body);
+CREATE INDEX docs_bs ON docs USING spgist (body);
 CREATE TABLE side (id int, v text);
 INSERT INTO side SELECT g, md5(g::text) FROM generate_series(1, 500) g;
 CHECKPOINT;
