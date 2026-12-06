@@ -1155,6 +1155,15 @@ fn fire_rir_rules(
                 )?;
                 let mut view = view_query(cat, sp, relid)?;
                 if q.locked.contains(&(i + 1)) {
+                    let strength = (q.row_marks.iter())
+                        .find(|m| m.rti == i + 1)
+                        .map(|m| m.strength)
+                        .or(q.pushed_lock);
+                    if let Some(st) = strength {
+                        // planner.c preprocess_rowmarks: CheckSelectLocking
+                        crate::analyze::lock_subquery(&view, st, true)?;
+                        view.pushed_lock = Some(st);
+                    }
                     mark_for_locking(&mut view);
                 }
                 active.push(relid);
@@ -1194,6 +1203,7 @@ fn fire_rir_rules(
 /// relations of its query (which then need `ACL_SELECT_FOR_UPDATE`).
 fn mark_for_locking(q: &mut Query) {
     fn walk(q: &mut Query, n: &JoinNode) {
+        let pushed = q.pushed_lock;
         match n {
             JoinNode::Rel(r) => match &mut q.rtable[r - 1].kind {
                 RteKind::Relation { .. } => {
@@ -1204,7 +1214,10 @@ fn mark_for_locking(q: &mut Query) {
                         p.required |= catalog::ACL_UPDATE;
                     }
                 }
-                RteKind::Subquery(sq) => mark_for_locking(sq),
+                RteKind::Subquery(sq) => {
+                    sq.pushed_lock = pushed;
+                    mark_for_locking(sq)
+                }
                 _ => {}
             },
             JoinNode::Join(j) => {

@@ -6718,6 +6718,45 @@ fn with_lock() {
     }
 }
 
+/// `sql/for_update_nested.sql` (P1-286: FOR UPDATE/SHARE inside FROM
+/// subqueries and views is checked like stock: UNION, DISTINCT, GROUP BY,
+/// aggregates, window functions, SRFs; plain cases still run) through `difftest`, simple and extended
+/// protocol: zero differences.
+#[test]
+fn for_update_nested() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/for_update_nested.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "for_update_nested.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 10, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/multiassign.sql` (P1-111: `UPDATE SET (a, b) = (SELECT ...)` / `ROW(...)`
 /// in UPDATE, ON CONFLICT and MERGE with EXPLAIN and rule deparse, recursive
 /// CTE SEARCH/CYCLE with errors and viewdef, system columns in RETURNING,

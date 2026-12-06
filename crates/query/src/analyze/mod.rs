@@ -989,6 +989,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         result_select: None,
         rls_perms: Vec::new(),
         locked: Vec::new(),
+        pushed_lock: None,
         row_marks: Vec::new(),
         placeholders: Vec::new(),
         utility: None,
@@ -1215,37 +1216,7 @@ fn transform_select_stmt(
         agg::parse_check_aggregates(cx, &mut q)?;
     }
     if let Some(l) = s.locking_clause.first() {
-        // matches src/backend/parser/analyze.c CheckSelectLocking
-        let what = setop::lcs_as_string(l.strength);
-        let not = |id| {
-            Err(PgError::new(
-                errors::Severity::Error,
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                id,
-                errors::args![what],
-            ))
-        };
-        if !q.distinct_clause.is_empty() {
-            return not("%s is not allowed with DISTINCT clause");
-        }
-        if !q.group_clause.is_empty() || !q.grouping_sets.is_empty() {
-            return not("%s is not allowed with GROUP BY clause");
-        }
-        if q.having_qual.is_some() {
-            return not("%s is not allowed with HAVING clause");
-        }
-        if q.has_aggs {
-            return not("%s is not allowed with aggregate functions");
-        }
-        if q.has_window_funcs {
-            return not("%s is not allowed with window functions");
-        }
-        fn srf(e: &Expr) -> bool {
-            matches!(e, Expr::Func(f) if f.funcretset) || e.children().into_iter().any(srf)
-        }
-        if q.target_list.iter().any(|t| srf(&t.expr)) {
-            return not("%s is not allowed with set-returning functions in the target list");
-        }
+        check_select_locking(&q, l.strength)?;
     }
     // transformLockingClause: FOR UPDATE OF names relations of the FROM clause
     // (not a rule's OLD and NEW)
@@ -1288,6 +1259,11 @@ fn transform_select_stmt(
                 name == Some(rv.relname.as_str())
             });
             if let Some(i) = found
+                && let RteKind::Subquery(sq) = &q.rtable[i - 1].kind
+            {
+                lock_subquery(sq, l.strength, false)?;
+            }
+            if let Some(i) = found
                 && matches!(q.rtable[i - 1].kind, RteKind::Join { .. })
             {
                 return Err(cx.pos(
@@ -1313,10 +1289,102 @@ fn transform_select_stmt(
             }
         }
     }
+    // FOR UPDATE with no OF list reaches the subqueries of FROM too
+    for l in s.locking_clause.iter().filter(|l| l.locked_rels.is_empty()) {
+        for r in from_rtindexes(&q) {
+            if let RteKind::Subquery(sq) = &q.rtable[r - 1].kind {
+                lock_subquery(sq, l.strength, false)?;
+            }
+        }
+    }
     // the row marks of a subquery too (a top-level SELECT's are set again
     // with its locked views, aclchk::mark)
     q.row_marks = crate::rowsecurity::row_marks(&q, &s.locking_clause);
     Ok(q)
+}
+
+/// `CheckSelectLocking`: what FOR [KEY] UPDATE/SHARE cannot go with.
+// matches src/backend/parser/analyze.c CheckSelectLocking
+pub(crate) fn check_select_locking(q: &Query, strength: ast::LockClauseStrength) -> Result<()> {
+    let what = setop::lcs_as_string(strength);
+    let not = |id| {
+        Err(PgError::new(
+            errors::Severity::Error,
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            id,
+            errors::args![what],
+        ))
+    };
+    if q.set_operations.is_some() {
+        return not("%s is not allowed with UNION/INTERSECT/EXCEPT");
+    }
+    if !q.distinct_clause.is_empty() {
+        return not("%s is not allowed with DISTINCT clause");
+    }
+    if !q.group_clause.is_empty() || !q.grouping_sets.is_empty() {
+        return not("%s is not allowed with GROUP BY clause");
+    }
+    if q.having_qual.is_some() {
+        return not("%s is not allowed with HAVING clause");
+    }
+    if q.has_aggs {
+        return not("%s is not allowed with aggregate functions");
+    }
+    if q.has_window_funcs {
+        return not("%s is not allowed with window functions");
+    }
+    fn srf(e: &Expr) -> bool {
+        matches!(e, Expr::Func(f) if f.funcretset) || e.children().into_iter().any(srf)
+    }
+    if q.target_list.iter().any(|t| srf(&t.expr)) {
+        return not("%s is not allowed with set-returning functions in the target list");
+    }
+    Ok(())
+}
+
+/// The range table indexes of `q`'s FROM clause (relations and subqueries
+/// that are not a rule's OLD and NEW).
+pub(crate) fn from_rtindexes(q: &Query) -> Vec<usize> {
+    fn go(n: &JoinNode, out: &mut Vec<usize>) {
+        match n {
+            JoinNode::Rel(r) => out.push(*r),
+            JoinNode::Join(j) => {
+                go(&j.larg, out);
+                go(&j.rarg, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    q.jointree.fromlist.iter().for_each(|n| go(n, &mut out));
+    out
+}
+
+/// The locking pushed down into a subquery: `transformLockingClause` on it
+/// with the all-relations clause. For a view (`rewritten`) it is
+/// `markQueryForLocking`, and only a query with a relation or subquery in
+/// its FROM ends up with a row mark for the planner to check
+/// (`preprocess_rowmarks`); a set operation's leaves are not in its FROM.
+pub(crate) fn lock_subquery(
+    sq: &Query,
+    strength: ast::LockClauseStrength,
+    rewritten: bool,
+) -> Result<()> {
+    let from = from_rtindexes(sq);
+    let marked = from.iter().any(|&r| {
+        matches!(
+            sq.rtable[r - 1].kind,
+            RteKind::Relation { .. } | RteKind::Subquery(_)
+        )
+    });
+    if marked || !rewritten {
+        check_select_locking(sq, strength)?;
+    }
+    for r in from {
+        if let RteKind::Subquery(s2) = &sq.rtable[r - 1].kind {
+            lock_subquery(s2, strength, rewritten)?;
+        }
+    }
+    Ok(())
 }
 
 ///`transformValuesClause`: a bare `VALUES (...), (...)`.

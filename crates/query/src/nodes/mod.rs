@@ -1675,6 +1675,8 @@ pub struct Query {
     /// The relations SELECT ... FOR UPDATE/SHARE locks (their
     /// `requiredPerms` has `ACL_SELECT_FOR_UPDATE`), by range table index.
     pub locked: Vec<usize>,
+    /// The strength a view's locking was pushed down with (`markQueryForLocking`).
+    pub pushed_lock: Option<parser::ast::LockClauseStrength>,
     /// `rowMarks`: what SELECT ... FOR UPDATE/SHARE locks of the relations
     /// in this query's own FROM.
     pub row_marks: Vec<RowMark>,
