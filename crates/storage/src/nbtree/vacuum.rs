@@ -160,7 +160,7 @@ pub(crate) fn recyclable(c: &Cluster, p: &[u8], oldest: crate::TransactionId) ->
 
 /// `safexid` precedes the horizon `oldest` (a 32-bit xid in the epoch
 /// of the next xid or the one before).
-fn removable(c: &Cluster, safexid: u64, oldest: crate::TransactionId) -> bool {
+pub(crate) fn removable(c: &Cluster, safexid: u64, oldest: crate::TransactionId) -> bool {
     let next = c.next_full_xid();
     let horizon = next - (next as u32).wrapping_sub(oldest) as u64;
     safexid < horizon

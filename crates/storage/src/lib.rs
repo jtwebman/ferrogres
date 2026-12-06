@@ -261,6 +261,11 @@ impl Cluster {
         self.buffers.set_size(n)
     }
 
+    /// Stress tests: [`bufmgr::Buffers::set_jitter`].
+    pub fn set_stress_jitter(&self, max_us: u32) {
+        self.buffers.set_jitter(max_us)
+    }
+
     /// `InitializeFastPathLocks`: `FastPathLockGroupsPerBackend` for this
     /// `max_locks_per_transaction`.
     pub fn set_max_locks_per_transaction(&self, n: i32) {

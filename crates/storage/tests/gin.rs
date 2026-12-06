@@ -495,6 +495,7 @@ fn concurrent_writers() {
     let (ixf, ixd) = (Arc::new(ixf), Arc::new(ixd));
     let c = Arc::new(Cluster::open(&dir).unwrap());
     c.set_shared_buffers(64);
+    c.set_stress_jitter(200);
     let row_of = |id: i32| vec![Some(int_array(&[Some(1), Some(id), Some(id % 50)]))];
     let rows = |c: &Arc<Cluster>| -> HashMap<Tid, i32> {
         let x = Transaction::start(c);
@@ -705,5 +706,119 @@ fn concurrent_writers() {
         assert_eq!(seq, idx.trim_start_matches("SET\n"), "{q}");
     }
     s.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Entry tree splits racing for the same parents: eight writers, each
+/// appending keys to its own key ranges of one index (every leaf split
+/// gives a parent a downlink while the other writers split its other
+/// children), with page jitter. Parents are locked child-first and
+/// changed only under the lock (`ginFinishSplit`); a parent changed from
+/// an unlocked copy loses downlinks or leaves writers moving right
+/// forever. Writers that make no progress for 30 s fail the test, and
+/// at the end every key finds its row once.
+#[test]
+fn concurrent_splits() {
+    let Some(bin) = bin_dir() else {
+        eprintln!("skipping: stock 19.0 binaries not found");
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = root.join(format!("gin-split-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(Command::new(bin.join("initdb"))
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--no-instructions",
+            "-D",
+        ])
+        .arg(&dir));
+    let s = Stock::at(&bin, dir.clone());
+    s.start();
+    s.psql(
+        "create table g (a int4[]);
+         create index g_d on g using gin (a) with (fastupdate = off);
+         checkpoint;",
+    );
+    let q = |sql: &str| -> u32 { s.psql(sql).trim().parse().unwrap() };
+    let db = q("select oid from pg_database where datname = 'postgres'");
+    let rel = q("select relfilenode from pg_class where relname = 'g_d'");
+    s.stop();
+    let ix = Arc::new(gin_index(db, rel, 1, "g_d"));
+    let c = Arc::new(Cluster::open(&dir).unwrap());
+    c.set_shared_buffers(64);
+    c.set_stress_jitter(200);
+    const THREADS: i32 = 8;
+    const ROWS: i32 = 3000;
+    // four keys a row, in four ranges per writer
+    let row_of = |t: i32, i: i32| {
+        let id = t * 1_000_000 + i;
+        vec![Some(int_array(&[
+            Some(id),
+            Some(id + 100_000_000),
+            Some(id + 200_000_000),
+            Some(id + 300_000_000),
+        ]))]
+    };
+    let tid = |t: i32, i: i32| (100_000 + (t * ROWS + i) as u32 / 100, (i % 100 + 1) as u16);
+    let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    struct Done(std::sync::mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let workers: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let (c, ix, progress) = (c.clone(), ix.clone(), progress.clone());
+            let done = Done(done_tx.clone());
+            std::thread::spawn(move || {
+                let _done = done;
+                for chunk in 0..ROWS / 100 {
+                    let x = Transaction::start(&c);
+                    for i in chunk * 100..(chunk + 1) * 100 {
+                        let row = row_of(t, i);
+                        gin::build::insert(&x, &ix, &entries(&ix, &row), tid(t, i)).unwrap();
+                        progress.fetch_add(1, Ordering::Relaxed);
+                    }
+                    x.commit().unwrap();
+                }
+            })
+        })
+        .collect();
+    // a watchdog: fail, not hang, when the writers stop getting anywhere
+    let (mut finished, mut last, mut since) = (0, 0, std::time::Instant::now());
+    while finished < THREADS {
+        match done_rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(()) => finished += 1,
+            Err(_) => {
+                let p = progress.load(Ordering::Relaxed);
+                if p != last {
+                    (last, since) = (p, std::time::Instant::now());
+                }
+                assert!(
+                    since.elapsed() < Duration::from_secs(30),
+                    "writers made no progress for 30 s at {p} rows (livelock or deadlock)"
+                );
+            }
+        }
+    }
+    for h in workers {
+        h.join().unwrap();
+    }
+    for t in 0..THREADS {
+        for i in (0..ROWS).step_by(3) {
+            for k in entries(&ix, &row_of(t, i)) {
+                let got = gin::scan::entry_tids(&c, &ix, &k, None).unwrap();
+                assert_eq!(got, vec![tid(t, i)], "writer {t} row {i}: {k:?}");
+            }
+        }
+    }
+    c.shutdown().unwrap();
+    drop(c);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -637,9 +637,8 @@ impl<'a> Rel<'a> {
     }
 
     /// `LockBufferForCleanup` of block `blk`, which `_pin` pins: locked
-    /// once no one else has it pinned.
-    // ponytail: polls (stock sleeps until the last other pin goes:
-    // BM_PIN_COUNT_WAITER); pins are held for one bucket's read or insert.
+    /// once no one else has it pinned (unlocked meanwhile, sleeping until
+    /// the last other pin goes: `BM_PIN_COUNT_WAITER`).
     pub fn cleanup_lock(&mut self, blk: u32, flags: u16, _pin: &Pin) -> Result<Page> {
         loop {
             let p = self.lock(blk, flags)?;
@@ -647,7 +646,7 @@ impl<'a> Rel<'a> {
                 return Ok(p);
             }
             self.unlock(blk)?;
-            std::thread::sleep(std::time::Duration::from_micros(50));
+            (self.c.buffers).wait_for_pins(self.loc, self.fork, blk, 1);
         }
     }
 
