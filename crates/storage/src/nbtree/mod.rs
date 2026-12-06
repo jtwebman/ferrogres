@@ -16,13 +16,14 @@
 //!
 //! - [`xlog`]: replay of what `insert` logs (nbtxlog.c).
 //!
-//! Not done (ponytail): page deletion and VACUUM, LP_DEAD hints
-//! (never set; LP_DEAD items stock left are dropped by a plain page
-//! rewrite when the page fills), bottom-up deletion (`_bt_bottomupdel_pass`),
-//! the free space map (new pages always extend the file), and compression of large values
-//! (`TOAST_INDEX_HACK`: values over `TOAST_INDEX_TARGET` are stored plain;
-//! stock reads both). Writers hold the page pool's lock for a whole insert,
-//! so there is no concurrent split to worry about.
+//! - [`vacuum`]: VACUUM and page deletion (nbtree.c, nbtpage.c), with
+//!   inserts and scans running.
+//!
+//! Not done (ponytail): bottom-up deletion (`_bt_bottomupdel_pass`) and
+//! compression of large values (`TOAST_INDEX_HACK`: values over
+//! `TOAST_INDEX_TARGET` are stored plain; stock reads both). Writers lock
+//! pages as stock does: child before parent, left before right, the
+//! metapage last.
 
 pub mod build;
 pub mod insert;
@@ -170,6 +171,9 @@ pub(crate) fn set_flags(p: &mut [u8], v: u16) {
 }
 pub(crate) fn set_cycleid(p: &mut [u8], v: u16) {
     p[SPECIAL + 14..SPECIAL + 16].copy_from_slice(&v.to_le_bytes());
+}
+pub(crate) fn cycleid_of(p: &[u8]) -> u16 {
+    u16::from_le_bytes([p[SPECIAL + 14], p[SPECIAL + 15]])
 }
 pub(crate) fn is_leaf(p: &[u8]) -> bool {
     opaque_flags(p) & BTP_LEAF != 0
@@ -873,86 +877,64 @@ pub(crate) fn binsrch(ix: &BtIndex, key: &ScanInsert, p: &[u8]) -> Result<u16> {
 
 // --- pages through the pool ---
 
-/// Per-index lock between btree inserts (shared, [`insert`]'s writers)
-/// and VACUUM's scans (exclusive), which take their pages in no order an
-/// insert's could deadlock with: [`vacuum`] still reads a page and writes
-/// it back later, so no insert may run meanwhile. Waiting VACUUMs go
-/// first. ponytail: stock lets inserts run during btree VACUUM
-/// (btvacuumpage's cleanup lock, `_bt_pagedel`'s left-to-right, then up
-/// order); port that to drop this lock.
+/// The running btree VACUUMs' cycle ids, by index (nbtutils.c
+/// `BTVacInfo`, `BtreeVacuumLock`). A split during a VACUUM stamps both
+/// halves with its cycle id, so the scan goes back for entries a split
+/// moved to a page it had passed (`btvacuumpage`'s backtracking).
 #[derive(Default, Debug)]
-pub(crate) struct VacuumLocks {
-    /// (inserters, vacuum running, vacuums waiting) by index.
-    m: std::sync::Mutex<std::collections::HashMap<RelFileLocator, (u32, bool, u32)>>,
-    cv: std::sync::Condvar,
+pub(crate) struct VacuumCycles {
+    /// (`cycle_ctr`, the running ones).
+    m: std::sync::Mutex<(u16, std::collections::HashMap<RelFileLocator, u16>)>,
 }
 
-pub(crate) struct VacuumGuard<'a> {
-    l: &'a VacuumLocks,
+/// A running VACUUM's cycle id, until dropped (`_bt_end_vacuum`).
+pub(crate) struct VacuumCycle<'a> {
+    l: &'a VacuumCycles,
     rel: RelFileLocator,
-    excl: bool,
+    pub id: u16,
 }
 
-impl VacuumLocks {
+/// `MAX_BT_CYCLE_ID`.
+const MAX_BT_CYCLE_ID: u16 = 0xFF7F;
+
+impl VacuumCycles {
     fn lk(
         &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<RelFileLocator, (u32, bool, u32)>>
-    {
+    ) -> std::sync::MutexGuard<'_, (u16, std::collections::HashMap<RelFileLocator, u16>)> {
         self.m.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// An insert's share.
-    pub fn share(&self, rel: RelFileLocator) -> VacuumGuard<'_> {
-        let mut m = self.lk();
-        loop {
-            let e = m.entry(rel).or_default();
-            if !e.1 && e.2 == 0 {
-                e.0 += 1;
-                break;
-            }
-            m = self.cv.wait(m).unwrap_or_else(|e| e.into_inner());
-        }
-        VacuumGuard {
-            l: self,
-            rel,
-            excl: false,
-        }
+    /// `_bt_vacuum_cycleid`: the running VACUUM's cycle id, or 0.
+    pub fn cycleid(&self, rel: RelFileLocator) -> u16 {
+        self.lk().1.get(&rel).copied().unwrap_or(0)
     }
 
-    /// A VACUUM scan's (or `validate_index`'s) exclusive lock.
-    pub fn exclusive(&self, rel: RelFileLocator) -> VacuumGuard<'_> {
+    /// `_bt_start_vacuum`.
+    pub fn start(&self, ix: &BtIndex) -> Result<VacuumCycle<'_>> {
         let mut m = self.lk();
-        m.entry(rel).or_default().2 += 1;
-        loop {
-            let e = m.get_mut(&rel).unwrap();
-            if !e.1 && e.0 == 0 {
-                e.2 -= 1;
-                e.1 = true;
-                break;
-            }
-            m = self.cv.wait(m).unwrap_or_else(|e| e.into_inner());
+        m.0 = m.0.wrapping_add(1);
+        if m.0 == 0 || m.0 > MAX_BT_CYCLE_ID {
+            m.0 = 1;
         }
-        VacuumGuard {
+        let id = m.0;
+        if m.1.contains_key(&ix.loc) {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "multiple active vacuums for index \"%s\"", &ix.name
+            ));
+        }
+        m.1.insert(ix.loc, id);
+        Ok(VacuumCycle {
             l: self,
-            rel,
-            excl: true,
-        }
+            rel: ix.loc,
+            id,
+        })
     }
 }
 
-impl Drop for VacuumGuard<'_> {
+impl Drop for VacuumCycle<'_> {
     fn drop(&mut self) {
-        let mut m = self.l.lk();
-        let e = m.get_mut(&self.rel).unwrap();
-        if self.excl {
-            e.1 = false;
-        } else {
-            e.0 -= 1;
-        }
-        if *e == (0, false, 0) {
-            m.remove(&self.rel);
-        }
-        self.l.cv.notify_all();
+        self.l.lk().1.remove(&self.rel);
     }
 }
 

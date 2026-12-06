@@ -38,8 +38,8 @@
 //! lock: a pool takes its session's out of the table while it uses them.
 //!
 //! ponytail: the access methods whose page-lock order isn't audited yet
-//! (hash, gin, gist, spgist, brin writes; sequences; btree VACUUM, which
-//! excludes inserts per index instead) write through [`Buffers::lock`],
+//! (hash, gin, gist, spgist, brin writes; sequences) write through
+//! [`Buffers::lock`],
 //! one such writer at a time (the writer lock), concurrently with
 //! [`Buffers::write`] writers, whose pages they never touch. A background
 //! writer is P2-1c.

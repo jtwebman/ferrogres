@@ -171,8 +171,8 @@ pub struct Cluster {
     /// page, a row an AFTER trigger is running for), by pin count: such a
     /// page can't be pruned (`ConditionalLockBufferForCleanup` fails).
     pins: std::sync::Mutex<std::collections::HashMap<(RelFileLocator, u32), u32>>,
-    /// Btree inserts vs VACUUM, per index ([`nbtree::VacuumLocks`]).
-    pub(crate) btree_vacuum: nbtree::VacuumLocks,
+    /// Running btree VACUUMs' cycle ids ([`nbtree::VacuumCycles`]).
+    pub(crate) btree_vacuum: nbtree::VacuumCycles,
 }
 
 impl Cluster {

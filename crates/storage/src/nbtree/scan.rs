@@ -416,6 +416,10 @@ impl<'a> BtScan<'a> {
         let mut pool = c.buffers.write();
         pool.lock_page(&c.smgr, ix.loc, Fork::Main, self.cur)?;
         let p = read_page(&pool, c, ix, self.cur)?;
+        if ignore(&p[..]) {
+            // deleted (or about to be) since we read it
+            return Ok(());
+        }
         let maxoff = page::max_offset(&p[..]);
         let mut dead = Vec::new();
         for &(off, _) in &killed {
@@ -439,17 +443,69 @@ impl<'a> BtScan<'a> {
         Ok(())
     }
 
+    /// `_bt_lock_and_validate_left`: the page left of `lastcurr`, which
+    /// was `blk` when `lastcurr` was read: since then `blk` may have split
+    /// (its right halves are passed) or been deleted, and so may
+    /// `lastcurr` (its live right sibling's left page is the one). `None`
+    /// at the left end.
+    fn lock_and_validate_left(
+        &self,
+        mut blk: u32,
+        mut lastcurr: u32,
+    ) -> Result<Option<(u32, Page)>> {
+        let deleted = |p: &[u8]| opaque_flags(p) & BTP_DELETED != 0;
+        let mut orig = blk;
+        loop {
+            let mut p = self.page(blk)?;
+            let mut tries = 0;
+            loop {
+                if !deleted(&p[..]) && opaque_next(&p[..]) == lastcurr {
+                    return Ok(Some((blk, p)));
+                }
+                tries += 1;
+                if is_rightmost(&p[..]) || tries > 4 {
+                    break;
+                }
+                blk = opaque_next(&p[..]);
+                p = self.page(blk)?;
+            }
+            // back to the page we came from: deleted, or split again
+            let mut p = self.page(lastcurr)?;
+            if deleted(&p[..]) {
+                while deleted(&p[..]) {
+                    if is_rightmost(&p[..]) {
+                        return Err(error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "fell off the end of index \"%s\"", &self.ix.name
+                        ));
+                    }
+                    lastcurr = opaque_next(&p[..]);
+                    p = self.page(lastcurr)?;
+                }
+            } else if opaque_prev(&p[..]) == orig {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "could not find left sibling of block %u in index \"%s\"",
+                    lastcurr,
+                    &self.ix.name
+                ));
+            }
+            if is_leftmost(&p[..]) {
+                return Ok(None);
+            }
+            blk = opaque_prev(&p[..]);
+            orig = blk;
+        }
+    }
+
     /// `_bt_steppage`: read the next page in scan order.
     fn steppage(&mut self) -> Result<()> {
         self.killitems()?;
         if self.backward {
-            // `_bt_lock_and_validate_left`: the left page may have split.
-            let mut blk = self.next;
-            let mut p = self.page(blk)?;
-            while opaque_next(&p[..]) != self.cur && !is_rightmost(&p[..]) {
-                blk = opaque_next(&p[..]);
-                p = self.page(blk)?;
-            }
+            let Some((blk, p)) = self.lock_and_validate_left(self.next, self.cur)? else {
+                self.done = true;
+                return Ok(());
+            };
             if ignore(&p[..]) {
                 self.cur = blk;
                 self.next = opaque_prev(&p[..]);

@@ -670,3 +670,229 @@ fn concurrent_writers() {
     s.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Btree VACUUM with inserts, deletes and scans running: writer threads
+/// insert batches of ids and later delete whole batches (so leaves empty
+/// out and are deleted), one thread VACUUMs heap and index over and over,
+/// two scan the index forward and backward. Every scan must see the
+/// permanent rows exactly once and in key order (page deletion and splits
+/// under it); a stuck thread fails the test. Afterwards every visible row
+/// is in the index under its tid, and stock's amcheck accepts the files.
+#[test]
+fn concurrent_vacuum() {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use storage::Tid;
+    let Some(bin) = bin_dir() else {
+        eprintln!("skipping: stock 19.0 binaries not found");
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = root.join(format!("nbtree-vac-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(Command::new(bin.join("initdb"))
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--no-instructions",
+            "-D",
+        ])
+        .arg(&dir));
+    const PERMANENT: i32 = 2000;
+    let s = Stock::at(&bin, dir.clone());
+    s.start();
+    s.psql(&format!(
+        "create extension amcheck;
+         create table v (id int4, pad text);
+         insert into v select i, 'p' from generate_series(0, {}) i;
+         create index v_id on v (id);
+         checkpoint;",
+        PERMANENT - 1
+    ));
+    let q = |sql: &str| -> u32 { s.psql(sql).trim().parse().unwrap() };
+    let db = q("select oid from pg_database where datname = 'postgres'");
+    let heap = q("select relfilenode from pg_class where relname = 'v'");
+    let hdesc = attrs(&s, "v");
+    let ix = describe(&s, db, "v_id");
+    s.stop();
+    let hloc = RelFileLocator {
+        spc: storage::smgr::DEFAULT_TABLESPACE,
+        db,
+        rel: heap,
+        backend: None,
+    };
+    let c = Arc::new(Cluster::open(&dir).unwrap());
+    c.set_shared_buffers(128);
+    let int = |d: &Option<Datum>| d.as_ref().unwrap().as_i32();
+    /// VACUUM of heap and index; the index pages it deleted.
+    fn vacuum(c: &Arc<Cluster>, hloc: RelFileLocator, bt: &BtIndex) -> u32 {
+        let x = Transaction::start(c);
+        let params = storage::vacuumlazy::Params {
+            index_cleanup: Some(true),
+            aggressive: false,
+            freeze: false,
+            nindexes: 1,
+            old_rel_pages: 0,
+            old_rel_tuples: 0.0,
+        };
+        let mut stats = None;
+        let mut bulk = |gone: &HashSet<Tid>| -> storage::Result<()> {
+            stats = Some(nbtree::vacuum::bulk_delete(&x, bt, gone, stats)?);
+            Ok(())
+        };
+        let out = storage::vacuumlazy::vacuum_heap(&x, hloc, &params, &mut bulk).unwrap();
+        let s = nbtree::vacuum::cleanup(&x, bt, stats, out.new_rel_tuples, true).unwrap();
+        x.commit().unwrap();
+        s.map_or(0, |s| s.pages_newly_deleted)
+    }
+    const THREADS: i32 = 6;
+    const ROUNDS: i32 = 30;
+    const BATCH: i32 = 300;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut workers = Vec::new();
+    for t in 0..THREADS {
+        let (c, hdesc, bt) = (c.clone(), hdesc.clone(), ix.bt.clone());
+        let done = done_tx.clone();
+        workers.push(std::thread::spawn(move || {
+            let row = |id: i32| {
+                vec![
+                    Some(Datum::from_i32(id)),
+                    Some(Datum::from_bytes(b"w".to_vec())),
+                ]
+            };
+            // committed batches, oldest first
+            let mut batches: Vec<Vec<(i32, Tid)>> = Vec::new();
+            let mut next = 1_000_000 * (t + 1);
+            for round in 0..ROUNDS {
+                let x = Transaction::start(&c);
+                let mut b = Vec::new();
+                for _ in 0..BATCH {
+                    let tid = heapam::insert(&x, hloc, &hdesc, &row(next)).unwrap();
+                    let key = [Some(Datum::from_i32(next))];
+                    nbtree::insert::insert(&x, &bt, hloc, &key, tid, false, &|| panic!("unique"))
+                        .unwrap();
+                    b.push((next, tid));
+                    next += 1;
+                }
+                if round % 5 == 4 {
+                    drop(x); // abort: dead entries for VACUUM too
+                } else {
+                    x.commit().unwrap();
+                    batches.push(b);
+                }
+                if batches.len() > 2 {
+                    let x = Transaction::start(&c);
+                    for (_, tid) in batches.remove(0) {
+                        heapam::delete(&x, hloc, tid).unwrap().expect("own row");
+                    }
+                    x.commit().unwrap();
+                }
+            }
+            done.send(()).unwrap();
+            batches.into_iter().flatten().collect::<Vec<_>>()
+        }));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (side_tx, side_rx) = std::sync::mpsc::channel();
+    // sent when a side thread ends, panicking or not (join tells which)
+    struct Done(std::sync::mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let vac = {
+        let (c, stop, bt, side) = (c.clone(), stop.clone(), ix.bt.clone(), side_tx.clone());
+        std::thread::spawn(move || {
+            let _done = Done(side);
+            let mut deleted = 0;
+            while !stop.load(Ordering::Relaxed) {
+                deleted += vacuum(&c, hloc, &bt);
+            }
+            deleted
+        })
+    };
+    let scanners: Vec<_> = [false, true]
+        .into_iter()
+        .map(|backward| {
+            let (c, stop, bt, side) = (c.clone(), stop.clone(), ix.bt.clone(), side_tx.clone());
+            std::thread::spawn(move || {
+                let _done = Done(side);
+                let mut scans = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let got: Vec<(i32, Tid)> = BtScan::new(&c, &bt, vec![], backward)
+                        .map(|r| r.unwrap())
+                        .map(|(tid, t)| {
+                            let k = nbtree::deform(&t, &bt.atts, 1).unwrap();
+                            (k[0].as_ref().unwrap().as_i32(), tid)
+                        })
+                        .collect();
+                    for w in got.windows(2) {
+                        let ordered = if backward { w[0] > w[1] } else { w[0] < w[1] };
+                        assert!(ordered, "scan out of order: {w:?}");
+                    }
+                    let perm = got.iter().filter(|e| e.0 < PERMANENT).count();
+                    assert_eq!(perm, PERMANENT as usize, "permanent rows seen");
+                    scans += 1;
+                }
+                scans
+            })
+        })
+        .collect();
+    for _ in 0..THREADS {
+        (done_rx.recv_timeout(Duration::from_secs(300))).expect("a writer is stuck (deadlock?)");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        (side_rx.recv_timeout(Duration::from_secs(300))).expect("VACUUM or a scan is stuck");
+    }
+    let deleted = vac.join().unwrap();
+    assert!(deleted > 0, "no page was deleted");
+    for h in scanners {
+        assert!(h.join().unwrap() > 0);
+    }
+    let want: HashMap<i32, Tid> = workers
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    // With nothing running, VACUUM leaves only the live rows' entries: an
+    // entry a concurrent VACUUM missed (a split moved it behind the scan)
+    // would still be there.
+    vacuum(&c, hloc, &ix.bt);
+    let x = Transaction::start(&c);
+    let snap = x.snapshot();
+    let seen: Vec<(Tid, i32)> = (x.scan(hloc, &snap).unwrap())
+        .map(|r| r.unwrap())
+        .map(|r| (r.tid, int(&r.deform(&c, &hdesc).unwrap()[0])))
+        .collect();
+    let in_index: HashSet<(Tid, i32)> = (BtScan::new(&c, &ix.bt, vec![], false))
+        .map(|r| r.unwrap())
+        .map(|(tid, t)| (tid, int(&nbtree::deform(&t, &ix.bt.atts, 1).unwrap()[0])))
+        .collect();
+    for &(tid, id) in &seen {
+        assert!(
+            in_index.contains(&(tid, id)),
+            "row {id} at {tid:?} not in the index"
+        );
+        if id >= PERMANENT {
+            assert_eq!(want.get(&id), Some(&tid), "row {id}");
+        }
+    }
+    assert_eq!(seen.len(), want.len() + PERMANENT as usize);
+    assert_eq!(in_index.len(), seen.len(), "index entries left over");
+    drop(x);
+    c.shutdown().unwrap();
+    drop(c);
+    s.start();
+    s.psql("select bt_index_check('v_id', true)");
+    s.psql("select bt_index_parent_check('v_id', true)");
+    assert_eq!(
+        s.psql("select count(*) from verify_heapam('v')").trim(),
+        "0"
+    );
+    s.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

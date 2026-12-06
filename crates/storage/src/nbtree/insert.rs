@@ -168,8 +168,7 @@ fn insert_once(
     let itup = form_tuple(&ix.atts, values, htid)?;
     let xid = x.xid()?;
     // Pages are locked child before parent, left before right, the
-    // metapage last (nbtinsert.c); dropped before the guard is.
-    let _vac = c.btree_vacuum.share(ix.loc);
+    // metapage last (nbtinsert.c).
     let mut pool = c.buffers.write();
     let mut r = Rel {
         pool: &mut pool,
@@ -1006,7 +1005,8 @@ impl Rel<'_> {
         let mut afterleftoff = P_FIRSTKEY;
         let (rblk, mut right) = self.alloc()?;
         set_next(&mut left[..], rblk);
-        set_cycleid(&mut left[..], 0); // _bt_vacuum_cycleid: no VACUUM running
+        let cycleid = self.c.btree_vacuum.cycleid(ix.loc);
+        set_cycleid(&mut left[..], cycleid);
         set_flags(
             &mut right[..],
             oflags & !(BTP_ROOT | BTP_SPLIT_END | BTP_HAS_GARBAGE),
@@ -1014,7 +1014,7 @@ impl Rel<'_> {
         set_prev(&mut right[..], origblk);
         set_next(&mut right[..], opaque_next(origpage));
         set_level(&mut right[..], opaque_level(origpage));
-        set_cycleid(&mut right[..], 0);
+        set_cycleid(&mut right[..], cycleid);
         let mut afterrightoff = P_HIKEY;
         if !isrightmost {
             let id = page::item_id(origpage, P_HIKEY);
@@ -1104,7 +1104,12 @@ impl Rel<'_> {
                     &ix.name
                 ));
             }
-            // Cycle ids are all 0 without VACUUM, so no BTP_SPLIT_END.
+            // A right sibling of another cycle holds nothing that was on
+            // the original page when the VACUUM started.
+            if cycleid_of(&sp[..]) != cycleid {
+                let f = opaque_flags(&right[..]);
+                set_flags(&mut right[..], f | BTP_SPLIT_END);
+            }
             sib = Some((sblk, sp));
         }
         self.write(origblk, &left[..])?;
@@ -1266,7 +1271,7 @@ impl Rel<'_> {
     /// pages a crash left are finished first (`parents`: the path to
     /// `blk`'s parent). The page found is held for change; the others
     /// are let go before their right siblings are locked.
-    fn getstackbuf(
+    pub(super) fn getstackbuf(
         &mut self,
         mut blk: u32,
         mut start: u16,
