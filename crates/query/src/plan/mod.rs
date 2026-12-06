@@ -1322,7 +1322,6 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         if !q.grouping_sets.is_empty() {
             phv_rels.extend(n0 + 1..=q.rtable.len());
         }
-        pullup::pull_up_constant_functions(g.cat, &mut q);
         // (the WITH references of the subqueries pulled up)
         inline_ctes(g, &mut q)?;
     }
@@ -1657,6 +1656,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     if g.env.is_some() {
         outerjoin::reduce_outer_joins(g.cat, &mut q);
+        pullup::remove_useless_result_rtes(g.cat, &mut q);
         let sje = g.env.is_some_and(|e| e.enable.self_join_elimination);
         let sec: Vec<Vec<Expr>> = q.rtable.iter().map(|r| r.security_quals.clone()).collect();
         analyzejoins::remove_useless_joins(g.cat, &mut q, sje);
@@ -3182,6 +3182,30 @@ fn unwrap_virtual(p: Plan, tlist: &mut [Expr], qual: &mut [Expr]) -> Plan {
 
 /// The empty stand-in for `p`, which reads `relids`.
 fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
+    // a RESULT entry's: its Result, gated (no `Replaces`; its outputs are
+    // PlaceHolderVars)
+    if let Plan::SubqueryScan {
+        child, qual: sq, ..
+    } = p
+        && sq.is_empty()
+        && let Plan::Result {
+            tlist,
+            qual,
+            child: None,
+        } = &**child
+        && qual.is_empty()
+        && relids.len() == 1
+    {
+        let mut p = p.clone();
+        if let Plan::SubqueryScan { child, .. } = &mut p {
+            **child = Plan::Result {
+                tlist: tlist.clone(),
+                qual: vec![clauses::bool_const(Some(false))],
+                child: None,
+            };
+        }
+        return p;
+    }
     // a scan computing VIRTUAL columns ([`Planner::virtual_scan`]): the
     // empty rel still emits its PlaceHolderVars
     if let Plan::Append {

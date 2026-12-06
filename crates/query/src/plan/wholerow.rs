@@ -329,6 +329,13 @@ pub(super) fn place_join_placeholders(q: &mut Query, joins: bool) {
                 break;
             }
         }
+        // one RESULT entry's: a column of it (its subquery's output)
+        if joins
+            && let [r] = eval.iter().copied().collect::<Vec<_>>()[..]
+            && super::pullup::result_column(q, r, rti, attno, i)
+        {
+            continue;
+        }
         let keep = joins
             && used.is_subset(&scope)
             && !reads_below(q, i, rti, attno)
