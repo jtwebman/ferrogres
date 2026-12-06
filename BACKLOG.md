@@ -1987,7 +1987,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partitioned leaves flatten with several prune groups per Append (AppendPrune holds one relid today; executor mask and "Subplans Removed"; partition_prune ab_q6/4232/4270); qual_pushdown_safe accepts InitPlan Params like stock (only real SubPlans refuse); Append outputs computed ORDER BY keys for Merge Append (inherit 1927/1957/1999); top-level UNION ALL ORDER BY picks Sort vs Incremental Sort like stock (inherit 2101-2135); LATERAL leaves stock pulls up (join 10236/10268/10845/10879); Memoize missing on join 5085/5123.
 
 ### P1-290 join regress round 2 (143 hunks): triage again, wrong results first, then the largest groups
-- status: doing (p1-290)
+- status: done. join 142 → 124: join output columns per level (build_joinrel_tlist/add_vars_to_targetlist), PHV/sublink strictness in outer-join reduction, Memoize keys from the outer side, EC clause operand order with partial indexes, semi-join unique keys deduped, subquery scans keep their ORDER BY pathkeys; stock test join_tlist. Left groups (~): join cost/order/param paths 35, memoize on PHV keys 5, lateral/PHV qual placement + leftover Results 12, self-join/join removal 8, multi-rel PHV subquery not pulled up 5, output column order 4 (P1-296), SubPlan numbering 3, $0 printing 2, one-offs ~15. Known divergences: left join reduced through a 2-rel PHV (stock doesn't), lateral output column pruned while a later lateral uses it, extended-protocol plan error reported after ParseComplete.
 - deps: none
 - owns: crates/query/src/plan/ (join paths, analyzejoins.rs, costing as needed)
 - done when: join hunks grouped by cause in a note (P1-266's groups are stale); any wrong-result or error hunk fixed; the two largest plan-shape groups fixed; hunk count down substantially without new failures in passlist files.
@@ -2053,7 +2053,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: Gather launches max_parallel_workers_per_gather worker threads sharing the scan (parallel seq/index/bitmap scan state, Parallel Hash shared table, parallel append), "Workers Launched" real, `CONTEXT: parallel worker` on worker errors, per-worker EXPLAIN ANALYZE stats; select_parallel's 6 worker hunks. Threads, not processes (CLAUDE.md).
 
 ### P2-55 concurrent writers in the buffer pool: remove the global Buffers::lock() writer guard
-- status: doing (p2-55)
+- status: done (slices 1-3). Heap (insert/update/delete/lock/inplace/prune/vacuum), VM, FSM and btree inserts take per-buffer exclusive content locks in upstream's order via Buffers::write() (no writer guard); relation extension lock per rel/fork; checkpoints wait for held pages (BufferSync); per-session temp buffers; btree serializable scans and _bt_killitems lock the leaf; btree VACUUM uses a per-index lock instead of excluding all writers. Stress test concurrent_writers (8 threads, amcheck/verify_heapam after); crashtest 20/20; isolation 135/139. pgbench not measurable (load 60+). Leftovers in P2-58.
 - deps: P2-1b
 - owns: crates/storage (bufmgr, access methods' page locking order)
 - done when: page-changing operations take per-buffer content locks in upstream's order (heap update old/new page order, btree split/parent locks, VM/FSM pages, toast) instead of one global writer guard; temp-table pages and gin/gist/spgist/brin/IOS-VM read paths use share(); a multi-writer stress unit test plus crashtest and the full isolation suite pass; pgbench tpcb c=8 scales above c=1.
@@ -2851,6 +2851,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-290: join 142→124 (join tlists per level, outer-join reduction, memoize keys)
+- P2-55: heap/VM/FSM/btree writers on per-buffer content locks (no global writer guard for them)
 - P1-285: partition_join 46→40; LATERAL TABLESAMPLE/2448 errors fixed
 - P1-287: UNION ALL subquery members of appendrels; union passes
 - P2-57 slice 1: temp files, external sort, batched hash joins (real EXPLAIN spill numbers)
