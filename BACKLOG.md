@@ -1698,6 +1698,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: horizons: index-only scans report `Heap Fetches` 0 where stock 2 (fresh inserts not all-visible; old RR snapshot keeps deleted rows) — find whether only the counter is missing or the VM is set all-visible too early (would let index-only scans return deleted rows: correctness). cluster-toast-value-reuse: CLUSTER rewrite should give toasted values new chunk ids (stock: chunk_ids_preserved 0 rows; we 1). vacuum-concurrent-drop: VACUUM/ANALYZE of a table/partition dropped concurrently should WARN `skipping vacuum of "%s" --- relation no longer exists` / `skipping analyze ...` (vacuum.c vacuum_open_relation, expand_vacuum_rel); we ERROR `relation does not exist` and the partitioned ANALYZE deadlocks.
 - done when: the 3 specs pass under scripts/isolation.sh.
 
+### P2-48 EvalPlanQual rechecks reuse stored rows of non-table relations (MERGE ... USING VALUES wrong result)
+- status: doing (p2-48)
+- deps: P2-41
+- owns: crates/query (plan copy_mark / ModifyTable.copy_marks, exec epq_scan, MERGE recheck)
+- do: from P2-41's gaps, now a confirmed wrong result: isolation eval-plan-qual permutation `updateformergevalues mergevalues c1 c2 read` — MERGE INTO accounts USING (VALUES ('checking',610),('savings',620)) after a concurrent UPDATE commits leaves savings at 700 and inserts ('unmatched',-1); stock updates both. Stock reuses the stored whole-row of every non-table relation in the recheck (ROW_MARK_COPY: VALUES, subqueries, CTEs, functions returning base types/record, ROWS FROM, ORDINALITY, LATERAL), and MERGE's recheck uses them too (nodeModifyTable.c ExecMergeMatched EvalPlanQual path, execMain.c EvalPlanQualFetchRowMark). P2-41 did this only for named-composite FROM functions in UPDATE/DELETE.
+- done when: that permutation matches (eval-plan-qual may still differ in EXPLAIN shape only); stock test for MERGE+VALUES and UPDATE ... FROM (subquery with volatile fn) rechecks.
+
+### P1-254 isolation stats spec: function stats of uncommitted / other sessions shown too early
+- status: doing (p1-254)
+- deps: P1-253
+- owns: crates/query stats functions, session pgstat pending/flush
+- do: isolation stats (expected stats_1.out variant): pg_stat_get_function_calls for test_stat_func returns 1 where stock returns NULL in steps before the counts are flushed/committed (pgstat_function.c: pending function counts are only visible after pgstat_report_stat flush at transaction end / stats_fetch_consistency snapshot rules, pgstat.c pgstat_fetch_entry + stats_fetch_consistency none/cache/snapshot). Read the spec's steps and match when counts become visible to the own and other sessions, then check the remaining hunks of the spec the same way.
+- done when: isolation stats passes; regress stats and stock pgstat/pgstat_io tests still pass.
+
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
 - note: LockWait.before_wait runs once before sleeping (xact_wait, acquire_as incl. spec tokens; lock-table mutex released). Session keeps a cloned socket; stream_rows writes into a shared per-session buffer; the hook flushes buffered output + queued PL notices only when there are notices. query::Session::notices is Rc<RefCell<Vec>>. Stock test notice_before_lock_wait (psql). eval-plan-qual-trigger, insert-conflict-specconflict pass; eval-plan-qual differs only in a plan shape. Gaps: only PL notices (query.notices) are sent at a wait; client_min_messages captured at statement start; fastpath notices during a wait bypass its capture buffer.
