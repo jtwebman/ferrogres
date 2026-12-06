@@ -614,6 +614,17 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// The expression a Var output column `c` resolves to when the shown
+    /// node `at` evaluates it (its Vars are those of a node folded into `at`).
+    pub(super) fn computed_at(&self, c: &Col<'a>, at: &Plan) -> Option<Col<'a>> {
+        let Expr::Var(v) = &*c.expr else { return None };
+        match self.resolve(v.varno, v.varattno, c.ctx, c.lvl) {
+            Def::Expr(k) if std::ptr::eq(super::shown(k.ctx, k.lvl).p, at) => Some(k),
+            Def::Expr(k) => self.computed_at(&k, at),
+            _ => None,
+        }
+    }
+
     fn phv_const(&self, lvl: usize, ctx: &Plan, c: &Col) -> bool {
         matches!(ctx, Plan::SubqueryScan { .. })
             && matches!(&*c.expr, Expr::Const(_))

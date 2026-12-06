@@ -6132,6 +6132,7 @@ impl Planner<'_, '_> {
         let [JoinNode::Rel(rti)] = q.jointree.fromlist.as_slice() else {
             return;
         };
+        self.lone_quals = self.pushed.get(rti).cloned().unwrap_or_default();
         // A grouped or DISTINCT query over one table: its scan paths
         // sorted usefully for the grouping all go up (`input_paths`).
         let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
@@ -6142,7 +6143,6 @@ impl Planner<'_, '_> {
             && !q.has_window_funcs
             && (grouped || !q.distinct_clause.is_empty())
         {
-            self.lone_quals = self.pushed.get(rti).cloned().unwrap_or_default();
             let w = self.upper_want(&self.lone_quals);
             self.join_wants.insert(*rti, w);
             return;

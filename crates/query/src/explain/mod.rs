@@ -1892,6 +1892,16 @@ impl<'a> Ex<'a> {
                     }
                     self.deparse_ref(&c, prefix, true)
                 }
+                // a group key computed by the shown child itself (an unpulled
+                // grouping-sets subquery folded onto its scan: stock pulls it
+                // up, so the scan's tlist computes it) is its tlist entry
+                Some(c)
+                    if group
+                        && sk.is_none()
+                        && let Some(k) = self.computed_at(&c, sh.p) =>
+                {
+                    self.deparse(&k.expr, k.ctx, k.lvl, prefix, true)
+                }
                 Some(c) => self.deparse_ref(&c, prefix, true),
                 None => "?".into(),
             };
