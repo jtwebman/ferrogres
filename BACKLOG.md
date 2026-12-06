@@ -1765,7 +1765,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: alter_table hunks match (or each remaining one is explained).
 
 ### P1-258 SQL functions: statements that rules expand into several queries (rangefuncs)
-- status: doing (p1-258)
+- status: done
+- note: sqlfunc.rs Prepared holds all rewritten queries per statement + the canSetTag index; results/RETURNING from the tag query; plan cache revalidation and RLS check cover all queries; INSTEAD NOTHING gives no rows; rule-made utility commands error (not supported yet). Command counter + snapshot refresh before every rewritten query in non-read-only functions (fmgr_sql), so DO ALSO UPDATE sees the insert. Cases in sql/functions.sql. Gap: INSTEAD rule supplying the tag query compiles the projection against the original's columns.
 - deps: —
 - owns: crates/query/src/exec/sqlfunc.rs (Prepared), rewrite
 - do: from P1-255. A SQL-function statement on a table with `create rule ... do also insert` errors `a statement that rules turn into other statements here is not supported yet` (rewrite::rewrite); stock (functions.c init_execution_state) runs every query the rewriter produces, RETURNING rows from the original (canSetTag) one. rangefuncs hunks ~1794, ~1816 (insert_tt2).
@@ -1779,14 +1780,15 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks match; stock 0 diffs.
 
 ### P1-260 stats_import: pg_restore_relation_stats / pg_restore_attribute_stats / extended stats restore (regress)
-- status: doing (p1-260)
+- status: done (stats_import passes)
+- note: statsimport.rs lookup_target takes ShareUpdateExclusive (heap first for an index; RangeVarCallbackForStats). ANALYZE of partitioned/inheritance parents does a second inherited pass (column stats + inherited extended stats; acquire_inherited_sample_rows; ponytail: every child sampled fully, union cut at random — stock splits by relpages). compute_range_stats (rangetypes_typanalyze.c), compute_tsvector_stats (ts_typanalyze.c). Gap: array_typanalyze element stats (MCELEM etc.) missing.
 - deps: —
 - owns: crates/query (statistics import functions, extended statistics), crates/catalog (pg_statistic / pg_statistic_ext_data writes)
 - do: regress stats_import (11 hunks): restore functions don't take ShareUpdateExclusiveLock on the relation (pg_locks rows missing; stat_utils.c / relation_stats.c lock the rel), extended statistics restores leave no rows (0 rows vs 1; extended_stats restore funcs, pg_statistic_ext_data), pg_statistic slots 3-5 (staop/stanumbers/stavalues, stawidth) differ, WARNINGs `statistics object "%s" could not be computed for relation "%s"` where stock is silent. Upstream: src/backend/statistics/relation_stats.c, attribute_stats.c, extended_stats_funcs.c (PG19), stat_utils.c.
 - done when: stats_import hunks match (or each remaining one is explained).
 
 ### P1-261 views: whole-row references stored expanded go stale when the referenced view gains columns (wrong result)
-- status: todo
+- status: doing (p1-261)
 - deps: —
 - owns: crates/query (analyzer whole-row Var, rule storage, view expansion / pull-up)
 - do: from P1-257 (alter_table at_view_2 hunks) and P1 views task gaps (`i.*::int8_tbl` prints ROW(...)): we expand a whole-row reference to ROW(...) when the view rule is stored, so after `create or replace view at_view_1` adds a column, `select * from at_view_2` returns `"more":null` where stock returns 4. Stock keeps a whole-row Var in the rule and expands it at pull-up/execution (rewriteHandler / prepjointree.c pullup_replace_vars, ruleutils shows `i.*`).
@@ -2544,6 +2546,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-260 stats_import passes: inherited ANALYZE pass, range/multirange/tsvector stats, restore-function locks
+- P1-258 SQL functions run every rule-rewritten query (with command counter steps)
 - P1-257 alter_table: pg_locks shows all held locks; RENAME/reloption lock levels; VALIDATE CONSTRAINT fixes (26 → 2 hunks)
 - P1-256 inherit: all non-plan hunks (ALTER COLUMN TYPE diamonds, NOT ENFORCED merges, DROP NOT NULL ownership)
 - P1-255 rangefuncs: non-SETOF SQL functions return one row; fixed-arg functions replay on rescan
