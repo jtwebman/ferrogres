@@ -640,7 +640,26 @@ impl<'a> Ex<'a> {
         format!("{}.{}", quote(nsp), quote(&p.proname))
     }
 
-    fn type_name(&self, t: storage::Oid, typmod: i32) -> String {
+    /// The type, typmod and collation of the table column a scan-output Var names.
+    pub(super) fn scan_col(
+        &self,
+        v: &Var,
+        ctx: &'a Plan,
+        lvl: usize,
+    ) -> Option<(storage::Oid, i32, storage::Oid)> {
+        let Def::Rte(l, vn) = self.resolve(v.varno, v.varattno, ctx, lvl) else {
+            return None;
+        };
+        let rte = self.p.levels.get(l)?.rtes.get(vn.wrapping_sub(1))?;
+        let a = self
+            .cat
+            .attributes(rte.relid)
+            .iter()
+            .find(|a| a.attnum == v.varattno)?;
+        Some((a.atttypid, a.atttypmod, a.attcollation))
+    }
+
+    pub(super) fn type_name(&self, t: storage::Oid, typmod: i32) -> String {
         let cx = crate::analyze::Cx {
             cat: self.cat,
             sp: self.sp,

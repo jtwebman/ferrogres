@@ -3321,7 +3321,20 @@ impl<'a> Ex<'a> {
                 if let Some(s) = sets {
                     self.grouping_sets(s, child, lvl);
                 } else if !group.is_empty() {
-                    let k = self.keys(child, lvl, group.iter().map(|k| (k.col, None)));
+                    let mut k = self.keys(child, lvl, group.iter().map(|k| (k.col, None)));
+                    // a key grouped under another collation than its column's
+                    // (semi-join unique-ification) is a RelabelType
+                    for (s, g) in k.iter_mut().zip(group) {
+                        if let Some(coll) = g.collation.filter(|&c| c != 0)
+                            && let Some(c) = out_col(child, g.col, lvl)
+                            && let Expr::Var(v) = &*c.expr
+                            && let Some((t, m, ac)) = self.scan_col(v, c.ctx, c.lvl)
+                            && ac != 0
+                            && ac != coll
+                        {
+                            *s = format!("({s})::{}", self.type_name(t, m));
+                        }
+                    }
                     self.out.list("Group Key", &k);
                 }
                 let has_qual = !merged.is_empty();

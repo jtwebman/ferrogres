@@ -787,14 +787,11 @@ pub(crate) fn const_pathkey(cat: &CatalogSnapshot, quals: &[Expr], pk: &PathKey)
 /// `pathkey_is_redundant`: an earlier key on the same expression, or one
 /// a qual makes constant.
 fn redundant(consts: &[(Expr, Vec<Oid>, Oid)], so_far: &[PathKey], pk: &PathKey) -> bool {
-    consts
+    consts.iter().any(|(e, fams, coll)| {
+        same_expr(e, &pk.expr) && fams.contains(&pk.opfamily) && *coll == pk.collation
+    }) || so_far
         .iter()
-        .any(|(e, fams, coll)| {
-            same_expr(e, &pk.expr) && fams.contains(&pk.opfamily) && *coll == pk.collation
-        })
-        || so_far
-            .iter()
-            .any(|k| same_expr(&k.expr, &pk.expr) && k.opfamily == pk.opfamily)
+        .any(|k| same_expr(&k.expr, &pk.expr) && k.opfamily == pk.opfamily)
 }
 
 /// `compare_pathkeys`.
