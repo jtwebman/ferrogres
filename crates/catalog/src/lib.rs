@@ -339,6 +339,15 @@ fn read<R: Row>(c: &Cluster, loc: RelFileLocator, desc: &[Attr], relname: &str) 
     Ok(out)
 }
 
+/// Every visible row of catalog `R`, found and described by `s`.
+fn read_all<R: Row>(c: &Cluster, s: &CatalogSnapshot) -> Result<Vec<R>> {
+    let name = &s
+        .rel(R::RELID)
+        .ok_or_else(|| lookup_failed(R::RELID))?
+        .relname;
+    read(c, s.locator(c, R::RELID)?, &s.tuple_desc(R::RELID), name)
+}
+
 /// Read the catalogs of `db` into `rows` (`database` already there): all
 /// of them, or with `only = Some((base, ours))` just those that differ
 /// between the two (pg_database included then).
@@ -434,17 +443,10 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
             ..Rows::default()
         },
     );
-    fn get<R: Row>(c: &Cluster, s: &CatalogSnapshot) -> Result<Vec<R>> {
-        let name = &s
-            .rel(R::RELID)
-            .ok_or_else(|| lookup_failed(R::RELID))?
-            .relname;
-        read(c, s.locator(c, R::RELID)?, &s.tuple_desc(R::RELID), name)
-    }
     macro_rules! reload {
         ($($f:ident),* $(,)?) => {$(
             if changed!($f) {
-                rows.$f = get(c, &s)?;
+                rows.$f = read_all(c, &s)?;
             }
         )*};
     }
@@ -496,10 +498,10 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         index,
     );
     if changed!(acls) {
-        rows.acls = acl::read_acls(c, &s)?;
+        rows.acls = acl::read_acls(c, &s, None)?;
     }
     if changed!(subscription) {
-        rows.subscription = get(c, &s)?;
+        rows.subscription = read_all(c, &s)?;
         rows.subscription.retain(|s| s.subdbid == db.oid);
     }
     if changed!(proc) || changed!(sqlbody) {
@@ -766,6 +768,46 @@ impl CatalogSnapshot {
         let mut rows = self.rows.clone();
         fill(c, self.db, &mut rows, Some((&base.rows, &ours.rows)))?;
         Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `self` after a commit that changed shared catalogs: pg_database,
+    /// pg_authid, pg_auth_members, pg_db_role_setting, pg_subscription
+    /// and the database and tablespace ACLs reread as committed, plus,
+    /// with `changed = Some((base, ours))` (the committing transaction's,
+    /// in this database), the catalogs it changed ([`Self::merge`]).
+    /// `None` if this database is gone.
+    // matches src/backend/utils/cache/inval.c: a shared catalog's
+    // invalidations reach the backends of every database
+    pub fn reread_shared(
+        &self,
+        c: &Cluster,
+        changed: Option<(&CatalogSnapshot, &CatalogSnapshot)>,
+    ) -> Result<Option<CatalogSnapshot>> {
+        const SHARED_ACLS: &[Oid] = &[PgDatabase::RELID, PG_TABLESPACE_RELID];
+        let mut rows = self.rows.clone();
+        if let Some((b, o)) = changed {
+            fill(c, self.db, &mut rows, Some((&b.rows, &o.rows)))?;
+        }
+        let desc = bootstrap::desc(bootstrap::PG_DATABASE).expect("bootstrap catalog");
+        let loc = c.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)?;
+        rows.database = read(c, loc, &desc, "pg_database")?;
+        let Some(me) = rows.database.iter().find(|d| d.oid == self.db.oid) else {
+            return Ok(None);
+        };
+        let db = Db {
+            oid: me.oid,
+            tablespace: me.dattablespace,
+        };
+        // shared catalogs: found and described the same in every database
+        rows.authid = read_all(c, self)?;
+        rows.auth_members = read_all(c, self)?;
+        rows.db_role_setting = read_all(c, self)?;
+        rows.subscription = read_all(c, self)?;
+        rows.subscription.retain(|s| s.subdbid == db.oid);
+        rows.acls.retain(|k, _| !SHARED_ACLS.contains(&k.0));
+        rows.acls
+            .extend(acl::read_acls(c, self, Some(SHARED_ACLS))?);
+        Ok(Some(CatalogSnapshot::new(db, rows)))
     }
 
     /// Index `rows`. Cheap enough (a few ms) to redo after each DDL.
