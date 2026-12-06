@@ -1225,6 +1225,7 @@ mod tests {
                 let k = SortKey {
                     col,
                     cmp_proc,
+                    opfamily: None,
                     reverse,
                     nulls_first,
                     collation: None,
@@ -1286,6 +1287,7 @@ mod tests {
             let k = SortKey {
                 col,
                 cmp_proc,
+                opfamily: None,
                 reverse,
                 nulls_first: false,
                 collation: None,

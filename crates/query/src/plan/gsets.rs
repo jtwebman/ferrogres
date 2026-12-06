@@ -497,6 +497,7 @@ impl super::Planner<'_, '_> {
                 Ok(SortKey {
                     col: c,
                     cmp_proc: 0,
+                    opfamily: None,
                     reverse: false,
                     nulls_first: false,
                     collation: None,

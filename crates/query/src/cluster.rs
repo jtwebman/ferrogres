@@ -409,6 +409,7 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
                         } else {
                             proc
                         },
+                        opfamily: None,
                         reverse: k.desc,
                         nulls_first: k.nulls_first,
                         collation: Some(coll),

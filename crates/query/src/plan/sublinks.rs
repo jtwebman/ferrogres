@@ -509,13 +509,6 @@ fn convert_any(
     }
     let outs: Vec<&TargetEntry> = sub.target_list.iter().filter(|t| !t.resjunk).collect();
     let rti = q.rtable.len() + 1;
-    // ponytail: a correlated subquery that won't be flattened stays a
-    // subplan (no LATERAL subquery scans in the join search)
-    if !query_level_varnos(sub, 1).is_empty()
-        && (!is_simple(cat, sub) || sub.jointree.fromlist.is_empty())
-    {
-        return None;
-    }
     let mut quals = test.clone();
     sublink_params_to_vars(&mut quals, &|id| {
         let t = outs.iter().find(|t| t.resno as usize == id)?;
@@ -855,7 +848,12 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
     if !is_simple(cat, sub) || sub.jointree.fromlist.is_empty() {
         return;
     }
+    // (its own SubLinks first, as pull_up_simple_subquery's pull_up_sublinks)
     let mut sub = (**sub).clone();
+    pull_up_sublinks(cat, &mut sub);
+    if !is_simple(cat, &sub) {
+        return;
+    }
     if let RteKind::Subquery(dead) = &mut q.rtable[rti - 1].kind {
         dead.rtable.clear();
         dead.jointree = FromExpr::default();

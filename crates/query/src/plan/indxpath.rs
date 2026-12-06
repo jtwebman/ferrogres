@@ -1480,6 +1480,7 @@ impl Rel<'_, '_> {
             sk.push(SortKey {
                 col: col.unwrap_or(0),
                 cmp_proc: self.cat.amproc(k.opfamily, t, t, 1).map_or(0, |p| p.amproc),
+                opfamily: Some((k.opfamily, t)),
                 reverse: k.reverse,
                 nulls_first: k.nulls_first,
                 collation: Some(k.collation),
@@ -4097,6 +4098,21 @@ fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
             .and_then(|op| cat.proc(op.oprcode))
             .is_some_and(|f| f.proisstrict)
         && o.args.iter().any(|a| same_expr(a, &n.arg))
+    {
+        return true;
+    }
+    // the same operands in either order, the clause's operator (commuted
+    // if need be) the predicate's (predtest.c operator_predicate_proof)
+    if let (Expr::Op(co), Expr::Op(po)) = (c, p)
+        && co.kind == OpKind::Op
+        && po.kind == OpKind::Op
+        && co.args.len() == 2
+        && po.args.len() == 2
+        && co.inputcollid == po.inputcollid
+        && same_expr(&co.args[0], &po.args[1])
+        && same_expr(&co.args[1], &po.args[0])
+        && cat.oper(co.opno).is_some_and(|op| op.oprcom == po.opno)
+        && !cost::func_volatility(cat, c, b'v')
     {
         return true;
     }

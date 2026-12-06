@@ -2142,6 +2142,10 @@ fn flatten_group(e: &mut Expr, depth: u32, rti: usize, exprs: &[Expr]) {
 pub struct SortKey {
     pub col: usize,
     pub cmp_proc: Oid,
+    /// The btree opfamily and input type `cmp_proc` was looked up in, if
+    /// recorded: with no such function (`cmp_proc` 0) the sort fails like
+    /// FinishSortSupportFunction.
+    pub opfamily: Option<(Oid, Oid)>,
     pub reverse: bool,
     pub nulls_first: bool,
     /// The collation of the key's expression; `Some(0)` if the parser found

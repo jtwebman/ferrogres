@@ -770,6 +770,16 @@ fn choose_alternatives(est: &crate::explain::Estimator, p: &mut Plan, level: usi
         | Plan::Gather { child, .. }
         | Plan::WindowAgg { child, .. } => (vec![], vec![], vec![&mut **child]),
         Plan::Append { children, .. } => (vec![], vec![], children.iter_mut().collect()),
+        Plan::ModifyTable { child, .. } => (vec![], vec![], vec![&mut **child]),
+        Plan::SetOp { left, right, .. } => (vec![], vec![], vec![&mut **left, &mut **right]),
+        Plan::RecursiveUnion { nonrec, rec, .. } => {
+            (vec![], vec![], vec![&mut **nonrec, &mut **rec])
+        }
+        Plan::ProjectSet { qual, child, .. } => (
+            vec![qual],
+            vec![],
+            child.iter_mut().map(|c| &mut **c).collect(),
+        ),
         _ => (vec![], vec![], vec![]),
     };
     for e in quals.into_iter().flatten() {
@@ -3196,8 +3206,26 @@ pub(crate) fn security_level(sec: &[Expr], user: usize, e: &Expr) -> usize {
             || matches!(s, Expr::Bool(b) if b.boolop == BoolExprType::And
                 && b.args.iter().any(|a| part_of(a, e)))
     }
-    sec.iter()
-        .position(|s| part_of(s, e))
+    // a scan qual's EXISTS SubPlans had their alternative chosen
+    // (choose_alternatives); the securityQuals copy still holds both
+    fn chosen(e: &Expr, take_alt: bool) -> Expr {
+        let mut e = e.clone();
+        fn walk(e: &mut Expr, take_alt: bool) {
+            if let Expr::SubPlan(sp) = e
+                && let Some(alt) = sp.alt.take()
+                && take_alt
+            {
+                **sp = *alt;
+            }
+            e.children_mut().into_iter().for_each(|c| walk(c, take_alt));
+        }
+        walk(&mut e, take_alt);
+        e
+    }
+    (sec.iter().position(|s| part_of(s, e)))
+        .or_else(|| {
+            (sec.iter()).position(|s| part_of(&chosen(s, false), e) || part_of(&chosen(s, true), e))
+        })
         .unwrap_or(sec.len().max(user))
 }
 
@@ -4279,6 +4307,7 @@ pub(crate) fn sort_key(
     Ok(SortKey {
         col,
         cmp_proc: cmp.amproc,
+        opfamily: None,
         reverse: strategy == 5,
         nulls_first: sc.nulls_first,
         collation,
@@ -5256,6 +5285,7 @@ impl Planner<'_, '_> {
                 SortKey {
                     col: pos[i],
                     cmp_proc: 0,
+                    opfamily: None,
                     reverse: false,
                     nulls_first: false,
                     // hashing under a nondeterministic collation needs it
@@ -5488,6 +5518,7 @@ impl Planner<'_, '_> {
                     .map(|c| SortKey {
                         col: sort_group_col(tl, c),
                         cmp_proc: 0,
+                        opfamily: None,
                         reverse: false,
                         nulls_first: false,
                         collation: Some(tl[sort_group_col(tl, c)].expr.collation()),
@@ -5834,6 +5865,7 @@ impl Planner<'_, '_> {
                 .map(|c| SortKey {
                     col: sort_group_col(tl, c),
                     cmp_proc: 0,
+                    opfamily: None,
                     reverse: false,
                     nulls_first: false,
                     collation: Some(tl[sort_group_col(tl, c)].expr.collation()),
@@ -6980,12 +7012,47 @@ impl Planner<'_, '_> {
         // parameterized by them, the join clauses pushed into it read the
         // parameters (index conditions too)
         let mut pre = Vec::new();
+        let mut phv_only: Vec<usize> = Vec::new();
         if matches!(self.q.rte(rti).kind, RteKind::Relation { .. })
             && !self.inh.contains_key(&rti)
             && !self.phv_lateral(rti).is_empty()
             && let Some(qs) = self.pushed.get_mut(&rti)
         {
-            pre = lateral_params(self.g, qs.iter_mut(), rti);
+            // (the quals computing its own PlaceHolderVars stay no index
+            // conditions with the parameters read)
+            let phv = self.phv_quals.get(&rti);
+            let is_phv: Vec<bool> = qs
+                .iter()
+                .map(|q| phv.is_some_and(|p| p.contains(q)))
+                .collect();
+            // (its restriction clauses first, then the join clauses moved
+            // into it: create_scan_plan's baserestrictinfo + ppi_clauses)
+            let (mut quals, mut joins): (Vec<_>, Vec<_>) =
+                (std::mem::take(qs).into_iter().zip(is_phv))
+                    .partition(|(q, p)| *p || q.vars().iter().all(|v| v.varno == rti));
+            let nrestrict = quals.len();
+            quals.append(&mut joins);
+            // (a Var read only by its PlaceHolderVars is no cache key, the
+            // PlaceHolderVar is: extract_lateral_vars_from_PHVs)
+            let direct: BTreeSet<(usize, i16)> = (quals.iter().filter(|x| !x.1))
+                .flat_map(|x| x.0.vars().into_iter().map(|v| (v.varno, v.varattno)))
+                .collect();
+            let is_phv: Vec<bool> = quals.iter().map(|x| x.1).collect();
+            *qs = quals.into_iter().map(|x| x.0).collect();
+            // (the join clauses' parameters first: the cache keys' order)
+            let mut refs: Vec<&mut Expr> = qs.iter_mut().collect();
+            refs.rotate_left(nrestrict);
+            pre = lateral_params(self.g, refs.into_iter(), rti);
+            phv_only = (pre.iter())
+                .filter(
+                    |p| !matches!(&p.1, Expr::Var(v) if direct.contains(&(v.varno, v.varattno))),
+                )
+                .map(|p| p.0)
+                .collect();
+            if is_phv.contains(&true) {
+                let own = qs.iter().zip(is_phv).filter(|x| x.1).map(|x| x.0.clone());
+                self.phv_quals.insert(rti, own.collect());
+            }
         }
         let (mut plan, mut params) = self.rel_scan(rti)?;
         params.splice(0..0, pre);
@@ -7033,7 +7100,10 @@ impl Planner<'_, '_> {
             if !self.phv_lateral(rti).is_empty() {
                 // (the keys: a PlaceHolderVar not reading the table itself
                 // by its expression, else by its lateral references)
-                let mut keys: Vec<Expr> = params.iter().map(|p| p.1.clone()).collect();
+                let mut keys: Vec<Expr> = (params.iter())
+                    .filter(|p| !phv_only.contains(&p.0))
+                    .map(|p| p.1.clone())
+                    .collect();
                 for p in self.q.placeholders.iter().filter(|p| p.rti == rti) {
                     let vars = p.expr.vars();
                     if !vars.iter().any(|v| v.varlevelsup == 0 && v.varno != rti) {
@@ -7557,18 +7627,25 @@ impl Planner<'_, '_> {
                         pp.into_iter().map(|(e, id)| (id, e)).collect();
                     // join clauses kept above it read the other relations
                     // as parameters of the nested loop
+                    // (theirs first: get_memoize_path's keys are the
+                    // ppi_clauses' before the lateral_vars)
                     let mut qual = qual;
+                    let mut first = Vec::new();
                     for (id, e) in lateral_params(self.g, qual.iter_mut(), rti) {
-                        match pp.iter().find(|(_, x)| *x == e) {
+                        match pp.iter().position(|(_, x)| *x == e) {
                             // the subquery's parameter for the same Var
-                            Some(&(same, _)) => {
+                            Some(i) => {
+                                let same = pp[i].0;
                                 for c in &mut qual {
                                     renumber_param(c, id, same);
                                 }
+                                first.push(pp.remove(i));
                             }
-                            None => pp.push((id, e)),
+                            None => first.push((id, e)),
                         }
                     }
+                    first.append(&mut pp);
+                    let pp = first;
                     let lone = matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
                     if lone {
                         self.scan_order = self.subquery_order(rti, &sub, &sub.sort_clause);
@@ -8145,6 +8222,7 @@ impl Planner<'_, '_> {
                     .map(|col| SortKey {
                         col,
                         cmp_proc: 0,
+                        opfamily: None,
                         reverse: false,
                         nulls_first: false,
                         collation: op.col_collations.get(col).copied(),
@@ -8218,6 +8296,7 @@ impl Planner<'_, '_> {
                 .map(|col| SortKey {
                     col,
                     cmp_proc: 0,
+                    opfamily: None,
                     reverse: false,
                     nulls_first: false,
                     collation: op.col_collations.get(col).copied(),
