@@ -359,11 +359,20 @@ fn put_anywhere(
             .max(b.already_extended_by)
             .min(MAX_BUFFERS_TO_EXTEND_BY),
     };
-    let (blk, _) = pool.extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))?;
+    // BAS_BULKWRITE: a bistate's extends count in that I/O context
+    pool.bulk = bi.is_some();
+    let r = pool
+        .extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))
+        .map(|(blk, _)| blk);
     // the other new pages stay zeroed until used
-    for _ in 1..extend_by {
-        pool.extend(&c.smgr, rel, Fork::Main, |_| {})?;
-    }
+    let r = r.and_then(|blk| {
+        for _ in 1..extend_by {
+            pool.extend(&c.smgr, rel, Fork::Main, |_| {})?;
+        }
+        Ok(blk)
+    });
+    pool.bulk = false;
+    let blk = r?;
     // with a bistate only the pages beyond the ones the caller needs go
     // into the FSM (not_in_fsm_pages)
     let not_in_fsm = num_pages;

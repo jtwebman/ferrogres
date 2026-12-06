@@ -10787,6 +10787,13 @@ fn pgstat() {
     difftest_file("pgstat.sql", include_str!("sql/pgstat.sql"), 60);
 }
 
+/// P1-253: pg_stat_io vacuum/bulkwrite contexts, pg_stat_lock
+/// fastpath_exceeded, catalog row counts (`sql/pgstat_io.sql`).
+#[test]
+fn pgstat_io() {
+    difftest_file("pgstat_io.sql", include_str!("sql/pgstat_io.sql"), 15);
+}
+
 /// P1-151: small features (subscripts, width_bucket, advisory locks, visibility,
 /// amutils, WITH TIES, SQL record functions, SRFs in GROUP BY, misc functions).
 #[test]

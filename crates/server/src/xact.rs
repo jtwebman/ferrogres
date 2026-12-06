@@ -771,6 +771,7 @@ impl Xact {
         let ddl = self.ddl.take();
         let changed = ddl.clone();
         let shared = std::mem::take(&mut self.shared_ddl);
+        self.stats_catalog();
         let r = match self.tx.take() {
             Some(tx) => match &self.storage {
                 Some(s) if ddl.is_some() || shared => s.catalogs.commit(tx, s.db, ddl, shared),
@@ -791,8 +792,16 @@ impl Xact {
         r
     }
 
+    /// Hand the transaction's queued catalog writes to the session's pgstat.
+    fn stats_catalog(&self) {
+        if let (Some((l, _)), Some(tx)) = (&self.stats, &self.tx) {
+            l.borrow_mut().apply_catalog(tx.take_catalog_stats());
+        }
+    }
+
     /// `AtEOXact_PgStat`.
     fn stats_end(&self, commit: bool) {
+        self.stats_catalog();
         if let Some((l, _)) = &self.stats {
             l.borrow_mut().at_eoxact(commit);
         }
@@ -812,6 +821,7 @@ impl Xact {
     /// `AtEOSubXact_PgStat` of the current storage subtransaction.
     fn stats_sub_end(&self, commit: bool) {
         if let (Some((l, _)), Some(tx)) = (&self.stats, &self.tx) {
+            l.borrow_mut().apply_catalog(tx.take_catalog_stats());
             l.borrow_mut().at_eosubxact(commit, tx.nest_level() + 1);
         }
     }

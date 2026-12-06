@@ -1301,6 +1301,7 @@ impl CatalogSnapshot {
         let mut out = Vec::new();
         for (tid, vals) in hits {
             // simple_heap_delete
+            x.count_catalog_write(relid, 2);
             if let Err(f) = heapam::delete_toasted(x, loc, tid, &desc)? {
                 return Err(match f {
                     storage::TmFailure::SelfModified { .. } => {

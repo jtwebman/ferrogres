@@ -21,6 +21,7 @@ impl CatalogSnapshot {
         values: &[Option<Datum>],
     ) -> Result<Tid> {
         let tid = heapam::insert(x, loc, desc, values)?;
+        x.count_catalog_write(relid, 0);
         self.index_insert(x, relid, loc, values, tid)?;
         Ok(tid)
     }
@@ -39,6 +40,7 @@ impl CatalogSnapshot {
         let relname = self.rel(relid).map_or("", |r| r.relname.as_str());
         let r = heapam::update_waiting(x, loc, relname, tid, desc, values)?;
         if let Ok(new) = r {
+            x.count_catalog_write(relid, 1);
             self.index_insert(x, relid, loc, values, new)?;
         }
         Ok(r)

@@ -122,6 +122,9 @@ pub struct Pool {
     /// Each session's local buffers, by proc number.
     local: HashMap<u32, LocalBuffers>,
     local_counters: LocalCounters,
+    /// Extending under a `BulkInsertState` (BAS_BULKWRITE), for the
+    /// extends' I/O context.
+    pub(crate) bulk: bool,
     /// `DataChecksumsEnabled`, for local pages written on eviction.
     checksums: bool,
 }
@@ -139,6 +142,66 @@ pub struct IoCounters {
     pub evict_writes: u64,
     /// Temporary relations' (local buffers).
     pub local: LocalCounters,
+    /// Shared I/O done under a buffer access strategy, by pg_stat_io
+    /// context (bulkread 0, bulkwrite 1, vacuum 4; the others unused).
+    pub ctx: [CtxIo; 5],
+}
+
+/// One I/O context's counts (`PgStat_BktypeIO` of a strategy context).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CtxIo {
+    pub hits: u64,
+    pub reads: u64,
+    pub extends: u64,
+    pub reuses: u64,
+    pub evictions: u64,
+    pub writes: u64,
+}
+
+/// `pg_stat_io` context of a vacuum ring and of a bulk write.
+pub const CTX_BULKWRITE: usize = 1;
+pub const CTX_VACUUM: usize = 4;
+
+/// `BufferAccessStrategy` of the running operation (freelist.c
+/// `GetAccessStrategy`): a ring of frames its blocks cycle through.
+struct Ring {
+    ctx: usize,
+    slots: Vec<Option<usize>>,
+    cur: usize,
+}
+
+thread_local! {
+    // ponytail: per connection thread (a connection runs on one), not
+    // passed down every read call; one strategy at a time.
+    static RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
+}
+
+/// Ends the strategy [`vacuum_ring`] began.
+pub struct RingGuard;
+
+impl Drop for RingGuard {
+    fn drop(&mut self) {
+        RING.with(|r| *r.borrow_mut() = None);
+    }
+}
+
+/// `GetAccessStrategy(BAS_VACUUM)` for this thread's operation:
+/// `limit_kb` is BUFFER_USAGE_LIMIT, or the `vacuum_buffer_usage_limit`
+/// GUC when not given (< 0); 0 means no ring.
+// matches src/backend/storage/buffer/freelist.c GetAccessStrategyWithSize
+pub fn vacuum_ring(limit_kb: i32, nbuffers: usize) -> Option<RingGuard> {
+    if limit_kb <= 0 {
+        return None;
+    }
+    let n = (limit_kb as usize * 1024 / BLCKSZ).clamp(1, (nbuffers / 8).max(1));
+    RING.with(|r| {
+        *r.borrow_mut() = Some(Ring {
+            ctx: CTX_VACUUM,
+            slots: vec![None; n],
+            cur: 0,
+        })
+    });
+    Some(RingGuard)
 }
 
 /// The locked pool. Dropping it logs the pages changed under it that no
@@ -168,6 +231,39 @@ impl PoolGuard<'_> {
         self.b.log_touched(&mut self.pool)
     }
 
+    /// Write out and drop the blocks of `rel` (one fork, or all) just
+    /// built through the pool, as stock's `smgr_bulk_write` puts them in
+    /// the file without shared buffers: they count no extends and the next
+    /// read of them is a read, not a hit.
+    // matches src/backend/storage/smgr/bulk_write.c smgr_bulk_flush
+    pub fn bulk_flush(
+        &mut self,
+        smgr: &Smgr,
+        rel: RelFileLocator,
+        fork: Option<Fork>,
+    ) -> Result<()> {
+        self.log_touched()?;
+        let f = self.pool.frames.get_mut();
+        let mut dirty: Vec<(u8, u32, usize)> = (0..f.descs.len())
+            .filter_map(|i| match f.descs[i].tag {
+                Some((r, fk, b))
+                    if r == rel && fork.is_none_or(|x| x == fk) && f.descs[i].dirty =>
+                {
+                    Some((fk as u8, b, i))
+                }
+                _ => None,
+            })
+            .collect();
+        dirty.sort();
+        for &(_, _, i) in &dirty {
+            f.write_buffer(smgr, i)?;
+        }
+        f.counters.extends = f.counters.extends.saturating_sub(dirty.len() as u64);
+        self.pool
+            .drop_where(|t| t.0 == rel && fork.is_none_or(|x| x == t.1));
+        Ok(())
+    }
+
     /// Give `dst` copies of all of `src`'s blocks (`RelationCopyStorage`;
     /// ALTER TABLE SET TABLESPACE), logged as images 31 blocks at a time
     /// as the guard would, so a relation bigger than the pool fits.
@@ -192,6 +288,7 @@ impl PoolGuard<'_> {
                 }
             }
             self.log_touched()?;
+            self.bulk_flush(smgr, dst, Some(fork))?;
         }
         Ok(())
     }
@@ -307,8 +404,56 @@ impl Frames {
     /// guard, which stay.
     // matches src/backend/storage/buffer/freelist.c StrategyGetBuffer
     fn victim(&mut self, smgr: &Smgr, pinned: &HashMap<Tag, Option<Page>>) -> Result<usize> {
-        if let Some(i) = self.free.pop() {
+        // GetBufferFromRing: the next ring slot's frame, if nothing else
+        // is using it (usage count 1 at most), is reused.
+        let ring = RING.with(|r| {
+            r.borrow_mut().as_mut().map(|r| {
+                r.cur = (r.cur + 1) % r.slots.len();
+                (r.ctx, r.cur, r.slots[r.cur])
+            })
+        });
+        let Some((ctx, slot, cand)) = ring else {
+            let (i, ev) = self.victim_raw(smgr, pinned)?;
+            self.counters.evictions += ev.is_some() as u64;
+            self.counters.evict_writes += (ev == Some(true)) as u64;
             return Ok(i);
+        };
+        if let Some(b) = cand
+            && b < self.nbuffers()
+            && self.descs[b].usage <= 1
+            && let Some(t) = self.descs[b].tag
+            && !pinned.contains_key(&t)
+        {
+            if self.descs[b].dirty {
+                self.write_buffer(smgr, b)?;
+                self.counters.ctx[ctx].writes += 1;
+            }
+            self.counters.ctx[ctx].reuses += 1;
+            self.map.remove(&t);
+            self.descs[b].tag = None;
+            return Ok(b);
+        }
+        let (i, ev) = self.victim_raw(smgr, pinned)?;
+        let c = &mut self.counters.ctx[ctx];
+        c.evictions += ev.is_some() as u64;
+        c.writes += (ev == Some(true)) as u64;
+        RING.with(|r| {
+            if let Some(r) = r.borrow_mut().as_mut() {
+                r.slots[slot] = Some(i);
+            }
+        });
+        Ok(i)
+    }
+
+    /// The clock sweep's victim: its frame and, if it held a block,
+    /// whether it was written out first.
+    fn victim_raw(
+        &mut self,
+        smgr: &Smgr,
+        pinned: &HashMap<Tag, Option<Page>>,
+    ) -> Result<(usize, Option<bool>)> {
+        if let Some(i) = self.free.pop() {
+            return Ok((i, None));
         }
         let n = self.descs.len();
         // Every pinned page is in a frame of its own: all pinned, where
@@ -316,7 +461,7 @@ impl Frames {
         if pinned.len() >= n {
             self.extra.push(Box::new([0; BLCKSZ]));
             self.descs.push(Desc::default());
-            return Ok(n);
+            return Ok((n, None));
         }
         let i = loop {
             let i = self.next_victim;
@@ -330,15 +475,14 @@ impl Frames {
             }
             d.usage -= 1;
         };
-        if self.descs[i].dirty {
+        let dirty = self.descs[i].dirty;
+        if dirty {
             self.write_buffer(smgr, i)?;
-            self.counters.evict_writes += 1;
         }
-        self.counters.evictions += 1;
         if let Some(t) = self.descs[i].tag.take() {
             self.map.remove(&t);
         }
-        Ok(i)
+        Ok((i, Some(dirty)))
     }
 
     /// Put `tag` in frame `i` (from [`Self::victim`]).
@@ -361,12 +505,23 @@ impl Frames {
         pinned: &HashMap<Tag, Option<Page>>,
         buf: Option<&mut [u8; BLCKSZ]>,
     ) -> Result<(Option<usize>, bool)> {
+        let ring = RING.with(|r| r.borrow().as_ref().map(|r| r.ctx));
         if let Some(&i) = self.map.get(&tag) {
             let d = &mut self.descs[i];
-            d.usage = (d.usage + 1).min(MAX_USAGE);
+            // PinBuffer: a strategy only starts a usage count
+            d.usage = match ring {
+                Some(_) => d.usage.max(1),
+                None => (d.usage + 1).min(MAX_USAGE),
+            };
+            if let Some(c) = ring {
+                self.counters.ctx[c].hits += 1;
+            }
             return Ok((Some(i), true));
         }
         let i = self.victim(smgr, pinned)?;
+        if let Some(c) = ring {
+            self.counters.ctx[c].reads += 1;
+        }
         let (rel, fork, blk) = tag;
         if let Err(e) = smgr.read_block(&rel, fork, blk, self.frame_mut(i)) {
             self.free.push(i);
@@ -408,6 +563,7 @@ impl Pool {
             std_pages: HashSet::new(),
             local: HashMap::new(),
             local_counters: LocalCounters::default(),
+            bulk: false,
             checksums,
         }
     }
@@ -556,7 +712,11 @@ impl Pool {
             }
         };
         f.descs[i].dirty = true;
-        f.counters.extends += 1;
+        if self.bulk {
+            f.counters.ctx[CTX_BULKWRITE].extends += 1;
+        } else {
+            f.counters.extends += 1;
+        }
         self.nblocks.insert((rel, fork), blk + 1);
         self.touched.insert(tag, None);
         let p = self.frames.get_mut().frame_mut(i);
