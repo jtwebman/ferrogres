@@ -52,14 +52,14 @@ pub(crate) fn mem_kb(io: &IoCx, name: &str) -> usize {
 /// pending list when `fastupdate` is on.
 pub(crate) fn insert(cx: &ExecCx, g: &GinInfo, e: &[Key], tid: Tid) -> Result<()> {
     if !g.fastupdate {
-        return gin::build::insert(cx.cluster, &g.ix, e, tid);
+        return gin::build::insert(cx.xact, &g.ix, e, tid);
     }
     // GinGetPendingListCleanupSize
     let limit = g
         .pending_list_limit
         .unwrap_or_else(|| mem_kb(&cx.io, "gin_pending_list_limit"));
     let work_mem = mem_kb(&cx.io, "work_mem");
-    gin::fast::insert(cx.cluster, &g.ix, e, tid, limit, work_mem)
+    gin::fast::insert(cx.xact, &g.ix, e, tid, limit, work_mem)
 }
 
 /// The session's pg_trgm thresholds (boot values without a session).
@@ -315,7 +315,7 @@ impl GinKeys {
     }
 
     /// The TIDs of a key's entries (user entries, then the hidden one).
-    fn entry_sets(&self, cx: &ExecCx, k: &ScanKey) -> Result<Vec<Vec<Tid>>> {
+    fn entry_sets(&self, cx: &ExecCx, k: &ScanKey, ssi: Option<u64>) -> Result<Vec<Vec<Tid>>> {
         let c = cx.cluster;
         let ix = &self.info.ix;
         let mut out = Vec::new();
@@ -325,9 +325,9 @@ impl GinKeys {
             out.push(if self.is_partial(k, i) {
                 let ops = &self.info.ops[k.attnum as usize - 1];
                 let mut cmp = |d: &Datum| ops.compare_partial(&k.query, i, d, k.strategy);
-                gin::scan::matching_tids(c, ix, &key, gin::scan::Walk::Partial(&mut cmp))?
+                gin::scan::matching_tids(c, ix, &key, gin::scan::Walk::Partial(&mut cmp), ssi)?
             } else {
-                gin::scan::entry_tids(c, ix, &key)?
+                gin::scan::entry_tids(c, ix, &key, ssi)?
             });
         }
         match k.hidden {
@@ -338,8 +338,14 @@ impl GinKeys {
                 gin::scan::Walk::Column {
                     all: k.mode == SEARCH_MODE_ALL,
                 },
+                ssi,
             )?),
-            Some(cat) => out.push(gin::scan::entry_tids(c, ix, &Key::special(k.attnum, cat))?),
+            Some(cat) => out.push(gin::scan::entry_tids(
+                c,
+                ix,
+                &Key::special(k.attnum, cat),
+                ssi,
+            )?),
             None => {}
         }
         Ok(out)
@@ -354,10 +360,11 @@ impl GinKeys {
         let Some(keys) = self.scan_keys(cx)? else {
             return Ok(1);
         };
-        self.scan_pending(cx, &keys, out)?;
+        let ssi = storage::predicate::sxact(cx.xact);
+        self.scan_pending(cx, &keys, out, ssi)?;
         let mut sets = Vec::new();
         for k in &keys {
-            sets.push(self.entry_sets(cx, k)?);
+            sets.push(self.entry_sets(cx, k, ssi)?);
         }
         let has = |s: &[Tid], t: &Tid| s.binary_search(t).is_ok();
         let mut result: Option<Vec<Tid>> = None;
@@ -395,9 +402,15 @@ impl GinKeys {
     }
 
     /// `scanPendingInsert`: rows in the fast-update pending list.
-    fn scan_pending(&self, cx: &ExecCx, keys: &[ScanKey], out: &mut BTreeSet<Tid>) -> Result<()> {
+    fn scan_pending(
+        &self,
+        cx: &ExecCx,
+        keys: &[ScanKey],
+        out: &mut BTreeSet<Tid>,
+        ssi: Option<u64>,
+    ) -> Result<()> {
         let ix = &self.info.ix;
-        let rows = gin::scan::pending_rows(cx.cluster, ix)?;
+        let rows = gin::scan::pending_rows(cx.cluster, ix, ssi)?;
         for (tid, rkeys) in rows {
             cx.check_cancel()?;
             let mut ok = true;

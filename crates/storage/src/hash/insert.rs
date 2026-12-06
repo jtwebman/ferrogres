@@ -137,6 +137,10 @@ pub fn insert(x: &Transaction, ix: &HashIndex, hash: u32, tid: Tid) -> Result<()
     let c = x.cluster();
     let mut pool = c.buffers.lock();
     let mut r = rel(&mut pool, c, ix, Fork::Main, x.xid_if_any().unwrap_or(0));
+    // matches hashinsert.c _hash_doinsert: conflict on the primary bucket page
+    let (_, m) = r.meta()?;
+    let bucket = m.bucket_to_blkno(m.bucket_of(hash));
+    crate::predicate::check_conflict_in(x, &ix.loc, None, Some(bucket))?;
     doinsert(&mut r, &form_tuple(hash, tid), false)
 }
 
@@ -451,6 +455,8 @@ fn splitbucket(
     bucket_nblk: u32,
     (maxbucket, highmask, lowmask): (u32, u32, u32),
 ) -> Result<()> {
+    // the old bucket's SIREAD locks cover the new one
+    crate::predicate::page_split(r.c, &r.loc, bucket_oblk, bucket_nblk);
     let mut op = r.read(bucket_oblk, LH_BUCKET_PAGE)?;
     let mut nblk = bucket_nblk;
     let mut np = r.read(nblk, LH_BUCKET_PAGE)?;

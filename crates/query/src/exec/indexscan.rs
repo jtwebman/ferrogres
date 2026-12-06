@@ -60,13 +60,6 @@ impl HeapCols {
         self.relid
     }
 
-    /// SSI for an index type without page locks yet (all but btree):
-    /// a SIREAD lock on the whole table, so any write to it conflicts.
-    // ponytail: GIN/GiST/hash page-level locks are P2-21 slice (b).
-    fn lock_all(&self, cx: &ExecCx) {
-        storage::predicate::lock_relation(cx.xact, &self.loc);
-    }
-
     /// The row an index entry `tid` points at (the visible member of its
     /// HOT chain) and that row's own tid, if any (`index_fetch_heap`).
     pub(super) fn fetch(&self, cx: &ExecCx, tid: Tid) -> Result<Option<(Row, Tid)>> {
@@ -701,7 +694,6 @@ impl<'a> IndexScanNode {
             if !self.started {
                 self.started = true;
                 cx.stat(|s, _| s.count_index_scan(id, 1));
-                self.heap.lock_all(cx);
             }
             loop {
                 let Some((row, tid)) = g.next(cx, &self.heap)? else {
@@ -720,7 +712,6 @@ impl<'a> IndexScanNode {
         if let Some(h) = &mut self.hash {
             self.last = None;
             if h.tids.is_none() {
-                self.heap.lock_all(cx);
                 let (mut t, n) = h.keys.tids(cx)?;
                 cx.instr(|i| i.searches += n as f64);
                 cx.stat(|s, _| s.count_index_scan(id, n as i64));
@@ -898,15 +889,6 @@ impl BitmapTree {
         })
     }
 
-    /// Every index in it is a btree (whose scans take SSI page locks).
-    fn btree_only(&self) -> bool {
-        match self {
-            BitmapTree::Index(..) => true,
-            BitmapTree::And(_, cs) | BitmapTree::Or(_, cs) => cs.iter().all(Self::btree_only),
-            _ => false,
-        }
-    }
-
     /// `MultiExecProcNode`: the TID set (`tbm_intersect` / `tbm_union`).
     fn exec(&self, cx: &ExecCx) -> Result<BTreeSet<Tid>> {
         let (key, searches, set) = match self {
@@ -1053,9 +1035,6 @@ impl BitmapHeapNode {
 
     pub fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
         if self.tids.is_none() {
-            if !self.tree.btree_only() {
-                self.heap.lock_all(cx);
-            }
             let set = self.tree.exec(cx)?;
             let lossy: BTreeSet<u32> = set.iter().filter(|t| t.1 == 0).map(|t| t.0).collect();
             let pages = set

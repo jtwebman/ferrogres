@@ -3,7 +3,7 @@
 //! `scanPendingInsert`). Deciding which rows match (consistent functions)
 //! is the caller's.
 
-use super::btree::{Tree, leaf_items, posting_item};
+use super::btree::{Level, Tree, leaf_items, posting_item};
 use super::*;
 
 /// How [`matching_tids`] walks the entries from its start key.
@@ -16,32 +16,51 @@ pub enum Walk<'a> {
     Partial(&'a mut dyn FnMut(&Datum) -> Result<i32>),
 }
 
-/// The TIDs stored under exactly `key` (an equality scan entry).
-pub fn entry_tids(c: &Cluster, ix: &GinIndex, key: &Key) -> Result<Vec<Tid>> {
+/// The TIDs stored under exactly `key` (an equality scan entry), as
+/// serializable transaction `ssi` (if any) reads them: it SIREAD-locks
+/// the key's posting tree root, else its entry leaf page (`startScanEntry`).
+pub fn entry_tids(c: &Cluster, ix: &GinIndex, key: &Key, ssi: Option<u64>) -> Result<Vec<Tid>> {
     let mut pool = c.buffers.lock();
     let rel = Rel {
         pool: &mut pool,
         c,
         ix,
         stats: None,
+        x: None,
     };
     let stack = rel.find_leaf(&Tree::Entry(key))?;
-    let leaf = &stack[stack.len() - 1].page;
+    let Level {
+        blk, page: leaf, ..
+    } = &stack[stack.len() - 1];
     let (found, off) = rel.locate_leaf_entry(key, &leaf[..])?;
-    if !found {
-        return Ok(Vec::new());
-    }
-    let t = nbtree::item(&leaf[..], off);
-    if is_posting_tree(t) {
-        rel.posting_tree_tids(tuple_block(t))
-    } else {
-        read_posting(ix, t)
+    let t = found.then(|| nbtree::item(&leaf[..], off));
+    let lock = |b| crate::predicate::lock_page(c, ssi, &ix.loc, Some(b));
+    match t {
+        Some(t) if is_posting_tree(t) => {
+            lock(tuple_block(t));
+            rel.posting_tree_tids(tuple_block(t))
+        }
+        Some(t) => {
+            lock(*blk);
+            read_posting(ix, t)
+        }
+        None => {
+            lock(*blk);
+            Ok(Vec::new())
+        }
     }
 }
 
 /// `collectMatchBitmap`: the TIDs of the entries from `start` on (same
-/// column) that `walk` accepts, sorted and unique.
-pub fn matching_tids(c: &Cluster, ix: &GinIndex, start: &Key, walk: Walk) -> Result<Vec<Tid>> {
+/// column) that `walk` accepts, sorted and unique. `ssi` SIREAD-locks
+/// the entry leaf pages read and the posting tree roots.
+pub fn matching_tids(
+    c: &Cluster,
+    ix: &GinIndex,
+    start: &Key,
+    walk: Walk,
+    ssi: Option<u64>,
+) -> Result<Vec<Tid>> {
     let mut walk = walk;
     if matches!(walk, Walk::Partial(_)) && start.cat != GIN_CAT_NORM_KEY {
         return Ok(Vec::new());
@@ -52,9 +71,12 @@ pub fn matching_tids(c: &Cluster, ix: &GinIndex, start: &Key, walk: Walk) -> Res
         c,
         ix,
         stats: None,
+        x: None,
     };
     let stack = rel.find_leaf(&Tree::Entry(start))?;
     let lv = &stack[stack.len() - 1];
+    let lock = |b| crate::predicate::lock_page(c, ssi, &ix.loc, Some(b));
+    lock(lv.blk);
     let mut page = lv.page.clone();
     let (_, mut off) = rel.locate_leaf_entry(start, &page[..])?;
     let mut out: Vec<Tid> = Vec::new();
@@ -63,6 +85,7 @@ pub fn matching_tids(c: &Cluster, ix: &GinIndex, start: &Key, walk: Walk) -> Res
             if is_rightmost(&page[..]) {
                 break;
             }
+            lock(rightlink(&page[..]));
             page = rel.read(rightlink(&page[..]))?;
             off = 1;
             continue;
@@ -93,6 +116,7 @@ pub fn matching_tids(c: &Cluster, ix: &GinIndex, start: &Key, walk: Walk) -> Res
             }
         }
         if is_posting_tree(t) {
+            lock(tuple_block(t));
             out.extend(rel.posting_tree_tids(tuple_block(t))?);
         } else {
             out.extend(read_posting(ix, t)?);
@@ -126,9 +150,11 @@ impl Rel<'_> {
 }
 
 /// The fast-update pending list: each heap row's entries (in list
-/// order, a row's entries sorted), oldest row first.
-pub fn pending_rows(c: &Cluster, ix: &GinIndex) -> Result<Vec<(Tid, Vec<Key>)>> {
+/// order, a row's entries sorted), oldest row first. `ssi` SIREAD-locks
+/// the metapage, which every pending-list insert conflicts on.
+pub fn pending_rows(c: &Cluster, ix: &GinIndex, ssi: Option<u64>) -> Result<Vec<(Tid, Vec<Key>)>> {
     let pool = c.buffers.lock();
+    crate::predicate::lock_page(c, ssi, &ix.loc, Some(GIN_METAPAGE_BLKNO));
     let meta = read_meta(&read_page(&pool, c, ix, GIN_METAPAGE_BLKNO)?[..]);
     let mut out: Vec<(Tid, Vec<Key>)> = Vec::new();
     let mut blk = meta.head;

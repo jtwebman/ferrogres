@@ -2360,11 +2360,14 @@ fn insert_entries_of<'i>(
             crate::ginutil::insert(cx, g, &e, tid)?;
             continue;
         }
+        // index_insert: an AM without ampredlocks conflicts on the index
         if let Some(s) = &ix.spgist {
+            storage::predicate::check_conflict_in(cx.xact, &s.loc, None, None)?;
             storage::spgist::insert::insert(cx.xact, s, &values, tid)?;
             continue;
         }
         if let Some(b) = &ix.brin {
+            storage::predicate::check_conflict_in(cx.xact, &b.ix.loc, None, None)?;
             b.insert(cx, &values, tid)?;
             continue;
         }
@@ -2377,7 +2380,7 @@ fn insert_entries_of<'i>(
             continue;
         }
         if let Some(g) = &ix.gist {
-            storage::gist::insert::insert(cx.cluster, g, &values, tid)?;
+            storage::gist::insert::insert(cx.xact, g, &values, tid)?;
             if !ix.deferred {
                 let hit = exclusion_conflict(cx, heap, ix, &values, Some(tid), excl_mode)?;
                 spec_conflict |= hit.is_some();
@@ -2461,10 +2464,18 @@ fn exclusion_conflict(
                     },
                 })
                 .collect();
-            search(cx.cluster, g, &keys, &[], Mode::Tuples { want_itup: false })?
-                .into_iter()
-                .map(|h| (h.tid, h.tid, h.recheck))
-                .collect()
+            // a dirty snapshot: no SIREAD locks (SerializationNeededForRead)
+            search(
+                cx.cluster,
+                g,
+                &keys,
+                &[],
+                Mode::Tuples { want_itup: false },
+                None,
+            )?
+            .into_iter()
+            .map(|h| (h.tid, h.tid, h.recheck))
+            .collect()
         }
         // ponytail: a btree exclusion constraint checks every heap tuple
         // per row (O(n) each); scan the btree with the = keys if it matters.

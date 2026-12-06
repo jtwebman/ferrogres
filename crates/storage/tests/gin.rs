@@ -280,17 +280,27 @@ fn builds_and_inserts_match_stock() {
     // Our scans of stock's build.
     let one = Key::norm(1, Datum::from_i32(1));
     assert_eq!(
-        gin::scan::entry_tids(&c, &ixs[0], &one).unwrap().len(),
+        gin::scan::entry_tids(&c, &ixs[0], &one, None)
+            .unwrap()
+            .len(),
         s_count(&rows, |a| a.contains(&Some(1)))
     );
     let empty = Key::special(1, gin::GIN_CAT_EMPTY_ITEM);
     assert_eq!(
-        gin::scan::entry_tids(&c, &ixs[0], &empty).unwrap().len(),
+        gin::scan::entry_tids(&c, &ixs[0], &empty, None)
+            .unwrap()
+            .len(),
         s_count(&rows, |a| a.is_empty())
     );
     let start = Key::special(1, gin::GIN_CAT_EMPTY_QUERY);
-    let all = gin::scan::matching_tids(&c, &ixs[1], &start, gin::scan::Walk::Column { all: false })
-        .unwrap();
+    let all = gin::scan::matching_tids(
+        &c,
+        &ixs[1],
+        &start,
+        gin::scan::Walk::Column { all: false },
+        None,
+    )
+    .unwrap();
     assert_eq!(all.len(), 20000);
     let mut lt5 = |d: &Datum| -> errors::Result<i32> { Ok(if d.as_i32() < 5 { 0 } else { 1 }) };
     let got = gin::scan::matching_tids(
@@ -298,6 +308,7 @@ fn builds_and_inserts_match_stock() {
         &ixs[0],
         &Key::norm(1, Datum::from_i32(i32::MIN)),
         gin::scan::Walk::Partial(&mut lt5),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -311,7 +322,7 @@ fn builds_and_inserts_match_stock() {
         let row = new_row(i);
         let tid = heapam::insert(&x, hloc, &hdesc, &row).unwrap();
         for ix in &ixs {
-            gin::build::insert(&c, ix, &entries(ix, &row), tid).unwrap();
+            gin::build::insert(&x, ix, &entries(ix, &row), tid).unwrap();
         }
     }
     x.commit().unwrap();

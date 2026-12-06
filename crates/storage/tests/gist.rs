@@ -348,6 +348,7 @@ fn builds_and_scans_match_stock() {
             }],
             &[],
             Mode::Bitmap,
+            None,
         )
         .unwrap()
     };
@@ -383,6 +384,7 @@ fn builds_and_scans_match_stock() {
             arg: Some(pt(500.0, 500.0).datum()),
         }],
         Mode::Tuples { want_itup: false },
+        None,
     )
     .unwrap();
     let ids: Vec<String> = hits[..25]
@@ -400,7 +402,7 @@ fn builds_and_scans_match_stock() {
         let row = new_row(i);
         let tid = heapam::insert(&x, hloc, &hdesc, &row).unwrap();
         for (n, ix) in ixs.iter().enumerate() {
-            storage::gist::insert::insert(&c, ix, &values(&row, n), tid).unwrap();
+            storage::gist::insert::insert(&x, ix, &values(&row, n), tid).unwrap();
         }
     }
     x.commit().unwrap();

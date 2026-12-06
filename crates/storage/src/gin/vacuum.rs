@@ -36,6 +36,7 @@ pub fn bulk_delete(
         c,
         ix,
         stats: None,
+        x: None,
     };
     r.insert_cleanup(true, false, work_mem_kb)?;
     let mut stats = Stats::default();
@@ -136,6 +137,7 @@ pub fn cleanup(
         c,
         ix,
         stats: None,
+        x: None,
     }
     .insert_cleanup(true, false, work_mem_kb)?;
     let npages = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;

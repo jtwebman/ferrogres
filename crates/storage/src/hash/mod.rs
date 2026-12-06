@@ -680,7 +680,9 @@ impl Rel<'_> {
 /// scan order (`_hash_first` + `_hash_next`; a backward scan returns them
 /// reversed). Dead items are skipped. A bucket being filled by a split
 /// stock left unfinished is read with the bucket it splits from.
-pub fn search(c: &Cluster, ix: &HashIndex, hash: u32) -> Result<Vec<Tid>> {
+/// Serializable transaction `ssi` (if any) SIREAD-locks the primary
+/// bucket pages read (`_hash_first`).
+pub fn search(c: &Cluster, ix: &HashIndex, hash: u32, ssi: Option<u64>) -> Result<Vec<Tid>> {
     let mut pool = c.buffers.lock();
     let r = Rel {
         pool: &mut pool,
@@ -693,12 +695,14 @@ pub fn search(c: &Cluster, ix: &HashIndex, hash: u32) -> Result<Vec<Tid>> {
     let (_, m) = r.meta()?;
     let bucket = m.bucket_of(hash);
     let blk = m.bucket_to_blkno(bucket);
+    crate::predicate::lock_page(c, ssi, &ix.loc, Some(blk));
     let p = r.read(blk, LH_BUCKET_PAGE)?;
     let mut out = Vec::new();
     let populated = flag(&p[..]) & LH_BUCKET_BEING_POPULATED != 0;
     r.read_bucket(p, hash, populated, &mut out)?;
     if populated {
         let old = m.bucket_to_blkno(oldbucket_from_newbucket(bucket));
+        crate::predicate::lock_page(c, ssi, &ix.loc, Some(old));
         let p = r.read(old, LH_BUCKET_PAGE)?;
         r.read_bucket(p, hash, false, &mut out)?;
     }

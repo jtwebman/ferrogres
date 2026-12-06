@@ -63,6 +63,7 @@ pub fn build(c: &Cluster, ix: &GinIndex, rows: Vec<BuildRow>) -> Result<f64> {
         c,
         ix,
         stats: Some(Meta::default()),
+        x: None,
     };
     // A new file, or one a new relfilenode started with a metapage in
     // (REINDEX, TRUNCATE): overwrite blocks it has.
@@ -126,13 +127,15 @@ pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork) -> Result<()> {
 }
 
 /// `gininsert` (as with `fastupdate = off`): index heap row `tid`.
-pub fn insert(c: &Cluster, ix: &GinIndex, entries: &[Key], tid: Tid) -> Result<()> {
+pub fn insert(x: &Transaction, ix: &GinIndex, entries: &[Key], tid: Tid) -> Result<()> {
+    let c = x.cluster();
     let mut pool = c.buffers.lock();
     let mut rel = Rel {
         pool: &mut pool,
         c,
         ix,
         stats: None,
+        x: Some(x),
     };
     for k in entries {
         rel.entry_insert(k, &[tid])?;
@@ -178,14 +181,18 @@ impl Rel<'_> {
         let leaf = stack.len() - 1;
         let (found, off) = self.locate_leaf_entry(key, &stack[leaf].page[..])?;
         stack[leaf].off = off;
+        let blk = stack[leaf].blk;
         let (tuple, delete) = if found {
             let old = nbtree::item(&stack[leaf].page[..], off).to_vec();
             if is_posting_tree(&old) {
                 return self.insert_item_pointers(tuple_block(&old), items);
             }
-            (self.add_to_leaf_tuple(&old, items)?, true)
+            // matches gininsert.c ginEntryInsert
+            self.conflict_in(blk)?;
+            (self.add_to_leaf_tuple(&old, items, blk)?, true)
         } else {
-            let t = self.fresh_leaf_tuple(key, items)?;
+            self.conflict_in(blk)?;
+            let t = self.fresh_leaf_tuple(key, items, blk)?;
             if let Some(s) = self.stats.as_mut() {
                 s.n_entries += 1;
             }
@@ -194,8 +201,8 @@ impl Rel<'_> {
         self.insert_value(&t, &mut stack, &mut Payload::Entry { tuple, delete })
     }
 
-    /// `addItemPointersToLeafTuple`.
-    fn add_to_leaf_tuple(&mut self, old: &[u8], items: &[Tid]) -> Result<Vec<u8>> {
+    /// `addItemPointersToLeafTuple` (on entry leaf `entryblk`).
+    fn add_to_leaf_tuple(&mut self, old: &[u8], items: &[Tid], entryblk: u32) -> Result<Vec<u8>> {
         let key = tuple_key(self.ix, old)?;
         let olditems = read_posting(self.ix, old)?;
         let all = postinglist::merge(items, &olditems);
@@ -205,15 +212,15 @@ impl Rel<'_> {
         {
             return Ok(t);
         }
-        let root = self.create_posting_tree(&olditems)?;
+        let root = self.create_posting_tree(&olditems, entryblk)?;
         self.insert_item_pointers(root, items)?;
         let mut t = form_tuple(self.ix, &key, &[], 0, true)?.unwrap();
         set_posting_tree(&mut t, root);
         Ok(t)
     }
 
-    /// `buildFreshLeafTuple`.
-    fn fresh_leaf_tuple(&mut self, key: &Key, items: &[Tid]) -> Result<Vec<u8>> {
+    /// `buildFreshLeafTuple` (on entry leaf `entryblk`).
+    fn fresh_leaf_tuple(&mut self, key: &Key, items: &[Tid], entryblk: u32) -> Result<Vec<u8>> {
         let (seg, n) = postinglist::compress(items, GIN_MAX_ITEM_SIZE);
         if n == items.len()
             && let Some(t) = form_tuple(self.ix, key, &seg, n, false)?
@@ -221,7 +228,7 @@ impl Rel<'_> {
             return Ok(t);
         }
         let mut t = form_tuple(self.ix, key, &[], 0, true)?.unwrap();
-        let root = self.create_posting_tree(items)?;
+        let root = self.create_posting_tree(items, entryblk)?;
         set_posting_tree(&mut t, root);
         Ok(t)
     }

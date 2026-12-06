@@ -29,7 +29,7 @@ fn exact_free(p: &[u8]) -> u32 {
 /// row's entries, then `ginHeapTupleFastInsert`. `cleanup_kb` is
 /// `GinGetPendingListCleanupSize`, `work_mem_kb` the cleanup's memory.
 pub fn insert(
-    c: &Cluster,
+    x: &Transaction,
     ix: &GinIndex,
     entries: &[Key],
     tid: Tid,
@@ -47,13 +47,18 @@ pub fn insert(
     }
     let sumsize: usize = tuples.iter().map(|t| t.len()).sum();
     let need = sumsize + tuples.len() * 4;
+    let c = x.cluster();
     let mut pool = c.buffers.lock();
     let mut rel = Rel {
         pool: &mut pool,
         c,
         ix,
         stats: None,
+        x: Some(x),
     };
+    // matches ginfast.c ginHeapTupleFastInsert: a pending-list row could
+    // belong anywhere in the index, and every scan locks the metapage
+    rel.conflict_in(GIN_METAPAGE_BLKNO)?;
     let mut mp = rel.read(GIN_METAPAGE_BLKNO)?;
     let mut m = read_meta(&mp[..]);
     if need > LIST_PAGE_SIZE || m.head == INVALID_BLOCK || need > m.tail_free_size as usize {
@@ -109,6 +114,7 @@ pub fn clean_pending_list(c: &Cluster, ix: &GinIndex, work_mem_kb: usize) -> Res
         c,
         ix,
         stats: None,
+        x: None,
     };
     rel.insert_cleanup(true, true, work_mem_kb)
 }

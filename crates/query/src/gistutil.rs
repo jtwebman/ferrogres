@@ -289,13 +289,27 @@ impl GistKeys {
         })
     }
 
+    /// SSI: a GiST scan SIREAD-locks the pages it reads (this id, if
+    /// serializable); SP-GiST has no `ampredlocks`, so the whole index
+    /// is locked up front (`index_beginscan_internal`).
+    fn ssi(&self, cx: &ExecCx) -> Option<u64> {
+        match &self.ix {
+            Ix::Gist(_) => storage::predicate::sxact(cx.xact),
+            Ix::Spg(ix) => {
+                storage::predicate::lock_relation(cx.xact, &ix.loc);
+                None
+            }
+        }
+    }
+
     /// `gistgetbitmap`: the matching TIDs; returns the index searches.
     pub fn tids(&self, cx: &ExecCx, out: &mut BTreeSet<Tid>) -> Result<usize> {
+        let ssi = self.ssi(cx);
         let Some((keys, _)) = self.q.keys(cx)? else {
             return Ok(0);
         };
         let hits = match &self.ix {
-            Ix::Gist(ix) => scan::search(cx.cluster, ix, &keys, &[], Mode::Bitmap)?,
+            Ix::Gist(ix) => scan::search(cx.cluster, ix, &keys, &[], Mode::Bitmap, ssi)?,
             Ix::Spg(ix) => storage::spgist::scan::search(cx.cluster, ix, &keys, &[], false)?,
         };
         for h in hits {
@@ -306,6 +320,7 @@ impl GistKeys {
 
     /// `gistgettuple` until the end: the rows in scan order.
     pub fn hits(&self, cx: &ExecCx) -> Result<(Vec<Hit>, usize)> {
+        let ssi = self.ssi(cx);
         let Some((keys, obs)) = self.q.keys(cx)? else {
             return Ok((Vec::new(), 0));
         };
@@ -316,6 +331,7 @@ impl GistKeys {
                 &keys,
                 &obs,
                 Mode::Tuples { want_itup: false },
+                ssi,
             )?,
             Ix::Spg(ix) => storage::spgist::scan::search(cx.cluster, ix, &keys, &obs, false)?,
         };

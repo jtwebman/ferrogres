@@ -419,8 +419,18 @@ impl Rel<'_> {
                 self.count_page(t);
                 let saved_right = rightlink(&stack[level].page[..]);
                 let root = level == 0;
+                // matches ginbtree.c ginPlaceToPage: a leaf's locks go to
+                // the pages its keys move to
+                let leaf = is_leaf(&stack[level].page[..]);
+                if leaf && !root {
+                    crate::predicate::page_split(self.c, &self.ix.loc, blk, rblk);
+                }
                 if root {
                     let lblk = self.alloc()?;
+                    if leaf {
+                        crate::predicate::page_split(self.c, &self.ix.loc, blk, lblk);
+                        crate::predicate::page_split(self.c, &self.ix.loc, blk, rblk);
+                    }
                     self.count_page(t);
                     set_rightlink(&mut rpage[..], INVALID_BLOCK);
                     set_rightlink(&mut lpage[..], rblk);
@@ -562,8 +572,9 @@ impl Rel<'_> {
 
     // --- posting trees ---
 
-    /// `createPostingTree`: a new posting tree holding `items`; its root.
-    pub(crate) fn create_posting_tree(&mut self, items: &[Tid]) -> Result<u32> {
+    /// `createPostingTree`: a new posting tree holding `items` for a
+    /// key on entry leaf `entryblk`; its root.
+    pub(crate) fn create_posting_tree(&mut self, items: &[Tid], entryblk: u32) -> Result<u32> {
         let mut tmp = new_page();
         init_page(&mut tmp[..], GIN_DATA | GIN_LEAF | GIN_COMPRESSED);
         let mut n = 0;
@@ -579,6 +590,8 @@ impl Rel<'_> {
         }
         set_data_size(&mut tmp[..], size);
         let blk = self.alloc()?;
+        // the entry leaf's SIREAD locks now cover the key's posting tree too
+        crate::predicate::page_split(self.c, &self.ix.loc, entryblk, blk);
         self.write(blk, &tmp[..])?;
         if let Some(s) = self.stats.as_mut() {
             s.n_data_pages += 1;
@@ -592,6 +605,9 @@ impl Rel<'_> {
     /// `ginInsertItemPointers`: add sorted, distinct `items` to the
     /// posting tree at `root`.
     pub(crate) fn insert_item_pointers(&mut self, root: u32, items: &[Tid]) -> Result<()> {
+        // ginFindLeafPage(rootConflictCheck): scans lock a key by its
+        // posting tree's root
+        self.conflict_in(root)?;
         let mut payload = Payload::Leaf { items, cur: 0 };
         loop {
             let Payload::Leaf { cur, .. } = payload else {

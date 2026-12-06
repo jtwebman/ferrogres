@@ -31,7 +31,9 @@ pub mod vacuum;
 
 use crate::bufmgr::Pool;
 use crate::nbtree::{self, read_tid, write_tid};
-use crate::{Attr, BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, page, u16_at, u32_at};
+use crate::{
+    Attr, BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, Transaction, page, u16_at, u32_at,
+};
 use errors::{error, sqlstate};
 use std::sync::Arc;
 use types::Datum;
@@ -334,6 +336,8 @@ pub(crate) struct Rel<'a> {
     pub ix: &'a GistIndex,
     /// `gistchoose`'s coin flips (stock uses the global PRNG).
     prng: u64,
+    /// The inserting transaction, for SSI conflict checks.
+    pub x: Option<&'a Transaction>,
 }
 
 impl<'a> Rel<'a> {
@@ -343,6 +347,7 @@ impl<'a> Rel<'a> {
             c,
             ix,
             prng: 0x9E37_79B9_7F4A_7C15,
+            x: None,
         }
     }
     pub fn read(&self, blk: u32) -> Result<Page> {
