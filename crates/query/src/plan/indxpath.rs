@@ -4100,6 +4100,21 @@ fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
     {
         return true;
     }
+    // the same operands in either order, the clause's operator (commuted
+    // if need be) the predicate's (predtest.c operator_predicate_proof)
+    if let (Expr::Op(co), Expr::Op(po)) = (c, p)
+        && co.kind == OpKind::Op
+        && po.kind == OpKind::Op
+        && co.args.len() == 2
+        && po.args.len() == 2
+        && co.inputcollid == po.inputcollid
+        && same_expr(&co.args[0], &po.args[1])
+        && same_expr(&co.args[1], &po.args[0])
+        && cat.oper(co.opno).is_some_and(|op| op.oprcom == po.opno)
+        && !cost::func_volatility(cat, c, b'v')
+    {
+        return true;
+    }
     let (Some((cx, cop, cc)), Some((px, pop, pc))) = (op_clause(cat, c), op_clause(cat, p)) else {
         return false;
     };

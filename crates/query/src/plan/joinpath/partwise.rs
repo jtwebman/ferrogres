@@ -782,6 +782,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             kid: Some(kd),
             top_pw: RefCell::default(),
             pairs: self.pairs,
+            joininfo: RefCell::default(),
+            ec_made: self.ec_made,
         };
         // (its sub-partitioned partitions' positions)
         let sub = kd.sub.iter().map(|k| s.kid(k)).collect();
@@ -823,6 +825,7 @@ impl<'s, 'a> Solver<'s, 'a> {
                         // a sub-partitioned partition's partitioning
                         pw: kid.base_pw(&Item::Rel(c.rti), mask)?,
                         grouped: None,
+                        param: super::ParamRel::default(),
                     })
                 }
                 None => None,
@@ -1329,6 +1332,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             safe: false,
             pw: Some(pw),
             grouped: None,
+            param: super::ParamRel::default(),
         };
         let (l, r) = (wrap(lpw, lrels), wrap(rpw, rrels));
         let (a, b, jt) = match oj.jointype {
@@ -1401,6 +1405,7 @@ impl<'s, 'a> Solver<'s, 'a> {
                 safe: false,
                 pw,
                 grouped: None,
+                param: super::ParamRel::default(),
             });
         }
         let mut rel = JoinRel {
@@ -1412,6 +1417,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             safe: false,
             pw: Some(pj),
             grouped: None,
+            param: super::ParamRel::default(),
         };
         self.partitionwise_paths(&mut rel);
         *list = rel.paths;
