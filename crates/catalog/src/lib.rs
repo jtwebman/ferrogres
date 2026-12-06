@@ -583,6 +583,7 @@ impl CatalogSnapshot {
         }
         fn get_in<R: Row>(
             x: &storage::Transaction,
+            snap: &storage::Snapshot,
             s: &CatalogSnapshot,
             _: &[R],
         ) -> Result<Vec<R>> {
@@ -593,13 +594,17 @@ impl CatalogSnapshot {
                 .ok_or_else(|| lookup_failed(R::RELID))?
                 .relname;
             let (idx, n) = row_columns::<R>(&desc, relname)?;
-            let snap = x.snapshot();
             let mut out = Vec::new();
-            for t in x.scan(s.locator(c, R::RELID)?, &snap)? {
+            for t in x.scan(s.locator(c, R::RELID)?, snap)? {
                 out.push(to_row(c, &t?, &desc[..n], &idx, relname)?);
             }
             Ok(out)
         }
+        // the running command's own writes too: stock applies their
+        // invalidations at its CommandCounterIncrement, before the next
+        // command plans
+        let mut snap = x.snapshot();
+        snap.curcid = snap.curcid.saturating_add(1);
         let mut rows = self.rows.clone();
         let mut hit = false;
         macro_rules! reread {
@@ -607,7 +612,7 @@ impl CatalogSnapshot {
                 if want(relid_of(&rows.$f), &|b: &Rows, o: &Rows| {
                     b.$f != o.$f && self.rows.$f != o.$f
                 }) {
-                    rows.$f = get_in(x, self, &rows.$f)?;
+                    rows.$f = get_in(x, &snap, self, &rows.$f)?;
                     hit = true;
                 }
             )*};
@@ -662,6 +667,21 @@ impl CatalogSnapshot {
             trigger,
             index,
         );
+        let c = x.cluster();
+        if want(PG_STATISTIC_RELID, &|b, o| {
+            b.statistic != o.statistic && self.rows.statistic != o.statistic
+        }) {
+            let scan = x.scan(self.locator(c, PG_STATISTIC_RELID)?, &snap)?;
+            rows.statistic = statistic::scan_statistics(c, self, scan)?;
+            hit = true;
+        }
+        if want(PG_STATISTIC_EXT_DATA, &|b, o| {
+            b.statext_data != o.statext_data && self.rows.statext_data != o.statext_data
+        }) {
+            let scan = x.scan(self.locator(c, PG_STATISTIC_EXT_DATA)?, &snap)?;
+            rows.statext_data = statistic::scan_statext_data(c, self, scan)?;
+            hit = true;
+        }
         Ok(hit.then(|| CatalogSnapshot::new(self.db, rows)))
     }
 

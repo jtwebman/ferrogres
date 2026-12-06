@@ -4032,6 +4032,36 @@ fn catalog_indexscan() {
     assert!(sum.statements > 100, "{sum:?}");
 }
 
+/// `sql/catalog_dml.sql` (P2-52: a session's own UPDATE / INSERT / DELETE
+/// on pg_class, pg_statistic, pg_attribute, pg_proc, pg_type, pg_inherits
+/// shows to its next command and goes away on ROLLBACK [TO SAVEPOINT])
+/// through `difftest`, then a second session sees the committed changes:
+/// zero differences.
+#[test]
+fn catalog_dml() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    for (name, sql) in [
+        ("catalog_dml.sql", include_str!("sql/catalog_dml.sql")),
+        (
+            "second session",
+            "explain select * from cd; explain select * from cd where b = 3; \
+             select * from cd2; select cdf(); select '(1)'::cdt;",
+        ),
+    ] {
+        let script = difftest::split::split(sql);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let sum = difftest::compare(&mut a, &mut b, &script, name, &opts, &mut out).unwrap();
+        assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    }
+}
+
 /// `sql/rowcompare_index.sql` (P1-197: row comparisons as btree index
 /// conditions: truncated / commuted rows, NULLs, DESC and NULLS FIRST
 /// columns, cross-type operators, index, index-only and bitmap scans,
