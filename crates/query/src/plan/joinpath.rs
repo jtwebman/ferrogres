@@ -884,8 +884,8 @@ struct Flat<'a> {
     clauses: &'a [Expr],
     lateral: &'a HashMap<usize, BTreeSet<usize>>,
     req: HashMap<usize, BTreeSet<usize>>,
-    /// The join PlaceHolderVars' `ph_eval_at`.
-    phvs: Vec<&'a BTreeSet<usize>>,
+    /// The PlaceHolderVars' `ph_eval_at`.
+    phvs: Vec<BTreeSet<usize>>,
 }
 
 impl Flat<'_> {
@@ -1648,6 +1648,9 @@ struct Solver<'s, 'a> {
     const_ecs: &'s [BTreeSet<usize>],
     /// Their scans' parameters.
     lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
+    /// A table computing lateral PlaceHolderVars: its Memoize cache keys
+    /// (joinpath.c `extract_lateral_vars_from_PHVs`).
+    lkeys: &'s HashMap<usize, Vec<Expr>>,
     phvs: &'s [JoinPhv],
     /// The relations `innerrel_is_unique` may prove distinct.
     distinct: &'s HashMap<usize, Distinct<'a>>,
@@ -2842,23 +2845,44 @@ impl<'a> Solver<'_, 'a> {
             // parameter an upper nested loop sets
             let mut keys: Vec<Expr> = Vec::new();
             let mut plan_keys: Vec<Expr> = Vec::new();
-            if s.irels.len() == 1 {
-                for (id, e) in (s.irels.iter())
-                    .filter_map(|r| self.lparams.get(r))
-                    .flatten()
-                {
+            if let [r] = s.irels.iter().collect::<Vec<_>>().as_slice() {
+                let params = self.lparams.get(r).map(Vec::as_slice).unwrap_or_default();
+                // (a table's lateral PlaceHolderVars: extract_lateral_vars_from_PHVs;
+                // an expression the outer side can't compute: its parameters)
+                let mut cands: Vec<(Option<usize>, &Expr)> = Vec::new();
+                match self.lkeys.get(r) {
+                    Some(k) => {
+                        for e in k {
+                            let id = params.iter().find(|p| p.1 == *e).map(|p| p.0);
+                            if id.is_some() || phv_varnos(e, self.phvs).is_subset(s.orels) {
+                                cands.push((id, e));
+                            } else {
+                                let vars = e.vars();
+                                cands.extend(
+                                    (params.iter())
+                                        .filter(
+                                            |p| matches!(&p.1, Expr::Var(v) if vars.contains(&v)),
+                                        )
+                                        .map(|p| (Some(p.0), &p.1)),
+                                );
+                            }
+                        }
+                    }
+                    None => cands.extend(params.iter().map(|p| (Some(p.0), &p.1))),
+                }
+                for (id, e) in cands {
                     if !keys.contains(e) {
                         keys.push(e.clone());
-                        plan_keys.push(match phv_varnos(e, self.phvs).is_subset(s.orels) {
-                            true => e.clone(),
-                            false => Expr::Param(Param {
+                        plan_keys.push(match (id, phv_varnos(e, self.phvs).is_subset(s.orels)) {
+                            (Some(id), false) => Expr::Param(Param {
                                 paramkind: ParamKind::Exec,
-                                paramid: *id,
+                                paramid: id,
                                 paramtype: e.typ(),
                                 paramtypmod: e.typmod(),
                                 paramcollid: e.collation(),
                                 location: Loc(-1),
                             }),
+                            _ => e.clone(),
                         });
                     }
                 }
@@ -4836,6 +4860,9 @@ impl Planner<'_, '_> {
                 }
                 _ => BTreeSet::new(),
             };
+            // (and a table computing lateral PlaceHolderVars: ph_lateral)
+            let mut refs = refs;
+            refs.extend(super::phv_lateral(q, r));
             if !refs.is_empty() {
                 lateral.insert(r, refs);
             }
@@ -4867,9 +4894,7 @@ impl Planner<'_, '_> {
                     RteKind::Subquery(sq) if !q.rte(r).security_barrier => {
                         Some((r, (refs.clone(), Some(&**sq))))
                     }
-                    RteKind::Relation { .. } if q.rte(r).tablesample.is_some() => {
-                        Some((r, (refs.clone(), None)))
-                    }
+                    RteKind::Relation { .. } => Some((r, (refs.clone(), None))),
                     _ => None,
                 })
                 .collect(),
@@ -4915,9 +4940,12 @@ impl Planner<'_, '_> {
             clauses: &b.clauses,
             lateral: &lateral,
             req: HashMap::new(),
+            // (a scan's: its table)
             phvs: (q.placeholders.iter())
-                .filter(|p| p.eval_at.len() > 1)
-                .map(|p| &p.eval_at)
+                .map(|p| match p.eval_at.is_empty() {
+                    true => BTreeSet::from([p.rti]),
+                    false => p.eval_at.clone(),
+                })
                 .collect(),
         };
         let top = f.problem(top);
@@ -5333,7 +5361,7 @@ impl Planner<'_, '_> {
             }
         }
         let lat_quals: Vec<Expr> = (lateral.keys())
-            .filter(|&&r| q.rte(r).tablesample.is_some())
+            .filter(|&&r| matches!(q.rte(r).kind, RteKind::Relation { .. }))
             .filter_map(|r| self.pushed.get(r))
             .flatten()
             .filter(|e| varnos(e).len() > 1)
@@ -5478,6 +5506,7 @@ impl Planner<'_, '_> {
                     direct: &direct,
                     const_ecs: &const_ecs,
                     lparams: &lparams,
+                    lkeys: &self.phv_keys,
                     phvs: &phvs,
                     distinct: &distinct,
                     req: &req,

@@ -2070,6 +2070,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         needed: HashMap::new(),
         pushed: HashMap::new(),
         phv_quals: HashMap::new(),
+        phv_keys: HashMap::new(),
         inh,
         inh_mid,
         upper_needed: HashMap::new(),
@@ -2739,6 +2740,10 @@ struct Planner<'a, 'g> {
     /// (expanded): never index conditions, since the PHV references the
     /// relation itself (`right_relids` includes `ph_eval_at`).
     phv_quals: HashMap<usize, Vec<Expr>>,
+    /// A table computing lateral PlaceHolderVars: its Memoize cache keys,
+    /// its quals' parameters then the PlaceHolderVars' lateral references
+    /// (joinpath.c `extract_lateral_vars_from_PHVs`).
+    phv_keys: HashMap<usize, Vec<Expr>>,
     /// The member tables of each inheritance parent (`append_rel_list`).
     inh: HashMap<usize, Vec<InhChild>>,
     /// A partitioned table's sub-partitioned partitions (at any depth),
@@ -3463,6 +3468,35 @@ fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
         }
         e => out.push(e),
     }
+}
+
+/// The other relations the lateral PlaceHolderVars evaluated at `rti`'s
+/// scan read (placeholder.c `ph_lateral`; a join PlaceHolderVar's: the
+/// relations evaluating it).
+pub(super) fn phv_lateral(q: &Query, rti: usize) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for p in q
+        .placeholders
+        .iter()
+        .filter(|p| p.rti == rti && p.eval_at.is_empty())
+    {
+        for v in p
+            .expr
+            .vars()
+            .iter()
+            .filter(|v| v.varlevelsup == 0 && v.varno != rti)
+        {
+            match (q.placeholders.iter())
+                .find(|j| !j.eval_at.is_empty() && (j.rti, j.attno) == (v.varno, v.varattno))
+            {
+                Some(j) => out.extend(&j.eval_at),
+                None => {
+                    out.insert(v.varno);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// LATERAL references of a scan's expressions to other items of the same
@@ -5879,6 +5913,15 @@ impl Planner<'_, '_> {
                 add(&mut uses, e);
             }
         }
+        // (a lateral PlaceHolderVar's other relations' columns, parameters
+        // of the nested loop above its scan: fix_placeholder_input_needed_levels)
+        for p in q.placeholders.iter().filter(|p| p.eval_at.is_empty()) {
+            for v in p.expr.vars() {
+                if v.varlevelsup == 0 && v.varno != p.rti {
+                    uses.push(((v.varno, v.varattno), true));
+                }
+            }
+        }
         for (k, outside) in uses {
             *count.entry(k).or_default() += 1;
             occ.push(k);
@@ -5887,8 +5930,18 @@ impl Planner<'_, '_> {
             }
         }
         let mut skip: HashMap<(usize, i16), i64> = count.clone();
-        for qs in self.pushed.values() {
+        // (a join clause pushed into a LATERAL table's scan stays a join
+        // clause for its reltarget: stock's parameterized path)
+        let lat_pushed = |r: usize, e: &Expr| {
+            matches!(q.rte(r).kind, RteKind::Relation { .. })
+                && (q.rte(r).tablesample.is_some() || !self.phv_lateral(r).is_empty())
+                && e.vars().iter().any(|v| v.varlevelsup == 0 && v.varno != r)
+        };
+        for (&r, qs) in &self.pushed {
             for e in qs {
+                if lat_pushed(r, e) {
+                    continue;
+                }
                 for v in e.vars() {
                     *count.entry((v.varno, v.varattno)).or_default() -= 1;
                 }
@@ -5912,7 +5965,11 @@ impl Planner<'_, '_> {
         // qual pushed into another relation's scan reads it as a parameter)
         let mut own: HashMap<(usize, i16), i64> = HashMap::new();
         for (&r, qs) in &self.pushed {
-            for v in qs.iter().flat_map(|e| e.vars()) {
+            for v in qs
+                .iter()
+                .filter(|e| !lat_pushed(r, e))
+                .flat_map(|e| e.vars())
+            {
                 if v.varno == r {
                     *own.entry((r, v.varattno)).or_default() += 1;
                 }
@@ -6395,7 +6452,37 @@ impl Planner<'_, '_> {
         // VIRTUAL columns the rewriter left as Vars (read above an outer
         // join that nulls them): computed at the scan from the columns
         // they use, like stock's PlaceHolderVars.
-        // So are the PlaceHolderVars evaluated at the scan.
+        // So are the PlaceHolderVars evaluated at the scan (a lateral one's
+        // other relations' columns are needed there as parameters).
+        loop {
+            let mut more = Vec::new();
+            for p in self.q.placeholders.iter().filter(|p| p.eval_at.is_empty()) {
+                if !self
+                    .needed
+                    .get(&p.rti)
+                    .is_some_and(|s| s.contains(&p.attno))
+                {
+                    continue;
+                }
+                for v in p.expr.vars() {
+                    if v.varlevelsup == 0
+                        && v.varno != p.rti
+                        && !self
+                            .needed
+                            .get(&v.varno)
+                            .is_some_and(|s| s.contains(&v.varattno))
+                    {
+                        more.push((v.varno, v.varattno));
+                    }
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            for (r, a) in more {
+                self.needed.entry(r).or_default().insert(a);
+            }
+        }
         for (&rti, set) in &mut self.needed {
             let RteKind::Relation { relid, .. } = self.q.rte(rti).kind else {
                 continue;
@@ -6411,7 +6498,11 @@ impl Planner<'_, '_> {
                     if a < PHV_ATTNO {
                         crate::generated::retarget(&mut e, rti, 0);
                     }
-                    set.extend(e.vars().iter().map(|v| v.varattno));
+                    set.extend(
+                        (e.vars().iter())
+                            .filter(|v| v.varlevelsup == 0 && v.varno == rti)
+                            .map(|v| v.varattno),
+                    );
                     // (eval_const_expressions after the expansion)
                     fold_consts(self.cat, &mut e);
                     exprs.push((a, e));
@@ -6430,6 +6521,12 @@ impl Planner<'_, '_> {
                 self.virt.insert(rti, (out, exprs));
             }
         }
+    }
+
+    /// The other relations the lateral PlaceHolderVars evaluated at `rti`'s
+    /// scan read (placeholder.c `ph_lateral`).
+    pub(super) fn phv_lateral(&self, rti: usize) -> BTreeSet<usize> {
+        phv_lateral(self.q, rti)
     }
 
     /// A scan of `rti` that also computes the VIRTUAL columns read above
@@ -6662,7 +6759,46 @@ impl Planner<'_, '_> {
                 }
                 self.scan_paths.insert(rti, paths);
             }
-            return Ok((self.virtual_scan(rti, plan), params));
+            let mut plan = self.virtual_scan(rti, plan);
+            // lateral PlaceHolderVars read the nested loop's parameters
+            if !self.phv_lateral(rti).is_empty() {
+                fn tlists<'p>(p: &'p mut Plan, out: &mut Vec<&'p mut Expr>) {
+                    match p {
+                        Plan::Append { children, .. } => {
+                            children.iter_mut().for_each(|c| tlists(c, out))
+                        }
+                        Plan::Result { tlist, .. } => out.extend(tlist.iter_mut()),
+                        _ => {}
+                    }
+                }
+                // (the keys: a PlaceHolderVar not reading the table itself
+                // by its expression, else by its lateral references)
+                let mut keys: Vec<Expr> = params.iter().map(|p| p.1.clone()).collect();
+                for p in self.q.placeholders.iter().filter(|p| p.rti == rti) {
+                    let vars = p.expr.vars();
+                    if !vars.iter().any(|v| v.varlevelsup == 0 && v.varno != rti) {
+                        continue;
+                    }
+                    if !vars.iter().any(|v| v.varlevelsup == 0 && v.varno == rti) {
+                        keys.push(p.expr.clone());
+                    } else {
+                        keys.extend(
+                            (vars.into_iter())
+                                .filter(|v| v.varlevelsup == 0 && v.varno != rti)
+                                .map(|v| Expr::Var(v.clone())),
+                        );
+                    }
+                }
+                self.phv_keys.insert(rti, keys);
+                let mut exprs = Vec::new();
+                tlists(&mut plan, &mut exprs);
+                let mut own = BTreeSet::from([rti]);
+                own.extend(self.inh.get(&rti).into_iter().flatten().map(|c| c.rti));
+                params.extend(lateral_params_of(self.g, exprs.into_iter(), |r| {
+                    own.contains(&r)
+                }));
+            }
+            return Ok((plan, params));
         }
         Ok((plan, params))
     }
@@ -6973,6 +7109,7 @@ impl Planner<'_, '_> {
                     match self.g.env {
                         Some(env)
                             if self.q.rte(rti).tablesample.is_none()
+                                && self.phv_lateral(rti).is_empty()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
                                     || workers > 0
                                     // a TID scan is a path too (parameterized
@@ -7046,14 +7183,16 @@ impl Planner<'_, '_> {
                             let mut sample = self.q.rte(rti).tablesample.clone();
                             // (a LATERAL TABLESAMPLE's pushed join clauses
                             // read the parameters too)
-                            let params = match &mut sample {
-                                Some(ts) => {
-                                    ts.fract = Some(self.sample_fract(ts));
-                                    let exprs = qual.iter_mut().chain(ts.exprs_mut());
-                                    lateral_params(self.g, exprs, rti)
-                                }
-                                None => Vec::new(),
-                            };
+                            // (and a table computing lateral PlaceHolderVars:
+                            // its paths are parameterized by them)
+                            // ponytail: a plain Seq Scan, no index paths
+                            if let Some(ts) = &mut sample {
+                                ts.fract = Some(self.sample_fract(ts));
+                            }
+                            let exprs = qual
+                                .iter_mut()
+                                .chain(sample.iter_mut().flat_map(|ts| ts.exprs_mut()));
+                            let params = lateral_params(self.g, exprs, rti);
                             let plan = Plan::SeqScan {
                                 parallel: 0,
                                 scanrelid: rti,

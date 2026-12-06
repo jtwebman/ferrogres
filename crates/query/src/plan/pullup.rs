@@ -466,8 +466,11 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         .for_each(|n| rels_of(n, &mut subrels));
     for &a in &phv_cols {
         let e = &sub.target_list.iter().find(|t| t.resno == a).unwrap().expr;
-        // ponytail: no lateral PlaceHolderVars (`ph_lateral`)
-        if !level_varnos(e, 1).is_empty() {
+        // a lateral one (`ph_lateral`): evaluated at one plain table of the
+        // subquery, whose scan reads the other relations as nested loop
+        // parameters (ponytail: not at a join or RESULT entry)
+        let lateral = !level_varnos(e, 1).is_empty();
+        if lateral && sibling.is_some() {
             return keep_result(q, s, sub);
         }
         let r = match sibling {
@@ -493,10 +496,12 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                     .filter(|_| level_varnos(e, 0).is_empty());
                 match at.iter().collect::<Vec<_>>().as_slice() {
                     // a constant: a column of a RESULT entry that stays
-                    _ if kept.is_some() => Some(kept.map(|r| r + q.rtable.len())),
+                    _ if kept.is_some() && !lateral => Some(kept.map(|r| r + q.rtable.len())),
                     [r] if plain_table(sub.rte(**r)) => Some(Some(**r + q.rtable.len())),
                     // a join's, read only above the join search
-                    [_, _, ..] if !full.contains(&a) && !reads_below(q, s, a) => Some(None),
+                    [_, _, ..] if !lateral && !full.contains(&a) && !reads_below(q, s, a) => {
+                        Some(None)
+                    }
                     _ => None,
                 }
             }
