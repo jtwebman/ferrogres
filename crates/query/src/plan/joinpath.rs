@@ -1307,6 +1307,9 @@ enum Shape {
     },
     /// Proven empty (a constant FALSE inner join clause).
     Dummy(Rc<Shape>, BTreeSet<usize>),
+    /// A gating Result over `child` checking variable-free quals once
+    /// (createplan.c `create_gating_plan`).
+    Gate(Rc<Shape>, Vec<usize>),
     /// A partitionwise join: an Append of child joins, each a shape of
     /// its partition position's solver.
     /// With merge keys a Merge Append (the children flagged sorted first).
@@ -3562,7 +3565,7 @@ impl<'a> Solver<'_, 'a> {
         match s {
             Shape::Rel(r, k) => crate::explain::partial_workers(self.plan_of(*r, *k)),
             Shape::Join { outer, .. } => self.workers(outer),
-            Shape::PartialAgg { child, .. } => self.workers(child),
+            Shape::PartialAgg { child, .. } | Shape::Gate(child, _) => self.workers(child),
             _ => 0,
         }
     }
@@ -3593,6 +3596,9 @@ impl<'a> Solver<'_, 'a> {
             Shape::Dummy(..) => true,
             Shape::PwAppend(..) => false,
             Shape::Unique { child, .. } => self.safe(child),
+            Shape::Gate(child, qs) => {
+                self.safe(child) && super::parallel::safe(cat, qs.iter().map(|&c| &self.clauses[c]))
+            }
             Shape::PartialAgg { child, aggs, .. } => {
                 self.safe(child)
                     && (aggs.iter())
@@ -4599,18 +4605,24 @@ impl<'a> Solver<'_, 'a> {
                     shape: Rc::new(Shape::Dummy(best.shape.clone(), relids)),
                 }]);
             }
+            // matches initsplan.c distribute_qual_to_rels: a non-volatile
+            // one is a pseudoconstant, checked by a gating Result
+            // (create_gating_plan); a volatile one is a qual of the join
+            let (vol, gate): (Vec<usize>, Vec<usize>) = (p.consts.iter())
+                .partition(|&&c| func_volatility(self.est.cat, &self.clauses[c], b'v'));
             for best in &mut paths {
-                if let Shape::Join {
-                    method,
-                    jointype,
-                    outer,
-                    inner,
-                    conds,
-                    joinqual,
-                    qual,
-                    unique,
-                    req,
-                } = &*best.shape
+                if !vol.is_empty()
+                    && let Shape::Join {
+                        method,
+                        jointype,
+                        outer,
+                        inner,
+                        conds,
+                        joinqual,
+                        qual,
+                        unique,
+                        req,
+                    } = &*best.shape
                 {
                     // (an outer join's result is filtered, not its ON)
                     let on = !matches!(
@@ -4622,7 +4634,7 @@ impl<'a> Solver<'_, 'a> {
                             | JoinType::RightAnti
                     );
                     let add = |l: &Vec<usize>, here: bool| -> Vec<usize> {
-                        let extra = if here { &p.consts[..] } else { &[] };
+                        let extra = if here { &vol[..] } else { &[] };
                         l.iter().chain(extra).copied().collect()
                     };
                     best.shape = Rc::new(Shape::Join {
@@ -4636,6 +4648,9 @@ impl<'a> Solver<'_, 'a> {
                         unique: *unique,
                         req: req.clone(),
                     });
+                }
+                if !gate.is_empty() {
+                    best.shape = Rc::new(Shape::Gate(best.shape.clone(), gate.clone()));
                 }
             }
         }
@@ -6602,6 +6617,7 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
     match s {
         Shape::Rel(r, _) | Shape::Param(r, _) => BTreeSet::from([*r]),
         Shape::Dummy(c, _)
+        | Shape::Gate(c, _)
         | Shape::Unique { child: c, .. }
         | Shape::Memo(c, _)
         | Shape::Gather { child: c, .. }
@@ -6812,6 +6828,25 @@ impl Builder<'_> {
         ids.iter().map(|&i| self.clauses[i].clone()).collect()
     }
 
+    /// The Var of column `a` of relation `r` a join returns, typed (a
+    /// table's column or a join PlaceHolderVar; else untyped).
+    fn col_var(&self, r: usize, a: i16) -> Expr {
+        if let Some(p) = self.phvs.iter().find(|p| (p.0, p.1) == (r, a)) {
+            return crate::analyze::var(r, a, p.2.typ(), p.2.typmod(), p.2.collation());
+        }
+        let relid = (self.plans.get(&r).and_then(|ps| ps.first())).and_then(|p| match &p.0 {
+            Plan::SeqScan { relid, .. }
+            | Plan::IndexScan { relid, .. }
+            | Plan::BitmapHeapScan { relid, .. }
+            | Plan::TidScan { relid, .. } => Some(*relid),
+            _ => None,
+        });
+        match relid.and_then(|relid| self.cat.attribute(relid, a)) {
+            Some(at) => crate::analyze::var(r, a, at.atttypid, at.atttypmod, at.attcollation),
+            None => crate::analyze::var(r, a, 0, -1, 0),
+        }
+    }
+
     /// Class-made clause `e` with the member reading `first` first.
     fn made_first(&self, e: &Expr, first: &BTreeSet<usize>) -> Expr {
         match e {
@@ -7020,6 +7055,26 @@ impl Builder<'_> {
                 hit_ratio: m.hit_ratio,
                 mem_limit: m.mem_limit,
             },
+            // (layout-preserving: a Result returning its child's columns
+            // under their own names)
+            Shape::Gate(c, qs) => {
+                let child = self.build(c);
+                let layout = child.layout();
+                let tlist: Vec<Expr> = layout.iter().map(|&(r, a)| self.col_var(r, a)).collect();
+                Plan::Project {
+                    tlist: (tlist.iter().zip(1..))
+                        .map(|(e, a)| {
+                            crate::analyze::var(RESULT_VARNO, a, e.typ(), e.typmod(), e.collation())
+                        })
+                        .collect(),
+                    layout,
+                    child: Box::new(Plan::Result {
+                        tlist,
+                        qual: self.exprs(qs),
+                        child: Some(Box::new(child)),
+                    }),
+                }
+            }
             // (the PlaceHolderVars stay computed above it, for EXPLAIN)
             Shape::Dummy(inner, relids) => match self.build(inner) {
                 Plan::Project {
