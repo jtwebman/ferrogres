@@ -788,3 +788,113 @@ fn run_worker(
     let counts = session.stats.borrow().worker_counts();
     (r, Some(Box::new(WorkerEnd { instr, counts })))
 }
+
+/// A Parallel Append (`AppendState` with `as_pstate`): each participant
+/// runs the subplans it picks, a non-partial one alone, a partial one
+/// with whoever else picks it.
+pub struct PAppend {
+    children: Vec<Node>,
+    shared: Arc<Mutex<PaState>>,
+    /// `as_first_partial_plan`: the children before it are non-partial.
+    first_partial: usize,
+    worker: bool,
+    which: Option<usize>,
+    done: bool,
+}
+
+impl PAppend {
+    pub(super) fn new(
+        cx: &ExecCx,
+        children: Vec<Node>,
+        shared: Arc<Mutex<PaState>>,
+        first_partial: usize,
+    ) -> PAppend {
+        PAppend {
+            children,
+            shared,
+            first_partial,
+            worker: cx.io.env.as_ref().is_some_and(|e| e.session.parallel_worker),
+            which: None,
+            done: false,
+        }
+    }
+
+    // matches src/backend/executor/nodeAppend.c ExecAppend
+    pub(super) fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        while !self.done {
+            if let Some(w) = self.which
+                && let Some(r) = self.children[w].next(cx)?
+            {
+                return Ok(Some(r));
+            }
+            let n = self.children.len();
+            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.init {
+                st.init = true;
+                st.next_plan = (n > 0).then_some(0);
+                st.finished = vec![false; n];
+            }
+            self.which = match self.worker {
+                true => choose_for_worker(&mut st, self.which, self.first_partial),
+                false => choose_for_leader(&mut st, self.which, self.first_partial),
+            };
+            self.done = self.which.is_none();
+        }
+        Ok(None)
+    }
+}
+
+/// `choose_next_subplan_for_leader`: from the last subplan back, so the
+/// leader takes the non-partial ones workers would reach last.
+// matches src/backend/executor/nodeAppend.c choose_next_subplan_for_leader
+fn choose_for_leader(st: &mut PaState, which: Option<usize>, first_partial: usize) -> Option<usize> {
+    let mut w = match which {
+        Some(w) => {
+            st.finished[w] = true;
+            w
+        }
+        None => st.finished.len().checked_sub(1)?,
+    };
+    while st.finished[w] {
+        if w == 0 {
+            st.next_plan = None;
+            return None;
+        }
+        w -= 1;
+    }
+    if w < first_partial {
+        st.finished[w] = true;
+    }
+    Some(w)
+}
+
+/// `choose_next_subplan_for_worker`: round the subplans from the first,
+/// a non-partial one to one participant, then back to the partial ones.
+// matches src/backend/executor/nodeAppend.c choose_next_subplan_for_worker
+fn choose_for_worker(st: &mut PaState, which: Option<usize>, first_partial: usize) -> Option<usize> {
+    let n = st.finished.len();
+    if let Some(w) = which {
+        st.finished[w] = true;
+    }
+    // bms_next_member over the subplans (all valid: pruned ones are gone)
+    let next_member = |x: usize| (x + 1 < n).then_some(x + 1);
+    let first_partial_member = (first_partial < n).then_some(first_partial);
+    let start = st.next_plan?;
+    let mut next = start;
+    while st.finished[next] {
+        next = match next_member(next) {
+            Some(p) => p,
+            None if start > first_partial => first_partial_member.unwrap_or(start),
+            None => start,
+        };
+        if next == start {
+            st.next_plan = None;
+            return None;
+        }
+    }
+    st.next_plan = next_member(next).or(first_partial_member);
+    if next < first_partial {
+        st.finished[next] = true;
+    }
+    Some(next)
+}

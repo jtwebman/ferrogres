@@ -644,6 +644,8 @@ pub enum Node {
     Gather(Box<parallel::Gather>),
     /// The rows of one parallel worker, under a Gather Merge.
     Stream(Box<parallel::Stream>),
+    /// A Parallel Append run by workers.
+    PAppend(Box<parallel::PAppend>),
 }
 
 /// INTERSECT/EXCEPT over two sorted inputs (`setop_retrieve_sorted`).
@@ -1613,19 +1615,32 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             children,
             prune,
             merge,
+            aware,
             ..
         } => {
             // ExecInitPartitionExecPruning; this executor re-initializes a
             // rescanned node, so exec-time pruning happens here too
             let keep = crate::plan::partprune::append_mask(cx, prune, false)?
                 .unwrap_or_else(|| vec![true; children.len()]);
+            // as_first_partial_plan among the children kept
+            let first_partial = match aware {
+                Some(f) => keep[..*f].iter().filter(|k| **k).count(),
+                None => 0,
+            };
             let children = children
                 .iter()
                 .zip(keep)
                 .filter(|(_, k)| *k)
                 .map(|(c, _)| init(cx, c))
                 .collect::<Result<Vec<_>>>()?;
-            if merge.is_empty() {
+            if let Some(parallel::Shared::Append(st)) = cx.shared(plan) {
+                Node::PAppend(Box::new(parallel::PAppend::new(
+                    cx,
+                    children,
+                    st,
+                    first_partial,
+                )))
+            } else if merge.is_empty() {
                 Node::Append { children, cur: 0 }
             } else {
                 Node::MergeAppend(Box::new(MergeAppend {
@@ -1988,6 +2003,7 @@ impl<'a> Node {
             },
             Node::Gather(g) => g.next(cx),
             Node::Stream(s) => s.next(cx),
+            Node::PAppend(a) => a.next(cx),
             Node::NestLoop(n) => n.next(cx),
             Node::HashJoin(n) => n.next(cx),
             Node::MergeJoin(n) => n.next(cx),
