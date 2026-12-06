@@ -164,6 +164,8 @@ pub struct Level {
     /// Range table entries pulled up into a grouping sets query: stock
     /// wraps their outputs in PlaceHolderVars (`REPLACE_WRAP_ALL`).
     pub phv_rels: BTreeSet<usize>,
+    /// The level's query has grouping sets.
+    pub grouping_sets: bool,
     /// InitPlans of the security quals of relations join removal took
     /// away: stock made them first (`SS_process_sublinks`), so they stay
     /// attached to the level's top node, unused.
@@ -540,6 +542,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         dead_init,
         dead: false,
         degenerate_group: degenerate_grouping(q),
+        grouping_sets: !q.grouping_sets.is_empty(),
     });
     Ok((plan, g.done_levels.len() - 1))
 }
