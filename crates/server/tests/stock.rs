@@ -12678,6 +12678,14 @@ fn result_rtes() {
     difftest_file("result_rtes.sql", include_str!("sql/result_rtes.sql"), 30);
 }
 
+/// `sql/join_tlist.sql` (P1-290: a join's output columns by attr_needed,
+/// EC join filter operand order,
+/// presorted subquery merge keys, ANY-SubPlan strictness).
+#[test]
+fn join_tlist() {
+    difftest_file("join_tlist.sql", include_str!("sql/join_tlist.sql"), 20);
+}
+
 /// `sql/self_join_elim.sql` (P1-233: an inner self-join on a unique key is
 /// one scan; not across outer joins, differing row marks, the result
 /// relation or TABLESAMPLE).
