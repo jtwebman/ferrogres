@@ -197,7 +197,19 @@ impl RteName {
                 (None, RteKind::Join { .. }) => None,
                 (None, _) => Some(rte.eref.aliasname.clone()),
             },
-            colnames: rte.eref.colnames.clone(),
+            // set_relation_column_names: names unique within the entry
+            // (make_colname_unique; "" is a dropped column)
+            colnames: rte.eref.colnames.iter().fold(Vec::new(), |mut out, n| {
+                let mut m = n.clone();
+                for i in 1.. {
+                    if n.is_empty() || !out.contains(&m) {
+                        break;
+                    }
+                    m = crate::ruleutils::suffixed(n, i);
+                }
+                out.push(m);
+                out
+            }),
             relid: match rte.kind {
                 RteKind::Relation { relid, .. } => relid,
                 _ => 0,
@@ -2782,7 +2794,8 @@ fn mark_projecting_scan(p: &mut Plan, junk: bool) {
     {
         // (stock flattens a UNION ALL subquery: no scan)
         let union = matches!(&**child, Plan::Result { child: Some(c), .. }
-            if matches!(**c, Plan::SubqueryScan { level: None, .. }));
+            if matches!(&**c, Plan::SubqueryScan { level: None, child, .. }
+                if matches!(**child, Plan::Append { .. })));
         let exact = union
             || !junk
             && tlist.len() == *ncols
@@ -6125,13 +6138,34 @@ impl Planner<'_, '_> {
             )
             .collect();
         let (Some(keys), true) = (
-            keys,
+            keys.clone(),
             op.op == SetOpKind::Union
                 && op.all
                 && !q.sort_clause.is_empty()
                 && self.g.env.is_some(),
         ) else {
-            return self.set_op(op);
+            let plan = self.set_op(op)?;
+            // a sorted UNION / INTERSECT / EXCEPT returns its rows in its
+            // columns' order (union_pathkeys / nonunion_pathkeys): an ORDER
+            // BY of a prefix of them needs no Sort
+            let prefix = keys.is_some_and(|ks| {
+                ks.iter().enumerate().all(|(i, (col, sc))| {
+                    *col == i
+                        && (op.group_clauses.get(i)).is_some_and(|g| {
+                            (g.sortop, g.nulls_first) == (sc.sortop, sc.nulls_first)
+                        })
+                })
+            });
+            if prefix
+                && !q.sort_clause.is_empty()
+                && matches!(
+                    &plan,
+                    Plan::Unique { .. } | Plan::SetOp { hashed: None, .. }
+                )
+            {
+                self.presorted = true;
+            }
+            return Ok(plan);
         };
         let by = SetOpOrder {
             keys,

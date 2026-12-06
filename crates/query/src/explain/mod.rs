@@ -593,8 +593,34 @@ fn has_vars(e: &Expr) -> bool {
 }
 
 /// A Result over an inheritance Append that stock keeps (an Append can't
-/// project): unless it only passes the Append's columns through.
+/// project): unless it only passes the Append's columns through. Also
+/// one computing over a UNION ALL subquery (stock's appendrel).
 fn projects_append(tlist: &[Expr], qual: &[Expr], child: &Plan) -> bool {
+    /// A UNION ALL subquery stock flattens into an appendrel.
+    fn union_all(p: &Plan) -> bool {
+        match p {
+            Plan::SubqueryScan {
+                qual,
+                child,
+                projects: false,
+                ..
+            } if qual.is_empty() => union_all(child),
+            Plan::Result {
+                tlist,
+                qual,
+                child: Some(c),
+            } if qual.is_empty() && tlist.iter().all(|e| matches!(e, Expr::Var(_))) => union_all(c),
+            Plan::Append {
+                apprelid: 0,
+                children,
+                ..
+            } => !children.iter().any(|c| matches!(c, Plan::Project { .. })),
+            _ => false,
+        }
+    }
+    if tlist.iter().any(|e| !matches!(e, Expr::Var(_))) && union_all(child) {
+        return true;
+    }
     let Plan::Append { apprelid, cols, .. } = child else {
         return false;
     };
