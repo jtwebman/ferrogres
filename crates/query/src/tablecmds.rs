@@ -4324,10 +4324,12 @@ pub fn pre_commit(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
     // matches src/backend/commands/tablecmds.c PreCommit_on_commit_actions:
     // latest registration first; truncate everything (heap_truncate), then
     // drop the ON COMMIT DROP tables together, cascading quietly.
+    // ON COMMIT DELETE ROWS tables are still empty if the transaction
+    // used no temp objects.
     let truncate: Vec<Oid> = items
         .iter()
         .rev()
-        .filter(|i| !i.drop)
+        .filter(|i| !i.drop && x.accessed_temp())
         .map(|i| i.relid)
         .collect();
     let drop: Vec<_> = (items.iter().rev())
