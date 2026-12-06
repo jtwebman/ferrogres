@@ -27,6 +27,10 @@ use std::rc::Rc;
 pub const PG_TEMP_FILES_DIR: &str = "pgsql_tmp";
 pub const PG_TEMP_FILE_PREFIX: &str = "pgsql_tmp";
 
+/// Called with a deleted temporary file's path and size, and the
+/// `log_temp_files` threshold.
+pub type OnClose = Box<dyn Fn(&str, u64, i32)>;
+
 /// A session's temporary files (fd.c's per-backend state).
 pub struct TempFiles {
     root: PathBuf,
@@ -37,26 +41,31 @@ pub struct TempFiles {
     used: Cell<u64>,
     /// `temp_file_limit` in kB, -1 for none.
     limit_kb: Cell<i32>,
+    /// `log_temp_files` in kB, -1 for off.
+    log_kb: Cell<i32>,
     /// Called with a deleted file's path and size
     /// (`ReportTemporaryFileUsage`: statistics and `log_temp_files`).
-    on_close: Box<dyn Fn(&str, u64)>,
+    on_close: OnClose,
 }
 
 impl TempFiles {
-    pub fn new(root: impl Into<PathBuf>, pid: i32, on_close: Box<dyn Fn(&str, u64)>) -> Rc<Self> {
+    pub fn new(root: impl Into<PathBuf>, pid: i32, on_close: OnClose) -> Rc<Self> {
         Rc::new(TempFiles {
             root: root.into(),
             pid,
             counter: Cell::new(0),
             used: Cell::new(0),
             limit_kb: Cell::new(-1),
+            log_kb: Cell::new(-1),
             on_close,
         })
     }
 
-    /// `temp_file_limit` for the writes to come.
-    pub fn set_limit(&self, kb: i32) {
-        self.limit_kb.set(kb);
+    /// `temp_file_limit` for the writes to come and `log_temp_files`
+    /// for the files deleted.
+    pub fn set_limits(&self, limit_kb: i32, log_kb: i32) {
+        self.limit_kb.set(limit_kb);
+        self.log_kb.set(log_kb);
     }
 
     /// Bytes in this session's open temporary files.
@@ -227,7 +236,7 @@ impl Drop for BufFile {
         let _ = fs::remove_file(self.space.root.join(&self.path));
         let used = &self.space.used;
         used.set(used.get().saturating_sub(self.size));
-        (self.space.on_close)(&self.path, self.size);
+        (self.space.on_close)(&self.path, self.size, self.space.log_kb.get());
     }
 }
 
@@ -283,7 +292,7 @@ mod tests {
         let t = TempFiles::new(
             &root,
             42,
-            Box::new(move |p, n| c.borrow_mut().push((p.to_string(), n))),
+            Box::new(move |p, n, _| c.borrow_mut().push((p.to_string(), n))),
         );
         let mut f = t.create(0).unwrap();
         assert_eq!(f.path(), "base/pgsql_tmp/pgsql_tmp42.0");
@@ -304,7 +313,7 @@ mod tests {
         assert!(!root.join("base/pgsql_tmp/pgsql_tmp42.0").exists());
 
         // temp_file_limit: checked when a block goes to disk
-        t.set_limit(16);
+        t.set_limits(16, -1);
         let mut f = t.create(0).unwrap();
         f.write(&data[..8192]).unwrap();
         f.write(&data[..8192]).unwrap();

@@ -23,11 +23,14 @@
 
 use super::compare;
 use super::expr::Row;
+use super::spill::{self, Spill};
 use crate::nodes::SortKey;
 use errors::Result;
 use std::cmp::Ordering;
 use std::mem::take;
-use types::Support;
+use storage::BLCKSZ;
+use storage::buffile::BufFile;
+use types::{Datum, Support};
 
 /// `QSORT_THRESHOLD`: below this, quicksort instead of radix sort.
 const QSORT_THRESHOLD: usize = 40;
@@ -39,6 +42,8 @@ struct SortTuple {
     datum1: u64,
     isnull1: bool,
     curbyte: u8,
+    /// The input tape it was read from (`srctape`).
+    src: usize,
     row: Row,
 }
 
@@ -427,6 +432,15 @@ impl Cmp {
         Ok(())
     }
 
+    /// `tuplesort_heap_delete_top`.
+    fn heap_delete_top(&self, heap: &mut Vec<SortTuple>) -> Result<()> {
+        let last = heap.pop().unwrap();
+        if !heap.is_empty() {
+            self.heap_replace_top(heap, last)?;
+        }
+        Ok(())
+    }
+
     /// `tuplesort_heap_replace_top`: `heap[0]` is a hole.
     fn heap_replace_top(&self, heap: &mut [SortTuple], t: SortTuple) -> Result<()> {
         let n = heap.len();
@@ -456,7 +470,135 @@ fn swapn(a: &mut [SortTuple], x: usize, y: usize, n: usize) {
     }
 }
 
-/// A sort in progress (`Tuplesortstate`, in-memory states only).
+/// `INITIAL_MEMTUPSIZE`, `MINORDER`, `MAXORDER`, `TAPE_BUFFER_OVERHEAD`,
+/// `MERGE_BUFFER_SIZE`, `sizeof(SortTuple)`.
+const INITIAL_MEMTUPSIZE: usize = 1024;
+const MINORDER: i64 = 6;
+const MAXORDER: i64 = 500;
+const TAPE_BUFFER_OVERHEAD: i64 = BLCKSZ as i64;
+const MERGE_BUFFER_SIZE: i64 = BLCKSZ as i64 * 32;
+const SORTTUPLE_SIZE: usize = 24;
+
+fn maxalign(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+/// `GetMemoryChunkSpace` of an `n`-byte palloc in an AllocSet: a power
+/// of two up to `ALLOC_CHUNK_LIMIT`, its own block past it, plus the
+/// chunk header.
+fn chunk_space(n: usize) -> i64 {
+    (if n > 8192 {
+        maxalign(n)
+    } else {
+        n.max(8).next_power_of_two()
+    }) as i64
+        + 8
+}
+
+/// The bytes of `row`'s minimal tuple (`t_len`), as near as we can tell
+/// without its column types.
+/// ponytail: a by-value column counts 4 bytes if its word fits in 32 bits
+/// and 8 if not, by-reference values count as varlenas (short header up
+/// to 126 bytes), a TOAST pointer 18 bytes.
+pub(crate) fn mintuple_len(row: &[Option<Datum>]) -> usize {
+    let nulls = row.iter().any(|d| d.is_none());
+    let hoff = maxalign(23 + if nulls { row.len().div_ceil(8) } else { 0 });
+    // MINIMAL_TUPLE_OFFSET
+    hoff - 8 + row.iter().flatten().fold(0, datum_end)
+}
+
+/// Where `d` ends when stored at offset `off` of a tuple's data.
+fn datum_end(off: usize, d: &Datum) -> usize {
+    match d {
+        Datum::ByVal(v) => {
+            let n = if v >> 32 == 0 { 4 } else { 8 };
+            off.next_multiple_of(n) + n
+        }
+        Datum::ByRef(b) if b.len() <= 126 => off + 1 + b.len(),
+        Datum::ByRef(b) => off.next_multiple_of(4) + 4 + b.len(),
+        Datum::Toasted(t) if t.chunk_id.is_some() => off + 18,
+        Datum::Toasted(t) => off.next_multiple_of(4) + t.size as usize,
+    }
+}
+
+/// Where a finished sort's rows come from.
+enum Out {
+    /// Not sorted yet.
+    Pending,
+    /// `TSS_SORTEDINMEM`.
+    Mem(std::vec::IntoIter<SortTuple>),
+    /// `TSS_FINALMERGE`: a heap of each input tape's next tuple.
+    Merge(Vec<SortTuple>),
+}
+
+/// The tapes of an external sort (logtape.c's `LogicalTape`s, one
+/// temporary file each).
+struct Tapes {
+    spill: Spill,
+    max_tapes: usize,
+    outputs: Vec<BufFile>,
+    n_output_runs: usize,
+    inputs: Vec<BufFile>,
+    n_input_runs: usize,
+    current_run: usize,
+    dest: usize,
+    /// The most blocks the tapes held at once (`LogicalTapeSetBlocks`).
+    blocks: u64,
+}
+
+impl Tapes {
+    /// `selectnewtape`: a new tape up to `max_tapes`, then round robin.
+    fn select_new_tape(&mut self) -> Result<()> {
+        if self.outputs.len() < self.max_tapes {
+            self.outputs.push(self.spill.file()?);
+            self.dest = self.outputs.len() - 1;
+        } else {
+            self.dest = self.n_output_runs % self.outputs.len();
+        }
+        self.n_output_runs += 1;
+        Ok(())
+    }
+
+    fn note_blocks(&mut self) {
+        let b: u64 = (self.outputs.iter().chain(&self.inputs))
+            .map(|f| f.len().div_ceil(BLCKSZ as u64))
+            .sum();
+        self.blocks = self.blocks.max(b);
+    }
+}
+
+/// A tuple for `row`, `datum1` set for an int-like leading key.
+fn make_tuple(cmp: &Cmp, lead: Lead, row: Row) -> SortTuple {
+    let mut t = SortTuple {
+        row,
+        ..SortTuple::default()
+    };
+    if let Some((k, _)) = cmp.keys.first() {
+        match &t.row[k.col] {
+            None => t.isnull1 = true,
+            Some(d) => match lead {
+                Lead::Int32 => t.datum1 = (d.as_i32() as u32 ^ 0x8000_0000) as u64,
+                Lead::Signed => t.datum1 = d.as_i64() as u64 ^ (1 << 63),
+                _ => {}
+            },
+        }
+    }
+    t
+}
+
+/// The next tuple of the run on input tape `i` (`mergereadnext`), `None`
+/// at the run's end.
+fn read_tape(cmp: &Cmp, lead: Lead, f: &mut BufFile, i: usize) -> Result<Option<SortTuple>> {
+    Ok(spill::read_row::<0>(f)?.map(|(_, row)| SortTuple {
+        src: i,
+        ..make_tuple(cmp, lead, row)
+    }))
+}
+
+/// A sort in progress (`Tuplesortstate`): in memory while the rows fit
+/// in `work_mem` (stock's accounting of them: `USEMEM`/`LACKMEM`), else
+/// sorted runs on tapes merged at the end, as `tuplesort_puttuple_common`
+/// / `dumptuples` / `mergeruns` do.
 pub struct Tuplesort {
     cmp: Cmp,
     lead: Lead,
@@ -468,11 +610,38 @@ pub struct Tuplesort {
     /// The last sort used the bounded heap (top-N heapsort).
     pub(crate) top_n: bool,
     tuples: Vec<SortTuple>,
+    /// `allowedMem`, `availMem`, `memtupsize`, `growmemtuples`, `tupleMem`.
+    allowed: i64,
+    avail: i64,
+    memtupsize: usize,
+    grow: bool,
+    tuple_mem: i64,
+    /// `tuplesort_begin_datum`: one column, sorted on.
+    datum_sort: bool,
+    /// Where runs go past `work_mem` (`None`: never spill).
+    spill: Option<Spill>,
+    tapes: Option<Tapes>,
+    out: Out,
+    /// `tuplesort_updatemax`: the most memory used (bytes).
+    max_mem: i64,
 }
 
 impl Tuplesort {
+    /// An in-memory sort, whatever the size.
     pub(crate) fn new(keys: &[(SortKey, Support)]) -> Tuplesort {
+        Tuplesort::with_mem(keys, i64::MAX / 4, None, false)
+    }
+
+    /// `tuplesort_begin_heap` / `tuplesort_begin_datum` with `work_mem`
+    /// of `allowed` bytes, spilling to `spill`.
+    pub(crate) fn with_mem(
+        keys: &[(SortKey, Support)],
+        allowed: i64,
+        spill: Option<Spill>,
+        datum_sort: bool,
+    ) -> Tuplesort {
         let lead = keys.first().map_or(Lead::Full, |k| lead_of(k.0.cmp_proc));
+        let memtupsize = INITIAL_MEMTUPSIZE;
         Tuplesort {
             cmp: Cmp {
                 keys: keys.to_vec(),
@@ -492,6 +661,16 @@ impl Tuplesort {
             heap: false,
             top_n: false,
             tuples: Vec::new(),
+            allowed,
+            avail: allowed - chunk_space(memtupsize * SORTTUPLE_SIZE),
+            memtupsize,
+            grow: true,
+            tuple_mem: 0,
+            datum_sort,
+            spill,
+            tapes: None,
+            out: Out::Pending,
+            max_mem: 0,
         }
     }
 
@@ -508,26 +687,39 @@ impl Tuplesort {
         }
     }
 
-    /// `tuplesort_puttupleslot`.
-    pub(crate) fn put(&mut self, row: Row) -> Result<()> {
-        let mut t = SortTuple {
-            row,
-            ..SortTuple::default()
-        };
-        if let Some((k, _)) = self.cmp.keys.first() {
-            match &t.row[k.col] {
-                None => t.isnull1 = true,
-                Some(d) => match self.lead {
-                    Lead::Int32 => t.datum1 = (d.as_i32() as u32 ^ 0x8000_0000) as u64,
-                    Lead::Signed => t.datum1 = d.as_i64() as u64 ^ (1 << 63),
-                    _ => {}
-                },
+    fn lackmem(&self) -> bool {
+        self.avail < 0
+    }
+
+    /// The memory stock charges for a tuple of `row` (`tuplen`): a bump
+    /// context's MAXALIGNed size, an AllocSet chunk for bounded sorts.
+    fn tuplen(&self, row: &[Option<Datum>]) -> i64 {
+        let n = if self.datum_sort {
+            match row.first() {
+                Some(Some(Datum::ByVal(_))) | Some(None) | None => return 0,
+                Some(Some(d)) => datum_end(0, d),
             }
+        } else {
+            mintuple_len(row)
+        };
+        if self.bound.is_none() {
+            maxalign(n) as i64
+        } else {
+            chunk_space(n)
         }
+    }
+
+    /// `tuplesort_puttupleslot`.
+    // matches src/backend/utils/sort/tuplesort.c tuplesort_puttuple_common
+    pub(crate) fn put(&mut self, row: Row) -> Result<()> {
+        let tuplen = self.tuplen(&row);
+        self.avail -= tuplen;
+        self.tuple_mem += tuplen;
+        let mut t = make_tuple(&self.cmp, self.lead, row);
         if let (Lead::Abbrev(kind), false) = (self.lead, t.isnull1) {
-            // consider_abort_common
+            // consider_abort_common, only while all rows are in memory
             let n = self.tuples.len();
-            let abort = n >= self.abbrev_next && {
+            let abort = self.tapes.is_none() && !self.heap && n >= self.abbrev_next && {
                 self.abbrev_next *= 2;
                 self.abbrev.as_mut().unwrap().abort(kind, n)
             };
@@ -539,18 +731,113 @@ impl Tuplesort {
                 t.datum1 = self.abbrev.as_mut().unwrap().convert(kind, d.as_bytes());
             }
         }
-        if !self.heap {
+        if self.tapes.is_some() {
+            // TSS_BUILDRUNS
             self.tuples.push(t);
-            if let Some(b) = self.bound
-                && self.tuples.len() > b * 2
-            {
-                self.make_bounded_heap()?;
-            }
-        } else if self.cmp.cmp(&t, &self.tuples[0])? != Ordering::Greater {
-            // not among the `bound` smallest
-        } else {
-            self.cmp.heap_replace_top(&mut self.tuples, t)?;
+            return self.dump_tuples(false);
         }
+        if self.heap {
+            // TSS_BOUNDED
+            if self.cmp.cmp(&t, &self.tuples[0])? != Ordering::Greater {
+                // not among the `bound` smallest
+                self.avail += tuplen;
+            } else {
+                self.avail += self.tuplen(&self.tuples[0].row);
+                self.cmp.heap_replace_top(&mut self.tuples, t)?;
+            }
+            return Ok(());
+        }
+        // TSS_INITIAL
+        if self.tuples.len() + 1 >= self.memtupsize {
+            self.grow_memtuples();
+        }
+        self.tuples.push(t);
+        let n = self.tuples.len();
+        if let Some(b) = self.bound
+            && (n > b * 2 || (n > b && self.lackmem()))
+        {
+            return self.make_bounded_heap();
+        }
+        if n < self.memtupsize && !self.lackmem() {
+            return Ok(());
+        }
+        let Some(spill) = self.spill.take() else {
+            // nowhere to spill: stay in memory
+            self.memtupsize = usize::MAX;
+            return Ok(());
+        };
+        // inittapes / inittapestate
+        let max_tapes = (self.allowed / (2 * TAPE_BUFFER_OVERHEAD + MERGE_BUFFER_SIZE))
+            .clamp(MINORDER, MAXORDER) as usize;
+        let tape_space = max_tapes as i64 * TAPE_BUFFER_OVERHEAD;
+        if tape_space + chunk_space(self.memtupsize * SORTTUPLE_SIZE) < self.allowed {
+            self.avail -= tape_space;
+        }
+        let mut tapes = Tapes {
+            spill,
+            max_tapes,
+            outputs: Vec::new(),
+            n_output_runs: 0,
+            inputs: Vec::new(),
+            n_input_runs: 0,
+            current_run: 0,
+            dest: 0,
+            blocks: 0,
+        };
+        tapes.select_new_tape()?;
+        self.tapes = Some(tapes);
+        self.dump_tuples(false)
+    }
+
+    /// `grow_memtuples`: double the array while it's under half the
+    /// memory, then one last step sized from the tuples so far.
+    fn grow_memtuples(&mut self) {
+        if !self.grow {
+            return;
+        }
+        let used = self.allowed - self.avail;
+        let size = self.memtupsize;
+        let new = if used <= self.avail {
+            size * 2
+        } else {
+            self.grow = false;
+            (size as f64 * (self.allowed as f64 / used as f64)) as usize
+        };
+        if new <= size || self.avail < ((new - size) * SORTTUPLE_SIZE) as i64 {
+            self.grow = false;
+            return;
+        }
+        self.avail += chunk_space(size * SORTTUPLE_SIZE);
+        self.memtupsize = new;
+        self.avail -= chunk_space(new * SORTTUPLE_SIZE);
+    }
+
+    /// `dumptuples`: past memory (or at the end, `all`), sort the rows
+    /// held and write them to the current tape as one run.
+    fn dump_tuples(&mut self, all: bool) -> Result<()> {
+        if self.tuples.len() < self.memtupsize && !self.lackmem() && !all {
+            return Ok(());
+        }
+        let tapes = self.tapes.as_mut().unwrap();
+        if self.tuples.is_empty() && tapes.current_run > 0 {
+            return Ok(());
+        }
+        if tapes.current_run > 0 {
+            tapes.select_new_tape()?;
+        }
+        tapes.current_run += 1;
+        let mut v = take(&mut self.tuples);
+        self.sort_memtuples(&mut v)?;
+        let tapes = self.tapes.as_mut().unwrap();
+        let f = &mut tapes.outputs[tapes.dest];
+        for t in &v {
+            spill::write_row(f, &[], &t.row)?;
+        }
+        spill::write_run_end(f)?;
+        v.clear();
+        self.tuples = v;
+        self.avail += self.tuple_mem;
+        self.tuple_mem = 0;
         Ok(())
     }
 
@@ -563,7 +850,10 @@ impl Tuplesort {
             if heap.len() < bound {
                 self.cmp.heap_insert(&mut heap, t)?;
             } else if self.cmp.cmp(&t, &heap[0])? == Ordering::Greater {
+                self.avail += self.tuplen(&heap[0].row);
                 self.cmp.heap_replace_top(&mut heap, t)?;
+            } else {
+                self.avail += self.tuplen(&t.row);
             }
         }
         self.tuples = heap;
@@ -571,8 +861,25 @@ impl Tuplesort {
         Ok(())
     }
 
-    /// `tuplesort_performsort`, then all rows in order.
-    pub(crate) fn finish(&mut self) -> Result<Vec<Row>> {
+    /// `tuplesort_sort_memtuples`.
+    fn sort_memtuples(&self, v: &mut [SortTuple]) -> Result<()> {
+        if v.len() > 1 {
+            if v.len() >= QSORT_THRESHOLD && self.lead != Lead::Full {
+                self.radix_sort_tuple(v)?;
+            } else {
+                self.cmp.qsort(v)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `tuplesort_performsort`.
+    pub(crate) fn perform(&mut self) -> Result<()> {
+        self.max_mem = self.max_mem.max(self.allowed - self.avail);
+        if self.tapes.is_some() {
+            self.dump_tuples(true)?;
+            return self.merge_runs();
+        }
         let mut v = take(&mut self.tuples);
         self.top_n = self.heap;
         if self.heap {
@@ -587,15 +894,120 @@ impl Tuplesort {
             }
             self.cmp.reversed = false;
             self.heap = false;
-        } else if v.len() > 1 {
-            // tuplesort_sort_memtuples
-            if v.len() >= QSORT_THRESHOLD && self.lead != Lead::Full {
-                self.radix_sort_tuple(&mut v)?;
-            } else {
-                self.cmp.qsort(&mut v)?;
+        } else {
+            self.sort_memtuples(&mut v)?;
+        }
+        self.out = Out::Mem(v.into_iter());
+        Ok(())
+    }
+
+    /// `mergeruns`: balanced merge passes of up to `max_tapes` runs, until
+    /// each input tape holds one run; those merge as rows are read.
+    // matches src/backend/utils/sort/tuplesort.c mergeruns, mergeonerun,
+    // beginmerge, tuplesort_heap_delete_top
+    fn merge_runs(&mut self) -> Result<()> {
+        // the tapes hold no abbreviated keys
+        if matches!(self.lead, Lead::Abbrev(_)) {
+            self.lead = Lead::Full;
+            self.abbrev = None;
+        }
+        let mut tapes = self.tapes.take().unwrap();
+        tapes.note_blocks();
+        loop {
+            if tapes.n_input_runs == 0 {
+                tapes.inputs = take(&mut tapes.outputs);
+                tapes.n_input_runs = tapes.n_output_runs;
+                tapes.n_output_runs = 0;
+                for f in &mut tapes.inputs {
+                    f.rewind()?;
+                }
+                if tapes.n_input_runs <= tapes.inputs.len() {
+                    let heap = self.begin_merge(&mut tapes)?;
+                    self.out = Out::Merge(heap);
+                    self.tapes = Some(tapes);
+                    return Ok(());
+                }
+            }
+            tapes.select_new_tape()?;
+            let mut heap = self.begin_merge(&mut tapes)?;
+            while !heap.is_empty() {
+                let i = heap[0].src;
+                spill::write_row(&mut tapes.outputs[tapes.dest], &[], &heap[0].row)?;
+                match read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)? {
+                    Some(t) => self.cmp.heap_replace_top(&mut heap, t)?,
+                    None => {
+                        self.cmp.heap_delete_top(&mut heap)?;
+                        tapes.n_input_runs -= 1;
+                    }
+                }
+            }
+            spill::write_run_end(&mut tapes.outputs[tapes.dest])?;
+            tapes.note_blocks();
+            if tapes.n_input_runs == 0 {
+                // the emptied inputs go (LogicalTapeClose)
+                tapes.inputs.clear();
             }
         }
-        Ok(v.into_iter().map(|t| t.row).collect())
+    }
+
+    /// `beginmerge`: a heap of the first tuple of each active input.
+    fn begin_merge(&self, tapes: &mut Tapes) -> Result<Vec<SortTuple>> {
+        let active = tapes.inputs.len().min(tapes.n_input_runs);
+        let mut heap = Vec::with_capacity(active);
+        for i in 0..active {
+            if let Some(t) = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)? {
+                self.cmp.heap_insert(&mut heap, t)?;
+            }
+        }
+        Ok(heap)
+    }
+
+    /// `tuplesort_gettupleslot` (forward only).
+    pub(crate) fn next(&mut self) -> Result<Option<Row>> {
+        match &mut self.out {
+            Out::Pending => Ok(None),
+            Out::Mem(it) => Ok(it.next().map(|t| t.row)),
+            Out::Merge(heap) => {
+                if heap.is_empty() {
+                    return Ok(None);
+                }
+                let i = heap[0].src;
+                let tapes = self.tapes.as_mut().unwrap();
+                let next = read_tape(&self.cmp, self.lead, &mut tapes.inputs[i], i)?;
+                let top = take(&mut heap[0]);
+                match next {
+                    Some(t) => self.cmp.heap_replace_top(heap, t)?,
+                    None => self.cmp.heap_delete_top(heap)?,
+                }
+                Ok(Some(top.row))
+            }
+        }
+    }
+
+    /// `tuplesort_performsort`, then all rows in order.
+    pub(crate) fn finish(&mut self) -> Result<Vec<Row>> {
+        self.perform()?;
+        let mut v = Vec::new();
+        while let Some(r) = self.next()? {
+            v.push(r);
+        }
+        Ok(v)
+    }
+
+    /// `tuplesort_get_stats`: the method, whether on disk, and kB.
+    pub(crate) fn stats(&self) -> (&'static str, bool, u64) {
+        match &self.tapes {
+            Some(t) => ("external merge", true, t.blocks * (BLCKSZ as u64 / 1024)),
+            None => (
+                if self.top_n {
+                    "top-N heapsort"
+                } else {
+                    "quicksort"
+                },
+                false,
+                (self.max_mem.max(0) as u64).div_ceil(1024),
+            ),
+        }
     }
 
     /// `base.onlyKey`: one key and no abbreviation, so ties need no
@@ -817,5 +1229,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Past work_mem: runs on tapes, merge passes (64kB: 6 tapes) and the
+    /// final merge return every row in order; the tapes go afterwards.
+    #[test]
+    fn external_merge() {
+        let int4 = types::builtin("btint4cmp").unwrap();
+        let text = types::builtin("bttextcmp").unwrap();
+        let root = std::env::temp_dir().join(format!("extsort-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = storage::buffile::TempFiles::new(&root, 7, Box::new(|_, _, _| {}));
+        let key = |col, cmp_proc, f, reverse| {
+            let k = SortKey {
+                col,
+                cmp_proc,
+                reverse,
+                nulls_first: false,
+                collation: None,
+            };
+            (k, Support::from(f))
+        };
+        for n in [5000usize, 60000] {
+            let rows: Vec<Row> = (0..n)
+                .map(|i| {
+                    let v = (i * 7919 % 1000) as i32;
+                    vec![
+                        (v % 13 != 0).then(|| Datum::from_i32(v)),
+                        Some(Datum::from_bytes(format!("k{}", i * 31 % 977).into_bytes())),
+                        Some(Datum::from_i32(i as i32)),
+                    ]
+                })
+                .collect();
+            for keys in [
+                vec![key(0, 351, int4, false), key(2, 351, int4, true)],
+                vec![key(1, 360, text, true), key(2, 351, int4, false)],
+            ] {
+                let spill = super::spill::Spill::for_test(space.clone());
+                let mut s = Tuplesort::with_mem(&keys, 64 * 1024, Some(spill), false);
+                for r in &rows {
+                    s.put(r.clone()).unwrap();
+                }
+                let got = s.finish().unwrap();
+                assert_eq!(s.stats().0, "external merge");
+                assert!(space.used() > 0);
+                let mut want = rows.clone();
+                want.sort_by(|a, b| compare(&keys, a, b).unwrap());
+                assert_eq!(got, want, "n={n}");
+                drop(s);
+                assert_eq!(space.used(), 0);
+            }
+        }
+        assert_eq!(
+            std::fs::read_dir(root.join("base/pgsql_tmp"))
+                .unwrap()
+                .count(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

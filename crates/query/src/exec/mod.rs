@@ -508,7 +508,8 @@ pub enum Node {
     Sort {
         child: Box<Node>,
         sort: sort::Tuplesort,
-        rows: Option<std::vec::IntoIter<Row>>,
+        /// The child's rows went in and were sorted.
+        started: bool,
         /// Extra sort columns, computed over the child's rows of `width`.
         exprs: Vec<ExprState>,
         width: usize,
@@ -1196,13 +1197,21 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         ))),
         Plan::Sort {
             keys, exprs, child, ..
-        } => Node::Sort {
-            child: Box::new(init(cx, child)?),
-            sort: sort::Tuplesort::new(&sort_fns(cat, keys)?),
-            rows: None,
-            exprs: quals(exprs, &layout_of(&child.layout()))?,
-            width: child.layout().len(),
-        },
+        } => {
+            let width = child.layout().len();
+            Node::Sort {
+                child: Box::new(init(cx, child)?),
+                sort: sort::Tuplesort::with_mem(
+                    &sort_fns(cat, keys)?,
+                    spill::work_mem(cx) as i64,
+                    spill::Spill::new(cx)?,
+                    width + exprs.len() == 1 && keys.len() == 1,
+                ),
+                started: false,
+                exprs: quals(exprs, &layout_of(&child.layout()))?,
+                width,
+            }
+        }
         Plan::LockRows {
             marks,
             copies,
@@ -2036,49 +2045,36 @@ impl<'a> Node {
             Node::Sort {
                 child,
                 sort,
-                rows,
+                started,
                 exprs,
                 width,
             } => {
-                if rows.is_none() {
-                    let (mut n, mut cells) = (0u64, 0u64);
+                if !*started {
+                    *started = true;
                     while let Some(mut r) = child.next(cx)? {
-                        n += 1;
-                        cells += r.len() as u64;
                         for e in exprs.iter() {
                             let v = e.eval(&r[..*width], cx, None)?;
                             r.push(v);
                         }
                         sort.put(r)?;
                     }
-                    let mut sorted = sort.finish()?;
-                    if !exprs.is_empty() {
-                        sorted.iter_mut().for_each(|r| r.truncate(*width));
-                    }
-                    // stock's tuplesort accounting, roughly: past work_mem
-                    // it would have sorted on disk (an external merge).
-                    // ponytail: only the label and size change, the sort
-                    // itself still runs in memory (see the module docs).
-                    let kb = 25 + (n * 40 + cells * 8) / 1024;
-                    let disk =
-                        !sort.top_n && kb > crate::ginutil::mem_kb(&cx.io, "work_mem") as u64;
+                    sort.perform()?;
+                    let (method, disk, kb) = sort.stats();
                     cx.instr(|i| {
                         i.extra = instr::Extra::Sort {
-                            method: if sort.top_n {
-                                "top-N heapsort"
-                            } else if disk {
-                                "external merge"
-                            } else {
-                                "quicksort"
-                            },
+                            method,
                             space_type: if disk { "Disk" } else { "Memory" },
-                            // (a temp file's size, in whole blocks)
-                            kb: if disk { kb.div_ceil(8) * 8 } else { kb },
+                            kb,
                         }
                     });
-                    *rows = Some(sorted.into_iter());
                 }
-                Ok(rows.as_mut().unwrap().next())
+                let mut r = sort.next()?;
+                if let Some(r) = &mut r
+                    && !exprs.is_empty()
+                {
+                    r.truncate(*width);
+                }
+                Ok(r)
             }
             Node::LockRows {
                 child,

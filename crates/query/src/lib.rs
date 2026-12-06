@@ -387,16 +387,8 @@ pub struct Session {
     /// Signals another session (`kill`): set by the server.
     pub signal: Option<SignalHook>,
     /// The temporary files sorts and hash joins spill to, made on first
-    /// use, and the `log_temp_files` threshold they report with
-    /// ([`exec::spill`]).
-    pub(crate) temp_files: RefCell<
-        Option<(
-            std::rc::Rc<storage::buffile::TempFiles>,
-            std::rc::Rc<Cell<i32>>,
-        )>,
-    >,
-    /// `tempTableSpaces` round robin position (`nextTempTableSpace`).
-    pub(crate) temp_spc_next: Cell<usize>,
+    /// use ([`exec::spill`]).
+    pub(crate) temp_files: RefCell<Option<std::rc::Rc<storage::buffile::TempFiles>>>,
 }
 
 /// What `pg_signal_backend` sends.

@@ -279,6 +279,26 @@ fn tablespace_databases(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     ))
 }
 
+/// `pg_ls_tmpdir(tablespace)`: the files in its `pgsql_tmp`.
+fn ls_tmpdir(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+    let ts = a[0].as_ref().unwrap().as_oid();
+    let env = cx.env()?;
+    if cx.io.cat.tablespace_by_oid(env.xact, ts)?.is_none() {
+        return Err(error!(
+            errors::sqlstate::UNDEFINED_OBJECT,
+            "tablespace with OID %u does not exist", ts
+        ));
+    }
+    let dir = match ts {
+        1663 | 1664 => "base/pgsql_tmp".to_string(),
+        _ => format!(
+            "{}/pgsql_tmp",
+            storage::smgr::db_path(ts, 0).trim_end_matches("/0")
+        ),
+    };
+    ls_files(cx, &dir, true, |_| true)
+}
+
 /// `IsXLogFileName`.
 fn is_wal_name(n: &str) -> bool {
     n.len() == 24
@@ -309,6 +329,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_ls_summariesdir" => Set(|cx, _| ls_files(cx, "pg_wal/summaries", true, |_| true)),
         "pg_ls_logicalsnapdir" => Set(|cx, _| ls_files(cx, "pg_logical/snapshots", true, |_| true)),
         "pg_ls_logicalmapdir" => Set(|cx, _| ls_files(cx, "pg_logical/mappings", true, |_| true)),
+        "pg_ls_tmpdir_noargs" => Set(|cx, _| ls_files(cx, "base/pgsql_tmp", true, |_| true)),
+        "pg_ls_tmpdir_1arg" => Set(ls_tmpdir),
         _ => return None,
     })
 }

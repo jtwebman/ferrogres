@@ -15,83 +15,105 @@ use storage::Oid;
 use storage::buffile::{BufFile, TempFiles};
 use types::{Datum, Toasted};
 
-/// The session's temporary files, made on first use; `None` without a
-/// session (nothing spills then).
-pub(crate) fn space(cx: &ExecCx) -> Option<Rc<TempFiles>> {
-    let env = cx.io.env.as_ref()?;
-    let s = env.session;
-    let mut slot = s.temp_files.borrow_mut();
-    let (t, log_kb) = slot.get_or_insert_with(|| {
-        let hub = s.stats_hub.clone();
-        let db = cx.io.cat.db.oid;
-        let log_kb = Rc::new(Cell::new(-1));
-        let l = log_kb.clone();
-        let t = TempFiles::new(
-            cx.cluster.smgr.root(),
-            s.backend_pid,
-            Box::new(move |path, size| {
-                if let Some(h) = &hub {
-                    h.report_tempfile(db, size);
-                }
-                // matches src/backend/storage/file/fd.c ReportTemporaryFileUsage
-                if l.get() >= 0 && size / 1024 >= l.get() as u64 {
-                    // ponytail: the server log is stderr (server::session::log)
-                    eprintln!(
-                        "{}",
-                        report!(
-                            Log,
-                            sqlstate::SUCCESSFUL_COMPLETION,
-                            "temporary file: path \"%s\", size %lu",
-                            path,
-                            size
-                        )
-                    );
-                }
-            }),
-        );
-        (t, log_kb)
-    });
-    let g = env.guc.guc();
-    t.set_limit(g.int("temp_file_limit"));
-    log_kb.set(g.int("log_temp_files"));
-    Some(t.clone())
+/// Where a sort or hash join spills: the session's temporary files and
+/// the tablespaces they go to (`PrepareTempTablespaces`, taken when the
+/// node starts).
+pub(crate) struct Spill {
+    space: Rc<TempFiles>,
+    /// `tempTableSpaces` (the database's for an empty entry), and the
+    /// next one to use.
+    spcs: Vec<Oid>,
+    next: Cell<usize>,
 }
 
-/// `OpenTemporaryFile`: a new file in the next `temp_tablespaces` entry
-/// the user may create in, else the database's tablespace.
-// matches src/backend/commands/tablespace.c PrepareTempTablespaces,
-// src/backend/storage/file/fd.c GetNextTempTableSpace
-pub(crate) fn temp_file(cx: &ExecCx, t: &Rc<TempFiles>) -> Result<BufFile> {
-    let mut spc: Oid = 0;
-    if let Some(env) = cx.io.env.as_ref() {
-        let names = env.guc.guc().str("temp_tablespaces").to_string();
-        let names = guc::split_identifier_string(&names, b',').unwrap_or_default();
-        let mut oids = Vec::new();
-        for n in &names {
+impl Spill {
+    /// `None` without a session: nothing spills then.
+    pub(crate) fn new(cx: &ExecCx) -> Result<Option<Spill>> {
+        let Some(env) = cx.io.env.as_ref() else {
+            return Ok(None);
+        };
+        let s = env.session;
+        let mut slot = s.temp_files.borrow_mut();
+        let t = slot.get_or_insert_with(|| {
+            let hub = s.stats_hub.clone();
+            let db = cx.io.cat.db.oid;
+            TempFiles::new(
+                cx.cluster.smgr.root(),
+                s.backend_pid,
+                Box::new(move |path, size, log_kb| {
+                    if let Some(h) = &hub {
+                        h.report_tempfile(db, size);
+                    }
+                    // matches src/backend/storage/file/fd.c ReportTemporaryFileUsage
+                    if log_kb >= 0 && size / 1024 >= log_kb as u64 {
+                        // ponytail: the server log is stderr (server::session::log)
+                        eprintln!(
+                            "{}",
+                            report!(
+                                Log,
+                                sqlstate::SUCCESSFUL_COMPLETION,
+                                "temporary file: path \"%s\", size %lu",
+                                path,
+                                size
+                            )
+                        );
+                    }
+                }),
+            )
+        });
+        let g = env.guc.guc();
+        t.set_limits(g.int("temp_file_limit"), g.int("log_temp_files"));
+        let space = t.clone();
+        drop(slot);
+        // matches src/backend/commands/tablespace.c PrepareTempTablespaces
+        let names = g.str("temp_tablespaces").to_string();
+        let mut spcs = Vec::new();
+        for n in guc::split_identifier_string(&names, b',').unwrap_or_default() {
             if n.is_empty() {
-                oids.push(0);
+                spcs.push(0);
                 continue;
             }
-            let Some(ts) = cx.io.cat.tablespace_by_name(cx.xact, n)? else {
+            let Some(ts) = cx.io.cat.tablespace_by_name(cx.xact, &n)? else {
                 continue;
             };
             if ts.oid == cx.io.cat.db.tablespace {
-                oids.push(0);
+                spcs.push(0);
             } else if cx.io.cat.tablespace_create_ok(&ts, env.role) {
-                oids.push(ts.oid);
+                spcs.push(ts.oid);
             }
         }
-        if !oids.is_empty() {
-            // ponytail: round robin from the first, not a random start
-            let next = &env.session.temp_spc_next;
-            spc = oids[next.get() % oids.len()];
-            next.set(next.get() + 1);
+        if spcs.is_empty() {
+            spcs.push(0);
+        }
+        for s in &mut spcs {
+            if *s == 0 {
+                *s = cx.io.cat.db.tablespace;
+            }
+        }
+        Ok(Some(Spill {
+            space,
+            spcs,
+            next: Cell::new(0),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(space: Rc<TempFiles>) -> Spill {
+        Spill {
+            space,
+            spcs: vec![0],
+            next: Cell::new(0),
         }
     }
-    if spc == 0 {
-        spc = cx.io.cat.db.tablespace;
+
+    /// `OpenTemporaryFile` in the next temp tablespace.
+    // matches src/backend/storage/file/fd.c GetNextTempTableSpace
+    // ponytail: round robin from the first entry, not a random one
+    pub(crate) fn file(&self) -> Result<BufFile> {
+        let n = self.next.get();
+        self.next.set(n + 1);
+        self.space.create(self.spcs[n % self.spcs.len()])
     }
-    t.create(spc)
 }
 
 /// `work_mem` in bytes (`hash_mem_multiplier` not applied).
@@ -138,11 +160,16 @@ pub(crate) fn write_row(f: &mut BufFile, prefix: &[u8], row: &[Option<Datum>]) -
     f.write(&b)
 }
 
+/// `markrunend`: what [`read_row`] takes for the end of a run.
+pub(crate) fn write_run_end(f: &mut BufFile) -> Result<()> {
+    f.write(&[0; 4])
+}
+
 /// The next row [`write_row`] wrote with a `prefix` of `N` bytes, or
-/// `None` at the end of the file.
+/// `None` at the end of the file or run.
 pub(crate) fn read_row<const N: usize>(f: &mut BufFile) -> Result<Option<([u8; N], Row)>> {
     let mut len = [0; 4];
-    if !f.read(&mut len)? {
+    if !f.read(&mut len)? || len == [0; 4] {
         return Ok(None);
     }
     let mut b = vec![0; u32::from_le_bytes(len) as usize];
