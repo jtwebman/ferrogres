@@ -3505,11 +3505,14 @@ fn ric_dic_concurrent_writers() {
             0,
             Run(
                 "create function lck(int) returns int immutable language plpgsql as $$ \
-                 begin perform pg_advisory_lock_shared(7); perform pg_advisory_unlock_shared(7); \
-                 return $1; end $$",
+                 begin if current_setting('ri.stall', true) = 'on' then \
+                 perform pg_advisory_lock_shared(7); perform pg_advisory_unlock_shared(7); \
+                 end if; return $1; end $$",
             ),
         ),
         (0, Run("create index ri_lck on ri (lck(id))")),
+        // only the reindexing session's build stalls
+        (2, Run("set ri.stall = on")),
         (3, Run("select pg_advisory_lock(7)")),
         (1, Run("begin")),
         (1, Run("insert into ri values (1000, 'a')")),
