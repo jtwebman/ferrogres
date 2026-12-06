@@ -12238,6 +12238,17 @@ fn agg_partial() {
     difftest_file("agg_partial.sql", include_str!("sql/agg_partial.sql"), 40);
 }
 
+/// `sql/agg_zero_keys.sql` (P1-274: GROUP BY keys all redundant give a
+/// sorted Agg with no keys: no row for no input; plain, joined, parallel).
+#[test]
+fn agg_zero_keys() {
+    difftest_file(
+        "agg_zero_keys.sql",
+        include_str!("sql/agg_zero_keys.sql"),
+        40,
+    );
+}
+
 /// `sql/setop_plans.sql` (P1-177: quals pushed into set-operation leaves,
 /// DISTINCT and grouped subqueries); results and plans, both protocols.
 #[test]

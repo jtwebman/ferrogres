@@ -4564,6 +4564,7 @@ impl<'a> Estimator<'a> {
                 layout,
                 split,
                 grouped,
+                grouping,
                 child,
                 grouping,
             } => {
