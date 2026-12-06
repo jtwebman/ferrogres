@@ -559,8 +559,10 @@ impl Tapes {
         Ok(())
     }
 
+    /// The output tapes' blocks: stock's tapes reuse the blocks merged
+    /// inputs free, so a pass needs about one copy of the data.
     fn note_blocks(&mut self) {
-        let b: u64 = (self.outputs.iter().chain(&self.inputs))
+        let b: u64 = (self.outputs.iter())
             .map(|f| f.len().div_ceil(BLCKSZ as u64))
             .sum();
         self.blocks = self.blocks.max(b);
