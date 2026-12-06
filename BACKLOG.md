@@ -1723,6 +1723,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: regress create_index hangs at `REINDEX TABLE CONCURRENTLY concur_reindex_ddl_tab; -- error` (server idle at 0% CPU) since P2-28 slice 2 made REINDEX phased. The expression index's function runs `DROP INDEX IF EXISTS public.concur_reindex_ddl_ind2`; stock errors `cannot DROP INDEX "%s" because it is being used by active queries in this session` (tablecmds.c CheckTableNotInUse, via RemoveRelations / index_drop). Ours waits for a lock its own session holds (session-level lock vs transaction lock of the same backend: stock never makes a backend wait on itself, lock.c LockCheckConflicts subtracts the backend's own holdings / lock group). Fix both: a session never waits on its own session or transaction locks, and port CheckTableNotInUse for DROP/ALTER/TRUNCATE/REINDEX/CLUSTER/VACUUM FULL on relations in use by the session (open portals/cursors, an executing statement's scan, the index being built).
 - done when: regress create_index runs to the end (FERRO_SCHEDULE test_setup + create_index) with that hunk matching stock; stock test for the self-deadlock case.
 
+### P2-50 SSI: bitmap heap scans lock the whole heap page; GiST LIMIT scans lock only pages read
+- status: doing (p2-50)
+- deps: P2-21
+- owns: crates/query/src/exec (bitmap heap scan, GiST index scan predicate calls), crates/storage/src/predicate.rs (callers only)
+- do: from P2-21 (b). Stock nodeBitmapHeapscan.c / heapam_scan_bitmap_next_block locks every visible tuple of a page when it enters it (usually promoted to a page lock), ours locks tuple by tuple as rows are returned, so with a LIMIT a conflict on a neighbouring tuple of that page can be missed (possible SSI anomaly). Also GiST index scans walk the whole tree up front and lock every page even with LIMIT (stock: pages as gistgettuple reaches them; extra aborts only).
+- done when: a stock test (next to serializable_index_pages) where a bitmap scan with LIMIT and a concurrent update of a neighbouring tuple on the same page gives stock's serialization failure; existing serializable specs and stock tests still pass.
+
+### P2-51 partition correctness gaps after DETACH CONCURRENTLY / VACUUM per-relation commits
+- status: doing (p2-51)
+- deps: P2-35, P2-47
+- owns: crates/query (partcmds.rs detach finish, modify.rs partition constraint on direct UPDATE, tablecmds.rs DROP of a partition)
+- do: from P2-35 / P2-47 gaps: (1) an UPDATE run directly on a partition whose detach is pending skips its partition constraint (stock ExecPartitionCheck still applies: the partition is still attached until finalize) — wrong result (rows escape the bound); (2) partcmds.rs DETACH CONCURRENTLY: after a restart the final catalogs go through the statement's commit, which re-reads base catalogs (P2-47 fixed the same weakness in VACUUM by committing itself) — check for lost catalog changes / overwritten concurrent commits; (3) DROP of a partition doesn't lock the default partition (stock heap_drop_with_catalog locks the default partition AccessExclusive, as its constraint changes); (4) checks that a new partition's bound overlaps ignore pending-detach partitions (stock counts them).
+- done when: each item has a stock test matching stock (next to detach_partition_concurrently); detach-partition-concurrently-1..4 and partition-concurrent-attach still pass.
+
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
 - note: LockWait.before_wait runs once before sleeping (xact_wait, acquire_as incl. spec tokens; lock-table mutex released). Session keeps a cloned socket; stream_rows writes into a shared per-session buffer; the hook flushes buffered output + queued PL notices only when there are notices. query::Session::notices is Rc<RefCell<Vec>>. Stock test notice_before_lock_wait (psql). eval-plan-qual-trigger, insert-conflict-specconflict pass; eval-plan-qual differs only in a plan shape. Gaps: only PL notices (query.notices) are sent at a wait; client_min_messages captured at statement start; fastpath notices during a wait bypass its capture buffer.
