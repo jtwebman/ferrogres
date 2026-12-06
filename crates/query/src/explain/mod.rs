@@ -2787,17 +2787,36 @@ impl<'a> Ex<'a> {
                     .filter(|&i| !partial_passthrough(sh.p, i))
                     .collect::<Vec<_>>();
                 // a CTE or working table scan's small tlist is its
-                // reltarget, in that order (build_path_tlist)
+                // reltarget, in that order (build_path_tlist), a whole-row
+                // Var (`usize::MAX` here) included
+                let scan = pass_through_scan(sh.p);
                 if let Plan::CteScan { scanrelid, .. } | Plan::WorkTableScan { scanrelid, .. } =
-                    pass_through_scan(sh.p)
+                    scan
                     && let Some(r) = self.reltargets.get(sh.lvl).and_then(|m| m.get(scanrelid))
                 {
-                    cols.sort_by_key(|&i| r.iter().position(|&a| a == i as i16 + 1));
+                    if r.contains(&0) {
+                        cols.push(usize::MAX);
+                    }
+                    let attno = |i: usize| if i == usize::MAX { 0 } else { i as i16 + 1 };
+                    cols.sort_by_key(|&i| r.iter().position(|&a| a == attno(i)));
                 }
-                cols
+                cols.into_iter().map(move |i| (i, scan))
             }
             .into_iter()
-            .filter_map(|i| out_col(sh.p, i, sh.lvl))
+            .filter_map(|(i, scan)| match i {
+                usize::MAX => Some(deparse::Col {
+                    expr: std::borrow::Cow::Owned(crate::analyze::var(
+                        deparse::scanrelid(scan)?,
+                        0,
+                        0,
+                        -1,
+                        0,
+                    )),
+                    ctx: scan,
+                    lvl: sh.lvl,
+                }),
+                _ => out_col(sh.p, i, sh.lvl),
+            })
             // (a scan also returns the columns only its own quals read)
             .filter(|c| match (&*c.expr, self.reltargets.get(sh.lvl)) {
                 (Expr::Var(v), Some(r)) if c.lvl == sh.lvl && v.varlevelsup == 0 => {
