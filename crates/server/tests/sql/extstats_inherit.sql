@@ -19,6 +19,14 @@ EXPLAIN SELECT a, b FROM ONLY stxdinh GROUP BY 1, 2;
 EXPLAIN SELECT * FROM stxdinh t1 JOIN stxdinh t2 ON t1.a = t2.a;
 DROP TABLE stxdinh, stxdinh1, stxdinh2;
 
+-- a plain table's scan computing a whole-row Var keeps its own statistics
+CREATE TABLE p1271_t (a int, b int);
+INSERT INTO p1271_t SELECT g, g % 10 FROM generate_series(1, 1000) g;
+ANALYZE p1271_t;
+CREATE TABLE p1271_u (x int, y int);
+EXPLAIN SELECT t, u FROM p1271_t t, p1271_u u WHERE t.a = u.x;
+DROP TABLE p1271_t, p1271_u;
+
 -- partitioned table with one partition
 CREATE TABLE stxdinp(i int, a int, b int) PARTITION BY RANGE (i);
 CREATE TABLE stxdinp1 PARTITION OF stxdinp FOR VALUES FROM (1) TO (100);

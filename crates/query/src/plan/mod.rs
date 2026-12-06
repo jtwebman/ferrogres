@@ -5760,7 +5760,8 @@ impl Planner<'_, '_> {
                 child: Some(Box::new(scan)),
             }],
             apprelid: rti,
-            relid: self.q.rte_relid(rti),
+            // a plain table's scan computing them: no inheritance tree
+            relid: 0,
             cols: out.clone(),
             prune: None,
             merge: Vec::new(),
