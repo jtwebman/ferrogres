@@ -921,7 +921,10 @@ impl SqlFnCall {
         let Some(vals) = self.arg_values(row, cx, None)? else {
             return Ok((Vec::new(), true));
         };
-        self.run(vals, cx, true)
+        // matches functions.c fmgr_sql: a non-set function stops after the
+        // first row of its last statement
+        let retset = cx.io.cat.proc(self.funcid).is_none_or(|p| p.proretset);
+        self.run(vals, cx, retset)
     }
 
     /// `fmgr_sql`: run every statement; the final one's projected rows

@@ -1410,6 +1410,18 @@ impl<'a, 'b> Dp<'a, 'b> {
                                         self.buf.push_str(", ");
                                     }
                                     self.funccall(&f.funcexpr);
+                                    // get_from_clause_item: the column definition list
+                                    if !f.coldefs.is_empty() {
+                                        self.buf.push_str(" AS (");
+                                        for (j, (n, t, m)) in f.coldefs.iter().enumerate() {
+                                            if j > 0 {
+                                                self.buf.push_str(", ");
+                                            }
+                                            let t = self.type_name(*t, *m);
+                                            let _ = write!(self.buf, "{} {t}", quote(n));
+                                        }
+                                        self.buf.push(')');
+                                    }
                                 }
                                 self.buf.push(')');
                             }
