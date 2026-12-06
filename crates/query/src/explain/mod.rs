@@ -899,7 +899,6 @@ pub struct Estimator<'a> {
     /// (level, rti) of costed subquery and CTE scans → the subquery's
     /// level and columns.
     subqs: RefCell<HashMap<(usize, usize), SubqueryCols>>,
-    worktables: RefCell<HashMap<usize, f64>>,
     /// The root plan of each query level (where InitPlans are charged).
     pub(crate) roots: HashSet<*const Plan>,
     /// Per Append with initial pruning: the children that survive it.
@@ -924,7 +923,6 @@ impl<'a> Estimator<'a> {
             rel_rows: RefCell::default(),
             rels: RefCell::default(),
             subqs: RefCell::default(),
-            worktables: RefCell::default(),
             roots: HashSet::new(),
             pruned: HashMap::new(),
             reltargets: Vec::new(),
@@ -4028,11 +4026,24 @@ impl<'a> Estimator<'a> {
                 e
             }
             Plan::WorkTableScan {
-                wt, qual, ncols, ..
+                qual,
+                scanrelid,
+                coltypes,
+                rows,
+                ..
             } => {
-                let rows = self.worktables.borrow().get(wt).copied().unwrap_or(10.0);
+                let rows = *rows;
                 let mut e = scan(qual, rows, cp.cpu_tuple_cost, 0.0);
-                e.width = 4 * *ncols as i32;
+                // set_rel_width: the type widths of the columns used above
+                let rt = match lvl {
+                    usize::MAX => self.reltarget_cur,
+                    _ => self.reltargets.get(lvl).copied(),
+                }
+                .and_then(|m| m.get(scanrelid));
+                e.width = (coltypes.iter().enumerate())
+                    .filter(|(i, _)| rt.is_none_or(|s| s.contains(&(*i as i16 + 1))))
+                    .map(|(_, &(t, m))| cost::typavgwidth(self.cat, t, m))
+                    .sum();
                 e
             }
             Plan::NestLoop {
@@ -4653,11 +4664,8 @@ impl<'a> Estimator<'a> {
                     width: l.width,
                 }
             }
-            Plan::RecursiveUnion {
-                wt, nonrec, rec, ..
-            } => {
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
                 let n = self.est(nonrec, lvl);
-                self.worktables.borrow_mut().insert(*wt, n.rows * 10.0);
                 let r = self.est(rec, lvl);
                 let rows = n.rows + 10.0 * r.rows;
                 Est {
