@@ -1025,8 +1025,11 @@ impl Planner<'_, '_> {
             .collect();
         let mut out = Vec::new();
         for (i, (plan, keys)) in eager.iter().enumerate() {
-            let sorted = needed.as_ref().is_some_and(|nd| keys.starts_with(nd));
-            if !can_sort || !(sorted || i == 0) {
+            let nd = needed.as_deref().unwrap_or_default();
+            let presorted = nd.iter().zip(keys).take_while(|(a, b)| a == b).count();
+            let sorted = needed.is_some() && presorted == nd.len();
+            let incremental = presorted > 0 && self.incremental_sort();
+            if !can_sort || !(sorted || i == 0 || incremental) {
                 continue;
             }
             let mut child = project(plan.clone());
@@ -1034,7 +1037,7 @@ impl Planner<'_, '_> {
                 child = Plan::Sort {
                     keys: shape.group.clone(),
                     exprs: Vec::new(),
-                    presorted: 0,
+                    presorted: if incremental { presorted } else { 0 },
                     child: Box::new(child),
                 };
             }
