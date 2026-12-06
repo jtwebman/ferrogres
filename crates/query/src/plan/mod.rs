@@ -643,6 +643,43 @@ fn choose_alternatives(est: &crate::explain::Estimator, p: &mut Plan, level: usi
         }
     }
     let rows = est.est(p, level).rows;
+    // an index scan's conditions run once per scan (fix_scan_list's
+    // num_exec 1); its recheck copy (`recheckqual`, `indexqualorig`) is
+    // a qual, the choice EXPLAIN lists the node's SubPlan by: kept as the
+    // other's `alt` when it differs
+    if let Plan::IndexScan { index, .. } = p {
+        fn pick_index(e: &mut Expr, num_exec: f64) {
+            if let Expr::SubPlan(sp) = e
+                && let Some(alt) = sp.alt.take()
+            {
+                let cost = |s: &SubPlan, n: f64| s.cost.startup + n * s.cost.per_tuple;
+                let (once, recheck) = (
+                    cost(&alt, 1.0) <= cost(sp, 1.0),
+                    cost(&alt, num_exec) <= cost(sp, num_exec),
+                );
+                let other = if once {
+                    std::mem::replace(&mut **sp, *alt)
+                } else {
+                    *alt
+                };
+                if once != recheck {
+                    sp.alt = Some(Box::new(other));
+                }
+            }
+            for c in e.children_mut() {
+                pick_index(c, num_exec);
+            }
+        }
+        for (_, e) in &mut index.quals {
+            pick_index(e, rows * 2.0);
+        }
+    }
+    // run-time pruning steps run once per (re)scan (register_partpruneinfo)
+    if let Plan::Append { prune, .. } = p {
+        for e in prune.iter_mut().flat_map(|pr| &mut pr.quals) {
+            pick(e, 1.0);
+        }
+    }
     let (quals, tlists, kids): (Vec<&mut Vec<Expr>>, Vec<&mut Vec<Expr>>, Vec<&mut Plan>) = match p
     {
         Plan::SeqScan { qual, .. }

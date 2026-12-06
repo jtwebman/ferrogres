@@ -729,11 +729,26 @@ fn subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
         && !(sp.sub_link_type == SubLinkType::MultiExpr
             && out.iter().any(|o| o.plan_id == sp.plan_id))
     {
-        out.push(sp);
+        // an index condition's: its recheck copy's choice (the scan
+        // keys' aren't initialized for EXPLAIN alone, ExecInitIndexScan)
+        out.push(sp.alt.as_deref().unwrap_or(sp));
     }
     for c in e.children() {
         subplans(c, out);
     }
+}
+
+/// The SubPlans of an Append's exec-time pruning steps (InitPlans are
+/// their level's).
+fn prune_subplans(p: &Plan) -> Vec<&SubPlan> {
+    let mut out = Vec::new();
+    if let Plan::Append { prune, .. } = p {
+        for e in prune.iter().filter(|pr| pr.exec).flat_map(|pr| &pr.quals) {
+            subplans(e, &mut out);
+        }
+    }
+    out.retain(|sp| !is_init_plan(sp));
+    out
 }
 
 /// createplan.c's `create_plan_recurse` flags: the plan node must return
@@ -1494,6 +1509,7 @@ impl<'a> Ex<'a> {
         for e in self.node_exprs(&sh) {
             subplans(e.0, &mut sps);
         }
+        sps.extend(prune_subplans(sh.p));
         for sp in sps {
             self.nestloop_params(&sp.plan, sp.level);
         }
@@ -1598,6 +1614,7 @@ impl<'a> Ex<'a> {
         for e in self.node_exprs(&sh) {
             subplans(e.0, &mut sps);
         }
+        sps.extend(prune_subplans(p));
         for sp in sps {
             let kind = if is_init_plan(sp) {
                 "InitPlan"
@@ -2455,6 +2472,22 @@ impl<'a> Ex<'a> {
         }
         if let Some(keys) = self.hash_sps.remove(&(raw as *const Plan)) {
             sps.extend(keys);
+        }
+        // run-time pruning's SubPlans are the Append's (its exec pruning
+        // steps), shown after its members: only those no member shows
+        let here = prune_subplans(p);
+        if !here.is_empty() {
+            let mut below = HashSet::new();
+            for (c, l, _) in self.children(&sh) {
+                self.subtree_subplans(c, l, &mut below);
+            }
+            for sp in here.into_iter().filter(|sp| !below.contains(&sp.plan_id)) {
+                for (id, a) in sp.par_params.iter().zip(&sp.args) {
+                    let s = self.referent(a, p, lvl);
+                    self.params.borrow_mut().insert(*id, s);
+                }
+                sps.push(sp);
+            }
         }
         if self.opts.verbose {
             self.show_tlist(&sh, flags);
@@ -4302,6 +4335,19 @@ impl<'a> Estimator<'a> {
                 .into_iter()
                 .map(|c| (c, lvl, "Outer"))
                 .collect(),
+        }
+    }
+
+    /// The ids of the SubPlans the nodes from `p` down use.
+    fn subtree_subplans(&self, p: &'a Plan, lvl: usize, out: &mut HashSet<usize>) {
+        let sh = shown(p, lvl);
+        let mut sps = Vec::new();
+        for e in self.node_exprs(&sh) {
+            subplans(e.0, &mut sps);
+        }
+        out.extend(sps.iter().map(|s| s.plan_id));
+        for (c, l, _) in self.children(&sh) {
+            self.subtree_subplans(c, l, out);
         }
     }
 

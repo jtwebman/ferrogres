@@ -599,8 +599,9 @@ impl Gen<'_> {
         if vars || volatile {
             return false;
         }
-        if subplan {
-            return false;
+        // (a SubPlan needs the parent node's state: exec-time pruning only)
+        if subplan && !exec {
+            return self.target == Target::Exec;
         }
         if exec {
             // usable only by exec-time pruning
