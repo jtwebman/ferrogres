@@ -473,7 +473,14 @@ impl Grant<'_, '_> {
             ));
         };
         let kind = cat.acl_kind_of(classid, objid).unwrap();
-        let stored = self.stored(classid, objid, 0);
+        // SearchSysCacheLocked1: the row's latest ACL, locked
+        let x = self.ctx.xact;
+        let Some((tid, stored)) = cat.lock_acl_row(x, classid, objid)? else {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for object %u", objid
+            ));
+        };
         let old = stored.clone().unwrap_or_else(|| acl_default(kind, owner));
         let (grantor, avail) =
             cat.select_best_grantor(self.ctx.role, self.grantor, privileges, &old, owner)?;
@@ -490,15 +497,8 @@ impl Grant<'_, '_> {
             None,
         )?;
         let new = self.merge(&old, this, grantor, owner)?;
-        cat.write_acl(
-            self.ctx.xact,
-            classid,
-            objid,
-            0,
-            owner,
-            stored.as_ref(),
-            Some(&new),
-        )?;
+        cat.write_acl(x, classid, objid, 0, owner, stored.as_ref(), Some(&new))?;
+        cat.unlock_acl_row(x, classid, tid)?;
         self.pending.insert((classid, objid, 0), Some(new));
         self.ctx.xact.command_counter_increment()
     }
@@ -636,8 +636,10 @@ impl Grant<'_, '_> {
         objtype: ObjectType,
         col_privs: &[AccessPriv],
     ) -> Result<()> {
-        let cat = self.ctx.catalog;
-        let Some(c) = cat.rel(relid) else {
+        let (cat, x) = (self.ctx.catalog, self.ctx.xact);
+        // SearchSysCacheLocked1: the row's latest ACL, locked
+        let locked = cat.lock_acl_row(x, PG_CLASS_RELID, relid)?;
+        let (Some(c), Some((tid, stored))) = (cat.rel(relid), locked) else {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
                 "cache lookup failed for relation %u", relid
@@ -713,7 +715,6 @@ impl Grant<'_, '_> {
         } else {
             AclKind::Table
         };
-        let stored = self.stored(PG_CLASS_RELID, relid, 0);
         let old = stored.clone().unwrap_or_else(|| acl_default(kind, owner));
         let old_rel_acl = old.clone();
         if this != 0 {
@@ -732,7 +733,7 @@ impl Grant<'_, '_> {
             )?;
             let new = self.merge(&old, t, grantor, owner)?;
             cat.write_acl(
-                self.ctx.xact,
+                x,
                 PG_CLASS_RELID,
                 relid,
                 0,
@@ -742,6 +743,7 @@ impl Grant<'_, '_> {
             )?;
             self.pending.insert((PG_CLASS_RELID, relid, 0), Some(new));
         }
+        cat.unlock_acl_row(x, PG_CLASS_RELID, tid)?;
         for cp in col_privs {
             let mut this = match &cp.priv_name {
                 None => ACL_ALL_RIGHTS_COLUMN,

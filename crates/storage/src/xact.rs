@@ -528,6 +528,8 @@ pub struct Transaction {
     /// `MySerializableXact`: our id in the predicate lock manager, once a
     /// serializable snapshot was taken ([`crate::predicate`]).
     pub(crate) sxact: Cell<Option<u64>>,
+    /// [`Transaction::stable_latest_xid`]'s value once read (0: not yet).
+    stable_xid: Cell<TransactionId>,
 }
 
 /// One level of a transaction (`TransactionStateData`'s xid parts).
@@ -591,6 +593,7 @@ impl Transaction {
             inh_pins: RefCell::default(),
             accessed_temp: Cell::new(false),
             sxact: Cell::new(None),
+            stable_xid: Cell::new(0),
         }
     }
 
@@ -655,6 +658,17 @@ impl Transaction {
     /// `GetTopTransactionIdIfAny`.
     pub fn top_xid_if_any(&self) -> Option<TransactionId> {
         self.levels.borrow()[0].xid
+    }
+
+    /// `GetStableLatestTransactionId`: the top xid if assigned, else the
+    /// next xid, read once per transaction.
+    pub fn stable_latest_xid(&self) -> TransactionId {
+        if self.stable_xid.get() == 0 {
+            let xid = (self.top_xid_if_any())
+                .unwrap_or_else(|| self.cluster.next_full_xid() as TransactionId);
+            self.stable_xid.set(xid);
+        }
+        self.stable_xid.get()
     }
 
     /// `GetTopTransactionId`: the top transaction's xid, assigned on first

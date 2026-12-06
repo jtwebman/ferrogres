@@ -722,6 +722,78 @@ impl LockMode {
     }
 }
 
+/// `heap_acquire_tuplock`'s heavyweight tuple lock (`have_tuple_lock`),
+/// taken before sleeping on a row's xmax so that later waiters queue
+/// behind; released when dropped (`UnlockTupleTuplock`), unless the
+/// transaction already held it (a GRANT's `SearchSysCacheLocked1`).
+struct TupLock<'a> {
+    x: &'a Transaction,
+    rel: RelFileLocator,
+    tid: Tid,
+    mode: i32,
+    held: bool,
+    release: bool,
+}
+
+impl<'a> TupLock<'a> {
+    fn new(x: &'a Transaction, rel: RelFileLocator, tid: Tid, mode: i32) -> Self {
+        TupLock {
+            x,
+            rel,
+            tid,
+            mode,
+            held: false,
+            release: false,
+        }
+    }
+
+    /// `tupleLockExtraInfo[mode].hwlock`.
+    fn of(x: &'a Transaction, rel: RelFileLocator, tid: Tid, mode: LockMode) -> Self {
+        use crate::lmgr::{ACCESS_EXCLUSIVE, ACCESS_SHARE, EXCLUSIVE, ROW_SHARE};
+        let m = match mode {
+            LockMode::KeyShare => ACCESS_SHARE,
+            LockMode::Share => ROW_SHARE,
+            LockMode::NoKeyExclusive => EXCLUSIVE,
+            LockMode::Exclusive => ACCESS_EXCLUSIVE,
+        };
+        Self::new(x, rel, tid, m)
+    }
+
+    /// `heap_acquire_tuplock`: false if `policy` is Skip and it's taken;
+    /// NOWAIT's error if Error.
+    // matches src/backend/access/heap/heapam.c heap_acquire_tuplock
+    fn acquire(&mut self, policy: WaitPolicy, relname: &str) -> Result<bool> {
+        if self.held {
+            return Ok(true);
+        }
+        let (x, r, t, m) = (self.x, self.rel, self.tid, self.mode);
+        if !x.holds_tuple_lock(r.db, r.rel, t, m) {
+            let wait = policy == WaitPolicy::Block;
+            if x.tuple_lock(r.db, r.rel, t, m, wait)? == crate::lmgr::Got::No {
+                if policy == WaitPolicy::Skip {
+                    return Ok(false);
+                }
+                return Err(error!(
+                    sqlstate::LOCK_NOT_AVAILABLE,
+                    "could not obtain lock on row in relation \"%s\"", relname
+                ));
+            }
+            self.release = true;
+        }
+        self.held = true;
+        Ok(true)
+    }
+}
+
+impl Drop for TupLock<'_> {
+    fn drop(&mut self) {
+        if self.release {
+            let r = self.rel;
+            self.x.tuple_unlock(r.db, r.rel, self.tid, self.mode);
+        }
+    }
+}
+
 /// `GetMultiXactIdHintBits`: the infomask and infomask2 xmax bits for
 /// multixact `multi`.
 fn multi_hint_bits(c: &Cluster, multi: MultiXactId) -> Result<(u16, u16)> {
@@ -973,6 +1045,8 @@ fn lock_for_change<'c>(
 ) -> Result<Result<(PoolGuard<'c>, HeapTuple, bool), TmFailure>> {
     let c = x.cluster();
     let cid = x.command_id(true);
+    // kept across a start over: we stay at the head of the line
+    let mut tuplock = TupLock::of(x, rel, tid, mode);
     loop {
         let (mut pool, mut t) = locked_tuple(c, rel, tid)?;
         let xwait = match heap::satisfies_update(&t, cid, x)? {
@@ -989,6 +1063,10 @@ fn lock_for_change<'c>(
             if multi_conflicts(x, xwait, mode)? {
                 let Some(w) = w else { return being };
                 drop(pool);
+                let member = (c.multi_members(xwait)?.iter()).any(|m| x.is_current(m.0));
+                if !member {
+                    tuplock.acquire(WaitPolicy::Block, w.rel)?;
+                }
                 let left = multi_wait(x, xwait, mode, w, oper, tid, false)?;
                 (ch, rem) = (true, left != Some(0));
                 (pool, t) = locked_tuple(c, rel, tid)?;
@@ -1013,6 +1091,7 @@ fn lock_for_change<'c>(
         } else {
             let Some(w) = w else { return being };
             drop(pool);
+            tuplock.acquire(WaitPolicy::Block, w.rel)?;
             x.xact_wait(xwait, w, oper, tid)?;
             (pool, t) = locked_tuple(c, rel, tid)?;
             if xmax_changed(&t, xwait, infomask) {
@@ -1107,6 +1186,8 @@ pub fn lock_tuple(
     let c = x.cluster();
     x.command_id(true);
     let mut first = true;
+    let mut tuplock = TupLock::of(x, rel, tid, mode);
+    let mut skip_tuple_lock = false;
     let would_block = || {
         error!(
             sqlstate::LOCK_NOT_AVAILABLE,
@@ -1132,6 +1213,9 @@ pub fn lock_tuple(
                         if x.is_current(xid) && LockMode::of(s) >= mode {
                             return Ok(Ok(()));
                         }
+                        // promoting a weaker lock of ours: no tuple lock
+                        // (a locker holding it may wait for us)
+                        skip_tuple_lock |= x.is_current(xid);
                     }
                 } else if x.is_current(xwait) {
                     let held = match mode {
@@ -1183,6 +1267,9 @@ pub fn lock_tuple(
                     return Ok(Err(f));
                 }
                 drop(pool);
+                if !skip_tuple_lock && !tuplock.acquire(policy, w.rel)? {
+                    return Ok(Err(TmFailure::WouldBlock));
+                }
                 if multi {
                     let nowait = policy != WaitPolicy::Block;
                     if multi_wait(x, xwait, mode, w, Oper::Lock, tid, nowait)?.is_none() {
@@ -1401,6 +1488,26 @@ pub fn update(
     update_wait(x, None, rel, tid, desc, values, false, false)
 }
 
+/// [`update`] as `simple_heap_update` does it (catalog rows): waiting
+/// for a transaction changing or locking the row, under the session's
+/// `lock_timeout`; `relname` names the relation in errors.
+pub fn update_waiting(
+    x: &Transaction,
+    rel: RelFileLocator,
+    relname: &str,
+    tid: Tid,
+    desc: &[Attr],
+    values: &[Option<Datum>],
+) -> Result<Result<Tid, TmFailure>> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let w = Wait {
+        cancel: &cancel,
+        lock_timeout: x.lock_wait.borrow().lock_timeout,
+        rel: relname,
+    };
+    update_wait(x, Some(&w), rel, tid, desc, values, false, false)
+}
+
 /// [`update`], waiting with `w` for a transaction changing or locking the
 /// row. `keys_updated`: a column of a unique index usable by a foreign
 /// key changes (`key_intact` false), so the update takes
@@ -1615,12 +1722,11 @@ pub enum Inplace {
 /// `heap_inplace_update_and_unlock` (heapam.c): overwrite the data of the
 /// tuple at `tid` of relation `relname` with `values` (no new version, not
 /// undone by an abort), as VACUUM and index builds write pg_class counts.
-/// First `heap_inplace_lock`'s check: a running transaction that updated
-/// the tuple or locked it more strongly than FOR KEY SHARE is waited for
-/// (its new version would lose our change).
-// ponytail: no LockTuple(InplaceUpdateTupleLock): a GRANT that starts its
-// update while we wait isn't queued behind us (intra-grant-inplace's
-// later permutations); add heavyweight tuple locks for that.
+/// First `heap_inplace_lock`'s check, under the tuple's
+/// `InplaceUpdateTupleLock` (ExclusiveLock; a GRANT holds it while it
+/// updates the row): a running transaction that updated the tuple or
+/// locked it more strongly than FOR KEY SHARE is waited for (its new
+/// version would lose our change).
 pub fn inplace_update(
     x: &Transaction,
     rel: RelFileLocator,
@@ -1632,6 +1738,8 @@ pub fn inplace_update(
     let new = heap::form_tuple(desc, values)?;
     let hoff = new[22] as usize;
     let c = x.cluster();
+    let mut tuplock = TupLock::new(x, rel, tid, crate::lmgr::EXCLUSIVE);
+    tuplock.acquire(WaitPolicy::Block, relname)?;
     let mut pool = c.buffers.lock();
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
     let old = tuple_on(&p[..], tid)?;
@@ -1651,6 +1759,7 @@ pub fn inplace_update(
             };
             if wait {
                 drop(pool);
+                // (the tuple lock is held through the wait, as stock's)
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 let w = Wait {
                     cancel: &cancel,
