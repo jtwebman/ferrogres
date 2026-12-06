@@ -1945,11 +1945,23 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/pullup.rs (union-all pull-up), appendrel planning
 - done when: a simple UNION ALL subquery in FROM becomes an appendrel like prepjointree.c pull_up_simple_union_all / is_simple_union_all: nested and inheritance Appends flatten into one Append, child projections go into the leaves, children get parameterized index scans under a nested loop, Merge Append serves ORDER BY / merge joins. union 1161/1203/1593/1632/1670, equivclass 210/233/264/304/340/366; check subselect/with/join for the same pattern.
 
+### P2-55 concurrent writers in the buffer pool: remove the global Buffers::lock() writer guard
+- status: todo
+- deps: P2-1b
+- owns: crates/storage (bufmgr, access methods' page locking order)
+- done when: page-changing operations take per-buffer content locks in upstream's order (heap update old/new page order, btree split/parent locks, VM/FSM pages, toast) instead of one global writer guard; temp-table pages and gin/gist/spgist/brin/IOS-VM read paths use share(); a multi-writer stress unit test plus crashtest and the full isolation suite pass; pgbench tpcb c=8 scales above c=1.
+
 ### P5-1 DDL latency: ~23 ms per CREATE/DROP TABLE, mostly CatalogSnapshot::new rebuilding
 - status: todo
 - deps: none
 - owns: crates/catalog
 - done when: DDL statements no longer rebuild the whole catalog snapshot (incremental update of only the changed catalogs/rows). Found by P2-54: isolation spec prepared-transactions needs 180-215 s (stock 10 s) because every permutation runs CREATE/DROP TABLE; it needs ISOLATION_TIMEOUT=300 until then. Speed work (Phase 5), but it blocks that spec under the default 90 s watchdog.
+
+### P5-2 commit WAL flush: Smgr::sync opens and fsyncs the WAL file on every commit
+- status: todo
+- deps: none
+- owns: crates/storage (xlog write/flush)
+- done when: WAL segments stay open between flushes and commits batch their fsyncs (xlog.c XLogFlush / XLogWrite with an open segment fd, commit_delay/group flush as stock); pgbench tpcb c=1 within ~2x of stock (P2-1b measured ~1.1k vs stock ~4.9k tps, profile dominated by open+fsync).
 
 ### P1-274 sorted Agg with zero keys: GROUP BY keys all constant must return no rows on empty input
 - status: done (aggregates 7 → 6, groupingsets → 4)
