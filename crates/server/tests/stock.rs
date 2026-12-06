@@ -1112,6 +1112,27 @@ fn modifytable_explain() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
+/// P1-273: `sql/dml_pullup.sql` (FROM subqueries and EXISTS/IN sublinks
+/// flattened under UPDATE, DELETE and MERGE: results, RETURNING, triggers,
+/// INSTEAD OF views, rules, inheritance, partitions, RLS).
+#[test]
+fn dml_pullup() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/dml_pullup.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum =
+        difftest::compare(&mut a, &mut b, &script, "dml_pullup.sql", &opts, &mut out).unwrap();
+    assert!(sum.statements > 100, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/view_acl.sql` (P1-118: permission checks through nested, barrier
 /// and security_invoker views and rules as their owners, column privileges
 /// on base columns, SQL/PL functions, SECURITY DEFINER, Bind-time view
