@@ -444,7 +444,7 @@ struct Rel<'a, 'q> {
     indexes: Vec<IndexOpt>,
     /// Expressions some qual equates to a constant, with the btree
     /// opfamilies of the equality (EquivalenceClasses with constants).
-    consts: Vec<(Expr, Vec<Oid>)>,
+    consts: Vec<(Expr, Vec<Oid>, Oid)>,
     consider_startup: bool,
     /// A parameterized path's `get_loop_count` (1: not parameterized),
     /// and the rows of the relation's plain scan (`rows` are the
@@ -720,7 +720,7 @@ pub(crate) fn is_simple_index_scan(p: &Plan) -> bool {
 
 /// Restriction clauses `expr = constant` by a btree equality: the
 /// expression and the opfamilies (`process_equivalence` with a constant).
-fn const_exprs(cat: &CatalogSnapshot, quals: &[Expr]) -> Vec<(Expr, Vec<Oid>)> {
+fn const_exprs(cat: &CatalogSnapshot, quals: &[Expr]) -> Vec<(Expr, Vec<Oid>, Oid)> {
     let mut out = Vec::new();
     for q in quals {
         let Expr::Op(o) = q else { continue };
@@ -743,7 +743,8 @@ fn const_exprs(cat: &CatalogSnapshot, quals: &[Expr]) -> Vec<(Expr, Vec<Oid>)> {
             .map(|a| a.amopfamily)
             .collect();
         if !fams.is_empty() {
-            out.push((strip(side).clone(), fams));
+            // (the class's collation is the operator's input collation)
+            out.push((strip(side).clone(), fams, o.inputcollid));
         }
     }
     out
@@ -785,13 +786,12 @@ pub(crate) fn const_pathkey(cat: &CatalogSnapshot, quals: &[Expr], pk: &PathKey)
 
 /// `pathkey_is_redundant`: an earlier key on the same expression, or one
 /// a qual makes constant.
-fn redundant(consts: &[(Expr, Vec<Oid>)], so_far: &[PathKey], pk: &PathKey) -> bool {
-    consts
+fn redundant(consts: &[(Expr, Vec<Oid>, Oid)], so_far: &[PathKey], pk: &PathKey) -> bool {
+    consts.iter().any(|(e, fams, coll)| {
+        same_expr(e, &pk.expr) && fams.contains(&pk.opfamily) && *coll == pk.collation
+    }) || so_far
         .iter()
-        .any(|(e, fams)| same_expr(e, &pk.expr) && fams.contains(&pk.opfamily))
-        || so_far
-            .iter()
-            .any(|k| same_expr(&k.expr, &pk.expr) && k.opfamily == pk.opfamily)
+        .any(|k| same_expr(&k.expr, &pk.expr) && k.opfamily == pk.opfamily)
 }
 
 /// `compare_pathkeys`.

@@ -657,6 +657,13 @@ pub fn function_support(cat: &CatalogSnapshot, funcid: Oid) -> Result<(types::Su
     {
         return Ok((s, p.proisstrict));
     }
+    // user SQL-language support functions (hash opclass procs)
+    if let Some(p) = cat.proc(funcid)
+        && matches!(implementation(cat, funcid), Ok((Impl::Sql, _)))
+        && let Some(s) = crate::partsupport::sql_support(cat, funcid)?
+    {
+        return Ok((s, p.proisstrict));
+    }
     let (f, strict) = function(cat, funcid)?;
     Ok((types::Support::from(f), strict))
 }
