@@ -160,8 +160,18 @@ pub(crate) fn examine_target<'a>(
         return Ok(None);
     }
     let (ltopr, eqopr) = std_ops(cat, att.atttypid)?;
+    // compare_scalars sorts with the column's collation (an ICU one,
+    // nondeterministic ones included, needs its own comparator)
+    let collated = || {
+        let opc = cat
+            .default_opclass(cat.base_type(att.atttypid), crate::analyze::BTREE_AM_OID)
+            .ok()??;
+        let opc = cat.opclass(opc)?;
+        let p = cat.amproc(opc.opcfamily, opc.opcintype, opc.opcintype, 1)?;
+        cat.collated_builtin(p.amproc, att.attcollation)
+    };
     let compute = if eqopr != 0 && ltopr != 0 {
-        match cat.type_cmp(att.atttypid) {
+        match collated().map_or_else(|| cat.type_cmp(att.atttypid), Ok) {
             Ok(s) => Compute::Scalar(s),
             Err(_) => Compute::Trivial,
         }
