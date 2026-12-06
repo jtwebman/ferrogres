@@ -1733,7 +1733,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a stock test (next to serializable_index_pages) where a bitmap scan with LIMIT and a concurrent update of a neighbouring tuple on the same page gives stock's serialization failure; existing serializable specs and stock tests still pass.
 
 ### P2-51 partition correctness gaps after DETACH CONCURRENTLY / VACUUM per-relation commits
-- status: doing (p2-51)
+- status: done
+- note: (1) real bug: inheritance_parents hid the parent under a snapshot seeing the pending detach → partition lost its constraint (UPDATE escaped the bound); now always returns the parent (get_partition_parent(relid, true)); new catalog partition_ancestors stops at pending partitions (pg_partition_tree; replaces helpers in ruleutils.rs/publicationcmds.rs). (2) real bug: DETACH CONCURRENTLY final catalogs replaced a newer committed catalog (concurrent CREATE TABLE vanished); partcmds commits txn 2 itself via commit_and_restart, alter_table returns no catalog change after a mid-statement commit. (3) real bug: DROP of a partition now locks the default partition AccessExclusive (utility.rs). (4) check_new_bound / default-partition implicit constraint use part_desc_with_detached (already matched in practice). Stock test detach_partition_pending_gaps. Gaps: rows routed into the default partition are checked against its constraint only when catalogs changed during the statement (stock always); identity_sequence walks partition_parent.
 - deps: P2-35, P2-47
 - owns: crates/query (partcmds.rs detach finish, modify.rs partition constraint on direct UPDATE, tablecmds.rs DROP of a partition)
 - do: from P2-35 / P2-47 gaps: (1) an UPDATE run directly on a partition whose detach is pending skips its partition constraint (stock ExecPartitionCheck still applies: the partition is still attached until finalize) — wrong result (rows escape the bound); (2) partcmds.rs DETACH CONCURRENTLY: after a restart the final catalogs go through the statement's commit, which re-reads base catalogs (P2-47 fixed the same weakness in VACUUM by committing itself) — check for lost catalog changes / overwritten concurrent commits; (3) DROP of a partition doesn't lock the default partition (stock heap_drop_with_catalog locks the default partition AccessExclusive, as its constraint changes); (4) checks that a new partition's bound overlaps ignore pending-detach partitions (stock counts them).
@@ -2512,6 +2513,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-51 partition gaps: pending-detach partition keeps its constraint; DETACH CONCURRENTLY no longer loses concurrent DDL; DROP partition locks default
 - P2-50 SSI: bitmap heap scans lock all visible tuples of a page on entry
 - P2-49 a session never waits on its own locks; REINDEX CONCURRENTLY pins relations (create_index no longer hangs)
 - P1-254 isolation stats passes (dropped-object stats, pg_stat_reset, track_counts, SLRU notify)
