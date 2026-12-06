@@ -8543,6 +8543,60 @@ fn twophase_wal_recovery() {
     }
 }
 
+/// P2-54: a SERIALIZABLE transaction prepared before a restart keeps its
+/// SIREAD locks and is assumed to have rw-edges in and out
+/// (predicate.c `predicatelock_twophase_recover`): a serializable reader
+/// of its insert then fails, as in stock (before the restart it doesn't).
+#[test]
+fn twophase_serializable_restart() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let run = |stock: bool| {
+        let mut s = Server::start(&bin, stock, next_tag());
+        enable_2pc(&bin, &mut s, stock);
+        let out = s.psql(&[
+            "-c",
+            "create table r (a int)",
+            "-c",
+            "create table w (a int)",
+            "-c",
+            "begin isolation level serializable",
+            "-c",
+            "select * from r",
+            "-c",
+            "insert into w values (1)",
+            "-c",
+            "prepare transaction 'p'",
+        ]);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, &mut s);
+        restart(&bin, &mut s, stock);
+        s.psql(&[
+            "-c",
+            "select locktype, relation::regclass, mode, pid from pg_locks where mode = 'SIReadLock'",
+            "-c",
+            "begin isolation level serializable",
+            "-c",
+            "select * from w",
+            "-c",
+            "rollback",
+            "-c",
+            "commit prepared 'p'",
+            "-c",
+            "select * from w",
+        ])
+    };
+    let (want, got) = std::thread::scope(|sc| {
+        let a = sc.spawn(|| run(true));
+        let b = sc.spawn(|| run(false));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(want.contains("could not serialize access"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P2-3b: stock, its next xid and multixact moved two segments on with
 /// `pg_resetwal`, freezes every database after a checkpoint, which
 /// truncates `pg_xact` and `pg_multixact/offsets` (`CLOG_TRUNCATE`,
