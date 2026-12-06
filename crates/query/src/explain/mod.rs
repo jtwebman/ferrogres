@@ -701,6 +701,11 @@ pub(crate) fn is_init_plan(sp: &SubPlan) -> bool {
 }
 
 /// The SubPlans in `e` (and in their arguments and test expressions).
+/// An InitPlan of a MIN/MAX aggregate (planagg.c), costed by its `Result`.
+fn is_minmax_init_plan(sp: &SubPlan) -> bool {
+    is_init_plan(sp) && sp.plan_name.starts_with(crate::plan::planagg::PLAN_NAME)
+}
+
 fn subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
     if let Expr::SubPlan(sp) = e
         // a MULTIEXPR subplan is one node however many columns read it
@@ -5353,7 +5358,17 @@ impl<'a> Estimator<'a> {
                     }
                     None => {
                         let tc = self.qual_cost(tlist.iter());
-                        let startup = one + tc.startup;
+                        // create_minmaxagg_path: the MIN/MAX InitPlans are
+                        // the path's own cost (not SS_charge_for_initplans')
+                        let mut sps = Vec::new();
+                        for e in tlist.iter().chain(qual) {
+                            subplans(e, &mut sps);
+                        }
+                        sps.retain(|s| is_minmax_init_plan(s));
+                        sps.sort_by_key(|s| s.plan_id);
+                        sps.dedup_by_key(|s| s.plan_id);
+                        let mm: f64 = sps.iter().map(|s| self.est(&s.plan, s.level).total).sum();
+                        let startup = mm + one + tc.startup;
                         Est {
                             startup,
                             total: startup + cp.cpu_tuple_cost + tc.per_tuple,
@@ -5818,7 +5833,7 @@ impl<'a> Estimator<'a> {
         }
         let mut inits = Vec::new();
         self.init_plans(root, lvl, &mut inits);
-        for sp in inits {
+        for sp in inits.into_iter().filter(|s| !is_minmax_init_plan(s)) {
             c += self.est(&sp.plan, sp.level).total;
         }
         c
