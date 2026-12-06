@@ -598,13 +598,20 @@ impl<'a> Ex<'a> {
         let Some(p) = self.cat.proc(f) else {
             return "???".into();
         };
-        if p.pronamespace == 11 || self.sp.path.contains(&p.pronamespace) {
+        // (functions in the temp schema are never found without its name)
+        if p.pronamespace == 11
+            || (self.sp.path.contains(&p.pronamespace) && Some(p.pronamespace) != self.sp.temp)
+        {
             return quote(&p.proname);
         }
-        let nsp = self
-            .cat
-            .namespace(p.pronamespace)
-            .map_or("???", |n| n.nspname.as_str());
+        // get_namespace_name_or_temp
+        let nsp = if Some(p.pronamespace) == self.sp.temp {
+            "pg_temp"
+        } else {
+            self.cat
+                .namespace(p.pronamespace)
+                .map_or("???", |n| n.nspname.as_str())
+        };
         format!("{}.{}", quote(nsp), quote(&p.proname))
     }
 

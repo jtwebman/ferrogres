@@ -123,6 +123,9 @@ struct Estate<'f, 'a> {
     atomic: bool,
     /// The error being passed up gets no SQL statement context line.
     skip_spi_ctx: bool,
+    /// The EXECUTE running is a FOR loop's (SPI_cursor_parse_open): only
+    /// its parse errors get SPI's context, not those of starting it.
+    dyn_cursor: bool,
     /// The error that ends the cursor loop running now, once the rows
     /// fetched before it are done; a COMMIT or ROLLBACK in the loop body
     /// runs the cursor to its end, so it raises the error.
@@ -164,6 +167,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             dyn_params: Vec::new(),
             atomic,
             skip_spi_ctx: false,
+            dyn_cursor: false,
             pending_err: None,
             dml_loops: 0,
             enrs: Vec::new(),
@@ -1470,7 +1474,10 @@ impl<'f, 'a> Estate<'f, 'a> {
                 params,
                 body,
             } => {
-                let r = self.dynamic(*query, params, 0, false)?;
+                self.dyn_cursor = true;
+                let r = self.dynamic(*query, params, 0, false);
+                self.dyn_cursor = false;
+                let r = r?;
                 self.for_query(label.as_deref(), *var, r.columns, r.rows, None, body)?
             }
             StmtKind::ForC {
@@ -2711,6 +2718,8 @@ impl<'f, 'a> Estate<'f, 'a> {
                             command_tag(plan)
                         ));
                     }
+                    // (parsed: what follows is the portal starting up)
+                    s.skip_spi_ctx |= s.dyn_cursor;
                     Ok(())
                 },
             )

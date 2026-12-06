@@ -2057,16 +2057,25 @@ impl<'a> Node {
                     if !exprs.is_empty() {
                         sorted.iter_mut().for_each(|r| r.truncate(*width));
                     }
-                    // stock's tuplesort accounting, roughly
+                    // stock's tuplesort accounting, roughly: past work_mem
+                    // it would have sorted on disk (an external merge).
+                    // ponytail: only the label and size change, the sort
+                    // itself still runs in memory (see the module docs).
+                    let kb = 25 + (n * 40 + cells * 8) / 1024;
+                    let disk =
+                        !sort.top_n && kb > crate::ginutil::mem_kb(&cx.io, "work_mem") as u64;
                     cx.instr(|i| {
                         i.extra = instr::Extra::Sort {
                             method: if sort.top_n {
                                 "top-N heapsort"
+                            } else if disk {
+                                "external merge"
                             } else {
                                 "quicksort"
                             },
-                            space_type: "Memory",
-                            kb: 25 + (n * 40 + cells * 8) / 1024,
+                            space_type: if disk { "Disk" } else { "Memory" },
+                            // (a temp file's size, in whole blocks)
+                            kb: if disk { kb.div_ceil(8) * 8 } else { kb },
                         }
                     });
                     *rows = Some(sorted.into_iter());

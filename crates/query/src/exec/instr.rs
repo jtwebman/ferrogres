@@ -73,6 +73,11 @@ pub struct Instr {
     pub lossy_pages: f64,
     /// MERGE's rows inserted, updated and deleted.
     pub merged: [f64; 3],
+    /// Shared blocks hit and read under this node (`bufusage`, children
+    /// included).
+    // ponytail: no dirtied/written/local/temp counts (storage keeps no
+    // per-session ones); those print as 0.
+    pub blocks: (i64, i64),
     pub extra: Extra,
 }
 
@@ -178,6 +183,13 @@ impl ExecCx<'_> {
         }
     }
 
+    /// The session's shared block hits and reads so far (`pgBufferUsage`).
+    pub(crate) fn blocks(&self) -> (i64, i64) {
+        let mut r = (0, 0);
+        self.stat(|s, _| r = (s.io_hits, s.io_reads));
+        r
+    }
+
     /// `nfiltered1` (`which` 1) or `nfiltered2` (2) of the running node.
     pub fn filtered(&self, which: u8) {
         self.instr(|i| {
@@ -212,6 +224,7 @@ impl<'a> InstrNode {
         };
         let prev = ins.cur.replace(self.key);
         let t = ins.timing.then(Instant::now);
+        let b0 = cx.blocks();
         let first = !std::mem::replace(&mut self.started, true);
         if first {
             ins.with(self.key, |i| i.nloops += 1.0);
@@ -219,7 +232,10 @@ impl<'a> InstrNode {
         let r = self.inner.next(cx);
         ins.cur.set(prev);
         let el = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let b1 = cx.blocks();
         ins.with(self.key, |i| {
+            i.blocks.0 += (b1.0 - b0.0).max(0);
+            i.blocks.1 += (b1.1 - b0.1).max(0);
             if first {
                 i.startup += el;
             }

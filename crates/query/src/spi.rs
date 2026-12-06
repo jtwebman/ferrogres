@@ -1104,7 +1104,18 @@ impl<'a> Spi<'a> {
                 .map(|r| {
                     r.into_iter()
                         .zip(&columns)
-                        .map(|(v, c)| v.map(|t| self.input(cat, c.typ, &t, -1)).transpose())
+                        .map(|(v, c)| {
+                            v.map(|t| {
+                                // EXPLAIN (FORMAT XML): the text is stored as is
+                                // (ExplainQuery makes the datum without xml_in).
+                                if c.typ == 142 {
+                                    Ok(Datum::from_bytes(t.as_bytes()))
+                                } else {
+                                    self.input(cat, c.typ, &t, -1)
+                                }
+                            })
+                            .transpose()
+                        })
                         .collect::<Result<Row>>()
                 })
                 .collect::<Result<Vec<_>>>()?;

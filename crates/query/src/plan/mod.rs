@@ -171,6 +171,9 @@ pub struct Level {
     /// planned or dummy): its range table is not in stock's flat one,
     /// except for the relations (`add_rtes_to_flat_rtable(recursing)`).
     pub dead: bool,
+    /// The level's Result stands for its (degenerate) aggregation:
+    /// RESULT_TYPE_UPPER, shown as `Replaces: Aggregate`.
+    pub degenerate_group: bool,
 }
 
 /// A range table entry's names (what ruleutils reads of it).
@@ -452,6 +455,19 @@ fn live_levels(p: &Plan, out: &mut BTreeSet<usize>) {
     }
 }
 
+/// `create_degenerate_grouping_paths` applies: HAVING without GROUP BY or
+/// aggregates (the query level's Result replaces the aggregation).
+fn degenerate_grouping(q: &Query) -> bool {
+    let mut has_agg = false;
+    for e in q.target_list.iter().map(|t| &t.expr).chain(&q.having_qual) {
+        walk_expr(e, 0, &mut |n, _| {
+            has_agg |= matches!(n, Expr::Aggref(_));
+            !has_agg
+        });
+    }
+    q.has_aggs && !has_agg && q.group_clause.is_empty() && q.grouping_sets.is_empty()
+}
+
 /// Plan `q` as a new query level: its plan and its index in
 /// [`Planned::levels`].
 fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
@@ -500,6 +516,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         phv_rels,
         dead_init,
         dead: false,
+        degenerate_group: degenerate_grouping(q),
     });
     Ok((plan, g.done_levels.len() - 1))
 }
@@ -1701,99 +1718,91 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         }
         // create_degenerate_grouping_paths: HAVING without GROUP BY or
         // aggregates yields one row (or none) and never reads the input.
-        let mut has_agg = false;
-        for e in q.target_list.iter().map(|t| &t.expr).chain(&q.having_qual) {
-            walk_expr(e, 0, &mut |n, _| {
-                has_agg |= matches!(n, Expr::Aggref(_));
-                !has_agg
-            });
-        }
-        let cands =
-            if q.has_aggs && !has_agg && q.group_clause.is_empty() && q.grouping_sets.is_empty() {
-                vec![(
-                    Plan::Result {
-                        tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
-                        qual: q.having_qual.iter().cloned().collect(),
-                        child: None,
-                    },
-                    Some(Vec::new()),
-                )]
-            } else if q.has_aggs
-                || !q.group_clause.is_empty()
-                || q.having_qual.is_some()
-                || !q.grouping_sets.is_empty()
-            {
-                let inputs = p.input_paths(child, searched);
-                let mut cands = p.agg(inputs, top_quals)?;
-                // create_minmaxagg_path: competes with the plain aggregate
-                if let Some(mm) = &minmax {
-                    let mut qual = Vec::new();
-                    if let Some(h) = &q.having_qual {
-                        conjuncts(planagg::replace_aggs(h, mm), &mut qual);
-                    }
-                    let tlist = (q.target_list.iter())
-                        .map(|t| planagg::replace_aggs(&t.expr, mm))
-                        .collect();
-                    let plan = Plan::Result {
-                        tlist,
-                        qual,
-                        child: None,
-                    };
-                    cands.push((plan, Some(Vec::new())));
+        let cands = if degenerate_grouping(q) {
+            vec![(
+                Plan::Result {
+                    tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
+                    qual: q.having_qual.iter().cloned().collect(),
+                    child: None,
+                },
+                Some(Vec::new()),
+            )]
+        } else if q.has_aggs
+            || !q.group_clause.is_empty()
+            || q.having_qual.is_some()
+            || !q.grouping_sets.is_empty()
+        {
+            let inputs = p.input_paths(child, searched);
+            let mut cands = p.agg(inputs, top_quals)?;
+            // create_minmaxagg_path: competes with the plain aggregate
+            if let Some(mm) = &minmax {
+                let mut qual = Vec::new();
+                if let Some(h) = &q.having_qual {
+                    conjuncts(planagg::replace_aggs(h, mm), &mut qual);
                 }
-                cands
-            } else if !q.distinct_clause.is_empty() && !q.has_window_funcs {
-                // DISTINCT over each input path (create_final_distinct_paths)
-                let tlist: Vec<Expr> = q.target_list.iter().map(|t| t.expr.clone()).collect();
-                if !searched {
-                    gathered = p.partial_distinct(&tlist, &top_quals)?;
-                }
-                let mut cands = Vec::new();
-                for (i, (child, keys)) in p.input_paths(child, searched).into_iter().enumerate() {
-                    let order = if keys.is_empty() {
-                        p.scan_order.clone()
-                    } else {
-                        p.clauses_of(&keys)
-                    };
-                    let plan = Plan::Result {
-                        tlist: tlist.clone(),
-                        qual: top_quals.clone(),
-                        child: child.map(Box::new),
-                    };
-                    cands.push((plan, Some(order)));
-                    cheap.push(i == 0);
-                }
-                cands
-            } else if q.has_window_funcs {
-                // create_window_paths: from the cheapest total path and
-                // those sorted (partly) for the first window
-                let tlist: Vec<Expr> = q.target_list.iter().map(|t| t.expr.clone()).collect();
-                let mut cands = Vec::new();
-                for (i, (child, keys)) in p.input_paths(child, searched).into_iter().enumerate() {
-                    let order = if i == 0 && keys.is_empty() {
-                        p.scan_order.clone()
-                    } else {
-                        p.clauses_of(&keys)
-                    };
-                    let plan = Plan::Result {
-                        tlist: tlist.clone(),
-                        qual: top_quals.clone(),
-                        child: child.map(Box::new),
-                    };
-                    cands.push((plan, Some(order)));
-                    cheap.push(i == 0);
-                }
-                cands
-            } else {
-                vec![(
-                    Plan::Result {
-                        tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
-                        qual: top_quals,
-                        child: child.map(Box::new),
-                    },
-                    Some(p.scan_order.clone()),
-                )]
-            };
+                let tlist = (q.target_list.iter())
+                    .map(|t| planagg::replace_aggs(&t.expr, mm))
+                    .collect();
+                let plan = Plan::Result {
+                    tlist,
+                    qual,
+                    child: None,
+                };
+                cands.push((plan, Some(Vec::new())));
+            }
+            cands
+        } else if !q.distinct_clause.is_empty() && !q.has_window_funcs {
+            // DISTINCT over each input path (create_final_distinct_paths)
+            let tlist: Vec<Expr> = q.target_list.iter().map(|t| t.expr.clone()).collect();
+            if !searched {
+                gathered = p.partial_distinct(&tlist, &top_quals)?;
+            }
+            let mut cands = Vec::new();
+            for (i, (child, keys)) in p.input_paths(child, searched).into_iter().enumerate() {
+                let order = if keys.is_empty() {
+                    p.scan_order.clone()
+                } else {
+                    p.clauses_of(&keys)
+                };
+                let plan = Plan::Result {
+                    tlist: tlist.clone(),
+                    qual: top_quals.clone(),
+                    child: child.map(Box::new),
+                };
+                cands.push((plan, Some(order)));
+                cheap.push(i == 0);
+            }
+            cands
+        } else if q.has_window_funcs {
+            // create_window_paths: from the cheapest total path and
+            // those sorted (partly) for the first window
+            let tlist: Vec<Expr> = q.target_list.iter().map(|t| t.expr.clone()).collect();
+            let mut cands = Vec::new();
+            for (i, (child, keys)) in p.input_paths(child, searched).into_iter().enumerate() {
+                let order = if i == 0 && keys.is_empty() {
+                    p.scan_order.clone()
+                } else {
+                    p.clauses_of(&keys)
+                };
+                let plan = Plan::Result {
+                    tlist: tlist.clone(),
+                    qual: top_quals.clone(),
+                    child: child.map(Box::new),
+                };
+                cands.push((plan, Some(order)));
+                cheap.push(i == 0);
+            }
+            cands
+        } else {
+            vec![(
+                Plan::Result {
+                    tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
+                    qual: top_quals,
+                    child: child.map(Box::new),
+                },
+                Some(p.scan_order.clone()),
+            )]
+        };
         let mut out = Vec::new();
         for (mut plan, mut hashed) in cands {
             if q.has_window_funcs {
