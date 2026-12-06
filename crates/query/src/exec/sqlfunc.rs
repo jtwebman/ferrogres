@@ -1082,7 +1082,14 @@ impl SqlFnCall {
                 self.last_types.replace(types.clone());
                 let mut res = Vec::with_capacity(rows.len());
                 // The projection evaluates over the statement's row only.
-                let pcx = ExecCx::new(cx.cluster, cx.xact, &snap, io, cx.cancel, &p.steps[t].planned);
+                let pcx = ExecCx::new(
+                    cx.cluster,
+                    cx.xact,
+                    &snap,
+                    io,
+                    cx.cancel,
+                    &p.steps[t].planned,
+                );
                 for r in rows {
                     let v = exprs
                         .iter()
