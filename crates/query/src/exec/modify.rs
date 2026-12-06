@@ -1258,7 +1258,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
         attnums,
         returning,
         nmarks,
-        copy_marks,
+        epq_marks,
         child,
         children,
         on_conflict,
@@ -1387,7 +1387,7 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
             gone: false,
         };
         let key = super::instr::key(plan);
-        return run_merge(&mut mt, m, returning, child, &result_rtis, key);
+        return run_merge(&mut mt, m, returning, child, &result_rtis, key, epq_marks);
     }
     // RETURNING reads the row, then ctid and tableoid.
     let mut layout: Layout = attrs
@@ -1542,8 +1542,8 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
                         (!children.is_empty()).then(|| (row.pop().flatten(), row.pop().flatten()));
                     extra_row = row.split_off(row.len() - extras.len());
                     let marks = row.split_off(row.len() - nmarks);
-                    copies = (copy_marks.iter())
-                        .map(|&(r, i)| (r, marks[i].clone()))
+                    copies = (epq_marks.iter())
+                        .map(|&(r, i, copy)| (r, marks[i].clone(), copy))
                         .collect();
                     let (ctid, tableoid) = match inherited {
                         Some((ctid, tableoid)) => {
@@ -1632,23 +1632,31 @@ fn run_rows_inner(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u
 
 /// `EvalPlanQual`: the first row of `plan` run again with the scans of the
 /// result relations `rtis` returning only `tid` (for `target`) or nothing
-/// (`EvalPlanQualBegin`, `EvalPlanQualNext`); the relations in `copies`
-/// return the whole row the plan's row had of them (`ROW_MARK_COPY`).
+/// (`EvalPlanQualBegin`, `EvalPlanQualNext`); the relations in `marks`
+/// return the row the plan's row had of them (`EvalPlanQualFetchRowMark`):
+/// the whole row kept (`ROW_MARK_COPY`) or the table's row version at the
+/// ctid kept (`ROW_MARK_REFERENCE`); none where that is NULL.
 fn epq_row(
     cx: &ExecCx,
     plan: &Plan,
     rtis: &[(storage::Oid, usize)],
     target: usize,
     tid: Tid,
-    copies: &[(usize, Option<Datum>)],
+    marks: &[(usize, Option<Datum>, bool)],
 ) -> Result<Option<Row>> {
-    let map = super::EpqScans {
+    let mut map = super::EpqScans {
         by_rti: (rtis.iter())
             .map(|&(_, r)| (r, (r == target).then_some(tid)))
             .collect(),
-        by_rel: Default::default(),
-        by_copy: copies.iter().cloned().collect(),
+        ..Default::default()
     };
+    for (r, d, copy) in marks {
+        if *copy {
+            map.by_copy.insert(*r, d.clone());
+        } else {
+            map.by_rti.insert(*r, d.as_ref().map(tid_of));
+        }
+    }
     let saved = cx.epq.scans.replace(Some(map));
     let r = init(cx, plan).and_then(|mut n| n.next(cx));
     cx.epq.scans.replace(saved);
@@ -1673,8 +1681,19 @@ fn run_merge(
     child: &Plan,
     result_rtis: &[(storage::Oid, usize)],
     key: usize,
+    epq_marks: &[(usize, usize, bool)],
 ) -> Result<(u64, Vec<Row>)> {
     let inherited = result_rtis.len() > 1;
+    // the source's row marks out of a child row, which ends with them,
+    // then the target's tableoid (inherited) and ctid
+    let take_copies = |row: &mut Row| -> Vec<(usize, Option<Datum>, bool)> {
+        let tail = row.split_off(row.len() - 1 - usize::from(inherited));
+        let marks = row.split_off(row.len() - epq_marks.len());
+        row.extend(tail);
+        (epq_marks.iter())
+            .map(|&(r, i, copy)| (r, marks[i].clone(), copy))
+            .collect()
+    };
     use parser::ast::{CmdType as Cmd, MergeMatchKind as K};
     let cx = mt.cx;
     let cat = cx.io.cat;
@@ -1763,6 +1782,7 @@ fn run_merge(
     while let Some(mut input) = node.next(cx)? {
         cx.check_cancel()?;
         cx.epq.latest.set(None);
+        let copies = take_copies(&mut input);
         // ExecMergeMatched's `lmerge_matched:` (the newest version of a
         // row a concurrent transaction updated) and its NOT MATCHED retry
         let mut not_matched = false;
@@ -1849,7 +1869,12 @@ fn run_merge(
                         let target_rti = (result_rtis.iter().rev())
                             .find(|r| r.0 == toid)
                             .map_or(rti, |r| r.1);
-                        match epq_row(cx, child, result_rtis, target_rti, ntid, &[])? {
+                        let r = epq_row(cx, child, result_rtis, target_rti, ntid, &copies)?;
+                        let r = r.map(|mut r| {
+                            take_copies(&mut r);
+                            r
+                        });
+                        match r {
                             Some(r) if r.last().is_some_and(Option::is_some) => {
                                 cx.epq.latest.set(Some((toid, ntid)));
                                 let old = std::mem::replace(&mut input, r);

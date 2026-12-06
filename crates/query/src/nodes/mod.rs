@@ -2504,6 +2504,9 @@ pub enum Plan {
     /// deleted meanwhile or (SKIP LOCKED) locked.
     LockRows {
         marks: Vec<LockMark>,
+        /// The whole rows of relations that aren't tables (`ROW_MARK_COPY`)
+        /// EvalPlanQual reuses: (range table index, column).
+        copies: Vec<(usize, usize)>,
         child: Box<Plan>,
     },
     /// Aggregation (`Agg`, nodeAgg.c). The child's rows are the group key
@@ -2609,12 +2612,14 @@ pub enum Plan {
         rti: usize,
         attnums: Vec<i16>,
         returning: Vec<Expr>,
-        /// UPDATE/DELETE: how many ctids of the other tables (row marks)
-        /// the child row has, before RETURNING's columns of them.
+        /// UPDATE/DELETE: how many row marks of the other relations the
+        /// child row has, before RETURNING's columns of them (MERGE: before
+        /// the target's row identity).
         nmarks: usize,
-        /// The marks that are whole rows of other relations
-        /// (`ROW_MARK_COPY`): (range table index, position among the marks).
-        copy_marks: Vec<(usize, usize)>,
+        /// The marks EvalPlanQual uses: (range table index, position among
+        /// the marks, whole row (`ROW_MARK_COPY`) or else a table's ctid
+        /// (`ROW_MARK_REFERENCE`)).
+        epq_marks: Vec<(usize, usize, bool)>,
         child: Box<Plan>,
         /// UPDATE/DELETE through an inheritance parent: the member tables
         /// (the parent first); the child row ends with `tableoid` after

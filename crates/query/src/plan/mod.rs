@@ -1196,7 +1196,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // columns RETURNING reads of them. Not for INSTEAD OF triggers on a
     // view, which get the old row whole.
     let mut nmarks = 0;
-    let mut copy_marks = Vec::new();
+    let mut epq_marks = Vec::new();
     // expand_insert_targetlist: NULL for the columns INSERT doesn't give.
     if q.command_type == CmdType::Insert
         && let RteKind::Relation {
@@ -1288,9 +1288,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             resorigcol: 0,
             resjunk: true,
         };
-        copy_marks = (marked.iter().enumerate())
-            .filter(|(_, m)| m.1.is_some())
-            .map(|(i, m)| (m.0, i))
+        // (an inheritance parent's members aren't found by its ctid)
+        epq_marks = (marked.iter().enumerate())
+            .filter(|(_, m)| m.1.is_some() || !is_inh_parent(g.cat, &q.rte(m.0).kind))
+            .map(|(i, m)| (m.0, i, m.1.is_some()))
             .collect();
         let marks: Vec<TargetEntry> = (marked.into_iter())
             .map(|(r, copy)| match copy {
@@ -1363,6 +1364,21 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             q.target_list
                 .push(junk(m.rti, -1, tid, format!("ctid{}", i + 1)));
         }
+        // the whole rows of the relations that aren't tables (ROW_MARK_COPY)
+        let mut in_tree = BTreeSet::new();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| rels_of(n, &mut in_tree));
+        for r in in_tree {
+            if let Some(expr) = copy_mark(cat, &q, r) {
+                q.target_list.push(TargetEntry {
+                    expr,
+                    resname: Some("wholerow".into()),
+                    ..junk(r, -1, 0, String::new())
+                });
+            }
+        }
         // expand_inherited_rtentry adds the tableoids after all the ctids
         for (i, m) in q.row_marks.iter().enumerate() {
             if is_inh_parent(cat, &q.rtable[m.rti - 1].kind) {
@@ -1375,6 +1391,60 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     let merge =
         (q.command_type == CmdType::Merge).then(|| merge::transform_merge_to_join(g.cat, &mut q));
+    // (not into a view with INSTEAD OF triggers: no EvalPlanQual there)
+    if merge.is_some()
+        && matches!(
+            q.rte(q.result_relation).kind,
+            RteKind::Relation {
+                relkind: b'r' | b'p',
+                ..
+            }
+        )
+    {
+        // preprocess_rowmarks for MERGE: the source's tables' ctids
+        // (ROW_MARK_REFERENCE) and the whole rows of its other relations
+        // (ROW_MARK_COPY), before the target's ctid. ponytail: not an
+        // inheritance parent's (its members are scanned again).
+        let mut in_tree = BTreeSet::new();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| rels_of(n, &mut in_tree));
+        let marks: Vec<(usize, Expr, bool)> = (in_tree.into_iter())
+            .filter(|&r| r != q.result_relation && r != q.merge_target())
+            .filter_map(|r| match q.rte(r).kind {
+                RteKind::Relation {
+                    relkind: b'r' | b'p',
+                    ..
+                } => (!is_inh_parent(g.cat, &q.rte(r).kind)).then(|| {
+                    (
+                        r,
+                        crate::analyze::var(r, -1, crate::exec::typeio::oid::TID, -1, 0),
+                        false,
+                    )
+                }),
+                _ => copy_mark(g.cat, &q, r).map(|e| (r, e, true)),
+            })
+            .collect();
+        nmarks = marks.len();
+        epq_marks = (marks.iter().enumerate())
+            .map(|(i, m)| (m.0, i, m.2))
+            .collect();
+        let at = q.target_list.len() - 1;
+        q.target_list.splice(
+            at..at,
+            marks.into_iter().map(|(_, expr, copy)| TargetEntry {
+                expr,
+                resno: 0,
+                resname: Some(if copy { "wholerow" } else { "ctid" }.into()),
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: true,
+            }),
+        );
+        renumber_junk(&mut q.target_list);
+    }
     for e in q.rtable.iter_mut().flat_map(|r| &mut r.security_quals) {
         fold_consts(g.cat, e);
     }
@@ -1755,7 +1825,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     .collect(),
             },
             nmarks,
-            copy_marks,
+            epq_marks,
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
             children: p.inh.remove(&q.result_relation).unwrap_or_default(),
@@ -4301,8 +4371,17 @@ impl Planner<'_, '_> {
                         }
                     })
                     .collect();
+                let copies = (q.target_list.iter().enumerate())
+                    .filter_map(|(i, t)| match &t.expr {
+                        Expr::Row(r) if t.resjunk && t.resname.as_deref() == Some("wholerow") => {
+                            Some((r.wholerow.0, i))
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 plan = Plan::LockRows {
                     marks,
+                    copies,
                     child: Box::new(plan),
                 };
             }
@@ -6779,11 +6858,10 @@ impl Planner<'_, '_> {
 
 /// An RTE that inheritance expansion turns into an Append of its members
 /// (`PlanRowMark.isParent`).
-/// The whole-row Var of a relation in an UPDATE/DELETE that isn't a
-/// table (`ROW_MARK_COPY`), for one stock keeps as its own relation: a
-/// WITH query it doesn't inline, a subquery it doesn't pull up.
-// ponytail: functions only when one returns a named composite; not VALUES
-// and the like
+/// The whole-row Var of a relation that isn't a table (`ROW_MARK_COPY`,
+/// planner.c select_rowmark_type): a WITH query stock doesn't inline, a
+/// subquery it doesn't pull up, VALUES, functions, JSON_TABLE, a
+/// transition table. EvalPlanQual's scan of it returns the stored row.
 fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
     let rte = q.rte(r);
     // a function returning a named composite: the row as that type,
@@ -6824,10 +6902,18 @@ fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
             location: Loc(-1),
         }));
     }
-    let cols: Vec<(Oid, i32, Oid)> = match &rte.kind {
-        RteKind::Subquery(sq) if !sublinks::is_simple(cat, sq) => (sq.target_list.iter())
+    // (type, typmod, collation) of each column; None: a dropped one
+    let cols: Vec<Option<(Oid, i32, Oid)>> = match &rte.kind {
+        // (one without FROM stock pulls up into a Result, unmarked; ours
+        // computes the same row again)
+        RteKind::Subquery(sq)
+            if sq.jointree.fromlist.is_empty() && sublinks::is_simple(cat, sq) =>
+        {
+            return None;
+        }
+        RteKind::Subquery(sq) => (sq.target_list.iter())
             .filter(|t| !t.resjunk)
-            .map(|t| (t.expr.typ(), t.expr.typmod(), t.expr.collation()))
+            .map(|t| Some((t.expr.typ(), t.expr.typmod(), t.expr.collation())))
             .collect(),
         RteKind::Cte {
             ctename,
@@ -6846,14 +6932,55 @@ fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
                 return None;
             }
             (c.coltypes.iter().zip(&c.coltypmods).zip(&c.colcollations))
-                .map(|((&t, &m), &k)| (t, m, k))
+                .map(|((&t, &m), &k)| Some((t, m, k)))
                 .collect()
+        }
+        RteKind::Values {
+            lists,
+            coltypes,
+            coltypmods,
+        } => (coltypes.iter().zip(coltypmods).zip(&lists[0]))
+            .map(|((&t, &m), e)| Some((t, m, e.collation())))
+            .collect(),
+        RteKind::Enr {
+            coltypes,
+            coltypmods,
+            ..
+        } => (coltypes.iter().zip(coltypmods))
+            .map(|(&t, &m)| Some((t, m, cat.typ(t).map_or(0, |t| t.typcollation))))
+            .collect(),
+        RteKind::TableFunc(tf) => (tf
+            .coltypes
+            .iter()
+            .zip(&tf.coltypmods)
+            .zip(&tf.colcollations))
+        .map(|((&t, &m), &k)| Some((t, m, k)))
+        .collect(),
+        RteKind::Function {
+            functions,
+            ordinality,
+        } => {
+            let mut cols = Vec::new();
+            for f in functions {
+                let c = function_columns(cat, f)?;
+                if c.len() != f.colcount {
+                    return None;
+                }
+                cols.extend(c);
+            }
+            if *ordinality {
+                cols.push(Some((types::typoid::INT8, -1, 0)));
+            }
+            cols
         }
         _ => return None,
     };
     Some(Expr::Row(RowExpr {
         args: (cols.iter().enumerate())
-            .map(|(i, &(t, m, k))| crate::analyze::var(r, i as i16 + 1, t, m, k))
+            .map(|(i, c)| match *c {
+                Some((t, m, k)) => crate::analyze::var(r, i as i16 + 1, t, m, k),
+                None => crate::analyze::null_const(types::typoid::INT4),
+            })
             .collect(),
         row_typeid: catalog::pseudo::RECORD,
         row_format: parser::ast::CoercionForm::ImplicitCast,
@@ -6861,6 +6988,43 @@ fn copy_mark(cat: &CatalogSnapshot, q: &Query, r: usize) -> Option<Expr> {
         wholerow: Syn(r, 0, 0),
         location: Loc(-1),
     }))
+}
+
+/// A FROM function's result columns (funcapi.c get_expr_result_type):
+/// `None` where it can't tell (polymorphic OUT parameters).
+fn function_columns(
+    cat: &CatalogSnapshot,
+    f: &RangeTblFunction,
+) -> Option<Vec<Option<(Oid, i32, Oid)>>> {
+    let coll = |t: Oid| cat.typ(t).map_or(0, |t| t.typcollation);
+    if !f.coldefs.is_empty() {
+        return Some(
+            f.coldefs
+                .iter()
+                .map(|c| Some((c.1, c.2, coll(c.1))))
+                .collect(),
+        );
+    }
+    let e = &f.funcexpr;
+    let t = cat.base_type(e.typ());
+    if let Some(relid) = cat.typ(t).map(|t| t.typrelid).filter(|&r| r != 0) {
+        return Some(
+            (cat.columns(relid).iter())
+                .map(|a| (!a.attisdropped).then_some((a.atttypid, a.atttypmod, a.attcollation)))
+                .collect(),
+        );
+    }
+    if t != catalog::pseudo::RECORD {
+        return Some(vec![Some((e.typ(), e.typmod(), e.collation()))]);
+    }
+    let Expr::Func(fe) = e else { return None };
+    let cols = crate::exec::sqlfunc::result_columns(cat, cat.proc(fe.funcid)?, t)?;
+    (cols.iter())
+        .map(|c| match *c {
+            Some((t, m)) if !crate::analyze::is_polymorphic(t) => Some(Some((t, m, coll(t)))),
+            _ => None,
+        })
+        .collect()
 }
 
 fn is_inh_parent(cat: &CatalogSnapshot, k: &RteKind) -> bool {
