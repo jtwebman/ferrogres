@@ -6088,12 +6088,13 @@ impl Builder<'_> {
         let mut sk = Vec::new();
         for pk in keys {
             let ms = &self.members.0;
-            let found = pk.vars.iter().find_map(|&v| match &ms[v].expr {
-                Expr::Var(x) => {
-                    let col = layout.iter().position(|l| *l == (x.varno, x.varattno))?;
-                    Some((col, v))
-                }
-                _ => None,
+            // (prepare_sort_from_pathkeys: the first output column that
+            // is a member)
+            let found = layout.iter().enumerate().find_map(|(col, l)| {
+                let v = pk.vars.iter().find(
+                    |&&v| matches!(&ms[v].expr, Expr::Var(x) if (x.varno, x.varattno) == *l),
+                )?;
+                Some((col, *v))
             });
             let found = found.or_else(|| {
                 let v = *pk.vars.iter().find(|&&v| {
