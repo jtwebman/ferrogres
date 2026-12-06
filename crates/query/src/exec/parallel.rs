@@ -898,3 +898,57 @@ fn choose_for_worker(st: &mut PaState, which: Option<usize>, first_partial: usiz
     }
     Some(next)
 }
+
+impl SharedHash {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashBuild> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// All the inner rows of a Parallel Hash with their hash values:
+    /// unless the build is over, this participant hashes its share
+    /// (`mine`) with the others and waits for the last of them (the build
+    /// barrier); one that comes later only reads them.
+    // matches src/backend/executor/nodeHash.c MultiExecParallelHash,
+    // nodeHashjoin.c ExecHashJoinImpl's PHJ_BUILD_* phases
+    pub(crate) fn build(
+        &self,
+        cx: &ExecCx,
+        mine: impl FnOnce() -> Result<Vec<(Row, u32)>>,
+    ) -> Result<Vec<(Row, u32)>> {
+        /// Leaves the barrier, also when the build fails.
+        struct Arrive<'s>(&'s SharedHash);
+        impl Drop for Arrive<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.lock();
+                st.attached -= 1;
+                if st.attached == 0 {
+                    st.done = true;
+                    self.0.cv.notify_all();
+                }
+            }
+        }
+        let attach = {
+            let mut st = self.lock();
+            st.attached += usize::from(!st.done);
+            !st.done
+        };
+        if attach {
+            let arrive = Arrive(self);
+            let rows = mine()?;
+            self.lock().rows.extend(rows);
+            drop(arrive);
+        }
+        loop {
+            let st = self.lock();
+            if st.done {
+                return Ok(st.rows.clone());
+            }
+            let (st, _) = (self.cv.wait_timeout(st, WAIT)).unwrap_or_else(|e| e.into_inner());
+            let done = st.done;
+            drop(st);
+            if !done {
+                cx.check_cancel()?;
+            }
+        }
+    }
+}

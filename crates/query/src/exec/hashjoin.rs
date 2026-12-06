@@ -239,6 +239,9 @@ pub struct HashJoin {
     /// Parallel Hash under EXPLAIN ANALYZE: every keyed inner row's hash
     /// value and size, for [`parallel_dims`].
     seen: Option<Vec<(u32, usize)>>,
+    /// A Parallel Hash that workers build with us: the inner rows all
+    /// participants hashed.
+    par: Option<std::sync::Arc<super::parallel::SharedHash>>,
 }
 
 /// A row [`HashJoin`] returns unmatched: in the table, or NULL-keyed.
@@ -383,6 +386,10 @@ impl<'a> HashJoin {
             cur: None,
             tail: None,
             seen: (size.0 && cx.instr.is_some()).then(Vec::new),
+            par: match cx.shared(hash_plan) {
+                Some(super::parallel::Shared::Hash(h)) => Some(h),
+                _ => None,
+            },
         })
     }
 
@@ -476,6 +483,32 @@ impl<'a> HashJoin {
     /// `MultiExecPrivateHash`: hash the inner side into the table and the
     /// later batches' files.
     fn build(&mut self, mut inner: Node, cx: &ExecCx<'a>) -> Result<()> {
+        if let Some(par) = self.par.clone() {
+            // ponytail: each participant loads all the shared inner rows
+            // into a table of its own (batches and all); one shared table
+            // would save the copies.
+            let keys = &self.inner_keys;
+            let rows = par.build(cx, || {
+                let mut mine = Vec::new();
+                while let Some(r) = inner.next(cx)? {
+                    cx.check_cancel()?;
+                    if let Some(h) = hash_value(keys, &r, cx)? {
+                        mine.push((r, h));
+                    }
+                }
+                Ok(mine)
+            })?;
+            drop(inner);
+            for (r, h) in rows {
+                cx.check_cancel()?;
+                if let Some(s) = &mut self.seen {
+                    s.push((h, hash_tuple_size(&r)));
+                }
+                self.insert(r, h)?;
+                self.t.total_tuples += 1;
+            }
+            return self.built(cx);
+        }
         let keep_nulls = self.fill_inner();
         while let Some(r) = inner.next(cx)? {
             cx.check_cancel()?;
@@ -491,6 +524,11 @@ impl<'a> HashJoin {
                 None => {}
             }
         }
+        self.built(cx)
+    }
+
+    /// The end of the build: the final bucket count and its memory.
+    fn built(&mut self, cx: &ExecCx<'a>) -> Result<()> {
         self.t.increase_buckets();
         let t = &mut self.t;
         t.space_used += t.nbuckets * PTR;
