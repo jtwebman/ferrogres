@@ -742,6 +742,10 @@ pub struct SubLink {
     /// its Params): the output column this stands for; 0 for the sublink
     /// itself.
     pub out_col: usize,
+    /// `testexpr` called a volatile function before SQL functions were
+    /// inlined: stock decides pull-up before inlining
+    /// (`convert_ANY_sublink_to_join` before `preprocess_expression`).
+    pub volatile_test: bool,
     /// Result type, typmod and collation (`exprType` etc.; fixed at
     /// analysis because ARRAY's can fail).
     pub typ: Oid,
@@ -784,6 +788,11 @@ pub struct SubPlan {
     /// What it costs once and per evaluation (`cost_subplan`), for the
     /// scan paths' qual costs.
     pub cost: crate::plan::cost::QualCost,
+    /// `AlternativeSubPlan`: a hashed ANY form of this correlated EXISTS
+    /// (`convert_EXISTS_to_ANY`); the planner picks one by cost per plan
+    /// node (setrefs.c `fix_alternative_subplan`). Its test is among the
+    /// mutable children (translated with the rest), not the others.
+    pub alt: Option<Box<SubPlan>>,
 }
 
 impl RowExpr {
@@ -1134,7 +1143,9 @@ impl Expr {
             Expr::SubLink(s) => s.testexpr.iter_mut().collect(),
             Expr::SubPlan(s) => {
                 let s = &mut **s;
-                s.testexpr.iter_mut().chain(&mut s.args).collect()
+                (s.testexpr.iter_mut().chain(&mut s.args))
+                    .chain(s.alt.iter_mut().flat_map(|a| a.testexpr.iter_mut()))
+                    .collect()
             }
             Expr::Func(f) => f.args.iter_mut().collect(),
             Expr::NamedArg(n) => vec![&mut n.arg],

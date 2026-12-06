@@ -607,7 +607,102 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         degenerate_group: degenerate_grouping(q),
         grouping_sets: !q.grouping_sets.is_empty(),
     });
-    Ok((plan, g.done_levels.len() - 1))
+    let level = g.done_levels.len() - 1;
+    let mut plan = plan;
+    if let Some(est) = glob_estimator(g) {
+        choose_alternatives(&est, &mut plan, level);
+    }
+    Ok((plan, level))
+}
+
+/// setrefs.c `fix_alternative_subplan`: each EXISTS SubPlan with a
+/// hashed ANY alternative becomes the cheaper one for the number of
+/// times its node evaluates it (twice the node's rows in a qual, its
+/// rows in a target list; `NUM_EXEC_QUAL`, `NUM_EXEC_TLIST`), the
+/// alternative on a tie. ponytail: scans, joins and projections only
+/// (elsewhere the EXISTS form runs).
+fn choose_alternatives(est: &crate::explain::Estimator, p: &mut Plan, level: usize) {
+    fn pick(e: &mut Expr, num_exec: f64) {
+        if let Expr::SubPlan(sp) = e
+            && let Some(alt) = sp.alt.take()
+        {
+            let cost = |s: &SubPlan| s.cost.startup + num_exec * s.cost.per_tuple;
+            if cost(&alt) <= cost(sp) {
+                *sp = alt;
+            }
+        }
+        for c in e.children_mut() {
+            pick(c, num_exec);
+        }
+    }
+    let rows = est.est(p, level).rows;
+    let (quals, tlists, kids): (Vec<&mut Vec<Expr>>, Vec<&mut Vec<Expr>>, Vec<&mut Plan>) = match p
+    {
+        Plan::SeqScan { qual, .. }
+        | Plan::IndexScan { qual, .. }
+        | Plan::BitmapHeapScan { qual, .. }
+        | Plan::TidScan { qual, .. }
+        | Plan::ValuesScan { qual, .. }
+        | Plan::CteScan { qual, .. } => (vec![qual], vec![], vec![]),
+        Plan::SubqueryScan { qual, .. } => (vec![qual], vec![], vec![]),
+        Plan::FunctionScan { qual, child, .. } | Plan::TableFuncScan { qual, child, .. } => (
+            vec![qual],
+            vec![],
+            child.iter_mut().map(|c| &mut **c).collect(),
+        ),
+        Plan::NestLoop {
+            joinqual,
+            qual,
+            outer,
+            inner,
+            ..
+        }
+        | Plan::HashJoin {
+            joinqual,
+            qual,
+            outer,
+            inner,
+            ..
+        }
+        | Plan::MergeJoin {
+            joinqual,
+            qual,
+            outer,
+            inner,
+            ..
+        } => (
+            vec![joinqual, qual],
+            vec![],
+            vec![&mut **outer, &mut **inner],
+        ),
+        Plan::Result { tlist, qual, child } => (
+            vec![qual],
+            vec![tlist],
+            child.iter_mut().map(|c| &mut **c).collect(),
+        ),
+        Plan::Project { tlist, child, .. } => (vec![], vec![tlist], vec![&mut **child]),
+        Plan::Hash { child, .. }
+        | Plan::Material { child, .. }
+        | Plan::Memoize { child, .. }
+        | Plan::Unique { child, .. }
+        | Plan::Sort { child, .. }
+        | Plan::Limit { child, .. }
+        | Plan::LockRows { child, .. }
+        | Plan::Agg { child, .. }
+        | Plan::Gather { child, .. }
+        | Plan::WindowAgg { child, .. } => (vec![], vec![], vec![&mut **child]),
+        Plan::Append { children, .. } => (vec![], vec![], children.iter_mut().collect()),
+        _ => (vec![], vec![], vec![]),
+    };
+    for e in quals.into_iter().flatten() {
+        pick(e, rows * 2.0);
+    }
+    for e in tlists.into_iter().flatten() {
+        pick(e, rows);
+    }
+    for k in kids {
+        choose_alternatives(est, k, level);
+    }
 }
 
 /// A planned subquery: its plan, `plan_params` and level index.
@@ -1100,11 +1195,17 @@ fn replace_correlation(g: &mut Glob, e: &mut Expr) {
     }
 }
 
-/// `make_subplan`: each SubLink in `e` becomes a SubPlan.
+/// Each SubLink in `e` becomes a SubPlan.
 fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
     for c in e.children_mut() {
         convert_sublinks(g, c)?;
     }
+    make_subplan(g, e, None)
+}
+
+/// `make_subplan` of SubLink `e` (`name`: its plan name's prefix, if not
+/// its type's).
+fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>) -> Result<()> {
     let Expr::SubLink(s) = e else {
         return Ok(());
     };
@@ -1120,13 +1221,16 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         return Ok(());
     }
     let ctes_start = g.ctes.len();
-    let plan_name = g.choose_plan_name(sublink_type_name(s.sub_link_type), true);
+    let plan_name = g.choose_plan_name(name.unwrap_or(sublink_type_name(s.sub_link_type)), true);
     g.exists = s.sub_link_type == SubLinkType::Exists;
     // make_subplan: an EXISTS subquery returns no columns
+    let mut simple = None;
     let (plan, pp, level) = if g.exists {
         let mut sub = (*s.subselect).clone();
-        sublinks::simplify_exists(&mut sub);
-        plan_child(g, &sub)?
+        let ok = sublinks::simplify_exists(&mut sub);
+        let r = plan_child(g, &sub)?;
+        simple = ok.then_some(sub);
+        r
     } else {
         plan_child(g, &s.subselect)?
     };
@@ -1199,11 +1303,28 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         typ: s.typ,
         typmod: s.typmod,
         collid: s.collid,
+        alt: None,
     };
     // (cost_subplan)
     if let Some(est) = glob_estimator(g) {
         sp.cost = est.subplan_cost(&sp);
     }
+    // a correlated EXISTS: also as a hashed ANY, if it converts and its
+    // rows fit in hash_mem; setrefs picks one (choose_alternatives)
+    if let Some(sub) = simple
+        && !sp.par_params.is_empty()
+        && g.env.is_some()
+        && let Some(any) = sublinks::exists_to_any(g.cat, &sub)
+    {
+        let mut ae = Expr::SubLink(Box::new(any));
+        make_subplan(g, &mut ae, Some("exists_to_any"))?;
+        if let Expr::SubPlan(a) = ae
+            && a.use_hash_table
+        {
+            sp.alt = Some(a);
+        }
+    }
+    let Expr::SubLink(s) = e else { unreachable!() };
     let out_col = s.out_col;
     let (typ, typmod, collid) = (s.typ, s.typmod, s.collid);
     if let Some(k) = multi_key {

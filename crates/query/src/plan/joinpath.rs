@@ -1295,7 +1295,7 @@ enum Shape {
     /// if that is empty: pathkeys carry no collation).
     Unique {
         child: Rc<Shape>,
-        keys: Vec<(Var, Oid, Oid)>,
+        keys: Vec<(Expr, Oid, Oid)>,
         sort: Option<Vec<Pk>>,
         hash: Option<AggHash>,
     },
@@ -4577,15 +4577,14 @@ impl<'a> Solver<'_, 'a> {
     /// `create_unique_paths` of a semi join's RHS (`compute_semijoin_info`
     /// first: its quals must be equalities of an RHS column and an LHS
     /// expression): sorted (`Unique`) and hashed paths, and their rows.
-    /// ponytail: only plain RHS columns (no projected expressions).
     fn unique_paths(&self, x: &JoinRel, sj: &SemiJoin) -> Option<(Vec<Path>, f64)> {
         if sj.jointype != JoinType::Semi {
             return None;
         }
         let cat = self.est.cat;
-        // (RHS column, btree family, hash and equality functions, the
+        // (RHS expression, btree family, hash and equality functions, the
         // operator's input collation: canonicalize_ec_expression)
-        type Key = (Var, Option<Oid>, Option<(Oid, Oid)>, Oid);
+        type Key = (Expr, Option<Oid>, Option<(Oid, Oid)>, Oid);
         let mut keys: Vec<Key> = Vec::new();
         let (mut all_btree, mut all_hash) = (true, self.en.hashagg);
         for &c in &sj.uniq {
@@ -4611,13 +4610,15 @@ impl<'a> Solver<'_, 'a> {
                 } else {
                     return None;
                 };
-            let Expr::Var(v) = cost::strip(rhs_arg) else {
+            // (the expressions unique-ified mustn't be volatile)
+            let v = cost::strip(rhs_arg);
+            if func_volatility(cat, v, b'v') {
                 return None;
-            };
+            }
             // (a clause whose collation differs from its sides' isn't a
             // merge clause here: its operator's own btree family)
             let family = self.mclause[c].map(|m| m.family).or_else(|| {
-                (op.oprcanmerge && o.inputcollid != v.varcollid)
+                (op.oprcanmerge && o.inputcollid != v.collation())
                     .then(|| {
                         cat.amops_of(o.opno)
                             .filter(|a| a.amopmethod == BTREE_AM_OID && a.amopstrategy == BT_EQUAL)
@@ -4640,14 +4641,14 @@ impl<'a> Solver<'_, 'a> {
             };
             let procs = eqop
                 .filter(|_| self.hashop[c])
-                .and_then(|eq| super::group_hash_procs(cat, eq, v.vartype));
+                .and_then(|eq| super::group_hash_procs(cat, eq, v.typ()));
             all_hash &= procs.is_some();
             if !(all_btree || all_hash) {
                 return None;
             }
             // (a column twice is one key: make_pathkeys_for_sortclauses
             // drops the redundant one)
-            if !(keys.iter()).any(|k| (k.0.varno, k.0.varattno) == (v.varno, v.varattno)) {
+            if !(keys.iter()).any(|k| same_member(&k.0, v)) {
                 keys.push((v.clone(), family, procs, o.inputcollid));
             }
         }
@@ -4657,9 +4658,21 @@ impl<'a> Solver<'_, 'a> {
         // matches initsplan.c compute_semijoin_info: the RHS exposes the
         // join's collation, so input sorted under the column's own
         // collation is not grouped compatibly
-        let relabeled = keys.iter().any(|k| k.3 != k.0.varcollid);
-        let key_exprs: Vec<Expr> = keys.iter().map(|k| Expr::Var(k.0.clone())).collect();
-        let key_refs: Vec<&Expr> = key_exprs.iter().collect();
+        let relabeled = keys.iter().any(|k| k.3 != k.0.collation());
+        let key_refs: Vec<&Expr> = keys.iter().map(|k| &k.0).collect();
+        // (expression keys are projected into the input first:
+        // create_projection_path)
+        let extra: Vec<&Expr> = (key_refs.iter().copied())
+            .filter(|e| !matches!(cost::strip(e), Expr::Var(_)))
+            .collect();
+        let qc = self.est.qual_cost(extra.iter().copied());
+        let width: i32 = extra.iter().map(|e| cost::expr_width(cat, e)).sum();
+        let proj = |e: Est| Est {
+            startup: e.startup + qc.startup,
+            total: e.total + qc.startup + qc.per_tuple * e.rows,
+            rows: e.rows,
+            width: e.width + width,
+        };
         let ci = cheapest_of(&x.paths, false);
         let mut list = Vec::new();
         let mut rows = 0.0;
@@ -4670,7 +4683,7 @@ impl<'a> Solver<'_, 'a> {
                 .filter(|_| !relabeled)
                 .map(|(v, f, _, c)| {
                     let family = f.expect("btree");
-                    let m = self.members.find(&Expr::Var(v.clone()));
+                    let m = self.members.find(v);
                     Pk {
                         vars: m.map_or(Vec::new(), |m| {
                             self.closure(&[m], Some(&x.relids), family, *c)
@@ -4683,7 +4696,7 @@ impl<'a> Solver<'_, 'a> {
                 })
                 .collect();
             if relabeled || sort_pks.iter().all(|pk| !pk.vars.is_empty()) {
-                let fams: Vec<(Var, Oid, Oid)> = keys
+                let fams: Vec<(Expr, Oid, Oid)> = keys
                     .iter()
                     .map(|(v, f, _, c)| (v.clone(), f.expect("btree"), *c))
                     .collect();
@@ -4693,10 +4706,10 @@ impl<'a> Solver<'_, 'a> {
                         continue;
                     }
                     let (input, disabled, pathkeys) = if sorted {
-                        (p.est, p.disabled, p.pathkeys.clone())
+                        (proj(p.est), p.disabled, p.pathkeys.clone())
                     } else {
                         (
-                            self.est.cp.sort(p.est, None),
+                            self.est.cp.sort(proj(p.est), None),
                             p.disabled + !self.en.sort as u32,
                             sort_pks.clone(),
                         )
@@ -4723,7 +4736,11 @@ impl<'a> Solver<'_, 'a> {
         }
         if all_hash {
             let p = &x.paths[ci];
-            let est = self.est.unique_est(p.est, &key_refs, true, LVL);
+            let est = self.est.unique_est(proj(p.est), &key_refs, true, LVL);
+            let est = Est {
+                width: p.est.width,
+                ..est
+            };
             rows = est.rows;
             let cp = self.est.cp;
             let entry = self.est.hash_entry_size(&[], p.est.width);
@@ -5494,6 +5511,7 @@ impl Planner<'_, '_> {
                     })
                     .collect::<Option<_>>()
                     .unwrap_or_default();
+                drop_redundant(&mut solver.query);
                 let pks = |keys: &[super::indxpath::PathKey]| -> Option<Vec<Pk>> {
                     (keys.iter())
                         .map(|pk| {
@@ -5506,7 +5524,11 @@ impl Planner<'_, '_> {
                                 nulls_first: pk.nulls_first,
                             })
                         })
-                        .collect()
+                        .collect::<Option<Vec<Pk>>>()
+                        .map(|mut v| {
+                            drop_redundant(&mut v);
+                            v
+                        })
                 };
                 let unordered = (upper.iter())
                     .map(|set| pks(set).unwrap_or_default())
@@ -5621,7 +5643,9 @@ impl Planner<'_, '_> {
                 relid != 0 && cat.indexes_of(relid).any(|i| i.indpred.is_some())
             })
             .collect();
+        let next_param = Cell::new(nparams);
         let b = Builder {
+            next_param: &next_param,
             partial: &partial_idx,
             cat,
             plans: &plans,
@@ -5643,7 +5667,9 @@ impl Planner<'_, '_> {
         // the cheapest partial path, for partial aggregation
         self.partial = partial.map(|s| b.build(&s));
         self.pw_input = pw_top.map(|(s, keys, colls)| (b.build(&s), keys, colls));
-        Ok(b.build(&best.shape))
+        let plan = b.build(&best.shape);
+        self.g.nparams = next_param.get();
+        Ok(plan)
     }
 }
 
@@ -5773,6 +5799,8 @@ const BTREE_AM_OID: Oid = 403;
 const BT_EQUAL: i16 = 3;
 const BTORDER_PROC: i16 = 1;
 const HASH_AM_OID: Oid = 405;
+/// `varno` of a unique-ified semi join RHS's projected expression keys.
+const UNIQUE_KEY_VARNO: usize = usize::MAX / 2 - 3;
 
 /// A clause a merge join can use (`check_mergejoinable`): `a = b` by an
 /// operator in a btree opfamily whose comparison functions we can run,
@@ -5996,6 +6024,8 @@ struct Builder<'b> {
     kids: &'b [partwise::Kid],
     /// The relations with a partial index.
     partial: &'b BTreeSet<usize>,
+    /// The next executor parameter.
+    next_param: &'b Cell<usize>,
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
@@ -6044,7 +6074,128 @@ pub(super) fn with_phvs(
     }
 }
 
+/// matches pathkeys.c pathkey_is_redundant: a key on a class an earlier
+/// key has sorts nothing more.
+fn drop_redundant(pks: &mut Vec<Pk>) {
+    let mut seen: Vec<Vec<VarKey>> = Vec::new();
+    pks.retain(|p| {
+        let new = !seen.contains(&p.vars);
+        seen.push(p.vars.clone());
+        new
+    });
+}
+
+/// `child` with `extra` computed after its columns (a unique-ified semi
+/// join RHS's expression keys: columns no Var above reads).
+fn project_extra(child: Plan, extra: Vec<Expr>) -> Plan {
+    let (mut tlist, mut layout, child) = match child {
+        Plan::Project {
+            tlist,
+            layout,
+            child,
+        } => (tlist, layout, child),
+        c => {
+            let layout = c.layout();
+            let tlist = (layout.iter())
+                .map(|&(r, a)| crate::analyze::var(r, a, 0, -1, 0))
+                .collect();
+            (tlist, layout, Box::new(c))
+        }
+    };
+    for e in extra {
+        layout.push((UNIQUE_KEY_VARNO, layout.len() as i16));
+        tlist.push(e);
+    }
+    Plan::Project {
+        tlist,
+        layout,
+        child,
+    }
+}
+
 impl Builder<'_> {
+    /// A LATERAL VALUES or function scan `r` under a nested loop: its
+    /// path is parameterized by the outer side, so the join clauses
+    /// movable into it go to its quals (`get_baserel_parampathinfo`,
+    /// `join_clause_is_movable_into`), the outer columns they read as
+    /// parameters (`replace_nestloop_params`). Not a LEFT join's filters.
+    #[allow(clippy::too_many_arguments)]
+    fn push_lateral_quals(
+        &self,
+        inner: &mut Plan,
+        r: usize,
+        outer: &BTreeSet<usize>,
+        jointype: JoinType,
+        joinqual: &mut Vec<Expr>,
+        qual: &mut Vec<Expr>,
+        params: &mut Vec<(usize, Expr)>,
+    ) {
+        let (Plan::ValuesScan { qual: scan, .. } | Plan::FunctionScan { qual: scan, .. }) = inner
+        else {
+            return;
+        };
+        let movable = |c: &Expr| {
+            let vars = c.vars();
+            (vars.iter()).all(|v| v.varlevelsup > 0 || v.varno == r || outer.contains(&v.varno))
+                && vars.iter().any(|v| v.varlevelsup == 0 && v.varno == r)
+                && !func_volatility(self.cat, c, b'v')
+        };
+        // (a class's clause: the outer member first, create_join_clause)
+        let orient = |c: Expr| match &c {
+            Expr::Op(o)
+                if o.args.len() == 2
+                    && varnos(&o.args[0]) == BTreeSet::from([r])
+                    && varnos(&o.args[1]).is_subset(outer)
+                    && (self.clauses.iter().enumerate()).any(|(i, x)| {
+                        self.ec.of.contains_key(&i) && (*x == c || commute(self.cat, x) == c)
+                    }) =>
+            {
+                commute(self.cat, &c)
+            }
+            _ => c,
+        };
+        let mut lists: Vec<&mut Vec<Expr>> = match jointype {
+            JoinType::Inner => vec![joinqual, qual],
+            JoinType::Left | JoinType::Semi | JoinType::Anti => vec![joinqual],
+            _ => Vec::new(),
+        };
+        for list in lists.iter_mut() {
+            let (moved, kept): (Vec<Expr>, Vec<Expr>) = std::mem::take(&mut **list)
+                .into_iter()
+                .partition(|c| movable(c));
+            **list = kept;
+            for c in moved {
+                let mut c = orient(c);
+                crate::nodes::read::map_vars(&mut c, 0, &mut |v, depth| {
+                    if v.varlevelsup != 0 || depth != 0 || v.varno == r {
+                        return None;
+                    }
+                    let found = params.iter().find(|(_, e)| {
+                        matches!(e, Expr::Var(x) if (x.varno, x.varattno) == (v.varno, v.varattno))
+                    });
+                    let id = match found {
+                        Some((id, _)) => *id,
+                        None => {
+                            let id = self.next_param.get();
+                            self.next_param.set(id + 1);
+                            params.push((id, Expr::Var(v.clone())));
+                            id
+                        }
+                    };
+                    Some(Expr::Param(Param {
+                        paramkind: ParamKind::Exec,
+                        paramid: id,
+                        paramtype: v.vartype,
+                        paramtypmod: v.vartypmod,
+                        paramcollid: v.varcollid,
+                        location: Loc(-1),
+                    }))
+                });
+                scan.push(c);
+            }
+        }
+    }
+
     fn exprs(&self, ids: &[usize]) -> Vec<Expr> {
         ids.iter().map(|&i| self.clauses[i].clone()).collect()
     }
@@ -6232,21 +6383,34 @@ impl Builder<'_> {
                 sort,
                 hash,
             } => {
+                // matches planner.c create_final_unique_paths: expression
+                // keys are projected into the input (create_projection_path)
                 let child = self.build(child);
                 let layout = child.layout();
-                let col = |v: &Var| {
-                    (layout.iter())
-                        .position(|l| *l == (v.varno, v.varattno))
-                        .expect("a unique-ified column")
+                let mut extra = Vec::new();
+                let cols: Vec<usize> = (keys.iter())
+                    .map(|(e, _, _)| match cost::strip(e) {
+                        Expr::Var(v) if v.varlevelsup == 0 => (layout.iter())
+                            .position(|l| *l == (v.varno, v.varattno))
+                            .expect("a unique-ified column"),
+                        _ => {
+                            extra.push(e.clone());
+                            layout.len() + extra.len() - 1
+                        }
+                    })
+                    .collect();
+                let projected = !extra.is_empty();
+                let child = match projected {
+                    false => child,
+                    true => project_extra(child, extra),
                 };
-                match hash {
+                let unique = match hash {
                     Some(h) => Plan::Agg {
                         split: crate::nodes::AggSplit::Simple,
                         grouped: false,
-                        group: keys
-                            .iter()
-                            .map(|(v, _, c)| SortKey {
-                                col: col(v),
+                        group: (keys.iter().zip(&cols))
+                            .map(|((_, _, c), &col)| SortKey {
+                                col,
                                 cmp_proc: 0,
                                 reverse: false,
                                 nulls_first: false,
@@ -6261,13 +6425,12 @@ impl Builder<'_> {
                         child: Box::new(child),
                     },
                     None => {
-                        let ukeys = keys
-                            .iter()
-                            .map(|(v, family, c)| SortKey {
-                                col: col(v),
+                        let ukeys = (keys.iter().zip(&cols))
+                            .map(|((e, family, c), &col)| SortKey {
+                                col,
                                 cmp_proc: self
                                     .cat
-                                    .amproc(*family, v.vartype, v.vartype, BTORDER_PROC)
+                                    .amproc(*family, e.typ(), e.typ(), BTORDER_PROC)
                                     .map_or(0, |p| p.amproc),
                                 reverse: false,
                                 nulls_first: false,
@@ -6275,7 +6438,7 @@ impl Builder<'_> {
                             })
                             .collect::<Vec<_>>();
                         let child = match sort {
-                            Some(k) if k.is_empty() => Plan::Sort {
+                            Some(k) if k.is_empty() || projected => Plan::Sort {
                                 keys: ukeys.clone(),
                                 exprs: Vec::new(),
                                 presorted: 0,
@@ -6289,6 +6452,19 @@ impl Builder<'_> {
                             child: Box::new(child),
                         }
                     }
+                };
+                // (the hashed one outputs the input path's target; ponytail:
+                // the sorted one too, stock's shows the keys: nothing above
+                // trims the join columns no one reads)
+                match projected {
+                    false => unique,
+                    true => Plan::Project {
+                        tlist: (layout.iter())
+                            .map(|&(r, a)| crate::analyze::var(r, a, 0, -1, 0))
+                            .collect(),
+                        layout,
+                        child: Box::new(unique),
+                    },
                 }
             }
             Shape::Join {
@@ -6388,20 +6564,8 @@ impl Builder<'_> {
                             inner_unique: *unique,
                         }
                     }
-                    Method::Nest | Method::NestMat | Method::NestParam { .. } => Plan::NestLoop {
-                        jointype: *jointype,
-                        outer: Box::new(outer),
-                        inner: Box::new(if *method == Method::NestMat {
-                            Plan::Material {
-                                child: Box::new(inner),
-                                for_merge: false,
-                            }
-                        } else {
-                            inner
-                        }),
-                        joinqual,
-                        qual,
-                        params: match si.unmemo() {
+                    Method::Nest | Method::NestMat | Method::NestParam { .. } => {
+                        let mut params = match si.unmemo() {
                             Shape::Param(_, pp) => pp.params.clone(),
                             _ => {
                                 // the LATERAL references the outer side supplies
@@ -6413,13 +6577,45 @@ impl Builder<'_> {
                                     .cloned()
                                     .collect()
                             }
-                        },
-                        rows: match method {
-                            Method::NestParam { rows } => Some(*rows),
-                            _ => None,
-                        },
-                        inner_unique: *unique,
-                    },
+                        };
+                        let mut inner = inner;
+                        if *method == Method::Nest
+                            && let Shape::Rel(r, _) = &**si
+                            && self.lparams.contains_key(r)
+                        {
+                            let o = shape_rels(so);
+                            let (jq, q) = (&mut joinqual, &mut qual);
+                            self.push_lateral_quals(
+                                &mut inner,
+                                *r,
+                                &o,
+                                *jointype,
+                                jq,
+                                q,
+                                &mut params,
+                            );
+                        }
+                        Plan::NestLoop {
+                            jointype: *jointype,
+                            outer: Box::new(outer),
+                            inner: Box::new(if *method == Method::NestMat {
+                                Plan::Material {
+                                    child: Box::new(inner),
+                                    for_merge: false,
+                                }
+                            } else {
+                                inner
+                            }),
+                            joinqual,
+                            qual,
+                            params,
+                            rows: match method {
+                                Method::NestParam { rows } => Some(*rows),
+                                _ => None,
+                            },
+                            inner_unique: *unique,
+                        }
+                    }
                 };
                 self.with_phvs(join, &shape_rels(so), &shape_rels(si))
             }

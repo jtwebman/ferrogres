@@ -386,11 +386,51 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 true
             });
         }
+        // the relations under the same lowest nulling outer join
+        let mut side = nulling.clone();
+        side.steps.push(s.path.steps[nulling.steps.len()]);
+        let mut same = BTreeSet::new();
+        rels_of(node_at(q, &side), &mut same);
+        // (a join PlaceHolderVar's: the relations evaluating it)
+        let lateral: Vec<(usize, i16, BTreeSet<usize>)> = (q.placeholders.iter())
+            .filter(|p| !p.eval_at.is_empty())
+            .map(|p| (p.rti, p.attno, p.eval_at.clone()))
+            .collect();
+        let lateral_rels = |e: &Expr| {
+            let mut rels = BTreeSet::new();
+            walk_expr(e, 0, &mut |e, d| {
+                if let Expr::Var(v) = e
+                    && v.varlevelsup == d + 1
+                {
+                    match lateral.iter().find(|p| (p.0, p.1) == (v.varno, v.varattno)) {
+                        Some(p) => rels.extend(&p.2),
+                        None => {
+                            rels.insert(v.varno);
+                        }
+                    }
+                }
+                true
+            });
+            rels
+        };
         for a in &outside | &full {
             let Some(t) = sub.target_list.iter().find(|t| t.resno == a) else {
                 return;
             };
-            if needs_phv(cat, &t.expr) {
+            // matches prepjointree.c pullup_replace_vars_callback: a
+            // LATERAL reference to a relation under the same lowest
+            // nulling outer join (alone, or in a strict expression) needs
+            // no PlaceHolderVar
+            let wrap = match &t.expr {
+                Expr::Var(v) if v.varlevelsup == 1 => !lateral_rels(&t.expr).is_subset(&same),
+                e if !level_varnos(e, 1).is_empty() => {
+                    let nullable =
+                        !level_varnos(e, 0).is_empty() || !lateral_rels(e).is_disjoint(&same);
+                    !nullable || nonstrict(cat, e)
+                }
+                e => needs_phv(cat, e),
+            };
+            if wrap {
                 phv_cols.push(a);
             }
         }

@@ -84,6 +84,7 @@ fn inline_expr(
 ) -> Result<()> {
     if let Expr::SubLink(s) = e {
         inline_query(cat, sp, dt, &mut s.subselect)?;
+        s.volatile_test |= (s.testexpr.as_ref()).is_some_and(|t| volatility(cat, t) == b'v');
     }
     for c in e.children_mut() {
         inline_expr(cat, sp, dt, c, active)?;
