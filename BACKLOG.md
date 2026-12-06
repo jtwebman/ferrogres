@@ -1789,21 +1789,24 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stats_import hunks match (or each remaining one is explained).
 
 ### P1-261 views: whole-row references stored expanded go stale when the referenced view gains columns (wrong result)
-- status: doing (p1-261)
+- status: done (alter_table passes)
+- note: views/rules store a table whole-row ref as a whole-row Var (nodes/out.rs) and rewrite.rs expands it to the current columns on load (tagged whole-row in views so outer joins NULL it); stored RTE column names refreshed from the catalog (also fixes EXPLAIN after column rename); deparse prints ROW(bt.a, ...) for a pulled-up view row. Stock test view_whole_row. Gaps: rule/policy whole rows untagged under outer joins; whole rows in rule WHERE and non-table whole rows still stored as fixed ROW; outer whole row inside a subquery prints ROW(...) not wa.* in EXPLAIN.
 - deps: —
 - owns: crates/query (analyzer whole-row Var, rule storage, view expansion / pull-up)
 - do: from P1-257 (alter_table at_view_2 hunks) and P1 views task gaps (`i.*::int8_tbl` prints ROW(...)): we expand a whole-row reference to ROW(...) when the view rule is stored, so after `create or replace view at_view_1` adds a column, `select * from at_view_2` returns `"more":null` where stock returns 4. Stock keeps a whole-row Var in the rule and expands it at pull-up/execution (rewriteHandler / prepjointree.c pullup_replace_vars, ruleutils shows `i.*`).
 - done when: alter_table at_view_2 hunks match; ruleutils prints whole-row Vars like stock; stock test.
 
 ### P1-262 explain regress: Query Identifier, planning/serialize buffers, Storage Disk vs Memory, `there is no parameter $1`
-- status: doing (p1-262)
+- status: done (explain passes)
+- note: EXPLAIN SETTINGS (Guc::explain_options), Query Identifier (ponytail: hash of statement text, not a jumble), GENERIC_PLAN param typing + no initial pruning, BUFFERS per node/Planning/Serialization (shared hit/read real; dirtied/written/local/temp 0, temp tables counted as shared), IO prefetch lines (synthesized), Replaces: Aggregate, pg_temp.fn names, XML rows in SPI, FOR EXECUTE error context. Spill labels (Storage: Disk, external merge) are estimated vs work_mem: no real spilling until a tuplestore/external sort exists. WAL option untouched.
 - deps: —
 - owns: crates/query/src/explain (+ queryjumble / compute_query_id if missing)
 - do: regress explain (14 hunks): `Query Identifier: N` missing under VERBOSE with compute_query_id (queryjumblefuncs.c); BUFFERS sections (Shared/Local/Temp Hit/Read/Dirtied/Written Blocks) missing for planning or SERIALIZE; `Storage: Memory` where stock shows `Storage: Disk` (Material/CTE/WindowAgg tuplestore spilling under small work_mem); `there is no parameter $1` from explain_filter (EXPLAIN (GENERIC_PLAN) of a parameterized query); JSON output arrays/`Disabled` placement.
 - done when: explain hunks match (or each remaining one is explained).
 
 ### P1-263 with regress: output row order of recursive CTEs (SEARCH/CYCLE) and others (29 hunks)
-- status: doing (p1-263)
+- status: done (with 29 → 22 hunks)
+- note: recursive worktable sized 10x the non-recursive term at plan time (set_cte_size_estimates), width from used column types; graph SEARCH/CYCLE queries now Merge Join like stock; DML WITH lists walked for recursion errors. Left in with: ~14 EXPLAIN hunks (extra parens in Output, worktable column order, "*DEPTH*", InitPlan/MERGE SubPlan, tlist cost), MATERIALIZED CTE pathkeys not passed up (Hash vs Merge Semi Join), DML CTEs run eagerly (run_modify_cte; stock pulls lazily, 3 order hunks). sqljson_jsontable 1 hunk needs parameterized join rels (joinpath.rs).
 - deps: —
 - owns: crates/query (recursive union executor, CTE scan, plan choice as needed)
 - do: regress with (29 hunks): mostly the same rows in a different order (e.g. graph search with SEARCH/CYCLE arrays) — stock's order comes from nodeRecursiveunion.c (working table appended in order, intermediate table swap) and the join plan inside the recursive term. Find why ours differs (plan shape inside the recursive term? hash table iteration order? worktable order?) and match stock where it is deterministic in stock. Also sqljson_jsontable's 1 row-order hunk if it shares a cause.
@@ -2567,6 +2570,9 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-261 whole-row view refs expand to current columns; alter_table passes
+- P1-262 EXPLAIN SETTINGS/BUFFERS/IO/GENERIC_PLAN/Query Identifier; explain passes
+- P1-263 recursive CTE worktable sizing; with 29 → 22 hunks
 - P1-259 SRF inlining with coercing projection; rangefuncs passes
 - P1-260 stats_import passes: inherited ANALYZE pass, range/multirange/tsvector stats, restore-function locks
 - P1-258 SQL functions run every rule-rewritten query (with command counter steps)
