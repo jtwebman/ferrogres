@@ -1741,14 +1741,16 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each item has a stock test matching stock (next to detach_partition_concurrently); detach-partition-concurrently-1..4 and partition-concurrent-attach still pass.
 
 ### P1-255 rangefuncs: non-SETOF SQL functions return every row of their final SELECT (wrong result), other value hunks
-- status: doing (p1-255)
+- status: done (14 → 4 hunks; rest → P1-258, P1-259)
+- note: SqlFnCall::rows stops after the first row for !proretset (fmgr_sql); ROWS FROM coldef lists printed in view defs (ruleutils/query.rs); FunctionScan rescans replay fixed-argument functions' first-run rows (ExecCx::fn_cache, eager; only when another function varies or the scan has a child). Cases added to sql/functions.sql (stock test functions).
 - deps: —
 - owns: crates/query/src/exec/sqlfunc.rs (+ function scan / ordinality as the hunks point)
 - do: regress rangefuncs (14 hunks at 213/243): `getrngfunc4(1)` (sql, proretset = f, prorettype = composite) returns 2 rows where stock returns only the first (functions.c: a non-set SQL function returns the first row of its last statement); same in WITH ORDINALITY, views, ROWS FROM with coldef (getrngfunc6). Further hunks (~640-680, ~1093-1118) show wrong values in function-scan results, ~1794-2324 differ in row counts: find each cause.
 - done when: rangefuncs hunks match (or each remaining one is explained); stock test for the non-SETOF case.
 
 ### P1-256 inherit: missing errors, column names, constraint merging (regress)
-- status: doing (p1-256)
+- status: done (25 → 16 hunks, all EXPLAIN shape)
+- note: ALTER COLUMN TYPE visits each inheritor once (diamond child altered twice → bit_length(integer) error) + `cannot alter inherited column`; NOT ENFORCED merge sets conenforced/convalidated (set_constraint_state enforce: bool), conflict errors on CREATE ... INHERITS / ALTER ... INHERIT, enforced-by-another-parent keeps descendants enforced; DROP NOT NULL recursion checks child ownership. Left: Merge Append over expression indexes, constant-false UPDATE plan, MinMaxAggregate InitPlan, varchar index-qual display, Sort/Append shapes.
 - deps: —
 - owns: crates/query (tablecmds.rs inheritance / constraint merge, analyzer as needed)
 - do: regress inherit (26 hunks): `function bit_length(integer) does not exist` where stock runs; a result column named `test` instead of `aa`; missing `cannot alter inherited column "%s" of relation "%s"`; missing `constraint "%s" conflicts with NOT ENFORCED constraint on relation "%s"` (ours NOTICEs merging); constraint flag rows differ. Work through all hunks.
@@ -1760,6 +1762,34 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (tablecmds.rs, utility.rs lock levels for RENAME, reloptions)
 - do: regress alter_table (23 hunks): ALTER INDEX/TABLE RENAME lock levels shown in pg_locks differ (stock: ShareUpdateExclusiveLock for index rename, AccessExclusiveLock for tables; tablecmds.c RenameRelation / RangeVarCallbackForAlterRelation), missing `unrecognized parameter namespace "%s"`, plus the rest of the hunks.
 - done when: alter_table hunks match (or each remaining one is explained).
+
+### P1-258 SQL functions: statements that rules expand into several queries (rangefuncs)
+- status: doing (p1-258)
+- deps: —
+- owns: crates/query/src/exec/sqlfunc.rs (Prepared), rewrite
+- do: from P1-255. A SQL-function statement on a table with `create rule ... do also insert` errors `a statement that rules turn into other statements here is not supported yet` (rewrite::rewrite); stock (functions.c init_execution_state) runs every query the rewriter produces, RETURNING rows from the original (canSetTag) one. rangefuncs hunks ~1794, ~1816 (insert_tt2).
+- done when: those hunks match; stock test.
+
+### P1-259 planner: inline SQL set-returning functions in FROM (inline_set_returning_function)
+- status: doing (p1-259)
+- deps: —
+- owns: crates/query/src/plan (prep / function RTE inlining)
+- do: from P1-255. Stock replaces a FROM call of a simple LANGUAGE sql SRF (single SELECT, not volatile... see clauses.c inline_set_returning_function conditions) with its body as a subquery, so EXPLAIN shows the body's plan; we show a Function Scan. rangefuncs hunks ~2130, ~2324; likely others in the plan-shape files.
+- done when: those hunks match; stock 0 diffs.
+
+### P1-260 stats_import: pg_restore_relation_stats / pg_restore_attribute_stats / extended stats restore (regress)
+- status: doing (p1-260)
+- deps: —
+- owns: crates/query (statistics import functions, extended statistics), crates/catalog (pg_statistic / pg_statistic_ext_data writes)
+- do: regress stats_import (11 hunks): restore functions don't take ShareUpdateExclusiveLock on the relation (pg_locks rows missing; stat_utils.c / relation_stats.c lock the rel), extended statistics restores leave no rows (0 rows vs 1; extended_stats restore funcs, pg_statistic_ext_data), pg_statistic slots 3-5 (staop/stanumbers/stavalues, stawidth) differ, WARNINGs `statistics object "%s" could not be computed for relation "%s"` where stock is silent. Upstream: src/backend/statistics/relation_stats.c, attribute_stats.c, extended_stats_funcs.c (PG19), stat_utils.c.
+- done when: stats_import hunks match (or each remaining one is explained).
+
+### P1-261 views: whole-row references stored expanded go stale when the referenced view gains columns (wrong result)
+- status: todo
+- deps: —
+- owns: crates/query (analyzer whole-row Var, rule storage, view expansion / pull-up)
+- do: from P1-257 (alter_table at_view_2 hunks) and P1 views task gaps (`i.*::int8_tbl` prints ROW(...)): we expand a whole-row reference to ROW(...) when the view rule is stored, so after `create or replace view at_view_1` adds a column, `select * from at_view_2` returns `"more":null` where stock returns 4. Stock keeps a whole-row Var in the rule and expands it at pull-up/execution (rewriteHandler / prepjointree.c pullup_replace_vars, ruleutils shows `i.*`).
+- done when: alter_table at_view_2 hunks match; ruleutils prints whole-row Vars like stock; stock test.
 
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
@@ -2513,6 +2543,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-256 inherit: all non-plan hunks (ALTER COLUMN TYPE diamonds, NOT ENFORCED merges, DROP NOT NULL ownership)
+- P1-255 rangefuncs: non-SETOF SQL functions return one row; fixed-arg functions replay on rescan
 - P2-51 partition gaps: pending-detach partition keeps its constraint; DETACH CONCURRENTLY no longer loses concurrent DDL; DROP partition locks default
 - P2-50 SSI: bitmap heap scans lock all visible tuples of a page on entry
 - P2-49 a session never waits on its own locks; REINDEX CONCURRENTLY pins relations (create_index no longer hangs)
