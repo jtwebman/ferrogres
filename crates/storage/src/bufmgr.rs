@@ -1762,29 +1762,27 @@ impl Buffers {
     ) -> Option<usize> {
         let sh = self.shared();
         let tag = (rel, fork, blk);
-        loop {
-            if let Some(i) = sh.lookup_pin(&tag, false) {
-                return Some(i);
+        if let Some(i) = sh.lookup_pin(&tag, false) {
+            return Some(i);
+        }
+        match sh.load(smgr, tag).ok()? {
+            Loaded::Mapped(j) => Some(j),
+            Loaded::Fresh {
+                idx: Some(v),
+                page,
+                ok: true,
+            } => {
+                sh.pin_raw(v);
+                sh.put_back(v, page, false);
+                Some(v)
             }
-            match sh.load(smgr, tag).ok()? {
-                Loaded::Mapped(j) => return Some(j),
-                Loaded::Fresh {
-                    idx: Some(v),
-                    page,
-                    ok: true,
-                } => {
-                    sh.pin_raw(v);
-                    sh.put_back(v, page, false);
-                    return Some(v);
-                }
-                Loaded::Fresh {
-                    idx: Some(v), page, ..
-                } => {
-                    sh.put_back_invalid(v, tag, page);
-                    return None;
-                }
-                Loaded::Fresh { idx: None, .. } => return None,
+            Loaded::Fresh {
+                idx: Some(v), page, ..
+            } => {
+                sh.put_back_invalid(v, tag, page);
+                None
             }
+            Loaded::Fresh { idx: None, .. } => None,
         }
     }
 
