@@ -3395,6 +3395,34 @@ impl<'a> Solver<'_, 'a> {
                         pathkeys.clone(),
                     );
                     add_path(plist, p, false);
+                    // consider_parallel_nestloop: and a Memoize over it
+                    // (get_memoize_path, as add_paths)
+                    let blocked = (!rest.is_empty() || !s.filter.is_empty()) && s.unique;
+                    if !blocked
+                        && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s.orels)
+                        && let Some(mp) = self.memoize_path(s, o, &ip, keys, binary)
+                    {
+                        let e = cp.nestloop_ex(
+                            o.est,
+                            mp.est,
+                            self.rescan(&mp),
+                            rows,
+                            qc,
+                            s.factors,
+                            false,
+                        );
+                        let p = self.join_path(
+                            &s2,
+                            Method::NestParam { rows: s.rows },
+                            o,
+                            &mp,
+                            Vec::new(),
+                            e,
+                            off,
+                            pathkeys.clone(),
+                        );
+                        add_path(plist, p, false);
+                    }
                 }
                 if let Some(m) = matpath {
                     let e = cp.nestloop_ex(
