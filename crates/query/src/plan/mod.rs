@@ -107,6 +107,9 @@ pub struct Planned {
     pub nworktables: usize,
     /// Per materialized WITH query: its plan name and query level.
     pub cte_info: Vec<(String, usize)>,
+    /// Per materialized WITH query: the `PARAM_EXEC` parameters of outer
+    /// levels it reads (its `extParam`): a rescan that changes one resets it.
+    pub cte_params: Vec<Vec<usize>>,
     /// What EXPLAIN shows of each query level, in the order the levels
     /// were planned (the statement's own level is last).
     pub levels: Vec<Level>,
@@ -307,6 +310,10 @@ struct Glob<'a> {
     limit_hint: Option<cost::LimitArgs>,
     /// `parallelModeOK` ([`parallel::mode_ok`]).
     parallel_ok: bool,
+    /// Every (level, parameter) [`Glob::param_for`] handed out, in order.
+    param_log: Vec<(usize, usize)>,
+    /// [`Planned::cte_params`].
+    cte_params: Vec<Vec<usize>>,
 }
 
 impl Glob<'_> {
@@ -327,6 +334,7 @@ impl Glob<'_> {
                 id
             }
         };
+        self.param_log.push((lvl, id));
         Expr::Param(Param {
             paramkind: ParamKind::Exec,
             paramid: id,
@@ -439,6 +447,8 @@ fn plan_inner<'a>(
         exists: false,
         limit_hint: None,
         parallel_ok: parallel::mode_ok(cat, env, q),
+        param_log: Vec::new(),
+        cte_params: Vec::new(),
     };
     let (plan, _) = plan_query(&mut g, q)?;
     let plan = parallel::debug_gather(cat, env, g.parallel_ok, plan);
@@ -452,6 +462,7 @@ fn plan_inner<'a>(
             .collect(),
         nworktables: g.nworktables,
         cte_info: g.cte_info,
+        cte_params: g.cte_params,
         levels: g.done_levels,
         expr_stats_denied: Vec::new(),
     })
@@ -633,6 +644,7 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
         }
         let id = g.ctes.len();
         g.ctes.push(None);
+        g.cte_params.push(Vec::new());
         let wt = cte.recursive.then(|| {
             g.nworktables += 1;
             g.nworktables - 1
@@ -651,8 +663,17 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
         ));
         g.recursive = wt;
         let name = g.choose_plan_name(&cte.ctename, false);
+        let logged = g.param_log.len();
         let (p, _, level) = plan_child(g, &cte.query)?;
         g.ctes[id] = Some(p);
+        // the parameters of levels outside the item's own
+        let mut ext: Vec<usize> = (g.param_log[logged..].iter())
+            .filter(|&&(l, _)| l <= cur)
+            .map(|&(_, p)| p)
+            .collect();
+        ext.sort_unstable();
+        ext.dedup();
+        g.cte_params[id] = ext;
         g.cte_info.push((name, level));
         g.level_ctes[cur].push(id);
     }
