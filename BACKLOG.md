@@ -2035,7 +2035,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: FULL-join subqueries with a WHERE pull up (pullup.rs needs FromExpr nodes inside joins; partition_join 6 hunks); parallel partitionwise aggregation (Parallel Append + Gather; partition_aggregate leftovers); eager aggregation inside child joins (eager_aggregate 14); Merge Append sort key from the first matching output column (Builder::sort; partition_join 1410) plus parameterized index scan from a unique-ified right side; intermediate Append costs like stock (3-level FULL join picks partitionwise); parallel nestloop with params under debug_parallel_query (partition_join ~5609).
 
 ### P1-298 scan output column order like stock (lateral refs before join quals, worktable/function scan columns)
-- status: todo
+- status: doing (p1-298)
 - deps: P1-296
 - owns: crates/query/src/plan/ (prepare_scans / needed-column order)
 - done when: scan output columns are added in stock's order: lateral references before join quals (find_lateral_references before deconstruct_jointree; join 5162, subselect 2644/2757), WorkTable scans under SEARCH/CYCLE (with's order-only hunks, if P1-294 didn't fix them), lateral function scan columns (join 9541/9557), LATERAL PHVs at a scan (subselect 2907/2919); join 6653 (pair {i41,i8} stock never builds; LATERAL pair search).
