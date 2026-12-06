@@ -107,7 +107,10 @@ alter type si_drop drop attribute q;
 create function si_dropped() returns setof si_drop language sql stable as 'select a, b from si where a < 3';
 explain (verbose, costs off) select * from si_dropped();
 select * from si_dropped();
-drop function si_setop, si_union, si_sorted, si_dropped;
+create function si_lat(int) returns setof bigint language sql stable as 'select $1 union all select a from si where a > $1 + 17';
+explain (verbose, costs off) select s.a, f from si s, si_lat(s.a) f where s.a < 3;
+select s.a, f from si s, si_lat(s.a) f where s.a < 3 order by 1, 2;
+drop function si_setop, si_union, si_sorted, si_dropped, si_lat;
 drop type si_num, si_drop;
 -- set operations: a sorted UNION serves an ORDER BY prefix; a projection
 -- over a UNION ALL subquery stays a Result
