@@ -191,6 +191,10 @@ pub struct RteName {
     pub group: bool,
     /// `securityQuals` (they order the scan's Filter).
     pub security_quals: Vec<Expr>,
+    /// An inheritance parent with no children left that is scanned itself
+    /// (inherit.rs): the index of its unused member entry, where stock's
+    /// scan of that member takes its name (else 0).
+    pub member: usize,
 }
 
 impl RteName {
@@ -224,6 +228,7 @@ impl RteName {
             },
             group: matches!(rte.kind, RteKind::Group { .. }),
             security_quals: rte.security_quals.clone(),
+            member: 0,
         }
     }
 }
@@ -496,6 +501,22 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let reltarget = std::mem::take(&mut g.last_reltarget);
     let phv_rels = std::mem::take(&mut g.last_phv_rels);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
+    for (i, r) in rtable.iter().enumerate() {
+        if let RteKind::Relation {
+            relid,
+            relkind: b'r',
+            inh: true,
+        } = r.kind
+        {
+            rtes[i].member = (i + 1..rtable.len())
+                .find(|&j| {
+                    matches!(rtable[j].kind, RteKind::Relation { relid: c, inh: false, .. } if c == relid)
+                        && rtable[j].alias.is_none()
+                        && rtable[j].eref.aliasname == r.eref.aliasname
+                })
+                .map_or(0, |j| j + 1);
+        }
+    }
     // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT
     if q.command_type == CmdType::Select
         && q.set_operations.is_none()
@@ -508,6 +529,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
             ctename: None,
             group: false,
             security_quals: Vec::new(),
+            member: 0,
         });
     }
     g.done_levels.push(Level {
@@ -1614,7 +1636,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         epq_marks = (marks.iter().enumerate())
             .map(|(i, m)| (m.0, i, m.2))
             .collect();
-        let at = q.target_list.len() - 1;
+        // (after the other Vars when the target's ctid comes first)
+        let at = q.target_list.len() - usize::from(!merge.as_ref().is_some_and(|m| m.ctid_first));
         q.target_list.splice(
             at..at,
             marks.into_iter().map(|(_, expr, copy)| TargetEntry {
@@ -1989,6 +2012,35 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         if relkind == b'f' {
             return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
         }
+        let mut children = p.inh.remove(&q.result_relation).unwrap_or_default();
+        if !children.is_empty()
+            && matches!(q.command_type, CmdType::Update | CmdType::Delete)
+            && let Plan::Result {
+                tlist,
+                child: Some(c),
+                ..
+            } = &mut plan
+            && matches!(&**c, Plan::Dummy { relids, .. } if relids.len() == 1)
+            && tlist.len() == q.target_list.len()
+        {
+            // grouping_planner: every member was excluded, so the parent is
+            // the one target. Its row identity columns: a partitioned
+            // table's (all partitions pruned, expand_partitioned_rtentry)
+            // are its own ctid; an inheritance tree's are NULL (setrefs.c,
+            // ROWID_VARs of a childless Result).
+            children.clear();
+            let rowid = |name: &str| {
+                (q.target_list.iter()).position(|t| t.resjunk && t.resname.as_deref() == Some(name))
+            };
+            if let (Some(oid), Some(ctid)) = (rowid("tableoid"), rowid("ctid")) {
+                if relkind == b'p' {
+                    tlist.remove(oid);
+                } else {
+                    tlist[oid] = crate::analyze::null_const(26);
+                    tlist[ctid] = crate::analyze::null_const(27);
+                }
+            }
+        }
         plan = Plan::ModifyTable {
             operation: q.command_type,
             relid,
@@ -2004,7 +2056,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             epq_marks,
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
-            children: p.inh.remove(&q.result_relation).unwrap_or_default(),
+            children,
             on_conflict: match &q.on_conflict {
                 Some(oc) => Some(Box::new(OnConflictPlan {
                     action: oc.action,

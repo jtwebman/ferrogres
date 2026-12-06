@@ -323,12 +323,12 @@ impl<'a> Ex<'a> {
     fn resolve(&self, varno: usize, attno: i16, ctx: &'a Plan, lvl: usize) -> Def<'a> {
         errors::check_stack_depth_unwind();
         let a = attno as usize;
-        // The target of UPDATE/DELETE with a single member (setrefs.c
+        // The target of UPDATE/DELETE/MERGE with a single member (setrefs.c
         // removed the Append): its Vars are the member's.
         if let Plan::ModifyTable {
             rti,
             children,
-            operation: CmdType::Update | CmdType::Delete,
+            operation: CmdType::Update | CmdType::Delete | CmdType::Merge,
             ..
         } = &self.p.plan
             && *rti == varno

@@ -158,12 +158,16 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
     let actions = std::mem::take(&mut q.merge_action_list);
     let join_condition = (by_source && marker.is_none()).then_some(cond).flatten();
 
-    // The target's columns, every other Var the actions and RETURNING
-    // read, the source marker, then the target's ctid.
-    let attrs: Vec<catalog::PgAttribute> = match &q.rte(rti).kind {
-        RteKind::Relation { relid, .. } => cat.columns(*relid).to_vec(),
+    // A table's ctid (preptlist.c preprocess_targetlist: an inheritance
+    // parent's row identity comes last, at the expansion), or an expanded
+    // view's columns; every other Var the actions and RETURNING read, the
+    // source marker, then the view's row marker or the parent's ctid.
+    let table = matches!(q.rte(rti).kind, RteKind::Relation { .. });
+    let ctid_first = table && !super::is_inh_parent(cat, &q.rte(rti).kind);
+    let attrs: Vec<catalog::PgAttribute> = match table {
+        true => Vec::new(),
         // an expanded view: the columns of the view's entry
-        _ => cat.columns(relid_of(q)).to_vec(),
+        false => cat.columns(relid_of(q)).to_vec(),
     };
     let mut tl: Vec<TargetEntry> = attrs
         .iter()
@@ -180,6 +184,9 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
             )
         })
         .collect();
+    if ctid_first {
+        tl.push(junk(var(rti, -1, TID, -1, 0), 1, "ctid"));
+    }
     let mut cols: Vec<(usize, i16)> = Vec::new();
     let exprs = actions
         .iter()
@@ -204,11 +211,13 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
     if let Some(m) = &marker {
         tl.push(junk(m.clone(), tl.len() + 1, "?column?"));
     }
-    let ctid = match q.rte(rti).kind {
-        RteKind::Subquery(_) => view_marker(cat, q, rti),
-        _ => var(rti, -1, TID, -1, 0),
-    };
-    tl.push(junk(ctid, tl.len() + 1, "ctid"));
+    if !ctid_first {
+        let ctid = match table {
+            false => view_marker(cat, q, rti),
+            true => var(rti, -1, TID, -1, 0),
+        };
+        tl.push(junk(ctid, tl.len() + 1, "ctid"));
+    }
     q.target_list = tl;
     MergePlan {
         actions,
@@ -216,5 +225,6 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
         source_present: marker,
         join_condition,
         target_rti: rti,
+        ctid_first,
     }
 }

@@ -1699,6 +1699,27 @@ fn run_merge(
     let cat = cx.io.cat;
     let attrs = mt.main.attrs;
     let (natts, rti) = (attrs.len(), mt.rti);
+    // A child row in the layout below: the ctid moved last and the target
+    // row (fetched by it, ExecMergeMatched; NULLs when none matched) first.
+    let with_target = |mt: &Mt, row: &mut Row| -> Result<()> {
+        if m.ctid_first {
+            let ctid = row.remove(0);
+            row.push(ctid);
+        }
+        let n = row.len();
+        let old = match &row[n - 1] {
+            Some(t) => {
+                let toid = match inherited {
+                    true => row[n - 2].as_ref().map_or(mt.relid, |d| d.as_oid()),
+                    false => mt.relid,
+                };
+                mt.old_row(toid, tid_of(t))?
+            }
+            None => None,
+        };
+        row.splice(0..0, old.unwrap_or_else(|| vec![None; natts]));
+        Ok(())
+    };
     // The child row: target columns, then the other Vars.
     let mut jl: Layout = attrs
         .iter()
@@ -1782,6 +1803,7 @@ fn run_merge(
     while let Some(mut input) = node.next(cx)? {
         cx.check_cancel()?;
         cx.epq.latest.set(None);
+        with_target(mt, &mut input)?;
         let copies = take_copies(&mut input);
         // ExecMergeMatched's `lmerge_matched:` (the newest version of a
         // row a concurrent transaction updated) and its NOT MATCHED retry
@@ -1869,14 +1891,15 @@ fn run_merge(
                         let target_rti = (result_rtis.iter().rev())
                             .find(|r| r.0 == toid)
                             .map_or(rti, |r| r.1);
-                        let r = epq_row(cx, child, result_rtis, target_rti, ntid, &copies)?;
-                        let r = r.map(|mut r| {
-                            take_copies(&mut r);
-                            r
-                        });
+                        let mut r = epq_row(cx, child, result_rtis, target_rti, ntid, &copies)?;
+                        // (the newest version is what the target row is read from)
+                        cx.epq.latest.set(Some((toid, ntid)));
+                        if let Some(r) = &mut r {
+                            with_target(mt, r)?;
+                            take_copies(r);
+                        }
                         match r {
                             Some(r) if r.last().is_some_and(Option::is_some) => {
-                                cx.epq.latest.set(Some((toid, ntid)));
                                 let old = std::mem::replace(&mut input, r);
                                 if kind == K::Matched {
                                     was_matched = Some(old);
@@ -1884,6 +1907,7 @@ fn run_merge(
                             }
                             // the target row no longer joins: NOT MATCHED
                             _ => {
+                                cx.epq.latest.set(None);
                                 not_matched = true;
                                 input.extend(
                                     tableoid
