@@ -191,7 +191,7 @@ fn match_locks(
         let owner = cat.rel(relid).map_or(0, |r| r.relowner);
         let mut actions = crate::nodes::read::string_to_rule_actions(&r.ev_action)?;
         for a in actions.iter_mut().flatten() {
-            expand_whole_row_vars(cat, a, &mut Vec::new());
+            expand_whole_row_vars(cat, a, &mut Vec::new(), false);
             complete(cat, sp, a)?;
             crate::aclchk::mark_stored(cat, a, owner);
         }
@@ -1198,7 +1198,7 @@ pub(crate) fn complete_rel_expr(
         },
     ));
     let mut stack = vec![row_templates(cat, &q)];
-    expand_expr(cat, e, &mut stack);
+    expand_expr(cat, e, &mut stack, false);
     let cx = Cx {
         cat,
         sp,
@@ -1255,7 +1255,7 @@ pub(crate) fn view_query(cat: &CatalogSnapshot, sp: &SearchPath, relid: Oid) -> 
         ));
     }
     let mut q = qs.pop().unwrap();
-    expand_whole_row_vars(cat, &mut q, &mut Vec::new());
+    expand_whole_row_vars(cat, &mut q, &mut Vec::new(), true);
     complete(cat, sp, &mut q)?;
     crate::aclchk::mark_stored(cat, &mut q, view_check_as(cat, relid));
     Ok(q)
@@ -2196,24 +2196,44 @@ fn row_templates(cat: &CatalogSnapshot, q: &Query) -> RowTemplates {
 
 /// Replace the whole-row Vars (`varattno` 0) a stored tree may hold with
 /// `ROW(columns)` (see `whole_row_expr` in the analyzer). `stack` holds
-/// the row templates of the enclosing query levels, outermost first.
-fn expand_whole_row_vars(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<RowTemplates>) {
+/// the row templates of the enclosing query levels, outermost first;
+/// `mark` records the whole-row Var in the row (`RowExpr::wholerow`).
+fn expand_whole_row_vars(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    stack: &mut Vec<RowTemplates>,
+    mark: bool,
+) {
     stack.push(row_templates(cat, q));
     for e in q.exprs_mut() {
-        expand_expr(cat, e, stack);
+        expand_expr(cat, e, stack, mark);
     }
     for rte in &mut q.rtable {
-        if let RteKind::Subquery(sq) = &mut rte.kind {
-            expand_whole_row_vars(cat, sq, stack);
+        match &mut rte.kind {
+            RteKind::Subquery(sq) => expand_whole_row_vars(cat, sq, stack, mark),
+            // a table's column names of the day (columns added, renamed
+            // since the tree was stored), as EXPLAIN shows them (ruleutils.c
+            // set_relation_column_names reads the relation, not eref)
+            RteKind::Relation { relid, .. } => {
+                let aliases = rte.alias.as_ref().map_or(&[][..], |a| &a.colnames[..]);
+                let mut next = aliases.iter();
+                rte.eref.colnames = (cat.columns(*relid).iter())
+                    .map(|a| match a.attisdropped {
+                        true => String::new(),
+                        false => next.next().unwrap_or(&a.attname).clone(),
+                    })
+                    .collect();
+            }
+            _ => {}
         }
     }
     for c in &mut q.cte_list {
-        expand_whole_row_vars(cat, &mut c.query, stack);
+        expand_whole_row_vars(cat, &mut c.query, stack, mark);
     }
     stack.pop();
 }
 
-fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<RowTemplates>) {
+fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<RowTemplates>, mark: bool) {
     if let Expr::Var(v) = e
         && v.varattno == 0
         && (v.varlevelsup as usize) < stack.len()
@@ -2231,15 +2251,21 @@ fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<RowTemplates
             row_typeid: *typ,
             row_format: parser::ast::CoercionForm::ImplicitCast,
             colnames: names.clone(),
-            wholerow: Syn(v.varno, 0, v.varlevelsup),
+            // marked for the planner (plan::wholerow) in a view; a rule
+            // action's or policy's Vars get renumbered without it
+            wholerow: if mark {
+                Syn(v.varno, 0, v.varlevelsup)
+            } else {
+                Syn::default()
+            },
             location: Loc(-1),
         });
         return;
     }
     if let Expr::SubLink(s) = e {
-        expand_whole_row_vars(cat, &mut s.subselect, stack);
+        expand_whole_row_vars(cat, &mut s.subselect, stack, mark);
     }
     for c in e.children_mut() {
-        expand_expr(cat, c, stack);
+        expand_expr(cat, c, stack, mark);
     }
 }
