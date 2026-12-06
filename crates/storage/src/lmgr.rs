@@ -795,25 +795,42 @@ impl Transaction {
     /// don't count (GetLockConflicts skips the own backend's).
     // matches src/backend/storage/lmgr/lmgr.c WaitForLockers
     pub fn wait_for_lockers(&self, db: Oid, relid: Oid, mode: i32, peer: u64) -> Result<()> {
-        let got = self.wait_for_lockers_inner(db, relid, mode, peer)?;
+        self.wait_for_lockers_multiple(&[(db, relid)], mode, peer)
+    }
+
+    /// `WaitForLockersMultiple`: [`Self::wait_for_lockers`] on each of
+    /// `rels` (`(db, relid)`), the holders all found before waiting for any.
+    // matches src/backend/storage/lmgr/lmgr.c WaitForLockersMultiple
+    pub fn wait_for_lockers_multiple(
+        &self,
+        rels: &[(Oid, Oid)],
+        mode: i32,
+        peer: u64,
+    ) -> Result<()> {
+        let got = self.wait_for_lockers_inner(rels, mode, peer)?;
         self.retry_after(got, false).map(drop)
     }
 
-    fn wait_for_lockers_inner(&self, db: Oid, relid: Oid, mode: i32, peer: u64) -> Result<Got> {
+    fn wait_for_lockers_inner(&self, rels: &[(Oid, Oid)], mode: i32, peer: u64) -> Result<Got> {
+        let Some(&(db, relid)) = rels.first() else {
+            return Ok(Got::Now);
+        };
         let tag = (db, relid, 0, 0);
         let owner = self.lock_owner;
         let lt = &self.cluster().locks;
         let c = CONFLICTS[mode as usize];
         let holding = |m: &HashMap<RelTag, Entry>, among: Option<&[u64]>| -> Vec<u64> {
-            let Some(e) = m.get(&tag) else {
-                return Vec::new();
-            };
-            (e.granted.iter())
+            let mut v: Vec<u64> = (rels.iter())
+                .filter_map(|&(db, relid)| m.get(&(db, relid, 0, 0)))
+                .flat_map(|e| e.granted.iter())
                 .filter(|&&(o, mk)| {
                     o != owner && o != peer && mk & c != 0 && among.is_none_or(|a| a.contains(&o))
                 })
                 .map(|g| g.0)
-                .collect()
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
         };
         let mut left = holding(&lt.lock(), None);
         if left.is_empty() {

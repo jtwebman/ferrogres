@@ -505,6 +505,10 @@ pub struct Transaction {
     /// Heap reloption `fillfactor` (percent) of the relations written,
     /// where not 100 (the relcache's `rd_options`).
     fillfactors: RefCell<Vec<(RelFileLocator, u8)>>,
+    /// TOAST tables' index lists (`(indexrelid, indisready, indisvalid)`)
+    /// by `(db, toastrelid)`, read while holding the TOAST table's lock
+    /// ([`crate::toast`]).
+    pub(crate) toast_indexes: crate::toast::IndexLists,
     /// `xactStartTimestamp`: microseconds since 2000-01-01 (a timestamptz).
     start_time: Cell<i64>,
     /// Who holds this transaction's relation locks in the shared table.
@@ -585,6 +589,7 @@ impl Transaction {
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
             fillfactors: RefCell::default(),
+            toast_indexes: RefCell::default(),
             start_time: Cell::new(start_time),
             lock_owner: cluster.locks.new_owner(),
             rel_locks: RefCell::default(),
@@ -948,6 +953,17 @@ impl Transaction {
     /// `GetSnapshotData` (`GetTransactionSnapshot` / `GetLatestSnapshot`):
     /// the caller decides when to take a new one.
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_data(true)
+    }
+
+    /// A snapshot that doesn't set our xmin: for the utility statements
+    /// stock runs without one (pquery.c `PlannedStmtRequiresSnapshot`:
+    /// LOCK, SET CONSTRAINTS, ...), which read no table data with it.
+    pub fn unregistered_snapshot(&self) -> Snapshot {
+        self.snapshot_data(false)
+    }
+
+    fn snapshot_data(&self, register: bool) -> Snapshot {
         let own = self.top_xid_if_any();
         let mut st = self.cluster.transam.lock();
         let xmax = st.next_xid as u32;
@@ -966,7 +982,7 @@ impl Transaction {
             .iter()
             .map(|p| p.xid)
             .fold(xmax, |m, x| if xid_precedes(x, m) { x } else { m });
-        if !st.xmins.iter().any(|e| e.0 == self.lock_owner) {
+        if register && !st.xmins.iter().any(|e| e.0 == self.lock_owner) {
             st.xmin_serial += 1;
             let serial = st.xmin_serial;
             st.xmins.push((self.lock_owner, xmin, serial));

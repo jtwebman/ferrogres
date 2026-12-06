@@ -1015,7 +1015,12 @@ impl Session {
             accept_invalidations: self.query.accept_invalidations(self.catalog.clone()),
         });
         // after the lock wait settings: a DEFERRABLE one may wait
-        let snapshot = self.xact.statement_snapshot(xact_snapshot, serializable)?;
+        let snapshot = match self.no_snapshot {
+            // LOCK first in a REPEATABLE READ transaction doesn't fix its
+            // snapshot, and holds back no WaitForOlderSnapshots
+            true => self.xact.tx()?.unregistered_snapshot(),
+            false => self.xact.statement_snapshot(xact_snapshot, serializable)?,
+        };
         // a DETACH CONCURRENTLY the snapshot sees: the partition is gone
         let catalog = (self.catalog).for_snapshot(self.xact.tx()?.cluster(), &snapshot);
         let read_only = self.guc.bool("transaction_read_only");
@@ -1113,7 +1118,20 @@ impl Session {
         self.query
             .nonatomic
             .set(matches!(stmt, Stmt::Call(_) | Stmt::Do(_)) && self.xact.not_in_block());
+        // pquery.c PlannedStmtRequiresSnapshot (transaction control, SET
+        // and SHOW don't get here)
+        self.no_snapshot = matches!(
+            stmt,
+            Stmt::Lock(_)
+                | Stmt::ConstraintsSet(_)
+                | Stmt::Listen(_)
+                | Stmt::Notify(_)
+                | Stmt::Unlisten(_)
+                | Stmt::CheckPoint(_)
+                | Stmt::Wait(_)
+        );
         let r = self.with_query_ctx_retry(|ctx| query::utility::utility(sql, stmt, ctx));
+        self.no_snapshot = false;
         self.query.nonatomic.set(false);
         let r = r?;
         if query::utility::changes_shared_catalogs(stmt) {

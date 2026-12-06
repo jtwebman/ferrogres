@@ -45,6 +45,11 @@ struct ToastRel {
 pub(crate) type RelCache =
     std::sync::Mutex<std::collections::HashMap<(Oid, Oid), (RelFileLocator, Tid, Tid)>>;
 
+/// A transaction's TOAST index lists by `(db, toastrelid)`:
+/// `(indexrelid, indisready, indisvalid)` ([`toast_and_index`]).
+pub(crate) type IndexLists =
+    std::cell::RefCell<std::collections::HashMap<(Oid, Oid), Vec<(Oid, bool, bool)>>>;
+
 type ClassDesc = (Vec<Attr>, [usize; 9]);
 
 /// `pg_class`'s descriptor (up to the last column [`ClassRow`] uses) and
@@ -163,29 +168,80 @@ fn find_class(
     Ok(found)
 }
 
+const PG_INDEX: Oid = 2610;
+
+/// `pg_index` up to `indislive` (all fixed width).
+fn index_desc() -> Vec<Attr> {
+    let cols: [(&str, Oid); 14] = [
+        ("indexrelid", 26),
+        ("indrelid", 26),
+        ("indnatts", 21),
+        ("indnkeyatts", 21),
+        ("indisunique", 16),
+        ("indnullsnotdistinct", 16),
+        ("indisprimary", 16),
+        ("indisexclusion", 16),
+        ("indimmediate", 16),
+        ("indisclustered", 16),
+        ("indisvalid", 16),
+        ("indcheckxmin", 16),
+        ("indisready", 16),
+        ("indislive", 16),
+    ];
+    (cols.iter())
+        .map(|&(name, typid)| {
+            let (len, align) = match typid {
+                26 => (4, b'i'),
+                21 => (2, b's'),
+                _ => (1, b'c'),
+            };
+            Attr {
+                name: name.into(),
+                typid,
+                len,
+                byval: true,
+                align,
+                storage: b'p',
+            }
+        })
+        .collect()
+}
+
+/// A `pg_index` row of [`index_desc`]: `(indexrelid, indrelid,
+/// indisready, indisvalid)`.
+fn index_row(t: &HeapTuple, desc: &[Attr]) -> Result<(Oid, Oid, bool, bool)> {
+    let v = t.deform_with(desc, &mut |_| Ok(Vec::new()))?;
+    let get = |i: usize| v[i].as_ref().ok_or_else(nested);
+    Ok((
+        get(0)?.as_oid(),
+        get(1)?.as_oid(),
+        get(12)?.as_bool(),
+        get(10)?.as_bool(),
+    ))
+}
+
 /// The index of TOAST table `toast` by `pg_index`, for a TOAST table whose
 /// name was changed (allow_system_table_mods): its index isn't then
-/// `<name>_index`. The first two `pg_index` columns are `indexrelid` and
-/// `indrelid`.
+/// `<name>_index`. The first valid one (`toast_open_indexes`: a REINDEX
+/// CONCURRENTLY's new index isn't built yet), else any.
 fn toast_index_oid(c: &Cluster, db: Db, toast: Oid) -> Result<Option<Oid>> {
-    const PG_INDEX: Oid = 2610;
-    let att = |name: &str| Attr {
-        name: name.into(),
-        typid: 26,
-        len: 4,
-        byval: true,
-        align: b'i',
-        storage: b'p',
-    };
-    let desc = [att("indexrelid"), att("indrelid")];
+    let desc = index_desc();
     let loc = c.locator(Some(db), PG_INDEX, "pg_index", PG_INDEX, 0)?;
+    let mut any = None;
     for t in HeapScan::new(c, loc, Vis::Toast)? {
-        let v = t?.deform_with(&desc, &mut |_| Ok(Vec::new()))?;
-        if v[1].as_ref().ok_or_else(nested)?.as_oid() == toast {
-            return Ok(Some(v[0].as_ref().ok_or_else(nested)?.as_oid()));
+        let t = t?;
+        if !class_version_ok(c, &t)? {
+            continue;
+        }
+        let (index, rel, _, valid) = index_row(&t, &desc)?;
+        if rel == toast {
+            if valid {
+                return Ok(Some(index));
+            }
+            any.get_or_insert(index);
         }
     }
-    Ok(None)
+    Ok(any)
 }
 
 /// The file (`relfilenode`, `reltablespace`) of relation `relid` in
@@ -623,11 +679,43 @@ fn locator_of(
 struct ToastRelAndIndex {
     toast: RelFileLocator,
     toastrelid: Oid,
+    /// The valid index: reads and the value ID check go through it.
     index: BtIndex,
+    /// The other ready indexes (a REINDEX CONCURRENTLY's new one): new
+    /// chunks go into them too.
+    others: Vec<BtIndex>,
 }
 
-/// The TOAST table `toast` of `rows` and its index (named
-/// `<toast>_index`, in the same namespace).
+/// `RelationGetIndexList` of TOAST table `toast` as `x` sees `pg_index`:
+/// `(indexrelid, indisready, indisvalid)`.
+fn toast_index_list(
+    x: &Transaction,
+    db: Db,
+    rows: &[ClassRow],
+    toast: Oid,
+) -> Result<Vec<(Oid, bool, bool)>> {
+    let Some(pg_index) = rows.iter().find(|r| r.oid == PG_INDEX) else {
+        return Ok(Vec::new());
+    };
+    let loc = locator_of(x.cluster(), my_xid(x), db, pg_index, None)?;
+    let desc = index_desc();
+    let snap = x.snapshot();
+    let mut out = Vec::new();
+    for t in x.scan(loc, &snap)? {
+        let (index, rel, ready, valid) = index_row(&t?, &desc)?;
+        if rel == toast {
+            out.push((index, ready, valid));
+        }
+    }
+    Ok(out)
+}
+
+/// `table_open(toastrel, RowExclusiveLock)` + `toast_open_indexes`: lock
+/// the TOAST table `toast` of `rows`, then find its indexes. The index
+/// list is cached for as long as the lock is held: a REINDEX CONCURRENTLY
+/// waits for lockers after each of its catalog commits, so a newly taken
+/// lock reads the list again (stock: relcache invalidations accepted when
+/// a lock is first taken). `None` if it has no valid index.
 fn toast_and_index(
     x: &Transaction,
     db: Db,
@@ -635,18 +723,37 @@ fn toast_and_index(
     toast: &ClassRow,
     backend: Option<u32>,
 ) -> Result<Option<ToastRelAndIndex>> {
-    let index_name = format!("{}_index", toast.name);
-    let by_name = rows
-        .iter()
-        .find(|r| r.namespace == toast.namespace && r.name == index_name);
-    let by_oid = || {
-        let ioid = toast_index_oid(x.cluster(), db, toast.oid).ok()??;
-        rows.iter().find(|r| r.oid == ioid)
+    let lock_db = if toast.shared { 0 } else { db.oid };
+    let held = x.holds_relation_lock(lock_db, toast.oid, crate::lmgr::ROW_EXCLUSIVE);
+    x.lock_relation(lock_db, toast.oid, crate::lmgr::ROW_EXCLUSIVE)?;
+    let key = (lock_db, toast.oid);
+    let cached = match held {
+        true => x.toast_indexes.borrow().get(&key).cloned(),
+        false => None,
     };
-    let Some(index) = by_name.or_else(by_oid) else {
+    let list = match cached {
+        Some(l) => l,
+        None => {
+            let l = toast_index_list(x, db, rows, toast.oid)?;
+            x.toast_indexes.borrow_mut().insert(key, l.clone());
+            l
+        }
+    };
+    let row = |oid: Oid| rows.iter().find(|r| r.oid == oid);
+    let Some(valid) = list.iter().find(|i| i.2).and_then(|i| row(i.0)) else {
         return Ok(None);
     };
-    toast_index(x.cluster(), my_xid(x), db, toast, index, backend).map(Some)
+    let (c, xid) = (x.cluster(), my_xid(x));
+    let mut t = toast_index(c, xid, db, toast, valid, backend)?;
+    for &(oid, ready, _) in &list {
+        if ready
+            && oid != valid.oid
+            && let Some(r) = row(oid)
+        {
+            t.others.push(toast_btindex(c, xid, db, toast, r, backend)?);
+        }
+    }
+    Ok(Some(t))
 }
 
 /// TOAST table `toast` and its index `index`, located with transaction
@@ -659,6 +766,23 @@ fn toast_index(
     index: &ClassRow,
     backend: Option<u32>,
 ) -> Result<ToastRelAndIndex> {
+    Ok(ToastRelAndIndex {
+        toast: locator_of(c, xid, db, toast, backend)?,
+        toastrelid: toast.oid,
+        index: toast_btindex(c, xid, db, toast, index, backend)?,
+        others: Vec::new(),
+    })
+}
+
+/// TOAST index `index` of `toast` (columns `chunk_id`, `chunk_seq`).
+fn toast_btindex(
+    c: &Cluster,
+    xid: crate::TransactionId,
+    db: Db,
+    toast: &ClassRow,
+    index: &ClassRow,
+    backend: Option<u32>,
+) -> Result<BtIndex> {
     let att = |name: &str, typid| Attr {
         name: name.into(),
         typid,
@@ -674,20 +798,16 @@ fn toast_index(
         desc: false,
         nulls_first: false,
     };
-    Ok(ToastRelAndIndex {
-        toast: locator_of(c, xid, db, toast, backend)?,
-        toastrelid: toast.oid,
-        index: BtIndex {
-            loc: locator_of(c, xid, db, index, backend)?,
-            name: index.name.clone(),
-            heap_name: toast.name.clone(),
-            atts: vec![att("chunk_id", 26), att("chunk_seq", 23)],
-            keys: vec![key("btoidcmp"), key("btint4cmp")],
-            unique: true,
-            nulls_not_distinct: false,
-            fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
-            deduplicate: true,
-        },
+    Ok(BtIndex {
+        loc: locator_of(c, xid, db, index, backend)?,
+        name: index.name.clone(),
+        heap_name: toast.name.clone(),
+        atts: vec![att("chunk_id", 26), att("chunk_seq", 23)],
+        keys: vec![key("btoidcmp"), key("btint4cmp")],
+        unique: true,
+        nulls_not_distinct: false,
+        fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
+        deduplicate: true,
     })
 }
 
@@ -715,7 +835,13 @@ fn db_of(c: &Cluster, rel: RelFileLocator) -> Db {
 /// Where a relation's out-of-line values go, and its columns'
 /// `attcompression` (0 = the default).
 struct Target {
-    t: ToastRelAndIndex,
+    db: Db,
+    rows: Vec<ClassRow>,
+    /// The TOAST table's position in `rows`.
+    toast: usize,
+    /// The TOAST table and indexes, once a value goes out of line (only
+    /// then is the TOAST table locked).
+    t: std::cell::OnceCell<ToastRelAndIndex>,
     compression: Vec<u8>,
     /// `RelationGetToastTupleTarget`.
     tuple_target: usize,
@@ -741,12 +867,10 @@ fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<T
     }) else {
         return Ok(None);
     };
-    let Some(toast) = rows.iter().find(|r| r.oid == heap.toastrelid) else {
+    let Some(toast) = rows.iter().position(|r| r.oid == heap.toastrelid) else {
         return Ok(None);
     };
-    let Some(t) = toast_and_index(x, db, &rows, toast, rel.backend)? else {
-        return Ok(None);
-    };
+    let (heap_oid, tuple_target) = (heap.oid, heap.tuple_target);
 
     // attcompression: ponytail: a pg_attribute scan per toasted write;
     // needs the relcache's tuple descriptor to avoid it.
@@ -769,7 +893,7 @@ fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<T
         let tup = tup?;
         let v = tup.deform_with(&adesc[..n], &mut |_| Err(nested()))?;
         let get = |i: usize| v[i].as_ref().ok_or_else(nested);
-        if get(rel_i)?.as_oid() != heap.oid {
+        if get(rel_i)?.as_oid() != heap_oid {
             continue;
         }
         let num = get(num_i)?.as_i16();
@@ -777,9 +901,12 @@ fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<T
             compression[num as usize - 1] = get(comp_i)?.as_char();
         }
     }
-    let tuple_target = heap.tuple_target.unwrap_or(TOAST_TUPLE_THRESHOLD);
+    let tuple_target = tuple_target.unwrap_or(TOAST_TUPLE_THRESHOLD);
     Ok(Some(Target {
-        t,
+        db,
+        rows,
+        toast,
+        t: Default::default(),
         compression,
         tuple_target,
     }))
@@ -911,9 +1038,6 @@ fn save_datum(
     old: Option<Oid>,
 ) -> Result<Vec<u8>> {
     let c = x.cluster();
-    // table_open(toastrel, RowExclusiveLock): a REINDEX CONCURRENTLY of the
-    // TOAST table waits for us.
-    x.lock_relation(t.toast.db, t.toastrelid, crate::lmgr::ROW_EXCLUSIVE)?;
     let (rawsize, extinfo) = if compressed {
         let tcinfo = u32::from_le_bytes(data[..4].try_into().unwrap());
         let extsize = tcinfo & types::varlena::EXTSIZE_MASK;
@@ -948,13 +1072,16 @@ fn save_datum(
             Some(Datum::from_bytes(chunk)),
         ];
         let tid = crate::heapam::insert(x, t.toast, &desc, &vals)?;
-        nbtree::insert::insert(x, &t.index, t.toast, &vals[..2], tid, true, &|| {
-            error!(
-                sqlstate::UNIQUE_VIOLATION,
-                "duplicate key value violates unique constraint \"%s\"",
-                t.index.name.as_str()
-            )
-        })?;
+        // every ready index (toast_save_datum)
+        for index in std::iter::once(&t.index).chain(&t.others) {
+            nbtree::insert::insert(x, index, t.toast, &vals[..2], tid, true, &|| {
+                error!(
+                    sqlstate::UNIQUE_VIOLATION,
+                    "duplicate key value violates unique constraint \"%s\"",
+                    index.name.as_str()
+                )
+            })?;
+        }
     }
     let mut p = vec![0x01, 18];
     p.extend_from_slice(&rawsize.to_le_bytes());
@@ -1087,7 +1214,18 @@ pub(crate) fn toast_tuple(
         Ok(())
     };
     let externalize = |cols: &mut [Col], i: usize| -> Result<()> {
-        let t = &tgt.as_ref().expect("checked by the caller").t;
+        let tg = tgt.as_ref().expect("checked by the caller");
+        if tg.t.get().is_none() {
+            let toast = &tg.rows[tg.toast];
+            let Some(t) = toast_and_index(x, tg.db, &tg.rows, toast, rel.backend)? else {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "no valid index found for toast relation with Oid %u", toast.oid
+                ));
+            };
+            let _ = tg.t.set(t);
+        }
+        let t = tg.t.get().unwrap();
         cols[i].flags |= TOASTCOL_IGNORE;
         // tai_oldexternal: the value ID it had in the table being rewritten
         let old = match values[i].as_ref() {
@@ -1189,8 +1327,6 @@ pub(crate) fn delete_values(
         let Some(t) = toast_and_index(x, db, &rows, toast, rel.backend)? else {
             continue;
         };
-        // table_open(toast, RowExclusiveLock)
-        x.lock_relation(t.toast.db, t.toastrelid, crate::lmgr::ROW_EXCLUSIVE)?;
         let tids: Vec<Tid> = BtScan::new(c, &t.index, vec![chunk_id_key(p.valueid)], false)
             .map(|r| r.map(|(tid, _)| tid))
             .collect::<Result<_>>()?;

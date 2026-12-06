@@ -3554,18 +3554,12 @@ fn reindex_all(
     }
     // btree indexes of permanent tables build in phases
     // ([`reindex_concurrently`]); the others the plain way, below.
-    // ponytail: btree only, as CREATE INDEX CONCURRENTLY. TOAST indexes too
-    // go the plain way: TOAST writes insert into one index only, and the
-    // phased build's WaitForOlderSnapshots would wait for every
-    // transaction that ran a statement (our xmin stays until it ends), so
-    // reindex-concurrently-toast's REINDEX behind an idle LOCK would hang.
+    // ponytail: btree only, as CREATE INDEX CONCURRENTLY.
     let (phased, indexes): (Vec<_>, Vec<_>) = indexes.into_iter().partition(|&(i, _)| {
         concurrent
             && ctx.session.xact_end.is_some()
             && cat.rel_am(i) == crate::analyze::BTREE_AM_OID
-            && cat
-                .rel(i)
-                .is_some_and(|r| r.relpersistence != b't' && r.relnamespace != 99)
+            && cat.rel(i).is_some_and(|r| r.relpersistence != b't')
     });
     let _pinned = concurrent.then(|| {
         let mut v: Vec<Oid> = indexes.iter().map(|&(i, _)| heap(i)).collect();
@@ -3724,12 +3718,11 @@ fn reindex_concurrently(
         pairs.push((old, new));
     }
     let peer = session.owner();
-    let wait_all = |mode: i32| -> Result<()> {
-        for &h in &heaps {
-            crate::lockcmds::wait_for_lockers(ctx, h, mode, peer)?;
-        }
-        Ok(())
-    };
+    // WaitForLockersMultiple: the holders on all the tables at once
+    let heap_tags: Vec<(Oid, Oid)> = (heaps.iter())
+        .map(|&h| (crate::lockcmds::lock_db(ctx, h), h))
+        .collect();
+    let wait_all = |mode: i32| x.wait_for_lockers_multiple(&heap_tags, mode, peer);
     let (olds, news): (Vec<Oid>, Vec<Oid>) = pairs.iter().copied().unzip();
     let mut cat = commit_and_restart(ctx, snap)?;
     // Phase 2: wait out the writers that may not know the copies, then
