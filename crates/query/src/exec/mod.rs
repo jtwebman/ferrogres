@@ -105,7 +105,8 @@ pub struct ExecCx<'a> {
     /// Bumped whenever a `PARAM_EXEC` value is set.
     pub(crate) param_gen: std::cell::Cell<u64>,
     /// Rows of FunctionScan calls whose arguments never change, by call.
-    pub(crate) fn_cache: RefCell<std::collections::HashMap<usize, Rc<Vec<Row>>>>,
+    pub(crate) fn_cache:
+        RefCell<std::collections::HashMap<usize, Rc<RefCell<tuplestore::Tuplestore>>>>,
     /// Initplan values (uncorrelated SubPlans: by plan and MULTIEXPR
     /// column) with the [`Self::param_gen`] they were computed at: stock
     /// computes an initplan once, until a parameter changes
@@ -818,7 +819,6 @@ pub struct FunctionScan {
     /// change between rescans, so later scans replay the first run's rows
     /// (ExecReScanFunctionScan only re-runs the functions whose parameters
     /// changed; the others rewind their result store).
-    /// ponytail: collected eagerly, so only in scans where another function does change.
     fixed: Vec<Option<usize>>,
     ordinality: Option<i64>,
     qual: Vec<ExprState>,
@@ -1372,17 +1372,22 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let input = layout_of(&layout[..width]);
             let f = |p, c: Option<Oid>| expr::collated_support(cat, p, c.unwrap_or(0));
             let hash = match hashed {
-                Some(h) => Some((
-                    tuplehash::Keys(
-                        (group.iter().zip(&h.procs))
-                            .map(|(k, &(hf, eq))| {
-                                Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
-                            })
-                            .collect::<Result<_>>()?,
-                    ),
-                    h.nbuckets,
-                    h.partitions,
-                )),
+                Some(h) => Some(agg::HashPlan {
+                    sets: vec![agg::Hashed {
+                        keys: tuplehash::Keys(
+                            (group.iter().zip(&h.procs))
+                                .map(|(k, &(hf, eq))| {
+                                    Ok((k.col, f(hf, k.collation)?, f(eq, k.collation)?))
+                                })
+                                .collect::<Result<_>>()?,
+                        ),
+                        nbuckets: h.nbuckets,
+                        groups: h.groups,
+                        cols: Vec::new(),
+                    }],
+                    planned: h.partitions,
+                    entry: h.entry,
+                }),
                 None => None,
             };
             let sets = match sets {
@@ -1529,11 +1534,10 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 });
                 v
             };
-            let mixed = child.is_some() || functions.iter().any(|f| varies(&f.funcexpr));
             let mut fixed = Vec::new();
             for f in functions {
                 let key = &f.funcexpr as *const _ as usize;
-                fixed.push((mixed && !varies(&f.funcexpr)).then_some(key));
+                fixed.push((!varies(&f.funcexpr)).then_some(key));
                 let call = match &f.funcexpr {
                     crate::nodes::Expr::Const(c) if c.consttype == 25 && !f.coldefs.is_empty() => {
                         // (RteKind::Enr: the call is the table's name)
@@ -2036,22 +2040,30 @@ impl<'a> Node {
                     let mut rows = Vec::with_capacity(f.calls.len());
                     for (i, (c, _)) in f.calls.iter().enumerate() {
                         let it: funcs::Rows = match c {
-                            FromCall::Set(s) if f.fixed[i].is_some() => {
-                                let key = f.fixed[i].unwrap();
-                                let hit = cx.fn_cache.borrow().get(&key).cloned();
-                                let rows = match hit {
-                                    Some(r) => r,
+                            FromCall::Set(s) => {
+                                // ExecMakeTableFunctionResult: every call's
+                                // rows into its own tuplestore first
+                                let hit =
+                                    f.fixed[i].and_then(|k| cx.fn_cache.borrow().get(&k).cloned());
+                                let store = match hit {
+                                    Some(t) => t,
                                     None => {
-                                        let all =
-                                            s.start(&input, cx)?.collect::<Result<Vec<Row>>>()?;
-                                        let r = Rc::new(all);
-                                        cx.fn_cache.borrow_mut().insert(key, r.clone());
-                                        r
+                                        let mut t = tuplestore::Tuplestore::new(cx)?;
+                                        for r in s.start(&input, cx)? {
+                                            cx.check_cancel()?;
+                                            t.put(r?)?;
+                                        }
+                                        let t = Rc::new(RefCell::new(t));
+                                        if let Some(k) = f.fixed[i] {
+                                            cx.fn_cache.borrow_mut().insert(k, t.clone());
+                                        }
+                                        t
                                     }
                                 };
-                                Box::new((0..rows.len()).map(move |i| Ok(rows[i].clone())))
+                                Box::new(
+                                    (0..).map_while(move |i| store.borrow_mut().get(i).transpose()),
+                                )
                             }
-                            FromCall::Set(s) => s.start(&input, cx)?,
                             FromCall::Value(e, expected) => {
                                 let v = e.eval(&input, cx, None)?;
                                 let r = match expected {

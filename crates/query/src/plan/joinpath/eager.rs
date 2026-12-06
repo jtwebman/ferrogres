@@ -716,6 +716,8 @@ impl Solver<'_, '_> {
                 procs,
                 nbuckets: cp.hashagg_buckets(entry, ng, aggs.len()),
                 partitions: cp.hash_agg_set_limits(entry, ng).2,
+                groups: ng,
+                entry,
             });
             Est {
                 startup: startup + s,

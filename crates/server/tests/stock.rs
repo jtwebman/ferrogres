@@ -12875,6 +12875,18 @@ fn work_mem_spill_store() {
     );
 }
 
+/// `sql/work_mem_spill_more.sql` (P2-57: scroll and WITH HOLD cursor
+/// stores, function scans, lazily read window partitions, sorts inside
+/// aggregates and incremental sorts past work_mem); both protocols.
+#[test]
+fn work_mem_spill_more() {
+    difftest_file(
+        "work_mem_spill_more.sql",
+        include_str!("sql/work_mem_spill_more.sql"),
+        10,
+    );
+}
+
 /// `sql/agg_partial.sql` (P1-267: Finalize Agg combining partial states,
 /// shared transition states, count(x) to count(*), useless GROUP BY
 /// columns, partitionwise aggregation); plans and results, both protocols.

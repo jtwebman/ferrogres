@@ -51,14 +51,17 @@ pub enum Extra {
     },
 }
 
-/// `IncrementalSortGroupInfo` (memory only: sorts never spill).
+/// `IncrementalSortGroupInfo`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GroupInfo {
     pub count: u64,
-    /// `TuplesortMethod` bits: 1 top-N heapsort, 2 quicksort.
+    /// `TuplesortMethod` bits: 1 top-N heapsort, 2 quicksort, 4 external
+    /// sort, 8 external merge.
     pub methods: u32,
     pub total_kb: u64,
     pub max_kb: u64,
+    pub total_disk_kb: u64,
+    pub max_disk_kb: u64,
 }
 
 /// `Instrumentation`.

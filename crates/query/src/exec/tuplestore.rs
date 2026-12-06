@@ -122,6 +122,11 @@ impl Tuplestore {
         self.count
     }
 
+    /// `tuplestore_in_memory`.
+    pub(crate) fn is_in_memory(&self) -> bool {
+        self.disk.is_none()
+    }
+
     /// `tuplestore_puttupleslot`.
     // matches src/backend/utils/sort/tuplestore.c tuplestore_puttuple_common
     pub(crate) fn put(&mut self, row: Row) -> Result<()> {

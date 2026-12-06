@@ -6,10 +6,12 @@
 //! A [`Portal`] keeps its executor ([`exec::Node`] owns its scans) between
 //! calls; the extended protocol's Execute with a row limit resumes it the
 //! same way FETCH does. Moving backward reads rows kept as they came: a
-//! SCROLL portal keeps every row it read (stock rescans backward, or puts
-//! a Material on top when the plan can't), a NO SCROLL one none. WITH
-//! HOLD cursors run to the end at commit (`PersistHoldablePortal`).
+//! SCROLL portal keeps every row it read in a tuplestore spilling past
+//! `work_mem` (stock rescans backward, or puts a Material on top when the
+//! plan can't), a NO SCROLL one none. WITH HOLD cursors run to the end at
+//! commit into the same store (`PersistHoldablePortal`'s `holdStore`).
 
+use crate::exec::tuplestore::Tuplestore;
 use crate::exec::{self, ExecCx, ExecState, Node, expr::Row};
 use crate::utility::UtilityResult;
 use crate::{Prepared, QueryCtx, Session};
@@ -19,7 +21,6 @@ use parser::ast::{
     CURSOR_OPT_NO_SCROLL, CURSOR_OPT_SCROLL, ClosePortalStmt, DeclareCursorStmt, FETCH_ALL,
     FetchDirection, FetchStmt, RawStmt, Stmt,
 };
-use std::collections::VecDeque;
 use std::rc::Rc;
 use storage::{Oid, Snapshot, Tid, Transaction};
 use types::Datum;
@@ -45,10 +46,11 @@ pub struct Portal {
     /// The executor, while it may return more rows.
     node: Option<Node>,
     state: ExecState,
-    /// Rows read and kept: all of them (SCROLL), or those not returned
-    /// yet (NO SCROLL, after WITH HOLD ran it to the end).
-    store: VecDeque<(Row, CurTid)>,
-    /// Rows before `store[0]`.
+    /// Rows read and kept, each with its [`CurTid`] (see [`put_row`]):
+    /// all of them (SCROLL), or those not returned yet (NO SCROLL, after
+    /// WITH HOLD ran it to the end; trimmed as they are).
+    store: Tuplestore,
+    /// Rows before the store's row 0.
     skip: usize,
     /// The executor's position: 0 before the first row, k on row k,
     /// one past the last after running off the end.
@@ -84,20 +86,22 @@ impl Portal {
     ) -> Result<Portal> {
         crate::aclchk::check(ctx, &p.perms)?;
         let mut state = ExecState::default();
-        let mut store = VecDeque::new();
-        let node = {
+        let (node, store) = {
             let mut cx = crate::exec_cx(&p, ctx);
             cx.ext_params = ext;
+            let mut store = Tuplestore::new(&cx)?;
             // PORTAL_ONE_RETURNING: run to completion, keep the rows
             let node = if let crate::nodes::Plan::ModifyTable { .. } = p.plan.plan {
                 let (_, rows) = exec::modify::run(&cx, &p.plan.plan)?;
-                store.extend(rows.into_iter().map(|r| (r, None)));
+                for r in rows {
+                    put_row(&mut store, r, None)?;
+                }
                 None
             } else {
                 Some(exec::init(&cx, &p.plan.plan)?)
             };
             cx.swap_state(&mut state);
-            node
+            (node, store)
         };
         Ok(Portal {
             prepared: p,
@@ -149,21 +153,20 @@ impl Portal {
     }
 
     /// Row `k` (1-based) if kept.
-    fn stored(&self, k: usize) -> Option<(Row, CurTid)> {
-        (k > self.skip)
-            .then(|| self.store.get(k - self.skip - 1).cloned())
-            .flatten()
+    fn stored(&mut self, k: usize) -> Result<Option<(Row, CurTid)>> {
+        if k <= self.skip {
+            return Ok(None);
+        }
+        Ok(self.store.get(k - self.skip - 1)?.map(get_row))
     }
 
     fn forward_row(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
         let k = self.cur + 1;
-        let kept = if self.scroll() {
-            self.stored(k)
-        } else if k == self.skip + 1 {
-            self.store.pop_front().inspect(|_| self.skip += 1)
-        } else {
-            None
-        };
+        let kept = self.stored(k)?;
+        if !self.scroll() && kept.is_some() {
+            // (NO SCROLL: a row returned is never read again)
+            self.store.trim(k - self.skip);
+        }
         if let Some((r, t)) = kept {
             self.cur = k;
             self.cur_tid = t;
@@ -186,21 +189,21 @@ impl Portal {
         self.cur_tid = t;
         self.cur_locked = self.node.as_ref().map_or_else(Vec::new, Node::locked_tids);
         if self.scroll() {
-            self.store.push_back((r.clone(), t));
+            put_row(&mut self.store, r.clone(), t)?;
         } else {
             self.skip += 1;
         }
         Ok(Some(r))
     }
 
-    fn backward_row(&mut self) -> Option<Row> {
+    fn backward_row(&mut self) -> Result<Option<Row>> {
         self.cur = self.cur.saturating_sub(1);
-        let (r, t) = self.stored(self.cur).unzip();
+        let (r, t) = self.stored(self.cur)?.unzip();
         self.cur_tid = t.flatten();
         if r.is_none() {
             self.cur = 0;
         }
-        r
+        Ok(r)
     }
 
     /// `ExecutorRun` in a direction: up to `count` rows (0 = all) to
@@ -219,7 +222,7 @@ impl Portal {
                 let r = if forward {
                     this.forward_row(cx)?
                 } else {
-                    this.backward_row()
+                    this.backward_row()?
                 };
                 let Some(r) = r else { break };
                 n += 1;
@@ -406,12 +409,35 @@ impl Portal {
         self.with_cx(ctx, |this, cx| {
             while let Some(r) = this.node.as_mut().unwrap().next(cx)? {
                 cx.check_cancel()?;
-                this.store.push_back((r, None));
+                put_row(&mut this.store, r, None)?;
             }
             this.node = None;
             Ok(())
         })
     }
+}
+
+/// Keep `r` with its table row: one more column, the table's OID, block
+/// and offset (10 bytes), or NULL.
+fn put_row(store: &mut Tuplestore, mut r: Row, t: CurTid) -> Result<()> {
+    r.push(t.map(|(oid, (blk, off))| {
+        let mut b = [0; 10];
+        b[..4].copy_from_slice(&oid.to_le_bytes());
+        b[4..8].copy_from_slice(&blk.to_le_bytes());
+        b[8..].copy_from_slice(&off.to_le_bytes());
+        Datum::from_bytes(b.to_vec())
+    }));
+    store.put(r)
+}
+
+/// A row [`put_row`] kept.
+fn get_row(mut r: Row) -> (Row, CurTid) {
+    let t = r.pop().flatten().map(|d| {
+        let b = d.as_bytes();
+        let u = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        (u(0), (u(4), u16::from_le_bytes([b[8], b[9]])))
+    });
+    (r, t)
 }
 
 /// A SQL cursor: a visible portal with a name.

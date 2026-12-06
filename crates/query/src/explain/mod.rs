@@ -1886,12 +1886,18 @@ impl<'a> Ex<'a> {
     /// Sort or group keys of `child`'s output columns.
     /// `show_incremental_sort_group_info`.
     fn incsort_group(&mut self, g: &crate::exec::instr::GroupInfo, label: &str) {
-        let methods: Vec<String> = [(1, "top-N heapsort"), (2, "quicksort")]
-            .into_iter()
-            .filter(|(b, _)| g.methods & b != 0)
-            .map(|(_, m)| m.to_string())
-            .collect();
+        let methods: Vec<String> = [
+            (1, "top-N heapsort"),
+            (2, "quicksort"),
+            (4, "external sort"),
+            (8, "external merge"),
+        ]
+        .into_iter()
+        .filter(|(b, _)| g.methods & b != 0)
+        .map(|(_, m)| m.to_string())
+        .collect();
         let avg = (g.total_kb / g.count) as i64;
+        let avg_disk = (g.total_disk_kb / g.count) as i64;
         if self.out.format == Format::Text {
             self.out.indent_text();
             let s = if methods.len() > 1 { "s" } else { "" };
@@ -1904,6 +1910,12 @@ impl<'a> Ex<'a> {
                 self.out.buf.push_str(&format!(
                     "  Average Memory: {avg}kB  Peak Memory: {}kB",
                     g.max_kb
+                ));
+            }
+            if g.max_disk_kb > 0 {
+                self.out.buf.push_str(&format!(
+                    "  Average Disk: {avg_disk}kB  Peak Disk: {}kB",
+                    g.max_disk_kb
                 ));
             }
             self.out.buf.push('\n');
@@ -1919,6 +1931,15 @@ impl<'a> Ex<'a> {
                 self.out.integer("Average Sort Space Used", Some("kB"), avg);
                 self.out
                     .integer("Peak Sort Space Used", Some("kB"), g.max_kb as i64);
+                self.out.close_group("Sort Space", true);
+            }
+            if g.max_disk_kb > 0 {
+                self.out
+                    .open_group("Sort Space", Some("Sort Space Disk"), true);
+                self.out
+                    .integer("Average Sort Space Used", Some("kB"), avg_disk);
+                self.out
+                    .integer("Peak Sort Space Used", Some("kB"), g.max_disk_kb as i64);
                 self.out.close_group("Sort Space", true);
             }
             self.out.close_group("Incremental Sort Groups", true);
