@@ -12504,6 +12504,15 @@ fn agg_window_plans() {
     );
 }
 
+/// `sql/small_plans2.sql` (P1-301: sorted grouping order of a subquery,
+/// join-alias GROUP BY deparse, MIN/MAX costs, parallel UNION ALL
+/// aggregation, ICU ANALYZE, var = var estimates, COLLATE sort keys,
+/// GROUPING() InitPlans); results and plans, both protocols.
+#[test]
+fn small_plans2() {
+    difftest_file("small_plans2.sql", include_str!("sql/small_plans2.sql"), 40);
+}
+
 /// `sql/incremental_sort.sql` (P1-154: Incremental Sort over sorted
 /// subqueries, index prefixes and window orders; bounded sorts, rescans,
 /// EXPLAIN ANALYZE group info); results and plans, both protocols.
