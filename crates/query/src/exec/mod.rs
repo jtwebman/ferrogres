@@ -1256,6 +1256,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             sets,
             layout,
             split,
+            grouped,
             child,
         } => {
             let width = layout.len() - aggs.len() - grouping.len();
@@ -1353,6 +1354,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 width,
                 pending: None,
                 done: false,
+                grouped: *grouped,
             }))
         }
         Plan::WindowAgg {

@@ -1371,6 +1371,8 @@ pub struct AggNode {
     /// The first row of the next group, already read.
     pub(super) pending: Option<Row>,
     pub(super) done: bool,
+    /// `AGG_SORTED` with no keys: no row for no input.
+    pub(super) grouped: bool,
 }
 
 impl<'a> AggNode {
@@ -1624,7 +1626,9 @@ impl<'a> AggNode {
             Some(r) => Some(r),
             None => self.child.next(cx)?,
         };
-        if first.is_none() && !self.group.is_empty() {
+        // matches nodeAgg.c agg_retrieve_direct: only AGG_PLAIN makes a
+        // row of no input
+        if first.is_none() && (self.grouped || !self.group.is_empty()) {
             self.done = true;
             return Ok(None);
         }

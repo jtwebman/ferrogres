@@ -4510,6 +4510,16 @@ impl Planner<'_, '_> {
         let mut top = b.problem(&nodes, pool, true);
         b.reconsider();
         throw_back_order(&mut top, &b.oj);
+        // the top domain's classes with a constant, which base_clauses
+        // turns into restrictions: GROUP BY / ORDER BY keys in them are
+        // redundant (pathkey_is_redundant)
+        self.group_ecs = (b.ecs.0.iter())
+            .filter(|ec| ec.domain == 1 && ec.has_const())
+            .map(|ec| {
+                let es = ec.members.iter().map(|m| m.expr.clone()).collect();
+                (es, ec.families.clone(), ec.coll)
+            })
+            .collect();
         b.base_clauses(&mut top);
         if b.too_big {
             return None;
@@ -4639,13 +4649,14 @@ impl Planner<'_, '_> {
             .filter(|(r, _)| !nulls.contains(r))
             .flat_map(|(_, qs)| qs.iter().cloned())
             .collect();
-        self.group_ecs = (ecs.iter())
+        let classes = (ecs.iter())
             .filter(|ec| ec.domain == 1)
             .map(|ec| {
                 let es = ec.members.iter().map(|m| m.expr.clone()).collect();
                 (es, ec.families.clone(), ec.coll)
             })
-            .collect();
+            .collect::<Vec<_>>();
+        self.group_ecs.extend(classes);
         for (k, ec) in ecs.into_iter().enumerate() {
             let keys: Vec<VarKey> = (ec.members.iter())
                 .map(|m| members.add(&m.expr, m.typ))
@@ -5549,6 +5560,7 @@ impl Builder<'_> {
                 match hash {
                     Some(h) => Plan::Agg {
                         split: crate::nodes::AggSplit::Simple,
+                        grouped: false,
                         group: keys
                             .iter()
                             .map(|(v, _, c)| SortKey {
