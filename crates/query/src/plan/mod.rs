@@ -3996,11 +3996,8 @@ impl Planner<'_, '_> {
             }
         }
         out.extend(self.partial_agg(&top_quals)?);
-        let pw = self.partitionwise_agg(inputs[0].0.as_ref(), &top_quals)?;
-        if !pw.is_empty() {
-            out.extend(pw);
-            out = self.prune_grouped(out);
-        }
+        out.extend(self.partitionwise_agg(inputs[0].0.as_ref(), &top_quals)?);
+        out = self.prune_grouped(out);
         // the sorted ones first (kept on a tie)
         out.sort_by_key(|c| c.1.is_none());
         Ok(out)
