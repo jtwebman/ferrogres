@@ -51,8 +51,13 @@ pub(crate) fn hazard(cat: &CatalogSnapshot, e: &Expr) -> u8 {
             Expr::WindowFunc(w) => rank_max(func_parallel(cat, w.winfnoid), RESTRICTED),
             Expr::NextValue(_) => UNSAFE,
             // an InitPlan's value (the leader computes it), an uncorrelated
-            // (hashed) subplan
-            Expr::SubPlan(sp) if sp.par_params.is_empty() && plan_safe(cat, &sp.plan) => SAFE,
+            // (hashed) subplan the workers can run
+            Expr::SubPlan(sp)
+                if sp.par_params.is_empty()
+                    && (crate::explain::is_init_plan(sp) || plan_safe(cat, &sp.plan)) =>
+            {
+                SAFE
+            }
             Expr::CoerceToDomain(_) | Expr::SubLink(_) | Expr::SubPlan(_) => RESTRICTED,
             Expr::Param(p)
                 if p.paramkind == ParamKind::Exec && safe_params.contains(&p.paramid) =>
