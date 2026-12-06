@@ -1884,6 +1884,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/exec/modify.rs (catalog_written), crates/server/src/tcop.rs
 - done when: `CREATE TABLE AS ...; ANALYZE; UPDATE pg_class SET reltuples = 10 WHERE ...;` then EXPLAIN in the same session estimates from 10 rows, as stock does (heap_update on a catalog sends an invalidation; CommandCounterIncrement processes it). New sessions already see it. groupingsets hunk 2252. Check other direct catalog DML (pg_attribute, pg_statistic) the same way.
 
+### P2-53 in-place catalog updates (ANALYZE reltuples/relpages, VACUUM stats) must survive the transaction's rollback in the session cache
+- status: todo
+- deps: P2-52
+- owns: crates/catalog, crates/query/src/vacuum.rs
+- done when: `BEGIN; ANALYZE t; ROLLBACK;` then EXPLAIN estimates from the in-place-updated reltuples like stock (heap_inplace_update is non-transactional; vac_update_relstats). Today the session falls back to its committed snapshot, which never saw the in-place change. Check VACUUM's relfrozenxid/relpages and datfrozenxid too.
+
 ### P1-274 sorted Agg with zero keys: GROUP BY keys all constant must return no rows on empty input
 - status: doing (p1-274)
 - deps: none
