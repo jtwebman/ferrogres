@@ -2800,7 +2800,7 @@ impl<'a> Ex<'a> {
                     let attno = |i: usize| if i == usize::MAX { 0 } else { i as i16 + 1 };
                     cols.sort_by_key(|&i| r.iter().position(|&a| a == attno(i)));
                 }
-                cols.into_iter().map(move |i| (i, scan))
+                cols.into_iter().map(|i| (i, scan)).collect::<Vec<_>>()
             }
             .into_iter()
             .filter_map(|(i, scan)| match i {
