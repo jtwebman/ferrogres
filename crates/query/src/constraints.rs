@@ -310,8 +310,8 @@ pub(crate) fn merge_existing(
     if cat.rel(relid).is_some_and(|r| r.relispartition) {
         (local, inh) = (false, 1);
     }
-    let validated = (c.is_enforced && !con.conenforced).then_some(true);
-    let next = cat.set_constraint_state(ctx.xact, con.oid, (local, inh, noinherit), validated)?;
+    let enforce = c.is_enforced && !con.conenforced;
+    let next = cat.set_constraint_state(ctx.xact, con.oid, (local, inh, noinherit), enforce)?;
     ctx.xact.command_counter_increment()?;
     Ok(Some(next))
 }
@@ -1037,6 +1037,13 @@ pub(crate) fn drop_constraint_rec(
             "constraint \"%s\" of relation \"%s\" does not exist", name, &relname
         ));
     };
+    // dropconstraint_internal: when recursing, ATSimplePermissions
+    if recursing
+        && let Some(r) = cat.rel(relid)
+        && !crate::aclchk::owns(ctx, r.relowner)
+    {
+        return Err(crate::tablecmds::not_owner(r.relkind, &relname));
+    }
     if con.coninhcount > 0 && !recursing {
         return Err(error!(
             sqlstate::INVALID_TABLE_DEFINITION,
@@ -1115,7 +1122,7 @@ pub(crate) fn drop_constraint_rec(
                     ctx.xact,
                     cc.oid,
                     (cc.conislocal, cc.coninhcount - 1, cc.connoinherit),
-                    None,
+                    false,
                 )?;
                 ctx.xact.command_counter_increment()?;
             }
@@ -1124,7 +1131,7 @@ pub(crate) fn drop_constraint_rec(
                 ctx.xact,
                 cc.oid,
                 (true, cc.coninhcount - 1, cc.connoinherit),
-                None,
+                false,
             )?;
             ctx.xact.command_counter_increment()?;
         }

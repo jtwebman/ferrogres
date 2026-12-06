@@ -1523,7 +1523,7 @@ pub(crate) fn create_relation_ext(
         let attnum = snap.attribute_by_name(relid, col).map_or(0, |a| a.attnum);
         if let Some(con) = snap.not_null_constraint(relid, attnum).map(|c| c.oid) {
             ctx.xact.command_counter_increment()?;
-            snap = snap.set_constraint_state(ctx.xact, con, (true, 0, true), None)?;
+            snap = snap.set_constraint_state(ctx.xact, con, (true, 0, true), false)?;
         }
     }
     for (name, raw) in &late_defaults {
