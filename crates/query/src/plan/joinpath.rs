@@ -4612,6 +4612,14 @@ impl Planner<'_, '_> {
         let mut info = EcInfo::default();
         // the top join domain's classes: GROUP BY keys equal to an
         // earlier one's are redundant (processed_groupClause)
+        let mut nulls = BTreeSet::new();
+        for n in &self.q.jointree.fromlist {
+            super::nullable(n, &mut nulls);
+        }
+        self.lone_quals = (self.pushed.iter())
+            .filter(|(r, _)| !nulls.contains(r))
+            .flat_map(|(_, qs)| qs.iter().cloned())
+            .collect();
         self.group_ecs = (ecs.iter())
             .filter(|ec| ec.domain == 1)
             .map(|ec| {

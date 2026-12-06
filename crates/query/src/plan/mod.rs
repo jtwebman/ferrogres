@@ -2393,8 +2393,8 @@ struct Planner<'a, 'g> {
     /// (members, opfamilies, collation): a key matches a class only under
     /// its collation (nondeterministic equality isn't the key's)
     group_ecs: Vec<(Vec<Expr>, Vec<Oid>, Oid)>,
-    /// A grouped query's lone FROM table's restriction clauses (constant
-    /// keys are redundant).
+    /// A grouped query's restriction clauses of FROM tables no outer join
+    /// nulls (the keys they make constant are redundant).
     lone_quals: Vec<Expr>,
     /// The lone FROM table's partial path (a parallel seq scan), for
     /// partial aggregation.
