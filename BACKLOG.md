@@ -2101,7 +2101,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join rels get parameterized paths with required outer rels, including unions of outer rels (joinpath.c try_nestloop_path/try_hashjoin_path with param_source_rels, calc_nestloop_required_outer, get_joinrel_parampathinfo, add_paths_to_joinrel's param_source_rels / extra_lateral_rels), so a nested loop's inner side can be a parameterized join; join 4409, 5513, 5587, 6946, nt 4167/5309, star-schema 4437/4557; then 7879 (unique-ness from the original GROUP BY key count), 8573/8593 (subquery with a join-level PHV read in WHERE not pulled up), 7527/7543 (size of a rel replaced by an empty Result for Memoize estimates); no new failures in passlist files.
 
 ### P1-309 P1-305 leftovers: ungated UNION ALL flattening, custom btree opclass indexes, select_parallel 1261
-- status: todo
+- status: doing (p1-309)
 - deps: P1-305
 - owns: crates/query/src/plan/ (parallel.rs, inherit.rs), crates/storage (btree opclass support)
 - done when: top-level UNION ALL always flattens (flatten_simple_union_all) once the appendrel path has Parallel Append over leaves (partition_prune 4389, select_parallel 1199), LIMIT passed down to leaves (union 1731) and partition_prune runtime is back to ~4 s; CREATE INDEX with a custom btree operator class works (select_parallel 1416, int4_custom_ops); select_parallel 1261 (Result below Gather Merge, scan column order); EXPLAIN ANALYZE lists an index scan's own SubPlan under the scan (2095 gap).
