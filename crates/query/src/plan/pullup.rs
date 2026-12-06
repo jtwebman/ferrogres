@@ -253,6 +253,19 @@ pub(super) fn plain_table(rte: &RangeTblEntry) -> bool {
     )
 }
 
+/// An inheritance parent with members (or a partitioned table).
+fn has_children(cat: &CatalogSnapshot, rte: &RangeTblEntry) -> bool {
+    match rte.kind {
+        RteKind::Relation {
+            relid,
+            relkind,
+            inh,
+            ..
+        } => relkind == b'p' || inh && cat.rel(relid).is_some_and(|r| r.relhassubclass),
+        _ => false,
+    }
+}
+
 /// `jointree_contains_lateral_outer_refs` (level-1 references of `sub`'s
 /// join tree outside `safe`, where restricted).
 fn lateral_outer_refs(n: &JoinNode, restricted: bool, safe: &BTreeSet<usize>) -> bool {
@@ -475,8 +488,11 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
         .for_each(|n| rels_of(n, &mut subrels));
     for &a in &phv_cols {
         let e = &sub.target_list.iter().find(|t| t.resno == a).unwrap().expr;
-        // ponytail: no lateral PlaceHolderVars (`ph_lateral`)
-        if !level_varnos(e, 1).is_empty() {
+        // a lateral one (`ph_lateral`): evaluated at one plain table of the
+        // subquery, whose scan reads the other relations as nested loop
+        // parameters (ponytail: not at a join or RESULT entry)
+        let lateral = !level_varnos(e, 1).is_empty();
+        if lateral && sibling.is_some() {
             return keep_result(q, s, sub);
         }
         let r = match sibling {
@@ -502,10 +518,18 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                     .filter(|_| level_varnos(e, 0).is_empty());
                 match at.iter().collect::<Vec<_>>().as_slice() {
                     // a constant: a column of a RESULT entry that stays
-                    _ if kept.is_some() => Some(kept.map(|r| r + q.rtable.len())),
-                    [r] if plain_table(sub.rte(**r)) => Some(Some(**r + q.rtable.len())),
+                    _ if kept.is_some() && !lateral => Some(kept.map(|r| r + q.rtable.len())),
+                    // (ponytail: a lateral one not at an inheritance parent,
+                    // whose members' scans would need the parameters)
+                    [r] if plain_table(sub.rte(**r))
+                        && (!lateral || !has_children(cat, sub.rte(**r))) =>
+                    {
+                        Some(Some(**r + q.rtable.len()))
+                    }
                     // a join's, read only above the join search
-                    [_, _, ..] if !full.contains(&a) && !reads_below(q, s, a) => Some(None),
+                    [_, _, ..] if !lateral && !full.contains(&a) && !reads_below(q, s, a) => {
+                        Some(None)
+                    }
                     _ => None,
                 }
             }

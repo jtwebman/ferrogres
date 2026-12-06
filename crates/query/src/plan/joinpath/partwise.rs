@@ -730,6 +730,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             direct: &kd.direct,
             const_ecs: &kd.const_ecs,
             lparams: &kd.lparams,
+            lkeys: self.lkeys,
             lat_quals: self.lat_quals,
             phvs: self.phvs,
             distinct: self.distinct,
