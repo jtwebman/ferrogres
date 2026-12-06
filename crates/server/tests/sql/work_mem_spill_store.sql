@@ -17,8 +17,12 @@ create table big as
   select g as id, g % 1000 as k, md5(g::text) as t from generate_series(1, 40000) g;
 create table big2 as
   select g * 2 as id, g % 700 as k, md5((g * 7)::text) as t from generate_series(1, 25000) g;
+set default_statistics_target = 1000;
 analyze big;
 analyze big2;
+-- never analyzed: hashed grouping sets planned to fit, spilling at 64kB
+create table gs (a int, b int, c text) with (autovacuum_enabled = false);
+insert into gs select g % 3000, g % 7, md5(g::text) from generate_series(1, 30000) g;
 set max_parallel_workers_per_gather = 0;
 
 -- the answers in memory first, then at 64kB
@@ -28,7 +32,7 @@ begin
   set local enable_hashjoin = off;
   set local enable_nestloop = off;
   return next (select count(*) || ' ' || md5(string_agg(big2.t, ',' order by big2.id))
-    from (select * from big where id <= 3 or id > 15000) s join big2 on s.id = big2.k % 2);
+    from (select * from big where id <= 3 or id > 5000) s join big2 on s.id = big2.k % 2);
   set local enable_mergejoin = off;
   set local enable_nestloop = on;
   return next (select count(*) || ' ' || sum(big2.id)
@@ -56,6 +60,24 @@ begin
                           rows between 10 preceding and 10 following)) s);
   return next (select md5(string_agg(x || ' ' || y, ',')) from (
     select sum(id) over () x, row_number() over (order by t desc) y from big) s);
+  -- hash aggregates with many groups: GROUP BY, DISTINCT, grouping sets
+  set local enable_sort = off;
+  return next (select count(*) || ' ' || sum(c) || ' ' || md5(string_agg(t || c, ',' order by t))
+    from (select t, count(*) c, sum(id) s from big group by t) s);
+  return next (select count(*) || ' ' || md5(string_agg(x, ',' order by x))
+    from (select distinct t || (id % 3) x from big) s);
+  return next (select count(*) || ' ' || md5(string_agg(x, ',' order by x)) from (
+    select concat_ws(':', a, c, n, s, g) x from (
+      select a, c, count(*) n, sum(b) s, grouping(a, c) g from gs
+      group by grouping sets ((a), (c))) q) r);
+  return next (select count(*) || ' ' || md5(string_agg(x, ',' order by x)) from (
+    select concat_ws(':', a, b, n, s) x from (
+      select a, b, count(*) n, max(c) s from gs group by grouping sets ((a), (b), ())) q) r);
+  return next (select count(*) || ' ' || md5(string_agg(x, ',' order by x)) from (
+    select concat_ws(':', a, b, n) x from (
+      select big.k a, big2.k b, count(*) n from big join big2 using (id)
+      group by rollup (big.k, big2.k)) q) r);
+  reset enable_sort;
   -- recursive CTEs: UNION ALL and UNION
   return next (with recursive r(n, s) as (
       select 1, md5('1') union all select n + 1, md5(s) from r where n < 20000)
@@ -74,7 +96,7 @@ select * from answers();
 set enable_hashjoin = off;
 set enable_nestloop = off;
 select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
-  select count(*) from (select * from big where id <= 3 or id > 15000) s join big2 on s.id = big2.k % 2');
+  select count(*) from (select * from big where id <= 3 or id > 5000) s join big2 on s.id = big2.k % 2');
 set enable_mergejoin = off;
 set enable_nestloop = on;
 select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
@@ -93,9 +115,25 @@ select explain_filter('explain (analyze, costs off, timing off, summary off, buf
   with recursive r(n, s) as (
     select 1, md5(''1'') union all select n + 1, md5(s) from r where n < 20000)
   select count(*) from r');
+set enable_sort = off;
+select regexp_replace(ln, 'Batches: \d+', 'Batches: N') from explain_filter(
+  'explain (analyze, costs off, timing off, summary off, buffers off)
+   select t, count(*) from big group by t') ln;
+select regexp_replace(regexp_replace(ln, 'cost=\S+ rows=\d+ width=\d+', 'cost', 'g'),
+                      'Batches: \d+', 'Batches: N') from explain_filter(
+  'explain (analyze, timing off, summary off, buffers off) select distinct t, k from big') ln;
+select regexp_replace(ln, 'Batches: \d+', 'Batches: N') from explain_filter(
+  'explain (analyze, costs off, timing off, summary off, buffers off)
+   select a, c, count(*) from gs group by grouping sets ((a), (c))') ln;
+select regexp_replace(ln, 'Batches: \d+', 'Batches: N') from explain_filter(
+  'explain (analyze, costs off, timing off, summary off, buffers off)
+   select a, b, count(*) from gs group by grouping sets ((a), (b), ())') ln;
+reset enable_sort;
 reset work_mem;
 select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
   select sum(id) over () from big2 where id < 100');
+select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
+  select k, count(*) from big group by k');
 
 -- scroll cursors moving backward over spilled rows
 set work_mem = '64kB';

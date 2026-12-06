@@ -34,6 +34,7 @@ pub enum Extra {
     HashAgg {
         batches: u64,
         kb: u64,
+        disk_kb: u64,
     },
     /// `tuplestore_get_stats`: on disk, and the most bytes used.
     Storage {

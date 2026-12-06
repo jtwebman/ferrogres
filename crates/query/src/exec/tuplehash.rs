@@ -210,6 +210,11 @@ impl SimpleHash {
 
     /// `SH_START_ITERATE` + `SH_ITERATE`: the groups in stock's order
     /// (backwards from the first empty bucket, wrapping around).
+    /// The bucket array's size.
+    pub fn buckets(&self) -> usize {
+        self.data.len()
+    }
+
     pub fn order(&self) -> Vec<usize> {
         let size = self.data.len();
         let start = self.data.iter().position(Option::is_none).unwrap_or(0);

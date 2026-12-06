@@ -129,25 +129,32 @@ fn inet_abbrev(data: &[u8]) -> u64 {
     res
 }
 
-/// HyperLogLog with stock's register width 10 (lib/hyperloglog.c).
-struct Hll {
+/// HyperLogLog (lib/hyperloglog.c): register width 10 for abbreviated
+/// keys, 5 for hash aggregation's spill partitions.
+pub(crate) struct Hll {
     regs: Vec<u8>,
+    width: u32,
 }
-
-const HLL_WIDTH: u32 = 10;
 
 impl Hll {
     fn new() -> Hll {
+        Hll::with_width(10)
+    }
+
+    /// `initHyperLogLog(state, bwidth)`.
+    pub(crate) fn with_width(width: u32) -> Hll {
         Hll {
-            regs: vec![0; 1 << HLL_WIDTH],
+            regs: vec![0; 1 << width],
+            width,
         }
     }
 
-    fn add(&mut self, hash: u32) {
-        let index = (hash >> (32 - HLL_WIDTH)) as usize;
+    pub(crate) fn add(&mut self, hash: u32) {
+        let w = self.width;
+        let index = (hash >> (32 - w)) as usize;
         // rho(hash << width, 32 - width)
-        let x = hash << HLL_WIDTH;
-        let b = (32 - HLL_WIDTH) as u8;
+        let x = hash << w;
+        let b = (32 - w) as u8;
         let count = if x == 0 {
             b + 1
         } else {
@@ -156,7 +163,7 @@ impl Hll {
         self.regs[index] = self.regs[index].max(count);
     }
 
-    fn estimate(&self) -> f64 {
+    pub(crate) fn estimate(&self) -> f64 {
         let m = self.regs.len() as f64;
         let alpha = 0.7213 / (1.0 + 1.079 / m);
         let sum: f64 = self.regs.iter().map(|&r| 1.0 / 2f64.powi(r as i32)).sum();
@@ -175,7 +182,7 @@ impl Hll {
 }
 
 /// `hash_bytes_uint32` (common/hashfn.c).
-fn hash_uint32(k: u32) -> u32 {
+pub(crate) fn hash_uint32(k: u32) -> u32 {
     let mut a = 0x9e3779b9u32.wrapping_add(4).wrapping_add(3923095);
     let mut b = a;
     let mut c = a;

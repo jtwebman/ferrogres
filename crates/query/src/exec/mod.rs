@@ -1351,6 +1351,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                             .collect::<Result<_>>()?,
                     ),
                     h.nbuckets,
+                    h.partitions,
                 )),
                 None => None,
             };

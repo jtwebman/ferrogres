@@ -3649,26 +3649,42 @@ impl<'a> Ex<'a> {
                     sets.as_ref()
                         .and_then(|s| s.rollups.iter().find_map(|r| r.hashed.as_ref()))
                 });
-                if let Some(h) = hashed
-                    && self.opts.costs
-                    && (h.partitions > 0 || self.out.format != Format::Text)
-                {
-                    self.out
-                        .integer("Planned Partitions", None, h.partitions as i64);
-                }
-                if hashed.is_some()
-                    && let Some(Extra::HashAgg { batches, kb }) =
-                        self.own_stats(sh).map(|i| i.extra)
-                {
-                    if self.out.format == Format::Text {
+                let planned = hashed.filter(|_| self.opts.costs).map(|h| h.partitions);
+                let stats = match self.own_stats(sh).map(|i| i.extra) {
+                    Some(Extra::HashAgg {
+                        batches,
+                        kb,
+                        disk_kb,
+                    }) if hashed.is_some() && self.opts.analyze => Some((batches, kb, disk_kb)),
+                    _ => None,
+                };
+                if self.out.format == Format::Text {
+                    let mut l = String::new();
+                    if let Some(n) = planned.filter(|&n| n > 0) {
+                        l = format!("Planned Partitions: {n}");
+                    }
+                    if let Some((batches, kb, disk_kb)) = stats {
+                        if !l.is_empty() {
+                            l.push_str("  ");
+                        }
+                        l.push_str(&format!("Batches: {batches}  Memory Usage: {kb}kB"));
+                        if batches > 1 {
+                            l.push_str(&format!("  Disk Usage: {disk_kb}kB"));
+                        }
+                    }
+                    if !l.is_empty() {
                         self.out.indent_text();
-                        self.out
-                            .buf
-                            .push_str(&format!("Batches: {batches}  Memory Usage: {kb}kB\n"));
-                    } else {
+                        self.out.buf.push_str(&l);
+                        self.out.buf.push('\n');
+                    }
+                } else {
+                    if let Some(n) = planned {
+                        self.out.integer("Planned Partitions", None, n as i64);
+                    }
+                    if let Some((batches, kb, disk_kb)) = stats {
                         self.out.integer("HashAgg Batches", None, batches as i64);
                         self.out.integer("Peak Memory Usage", Some("kB"), kb as i64);
-                        self.out.integer("Disk Usage", Some("kB"), 0);
+                        self.out.integer("Disk Usage", Some("kB"), disk_kb as i64);
                     }
                 }
                 if has_qual {
