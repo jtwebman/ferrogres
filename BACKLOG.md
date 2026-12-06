@@ -1872,7 +1872,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `Update on rw_view1 rw_view1_1` vs `Update on rw_view1` alias order after view/rule rewrite matches (ruleutils/explain unique alias assignment order follows the rtable as stock builds it); per-target `Update on child` lines appear only where stock prints them (explain.c show_modifytable_info: only when more than one target or the target is not the nominal relation); returning/merge ModifyTable hunks.
 
 ### P1-273 planner: subquery and sublink pull-up for UPDATE/DELETE/MERGE
-- status: todo
+- status: doing (p1-273)
 - deps: P1-268, P1-272
 - owns: crates/query/src/planner/ (pullup.rs, sublinks.rs)
 - done when: pull_up_subqueries / pull_up_sublinks also run for UPDATE/DELETE/MERGE as in prepjointree.c (today both return early unless SELECT): view subqueries flatten under DML (per-table ctid row marks, not `joinview.*`), INSTEAD OF trigger UPDATE emits SET columns + ROW(...) + row marks, MERGE source `s.ctid` not `s.*`, EXISTS → semi join under DML. Hunks: returning 2, merge 1826, updatable_views EXISTS hunk + INSTEAD OF outputs.
