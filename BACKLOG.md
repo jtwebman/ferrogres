@@ -1981,7 +1981,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: subselect hunks grouped by cause in a note; any wrong-result or error hunk fixed; the largest plan-shape group(s) fixed; hunk count down substantially without new failures in passlist files.
 
 ### P1-289 P1-287 leftovers: partitioned UNION ALL leaves with run-time pruning, InitPlan quals pushdown, ORDER BY expression Merge Append
-- status: todo
+- status: doing (p1-289)
 - deps: P1-287
 - owns: crates/query/src/plan/ (pullup.rs, inherit.rs, mod.rs qual_pushdown_safe), crates/query/src/exec/ (Append pruning)
 - done when: partitioned leaves flatten with several prune groups per Append (AppendPrune holds one relid today; executor mask and "Subplans Removed"; partition_prune ab_q6/4232/4270); qual_pushdown_safe accepts InitPlan Params like stock (only real SubPlans refuse); Append outputs computed ORDER BY keys for Merge Append (inherit 1927/1957/1999); top-level UNION ALL ORDER BY picks Sort vs Incremental Sort like stock (inherit 2101-2135); LATERAL leaves stock pulls up (join 10236/10268/10845/10879); Memoize missing on join 5085/5123.
@@ -2027,6 +2027,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - deps: P1-290
 - owns: crates/query/src/plan/ (join tlists), crates/query/src/exec/modify.rs (row-mark layout)
 - done when: join output columns follow the join rel's reltarget built from the first pair that formed it (build_joinrel_tlist order), not outer-then-inner (join ~9 hunks, subselect, with, returning); inheritance parents' row-mark tableoid columns come after RETURNING columns and row identity (expand_inherited_rtentry; exec/modify.rs nmarks); returning passes.
+
+### P1-297 P1-293 leftovers: FULL-join subqueries with WHERE pulled up, parallel partitionwise aggregation, child-join eager aggregation
+- status: todo
+- deps: P1-293
+- owns: crates/query/src/plan/ (pullup.rs, partagg.rs, partwise.rs)
+- done when: FULL-join subqueries with a WHERE pull up (pullup.rs needs FromExpr nodes inside joins; partition_join 6 hunks); parallel partitionwise aggregation (Parallel Append + Gather; partition_aggregate leftovers); eager aggregation inside child joins (eager_aggregate 14); Merge Append sort key from the first matching output column (Builder::sort; partition_join 1410) plus parameterized index scan from a unique-ified right side; intermediate Append costs like stock (3-level FULL join picks partitionwise); parallel nestloop with params under debug_parallel_query (partition_join ~5609).
 
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57b, slice 2: tuplestore + HashAgg spill) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
