@@ -749,6 +749,7 @@ fn exec_vacuum_inner(
                     ctx.xact.command_counter_increment()?;
                 }
             }
+            let had_children = r.relhassubclass && !cat.inheritance_children(relid).is_empty();
             if matches!(r.relkind, b'r' | b'm') {
                 // ponytail: relallvisible/relallfrozen as VACUUM (or a
                 // former one) left them: there is no visibility map to count.
@@ -769,7 +770,7 @@ fn exec_vacuum_inner(
                 set_stats(cat, &mut cur, relid, pages, totalrows as f32, None)?;
             }
             // do_analyze_rel's second pass over an inheritance tree
-            if r.relhassubclass && !cat.inheritance_children(relid).is_empty() {
+            if had_children {
                 let base = cur.as_ref().unwrap_or(cat);
                 let a = crate::analyzestats::analyze_rel(ctx, base, relid, va_cols, true)?;
                 let total = a.totalrows;
@@ -779,6 +780,9 @@ fn exec_vacuum_inner(
                     // rows of the partitions
                     set_stats(cat, &mut cur, relid, -1, total as f32, Some((0, 0)))?;
                 }
+            } else if r.relkind == b'p' && r.relhassubclass {
+                // no partitions left: do_analyze_rel still stores 0 rows
+                set_stats(cat, &mut cur, relid, -1, 0.0, Some((0, 0)))?;
             }
             if r.relkind == b'p'
                 && let Some(h) = &ctx.session.stats_hub
