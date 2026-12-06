@@ -1164,6 +1164,7 @@ pub(crate) fn validate_constraint(
     relid: Oid,
     name: &str,
     (recurse, recursing): (bool, bool),
+    verify: &mut Vec<(Oid, String, Expr)>,
 ) -> Result<CatalogSnapshot> {
     let mut cat = CatalogSnapshot::new(cat.db, cat.rows.clone());
     let relname = cat
@@ -1204,7 +1205,7 @@ pub(crate) fn validate_constraint(
         return crate::fkeys::validate_rec(ctx, cat, &con, pk);
     }
     if con.contype == b'n' {
-        return validate_not_null(ctx, cat, relid, &con, (recurse, recursing));
+        return validate_not_null(ctx, cat, relid, &con, (recurse, recursing), verify);
     }
     if con.contype != b'c' {
         return Err(not_supported(
@@ -1216,7 +1217,8 @@ pub(crate) fn validate_constraint(
     let expr = string_to_node(con.conbin.as_deref().unwrap_or_default())?;
     // a foreign table has no rows to check
     if cat.rel(relid).is_some_and(|r| r.relkind != b'f') {
-        verify_checks(&cat, ctx, relid, &[(name.to_string(), expr)])?;
+        // queued for phase 3: after any rewrite of the table
+        verify.push((relid, name.to_string(), expr));
     }
     if !recursing && !con.connoinherit {
         for child in cat.find_all_inheritors(relid) {
@@ -1231,7 +1233,7 @@ pub(crate) fn validate_constraint(
             }
             // find_all_inheritors(..., lockmode)
             crate::lockcmds::lock_rel(ctx, child, storage::lmgr::SHARE_UPDATE_EXCLUSIVE)?;
-            cat = validate_constraint(ctx, &cat, child, name, (false, true))?;
+            cat = validate_constraint(ctx, &cat, child, name, (false, true), verify)?;
         }
     }
     let next = cat.validate_constraint(ctx.xact, con.oid)?;
@@ -1248,6 +1250,7 @@ fn validate_not_null(
     relid: Oid,
     con: &catalog::PgConstraint,
     (recurse, recursing): (bool, bool),
+    verify: &mut Vec<(Oid, String, Expr)>,
 ) -> Result<CatalogSnapshot> {
     let attnum = (con.conkey.as_deref())
         .and_then(|k| k.first())
@@ -1273,7 +1276,7 @@ fn validate_not_null(
                 .filter(|c| !c.convalidated)
                 .map(|c| c.conname.clone());
             if let Some(n) = cc {
-                cat = validate_constraint(ctx, &cat, child, &n, (false, true))?;
+                cat = validate_constraint(ctx, &cat, child, &n, (false, true), verify)?;
             }
         }
     }
