@@ -1,6 +1,8 @@
 //! GiST replay (src/backend/access/gist/gistxlog.c `gist_redo`) of the
 //! records stock writes (gistxlog.h, read at their C offsets). We write
-//! none of these ourselves: our GiST pages go as full-page images.
+//! `XLOG_GIST_PAGE_DELETE` and `XLOG_GIST_PAGE_REUSE` ourselves
+//! ([`super::vacuum`], [`Rel::alloc`]); other GiST changes go as full-page
+//! images.
 
 use super::*;
 use crate::u64_at;
@@ -9,9 +11,9 @@ use crate::xlogrecovery::Redo;
 
 const PAGE_UPDATE: u8 = 0x00;
 const DELETE: u8 = 0x10;
-const PAGE_REUSE: u8 = 0x20;
+pub(crate) const PAGE_REUSE: u8 = 0x20;
 const PAGE_SPLIT: u8 = 0x30;
-const PAGE_DELETE: u8 = 0x60;
+pub(crate) const PAGE_DELETE: u8 = 0x60;
 
 fn failed(what: &'static str) -> errors::PgError {
     error!(sqlstate::INTERNAL_ERROR, "%s", what)
@@ -184,11 +186,7 @@ pub(crate) fn gist_redo(redo: &mut Redo, r: &Rec) -> Result<bool> {
             // gistxlogPageDelete {deleteXid (full), downlinkOffset}
             let x = take(&r.main, 0, 10)?;
             if let Some(p) = redo.page(r, 0)? {
-                // GistPageSetDeleted: GISTDeletedPageContents after the header
-                let v = flags(&p[..]) | F_DELETED;
-                set_flags(&mut p[..], v);
-                page::set_lower(&mut p[..], (page::HEADER_SIZE + 8) as u16);
-                p[page::HEADER_SIZE..page::HEADER_SIZE + 8].copy_from_slice(&x[..8]);
+                set_deleted(&mut p[..], u64_at(x, 0));
             }
             if let Some(p) = redo.page(r, 1)? {
                 let off = u16_at(x, 8);

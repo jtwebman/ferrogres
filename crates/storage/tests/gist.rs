@@ -549,8 +549,12 @@ fn concurrent_writers() {
                 let mut tids = Vec::new();
                 for k in 0..150 {
                     let id = 1000 + t * 100_000 + round * 1000 + k;
+                    // the rounds rolled back have x 200..300 to
+                    // themselves: VACUUM empties and deletes those
+                    // leaves, splits reuse them
+                    let x0 = if round % 4 == 3 { 200 } else { 0 };
                     let p = Point {
-                        x: ((id * 37) % 100) as f64,
+                        x: (x0 + (id * 37) % 100) as f64,
                         y: ((id * 91) % 10_000) as f64,
                     };
                     let row = vec![Some(p.datum()), Some(Datum::from_i32(id))];
@@ -649,8 +653,11 @@ fn concurrent_writers() {
         let done = Done(side_tx.clone());
         std::thread::spawn(move || {
             let _done = done;
-            let mut removed = 0.0;
-            while !stop.load(Ordering::Relaxed) {
+            let (mut removed, mut deleted) = (0.0, 0);
+            loop {
+                // one more pass after the writers: the last rolled-back
+                // rounds' leaves go too
+                let last = stop.load(Ordering::Relaxed);
                 let x = Transaction::start(&c);
                 let params = storage::vacuumlazy::Params {
                     index_cleanup: Some(true),
@@ -661,14 +668,18 @@ fn concurrent_writers() {
                     old_rel_tuples: 0.0,
                 };
                 let mut bulk = |gone: &HashSet<Tid>| -> storage::Result<()> {
-                    removed +=
-                        storage::gist::vacuum::vacuum_scan(&c, &ix, Some(gone))?.tuples_removed;
+                    let s = storage::gist::vacuum::vacuum_scan(&c, &ix, Some(gone))?;
+                    removed += s.tuples_removed;
+                    deleted += s.pages_newly_deleted;
                     Ok(())
                 };
                 storage::vacuumlazy::vacuum_heap(&x, hloc, &params, &mut bulk).unwrap();
                 x.commit().unwrap();
+                if last {
+                    break;
+                }
             }
-            removed
+            (removed, deleted)
         })
     };
     for _ in 0..THREADS {
@@ -681,7 +692,9 @@ fn concurrent_writers() {
     for h in scanners {
         assert!(h.join().unwrap() > 0);
     }
-    assert!(vac.join().unwrap() > 0.0, "VACUUM removed nothing");
+    let (removed, deleted) = vac.join().unwrap();
+    assert!(removed > 0.0, "VACUUM removed nothing");
+    assert!(deleted > 0, "VACUUM deleted no page");
     let kept: i32 = workers.into_iter().map(|h| h.join().unwrap()).sum();
     // at rest no tid is in the index twice (no dead entry VACUUM missed)
     let hits = scan::search(
@@ -716,6 +729,139 @@ fn concurrent_writers() {
         ));
         assert_eq!(seq, idx.trim_start_matches("SET\nSET\n"), "{qs}");
     }
+    s.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// VACUUM deletes the leaves it empties (stock's format: `F_DELETED` with
+/// the next full xid, the downlink gone, `XLOG_GIST_PAGE_DELETE`),
+/// recycles them through the FSM once no snapshot can reach them, and
+/// inserts reuse them before extending the file (`XLOG_GIST_PAGE_REUSE`).
+/// Then we crash: stock replays our WAL, answers index scans like
+/// seqscans, VACUUMs the index and inserts into it.
+#[test]
+fn vacuum_deletes_and_reuses_pages() {
+    use std::collections::HashSet;
+    use storage::Tid;
+    use storage::gist::vacuum::{self, Stats};
+    let Some(bin) = bin_dir() else {
+        eprintln!("skipping: stock 19.0 binaries not found");
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = root.join(format!("gist-del-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(Command::new(bin.join("initdb"))
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--no-instructions",
+            "-D",
+        ])
+        .arg(&dir));
+    let s = Stock::at(&bin, dir.clone());
+    s.start();
+    // the rows with y < 60 go: whole leaves of the sorted build empty
+    s.psql(
+        "create table g (p point, id int4);
+         insert into g select point(i % 100, i / 100), i from generate_series(0, 9999) i;
+         create index g_p on g using gist (p);
+         delete from g where id < 6000;
+         checkpoint;",
+    );
+    let q = |sql: &str| -> u32 { s.psql(sql).trim().parse().unwrap() };
+    let db = q("select oid from pg_database where datname = 'postgres'");
+    let heap = q("select relfilenode from pg_class where relname = 'g'");
+    let rel = q("select relfilenode from pg_class where relname = 'g_p'");
+    s.stop();
+    let hloc = RelFileLocator {
+        spc: storage::smgr::DEFAULT_TABLESPACE,
+        db,
+        rel: heap,
+        backend: None,
+    };
+    let hdesc = vec![
+        attr("p", 600, 16, b'd', b'p'),
+        Attr {
+            name: "id".into(),
+            typid: 23,
+            len: 4,
+            byval: true,
+            align: b'i',
+            storage: b'p',
+        },
+    ];
+    let ix = gist_index(db, rel, 0, "g_p");
+    let c = Arc::new(Cluster::open(&dir).unwrap());
+    let insert = |n: i32, from: i32| {
+        let x = Transaction::start(&c);
+        for id in from..from + n {
+            let p = Point {
+                x: ((id * 37) % 100) as f64,
+                y: ((id * 7) % 60) as f64,
+            };
+            let row = vec![Some(p.datum()), Some(Datum::from_i32(id))];
+            let tid = heapam::insert(&x, hloc, &hdesc, &row).unwrap();
+            storage::gist::insert::insert(&x, &ix, &row[..1], tid).unwrap();
+        }
+        x.commit().unwrap();
+    };
+    let mut bulk_stats = None;
+    {
+        let x = Transaction::start(&c);
+        let params = storage::vacuumlazy::Params {
+            index_cleanup: Some(true),
+            aggressive: false,
+            freeze: false,
+            nindexes: 1,
+            old_rel_pages: 0,
+            old_rel_tuples: 0.0,
+        };
+        let mut bulk = |gone: &HashSet<Tid>| -> storage::Result<()> {
+            bulk_stats = Some(vacuum::vacuum_scan(&c, &ix, Some(gone))?);
+            Ok(())
+        };
+        storage::vacuumlazy::vacuum_heap(&x, hloc, &params, &mut bulk).unwrap();
+        x.commit().unwrap();
+    }
+    let s1: Stats = bulk_stats.unwrap();
+    assert_eq!(s1.tuples_removed, 6000.0);
+    assert!(s1.pages_newly_deleted > 0, "{s1:?}");
+    // an xid goes by: the deleted pages are older than every snapshot
+    insert(1, 100_000);
+    let s2 = vacuum::vacuum_scan(&c, &ix, None).unwrap();
+    assert!(s2.pages_free >= s1.pages_newly_deleted, "{s1:?} {s2:?}");
+    assert_eq!(s2.pages_deleted, s2.pages_free);
+    // splits take the free pages before extending the file
+    let before = c.nblocks(ix.loc).unwrap();
+    insert(s2.pages_free as i32 * 40, 200_000);
+    assert_eq!(c.nblocks(ix.loc).unwrap(), before, "no page reused");
+    let s3 = vacuum::vacuum_scan(&c, &ix, None).unwrap();
+    assert!(s3.pages_deleted < s2.pages_deleted, "{s2:?} {s3:?}");
+    // die: stock replays our records
+    std::mem::forget(c);
+    s.start();
+    let check = |what: &str| {
+        for qs in [
+            "select count(*) from g where p <@ box '((-1,-1),(1000,100000))'",
+            "select count(*) from g where p <@ box '((10,10),(40,70))'",
+            "select count(*) from g where p <@ box '((0,50),(99,99))'",
+        ] {
+            let seq = s.psql(qs);
+            let idx = s.psql(&format!(
+                "set enable_seqscan = off; set enable_bitmapscan = off; {qs}"
+            ));
+            assert_eq!(seq, idx.trim_start_matches("SET\nSET\n"), "{what}: {qs}");
+        }
+    };
+    check("after replay");
+    assert_eq!(q("select count(*) from g"), 4001 + s2.pages_free * 40);
+    s.psql("delete from g where id >= 200000 and id % 2 = 0");
+    s.psql("vacuum g");
+    s.psql("insert into g select point(i % 100, i % 60), i from generate_series(300000, 305000) i");
+    check("after stock's VACUUM and inserts");
     s.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

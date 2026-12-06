@@ -997,7 +997,7 @@ fn lazy_vacuum_rel(
                     let prior = istats[k].map(|(p, n)| storage::gist::vacuum::Stats {
                         num_pages: p,
                         num_index_tuples: n,
-                        tuples_removed: 0.0,
+                        ..Default::default()
                     });
                     let s = storage::gist::vacuum::cleanup(c, &g, prior, heap_tuples, estimated)?;
                     Some((s.num_pages, s.num_index_tuples))
