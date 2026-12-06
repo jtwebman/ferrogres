@@ -2287,7 +2287,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             let inputs = p.input_paths(child, searched);
             let eager = std::mem::take(&mut p.eager_inputs);
             let mut cands = p.agg(inputs, top_quals, eager)?;
-            // create_minmaxagg_path: competes with the plain aggregate
+            // create_minmaxagg_path: competes with the plain aggregate (added
+            // first: the old path wins a cost tie)
             if let Some(mm) = &minmax {
                 let mut qual = Vec::new();
                 if let Some(h) = &q.having_qual {
@@ -2301,7 +2302,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     qual,
                     child: None,
                 };
-                cands.push((plan, Some(Vec::new())));
+                cands.insert(0, (plan, Some(Vec::new())));
             }
             cands
         } else if !q.distinct_clause.is_empty() && !q.has_window_funcs {
@@ -2723,8 +2724,19 @@ fn sort_keys(
                     "DISTINCT of a type that cannot be sorted",
                 ));
             }
-            let col = sort_group_col(tlist, sc);
-            let k = sort_key(cat, sc, col, Some(tlist[col].expr.collation()))?;
+            let mut col = sort_group_col(tlist, sc);
+            let coll = tlist[col].expr.collation();
+            // prepare_sort_from_pathkeys: the first tlist item matching the
+            // key's EC member, relabels stripped (find_ec_member_matching_expr)
+            if let Expr::Relabel(r) = &tlist[col].expr
+                && let Expr::Var(_) = cost::strip(&r.arg)
+            {
+                let key = cost::strip(&r.arg);
+                col = (tlist.iter())
+                    .position(|t| cost::strip(&t.expr) == key)
+                    .unwrap_or(col);
+            }
+            let k = sort_key(cat, sc, col, Some(coll))?;
             Ok(k)
         })
         .collect()
@@ -4276,6 +4288,23 @@ fn has_pathkeys(mut p: &Plan) -> bool {
     }
 }
 
+/// The lone group key a sorted grouping plan `p` returns its rows in.
+fn sorted_group_key(mut p: &Plan) -> Option<&SortKey> {
+    loop {
+        p = match p {
+            Plan::Agg {
+                group,
+                hashed: None,
+                sets: None,
+                ..
+            } if group.len() == 1 => return Some(&group[0]),
+            Plan::Limit { child, .. } | Plan::Project { child, .. } => child,
+            Plan::Result { child: Some(c), .. } => c,
+            _ => return None,
+        }
+    }
+}
+
 /// The disabled nodes (`disabled_nodes`) the plans of [`Planner::agg`]
 /// differ in: Sorts above and below the grouping and a hashed Agg.
 fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
@@ -5760,11 +5789,16 @@ impl Planner<'_, '_> {
 
     /// `convert_subquery_pathkeys`: subquery `sub`'s ORDER BY as the
     /// upper query's sort clauses on its output columns (scan `rti`).
-    fn subquery_order(&self, rti: usize, sub: &Query) -> Vec<SortGroupClause> {
+    fn subquery_order(
+        &self,
+        rti: usize,
+        sub: &Query,
+        order: &[SortGroupClause],
+    ) -> Vec<SortGroupClause> {
         let q = self.q;
         let cands = self.order_clauses();
         let mut out = Vec::new();
-        for sc in &sub.sort_clause {
+        for sc in order {
             let tle = &sub.target_list[sort_group_col(&sub.target_list, sc)];
             if tle.resjunk {
                 break;
@@ -7335,7 +7369,18 @@ impl Planner<'_, '_> {
                     }
                     let lone = matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
                     if lone {
-                        self.scan_order = self.subquery_order(rti, &sub);
+                        self.scan_order = self.subquery_order(rti, &sub, &sub.sort_clause);
+                        // convert_subquery_pathkeys of a sorted grouping's
+                        // pathkeys (one key only: its column is then known)
+                        if sub.sort_clause.is_empty()
+                            && let [gc] = sub.group_clause.as_slice()
+                            && sub.grouping_sets.is_empty()
+                            && sorted_group_key(&child)
+                                .is_some_and(|k| !k.reverse && k.nulls_first == gc.nulls_first)
+                        {
+                            self.scan_order =
+                                self.subquery_order(rti, &sub, std::slice::from_ref(gc));
+                        }
                     }
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,

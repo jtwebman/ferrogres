@@ -718,6 +718,11 @@ fn through_append(from: &Plan, to: &Plan) -> bool {
 }
 
 /// The SubPlans in `e` (and in their arguments and test expressions).
+/// An InitPlan of a MIN/MAX aggregate (planagg.c), costed by its `Result`.
+fn is_minmax_init_plan(sp: &SubPlan) -> bool {
+    is_init_plan(sp) && sp.plan_name.starts_with(crate::plan::planagg::PLAN_NAME)
+}
+
 fn subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
     if let Expr::SubPlan(sp) = e
         // a MULTIEXPR subplan is one node however many columns read it
@@ -1905,7 +1910,29 @@ impl<'a> Ex<'a> {
                 {
                     s.push_str(&format!(" COLLATE {}", self.collation_name(coll)));
                 }
-                if k.reverse {
+                // the type cache's `<` / `>` are its default btree opclass's
+                // (over a binary-coercible input type, maybe): a sort by the
+                // type's own operator in that family names it.
+                // ponytail: as `<` / `>`, the family's own names unread
+                let typ = out_col(child, col, lvl)
+                    .or_else(|| out_col(sh.p, col, sh.lvl))
+                    .map_or(0, |c| c.expr.typ());
+                let strategy = if k.reverse { 5 } else { 1 };
+                // (a merge join's Sort with no comparison function for the
+                // type in the family: the type has its own operator there)
+                let using = (typ == 0 && k.cmp_proc == 0)
+                    || typ != 0
+                        && match self.cat.default_opclass(typ, 403) {
+                            Ok(None) => true,
+                            Ok(Some(o)) => self.cat.opclass(o).is_some_and(|opc| {
+                                opc.opcintype != typ
+                                    && self.cat.amop(opc.opcfamily, typ, typ, strategy).is_some()
+                            }),
+                            Err(_) => false,
+                        };
+                if using {
+                    s.push_str(if k.reverse { " USING >" } else { " USING <" });
+                } else if k.reverse {
                     s.push_str(" DESC");
                 }
                 if k.nulls_first && !k.reverse {
@@ -4155,7 +4182,12 @@ impl<'a> Estimator<'a> {
             }
             // the aggregates' arguments (over the input): stock's Agg
             // target list holds the Aggrefs
-            Plan::Agg { aggs, child, .. } => {
+            Plan::Agg {
+                aggs,
+                grouping,
+                child,
+                ..
+            } => {
                 for a in aggs {
                     let args = a.args.iter().map(|t| &t.expr);
                     v.extend(
@@ -4163,6 +4195,19 @@ impl<'a> Estimator<'a> {
                             .map(|e| (e, &**child, lvl)),
                     );
                 }
+                // and the InitPlans of the GROUPING() arguments as written
+                // (attached to the level; its other subplans never run)
+                fn inits<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+                    match e {
+                        Expr::SubPlan(sp) if is_init_plan(sp) => out.push(e),
+                        _ => e.children().into_iter().for_each(|c| inits(c, out)),
+                    }
+                }
+                let mut found = Vec::new();
+                for e in grouping.iter().flatten().filter_map(|(_, e)| e.as_ref()) {
+                    inits(e, &mut found);
+                }
+                v.extend(found.into_iter().map(|e| (e, &**child, lvl)));
             }
             Plan::WindowAgg {
                 funcs,
@@ -5500,7 +5545,17 @@ impl<'a> Estimator<'a> {
                     }
                     None => {
                         let tc = self.qual_cost(tlist.iter());
-                        let startup = one + tc.startup;
+                        // create_minmaxagg_path: the MIN/MAX InitPlans are
+                        // the path's own cost (not SS_charge_for_initplans')
+                        let mut sps = Vec::new();
+                        for e in tlist.iter().chain(qual) {
+                            subplans(e, &mut sps);
+                        }
+                        sps.retain(|s| is_minmax_init_plan(s));
+                        sps.sort_by_key(|s| s.plan_id);
+                        sps.dedup_by_key(|s| s.plan_id);
+                        let mm: f64 = sps.iter().map(|s| self.est(&s.plan, s.level).total).sum();
+                        let startup = mm + one + tc.startup;
                         Est {
                             startup,
                             total: startup + cp.cpu_tuple_cost + tc.per_tuple,
@@ -5965,7 +6020,7 @@ impl<'a> Estimator<'a> {
         }
         let mut inits = Vec::new();
         self.init_plans(root, lvl, &mut inits);
-        for sp in inits {
+        for sp in inits.into_iter().filter(|s| !is_minmax_init_plan(s)) {
             c += self.est(&sp.plan, sp.level).total;
         }
         c

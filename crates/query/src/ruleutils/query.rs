@@ -1153,8 +1153,26 @@ impl<'a, 'b> Dp<'a, 'b> {
                     self.var_in_order_by = save;
                 }
                 _ => {
-                    let need = self.pretty.paren
-                        || matches!(expr, Expr::Func(_) | Expr::Aggref(_) | Expr::WindowFunc(_));
+                    // Upstream keeps a coerced USING column as a join alias Var until the
+                    // planner; we expand it at parse time to an implicit cast over the
+                    // input Var, so print that shape like the Var it stands for.
+                    let join_alias = match expr {
+                        Expr::Func(f) => {
+                            f.funcformat == CoercionForm::ImplicitCast
+                                && matches!(f.args.as_slice(), [Expr::Var(_)])
+                        }
+                        Expr::Relabel(r) => {
+                            r.relabelformat == CoercionForm::ImplicitCast
+                                && matches!(*r.arg, Expr::Var(_))
+                        }
+                        _ => false,
+                    };
+                    let need = !join_alias
+                        && (self.pretty.paren
+                            || matches!(
+                                expr,
+                                Expr::Func(_) | Expr::Aggref(_) | Expr::WindowFunc(_)
+                            ));
                     if need {
                         self.buf.push('(');
                     }

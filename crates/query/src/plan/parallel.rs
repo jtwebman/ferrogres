@@ -224,9 +224,17 @@ impl super::Planner<'_, '_> {
         let env = self.g.env?;
         let members = self.inh.get(&rti)?;
         // set_rel_consider_parallel of the parent and each member
+        // (a UNION ALL parent is a subquery: only its quals and its
+        // members' columns to check)
+        let parent = match self.q.rte(rti).kind {
+            RteKind::Subquery(_) => safe(self.cat, qual),
+            _ => rel_consider_parallel(self.cat, self.q.rte(rti), qual),
+        };
         let consider = self.g.parallel_ok
-            && rel_consider_parallel(self.cat, self.q.rte(rti), qual)
-            && (members.iter()).all(|c| rel_consider_parallel(self.cat, self.q.rte(c.rti), &[]));
+            && parent
+            && (members.iter()).all(|c| {
+                rel_consider_parallel(self.cat, self.q.rte(c.rti), &[]) && safe(self.cat, &c.exprs)
+            });
         if !consider || np.is_empty() {
             return None;
         }

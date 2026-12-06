@@ -2135,6 +2135,8 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
             {
                 s
             }
+            // var op var of one relation: get_restriction_variable fails
+            [a, b] if a.varno == b.varno && a.varlevelsup == b.varlevelsup => DEFAULT_EQ_SEL,
             [v] => {
                 // a column = an expression of one relation (eqjoinsel
                 // without MCVs): the expression's ndistinct is its
