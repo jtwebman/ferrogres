@@ -4346,7 +4346,9 @@ impl Planner<'_, '_> {
             )?;
             return self.agg_sets(
                 input,
-                (aggs, grouping, layout),
+                aggs,
+                grouping,
+                layout,
                 tlist,
                 qual,
                 ordered,
