@@ -8153,6 +8153,137 @@ fn gin_gist_incomplete_split() {
     assert_eq!(check(&s), after);
 }
 
+/// P2-56: btree splits a stock crash left half done. Stock builds `t_k`
+/// (two levels) and `r_k` (one root leaf); for each, after a checkpoint
+/// it inserts more and stops with `-m immediate`, its WAL is cut right
+/// after the first leaf split record (`SPLIT_L`/`SPLIT_R`, before the
+/// downlink insert: into `t_k`'s parent, or `r_k`'s new root), and stock
+/// recovers: one page keeps `BTP_INCOMPLETE_SPLIT` (pageinspect).
+/// Ferrogres then reads through the indexes (forward and backward) what
+/// seq scans read and inserts past the split pages, finishing the splits,
+/// and is killed; stock replays that WAL, finds no unfinished split,
+/// amcheck's `bt_index_parent_check`
+/// (heapallindexed) passes and its index scans agree with its seq scans.
+#[test]
+fn btree_incomplete_split() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, true, next_tag());
+    let data = s.dir.join("data");
+    let ok = |s: &Server, sql: &str| {
+        let out = s.psql(&["-qtA", "-c", sql]);
+        assert!(!out.contains("ERROR"), "{sql}: {out}");
+        out.trim().to_string()
+    };
+    ok(&s, "create extension pageinspect; create extension amcheck");
+    ok(
+        &s,
+        "create table t (id int, k int) with (autovacuum_enabled = off);
+         insert into t select i, i * 2 from generate_series(1, 20000) i;
+         create index t_k on t (k);
+         create table r (id int, k int) with (autovacuum_enabled = off);
+         insert into r select i, i * 2 from generate_series(1, 100) i;
+         create index r_k on r (k)",
+    );
+    // (index, its tree level after recovery, the inserts that split it)
+    let work = [
+        (
+            "t_k",
+            "1",
+            "insert into t select i, i * 2 + 1 from generate_series(1, 20000) i",
+        ),
+        (
+            "r_k",
+            "0",
+            "insert into r select i, i * 2 + 1 from generate_series(1, 2000) i",
+        ),
+    ];
+    let unfinished = |s: &Server, ix: &str| {
+        ok(
+            s,
+            &format!(
+                "select count(*) from generate_series(1, pg_relation_size('{ix}') / 8192 - 1) b
+                 where (bt_page_stats('{ix}', b::int)).btpo_flags & 128 <> 0"
+            ),
+        )
+    };
+    for (ix, level, sql) in work {
+        ok(&s, "checkpoint");
+        let start = controldata(&bin, &data, "Latest checkpoint location");
+        let fnode = ok(&s, &format!("select pg_relation_filenode('{ix}')"));
+        ok(&s, sql);
+        let st = Command::new(bin.join("pg_ctl"))
+            .arg("-D")
+            .arg(&data)
+            .args(["-m", "immediate", "-w", "stop"])
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+        let dump = waldump(&bin, &data, &start);
+        let lines: Vec<&str> = dump.lines().collect();
+        let rel = format!("/{fnode} blk ");
+        let at = lines
+            .iter()
+            .position(|l| l.contains("desc: SPLIT_") && l.contains("level: 0,") && l.contains(&rel))
+            .unwrap_or_else(|| panic!("no leaf split of {ix} in\n{dump}"));
+        let next = lines[at + 1].split("lsn: ").nth(1).unwrap();
+        cut_wal(&data, next.split(',').next().unwrap());
+        restart(&bin, &mut s, true);
+        assert_eq!(unfinished(&s, ix), "1", "{}", lines[at]);
+        assert_eq!(
+            ok(&s, &format!("select level from bt_metap('{ix}')")),
+            level
+        );
+    }
+    let check = |s: &Server| {
+        let q = "select count(*), sum(id) from t where k between 100 and 3000;
+                 select count(*), sum(id) from t where k = 19999;
+                 select count(*), sum(k) from (select k from t order by k desc) x;
+                 select count(*), sum(k) from (select k from t order by k) x;
+                 select count(*), sum(id) from r where k between 50 and 150;
+                 select count(*), sum(k) from (select k from r order by k desc) x";
+        let idx = ok(
+            s,
+            &format!("set enable_seqscan = off; set enable_bitmapscan = off; {q}"),
+        );
+        let seq = ok(
+            s,
+            &format!("set enable_indexscan = off; set enable_bitmapscan = off; {q}"),
+        );
+        assert_eq!(idx, seq);
+        idx
+    };
+    let before = check(&s);
+    stop(&bin, &mut s);
+    restart(&bin, &mut s, false);
+    assert_eq!(check(&s), before);
+    ok(
+        &s,
+        "insert into t select i, i * 2 from generate_series(1, 20000) i;
+         insert into r select i, i * 2 from generate_series(1, 500) i",
+    );
+    let after = check(&s);
+    assert_ne!(after, before);
+    // a crash: stock replays ferrogres's WAL of the finished splits
+    let mut child = s.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let seen = std::fs::read_to_string(s.dir.join("log")).unwrap().len();
+    restart(&bin, &mut s, true);
+    let log = std::fs::read_to_string(s.dir.join("log")).unwrap();
+    assert!(log[seen..].contains("redo starts at"), "{log}");
+    for ix in ["t_k", "r_k"] {
+        assert_eq!(unfinished(&s, ix), "0", "{ix}");
+    }
+    ok(
+        &s,
+        "select bt_index_parent_check('t_k', true), bt_index_parent_check('r_k', true)",
+    );
+    assert_eq!(check(&s), after);
+}
+
 /// Cut `data`'s WAL at `lsn` (`X/Y`), as if a crash came before the
 /// record there was written: zero the rest of its segment and remove the
 /// later ones.
