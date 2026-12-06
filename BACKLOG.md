@@ -1739,6 +1739,27 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P2-35 / P2-47 gaps: (1) an UPDATE run directly on a partition whose detach is pending skips its partition constraint (stock ExecPartitionCheck still applies: the partition is still attached until finalize) — wrong result (rows escape the bound); (2) partcmds.rs DETACH CONCURRENTLY: after a restart the final catalogs go through the statement's commit, which re-reads base catalogs (P2-47 fixed the same weakness in VACUUM by committing itself) — check for lost catalog changes / overwritten concurrent commits; (3) DROP of a partition doesn't lock the default partition (stock heap_drop_with_catalog locks the default partition AccessExclusive, as its constraint changes); (4) checks that a new partition's bound overlaps ignore pending-detach partitions (stock counts them).
 - done when: each item has a stock test matching stock (next to detach_partition_concurrently); detach-partition-concurrently-1..4 and partition-concurrent-attach still pass.
 
+### P1-255 rangefuncs: non-SETOF SQL functions return every row of their final SELECT (wrong result), other value hunks
+- status: doing (p1-255)
+- deps: —
+- owns: crates/query/src/exec/sqlfunc.rs (+ function scan / ordinality as the hunks point)
+- do: regress rangefuncs (14 hunks at 213/243): `getrngfunc4(1)` (sql, proretset = f, prorettype = composite) returns 2 rows where stock returns only the first (functions.c: a non-set SQL function returns the first row of its last statement); same in WITH ORDINALITY, views, ROWS FROM with coldef (getrngfunc6). Further hunks (~640-680, ~1093-1118) show wrong values in function-scan results, ~1794-2324 differ in row counts: find each cause.
+- done when: rangefuncs hunks match (or each remaining one is explained); stock test for the non-SETOF case.
+
+### P1-256 inherit: missing errors, column names, constraint merging (regress)
+- status: doing (p1-256)
+- deps: —
+- owns: crates/query (tablecmds.rs inheritance / constraint merge, analyzer as needed)
+- do: regress inherit (26 hunks): `function bit_length(integer) does not exist` where stock runs; a result column named `test` instead of `aa`; missing `cannot alter inherited column "%s" of relation "%s"`; missing `constraint "%s" conflicts with NOT ENFORCED constraint on relation "%s"` (ours NOTICEs merging); constraint flag rows differ. Work through all hunks.
+- done when: inherit hunks match (or each remaining one is explained).
+
+### P1-257 alter_table: lock levels of ALTER INDEX RENAME, reloption namespace errors, other hunks (regress)
+- status: doing (p1-257)
+- deps: —
+- owns: crates/query (tablecmds.rs, utility.rs lock levels for RENAME, reloptions)
+- do: regress alter_table (23 hunks): ALTER INDEX/TABLE RENAME lock levels shown in pg_locks differ (stock: ShareUpdateExclusiveLock for index rename, AccessExclusiveLock for tables; tablecmds.c RenameRelation / RangeVarCallbackForAlterRelation), missing `unrecognized parameter namespace "%s"`, plus the rest of the hunks.
+- done when: alter_table hunks match (or each remaining one is explained).
+
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
 - note: LockWait.before_wait runs once before sleeping (xact_wait, acquire_as incl. spec tokens; lock-table mutex released). Session keeps a cloned socket; stream_rows writes into a shared per-session buffer; the hook flushes buffered output + queued PL notices only when there are notices. query::Session::notices is Rc<RefCell<Vec>>. Stock test notice_before_lock_wait (psql). eval-plan-qual-trigger, insert-conflict-specconflict pass; eval-plan-qual differs only in a plan shape. Gaps: only PL notices (query.notices) are sent at a wait; client_min_messages captured at statement start; fastpath notices during a wait bypass its capture buffer.
