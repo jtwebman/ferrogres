@@ -4,8 +4,9 @@
 //! They are not relations, so they don't go through [`crate::smgr`] (as
 //! upstream's buffile.c sits on fd.c, not on smgr/md.c): plain files in
 //! `base/pgsql_tmp` or a temp tablespace's `pgsql_tmp`, named
-//! `pgsql_tmp<pid>.<n>`, buffered a block at a time, written once and then
-//! read back from the start. A file is deleted when its [`BufFile`] drops:
+//! `pgsql_tmp<pid>.<n>`, buffered a block at a time. Writes append; reads
+//! go anywhere ([`BufFile::seek`]), also while the file still grows (a
+//! tuplestore's readers follow its writer). A file is deleted when its [`BufFile`] drops:
 //! at the end of its use, or when the executor state holding it goes away
 //! after an error (fd.c's resource owner cleanup). Files left by a crash
 //! are swept at server start ([`remove_temp_files`]).
@@ -19,7 +20,7 @@ use crate::smgr::{
 use errors::{PgError, Result, error, sqlstate};
 use std::cell::Cell;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -121,26 +122,30 @@ impl TempFiles {
             file: Some(file),
             size: 0,
             buf: Vec::with_capacity(crate::BLCKSZ),
-            reader: None,
+            pos: 0,
+            rbuf: Vec::new(),
+            rstart: 0,
         })
     }
 }
 
-/// A temporary file being written, then read from the start
-/// (`BufFileCreateTemp`).
+/// A temporary file (`BufFileCreateTemp`): appended to, read anywhere.
 pub struct BufFile {
     space: Rc<TempFiles>,
     /// Relative to the data folder, as `log_temp_files` prints it.
     path: String,
-    /// The handle writes go through; closed after each block while the
+    /// The handle; closed after each block written or read while the
     /// session has more than [`MAX_OPEN`] files, reopened for the next.
     file: Option<File>,
     /// Bytes on disk (`fileSize`).
     size: u64,
-    /// Written, not yet on disk.
+    /// Written, not yet on disk (the bytes from `size` on).
     buf: Vec<u8>,
-    /// Set once [`Self::rewind`] switched to reading.
-    reader: Option<BufReader<File>>,
+    /// Where the next read starts (`curFile`/`curOffset`).
+    pos: u64,
+    /// A block read from disk, from offset `rstart`.
+    rbuf: Vec<u8>,
+    rstart: u64,
 }
 
 impl BufFile {
@@ -181,11 +186,7 @@ impl BufFile {
             ));
         }
         if self.file.is_none() {
-            let f = fs::OpenOptions::new()
-                .append(true)
-                .open(self.space.root.join(&self.path))
-                .map_err(|e| self.io_error("could not open file \"%s\": %m", &e))?;
-            self.file = Some(f);
+            self.reopen()?;
         }
         (self.file.as_mut().unwrap())
             .write_all(&self.buf)
@@ -209,28 +210,44 @@ impl BufFile {
         )
     }
 
-    /// Done writing: read from the start (`BufFileSeek(file, 0, 0, SEEK_SET)`).
-    pub fn rewind(&mut self) -> Result<()> {
-        self.flush()?;
-        self.file = None;
-        let f = File::open(self.space.root.join(&self.path))
-            .map_err(|e| self.io_error("could not read file \"%s\": %m", &e))?;
-        self.reader = Some(BufReader::with_capacity(crate::BLCKSZ, f));
+    fn reopen(&mut self) -> Result<()> {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(self.space.root.join(&self.path))
+            .map_err(|e| self.io_error("could not open file \"%s\": %m", &e))?;
+        self.file = Some(f);
         Ok(())
     }
 
-    /// `BufFileReadMaybeEOF`: fill `out`; false if the file ended before
-    /// its first byte.
+    /// Done writing for now: read from the start
+    /// (`BufFileSeek(file, 0, 0, SEEK_SET)`, which flushes).
+    pub fn rewind(&mut self) -> Result<()> {
+        self.flush()?;
+        self.seek(0);
+        Ok(())
+    }
+
+    /// `BufFileSeek` to byte `pos` (at most [`Self::len`]).
+    pub fn seek(&mut self, pos: u64) {
+        self.pos = pos;
+    }
+
+    /// `BufFileTell`.
+    pub fn tell(&self) -> u64 {
+        self.pos
+    }
+
+    /// `BufFileReadMaybeEOF`: fill `out` from the read position; false if
+    /// the file ended before its first byte.
     pub fn read(&mut self, out: &mut [u8]) -> Result<bool> {
-        let r = self.reader.as_mut().expect("BufFile read before rewind");
         let mut got = 0;
         while got < out.len() {
-            match r.read(&mut out[got..]) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(self.io_error("could not read file \"%s\": %m", &e)),
+            let n = self.read_some(&mut out[got..])?;
+            if n == 0 {
+                break;
             }
+            got += n;
         }
         if got == 0 && !out.is_empty() {
             return Ok(false);
@@ -245,18 +262,59 @@ impl BufFile {
         }
         Ok(true)
     }
+
+    /// Up to `out.len()` bytes from the read position (0 at the end).
+    fn read_some(&mut self, out: &mut [u8]) -> Result<usize> {
+        let pos = self.pos;
+        let (src, at): (&[u8], u64) = if pos >= self.size {
+            (&self.buf, self.size)
+        } else {
+            if pos < self.rstart || pos >= self.rstart + self.rbuf.len() as u64 {
+                self.fill(pos)?;
+            }
+            (&self.rbuf, self.rstart)
+        };
+        let off = (pos - at) as usize;
+        let n = src.len().saturating_sub(off).min(out.len());
+        out[..n].copy_from_slice(&src[off..off + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+
+    /// `BufFileLoadBuffer`: the block of the file holding byte `pos`.
+    fn fill(&mut self, pos: u64) -> Result<()> {
+        let bs = crate::BLCKSZ as u64;
+        self.rstart = pos / bs * bs;
+        let n = (self.size - self.rstart).min(bs) as usize;
+        self.rbuf.resize(n, 0);
+        if self.file.is_none() {
+            self.reopen()?;
+        }
+        let f = self.file.as_mut().unwrap();
+        let r = f
+            .seek(SeekFrom::Start(self.rstart))
+            .and_then(|_| f.read_exact(&mut self.rbuf));
+        if let Err(e) = r {
+            self.rbuf.clear();
+            return Err(self.io_error("could not read file \"%s\": %m", &e));
+        }
+        if self.space.alive.get() > MAX_OPEN {
+            self.file = None;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for BufFile {
     /// `FileClose` of a temporary file: delete it and report its size.
     fn drop(&mut self) {
-        self.reader = None;
         self.file = None;
         self.space.alive.set(self.space.alive.get() - 1);
         let _ = fs::remove_file(self.space.root.join(&self.path));
         let used = &self.space.used;
         used.set(used.get().saturating_sub(self.size));
-        (self.space.on_close)(&self.path, self.size, self.space.log_kb.get());
+        // (BufFileClose flushes first)
+        (self.space.on_close)(&self.path, self.len(), self.space.log_kb.get());
     }
 }
 
@@ -324,11 +382,34 @@ mod tests {
         assert_eq!(back, data);
         assert!(!f.read(&mut [0; 4]).unwrap());
         assert_eq!(t.used(), 20000);
+        // reads anywhere, also across the unwritten tail and while growing
+        f.seek(8000);
+        let mut mid = vec![0; 500];
+        assert!(f.read(&mut mid).unwrap());
+        assert_eq!(mid, data[8000..8500]);
+        f.seek(16000);
+        f.write(&data[..100]).unwrap();
+        let mut tail = vec![0; 4100];
+        assert!(f.read(&mut tail).unwrap());
+        assert_eq!(&tail[..4000], &data[16000..]);
+        assert_eq!(&tail[4000..], &data[..100]);
+        assert_eq!(f.tell(), 20100);
+        f.write(&data[..20000]).unwrap();
+        f.seek(20100);
+        let mut more = vec![0; 20000];
+        assert!(f.read(&mut more).unwrap());
+        assert_eq!(more, data);
+        drop(f);
+        let mut f = t.create(0).unwrap();
+        f.write(&data).unwrap();
         drop(f);
         assert_eq!(t.used(), 0);
         assert_eq!(
             *closed.borrow(),
-            [("base/pgsql_tmp/pgsql_tmp42.0".into(), 20000)]
+            [
+                ("base/pgsql_tmp/pgsql_tmp42.0".into(), 40100),
+                ("base/pgsql_tmp/pgsql_tmp42.1".into(), 20000)
+            ]
         );
         assert!(!root.join("base/pgsql_tmp/pgsql_tmp42.0").exists());
 

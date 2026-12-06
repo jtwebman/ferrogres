@@ -486,14 +486,14 @@ const TAPE_BUFFER_OVERHEAD: i64 = BLCKSZ as i64;
 const MERGE_BUFFER_SIZE: i64 = BLCKSZ as i64 * 32;
 const SORTTUPLE_SIZE: usize = 24;
 
-fn maxalign(n: usize) -> usize {
+pub(crate) fn maxalign(n: usize) -> usize {
     (n + 7) & !7
 }
 
 /// `GetMemoryChunkSpace` of an `n`-byte palloc in an AllocSet: a power
 /// of two up to `ALLOC_CHUNK_LIMIT`, its own block past it, plus the
 /// chunk header.
-fn chunk_space(n: usize) -> i64 {
+pub(crate) fn chunk_space(n: usize) -> i64 {
     (if n > 8192 {
         maxalign(n)
     } else {
