@@ -1846,7 +1846,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: FROM-less subqueries and single-row VALUES become RESULT entries and are removed like prepjointree.c pull_up_simple_values / is_simple_subquery / remove_useless_result_rtes; join hunks 5236/5277/5309 (functions in FROM) and the ~28 RTE_RESULT hunks match; check with/subselect/union for the same pattern.
 
 ### P1-269 groupingsets regress (15 hunks)
-- status: todo
+- status: doing (p1-269)
 - deps: P1-267
 - owns: crates/query/src/planner/ grouping sets
 - done when: groupingsets matches: rollups use sorted input/index order (4), GROUPING(subplan) numbering and Group vs GroupAggregate (4), VALUES pulled up under grouping sets / initplans (4, may need P1-268), window sort key deparse, SRF hash key parens, VALUES output order.
@@ -2531,7 +2531,7 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-3b crash recovery, slice 2 — remaining rmgrs and corners
-- status: todo (slices 2, 3 done; left: 2PC records, zstd FPIs, PARAMETER_CHANGE pg_control fields, pg_xact/pg_multixact segment removal on truncate, FSM in redo; our GIN/GiST inserts refuse to finish a split stock left incomplete)
+- status: doing (p2-3b, slice 4) (slices 2, 3 done; left: 2PC records, zstd FPIs, PARAMETER_CHANGE pg_control fields, pg_xact/pg_multixact segment removal on truncate, FSM in redo; our GIN/GiST inserts refuse to finish a split stock left incomplete)
 - note (slice 3): redo for all 14 stock Gin/Gist record types (storage gin/xlog.rs, gist/xlog.rs; Redo::restored/page_or_restored). Our GIN/GiST writes were already WAL-logged as XLOG_FPI (8 KB per change: WAL volume is a Phase 5 item). Torn tail: reader validates the record header before reserving continuation pages; storage test recovery_stops_at_a_torn_record. Invalid-page bookkeeping not needed: crash recovery never reaches consistency checks in stock either (documented in xlogrecovery.rs). Stock test gin_gist_wal_recovery (~22 MB WAL our side).
 - deps: P2-3a
 - owns: crates/storage (xlogrecovery, rmgr redo fns)
