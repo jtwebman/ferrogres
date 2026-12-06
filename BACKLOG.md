@@ -2034,6 +2034,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ (pullup.rs, partagg.rs, partwise.rs)
 - done when: FULL-join subqueries with a WHERE pull up (pullup.rs needs FromExpr nodes inside joins; partition_join 6 hunks); parallel partitionwise aggregation (Parallel Append + Gather; partition_aggregate leftovers); eager aggregation inside child joins (eager_aggregate 14); Merge Append sort key from the first matching output column (Builder::sort; partition_join 1410) plus parameterized index scan from a unique-ified right side; intermediate Append costs like stock (3-level FULL join picks partitionwise); parallel nestloop with params under debug_parallel_query (partition_join ~5609).
 
+### P1-298 scan output column order like stock (lateral refs before join quals, worktable/function scan columns)
+- status: todo
+- deps: P1-296
+- owns: crates/query/src/plan/ (prepare_scans / needed-column order)
+- done when: scan output columns are added in stock's order: lateral references before join quals (find_lateral_references before deconstruct_jointree; join 5162, subselect 2644/2757), WorkTable scans under SEARCH/CYCLE (with's order-only hunks, if P1-294 didn't fix them), lateral function scan columns (join 9541/9557), LATERAL PHVs at a scan (subselect 2907/2919); join 6653 (pair {i41,i8} stock never builds; LATERAL pair search).
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57b, slice 2: tuplestore + HashAgg spill) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
 - deps: none
