@@ -7,8 +7,8 @@
 //! EXISTS (...)` an anti join. The joins stack on top of the FROM list in
 //! the order the conjuncts come; the join search reorders them.
 //!
-//! ponytail: only a plain SELECT's WHERE (not JOIN/ON quals, not
-//! UPDATE/DELETE), no `NOT IN` (PG 19 proves non-nullness first), no
+//! ponytail: only the WHERE (not JOIN/ON quals) of a SELECT, UPDATE,
+//! DELETE or MERGE, no `NOT IN` (PG 19 proves non-nullness first), no
 //! VALUES-to-array conversion (`x IN (VALUES ...)` of constants stays a
 //! subplan), and a subquery is flattened only if it is the IN's own and
 //! simple; a correlated IN subquery that isn't simple stays a subplan.
@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 
 /// `pull_up_sublinks` on `q`'s WHERE.
 pub(super) fn pull_up_sublinks(cat: &CatalogSnapshot, q: &mut Query) {
-    if q.command_type != CmdType::Select
+    if matches!(q.command_type, CmdType::Insert | CmdType::Merge)
         || q.set_operations.is_some()
         || q.jointree.fromlist.is_empty()
     {

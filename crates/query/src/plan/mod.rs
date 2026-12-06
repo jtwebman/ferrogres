@@ -1282,6 +1282,73 @@ pub(crate) fn prune_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
     }
 }
 
+/// The other relations' Vars an UPDATE or DELETE's RETURNING reads, which
+/// end its target list ([`crate::analyze::returning_extras`]).
+fn returning_extras_of(q: &Query) -> Vec<Var> {
+    match q.command_type {
+        CmdType::Update | CmdType::Delete => crate::analyze::returning_extras(
+            q.result_relation,
+            q.returning_list.iter().map(|t| &t.expr),
+        ),
+        _ => Vec::new(),
+    }
+}
+
+/// After the pull-ups replaced a subquery's Vars in RETURNING and in the
+/// target list, the `n` RETURNING columns of the target list again hold
+/// what the executor reads back: the Vars RETURNING reads now (setrefs.c
+/// matches RETURNING against the subplan's output instead). A view with
+/// INSTEAD OF triggers keeps its old row after them.
+fn refresh_returning_extras(cat: &CatalogSnapshot, q: &mut Query, n: Option<usize>) {
+    let Some(n) = n else { return };
+    let now = returning_extras_of(q);
+    if n == 0 && now.is_empty() {
+        return;
+    }
+    let end = q.target_list.len() - instead_tail(cat, q);
+    q.target_list.splice(
+        end - n..end,
+        now.into_iter().map(|v| TargetEntry {
+            expr: Expr::Var(v),
+            resno: 0,
+            resname: None,
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        }),
+    );
+    renumber_junk(&mut q.target_list);
+}
+
+/// The old row's columns ending the target list of an UPDATE or DELETE
+/// on a view with INSTEAD OF triggers (`instead_target`).
+fn instead_tail(cat: &CatalogSnapshot, q: &Query) -> usize {
+    match q.rte(q.result_relation).kind {
+        RteKind::Relation {
+            relkind: b'v',
+            relid,
+            ..
+        } => cat.columns(relid).len(),
+        _ => 0,
+    }
+}
+
+/// How many RETURNING columns end `q`'s target list (before an INSTEAD
+/// OF view's old row), if they are where [`refresh_returning_extras`]
+/// expects them.
+fn returning_extras_block(cat: &CatalogSnapshot, q: &Query) -> Option<usize> {
+    let want = returning_extras_of(q);
+    if want.is_empty() {
+        return Some(0);
+    }
+    let end = q.target_list.len().checked_sub(instead_tail(cat, q))?;
+    let block = q.target_list.get(end.checked_sub(want.len())?..end)?;
+    (block.iter().zip(&want))
+        .all(|(t, v)| t.resjunk && matches!(&t.expr, Expr::Var(w) if (w.varno, w.varattno) == (v.varno, v.varattno)))
+        .then_some(want.len())
+}
+
 /// Inline the WITH items that are copied in.
 fn inline_ctes(g: &Glob, q: &mut Query) -> Result<()> {
     for rte in &mut q.rtable {
@@ -1308,6 +1375,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let exists = std::mem::take(&mut g.exists);
     let mut q = q.clone();
     wholerow::null_whole_rows(g.cat, &mut q);
+    let extras = returning_extras_block(g.cat, &q);
     plan_ctes(g, &q)?;
     if g.env.is_some() {
         sublinks::pull_up_sublinks(g.cat, &mut q);
@@ -1350,6 +1418,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     {
         f(&mut q)?;
     }
+    refresh_returning_extras(g.cat, &mut q, extras);
     wholerow::scan_whole_rows(g.cat, &mut q);
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
