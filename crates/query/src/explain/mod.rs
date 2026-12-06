@@ -2964,9 +2964,9 @@ impl<'a> Ex<'a> {
                     _ => (n - k..n).chain(0..n - k).collect(),
                 }
                 .into_iter()
-                    .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
-                    .filter(|&i| !partial_passthrough(sh.p, i))
-                    .collect::<Vec<_>>();
+                .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
+                .filter(|&i| !partial_passthrough(sh.p, i))
+                .collect::<Vec<_>>();
                 // a CTE or working table scan's small tlist is its
                 // reltarget, in that order (build_path_tlist), a whole-row
                 // Var (`usize::MAX` here) included
