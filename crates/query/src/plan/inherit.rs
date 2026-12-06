@@ -28,6 +28,10 @@ pub(super) fn expand_inherited_tables(
     let no_pins = HashMap::new();
     let pins = env.map_or(&no_pins, |e| &e.inh_pins);
     let mut out = HashMap::new();
+    let unions = match env {
+        Some(_) => add_union_leaves(cat, q),
+        None => Vec::new(),
+    };
     for rti in 1..=q.rtable.len() {
         let RteKind::Relation {
             relid,
@@ -123,6 +127,7 @@ pub(super) fn expand_inherited_tables(
                 rti: q.rtable.len(),
                 relid: child,
                 attmap,
+                exprs: Vec::new(),
             };
             // The parent's securityQuals, over the child (for EXPLAIN's
             // qual order).
@@ -137,6 +142,44 @@ pub(super) fn expand_inherited_tables(
             kids.push(kid);
         }
         out.insert(rti, kids);
+    }
+    // a UNION ALL appendrel's members: its leaves' tables, an inheritance
+    // parent's members in its place (accumulate_append_subpath flattens
+    // the nested Appends)
+    for (rti, kids) in unions {
+        let mut members = Vec::new();
+        for (lrti, exprs) in kids {
+            match out.remove(&lrti) {
+                Some(cs) => members.extend(cs.iter().map(|c| {
+                    InhChild {
+                        rti: c.rti,
+                        relid: c.relid,
+                        attmap: Vec::new(),
+                        exprs: (exprs.iter().cloned())
+                            .map(|mut e| {
+                                translate(&mut e, lrti, c);
+                                e
+                            })
+                            .collect(),
+                    }
+                })),
+                None => {
+                    let RteKind::Relation { relid, relkind, .. } = q.rte(lrti).kind else {
+                        unreachable!("UNION ALL leaf")
+                    };
+                    // (a partitioned table without partitions: no rows)
+                    if relkind != b'p' {
+                        members.push(InhChild {
+                            rti: lrti,
+                            relid,
+                            attmap: Vec::new(),
+                            exprs,
+                        });
+                    }
+                }
+            }
+        }
+        out.insert(rti, members);
     }
     if q.command_type != CmdType::Select && out.contains_key(&q.result_relation) {
         // Before the ctid, as preprocess_targetlist orders the row
@@ -166,6 +209,59 @@ pub(super) fn expand_inherited_tables(
         super::renumber_junk(&mut q.target_list);
     }
     Ok(out)
+}
+
+/// A UNION ALL appendrel parent and its leaves (each a range table index
+/// and the parent's columns over it).
+type UnionRel = (usize, Vec<(usize, Vec<Expr>)>);
+
+/// The UNION ALL subqueries in `q`'s FROM that pull up into appendrels
+/// ([`super::pullup::union_all_leaves`]): their leaves' tables added to the
+/// range table, each with the subquery's columns as expressions over it.
+fn add_union_leaves(cat: &CatalogSnapshot, q: &mut Query) -> Vec<UnionRel> {
+    let mut rels = std::collections::BTreeSet::new();
+    (q.jointree.fromlist.iter()).for_each(|n| super::rels_of(n, &mut rels));
+    let mut out = Vec::new();
+    for rti in rels {
+        let rte = q.rte(rti);
+        let RteKind::Subquery(sq) = &rte.kind else {
+            continue;
+        };
+        if rte.security_barrier {
+            continue;
+        }
+        let Some(leaves) = super::pullup::union_all_leaves(cat, sq) else {
+            continue;
+        };
+        // ponytail: a whole-row reference keeps the subquery scan
+        let mut whole = false;
+        walk_query(q, 0, &mut |e, d| {
+            whole |= matches!(e, Expr::Var(v)
+                if v.varno == rti && v.varlevelsup == d && v.varattno == 0);
+            !whole
+        });
+        if whole {
+            continue;
+        }
+        let mut kids = Vec::new();
+        for l in leaves {
+            q.rtable.push(RangeTblEntry {
+                perm: None,
+                ..l.rte
+            });
+            let lrti = q.rtable.len();
+            let exprs = (l.exprs.into_iter())
+                .map(|mut e| {
+                    set_varno(&mut e, lrti);
+                    super::fold_consts(cat, &mut e);
+                    e
+                })
+                .collect();
+            kids.push((lrti, exprs));
+        }
+        out.push((rti, kids));
+    }
+    out
 }
 
 /// A partitioned table's leaf partitions, in bound order, depth first.
@@ -253,6 +349,51 @@ pub(crate) fn child_attno(c: &InhChild, attno: i16) -> i16 {
     }
 }
 
+/// `apply_child_basequals` for a UNION ALL member: the parent's quals
+/// over it, const-simplified (TRUE ones dropped, ANDs flattened); None
+/// if one is FALSE or NULL (the member is left out).
+pub(super) fn union_member_quals(
+    cat: &CatalogSnapshot,
+    rti: usize,
+    c: &InhChild,
+    quals: &[Expr],
+) -> Option<Vec<Expr>> {
+    let mut out = Vec::new();
+    for q in quals {
+        let mut q = q.clone();
+        translate(&mut q, rti, c);
+        super::fold_consts(cat, &mut q);
+        // (rti 0: only the AND/OR simplification)
+        super::reduce_nulltests(cat, c.relid, 0, &mut q);
+        match &q {
+            Expr::Const(k) if k.value.as_ref().is_some_and(|d| d.as_bool()) => {}
+            Expr::Const(_) => return None,
+            _ => super::conjuncts(q, &mut out),
+        }
+    }
+    Some(out)
+}
+
+/// The member columns parent columns `attnos` read: their attnums, or a
+/// UNION ALL member's the columns its expressions for them read.
+pub(crate) fn child_attnos(c: &InhChild, attnos: &[i16]) -> Vec<i16> {
+    if c.exprs.is_empty() {
+        return attnos.iter().map(|&a| child_attno(c, a)).collect();
+    }
+    let mut out = Vec::new();
+    for &a in attnos {
+        let Some(e) = (a > 0).then(|| c.exprs.get(a as usize - 1)).flatten() else {
+            continue;
+        };
+        for v in e.vars() {
+            if v.varno == c.rti && v.varlevelsup == 0 && !out.contains(&v.varattno) {
+                out.push(v.varattno);
+            }
+        }
+    }
+    out
+}
+
 /// `adjust_appendrel_attrs`: `e` over parent `rti`'s columns, over child
 /// `c`'s instead.
 /// `restriction_is_always_true` / `restriction_is_always_false` of a
@@ -298,6 +439,16 @@ pub(super) fn member_qual_const(
 }
 
 pub(crate) fn translate(e: &mut Expr, rti: usize, c: &InhChild) {
+    if let Expr::Var(v) = e
+        && v.varno == rti
+        && v.varlevelsup == 0
+        && let Some(x) = (v.varattno > 0)
+            .then(|| c.exprs.get(v.varattno as usize - 1))
+            .flatten()
+    {
+        *e = x.clone();
+        return;
+    }
     if let Expr::Var(v) = e
         && v.varno == rti
         && v.varlevelsup == 0
@@ -349,7 +500,7 @@ impl Planner<'_, '_> {
         quals: Vec<Expr>,
     ) -> MemberScan {
         // (a PlaceHolderVar computed over the Append: the columns it reads)
-        let reltarget = (self.upper_needed.get(&rti).into_iter().flatten())
+        let parent: Vec<i16> = (self.upper_needed.get(&rti).into_iter().flatten())
             .flat_map(|&a| {
                 match self
                     .q
@@ -367,8 +518,8 @@ impl Planner<'_, '_> {
                     None => vec![a],
                 }
             })
-            .map(|a| child_attno(c, a))
             .collect();
+        let reltarget = child_attnos(c, &parent).into_iter().collect();
         MemberScan {
             c: c.clone(),
             cols,
@@ -752,16 +903,18 @@ impl Planner<'_, '_> {
                     parallel: 0,
                     scanrelid: c.rti,
                     relid: c.relid,
-                    cols: read.iter().map(|&a| child_attno(c, a)).collect(),
-                    qual: qual
-                        .iter()
-                        .filter(|q| member_qual_const(self.cat, rti, c, q) != Some(true))
-                        .map(|q| {
-                            let mut q = q.clone();
-                            translate(&mut q, rti, c);
-                            q
-                        })
-                        .collect(),
+                    cols: child_attnos(c, &read),
+                    qual: match c.exprs.is_empty() {
+                        true => (qual.iter())
+                            .filter(|q| member_qual_const(self.cat, rti, c, q) != Some(true))
+                            .map(|q| {
+                                let mut q = q.clone();
+                                translate(&mut q, rti, c);
+                                q
+                            })
+                            .collect(),
+                        false => union_member_quals(self.cat, rti, c, &qual).unwrap_or_default(),
+                    },
                     sample: sample.clone(),
                 };
                 if let (
@@ -777,24 +930,40 @@ impl Planner<'_, '_> {
                     out.push(self.member_scan(rti, c, cols.clone(), qual.clone()));
                 }
                 let partial = self.member_partial(rti, c, &seq)?;
+                let scan_cols = match &seq {
+                    Plan::SeqScan { cols, .. } => cols.clone(),
+                    _ => Vec::new(),
+                };
                 let paths = self.member_paths(rti, c, seq, want)?;
-                if read.len() == cols.len() {
+                // a UNION ALL member computes the parent's columns
+                let computed: Vec<Expr> = (cols.iter())
+                    .filter(|_| !c.exprs.is_empty())
+                    .map(|&a| c.exprs[a as usize - 1].clone())
+                    .collect();
+                let passes = computed.len() == scan_cols.len()
+                    && (computed.iter().zip(&scan_cols)).all(
+                        |(e, &a)| matches!(e, Expr::Var(v) if v.varno == c.rti && v.varattno == a),
+                    );
+                if c.exprs.is_empty() && read.len() == cols.len() || !c.exprs.is_empty() && passes {
                     return Ok((paths, partial));
                 }
-                let tlist: Vec<Expr> = cols
-                    .iter()
-                    .map(|&a| {
-                        let attno = child_attno(c, a);
-                        let att = self.cat.attribute(c.relid, attno);
-                        var(
-                            c.rti,
-                            attno,
-                            att.map_or(0, |a| a.atttypid),
-                            att.map_or(-1, |a| a.atttypmod),
-                            att.map_or(0, |a| a.attcollation),
-                        )
-                    })
-                    .collect();
+                let tlist: Vec<Expr> = match c.exprs.is_empty() {
+                    false => computed,
+                    true => cols
+                        .iter()
+                        .map(|&a| {
+                            let attno = child_attno(c, a);
+                            let att = self.cat.attribute(c.relid, attno);
+                            var(
+                                c.rti,
+                                attno,
+                                att.map_or(0, |a| a.atttypid),
+                                att.map_or(-1, |a| a.atttypmod),
+                                att.map_or(0, |a| a.attcollation),
+                            )
+                        })
+                        .collect(),
+                };
                 let project = |scan| Plan::Result {
                     tlist: tlist.clone(),
                     qual: Vec::new(),

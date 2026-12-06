@@ -1594,13 +1594,15 @@ pub(crate) fn selectivity_with_index_exprs(
             let mut exprs = exprs.into_iter();
             for (c, _) in ix.indkey.iter().enumerate().filter(|(_, k)| **k == 0) {
                 let Some(mut e) = exprs.next() else { break };
-                if cat.statistic(ix.indexrelid, c as i16 + 1, false).is_none() {
+                let unique = ix.indisunique && ix.indnkeyatts == 1 && c == 0;
+                // (a unique index makes the expression unique without
+                // statistics: examine_variable's isunique)
+                if !unique && cat.statistic(ix.indexrelid, c as i16 + 1, false).is_none() {
                     continue;
                 }
                 super::fold_consts(cat, &mut e);
                 super::indxpath::set_varno(&mut e, v.varno);
                 super::reduce_nulltests(cat, relid, v.varno, &mut e);
-                let unique = ix.indisunique && ix.indnkeyatts == 1 && c == 0;
                 cands.push((
                     strip(&e).clone(),
                     ix.indexrelid,

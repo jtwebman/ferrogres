@@ -5530,7 +5530,12 @@ impl Planner<'_, '_> {
             rels_of(n, &mut rels);
         }
         for &r in &rels {
-            if let RteKind::Relation { relid, .. } = q.rte(r).kind {
+            let relid = match q.rte(r).kind {
+                RteKind::Relation { relid, .. } => relid,
+                _ if self.union_rel(r) => 0,
+                _ => continue,
+            };
+            {
                 // an inheritance parent's pages are its members'
                 // ponytail: before pruning and constraint exclusion
                 let members: Vec<Oid> = match self.inh.get(&r) {
@@ -5577,7 +5582,7 @@ impl Planner<'_, '_> {
             return;
         }
         let simple = q.command_type == CmdType::Select
-            && matches!(q.rte(*rti).kind, RteKind::Relation { .. })
+            && (matches!(q.rte(*rti).kind, RteKind::Relation { .. }) || self.union_rel(*rti))
             && !(self.inh.contains_key(rti) && q.has_window_funcs)
             && !q.has_aggs
             && q.group_clause.is_empty()
@@ -6267,6 +6272,11 @@ impl Planner<'_, '_> {
         Ok(cands.swap_remove(best))
     }
 
+    /// A UNION ALL subquery pulled up into an appendrel.
+    fn union_rel(&self, rti: usize) -> bool {
+        matches!(self.q.rte(rti).kind, RteKind::Subquery(_)) && self.inh.contains_key(&rti)
+    }
+
     fn rel_scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
         // a constant FALSE restriction (a row-level security default deny)
@@ -6385,6 +6395,17 @@ impl Planner<'_, '_> {
                     ..
                 } => return Err(crate::foreigncmds::fdw_routine_error(self.cat, *relid)),
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
+                    self.inh_scan(rti, qual)?
+                }
+                // a UNION ALL appendrel (pull_up_simple_union_all)
+                RteKind::Subquery(_) if self.inh.contains_key(&rti) => {
+                    let cat = self.cat;
+                    (self.inh.get_mut(&rti).unwrap())
+                        .retain(|c| inherit::union_member_quals(cat, rti, c, &qual).is_some());
+                    if qual.iter().any(is_const_false) || self.inh[&rti].is_empty() {
+                        let scan = self.inherited_scan(rti, Vec::new())?;
+                        return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
+                    }
                     self.inh_scan(rti, qual)?
                 }
                 // A partitioned table without partitions, or with ONLY:
