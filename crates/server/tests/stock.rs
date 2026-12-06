@@ -12510,6 +12510,18 @@ fn memoize_lateral() {
     );
 }
 
+/// `sql/lateral_unique.sql` (P1-311: Memoize over LATERAL subqueries,
+/// unique anti joins, clause orientation in parameterized scans, views'
+/// FOR UPDATE).
+#[test]
+fn lateral_unique() {
+    difftest_file(
+        "lateral_unique.sql",
+        include_str!("sql/lateral_unique.sql"),
+        15,
+    );
+}
+
 /// `sql/lateral_phv.sql` (P1-300: LATERAL outputs reading another table as
 /// lateral PlaceHolderVars under outer joins; IS NOT NULL of NOT NULL
 /// columns dropped).

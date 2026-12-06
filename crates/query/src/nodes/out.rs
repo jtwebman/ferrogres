@@ -1265,7 +1265,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         "{{QUERY :commandType {cmd} :querySource 0 :canSetTag true :utilityStmt {} \
          :resultRelation {} :hasAggs {} :hasWindowFuncs {} :hasTargetSRFs {} \
          :hasSubLinks {} :hasDistinctOn {} :hasRecursive {} :hasModifyingCTE false \
-         :hasForUpdate false :hasRowSecurity false :hasGroupRTE {} :isReturn {} :cteList ",
+         :hasForUpdate {} :hasRowSecurity false :hasGroupRTE {} :isReturn {} :cteList ",
         utility.as_deref().unwrap_or("<>"),
         q.result_relation,
         b(q.has_aggs),
@@ -1274,6 +1274,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         b(sublinks),
         b(q.has_distinct_on),
         b(q.cte_list.iter().any(|c| c.recursive)),
+        b(!q.row_marks.is_empty()),
         b(grti > 0),
         b(is_return || q.is_return)
     );
@@ -1705,10 +1706,31 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     s.push_str(" :limitCount ");
     opt(s, q.limit_count.as_ref());
     s.push_str(if q.limit_with_ties {
-        " :limitOption 2 :rowMarks <> :setOperations "
+        " :limitOption 2 :rowMarks "
     } else {
-        " :limitOption 0 :rowMarks <> :setOperations "
+        " :limitOption 0 :rowMarks "
     });
+    list(s, &q.row_marks, |s, m| {
+        use parser::ast::{LockClauseStrength as S, LockWaitPolicy as W};
+        let strength = match m.strength {
+            S::None => 0,
+            S::ForKeyShare => 1,
+            S::ForShare => 2,
+            S::ForNoKeyUpdate => 3,
+            S::ForUpdate => 4,
+        };
+        let wait = match m.wait {
+            W::Block => 0,
+            W::Skip => 1,
+            W::Error => 2,
+        };
+        let _ = write!(
+            s,
+            "{{ROWMARKCLAUSE :rti {} :strength {strength} :waitPolicy {wait} :pushedDown false}}",
+            m.rti
+        );
+    });
+    s.push_str(" :setOperations ");
     match &q.set_operations {
         Some(op) => set_op(s, &SetOpChild::Op(op.clone())),
         None => s.push_str("<>"),
