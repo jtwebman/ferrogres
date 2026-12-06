@@ -251,6 +251,8 @@ enum CtePlan {
         /// A recursive item's working table rows: 10 x the non-recursive
         /// term's, set once that is planned (`set_cte_size_estimates`).
         wt_rows: f64,
+        /// Its ORDER BY as pathkeys of a scan of it (range table index 0).
+        pathkeys: Vec<indxpath::PathKey>,
     },
 }
 
@@ -647,6 +649,7 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
                     .zip(cte.coltypmods.iter().copied())
                     .collect(),
                 wt_rows: 10.0,
+                pathkeys: query_pathkeys(g.cat, 0, &cte.query),
             },
         ));
         g.recursive = wt;
@@ -659,66 +662,26 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
     Ok(())
 }
 
-/// `convert_subquery_pathkeys` of WITH query plan `p` read by CTE scan
-/// `rti` (columns `coltypes`): the order of a btree index scan (under a
-/// plain projection), as far as its key columns are among the WITH
-/// query's. (Other plans' orders aren't tracked.)
-fn cte_pathkeys(
-    cat: &CatalogSnapshot,
-    rti: usize,
-    p: &Plan,
-    coltypes: &[(Oid, i32)],
-) -> Vec<indxpath::PathKey> {
+/// `convert_subquery_pathkeys`: query `sub`'s ORDER BY as pathkeys on
+/// its output columns (scan `rti`).
+fn query_pathkeys(cat: &CatalogSnapshot, rti: usize, sub: &Query) -> Vec<indxpath::PathKey> {
     let mut out = Vec::new();
-    // the scan, and the table column of each output column
-    let (scan, outcols): (&Plan, Vec<i16>) = match p {
-        Plan::Result {
-            tlist,
-            qual,
-            child: Some(c),
-        } if qual.is_empty() => {
-            let Plan::IndexScan { scanrelid, .. } = &**c else {
-                return out;
-            };
-            let col = |e: &Expr| match cost::strip(e) {
-                Expr::Var(v) if v.varno == *scanrelid && v.varlevelsup == 0 => v.varattno,
-                _ => 0,
-            };
-            (c, tlist.iter().map(col).collect())
-        }
-        Plan::IndexScan { cols, .. } => (p, cols.clone()),
-        _ => return out,
-    };
-    let Plan::IndexScan {
-        index, backward, ..
-    } = scan
-    else {
-        return out;
-    };
-    let Some(ind) = cat.index(index.indexid) else {
-        return out;
-    };
-    if outcols.len() != coltypes.len() || cat.rel_am(index.indexid) != indxpath::BTREE_AM_OID {
-        return out;
-    }
-    for i in 0..ind.indnkeyatts as usize {
-        let (Some(pos), Some(opc)) = (
-            outcols
-                .iter()
-                .position(|&c| c > 0 && Some(&c) == ind.indkey.get(i)),
-            ind.indclass.get(i).and_then(|&c| cat.opclass(c)),
-        ) else {
+    for sc in &sub.sort_clause {
+        let tle = &sub.target_list[sort_group_col(&sub.target_list, sc)];
+        let Some((family, _, strategy)) = crate::analyze::ordering_op_properties(cat, sc.sortop)
+        else {
             break;
         };
-        let opt = ind.indoption.get(i).copied().unwrap_or(0);
-        let collation = ind.indcollation.get(i).copied().unwrap_or(0);
-        let (typ, typmod) = coltypes[pos];
+        if tle.resjunk {
+            break;
+        }
+        let e = &tle.expr;
         out.push(indxpath::PathKey {
-            expr: crate::analyze::var(rti, pos as i16 + 1, typ, typmod, collation),
-            opfamily: opc.opcfamily,
-            collation,
-            reverse: (opt & 1 != 0) != *backward,
-            nulls_first: (opt & 2 != 0) != *backward,
+            expr: crate::analyze::var(rti, tle.resno, e.typ(), e.typmod(), e.collation()),
+            opfamily: family,
+            collation: e.collation(),
+            reverse: strategy == indxpath::BT_GT,
+            nulls_first: sc.nulls_first,
         });
     }
     out
@@ -5384,27 +5347,7 @@ impl Planner<'_, '_> {
     /// `convert_subquery_pathkeys`: subquery `sub`'s ORDER BY as
     /// pathkeys on its output columns (scan `rti`).
     fn subquery_pathkeys(&self, rti: usize, sub: &Query) -> Vec<indxpath::PathKey> {
-        let mut out = Vec::new();
-        for sc in &sub.sort_clause {
-            let tle = &sub.target_list[sort_group_col(&sub.target_list, sc)];
-            let Some((family, _, strategy)) =
-                crate::analyze::ordering_op_properties(self.cat, sc.sortop)
-            else {
-                break;
-            };
-            if tle.resjunk {
-                break;
-            }
-            let e = &tle.expr;
-            out.push(indxpath::PathKey {
-                expr: crate::analyze::var(rti, tle.resno, e.typ(), e.typmod(), e.collation()),
-                opfamily: family,
-                collation: e.collation(),
-                reverse: strategy == indxpath::BT_GT,
-                nulls_first: sc.nulls_first,
-            });
-        }
-        out
+        query_pathkeys(self.cat, rti, sub)
     }
 
     /// `enable_incremental_sort` (and costs to plan with).
@@ -6759,7 +6702,7 @@ impl Planner<'_, '_> {
                     CtePlan::Scan {
                         id,
                         ncols,
-                        coltypes,
+                        pathkeys,
                         ..
                     } => {
                         let plan = Plan::CteScan {
@@ -6771,13 +6714,14 @@ impl Planner<'_, '_> {
                         // set_cte_pathlist: the WITH query's order as the
                         // scan's pathkeys (convert_subquery_pathkeys)
                         let lone = matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
-                        if let Some(Some(cte)) = self.g.ctes.get(*id)
-                            && !lone
-                        {
-                            let keys = cte_pathkeys(self.cat, rti, cte, coltypes);
-                            if !keys.is_empty() {
-                                self.scan_paths.insert(rti, vec![(plan.clone(), keys, 0)]);
+                        if !lone && !pathkeys.is_empty() {
+                            let mut keys = pathkeys.clone();
+                            for k in &mut keys {
+                                if let Expr::Var(v) = &mut k.expr {
+                                    v.varno = rti;
+                                }
                             }
+                            self.scan_paths.insert(rti, vec![(plan.clone(), keys, 0)]);
                         }
                         plan
                     }
