@@ -6686,7 +6686,9 @@ impl Planner<'_, '_> {
         let q = self.q;
         if (q.limit_count.is_some() || q.limit_offset.is_some())
             && q.sort_clause.is_empty()
-            && q.set_operations.as_deref().is_some_and(|op| simple_union_all(op, op))
+            && q.set_operations
+                .as_deref()
+                .is_some_and(|op| simple_union_all(op, op))
         {
             let l = cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref());
             self.g.limit_hint = l.1.is_some().then_some(l);
