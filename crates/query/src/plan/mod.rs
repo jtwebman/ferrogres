@@ -507,6 +507,9 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let reltarget = std::mem::take(&mut g.last_reltarget);
     let phv_rels = std::mem::take(&mut g.last_phv_rels);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
+    // (parents of one table are expanded in range table order, so each
+    // takes the first member entry an earlier one didn't)
+    let mut claimed = BTreeSet::new();
     for (i, r) in rtable.iter().enumerate() {
         if let RteKind::Relation {
             relid,
@@ -516,11 +519,15 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         {
             rtes[i].member = (i + 1..rtable.len())
                 .find(|&j| {
-                    matches!(rtable[j].kind, RteKind::Relation { relid: c, inh: false, .. } if c == relid)
+                    !claimed.contains(&j)
+                        && matches!(rtable[j].kind, RteKind::Relation { relid: c, inh: false, .. } if c == relid)
                         && rtable[j].alias.is_none()
                         && rtable[j].eref.aliasname == r.eref.aliasname
                 })
-                .map_or(0, |j| j + 1);
+                .map_or(0, |j| {
+                    claimed.insert(j);
+                    j + 1
+                });
         }
     }
     // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT

@@ -115,25 +115,29 @@ fn int4_array(v: &[i32]) -> Option<Datum> {
 /// A fixed picture of the backend's memory contexts: we have no memory
 /// contexts, so list the standard ones with plausible sizes.
 // ponytail: static rows, not real allocator statistics.
-fn memory_contexts(_: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
-    // (name, path, total bytes, blocks, free bytes, free chunks)
+fn memory_contexts(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
+    // (name, type, path, total bytes, blocks, free bytes, free chunks)
     #[allow(clippy::type_complexity)]
-    let ctxs: &[(&str, &[i32], i64, i64, i64, i64)] = &[
-        ("TopMemoryContext", &[1], 97_696, 5, 9_536, 10),
-        ("CacheMemoryContext", &[1, 2], 524_288, 7, 164_000, 4),
-        ("relation rules", &[1, 2, 3], 8_192, 4, 1_000, 2),
-        ("index info", &[1, 2, 4], 2_048, 2, 600, 1),
-        ("CatCacheMemoryContext", &[1, 2, 5], 8_192, 4, 700, 3),
-        ("MessageContext", &[1, 6], 8_192, 1, 2_000, 0),
-        ("ErrorContext", &[1, 7], 8_192, 1, 7_700, 0),
+    let mut ctxs: Vec<(&str, &str, &[i32], i64, i64, i64, i64)> = vec![
+        ("TopMemoryContext", "AllocSet", &[1], 97_696, 5, 9_536, 10),
+        ("CacheMemoryContext", "AllocSet", &[1, 2], 524_288, 7, 164_000, 4),
+        ("relation rules", "AllocSet", &[1, 2, 3], 8_192, 4, 1_000, 2),
+        ("index info", "AllocSet", &[1, 2, 4], 2_048, 2, 600, 1),
+        ("CatCacheMemoryContext", "AllocSet", &[1, 2, 5], 8_192, 4, 700, 3),
+        ("MessageContext", "AllocSet", &[1, 6], 8_192, 1, 2_000, 0),
+        ("ErrorContext", "AllocSet", &[1, 7], 8_192, 1, 7_700, 0),
     ];
+    // an open cursor's unbounded sort: its tuples' bump context
+    if cx.io.env.as_ref().is_some_and(|e| crate::portalcmds::sort_alive(e.session)) {
+        ctxs.push(("Caller tuples", "Bump", &[1, 8, 9, 10], 1_056_816, 2, 7_632, 0));
+    }
     let rows: Vec<_> = ctxs
         .iter()
-        .map(|&(name, path, total, nblocks, free, chunks)| {
+        .map(|&(name, typ, path, total, nblocks, free, chunks)| {
             vec![
                 text(name),
                 None,
-                text("AllocSet"),
+                text(typ),
                 Some(Datum::from_i32(path.len() as i32)),
                 int4_array(path),
                 Some(Datum::from_i64(total)),
