@@ -5712,9 +5712,7 @@ impl Planner<'_, '_> {
                         && (t.resname.as_deref()).is_some_and(|n| n.starts_with("wholerow"))
                 })
             {
-                *count.entry((r.wholerow.0, 0)).or_default() += 1;
-                *non_phv.entry((r.wholerow.0, 0)).or_default() += 1;
-                occ.push((r.wholerow.0, 0));
+                uses.push(((r.wholerow.0, 0), true));
             }
             for v in e.vars() {
                 if !(ret && v.varno == q.result_relation) {
