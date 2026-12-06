@@ -1249,6 +1249,9 @@ pub(crate) struct Ex<'a> {
     /// Subquery scans setrefs.c removes though their subquery has resjunk
     /// columns (`shown_junk`), found by [`Self::junk_trivial`].
     trivial: HashSet<*const Plan>,
+    /// The outer sides of the nested loops whose inner side is being
+    /// shown, innermost last (`find_param_referent`'s ancestors).
+    nl_outer: RefCell<Vec<(&'a Plan, usize)>>,
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
@@ -1339,6 +1342,7 @@ impl<'a> Ex<'a> {
             win_args: std::cell::Cell::new(false),
             index_exprs: RefCell::default(),
             trivial: HashSet::new(),
+            nl_outer: RefCell::default(),
             windows: HashMap::new(),
             ctx,
             stats: None,
@@ -2432,7 +2436,17 @@ impl<'a> Ex<'a> {
                     "Inner" => rescan.map_or(saved, |r| r * saved),
                     _ => saved,
                 };
+                let nl = match p {
+                    Plan::NestLoop { outer, .. } if rel == "Inner" => Some(&**outer),
+                    _ => None,
+                };
+                if let Some(o) = nl {
+                    self.nl_outer.borrow_mut().push((o, lvl));
+                }
                 self.node(c, l, Some(rel), name, top, flags);
+                if nl.is_some() {
+                    self.nl_outer.borrow_mut().pop();
+                }
             }
             self.mult = saved;
             self.out.close_group("Plans", false);
@@ -3029,8 +3043,13 @@ impl<'a> Ex<'a> {
             return;
         };
         let prefix = self.rtable_size > 1 || self.opts.verbose;
+        // (the keys are the nested loop's parameters: its outer side's)
+        let ctx = match self.nl_outer.borrow().last() {
+            Some(&(o, l)) if l == lvl => o,
+            _ => p,
+        };
         let k: Vec<String> = (keys.iter())
-            .map(|e| self.deparse(e, p, lvl, prefix, false))
+            .map(|e| self.deparse(e, ctx, lvl, prefix, false))
             .collect();
         self.out.text("Cache Key", &k.join(", "));
         self.out
