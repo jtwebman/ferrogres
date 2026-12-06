@@ -6926,12 +6926,47 @@ impl Planner<'_, '_> {
         // parameterized by them, the join clauses pushed into it read the
         // parameters (index conditions too)
         let mut pre = Vec::new();
+        let mut phv_only: Vec<usize> = Vec::new();
         if matches!(self.q.rte(rti).kind, RteKind::Relation { .. })
             && !self.inh.contains_key(&rti)
             && !self.phv_lateral(rti).is_empty()
             && let Some(qs) = self.pushed.get_mut(&rti)
         {
-            pre = lateral_params(self.g, qs.iter_mut(), rti);
+            // (the quals computing its own PlaceHolderVars stay no index
+            // conditions with the parameters read)
+            let phv = self.phv_quals.get(&rti);
+            let is_phv: Vec<bool> = qs
+                .iter()
+                .map(|q| phv.is_some_and(|p| p.contains(q)))
+                .collect();
+            // (its restriction clauses first, then the join clauses moved
+            // into it: create_scan_plan's baserestrictinfo + ppi_clauses)
+            let (mut quals, mut joins): (Vec<_>, Vec<_>) =
+                (std::mem::take(qs).into_iter().zip(is_phv))
+                    .partition(|(q, p)| *p || q.vars().iter().all(|v| v.varno == rti));
+            let nrestrict = quals.len();
+            quals.append(&mut joins);
+            // (a Var read only by its PlaceHolderVars is no cache key, the
+            // PlaceHolderVar is: extract_lateral_vars_from_PHVs)
+            let direct: BTreeSet<(usize, i16)> = (quals.iter().filter(|x| !x.1))
+                .flat_map(|x| x.0.vars().into_iter().map(|v| (v.varno, v.varattno)))
+                .collect();
+            let is_phv: Vec<bool> = quals.iter().map(|x| x.1).collect();
+            *qs = quals.into_iter().map(|x| x.0).collect();
+            // (the join clauses' parameters first: the cache keys' order)
+            let mut refs: Vec<&mut Expr> = qs.iter_mut().collect();
+            refs.rotate_left(nrestrict);
+            pre = lateral_params(self.g, refs.into_iter(), rti);
+            phv_only = (pre.iter())
+                .filter(
+                    |p| !matches!(&p.1, Expr::Var(v) if direct.contains(&(v.varno, v.varattno))),
+                )
+                .map(|p| p.0)
+                .collect();
+            if is_phv.contains(&true) {
+                let own = qs.iter().zip(is_phv).filter(|x| x.1).map(|x| x.0.clone());
+                self.phv_quals.insert(rti, own.collect());
+            }
         }
         let (mut plan, mut params) = self.rel_scan(rti)?;
         params.splice(0..0, pre);
@@ -6979,7 +7014,10 @@ impl Planner<'_, '_> {
             if !self.phv_lateral(rti).is_empty() {
                 // (the keys: a PlaceHolderVar not reading the table itself
                 // by its expression, else by its lateral references)
-                let mut keys: Vec<Expr> = params.iter().map(|p| p.1.clone()).collect();
+                let mut keys: Vec<Expr> = (params.iter())
+                    .filter(|p| !phv_only.contains(&p.0))
+                    .map(|p| p.1.clone())
+                    .collect();
                 for p in self.q.placeholders.iter().filter(|p| p.rti == rti) {
                     let vars = p.expr.vars();
                     if !vars.iter().any(|v| v.varlevelsup == 0 && v.varno != rti) {
