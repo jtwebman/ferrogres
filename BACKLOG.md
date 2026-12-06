@@ -1948,7 +1948,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a simple UNION ALL subquery in FROM becomes an appendrel like prepjointree.c pull_up_simple_union_all / is_simple_union_all: nested and inheritance Appends flatten into one Append, child projections go into the leaves, children get parameterized index scans under a nested loop, Merge Append serves ORDER BY / merge joins. union 1161/1203/1593/1632/1670, equivclass 210/233/264/304/340/366; check subselect/with/join for the same pattern.
 
 ### P2-56 btree: finish an incomplete page split left by a stock crash (today refused)
-- status: todo
+- status: doing (p2-56)
 - deps: P2-3b slice 5
 - owns: crates/storage/src/nbtree
 - done when: an insert reaching a btree page with BTP_INCOMPLETE_SPLIT finishes the split like nbtinsert.c _bt_finish_split / _bt_getstackbuf / _bt_insert_parent instead of "has an incomplete page split; REINDEX it with stock postgres"; stock test built like gin_gist_incomplete_split (cut stock WAL after a leaf split record), stock amcheck bt_index_check passes afterwards.
