@@ -1928,8 +1928,21 @@ impl<'a> Ex<'a> {
     ) -> Vec<String> {
         let prefix = self.rtable_size > 1 || self.opts.verbose;
         let sh = shown(child, lvl);
+        // a trivial Subquery Scan folded away: the keys are its subquery's
+        // target list entries (show_sort_group_keys over the child setrefs
+        // put in its place), an InitPlan's output bare
+        // ponytail: only Params and SubPlans (others parenthesize alike)
+        let through = group && !sh.folded.is_empty() && sh.proj.is_none();
         keys.map(|(col, sk)| {
-            let mut s = match out_col(child, col, lvl).or_else(|| out_col(sh.p, col, sh.lvl)) {
+            let c = match through {
+                true => out_col(sh.p, col, sh.lvl)
+                    .filter(|c| matches!(*c.expr, Expr::Param(_) | Expr::SubPlan(_))),
+                false => None,
+            };
+            let c = c
+                .or_else(|| out_col(child, col, lvl))
+                .or_else(|| out_col(sh.p, col, sh.lvl));
+            let mut s = match c {
                 // a group key over a ProjectSet: its tlist entry, a bare SRF
                 // call unparenthesized
                 Some(c)

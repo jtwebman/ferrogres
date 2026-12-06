@@ -642,7 +642,11 @@ impl Build<'_> {
                 for c in qs {
                     let r = varnos(&c);
                     lhs.extend(r.intersection(&lrels).copied());
-                    if !r.is_empty() && r.is_subset(&rrels) {
+                    // (one a LATERAL subquery of the RHS can filter: it
+                    // runs per outer row anyway, get_baserel_parampathinfo)
+                    if !r.is_empty() && r.is_subset(&rrels)
+                        || self.lat_push(&c).is_some_and(|l| rrels.contains(&l))
+                    {
                         rpool.push(c);
                     } else if j.jointype == JoinType::Semi && !r.is_empty() && r.is_disjoint(&rrels)
                     {

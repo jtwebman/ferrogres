@@ -848,7 +848,12 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
     if !is_simple(cat, sub) || sub.jointree.fromlist.is_empty() {
         return;
     }
+    // (its own SubLinks first, as pull_up_simple_subquery's pull_up_sublinks)
     let mut sub = (**sub).clone();
+    pull_up_sublinks(cat, &mut sub);
+    if !is_simple(cat, &sub) {
+        return;
+    }
     if let RteKind::Subquery(dead) = &mut q.rtable[rti - 1].kind {
         dead.rtable.clear();
         dead.jointree = FromExpr::default();
