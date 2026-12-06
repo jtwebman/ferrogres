@@ -79,7 +79,8 @@ pub(crate) fn wait_for_lockers(ctx: &QueryCtx, relid: Oid, mode: i32, peer: u64)
 fn lock_rel_indexes(ctx: &QueryCtx, relid: Oid, mode: i32) -> Result<()> {
     lock_rel(ctx, relid, mode)?;
     if ctx.catalog.rel(relid).is_some_and(|r| r.relhasindex) {
-        for i in ctx.catalog.indexes_of(relid) {
+        // (RelationGetIndexList skips indexes being dropped)
+        for i in ctx.catalog.indexes_of(relid).filter(|i| i.indislive) {
             lock_rel(ctx, i.indexrelid, mode)?;
         }
     }

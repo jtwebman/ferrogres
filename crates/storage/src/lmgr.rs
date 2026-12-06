@@ -277,6 +277,9 @@ pub(crate) struct LockTable {
     procs: Mutex<HashMap<u64, (i32, Option<TransactionId>)>>,
     /// The owners in [`Transaction::wait_for_lockers`].
     lockers_waits: Mutex<LockersWaits>,
+    /// The owners in [`Transaction::wait_for_older_snapshots`] and the
+    /// snapshot holders they wait for.
+    snapshot_waits: Mutex<HashMap<u64, Vec<u64>>>,
 }
 
 /// Per waiting owner: the relation tag, the mode, the holders awaited.
@@ -342,6 +345,12 @@ impl LockTable {
 
     fn procs(&self) -> MutexGuard<'_, HashMap<u64, (i32, Option<TransactionId>)>> {
         self.procs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn snapshot_waits(&self) -> MutexGuard<'_, HashMap<u64, Vec<u64>>> {
+        self.snapshot_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lockers_waits(&self) -> MutexGuard<'_, LockersWaits> {
@@ -513,6 +522,17 @@ impl Cluster {
         for e in self.waits_for().edges.remove(&pid).unwrap_or_default() {
             if !out.contains(&e.to) {
                 out.push(e.to);
+            }
+        }
+        // WaitForOlderSnapshots' VirtualXactLock waits
+        let procs = self.locks.procs().clone();
+        for (o, holders) in self.locks.snapshot_waits().iter() {
+            if procs.get(o).is_some_and(|p| p.0 == pid) {
+                for to in holders.iter().filter_map(|h| procs.get(h).map(|p| p.0)) {
+                    if to != pid && !out.contains(&to) {
+                        out.push(to);
+                    }
+                }
             }
         }
         out
@@ -796,13 +816,26 @@ impl Transaction {
     /// has ended (`VirtualXactLock` on each); honours cancel and
     /// `lock_timeout` like a lock wait.
     // matches src/backend/commands/indexcmds.c WaitForOlderSnapshots
-    // ponytail: polls, and isn't shown in pg_locks / pg_blocking_pids.
+    // ponytail: polls, shown in pg_blocking_pids but not in pg_locks nor
+    // the deadlock check.
     pub fn wait_for_older_snapshots(&self, limit: TransactionId) -> Result<()> {
         let c = self.cluster();
         let mut left = c.snapshot_holders(limit, self.lock_owner);
         if left.is_empty() {
             return Ok(());
         }
+        struct Registered<'a>(&'a LockTable, u64);
+        impl Drop for Registered<'_> {
+            fn drop(&mut self) {
+                self.0.snapshot_waits().remove(&self.1);
+            }
+        }
+        let register = |left: &[(u64, u64)]| {
+            let holders = left.iter().map(|v| v.0).collect();
+            c.locks.snapshot_waits().insert(self.lock_owner, holders);
+        };
+        register(&left);
+        let _registered = Registered(&c.locks, self.lock_owner);
         let w = self.lock_wait.borrow().clone();
         w.before_wait();
         let deadline = (w.lock_timeout > 0)
@@ -813,6 +846,7 @@ impl Transaction {
             if left.is_empty() {
                 return Ok(());
             }
+            register(&left);
             if w.cancel.as_ref().is_some_and(|c| c()) {
                 return Err(error!(
                     sqlstate::QUERY_CANCELED,
