@@ -3957,6 +3957,51 @@ fn replace_srfs(e: &mut Expr, srfs: &[Expr], varno: usize) {
     }
 }
 
+/// The first `ProjectSet`'s input target (`split_pathtarget_at_srfs`): the
+/// Vars the SRFs read, by nesting level, then those the rest reads, in the
+/// order they come up.
+fn srf_input_vars(tlist: &[Expr]) -> Vec<Var> {
+    fn walk(e: &Expr, cur: &mut Vec<Var>, levels: &mut Vec<Vec<Var>>) -> usize {
+        match e {
+            Expr::Var(v) => {
+                cur.push(v.clone());
+                0
+            }
+            _ if bottom_srf_call(e) => {
+                let mut inner = Vec::new();
+                let d = (e.children().into_iter())
+                    .map(|c| walk(c, &mut inner, levels))
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                if levels.len() <= d {
+                    levels.resize(d + 1, Vec::new());
+                }
+                levels[d].extend(inner);
+                d
+            }
+            _ => (e.children().into_iter())
+                .map(|c| walk(c, cur, levels))
+                .max()
+                .unwrap_or(0),
+        }
+    }
+    let (mut top, mut levels) = (Vec::new(), vec![Vec::new()]);
+    for e in tlist {
+        walk(e, &mut top, &mut levels);
+    }
+    let mut vars: Vec<Var> = Vec::new();
+    for v in levels.into_iter().skip(1).flatten().chain(top) {
+        if !vars
+            .iter()
+            .any(|x| x.varno == v.varno && x.varattno == v.varattno)
+        {
+            vars.push(v);
+        }
+    }
+    vars
+}
+
 /// Split set-returning functions out of a projection into `ProjectSet`s
 /// under it, one level per nesting depth (`split_pathtarget_at_srfs`): the
 /// first level runs the calls whose arguments have none, the next the
@@ -3981,49 +4026,49 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
         && let Some(agg) =
             child.take_if(|c| matches!(&**c, Plan::Agg { layout, .. } if !layout.is_empty()))
     {
-        fn walk(e: &Expr, cur: &mut Vec<Var>, levels: &mut Vec<Vec<Var>>) -> usize {
-            match e {
-                Expr::Var(v) => {
-                    cur.push(v.clone());
-                    0
-                }
-                _ if bottom_srf_call(e) => {
-                    let mut inner = Vec::new();
-                    let d = (e.children().into_iter())
-                        .map(|c| walk(c, &mut inner, levels))
-                        .max()
-                        .unwrap_or(0)
-                        + 1;
-                    if levels.len() <= d {
-                        levels.resize(d + 1, Vec::new());
-                    }
-                    levels[d].extend(inner);
-                    d
-                }
-                _ => (e.children().into_iter())
-                    .map(|c| walk(c, cur, levels))
-                    .max()
-                    .unwrap_or(0),
-            }
-        }
-        let (mut top, mut levels) = (Vec::new(), vec![Vec::new()]);
-        for e in &tlist {
-            walk(e, &mut top, &mut levels);
-        }
-        let mut vars: Vec<Var> = Vec::new();
-        for v in levels.into_iter().skip(1).flatten().chain(top) {
-            if !vars
-                .iter()
-                .any(|x| x.varno == v.varno && x.varattno == v.varattno)
-            {
-                vars.push(v);
-            }
-        }
+        let vars = srf_input_vars(&tlist);
         child = Some(Box::new(Plan::Project {
             layout: vars.iter().map(|v| (v.varno, v.varattno)).collect(),
             tlist: vars.into_iter().map(Expr::Var).collect(),
             child: agg,
         }));
+    }
+    // Over a Gather Merge, that target is a Result under it (planner.c
+    // create_ordered_paths' apply_projection_to_path), the merge keys
+    // naming its columns.
+    if qual.is_empty()
+        && let Some(Plan::Gather { child: sorted, merge, .. }) = child.as_deref_mut()
+        && !merge.is_empty()
+    {
+        let vars = srf_input_vars(&tlist);
+        let pos = |a: i16| {
+            vars.iter()
+                .position(|v| v.varno == RESULT_VARNO && v.varattno == a)
+        };
+        let keys: Option<Vec<SortKey>> = (merge.iter())
+            .map(|k| Some(SortKey { col: pos(k.col as i16 + 1)?, ..k.clone() }))
+            .collect();
+        if let Some(keys) = keys
+            && vars.iter().all(|v| v.varno == RESULT_VARNO && v.varlevelsup == 0)
+        {
+            for e in tlist.iter_mut() {
+                crate::nodes::read::map_vars(e, 0, &mut |v, d| {
+                    (v.varno == RESULT_VARNO && v.varlevelsup == d).then(|| {
+                        Expr::Var(Var {
+                            varattno: pos(v.varattno).unwrap() as i16 + 1,
+                            ..v.clone()
+                        })
+                    })
+                });
+            }
+            *merge = keys;
+            let inner = std::mem::replace(&mut **sorted, Plan::Result { tlist: Vec::new(), qual: Vec::new(), child: None });
+            **sorted = Plan::Result {
+                tlist: vars.into_iter().map(Expr::Var).collect(),
+                qual: Vec::new(),
+                child: Some(Box::new(inner)),
+            };
+        }
     }
     // no FROM: the SRFs run over a one-row empty Result, as in stock
     let mut qual = Some(qual);
@@ -4116,6 +4161,74 @@ fn project_below_gather(cat: &CatalogSnapshot, plan: Plan) -> Plan {
     }
 }
 
+/// The sort-input projection over a Gather Merge goes under it and its
+/// Sort, onto the scan/join (stock applies it as the scan/join target to
+/// the partial paths before `generate_useful_gather_paths`): the sort keys
+/// then name its columns. Unchanged if a key isn't one of its plain Vars.
+// matches planner.c apply_scanjoin_target_to_paths
+fn sort_input_below_gather(plan: Plan) -> Plan {
+    let Plan::Result {
+        tlist,
+        qual,
+        child: Some(c),
+    } = plan
+    else {
+        return plan;
+    };
+    let remap = |keys: &[SortKey], layout: &[(usize, i16)]| -> Option<Vec<SortKey>> {
+        (keys.iter())
+            .map(|k| {
+                let (vn, va) = *layout.get(k.col)?;
+                let col = tlist.iter().position(|e| {
+                    matches!(e, Expr::Var(v) if v.varno == vn && v.varattno == va && v.varlevelsup == 0)
+                })?;
+                Some(SortKey { col, ..k.clone() })
+            })
+            .collect()
+    };
+    if qual.is_empty()
+        && let Plan::Gather {
+            child: s,
+            merge,
+            workers,
+            single_copy,
+            invisible,
+        } = &*c
+        && let Plan::Sort {
+            keys,
+            exprs,
+            presorted,
+            child: scan,
+        } = &**s
+        && exprs.is_empty()
+        && !merge.is_empty()
+        && let layout = scan.layout()
+        && let (Some(keys), Some(merge)) = (remap(keys, &layout), remap(merge, &layout))
+    {
+        return Plan::Gather {
+            child: Box::new(Plan::Sort {
+                keys,
+                exprs: Vec::new(),
+                presorted: *presorted,
+                child: Box::new(Plan::Result {
+                    tlist,
+                    qual,
+                    child: Some(scan.clone()),
+                }),
+            }),
+            merge,
+            workers: *workers,
+            single_copy: *single_copy,
+            invisible: *invisible,
+        };
+    }
+    Plan::Result {
+        tlist,
+        qual,
+        child: Some(c),
+    }
+}
+
 /// matches planner.c `make_sort_input_target`: with ORDER BY, the
 /// set-returning and volatile columns that aren't sort / group / DISTINCT
 /// keys run after the Sort and Unique (SRFs only if none is a key). The
@@ -4141,6 +4254,14 @@ fn make_sort_input_target(
     let keyed = |i: usize| q.target_list.get(i).is_none_or(|t| t.ressortgroupref != 0);
     let opaque = |e: &Expr| has_sublink(e) || has_subplan(e);
     let srf_col = |i: usize| !keyed(i) && has_srf(&tlist[i]);
+    let correlated = |e: &Expr| {
+        let mut c = has_subplan(e);
+        walk_expr(e, 0, &mut |x, d| {
+            c |= matches!(x, Expr::Var(v) if d > 0 && v.varlevelsup == d);
+            !c
+        });
+        c
+    };
     let srf_keys = (0..tlist.len()).any(|i| keyed(i) && has_srf(&tlist[i]));
     let srfs = !srf_keys && (0..tlist.len()).any(srf_col);
     let postpone: Vec<bool> = (0..tlist.len())
@@ -4148,13 +4269,20 @@ fn make_sort_input_target(
             if srf_col(i) {
                 srfs
             } else {
-                !keyed(i) && cost::func_volatility(cat, &tlist[i], b'v') && !opaque(&tlist[i])
+                // a column with a correlated subquery is expensive (more
+                // than 10 cpu_operator_cost): postponed with the SRFs
+                !keyed(i)
+                    && if opaque(&tlist[i]) {
+                        srfs && correlated(&tlist[i])
+                    } else {
+                        cost::func_volatility(cat, &tlist[i], b'v')
+                    }
             }
         })
         .collect();
     if q.sort_clause.iter().all(|sc| const_sort_key(cat, q, sc))
         || tlist.len() != q.target_list.len()
-        || (0..tlist.len()).any(|i| postpone[i] && opaque(&tlist[i]))
+        || (0..tlist.len()).any(|i| postpone[i] && srf_col(i) && opaque(&tlist[i]))
         || !postpone.contains(&true)
     {
         let plan = Plan::Result {
@@ -4199,7 +4327,10 @@ fn make_sort_input_target(
                 lower.push(me.clone());
                 lower.len() - 1
             });
-            Some(out_var(col, &me))
+            let Expr::Var(o) = out_var(col, &me) else {
+                unreachable!()
+            };
+            Some(Expr::Var(Var { varlevelsup: d, ..o }))
         });
     }
     let plan = Plan::Result {
@@ -5569,6 +5700,7 @@ impl Planner<'_, '_> {
             }
             if let Some((tlist, _)) = post {
                 let mut tlist = tlist.clone();
+                plan = sort_input_below_gather(plan);
                 // matches pathnode.c create_projection_path: no projection
                 // directly above another (no Sort or Unique came between):
                 // the final target is computed over the lower one's input.
@@ -5579,6 +5711,7 @@ impl Planner<'_, '_> {
                 } = &plan
                     && qual.is_empty()
                     && !matches!(**c, Plan::ProjectSet { .. })
+                    && !matches!(&**c, Plan::Gather { merge, .. } if !merge.is_empty())
                 {
                     for e in &mut tlist {
                         crate::nodes::read::map_vars(e, 0, &mut |v, d| {

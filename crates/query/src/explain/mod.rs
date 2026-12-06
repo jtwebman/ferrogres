@@ -868,7 +868,18 @@ fn computes_over_nonprojecting(tlist: &[Expr], c: &Plan) -> bool {
             | Plan::Limit { .. }
             | Plan::LockRows { .. }
             | Plan::Material { .. }
-    ) && tlist.iter().any(|e| !matches!(e, Expr::Var(_)))
+    ) && (tlist.iter().any(|e| !matches!(e, Expr::Var(_))) || reorders_result(tlist, c))
+}
+
+/// A projection of a Sort's columns over a Result, not all of them in
+/// order (createplan.c `tlist_same_exprs` fails: it stays a Result).
+fn reorders_result(tlist: &[Expr], c: &Plan) -> bool {
+    let layout = c.layout();
+    matches!(pass_through_scan(c), Plan::Result { .. })
+        && !(tlist.len() == layout.len()
+            && tlist.iter().zip(&layout).all(
+                |(e, &(n, a))| matches!(e, Expr::Var(v) if (v.varno, v.varattno) == (n, a)),
+            ))
 }
 
 fn shown(p: &Plan, lvl: usize) -> Shown<'_> {
