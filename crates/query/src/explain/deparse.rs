@@ -266,16 +266,34 @@ impl<'a> Ex<'a> {
             varattno: 0,
             ..v.clone()
         };
+        // Only a table has inheritors to convert from: a view's whole row
+        // over the table its query pulled up is a plain ROW (stock's
+        // pullup_replace_vars_callback RowExpr of the view's row type).
+        let parent = (r.row_typeid != 2249)
+            .then(|| self.cat.typ(r.row_typeid).map(|t| t.typrelid))
+            .flatten();
+        let table_type = parent.is_none_or(|p| {
+            self.cat
+                .rel(p)
+                .is_some_and(|c| matches!(c.relkind, b'r' | b'p' | b'f'))
+        });
         if let Some(v) = r.table_whole_row() {
-            return Some(whole(v));
+            let own_type = || match self.resolve(v.varno, 0, ctx, lvl) {
+                Def::Rte(l, vn) => (self.p.levels.get(l))
+                    .and_then(|l| l.rtes.get(vn.wrapping_sub(1)))
+                    .and_then(|e| self.cat.rel(e.relid))
+                    .is_none_or(|c| c.reltype == r.row_typeid),
+                _ => true,
+            };
+            return (table_type || own_type()).then(|| whole(v));
         }
         let Some(Expr::Var(v)) = r.args.iter().find(|a| !matches!(a, Expr::Const(_))) else {
             return None;
         };
-        if r.row_format != CoercionForm::ImplicitCast || r.row_typeid == 2249 {
+        if r.row_format != CoercionForm::ImplicitCast || r.row_typeid == 2249 || !table_type {
             return None;
         }
-        let parent = self.cat.typ(r.row_typeid)?.typrelid;
+        let parent = parent?;
         let Def::Rte(l, vn) = self.resolve(v.varno, 0, ctx, lvl) else {
             return None;
         };
