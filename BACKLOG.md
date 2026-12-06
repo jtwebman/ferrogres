@@ -2016,6 +2016,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (CTE scan / ModifyTable CTE execution, plan, explain)
 - done when: data-modifying CTEs are pulled lazily like stock (run_modify_cte runs them eagerly today; 3 row-order hunks); MATERIALIZED CTE pathkeys passed up (Hash vs Merge Semi Join); the EXPLAIN hunks (Output parens, worktable column order, "*DEPTH*", InitPlan/MERGE SubPlan) fixed; with passes or each leftover is named.
 
+### P1-295 partially satisfied LATERAL joins (sqljson_jsontable row order)
+- status: todo
+- deps: none
+- owns: crates/query/src/plan/joinpath.rs (make_join_rel lateral checks)
+- done when: a join may form while a LATERAL rel still needs a rel outside it, like stock (join_is_legal / have_dangerous_phv / lateral_relids handling in joinrels.c); sqljson_jsontable's last hunk passes; no join.out regressions.
+
+### P1-296 join output column order from the join rel's target list; row-mark tableoid order
+- status: todo
+- deps: P1-290
+- owns: crates/query/src/plan/ (join tlists), crates/query/src/exec/modify.rs (row-mark layout)
+- done when: join output columns follow the join rel's reltarget built from the first pair that formed it (build_joinrel_tlist order), not outer-then-inner (join ~9 hunks, subselect, with, returning); inheritance parents' row-mark tableoid columns come after RETURNING columns and row identity (expand_inherited_rtentry; exec/modify.rs nmarks); returning passes.
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57b, slice 2: tuplestore + HashAgg spill) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
 - deps: none
