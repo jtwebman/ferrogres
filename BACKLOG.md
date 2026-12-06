@@ -1864,7 +1864,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stats_ext estimates match: functional dependencies, ndistinct for GROUP BY estimates, MCV lists applied in clauselist selectivity (statistics/extended_stats.c statext_clauselist_selectivity, dependencies.c, mvdistinct.c estimate_multivariate_ndistinct).
 
 ### P1-272 ModifyTable EXPLAIN: target naming and per-relation lines (updatable_views 12, inherit 17, returning 3, merge 4)
-- status: doing (p1-272)
+- status: done (updatable_views 12 → 9, inherit 17 → 15, returning 3 → 2, merge 4 → 2)
+- note: wrong result fixed: DO ALSO rule actions on an auto-updatable view get NULL for leftover VALUES DEFAULTs (rewriteValuesRTEToNulls). INSTEAD OF trigger views: DML targets the appended RTE copy (ApplyRetrieveRule); emptied inheritance parent named at the member position; WHERE false on inheritance/partitioned target = parent only target; MERGE executor fetches the target row by ctid (ExecMergeMatched) and no longer carries target columns up the plan. Stock test modifytable_explain; MERGE isolation specs 5/5. Left: DML pull-up (P1-273), single-row VALUES (P1-268), EC join clause operand order (create_join_clause; also P1-266 group), SubPlan qual costing under security barrier views, inherit Merge Append / minmax plans (13).
 - deps: none
 - owns: crates/query/src/explain/, rewrite/ModifyTable plan fields as needed
 - done when: `Update on rw_view1 rw_view1_1` vs `Update on rw_view1` alias order after view/rule rewrite matches (ruleutils/explain unique alias assignment order follows the rtable as stock builds it); per-target `Update on child` lines appear only where stock prints them (explain.c show_modifytable_info: only when more than one target or the target is not the nominal relation); returning/merge ModifyTable hunks.
@@ -2628,6 +2629,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-272 ModifyTable EXPLAIN naming, MERGE by ctid, rule VALUES DEFAULT wrong result
 - P2-3b slice 3 GIN/GiST redo of stock WAL, torn-record header check
 - P1-267 real partial-agg combine (wrong result), partitionwise agg; aggregates 26 → 7
 - P1-266 join wrong results fixed; join 175 → 159
