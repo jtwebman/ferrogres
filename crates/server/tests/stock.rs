@@ -12924,7 +12924,11 @@ fn param_join() {
 /// commuting, GROUP BY () without aggregates, semi join unique-ification).
 #[test]
 fn join_leftovers() {
-    difftest_file("join_leftovers.sql", include_str!("sql/join_leftovers.sql"), 20);
+    difftest_file(
+        "join_leftovers.sql",
+        include_str!("sql/join_leftovers.sql"),
+        20,
+    );
 }
 
 /// `sql/modify_row_layout.sql` (P1-296: UPDATE/DELETE junk columns in

@@ -1953,7 +1953,8 @@ impl<'a> Solver<'_, 'a> {
                     FkCol::Const(_) => false,
                 })
             };
-            let (removed, rest): (Vec<usize>, Vec<usize>) = quals.iter().partition(|&&c| matches(c));
+            let (removed, rest): (Vec<usize>, Vec<usize>) =
+                quals.iter().partition(|&&c| matches(c));
             // (every clause expected, else it might double-count)
             let want: usize = (fk.cols.iter())
                 .map(|col| match col {
@@ -5309,8 +5310,9 @@ impl<'a> Solver<'_, 'a> {
                         k.1 == Some(f)
                             && k.3 == coll
                             && m.is_some_and(|m| {
-                                (self.members.find(&k.0))
-                                    .is_some_and(|mk| self.closure(&[mk], None, f, coll).contains(&m))
+                                (self.members.find(&k.0)).is_some_and(|mk| {
+                                    self.closure(&[mk], None, f, coll).contains(&m)
+                                })
                             })
                     })
             });
@@ -5644,9 +5646,7 @@ impl Planner<'_, '_> {
             RteKind::Relation { relid, .. } if !self.inh.contains_key(&r) => Some(relid),
             _ => None,
         };
-        let is_var = |e: &Expr, r: usize, a: i16| {
-            matches!(cost::strip(e), Expr::Var(v) if v.varlevelsup == 0 && (v.varno, v.varattno) == (r, a))
-        };
+        let is_var = |e: &Expr, r: usize, a: i16| matches!(cost::strip(e), Expr::Var(v) if v.varlevelsup == 0 && (v.varno, v.varattno) == (r, a));
         let mut out = Vec::new();
         for &con in all {
             let Some(conrel) = plain(con) else { continue };
@@ -5654,7 +5654,8 @@ impl Planner<'_, '_> {
                 if c.contype != b'f' || !c.conenforced {
                     continue;
                 }
-                let (Some(conkey), Some(confkey), Some(eqops)) = (&c.conkey, &c.confkey, &c.conpfeqop)
+                let (Some(conkey), Some(confkey), Some(eqops)) =
+                    (&c.conkey, &c.confkey, &c.conpfeqop)
                 else {
                     continue;
                 };
@@ -5686,7 +5687,8 @@ impl Planner<'_, '_> {
                                 .find(|m| matches!(m.expr, Expr::Const(_)))
                                 .or_else(|| ec.members.iter().find(|m| m.is_const));
                             let Some(k) = k else { break };
-                            let Some(op) = equivclass::eq_op(cat, &ec.families, rm.typ(), k.typ) else {
+                            let Some(op) = equivclass::eq_op(cat, &ec.families, rm.typ(), k.typ)
+                            else {
                                 break;
                             };
                             let e = equivclass::make_eq(cat, op, ec.coll, rm, k.expr.clone());
@@ -5701,7 +5703,9 @@ impl Planner<'_, '_> {
                                 Expr::Op(o) if o.args.len() == 2 => {
                                     let (l, r) = (&o.args[0], &o.args[1]);
                                     is_var(l, refr, ra) && is_var(r, con, ca) && o.opno == eqop
-                                        || is_var(l, con, ca) && is_var(r, refr, ra) && o.opno == com
+                                        || is_var(l, con, ca)
+                                            && is_var(r, refr, ra)
+                                            && o.opno == com
                                 }
                                 _ => false,
                             })
@@ -5716,7 +5720,9 @@ impl Planner<'_, '_> {
                     if cols.len() != conkey.len() {
                         continue;
                     }
-                    let RteKind::Relation { relid, .. } = q.rte(refr).kind else { continue };
+                    let RteKind::Relation { relid, .. } = q.rte(refr).kind else {
+                        continue;
+                    };
                     let cur = (cat.locator(env.cluster, relid))
                         .and_then(|l| env.cluster.nblocks(l))
                         .unwrap_or(0);

@@ -3412,10 +3412,14 @@ impl<'a> Ex<'a> {
                     *e = t.clone();
                     return;
                 }
-                e.children_mut().into_iter().for_each(|c| subst(c, keys, tl));
+                e.children_mut()
+                    .into_iter()
+                    .for_each(|c| subst(c, keys, tl));
             }
             for e in exprs.iter() {
-                let keys = sh.proj_layout.map_or_else(|| sh.raw.layout(), |k| k.to_vec());
+                let keys = sh
+                    .proj_layout
+                    .map_or_else(|| sh.raw.layout(), |k| k.to_vec());
                 items.push(match sh.proj {
                     Some((tl, ctx, l)) if keys.len() == tl.len() => {
                         let mut e = e.clone();
