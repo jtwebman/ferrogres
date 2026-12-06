@@ -6,7 +6,7 @@ use crate::{CatalogSnapshot, PG_STATISTIC_RELID, Tuple};
 use errors::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
-use storage::{Cluster, Oid, Transaction};
+use storage::{Cluster, HeapScan, Oid, Transaction};
 
 /// pg_statistic rows by `(starelid, staattnum, stainherit)`. Equal only
 /// to a copy of itself, so that a snapshot whose rows were written
@@ -31,9 +31,18 @@ fn key(t: &[Option<types::Datum>]) -> (Oid, i16, bool) {
 
 /// Every committed pg_statistic row.
 pub(crate) fn read_statistics(c: &Cluster, s: &CatalogSnapshot) -> Result<Statistics> {
+    scan_statistics(c, s, c.scan(s.locator(c, PG_STATISTIC_RELID)?)?)
+}
+
+/// The pg_statistic rows `scan` returns.
+pub(crate) fn scan_statistics(
+    c: &Cluster,
+    s: &CatalogSnapshot,
+    scan: HeapScan,
+) -> Result<Statistics> {
     let desc = s.tuple_desc(PG_STATISTIC_RELID);
     let mut m = HashMap::new();
-    for t in c.scan(s.locator(c, PG_STATISTIC_RELID)?)? {
+    for t in scan {
         let v = t?.deform(c, &desc)?;
         m.insert(key(&v), Arc::new(v));
     }
@@ -104,10 +113,18 @@ fn ext_key(t: &[Option<types::Datum>]) -> (Oid, bool) {
 
 /// Every committed pg_statistic_ext_data row.
 pub(crate) fn read_statext_data(c: &Cluster, s: &CatalogSnapshot) -> Result<StatExtData> {
-    let relid = crate::PG_STATISTIC_EXT_DATA;
-    let desc = s.tuple_desc(relid);
+    scan_statext_data(c, s, c.scan(s.locator(c, crate::PG_STATISTIC_EXT_DATA)?)?)
+}
+
+/// The pg_statistic_ext_data rows `scan` returns.
+pub(crate) fn scan_statext_data(
+    c: &Cluster,
+    s: &CatalogSnapshot,
+    scan: HeapScan,
+) -> Result<StatExtData> {
+    let desc = s.tuple_desc(crate::PG_STATISTIC_EXT_DATA);
     let mut m = HashMap::new();
-    for t in c.scan(s.locator(c, relid)?)? {
+    for t in scan {
         let v = t?.deform(c, &desc)?;
         m.insert(ext_key(&v), Arc::new(v));
     }
