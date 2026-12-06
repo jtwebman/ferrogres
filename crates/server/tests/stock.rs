@@ -8432,6 +8432,111 @@ fn twophase_wal_recovery() {
     }
 }
 
+/// P2-3b: stock, its next xid and multixact moved two segments on with
+/// `pg_resetwal`, freezes every database after a checkpoint, which
+/// truncates `pg_xact` and `pg_multixact/offsets` (`CLOG_TRUNCATE`,
+/// `XLOG_MULTIXACT_TRUNCATE_ID`); it crashes, and the removed segments are
+/// put back as if it crashed before unlinking them. Ferrogres's recovery
+/// removes them again and keeps the rest; then stock opens the folder with
+/// no redo and sees the same rows.
+#[test]
+fn we_recover_slru_truncation() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, true, next_tag());
+    stop(&bin, &mut s);
+    let data = s.dir.join("data");
+    let st = Command::new(bin.join("pg_resetwal"))
+        .args(["-x", "2097152", "-m", "65536,65536", "-D"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    for seg in ["pg_xact/0002", "pg_multixact/offsets/0002"] {
+        std::fs::write(data.join(seg), vec![0u8; 32 * 8192]).unwrap();
+    }
+    restart(&bin, &mut s, true);
+    let out = s.psql(&[
+        "-c",
+        "create table t (a int primary key, b text)",
+        "-c",
+        "insert into t select g, 'v' || g from generate_series(1, 100) g",
+        "-c",
+        "alter database template0 allow_connections true",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    // Two lockers of the same rows: multixact 65536.
+    std::thread::scope(|sc| {
+        let a = sc.spawn(|| {
+            s.psql(&[
+                "-c",
+                "begin; select * from t where a < 3 for share; select pg_sleep(1); commit",
+            ])
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let b = s.psql(&["-c", "begin; select * from t where a < 3 for share; commit"]);
+        let a = a.join().unwrap();
+        assert!(!a.contains("ERROR") && !b.contains("ERROR"), "{a}{b}");
+    });
+    let out = s.psql(&["-c", "checkpoint"]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let old = ["pg_xact/0000", "pg_multixact/offsets/0000"];
+    let saved: Vec<Vec<u8>> = old
+        .iter()
+        .map(|f| std::fs::read(data.join(f)).unwrap())
+        .collect();
+    for db in ["template0", "template1", "postgres"] {
+        let out = s.psql(&["-c", &format!("\\c {db}"), "-c", "vacuum freeze"]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    for f in old {
+        assert!(!data.join(f).exists(), "stock kept {f}");
+    }
+    let check = [
+        "-c",
+        "select count(*), sum(a), sum(length(b)) from t",
+        "-c",
+        "select a, xmax <> '0' as locked from t where a < 4 order by a",
+        "-c",
+        "insert into t values (1000, 'after')",
+        "-c",
+        "select count(*) from t",
+    ];
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(&data)
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    for (f, b) in old.iter().zip(&saved) {
+        std::fs::write(data.join(f), b).unwrap();
+    }
+    restart(&bin, &mut s, false);
+    for f in old {
+        assert!(!data.join(f).exists(), "recovery kept {f}");
+    }
+    for f in ["pg_xact/0002", "pg_multixact/offsets/0002"] {
+        assert!(data.join(f).exists(), "recovery removed {f}");
+    }
+    let got = s.psql(&check);
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(got.contains("100 | 5050 | 292"), "{got}");
+    stop(&bin, &mut s);
+    restart(&bin, &mut s, true);
+    let log = std::fs::read_to_string(s.dir.join("log")).unwrap();
+    let last = log.rsplit("starting PostgreSQL").next().unwrap();
+    assert!(!last.contains("redo starts at"), "{log}");
+    let got = s.psql(&check[..2]);
+    assert!(got.contains("101 | 6050"), "{got}");
+}
+
 /// P2-3a: stock runs heap and btree writes (splits, committed and aborted
 /// transactions, a savepoint) after a checkpoint and is stopped with
 /// `-m immediate`; ferrogres recovers the folder and sees what a clean

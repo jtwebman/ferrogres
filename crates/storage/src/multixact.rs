@@ -10,8 +10,8 @@
 //! per-backend member cache (`mXactCache`: a set of members already made
 //! into a multixact by this backend gets a new one); no wraparound limits
 //! (`multiVacLimit` and friends need `datminmxid` and VACUUM), no
-//! truncation or freezing of multixacts (VACUUM): truncation records only
-//! move the oldest-multi horizon, old segment files stay.
+//! truncation or freezing of multixacts (VACUUM); redo of stock's
+//! truncation records removes the old segments.
 
 use crate::xlog::{self, Put, Record};
 use crate::xlogreader::Rec;
@@ -133,7 +133,33 @@ fn next_multi(m: u32) -> u32 {
     if m == u32::MAX { 1 } else { m + 1 }
 }
 
+/// multixact.c `MultiXactOffsetPagePrecedes`.
+fn offset_page_precedes(p1: u64, p2: u64) -> bool {
+    let m = |p: u64| {
+        (p as u32)
+            .wrapping_mul(OFFSETS_PER_PAGE as u32)
+            .wrapping_add(2)
+    };
+    let (m1, m2) = (m(p1), m(p2));
+    precedes(m1, m2) && precedes(m1, m2.wrapping_add(OFFSETS_PER_PAGE as u32 - 1))
+}
+
 impl Pages {
+    /// The cached pages of removed segments `gone` of `dir` go.
+    fn forget(&mut self, dir: &str, long: bool, gone: &[u64]) {
+        let names: Vec<String> = (gone.iter())
+            .map(|s| {
+                if long {
+                    format!("{dir}/{s:015X}")
+                } else {
+                    format!("{dir}/{s:04X}")
+                }
+            })
+            .collect();
+        self.pages.retain(|k, _| !names.contains(&k.0));
+        self.dirty.retain(|k| !names.contains(&k.0));
+    }
+
     /// `SimpleLruReadPage`; a missing file or page reads as zeros.
     fn page(&mut self, smgr: &Smgr, at: (String, u64)) -> &mut [u8; BLCKSZ] {
         self.pages.entry(at).or_insert_with_key(|(path, off)| {
@@ -415,6 +441,7 @@ pub fn redo(
     c: &mut Counters,
     r: &Rec,
     max_xid: &mut dyn FnMut(u32),
+    log: &mut dyn FnMut(errors::PgError),
 ) -> Result<bool> {
     let m = &r.main;
     match r.op() {
@@ -433,10 +460,37 @@ pub fn redo(
             }
         }
         TRUNCATE_ID => {
-            // xl_multixact_truncate {oldestMultiDB, oldestMulti, ...}
-            // (SetMultiXactIdLimit)
+            // xl_multixact_truncate {oldestMultiDB, oldestMulti,
+            // oldestOffset}: SetMultiXactIdLimit, then
+            // PerformMembersTruncation and PerformOffsetsTruncation.
             c.oldest_db = u32_at(m, 0);
             c.oldest = u32_at(m, 4);
+            let oldest_offset = u64_at(m, 8);
+            let mut cut = |dir: &str, long, cutoff, latest, precedes: &dyn Fn(u64, u64) -> bool| {
+                match crate::clog::slru_truncate(smgr, dir, long, cutoff, latest, precedes) {
+                    Ok(gone) => pages.forget(dir, long, &gone),
+                    Err(e) => log(e),
+                }
+            };
+            if oldest_offset > 1 {
+                let cutoff = (oldest_offset - 1) / MEMBERS_PER_PAGE;
+                let latest = c.next_offset / MEMBERS_PER_PAGE;
+                cut("pg_multixact/members", true, cutoff, latest, &|a, b| a < b);
+            }
+            // PreviousMultiXactId
+            let prev = if c.oldest <= 1 {
+                u32::MAX
+            } else {
+                c.oldest - 1
+            };
+            let page = |m: u32| m as u64 / OFFSETS_PER_PAGE;
+            cut(
+                "pg_multixact/offsets",
+                false,
+                page(prev),
+                page(c.next),
+                &offset_page_precedes,
+            );
         }
         _ => return Ok(false),
     }

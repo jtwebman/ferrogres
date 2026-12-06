@@ -253,9 +253,15 @@ impl<'a> Redo<'a> {
             xlog::RM_DBASE_ID => self.dbase_redo(r)?,
             xlog::RM_MULTIXACT_ID => {
                 let next_xid = &mut self.next_xid;
-                crate::multixact::redo(self.smgr, &mut self.mxact, &mut self.multi, r, &mut |x| {
-                    advance_xid(next_xid, x)
-                })?
+                let warnings = &mut self.warnings;
+                crate::multixact::redo(
+                    self.smgr,
+                    &mut self.mxact,
+                    &mut self.multi,
+                    r,
+                    &mut |x| advance_xid(next_xid, x),
+                    &mut |e| warnings.push(e),
+                )?
             }
             xlog::RM_RELMAP_ID => self.relmap_redo(r)?,
             // standby_redo: only hot standby needs its records.
@@ -538,8 +544,13 @@ impl<'a> Redo<'a> {
             0x00 => self
                 .clog
                 .extend((u64_at(&r.main, 0) as u32).wrapping_mul(XACTS_PER_PAGE)),
-            // CLOG_TRUNCATE. ponytail: old pg_xact segments stay.
-            0x10 => {}
+            // CLOG_TRUNCATE {pageno int64, oldestXact, oldestXactDb}
+            0x10 => {
+                let latest = self.next_xid as u32 / XACTS_PER_PAGE;
+                if let Err(e) = (self.clog).truncate(self.smgr, u64_at(&r.main, 0), latest as u64) {
+                    self.warnings.push(e);
+                }
+            }
             _ => return false,
         }
         true
