@@ -623,7 +623,36 @@ fn cte_inlinable(cat: &CatalogSnapshot, cte: &CommonTableExpr) -> bool {
         || (cte.materialized == CteMaterialize::Default && cte.refcount == 1))
         && !cte.recursive
         && !contain_dml(&cte.query)
+        && (cte.refcount <= 1 || !outer_selfref(&cte.query, 1))
         && !has_volatile(cat, &cte.query)
+}
+
+/// `contain_outer_selfref`: `q` (`depth` levels below the WITH item's
+/// query, counting it) reads a recursive WITH query's working table from
+/// outside it.
+fn outer_selfref(q: &Query, depth: u32) -> bool {
+    let mut found = q.rtable.iter().any(|r| match &r.kind {
+        RteKind::Cte {
+            self_reference: true,
+            levelsup,
+            ..
+        } => *levelsup >= depth,
+        RteKind::Subquery(sq) => outer_selfref(sq, depth + 1),
+        _ => false,
+    }) || q.cte_list.iter().any(|c| outer_selfref(&c.query, depth + 1));
+    for e in q.exprs() {
+        // (a sublink's own sublinks: in the recursion)
+        walk_expr(e, 0, &mut |e, d| {
+            if let Expr::SubLink(s) = e
+                && d == 0
+                && outer_selfref(&s.subselect, depth + 1)
+            {
+                found = true;
+            }
+            !found
+        });
+    }
+    found
 }
 
 /// The query's WITH items: inlined, or planned once (SS_process_ctes).
@@ -645,6 +674,8 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
         let id = g.ctes.len();
         g.ctes.push(None);
         g.cte_params.push(Vec::new());
+        // (by id: the WITH items planned inside this one come after it)
+        g.cte_info.push((String::new(), 0));
         let wt = cte.recursive.then(|| {
             g.nworktables += 1;
             g.nworktables - 1
@@ -674,7 +705,7 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
         ext.sort_unstable();
         ext.dedup();
         g.cte_params[id] = ext;
-        g.cte_info.push((name, level));
+        g.cte_info[id] = (name, level);
         g.level_ctes[cur].push(id);
     }
     Ok(())

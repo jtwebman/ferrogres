@@ -2365,7 +2365,12 @@ impl<'a> Ex<'a> {
         // members, then SubPlans.
         let mut kids: Vec<Kid<'a>> = Vec::new();
         if top {
-            for &id in &self.p.levels[lvl].ctes {
+            // (and those of the levels of folded Subquery Scans:
+            // clean_up_removed_plan_level keeps their InitPlans)
+            let levels: Vec<usize> = (sh.folded.iter().map(|&(_, l)| l))
+                .chain([lvl])
+                .collect();
+            for &id in levels.iter().flat_map(|&l| &self.p.levels[l].ctes) {
                 if self.printed.insert(usize::MAX - id) {
                     let (name, l) = &self.p.cte_info[id];
                     kids.push((
