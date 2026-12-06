@@ -1634,7 +1634,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: ISOLATION_SPECS="eval-plan-qual-rowtype-alter" scripts/isolation.sh passes.
 
 ### P2-42 relation lock acquisition picks up committed catalog changes (AcceptInvalidationMessages)
-- status: doing (p2-42)
+- status: done
+- note: lmgr lock_relation runs a hook on every newly acquired relation lock → query::Session::accept_invalidations (installed in tcop with_query_ctx): latest committed catalogs unless own DDL; rel_changed (pg_class row, columns, indexes, constraints, triggers). Restart: parse/plan/utility on any wait; executing DML only when the locked rel changed, and only if nothing written (write counter = Transaction::xid() calls, replaced cid_used). Both protocols re-plan. Stand-ins removed (latest_catalog, lockcmds refresh). 40001 net stays for already-written statements (DEVIATIONS.md entry). Stock tests partition_routing_locks (TRUNCATE case like stock), lock_wait_sees_ddl; lock_steps harness has an "ext:" prefix. Gaps: multi-row INSERT after writes / COPY FROM / Execute with max_rows → 40001; try_lock_relation (NOWAIT/SKIP LOCKED) skips the hook; notices flushed before a wait repeat on restart; each new relation lock takes the catalog mutex (ponytail).
 - deps: —
 - owns: crates/query (catalog snapshot per statement, lock helpers), crates/server/src/session.rs + tcop.rs (catalog refresh), crates/storage/src/lmgr.rs (hook after a wait)
 - do: stock's LockRelationOid calls AcceptInvalidationMessages after getting a lock, so a statement sees DDL committed while it waited. We keep the statement's starting catalogs; three narrow stand-ins exist: P2-40's query::Session latest_catalog (default-partition recheck), P2-41's LOCK-command refresh (EndXact committed()), and the parse/plan-time restart after a lock wait. Unify them: after any relation lock that waited (or whose relation changed since the statement's snapshot), refresh the session catalog unless the xact did its own DDL; plan-time → replan; execution-time before anything is written → restart the statement (simple and extended protocol). Fixes: insert routed to a leaf that waited behind TRUNCATE fails 40001 (P2-40, DEVIATIONS.md entry to remove); CIC race where a statement locks after phase 2 with a pre-phase-1 catalog and misses the index (P2-28); only LOCK refreshes (P2-41).
@@ -2399,6 +2400,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-42 statements see DDL committed while they waited for a relation lock (restart before writing); P2-40 TRUNCATE deviation gone
 - P2-28 (slice 1) btree CREATE INDEX CONCURRENTLY is a real multi-phase non-blocking build (crashtest 50/50)
 - P2-33 (items 1+2) object locks: dependency recording locks referenced objects, DROP waits (5/7 specs)
 - P2-41 EPQ reuses whole-row copies of composite FROM functions; datum version error after concurrent ALTER TYPE
