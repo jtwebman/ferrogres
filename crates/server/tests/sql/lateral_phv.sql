@@ -91,3 +91,27 @@ explain (costs off)
 select * from (select a from lpn union all select a from lpn) u where u.a is not null;
 explain (costs off)
 select * from lpn left join (select a, b from lpn) s on lpn.b = s.b where s.a is not null;
+-- over inheritance trees and partitioned tables
+create temp table lpp (a int, b int) partition by range (a);
+create temp table lpp1 partition of lpp for values from (0) to (10);
+create temp table lpp2 partition of lpp for values from (10) to (20);
+insert into lpp select i, i % 5 from generate_series(0, 19) i;
+create temp table lih (a int, b int);
+create temp table lih1 () inherits (lih);
+insert into lih values (1, 1), (2, 2);
+insert into lih1 values (3, 3), (4, 1);
+create temp table lpo (x int);
+insert into lpo values (1), (2), (3), (null);
+analyze lpp;
+analyze lih;
+analyze lih1;
+analyze lpo;
+select o.x, s.* from lpo o left join lateral
+  (select o.x + 1 as y, lpp.a from lpp where lpp.b = o.x) s on true
+order by 1, 2, 3;
+select o.x, s.* from lpo o left join lateral
+  (select coalesce(o.x, 7) as y, lih.a from lih where lih.b > 1 and lih.a < o.x) s on true
+order by 1, 2, 3;
+select o.x, s.* from lpo o left join lateral
+  (select coalesce(o.x, 7) as y, lih1.a from lih1 where lih1.a < o.x + 2) s on o.x > 1
+order by 1, 2, 3;
