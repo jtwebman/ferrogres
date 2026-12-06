@@ -1939,6 +1939,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ CTE inlining
 - done when: CTEs are inlined only under stock's rules (subselect.c SS_process_ctes: not when the CTE query has row marks (FOR UPDATE/SHARE), is recursive, has side effects / volatile functions, is referenced more than once unless NOT MATERIALIZED, or is MATERIALIZED); the subselect hunk P1-277 saw matches; a stock test shows the locked rows and EXPLAIN match stock.
 
+### P1-282 UNION ALL in FROM as an appendrel (pull_up_simple_union_all): union 5 hunks, equivclass 6
+- status: doing (p1-282)
+- deps: none
+- owns: crates/query/src/plan/pullup.rs (union-all pull-up), appendrel planning
+- done when: a simple UNION ALL subquery in FROM becomes an appendrel like prepjointree.c pull_up_simple_union_all / is_simple_union_all: nested and inheritance Appends flatten into one Append, child projections go into the leaves, children get parameterized index scans under a nested loop, Merge Append serves ORDER BY / merge joins. union 1161/1203/1593/1632/1670, equivclass 210/233/264/304/340/366; check subselect/with/join for the same pattern.
+
 ### P5-1 DDL latency: ~23 ms per CREATE/DROP TABLE, mostly CatalogSnapshot::new rebuilding
 - status: todo
 - deps: none
