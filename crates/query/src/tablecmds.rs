@@ -1187,6 +1187,35 @@ fn alter_table_rec(
                     return Err(ps.pos(e, def.location));
                 }
                 let (attnum, t, transform) = prep_alter_type(&mut ps, relid, col, def)?;
+                // the USING expression is mapped to each child's columns
+                // (map_variable_attnos): a whole-row reference can't be
+                if def.raw_default.is_some()
+                    && stmt.relation.inh
+                    && !cat.inheritance_children(relid).is_empty()
+                {
+                    let mut whole = false;
+                    crate::nodes::walk_expr(&transform, 0, &mut |e, d| {
+                        whole |= match e {
+                            Expr::Var(v) => d == 0 && v.varattno == 0,
+                            Expr::Row(r) => {
+                                r.row_typeid == rel.reltype
+                                    && r.row_format == ast::CoercionForm::ImplicitCast
+                            }
+                            _ => false,
+                        };
+                        true
+                    });
+                    if whole {
+                        return Err(error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "cannot convert whole-row table reference"
+                        )
+                        .detail(
+                            "USING expression contains a whole-row table reference.",
+                            vec![],
+                        ));
+                    }
+                }
                 if rel.relkind == b'c' {
                     crate::typealter::find_composite_type_dependencies(
                         cx,
@@ -3468,6 +3497,16 @@ pub(crate) fn rename(
             skip_notice(notices, &rv.relname);
             return Ok(None);
         };
+        // RenameRelation / RenameRelationInternal: ShareUpdateExclusiveLock
+        // for an index renamed by ALTER INDEX, else AccessExclusiveLock
+        // (ALTER INDEX on a table takes AccessExclusiveLock too)
+        let is_index = matches!(cat.rel(relid).map(|r| r.relkind), Some(b'i' | b'I'));
+        let mode = if stmt.rename_type == ObjectType::Index && is_index {
+            storage::lmgr::SHARE_UPDATE_EXCLUSIVE
+        } else {
+            storage::lmgr::ACCESS_EXCLUSIVE
+        };
+        crate::lockcmds::lock_rel(ctx, relid, mode)?;
         if stmt.rename_type == ObjectType::ForeignTable
             && cat.rel(relid).is_some_and(|r| r.relkind != b'f')
         {

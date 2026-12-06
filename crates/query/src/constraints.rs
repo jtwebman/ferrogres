@@ -197,6 +197,11 @@ pub(crate) fn describe(cat: &CatalogSnapshot, relid: Oid, expr: Expr) -> Result<
 /// `cookConstraint`: `raw` over table `relid` (which `cx.cat` has), as a
 /// boolean expression.
 pub(crate) fn cook_check(cx: &Cx, relid: Oid, raw: &ast::Node) -> Result<Cooked> {
+    // make_parsestate(NULL): errors carry no position
+    let cx = &Cx {
+        sql: "",
+        ..cx.with_cat(cx.cat)
+    };
     let cat = cx.cat;
     let mut ps = ParseState::new(cx);
     let ns = ps.add_relation(&rangevar_of(cat, relid))?;
@@ -1206,6 +1211,13 @@ pub(crate) fn validate_constraint(
             "VALIDATE CONSTRAINT of this type of constraint",
         ));
     }
+    // The parent's rows are scanned first: ATController queued its work
+    // entry before the children's (phase 3 follows the queue).
+    let expr = string_to_node(con.conbin.as_deref().unwrap_or_default())?;
+    // a foreign table has no rows to check
+    if cat.rel(relid).is_some_and(|r| r.relkind != b'f') {
+        verify_checks(&cat, ctx, relid, &[(name.to_string(), expr)])?;
+    }
     if !recursing && !con.connoinherit {
         for child in cat.find_all_inheritors(relid) {
             if child == relid {
@@ -1221,11 +1233,6 @@ pub(crate) fn validate_constraint(
             crate::lockcmds::lock_rel(ctx, child, storage::lmgr::SHARE_UPDATE_EXCLUSIVE)?;
             cat = validate_constraint(ctx, &cat, child, name, (false, true))?;
         }
-    }
-    let expr = string_to_node(con.conbin.as_deref().unwrap_or_default())?;
-    // a foreign table has no rows to check
-    if cat.rel(relid).is_some_and(|r| r.relkind != b'f') {
-        verify_checks(&cat, ctx, relid, &[(name.to_string(), expr)])?;
     }
     let next = cat.validate_constraint(ctx.xact, con.oid)?;
     ctx.xact.command_counter_increment()?;

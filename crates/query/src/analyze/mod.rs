@@ -389,7 +389,8 @@ impl<'a> Cx<'a> {
             .context
             .as_ref()
             .is_some_and(|c| c.id.starts_with("invalid type name"));
-        if loc >= 0 && (e.position.is_none() || reparse) {
+        // (no source text, as make_parsestate(NULL): parser_errposition gives 0)
+        if loc >= 0 && !self.sql.is_empty() && (e.position.is_none() || reparse) {
             let p = parser::char_position(self.sql, loc as usize);
             e.position(p)
         } else {
