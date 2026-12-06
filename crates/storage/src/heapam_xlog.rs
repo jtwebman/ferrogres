@@ -186,6 +186,11 @@ fn insert(redo: &mut Redo, r: &Rec) -> Result<()> {
     if flags & 1 != 0 {
         clear_all_visible(&mut p[..]);
     }
+    // the FSM learns of a nearly full page (not after an image)
+    let free = page::heap_free_space(&p[..]);
+    if free < BLCKSZ / 5 {
+        redo.record_free_space(b.rel, b.blk, free)?;
+    }
     Ok(())
 }
 
@@ -310,6 +315,10 @@ fn update(redo: &mut Redo, r: &Rec, hot: bool) -> Result<()> {
         clear_all_visible(&mut p[..]);
     }
     page::set_prunable(&mut p[..], r.xid);
+    let free = page::heap_free_space(&p[..]);
+    if !hot && free < BLCKSZ / 5 {
+        redo.record_free_space(nb.rel, newblk, free)?;
+    }
     Ok(())
 }
 
@@ -460,6 +469,13 @@ fn prune_freeze(redo: &mut Redo, r: &Rec) -> Result<()> {
     if vmflags != 0 {
         vm_set(redo, r, 1, blk, vmflags)?;
     }
+    // XLHP_HAS_REDIRECTIONS | XLHP_HAS_DEAD_ITEMS | XLHP_HAS_NOW_UNUSED_ITEMS
+    if (flags & (7 << 5) != 0 || vmflags != 0)
+        && let Some(p) = redo.page_any(r, 0)?
+    {
+        let free = page::heap_free_space(&p[..]);
+        redo.record_free_space(b.rel, blk, free)?;
+    }
     Ok(())
 }
 
@@ -487,6 +503,8 @@ fn multi_insert(redo: &mut Redo, r: &Rec) -> Result<()> {
     if flags & 1 != 0 {
         vm_clear(redo, r, 1, blk, VM_VALID_BITS)?;
     }
+    let all_frozen = flags & (1 << 5) != 0;
+    let mut free = None;
     if let Some(p) = redo.page(r, 0)? {
         if isinit {
             page::init(&mut p[..], 0);
@@ -523,16 +541,24 @@ fn multi_insert(redo: &mut Redo, r: &Rec) -> Result<()> {
         if flags & 1 != 0 {
             clear_all_visible(&mut p[..]);
         }
-        if flags & (1 << 5) != 0 {
+        if all_frozen {
             let f = page::header(&p[..]).flags;
             page::set_flags(&mut p[..], f | PD_ALL_VISIBLE);
             p[20..24].fill(0);
         } else if !frozen {
             page::set_prunable(&mut p[..], r.xid);
         }
+        free = Some(page::heap_free_space(&p[..]));
     }
-    if flags & (1 << 5) != 0 {
+    if all_frozen {
         vm_set(redo, r, 1, blk, 3)?;
+    }
+    // the FSM: a nearly full page, or any all-frozen one (an image too)
+    if all_frozen && free.is_none() && redo.restored(0) {
+        free = (redo.page_any(r, 0)?).map(|p| page::heap_free_space(&p[..]));
+    }
+    if let Some(free) = free.filter(|&f| all_frozen || f < BLCKSZ / 5) {
+        redo.record_free_space(b.rel, blk, free)?;
     }
     Ok(())
 }

@@ -8559,6 +8559,91 @@ fn we_recover_slru_truncation() {
     assert!(got.contains("101 | 6050"), "{got}");
 }
 
+/// P2-3b: stock fills heap pages with inserts, COPY, updates and a VACUUM
+/// after a checkpoint and crashes; a copy of the folder is recovered by
+/// stock, the folder itself by ferrogres. Redo records the free space of
+/// the pages it fills or prunes in the FSM (`XLogRecordPageWithFreeSpace`)
+/// as stock's does: the FSM forks come out byte for byte the same.
+#[test]
+fn fsm_redo_matches_stock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut s = Server::start(&bin, true, next_tag());
+    let out = s.psql(&[
+        "-q",
+        "-c",
+        "create table f (a int, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into f select g, repeat('x', 100) from generate_series(1, 5000) g",
+        "-c",
+        "vacuum f",
+        "-c",
+        "checkpoint",
+        "-c",
+        "insert into f select g, repeat('y', 100) from generate_series(1, 3000) g",
+        "-c",
+        "copy f (a) from program 'seq 1 3000'",
+        "-c",
+        "update f set b = repeat('z', 300) where a % 10 = 0",
+        "-c",
+        "delete from f where a % 3 = 0",
+        "-c",
+        "vacuum f",
+        "-c",
+        "insert into f select g, repeat('w', 150) from generate_series(1, 2000) g",
+        "-t",
+        "-c",
+        "select pg_relation_filepath('f')",
+    ]);
+    let rel = out.trim().to_string();
+    assert!(rel.starts_with("base/"), "{out}");
+    let data = s.dir.join("data");
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(&data)
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    // stock recovers a copy (pg_ctl start, then stop: a clean shutdown)
+    let copy = s.dir.join("copy");
+    let st = Command::new("cp")
+        .arg("-R")
+        .arg(&data)
+        .arg(&copy)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let opts = format!("-p {} -k {} -c listen_addresses=", s.port, s.dir.display());
+    for args in [
+        ["-w", "-o", &opts, "-l"].as_slice(),
+        ["-m", "fast", "-w"].as_slice(),
+    ] {
+        let mut c = Command::new(bin.join("pg_ctl"));
+        c.arg("-D").arg(&copy).args(args);
+        if args[0] == "-w" {
+            c.arg(s.dir.join("copy.log")).arg("start");
+        } else {
+            c.arg("stop");
+        }
+        assert!(c.output().unwrap().status.success());
+    }
+    restart(&bin, &mut s, false);
+    stop(&bin, &mut s);
+    let fsm = |d: &Path| std::fs::read(d.join(format!("{rel}_fsm"))).unwrap();
+    let (want, got) = (fsm(&copy), fsm(&data));
+    assert_eq!(want.len(), got.len(), "FSM fork sizes");
+    let diff: Vec<usize> = (0..want.len()).filter(|&i| want[i] != got[i]).collect();
+    let show: Vec<String> = diff
+        .iter()
+        .take(40)
+        .map(|&i| format!("{i}:{:02x}/{:02x}", want[i], got[i]))
+        .collect();
+    assert!(diff.is_empty(), "FSM forks differ at bytes {show:?}");
+}
+
 /// P2-3a: stock runs heap and btree writes (splits, committed and aborted
 /// transactions, a savepoint) after a checkpoint and is stopped with
 /// `-m immediate`; ferrogres recovers the folder and sees what a clean

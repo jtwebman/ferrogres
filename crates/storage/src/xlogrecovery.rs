@@ -63,6 +63,8 @@ pub struct Redo<'a> {
     /// max_worker_processes, max_wal_senders, max_prepared_xacts,
     /// max_locks_per_xact, track_commit_timestamp.
     params: Option<[u32; 8]>,
+    /// `XLogHintBitIsNeeded()`: data checksums or `wal_log_hints`.
+    hints_logged: bool,
 }
 
 impl<'a> Redo<'a> {
@@ -85,6 +87,7 @@ impl<'a> Redo<'a> {
             twophase: Vec::new(),
             warnings: Vec::new(),
             params: None,
+            hints_logged: control.data_checksum_version > 0 || control.raw[184] != 0,
         }
     }
 
@@ -192,6 +195,38 @@ impl<'a> Redo<'a> {
             Some(b) if self.restored(id) => self.buffer(b.rel, b.fork, b.blk, false, false),
             _ => self.page(r, id),
         }
+    }
+
+    /// Block `id`'s page whatever the record did to it (a valid buffer
+    /// from `XLogReadBufferForRedo`: restored, already done or replayed);
+    /// `None` if it doesn't exist.
+    pub fn page_any(&mut self, r: &Rec, id: u8) -> Result<Option<&mut [u8; BLCKSZ]>> {
+        match r.block(id) {
+            Some(b) => self.buffer(b.rel, b.fork, b.blk, false, false),
+            None => Ok(None),
+        }
+    }
+
+    /// freespace.c `XLogRecordPageWithFreeSpace`: heap block `heap_blk`
+    /// of `rel` has `avail` bytes free. A hint: with checksums or
+    /// `wal_log_hints` stock's `MarkBufferDirtyHint` doesn't dirty the page
+    /// during recovery, so the change only lasts if something else (a
+    /// restored `FPI_FOR_HINT` image) dirtied it.
+    pub fn record_free_space(
+        &mut self,
+        rel: RelFileLocator,
+        heap_blk: u32,
+        avail: usize,
+    ) -> Result<()> {
+        let blk = crate::freespace::redo_block(heap_blk);
+        let Some(p) = self.buffer(rel, Fork::Fsm, blk, false, true)? else {
+            return Ok(());
+        };
+        if crate::freespace::redo_set(&mut p[..], heap_blk, avail) && !self.hints_logged {
+            let i = self.pool.redo_pinned(&(rel, Fork::Fsm, blk)).unwrap();
+            self.pool.redo_frame(i, true);
+        }
+        Ok(())
     }
 
     /// [`Redo::page`]; `extend`: `RBM_ZERO_ON_ERROR` (a missing or all-zero
