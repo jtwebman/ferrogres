@@ -1999,7 +1999,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each listed file passes (or its leftover is a named backlog task); no new failures in passlist files.
 
 ### P1-292 P1-288 leftovers: subselect (30 hunks)
-- status: doing (p1-292)
+- status: done. subselect 28 → 14: unique-ified semi-join RHS with expression keys, redundant ORDER BY pathkeys, volatility check before SQL-function inlining (SubLink.volatile_test), LATERAL outputs needing no PHV pulled up, exists_to_any via AlternativeSubPlan (SubPlan.alt, chosen per scan/join/projection), lateral VALUES/function scans take join clauses. Left: lateral PHVs (P1-300), output column order 742/803, duplicate agg input column 2502, IN under LEFT JOIN ON as LATERAL (3325), FOR UPDATE OF in view deparse (314; rule storage), index Filter operand order (3375), cost hunks 764/867/3634.
 - deps: P1-288
 - owns: crates/query/src/plan/
 - done when: unique-ified semi-join inner side takes expression keys projected below the Unique/HashAggregate (7; joinpath.rs unique_paths); PHVs in lateral output (11, likely shared with join); exists_to_any via AlternativeSubPlan chosen by cost in setrefs (3); volatility check before SQL-function inlining blocks pull-up (3); FOR UPDATE OF in view deparse (1); lateral VALUES join clause into a parameterized Values Scan (3).
@@ -2023,7 +2023,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a join may form while a LATERAL rel still needs a rel outside it, like stock (join_is_legal / have_dangerous_phv / lateral_relids handling in joinrels.c); sqljson_jsontable's last hunk passes; no join.out regressions.
 
 ### P1-296 join output column order from the join rel's target list; row-mark tableoid order
-- status: doing (p1-296)
+- status: done. returning passes: join output columns in the first pair's order (display-only via EXPLAIN re-sort), ModifyTable RowLayout is the single row layout (row-mark ctid<n>/wholerow<n>, parents' tableoid last; nmarks gone), EC merge keeps the left class (hash cond orientation), childless parents' alias numbering; stock test modify_row_layout.
 - deps: P1-290
 - owns: crates/query/src/plan/ (join tlists), crates/query/src/exec/modify.rs (row-mark layout)
 - done when: join output columns follow the join rel's reltarget built from the first pair that formed it (build_joinrel_tlist order), not outer-then-inner (join ~9 hunks, subselect, with, returning); inheritance parents' row-mark tableoid columns come after RETURNING columns and row identity (expand_inherited_rtentry; exec/modify.rs nmarks); returning passes.
@@ -2035,7 +2035,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: FULL-join subqueries with a WHERE pull up (pullup.rs needs FromExpr nodes inside joins; partition_join 6 hunks); parallel partitionwise aggregation (Parallel Append + Gather; partition_aggregate leftovers); eager aggregation inside child joins (eager_aggregate 14); Merge Append sort key from the first matching output column (Builder::sort; partition_join 1410) plus parameterized index scan from a unique-ified right side; intermediate Append costs like stock (3-level FULL join picks partitionwise); parallel nestloop with params under debug_parallel_query (partition_join ~5609).
 
 ### P1-298 scan output column order like stock (lateral refs before join quals, worktable/function scan columns)
-- status: doing (p1-298)
+- status: done. Scan output columns in stock's order (target list, lateral refs, quals); join 5162 / subselect 2757 column order fixed but hunks stay for other reasons (P1-300).
 - deps: P1-296
 - owns: crates/query/src/plan/ (prepare_scans / needed-column order)
 - done when: scan output columns are added in stock's order: lateral references before join quals (find_lateral_references before deconstruct_jointree; join 5162, subselect 2644/2757), WorkTable scans under SEARCH/CYCLE (with's order-only hunks, if P1-294 didn't fix them), lateral function scan columns (join 9541/9557), LATERAL PHVs at a scan (subselect 2907/2919); join 6653 (pair {i41,i8} stock never builds; LATERAL pair search).
@@ -2077,7 +2077,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a hash join larger than work_mem runs in real batches through temp files (nodeHashjoin.c / nodeHash.c batching, buffile.c), sorts past work_mem use external merge (tuplesort.c), Material/CTE/WindowAgg tuplestores spill (tuplestore.c), HashAggregate spills (nodeAgg.c hash spill); EXPLAIN's batch counts / "Disk" / "external merge" labels become the real values (today P1-262 and P1-284 estimate them while everything stays in memory). Production memory bound: today a big join or sort can exhaust memory. Check temp_file_limit and log_temp_files.
 
 ### P2-58 P2-55 leftovers: remaining index writers off the writer guard, btree deletion lock order, SSI insert check order
-- status: doing (p2-58)
+- status: done (slices 1-3). SSI insert check after the page lock; btree page deletion in upstream's lock order with VACUUM cycle ids and backtracking (inserts run during btree VACUUM, per-index lock gone; backward-scan race on main fixed); sequences, btree build, BRIN (doinsert/doupdate order, revmap extension) and GiST (NSN interlock, gistfinishsplit/gistfixsplit; scan race on main fixed) on per-buffer locks; stress tests nbtree concurrent_vacuum, brin/gist concurrent_writers; crashtest 20/20; isolation 135/139. Leftovers in P2-59.
 - deps: P2-55
 - owns: crates/storage (hash, gin, gist, spgist, brin, sequence, nbtree build/vacuum)
 - done when: hash/gin/gist/spgist/brin writes, sequences and the btree index build take per-buffer content locks (no Buffers::lock() writer guard left); gin and spgist scans handle concurrent splits (right-links / redirects) and brin ranges() tolerates concurrent changes, so their multi-page scans move to share(); btree page deletion follows upstream's lock order (_bt_pagedel, _bt_mark_page_halfdead, _bt_unlink_halfdead_page) so inserts run during btree VACUUM and the per-index VACUUM lock goes; heap insert's CheckForSerializableConflictIn on the relation runs after the target page is locked (old race, not new); pgbench tpcb c=8 vs c=1 re-measured on an idle machine.
@@ -2893,6 +2893,10 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-292: subselect 28→14 (expression unique keys, exists_to_any, LATERAL outputs)
+- P2-58: btree VACUUM concurrent with inserts; BRIN/GiST/sequence writers on page locks; 2 scan races fixed
+- P1-298: scan output column order like stock
+- P1-296: returning passes; RowLayout; join column order
 - P1-295: partial LATERAL joins; sqljson_jsontable passes, join 124→120
 - P1-294: with passes; lazy data-modifying CTEs
 - P1-293: multi-level partitionwise joins/agg; partition_join 40→34, partition_aggregate 20→14
