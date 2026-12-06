@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **219/243**, isolation **134/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **219/243**, isolation **135/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -1460,7 +1460,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock tests 0 diffs; crashtest kill cycles pass; a 30-min `scripts/crashtest.sh --soak` keeps memory about flat after warm-up (≈ shared_buffers + per-connection) — then P2-29 can close; pg_stat_io hits/reads plausible.
 
 ### P2-1b buffer pool concurrency: per-buffer content locks, partitioned mapping lock, pins in descriptors (multi-connection throughput)
-- status: doing (p2-1b)
+- status: done. Atomic buffer descriptors, 128 mapping partitions, per-frame shared/exclusive content locks (readers stop copying pages), pins in descriptors, lock-free clock sweep. pgbench -S -c 8 about 2x the old code and clearly above -c 1; stock still ~2x faster on reads. tpcb 1-2k tps vs stock 5-13k: writers still serialize on the writer guard (P2-55) and commit fsync reopens the WAL file (P5-2). crashtest -n 50 passes; isolation 134 → 135.
 - deps: P2-1a
 - owns: crates/storage (bufmgr.rs, its callers' lock/read API, Cluster::pin table), heapam/nbtree page-lock call sites as needed
 - do: bufmgr.rs is one global Mutex<Pool> (module doc: "ponytail: one global lock (pool and mapping table), and readers copy"), so every page access by every connection serializes, and Cluster::pin is a separate table. Port upstream's model in steps: buffer descriptors with atomic state (refcount, usage_count, flags), BufMappingLock partitions (NUM_BUFFER_PARTITIONS = 128) over the mapping table, per-buffer content LWLock (shared/exclusive: LockBuffer BUFFER_LOCK_SHARE/EXCLUSIVE) so readers stop copying pages, pins in the descriptor (PinBuffer/UnpinBuffer, private refcount) replacing Cluster::pin, clock sweep without a global lock (StrategyGetBuffer with buffer_strategy_lock only for the freelist/nextVictimBuffer). Keep WAL-before-data, checksums, FPI rules, the P1-253 VACUUM ring and pg_stat_io counters. Measure first and after: scripts/bench-pgbench.sh (select-only -S and default tpcb) at -c 1 and -c 8 on ferrogres vs stock.
@@ -2791,6 +2791,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-1b: concurrent buffer pool readers (atomic descriptors, partitioned mapping, content locks); -S -c 8 ~2x; isolation 135/139
 - P1-282: UNION ALL in FROM as appendrel; union 5→2, equivclass 7→4
 - P1-283: run-time pruning on Parallel Append, lazy nested-loop inner; partition_prune 27→11
 - P1-280: partitionwise FULL/N-way joins; partition_join 53→46
