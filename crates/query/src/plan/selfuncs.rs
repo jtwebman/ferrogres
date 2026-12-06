@@ -957,3 +957,75 @@ pub(crate) fn mergejoinscansel(
     }
     sel
 }
+
+/// `mcelem_array_contain_overlap_selec` of `elems` (an array constant's
+/// non-null elements) against the most common elements of the array
+/// column of `st` (`contains`: `@>`, else `&&`), times its non-null
+/// fraction when it has statistics (`calc_arraycontsel`,
+/// `scalararraysel_containment`). `None` if the element type has no
+/// comparison function.
+/// ponytail: statistics the user may not read all rows of are not used
+/// (`statistic_proc_security_check` of the comparison function).
+// matches src/backend/utils/adt/array_selfuncs.c mcelem_array_contain_overlap_selec
+pub(crate) fn array_contain_overlap(
+    cat: &CatalogSnapshot,
+    st: Option<ColStat>,
+    elemtype: Oid,
+    mut elems: Vec<Datum>,
+    contains: bool,
+) -> Option<f64> {
+    const DEFAULT_CONTAIN_SEL: f64 = 0.005;
+    let cmp = cat.type_cmp(elemtype).ok()?;
+    let order = |a: &Datum, b: &Datum| cmp.compare(a, b).map_or(0, |r| r);
+    elems.sort_by(|a, b| order(a, b).cmp(&0));
+    let st = st.filter(|s| s.stats.is_some() && !s.acl_denied);
+    let slot = st.and_then(|s| {
+        slot(
+            cat,
+            s.relid,
+            s.attno,
+            s.inh,
+            crate::analyzestats::STATISTIC_KIND_MCELEM,
+        )
+    });
+    let (mcelem, numbers) = match &slot {
+        Some(s) if s.numbers.len() == s.values.len() + 3 => (&s.values[..], Some(&s.numbers[..])),
+        Some(s) => (&s.values[..], None),
+        None => (&[][..], None),
+    };
+    let minfreq = numbers.map_or(2.0 * DEFAULT_CONTAIN_SEL as f32, |n| n[mcelem.len()] as f32);
+    let mut selec: f64 = if contains { 1.0 } else { 0.0 };
+    let mut idx = 0;
+    for (i, e) in elems.iter().enumerate() {
+        if i > 0 && order(&elems[i - 1], e) == 0 {
+            continue;
+        }
+        let mut found = false;
+        while idx < mcelem.len() {
+            let c = order(&mcelem[idx], e);
+            if c < 0 {
+                idx += 1;
+            } else {
+                found = c == 0;
+                break;
+            }
+        }
+        let elem_selec = match numbers {
+            Some(n) if found => {
+                idx += 1;
+                n[idx - 1]
+            }
+            _ => DEFAULT_CONTAIN_SEL.min((minfreq / 2.0) as f64),
+        };
+        selec = if contains {
+            selec * elem_selec
+        } else {
+            selec + elem_selec - selec * elem_selec
+        };
+        selec = selec.clamp(0.0, 1.0);
+    }
+    Some(match st {
+        Some(s) => selec * (1.0 - s.stats.map_or(0.0, |x| x.0)),
+        None => selec,
+    })
+}

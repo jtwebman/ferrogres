@@ -1369,6 +1369,9 @@ fn scalararraysel(cat: &CatalogSnapshot, s: &ScalarArrayOpExpr, col: ColInfo) ->
         .and_then(|o| cat.proc(o.oprrest))
         .map_or("", |p| p.proname.as_str());
     let (eq, neq) = (rest == "eqsel", rest == "neqsel");
+    if let Some(sel) = scalararraysel_containment(cat, s, col) {
+        return sel;
+    }
     let elems: Vec<Expr> = match strip(&s.args[1]) {
         Expr::Const(c) => {
             if c.value.is_none() {
@@ -1435,6 +1438,48 @@ fn scalararraysel(cat: &CatalogSnapshot, s: &ScalarArrayOpExpr, col: ColInfo) ->
         s1 = disjoint;
     }
     s1.clamp(0.0, 1.0)
+}
+
+/// `scalararraysel_containment`: `const =/<> ANY/ALL (array column)` as
+/// `column @> ARRAY[const]` (`= ANY`, `<> ALL`, the latter inverted), if
+/// the operator is the element type's default equality or its negator.
+/// ponytail: `= ALL` and `<> ANY` (`mcelem_array_contained_selec`) keep
+/// the per-element estimate.
+// matches src/backend/utils/adt/array_selfuncs.c scalararraysel_containment
+fn scalararraysel_containment(
+    cat: &CatalogSnapshot,
+    s: &ScalarArrayOpExpr,
+    col: ColInfo,
+) -> Option<f64> {
+    let right = strip(&s.args[1]);
+    let rels: std::collections::BTreeSet<usize> = (right.vars().into_iter())
+        .filter(|v| v.varlevelsup == 0)
+        .map(|v| v.varno)
+        .collect();
+    if rels.len() != 1 {
+        return None;
+    }
+    let Expr::Const(c) = strip(&s.args[0]) else {
+        return None;
+    };
+    let elemtype = cat.element_type(cat.base_type(right.typ()));
+    let (_, eqopr, _) = crate::analyze::sort_group_ops(cat, elemtype).ok()?;
+    let is_eq = eqopr != 0 && s.opno == eqopr;
+    let is_neq = eqopr != 0 && !is_eq && cat.oper(s.opno).is_some_and(|o| o.oprnegate == eqopr);
+    if !is_eq && !is_neq {
+        return None;
+    }
+    let Some(v) = &c.value else { return Some(0.0) };
+    // `<>`: ANY and ALL swap, the result inverted
+    if s.use_or == is_neq {
+        return None;
+    }
+    let st = match right {
+        Expr::Var(v) => col(v),
+        _ => None,
+    };
+    let sel = super::selfuncs::array_contain_overlap(cat, st, elemtype, vec![v.clone()], true)?;
+    Some((if is_neq { 1.0 - sel } else { sel }).clamp(0.0, 1.0))
 }
 
 /// `clauselist_selectivity`: the product, except that a lower and an
@@ -1815,8 +1860,8 @@ fn pattern_sel(
     flip((prefixsel * rest_selec).clamp(0.0, 1.0))
 }
 
-/// array_selfuncs.c `arraycontsel` without statistics.
-fn arraycontsel(cat: &CatalogSnapshot, opno: Oid, args: &[Expr]) -> f64 {
+/// array_selfuncs.c `arraycontsel` (`<@` without statistics).
+fn arraycontsel(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo) -> f64 {
     const OVERLAP: Oid = 2750;
     const CONTAINS: Oid = 2751;
     const CONTAINED: Oid = 2752;
@@ -1850,6 +1895,14 @@ fn arraycontsel(cat: &CatalogSnapshot, opno: Oid, args: &[Expr]) -> f64 {
     }
     if op == CONTAINED {
         return DEFAULT_CONTAIN_SEL;
+    }
+    let st = match strip(var) {
+        Expr::Var(v) => col(v),
+        _ => None,
+    };
+    let elems: Vec<Datum> = items.iter().flatten().cloned().collect();
+    if let Some(s) = super::selfuncs::array_contain_overlap(cat, st, et, elems, op == CONTAINS) {
+        return s;
     }
     let mut distinct: Vec<Datum> = Vec::new();
     for d in items.into_iter().flatten() {
@@ -2103,7 +2156,7 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         }
         "regexeqsel" | "icregexeqsel" | "prefixsel" => DEFAULT_MATCH_SEL,
         "regexnesel" | "icregexnesel" => 1.0 - DEFAULT_MATCH_SEL,
-        "arraycontsel" => arraycontsel(cat, opno, args),
+        "arraycontsel" => arraycontsel(cat, opno, args, col),
         "tsmatchsel" => tsmatchsel(args),
         "matchingsel" => 0.010,
         "areasel" => 0.005,

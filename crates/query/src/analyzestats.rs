@@ -192,7 +192,11 @@ pub(crate) fn examine_target<'a>(
 /// support, if it has all three.
 // matches src/backend/utils/adt/array_typanalyze.c array_typanalyze
 fn array_elem(cat: &CatalogSnapshot, t: Oid) -> Result<Option<ArrayElem>> {
-    let Some(elem) = cat.typ(cat.base_type(t)).map(|ty| ty.typelem).filter(|&e| e != 0) else {
+    let Some(elem) = cat
+        .typ(cat.base_type(t))
+        .map(|ty| ty.typelem)
+        .filter(|&e| e != 0)
+    else {
         return Ok(None);
     };
     let (_, eqopr) = std_ops(cat, elem)?;
