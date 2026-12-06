@@ -19,6 +19,7 @@ pub mod lofuncs;
 mod memoize;
 mod mergejoin;
 pub mod modify;
+mod parallel;
 pub mod pubfuncs;
 pub mod rangefuncs;
 pub mod record;
@@ -122,6 +123,9 @@ pub struct ExecCx<'a> {
     /// snapshot doesn't see fails as a concurrent update (RI actions under
     /// REPEATABLE READ, ri_triggers.c ri_PerformCheck).
     pub(crate) crosscheck: Option<Snapshot>,
+    /// The shared state of the parallel-aware nodes of the Gathers
+    /// running, by the address of their [`Plan`] node.
+    pub(crate) pscans: RefCell<HashMap<usize, parallel::Shared>>,
 }
 
 /// `EPQState`, as far as scans see it: while `scans` is set, a scan of a
@@ -222,6 +226,7 @@ impl<'a> ExecCx<'a> {
             initplans: Default::default(),
             scan_read_only: !plan_writes(&p.plan) && !p.ctes.iter().any(plan_writes),
             epq: Default::default(),
+            pscans: Default::default(),
         }
     }
 
@@ -455,6 +460,12 @@ impl ExecCx<'_> {
         }
     }
 
+    /// The state parallel-aware node `p` shares with the other
+    /// participants of its Gather, if workers run it.
+    pub(crate) fn shared(&self, p: &Plan) -> Option<parallel::Shared> {
+        self.pscans.borrow().get(&instr::key(p)).cloned()
+    }
+
     /// `CHECK_FOR_INTERRUPTS` for a query cancel.
     pub fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(AtOrd::Relaxed) {
@@ -630,12 +641,12 @@ pub enum Node {
     /// A SELECT with data-modifying WITH items: when its rows run out it
     /// finishes them ([`ExecCx::finish`]).
     Finish(Box<Node>),
-    /// A Gather whose worker part the leader runs: `before` are the
-    /// advisory locks held when it started.
-    Gather {
-        before: Vec<(storage::lmgr::RelTag, i32)>,
-        child: Box<Node>,
-    },
+    /// Gather and Gather Merge ([`parallel`]).
+    Gather(Box<parallel::Gather>),
+    /// The rows of one parallel worker, under a Gather Merge.
+    Stream(Box<parallel::Stream>),
+    /// A Parallel Append run by workers.
+    PAppend(Box<parallel::PAppend>),
 }
 
 /// INTERSECT/EXCEPT over two sorted inputs (`setop_retrieve_sorted`).
@@ -1121,6 +1132,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let loc = cat.locator(cx.cluster, *relid)?;
             let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
             scan.prune_on_access(cx.prune_opt(*relid));
+            if let Some(parallel::Shared::Blocks(b)) = cx.shared(plan) {
+                scan.set_parallel(b);
+            }
             Node::SeqScan {
                 scan,
                 relid: *relid,
@@ -1243,15 +1257,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::Hash { child, .. } | Plan::Material { child, .. } | Plan::Memoize { child, .. } => {
             init(cx, child)?
         }
-        // ponytail: no workers yet; the leader runs the parallel plan
-        // alone, a parallel scan there returning every row (and a Gather
-        // Merge's child is sorted already).
-        // matches parallel worker exit: its advisory xact locks go away
-        // (ponytail: no lock-group owner; released when the part runs dry).
-        Plan::Gather { child, .. } => Node::Gather {
-            before: cx.xact.advisory_locks(),
-            child: Box::new(init(cx, child)?),
-        },
+        Plan::Gather { .. } => Node::Gather(Box::new(parallel::Gather::new(cx, plan)?)),
         Plan::Sort {
             keys,
             presorted,
@@ -1613,19 +1619,32 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             children,
             prune,
             merge,
+            aware,
             ..
         } => {
             // ExecInitPartitionExecPruning; this executor re-initializes a
             // rescanned node, so exec-time pruning happens here too
             let keep = crate::plan::partprune::append_mask(cx, prune, false)?
                 .unwrap_or_else(|| vec![true; children.len()]);
+            // as_first_partial_plan among the children kept
+            let first_partial = match aware {
+                Some(f) => keep[..*f].iter().filter(|k| **k).count(),
+                None => 0,
+            };
             let children = children
                 .iter()
                 .zip(keep)
                 .filter(|(_, k)| *k)
                 .map(|(c, _)| init(cx, c))
                 .collect::<Result<Vec<_>>>()?;
-            if merge.is_empty() {
+            if let Some(parallel::Shared::Append(st)) = cx.shared(plan) {
+                Node::PAppend(Box::new(parallel::PAppend::new(
+                    cx,
+                    children,
+                    st,
+                    first_partial,
+                )))
+            } else if merge.is_empty() {
                 Node::Append { children, cur: 0 }
             } else {
                 Node::MergeAppend(Box::new(MergeAppend {
@@ -1814,7 +1833,7 @@ impl<'a> Node {
     fn set_bound(&mut self, n: Option<i64>) {
         match self {
             Node::Instr(i) => i.inner.set_bound(n),
-            Node::Gather { child, .. } => child.set_bound(n),
+            Node::Gather(g) => g.set_bound(n),
             Node::Sort { sort, .. } => sort.set_bound(n),
             Node::IncSort(s) => s.set_bound(n),
             Node::Result {
@@ -1848,7 +1867,7 @@ impl<'a> Node {
             | Node::Subquery { child, .. } => child.current_tid(),
             Node::Append { children, cur } => children.get(*cur)?.current_tid(),
             Node::Instr(i) => i.inner.current_tid(),
-            Node::Gather { child, .. } => child.current_tid(),
+            Node::Gather(g) => g.local()?.current_tid(),
             _ => None,
         }
     }
@@ -1860,7 +1879,7 @@ impl<'a> Node {
             Node::Limit { child, .. } | Node::Subquery { child, .. } => child.locked_tids(),
             Node::Result { child: Some(c), .. } => c.locked_tids(),
             Node::Instr(i) => i.inner.locked_tids(),
-            Node::Gather { child, .. } => child.locked_tids(),
+            Node::Gather(g) => g.local().map_or(Vec::new(), Node::locked_tids),
             _ => Vec::new(),
         }
     }
@@ -1997,13 +2016,9 @@ impl<'a> Node {
                 None => cx.finish().map(|_| None),
                 r => Ok(r),
             },
-            Node::Gather { before, child } => {
-                let r = child.next(cx)?;
-                if r.is_none() {
-                    cx.xact.release_advisory_since(before);
-                }
-                Ok(r)
-            }
+            Node::Gather(g) => g.next(cx),
+            Node::Stream(s) => s.next(cx),
+            Node::PAppend(a) => a.next(cx),
             Node::NestLoop(n) => n.next(cx),
             Node::HashJoin(n) => n.next(cx),
             Node::MergeJoin(n) => n.next(cx),

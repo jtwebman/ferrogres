@@ -899,6 +899,59 @@ pub struct HeapScan<'a> {
     pin: Option<crate::bufmgr::LocalPin>,
     /// The block we hold a pin on (the page being read).
     pinned: Option<crate::BufPin>,
+    /// A parallel scan's share of the blocks ([`Self::set_parallel`]).
+    parallel: Option<ParallelChunk>,
+}
+
+/// A parallel heap scan's shared state (`ParallelBlockTableScanDescData`):
+/// how many blocks it scans (the first participant's count) and how many
+/// are handed out. Shared by the leader and its workers.
+#[derive(Debug, Default)]
+pub struct ParallelBlocks {
+    nblocks: std::sync::OnceLock<u32>,
+    nallocated: std::sync::atomic::AtomicU64,
+}
+
+// matches src/backend/access/table/tableam.c
+const PARALLEL_SEQSCAN_NCHUNKS: u32 = 2048;
+const PARALLEL_SEQSCAN_RAMPDOWN_CHUNKS: u32 = 64;
+const PARALLEL_SEQSCAN_MAX_CHUNK_SIZE: u32 = 8192;
+
+/// One participant's chunk of a parallel scan
+/// (`ParallelBlockTableScanWorkerData`).
+struct ParallelChunk {
+    shared: std::sync::Arc<ParallelBlocks>,
+    chunk_size: u32,
+    remaining: u32,
+    nallocated: u64,
+}
+
+impl ParallelChunk {
+    /// `table_block_parallelscan_nextpage` (start block 0, no syncscan):
+    /// consecutive blocks a chunk at a time, chunks halving near the end.
+    // matches src/backend/access/table/tableam.c table_block_parallelscan_nextpage
+    fn next(&mut self, nblocks: u32) -> Option<u32> {
+        let n = nblocks as u64;
+        let allocated = if self.remaining > 0 {
+            self.remaining -= 1;
+            self.nallocated += 1;
+            self.nallocated
+        } else {
+            // (uint32 arithmetic, wrapping as in C)
+            let ramp = nblocks.wrapping_sub(
+                self.chunk_size
+                    .wrapping_mul(PARALLEL_SEQSCAN_RAMPDOWN_CHUNKS),
+            );
+            if self.chunk_size > 1 && self.nallocated > ramp as u64 {
+                self.chunk_size >>= 1;
+            }
+            self.nallocated = (self.shared.nallocated)
+                .fetch_add(self.chunk_size as u64, std::sync::atomic::Ordering::Relaxed);
+            self.remaining = self.chunk_size - 1;
+            self.nallocated
+        };
+        (allocated < n).then_some(allocated as u32)
+    }
 }
 
 impl<'a> HeapScan<'a> {
@@ -932,7 +985,25 @@ impl<'a> HeapScan<'a> {
             pruned: 0,
             pin: None,
             pinned: None,
+            parallel: None,
         })
+    }
+
+    /// Scan only this participant's share of a parallel scan's blocks
+    /// (`table_block_parallelscan_startblock_init`).
+    // matches src/backend/access/table/tableam.c table_block_parallelscan_startblock_init
+    pub fn set_parallel(&mut self, shared: std::sync::Arc<ParallelBlocks>) {
+        self.nblocks = *shared.nblocks.get_or_init(|| self.nblocks);
+        let chunk_size = (self.nblocks / PARALLEL_SEQSCAN_NCHUNKS)
+            .max(1)
+            .next_power_of_two()
+            .min(PARALLEL_SEQSCAN_MAX_CHUNK_SIZE);
+        self.parallel = Some(ParallelChunk {
+            shared,
+            chunk_size,
+            remaining: 0,
+            nallocated: 0,
+        });
     }
 
     /// The relation scanned.
@@ -1027,13 +1098,17 @@ impl<'a> HeapScan<'a> {
     fn step(&mut self) -> Result<Option<HeapTuple>> {
         loop {
             if self.off >= self.max_off {
-                if self.next_block >= self.nblocks {
+                let next = match &mut self.parallel {
+                    Some(p) => p.next(self.nblocks),
+                    None => (self.next_block < self.nblocks).then_some(self.next_block),
+                };
+                let Some(blk) = next else {
                     self.release();
                     self.unpin();
                     return Ok(None);
-                }
-                self.next_block += 1;
-                self.load(self.next_block - 1)?;
+                };
+                self.next_block = blk + 1;
+                self.load(blk)?;
                 continue;
             }
             self.off += 1;
@@ -1098,6 +1173,38 @@ impl Iterator for HeapScan<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Participants of a parallel scan get every block exactly once.
+    #[test]
+    fn parallel_chunks_cover_blocks_once() {
+        for nblocks in [0u32, 1, 7, 3000, 20000] {
+            let shared = std::sync::Arc::new(ParallelBlocks::default());
+            let size = (nblocks / PARALLEL_SEQSCAN_NCHUNKS)
+                .max(1)
+                .next_power_of_two();
+            let mut ps: Vec<ParallelChunk> = (0..3)
+                .map(|_| ParallelChunk {
+                    shared: shared.clone(),
+                    chunk_size: size,
+                    remaining: 0,
+                    nallocated: 0,
+                })
+                .collect();
+            let mut seen = vec![0u8; nblocks as usize];
+            let mut done = [false; 3];
+            let mut i = 0;
+            while done.contains(&false) {
+                if !done[i % 3] {
+                    match ps[i % 3].next(nblocks) {
+                        Some(b) => seen[b as usize] += 1,
+                        None => done[i % 3] = true,
+                    }
+                }
+                i += 1;
+            }
+            assert!(seen.iter().all(|&n| n == 1), "nblocks {nblocks}");
+        }
+    }
 
     fn att(name: &str, typid: Oid, len: i16, byval: bool, align: u8, storage: u8) -> Attr {
         Attr {

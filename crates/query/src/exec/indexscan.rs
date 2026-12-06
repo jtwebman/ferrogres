@@ -636,6 +636,11 @@ pub struct IndexScanNode {
     sets: std::vec::IntoIter<Vec<ScanKey>>,
     recheck: Vec<usize>,
     cur: Option<BtScan<'static>>,
+    /// A Parallel Index Scan's shared btree position, its key sets (one
+    /// primitive scan each) and the one `cur` runs.
+    par: Option<std::sync::Arc<storage::nbtree::scan::BtParallel>>,
+    par_sets: Vec<Vec<ScanKey>>,
+    par_set: usize,
     /// The heap row returned last.
     last: Option<storage::Tid>,
 }
@@ -694,6 +699,12 @@ impl<'a> IndexScanNode {
             sets: Vec::new().into_iter(),
             recheck: Vec::new(),
             cur: None,
+            par: match cx.shared(plan) {
+                Some(super::parallel::Shared::Btree(b)) => Some(b),
+                _ => None,
+            },
+            par_sets: Vec::new(),
+            par_set: 0,
             last: None,
         })
     }
@@ -755,30 +766,56 @@ impl<'a> IndexScanNode {
         if !self.started {
             self.started = true;
             let (sets, re) = keys.key_sets(cx, self.backward)?;
-            let n = keys.searches(cx, sets.len());
-            cx.instr(|i| i.searches += n as f64);
-            cx.stat(|s, _| s.count_index_scan(id, n as i64));
             self.recheck = re;
-            self.sets = sets.into_iter();
+            if self.par.is_some() {
+                // counted as participants descend
+                self.par_sets = sets;
+            } else {
+                let n = keys.searches(cx, sets.len());
+                cx.instr(|i| i.searches += n as f64);
+                cx.stat(|s, _| s.count_index_scan(id, n as i64));
+                self.sets = sets.into_iter();
+            }
         }
         self.last = None;
         loop {
             cx.check_cancel()?;
             if self.cur.is_none() {
-                let Some(keys) = self.sets.next() else {
+                let keys = match &self.par {
+                    None => self.sets.next(),
+                    Some(p) => {
+                        let s = p.set().filter(|&s| s < self.par_sets.len());
+                        self.par_set = s.unwrap_or(0);
+                        s.map(|s| self.par_sets[s].clone())
+                    }
+                };
+                let Some(keys) = keys else {
                     return Ok(None);
                 };
-                self.cur = Some(
-                    BtScan::shared(
-                        cx.xact.cluster().clone(),
-                        self.keys.as_ref().unwrap().bt.clone(),
-                        keys,
-                        self.backward,
-                    )
-                    .predicate(cx.xact),
-                );
+                let scan = BtScan::shared(
+                    cx.xact.cluster().clone(),
+                    self.keys.as_ref().unwrap().bt.clone(),
+                    keys,
+                    self.backward,
+                )
+                .predicate(cx.xact);
+                self.cur = Some(match &self.par {
+                    Some(p) => scan.parallel(p.clone(), self.par_set, self.par_sets.len()),
+                    None => scan,
+                });
             }
-            let Some(r) = self.cur.as_mut().unwrap().next() else {
+            let r = self.cur.as_mut().unwrap().next();
+            if self.par.is_some() {
+                // _bt_first's pgstat_count_index_scan, by whoever descends
+                let d = self.cur.as_mut().unwrap().take_descents();
+                let n = self.par_sets.len();
+                let keys = self.keys.as_ref().unwrap();
+                if d > 0 && (self.par_set == 0 || keys.searches(cx, n) == n) {
+                    cx.instr(|i| i.searches += d as f64);
+                    cx.stat(|s, _| s.count_index_scan(id, d as i64));
+                }
+            }
+            let Some(r) = r else {
                 self.cur = None;
                 continue;
             };
@@ -1015,6 +1052,8 @@ pub struct BitmapHeapNode {
     tids: Option<std::iter::Peekable<std::collections::btree_set::IntoIter<Tid>>>,
     /// The visible rows left on the page being read.
     page: std::vec::IntoIter<Row>,
+    /// A Parallel Bitmap Heap Scan's shared bitmap and page iterator.
+    par: Option<std::sync::Arc<super::parallel::SharedBitmap>>,
 }
 
 impl BitmapHeapNode {
@@ -1045,11 +1084,57 @@ impl BitmapHeapNode {
                 .collect::<Result<_>>()?,
             tids: None,
             page: Vec::new().into_iter(),
+            par: match cx.shared(plan) {
+                Some(super::parallel::Shared::Bitmap(b)) => Some(b),
+                _ => None,
+            },
         })
     }
 
+    /// The next heap page of the bitmap and its offsets (0: all of a
+    /// lossy page's), `None` at the end. In a parallel scan the first
+    /// participant builds the bitmap (`BitmapShouldInitializeSharedState`)
+    /// and each page goes to one participant (`tbm_shared_iterate`).
+    // matches src/backend/executor/nodeBitmapHeapscan.c BitmapTableScanSetup
+    fn next_page(&mut self, cx: &ExecCx) -> Result<Option<(u32, Vec<u16>)>> {
+        let Some(par) = &self.par else {
+            let tids = self.tids.as_mut().unwrap();
+            let Some(&(blk, _)) = tids.peek() else {
+                return Ok(None);
+            };
+            let mut offs = Vec::new();
+            while let Some((_, o)) = tids.next_if(|t| t.0 == blk) {
+                offs.push(o);
+            }
+            return Ok(Some((blk, offs)));
+        };
+        let pages = par.pages.get_or_init(|| {
+            let set = self.tree.exec(cx)?;
+            let mut pages: Vec<(u32, Vec<u16>)> = Vec::new();
+            for (blk, off) in set {
+                match pages.last_mut() {
+                    Some((b, offs)) if *b == blk => offs.push(off),
+                    _ => pages.push((blk, vec![off])),
+                }
+            }
+            Ok(pages)
+        });
+        let pages = pages.as_ref().map_err(|e| e.clone())?;
+        let i = par.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some((blk, offs)) = pages.get(i) else {
+            return Ok(None);
+        };
+        // (heapam_scan_bitmap_next_block's stats, per page read)
+        let lossy = offs.contains(&0);
+        cx.instr(|i| match lossy {
+            true => i.lossy_pages += 1.0,
+            false => i.exact_pages += 1.0,
+        });
+        Ok(Some((*blk, offs.clone())))
+    }
+
     pub fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
-        if self.tids.is_none() {
+        if self.tids.is_none() && self.par.is_none() {
             let set = self.tree.exec(cx)?;
             let lossy: BTreeSet<u32> = set.iter().filter(|t| t.1 == 0).map(|t| t.0).collect();
             let pages = set
@@ -1069,14 +1154,9 @@ impl BitmapHeapNode {
                 // heapam_scan_bitmap_next_block: on entering a page, fetch
                 // (SIREAD-lock, conflict-out check) every visible tuple of
                 // it before returning any row
-                let tids = self.tids.as_mut().unwrap();
-                let Some(&(blk, _)) = tids.peek() else {
+                let Some((blk, mut offs)) = self.next_page(cx)? else {
                     return Ok(None);
                 };
-                let mut offs = Vec::new();
-                while let Some((_, o)) = tids.next_if(|t| t.0 == blk) {
-                    offs.push(o);
-                }
                 if offs.contains(&0) {
                     // a lossy page: every line pointer on it
                     offs = (1..=self.heap.max_offset(cx, blk)?).collect();

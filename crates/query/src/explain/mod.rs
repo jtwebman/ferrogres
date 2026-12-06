@@ -2635,6 +2635,7 @@ impl<'a> Ex<'a> {
             let t = self.ctx.guc.guc().bool("track_io_timing");
             show_buffer_usage(&mut self.out, blocks, t);
         }
+        self.show_workers(&sh);
         if let Plan::NestLoop { params, outer, .. } = p {
             for (id, e) in params {
                 let s = self.referent(e, outer, lvl);
@@ -3549,6 +3550,90 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// What each parallel worker did of the node: VERBOSE's `actual`
+    /// line and buffers, and its sort (ExplainNode's per-worker details,
+    /// `show_sort_info`, ExplainOpenWorker / ExplainFlushWorkersState).
+    // matches src/backend/commands/explain.c ExplainOpenWorker, ExplainCloseWorker
+    fn show_workers(&mut self, sh: &Shown<'a>) {
+        let Some(i) = self.own_stats(sh) else { return };
+        if i.workers.is_empty() {
+            return;
+        }
+        let text = self.out.format == Format::Text;
+        let verbose = self.opts.verbose;
+        self.out.open_group("Workers", Some("Workers"), false);
+        for (n, w) in i.workers.iter().enumerate() {
+            let ran = w.nloops > 0.0;
+            let sort = match &w.extra {
+                Extra::Sort {
+                    method,
+                    space_type,
+                    kb,
+                } => Some((*method, *space_type, *kb)),
+                _ => None,
+            };
+            if !(verbose && ran) && sort.is_none() {
+                continue;
+            }
+            self.out.open_group("Worker", None, true);
+            let start = self.out.buf.len();
+            if text {
+                self.out.indent_text();
+                self.out.buf.push_str(&format!("Worker {n}:  "));
+                self.out.indent += 1;
+            } else {
+                self.out.integer("Worker Number", None, n as i64);
+            }
+            if verbose && ran {
+                let nl = w.nloops;
+                let (su, tot) = (w.startup * 1000.0 / nl, w.total * 1000.0 / nl);
+                let rows = w.ntuples / nl;
+                if text {
+                    self.out.indent_text();
+                    self.out.buf.push_str("actual ");
+                    if self.opts.timing {
+                        self.out.buf.push_str(&format!("time={su:.3}..{tot:.3} "));
+                    }
+                    self.out
+                        .buf
+                        .push_str(&format!("rows={rows:.2} loops={nl:.0}\n"));
+                } else {
+                    if self.opts.timing {
+                        self.out.float("Actual Startup Time", Some("ms"), su, 3);
+                        self.out.float("Actual Total Time", Some("ms"), tot, 3);
+                    }
+                    self.out.float("Actual Rows", None, rows, 2);
+                    self.out.float("Actual Loops", None, nl, 0);
+                }
+            }
+            if let Some((method, space_type, kb)) = sort {
+                if text {
+                    self.out.indent_text();
+                    self.out
+                        .buf
+                        .push_str(&format!("Sort Method: {method}  {space_type}: {kb}kB\n"));
+                } else {
+                    self.out.text("Sort Method", method);
+                    self.out.integer("Sort Space Used", Some("kB"), kb as i64);
+                    self.out.text("Sort Space Type", space_type);
+                }
+            }
+            if self.opts.buffers && verbose && ran {
+                let t = self.ctx.guc.guc().bool("track_io_timing");
+                show_buffer_usage(&mut self.out, w.blocks, t);
+            }
+            if text {
+                // (no line of its own: drop the "Worker N:" prefix)
+                while self.out.buf.len() > start && !self.out.buf.ends_with('\n') {
+                    self.out.buf.pop();
+                }
+                self.out.indent -= 1;
+            }
+            self.out.close_group("Worker", true);
+        }
+        self.out.close_group("Workers", false);
+    }
+
     /// ` (actual time=.. rows=.. loops=..)` or ` (never executed)`.
     fn show_actual(&mut self, sh: &Shown<'a>) {
         let timing = self.opts.timing;
@@ -3788,22 +3873,31 @@ impl<'a> Ex<'a> {
                 }
                 // show_tidbitmap_info
                 if self.opts.analyze {
-                    let (pages, lossy) = self
-                        .own_stats(sh)
-                        .map_or((0.0, 0.0), |i| (i.exact_pages, i.lossy_pages));
-                    if self.out.format != Format::Text {
-                        self.out.float("Exact Heap Blocks", None, pages, 0);
-                        self.out.float("Lossy Heap Blocks", None, lossy, 0);
-                    } else if pages > 0.0 || lossy > 0.0 {
-                        self.out.indent_text();
-                        self.out.buf.push_str("Heap Blocks:");
-                        if pages > 0.0 {
-                            self.out.buf.push_str(&format!(" exact={pages:.0}"));
+                    // the leader's own pages, then each worker's
+                    // (ponytail: no "Worker N:" groups under VERBOSE)
+                    let i = self.own_stats(sh).unwrap_or_default();
+                    let w = |f: fn(&Instr) -> f64| i.workers.iter().map(f).sum::<f64>();
+                    let mut all = vec![(
+                        i.exact_pages - w(|w| w.exact_pages),
+                        i.lossy_pages - w(|w| w.lossy_pages),
+                    )];
+                    let text = self.out.format == Format::Text;
+                    all.extend((i.workers.iter()).map(|w| (w.exact_pages, w.lossy_pages)));
+                    for (n, (pages, lossy)) in all.into_iter().enumerate() {
+                        if !text && n == 0 {
+                            self.out.float("Exact Heap Blocks", None, pages, 0);
+                            self.out.float("Lossy Heap Blocks", None, lossy, 0);
+                        } else if text && (pages > 0.0 || lossy > 0.0) {
+                            self.out.indent_text();
+                            self.out.buf.push_str("Heap Blocks:");
+                            if pages > 0.0 {
+                                self.out.buf.push_str(&format!(" exact={pages:.0}"));
+                            }
+                            if lossy > 0.0 {
+                                self.out.buf.push_str(&format!(" lossy={lossy:.0}"));
+                            }
+                            self.out.buf.push('\n');
                         }
-                        if lossy > 0.0 {
-                            self.out.buf.push_str(&format!(" lossy={lossy:.0}"));
-                        }
-                        self.out.buf.push('\n');
                     }
                 }
             }
@@ -3885,8 +3979,8 @@ impl<'a> Ex<'a> {
                 }
                 self.out.integer("Workers Planned", None, *workers as i64);
                 if self.opts.analyze {
-                    // ponytail: the leader runs the plan alone (no workers)
-                    self.out.integer("Workers Launched", None, 0);
+                    let n = self.own_stats(sh).map_or(0, |i| i.launched);
+                    self.out.integer("Workers Launched", None, n as i64);
                 }
                 if merge.is_empty() && (*single_copy || self.out.format != Format::Text) {
                     self.out.boolean("Single Copy", *single_copy);

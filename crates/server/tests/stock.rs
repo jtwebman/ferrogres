@@ -12851,6 +12851,108 @@ fn parallel_hash() {
     );
 }
 
+/// `sql/parallel_workers.sql` (P4-6: Gather and Gather Merge start worker
+/// threads sharing the parallel seq scans' blocks: same rows, Workers
+/// Launched and per-worker loops, LIMIT, worker errors and notices with
+/// `CONTEXT: parallel worker`, debug_parallel_query, max_parallel_workers);
+/// both protocols.
+#[test]
+fn parallel_workers() {
+    difftest_file(
+        "parallel_workers.sql",
+        include_str!("sql/parallel_workers.sql"),
+        40,
+    );
+}
+
+/// P4-6: sessions running parallel plans at once (seq, index and bitmap
+/// heap scans, Parallel Append, Parallel Hash; more workers wanted than
+/// max_parallel_workers allows) each get the rows the plan gives without
+/// workers.
+#[test]
+fn parallel_workers_concurrent() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    let mut s = difftest::Session::connect(config(&ours)).unwrap();
+    for sql in [
+        "create table cbig as select g as a, g % 100 as b from generate_series(1, 60000) g",
+        "alter table cbig set (parallel_workers = 3)",
+        "create index cbig_a on cbig (a)",
+        "create index cbig_b on cbig (b)",
+        "create table cpart (a int, b int) partition by range (a)",
+        "create table cpart1 partition of cpart for values from (0) to (20000)",
+        "create table cpart2 partition of cpart for values from (20000) to (60001)",
+        "insert into cpart select * from cbig",
+        "vacuum analyze cbig, cpart",
+    ] {
+        let o = s.run(sql, None, false, false);
+        assert!(o.lost.is_none(), "{sql}: {o:?}");
+    }
+    let queries: [(&str, &str); 5] = [
+        ("", "select count(*), sum(b) from cbig where b < 50"),
+        (
+            "set enable_seqscan = off; set enable_bitmapscan = off;",
+            "select count(*), sum(b) from cbig where a < 40000",
+        ),
+        (
+            "set enable_seqscan = off; set enable_indexscan = off;",
+            "select count(*), sum(a) from cbig where b between 10 and 30",
+        ),
+        ("", "select count(*), sum(a) from cpart where b < 70"),
+        (
+            "",
+            "select count(*), sum(r.b) from cbig r join cbig t using (a) where t.b < 90",
+        ),
+    ];
+    let render = |s: &mut difftest::Session, sql: &str| {
+        let o = s.run(sql, None, false, false);
+        difftest::diff::render(&o, false, &Default::default())
+    };
+    let want: Vec<_> = (queries.iter())
+        .map(|(set, q)| {
+            s.run(
+                &format!("set max_parallel_workers_per_gather = 0; {set}"),
+                None,
+                false,
+                false,
+            );
+            let r = render(&mut s, q);
+            s.run("reset all", None, false, false);
+            r
+        })
+        .collect();
+    let par = "set parallel_setup_cost = 0; set parallel_tuple_cost = 0; \
+               set min_parallel_table_scan_size = 0; set min_parallel_index_scan_size = 0;";
+    for (set, q) in &queries {
+        s.run(&format!("{par} {set}"), None, false, false);
+        let plan = render(&mut s, &format!("explain (costs off) {q}")).join("\n");
+        assert!(plan.contains("Gather"), "{q}: {plan}");
+        s.run("reset all", None, false, false);
+    }
+    std::thread::scope(|sc| {
+        for t in 0..6 {
+            let (ours, want, queries) = (&ours, &want, &queries);
+            sc.spawn(move || {
+                let mut s = difftest::Session::connect(config(ours)).unwrap();
+                s.run(par, None, false, false);
+                for round in 0..4 {
+                    for k in 0..queries.len() {
+                        let i = (k + t + round) % queries.len();
+                        let (set, q) = queries[i];
+                        let reset = "reset enable_seqscan; reset enable_indexscan; \
+                                     reset enable_bitmapscan;";
+                        s.run(&format!("{reset} {set}"), None, false, false);
+                        assert_eq!(render(&mut s, q), want[i], "session {t}: {q}");
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// `sql/work_mem_spill.sql` (P2-57: sorts and hash joins past work_mem
 /// spill to temporary files: same rows and order, EXPLAIN ANALYZE sort
 /// methods and batch counts, temp_file_limit, no files left behind);

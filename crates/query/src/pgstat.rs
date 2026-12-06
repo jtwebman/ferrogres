@@ -145,6 +145,8 @@ pub struct DbEntry {
     pub sessions: Counter,
     pub temp_files: Counter,
     pub temp_bytes: Counter,
+    pub parallel_workers_to_launch: Counter,
+    pub parallel_workers_launched: Counter,
     pub stat_reset_time: i64,
 }
 
@@ -693,6 +695,16 @@ pub struct Local {
     /// `pgstat_count_slru_page_zeroed`, not yet flushed.
     slru_zeroed: [i64; 8],
     sink: TabStatus,
+    /// Parallel workers wanted and launched (`pgstat_update_parallel_workers_stats`).
+    parallel: (Counter, Counter),
+}
+
+/// What a parallel worker counted, for its leader to add to its own
+/// (stock workers report their own; ours are threads of the leader).
+#[derive(Default, Debug)]
+pub struct WorkerCounts {
+    tabs: Vec<(Oid, TabCounts)>,
+    io: (i64, i64),
 }
 
 impl Local {
@@ -717,6 +729,38 @@ impl Local {
     }
 
     /// `pgstat_update_heap_dead_tuples`: pruning removed `n` dead tuples.
+    /// A parallel worker's counts ([`Self::add_worker`]).
+    pub fn worker_counts(&self) -> WorkerCounts {
+        WorkerCounts {
+            tabs: self.tabs.iter().map(|(r, t)| (*r, t.counts)).collect(),
+            io: (self.io_hits, self.io_reads),
+        }
+    }
+
+    /// Add what a parallel worker counted (it reads, so only the
+    /// non-transactional counts).
+    pub fn add_worker(&mut self, w: &WorkerCounts) {
+        for (rel, c) in &w.tabs {
+            let t = &mut self.tab(*rel).counts;
+            t.numscans += c.numscans;
+            t.tuples_returned += c.tuples_returned;
+            t.tuples_fetched += c.tuples_fetched;
+            t.blocks_fetched += c.blocks_fetched;
+            t.blocks_hit += c.blocks_hit;
+            t.delta_dead_tuples += c.delta_dead_tuples;
+        }
+        self.io_hits += w.io.0;
+        self.io_reads += w.io.1;
+        self.io_pend.0 += w.io.0;
+        self.io_pend.1 += w.io.1;
+    }
+
+    /// `pgstat_update_parallel_workers_stats`.
+    pub fn count_parallel_workers(&mut self, to_launch: u32, launched: u32) {
+        self.parallel.0 += to_launch as Counter;
+        self.parallel.1 += launched as Counter;
+    }
+
     pub fn count_pruned(&mut self, rel: Oid, n: u64) {
         self.tab(rel).counts.delta_dead_tuples -= n as Counter;
     }
@@ -1192,6 +1236,9 @@ impl Local {
         let e = s.dbs.entry(db).or_default();
         e.xact_commit += std::mem::take(&mut self.xact_commit);
         e.xact_rollback += std::mem::take(&mut self.xact_rollback);
+        let (to_launch, launched) = std::mem::take(&mut self.parallel);
+        e.parallel_workers_to_launch += to_launch;
+        e.parallel_workers_launched += launched;
         e.tuples_returned += d.tuples_returned;
         e.tuples_fetched += d.tuples_fetched;
         e.tuples_inserted += d.tuples_inserted;
