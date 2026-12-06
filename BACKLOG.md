@@ -1932,6 +1932,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ partitionwise join code (joinrels.c try_partitionwise_join equivalents)
 - done when: partition_join hunks grouped by cause; wrong results first; partitionwise join path generation (matching partition bounds, partition_bounds_merge for unequal bounds, child joins, outer joins) matches stock for the largest groups; partitionwise aggregation over join rels and grouped child joins if reached. Hunk counts down without new failures.
 
+### P1-281 a CTE containing FOR UPDATE/SHARE is inlined (must stay materialized: locking semantics)
+- status: doing (p1-281)
+- deps: none
+- owns: crates/query/src/plan/ CTE inlining
+- done when: CTEs are inlined only under stock's rules (subselect.c SS_process_ctes: not when the CTE query has row marks (FOR UPDATE/SHARE), is recursive, has side effects / volatile functions, is referenced more than once unless NOT MATERIALIZED, or is MATERIALIZED); the subselect hunk P1-277 saw matches; a stock test shows the locked rows and EXPLAIN match stock.
+
 ### P5-1 DDL latency: ~23 ms per CREATE/DROP TABLE, mostly CatalogSnapshot::new rebuilding
 - status: todo
 - deps: none
