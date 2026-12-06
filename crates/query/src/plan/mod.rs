@@ -4176,6 +4176,18 @@ impl SetOpOrder {
     }
 }
 
+/// `is_simple_union_all_recurse`: only UNION ALLs, with `top`'s column
+/// types.
+fn simple_union_all(op: &SetOperationStmt, top: &SetOperationStmt) -> bool {
+    op.op == SetOpKind::Union
+        && op.all
+        && op.col_types == top.col_types
+        && [&op.larg, &op.rarg].into_iter().all(|c| match c {
+            SetOpChild::Op(o) => simple_union_all(o, top),
+            SetOpChild::Leaf(_) => true,
+        })
+}
+
 /// A set operation leaf that can be planned a second time, sorted, without
 /// side effects (no subplans, WITH queries or upper steps of its own).
 fn simple_setop_leaf(sq: &Query) -> bool {
@@ -7141,15 +7153,6 @@ impl Planner<'_, '_> {
         // under a LIMIT and nothing else passes its tuple_fraction to the
         // members (set_subquery_pathlist; add_paths_to_append_rel's
         // startup Append of their cheapest fractional paths)
-        fn simple_union_all(op: &SetOperationStmt, top: &SetOperationStmt) -> bool {
-            op.op == SetOpKind::Union
-                && op.all
-                && op.col_types == top.col_types
-                && [&op.larg, &op.rarg].into_iter().all(|c| match c {
-                    SetOpChild::Op(o) => simple_union_all(o, top),
-                    SetOpChild::Leaf(_) => true,
-                })
-        }
         let q = self.q;
         if (q.limit_count.is_some() || q.limit_offset.is_some())
             && q.sort_clause.is_empty()
@@ -7497,6 +7500,17 @@ impl Planner<'_, '_> {
                 }
             };
             if op.all {
+                // a top-level UNION ALL (flatten_simple_union_all): its
+                // Gather over a Parallel Append, if cheaper
+                if std::ptr::eq(op, self.q.set_operations.as_deref().unwrap_or(op))
+                    && simple_union_all(op, op)
+                    && let Plan::Append { children, .. } = &plan
+                    && let Some(g) = self.union_gather(children)
+                {
+                    let cands = [plan, g];
+                    let i = self.cheapest_index(&cands, tree_disabled);
+                    return Ok(cands.into_iter().nth(i).unwrap());
+                }
                 return Ok(plan);
             }
             // generate_union_paths: hashed and sorted, the cheaper
