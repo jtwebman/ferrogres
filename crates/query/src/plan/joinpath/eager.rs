@@ -42,6 +42,9 @@ pub(super) struct Setup {
     /// and classes reading it.
     cols: Vec<(Var, bool, BTreeSet<usize>)>,
     min_group_size: f64,
+    /// The target list and HAVING are parallel safe (the grouped
+    /// relations' `consider_parallel`).
+    parallel: bool,
 }
 
 /// A relation's grouping (`RelAggInfo`).
@@ -78,6 +81,7 @@ pub(super) struct Grouped {
     info: Rc<AggInfo>,
     rows: f64,
     pub(super) paths: Vec<Path>,
+    partial: Vec<Path>,
     at: BTreeSet<usize>,
 }
 
@@ -221,6 +225,7 @@ pub(super) fn setup(
         groups,
         cols,
         min_group_size: env.enable.min_eager_agg_group_size,
+        parallel: super::super::parallel::safe(cat, upper.iter().copied()),
     })
 }
 
@@ -402,7 +407,7 @@ impl Solver<'_, '_> {
         &self,
         st: &Setup,
         r: usize,
-        paths: &[Path],
+        (paths, partial): (&[Path], &[Path]),
         ojs: &[Sj],
         semis: &[(usize, &SemiJoin, u32)],
     ) -> Option<Grouped> {
@@ -416,11 +421,13 @@ impl Solver<'_, '_> {
             return None;
         }
         let info = Rc::new(info);
-        let paths = self.partial_agg_paths(st, &info, paths);
+        let paths = self.partial_agg_paths(st, &info, paths, info.rows);
+        let partial = self.partial_grouped(st, &info, partial);
         Some(Grouped {
             rows: info.rows,
             info,
             paths,
+            partial,
             at: relids,
         })
     }
@@ -433,6 +440,7 @@ impl Solver<'_, '_> {
         st: &Setup,
         info: &Rc<AggInfo>,
         paths: &[Path],
+        groups: f64,
     ) -> Vec<Path> {
         let mut out = Vec::new();
         if paths.is_empty() {
@@ -446,14 +454,78 @@ impl Solver<'_, '_> {
                 if !sorted && i != ci {
                     continue;
                 }
-                let new = self.partial_agg(st, info, p, !sorted, None, gpk.clone());
+                let new = self.partial_agg(st, info, p, !sorted, None, gpk.clone(), groups);
                 self.add_path(&mut out, new);
             }
         }
         let procs: Option<Vec<(Oid, Oid)>> = info.keys.iter().map(|k| k.2).collect();
         if let Some(procs) = procs {
-            let new = self.partial_agg(st, info, &paths[ci], false, Some(procs), Vec::new());
+            let new =
+                self.partial_agg(st, info, &paths[ci], false, Some(procs), Vec::new(), groups);
             self.add_path(&mut out, new);
+        }
+        out
+    }
+
+    /// `generate_grouped_paths`' partial paths: Partial Aggs over the
+    /// relation's partial paths (none unless parallel safe), groups
+    /// estimated over the cheapest one's rows.
+    fn partial_grouped(&self, st: &Setup, info: &Rc<AggInfo>, partial: &[Path]) -> Vec<Path> {
+        let Some(cp) = partial.first().filter(|_| st.parallel) else {
+            return Vec::new();
+        };
+        let exprs: Vec<Expr> = info.keys.iter().map(|k| Expr::Var(k.0.clone())).collect();
+        let refs: Vec<&Expr> = exprs.iter().collect();
+        let groups = self.est.num_groups(&refs, cp.est.rows, LVL).0;
+        let mut out = Vec::new();
+        for p in self.partial_agg_paths(st, info, partial, groups) {
+            if self.safe(&p.shape) {
+                add_path(&mut out, p, false);
+            }
+        }
+        out
+    }
+
+    /// `gather_grouping_paths` of the top grouped relation: a Gather over
+    /// its cheapest partial path, Gather Merges over the sorted ones and
+    /// over the cheapest sorted on the keys.
+    pub(super) fn grouped_gather(&self, g: &Grouped) -> Vec<Path> {
+        let Some(cheapest) = g.partial.first() else {
+            return Vec::new();
+        };
+        let cp = self.est.cp;
+        let gather = |p: &Path, merge: Option<(Vec<Pk>, bool)>| {
+            let w = self.workers(&p.shape);
+            let (est, disabled, keys) = match &merge {
+                None => (cp.gather(p.est, w, None), p.disabled, Vec::new()),
+                Some((k, false)) => (cp.gather_merge(p.est, w, None), p.disabled, k.clone()),
+                Some((k, true)) => (
+                    cp.gather_merge(cp.sort(p.est, None), w, None),
+                    p.disabled + !self.en.sort as u32,
+                    k.clone(),
+                ),
+            };
+            Path {
+                par_unsafe: true,
+                disabled,
+                est,
+                shape: Rc::new(Shape::Gather {
+                    child: p.shape.clone(),
+                    workers: w,
+                    merge,
+                }),
+                pathkeys: keys,
+            }
+        };
+        let mut out = vec![gather(cheapest, None)];
+        for p in g.partial.iter().filter(|p| !p.pathkeys.is_empty()) {
+            out.push(gather(p, Some((p.pathkeys.clone(), false))));
+        }
+        let gpk: Option<Vec<Pk>> = g.info.keys.iter().map(|k| k.3.clone()).collect();
+        if let Some(gpk) = gpk
+            && !contained_in(&gpk, &cheapest.pathkeys)
+        {
+            out.push(gather(cheapest, Some((gpk, true))));
         }
         out
     }
@@ -468,6 +540,7 @@ impl Solver<'_, '_> {
         sort: bool,
         procs: Option<Vec<(Oid, Oid)>>,
         pathkeys: Vec<Pk>,
+        groups: f64,
     ) -> Path {
         let (cat, cp) = (self.est.cat, self.est.cp);
         let mut input = child.est;
@@ -496,7 +569,7 @@ impl Solver<'_, '_> {
             trans.0 += ac.startup;
             trans.1 += ac.per_tuple;
         }
-        let ng = info.rows.min(input.rows).max(1.0);
+        let ng = groups.min(input.rows).max(1.0);
         let ncols = info.keys.len() as f64;
         let aggs: Vec<Aggref> = st.aggs.iter().map(|a| a.0.clone()).collect();
         let mut hash = None;
@@ -630,6 +703,7 @@ impl Solver<'_, '_> {
                     info: Rc::new(info),
                     rows,
                     paths: Vec::new(),
+                    partial: Vec::new(),
                     at,
                 },
             );
@@ -655,14 +729,19 @@ impl Solver<'_, '_> {
             gj.rows = rows_here;
         }
         let gpaths = grouped[&rels[gi].mask].paths.clone();
+        let gpartial = grouped[&rels[gi].mask].partial.clone();
         let rows = grouped[&jm].rows;
-        let mut list = std::mem::take(&mut grouped.get_mut(&jm).expect("made above").paths);
+        let safe = rels[j].safe && st.parallel;
+        let gj = grouped.get_mut(&jm).expect("made above");
+        let mut list = std::mem::take(&mut gj.paths);
+        let mut plist = std::mem::take(&mut gj.partial);
         let grels = &rels[gi].relids;
         let jrels = &rels[j].relids;
         // (jointype, other side's paths and relids, grouped side outer?,
         // join quals, filter quals, cost factors)
         let mut sides: Vec<(JoinType, &[Path], &BTreeSet<usize>, bool, &[usize], &[usize])> =
             Vec::new();
+        let opartial = &rels[other].partial[..];
         let (urels, urows) = match kind {
             Kind::Inner => {
                 let o = (&rels[other].paths[..], &rels[other].relids);
@@ -721,6 +800,11 @@ impl Solver<'_, '_> {
             } else {
                 (opaths, orels, &gpaths[..], grels)
             };
+            let (op, ip) = if grouped_outer {
+                (&gpartial[..], opartial)
+            } else {
+                (opartial, &gpartial[..])
+            };
             let s = JoinSides {
                 jointype,
                 outer,
@@ -733,13 +817,18 @@ impl Solver<'_, '_> {
                 rows,
                 factors,
                 unique: false,
-                safe: false,
+                safe,
                 grouped_inner: !grouped_outer,
             };
             let s = self.with_unique(s, urels, urows);
             self.add_paths(&mut list, &s);
+            if safe && matches!(kind, Kind::Inner | Kind::Left { .. }) {
+                self.add_partial(&mut plist, &s, op, ip);
+            }
         }
-        grouped.get_mut(&jm).expect("made above").paths = list;
+        let gj = grouped.get_mut(&jm).expect("made above");
+        gj.paths = list;
+        gj.partial = plist;
     }
 
     /// After a join level: `generate_grouped_paths` of each of its join
@@ -766,7 +855,10 @@ impl Solver<'_, '_> {
             return;
         }
         let info = g.info.clone();
-        g.paths = self.partial_agg_paths(st, &info, &rel.paths);
+        g.paths = self.partial_agg_paths(st, &info, &rel.paths, info.rows);
+        if rel.safe {
+            g.partial = self.partial_grouped(st, &info, &rel.partial);
+        }
     }
 }
 
@@ -923,11 +1015,7 @@ impl Planner<'_, '_> {
         layout.extend(&keep);
         layout.extend_from_slice(&shape.layout[nin..]);
         shape.layout = layout;
-        let project = |child: Plan| Plan::Result {
-            tlist: tlist.clone(),
-            qual: Vec::new(),
-            child: Some(Box::new(child)),
-        };
+        let project = |child: Plan| project(child, &tlist);
         let can_sort = !gc.is_empty() && gc.iter().all(|g| g.sortop != 0);
         let needed: Option<Vec<super::super::indxpath::PathKey>> = (gc.iter())
             .map(|sc| {
@@ -956,5 +1044,78 @@ impl Planner<'_, '_> {
             out.push((shape.finalize(project(eager[0].0.clone()), Some(h)), None));
         }
         Ok(out)
+    }
+}
+
+/// The Finalize input's projection `tlist` over `plan`; below a Gather (and
+/// a Sort under it), so the workers do it (`apply_scanjoin_target_to_paths`).
+fn project(plan: Plan, tlist: &[Expr]) -> Plan {
+    let result = |child: Plan| Plan::Result {
+        tlist: tlist.to_vec(),
+        qual: Vec::new(),
+        child: Some(Box::new(child)),
+    };
+    // sort keys over `child`'s columns, as the projection's columns
+    let remap = |keys: &[SortKey], child: &Plan| -> Option<Vec<SortKey>> {
+        let layout = child.layout();
+        (keys.iter())
+            .map(|k| {
+                let name = layout.get(k.col)?;
+                let col = (tlist.iter()).position(
+                    |e| matches!(e, Expr::Var(v) if (v.varno, v.varattno) == *name),
+                )?;
+                Some(SortKey { col, ..k.clone() })
+            })
+            .collect()
+    };
+    let Plan::Gather {
+        child,
+        workers,
+        single_copy,
+        invisible,
+        merge,
+    } = plan
+    else {
+        return result(plan);
+    };
+    let sort = match &*child {
+        Plan::Sort {
+            keys, exprs, child, ..
+        } if exprs.is_empty() => remap(keys, child).map(Some),
+        Plan::Sort { .. } => None,
+        _ => Some(None),
+    };
+    let (Some(merge_keys), Some(sort)) = (remap(&merge, &child), sort) else {
+        return result(Plan::Gather {
+            child,
+            workers,
+            single_copy,
+            invisible,
+            merge,
+        });
+    };
+    let child = match (sort, *child) {
+        (
+            Some(keys),
+            Plan::Sort {
+                exprs,
+                presorted,
+                child,
+                ..
+            },
+        ) => Plan::Sort {
+            keys,
+            exprs,
+            presorted,
+            child: Box::new(result(*child)),
+        },
+        (_, c) => result(c),
+    };
+    Plan::Gather {
+        child: Box::new(child),
+        workers,
+        single_copy,
+        invisible,
+        merge: merge_keys,
     }
 }

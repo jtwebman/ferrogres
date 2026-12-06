@@ -3081,6 +3081,7 @@ impl<'a> Solver<'_, 'a> {
         match s {
             Shape::Rel(r, k) => crate::explain::partial_workers(self.plan_of(*r, *k)),
             Shape::Join { outer, .. } => self.workers(outer),
+            Shape::PartialAgg { child, .. } => self.workers(child),
             _ => 0,
         }
     }
@@ -3725,7 +3726,7 @@ impl<'a> Solver<'_, 'a> {
         if let Some(st) = eager {
             for (k, it) in p.items.iter().enumerate() {
                 if let Item::Rel(r) = it
-                    && let Some(g) = self.grouped_base(st, *r, &rels[k].paths, &p.ojs, &semis)
+                    && let Some(g) = self.grouped_base(st, *r, (&rels[k].paths, &rels[k].partial), &p.ojs, &semis)
                 {
                     grouped.insert(1 << k, g);
                 }
@@ -3926,8 +3927,11 @@ impl<'a> Solver<'_, 'a> {
         *self.top_partial.borrow_mut() = top.partial.clone();
         if eager.is_some()
             && p.consts.is_empty()
-            && let Some(g) = grouped.remove(&top.mask)
+            && let Some(mut g) = grouped.remove(&top.mask)
         {
+            for p in self.grouped_gather(&g) {
+                self.add_path(&mut g.paths, p);
+            }
             *self.top_grouped.borrow_mut() = g.paths;
         }
         let mut paths = top.paths.clone();
