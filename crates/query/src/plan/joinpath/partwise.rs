@@ -409,6 +409,8 @@ impl<'s, 'a> Solver<'s, 'a> {
             distinct: self.distinct,
             req: &kd.req,
             top_partial: RefCell::default(),
+            eager: None,
+            top_grouped: RefCell::default(),
             limit: self.limit,
             kids: Vec::new(),
             pw: None,

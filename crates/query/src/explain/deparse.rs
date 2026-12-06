@@ -44,6 +44,8 @@ enum Def<'a> {
     Rte(usize, usize),
     Expr(Col<'a>),
     Aggref(&'a Aggref, &'a Plan, usize),
+    /// A Partial Agg's state of an aggregate (`PARTIAL agg(...)`).
+    Partial(&'a Aggref, &'a Plan, usize),
     Window(&'a WindowFunc, &'a Plan, usize),
     /// An Agg's GROUPING(): its arguments' columns of the Agg's input.
     Grouping(&'a [(usize, Option<Expr>)], &'a Plan, usize),
@@ -357,6 +359,14 @@ impl<'a> Ex<'a> {
                 } else if let Some(ag) = aggs.get(a - group.len() - 1) {
                     return Def::Aggref(ag, child, lvl);
                 }
+            }
+        } else if varno == PARTIAL_VARNO {
+            if let Some(Plan::Agg { aggs, child, .. }) = find(ctx, &|p| {
+                matches!(p, Plan::Agg { split: AggSplit::Initial, layout, .. }
+                    if layout.contains(&(varno, attno)))
+            }) && let Some(ag) = aggs.get(a.wrapping_sub(1))
+            {
+                return Def::Partial(ag, child, lvl);
             }
         } else if varno == WINDOW_VARNO {
             if let Some(Plan::WindowAgg {
@@ -814,6 +824,12 @@ impl<'a> Ex<'a> {
                     buf.push(')');
                 }
                 self.win_args.set(paren);
+            }
+            // (a reference: a Partial Agg's own output strips the parens)
+            Def::Partial(a, ctx, lvl) => {
+                buf.push_str("(PARTIAL ");
+                self.aggref(buf, a, ctx, lvl, prefix);
+                buf.push(')');
             }
             Def::Window(w, wctx, wlvl) => {
                 // computed by the node shown, or below it (parenthesized)

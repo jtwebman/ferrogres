@@ -70,6 +70,9 @@ pub struct Enable {
     pub partitionwise_join: bool,
     /// `enable_partitionwise_aggregate`.
     pub partitionwise_aggregate: bool,
+    /// `enable_eager_aggregate`, `min_eager_agg_group_size`.
+    pub eager_aggregate: bool,
+    pub min_eager_agg_group_size: f64,
     pub constraint_exclusion: ConstraintExclusion,
     /// `ignore_system_indexes` (`IgnoreSystemIndexes`).
     pub ignore_system_indexes: bool,
@@ -107,6 +110,8 @@ impl Default for Enable {
             partition_pruning: true,
             partitionwise_join: false,
             partitionwise_aggregate: false,
+            eager_aggregate: true,
+            min_eager_agg_group_size: 8.0,
             constraint_exclusion: ConstraintExclusion::Partition,
             ignore_system_indexes: false,
         }
@@ -183,6 +188,8 @@ impl<'a> Env<'a> {
                 partition_pruning: g.bool("enable_partition_pruning"),
                 partitionwise_join: g.bool("enable_partitionwise_join"),
                 partitionwise_aggregate: g.bool("enable_partitionwise_aggregate"),
+                eager_aggregate: g.bool("enable_eager_aggregate"),
+                min_eager_agg_group_size: g.real("min_eager_agg_group_size"),
                 constraint_exclusion: match g.get("constraint_exclusion").as_deref() {
                     Some("on") => ConstraintExclusion::On,
                     Some("off") => ConstraintExclusion::Off,
