@@ -542,8 +542,10 @@ fn live_levels(p: &Plan, out: &mut BTreeSet<usize>) {
     }
 }
 
-/// `create_degenerate_grouping_paths` applies: HAVING without GROUP BY or
-/// aggregates (the query level's Result replaces the aggregation).
+/// `create_degenerate_grouping_paths` applies (is_degenerate_grouping):
+/// HAVING or a lone empty grouping set (`GROUP BY ()`) without GROUP BY
+/// items or aggregates (the query level's Result replaces the
+/// aggregation). Several empty sets (an Append of Results) aren't done.
 fn degenerate_grouping(q: &Query) -> bool {
     let mut has_agg = false;
     for e in q.target_list.iter().map(|t| &t.expr).chain(&q.having_qual) {
@@ -552,7 +554,13 @@ fn degenerate_grouping(q: &Query) -> bool {
             !has_agg
         });
     }
-    q.has_aggs && !has_agg && q.group_clause.is_empty() && q.grouping_sets.is_empty()
+    let one_empty_set = !q.grouping_sets.is_empty()
+        && crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, Some(2))
+            .is_some_and(|s| s.len() == 1 && s[0].is_empty());
+    (q.has_aggs || one_empty_set)
+        && !has_agg
+        && q.group_clause.is_empty()
+        && (q.grouping_sets.is_empty() || one_empty_set)
 }
 
 /// Plan `q` as a new query level: its plan and its index in
