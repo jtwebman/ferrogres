@@ -838,9 +838,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
         | "pg_stat_get_db_checksum_failures"
         | "pg_stat_get_db_sessions_abandoned"
         | "pg_stat_get_db_sessions_fatal"
-        | "pg_stat_get_db_sessions_killed"
-        | "pg_stat_get_db_parallel_workers_to_launch"
-        | "pg_stat_get_db_parallel_workers_launched" => Scalar(zero_i64),
+        | "pg_stat_get_db_sessions_killed" => Scalar(zero_i64),
+        "pg_stat_get_db_parallel_workers_to_launch" => db!(parallel_workers_to_launch),
+        "pg_stat_get_db_parallel_workers_launched" => db!(parallel_workers_launched),
         "pg_stat_get_db_blk_read_time"
         | "pg_stat_get_db_blk_write_time"
         | "pg_stat_get_db_session_time"

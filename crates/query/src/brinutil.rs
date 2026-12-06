@@ -1033,6 +1033,7 @@ fn fn_cx<'a>(cx: &'a FnCx) -> Result<ExecCx<'a>> {
         scan_read_only: false,
         epq: Default::default(),
         crosscheck: None,
+        pscans: Default::default(),
         cte_plans: &[],
         cte_params: &[],
         ctes: Vec::new(),

@@ -12841,6 +12841,20 @@ fn parallel_hash() {
     );
 }
 
+/// `sql/parallel_workers.sql` (P4-6: Gather and Gather Merge start worker
+/// threads sharing the parallel seq scans' blocks: same rows, Workers
+/// Launched and per-worker loops, LIMIT, worker errors and notices with
+/// `CONTEXT: parallel worker`, debug_parallel_query, max_parallel_workers);
+/// both protocols.
+#[test]
+fn parallel_workers() {
+    difftest_file(
+        "parallel_workers.sql",
+        include_str!("sql/parallel_workers.sql"),
+        40,
+    );
+}
+
 /// `sql/work_mem_spill.sql` (P2-57: sorts and hash joins past work_mem
 /// spill to temporary files: same rows and order, EXPLAIN ANALYZE sort
 /// methods and batch counts, temp_file_limit, no files left behind);

@@ -938,7 +938,10 @@ impl ParallelChunk {
             self.nallocated
         } else {
             // (uint32 arithmetic, wrapping as in C)
-            let ramp = nblocks.wrapping_sub(self.chunk_size.wrapping_mul(PARALLEL_SEQSCAN_RAMPDOWN_CHUNKS));
+            let ramp = nblocks.wrapping_sub(
+                self.chunk_size
+                    .wrapping_mul(PARALLEL_SEQSCAN_RAMPDOWN_CHUNKS),
+            );
             if self.chunk_size > 1 && self.nallocated > ramp as u64 {
                 self.chunk_size >>= 1;
             }
@@ -1176,7 +1179,9 @@ mod tests {
     fn parallel_chunks_cover_blocks_once() {
         for nblocks in [0u32, 1, 7, 3000, 20000] {
             let shared = std::sync::Arc::new(ParallelBlocks::default());
-            let size = (nblocks / PARALLEL_SEQSCAN_NCHUNKS).max(1).next_power_of_two();
+            let size = (nblocks / PARALLEL_SEQSCAN_NCHUNKS)
+                .max(1)
+                .next_power_of_two();
             let mut ps: Vec<ParallelChunk> = (0..3)
                 .map(|_| ParallelChunk {
                     shared: shared.clone(),

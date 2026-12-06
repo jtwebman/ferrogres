@@ -1,0 +1,724 @@
+//! Parallel query: Gather and Gather Merge with worker threads
+//! (access/transam/parallel.c, executor/execParallel.c, nodeGather.c,
+//! nodeGatherMerge.c, tqueue.c). A worker is a thread with its own
+//! session and executor state, made from what the leader hands it: the
+//! transaction's xids, command id and combo cids, the snapshot, settings,
+//! parameters and a copy of the plan. Its rows come back through a bounded
+//! channel (the tuple queue), its errors and notices through the same one.
+//! Workers share the block allocators of their parallel seq scans.
+//!
+//! ponytail: only Parallel Seq Scans share their work; a Gather over other
+//! parallel-aware nodes (index, bitmap, Parallel Hash, Parallel Append)
+//! runs in the leader alone, as before, which gives the same rows.
+
+use super::instr::{self, Instr, Instrumentation};
+use super::typeio::{Env, IoCx};
+use super::{ExecCx, MergeAppend, Node, Row, init, sort_fns};
+use crate::nodes::Plan;
+use errors::{Msg as ErrMsg, PgError, Result, error, sqlstate};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
+use std::sync::{Arc, atomic::AtomicU32};
+use std::thread::JoinHandle;
+use storage::{Cluster, Oid, ParallelBlocks, Snapshot, Transaction};
+
+/// Row batches a worker may have queued before it waits for the leader.
+const QUEUE_BATCHES: usize = 4;
+
+/// A worker sends its rows when it has this many bytes of them, or at its
+/// end (shm_mq_send's flush at a quarter of `PARALLEL_TUPLE_QUEUE_SIZE`):
+/// a worker that fails soon after its first rows reports only its error.
+const BATCH_BYTES: usize = 65536 / 4;
+
+/// What a worker sends its leader: rows (the tuple queue), notices (the
+/// error queue), and at its end its error if any and its statistics.
+enum Msg {
+    Rows(Vec<Row>),
+    Notice(PgError),
+    End(Result<()>, Option<Box<WorkerEnd>>),
+}
+
+/// A worker's statistics at its end: EXPLAIN ANALYZE's, with its plan's
+/// node keys in pre-order, and its table counts.
+struct WorkerEnd {
+    instr: Option<(Vec<usize>, HashMap<usize, Instr>)>,
+    counts: crate::pgstat::WorkerCounts,
+}
+
+/// What a worker is started with (`InitializeParallelDSM`'s serialized
+/// state, `ExecInitParallelPlan`'s plan and parameters).
+#[derive(Clone)]
+struct Setup {
+    cluster: Arc<Cluster>,
+    xact: storage::xact::ParallelXact,
+    snapshot: Snapshot,
+    xact_snapshot: bool,
+    read_only: bool,
+    catalog: Arc<catalog::CatalogSnapshot>,
+    sp: catalog::SearchPath,
+    cfg: types::OutputConfig,
+    dt: types::DateTimeConfig,
+    guc: guc::Guc,
+    role: Oid,
+    superuser: bool,
+    backend_pid: i32,
+    proc_number: u32,
+    db: Oid,
+    pl: Option<&'static dyn crate::spi::ProcLanguage>,
+    stats_hub: Option<Arc<crate::pgstat::StatsHub>>,
+    sec_restricted: u32,
+    temp: Option<crate::TempNamespace>,
+    planned: Arc<crate::plan::Planned>,
+    params: Vec<Option<types::Datum>>,
+    ext_params: Vec<Option<types::Datum>>,
+    pscans: Vec<Arc<ParallelBlocks>>,
+    timing: Option<bool>,
+    bound: Option<i64>,
+}
+
+/// The parallel-aware plan nodes under `p`, in pre-order.
+fn preorder<'p>(p: &'p Plan, out: &mut Vec<&'p Plan>) {
+    out.push(p);
+    for c in crate::explain::plan_children(p) {
+        preorder(c, out);
+    }
+}
+
+/// Whether workers can run `p`: its only parallel-aware nodes are
+/// Parallel Seq Scans (whose blocks they share).
+fn launchable(p: &Plan) -> bool {
+    let mut all = Vec::new();
+    preorder(p, &mut all);
+    all.iter()
+        .all(|n| !n.parallel_aware() || matches!(n, Plan::SeqScan { sample: None, .. }))
+}
+
+/// The Parallel Seq Scans of `p`, in pre-order.
+fn seq_scans(p: &Plan) -> Vec<&Plan> {
+    let mut all = Vec::new();
+    preorder(p, &mut all);
+    all.retain(|n| matches!(n, Plan::SeqScan { parallel: 1.., .. }));
+    all
+}
+
+/// `GatherState` / `GatherMergeState`.
+pub struct Gather {
+    /// The advisory xact locks held when it started: a worker part's go
+    /// away when it ends (parallel worker exit).
+    before: Vec<(storage::lmgr::RelTag, i32)>,
+    /// The leader's copy of the plan below (`None` once a Gather Merge
+    /// took it).
+    local: Option<Node>,
+    /// What workers run, if they can: the plan below and its parallel
+    /// scans' shared allocators, in pre-order.
+    plan: Option<Arc<Plan>>,
+    pscans: Vec<Arc<ParallelBlocks>>,
+    workers: u32,
+    single_copy: bool,
+    /// Gather Merge: the sort keys.
+    merge: Option<Vec<(crate::nodes::SortKey, types::Support)>>,
+    /// EXPLAIN ANALYZE: this node's statistics key and the plan below's in
+    /// pre-order.
+    key: usize,
+    keys: Arc<Vec<usize>>,
+    bound: Option<i64>,
+    run: Option<Run>,
+    /// Gather Merge's merge of the leader's and the workers' rows.
+    merger: Option<MergeAppend>,
+    done: bool,
+}
+
+/// Launched workers.
+struct Run {
+    /// Gather: every worker's queue; Gather Merge: each worker's, which
+    /// its [`Stream`] reads.
+    rxs: Vec<Rc<Receiver<(usize, Msg)>>>,
+    threads: Vec<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    /// Gather: workers not ended yet, and rows they sent not returned yet.
+    live: usize,
+    rows: VecDeque<Row>,
+    /// The leader runs the plan too (`need_to_scan_locally`).
+    need_local: bool,
+    sink: Rc<Sink>,
+}
+
+/// Where the leader puts what its workers report.
+struct Sink {
+    /// No `CONTEXT: parallel worker` (debug_parallel_query = regress).
+    regress: bool,
+    /// EXPLAIN ANALYZE's statistics to add the workers' to, and the
+    /// leader's keys of the plan below the Gather.
+    late: Option<Rc<RefCell<Vec<instr::Late>>>>,
+    keys: Arc<Vec<usize>>,
+    /// The session's pending statistics.
+    stats: Option<Rc<RefCell<crate::pgstat::Local>>>,
+}
+
+impl Sink {
+    /// A worker's message: its rows, or none after taking in a notice
+    /// (into `notices`) or its end; its error.
+    // matches src/backend/access/transam/parallel.c ProcessParallelMessage
+    fn take(&self, n: usize, m: Msg, notices: &mut Vec<PgError>) -> Result<Option<Vec<Row>>> {
+        let context = |e: PgError| match self.regress {
+            true => e,
+            false => super::sqlfunc::add_context(e, ErrMsg::new("parallel worker")),
+        };
+        match m {
+            Msg::Rows(r) => return Ok(Some(r)),
+            Msg::Notice(e) => notices.push(context(e)),
+            Msg::End(r, end) => {
+                if let Some(end) = end {
+                    if let Some(s) = &self.stats
+                        && let Ok(mut s) = s.try_borrow_mut()
+                    {
+                        s.add_worker(&end.counts);
+                    }
+                    if let (Some(late), Some((wkeys, map))) = (&self.late, end.instr) {
+                        late.borrow_mut().push((n, self.keys.clone(), wkeys, map));
+                    }
+                }
+                r.map_err(context)?;
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        // stop the workers (their queues detach), take in their ends,
+        // wait for them (ExecParallelFinish, DestroyParallelContext)
+        self.stop.store(true, Ordering::Relaxed);
+        let mut ignored = Vec::new();
+        for rx in &self.rxs {
+            while let Ok((n, m)) = rx.recv() {
+                let _ = self.sink.take(n, m, &mut ignored);
+            }
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Gather {
+    fn drop(&mut self) {
+        if let Some(r) = &self.run {
+            r.stop.store(true, Ordering::Relaxed);
+        }
+        self.merger = None;
+        self.run = None;
+    }
+}
+
+impl Gather {
+    // matches src/backend/executor/nodeGather.c ExecInitGather,
+    // nodeGatherMerge.c ExecInitGatherMerge
+    pub(super) fn new(cx: &ExecCx, plan: &Plan) -> Result<Gather> {
+        let Plan::Gather {
+            child,
+            workers,
+            single_copy,
+            merge,
+            ..
+        } = plan
+        else {
+            unreachable!()
+        };
+        let ok = *workers > 0 && launchable(child);
+        let pscans: Vec<Arc<ParallelBlocks>> = if ok {
+            let scans = seq_scans(child);
+            let mut m = cx.pscans.borrow_mut();
+            (scans.iter())
+                .map(|p| {
+                    let b = Arc::new(ParallelBlocks::default());
+                    m.insert(instr::key(p), b.clone());
+                    b
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (key, keys) = match &cx.instr {
+            Some(i) => {
+                let mut all = Vec::new();
+                preorder(child, &mut all);
+                (i.resolve(plan), all.iter().map(|p| i.resolve(p)).collect())
+            }
+            None => (0, Vec::new()),
+        };
+        Ok(Gather {
+            before: cx.xact.advisory_locks(),
+            local: Some(init(cx, child)?),
+            plan: ok.then(|| Arc::new((**child).clone())),
+            pscans,
+            workers: *workers,
+            single_copy: *single_copy,
+            merge: (!merge.is_empty())
+                .then(|| sort_fns(cx.io.cat, merge))
+                .transpose()?,
+            key,
+            keys: Arc::new(keys),
+            bound: None,
+            run: None,
+            merger: None,
+            done: false,
+        })
+    }
+
+    /// The leader's copy of the plan below (`WHERE CURRENT OF`).
+    pub(super) fn local(&self) -> Option<&Node> {
+        match &self.merger {
+            Some(m) => m.children.iter().find(|c| !matches!(c, Node::Stream(_))),
+            None => self.local.as_ref(),
+        }
+    }
+
+    /// `ExecSetTupleBound`: workers get it too (`tuples_needed`).
+    pub(super) fn set_bound(&mut self, n: Option<i64>) {
+        self.bound = n;
+        if let Some(l) = &mut self.local {
+            l.set_bound(n);
+        }
+    }
+
+    pub(super) fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.run.is_none() {
+            self.start(cx)?;
+        }
+        let r = match &mut self.merger {
+            Some(m) => m.next(cx)?,
+            None => self.gather_next(cx)?,
+        };
+        if r.is_none() {
+            self.done = true;
+            // the workers have ended: wait for their threads
+            self.merger = None;
+            self.run = None;
+            cx.xact.release_advisory_since(&self.before);
+        }
+        Ok(r)
+    }
+
+    /// Launch the workers (`ExecInitParallelPlan`, `LaunchParallelWorkers`).
+    // matches src/backend/executor/nodeGather.c ExecGather,
+    // nodeGatherMerge.c ExecGatherMerge
+    fn start(&mut self, cx: &ExecCx) -> Result<()> {
+        let setup = match &self.plan {
+            Some(p) => setup(cx, p, &self.pscans, self.bound),
+            None => None,
+        };
+        let (guc_ok, regress, participate) = match &cx.io.env {
+            Some(env) => {
+                let g = env.guc.guc();
+                (
+                    (g.int("max_parallel_workers").max(0) as u32)
+                        .min(g.int("max_worker_processes").max(0) as u32),
+                    g.get("debug_parallel_query").as_deref() == Some("regress"),
+                    g.bool("parallel_leader_participation"),
+                )
+            }
+            None => (0, false, true),
+        };
+        let launched = match &setup {
+            Some(s) => reserve(&s.cluster.parallel_workers, self.workers, guc_ok),
+            None => 0,
+        };
+        let sink = Rc::new(Sink {
+            regress,
+            late: cx.instr.as_ref().map(|i| i.late.clone()),
+            keys: self.keys.clone(),
+            stats: cx.io.env.as_ref().map(|e| e.session.stats.clone()),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        let mut streams = Vec::new();
+        let mut rxs = Vec::new();
+        let (shared_tx, shared_rx) = sync_channel(QUEUE_BATCHES * launched.max(1) as usize);
+        for n in 0..launched as usize {
+            let s = setup.clone().unwrap();
+            let tx = match self.merge {
+                Some(_) => {
+                    let (tx, rx) = sync_channel(QUEUE_BATCHES);
+                    let rx = Rc::new(rx);
+                    rxs.push(rx.clone());
+                    streams.push(Node::Stream(Box::new(Stream {
+                        rx: Some(rx),
+                        rows: VecDeque::new(),
+                        sink: sink.clone(),
+                    })));
+                    tx
+                }
+                None => shared_tx.clone(),
+            };
+            let stop = stop.clone();
+            let cluster = s.cluster.clone();
+            let spawned = std::thread::Builder::new()
+                .name("parallel worker".into())
+                .spawn(move || {
+                    worker_main(s, n, tx, &stop);
+                    cluster.parallel_workers.fetch_sub(1, Ordering::Relaxed);
+                });
+            match spawned {
+                Ok(t) => threads.push(t),
+                Err(_) => {
+                    // (its slot was reserved; the closure that frees it is gone)
+                    if let Some(s) = &setup {
+                        s.cluster.parallel_workers.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    streams.pop();
+                    rxs.pop();
+                    break;
+                }
+            }
+        }
+        drop(shared_tx);
+        let launched = threads.len() as u32;
+        if let Some(i) = &cx.instr {
+            i.with(self.key, |i| i.launched = launched);
+        }
+        if self.plan.is_some() || self.workers > 0 {
+            cx.stat(|s, _| s.count_parallel_workers(self.workers, launched));
+        }
+        let need_local = launched == 0 || (!self.single_copy && participate);
+        if self.merge.is_some() {
+            // gm_slots[0] is the leader's
+            let mut children = Vec::new();
+            let local = self.local.take();
+            if need_local {
+                children.extend(local);
+            }
+            children.extend(streams);
+            self.merger = Some(MergeAppend {
+                slots: vec![None; children.len()],
+                children,
+                keys: self.merge.clone().unwrap(),
+                heap: Vec::new(),
+                initialized: false,
+            });
+        }
+        if self.merge.is_none() {
+            rxs.push(Rc::new(shared_rx));
+        }
+        self.run = Some(Run {
+            rxs,
+            threads,
+            stop,
+            live: launched as usize,
+            rows: VecDeque::new(),
+            need_local,
+            sink,
+        });
+        Ok(())
+    }
+
+    /// `gather_getnext`: a worker's row if one is ready, else one of the
+    /// leader's, else wait for the workers.
+    // matches src/backend/executor/nodeGather.c gather_getnext, gather_readnext
+    fn gather_next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        let run = self.run.as_mut().unwrap();
+        loop {
+            if let Some(r) = run.rows.pop_front() {
+                return Ok(Some(r));
+            }
+            if run.live > 0 {
+                let m = match run.rxs[0].try_recv() {
+                    Ok(m) => Some(m),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return Err(lost()),
+                };
+                if let Some((n, m)) = m {
+                    run.take(cx, n, m)?;
+                    continue;
+                }
+            }
+            if run.need_local {
+                match self.local.as_mut().unwrap().next(cx)? {
+                    Some(r) => return Ok(Some(r)),
+                    None => run.need_local = false,
+                }
+                continue;
+            }
+            if run.live == 0 {
+                return Ok(None);
+            }
+            match run.rxs[0].recv_timeout(WAIT) {
+                Ok((n, m)) => run.take(cx, n, m)?,
+                Err(RecvTimeoutError::Timeout) => cx.check_cancel()?,
+                Err(RecvTimeoutError::Disconnected) => return Err(lost()),
+            }
+        }
+    }
+}
+
+impl Run {
+    /// Take in a worker's message (Gather).
+    fn take(&mut self, cx: &ExecCx, n: usize, m: Msg) -> Result<()> {
+        let end = matches!(m, Msg::End(..));
+        let r = self.sink.take(n, m, &mut cx.notices.borrow_mut());
+        self.live -= usize::from(end);
+        self.rows.extend(r?.into_iter().flatten());
+        Ok(())
+    }
+}
+
+/// How long the leader waits for a worker before it checks for a cancel.
+const WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// One worker's rows, read in order (a Gather Merge's input).
+pub struct Stream {
+    rx: Option<Rc<Receiver<(usize, Msg)>>>,
+    rows: VecDeque<Row>,
+    sink: Rc<Sink>,
+}
+
+impl Stream {
+    // matches src/backend/executor/nodeGatherMerge.c gather_merge_readnext
+    pub(super) fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        loop {
+            if let Some(r) = self.rows.pop_front() {
+                return Ok(Some(r));
+            }
+            let Some(rx) = &self.rx else { return Ok(None) };
+            match rx.recv_timeout(WAIT) {
+                Ok((n, m)) => {
+                    if matches!(m, Msg::End(..)) {
+                        self.rx = None;
+                    }
+                    let r = self.sink.take(n, m, &mut cx.notices.borrow_mut())?;
+                    self.rows.extend(r.into_iter().flatten());
+                }
+                Err(RecvTimeoutError::Timeout) => cx.check_cancel()?,
+                Err(RecvTimeoutError::Disconnected) => return Err(lost()),
+            }
+        }
+    }
+}
+
+/// "lost connection to parallel worker": it ended without a word.
+fn lost() -> PgError {
+    error!(
+        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "lost connection to parallel worker"
+    )
+}
+
+/// Reserve up to `want` of the `max` parallel workers' slots: how many
+/// it got (`RegisterDynamicBackgroundWorker`'s `max_parallel_workers`
+/// check).
+fn reserve(count: &AtomicU32, want: u32, max: u32) -> u32 {
+    let mut cur = count.load(Ordering::Relaxed);
+    loop {
+        let n = want.min(max.saturating_sub(cur));
+        if n == 0 {
+            return 0;
+        }
+        match count.compare_exchange(cur, cur + n, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return n,
+            Err(c) => cur = c,
+        }
+    }
+}
+
+/// What workers of a Gather over `plan` start with; `None` if they
+/// can't run here (no session, a parallel worker itself, serializable,
+/// catalogs the session doesn't hold).
+fn setup(
+    cx: &ExecCx,
+    plan: &Arc<Plan>,
+    pscans: &[Arc<ParallelBlocks>],
+    bound: Option<i64>,
+) -> Option<Setup> {
+    let env = cx.io.env.as_ref()?;
+    let session = env.session;
+    if session.parallel_worker
+        || storage::predicate::sxact(cx.xact).is_some()
+        || cx.epq.scans.borrow().is_some()
+    {
+        return None;
+    }
+    let cluster = cx.xact.cluster().clone();
+    let held = session.catalog.borrow().clone()?;
+    let catalog = if std::ptr::eq(&*held, cx.io.cat) {
+        held
+    } else {
+        (held.nodetached_for(&cluster, cx.snapshot))
+            .filter(|c| std::ptr::eq(&***c, cx.io.cat))?
+            .clone()
+    };
+    let planned = crate::plan::Planned {
+        plan: (**plan).clone(),
+        nparams: cx.params.borrow().len(),
+        ctes: cx.cte_plans.to_vec(),
+        nworktables: cx.worktables.borrow().len(),
+        cte_info: Vec::new(),
+        cte_params: cx.cte_params.to_vec(),
+        levels: Vec::new(),
+        expr_stats_denied: Vec::new(),
+    };
+    Some(Setup {
+        xact: cx.xact.parallel_state(),
+        snapshot: cx.snapshot.clone(),
+        xact_snapshot: cx.xact_snapshot,
+        read_only: cx.read_only,
+        catalog,
+        sp: cx.io.sp.clone(),
+        cfg: cx.io.cfg,
+        dt: cx.io.dt.clone(),
+        guc: env.guc.guc().clone(),
+        role: env.role,
+        superuser: env.superuser,
+        backend_pid: session.backend_pid,
+        proc_number: session.proc_number,
+        db: session.stats.borrow().db,
+        pl: session.pl,
+        stats_hub: session.stats_hub.clone(),
+        sec_restricted: session.sec_restricted.get(),
+        temp: session.temp.get(),
+        planned: Arc::new(planned),
+        params: cx.params.borrow().clone(),
+        ext_params: cx.ext_params.clone(),
+        pscans: pscans.to_vec(),
+        timing: cx.instr.as_ref().map(|i| i.timing),
+        bound,
+        cluster,
+    })
+}
+
+/// A worker thread (`ParallelWorkerMain`, `ParallelQueryMain`): run the
+/// plan, send its rows, then its end.
+fn worker_main(s: Setup, n: usize, tx: SyncSender<(usize, Msg)>, stop: &AtomicBool) {
+    let send = |m: Msg| tx.send((n, m)).is_ok();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_worker(s, stop, &send)));
+    let (r, end) = r.unwrap_or_else(|_| (Err(lost()), None));
+    send(Msg::End(r, end));
+}
+
+/// The size of `r` in a tuple queue, about (`MinimalTuple` plus length word).
+fn row_bytes(r: &Row) -> usize {
+    24 + (r.iter().flatten())
+        .map(|d| match d {
+            types::Datum::ByVal(_) => 8,
+            types::Datum::ByRef(b) => b.len(),
+            types::Datum::Toasted(t) => t.bytes.len(),
+        })
+        .sum::<usize>()
+}
+
+// matches src/backend/executor/execParallel.c ParallelQueryMain
+fn run_worker(
+    s: Setup,
+    stop: &AtomicBool,
+    send: &dyn Fn(Msg) -> bool,
+) -> (Result<()>, Option<Box<WorkerEnd>>) {
+    let Setup {
+        cluster,
+        xact,
+        snapshot,
+        xact_snapshot,
+        read_only,
+        catalog,
+        sp,
+        cfg,
+        dt,
+        mut guc,
+        role,
+        superuser,
+        backend_pid,
+        proc_number,
+        db,
+        pl,
+        stats_hub,
+        sec_restricted,
+        temp,
+        planned,
+        params,
+        ext_params,
+        pscans,
+        timing,
+        bound,
+    } = s;
+    let xact = Transaction::parallel_worker(&cluster, &xact);
+    let mut session = crate::Session::new(backend_pid);
+    session.parallel_worker = true;
+    session.proc_number = proc_number;
+    session.pl = pl;
+    session.stats_hub = stats_hub;
+    session.sec_restricted.set(sec_restricted);
+    session.temp.set(temp);
+    session.stats.borrow_mut().db = db;
+    *session.catalog.borrow_mut() = Some(catalog.clone());
+    let gcell = RefCell::new(&mut guc);
+    let io = IoCx {
+        cat: &catalog,
+        sp: &sp,
+        cfg,
+        dt: &dt,
+        env: Some(Env {
+            guc: &gcell,
+            session: &session,
+            role,
+            superuser,
+            xact: &xact,
+            read_only,
+            cancel: stop,
+            snapshot: Some(&snapshot),
+        }),
+    };
+    let mut cx = ExecCx::new(&cluster, &xact, &snapshot, io, stop, &planned);
+    cx.xact_snapshot = xact_snapshot;
+    cx.read_only = read_only;
+    *cx.params.get_mut() = params;
+    cx.ext_params = ext_params;
+    cx.instr = timing.map(Instrumentation::new);
+    for (p, b) in seq_scans(&planned.plan).into_iter().zip(pscans) {
+        cx.pscans.get_mut().insert(instr::key(p), b);
+    }
+    // notices go out at once (the error queue), rows in batches
+    let notices = |cx: &ExecCx| {
+        super::typeio::drain_dt_warnings(&cx.io);
+        let mut v: Vec<PgError> = cx.notices.borrow_mut().drain(..).collect();
+        v.append(&mut session.notices.borrow_mut());
+        v.into_iter().all(|e| send(Msg::Notice(e)))
+    };
+    let r = (|| {
+        let mut node = init(&cx, &planned.plan)?;
+        if bound.is_some() {
+            node.set_bound(bound);
+        }
+        let (mut batch, mut bytes) = (Vec::new(), 0);
+        while let Some(r) = node.next(&cx)? {
+            bytes += row_bytes(&r);
+            batch.push(r);
+            if !notices(&cx) {
+                return Ok(());
+            }
+            if bytes >= BATCH_BYTES {
+                bytes = 0;
+                if !send(Msg::Rows(std::mem::take(&mut batch))) {
+                    // the leader needs no more
+                    return Ok(());
+                }
+            }
+        }
+        if !batch.is_empty() {
+            send(Msg::Rows(batch));
+        }
+        Ok(())
+    })();
+    notices(&cx);
+    let instr = cx.instr.as_ref().map(|i| {
+        let mut all = Vec::new();
+        preorder(&planned.plan, &mut all);
+        (all.iter().map(|p| i.resolve(p)).collect(), i.take_all())
+    });
+    let counts = session.stats.borrow().worker_counts();
+    (r, Some(Box::new(WorkerEnd { instr, counts })))
+}

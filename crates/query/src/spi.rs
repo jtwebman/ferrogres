@@ -31,7 +31,7 @@ use types::{Datum, OutputConfig};
 
 /// A procedural language's entry points (its call handler, validator and
 /// inline handler).
-pub trait ProcLanguage: std::fmt::Debug {
+pub trait ProcLanguage: std::fmt::Debug + Sync {
     /// Call function `f` with `args` (evaluated, in parameter order). The
     /// rows (one row of one value for a scalar result; all rows for a set
     /// unless `!set`, when the first will do) and whether they are whole
