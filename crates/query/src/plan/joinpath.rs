@@ -2392,7 +2392,7 @@ impl<'a> Solver<'_, 'a> {
     /// the join clauses movable into it go to its own quals
     /// (`get_joinrel_parampathinfo`, `join_clause_is_movable_into`); the
     /// path, and the clauses left to the join of `s`.
-    fn into_lateral_join(&self, s: &JoinSides, ci: Path) -> (Path, Vec<usize>) {
+    fn push_into_lateral_join(&self, s: &JoinSides, ci: Path) -> (Path, Vec<usize>) {
         let Shape::Join {
             method,
             jointype,
@@ -3199,7 +3199,7 @@ impl<'a> Solver<'_, 'a> {
             if matches!(s.jointype, JoinType::Right | JoinType::Full) {
                 return;
             }
-            let (ci, rest) = self.into_lateral_join(s, cheapest(s.inner));
+            let (ci, rest) = self.push_into_lateral_join(s, cheapest(s.inner));
             let s = &JoinSides { quals: &rest, ..*s };
             let qc = self
                 .est
