@@ -83,7 +83,7 @@ fn subtype_cmp<'a>(
     let proc = opc.and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1));
     if let Some(f) = proc.and_then(|p| {
         cat.collated_builtin(p.amproc, coll)
-            .or(cat.builtin(p.amproc).map(types::Support::from))
+            .or_else(|| cat.cmp_support(p.amproc, subtype).ok().flatten())
     }) {
         return Ok(Box::new(move |a, b| f.compare(a, b)));
     }

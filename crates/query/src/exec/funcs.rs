@@ -1958,7 +1958,21 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
         }),
         // regress.c expanded_record_identity / _info / _field_text: a
         // composite read through its header's row type
-        "expanded_record_identity" => Native::Scalar(|_, a| Ok(a[0].clone())),
+        // An expanded record keeps the row type it was made with
+        // (expandedrecord.c er_tupdesc), so a later ALTER doesn't change
+        // how its fields read: here, an anonymous record of those columns.
+        // ponytail: it doesn't flatten back to its named type.
+        "expanded_record_identity" => Native::Scalar(|cx, a| {
+            let d = a[0].as_ref().unwrap();
+            let r = super::record::deform_io(cx.io, d)?;
+            if r.typid == catalog::pseudo::RECORD {
+                return Ok(Some(d.clone()));
+            }
+            let rec = catalog::pseudo::RECORD;
+            Ok(Some(catalog::record::form_as(
+                cx.io.cat, rec, &r.desc, &r.vals,
+            )?))
+        }),
         "expanded_record_info" => Native::Scalar(|cx, a| {
             let d = a[0].as_ref().unwrap();
             let (typid, typmod) =

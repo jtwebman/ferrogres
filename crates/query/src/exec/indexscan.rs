@@ -140,6 +140,9 @@ struct KeyQual {
     arg: Option<ExprState>,
     /// The condition over the heap row, for a recheck.
     recheck: ExprState,
+    /// `arg` is a composite datum (checked against its row type as it is
+    /// when the scan starts).
+    row_arg: bool,
 }
 
 enum KeyKind {
@@ -264,11 +267,19 @@ impl IndexKeys {
                 }
                 _ => (KeyKind::Other, None),
             };
+            let row_arg = match e {
+                Expr::Op(o) => {
+                    let t = cat.base_type(o.args[1].typ());
+                    t == catalog::pseudo::RECORD || cat.typ(t).is_some_and(|t| t.typtype == b'c')
+                }
+                _ => false,
+            };
             quals.push(KeyQual {
                 col: *col,
                 kind,
                 arg,
                 recheck,
+                row_arg,
             });
         }
         Ok(IndexKeys { bt, quals })
@@ -288,6 +299,7 @@ impl IndexKeys {
         let mut recheck: Vec<usize> = Vec::new();
         // (column, sorted elements, cmp, strategy, qual) of array keys
         let mut arrays: Vec<(usize, Vec<Datum>, types::Support, u16, usize)> = Vec::new();
+        let mut rows = Vec::new();
         let has = |keys: &[ScanKey], col: usize, s: u16| {
             keys.iter().any(|k| k.attno == col && k.strategy == s)
         };
@@ -298,6 +310,9 @@ impl IndexKeys {
                     let Some(v) = v else {
                         return Ok((Vec::new(), recheck));
                     };
+                    if q.row_arg {
+                        rows.push(v.clone());
+                    }
                     if matches!(q.kind, KeyKind::Row { .. }) {
                         recheck.push(qi);
                     }
@@ -375,6 +390,14 @@ impl IndexKeys {
                 }
                 KeyKind::Other => recheck.push(qi),
             }
+        }
+        // btrecordcmp deforms a composite key with its row type as it is
+        // now: one evaluated before another key's evaluation ALTERed the
+        // type fails the datum version check (heaptuple.c heap_datum_check).
+        // ponytail: checked once here; the btree comparisons themselves
+        // use the row types of the statement's catalog.
+        for v in &rows {
+            super::record::deform_io(&cx.io, v)?;
         }
         // Array keys only on the leading columns that each have an
         // equality; the rest are rechecked.
