@@ -88,3 +88,15 @@ select setseed(-0.25), random();
 select random(5, 1);
 select setseed(1.5);
 select random(7, 7), random(-3::int8, -3);
+
+-- a non-SETOF SQL function returning a composite stops at the first row
+create type nsf_t as (a int, b text);
+create function nsf_f(int) returns nsf_t as 'select i, ''x'' || i from generate_series(1, 3) i' language sql;
+select * from nsf_f(1);
+select * from nsf_f(1) with ordinality;
+select * from rows from (nsf_f(1), generate_series(1, 2)) as t(a, b, c);
+create function nsf_r(int) returns record as 'select i, ''x'' || i from generate_series(1, 3) i' language sql;
+select * from nsf_r(1) as (a int, b text);
+drop function nsf_r(int);
+drop function nsf_f(int);
+drop type nsf_t;
