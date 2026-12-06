@@ -13,9 +13,10 @@
 //! `varnullingrels`, so a Var above an outer join and below it would be the
 //! same member; keeping classes per domain keeps them apart.
 //!
-//! ponytail: no child members (partitions / inheritance), no
-//! `reconsider_outer_join_clauses` (constants through outer-join
-//! clauses), no merging with ORDER BY's pathkey classes, no security
+//! `reconsider_outer_join_clauses` (constants through outer-join clauses)
+//! is the join search's ([`super::joinpath`]).
+//!
+//! ponytail: no child members (partitions / inheritance), no merging with ORDER BY's pathkey classes, no security
 //! levels (a relation's `securityQuals` never enter a class).
 
 use super::cost::{self, func_volatility};
@@ -74,7 +75,7 @@ fn level0(e: &Expr) -> BTreeSet<usize> {
         .collect()
 }
 
-fn has_sub(e: &Expr) -> bool {
+pub(super) fn has_sub(e: &Expr) -> bool {
     matches!(e, Expr::SubPlan(_) | Expr::SubLink(_)) || e.children().into_iter().any(has_sub)
 }
 
@@ -90,7 +91,7 @@ pub(super) fn same(a: &Expr, b: &Expr) -> bool {
 
 /// `mergeopfamilies` of an equality clause the classes can take
 /// (`check_mergejoinable` + `process_equivalence`'s preconditions).
-fn candidate(cat: &CatalogSnapshot, c: &Expr) -> Option<Vec<Oid>> {
+pub(super) fn candidate(cat: &CatalogSnapshot, c: &Expr) -> Option<Vec<Oid>> {
     let Expr::Op(o) = c else { return None };
     if o.kind != OpKind::Op || o.args.len() != 2 || o.opretset {
         return None;

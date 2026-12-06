@@ -417,7 +417,17 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             Some(None) => None,
             None => {
                 let used = &level_varnos(e, 0) & &subrels;
-                let at = if used.is_empty() { &subrels } else { &used };
+                // (reading a relation an outer join in the subquery nulls,
+                // like a PlaceHolderVar of it: not below that join)
+                let mut nulls = BTreeSet::new();
+                for n in &sub.jointree.fromlist {
+                    super::nullable(n, &mut nulls);
+                }
+                let at = if used.is_empty() || !used.is_disjoint(&nulls) {
+                    &subrels
+                } else {
+                    &used
+                };
                 match at.iter().collect::<Vec<_>>().as_slice() {
                     [r] if plain_table(sub.rte(**r)) => Some(Some(**r + q.rtable.len())),
                     // a join's, read only above the join search

@@ -4833,6 +4833,9 @@ impl Planner<'_, '_> {
                         && v.varlevelsup == depth
                     {
                         *count.entry((v.varno, v.varattno)).or_default() += 1;
+                        // (a LATERAL reference is a use outside the join
+                        // PlaceHolderVars)
+                        *non_phv.entry((v.varno, v.varattno)).or_default() += 1;
                         occ.push((v.varno, v.varattno));
                     }
                     true
