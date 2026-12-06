@@ -1840,7 +1840,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: hunks grouped by cause in a note; wrong results fixed first; largest group(s) fixed; hunk counts down without new failures in passlist files.
 
 ### P1-268 planner: RTE_RESULT for FROM-less subqueries / single-row VALUES, remove_useless_result_rtes (join ~28 hunks)
-- status: doing (p1-268)
+- status: done (join 159 → 143)
+- note: plan/pullup.rs: FROM-less subqueries become *RESULT* entries (replace_empty_jointree), remove_useless_result_rtes after reduce_outer_joins (FROM lists, inner/left/right/semi), kept subquery WHERE moves to the parent join quals, pull_up_constant_function anywhere in the tree (5236, 5277); disabled under grouping sets (4715, would mis-group). Stock test result_rtes. Left: 5309 (stock keeps a PHV in an OR filter so the outer join isn't reduced), lateral PHVs at a scan (3894, 3927), param/memoize paths (4836, 4860, 6780), nested PHVs as CASE WHEN, NOT IN anti join (12490).
 - deps: P1-266 (done)
 - owns: crates/query/src/planner/ (prepjointree)
 - done when: FROM-less subqueries and single-row VALUES become RESULT entries and are removed like prepjointree.c pull_up_simple_values / is_simple_subquery / remove_useless_result_rtes; join hunks 5236/5277/5309 (functions in FROM) and the ~28 RTE_RESULT hunks match; check with/subselect/union for the same pattern.
@@ -2629,6 +2630,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-268 RESULT entries + remove_useless_result_rtes; join 159 → 143
 - P1-272 ModifyTable EXPLAIN naming, MERGE by ctid, rule VALUES DEFAULT wrong result
 - P2-3b slice 3 GIN/GiST redo of stock WAL, torn-record header check
 - P1-267 real partial-agg combine (wrong result), partitionwise agg; aggregates 26 → 7
