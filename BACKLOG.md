@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **219/243**, isolation **135/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **229/243**, isolation **135/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.

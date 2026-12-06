@@ -84,6 +84,7 @@ hash_index
 hash_part
 horology
 identity
+incremental_sort
 index_including
 index_including_gist
 indexing
@@ -97,6 +98,7 @@ int2
 int4
 int8
 interval
+join_hash
 json
 json_encoding
 jsonb
@@ -169,6 +171,7 @@ rules
 sanity_check
 security_label
 select
+select_distinct
 select_distinct_on
 select_having
 select_implicit
@@ -177,6 +180,7 @@ select_views
 sequence
 spgist
 sqljson
+sqljson_jsontable
 sqljson_queryfuncs
 stats
 stats_ext
@@ -184,6 +188,7 @@ stats_import
 stats_rewrite
 strings
 subscription
+sysviews
 tablesample
 tablespace
 temp
@@ -208,11 +213,15 @@ txid
 type_sanity
 typed_table
 unicode
+union
+updatable_views
 update
 uuid
 vacuum
 vacuum_parallel
 varchar
+window
+with
 without_overlaps
 write_parallel
 xid
