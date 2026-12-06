@@ -592,16 +592,20 @@ impl Gen<'_> {
             Expr::Op(o) if self.volatility(o.opfuncid) == b'v' => volatile = true,
             Expr::Param(p) if p.paramkind != ParamKind::Extern => exec = true,
             // an initplan (its output is a PARAM_EXEC upstream)
-            Expr::SubPlan(sp) if sp.par_params.is_empty() && sp.args.is_empty() => exec = true,
+            Expr::SubPlan(sp) if crate::explain::is_init_plan(sp) && sp.args.is_empty() => {
+                exec = true
+            }
             Expr::SubPlan(_) | Expr::SubLink(_) => subplan = true,
             _ => {}
         });
         if vars || volatile {
             return false;
         }
-        // (a SubPlan needs the parent node's state: exec-time pruning only)
+        // (a SubPlan needs the parent node's state: exec-time pruning only,
+        // which needs PARAM_EXEC values to wait for: make_partitionedrel_
+        // pruneinfo drops exec steps without get_partkey_exec_paramids)
         if subplan && !exec {
-            return self.target == Target::Exec;
+            return false;
         }
         if exec {
             // usable only by exec-time pruning

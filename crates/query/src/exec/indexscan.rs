@@ -193,7 +193,7 @@ fn not_btree(cat: &CatalogSnapshot, opno: Oid, fam: Oid) -> errors::PgError {
 impl IndexKeys {
     pub fn new(cx: &ExecCx, spec: &IndexScanSpec, heap: &Layout) -> Result<IndexKeys> {
         let cat = cx.io.cat;
-        let bt = cat.btree(cx.cluster, spec.indexid)?;
+        let bt = crate::partsupport::btree(cat, cx.cluster, spec.indexid)?;
         let ind = cat.index(spec.indexid).ok_or_else(|| {
             error!(
                 sqlstate::INTERNAL_ERROR,

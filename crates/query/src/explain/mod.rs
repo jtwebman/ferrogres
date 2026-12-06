@@ -738,6 +738,21 @@ fn subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
     }
 }
 
+/// The SubPlans of an index condition's scan keys (the copies whose
+/// recheck alternatives [`subplans`] lists): ExecInitIndexScan builds them
+/// after the recheck qual when the plan runs (EXPLAIN ANALYZE).
+fn scan_key_subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
+    if let Expr::SubPlan(sp) = e
+        && sp.alt.is_some()
+        && !out.iter().any(|o| o.plan_id == sp.plan_id)
+    {
+        out.push(sp);
+    }
+    for c in e.children() {
+        scan_key_subplans(c, out);
+    }
+}
+
 /// The SubPlans of an Append's exec-time pruning steps (InitPlans are
 /// their level's).
 fn prune_subplans(p: &Plan) -> Vec<&SubPlan> {
@@ -868,7 +883,19 @@ fn computes_over_nonprojecting(tlist: &[Expr], c: &Plan) -> bool {
             | Plan::Limit { .. }
             | Plan::LockRows { .. }
             | Plan::Material { .. }
-    ) && tlist.iter().any(|e| !matches!(e, Expr::Var(_)))
+    ) && (tlist.iter().any(|e| !matches!(e, Expr::Var(_))) || reorders_result(tlist, c))
+}
+
+/// A projection of a Sort's columns over a Result, not all of them in
+/// order (createplan.c `tlist_same_exprs` fails: it stays a Result).
+fn reorders_result(tlist: &[Expr], c: &Plan) -> bool {
+    let layout = c.layout();
+    matches!(pass_through_scan(c), Plan::Result { .. })
+        && !(tlist.len() == layout.len()
+            && tlist
+                .iter()
+                .zip(&layout)
+                .all(|(e, &(n, a))| matches!(e, Expr::Var(v) if (v.varno, v.varattno) == (n, a))))
 }
 
 fn shown(p: &Plan, lvl: usize) -> Shown<'_> {
@@ -2012,6 +2039,16 @@ impl<'a> Ex<'a> {
                 {
                     self.deparse(&k.expr, k.ctx, k.lvl, prefix, true)
                 }
+                // a constant sort column of the child's tlist is shown as
+                // it is (ruleutils.c: a Const needs no parentheses; under
+                // grouping sets it is a nullable grouped column)
+                Some(c)
+                    if sk.is_some()
+                        && matches!(*c.expr, Expr::Const(_))
+                        && !self.p.levels.get(c.lvl).is_some_and(|l| l.grouping_sets) =>
+                {
+                    self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
+                }
                 // a collation-only RelabelType (COLLATE in ORDER BY) shows its argument
                 Some(mut c) if sk.is_some() => {
                     if let Expr::Relabel(r) = &*c.expr
@@ -2554,10 +2591,21 @@ impl<'a> Ex<'a> {
         // computing them.
         let exprs = self.node_exprs(&sh);
         let mut sps = Vec::new();
+        let mut found = Vec::new();
         for &(e, ctx, l) in &exprs {
             let mut here = Vec::new();
             subplans(e, &mut here);
-            for sp in here {
+            found.extend(here.into_iter().map(|sp| (sp, ctx, l)));
+        }
+        if self.opts.analyze {
+            for &(e, ctx, l) in &exprs {
+                let mut here = Vec::new();
+                scan_key_subplans(e, &mut here);
+                found.extend(here.into_iter().map(|sp| (sp, ctx, l)));
+            }
+        }
+        for (sp, ctx, l) in found {
+            {
                 for (id, a) in sp.par_params.iter().zip(&sp.args) {
                     let s = self.referent(a, ctx, l);
                     self.params.borrow_mut().insert(*id, s);
@@ -2592,7 +2640,7 @@ impl<'a> Ex<'a> {
         if !here.is_empty() {
             let mut below = HashSet::new();
             for (c, l, _) in self.children(&sh) {
-                self.subtree_subplans(c, l, &mut below);
+                self.subtree_subplans(c, l, self.opts.analyze, &mut below);
             }
             for sp in here.into_iter().filter(|sp| !below.contains(&sp.plan_id)) {
                 for (id, a) in sp.par_params.iter().zip(&sp.args) {
@@ -4549,16 +4597,20 @@ impl<'a> Estimator<'a> {
         }
     }
 
-    /// The ids of the SubPlans the nodes from `p` down use.
-    fn subtree_subplans(&self, p: &'a Plan, lvl: usize, out: &mut HashSet<usize>) {
+    /// The ids of the SubPlans the nodes from `p` down use (`keys`: their
+    /// index scan keys' too, [`scan_key_subplans`]).
+    fn subtree_subplans(&self, p: &'a Plan, lvl: usize, keys: bool, out: &mut HashSet<usize>) {
         let sh = shown(p, lvl);
         let mut sps = Vec::new();
         for e in self.node_exprs(&sh) {
             subplans(e.0, &mut sps);
+            if keys {
+                scan_key_subplans(e.0, &mut sps);
+            }
         }
         out.extend(sps.iter().map(|s| s.plan_id));
         for (c, l, _) in self.children(&sh) {
-            self.subtree_subplans(c, l, out);
+            self.subtree_subplans(c, l, keys, out);
         }
     }
 

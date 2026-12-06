@@ -846,6 +846,17 @@ impl CatalogSnapshot {
 
     /// The btree descriptor of index `index` (its relcache entry).
     pub fn btree(&self, c: &storage::Cluster, index: Oid) -> Result<BtIndex> {
+        self.btree_with(c, index, &|_| Ok(None))
+    }
+
+    /// [`Self::btree`], with `user` building the comparison of an opclass
+    /// whose support function 1 isn't built in (a user-defined function).
+    pub fn btree_with(
+        &self,
+        c: &storage::Cluster,
+        index: Oid,
+        user: &dyn Fn(Oid) -> Result<Option<types::Support>>,
+    ) -> Result<BtIndex> {
         let rel = self.rel_row(index)?;
         let ind = self
             .index(index)
@@ -866,7 +877,10 @@ impl CatalogSnapshot {
                 .amproc(o.opcfamily, o.opcintype, o.opcintype, 1)
                 .map(|p| match self.collated_builtin(p.amproc, coll) {
                     Some(f) => Ok(Some(f)),
-                    None => self.cmp_support(p.amproc, typid),
+                    None => match self.cmp_support(p.amproc, typid)? {
+                        Some(f) => Ok(Some(f)),
+                        None => user(p.amproc),
+                    },
                 })
                 .transpose()?
                 .flatten()

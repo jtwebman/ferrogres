@@ -24,6 +24,11 @@ explain (costs off) select b, count(*) from pp group by b having count(*) > 10 o
 explain (costs off) select * from pp where b = 3 order by a;
 select * from pp where b = 3 order by a limit 3;
 explain (costs off) select * from pp where b = 3 limit 3;
+-- P1-309: SRFs postponed past a Gather Merge's Sort (a Result over it)
+explain (verbose, costs off)
+select generate_series(1, b), array(select generate_series(1, b)) from pp order by a;
+explain (verbose, costs off) select generate_series(1, b), b + 1 from pp order by a;
+select generate_series(1, b), b + 1 from pp where a < 4 order by a;
 explain (verbose, costs off) select pp_restricted(a) from pp where b = 3;
 explain (costs off) select sum(pp_restricted(a)) from pp;
 explain (costs off) select count(*) from pp_temp;

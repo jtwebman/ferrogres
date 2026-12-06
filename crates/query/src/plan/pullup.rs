@@ -1522,17 +1522,7 @@ pub(super) fn flatten_simple_union_all(cat: &CatalogSnapshot, q: &mut Query) {
     sq.limit_count = None;
     sq.limit_with_ties = false;
     sq.cte_list.clear();
-    // ponytail: only when a leaf stays a subquery member with hidden
-    // (resjunk) columns, which shows its Subquery Scan; the others keep
-    // the set operation plan, whose Parallel Append over the leaves and
-    // LIMIT pass-down the appendrel's subquery members don't have yet.
-    let Some(leaves) = union_all_leaves(cat, &sq) else {
-        return;
-    };
-    if !leaves.iter().any(|l| {
-        l.member.is_some()
-            && matches!(&l.rte.kind, RteKind::Subquery(lq) if lq.target_list.iter().any(|t| t.resjunk))
-    }) {
+    if union_all_leaves(cat, &sq).is_none() {
         return;
     }
     q.rtable.push(copy);

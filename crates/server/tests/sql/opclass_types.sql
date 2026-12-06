@@ -161,3 +161,25 @@ create index tu_r on tu (r);
 select id from tu order by r, id;
 select id from tu where r >= '[1.5,2)' order by r, id;
 select array_sort(array['[3.5,4)', '[1,2)']::myrange[]);
+
+-- P1-309: a btree opclass whose comparison is a user SQL function (reversed
+-- order): build, insert, unique check, index scans.
+create function rev_cmp(int4, int4) returns int language sql as
+$$ select case when $1 < $2 then 1 when $1 > $2 then -1 else 0 end $$;
+create operator class int4_rev_ops for type int4 using btree as
+  operator 1 > (int4, int4), operator 2 >= (int4, int4),
+  operator 3 = (int4, int4), operator 4 <= (int4, int4),
+  operator 5 < (int4, int4), function 1 rev_cmp(int4, int4);
+create table rv (i int4);
+insert into rv select generate_series(1, 50);
+create unique index rv_i on rv (i int4_rev_ops);
+insert into rv values (60), (0);
+insert into rv values (7);
+set enable_seqscan = off;
+set enable_bitmapscan = off;
+explain (costs off) select i from rv where i > 45;
+select i from rv where i > 45;
+select i from rv where i between 3 and 6;
+select i from rv order by i desc limit 3;
+reset enable_seqscan;
+reset enable_bitmapscan;

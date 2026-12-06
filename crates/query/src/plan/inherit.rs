@@ -1099,6 +1099,20 @@ impl Planner<'_, '_> {
             || !q.distinct_clause.is_empty()
             || !q.group_clause.is_empty()
             || self.join_wants.contains_key(&rti);
+        // set_subquery_pathlist: the parent's tuple_fraction goes down when
+        // it has no joining, aggregation or sorting to do
+        let limit = (q.limit_count.is_some() || q.limit_offset.is_some())
+            .then(|| super::cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()))
+            .filter(|l| {
+                l.1.is_some()
+                    && !q.has_aggs
+                    && q.group_clause.is_empty()
+                    && q.grouping_sets.is_empty()
+                    && q.having_qual.is_none()
+                    && q.distinct_clause.is_empty()
+                    && q.sort_clause.is_empty()
+                    && matches!(q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti)
+            });
         let mut params: Vec<(usize, Expr)> = Vec::new();
         for c in self.inh[&rti].clone() {
             let rte = q.rte(c.rti);
@@ -1158,6 +1172,7 @@ impl Planner<'_, '_> {
             for sub in variants {
                 self.g.choose_plan_name(&rte.eref.aliasname, false);
                 self.g.run_conds = run_conds.clone();
+                self.g.limit_hint = limit;
                 let (child, pp, level) = super::plan_child(self.g, &sub)?;
                 self.g.level_subs.last_mut().expect("level").push(level);
                 let mut pp: Vec<(usize, Expr)> = pp.into_iter().map(|(e, id)| (id, e)).collect();
@@ -1397,10 +1412,13 @@ impl Planner<'_, '_> {
                         }
                         plan
                     };
-                    let paths = (subs.iter())
+                    let paths: Vec<_> = (subs.iter())
                         .map(|(p, k)| (project(p), k.clone()))
                         .collect();
-                    return Ok((paths, None));
+                    let partial = paths
+                        .first()
+                        .and_then(|(p, _)| super::parallel::ungather(self.cat, p));
+                    return Ok((paths, partial));
                 }
                 let seq = Plan::SeqScan {
                     parallel: 0,
