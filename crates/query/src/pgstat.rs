@@ -981,7 +981,12 @@ impl Local {
         let (h, r) = std::mem::take(&mut self.io_pend);
         s.fixed.hits += h;
         s.fixed.reads += r;
-        for (a, b) in s.fixed.slru_zeroed.iter_mut().zip(self.slru_zeroed.iter_mut()) {
+        for (a, b) in s
+            .fixed
+            .slru_zeroed
+            .iter_mut()
+            .zip(self.slru_zeroed.iter_mut())
+        {
             *a += std::mem::take(b);
         }
         let mut d = DbEntry::default();
@@ -1123,7 +1128,9 @@ impl Local {
             }
             return snap.store.fixed.clone();
         }
-        snap.fixed.get_or_insert_with(|| hub.store().fixed.clone()).clone()
+        snap.fixed
+            .get_or_insert_with(|| hub.store().fixed.clone())
+            .clone()
     }
 
     /// `pgstat_fetch_stat_tabentry`.
