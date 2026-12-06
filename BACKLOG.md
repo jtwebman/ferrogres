@@ -1809,6 +1809,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: regress with (29 hunks): mostly the same rows in a different order (e.g. graph search with SEARCH/CYCLE arrays) — stock's order comes from nodeRecursiveunion.c (working table appended in order, intermediate table swap) and the join plan inside the recursive term. Find why ours differs (plan shape inside the recursive term? hash table iteration order? worktable order?) and match stock where it is deterministic in stock. Also sqljson_jsontable's 1 row-order hunk if it shares a cause.
 - done when: with's row-order hunks match (or each remaining one is explained).
 
+### P1-264 planner: inline / constant-fold non-set functions called in FROM (join, rangefuncs EXPLAIN)
+- status: todo
+- deps: P1-259
+- owns: crates/query/src/planner/inline.rs
+- done when: join regress hunks with `mki8`/`mki4`/`f_immutable_int4` in FROM match (stock folds the call to a Result/Function Call and drops the RTE: prepjointree.c preprocess_function_rtes / inline_function); set-op hashed vs sorted choice accounts for a final ORDER BY (prepunion.c). Low priority: EXPLAIN-only.
+
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
 - note: LockWait.before_wait runs once before sleeping (xact_wait, acquire_as incl. spec tokens; lock-table mutex released). Session keeps a cloned socket; stream_rows writes into a shared per-session buffer; the hook flushes buffered output + queued PL notices only when there are notices. query::Session::notices is Rc<RefCell<Vec>>. Stock test notice_before_lock_wait (psql). eval-plan-qual-trigger, insert-conflict-specconflict pass; eval-plan-qual differs only in a plan shape. Gaps: only PL notices (query.notices) are sent at a wait; client_min_messages captured at statement start; fastpath notices during a wait bypass its capture buffer.
