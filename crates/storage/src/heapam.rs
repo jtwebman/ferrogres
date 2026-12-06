@@ -35,7 +35,9 @@ use types::Datum;
 
 /// `heap_form_tuple` + the size check of `RelationGetBufferForTuple`, with
 /// the header `heap_prepare_insert` gives: xmin, cmin, invalid xmax.
-/// `rewrite`: see [`insert_rewrite`].
+/// `rewrite`: see [`insert_rewrite`]. `reuse`: an UPDATE's
+/// [`crate::toast::unchanged_externals`].
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     x: &Transaction,
     rel: RelFileLocator,
