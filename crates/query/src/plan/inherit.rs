@@ -215,10 +215,22 @@ pub(super) fn expand_inherited_tables(
                 resjunk: true,
             },
         );
-        // last, after the other tables' row marks and RETURNING's columns
+        // after the other tables' row marks and RETURNING's columns
         // (add_row_identity_columns runs at the expansion, after
-        // preprocess_targetlist)
-        q.target_list[at..].rotate_left(2);
+        // preprocess_targetlist), among the parents' tableoid marks in range
+        // table order (add_other_rels_to_query expands them in that order)
+        let ids: Vec<TargetEntry> = q.target_list.drain(at..at + 2).collect();
+        let rti = q.result_relation;
+        let tail = (q.target_list.iter())
+            .position(|t| {
+                t.resjunk
+                    && t.resname
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with("tableoid"))
+                    && matches!(&t.expr, Expr::Var(v) if v.varno > rti)
+            })
+            .unwrap_or(q.target_list.len());
+        q.target_list.splice(tail..tail, ids);
         super::renumber_junk(&mut q.target_list);
     }
     Ok((out, mid_out))

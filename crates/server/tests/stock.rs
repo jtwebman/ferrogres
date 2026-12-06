@@ -12738,6 +12738,18 @@ fn lateral_partial() {
     );
 }
 
+/// `sql/modify_row_layout.sql` (P1-296: UPDATE/DELETE junk columns in
+/// stock's order, read by the executor where the planner put them; join
+/// output columns in the join relation's order).
+#[test]
+fn modify_row_layout() {
+    difftest_file(
+        "modify_row_layout.sql",
+        include_str!("sql/modify_row_layout.sql"),
+        15,
+    );
+}
+
 /// `sql/self_join_elim.sql` (P1-233: an inner self-join on a unique key is
 /// one scan; not across outer joins, differing row marks, the result
 /// relation or TABLESAMPLE).

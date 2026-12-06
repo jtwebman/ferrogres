@@ -1640,7 +1640,7 @@ impl<'c> Plain<'c, '_> {
             relid,
             rti,
             attnums,
-            nmarks,
+            row: rl,
             epq_marks,
             child,
             children,
@@ -1679,22 +1679,16 @@ impl<'c> Plain<'c, '_> {
                     }
                     _ => {
                         let mut row = input;
-                        // the row identity: ctid before the other tables' marks and
-                        // RETURNING's columns; an inheritance tree's tableoid and
-                        // ctid last
-                        let inherited = (!children.is_empty())
-                            .then(|| (row.pop().flatten(), row.pop().flatten()));
-                        extra_row = row.split_off(row.len() - nextras);
-                        let marks = row.split_off(row.len() - nmarks);
+                        extra_row = row[rl.extras..rl.extras + nextras].to_vec();
                         copies = (epq_marks.iter())
-                            .map(|&(r, i, copy)| (r, marks[i].clone(), copy))
+                            .map(|&(r, i, copy)| (r, row[rl.marks + i].clone(), copy))
                             .collect();
-                        let (ctid, tableoid) = match inherited {
-                            Some((ctid, tableoid)) => {
-                                (ctid.expect("ctid"), tableoid.expect("tableoid").as_oid())
-                            }
-                            None => (row.pop().flatten().expect("ctid"), *relid),
+                        let ctid = row[rl.rowid].take().expect("ctid");
+                        let tableoid = match rl.tableoid.filter(|_| !children.is_empty()) {
+                            Some(i) => row[i].as_ref().expect("tableoid").as_oid(),
+                            None => *relid,
                         };
+                        row.truncate(attnums.len());
                         let tid = tid_of(&ctid);
                         // The old row, with the new values over it (UPDATE), or
                         // for RETURNING (DELETE).
@@ -2945,7 +2939,7 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         returning,
         child,
         wcos,
-        nmarks,
+        row: rl,
         ..
     } = plan
     else {
@@ -2999,9 +2993,9 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
                 (Some(row), None, Vec::new())
             }
             _ => {
-                let extra = input.split_off(input.len() - nx);
-                input.truncate(input.len() - nmarks);
-                let whole = input.pop().flatten().expect("the old row");
+                let extra = input[rl.extras..rl.extras + nx].to_vec();
+                let whole = input[rl.rowid].take().expect("the old row");
+                input.truncate(attnums.len());
                 let old = super::record::deform_io(&cx.io, &whole)?.vals;
                 let new = (*operation == CmdType::Update).then(|| {
                     let mut row = old.clone();
