@@ -2575,7 +2575,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-144 catalog snapshot reload under the global Catalogs mutex
-- status: todo
+- status: doing (p1-144)
 - deps: P1-140
 - owns: crates/server/src/main.rs (Catalogs), crates/catalog (snapshot load/merge)
 - do: a commit that changes shared catalogs (CREATE/ALTER DATABASE, roles) clears every cached catalog snapshot, and the next `Catalogs::get` reloads the whole snapshot while holding the map mutex; DDL merges also run under it (100–300 ms waits for all sessions under the regress schedule, found by P1-140). Reread only the shared catalogs on such commits, and/or load outside the lock with a generation check.
