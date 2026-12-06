@@ -1055,19 +1055,19 @@ impl SqlFnCall {
                 fresh = false;
                 continue;
             }
-            if !body.readonly {
-                // CommandCounterIncrement, then a new snapshot (READ
-                // COMMITTED) or the old one with the new command id.
-                cx.xact.command_counter_increment().map_err(ctx)?;
-                if !fresh && !cx.xact_snapshot {
-                    snap = cx.xact.snapshot();
-                }
-                fresh = true;
-                snap.curcid = cx.xact.command_id(false);
-            }
             let last = i + 1 == n;
             let mut rows = Vec::new();
             for (k, step) in p.steps.iter().enumerate() {
+                if !body.readonly {
+                    // CommandCounterIncrement, then a new snapshot (READ
+                    // COMMITTED) or the old one with the new command id.
+                    cx.xact.command_counter_increment().map_err(ctx)?;
+                    if !fresh && !cx.xact_snapshot {
+                        snap = cx.xact.snapshot();
+                    }
+                    fresh = true;
+                    snap.curcid = cx.xact.command_id(false);
+                }
                 let r = self
                     .run_statement(step, cx, &io, &snap, &vals, last && !all)
                     .map_err(ctx)?;

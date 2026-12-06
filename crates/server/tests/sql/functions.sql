@@ -120,3 +120,12 @@ select fr_upd();
 select data from fr_t order by f1;
 drop table fr_t, fr_log cascade;
 drop function fr_ins(text), fr_ins1(text), fr_upd();
+
+-- the rule's UPDATE sees the row the INSERT wrote (CommandCounterIncrement between queries)
+create table fr_u(id int, n int default 0);
+create rule fr_upd_also as on insert to fr_u do also update fr_u set n = 7 where id = new.id;
+create function fr_ins_u(int) returns void as $$ insert into fr_u(id) values($1) $$ language sql;
+select fr_ins_u(1);
+select * from fr_u;
+drop table fr_u cascade;
+drop function fr_ins_u(int);
