@@ -128,14 +128,28 @@ fn page_split(redo: &mut Redo, r: &Rec) -> Result<()> {
             continue;
         };
         let p = &mut p[..];
-        init_page(p, if origleaf && blk != GIST_ROOT_BLKNO { F_LEAF } else { 0 });
+        init_page(
+            p,
+            if origleaf && blk != GIST_ROOT_BLKNO {
+                F_LEAF
+            } else {
+                0
+            },
+        );
         fill_buffer(p, &items)?;
         set_nsn(p, orignsn);
         if blk == GIST_ROOT_BLKNO {
             set_rightlink(p, INVALID_BLOCK);
         } else {
             let last = i == npage - 1;
-            set_rightlink(p, if last { origrlink } else { next.unwrap_or(INVALID_BLOCK) });
+            set_rightlink(
+                p,
+                if last {
+                    origrlink
+                } else {
+                    next.unwrap_or(INVALID_BLOCK)
+                },
+            );
             if !last && !rootsplit && markfollowright {
                 set_flags(p, flags(p) | F_FOLLOW_RIGHT);
             }
