@@ -2566,8 +2566,19 @@ fn sort_keys(
                     "DISTINCT of a type that cannot be sorted",
                 ));
             }
-            let col = sort_group_col(tlist, sc);
-            let k = sort_key(cat, sc, col, Some(tlist[col].expr.collation()))?;
+            let mut col = sort_group_col(tlist, sc);
+            let coll = tlist[col].expr.collation();
+            // prepare_sort_from_pathkeys: the first tlist item matching the
+            // key's EC member, relabels stripped (find_ec_member_matching_expr)
+            if let Expr::Relabel(r) = &tlist[col].expr
+                && let Expr::Var(_) = cost::strip(&r.arg)
+            {
+                let key = cost::strip(&r.arg);
+                col = (tlist.iter())
+                    .position(|t| cost::strip(&t.expr) == key)
+                    .unwrap_or(col);
+            }
+            let k = sort_key(cat, sc, col, Some(coll))?;
             Ok(k)
         })
         .collect()
