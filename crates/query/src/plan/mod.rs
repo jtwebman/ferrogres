@@ -703,7 +703,9 @@ fn cte_pathkeys(
     }
     for i in 0..ind.indnkeyatts as usize {
         let (Some(pos), Some(opc)) = (
-            outcols.iter().position(|&c| c > 0 && Some(&c) == ind.indkey.get(i)),
+            outcols
+                .iter()
+                .position(|&c| c > 0 && Some(&c) == ind.indkey.get(i)),
             ind.indclass.get(i).and_then(|&c| cat.opclass(c)),
         ) else {
             break;

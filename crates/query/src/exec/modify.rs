@@ -1724,7 +1724,7 @@ impl<'c> Plain<'c, '_> {
                 let target_rti = (result_rtis.iter().rev())
                     .find(|r| r.0 == tableoid)
                     .map_or(*rti, |r| r.1);
-                let Some(r) = epq_row(cx, child, &result_rtis, target_rti, ntid, &copies)? else {
+                let Some(r) = epq_row(cx, child, result_rtis, target_rti, ntid, &copies)? else {
                     continue 'rows;
                 };
                 cx.epq.latest.set(Some((tableoid, ntid)));
@@ -1830,6 +1830,7 @@ struct MergeActionState<'p> {
 
 /// MERGE (`ExecMerge`, `ExecMergeMatched`, `ExecMergeNotMatched`): per
 /// joined row, the first action of its kind whose condition holds.
+#[allow(clippy::too_many_arguments)]
 fn run_merge<'c>(
     cx: &ExecCx<'c>,
     mt: &mut Mt<'c, '_>,
@@ -1944,13 +1945,13 @@ fn run_merge<'c>(
     }
     if let Some(rt) = &mt.main.trigs {
         if has(Cmd::Insert) {
-            rt.before_statement_once(cx, &mut mt.after, INSERT, None)?;
+            rt.before_statement_once(cx, &mt.after, INSERT, None)?;
         }
         if has(Cmd::Update) {
-            rt.before_statement_once(cx, &mut mt.after, UPDATE, Some(&upd_cols))?;
+            rt.before_statement_once(cx, &mt.after, UPDATE, Some(&upd_cols))?;
         }
         if has(Cmd::Delete) {
-            rt.before_statement_once(cx, &mut mt.after, DELETE, None)?;
+            rt.before_statement_once(cx, &mt.after, DELETE, None)?;
         }
     }
     let mut node = init(cx, child)?;
@@ -2271,6 +2272,7 @@ impl<'c> Mt<'c, '_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write(
         &mut self,
         cx: &ExecCx<'c>,

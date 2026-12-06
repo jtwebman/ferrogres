@@ -824,10 +824,8 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         }
         _ => n,
     };
-    Ok(match cx.select_after.borrow().is_some() && std::ptr::eq(plan, cx.root) {
-        true => Node::Finish(Box::new(n)),
-        false => n,
-    })
+    let finish = cx.select_after.borrow().is_some() && std::ptr::eq(plan, cx.root);
+    Ok(if finish { Node::Finish(Box::new(n)) } else { n })
 }
 
 /// execScan.h `ExecScanFetch` under EvalPlanQual: a scan of a relation
