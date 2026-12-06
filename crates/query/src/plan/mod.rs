@@ -407,6 +407,10 @@ struct Glob<'a> {
     param_log: Vec<(usize, usize)>,
     /// [`Planned::cte_params`].
     cte_params: Vec<Vec<usize>>,
+    /// The PlaceHolderVar outputs of the levels' RESULT entries with
+    /// sublinks ([`convert_level_sublinks`]): (level, rti, attno,
+    /// expression, the copies converted so far).
+    phv_cols: Vec<(usize, usize, i16, Expr, Vec<Expr>)>,
 }
 
 impl Glob<'_> {
@@ -552,6 +556,7 @@ fn plan_inner<'a>(
         parallel_ok: parallel::mode_ok(cat, env, q),
         param_log: Vec::new(),
         cte_params: Vec::new(),
+        phv_cols: Vec::new(),
     };
     let (plan, _) = plan_query(&mut g, q)?;
     let plan = parallel::debug_gather(cat, env, g.parallel_ok, plan);
@@ -1326,8 +1331,132 @@ fn replace_correlation(g: &mut Glob, e: &mut Expr) {
     }
 }
 
+/// The level's sublinks become SubPlans (`preprocess_expression`'s
+/// `SS_process_sublinks`, the target list as one expression).
+///
+/// Under grouping sets a FROM-less subquery kept in FROM is stock's
+/// RTE_RESULT whose outputs are PlaceHolderVars of this level
+/// (prepjointree.c `REPLACE_WRAP_ALL`): each copy of an output with a
+/// sublink makes its own SubPlan here, first the copies inside sublink
+/// subqueries (planner.c `preprocess_subquery_phvs`), then the others in
+/// order. The RESULT's Result computes the last (the GROUP entry's, the
+/// one `build_base_rel_tlists` meets); all show as this level's InitPlans.
+// ponytail: the last copy, not the first the target list reads, for an
+// output that isn't grouped by
+fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
+    let base = g.phv_cols.len();
+    if !q.grouping_sets.is_empty() {
+        let mut rels = BTreeSet::new();
+        for n in &q.jointree.fromlist {
+            rels_of(n, &mut rels);
+        }
+        for r in rels {
+            let rte = q.rte(r);
+            let RteKind::Subquery(sub) = &rte.kind else {
+                continue;
+            };
+            if !sub.jointree.fromlist.is_empty()
+                || rte.security_barrier
+                || !sublinks::is_simple(g.cat, sub)
+            {
+                continue;
+            }
+            for t in sub.target_list.iter().filter(|t| !t.resjunk) {
+                let (mut link, mut outer) = (false, false);
+                walk_expr(&t.expr, 0, &mut |e, d| {
+                    match e {
+                        Expr::SubLink(_) => link |= d == 0,
+                        Expr::Var(v) => outer |= v.varlevelsup > d,
+                        _ => {}
+                    }
+                    true
+                });
+                if link && !outer {
+                    let l = g.level();
+                    g.phv_cols.push((l, r, t.resno, t.expr.clone(), Vec::new()));
+                }
+            }
+        }
+    }
+    if g.phv_cols.len() == base {
+        for e in q.exprs_mut() {
+            convert_sublinks(g, e)?;
+        }
+        return Ok(());
+    }
+    let ntl = q.target_list.len();
+    let mut es = q.exprs_mut();
+    let mut i = 0;
+    while i < es.len() {
+        let j = if i == 0 && ntl > 0 { ntl } else { i + 1 };
+        // the copies inside sublink subqueries
+        let mut hits = Vec::new();
+        for e in &es[i..j] {
+            walk_expr(e, 0, &mut |e, d| {
+                if let Expr::Var(v) = e
+                    && d > 0
+                    && v.varlevelsup == d
+                    && let Some(c) = (g.phv_cols[base..].iter())
+                        .find(|c| (c.1, c.2) == (v.varno, v.varattno))
+                {
+                    hits.push(c.3.clone());
+                }
+                true
+            });
+        }
+        for mut h in hits {
+            convert_sublinks(g, &mut h)?;
+            init_plans_shown(g, &h);
+        }
+        for e in &mut es[i..j] {
+            convert_sublinks(g, e)?;
+        }
+        i = j;
+    }
+    drop(es);
+    for (_, r, a, _, mut copies) in g.phv_cols.split_off(base) {
+        for c in &copies {
+            init_plans_shown(g, c);
+        }
+        let (Some(used), RteKind::Subquery(sub)) = (copies.pop(), &mut q.rtable[r - 1].kind)
+        else {
+            continue;
+        };
+        if let Some(t) = sub.target_list.iter_mut().find(|t| t.resno == a) {
+            t.expr = used;
+        }
+    }
+    Ok(())
+}
+
+/// `e`'s InitPlans shown at the level's top (`SS_attach_initplans`), read
+/// or not.
+fn init_plans_shown(g: &mut Glob, e: &Expr) {
+    let dead = g.level_dead.last_mut().expect("level");
+    walk_expr(e, 0, &mut |e, _| {
+        if let Expr::SubPlan(sp) = e
+            && crate::explain::is_init_plan(sp)
+            && !dead.iter().any(|d| d.plan_id == sp.plan_id)
+        {
+            dead.push((**sp).clone());
+        }
+        true
+    });
+}
+
 /// Each SubLink in `e` becomes a SubPlan.
 fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
+    // a copy of a RESULT entry's PlaceHolderVar ([`convert_level_sublinks`])
+    if let Expr::Var(v) = e
+        && v.varlevelsup == 0
+        && let Some(i) = (g.phv_cols.iter())
+            .position(|c| (c.0, c.1, c.2) == (g.level(), v.varno, v.varattno))
+    {
+        let mut c = g.phv_cols[i].3.clone();
+        convert_sublinks(g, &mut c)?;
+        g.phv_cols[i].4.push(c);
+        return Ok(());
+    }
     for c in e.children_mut() {
         convert_sublinks(g, c)?;
     }
@@ -1393,9 +1522,12 @@ fn make_subplan(g: &mut Glob, e: &mut Expr, name: Option<&str>) -> Result<()> {
     }
     let (par_params, mut args): (Vec<usize>, Vec<Expr>) =
         pp.into_iter().map(|(e, id)| (id, e)).unzip();
+    // (a PlaceHolderVar in them is the level's own, converted there)
+    let phv_cols = std::mem::take(&mut g.phv_cols);
     for a in &mut args {
         convert_sublinks(g, a)?;
     }
+    g.phv_cols = phv_cols;
     let use_hash_table = s.sub_link_type == SubLinkType::Any
         && par_params.is_empty()
         && subplan_is_hashable(g, &plan, level)
@@ -1888,9 +2020,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     for e in q.exprs_mut() {
         replace_correlation(g, e);
     }
-    for e in q.exprs_mut() {
-        convert_sublinks(g, e)?;
-    }
+    convert_level_sublinks(g, &mut q)?;
     // After preprocessing, so the GROUP BY expressions' subplans are made
     // once (subquery_planner); then the projection above the grouping
     // matches them again (setrefs.c).
