@@ -7,8 +7,10 @@
 //! EXISTS (...)` an anti join. The joins stack on top of the FROM list in
 //! the order the conjuncts come; the join search reorders them.
 //!
+//! `NOT IN` becomes an anti join when neither side can be NULL.
+//!
 //! ponytail: only the WHERE (not JOIN/ON quals) of a SELECT, UPDATE,
-//! DELETE or MERGE, no `NOT IN` (PG 19 proves non-nullness first), no
+//! DELETE or MERGE, no
 //! VALUES-to-array conversion (`x IN (VALUES ...)` of constants stays a
 //! subplan), and a subquery is flattened only if it is the IN's own and
 //! simple; a correlated IN subquery that isn't simple stays a subplan.
@@ -20,6 +22,9 @@ use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use parser::ast::{BoolExprType, JoinType};
 use std::collections::BTreeSet;
+use storage::Oid;
+
+const BTREE_AM_OID: Oid = 403;
 
 /// `pull_up_sublinks` on `q`'s WHERE.
 pub(super) fn pull_up_sublinks(cat: &CatalogSnapshot, q: &mut Query) {
@@ -47,11 +52,14 @@ pub(super) fn pull_up_sublinks(cat: &CatalogSnapshot, q: &mut Query) {
                 convert_exists(cat, q, s, false, &available).map(|j| (j, None))
             }
             Expr::SubLink(s) if s.sub_link_type == SubLinkType::Any => {
-                convert_any(cat, q, s, &available).map(|(j, rti)| (j, Some(rti)))
+                convert_any(cat, q, s, false, &available).map(|(j, rti)| (j, Some(rti)))
             }
             Expr::Bool(b) if b.boolop == BoolExprType::Not => match &b.args[0] {
                 Expr::SubLink(s) if s.sub_link_type == SubLinkType::Exists => {
                     convert_exists(cat, q, s, true, &available).map(|j| (j, None))
+                }
+                Expr::SubLink(s) if s.sub_link_type == SubLinkType::Any => {
+                    convert_any(cat, q, s, true, &available).map(|(j, rti)| (j, Some(rti)))
                 }
                 _ => None,
             },
@@ -284,15 +292,20 @@ fn convert_exists(
     })
 }
 
-/// `convert_ANY_sublink_to_join` (never under NOT): the subquery becomes
-/// a range table entry; the join and that entry's rtindex.
+/// `convert_ANY_sublink_to_join` (`under_not`: NOT IN, an anti join,
+/// only if nothing on either side can be NULL): the subquery becomes a
+/// range table entry; the join and that entry's rtindex.
 fn convert_any(
     cat: &CatalogSnapshot,
     q: &mut Query,
     s: &SubLink,
+    under_not: bool,
     available: &BTreeSet<usize>,
 ) -> Option<(JoinTree, usize)> {
     let sub = &s.subselect;
+    if under_not && (!testexpr_not_nullable(cat, q, s) || !outputs_not_nullable(cat, sub)) {
+        return None;
+    }
     if !query_level_varnos(sub, 1).is_subset(available) {
         return None;
     }
@@ -337,17 +350,185 @@ fn convert_any(
             colnames,
         },
     ));
+    let rtindex = if under_not { add_antijoin_rte(q) } else { 0 };
     Some((
         JoinTree {
-            jointype: JoinType::Semi,
+            jointype: if under_not {
+                JoinType::Anti
+            } else {
+                JoinType::Semi
+            },
             larg: JoinNode::Rel(0),
             rarg: JoinNode::Rel(rti),
             quals: Some(quals),
-            rtindex: 0,
+            rtindex,
             info: Default::default(),
         },
         rti,
     ))
+}
+
+/// `sublink_testexpr_is_not_nullable`: the NOT IN's comparisons are
+/// operators of a btree or hash family (`op_is_safe_index_member`) between
+/// non-nullable outer expressions and the bare subquery outputs.
+fn testexpr_not_nullable(cat: &CatalogSnapshot, q: &Query, s: &SubLink) -> bool {
+    let safe = |opno: Oid| {
+        cat.amops_of(opno)
+            .any(|a| a.amopmethod == BTREE_AM_OID || a.amopmethod == super::HASH_AM_OID)
+    };
+    let mut pairs: Vec<(&Expr, &Expr)> = Vec::new();
+    let op = |e: &Expr| matches!(e, Expr::Op(o) if o.args.len() == 2 && safe(o.opno));
+    let Some(test) = s.testexpr.as_ref() else {
+        return false;
+    };
+    match test {
+        Expr::Op(o) if op(test) => pairs.push((&o.args[0], &o.args[1])),
+        Expr::Bool(b) if b.boolop != BoolExprType::Not => {
+            for a in &b.args {
+                let Expr::Op(o) = a else { return false };
+                if !op(a) {
+                    return false;
+                }
+                pairs.push((&o.args[0], &o.args[1]));
+            }
+        }
+        Expr::RowCompare(rc) if rc.opnos.iter().all(|&o| safe(o)) => {
+            pairs.extend(rc.largs.iter().zip(&rc.rargs));
+        }
+        _ => return false,
+    }
+    // every inner operand a possibly-relabeled sublink Param
+    let bare = |mut e: &Expr| {
+        while let Expr::Relabel(r) = e {
+            e = &r.arg;
+        }
+        matches!(e, Expr::Param(p) if p.paramkind == ParamKind::Sublink)
+    };
+    let mut nulled = BTreeSet::new();
+    (q.jointree.fromlist.iter()).for_each(|n| super::nullable(n, &mut nulled));
+    pairs
+        .iter()
+        .all(|(l, r)| bare(r) && nonnullable(cat, q, &nulled, &flatten_aliases(q, l)))
+}
+
+/// `query_outputs_are_not_nullable`: every output column of `sub` is
+/// provably non-NULL (NOT NULL columns not nulled by outer joins, or Vars
+/// a strict WHERE / inner ON qual rejects NULLs of).
+fn outputs_not_nullable(cat: &CatalogSnapshot, sub: &Query) -> bool {
+    if sub.set_operations.is_some() || !sub.grouping_sets.is_empty() {
+        return false;
+    }
+    let mut nulled = BTreeSet::new();
+    (sub.jointree.fromlist.iter()).for_each(|n| super::nullable(n, &mut nulled));
+    let mut safe_vars: Option<Vec<(usize, i16)>> = None;
+    for t in sub.target_list.iter().filter(|t| !t.resjunk) {
+        let mut e = &t.expr;
+        while let Expr::Relabel(r) = e {
+            e = &r.arg;
+        }
+        let e = flatten_aliases(sub, e);
+        if nonnullable(cat, sub, &nulled, &e) {
+            continue;
+        }
+        let Expr::Var(v) = &e else { return false };
+        if v.varlevelsup != 0 {
+            return false;
+        }
+        let vars = safe_vars.get_or_insert_with(|| {
+            let mut quals = Vec::new();
+            safe_quals(&sub.jointree.fromlist, &mut quals);
+            quals.extend(sub.jointree.quals.iter().cloned());
+            (quals.iter())
+                .flat_map(|q| {
+                    super::outerjoin::nonnullable_of(cat, sub, Some(&flatten_aliases(sub, q)))
+                })
+                .collect()
+        });
+        if !vars.contains(&(v.varno, v.varattno)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `find_subquery_safe_quals`: the ON quals of joins not below the
+/// nullable side of an outer join.
+fn safe_quals(list: &[JoinNode], out: &mut Vec<Expr>) {
+    for n in list {
+        let JoinNode::Join(j) = n else { continue };
+        match j.jointype {
+            JoinType::Inner => {
+                safe_quals(std::slice::from_ref(&j.larg), out);
+                safe_quals(std::slice::from_ref(&j.rarg), out);
+                out.extend(j.quals.iter().cloned());
+            }
+            JoinType::Left | JoinType::Semi | JoinType::Anti => {
+                safe_quals(std::slice::from_ref(&j.larg), out)
+            }
+            JoinType::Right => safe_quals(std::slice::from_ref(&j.rarg), out),
+            _ => {}
+        }
+    }
+}
+
+/// `flatten_join_alias_vars` and `flatten_group_exprs` of `e`.
+fn flatten_aliases(q: &Query, e: &Expr) -> Expr {
+    let mut e = e.clone();
+    crate::nodes::read::map_vars(&mut e, 0, &mut |v, d| {
+        if v.varlevelsup != d || v.varattno <= 0 {
+            return None;
+        }
+        let k = v.varattno as usize - 1;
+        let x = match &q.rte(v.varno).kind {
+            RteKind::Group { exprs } => exprs.get(k)?,
+            RteKind::Join { aliasvars, .. } => aliasvars.get(k)?,
+            _ => return None,
+        };
+        Some(crate::nodes::read::level_copy(&flatten_aliases(q, x), d))
+    });
+    e
+}
+
+/// `expr_is_nonnullable`: a NOT NULL column (`var_is_nonnullable`: of a
+/// relation without inheritance children, not nulled by an outer join of
+/// `q`'s, in `nulled`) or an expression of such that can't be NULL.
+fn nonnullable(cat: &CatalogSnapshot, q: &Query, nulled: &BTreeSet<usize>, e: &Expr) -> bool {
+    let nn = |e: &Expr| nonnullable(cat, q, nulled, e);
+    match e {
+        Expr::Var(v) => {
+            if v.varlevelsup != 0
+                || nulled.contains(&v.varno)
+                || v.varreturningtype != ReturningType::Default
+                || v.varattno == 0
+            {
+                return false;
+            }
+            if v.varattno < 0 {
+                return true;
+            }
+            let RteKind::Relation {
+                relid,
+                relkind,
+                inh,
+            } = q.rte(v.varno).kind
+            else {
+                return false;
+            };
+            if inh && relkind != b'p' && cat.rel(relid).is_some_and(|r| r.relhassubclass) {
+                return false;
+            }
+            cat.attribute(relid, v.varattno).is_some_and(|a| {
+                cat.att_not_null_valid(a) && !(relkind == b'p' && a.attgenerated == b'v')
+            })
+        }
+        Expr::Const(k) => k.value.is_some(),
+        Expr::Coalesce(c) => c.args.iter().any(nn),
+        Expr::MinMax(m) => m.args.iter().any(nn),
+        Expr::Case(c) => nn(&c.defresult) && c.args.iter().all(|w| nn(&w.result)),
+        Expr::Array(_) | Expr::NullTest(_) | Expr::BooleanTest(_) => true,
+        Expr::Relabel(r) => nn(&r.arg),
+        _ => false,
+    }
 }
 
 /// `convert_testexpr`: the sublink's output Params become `f`'s Vars.
@@ -439,7 +620,7 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
 /// The semi join whose right side is `rti`.
 fn find_semi(n: &mut JoinNode, rti: usize) -> Option<&mut JoinTree> {
     let JoinNode::Join(j) = n else { return None };
-    if j.jointype == JoinType::Semi && j.rarg == JoinNode::Rel(rti) {
+    if matches!(j.jointype, JoinType::Semi | JoinType::Anti) && j.rarg == JoinNode::Rel(rti) {
         return Some(j);
     }
     find_semi(&mut j.larg, rti)
