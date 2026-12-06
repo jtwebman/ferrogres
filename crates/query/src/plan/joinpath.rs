@@ -3751,7 +3751,16 @@ impl<'a> Solver<'_, 'a> {
                     Some(pw)
                 }
                 (Item::Outer(_), None) => None,
-                (it, _) => self.base_pw(it, 1 << k)?,
+                // (a semi join's RHS of more than one table: its join's)
+                (it, opw) => match (self.base_pw(it, 1 << k)?, it, opw) {
+                    (None, Item::Semi(_), Some(mut pw)) => {
+                        for c in pw.kids.iter_mut().flatten() {
+                            c.mask = 1 << k;
+                        }
+                        Some(pw)
+                    }
+                    (pw, ..) => pw,
+                },
             };
             rels.push(JoinRel {
                 mask: 1 << k,
@@ -5135,6 +5144,7 @@ impl Planner<'_, '_> {
         let mut alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let mut eager_alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
         let partial;
+        let pw_top;
         let mut kids: Vec<partwise::Kid> = Vec::new();
         // (the merged positions' solvers a search wanted: for the next one)
         let mut kids2: Vec<partwise::Kid> = Vec::new();
@@ -5182,13 +5192,12 @@ impl Planner<'_, '_> {
             };
             let lat = (&lateral, &lparams);
             if let Some(setup) = &pw {
-                kids =
-                    (0..setup.nparts)
-                        .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req, lat))
-                        .chain((setup.extra.iter()).map(|m| {
-                            partwise::Kid::with_map(m.clone(), &clauses, &members, &req, lat)
-                        }))
-                        .collect();
+                kids = (0..setup.nparts)
+                    .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req, lat))
+                    .chain((setup.extra.iter()).map(|m| {
+                        partwise::Kid::with_map(setup, m.clone(), &clauses, &members, &req, lat)
+                    }))
+                    .collect();
             }
             let pruning = env.enable.partition_pruning;
             let inh_rels: HashMap<usize, InhRel> = (param_inh.iter())
@@ -5308,15 +5317,16 @@ impl Planner<'_, '_> {
                 if !want.is_empty() && pass < 4 {
                     drop(solver);
                     pass += 1;
-                    kids2.extend(
-                        (want.into_iter())
-                            .map(|m| partwise::Kid::with_map(m, &clauses, &members, &req, lat)),
-                    );
+                    kids2.extend((want.into_iter()).map(|m| {
+                        let setup = pw.as_ref().expect("partitionwise");
+                        partwise::Kid::with_map(setup, m, &clauses, &members, &req, lat)
+                    }));
                     pvars.borrow_mut().clear();
                     next_param.set(g.nparams);
                     continue;
                 }
                 partial = (solver.top_partial.take().first()).map(|p| p.shape.clone());
+                pw_top = solver.pw_input();
                 // window functions with no window ORDER BY / PARTITION BY:
                 // every path goes up (create_window_paths, as
                 // pathkeys_count_contained_in(NIL, ..) holds for all), the
@@ -5401,6 +5411,7 @@ impl Planner<'_, '_> {
             .collect();
         // the cheapest partial path, for partial aggregation
         self.partial = partial.map(|s| b.build(&s));
+        self.pw_input = pw_top.map(|(s, keys, colls)| (b.build(&s), keys, colls));
         Ok(b.build(&best.shape))
     }
 }

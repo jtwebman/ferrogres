@@ -206,6 +206,9 @@ pub struct RteName {
     /// (inherit.rs): the index of its unused member entry, where stock's
     /// scan of that member takes its name (else 0).
     pub member: usize,
+    /// A sub-partitioned partition (an appendrel parent that is itself a
+    /// child): its Append's columns show as its first member's.
+    pub mid: bool,
 }
 
 impl RteName {
@@ -240,6 +243,14 @@ impl RteName {
             group: matches!(rte.kind, RteKind::Group { .. }),
             security_quals: rte.security_quals.clone(),
             member: 0,
+            mid: matches!(
+                rte.kind,
+                RteKind::Relation {
+                    relkind: b'p',
+                    inh: false,
+                    ..
+                }
+            ),
         }
     }
 }
@@ -564,6 +575,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
             group: false,
             security_quals: Vec::new(),
             member: 0,
+            mid: false,
         });
     }
     g.done_levels.push(Level {
@@ -1878,7 +1890,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
-    let inh = expand_inherited_tables(g.cat, &mut q, g.env)?;
+    let (inh, inh_mid) = expand_inherited_tables(g.cat, &mut q, g.env)?;
     let q = &q;
     let mut p = Planner {
         cat: g.cat,
@@ -1888,6 +1900,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         pushed: HashMap::new(),
         phv_quals: HashMap::new(),
         inh,
+        inh_mid,
         upper_needed: HashMap::new(),
         attr_needed: HashMap::new(),
         phv_only: HashSet::new(),
@@ -1910,6 +1923,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         partial: None,
         eager_inputs: Vec::new(),
         union_subs: HashMap::new(),
+        pw_input: None,
     };
     let cat = p.cat;
 
@@ -2545,6 +2559,9 @@ struct Planner<'a, 'g> {
     phv_quals: HashMap<usize, Vec<Expr>>,
     /// The member tables of each inheritance parent (`append_rel_list`).
     inh: HashMap<usize, Vec<InhChild>>,
+    /// A partitioned table's sub-partitioned partitions (at any depth),
+    /// over its columns: range table entries, not scanned.
+    inh_mid: HashMap<usize, Vec<InhChild>>,
     /// Attnums used above each relation's scan (`reltarget`).
     upper_needed: HashMap<usize, AttSet>,
     /// [`Level::attr_needed`].
@@ -2607,6 +2624,11 @@ struct Planner<'a, 'g> {
     /// Scans by member range table index (cheapest first, then sorted
     /// ones), with their pathkeys.
     union_subs: HashMap<usize, Vec<(Plan, Vec<indxpath::PathKey>)>>,
+    /// A partitionwise join search's top join: the Append of its child
+    /// joins' cheapest paths (each projected to its columns), its
+    /// partition key expressions (`partexprs`) and their collations, for
+    /// partitionwise aggregation.
+    pw_input: Option<(Plan, Vec<Vec<Expr>>, Vec<Oid>)>,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their

@@ -1,14 +1,15 @@
 //! Partitionwise aggregation (planner.c `create_partitionwise_grouping_paths`,
 //! `group_by_has_partkey`; allpaths.c `add_paths_to_append_rel` over the
-//! child grouped rels): a grouped query over a lone partitioned table is
-//! also planned as an Append of each partition's grouping (all of it when
+//! child grouped rels): a grouped query over a lone partitioned table (or a
+//! partitionwise join, its child joins as the partitions) is also planned as an Append of each partition's grouping (all of it when
 //! the GROUP BY has the partition key, else Partial Aggs finalized above).
 //!
 //! Each partition's grouping is planned by [`super::Planner::agg_one`] over
 //! its scan projected to the parent's columns, and then its expressions are
 //! translated to the partition's (`adjust_appendrel_attrs`).
 //!
-//! ponytail: one partitioning level, no parallel (Gather) or join inputs.
+//! ponytail: no parallel (Gather) plans, no eager aggregation inside child
+//! joins, sub-partitioned child joins grouped like leaves.
 
 use super::inherit::{child_attno, translate};
 use super::{PARTIAL_VARNO, Sorted, sort_group_col, sort_key};
@@ -38,6 +39,9 @@ fn group_by_has_partkey(groups: &[Expr], rti: usize, key: &crate::partition::Par
         })
     })
 }
+
+/// A member scan's candidate groupings (full, else partial).
+type LeafCands<'x> = &'x dyn Fn(&Plan, bool) -> Result<Vec<(Plan, Sorted)>>;
 
 impl super::Planner<'_, '_> {
     /// Whether a table partitioned below top table `relid` (range table
@@ -109,10 +113,13 @@ impl super::Planner<'_, '_> {
             ..
         }) = input
         else {
-            return Ok(Vec::new());
+            return self.join_pw_agg(input, top_quals);
         };
         let rti = *apprelid;
-        if rti == 0 || !merge.is_empty() {
+        if rti == 0 {
+            return self.join_pw_agg(input, top_quals);
+        }
+        if !merge.is_empty() {
             return Ok(Vec::new());
         }
         let RteKind::Relation {
@@ -134,12 +141,10 @@ impl super::Planner<'_, '_> {
             .collect();
         let full = group_by_has_partkey(&groups, rti, &key);
         // Sub-partitioned tables: stock's Appends flatten into one when
-        // every level groups fully, or the top one partially.
-        // ponytail: no mix of full and partial levels (it needs the
-        // sub-partitioned tables' range table entries)
-        if full && self.mixed_levels(rti, relid, &groups, &desc)? {
-            return Ok(Vec::new());
-        }
+        // every level groups fully, or the top one partially; a level
+        // below a full one that groups partially is finalized on its own
+        // (create_ordinary_grouping_paths' patype per child)
+        let mixed = full && self.mixed_levels(rti, relid, &groups, &desc)?;
         if !full && !self.can_partial_agg_pw() {
             return Ok(Vec::new());
         }
@@ -147,9 +152,8 @@ impl super::Planner<'_, '_> {
             return Ok(Vec::new());
         };
         let gc = self.group_clause();
-        // per partition: its candidate groupings (partial ones when not full)
-        let mut per: Vec<Vec<(Plan, Sorted)>> = Vec::new();
-        for child in children {
+        // a member's candidate groupings (partial ones when not `full`)
+        let leaf_cands = |child: &Plan, full: bool| -> Result<Vec<(Plan, Sorted)>> {
             let Some(c) = scan_rti(child).and_then(|r| members.iter().find(|m| m.rti == r)) else {
                 return Ok(Vec::new());
             };
@@ -184,12 +188,164 @@ impl super::Planner<'_, '_> {
                 cands.push((plan, sorted));
             }
             for (p, _) in &mut cands {
-                translate_plan(p, rti, c);
+                translate_plan(p, &[(rti, c.clone())]);
             }
-            if cands.is_empty() {
+            Ok(cands)
+        };
+        // per partition: its candidate groupings
+        let mut per: Vec<Vec<(Plan, Sorted)>> = Vec::new();
+        if !mixed {
+            for child in children {
+                per.push(leaf_cands(child, full)?);
+            }
+        }
+        // (the member scans among `children`, by table)
+        let scan_of = |o: storage::Oid| {
+            (children.iter()).find(|ch| {
+                scan_rti(ch).is_some_and(|r| members.iter().any(|m| m.rti == r && m.relid == o))
+            })
+        };
+        for (&oid, &leaf) in desc.oids.iter().zip(&desc.is_leaf).filter(|_| mixed) {
+            if leaf {
+                if let Some(ch) = scan_of(oid) {
+                    per.push(leaf_cands(ch, true)?);
+                }
+                continue;
+            }
+            let mids = self.inh_mid.get(&rti).map_or(&[][..], |m| &m[..]);
+            let Some(x) = mids.iter().find(|m| m.relid == oid) else {
+                continue;
+            };
+            let leaves: Vec<&Plan> = (super::inherit::partition_leaves(self.cat, oid)?.into_iter())
+                .filter_map(scan_of)
+                .collect();
+            if leaves.is_empty() {
+                continue;
+            }
+            let xgroups: Vec<Expr> = (groups.iter())
+                .map(|g| {
+                    let mut g = g.clone();
+                    translate(&mut g, rti, x);
+                    g
+                })
+                .collect();
+            let xkey = crate::partition::part_key(self.cat, oid)?;
+            let xdesc = crate::partition::part_desc(self.cat, &xkey, oid)?;
+            if group_by_has_partkey(&xgroups, x.rti, &xkey) {
+                // ponytail: a full level below a partial one below a full one
+                if self.mixed_levels(rti, relid, &groups, &xdesc)? {
+                    return Ok(Vec::new());
+                }
+                for ch in leaves {
+                    per.push(leaf_cands(ch, true)?);
+                }
+                continue;
+            }
+            let Some(first) = scan_rti(leaves[0]).and_then(|r| members.iter().find(|m| m.rti == r))
+            else {
                 return Ok(Vec::new());
+            };
+            let cands =
+                self.partial_level(x, first, &leaves, cols, rti, &gc, top_quals, &leaf_cands)?;
+            per.push(cands);
+        }
+        self.pw_agg_paths(per, full, &gc, input, top_quals)
+    }
+
+    /// The partitionwise plans of a grouped query over a partitionwise
+    /// join (`create_partitionwise_grouping_paths` over a partitioned join
+    /// rel): `pw_input`'s child joins grouped like a partitioned table's
+    /// partitions.
+    fn join_pw_agg(&self, input: Option<&Plan>, top_quals: &[Expr]) -> Result<Vec<(Plan, Sorted)>> {
+        let q = self.q;
+        let Some((Plan::Append { children, .. }, keys, colls)) = &self.pw_input else {
+            return Ok(Vec::new());
+        };
+        let groups: Vec<Expr> = (q.group_clause.iter())
+            .map(|sc| {
+                q.target_list[sort_group_col(&q.target_list, sc)]
+                    .expr
+                    .clone()
+            })
+            .collect();
+        // group_by_has_partkey over the join's partexprs
+        let full = keys.iter().zip(colls).all(|(ks, &kc)| {
+            ks.iter().any(|k| {
+                groups.iter().any(|g| {
+                    let coll = g.collation();
+                    let g: &Expr = match g {
+                        Expr::Relabel(r) => &r.arg,
+                        g => g,
+                    };
+                    strip_loc(g) == strip_loc(k) && (kc == 0 || coll == 0 || kc == coll)
+                })
+            })
+        });
+        if !full && !self.can_partial_agg_pw() {
+            return Ok(Vec::new());
+        }
+        let gc = self.group_clause();
+        let mut per = Vec::new();
+        for child in children {
+            // (each child join projected to the parent join's columns)
+            let Plan::Project { tlist, layout, .. } = child else {
+                return Ok(Vec::new());
+            };
+            let mut map: Vec<(usize, InhChild)> = Vec::new();
+            for (&(r, _), e) in layout.iter().zip(tlist) {
+                let Expr::Var(v) = e else {
+                    return Ok(Vec::new());
+                };
+                if v.varno == r || map.iter().any(|m| m.0 == r) {
+                    continue;
+                }
+                let (pr, cr) = (q.rte_relid(r), q.rte_relid(v.varno));
+                map.push((
+                    r,
+                    InhChild {
+                        rti: v.varno,
+                        relid: cr,
+                        attmap: super::inherit::translation(self.cat, pr, cr)?,
+                        exprs: Vec::new(),
+                    },
+                ));
+            }
+            let mut cands = Vec::new();
+            for (mut plan, sorted) in self.agg_one(
+                &gc,
+                Some(child.clone()),
+                top_quals.to_vec(),
+                (&[], true),
+                true,
+            )? {
+                if !full {
+                    match to_partial(plan) {
+                        Some((p, _)) => plan = p,
+                        None => continue,
+                    }
+                }
+                translate_plan(&mut plan, &map);
+                cands.push((plan, sorted));
             }
             per.push(cands);
+        }
+        self.pw_agg_paths(per, full, &gc, input, top_quals)
+    }
+
+    /// The Append (and Merge Append) of the partitions' groupings `per`
+    /// (Partial Aggs finalized above it when not `full`; `input`: the
+    /// grouping's input over the parent's columns).
+    fn pw_agg_paths(
+        &self,
+        per: Vec<Vec<(Plan, Sorted)>>,
+        full: bool,
+        gc: &[SortGroupClause],
+        input: Option<&Plan>,
+        top_quals: &[Expr],
+    ) -> Result<Vec<(Plan, Sorted)>> {
+        let q = self.q;
+        if per.is_empty() || per.iter().any(|c| c.is_empty()) {
+            return Ok(Vec::new());
         }
         // allpaths.c add_paths_to_append_rel: the cheapest of each, and
         // generate_orderedappend_paths: the sorted ones merged
@@ -199,7 +355,7 @@ impl super::Planner<'_, '_> {
         let sorted: Option<Vec<Plan>> = (per.iter())
             .map(|cs| {
                 let s: Vec<Plan> = (cs.iter())
-                    .filter(|c| c.1.as_deref() == Some(&gc[..]))
+                    .filter(|c| c.1.as_deref() == Some(gc))
                     .map(|c| c.0.clone())
                     .collect();
                 (!s.is_empty()).then(|| self.cheapest_plan(s))
@@ -246,12 +402,12 @@ impl super::Planner<'_, '_> {
                         sort_key(self.cat, sc, col, Some(coll))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                out.push((pass(append(s, keys)), Some(gc.clone())));
+                out.push((pass(append(s, keys)), Some(gc.to_vec())));
             }
             return Ok(out);
         }
         // Finalize over the Append of partial groupings (as parallel.rs)
-        let template = self.agg_one(&gc, input.cloned(), top_quals.to_vec(), (&[], true), true)?;
+        let template = self.agg_one(gc, input.cloned(), top_quals.to_vec(), (&[], true), true)?;
         let Some((_, shape)) = template.into_iter().find_map(|(p, _)| to_partial(p)) else {
             return Ok(Vec::new());
         };
@@ -279,16 +435,138 @@ impl super::Planner<'_, '_> {
             if let Some(s) = sorted {
                 out.push((
                     shape.finalize(append(s, group.clone()), None),
-                    Some(gc.clone()),
+                    Some(gc.to_vec()),
                 ));
             }
             out.push((
                 shape.finalize(sort(append(cheapest.clone(), Vec::new())), None),
-                Some(gc.clone()),
+                Some(gc.to_vec()),
             ));
         }
         if let Some(h) = hashed {
             out.push((shape.finalize(append(cheapest, Vec::new()), Some(h)), None));
+        }
+        Ok(out)
+    }
+
+    /// The groupings of sub-partitioned partition `x` (over top table
+    /// `rti`'s columns; `leaves`: its leaves' scans, projecting `cols`)
+    /// when its partitions group partially: a full grouping over its
+    /// Append, and Finalize Aggs over an Append of its leaves' Partial
+    /// Aggs (`first`: the first leaf's member;
+    /// `create_partitionwise_grouping_paths` with
+    /// `PARTITIONWISE_AGGREGATE_PARTIAL`, the child grouped rel's paths).
+    #[allow(clippy::too_many_arguments)]
+    fn partial_level(
+        &self,
+        x: &InhChild,
+        first: &InhChild,
+        leaves: &[&Plan],
+        cols: &[i16],
+        rti: usize,
+        gc: &[SortGroupClause],
+        top_quals: &[Expr],
+        leaf_cands: LeafCands,
+    ) -> Result<Vec<(Plan, Sorted)>> {
+        let xcols: Vec<i16> = cols.iter().map(|&a| child_attno(x, a)).collect();
+        let xapp = Plan::Append {
+            children: leaves.iter().map(|&p| p.clone()).collect(),
+            apprelid: x.rti,
+            relid: x.relid,
+            cols: xcols,
+            prune: None,
+            merge: Vec::new(),
+            ordered: false,
+            parallel: 0,
+            aware: None,
+        };
+        let proj = Plan::Project {
+            tlist: (cols.iter())
+                .map(|&a| {
+                    let att = self.cat.attribute(x.relid, child_attno(x, a));
+                    crate::analyze::var(
+                        x.rti,
+                        child_attno(x, a),
+                        att.map_or(0, |a| a.atttypid),
+                        att.map_or(-1, |a| a.atttypmod),
+                        att.map_or(0, |a| a.attcollation),
+                    )
+                })
+                .collect(),
+            layout: cols.iter().map(|&a| (rti, a)).collect(),
+            child: Box::new(xapp),
+        };
+        let mut out = self.agg_one(gc, Some(proj), top_quals.to_vec(), (&[], true), true)?;
+        let shape = (out.iter()).find_map(|(p, _)| to_partial(p.clone()).map(|s| s.1));
+        for (p, _) in &mut out {
+            translate_plan(p, &[(rti, x.clone())]);
+        }
+        let shape = match shape {
+            Some(s) if self.can_partial_agg_pw() => s,
+            _ => return Ok(out),
+        };
+        let nfull = out.len();
+        let mut per = Vec::new();
+        for &l in leaves {
+            let cs = leaf_cands(l, false)?;
+            if cs.is_empty() {
+                return Ok(Vec::new());
+            }
+            per.push(cs);
+        }
+        let cheapest: Vec<Plan> = (per.iter())
+            .map(|cs| self.cheapest_plan(cs.iter().map(|c| c.0.clone()).collect()))
+            .collect();
+        let sorted: Option<Vec<Plan>> = (per.iter())
+            .map(|cs| {
+                let s: Vec<Plan> = (cs.iter())
+                    .filter(|c| c.1.as_deref() == Some(gc))
+                    .map(|c| c.0.clone())
+                    .collect();
+                (!s.is_empty()).then(|| self.cheapest_plan(s))
+            })
+            .collect();
+        // (its relids: the child grouped rel's, `apprelids`)
+        let append = |children: Vec<Plan>, merge: Vec<SortKey>| Plan::Append {
+            children,
+            apprelid: 0,
+            relid: x.relid,
+            cols: vec![x.rti as i16],
+            prune: None,
+            merge,
+            ordered: false,
+            parallel: 0,
+            aware: None,
+        };
+        let group = shape.group.clone();
+        let hashed = per[0].iter().find_map(|(p, _)| match p {
+            Plan::Agg {
+                hashed: Some(h), ..
+            } => Some(h.clone()),
+            _ => None,
+        });
+        if gc.iter().all(|g| g.sortop != 0) && !group.is_empty() {
+            if let Some(s) = sorted {
+                out.push((
+                    shape.finalize(append(s, group.clone()), None),
+                    Some(gc.to_vec()),
+                ));
+            }
+            let sort = Plan::Sort {
+                keys: group.clone(),
+                exprs: Vec::new(),
+                presorted: 0,
+                child: Box::new(append(cheapest.clone(), Vec::new())),
+            };
+            out.push((shape.finalize(sort, None), Some(gc.to_vec())));
+        }
+        if let Some(h) = hashed {
+            out.push((shape.finalize(append(cheapest, Vec::new()), Some(h)), None));
+        }
+        // (a Finalize Agg's expressions show as over its first input's:
+        // the first leaf's)
+        for (p, _) in &mut out[nfull..] {
+            translate_plan(p, &[(rti, first.clone())]);
         }
         Ok(out)
     }
@@ -427,11 +705,15 @@ fn clear_loc(e: &mut Expr) {
 /// A partition's grouping plan, built over its scan projected to parent
 /// table `rti`'s columns ([`Plan::Project`]): its expressions and column
 /// names translated to partition `c`'s, the projection dropped.
-fn translate_plan(p: &mut Plan, rti: usize, c: &InhChild) {
-    let tr = |e: &mut Expr| translate(e, rti, c);
+fn translate_plan(p: &mut Plan, map: &[(usize, InhChild)]) {
+    let tr = |e: &mut Expr| {
+        for (rti, c) in map {
+            translate(e, *rti, c);
+        }
+    };
     let tr_layout = |l: &mut Vec<(usize, i16)>| {
         for (r, a) in l.iter_mut() {
-            if *r == rti {
+            if let Some((_, c)) = map.iter().find(|m| m.0 == *r) {
                 (*r, *a) = (c.rti, child_attno(c, *a));
             }
         }
@@ -451,7 +733,7 @@ fn translate_plan(p: &mut Plan, rti: usize, c: &InhChild) {
         Plan::Result { tlist, qual, child } => {
             tlist.iter_mut().chain(qual.iter_mut()).for_each(tr);
             if let Some(ch) = child {
-                translate_plan(ch, rti, c);
+                translate_plan(ch, map);
             }
         }
         Plan::Agg {
@@ -467,11 +749,11 @@ fn translate_plan(p: &mut Plan, rti: usize, c: &InhChild) {
                 *a = *t;
             }
             tr_layout(layout);
-            translate_plan(child, rti, c);
+            translate_plan(child, map);
         }
         Plan::Sort { exprs, child, .. } => {
             exprs.iter_mut().for_each(tr);
-            translate_plan(child, rti, c);
+            translate_plan(child, map);
         }
         _ => {}
     }

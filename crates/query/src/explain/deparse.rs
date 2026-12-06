@@ -457,14 +457,19 @@ impl<'a> Ex<'a> {
             // A VIRTUAL column computed at its scan (`virtual_scan`):
             // stock's PlaceHolderVar, shown as its expression.
             return Def::Expr(c);
-        } else if let Some(Plan::Append { children, cols, .. }) = find(
-            ctx,
-            &|p| matches!(p, Plan::Append { apprelid, relid: 0, cols, .. } if *apprelid == varno && cols.contains(&attno)),
-        ) && let Some(i) = cols.iter().position(|&c| c == attno)
+        } else if let Some(Plan::Append { children, cols, .. }) = find(ctx, &|p| {
+            matches!(p, Plan::Append { apprelid, relid, cols, .. }
+                if *apprelid == varno && cols.contains(&attno)
+                    && (*relid == 0 || self.p.levels.get(lvl)
+                        .and_then(|l| l.rtes.get(varno.wrapping_sub(1)))
+                        .is_some_and(|r| r.mid)))
+        }) && let Some(i) = cols.iter().position(|&c| c == attno)
             && let Some(c) = children.first().and_then(|ch| out_col(ch, i, lvl))
         {
-            // A UNION ALL appendrel's column: its first member's
-            // (set_dummy_tlist_references, the Append's outer plan)
+            // A UNION ALL appendrel's column, or a sub-partitioned
+            // partition's: its first member's (set_dummy_tlist_references,
+            // the Append's outer plan; get_variable maps a member's Var up
+            // only to a top parent among the Append's apprelids)
             return Def::Expr(c);
         } else if attno >= PHV_ATTNO
             && let Some(app @ Plan::Append { children, cols, .. }) = find(

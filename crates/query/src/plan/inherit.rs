@@ -15,6 +15,10 @@ use std::collections::HashMap;
 const OIDOID: storage::Oid = 26;
 const BOOLOID: storage::Oid = 16;
 
+/// Each inheritance parent's scanned members, and each partitioned
+/// table's sub-partitioned partitions (at any depth).
+type Expanded = (HashMap<usize, Vec<InhChild>>, HashMap<usize, Vec<InhChild>>);
+
 /// Add the member tables of each inheritance parent to `q`'s range table
 /// (`expand_inherited_rtentry`; `inh` is only kept if `relhassubclass`,
 /// prepjointree.c). UPDATE/DELETE through a parent also read `tableoid`
@@ -23,11 +27,12 @@ pub(super) fn expand_inherited_tables(
     cat: &CatalogSnapshot,
     q: &mut Query,
     env: Option<&super::indxpath::Env>,
-) -> Result<HashMap<usize, Vec<InhChild>>> {
+) -> Result<Expanded> {
     let temp_nsp = env.map(|e| e.temp_nsp);
     let no_pins = HashMap::new();
     let pins = env.map_or(&no_pins, |e| &e.inh_pins);
     let mut out = HashMap::new();
+    let mut mid_out = HashMap::new();
     let unions = match env {
         Some(_) => add_union_leaves(cat, q),
         None => Vec::new(),
@@ -44,14 +49,16 @@ pub(super) fn expand_inherited_tables(
         if !cat.rel(relid).is_some_and(|r| r.relhassubclass) && !pins.contains_key(&relid) {
             continue;
         }
-        let members = if relkind == b'p' {
-            // expand_partitioned_rtentry: the leaf partitions in bound
-            // order, depth first (sub-partitioned tables aren't scanned).
-            let leaves = partition_leaves(cat, relid)?;
-            if leaves.is_empty() {
+        // (per member: whether it is a sub-partitioned table, which has an
+        // entry but isn't scanned)
+        let members: Vec<(storage::Oid, bool)> = if relkind == b'p' {
+            // expand_partitioned_rtentry: the partitions in bound order,
+            // each sub-partitioned one's right after it (depth first)
+            let tree = partition_tree(cat, relid)?;
+            if !tree.iter().any(|m| !m.1) {
                 continue;
             }
-            leaves
+            tree
         } else {
             // RELATION_IS_OTHER_TEMP children are skipped (inherit.c
             // expand_inherited_rtentry); the parent itself never is.
@@ -65,7 +72,7 @@ pub(super) fn expand_inherited_tables(
                         })
                 });
             }
-            m
+            m.into_iter().map(|c| (c, false)).collect()
         };
         // (the target of UPDATE/DELETE stays expanded, with itself as the
         // only member)
@@ -86,7 +93,8 @@ pub(super) fn expand_inherited_tables(
         }
         let parent_name = q.rte(rti).eref.aliasname.clone();
         let mut kids = Vec::new();
-        for child in members {
+        let mut mids = Vec::new();
+        for (child, mid) in members {
             let crel = cat.rel(child).unwrap();
             let attmap = translation(cat, relid, child)?;
             // The parent's column aliases for inherited columns, so
@@ -139,9 +147,15 @@ pub(super) fn expand_inherited_tables(
                 })
                 .collect();
             q.rtable.last_mut().unwrap().security_quals = sec;
-            kids.push(kid);
+            match mid {
+                true => mids.push(kid),
+                false => kids.push(kid),
+            }
         }
         out.insert(rti, kids);
+        if !mids.is_empty() {
+            mid_out.insert(rti, mids);
+        }
     }
     // a UNION ALL appendrel's members: its leaves' tables, an inheritance
     // parent's members in its place (accumulate_append_subpath flattens
@@ -207,7 +221,7 @@ pub(super) fn expand_inherited_tables(
         q.target_list[at..].rotate_left(2);
         super::renumber_junk(&mut q.target_list);
     }
-    Ok(out)
+    Ok((out, mid_out))
 }
 
 /// A UNION ALL appendrel parent and its leaves (each a range table index
@@ -281,6 +295,21 @@ pub(crate) fn partition_leaves(
             out.push(p);
         } else {
             out.extend(partition_leaves(cat, p)?);
+        }
+    }
+    Ok(out)
+}
+
+/// A partitioned table's partitions, in bound order, each sub-partitioned
+/// one followed by its own (depth first), with whether it is one.
+fn partition_tree(cat: &CatalogSnapshot, relid: storage::Oid) -> Result<Vec<(storage::Oid, bool)>> {
+    let key = crate::partition::part_key(cat, relid)?;
+    let desc = crate::partition::part_desc(cat, &key, relid)?;
+    let mut out = Vec::new();
+    for (&p, &leaf) in desc.oids.iter().zip(&desc.is_leaf) {
+        out.push((p, !leaf));
+        if !leaf {
+            out.extend(partition_tree(cat, p)?);
         }
     }
     Ok(out)

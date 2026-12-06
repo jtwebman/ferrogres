@@ -1520,6 +1520,16 @@ impl<'a> Ex<'a> {
             } if matches!(children.first(), Some(Plan::Project { .. })) => {
                 used.extend(cols.iter().map(|&r| (lvl, r as usize)));
             }
+            // a sub-partitioned partition's grouping Append (partagg.rs):
+            // its relation
+            Plan::Append {
+                apprelid: 0,
+                relid,
+                cols,
+                ..
+            } if *relid != 0 => {
+                used.extend(cols.iter().map(|&r| (lvl, r as usize)));
+            }
             Plan::WindowAgg { clause, .. } => {
                 if let Some(n) = &clause.name {
                     self.windows.insert(clause.winref, n.clone());

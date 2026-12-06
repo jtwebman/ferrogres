@@ -5206,7 +5206,9 @@ fn append_index_paths() {
 
 /// P1-247: `sql/partitionwise_join.sql` (enable_partitionwise_join: Appends
 /// of per-partition inner, left, semi and anti joins, pruned partitions,
-/// three tables; EC-redundant ORDER BY keys) through psql: identical output.
+/// three tables; EC-redundant ORDER BY keys; P1-293: sub-partitioned
+/// partitions, partitionwise aggregation over child joins) through psql:
+/// identical output.
 #[test]
 fn partitionwise_join() {
     let Some(bin) = bindir() else {
