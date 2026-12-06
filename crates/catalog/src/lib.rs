@@ -874,7 +874,9 @@ impl CatalogSnapshot {
     /// `snap`.
     // ponytail: all pending detaches are left out together once one is
     // visible (stock decides per pg_inherits row); only one per parent
-    // can exist, so this differs only for two parents at once.
+    // can exist, so this differs only for two parents at once. Also, stock
+    // routes REPEATABLE READ inserts into a pending partition whatever the
+    // snapshot (execPartition.c); a snapshot newer than the mark doesn't here.
     pub fn for_snapshot(
         self: &std::sync::Arc<Self>,
         c: &Cluster,
