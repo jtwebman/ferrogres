@@ -1837,6 +1837,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/planner/ grouping/aggregate planning (not join path files)
 - done when: hunks grouped by cause in a note; wrong results fixed first; largest group(s) fixed; hunk counts down without new failures in passlist files.
 
+### P1-268 planner: RTE_RESULT for FROM-less subqueries / single-row VALUES, remove_useless_result_rtes (join ~28 hunks)
+- status: todo
+- deps: P1-266
+- owns: crates/query/src/planner/ (prepjointree)
+- done when: FROM-less subqueries and single-row VALUES become RESULT entries and are removed like prepjointree.c pull_up_simple_values / is_simple_subquery / remove_useless_result_rtes; join hunks 5236/5277/5309 (functions in FROM) and the ~28 RTE_RESULT hunks match; check with/subselect/union for the same pattern.
+
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
 - note: LockWait.before_wait runs once before sleeping (xact_wait, acquire_as incl. spec tokens; lock-table mutex released). Session keeps a cloned socket; stream_rows writes into a shared per-session buffer; the hook flushes buffered output + queued PL notices only when there are notices. query::Session::notices is Rc<RefCell<Vec>>. Stock test notice_before_lock_wait (psql). eval-plan-qual-trigger, insert-conflict-specconflict pass; eval-plan-qual differs only in a plan shape. Gaps: only PL notices (query.notices) are sent at a wait; client_min_messages captured at statement start; fastpath notices during a wait bypass its capture buffer.
