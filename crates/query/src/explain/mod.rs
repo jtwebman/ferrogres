@@ -856,12 +856,25 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 p = c;
             }
             Plan::SubqueryScan {
+                scanrelid,
+                ncols,
                 qual,
                 child,
                 level,
                 projects,
-                ..
             } if qual.is_empty() && (!projects || (junk && std::ptr::eq(p, raw))) => {
+                // a projection of just the scan's columns, in order, is
+                // the subquery's own (set operation inputs: their
+                // computed columns show as computed there)
+                if *scanrelid == SETOP_VARNO
+                    && let Some((t, _, _)) = proj
+                    && t.len() == *ncols
+                    && (t.iter().enumerate()).all(|(i, e)| {
+                        matches!(e, Expr::Var(v) if v.varno == *scanrelid && v.varattno as usize == i + 1)
+                    })
+                {
+                    proj = None;
+                }
                 if let Some(l) = level {
                     folded.push((p, lvl));
                     lvl = *l;
