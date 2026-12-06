@@ -222,10 +222,24 @@ pub(crate) fn bound_of(cat: &CatalogSnapshot, relid: Oid) -> Result<PartitionBou
     crate::nodes::read::string_to_partbound(s)
 }
 
-/// `RelationBuildPartitionDesc`.
+/// `RelationBuildPartitionDesc` (`RelationGetPartitionDesc(rel, true)`
+/// under the statement's snapshot).
 pub(crate) fn part_desc(cat: &CatalogSnapshot, key: &PartKey, relid: Oid) -> Result<PartDesc> {
-    let kids: Vec<Oid> = cat
-        .inheritance_children(relid)
+    build_part_desc(cat, key, cat.inheritance_children(relid))
+}
+
+/// [`part_desc`] with partitions pending detach too
+/// (`RelationGetPartitionDesc(rel, false)`).
+pub(crate) fn part_desc_with_detached(
+    cat: &CatalogSnapshot,
+    key: &PartKey,
+    relid: Oid,
+) -> Result<PartDesc> {
+    build_part_desc(cat, key, cat.children_with_detached(relid))
+}
+
+fn build_part_desc(cat: &CatalogSnapshot, key: &PartKey, kids: Vec<Oid>) -> Result<PartDesc> {
+    let kids: Vec<Oid> = kids
         .into_iter()
         .filter(|&c| cat.rel(c).is_some_and(|r| r.relispartition))
         .collect();
@@ -921,16 +935,18 @@ pub(crate) fn range_bound_string(
 }
 
 /// `check_new_partition_bound`: `relname`'s bound must not overlap the
-/// other partitions of the parent (`desc`).
+/// other partitions of `parent`, those pending detach included
+/// (`RelationGetPartitionDesc(parent, false)`).
 pub(crate) fn check_new_bound(
     ps: &ParseState,
     ctx: &QueryCtx,
     relname: &str,
     key: &PartKey,
-    desc: &PartDesc,
+    parent: Oid,
     spec: &PartitionBoundSpec,
 ) -> Result<()> {
     let cat = ps.cx.cat;
+    let desc = &part_desc_with_detached(cat, key, parent)?;
     let name = |oid: Oid| cat.rel(oid).map_or(String::new(), |r| r.relname.clone());
     let bi = desc.bounds.as_ref();
     if spec.is_default {
@@ -1290,7 +1306,7 @@ fn qual_for_list(
     let mut elems: Vec<Expr> = Vec::new();
     let mut has_null = false;
     if spec.is_default {
-        let desc = part_desc(cat, key, parent)?;
+        let desc = part_desc_with_detached(cat, key, parent)?;
         let (mut nd, b) = (0, desc.bounds.as_ref());
         if let Some(b) = b {
             nd = b.datums.len();
@@ -1359,7 +1375,7 @@ fn qual_for_range(
     for_default: bool,
 ) -> Result<Vec<Expr>> {
     if spec.is_default {
-        let desc = part_desc(cat, key, parent)?;
+        let desc = part_desc_with_detached(cat, key, parent)?;
         let mut or_args = Vec::new();
         for &p in &desc.oids {
             let b = bound_of(cat, p)?;

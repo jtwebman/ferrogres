@@ -1101,11 +1101,19 @@ impl CatalogSnapshot {
     /// `find_inheritance_children`: the direct children of `parent`, by
     /// OID (none unless `relhassubclass`).
     pub fn inheritance_children(&self, parent: Oid) -> Vec<Oid> {
+        self.children(parent, self.omit_detached)
+    }
+    /// [`Self::inheritance_children`] with partitions pending detach,
+    /// whatever the snapshot (`omit_detached` false).
+    pub fn children_with_detached(&self, parent: Oid) -> Vec<Oid> {
+        self.children(parent, false)
+    }
+    fn children(&self, parent: Oid, omit_detached: bool) -> Vec<Oid> {
         if !self.rel(parent).is_some_and(|r| r.relhassubclass) {
             return Vec::new();
         }
         let mut v: Vec<Oid> = list(&self.rows.inherits, &self.inh_parent, &parent)
-            .filter(|i| !(self.omit_detached && i.inhdetachpending))
+            .filter(|i| !(omit_detached && i.inhdetachpending))
             .map(|i| i.inhrelid)
             .collect();
         v.sort_unstable();
@@ -1172,11 +1180,13 @@ impl CatalogSnapshot {
         }
         self.inheritance_parents(child).first().copied()
     }
-    /// The direct parents of `child`, by `inhseqno`.
+    /// The direct parents of `child`, by `inhseqno`. A partition whose
+    /// detach is pending still has its parent, whatever the snapshot
+    /// (partition.c get_partition_parent(relid, true),
+    /// get_partition_ancestors): only the parent's partition list leaves
+    /// it out.
     pub fn inheritance_parents(&self, child: Oid) -> Vec<Oid> {
-        let mut v: Vec<&PgInherits> = list(&self.rows.inherits, &self.inh_rel, &child)
-            .filter(|i| !(self.omit_detached && i.inhdetachpending))
-            .collect();
+        let mut v: Vec<&PgInherits> = list(&self.rows.inherits, &self.inh_rel, &child).collect();
         v.sort_by_key(|i| i.inhseqno);
         v.into_iter().map(|i| i.inhparent).collect()
     }

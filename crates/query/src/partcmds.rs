@@ -79,7 +79,7 @@ pub(crate) fn define_partitioning(
             let key = part::part_key(&snap, parent)?;
             let desc = part::part_desc(&snap, &key, parent)?;
             let spec = part::transform_bound(&mut ps, ctx, parent, &key, bound)?;
-            part::check_new_bound(&ps, ctx, relname, &key, &desc, &spec)?;
+            part::check_new_bound(&ps, ctx, relname, &key, parent, &spec)?;
             if let Some(def) = desc.default_oid() {
                 check_default_partition_contents(&snap, ctx, parent, &key, def, &spec)?;
             }
@@ -734,7 +734,7 @@ pub(crate) fn attach_partition(
             vec![],
         ));
     }
-    part::check_new_bound(&ps, ctx, &c.relname, &key, &desc, &spec)?;
+    part::check_new_bound(&ps, ctx, &c.relname, &key, parent, &spec)?;
     crate::inherit::merge_into_existing(cat, child, parent)?;
     let x = ctx.xact;
     let mut snap = cat.attach_partition(
@@ -901,11 +901,7 @@ fn detach_finalize(
     pending: bool,
     check_fks: bool,
 ) -> Result<CatalogSnapshot> {
-    let is_partition = cat.inheritance_parents(child).contains(&parent)
-        || cat
-            .pending_detach(child)
-            .is_some_and(|i| i.inhparent == parent);
-    if !is_partition {
+    if !cat.inheritance_parents(child).contains(&parent) {
         return Err(error!(
             sqlstate::UNDEFINED_TABLE,
             "relation \"%s\" is not a partition of relation \"%s\"",
