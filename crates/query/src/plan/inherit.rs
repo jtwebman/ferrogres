@@ -313,18 +313,28 @@ fn add_union_leaves(cat: &CatalogSnapshot, q: &mut Query) -> Vec<UnionRel> {
         if whole {
             continue;
         }
-        let mut kids = Vec::new();
-        for mut l in leaves {
+        // the subquery members' entries first, in the UNION ALL query's
+        // range table order (pull_up_simple_union_all appends its range
+        // table; flatten_simple_union_all's leftmost copy is its last),
+        // then the pulled-up leaves' tables, in leaf order
+        let mut order: Vec<usize> = (0..leaves.len()).collect();
+        order.sort_by_key(|&i| leaves[i].member.unwrap_or(usize::MAX));
+        let mut lrtis = vec![0; leaves.len()];
+        for &i in &order {
+            let mut rte = RangeTblEntry {
+                perm: None,
+                ..leaves[i].rte.clone()
+            };
             // a subquery member: its outer references come one level
             // closer (pull_up_simple_union_all)
-            if let RteKind::Subquery(lq) = &mut l.rte.kind {
+            if let RteKind::Subquery(lq) = &mut rte.kind {
                 adjust_query_levels(lq, -1, 1);
             }
-            q.rtable.push(RangeTblEntry {
-                perm: None,
-                ..l.rte
-            });
-            let lrti = q.rtable.len();
+            q.rtable.push(rte);
+            lrtis[i] = q.rtable.len();
+        }
+        let mut kids = Vec::new();
+        for (l, lrti) in leaves.into_iter().zip(lrtis) {
             let exprs = (l.exprs.into_iter())
                 .map(|mut e| {
                     set_varno(&mut e, lrti);
