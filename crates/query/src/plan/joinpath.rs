@@ -916,6 +916,9 @@ struct Flat<'a> {
     req: HashMap<usize, BTreeSet<usize>>,
     /// The PlaceHolderVars' `ph_eval_at`.
     phvs: Vec<BTreeSet<usize>>,
+    /// The constant FALSE quals of a flattened nullable side of one table:
+    /// that table's restrictions (process_implied_equality's qualscope).
+    gating: Vec<(usize, usize)>,
 }
 
 impl Flat<'_> {
@@ -1009,9 +1012,19 @@ impl Flat<'_> {
         problem_rels(&l, &mut syn_l);
         problem_rels(&r, &mut syn_r);
         let size = l.items.len() + r.items.len();
+        // (a nullable side of one table proven empty: its relation's)
+        let one = match &r.items[..] {
+            [Item::Rel(x)]
+                if r.ojs.is_empty()
+                    && r.consts.iter().all(|&c| is_const_false(&self.clauses[c])) =>
+            {
+                Some(*x)
+            }
+            _ => None,
+        };
         let flat = jointype == JoinType::Left
             && l.consts.is_empty()
-            && r.consts.is_empty()
+            && (r.consts.is_empty() || one.is_some())
             && size <= COLLAPSE_LIMIT
             && *n + size - 1 <= COLLAPSE_LIMIT
             // (a LATERAL reference out of the nullable side only into the
@@ -1035,6 +1048,9 @@ impl Flat<'_> {
                 strict_rels,
             })));
             return;
+        }
+        if let Some(x) = one {
+            self.gating.extend(r.consts.iter().map(|&c| (x, c)));
         }
         *n += size - 1;
         // make_outerjoininfo
@@ -5296,8 +5312,12 @@ impl Planner<'_, '_> {
                     false => p.eval_at.clone(),
                 })
                 .collect(),
+            gating: Vec::new(),
         };
         let top = f.problem(top);
+        for (x, c) in f.gating {
+            self.pushed.entry(x).or_default().push(b.clauses[c].clone());
+        }
         let req = f.req;
         // create_lateral_join_info: a join PlaceHolderVar's LATERAL
         // references count (indirectly) for each of its relations; then
