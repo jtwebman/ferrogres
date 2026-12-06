@@ -141,7 +141,10 @@ fn shared_states(cat: &catalog::CatalogSnapshot, p: &Plan) -> Option<Vec<Shared>
     if fills_inner {
         return None;
     }
-    aware_nodes(p).into_iter().map(|n| new_shared(cat, n)).collect()
+    aware_nodes(p)
+        .into_iter()
+        .map(|n| new_shared(cat, n))
+        .collect()
 }
 
 /// A Parallel Bitmap Heap Scan's shared state (`ParallelBitmapHeapState`):
@@ -596,12 +599,7 @@ fn reserve(count: &AtomicU32, want: u32, max: u32) -> u32 {
 /// What workers of a Gather over `plan` start with; `None` if they
 /// can't run here (no session, a parallel worker itself, serializable,
 /// catalogs the session doesn't hold).
-fn setup(
-    cx: &ExecCx,
-    plan: &Arc<Plan>,
-    pscans: &[Shared],
-    bound: Option<i64>,
-) -> Option<Setup> {
+fn setup(cx: &ExecCx, plan: &Arc<Plan>, pscans: &[Shared], bound: Option<i64>) -> Option<Setup> {
     let env = cx.io.env.as_ref()?;
     let session = env.session;
     if session.parallel_worker
@@ -813,7 +811,11 @@ impl PAppend {
             children,
             shared,
             first_partial,
-            worker: cx.io.env.as_ref().is_some_and(|e| e.session.parallel_worker),
+            worker: cx
+                .io
+                .env
+                .as_ref()
+                .is_some_and(|e| e.session.parallel_worker),
             which: None,
             done: false,
         }
@@ -847,7 +849,11 @@ impl PAppend {
 /// `choose_next_subplan_for_leader`: from the last subplan back, so the
 /// leader takes the non-partial ones workers would reach last.
 // matches src/backend/executor/nodeAppend.c choose_next_subplan_for_leader
-fn choose_for_leader(st: &mut PaState, which: Option<usize>, first_partial: usize) -> Option<usize> {
+fn choose_for_leader(
+    st: &mut PaState,
+    which: Option<usize>,
+    first_partial: usize,
+) -> Option<usize> {
     let mut w = match which {
         Some(w) => {
             st.finished[w] = true;
@@ -871,7 +877,11 @@ fn choose_for_leader(st: &mut PaState, which: Option<usize>, first_partial: usiz
 /// `choose_next_subplan_for_worker`: round the subplans from the first,
 /// a non-partial one to one participant, then back to the partial ones.
 // matches src/backend/executor/nodeAppend.c choose_next_subplan_for_worker
-fn choose_for_worker(st: &mut PaState, which: Option<usize>, first_partial: usize) -> Option<usize> {
+fn choose_for_worker(
+    st: &mut PaState,
+    which: Option<usize>,
+    first_partial: usize,
+) -> Option<usize> {
     let n = st.finished.len();
     if let Some(w) = which {
         st.finished[w] = true;
