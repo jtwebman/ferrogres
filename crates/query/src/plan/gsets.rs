@@ -306,7 +306,11 @@ impl super::Planner<'_, '_> {
     pub(super) fn agg_sets(
         &self,
         input: Plan,
-        (aggs, grouping, layout): (Vec<Aggref>, Vec<Vec<(usize, Option<Expr>)>>, Vec<(usize, i16)>),
+        (aggs, grouping, layout): (
+            Vec<Aggref>,
+            Vec<Vec<(usize, Option<Expr>)>>,
+            Vec<(usize, i16)>,
+        ),
         tlist: Vec<Expr>,
         qual: Vec<Expr>,
         ordered: bool,

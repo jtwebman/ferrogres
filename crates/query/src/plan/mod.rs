@@ -3315,7 +3315,8 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
     // (split_pathtarget_at_srfs): the columns the SRFs read, by nesting
     // level, then those the rest reads, in the order they come up.
     if qual.is_empty()
-        && let Some(agg) = child.take_if(|c| matches!(&**c, Plan::Agg { layout, .. } if !layout.is_empty()))
+        && let Some(agg) =
+            child.take_if(|c| matches!(&**c, Plan::Agg { layout, .. } if !layout.is_empty()))
     {
         fn walk(e: &Expr, cur: &mut Vec<Var>, levels: &mut Vec<Vec<Var>>) -> usize {
             match e {
@@ -3348,7 +3349,10 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
         }
         let mut vars: Vec<Var> = Vec::new();
         for v in levels.into_iter().skip(1).flatten().chain(top) {
-            if !vars.iter().any(|x| x.varno == v.varno && x.varattno == v.varattno) {
+            if !vars
+                .iter()
+                .any(|x| x.varno == v.varno && x.varattno == v.varattno)
+            {
                 vars.push(v);
             }
         }
@@ -4099,7 +4103,13 @@ impl Planner<'_, '_> {
             for (i, (child, keys)) in inputs.into_iter().enumerate() {
                 if i == 0 || keys.starts_with(&gpk) {
                     let from = (&keys[..], i == 0);
-                    out.extend(self.agg_one(&q.group_clause, child, top_quals.clone(), from, i == 0)?);
+                    out.extend(self.agg_one(
+                        &q.group_clause,
+                        child,
+                        top_quals.clone(),
+                        from,
+                        i == 0,
+                    )?);
                 }
             }
             out = self.prune_grouped(out);
@@ -4253,7 +4263,13 @@ impl Planner<'_, '_> {
         }
         computed.extend(found.into_iter().map(|a| Expr::Aggref(Box::new(a))));
         for a in found_gfs.iter().flat_map(|g| &g.args) {
-            computed.push(upper_expr(a, &groups, &mut Vec::new(), &mut Vec::new(), gsets));
+            computed.push(upper_expr(
+                a,
+                &groups,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                gsets,
+            ));
         }
         let mut vars: Vec<Var> = Vec::new();
         for v in computed.iter().flat_map(|e| e.vars()) {
