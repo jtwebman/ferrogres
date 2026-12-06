@@ -191,6 +191,10 @@ pub struct RteName {
     pub group: bool,
     /// `securityQuals` (they order the scan's Filter).
     pub security_quals: Vec<Expr>,
+    /// An inheritance parent with no children left that is scanned itself
+    /// (inherit.rs): the index of its unused member entry, where stock's
+    /// scan of that member takes its name (else 0).
+    pub member: usize,
 }
 
 impl RteName {
@@ -224,6 +228,7 @@ impl RteName {
             },
             group: matches!(rte.kind, RteKind::Group { .. }),
             security_quals: rte.security_quals.clone(),
+            member: 0,
         }
     }
 }
@@ -496,6 +501,22 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let reltarget = std::mem::take(&mut g.last_reltarget);
     let phv_rels = std::mem::take(&mut g.last_phv_rels);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
+    for (i, r) in rtable.iter().enumerate() {
+        if let RteKind::Relation {
+            relid,
+            relkind: b'r',
+            inh: true,
+        } = r.kind
+        {
+            rtes[i].member = (i + 1..rtable.len())
+                .find(|&j| {
+                    matches!(rtable[j].kind, RteKind::Relation { relid: c, inh: false, .. } if c == relid)
+                        && rtable[j].alias.is_none()
+                        && rtable[j].eref.aliasname == r.eref.aliasname
+                })
+                .map_or(0, |j| j + 1);
+        }
+    }
     // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT
     if q.command_type == CmdType::Select
         && q.set_operations.is_none()
@@ -508,6 +529,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
             ctename: None,
             group: false,
             security_quals: Vec::new(),
+            member: 0,
         });
     }
     g.done_levels.push(Level {

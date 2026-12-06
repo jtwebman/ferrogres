@@ -1155,6 +1155,8 @@ pub(crate) struct Ex<'a> {
     /// Unique alias of each scanned range table entry, by (level, rti)
     /// (`select_rtable_names_for_explain`).
     names: HashMap<(usize, usize), String>,
+    /// The entries a relation scan node reads, by (level, rti).
+    scanned: HashSet<(usize, usize)>,
     /// What OLD and NEW print as (the ModifyTable's own names).
     ret_alias: [String; 2],
     rtable_size: usize,
@@ -1239,6 +1241,7 @@ impl<'a> Ex<'a> {
             enable: Default::default(),
             out: Out::new(opts.format),
             names: HashMap::new(),
+            scanned: HashSet::new(),
             ret_alias: match &p.plan {
                 Plan::ModifyTable {
                     returning_aliases, ..
@@ -1308,7 +1311,22 @@ impl<'a> Ex<'a> {
         order.extend((0..top).filter(|l| !order.contains(l)).collect::<Vec<_>>());
         let mut taken: HashSet<String> = HashSet::new();
         for lvl in order {
-            for (i, r) in p.levels[lvl].rtes.iter().enumerate() {
+            let rtes = &p.levels[lvl].rtes;
+            // a childless parent scanned itself is named where stock's
+            // scan of its member entry is (see RteName::member)
+            let moved = |i: usize| {
+                let m = rtes[i].member;
+                m > 0 && !used.contains(&(lvl, m)) && ex.scanned.contains(&(lvl, i + 1))
+            };
+            let mut seq = Vec::new();
+            for i in 0..rtes.len() {
+                if !moved(i) {
+                    seq.push(i);
+                }
+                seq.extend((0..i).filter(|&k| moved(k) && rtes[k].member == i + 1));
+            }
+            for i in seq {
+                let r = &rtes[i];
                 let (Some(name), true) = (&r.refname, used.contains(&(lvl, i + 1))) else {
                     continue;
                 };
@@ -1368,6 +1386,7 @@ impl<'a> Ex<'a> {
             | Plan::CteScan { scanrelid, .. }
             | Plan::WorkTableScan { scanrelid, .. } => {
                 used.insert((lvl, *scanrelid));
+                self.scanned.insert((lvl, *scanrelid));
             }
             Plan::SubqueryScan { scanrelid, .. } if *scanrelid != SETOP_VARNO => {
                 used.insert((lvl, *scanrelid));

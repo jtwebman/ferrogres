@@ -74,6 +74,9 @@ pub(super) fn expand_inherited_tables(
             // the range table has more than one entry).
             let mut rte = q.rte(rti).clone();
             rte.alias = None;
+            if let RteKind::Relation { inh, .. } = &mut rte.kind {
+                *inh = false;
+            }
             q.rtable.push(rte);
             continue;
         }
