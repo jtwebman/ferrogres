@@ -2071,7 +2071,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: regex `~`/`~*`/LIKE selectivity uses stock's regex_fixed_prefix / regex_selectivity / prefix_selectivity (inherit 3924), expression-index stats permission on inheritance children mapped to the parent; window queries over inheritance get ordered Appends (inh_scan excludes them; partition_prune 4972 incl. Subquery Scan display); parallel Append over UNION ALL members that are partitioned tables (partition_prune 4389); a sub-partition already in key order gets an ordered Append, not a Merge Append (ponytail in P1-299); equivclass's 4 merge-join hunks with custom alias types if time remains.
 
 ### P1-304 join regress round 3 (~111 hunks): join cost/order/parameterized paths, P1-300 leftovers
-- status: doing (p1-304)
+- status: done. join 110 → 99: Memoize over PHV keys (estimate_num_groups on the PHV expr; appendrel row counts; RECORD not hashable), parameterized index paths for PHV-computing scans (lateral-PHV scans still excluded), same-table equality selectivity. Left: parameterized join paths (P1-308) and the groups listed there.
 - deps: P1-300
 - owns: crates/query/src/plan/ (joinpath.rs, cost.rs, pullup.rs)
 - done when: join hunks regrouped (P1-290's groups are stale); wrong results/errors first; the join cost/order/parameterized-path group (~35 in P1-290's count) cut substantially; P1-300 leftovers: PHVs evaluated at function scans (virtual_scan function-scan columns; join 9541), lateral PHVs at multi-table joins with params (join 9557), lateral PHVs over inheritance parents (Memoize key incl. the expression), lateral FROM-less subqueries (rehomable RESULT case); no new failures in passlist files.
@@ -2125,7 +2125,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: hash/gin/gist/spgist/brin writes, sequences and the btree index build take per-buffer content locks (no Buffers::lock() writer guard left); gin and spgist scans handle concurrent splits (right-links / redirects) and brin ranges() tolerates concurrent changes, so their multi-page scans move to share(); btree page deletion follows upstream's lock order (_bt_pagedel, _bt_mark_page_halfdead, _bt_unlink_halfdead_page) so inserts run during btree VACUUM and the per-index VACUUM lock goes; heap insert's CheckForSerializableConflictIn on the relation runs after the target page is locked (old race, not new); pgbench tpcb c=8 vs c=1 re-measured on an idle machine.
 
 ### P2-59 P2-58 leftovers: hash, gin, spgist writers and scans off the writer guard
-- status: doing (p2-59)
+- status: done (slices 1-3). hash (bucket pins, cleanup locks, split-in-progress scans), GIN (splits incl. root-split parent finding, pending list with metapage page lock, VACUUM; SIREAD on posting-tree root/entry leaf like upstream) and SP-GiST (parent/child locking with conditional child, redirect-aware VACUUM and scans) on per-buffer locks; only create_database_dir and Buffers::flush use Buffers::lock(); stress tests hash/gin/spgist concurrent_writers; crashtest 20/20 incl. hash and SP-GiST indexes; isolation 135/139. Leftovers in P2-60.
 - deps: P2-58
 - owns: crates/storage (hash, gin, spgist, bufmgr)
 - done when: hash inserts/VACUUM with bucket pins and cleanup locks (hashinsert.c, hashovfl.c, hashpage.c, _hash_squeezebucket), gin inserts + pending list (fast.rs) + VACUUM, spgist inserts + VACUUM on per-buffer locks; gin (right-links), spgist (redirects) and hash (bucket pins, split-in-progress) scans handle concurrent writers so they move to share(); create_database_dir copies with stock's checkpoint-based approach; GiST page deletion + FSM reuse; stress tests like nbtree/gist/brin concurrent_writers; pgbench tpcb c=8 vs c=1 on an idle machine. Only documented Buffers::lock() uses remain.
@@ -2941,6 +2941,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-59: hash/GIN/SP-GiST on per-buffer locks; global writer guard gone
+- P1-304: join 110→99 (Memoize on PHV keys)
 - P1-302: partition_aggregate passes; eager agg in child joins (eager 14→9)
 - P1-303: inherit passes; regex selectivity; parallel UNION ALL
 - P1-301: aggregates passes; ANALYZE ICU collation stats fixed
