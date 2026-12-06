@@ -8,11 +8,10 @@
 //! `ExecInsertIndexTuples`, `FormIndexDatum`; access/index/genam.c
 //! `BuildIndexValueDescription`).
 //!
-//! Btree only. CONCURRENTLY runs the plain (blocking) way; there are no
-//! locks yet, so another session writing the table during CREATE INDEX
-//! won't add its rows to the new index (P2-5). No HOT: every UPDATE adds
-//! entries to every index. Index expressions in error details show the
-//! index column's name, not the deparsed expression.
+//! CREATE INDEX, REINDEX and DROP INDEX CONCURRENTLY run in phases, each
+//! committed, blocking no writer (btree only: other access methods build
+//! the plain way under the plain locks). Index expressions in error
+//! details show the index column's name, not the deparsed expression.
 
 use crate::QueryCtx;
 use crate::analyze::collate::try_assign_expr_collations;
@@ -1092,7 +1091,7 @@ pub(crate) fn commit_and_restart(
     ours: Option<CatalogSnapshot>,
 ) -> Result<std::sync::Arc<CatalogSnapshot>> {
     let s = ctx.session;
-    let end = s.xact_end.as_ref().expect("checked by define_index_with");
+    let end = s.xact_end.as_ref().expect("checked by the caller");
     let base = s.catalog_base.borrow().clone();
     let ddl = base.zip(ours.map(std::sync::Arc::new));
     let latest = end.end(ctx.xact, true, ddl, types::datetime::current_timestamp());
@@ -2883,6 +2882,7 @@ fn drop_index(
         }
     }
     let mut targets = Vec::new();
+    let mut concurrent = false;
     for obj in &stmt.objects {
         let Node::List(l) = obj else {
             return Err(not_supported("this DROP target"));
@@ -2948,16 +2948,16 @@ fn drop_index(
             ));
         }
         // RangeVarCallbackForDropRelation: the table, then the index.
-        // CONCURRENTLY drops the plain way, so it needs the plain lock: with
-        // ShareUpdateExclusiveLock a concurrent INSERT opened the dropped
-        // index's file (P2-20 crashtest).
-        let mode = storage::lmgr::ACCESS_EXCLUSIVE;
+        // CONCURRENTLY (not on a temporary index) takes
+        // ShareUpdateExclusiveLock and drops in phases ([`drop_concurrently`]).
+        concurrent =
+            stmt.concurrent && rel.relpersistence != b't' && ctx.session.xact_end.is_some();
+        let mode = if concurrent {
+            storage::lmgr::SHARE_UPDATE_EXCLUSIVE
+        } else {
+            storage::lmgr::ACCESS_EXCLUSIVE
+        };
         if let Some(i) = cat.index(relid) {
-            // index_drop's WaitForLockers, before queueing
-            if stmt.concurrent {
-                crate::lockcmds::wait_for_lockers(ctx, i.indrelid, mode, 0)?;
-                crate::lockcmds::wait_for_lockers(ctx, relid, mode, 0)?;
-            }
             crate::lockcmds::lock_rel(ctx, i.indrelid, mode)?;
         }
         crate::lockcmds::lock_rel(ctx, relid, mode)?;
@@ -3026,6 +3026,10 @@ fn drop_index(
     for relid in targets {
         // index_drop
         crate::trigger::check_not_in_use(ctx, relid, "DROP INDEX")?;
+        if concurrent {
+            drop_concurrently(ctx, cat, relid)?;
+            return Ok(None);
+        }
         let cur = snap.as_ref().unwrap_or(cat);
         let next = cur.drop_index(ctx.xact, relid)?;
         ctx.xact.command_counter_increment()?;
@@ -3034,8 +3038,84 @@ fn drop_index(
     Ok(snap)
 }
 
+/// index_drop's concurrent path: index `index` stops being used by new
+/// queries, then by writers, each step committed and waited out, before
+/// it goes. A failure leaves it invalid (or dead), for DROP INDEX again.
+// matches src/backend/catalog/index.c index_drop (concurrent),
+// index_concurrently_set_dead
+fn drop_concurrently(ctx: &QueryCtx, cat: &CatalogSnapshot, index: Oid) -> Result<()> {
+    let x = ctx.xact;
+    let heap = cat.index(index).unwrap().indrelid;
+    // LockRelationIdForSession on both
+    let session = storage::lmgr::SessionLocks::new(x.cluster(), ctx.session.backend_pid);
+    for r in [heap, index] {
+        let tag = (crate::lockcmds::lock_db(ctx, r), r, 0, 0);
+        session.lock(x, tag, storage::lmgr::SHARE_UPDATE_EXCLUSIVE, true)?;
+    }
+    let peer = session.owner();
+    let cleared = cat.set_index_flags(x, index, &CLEAR_VALID)?;
+    let cat = commit_and_restart(ctx, Some(cleared))?;
+    // the queries that may use it end; writers still insert into it
+    let ae = storage::lmgr::ACCESS_EXCLUSIVE;
+    crate::lockcmds::wait_for_lockers(ctx, heap, ae, peer)?;
+    let dead = cat.index_set_dead(x, index)?;
+    let cat = commit_and_restart(ctx, Some(dead))?;
+    // the writers that may insert into it end
+    crate::lockcmds::wait_for_lockers(ctx, heap, ae, peer)?;
+    let dropped = drop_dead(ctx, &session, &cat, &[index])?;
+    commit_and_restart(ctx, dropped)?;
+    Ok(())
+}
+
+/// `INDEX_DROP_CLEAR_VALID`: no new query uses the index.
+const CLEAR_VALID: [(&str, bool); 3] = [
+    ("indisvalid", false),
+    ("indisclustered", false),
+    ("indisreplident", false),
+];
+
+/// The last step of DROP INDEX / REINDEX CONCURRENTLY: drop `indexes`,
+/// dead and waited out. Nothing should use them now; the
+/// AccessExclusiveLock also waits out a statement that read the catalogs
+/// before they died and locks only now (stock's relcache invalidation
+/// covers that: P2-42).
+///
+/// `session` holds ShareUpdateExclusiveLock on the tables and indexes; the
+/// AccessExclusiveLock is taken by it too (a transaction lock would wait
+/// for it), released when it goes, after the commit.
+fn drop_dead(
+    ctx: &QueryCtx,
+    session: &storage::lmgr::SessionLocks,
+    cat: &CatalogSnapshot,
+    indexes: &[Oid],
+) -> Result<Option<CatalogSnapshot>> {
+    each_index(ctx, cat, indexes, |snap, index| {
+        let tag = (crate::lockcmds::lock_db(ctx, index), index, 0, 0);
+        session.lock(ctx.xact, tag, storage::lmgr::ACCESS_EXCLUSIVE, true)?;
+        snap.drop_index(ctx.xact, index)
+    })
+}
+
+/// `f` on each of `ids` in turn, each seeing the catalogs the one before
+/// made; the last ones (`None` if `ids` is empty).
+fn each_index(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    ids: &[Oid],
+    mut f: impl FnMut(&CatalogSnapshot, Oid) -> Result<CatalogSnapshot>,
+) -> Result<Option<CatalogSnapshot>> {
+    let mut snap: Option<CatalogSnapshot> = None;
+    for &id in ids {
+        let next = f(snap.as_ref().unwrap_or(cat), id)?;
+        ctx.xact.command_counter_increment()?;
+        snap = Some(next);
+    }
+    Ok(snap)
+}
+
 /// REINDEX INDEX / TABLE (`ReindexIndex`, `ReindexTable`): each index
-/// gets a new file, built from the table. CONCURRENTLY runs the plain way.
+/// gets a new file, built from the table; CONCURRENTLY, a copy built in
+/// phases replaces it ([`reindex_concurrently`]).
 fn reindex(
     cx: &Cx,
     stmt: &ast::ReindexStmt,
@@ -3472,6 +3552,21 @@ fn reindex_all(
             ));
         }
     }
+    // btree indexes of permanent tables build in phases
+    // ([`reindex_concurrently`]); the others the plain way, below.
+    // ponytail: btree only, as CREATE INDEX CONCURRENTLY. TOAST indexes too
+    // go the plain way: TOAST writes insert into one index only, and the
+    // phased build's WaitForOlderSnapshots would wait for every
+    // transaction that ran a statement (our xmin stays until it ends), so
+    // reindex-concurrently-toast's REINDEX behind an idle LOCK would hang.
+    let (phased, indexes): (Vec<_>, Vec<_>) = indexes.into_iter().partition(|&(i, _)| {
+        concurrent
+            && ctx.session.xact_end.is_some()
+            && cat.rel_am(i) == crate::analyze::BTREE_AM_OID
+            && cat
+                .rel(i)
+                .is_some_and(|r| r.relpersistence != b't' && r.relnamespace != 99)
+    });
     let _pinned = concurrent.then(|| {
         let mut v: Vec<Oid> = indexes.iter().map(|&(i, _)| heap(i)).collect();
         v.sort_unstable();
@@ -3514,8 +3609,8 @@ fn reindex_all(
             }
         }
         // reindex_index: ShareLock on the table keeps writers out of the
-        // build, AccessExclusiveLock on the index. CONCURRENTLY runs the
-        // plain way, so it needs them too (writers opened the old file
+        // build, AccessExclusiveLock on the index. CONCURRENTLY here (not
+        // btree, or a temporary table) runs the plain way, so it needs them too (writers opened the old file
         // after it was dropped: P2-20 crashtest).
         crate::lockcmds::lock_rel(ctx, heap(index), storage::lmgr::SHARE)?;
         crate::lockcmds::lock_rel(ctx, index, storage::lmgr::ACCESS_EXCLUSIVE)?;
@@ -3534,33 +3629,159 @@ fn reindex_all(
         }
         snap = Some(built);
         if verbose {
-            // (pg_rusage_show: no usage numbers kept)
-            let r = cat.rel(index).unwrap();
-            let n = cat
-                .namespace(r.relnamespace)
-                .map_or("", |n| n.nspname.as_str());
-            let detail = "CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s";
-            let mut i = if concurrent {
-                report!(
-                    Info,
-                    sqlstate::SUCCESSFUL_COMPLETION,
-                    "index \"%s.%s\" was reindexed",
-                    n,
-                    &r.relname
-                )
-            } else {
-                report!(
-                    Info,
-                    sqlstate::SUCCESSFUL_COMPLETION,
-                    "index \"%s\" was reindexed",
-                    &r.relname
-                )
-            };
-            if !concurrent {
-                i = i.detail("%s", errors::args![detail]);
-            }
-            ctx.session.notices.borrow_mut().push(i);
+            report_reindexed(ctx, cat, index, concurrent);
         }
     }
-    Ok(snap)
+    if phased.is_empty() {
+        return Ok(snap);
+    }
+    let news = reindex_concurrently(ctx, cat, snap, &phased)?;
+    if verbose {
+        let cat = ctx.session.catalog.borrow().clone().unwrap();
+        for index in news {
+            report_reindexed(ctx, &cat, index, true);
+        }
+    }
+    Ok(None)
+}
+
+/// REINDEX (VERBOSE)'s INFO for `index`.
+fn report_reindexed(ctx: &QueryCtx, cat: &CatalogSnapshot, index: Oid, concurrent: bool) {
+    // (pg_rusage_show: no usage numbers kept)
+    let r = cat.rel(index).unwrap();
+    let n = cat
+        .namespace(r.relnamespace)
+        .map_or("", |n| n.nspname.as_str());
+    let detail = "CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s";
+    let i = if concurrent {
+        report!(
+            Info,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "index \"%s.%s\" was reindexed",
+            n,
+            &r.relname
+        )
+    } else {
+        report!(
+            Info,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "index \"%s\" was reindexed",
+            &r.relname
+        )
+        .detail("%s", errors::args![detail])
+    };
+    ctx.session.notices.borrow_mut().push(i);
+}
+
+/// `ReindexRelationConcurrently` for btree `indexes` (each with the
+/// tablespace to move it to): a copy of each is made, built and validated
+/// as CREATE INDEX CONCURRENTLY does, swapped in for the old one, which
+/// then dies and goes as DROP INDEX CONCURRENTLY's does. Each phase is a
+/// transaction of its own; `cat` (the catalogs so far) is committed by
+/// the first.
+// matches src/backend/commands/indexcmds.c ReindexRelationConcurrently
+fn reindex_concurrently(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    ours: Option<CatalogSnapshot>,
+    indexes: &[(Oid, Option<Oid>)],
+) -> Result<Vec<Oid>> {
+    let x = ctx.xact;
+    let sue = storage::lmgr::SHARE_UPDATE_EXCLUSIVE;
+    let session = storage::lmgr::SessionLocks::new(x.cluster(), ctx.session.backend_pid);
+    let lock_session = |r: Oid| {
+        let tag = (crate::lockcmds::lock_db(ctx, r), r, 0, 0);
+        session.lock(x, tag, sue, true)
+    };
+    // Phase 1: the copies, in the catalogs only (not ready, not valid)
+    let mut snap = ours;
+    let mut pairs = Vec::new();
+    let mut heaps = Vec::new();
+    for &(old, spc) in indexes {
+        let cur = snap.as_ref().unwrap_or(cat);
+        let heap = cur.index(old).unwrap().indrelid;
+        // (the table first, as ReindexIndex's / ReindexTable's lookups lock it)
+        crate::lockcmds::lock_rel(ctx, heap, sue)?;
+        crate::lockcmds::lock_rel(ctx, old, sue)?;
+        let oc = cur.rel(old).unwrap();
+        let nsp = cur.rel(heap).unwrap().relnamespace;
+        let name = choose_relation_name(cur, &oc.relname, "", "ccnew", nsp, false);
+        let def = index_copy_def(cur, old, name, spc.unwrap_or(oc.reltablespace))?;
+        let (new, mut next) = cur.create_index(x, &def)?;
+        x.command_counter_increment()?;
+        if !cur.index(old).unwrap().indimmediate {
+            // INDEX_CREATE_DEFERRABLE
+            next = next.set_index_flags(x, new, &[("indimmediate", false)])?;
+            x.command_counter_increment()?;
+        }
+        snap = Some(next);
+        lock_session(heap)?;
+        lock_session(old)?;
+        lock_session(new)?;
+        if !heaps.contains(&heap) {
+            heaps.push(heap);
+        }
+        pairs.push((old, new));
+    }
+    let peer = session.owner();
+    let wait_all = |mode: i32| -> Result<()> {
+        for &h in &heaps {
+            crate::lockcmds::wait_for_lockers(ctx, h, mode, peer)?;
+        }
+        Ok(())
+    };
+    let (olds, news): (Vec<Oid>, Vec<Oid>) = pairs.iter().copied().unzip();
+    let mut cat = commit_and_restart(ctx, snap)?;
+    // Phase 2: wait out the writers that may not know the copies, then
+    // build each from what a new snapshot sees; writers insert from now on
+    wait_all(storage::lmgr::SHARE)?;
+    for &new in &news {
+        let built = build_index(ctx, &cat, new, false, true)?;
+        let ready = built.set_index_ready(x, new)?;
+        cat = commit_and_restart(ctx, Some(ready))?;
+    }
+    // Phase 3: wait out the writers that may not know they're ready, then
+    // add what a reference snapshot sees and each lacks
+    wait_all(storage::lmgr::SHARE)?;
+    for &new in &news {
+        let limit = validate_index(ctx, &cat, new)?;
+        cat = commit_and_restart(ctx, None)?;
+        x.wait_for_older_snapshots(limit)?;
+    }
+    // Phase 4: each copy takes its old index's place (the session holds
+    // the ShareUpdateExclusiveLock index_concurrently_swap takes on both)
+    let swapped = each_index(ctx, &cat, &olds, |snap, old| {
+        let new = pairs.iter().find(|p| p.0 == old).unwrap().1;
+        let heap = snap.index(old).unwrap().indrelid;
+        let nsp = snap.rel(heap).unwrap().relnamespace;
+        let oname = &snap.rel(old).unwrap().relname;
+        let ccold = choose_relation_name(snap, oname, "", "ccold", nsp, false);
+        snap.index_concurrently_swap(x, new, old, &ccold)
+    })?;
+    let cat = commit_and_restart(ctx, swapped)?;
+    // Phase 5: the queries that may use the old indexes end; then they die
+    wait_all(storage::lmgr::ACCESS_EXCLUSIVE)?;
+    let dead = each_index(ctx, &cat, &olds, |snap, old| snap.index_set_dead(x, old))?;
+    let cat = commit_and_restart(ctx, dead)?;
+    // Phase 6: the writers that may insert into them end; they go
+    wait_all(storage::lmgr::ACCESS_EXCLUSIVE)?;
+    let dropped = drop_dead(ctx, &session, &cat, &olds)?;
+    commit_and_restart(ctx, dropped)?;
+    Ok(news)
+}
+
+/// `index_create_copy`'s definition: index `old` again, named `name`, in
+/// tablespace `spc`, without its constraint, to be built concurrently.
+// matches src/backend/catalog/index.c index_create_copy
+fn index_copy_def(cat: &CatalogSnapshot, old: Oid, name: String, spc: Oid) -> Result<CreateIndex> {
+    let ind = cat.index(old).unwrap();
+    let natts = ind.indkey.iter().copied().max().unwrap_or(0).max(0);
+    let map: Vec<i16> = (1..=natts).collect();
+    let mut def = clone_index(cat, old, ind.indrelid, &map)?;
+    def.name = name;
+    def.tablespace = spc;
+    def.constraint = None;
+    def.parent = None;
+    def.concurrent = true;
+    Ok(def)
 }

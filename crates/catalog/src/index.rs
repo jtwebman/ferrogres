@@ -509,14 +509,155 @@ impl CatalogSnapshot {
         flag: &str,
         on: bool,
     ) -> Result<CatalogSnapshot> {
+        self.set_index_flags(x, index, &[(flag, on)])
+    }
+
+    /// `pg_index` boolean flags of index `index`, in one update
+    /// (`index_set_state_flags`: `INDEX_DROP_CLEAR_VALID` is indisvalid,
+    /// indisclustered, indisreplident false; `INDEX_DROP_SET_DEAD`
+    /// indisready, indislive false).
+    pub fn set_index_flags(
+        &self,
+        x: &Transaction,
+        index: Oid,
+        flags: &[(&str, bool)],
+    ) -> Result<CatalogSnapshot> {
         let new = self.update::<PgIndex>(
             x,
             |i| i.indexrelid == index,
-            |_, e| e.set(flag, boolean(on)),
+            |_, e| {
+                for &(f, on) in flags {
+                    e.set(f, boolean(on));
+                }
+            },
         )?;
         let mut rows = self.rows.clone();
         crate::tablecmds::swap_in(&mut rows.index, new, |r| r.indexrelid);
         Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `index_concurrently_set_dead`'s catalog part: the index's predicate
+    /// locks move to its table, and writers stop touching it
+    /// (`INDEX_DROP_SET_DEAD`).
+    // matches src/backend/catalog/index.c index_concurrently_set_dead
+    pub fn index_set_dead(&self, x: &Transaction, index: Oid) -> Result<CatalogSnapshot> {
+        let c = x.cluster();
+        if let Some(i) = self.index(index) {
+            let (loc, heap) = (self.locator(c, index)?, self.locator(c, i.indrelid)?);
+            storage::predicate::transfer_to_heap(c, &loc, &heap);
+        }
+        self.set_index_flags(x, index, &[("indisready", false), ("indislive", false)])
+    }
+
+    /// `index_concurrently_swap` (REINDEX CONCURRENTLY): index `new` takes
+    /// the place of `old` (its name, partition flag, constraint flags,
+    /// constraints, triggers, comment, parent index, dependencies and
+    /// statistics) and becomes valid; `old`, named `old_name`, gets `new`'s
+    /// and becomes invalid.
+    // matches src/backend/catalog/index.c index_concurrently_swap
+    pub fn index_concurrently_swap(
+        &self,
+        x: &Transaction,
+        new: Oid,
+        old: Oid,
+        old_name: &str,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        let (oc, nc) = (self.rel_row(old)?.clone(), self.rel_row(new)?.clone());
+        self.update_class(x, &mut rows, old, |_, e| {
+            e.set("relname", name(old_name));
+            e.set("relispartition", boolean(nc.relispartition));
+        })?;
+        self.update_class(x, &mut rows, new, |_, e| {
+            e.set("relname", name(&oc.relname));
+            e.set("relispartition", boolean(oc.relispartition));
+        })?;
+        let oi = self.index(old).expect("old index").clone();
+        let new_rows = self.update::<PgIndex>(
+            x,
+            |i| i.indexrelid == old || i.indexrelid == new,
+            |i, e| {
+                let n = i.indexrelid == new;
+                e.set("indisprimary", boolean(n && oi.indisprimary));
+                e.set("indisexclusion", boolean(n && oi.indisexclusion));
+                e.set("indimmediate", boolean(!n || oi.indimmediate));
+                e.set("indisreplident", boolean(n && oi.indisreplident));
+                e.set("indisclustered", boolean(n && oi.indisclustered));
+                e.set("indisvalid", boolean(n));
+            },
+        )?;
+        crate::tablecmds::swap_in(&mut rows.index, new_rows, |r| r.indexrelid);
+        // the index's constraint and the foreign keys using it, and their triggers
+        let cons = self.update::<crate::PgConstraint>(
+            x,
+            |c| c.conindid == old,
+            |_, e| e.set("conindid", oid(new)),
+        )?;
+        crate::tablecmds::swap_in(&mut rows.constraint, cons, |r| r.oid);
+        let trigs = self.update::<crate::PgTrigger>(
+            x,
+            |t| t.tgconstrindid == old,
+            |_, e| e.set("tgconstrindid", oid(new)),
+        )?;
+        crate::tablecmds::swap_in(&mut rows.trigger, trigs, |r| r.oid);
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        let swap = |v: &mut Option<Datum>| {
+            let id = v.as_ref().map_or(0, |d| d.as_oid());
+            if id == old {
+                *v = oid(new);
+            } else if id == new {
+                *v = oid(old);
+            }
+        };
+        // the comment
+        let desc = self.tuple_desc(PG_DESCRIPTION);
+        let loc = self.write_locator(x, PG_DESCRIPTION)?;
+        for mut v in self.delete_where(x, PG_DESCRIPTION, desc.len(), |v| {
+            o(v, 0) == old && o(v, 1) == PG_CLASS && v[2].as_ref().is_some_and(|d| d.as_i32() == 0)
+        })? {
+            v[0] = oid(new);
+            self.tuple_insert(x, PG_DESCRIPTION, loc, &desc, &v)?;
+        }
+        // the parent index
+        if oc.relispartition {
+            let inh = self.update::<crate::PgInherits>(
+                x,
+                |i| i.inhrelid == old,
+                |_, e| e.set("inhrelid", oid(new)),
+            )?;
+            rows.inherits.retain(|i| i.inhrelid != old);
+            rows.inherits.extend(inh);
+        }
+        // changeDependenciesOf / changeDependenciesOn, both ways
+        let desc = self.tuple_desc(PG_DEPEND);
+        let loc = self.write_locator(x, PG_DEPEND)?;
+        let ours = |v: &[Option<Datum>], c: usize| {
+            o(v, c) == PG_CLASS && (o(v, c + 1) == old || o(v, c + 1) == new)
+        };
+        for mut v in self.delete_where(x, PG_DEPEND, desc.len(), |v| ours(v, 0) || ours(v, 3))? {
+            if o(&v, 0) == PG_CLASS {
+                swap(&mut v[1]);
+            }
+            if o(&v, 3) == PG_CLASS {
+                swap(&mut v[4]);
+            }
+            self.tuple_insert(x, PG_DEPEND, loc, &desc, &v)?;
+        }
+        x.command_counter_increment()?;
+        // CopyStatistics (pgstat_copy_relation_stats: no per-index stats kept)
+        let stats: Vec<crate::rawtuple::Tuple> = (self.rows.statistic.0.iter())
+            .filter(|(k, _)| k.0 == old)
+            .map(|(_, t)| {
+                let mut t = (**t).clone();
+                t[0] = oid(new);
+                t
+            })
+            .collect();
+        let snap = CatalogSnapshot::new(self.db, rows);
+        if stats.is_empty() {
+            return Ok(snap);
+        }
+        snap.put_statistics(x, stats)
     }
 
     /// `IndexSetParentIndex` + `ConstraintSetParentConstraint`: index

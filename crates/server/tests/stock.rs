@@ -3479,6 +3479,96 @@ fn cic_concurrent_writers() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-28: REINDEX TABLE CONCURRENTLY and DROP INDEX CONCURRENTLY wait for
+/// the writers there are but block none: rows written while the copies
+/// are built (the expression index's build stalls on an advisory lock)
+/// and validated are in the rebuilt indexes, which took the old ones'
+/// names and constraint; DROP INDEX CONCURRENTLY shows the index invalid
+/// but ready while it waits. Same replies as stock.
+#[test]
+fn ric_dic_concurrent_writers() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let state = "select c.relname, i.indisvalid, i.indisready from pg_index i \
+                 join pg_class c on c.oid = i.indexrelid where i.indrelid = 'ri'::regclass \
+                 order by 1";
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table ri (id int primary key, v text)")),
+        (
+            0,
+            Run("insert into ri select g, 'x' from generate_series(1, 10) g"),
+        ),
+        (
+            0,
+            Run(
+                "create function lck(int) returns int immutable language plpgsql as $$ \
+                 begin if current_setting('ri.stall', true) = 'on' then \
+                 perform pg_advisory_lock_shared(7); perform pg_advisory_unlock_shared(7); \
+                 end if; return $1; end $$",
+            ),
+        ),
+        (0, Run("create index ri_lck on ri (lck(id))")),
+        // only the reindexing session's build stalls
+        (2, Run("set ri.stall = on")),
+        (3, Run("select pg_advisory_lock(7)")),
+        (1, Run("begin")),
+        (1, Run("insert into ri values (1000, 'a')")),
+        (2, Blocks("reindex table concurrently ri")),
+        (0, Run("insert into ri values (11, 'b')")),
+        (0, Run("update ri set v = 'c' where id = 1")),
+        (1, Run("commit")),
+        (2, Pending),
+        (0, Run(state)),
+        (0, Run("begin")),
+        (0, Run("insert into ri values (2000, 'd')")),
+        (3, Run("select pg_advisory_unlock(7)")),
+        (2, Pending),
+        (0, Run("insert into ri values (3000, 'e')")),
+        (0, Run("update ri set v = 'f' where id = 2")),
+        (0, Run("commit")),
+        (2, Await),
+        (0, Run(state)),
+        (
+            0,
+            Run(
+                "select conname, conindid::regclass from pg_constraint where conrelid = 'ri'::regclass",
+            ),
+        ),
+        (0, Run("set enable_seqscan = off")),
+        (0, Run("set enable_bitmapscan = off")),
+        (
+            0,
+            Run("explain (costs off) select sum(id) from ri where lck(id) >= 0"),
+        ),
+        (
+            0,
+            Run("select count(*), sum(id) from ri where lck(id) >= 0"),
+        ),
+        (0, Run("select count(*), sum(id) from ri where id >= 0")),
+        (0, Run("select v from ri where id = 3000")),
+        (1, Run("begin")),
+        (1, Run("insert into ri values (4000, 'g')")),
+        (2, Blocks("drop index concurrently ri_lck")),
+        (0, Run("insert into ri values (5000, 'h')")),
+        (0, Run(state)),
+        (1, Run("commit")),
+        (2, Await),
+        (0, Run(state)),
+        (0, Run("select count(*), sum(id) from ri where id >= 0")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 4, steps), lock_steps(&ours, 4, steps));
+    assert!(
+        a.iter().filter(|l| l.contains("blocks: true")).count() == 2,
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// `sql/ddl_sweep_g.sql` (P1-241: system-class checks, array type rename,
 /// partition DROP COLUMN ONLY, concurrent detach, view updatability) through
 /// `difftest`, simple and extended protocol: zero differences.
