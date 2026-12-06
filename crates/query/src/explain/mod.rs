@@ -994,24 +994,89 @@ fn ncols(p: &Plan) -> usize {
     }
 }
 
+type Col = (usize, i16);
+
+/// The column pairs inner join clauses under `p` equate.
+fn join_equal_pairs(cat: &CatalogSnapshot, p: &Plan) -> Vec<(Col, Col)> {
+    fn eqs(cat: &CatalogSnapshot, p: &Plan, out: &mut Vec<(Col, Col)>) {
+        let clauses = match p {
+            Plan::HashJoin {
+                jointype: JoinType::Inner,
+                hashclauses: a,
+                joinqual: b,
+                ..
+            }
+            | Plan::MergeJoin {
+                jointype: JoinType::Inner,
+                mergeclauses: a,
+                joinqual: b,
+                ..
+            } => a.iter().chain(b).collect(),
+            Plan::NestLoop {
+                jointype: JoinType::Inner,
+                joinqual,
+                ..
+            } => joinqual.iter().collect(),
+            _ => Vec::new(),
+        };
+        for c in clauses {
+            if let Expr::Op(o) = c
+                && o.args.len() == 2
+                && cat
+                    .oper(o.opno)
+                    .is_some_and(|op| op.oprcanmerge || op.oprcanhash)
+                && let (Expr::Var(a), Expr::Var(b)) =
+                    (cost::strip(&o.args[0]), cost::strip(&o.args[1]))
+            {
+                out.push(((a.varno, a.varattno), (b.varno, b.varattno)));
+            }
+        }
+        for c in plan_children(p) {
+            eqs(cat, c, out);
+        }
+    }
+    let mut out = Vec::new();
+    eqs(cat, p, &mut out);
+    out
+}
+
+/// `a` and `b` are equal by `pairs` (transitively).
+fn join_equal(pairs: &[(Col, Col)], a: Col, b: Col) -> bool {
+    let mut seen = vec![a];
+    let mut i = 0;
+    while i < seen.len() {
+        let x = seen[i];
+        for &(l, r) in pairs {
+            for (from, to) in [(l, r), (r, l)] {
+                if from == x && !seen.contains(&to) {
+                    seen.push(to);
+                }
+            }
+        }
+        i += 1;
+    }
+    seen.contains(&b)
+}
+
 /// Output column `i` of `p` is a Partial Agg's input column passed
 /// through that is no grouping key (stock's partial grouping target has
-/// the keys and the states only).
-fn partial_passthrough(p: &Plan, i: usize) -> bool {
+/// the keys, the columns equal to one, and the states only:
+/// `init_grouping_targets`' `get_expression_sortgroupref`).
+fn partial_passthrough(cat: &CatalogSnapshot, p: &Plan, i: usize) -> bool {
     match p {
         Plan::Hash { child, .. }
         | Plan::Sort { child, .. }
         | Plan::Gather { child, .. }
         | Plan::Material { child, .. }
-        | Plan::Memoize { child, .. } => partial_passthrough(child, i),
+        | Plan::Memoize { child, .. } => partial_passthrough(cat, child, i),
         Plan::NestLoop { outer, inner, .. }
         | Plan::HashJoin { outer, inner, .. }
         | Plan::MergeJoin { outer, inner, .. } => {
             let n = outer.layout().len();
             if i < n {
-                partial_passthrough(outer, i)
+                partial_passthrough(cat, outer, i)
             } else {
-                partial_passthrough(inner, i - n)
+                partial_passthrough(cat, inner, i - n)
             }
         }
         Plan::Agg {
@@ -1019,8 +1084,15 @@ fn partial_passthrough(p: &Plan, i: usize) -> bool {
             group,
             aggs,
             layout,
+            child,
             ..
-        } => i < layout.len() - aggs.len() && !group.iter().any(|k| k.col == i),
+        } => {
+            if i >= layout.len() - aggs.len() || group.iter().any(|k| k.col == i) {
+                return false;
+            }
+            let pairs = join_equal_pairs(cat, child);
+            !(group.iter()).any(|k| join_equal(&pairs, layout[k.col], layout[i]))
+        }
         _ => false,
     }
 }
@@ -1181,6 +1253,10 @@ pub struct Estimator<'a> {
     /// (`LVL`): the attnums used above each scan (`reltarget`).
     pub(crate) reltargets: Vec<&'a HashMap<usize, crate::plan::AttSet>>,
     pub(crate) reltarget_cur: Option<&'a HashMap<usize, crate::plan::AttSet>>,
+    /// Per finished query level, and the current one: its inheritance
+    /// members ([`crate::plan::Level::members`]).
+    pub(crate) members: Vec<&'a crate::plan::InhMembers>,
+    pub(crate) members_cur: Option<&'a crate::plan::InhMembers>,
     /// The planner's `Env::expr_stats_denied`.
     pub(crate) expr_stats_denied: &'a [storage::Oid],
 }
@@ -1203,6 +1279,8 @@ impl<'a> Estimator<'a> {
             pruned_rtis: HashSet::new(),
             reltargets: Vec::new(),
             reltarget_cur: None,
+            members: Vec::new(),
+            members_cur: None,
             expr_stats_denied: &[],
         }
     }
@@ -1355,6 +1433,7 @@ impl<'a> Ex<'a> {
             .collect();
         e.level_ctes = p.levels.iter().map(|l| &l.ctes[..]).collect();
         e.reltargets = p.levels.iter().map(|l| &l.reltarget).collect();
+        e.members = p.levels.iter().map(|l| &l.members).collect();
         e.expr_stats_denied = &p.expr_stats_denied;
         let mut ex = Ex {
             e,
@@ -1387,7 +1466,7 @@ impl<'a> Ex<'a> {
                 .iter()
                 .map(|l| match l.dead {
                     true => l.rtes.iter().filter(|r| r.relid != 0).count(),
-                    false => l.rtes.len(),
+                    false => l.rtes.len() - l.pruned,
                 })
                 .sum::<usize>()
                 - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
@@ -2764,6 +2843,10 @@ impl<'a> Ex<'a> {
             } => return self.physical_cols(lvl, *scanrelid, *ncols),
             _ => return None,
         };
+        // (an inheritance member: not RELOPT_BASEREL)
+        if (self.p.levels.get(lvl)).is_some_and(|l| l.members.contains_key(&rti)) {
+            return None;
+        }
         let needed = self.reltargets.get(lvl).and_then(|r| r.get(&rti));
         // a bitmap scan returning nothing stays so
         if matches!(sh.p, Plan::BitmapHeapScan { .. }) && needed.is_none_or(|n| n.is_empty()) {
@@ -3039,7 +3122,7 @@ impl<'a> Ex<'a> {
                 }
                 .into_iter()
                 .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
-                .filter(|&i| !partial_passthrough(sh.p, i))
+                .filter(|&i| !partial_passthrough(self.cat, sh.p, i))
                 .collect::<Vec<_>>();
                 // a CTE or working table scan's small tlist is its
                 // reltarget, in that order (build_path_tlist), a whole-row
@@ -5066,7 +5149,7 @@ impl<'a> Estimator<'a> {
                 };
                 let input = self.est(child, lvl);
                 let cols = keys[..*presorted].iter().map(|k| k.col);
-                let groups = self.groups(child, lvl, cols, input.rows.max(2.0));
+                let groups = self.presorted_groups(child, lvl, cols, input.rows.max(2.0));
                 cp.incremental_sort(input, Some(groups), bound)
             }
             Plan::Sort { child, .. } => cp.sort(self.est(child, lvl), bound),
@@ -6206,74 +6289,79 @@ impl<'a> Estimator<'a> {
         })
     }
 
+    /// The finished level `lvl`'s inheritance members (or the current
+    /// one's).
+    fn members_at(&self, lvl: usize) -> Option<&'a crate::plan::InhMembers> {
+        match lvl {
+            usize::MAX => self.members_cur,
+            _ => self.members.get(lvl).copied(),
+        }
+    }
+
+    /// [`Self::groups`] of an incremental sort's presorted keys
+    /// (`cost_incremental_sort`): a pathkey's class's first member, so an
+    /// inheritance member's column as its parent's (child members aren't
+    /// in `ec_members`).
+    // ponytail: the column's own parent, not the class's first member
+    fn presorted_groups(
+        &self,
+        child: &'a Plan,
+        lvl: usize,
+        cols: impl Iterator<Item = usize>,
+        input_rows: f64,
+    ) -> f64 {
+        let cs: Vec<_> = cols.filter_map(|c| group_col(child, c, lvl)).collect();
+        let members = self.members_at(lvl);
+        let exprs: Vec<Expr> = (cs.iter())
+            .map(|c| match (cost::strip(&c.expr), members) {
+                (Expr::Var(v), Some(m)) if v.varlevelsup == 0 => match m.get(&v.varno) {
+                    Some((p, relid, attmap)) => {
+                        let mut rels = self.rels.borrow_mut();
+                        if let std::collections::hash_map::Entry::Vacant(e) = rels.entry((lvl, *p))
+                        {
+                            let t =
+                                (self.cat.rel(*relid)).map_or(0.0, |r| r.reltuples.max(0.0) as f64);
+                            e.insert((t, t, *relid));
+                            self.inh_rels.borrow_mut().insert((lvl, *p));
+                        }
+                        let a = (attmap.iter().position(|&x| x == v.varattno))
+                            .map_or(v.varattno, |k| k as i16 + 1);
+                        Expr::Var(Var {
+                            varno: *p,
+                            varattno: a,
+                            ..v.clone()
+                        })
+                    }
+                    None => (*c.expr).clone(),
+                },
+                _ => (*c.expr).clone(),
+            })
+            .collect();
+        let refs: Vec<&Expr> = exprs.iter().collect();
+        let rels = self.rels.borrow();
+        cost::num_groups(self.cat, &refs, input_rows, &|v| {
+            self.group_rel(&rels, lvl, v)
+        })
+    }
+
     /// [`Self::groups`] of a Partial Agg's keys (eager aggregation): a key
     /// equal by an inner join clause below to an earlier key of another
     /// relation counts once (`add_unique_group_var`'s `exprs_known_equal`).
     // ponytail: keeps the earlier key, not the one with fewer distinct values
     fn partial_groups(&self, child: &'a Plan, lvl: usize, group: &[SortKey], rows: f64) -> f64 {
-        type Col = (usize, i16);
-        fn eqs(cat: &CatalogSnapshot, p: &Plan, out: &mut Vec<(Col, Col)>) {
-            let clauses = match p {
-                Plan::HashJoin {
-                    jointype: JoinType::Inner,
-                    hashclauses: a,
-                    joinqual: b,
-                    ..
-                }
-                | Plan::MergeJoin {
-                    jointype: JoinType::Inner,
-                    mergeclauses: a,
-                    joinqual: b,
-                    ..
-                } => a.iter().chain(b).collect(),
-                Plan::NestLoop {
-                    jointype: JoinType::Inner,
-                    joinqual,
-                    ..
-                } => joinqual.iter().collect(),
-                _ => Vec::new(),
-            };
-            for c in clauses {
-                if let Expr::Op(o) = c
-                    && o.args.len() == 2
-                    && cat
-                        .oper(o.opno)
-                        .is_some_and(|op| op.oprcanmerge || op.oprcanhash)
-                    && let (Expr::Var(a), Expr::Var(b)) =
-                        (cost::strip(&o.args[0]), cost::strip(&o.args[1]))
-                {
-                    out.push(((a.varno, a.varattno), (b.varno, b.varattno)));
-                }
-            }
-            for c in plan_children(p) {
-                eqs(cat, c, out);
-            }
-        }
-        let mut pairs = Vec::new();
-        eqs(self.cat, child, &mut pairs);
-        let equal = |a: (usize, i16), b: (usize, i16)| {
-            let mut seen = vec![a];
-            let mut i = 0;
-            while i < seen.len() {
-                let x = seen[i];
-                for &(l, r) in &pairs {
-                    for (from, to) in [(l, r), (r, l)] {
-                        if from == x && !seen.contains(&to) {
-                            seen.push(to);
-                        }
-                    }
-                }
-                i += 1;
-            }
-            seen.contains(&b)
-        };
+        let pairs = join_equal_pairs(self.cat, child);
+        let equal = |a: (usize, i16), b: (usize, i16)| join_equal(&pairs, a, b);
         let cs: Vec<_> = (group.iter())
             .filter_map(|k| group_col(child, k.col, lvl))
             .collect();
+        // (exprs_known_equal ignores child members: inheritance members'
+        // columns never count once)
+        let members = self.members_at(lvl);
+        let member = |v: &Var| members.is_some_and(|m| m.contains_key(&v.varno));
         let mut exprs: Vec<&Expr> = Vec::new();
         for c in &cs {
             let e = &*c.expr;
-            let dup = matches!(cost::strip(e), Expr::Var(v) if exprs.iter().any(|x| {
+            let dup = matches!(cost::strip(e), Expr::Var(v) if !member(v) && exprs.iter().any(|x| {
                 matches!(cost::strip(x), Expr::Var(w) if w.varno != v.varno
                     && equal((w.varno, w.varattno), (v.varno, v.varattno)))
             }));
