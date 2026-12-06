@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **229/243**, isolation **135/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **229/243**, isolation **139/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -2101,7 +2101,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join rels get parameterized paths with required outer rels, including unions of outer rels (joinpath.c try_nestloop_path/try_hashjoin_path with param_source_rels, calc_nestloop_required_outer, get_joinrel_parampathinfo, add_paths_to_joinrel's param_source_rels / extra_lateral_rels), so a nested loop's inner side can be a parameterized join; join 4409, 5513, 5587, 6946, nt 4167/5309, star-schema 4437/4557; then 7879 (unique-ness from the original GROUP BY key count), 8573/8593 (subquery with a join-level PHV read in WHERE not pulled up), 7527/7543 (size of a rel replaced by an empty Result for Memoize estimates); no new failures in passlist files.
 
 ### P1-309 P1-305 leftovers: ungated UNION ALL flattening, custom btree opclass indexes, select_parallel 1261
-- status: doing (p1-309)
+- status: done. CREATE INDEX with custom btree opclasses (catalog btree_with hook via partsupport::sql_support); top-level UNION ALL always flattens (subquery members give partial paths → Gather over Parallel Append, LIMIT to members); select_parallel 1261 (SRF/subquery columns postponed past Gather Merge); index scan lists its own scan-key SubPlan. Gap: Materialize under a SubPlan reruns its child (loops=2) in EXPLAIN ANALYZE.
 - deps: P1-305
 - owns: crates/query/src/plan/ (parallel.rs, inherit.rs), crates/storage (btree opclass support)
 - done when: top-level UNION ALL always flattens (flatten_simple_union_all) once the appendrel path has Parallel Append over leaves (partition_prune 4389, select_parallel 1199), LIMIT passed down to leaves (union 1731) and partition_prune runtime is back to ~4 s; CREATE INDEX with a custom btree operator class works (select_parallel 1416, int4_custom_ops); select_parallel 1261 (Result below Gather Merge, scan column order); EXPLAIN ANALYZE lists an index scan's own SubPlan under the scan (2095 gap).
@@ -2119,7 +2119,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: subselect, memoize and groupingsets pass: memoize 688 (subquery whose only outer ref is unused is still lateral → Memoize), 722 (Join Filter on the inner semi join); groupingsets 2396 (VALUES/RESULT entries pulled up under grouping sets, InitPlans under the Agg, GROUPING() InitPlan numbered first); de-duplicated semi join Group Key `(t1.b)` parens; subselect's remaining hunks. Also int8alias merge join error (planner must pick the merge join stock picks).
 
 ### P2-61 isolation leftovers (4): FOR UPDATE plan shapes, rowtypes-alter
-- status: doing (p2-61)
+- status: done. isolation 139/139: FROM-less subqueries pulled up under FOR UPDATE, unlocked tables get ctid row marks (refetched in EPQ), subquery scans with whole-row copy marks kept (SubqueryScan.wholerow), SPI locks statement relations each run (AcquireExecutorLocks), parallel-safe final tlist below a plain Gather. Gaps: FROM subqueries not pulled up under FOR UPDATE; FOR UPDATE naming only subqueries builds no LockRows; unlocked inheritance parents rescanned in EPQ; SPI replan → P2-62.
 - deps: P2-48
 - owns: crates/query/src/plan (row-mark subquery handling, pullup under FOR UPDATE), composite datum type check
 - done when: eval-plan-qual (LockRows over a LEFT JOIN of VALUES/Result entries: stock pulls them up; ours hashes them), eval-plan-qual-dropped-column (Subquery Scan on s over unnamed_subquery), eval-plan-qual-resjunk (Subquery Scan on v over a view with ORDER BY), rowtypes-alter (`row type of datum tuple was altered after the datum's creation`) pass under ISOLATION_SPECS=... scripts/isolation.sh; P2-48's EPQ recheck results unchanged (stock test).
@@ -2174,7 +2174,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: GiST VACUUM deletes empty leaf pages and recycles them through the FSM (gistvacuum.c gistdeletepage, gistPageRecyclable; new pages reuse FSM pages instead of always extending); GIN pending-list cleanup waits for pinned pages properly (LockBufferForCleanup-style wait, not the 50µs sleep loop); stress tests reliably catch the SP-GiST newly-made-redirect race, the hash split-cleanup race and the GIN parent-lock break (fail rather than hang).
 
 ### P4-6 real parallel workers: Gather/Gather Merge start worker threads
-- status: doing (p4-6b, slice 2) (slice 1 on branch p4-6, merging: worker threads for Gather/Gather Merge over Parallel Seq Scan, shared block allocator, row queues, CONTEXT: parallel worker, Workers Launched real, per-worker EXPLAIN lines, worker pids for temp files)
+- status: todo (slices 1-2 done. Slice 2: Parallel Index/Index Only Scan (shared btree position, _bt_parallel_seize), Parallel Bitmap Heap Scan (shared bitmap, per-worker Heap Blocks), Parallel Append (choose_next_subplan_for_worker), Parallel Hash (shared build barrier, private tables: ponytail), workers in the leader's lock group (deadlock-parallel), deadlock detector moves a group's waiters together; select_parallel passes. Next slice: one shared Parallel Hash table, parallel hash right/full/semi/anti, TID range and non-btree parallel scans, no workers under SERIALIZABLE, pg_locks worker pid, per-worker lines for incsort/hashagg/memoize, leader doesn't read queues at the hash barrier. Slice 1: worker threads for Gather/Gather Merge over Parallel Seq Scan, shared block allocator, row queues, CONTEXT: parallel worker, Workers Launched real, per-worker EXPLAIN lines, worker pids for temp files)
 - deps: none
 - owns: crates/query/src/exec (Gather, parallel scans, parallel hash), session/worker plumbing
 - done when: Gather launches max_parallel_workers_per_gather worker threads sharing the scan (parallel seq/index/bitmap scan state, Parallel Hash shared table, parallel append), "Workers Launched" real, `CONTEXT: parallel worker` on worker errors, per-worker EXPLAIN ANALYZE stats; select_parallel's 6 worker hunks. Threads, not processes (CLAUDE.md).
@@ -2978,6 +2978,9 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-61: isolation 139/139
+- P1-309: UNION ALL flattening, custom btree opclasses
+- P4-6 slices 1-2: real parallel workers; select_parallel passes
 - P2-60: GiST page reuse via FSM, GIN/hash pin waits, race tests
 - P2-57: work_mem spill complete (slice 3: cursors, SRFs, windows, agg sorts)
 - P1-308: parameterized join paths; join 99→94

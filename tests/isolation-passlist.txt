@@ -24,7 +24,10 @@ detach-partition-concurrently-3
 detach-partition-concurrently-4
 drop-index-concurrently-1
 drop-owned-grant
+eval-plan-qual
+eval-plan-qual-dropped-column
 eval-plan-qual-partition-prune
+eval-plan-qual-resjunk
 eval-plan-qual-rowtype-alter
 eval-plan-qual-trigger
 fk-concurrent-pk-upd
@@ -104,6 +107,7 @@ reindex-concurrently
 reindex-concurrently-toast
 reindex-schema
 ri-trigger
+rowtypes-alter
 sequence-ddl
 serializable-parallel
 serializable-parallel-2
