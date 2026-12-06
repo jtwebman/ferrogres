@@ -100,3 +100,12 @@ reset work_mem;
 select pg_stat_force_next_flush();
 select temp_files > 0 as files, temp_bytes > 0 as bytes
   from pg_stat_database where datname = current_database();
+
+-- the same hash joins in one batch
+set enable_mergejoin = off;
+set enable_nestloop = off;
+select count(*), md5(string_agg(big.t || big3.t, ',')) from big join big3 using (id);
+select count(*), md5(string_agg(coalesce(big.t, '-') || coalesce(big2.t, '-'), ','))
+  from big full join big2 on big.id = big2.id + 1;
+select count(*), md5(string_agg(t, ',')) from big
+  where not exists (select 1 from big2 where big2.id = big.id);

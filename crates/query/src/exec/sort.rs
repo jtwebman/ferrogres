@@ -16,10 +16,17 @@
 //! (never radix), so it can't change the order and isn't ported. uuid,
 //! macaddr and inet/cidr abbreviate to `ssup_datum_unsigned_cmp` too.
 //!
-//! Only the in-memory paths: stock switches to an external merge sort (other
-//! tie order) once the input passes `work_mem` (4MB by default, roughly
-//! work_mem / (MAXALIGN(minimal tuple) + 24..48) rows), and to the bounded
-//! heap early when memory runs out (`LACKMEM`); neither is modelled.
+//! Past `work_mem` (stock's accounting: the `memtuples` array and each
+//! tuple's MAXALIGNed size, [`mintuple_len`]) a Sort node's sort goes to
+//! tapes as stock's does: each memory load is sorted as above and written
+//! as a run, runs are merged in balanced passes of up to
+//! `tuplesort_merge_order` tapes, and the last pass merges as rows are
+//! read. The run boundaries follow stock's, so ties come out in its order
+//! too (as far as [`mintuple_len`] gets the sizes right).
+//!
+//! ponytail: no random access (`TUPLESORT_RANDOMACCESS`: a merge join's
+//! inner Sort or a scroll cursor reports "external merge" where stock
+//! says "external sort"); tapes are one temporary file each.
 
 use super::compare;
 use super::expr::Row;
