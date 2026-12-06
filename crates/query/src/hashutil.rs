@@ -145,7 +145,8 @@ impl HashKeys {
             let Some(v) = v else {
                 return Ok((Vec::new(), 1));
             };
-            let t = storage::hash::search(cx.cluster, &self.ix, hashkey(&self.hash, &v)?)?;
+            let ssi = storage::predicate::sxact(cx.xact);
+            let t = storage::hash::search(cx.cluster, &self.ix, hashkey(&self.hash, &v)?, ssi)?;
             return Ok((t, 1));
         };
         let Some(a) = v else {
@@ -153,10 +154,11 @@ impl HashKeys {
         };
         let arr = types::array::Array::decode(a.as_bytes(), elem)?;
         let n = arr.items.len();
+        let ssi = storage::predicate::sxact(cx.xact);
         let mut out = Vec::new();
         for v in arr.items.into_iter().flatten() {
             let key = hashkey(&self.hash, &v)?;
-            out.extend(storage::hash::search(cx.cluster, &self.ix, key)?);
+            out.extend(storage::hash::search(cx.cluster, &self.ix, key, ssi)?);
         }
         Ok((out, n))
     }

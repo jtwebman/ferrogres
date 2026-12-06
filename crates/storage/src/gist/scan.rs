@@ -209,16 +209,19 @@ struct Search<'a, 'b> {
     mode: Mode,
     queue: PairingHeap<Item>,
     out: Vec<Hit>,
+    ssi: Option<u64>,
 }
 
 /// The heap rows of index `ix` matching every key, in the order stock's
-/// scan returns them.
+/// scan returns them. Serializable transaction `ssi` (if any) SIREAD-locks
+/// each page read.
 pub fn search(
     c: &Cluster,
     ix: &GistIndex,
     keys: &[ScanKey],
     orderbys: &[OrderBy],
     mode: Mode,
+    ssi: Option<u64>,
 ) -> Result<Vec<Hit>> {
     let mut pool = c.buffers.lock();
     let rel = Rel::new(&mut pool, c, ix);
@@ -229,6 +232,7 @@ pub fn search(
         mode,
         queue: PairingHeap::default(),
         out: Vec::new(),
+        ssi,
     };
     s.scan_page(GIST_ROOT_BLKNO, 0, &vec![None; orderbys.len()])?;
     while let Some(it) = s.queue.remove_first(&mut item_cmp) {
@@ -244,6 +248,7 @@ pub fn search(
 impl Search<'_, '_> {
     /// `gistScanPage`.
     fn scan_page(&mut self, blk: u32, parentlsn: u64, mydist: &[Option<f64>]) -> Result<()> {
+        crate::predicate::lock_page(self.rel.c, self.ssi, &self.rel.ix.loc, Some(blk));
         let p = self.rel.read(blk)?;
         let lsn = page::header(&p[..]).lsn;
         let rl = rightlink(&p[..]);

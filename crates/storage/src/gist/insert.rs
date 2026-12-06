@@ -25,11 +25,13 @@ struct Stk {
 }
 
 /// `gistinsert`: index heap row `tid` with column values `values`.
-pub fn insert(c: &Cluster, ix: &GistIndex, values: &[Key], tid: Tid) -> Result<()> {
+pub fn insert(x: &Transaction, ix: &GistIndex, values: &[Key], tid: Tid) -> Result<()> {
     let mut t = ix.form_tuple(values, true)?;
     write_tid(&mut t, 0, tid);
+    let c = x.cluster();
     let mut pool = c.buffers.lock();
     let mut rel = Rel::new(&mut pool, c, ix);
+    rel.x = Some(x);
     rel.prng ^= ((tid.0 as u64) << 16 | tid.1 as u64).wrapping_mul(0x9E37_79B9);
     rel.doinsert(t, 0, false)
 }
@@ -181,6 +183,9 @@ impl Rel<'_> {
         freespace: usize,
         is_build: bool,
     ) -> Result<bool> {
+        if let Some(x) = self.x {
+            crate::predicate::check_conflict_in(x, &self.ix.loc, None, Some(st[at].blkno))?;
+        }
         let (is_split, splitinfo) = self.placetopage(
             st[at].blkno,
             freespace,
@@ -247,7 +252,10 @@ impl Rel<'_> {
                 blocks.push(if i == 0 && !is_root {
                     blkno
                 } else {
-                    self.alloc(f)?
+                    let b = self.alloc(f)?;
+                    // matches gist.c gistplacetopage: PredicateLockPageSplit
+                    crate::predicate::page_split(self.c, &self.ix.loc, blkno, b);
+                    b
                 });
             }
             for (d, &b) in dist.iter_mut().zip(&blocks) {

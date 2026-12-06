@@ -864,6 +864,8 @@ impl BrinDesc {
 
     /// `bringetbitmap`: the heap pages whose ranges may match.
     pub fn pages(&self, cx: &ExecCx, q: &ScanQuals) -> Result<Vec<u32>> {
+        // no ampredlocks: SIREAD-lock the whole index (index_beginscan_internal)
+        storage::predicate::lock_relation(cx.xact, &self.ix.loc);
         let c = cx.cluster;
         let cat = cx.io.cat;
         let heap = cat.index(self.index).map_or(0, |i| i.indrelid);

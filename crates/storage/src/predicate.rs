@@ -4,7 +4,9 @@
 //!
 //! A SERIALIZABLE transaction registers with its first snapshot
 //! ([`Transaction::serializable_snapshot`]). Its reads take SIREAD locks on
-//! relations (seq scans), btree leaf pages and heap tuples; past a few
+//! relations (seq scans, BRIN and SP-GiST indexes), index pages (btree and
+//! GiST pages read, GIN entry leaves and posting tree roots, hash buckets)
+//! and heap tuples; past a few
 //! tuple locks on a page, or a few dozen page/tuple locks on a relation,
 //! they are promoted to the coarser lock. Reading a tuple version a
 //! concurrent serializable transaction wrote (or deleted) is a conflict
@@ -871,7 +873,7 @@ fn read_state(x: &Transaction) -> Option<(u64, MutexGuard<'_, State>)> {
     Some((id, st))
 }
 
-/// `PredicateLockPage`: a btree scan read leaf page `blk` of index `rel`
+/// `PredicateLockPage`: an index scan read page `blk` of index `rel`
 /// (`None`: the index is empty, lock all of it).
 pub fn lock_page(c: &Cluster, sxact: Option<u64>, rel: &RelFileLocator, blk: Option<u32>) {
     if let Some(id) = sxact
@@ -903,8 +905,8 @@ pub fn lock_tuple(x: &Transaction, t: &HeapTuple) {
     st.acquire(id, Target::tuple(&rel, t.tid));
 }
 
-/// [`Transaction::serializable_snapshot`]'s id for a btree scan to lock
-/// pages with ([`lock_page`]).
+/// [`Transaction::serializable_snapshot`]'s id for an index scan to lock
+/// index pages with ([`lock_page`]).
 pub fn sxact(x: &Transaction) -> Option<u64> {
     read_state(x).map(|(id, _)| id)
 }
@@ -1186,8 +1188,9 @@ pub(crate) fn release(x: &Transaction, commit: bool) {
     st.clear_old();
 }
 
-/// `PredicateLockPageSplit`: btree page `old` of `rel` split, its upper
-/// keys now on `new`; the new page gets a copy of each lock on the old.
+/// `PredicateLockPageSplit`: index page `old` of `rel` split, some of its
+/// keys now on `new` (or moved to a GIN posting tree or a new hash bucket
+/// there); the new page gets a copy of each lock on the old.
 pub(crate) fn page_split(c: &Cluster, rel: &RelFileLocator, old: u32, new: u32) {
     transfer(c, rel, old, new, false);
 }

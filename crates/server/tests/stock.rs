@@ -9714,6 +9714,101 @@ fn serializable_write_skew() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-21 (b): GIN, GiST and hash scans SIREAD-lock index pages (GIN a
+/// posting tree root or entry leaf, GiST the pages read, hash the bucket),
+/// not the table: two serializable transactions that each read one key and
+/// insert another, on pages the other didn't read, both commit. SIREAD
+/// rows in pg_locks. Same replies as stock.
+#[test]
+fn serializable_index_pages() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    // the index locks only: a bitmap heap scan locks heap tuples
+    // page-at-a-time in stock, one at a time in ours
+    let siread = "select locktype, relation::regclass, page, mode from pg_locks l join pg_class c on c.oid = l.relation where mode = 'SIReadLock' and relkind = 'i' order by 1, 2, 3";
+    let mut steps: Vec<(usize, Lk)> = vec![
+        (0, Run("create table g (p int4[])")),
+        (
+            0,
+            Run("insert into g select array[1] from generate_series(1, 8192)"),
+        ),
+        (
+            0,
+            Run("insert into g select array[i] from generate_series(2, 800) i"),
+        ),
+        (
+            0,
+            Run("create index g_p on g using gin (p) with (fastupdate = off)"),
+        ),
+        (0, Run("create table pt (id int, p point)")),
+        (
+            0,
+            Run("insert into pt select i, point(i * 10, i * 10) from generate_series(1, 1000) i"),
+        ),
+        (0, Run("create index pt_p on pt using gist (p)")),
+        (0, Run("create table h (id int, v int)")),
+        (
+            0,
+            Run("insert into h select i, (i - 1) / 10 * 10 + 10 from generate_series(1, 40) i"),
+        ),
+        (0, Run("create index h_v on h using hash (v)")),
+        (0, Run("create table other (v int)")),
+    ];
+    // (s0 reads, s1 reads, s0 writes, s1 writes); s1 also reads what s0
+    // writes to `other`, so s1's write must miss s0's locks
+    let pairs: &[(&str, &str, &str, &str)] = &[
+        // GIN: a posting tree's root vs the last entry leaf
+        (
+            "select p from g where p @> array[1] limit 1",
+            "select count(*) from g where p @> array[800]",
+            "insert into g values (array[1])",
+            "insert into g values (array[800])",
+        ),
+        // GiST: opposite corners
+        (
+            "select count(*) from pt where p << point(1000, 1000)",
+            "select count(*) from pt where p >> point(9000, 9000)",
+            "insert into pt values (0, point(500, 500))",
+            "insert into pt values (0, point(9500, 9500))",
+        ),
+        // hash: different buckets
+        (
+            "select count(*) from h where v = 20",
+            "select count(*) from h where v = 30",
+            "insert into h values (0, 50)",
+            "insert into h values (0, 60)",
+        ),
+    ];
+    for &(r0, r1, w0, w1) in pairs {
+        steps.extend([
+            (0, Run("set enable_seqscan = off")),
+            (1, Run("set enable_seqscan = off")),
+            (0, Run("begin isolation level serializable")),
+            (1, Run("begin isolation level serializable")),
+            (0, Run(r0)),
+            (1, Run("select count(*) from other")),
+            (1, Run(r1)),
+            (0, Run(siread)),
+            (0, Run("insert into other values (1)")),
+            (0, Run(w0)),
+            (1, Run(w1)),
+            (0, Run("commit")),
+            (1, Run("commit")),
+        ]);
+    }
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, &steps), lock_steps(&ours, 2, &steps));
+    assert!(
+        !a.iter().any(|l| l.contains("could not serialize")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-21 (c): SERIALIZABLE READ ONLY DEFERRABLE waits for a safe
 /// snapshot: until the concurrent read-write serializable transaction
 /// ends (pg_safe_snapshot_blocking_pids names it), then runs. When that

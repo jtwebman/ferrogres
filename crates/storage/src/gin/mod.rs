@@ -31,7 +31,9 @@ pub mod vacuum;
 
 use crate::bufmgr::Pool;
 use crate::nbtree::{self, maxalign, read_tid, write_tid};
-use crate::{Attr, BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, page, u16_at, u32_at};
+use crate::{
+    Attr, BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, Transaction, page, u16_at, u32_at,
+};
 use errors::{error, sqlstate};
 use types::{Builtin, Datum};
 
@@ -477,11 +479,21 @@ pub(crate) struct Rel<'a> {
     pub ix: &'a GinIndex,
     /// During a build: the metapage counters (`GinStatsData`).
     pub stats: Option<Meta>,
+    /// The inserting transaction, for SSI conflict checks (none in
+    /// builds, vacuum and scans).
+    pub x: Option<&'a Transaction>,
 }
 
 impl Rel<'_> {
     pub fn read(&self, blk: u32) -> Result<Page> {
         read_page(self.pool, self.c, self.ix, blk)
+    }
+    /// `CheckForSerializableConflictIn(index, NULL, blk)`.
+    pub fn conflict_in(&self, blk: u32) -> Result<()> {
+        match self.x {
+            Some(x) => crate::predicate::check_conflict_in(x, &self.ix.loc, None, Some(blk)),
+            None => Ok(()),
+        }
     }
     pub fn write(&mut self, blk: u32, p: &[u8]) -> Result<()> {
         let dst = (self.pool).page(
