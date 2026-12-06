@@ -1396,8 +1396,8 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
                 if let Expr::Var(v) = e
                     && d > 0
                     && v.varlevelsup == d
-                    && let Some(c) = (g.phv_cols[base..].iter())
-                        .find(|c| (c.1, c.2) == (v.varno, v.varattno))
+                    && let Some(c) =
+                        (g.phv_cols[base..].iter()).find(|c| (c.1, c.2) == (v.varno, v.varattno))
                 {
                     hits.push(c.3.clone());
                 }
@@ -1418,8 +1418,7 @@ fn convert_level_sublinks(g: &mut Glob, q: &mut Query) -> Result<()> {
         for c in &copies {
             init_plans_shown(g, c);
         }
-        let (Some(used), RteKind::Subquery(sub)) = (copies.pop(), &mut q.rtable[r - 1].kind)
-        else {
+        let (Some(used), RteKind::Subquery(sub)) = (copies.pop(), &mut q.rtable[r - 1].kind) else {
             continue;
         };
         if let Some(t) = sub.target_list.iter_mut().find(|t| t.resno == a) {
@@ -1449,8 +1448,8 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
     // a copy of a RESULT entry's PlaceHolderVar ([`convert_level_sublinks`])
     if let Expr::Var(v) = e
         && v.varlevelsup == 0
-        && let Some(i) = (g.phv_cols.iter())
-            .position(|c| (c.0, c.1, c.2) == (g.level(), v.varno, v.varattno))
+        && let Some(i) =
+            (g.phv_cols.iter()).position(|c| (c.0, c.1, c.2) == (g.level(), v.varno, v.varattno))
     {
         let mut c = g.phv_cols[i].3.clone();
         convert_sublinks(g, &mut c)?;
@@ -6815,6 +6814,7 @@ impl Planner<'_, '_> {
                 partial_workers: 0,
                 parallel: false,
                 member: false,
+                gather: None,
             },
         ));
     }
