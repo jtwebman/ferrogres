@@ -2380,9 +2380,16 @@ pub enum Plan {
     },
     /// The inner side of a [`Plan::HashJoin`] (nodeHash.c); `parallel`:
     /// a Parallel Hash (a shared table built from a partial `child`).
+    /// `rows` and `width`: the planner's estimate of the table (all
+    /// workers' rows for a Parallel Hash, `rows_total`); `workers`: a
+    /// Parallel Hash's other participants. The executor sizes its table
+    /// with them (`ExecHashTableCreate`).
     Hash {
         child: Box<Plan>,
         parallel: bool,
+        rows: f64,
+        width: i32,
+        workers: u32,
     },
     /// `child`'s rows, kept for rescans (nodeMaterial.c). A nested loop
     /// reads its inner side once anyway and a merge join keeps the rows

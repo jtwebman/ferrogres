@@ -623,6 +623,18 @@ impl Params {
         width: i32,
         combined: Option<u32>,
     ) -> (f64, f64) {
+        let (b, n, _) = self.hash_table_dims(ntuples, width, combined);
+        (b as f64, n as f64)
+    }
+
+    /// [`Params::hash_table_size_ex`] as the executor wants it: buckets,
+    /// batches and `space_allowed` (bytes).
+    pub fn hash_table_dims(
+        &self,
+        ntuples: f64,
+        width: i32,
+        combined: Option<u32>,
+    ) -> (usize, usize, usize) {
         // HJTUPLE_OVERHEAD + MAXALIGN(SizeofMinimalTupleHeader) + MAXALIGN(width)
         const MAX_ALLOC: usize = 0x3fff_ffff;
         const PTR: usize = 8;
@@ -655,7 +667,7 @@ impl Params {
         let bucket_bytes = PTR * nbuckets;
         if inner_rel_bytes + bucket_bytes as f64 > hash_table_bytes as f64 {
             if combined.is_some() {
-                return self.hash_table_size_ex(ntuples, width, None);
+                return self.hash_table_dims(ntuples, width, None);
             }
             let bucket_size = tupsize + PTR;
             let sbuckets = if hash_table_bytes <= bucket_size {
@@ -681,7 +693,7 @@ impl Params {
             space_allowed *= 2;
             nbatch /= 2;
         }
-        (nbuckets as f64, nbatch as f64)
+        (nbuckets, nbatch, space_allowed)
     }
 
     /// `initial_cost_hashjoin` + `final_cost_hashjoin` (no semi/anti or

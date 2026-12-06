@@ -1232,6 +1232,9 @@ pub(crate) struct Ex<'a> {
     /// The expression a SubPlan argument Param stands for (its field names).
     param_refs: RefCell<HashMap<usize, (Expr, &'a Plan, usize)>>,
     printed: HashSet<usize>,
+    /// SubPlans in a hash join's inner hash keys, for its Hash node to
+    /// show (stock's Hash evaluates them, and shows them first).
+    hash_sps: HashMap<*const Plan, Vec<&'a SubPlan>>,
     /// Levels with MIN/MAX InitPlans: their childless `Result` is the
     /// one made for them (`RESULT_TYPE_MINMAX`).
     minmax_levels: HashSet<usize>,
@@ -1334,6 +1337,7 @@ impl<'a> Ex<'a> {
             params: RefCell::default(),
             param_refs: RefCell::default(),
             printed: HashSet::new(),
+            hash_sps: HashMap::new(),
             minmax_levels: HashSet::new(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
             win_args: std::cell::Cell::new(false),
@@ -2322,6 +2326,24 @@ impl<'a> Ex<'a> {
                 sps.push(sp);
             }
         }
+        if let Plan::HashJoin {
+            hashclauses, inner, ..
+        } = p
+        {
+            let mut keys = Vec::new();
+            for c in hashclauses {
+                if let Expr::Op(op) = c
+                    && let Some(k) = op.args.get(1)
+                {
+                    subplans(k, &mut keys);
+                }
+            }
+            sps.retain(|sp| !keys.iter().any(|k| k.plan_id == sp.plan_id));
+            self.hash_sps.insert(&**inner as *const Plan, keys);
+        }
+        if let Some(keys) = self.hash_sps.remove(&(raw as *const Plan)) {
+            sps.extend(keys);
+        }
         if self.opts.verbose {
             self.show_tlist(&sh, flags);
         }
@@ -3027,7 +3049,9 @@ impl<'a> Ex<'a> {
     fn show_hash_info(&mut self, sh: &Shown<'a>) {
         let Some(Extra::Hash {
             buckets,
+            buckets_orig,
             batches,
+            batches_orig,
             kb,
         }) = self.own_stats(sh).map(|i| i.extra)
         else {
@@ -3035,16 +3059,22 @@ impl<'a> Ex<'a> {
         };
         if self.out.format == Format::Text {
             self.out.indent_text();
-            self.out.buf.push_str(&format!(
-                "Buckets: {buckets}  Batches: {batches}  Memory Usage: {kb}kB\n"
-            ));
+            if (buckets, batches) != (buckets_orig, batches_orig) {
+                self.out.buf.push_str(&format!(
+                    "Buckets: {buckets} (originally {buckets_orig})  Batches: {batches} (originally {batches_orig})  Memory Usage: {kb}kB\n"
+                ));
+            } else {
+                self.out.buf.push_str(&format!(
+                    "Buckets: {buckets}  Batches: {batches}  Memory Usage: {kb}kB\n"
+                ));
+            }
         } else {
             self.out.integer("Hash Buckets", None, buckets as i64);
             self.out
-                .integer("Original Hash Buckets", None, buckets as i64);
+                .integer("Original Hash Buckets", None, buckets_orig as i64);
             self.out.integer("Hash Batches", None, batches as i64);
             self.out
-                .integer("Original Hash Batches", None, batches as i64);
+                .integer("Original Hash Batches", None, batches_orig as i64);
             self.out.integer("Peak Memory Usage", Some("kB"), kb as i64);
         }
     }
@@ -3836,6 +3866,17 @@ impl<'a> Estimator<'a> {
                 }
                 own(run_condition, &mut v);
                 own(qual, &mut v);
+            }
+            // the aggregates' arguments (over the input; stock has them in
+            // the Agg's target list)
+            Plan::Agg { aggs, child, .. } => {
+                for a in aggs {
+                    v.extend(
+                        (a.args.iter().map(|t| &t.expr))
+                            .chain(&a.aggfilter)
+                            .map(|e| (e, &**child, lvl)),
+                    );
+                }
             }
             Plan::ModifyTable {
                 returning,
