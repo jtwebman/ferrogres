@@ -754,46 +754,70 @@ fn fit_result(
         (Some(c), true) => c.iter().map(Option::is_none).collect(),
         _ => vec![false; pr.exprs.len()],
     };
-    let (tl, junk): (Vec<TargetEntry>, Vec<TargetEntry>) = std::mem::take(&mut q.target_list)
-        .into_iter()
-        .partition(|t| !t.resjunk);
-    let orig: Vec<Expr> = tl.iter().map(|t| t.expr.clone()).collect();
+    // coerce_fn_result_column: a column is coerced in place when the tlist
+    // may change, else (set operation, sort/group column) in an upper
+    // projection query reading the body as `unnamed_subquery`, as are
+    // dropped columns' NULLs (check_sql_stmt_retval tlist_coercion_finished)
+    let orig: Vec<Expr> = (q.target_list.iter())
+        .filter(|t| !t.resjunk)
+        .map(|t| t.expr.clone())
+        .collect();
     let mut exprs = pr.exprs.into_iter();
-    let mut src = tl.into_iter().enumerate();
-    let mut out = Vec::new();
+    let mut src = q.target_list.iter_mut().filter(|t| !t.resjunk).enumerate();
+    let mut upper = Vec::new();
+    let mut nontrivial = false;
     for dropped in slots {
-        if dropped {
-            out.push(TargetEntry {
-                expr: crate::analyze::null_const(types::typoid::INT4),
-                resno: 0,
-                resname: None,
-                ressortgroupref: 0,
-                resorigtbl: 0,
-                resorigcol: 0,
-                resjunk: false,
-            });
-            continue;
-        }
-        let (Some(mut e), Some((i, mut t))) = (exprs.next(), src.next()) else {
-            return Ok(false);
-        };
-        if !matches!(&e, Expr::Var(v) if v.varattno as usize == i + 1) {
-            // ponytail: stock adds a projection step when the column can't
-            // be changed in place; we keep the call then
-            if setops || t.ressortgroupref != 0 {
+        let resno = upper.len() as i16 + 1;
+        let (expr, resname) = if dropped {
+            nontrivial = true;
+            (crate::analyze::null_const(types::typoid::INT4), None)
+        } else {
+            let (Some(mut e), Some((i, t))) = (exprs.next(), src.next()) else {
                 return Ok(false);
+            };
+            let bare = matches!(&e, Expr::Var(v) if v.varattno as usize == i + 1);
+            if !setops && t.ressortgroupref == 0 {
+                if !bare {
+                    // the coercion reads the body's column i as Var (1, i)
+                    put_columns(&mut e, &orig);
+                    t.expr = e;
+                }
+                let x = &t.expr;
+                e = crate::analyze::var(1, t.resno, x.typ(), x.typmod(), x.collation());
+            } else if !bare {
+                nontrivial = true;
             }
-            // the coercion reads the body's column i as Var (1, i)
-            put_columns(&mut e, &orig);
-            t.expr = e;
-        }
-        out.push(t);
+            (e, t.resname.clone())
+        };
+        upper.push(TargetEntry {
+            expr,
+            resno,
+            resname,
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: false,
+        });
     }
-    out.extend(junk);
-    for (i, t) in out.iter_mut().enumerate() {
-        t.resno = i as i16 + 1;
+    if nontrivial {
+        let colnames = (q.target_list.iter())
+            .filter(|t| !t.resjunk)
+            .map(|t| t.resname.clone().unwrap_or_default())
+            .collect();
+        let has_row_security = q.has_row_security;
+        let body = std::mem::replace(q, crate::analyze::empty_query(CmdType::Select));
+        q.rtable.push(RangeTblEntry::new(
+            RteKind::Subquery(Box::new(body)),
+            None,
+            Alias {
+                aliasname: "unnamed_subquery".into(),
+                colnames,
+            },
+        ));
+        q.jointree.fromlist.push(JoinNode::Rel(1));
+        q.target_list = upper;
+        q.has_row_security = has_row_security;
     }
-    q.target_list = out;
     Ok(true)
 }
 

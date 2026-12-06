@@ -1337,8 +1337,13 @@ impl<'a> Ex<'a> {
                     self.coercion(buf, &c.arg, c.resulttype, -1, ctx, lvl, prefix);
                 }
             }
+            // matches ruleutils.c get_rule_expr T_ArrayCoerceExpr
             Expr::ArrayCoerce(c) => {
-                self.coercion(buf, &c.arg, c.resulttype, c.resulttypmod, ctx, lvl, prefix)
+                if c.coerceformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr(buf, &c.arg, ctx, lvl, prefix, false);
+                } else {
+                    self.coercion(buf, &c.arg, c.resulttype, c.resulttypmod, ctx, lvl, prefix);
+                }
             }
             Expr::CoerceToDomain(c) => {
                 if c.coercionformat == CoercionForm::ImplicitCast && !showimplicit {
