@@ -1926,6 +1926,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ set-op planning, equivclass
 - done when: union: sorted vs hashed SetOp choice (Disabled: true line, SetOp vs HashSetOp, Append of function scans), equivclass: cross-type EC members kept in index conds like stock (`(ff = '42'::bigint) AND (ff = '42'::bigint)`), join filters from ECs; files pass or hunk counts down substantially.
 
+### P1-280 partitionwise joins: partition_join (53), plus partitionwise agg/eager agg over joins (partition_aggregate 20, eager_aggregate 14)
+- status: doing (p1-280)
+- deps: none
+- owns: crates/query/src/plan/ partitionwise join code (joinrels.c try_partitionwise_join equivalents)
+- done when: partition_join hunks grouped by cause; wrong results first; partitionwise join path generation (matching partition bounds, partition_bounds_merge for unequal bounds, child joins, outer joins) matches stock for the largest groups; partitionwise aggregation over join rels and grouped child joins if reached. Hunk counts down without new failures.
+
 ### P5-1 DDL latency: ~23 ms per CREATE/DROP TABLE, mostly CatalogSnapshot::new rebuilding
 - status: todo
 - deps: none
