@@ -926,6 +926,18 @@ pub(crate) fn inner_key(c: &Expr) -> &Expr {
 }
 
 /// The number of output columns of `p`.
+/// The node under `p`'s nodes that return their child's columns as they
+/// are.
+fn pass_through_scan(mut p: &Plan) -> &Plan {
+    loop {
+        p = match p {
+            Plan::Sort { child, exprs, .. } if exprs.is_empty() => child,
+            Plan::Material { child, .. } | Plan::Hash { child, .. } => child,
+            _ => return p,
+        }
+    }
+}
+
 fn ncols(p: &Plan) -> usize {
     match p {
         Plan::Result { tlist, .. } => tlist.len(),
@@ -2876,14 +2888,51 @@ impl<'a> Ex<'a> {
                         .map(|s| (cols, s)),
                     _ => None,
                 };
-                (n - k..n)
+                let mut cols = (n - k..n)
                     .chain(0..n - k)
                     .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
                     .filter(|&i| !partial_passthrough(sh.p, i))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                // a CTE or working table scan's small tlist is its
+                // reltarget, in that order (build_path_tlist), a whole-row
+                // Var (`usize::MAX` here) included
+                let scan = pass_through_scan(sh.p);
+                if let Plan::CteScan { scanrelid, .. } | Plan::WorkTableScan { scanrelid, .. } =
+                    scan
+                    && let Some(r) = self.reltargets.get(sh.lvl).and_then(|m| m.get(scanrelid))
+                {
+                    if r.contains(&0) {
+                        cols.push(usize::MAX);
+                    }
+                    let attno = |i: usize| if i == usize::MAX { 0 } else { i as i16 + 1 };
+                    cols.sort_by_key(|&i| r.iter().position(|&a| a == attno(i)));
+                } else if let Plan::SubqueryScan { scanrelid, .. } = scan
+                    && let Some(r) = self.reltargets.get(sh.lvl).and_then(|m| m.get(scanrelid))
+                    && let Some(whole) = r.iter().position(|&a| a == 0)
+                {
+                    // (a subquery scan's whole row: where its reltarget has it)
+                    let before =
+                        |i: &usize| r.iter().position(|&a| a == *i as i16 + 1) < Some(whole);
+                    let at = cols.iter().filter(|i| before(i)).count();
+                    cols.insert(at, usize::MAX);
+                }
+                cols.into_iter().map(|i| (i, scan)).collect::<Vec<_>>()
             }
             .into_iter()
-            .filter_map(|i| out_col(sh.p, i, sh.lvl))
+            .filter_map(|(i, scan)| match i {
+                usize::MAX => Some(deparse::Col {
+                    expr: std::borrow::Cow::Owned(crate::analyze::var(
+                        deparse::scanrelid(scan)?,
+                        0,
+                        0,
+                        -1,
+                        0,
+                    )),
+                    ctx: scan,
+                    lvl: sh.lvl,
+                }),
+                _ => out_col(sh.p, i, sh.lvl),
+            })
             // (a scan also returns the columns only its own quals read)
             .filter(|c| match (&*c.expr, self.reltargets.get(sh.lvl)) {
                 (Expr::Var(v), Some(r)) if c.lvl == sh.lvl && v.varlevelsup == 0 => {
@@ -3962,6 +4011,17 @@ impl<'a> Estimator<'a> {
             }
             Plan::Limit { offset, count, .. } => {
                 v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
+            }
+            // the aggregates' arguments (over the input): stock's Agg
+            // target list holds the Aggrefs
+            Plan::Agg { aggs, child, .. } => {
+                for a in aggs {
+                    let args = a.args.iter().map(|t| &t.expr);
+                    v.extend(
+                        (a.aggdirectargs.iter().chain(args).chain(&a.aggfilter))
+                            .map(|e| (e, &**child, lvl)),
+                    );
+                }
             }
             Plan::WindowAgg {
                 funcs,

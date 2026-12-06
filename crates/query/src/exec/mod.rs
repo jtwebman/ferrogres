@@ -90,6 +90,11 @@ pub struct ExecCx<'a> {
     /// queue their AFTER events: the same query's (its transition tables
     /// are shared, and the events fire with the statement's).
     pub(crate) cte_after: RefCell<Option<crate::trigger::AfterQueue>>,
+    /// The data-modifying WITH queries under way.
+    pub(crate) cte_runs: RefCell<Vec<(usize, modify::CteRun<'a>)>>,
+    /// A SELECT's queue for its data-modifying WITH queries' AFTER events,
+    /// fired when it finishes; `None` once it has.
+    pub(crate) select_after: RefCell<Option<crate::trigger::AfterQueue>>,
     /// The running ModifyTable's target columns (`modifiedCols` of
     /// `ExecBuildSlotValueDescription`).
     pub(crate) modified_cols: RefCell<Vec<i16>>,
@@ -161,9 +166,6 @@ pub struct CteState {
     node: Option<Node>,
     rows: Vec<Row>,
     done: bool,
-    /// A data-modifying WITH query's statement-level AFTER events, queued
-    /// once its reader is done with it.
-    pending: Vec<crate::trigger::AfterEvent>,
 }
 
 impl<'a> ExecCx<'a> {
@@ -195,6 +197,8 @@ impl<'a> ExecCx<'a> {
             worktables: RefCell::new((0..p.nworktables).map(|_| Rc::default()).collect()),
             instr: None,
             cte_after: RefCell::new(None),
+            cte_runs: Default::default(),
+            select_after: Default::default(),
             modified_cols: RefCell::new(Vec::new()),
             held: Default::default(),
             param_gen: Default::default(),
@@ -240,66 +244,72 @@ impl<'a> ExecCx<'a> {
         }
     }
 
-    /// Run data-modifying WITH query `id` to completion (once); its
-    /// RETURNING rows are what scans of it read.
-    fn run_modify_cte(&self, id: usize) -> Result<()> {
-        if self.ctes[id].borrow().done {
-            return Ok(());
-        }
-        // (a WITH query of a SELECT, or one nested in another, fires its
-        // AFTER triggers when it is done)
-        let queue = self.cte_after.borrow().clone();
-        let (rows, pending) = match queue {
-            Some(main) => {
-                // its row events queue now, its statement events when
-                // its reader has all the rows
-                let mut q = main.share();
-                let (_, rows) = modify::run_into(self, &self.cte_plans[id], &mut q)?;
-                let stmt = q.take_statement_events();
-                main.push_events(q.take_events());
-                (rows, stmt)
+    /// The next RETURNING row of data-modifying WITH query `id`, which
+    /// starts at its first row (`ExecModifyTable` returns a row at a time);
+    /// `None` when it is done. Its AFTER events go to the statement's queue
+    /// as they come.
+    fn modify_cte_next(&self, id: usize) -> Result<Option<Row>> {
+        let plans: &'a [Plan] = self.cte_plans;
+        let i = self.cte_runs.borrow().iter().position(|r| r.0 == id);
+        // (out of the list while it runs: it may read another one)
+        let mut run = match i {
+            Some(i) => self.cte_runs.borrow_mut().swap_remove(i).1,
+            None => {
+                let q = self.cte_after.borrow().as_ref().map(|m| m.share());
+                modify::CteRun::start(self, &plans[id], q.unwrap_or_default())?
             }
-            None => (modify::run(self, &self.cte_plans[id])?.1, Vec::new()),
         };
-        let mut st = self.ctes[id].borrow_mut();
-        st.rows = rows;
-        st.pending = pending;
-        st.done = true;
-        Ok(())
-    }
-
-    /// Queue the statement-level AFTER events data-modifying WITH query
-    /// `id` has held back.
-    fn flush_cte_events(&self, id: usize) {
-        let pending = std::mem::take(&mut self.ctes[id].borrow_mut().pending);
-        if !pending.is_empty()
-            && let Some(q) = self.cte_after.borrow().as_ref()
-        {
-            q.push_events(pending);
+        let r = run.next(self)?;
+        match self.cte_after.borrow().as_ref() {
+            Some(main) => main.push_events(run.after.take_events()),
+            // (no statement queue: it fires its own when it is done)
+            None if r.is_none() => run.after.clone().fire(self)?,
+            None => {}
         }
+        if r.is_some() {
+            self.cte_runs.borrow_mut().push((id, run));
+        }
+        Ok(r)
     }
 
-    /// The data-modifying WITH items nothing read, run after the
-    /// statement's own rows (`ExecPostprocessPlan`).
+    /// `ExecPostprocessPlan`: run the data-modifying WITH queries to
+    /// completion, the last first (`es_auxmodifytables` is built with
+    /// lcons); rows nothing read are dropped, not kept for readers.
     pub(crate) fn finish_modify_ctes(&self) -> Result<()> {
-        for (id, p) in self.cte_plans.iter().enumerate() {
-            if let Plan::ModifyTable { .. } = p {
-                self.run_modify_cte(id)?;
-                self.flush_cte_events(id);
+        for (id, p) in self.cte_plans.iter().enumerate().rev() {
+            if let Plan::ModifyTable { .. } = p
+                && !self.ctes[id].borrow().done
+            {
+                while self.modify_cte_next(id)?.is_some() {}
+                self.ctes[id].borrow_mut().done = true;
             }
         }
         Ok(())
     }
 
-    /// The statement starts: its data-modifying WITH items run, even those
-    /// nothing reads (ExecPostprocessPlan, run up front).
+    /// `ExecutorFinish` of a SELECT with data-modifying WITH items: run
+    /// them to completion, then fire their AFTER triggers
+    /// (`AfterTriggerEndQuery`). Once; a no-op for other statements.
+    pub fn finish(&self) -> Result<()> {
+        let Some(q) = self.select_after.borrow().clone() else {
+            return Ok(());
+        };
+        self.finish_modify_ctes()?;
+        self.select_after.replace(None);
+        self.cte_after.replace(None);
+        q.fire(self)
+    }
+
+    /// The statement starts: a SELECT with data-modifying WITH items
+    /// queues their AFTER events for when it finishes.
     fn start(&self, plan: &Plan) -> Result<()> {
-        if std::ptr::eq(plan, self.root) {
-            for (id, p) in self.cte_plans.iter().enumerate() {
-                if let Plan::ModifyTable { .. } = p {
-                    self.run_modify_cte(id)?;
-                }
-            }
+        if std::ptr::eq(plan, self.root)
+            && self.cte_after.borrow().is_none()
+            && (self.cte_plans.iter()).any(|p| matches!(p, Plan::ModifyTable { .. }))
+        {
+            let q = crate::trigger::AfterQueue::default();
+            self.cte_after.replace(Some(q.clone()));
+            self.select_after.replace(Some(q));
         }
         Ok(())
     }
@@ -312,16 +322,16 @@ impl<'a> ExecCx<'a> {
                 return Ok(Some(r.clone()));
             }
             if st.done {
-                drop(st);
-                self.flush_cte_events(id);
                 return Ok(None);
             }
             if let Plan::ModifyTable { .. } = &self.cte_plans[id] {
-                // INSERT/UPDATE/DELETE/MERGE ... RETURNING: all rows now
-                // (nodeModifyTable.c's wCTE runs to completion)
                 drop(st);
-                self.run_modify_cte(id)?;
+                let r = self.modify_cte_next(id)?;
                 st = self.ctes[id].borrow_mut();
+                match r {
+                    Some(r) => st.rows.push(r),
+                    None => st.done = true,
+                }
                 continue;
             }
             if st.node.is_none() {
@@ -576,6 +586,9 @@ pub enum Node {
     RecursiveUnion(Box<RecursiveUnion>),
     /// A node counted by EXPLAIN ANALYZE.
     Instr(Box<instr::InstrNode>),
+    /// A SELECT with data-modifying WITH items: when its rows run out it
+    /// finishes them ([`ExecCx::finish`]).
+    Finish(Box<Node>),
     /// A Gather whose worker part the leader runs: `before` are the
     /// advisory locks held when it started.
     Gather {
@@ -809,13 +822,15 @@ pub struct NestLoop {
 pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     cx.start(plan)?;
     let n = init_node(cx, plan)?;
-    Ok(match &cx.instr {
+    let n = match &cx.instr {
         // (EvalPlanQual's run of the plan isn't counted)
         Some(i) if cx.epq.scans.borrow().is_none() => {
             Node::Instr(Box::new(instr::InstrNode::new(i.resolve(plan), n)))
         }
         _ => n,
-    })
+    };
+    let finish = cx.select_after.borrow().is_some() && std::ptr::eq(plan, cx.root);
+    Ok(if finish { Node::Finish(Box::new(n)) } else { n })
 }
 
 /// execScan.h `ExecScanFetch` under EvalPlanQual: a scan of a relation
@@ -1884,6 +1899,10 @@ impl<'a> Node {
                 }
             },
             Node::Instr(i) => i.next(cx),
+            Node::Finish(n) => match n.next(cx)? {
+                None => cx.finish().map(|_| None),
+                r => Ok(r),
+            },
             Node::Gather { before, child } => {
                 let r = child.next(cx)?;
                 if r.is_none() {

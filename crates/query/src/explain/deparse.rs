@@ -270,10 +270,14 @@ impl<'a> Ex<'a> {
                         .get(n.wrapping_sub(1))?
                         .ctename
                         .as_ref()?;
-                    // the innermost WITH query of that name at or above level l
-                    let id = (self.p.cte_info.iter().enumerate())
-                        .filter(|(_, (cn, cl))| cn == name && *cl <= l)
-                        .max_by_key(|(_, (_, cl))| *cl)?
+                    // the innermost WITH query of that name at or above level l;
+                    // a recursive one's self-reference is planned inside it
+                    // (levels are numbered as they finish): the nearest after l
+                    let named =
+                        || (self.p.cte_info.iter().enumerate()).filter(|(_, (cn, _))| cn == name);
+                    let id = (named().filter(|(_, (_, cl))| *cl <= l))
+                        .max_by_key(|(_, (_, cl))| *cl)
+                        .or_else(|| named().min_by_key(|(_, (_, cl))| *cl))?
                         .0;
                     let cl = self.p.cte_info[id].1;
                     let c = out_col(&self.p.ctes[id], attno, cl)?;

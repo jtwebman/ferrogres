@@ -824,6 +824,10 @@ impl<'a> Spi<'a> {
                     Err(e) => return Err(e),
                 }
             }
+            // ExecutorFinish (a row limit may have stopped it early)
+            if error.is_none() {
+                cx.finish()?;
+            }
             (rows.len() as u64, rows)
         };
         self.session()

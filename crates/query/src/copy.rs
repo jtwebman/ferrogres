@@ -1441,6 +1441,8 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
         worktables: Default::default(),
         instr: None,
         cte_after: Default::default(),
+        cte_runs: Default::default(),
+        select_after: Default::default(),
         modified_cols: Default::default(),
         held: Default::default(),
         param_gen: Default::default(),

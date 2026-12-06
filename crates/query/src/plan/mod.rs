@@ -271,6 +271,8 @@ enum CtePlan {
         /// A recursive item's working table rows: 10 x the non-recursive
         /// term's, set once that is planned (`set_cte_size_estimates`).
         wt_rows: f64,
+        /// Its ORDER BY as pathkeys of a scan of it (range table index 0).
+        pathkeys: Vec<indxpath::PathKey>,
     },
 }
 
@@ -723,6 +725,7 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
                     .zip(cte.coltypmods.iter().copied())
                     .collect(),
                 wt_rows: 10.0,
+                pathkeys: query_pathkeys(g.cat, 0, &cte.query),
             },
         ));
         g.recursive = wt;
@@ -742,6 +745,31 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
         g.level_ctes[cur].push(id);
     }
     Ok(())
+}
+
+/// `convert_subquery_pathkeys`: query `sub`'s ORDER BY as pathkeys on
+/// its output columns (scan `rti`).
+fn query_pathkeys(cat: &CatalogSnapshot, rti: usize, sub: &Query) -> Vec<indxpath::PathKey> {
+    let mut out = Vec::new();
+    for sc in &sub.sort_clause {
+        let tle = &sub.target_list[sort_group_col(&sub.target_list, sc)];
+        let Some((family, _, strategy)) = crate::analyze::ordering_op_properties(cat, sc.sortop)
+        else {
+            break;
+        };
+        if tle.resjunk {
+            break;
+        }
+        let e = &tle.expr;
+        out.push(indxpath::PathKey {
+            expr: crate::analyze::var(rti, tle.resno, e.typ(), e.typmod(), e.collation()),
+            opfamily: family,
+            collation: e.collation(),
+            reverse: strategy == indxpath::BT_GT,
+            nulls_first: sc.nulls_first,
+        });
+    }
+    out
 }
 
 /// `preprocess_groupclause`: GROUP BY items in ORDER BY's order where
@@ -5505,27 +5533,7 @@ impl Planner<'_, '_> {
     /// `convert_subquery_pathkeys`: subquery `sub`'s ORDER BY as
     /// pathkeys on its output columns (scan `rti`).
     fn subquery_pathkeys(&self, rti: usize, sub: &Query) -> Vec<indxpath::PathKey> {
-        let mut out = Vec::new();
-        for sc in &sub.sort_clause {
-            let tle = &sub.target_list[sort_group_col(&sub.target_list, sc)];
-            let Some((family, _, strategy)) =
-                crate::analyze::ordering_op_properties(self.cat, sc.sortop)
-            else {
-                break;
-            };
-            if tle.resjunk {
-                break;
-            }
-            let e = &tle.expr;
-            out.push(indxpath::PathKey {
-                expr: crate::analyze::var(rti, tle.resno, e.typ(), e.typmod(), e.collation()),
-                opfamily: family,
-                collation: e.collation(),
-                reverse: strategy == indxpath::BT_GT,
-                nulls_first: sc.nulls_first,
-            });
-        }
-        out
+        query_pathkeys(self.cat, rti, sub)
     }
 
     /// `enable_incremental_sort` (and costs to plan with).
@@ -5623,6 +5631,20 @@ impl Planner<'_, '_> {
             }
             let ret = self.target_returning(e);
             let phv = self.join_placeholder_expr(e);
+            // a ROW_MARK_COPY junk column: stock's is the whole-row Var
+            // (preprocess_rowmarks), in the reltarget as such
+            if let Expr::Row(r) = e
+                && r.wholerow.0 > 0
+                && (q.target_list.iter()).any(|t| {
+                    t.resjunk
+                        && std::ptr::eq(&t.expr, e)
+                        && t.resname.as_deref() == Some("wholerow")
+                })
+            {
+                *count.entry((r.wholerow.0, 0)).or_default() += 1;
+                *non_phv.entry((r.wholerow.0, 0)).or_default() += 1;
+                occ.push((r.wholerow.0, 0));
+            }
             for v in e.vars() {
                 if !(ret && v.varno == q.result_relation) {
                     *count.entry((v.varno, v.varattno)).or_default() += 1;
@@ -6907,9 +6929,11 @@ impl Planner<'_, '_> {
                         qual,
                         level: Some(level),
                         // (its whole row as a ROW_MARK_COPY mark is its
-                        // own projection)
+                        // own projection; its whole row needed above:
+                        // stock's scan returns that too)
                         projects: sub.target_list.iter().any(|t| t.resjunk)
                             || !sub.row_marks.is_empty()
+                            || self.upper_needed.get(&rti).is_some_and(|s| s.contains(&0))
                             || self.q.target_list.iter().any(|t| {
                                 t.resjunk
                                     && t.resname.as_deref() == Some("wholerow")
@@ -6943,12 +6967,32 @@ impl Planner<'_, '_> {
                         rows: *wt_rows,
                         qual,
                     },
-                    CtePlan::Scan { id, ncols, .. } => Plan::CteScan {
-                        scanrelid: rti,
-                        cte: *id,
-                        ncols: *ncols,
-                        qual,
-                    },
+                    CtePlan::Scan {
+                        id,
+                        ncols,
+                        pathkeys,
+                        ..
+                    } => {
+                        let plan = Plan::CteScan {
+                            scanrelid: rti,
+                            cte: *id,
+                            ncols: *ncols,
+                            qual,
+                        };
+                        // set_cte_pathlist: the WITH query's order as the
+                        // scan's pathkeys (convert_subquery_pathkeys)
+                        let lone = matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
+                        if !lone && !pathkeys.is_empty() {
+                            let mut keys = pathkeys.clone();
+                            for k in &mut keys {
+                                if let Expr::Var(v) = &mut k.expr {
+                                    v.varno = rti;
+                                }
+                            }
+                            self.scan_paths.insert(rti, vec![(plan.clone(), keys, 0)]);
+                        }
+                        plan
+                    }
                     CtePlan::Inline(_) => unreachable!("inlined CTE reference"),
                 },
                 RteKind::TableFunc(tf) if tf.is_lateral() => {

@@ -243,7 +243,11 @@ fn rewrite_query(
             replica,
             restrict_view,
         )?;
+        // matches rewriteHandler.c RewriteQuery
         let msg = match stuff.len() {
+            1 if stuff[0].0.utility.is_some() => {
+                "DO INSTEAD NOTIFY rules are not supported for data-modifying statements in WITH"
+            }
             1 => {
                 q.cte_list[i].query = stuff.pop().unwrap().0;
                 continue;

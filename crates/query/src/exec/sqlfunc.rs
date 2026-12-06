@@ -1141,6 +1141,8 @@ impl SqlFnCall {
                     break;
                 }
             }
+            // postquel_end: ExecutorFinish
+            ecx.finish()?;
             rows
         };
         cx.notices.borrow_mut().extend(ecx.notices.take());
