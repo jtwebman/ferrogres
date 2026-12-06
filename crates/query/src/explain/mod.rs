@@ -858,6 +858,10 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool) -> Shown<'_> {
                     folded.push((p, lvl));
                     lvl = *l;
                     top = Some(&**child);
+                    // the scan's own target list was the subquery's
+                    // (trivial_subqueryscan): the projection above it
+                    // is not shown, the subquery's is
+                    proj = None;
                 }
                 p = child;
             }
@@ -2399,11 +2403,11 @@ impl<'a> Ex<'a> {
     fn child_flags(&self, p: &'a Plan, flags: u8, lvl: usize) -> Vec<u8> {
         // use_physical_tlist's CP_LABEL_TLIST test: the sort/group columns
         // must be distinct plain Vars (else no physical tlist below)
-        let label = |child: &'a Plan, cols: &[SortKey]| {
+        let label = |child: &'a Plan, cols: Vec<usize>| {
             let mut seen = Vec::new();
             let ok =
-                cols.iter().all(
-                    |k| match out_col(child, k.col, lvl).as_ref().map(|c| &*c.expr) {
+                cols.into_iter().all(
+                    |k| match out_col(child, k, lvl).as_ref().map(|c| &*c.expr) {
                         Some(Expr::Var(v)) if v.varno < RESULT_VARNO && v.varlevelsup == 0 => {
                             let k = (v.varno, v.varattno);
                             !seen.contains(&k) && {
@@ -2441,15 +2445,28 @@ impl<'a> Ex<'a> {
             Plan::Limit { .. } | Plan::LockRows { .. } => vec![flags],
             // create_gather_plan
             Plan::Gather { .. } => vec![CP_EXACT_TLIST],
+            // hashed DISTINCT: every output column is a DISTINCT key (a
+            // duplicate one too, which group drops as redundant)
+            Plan::Agg {
+                layout,
+                aggs,
+                child,
+                ..
+            } if layout.is_empty() && aggs.is_empty() => {
+                vec![label(child, (0..ncols(child)).collect())]
+            }
             Plan::Agg { group, child, .. } => {
-                vec![label(child, group)]
+                vec![label(child, group.iter().map(|k| k.col).collect())]
             }
             Plan::Unique { keys, child } => {
-                vec![flags | label(child, keys)]
+                vec![flags | label(child, keys.iter().map(|k| k.col).collect())]
             }
             Plan::SetOp {
                 keys, left, right, ..
-            } => vec![flags | label(left, keys), flags | label(right, keys)],
+            } => vec![
+                flags | label(left, keys.iter().map(|k| k.col).collect()),
+                flags | label(right, keys.iter().map(|k| k.col).collect()),
+            ],
             Plan::WindowAgg { .. } => vec![CP_LABEL_TLIST | CP_SMALL_TLIST],
             // a gating Result (`create_scan_plan` resets the flags) or one
             // over a ProjectSet (`create_projection_plan`)
