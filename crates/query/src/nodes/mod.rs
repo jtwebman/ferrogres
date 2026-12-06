@@ -2640,10 +2640,14 @@ pub enum Plan {
     },
 }
 
-/// MERGE in a ModifyTable. The child row is the target's columns (NULL
-/// when no target row matched), then the Vars `cols` (of the source and
-/// target system columns), then `source_present` if there is one, then
-/// `tableoid` (inheritance) and the target's `ctid`.
+/// MERGE in a ModifyTable. Into a view (INSTEAD OF triggers) the child
+/// row is the target's columns (NULL when no target row matched), then the
+/// Vars `cols` (of the source and target system columns), then
+/// `source_present` if there is one, then the view's row marker. Into a
+/// table (preptlist.c) it is the target's `ctid` (unless `ctid_first` is
+/// false), the Vars `cols`, `source_present`, the row marks, then
+/// `tableoid` (inheritance) and the `ctid`; the executor fetches the
+/// target's columns by the ctid (ExecMergeMatched).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergePlan {
     pub actions: Vec<MergeAction>,
@@ -2654,6 +2658,10 @@ pub struct MergePlan {
     pub join_condition: Option<Expr>,
     /// The range table index of the target the actions' Vars read.
     pub target_rti: usize,
+    /// A table target that is not an inheritance parent: its ctid comes
+    /// first in the child row (add_row_identity_columns before the
+    /// actions' Vars), not last.
+    pub ctid_first: bool,
 }
 
 /// What an index scan reads: the index and its conditions.

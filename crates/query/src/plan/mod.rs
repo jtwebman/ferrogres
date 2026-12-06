@@ -1636,7 +1636,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         epq_marks = (marks.iter().enumerate())
             .map(|(i, m)| (m.0, i, m.2))
             .collect();
-        let at = q.target_list.len() - 1;
+        // (after the other Vars when the target's ctid comes first)
+        let at = q.target_list.len() - usize::from(!merge.as_ref().is_some_and(|m| m.ctid_first));
         q.target_list.splice(
             at..at,
             marks.into_iter().map(|(_, expr, copy)| TargetEntry {
