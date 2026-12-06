@@ -2793,8 +2793,29 @@ impl<'a> Ex<'a> {
                         ..
                     }
                 ) && matches!(&*c.expr, Expr::Var(v) if v.varno == PARTIAL_VARNO);
+                // matches setrefs.c set_dummy_tlist_references: a
+                // non-projecting node keeps its input's Consts as Consts
+                // (not a PlaceHolderVar's: a join's Project computes those)
+                fn source(p: &Plan) -> Option<&Plan> {
+                    match p {
+                        Plan::Sort { child, .. }
+                        | Plan::Material { child, .. }
+                        | Plan::Unique { child, .. }
+                        | Plan::Limit { child, .. }
+                        | Plan::LockRows { child, .. }
+                        | Plan::Gather { child, .. } => source(child),
+                        Plan::SetOp { left, .. } => source(left),
+                        Plan::Result { .. } => Some(p),
+                        _ => None,
+                    }
+                }
+                let own_const = matches!(&*c.expr, Expr::Const(_))
+                    && !matches!(sh.p, Plan::Result { .. })
+                    && source(sh.p).is_some();
                 if matches!(sh.p, Plan::ProjectSet { .. }) {
                     self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
+                } else if own_const {
+                    self.deparse(&c.expr, c.ctx, c.lvl, prefix, false)
                 } else if own_partial {
                     let s = self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
                     match s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
