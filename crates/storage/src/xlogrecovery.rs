@@ -13,9 +13,9 @@
 //! at the end. The resource managers
 //! replayed: XLOG, Transaction, Storage, CLOG, Database (file copy, drop), RelMap,
 //! MultiXact ([`crate::multixact`]), Sequence ([`crate::sequence`]),
-//! Standby (nothing to do outside hot standby), Heap ([`crate::heapam_xlog`])
-//! and Btree ([`crate::nbtree::xlog`]): what we write, and what stock's
-//! plain DML writes. Anything else is an error naming the record.
+//! Standby (nothing to do outside hot standby), Heap ([`crate::heapam_xlog`]),
+//! Btree ([`crate::nbtree::xlog`]), Hash, GIN, GiST, SP-GiST and BRIN: what
+//! we write, and what stock's plain DML writes. Anything else is an error naming the record.
 //!
 //! ponytail: no invalid-page bookkeeping (`log_invalid_page`: a page missing
 //! for a record is skipped without checking it was dropped later), FSM
@@ -163,6 +163,21 @@ impl<'a> Redo<'a> {
         self.page_ext(r, id, false)
     }
 
+    /// Whether block `id` of the record being replayed was restored from
+    /// its image (`BLK_RESTORED`).
+    pub fn restored(&self, id: u8) -> bool {
+        self.restored.contains(&id)
+    }
+
+    /// [`Redo::page`] for a caller that changes the page when it was
+    /// restored from its image too (`BLK_NEEDS_REDO || BLK_RESTORED`).
+    pub fn page_or_restored(&mut self, r: &Rec, id: u8) -> Result<Option<&mut [u8; BLCKSZ]>> {
+        match r.block(id) {
+            Some(b) if self.restored(id) => self.buffer(b.rel, b.fork, b.blk, false, false),
+            _ => self.page(r, id),
+        }
+    }
+
     /// [`Redo::page`]; `extend`: `RBM_ZERO_ON_ERROR` (a missing or all-zero
     /// block comes back zeroed).
     pub fn page_ext(&mut self, r: &Rec, id: u8, extend: bool) -> Result<Option<&mut [u8; BLCKSZ]>> {
@@ -239,6 +254,8 @@ impl<'a> Redo<'a> {
             xlog::RM_HEAP2_ID => crate::heapam_xlog::heap2_redo(self, r)?,
             xlog::RM_BTREE_ID => crate::nbtree::xlog::btree_redo(self, r)?,
             xlog::RM_HASH_ID => crate::hash::xlog::hash_redo(self, r)?,
+            xlog::RM_GIN_ID => crate::gin::xlog::gin_redo(self, r)?,
+            xlog::RM_GIST_ID => crate::gist::xlog::gist_redo(self, r)?,
             xlog::RM_SEQ_ID => crate::sequence::seq_redo(self, r)?,
             xlog::RM_SPGIST_ID => crate::spgist::xlog::spg_redo(self, r)?,
             xlog::RM_BRIN_ID => crate::brin::xlog::brin_redo(self, r)?,

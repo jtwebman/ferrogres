@@ -28,6 +28,7 @@ pub mod fast;
 pub mod postinglist;
 pub mod scan;
 pub mod vacuum;
+pub(crate) mod xlog;
 
 use crate::bufmgr::Pool;
 use crate::nbtree::{self, maxalign, read_tid, write_tid};
