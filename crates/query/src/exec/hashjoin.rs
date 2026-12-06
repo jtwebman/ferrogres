@@ -18,8 +18,9 @@
 //!
 //! ponytail: no skew buckets (`ExecHashBuildSkewHash`), the hash operators
 //! are taken to be strict (NULL keys never match), and a Parallel Hash
-//! runs as this private one in the leader, its EXPLAIN numbers replayed
-//! by [`parallel_dims`]. RIGHT/FULL joins return a batch's unmatched
+//! is a private table per participant (loaded with the inner rows all of
+//! them hashed when workers run it), its EXPLAIN numbers replayed by
+//! [`parallel_dims`]. RIGHT/FULL joins return a batch's unmatched
 //! inner rows in stock's bucket order (`ExecScanHashTableForUnmatched`),
 //! those with a NULL key after the first batch's.
 

@@ -190,8 +190,8 @@ pub struct Gather {
     /// The leader's copy of the plan below (`None` once a Gather Merge
     /// took it).
     local: Option<Node>,
-    /// What workers run, if they can: the plan below and its parallel
-    /// scans' shared allocators, in pre-order.
+    /// What workers run, if they can: the plan below and its
+    /// parallel-aware nodes' shared state, in pre-order.
     plan: Option<Arc<Plan>>,
     pscans: Vec<Shared>,
     workers: u32,
