@@ -270,6 +270,9 @@ struct State {
     /// (`INVALID_SEQ`: none). Pruned below `global_xmin`.
     old_committed: HashMap<TransactionId, u64>,
     max_sxacts: usize,
+    /// SIREAD locks of restored prepared transactions, by relation OID,
+    /// until mapped to files ([`twophase_recover`]).
+    restored: Vec<(u64, Target)>,
 }
 
 impl Default for State {
@@ -289,6 +292,7 @@ impl Default for State {
             moved: HashMap::new(),
             old_committed: HashMap::new(),
             max_sxacts: MAX_SXACTS,
+            restored: Vec::new(),
         }
     }
 }
@@ -1127,10 +1131,14 @@ const F_SUMMARY_OUT: u32 = 0x400;
 pub(crate) type PrepareRecords = ((TransactionId, u32), Vec<[u32; 4]>);
 
 /// `AtPrepare_PredicateLocks`: our xmin and flags, and our SIREAD lock
-/// targets (db, relfilenode, block, offset), for the PREPARE record.
-/// Stock names relations by OID, so stock restoring our file locks the
-/// wrong relations: it misses conflicts, nothing worse.
-pub(crate) fn at_prepare(x: &Transaction) -> Option<PrepareRecords> {
+/// targets (db, relation OID, block, offset: `PREDICATELOCKTARGETTAG`),
+/// for the PREPARE record. `rel_oid` names a relfilenode's relation; a
+/// lock left on a relation's old file has none and isn't recorded (its
+/// new file's copy is).
+pub(crate) fn at_prepare(
+    x: &Transaction,
+    rel_oid: &dyn Fn(Oid) -> Option<Oid>,
+) -> Option<PrepareRecords> {
     let id = x.sxact.get()?;
     let st = x.cluster().predicate.lock();
     let s = st.sx(id)?;
@@ -1148,7 +1156,7 @@ pub(crate) fn at_prepare(x: &Transaction) -> Option<PrepareRecords> {
     .filter(|f| f.0)
     .fold(0, |a, f| a | f.1);
     let mut locks: Vec<[u32; 4]> = (s.locks.iter())
-        .map(|t| [t.db, t.rel, t.page, t.off as u32])
+        .filter_map(|t| Some([t.db, rel_oid(t.rel)?, t.page, t.off as u32]))
         .collect();
     locks.sort_unstable();
     Some(((s.xmin, flags), locks))
@@ -1184,7 +1192,9 @@ pub(crate) fn twophase_finish(c: &Cluster, xid: TransactionId, commit: bool) {
 
 /// `predicatelock_twophase_recover`: a prepared transaction restored at
 /// startup gets its sxact back, with an edge in and out assumed (the
-/// lists aren't recorded), and its SIREAD locks.
+/// lists aren't recorded). Its SIREAD locks name relations by OID: they
+/// wait in `restored` until [`Cluster::map_restored_predicate_locks`]
+/// names their files.
 pub(crate) fn twophase_recover(
     c: &Cluster,
     xid: TransactionId,
@@ -1222,7 +1232,36 @@ pub(crate) fn twophase_recover(
             page: t[2],
             off: t[3] as u16,
         };
-        st.create_lock(tag, id);
+        st.restored.push((id, tag));
+    }
+}
+
+impl Cluster {
+    /// The databases of SIREAD locks restored with prepared transactions,
+    /// still to be mapped ([`Cluster::map_restored_predicate_locks`]).
+    pub fn restored_predicate_dbs(&self) -> Vec<Oid> {
+        let mut v: Vec<Oid> = (self.predicate.lock().restored.iter())
+            .map(|r| r.1.db)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// At startup, before sessions: the restored SIREAD locks of database
+    /// `db` move from relation OIDs to their relfilenodes (`relfilenode`;
+    /// a relation gone since has none and loses its locks).
+    pub fn map_restored_predicate_locks(&self, db: Oid, relfilenode: &dyn Fn(Oid) -> Option<Oid>) {
+        let mut st = self.predicate.lock();
+        let (mine, rest) = std::mem::take(&mut st.restored)
+            .into_iter()
+            .partition(|r| r.1.db == db);
+        st.restored = rest;
+        for (id, t) in mine {
+            if let Some(rel) = relfilenode(t.rel) {
+                st.create_lock(Target { rel, ..t }, id);
+            }
+        }
     }
 }
 
@@ -1423,12 +1462,19 @@ impl Cluster {
     }
 
     /// `GetPredicateLockStatusData`: every SIREAD lock, with its holder's
-    /// pid; not those left on a relation's old file ([`transfer_to_heap`]).
-    pub fn predicate_lock_status(&self) -> Vec<(i32, Target)> {
+    /// pid (0 and the xid for a prepared transaction's); not those left on
+    /// a relation's old file ([`transfer_to_heap`]).
+    pub fn predicate_lock_status(&self) -> Vec<(i32, Option<TransactionId>, Target)> {
         let st = self.predicate.lock();
-        let mut v: Vec<(i32, Target)> = (st.targets.iter())
+        let who = |s: &Sxact| {
+            let prepared = s.pid == 0 && s.prepared && !s.committed;
+            (s.pid, if prepared { s.top_xid } else { None })
+        };
+        let mut v: Vec<(i32, Option<TransactionId>, Target)> = (st.targets.iter())
             .filter(|(t, _)| !st.moved.contains_key(&Target::relation_of(t)))
-            .flat_map(|(t, hs)| hs.iter().filter_map(|h| st.sx(*h).map(|s| (s.pid, *t))))
+            .flat_map(|(t, hs)| {
+                (hs.iter()).filter_map(|h| st.sx(*h).map(|s| (who(s).0, who(s).1, *t)))
+            })
             .collect();
         v.sort_unstable();
         v

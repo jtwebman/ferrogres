@@ -954,7 +954,17 @@ impl Xact {
         }
         let db = self.storage.as_ref().map_or(0, |s| s.db);
         if let Some(tx) = self.tx.take() {
-            tx.prepare(&gid, owner, db, self.did_ddl())?;
+            // the predicate lock records name relations by OID
+            let by_node: std::collections::HashMap<Oid, Oid> = match self.catalog()? {
+                Some(cat) => (cat.rows.class.iter())
+                    .filter(|r| r.relfilenode != 0)
+                    .map(|r| (r.relfilenode, r.oid))
+                    .collect(),
+                None => std::collections::HashMap::new(),
+            };
+            tx.prepare(&gid, owner, db, self.did_ddl(), &|n| {
+                by_node.get(&n).copied()
+            })?;
         }
         guc.end_nest_level(true, 1);
         self.generation += 1;

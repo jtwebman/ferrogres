@@ -8547,13 +8547,16 @@ fn twophase_wal_recovery() {
 /// SIREAD locks and is assumed to have rw-edges in and out
 /// (predicate.c `predicatelock_twophase_recover`): a serializable reader
 /// of its insert then fails, as in stock (before the restart it doesn't).
+/// Each server restores what the other prepared: the records name
+/// relations by OID, so the SIREAD lock lands on the right relation.
 #[test]
 fn twophase_serializable_restart() {
     let Some(bin) = bindir() else {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let run = |stock: bool| {
+    // prepared by stock or ours, restored by stock or ours
+    let run = |stock: bool, restore_stock: bool| {
         let mut s = Server::start(&bin, stock, next_tag());
         enable_2pc(&bin, &mut s, stock);
         let out = s.psql(&[
@@ -8561,6 +8564,8 @@ fn twophase_serializable_restart() {
             "create table r (a int)",
             "-c",
             "create table w (a int)",
+            "-c",
+            "truncate r", // a relfilenode other than its OID
             "-c",
             "begin isolation level serializable",
             "-c",
@@ -8572,10 +8577,12 @@ fn twophase_serializable_restart() {
         ]);
         assert!(!out.contains("ERROR"), "{out}");
         stop(&bin, &mut s);
-        restart(&bin, &mut s, stock);
+        restart(&bin, &mut s, restore_stock);
         s.psql(&[
             "-c",
-            "select locktype, relation::regclass, mode, pid from pg_locks where mode = 'SIReadLock'",
+            "select locktype, relation::regclass, mode, pid, \
+             virtualtransaction = '-1/' || (select transaction from pg_prepared_xacts) as vxid \
+             from pg_locks where mode = 'SIReadLock'",
             "-c",
             "begin isolation level serializable",
             "-c",
@@ -8588,13 +8595,18 @@ fn twophase_serializable_restart() {
             "select * from w",
         ])
     };
-    let (want, got) = std::thread::scope(|sc| {
-        let a = sc.spawn(|| run(true));
-        let b = sc.spawn(|| run(false));
-        (a.join().unwrap(), b.join().unwrap())
+    let [want, got @ ..] = std::thread::scope(|sc| {
+        [(true, true), (false, false), (false, true), (true, false)]
+            .map(|(p, r)| sc.spawn(move || run(p, r)))
+            .map(|h| h.join().unwrap())
     });
-    assert!(want.contains("could not serialize access"), "{want}");
-    assert!(want == got, "{}", first_diff(&want, &got));
+    assert!(
+        want.contains("could not serialize access") && want.contains(" r "),
+        "{want}"
+    );
+    for (i, got) in got.iter().enumerate() {
+        assert!(&want == got, "{i}: {}", first_diff(&want, got));
+    }
 }
 
 /// P2-3b: stock, its next xid and multixact moved two segments on with
