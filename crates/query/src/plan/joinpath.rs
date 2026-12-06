@@ -2225,8 +2225,8 @@ impl<'a> Solver<'_, 'a> {
         s: &JoinSides,
         o: &Path,
         ip: &Path,
-        keys: Vec<Expr>,
-        binary: bool,
+        mut keys: Vec<Expr>,
+        mut binary: bool,
     ) -> Option<Path> {
         if !self.en.memoize || o.est.rows < 2.0 || keys.is_empty() {
             return None;
@@ -2249,6 +2249,31 @@ impl<'a> Solver<'_, 'a> {
                 .is_some()
         }) {
             return None;
+        }
+        // paraminfo_get_equal_hashops: an outer query level's Param buried
+        // in a key is a key by itself too (binary mode); here every
+        // PARAM_EXEC Param a key holds is one (InitPlan outputs are SubPlans;
+        // a SubPlan's own output Params, in its test, are not)
+        fn exec_params(e: &Expr, out: &mut Vec<Expr>) {
+            match e {
+                Expr::Param(p) if p.paramkind == ParamKind::Exec => {
+                    if !out.contains(e) {
+                        out.push(e.clone());
+                    }
+                }
+                Expr::SubPlan(sp) => sp.args.iter().for_each(|a| exec_params(a, out)),
+                _ => e.children().into_iter().for_each(|c| exec_params(c, out)),
+            }
+        }
+        let mut params = Vec::new();
+        keys.iter().for_each(|k| exec_params(k, &mut params));
+        for p in params {
+            if cat.default_opclass(p.typ(), HASH_AM_OID).ok().flatten().is_some() {
+                if !keys.contains(&p) {
+                    keys.push(p);
+                }
+                binary = true;
+            }
         }
         let calls = clamp_row_est(o.est.rows);
         // a child join's keys are its top parents' columns
@@ -2938,8 +2963,12 @@ impl<'a> Solver<'_, 'a> {
                     && let Some(mut mp) = self.memoize_path(s, o, &ci, keys.clone(), true)
                 {
                     if let Shape::Memo(c, m) = &*mp.shape {
+                        // (with the outer query level's Params memoize_path added)
                         let m = Memo {
-                            keys: plan_keys.clone(),
+                            keys: (plan_keys.iter())
+                                .chain(&m.keys[plan_keys.len()..])
+                                .cloned()
+                                .collect(),
                             ..(**m).clone()
                         };
                         mp.shape = Rc::new(Shape::Memo(c.clone(), Rc::new(m)));
