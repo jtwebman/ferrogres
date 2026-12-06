@@ -15,8 +15,11 @@
 //! solvers of positions first met in a join search are made for a second
 //! search ([`Setup::want`]).
 //!
+//! LATERAL references between partitioned tables (a TABLESAMPLE's) are
+//! the child joins' own: a position's solver reads its partitions'.
+//!
 //! ponytail: one partitioning level, no partial or ordered (Merge) Appends
-//! of child joins, no LATERAL references or join PlaceHolderVars.
+//! of child joins, no other LATERAL references or join PlaceHolderVars.
 
 use super::*;
 use crate::partition::{Bounds, PartKey};
@@ -35,6 +38,13 @@ pub(in crate::plan) struct Setup {
     /// done again with them.
     pub want: RefCell<Vec<Vec<(usize, InhChild)>>>,
 }
+
+/// The join search's LATERAL references and the parameters supplying them
+/// (`lateral_relids`, the scans' nested loop parameters).
+pub(in crate::plan) type Lat<'x> = (
+    &'x HashMap<usize, BTreeSet<usize>>,
+    &'x HashMap<usize, Vec<(usize, Expr)>>,
+);
 
 /// A position of a partitioned join: its two inputs' partitions (indexes
 /// into their `kids`) and the solver of its child join.
@@ -59,6 +69,9 @@ pub(in crate::plan) struct Kid {
     pub clauses: Vec<Expr>,
     pub members: Members,
     pub req: HashMap<usize, BTreeSet<usize>>,
+    /// The LATERAL references among its partitions, and their parameters.
+    pub lateral: HashMap<usize, BTreeSet<usize>>,
+    pub lparams: HashMap<usize, Vec<(usize, Expr)>>,
     /// (parent, member) of each partitioned table with a partition here.
     map: Vec<(usize, InhChild)>,
 }
@@ -70,11 +83,12 @@ impl Kid {
         clauses: &[Expr],
         members: &Members,
         req: &HashMap<usize, BTreeSet<usize>>,
+        lat: Lat,
     ) -> Kid {
         let map: Vec<(usize, InhChild)> = (setup.rels.iter())
             .filter_map(|(&r, b)| Some((r, b.kids.get(i)?.clone()?)))
             .collect();
-        Kid::with_map(map, clauses, members, req)
+        Kid::with_map(map, clauses, members, req, lat)
     }
 
     /// A position's solver data for these (parent, partition) pairs.
@@ -83,6 +97,7 @@ impl Kid {
         clauses: &[Expr],
         members: &Members,
         req: &HashMap<usize, BTreeSet<usize>>,
+        lat: Lat,
     ) -> Kid {
         let tr = |e: &Expr| {
             let mut e = e.clone();
@@ -108,6 +123,14 @@ impl Kid {
             ),
             req: (req.iter())
                 .map(|(&c, rs)| (c, rs.iter().map(|&r| rel(r)).collect()))
+                .collect(),
+            lateral: (lat.0.iter())
+                .filter(|(r, _)| rel(**r) != **r)
+                .map(|(&r, refs)| (rel(r), refs.iter().map(|&x| rel(x)).collect()))
+                .collect(),
+            lparams: (lat.1.iter())
+                .filter(|(r, _)| rel(**r) != **r)
+                .map(|(&r, ps)| (rel(r), ps.iter().map(|(id, e)| (*id, tr(e))).collect()))
                 .collect(),
             map,
         }
@@ -245,8 +268,26 @@ impl Planner<'_, '_> {
             else {
                 continue;
             };
-            let (Some((scans, _)), Some(members)) = (param_inh.get(&r), self.inh.get(&r)) else {
+            let Some(members) = self.inh.get(&r) else {
                 continue;
+            };
+            // (a TABLESAMPLE's members: their Sample Scans in its Append)
+            let sampled = self.q.rte(r).tablesample.is_some();
+            let scans = match param_inh.get(&r) {
+                Some((scans, _)) => &scans[..],
+                None if sampled => &[],
+                None => continue,
+            };
+            let samples: Vec<(usize, Plan)> = match plans.get(&r).map(|p| &p[0].0) {
+                Some(Plan::Append { children, .. })
+                    if sampled && children.len() == members.len() =>
+                {
+                    (members.iter().map(|c| c.rti))
+                        .zip(children.iter().cloned())
+                        .collect()
+                }
+                _ if sampled => continue,
+                _ => Vec::new(),
             };
             // ponytail: no columns computed over the parent's scan (whole
             // rows, PlaceHolderVars)
@@ -301,6 +342,9 @@ impl Planner<'_, '_> {
                 let paths = indxpath::scan_paths(self.cat, env, &w, &sr)?;
                 plans.insert(m.c.rti, paths);
                 scanrels.insert(m.c.rti, sr);
+            }
+            for (rti, p) in samples {
+                plans.insert(rti, vec![(p, Vec::new(), 0)]);
             }
             let b = Base {
                 scheme: 0,
@@ -421,8 +465,9 @@ impl<'s, 'a> Solver<'s, 'a> {
             pvars: self.pvars,
             next_param: self.next_param,
             semi_unique: RefCell::default(),
-            lateral: self.lateral,
-            lparams: self.lparams,
+            lateral: &kd.lateral,
+            lparams: &kd.lparams,
+            lat_quals: self.lat_quals,
             phvs: self.phvs,
             distinct: self.distinct,
             req: &kd.req,
@@ -677,11 +722,26 @@ impl<'s, 'a> Solver<'s, 'a> {
                     || strict && p.nkeys[k].iter().any(|x| same_member(x, e))
             })
         };
-        for &c in quals {
-            if self.mclause[c].is_none() && !self.hashop[c] {
+        // (and the join clauses a LATERAL TABLESAMPLE's scan enforces)
+        let both = &a.relids | &b.relids;
+        let cands = (quals.iter())
+            .map(|&c| (&self.clauses[c], self.mclause[c].is_some(), self.hashop[c]))
+            .chain(
+                (self.lat_quals.iter())
+                    .filter(|e| varnos(e).is_subset(&both))
+                    .map(|e| {
+                        (
+                            e,
+                            merge_clause(cat, e, &mut Members::default()).is_some(),
+                            hashable_op(cat, e),
+                        )
+                    }),
+            );
+        for (e, merges, hashop) in cands {
+            if !merges && !hashop {
                 continue;
             }
-            let Expr::Op(o) = &self.clauses[c] else {
+            let Expr::Op(o) = e else {
                 continue;
             };
             let (l, r) = (varnos(&o.args[0]), varnos(&o.args[1]));
@@ -709,7 +769,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             }
             let fam = key.cols[k1].opfamily;
             let ok = if key.strategy == b'h' {
-                self.hashop[c] && cat.amops_of(o.opno).any(|m| m.amopfamily == fam)
+                hashop && cat.amops_of(o.opno).any(|m| m.amopfamily == fam)
             } else {
                 cat.amops_of(o.opno)
                     .any(|m| m.amopfamily == fam && m.amopstrategy == 3)
@@ -1051,6 +1111,7 @@ impl Builder<'_> {
                 let b = Builder {
                     clauses: &kd.clauses,
                     members: &kd.members,
+                    lparams: &kd.lparams,
                     ..*self
                 };
                 (kd, b.build(s))

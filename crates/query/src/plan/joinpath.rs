@@ -225,9 +225,9 @@ struct Build<'c> {
     /// The join domain being built, and the last one made.
     domain: usize,
     ndomains: usize,
-    /// LATERAL subqueries quals can be pushed into, with the relations
-    /// they read.
-    lat: HashMap<usize, (BTreeSet<usize>, &'c Query)>,
+    /// LATERAL subqueries (and TABLESAMPLE tables: None) quals can be
+    /// pushed into, with the relations they read.
+    lat: HashMap<usize, (BTreeSet<usize>, Option<&'c Query>)>,
     /// The set-aside outer-join clauses.
     oj: Vec<OjClause>,
     /// Restrictions for a join domain from `reconsider_full`.
@@ -271,7 +271,9 @@ impl Build<'_> {
     /// The LATERAL subquery a join conjunct can filter: one it reads
     /// whose other relations the subquery reads already, so it runs per
     /// row of them anyway (a restriction with parameters, which stock gets
-    /// by pulling the subquery up).
+    /// by pulling the subquery up). A LATERAL TABLESAMPLE's table likewise
+    /// (its paths are parameterized by its references:
+    /// `get_baserel_parampathinfo`'s movable join clauses).
     fn lat_push(&self, c: &Expr) -> Option<usize> {
         let r = varnos(c);
         (r.len() > 1).then_some(())?;
@@ -279,13 +281,15 @@ impl Build<'_> {
             self.lat.get(l).is_some_and(|(refs, sub)| {
                 r.iter().all(|x| x == l || refs.contains(x))
                     // (else a Filter on its scan, with parameters)
-                    && if super::subquery_pushdown_safe(sub) {
-                        super::pushdown_safety(self.cat, sub).is_some_and(|s| {
-                            super::qual_pushdown_safe(self.cat, *l, sub, &s, c, false)
-                                == super::wincond::Pushdown::Safe
-                        })
-                    } else {
-                        sub.set_operations.is_none()
+                    && match sub {
+                        None => true,
+                        Some(sub) if super::subquery_pushdown_safe(sub) => {
+                            super::pushdown_safety(self.cat, sub).is_some_and(|s| {
+                                super::qual_pushdown_safe(self.cat, *l, sub, &s, c, false)
+                                    == super::wincond::Pushdown::Safe
+                            })
+                        }
+                        Some(sub) => sub.set_operations.is_none(),
                     }
             })
         })
@@ -1614,6 +1618,9 @@ struct Solver<'s, 'a> {
     /// The partitioning of the last solved problem's (or outer join
     /// item's) relation.
     top_pw: RefCell<Option<Box<partwise::PwJoin>>>,
+    /// The join clauses pushed into LATERAL TABLESAMPLE scans (still join
+    /// clauses for `have_partkey_equi_join`).
+    lat_quals: &'s [Expr],
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -1754,7 +1761,6 @@ impl<'a> Solver<'_, 'a> {
     fn member_rels(&self, v: VarKey) -> &BTreeSet<usize> {
         &self.members.0[v].relids
     }
-
 
     /// The outer and inner Var of merge clause `c`.
     fn sides(&self, c: usize, outer_is_left: bool) -> (MClause, VarKey, VarKey) {
@@ -4608,7 +4614,10 @@ impl Planner<'_, '_> {
             lat: (lateral.iter())
                 .filter_map(|(&r, refs)| match &q.rte(r).kind {
                     RteKind::Subquery(sq) if !q.rte(r).security_barrier => {
-                        Some((r, (refs.clone(), &**sq)))
+                        Some((r, (refs.clone(), Some(&**sq))))
+                    }
+                    RteKind::Relation { .. } if q.rte(r).tablesample.is_some() => {
+                        Some((r, (refs.clone(), None)))
                     }
                     _ => None,
                 })
@@ -4891,6 +4900,13 @@ impl Planner<'_, '_> {
                 distinct.insert(r, d);
             }
         }
+        let lat_quals: Vec<Expr> = (lateral.keys())
+            .filter(|&&r| q.rte(r).tablesample.is_some())
+            .filter_map(|r| self.pushed.get(r))
+            .flatten()
+            .filter(|e| varnos(e).len() > 1)
+            .cloned()
+            .collect();
         let mut plans = HashMap::new();
         let mut lparams = HashMap::new();
         for &r in &srels {
@@ -4951,18 +4967,25 @@ impl Planner<'_, '_> {
                 .collect();
             // partitionwise join: its partitioned tables, their
             // partitions' paths and positions
-            let pw = match env.enable.partitionwise_join && lateral.is_empty() && phvs.is_empty() {
+            // (LATERAL references only of partitioned tables' TABLESAMPLEs
+            // to partitioned tables)
+            let part = |r: usize| matches!(q.rte(r).kind, RteKind::Relation { relkind: b'p', .. });
+            let lateral_ok = (lateral.iter()).all(|(&r, refs)| {
+                part(r) && q.rte(r).tablesample.is_some() && refs.iter().all(|&x| part(x))
+            });
+            let pw = match env.enable.partitionwise_join && lateral_ok && phvs.is_empty() {
                 true => self.pw_setup(&srels, &param_inh, &mut plans, &mut scanrels)?,
                 false => None,
             };
+            let lat = (&lateral, &lparams);
             if let Some(setup) = &pw {
-                kids = (0..setup.nparts)
-                    .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req))
-                    .chain(
-                        (setup.extra.iter())
-                            .map(|m| partwise::Kid::with_map(m.clone(), &clauses, &members, &req)),
-                    )
-                    .collect();
+                kids =
+                    (0..setup.nparts)
+                        .map(|i| partwise::Kid::new(setup, i, &clauses, &members, &req, lat))
+                        .chain((setup.extra.iter()).map(|m| {
+                            partwise::Kid::with_map(m.clone(), &clauses, &members, &req, lat)
+                        }))
+                        .collect();
             }
             let pruning = env.enable.partition_pruning;
             let inh_rels: HashMap<usize, InhRel> = (param_inh.iter())
@@ -5037,6 +5060,7 @@ impl Planner<'_, '_> {
                     pw: pw.as_ref(),
                     kid: None,
                     top_pw: RefCell::default(),
+                    lat_quals: &lat_quals,
                 };
                 solver.query = (order.iter())
                     .map(|pk| {
@@ -5083,7 +5107,7 @@ impl Planner<'_, '_> {
                     pass += 1;
                     kids2.extend(
                         (want.into_iter())
-                            .map(|m| partwise::Kid::with_map(m, &clauses, &members, &req)),
+                            .map(|m| partwise::Kid::with_map(m, &clauses, &members, &req, lat)),
                     );
                     pvars.borrow_mut().clear();
                     next_param.set(g.nparams);
