@@ -672,7 +672,7 @@ impl Planner<'_, '_> {
         let mut gone = Vec::new();
         for part in parts {
             let leaf = &part.leaf;
-            let Some(mq) = union_member_quals(self.cat, rti, leaf, qual) else {
+            let Some(mq) = union_member_quals(self.cat, self.q, rti, leaf, qual) else {
                 continue;
             };
             if mq.is_empty() {
