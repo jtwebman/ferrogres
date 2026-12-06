@@ -60,6 +60,71 @@ pub struct BtScan<'a> {
     /// A serializable transaction's SSI id: leaf pages read get SIREAD
     /// locks ([`BtScan::predicate`]).
     ssi: Option<u64>,
+    /// A parallel scan's shared position ([`BtScan::parallel`]).
+    par: Option<Par>,
+    /// Descents of the tree not yet taken by [`BtScan::take_descents`].
+    descents: u32,
+}
+
+/// One participant's view of a parallel scan: the shared position, the
+/// primitive scan (key set) this scan runs, how many there are, and
+/// whether this participant is advancing the scan now.
+struct Par {
+    shared: Arc<BtParallel>,
+    set: usize,
+    nsets: usize,
+    seized: bool,
+}
+
+/// A parallel btree scan's shared position (`BTParallelScanDescData`):
+/// the primitive scan running (one per key set, as array keys run) and
+/// where it is. Participants take leaf pages one at a time.
+#[derive(Debug, Default)]
+pub struct BtParallel {
+    st: std::sync::Mutex<PState>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Debug, Default)]
+struct PState {
+    set: usize,
+    page: PageStatus,
+}
+
+/// `btps_pageStatus`, with `btps_nextScanPage` and `btps_lastCurrPage`.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum PageStatus {
+    /// The primitive scan `set` has not descended yet (`NOT_INITIALIZED`,
+    /// `NEED_PRIMSCAN`).
+    #[default]
+    NotInit,
+    Advancing,
+    Idle {
+        next: u32,
+        curr: u32,
+    },
+    Done,
+}
+
+/// What [`BtScan::seize`] got.
+enum Seized {
+    /// Descend the tree: this primitive scan starts here.
+    First,
+    /// Read page `next`, reached from `curr`.
+    Page { next: u32, curr: u32 },
+}
+
+impl BtParallel {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PState> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The primitive scan to run next (an index into the caller's key
+    /// sets), `None` when the whole scan is done.
+    pub fn set(&self) -> Option<usize> {
+        let st = self.lock();
+        (st.page != PageStatus::Done).then_some(st.set)
+    }
 }
 
 /// `_bt_getrootheight`: the level of the fast root (0 with no root yet),
@@ -148,7 +213,84 @@ impl<'a> BtScan<'a> {
             started: false,
             done: false,
             ssi: None,
+            par: None,
+            descents: 0,
         }
+    }
+
+    /// Make this scan a participant of parallel scan `shared`, running its
+    /// primitive scan `set` of `nsets` (`btparallelrescan`): pages come
+    /// from the shared position, one at a time.
+    pub fn parallel(mut self, shared: Arc<BtParallel>, set: usize, nsets: usize) -> Self {
+        self.par = Some(Par {
+            shared,
+            set,
+            nsets,
+            seized: false,
+        });
+        self
+    }
+
+    /// How many times the scan descended the tree since last asked
+    /// (Index Searches).
+    pub fn take_descents(&mut self) -> u32 {
+        std::mem::take(&mut self.descents)
+    }
+
+    /// `_bt_parallel_seize`: wait until no participant is advancing the
+    /// scan, then advance it ourselves; `None` when our primitive scan is
+    /// over.
+    // matches src/backend/access/nbtree/nbtree.c _bt_parallel_seize
+    fn seize(&mut self) -> Option<Seized> {
+        let par = self.par.as_mut().unwrap();
+        let mut st = par.shared.lock();
+        loop {
+            if st.set != par.set {
+                return None;
+            }
+            match st.page {
+                PageStatus::Done => return None,
+                PageStatus::Advancing => {
+                    st = (par.shared.cv.wait(st)).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                PageStatus::NotInit => {
+                    st.page = PageStatus::Advancing;
+                    par.seized = true;
+                    return Some(Seized::First);
+                }
+                PageStatus::Idle { next, curr } => {
+                    st.page = PageStatus::Advancing;
+                    par.seized = true;
+                    return Some(Seized::Page { next, curr });
+                }
+            }
+        }
+    }
+
+    /// `_bt_parallel_release` (the next page is known) or, at the end of
+    /// the primitive scan, on to the next one (`_bt_parallel_done` after
+    /// the last).
+    // matches src/backend/access/nbtree/nbtree.c _bt_parallel_release, _bt_parallel_done
+    fn release(&mut self) {
+        let Some(par) = self.par.as_mut() else { return };
+        if !std::mem::take(&mut par.seized) {
+            return;
+        }
+        let mut st = par.shared.lock();
+        if !self.done {
+            st.page = PageStatus::Idle {
+                next: self.next,
+                curr: self.cur,
+            };
+        } else if st.set == par.set && st.set + 1 < par.nsets {
+            st.set += 1;
+            st.page = PageStatus::NotInit;
+        } else {
+            st.page = PageStatus::Done;
+        }
+        drop(st);
+        par.shared.cv.notify_all();
     }
 
     /// Take SIREAD locks for `x` on what the scan reads, if it is
@@ -178,6 +320,7 @@ impl<'a> BtScan<'a> {
 
     /// `_bt_first`: position on the first leaf page and read it.
     fn first(&mut self) -> Result<()> {
+        self.descents += 1;
         // The start key per column, in order, while each is = (or the
         // last one is a bound in the scan's direction).
         let mut start: Vec<&Key> = Vec::new();
@@ -501,6 +644,11 @@ impl<'a> BtScan<'a> {
     /// `_bt_steppage`: read the next page in scan order.
     fn steppage(&mut self) -> Result<()> {
         self.killitems()?;
+        self.readnextpage()
+    }
+
+    /// `_bt_readnextpage`: read page `next`, reached from `cur`.
+    fn readnextpage(&mut self) -> Result<()> {
         if self.backward {
             let Some((blk, p)) = self.lock_and_validate_left(self.next, self.cur)? else {
                 self.done = true;
@@ -529,6 +677,9 @@ impl<'a> BtScan<'a> {
     }
 
     fn step(&mut self) -> Result<Option<(Tid, Arc<[u8]>)>> {
+        if self.par.is_some() {
+            return self.parallel_step();
+        }
         if !self.started {
             self.started = true;
             self.first()?;
@@ -543,6 +694,45 @@ impl<'a> BtScan<'a> {
                 return Ok(None);
             }
             self.steppage()?;
+        }
+    }
+}
+
+impl BtScan<'_> {
+    /// [`Self::step`] of a parallel scan: the matches of the pages this
+    /// participant seized, a page at a time.
+    fn parallel_step(&mut self) -> Result<Option<(Tid, Arc<[u8]>)>> {
+        loop {
+            if let Some((tid, t, off)) = self.buf.pop_front() {
+                self.last = Some((off, tid));
+                return Ok(Some((tid, t)));
+            }
+            self.killitems()?;
+            self.done = false;
+            match self.seize() {
+                None => return Ok(None),
+                Some(Seized::First) => self.first()?,
+                Some(Seized::Page { next, curr }) => {
+                    self.cur = curr;
+                    self.next = next;
+                    self.readnextpage()?;
+                }
+            }
+            self.release();
+        }
+    }
+}
+
+impl Drop for BtScan<'_> {
+    /// A participant that fails while advancing the scan ends it, so the
+    /// others don't wait for it.
+    fn drop(&mut self) {
+        if self.par.as_ref().is_some_and(|p| p.seized) {
+            self.done = true;
+            if let Some(p) = &mut self.par {
+                p.nsets = 0;
+            }
+            self.release();
         }
     }
 }

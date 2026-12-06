@@ -122,9 +122,9 @@ pub struct ExecCx<'a> {
     /// snapshot doesn't see fails as a concurrent update (RI actions under
     /// REPEATABLE READ, ri_triggers.c ri_PerformCheck).
     pub(crate) crosscheck: Option<Snapshot>,
-    /// The shared block allocators of the parallel seq scans of the
-    /// Gathers running, by the address of their [`Plan`] node.
-    pub(crate) pscans: RefCell<HashMap<usize, std::sync::Arc<storage::ParallelBlocks>>>,
+    /// The shared state of the parallel-aware nodes of the Gathers
+    /// running, by the address of their [`Plan`] node.
+    pub(crate) pscans: RefCell<HashMap<usize, parallel::Shared>>,
 }
 
 /// `EPQState`, as far as scans see it: while `scans` is set, a scan of a
@@ -460,6 +460,12 @@ impl ExecCx<'_> {
     }
 
     /// `CHECK_FOR_INTERRUPTS` for a query cancel.
+    /// The state parallel-aware node `p` shares with the other
+    /// participants of its Gather, if workers run it.
+    pub(crate) fn shared(&self, p: &Plan) -> Option<parallel::Shared> {
+        self.pscans.borrow().get(&instr::key(p)).cloned()
+    }
+
     pub fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(AtOrd::Relaxed) {
             return Err(error!(
@@ -1124,8 +1130,8 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let loc = cat.locator(cx.cluster, *relid)?;
             let mut scan = HeapScan::shared(cx.xact.cluster().clone(), loc)?;
             scan.prune_on_access(cx.prune_opt(*relid));
-            if let Some(b) = cx.pscans.borrow().get(&instr::key(plan)) {
-                scan.set_parallel(b.clone());
+            if let Some(parallel::Shared::Blocks(b)) = cx.shared(plan) {
+                scan.set_parallel(b);
             }
             Node::SeqScan {
                 scan,

@@ -636,6 +636,11 @@ pub struct IndexScanNode {
     sets: std::vec::IntoIter<Vec<ScanKey>>,
     recheck: Vec<usize>,
     cur: Option<BtScan<'static>>,
+    /// A Parallel Index Scan's shared btree position, its key sets (one
+    /// primitive scan each) and the one `cur` runs.
+    par: Option<std::sync::Arc<storage::nbtree::scan::BtParallel>>,
+    par_sets: Vec<Vec<ScanKey>>,
+    par_set: usize,
     /// The heap row returned last.
     last: Option<storage::Tid>,
 }
@@ -694,6 +699,12 @@ impl<'a> IndexScanNode {
             sets: Vec::new().into_iter(),
             recheck: Vec::new(),
             cur: None,
+            par: match cx.shared(plan) {
+                Some(super::parallel::Shared::Btree(b)) => Some(b),
+                _ => None,
+            },
+            par_sets: Vec::new(),
+            par_set: 0,
             last: None,
         })
     }
@@ -755,30 +766,56 @@ impl<'a> IndexScanNode {
         if !self.started {
             self.started = true;
             let (sets, re) = keys.key_sets(cx, self.backward)?;
-            let n = keys.searches(cx, sets.len());
-            cx.instr(|i| i.searches += n as f64);
-            cx.stat(|s, _| s.count_index_scan(id, n as i64));
             self.recheck = re;
-            self.sets = sets.into_iter();
+            if self.par.is_some() {
+                // counted as participants descend
+                self.par_sets = sets;
+            } else {
+                let n = keys.searches(cx, sets.len());
+                cx.instr(|i| i.searches += n as f64);
+                cx.stat(|s, _| s.count_index_scan(id, n as i64));
+                self.sets = sets.into_iter();
+            }
         }
         self.last = None;
         loop {
             cx.check_cancel()?;
             if self.cur.is_none() {
-                let Some(keys) = self.sets.next() else {
+                let keys = match &self.par {
+                    None => self.sets.next(),
+                    Some(p) => {
+                        let s = p.set().filter(|&s| s < self.par_sets.len());
+                        self.par_set = s.unwrap_or(0);
+                        s.map(|s| self.par_sets[s].clone())
+                    }
+                };
+                let Some(keys) = keys else {
                     return Ok(None);
                 };
-                self.cur = Some(
-                    BtScan::shared(
-                        cx.xact.cluster().clone(),
-                        self.keys.as_ref().unwrap().bt.clone(),
-                        keys,
-                        self.backward,
-                    )
-                    .predicate(cx.xact),
-                );
+                let scan = BtScan::shared(
+                    cx.xact.cluster().clone(),
+                    self.keys.as_ref().unwrap().bt.clone(),
+                    keys,
+                    self.backward,
+                )
+                .predicate(cx.xact);
+                self.cur = Some(match &self.par {
+                    Some(p) => scan.parallel(p.clone(), self.par_set, self.par_sets.len()),
+                    None => scan,
+                });
             }
-            let Some(r) = self.cur.as_mut().unwrap().next() else {
+            let r = self.cur.as_mut().unwrap().next();
+            if self.par.is_some() {
+                // _bt_first's pgstat_count_index_scan, by whoever descends
+                let d = self.cur.as_mut().unwrap().take_descents();
+                let n = self.par_sets.len();
+                let keys = self.keys.as_ref().unwrap();
+                if d > 0 && (self.par_set == 0 || keys.searches(cx, n) == n) {
+                    cx.instr(|i| i.searches += d as f64);
+                    cx.stat(|s, _| s.count_index_scan(id, d as i64));
+                }
+            }
+            let Some(r) = r else {
                 self.cur = None;
                 continue;
             };

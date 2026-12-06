@@ -5,11 +5,14 @@
 //! transaction's xids, command id and combo cids, the snapshot, settings,
 //! parameters and a copy of the plan. Its rows come back through a bounded
 //! channel (the tuple queue), its errors and notices through the same one.
-//! Workers share the block allocators of their parallel seq scans.
+//! Workers share the state of the parallel-aware nodes ([`Shared`]):
+//! Parallel Seq Scans' block allocators, Parallel Index Scans' btree
+//! positions, Parallel Bitmap Heap Scans' bitmaps, Parallel Appends'
+//! subplan choices and Parallel Hashes' inner rows.
 //!
-//! ponytail: only Parallel Seq Scans share their work; a Gather over other
-//! parallel-aware nodes (index, bitmap, Parallel Hash, Parallel Append)
-//! runs in the leader alone, as before, which gives the same rows.
+//! ponytail: a Gather over other parallel-aware nodes (TID range scans,
+//! non-btree index scans, Parallel Hash Right/Full joins) runs in the
+//! leader alone, which gives the same rows.
 
 use super::instr::{self, Instr, Instrumentation};
 use super::typeio::{Env, IoCx};
@@ -21,8 +24,9 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, atomic::AtomicU32};
+use std::sync::{Arc, Condvar, Mutex, atomic::AtomicU32};
 use std::thread::JoinHandle;
+use storage::nbtree::scan::BtParallel;
 use storage::{Cluster, Oid, ParallelBlocks, Snapshot, Transaction};
 
 /// Row batches a worker may have queued before it waits for the leader.
@@ -73,12 +77,12 @@ struct Setup {
     planned: Arc<crate::plan::Planned>,
     params: Vec<Option<types::Datum>>,
     ext_params: Vec<Option<types::Datum>>,
-    pscans: Vec<Arc<ParallelBlocks>>,
+    pscans: Vec<Shared>,
     timing: Option<bool>,
     bound: Option<i64>,
 }
 
-/// The parallel-aware plan nodes under `p`, in pre-order.
+/// The plan nodes under `p`, in pre-order.
 fn preorder<'p>(p: &'p Plan, out: &mut Vec<&'p Plan>) {
     out.push(p);
     for c in crate::explain::plan_children(p) {
@@ -86,21 +90,93 @@ fn preorder<'p>(p: &'p Plan, out: &mut Vec<&'p Plan>) {
     }
 }
 
-/// Whether workers can run `p`: its only parallel-aware nodes are
-/// Parallel Seq Scans (whose blocks they share).
-fn launchable(p: &Plan) -> bool {
-    let mut all = Vec::new();
-    preorder(p, &mut all);
-    all.iter()
-        .all(|n| !n.parallel_aware() || matches!(n, Plan::SeqScan { sample: None, .. }))
+/// A parallel-aware node's state that the leader and its workers share
+/// (what `ExecParallelInitializeDSM` puts in the DSM segment).
+#[derive(Clone)]
+pub(crate) enum Shared {
+    Blocks(Arc<ParallelBlocks>),
+    Btree(Arc<BtParallel>),
+    Bitmap(Arc<SharedBitmap>),
+    Append(Arc<Mutex<PaState>>),
+    Hash(Arc<SharedHash>),
 }
 
-/// The Parallel Seq Scans of `p`, in pre-order.
-fn seq_scans(p: &Plan) -> Vec<&Plan> {
+const BTREE_AM_OID: Oid = 403;
+
+/// The nodes under `p` with shared state, in pre-order: the parallel-aware
+/// ones but a Parallel Hash's join (its Hash has it).
+fn aware_nodes(p: &Plan) -> Vec<&Plan> {
     let mut all = Vec::new();
     preorder(p, &mut all);
-    all.retain(|n| matches!(n, Plan::SeqScan { parallel: 1.., .. }));
+    all.retain(|n| n.parallel_aware() && !matches!(n, Plan::HashJoin { .. }));
     all
+}
+
+/// Fresh shared state for parallel-aware node `p`; `None` if workers
+/// can't share its work.
+fn new_shared(cat: &catalog::CatalogSnapshot, p: &Plan) -> Option<Shared> {
+    Some(match p {
+        Plan::SeqScan { sample: None, .. } => Shared::Blocks(Default::default()),
+        Plan::IndexScan { index, .. } if cat.rel_am(index.indexid) == BTREE_AM_OID => {
+            Shared::Btree(Default::default())
+        }
+        Plan::BitmapHeapScan { .. } => Shared::Bitmap(Default::default()),
+        Plan::Append { aware: Some(_), .. } => Shared::Append(Default::default()),
+        Plan::Hash { .. } => Shared::Hash(Default::default()),
+        _ => return None,
+    })
+}
+
+/// The shared state of the nodes under `p` ([`aware_nodes`]), if workers
+/// can run it: every one of them can share its work, and no Parallel Hash
+/// join needs its inner rows' match flags shared (RIGHT, FULL).
+fn shared_states(cat: &catalog::CatalogSnapshot, p: &Plan) -> Option<Vec<Shared>> {
+    let mut all = Vec::new();
+    preorder(p, &mut all);
+    let fills_inner = all.iter().any(|n| {
+        matches!(n, Plan::HashJoin { inner, jointype, .. } if inner.parallel_aware()
+            && matches!(jointype, parser::ast::JoinType::Right | parser::ast::JoinType::Full
+                | parser::ast::JoinType::RightSemi | parser::ast::JoinType::RightAnti))
+    });
+    if fills_inner {
+        return None;
+    }
+    aware_nodes(p).into_iter().map(|n| new_shared(cat, n)).collect()
+}
+
+/// A Parallel Bitmap Heap Scan's shared state (`ParallelBitmapHeapState`):
+/// the bitmap's pages, built by the first participant, with their
+/// offsets (0: a lossy page), and the next page to hand out (the shared
+/// `TBMIterator`).
+#[derive(Default)]
+pub(crate) struct SharedBitmap {
+    pub pages: std::sync::OnceLock<Result<Vec<(u32, Vec<u16>)>>>,
+    pub next: std::sync::atomic::AtomicUsize,
+}
+
+/// A Parallel Append's shared state (`ParallelAppendState`): the next
+/// subplan to hand out and which are finished.
+#[derive(Default)]
+pub(crate) struct PaState {
+    next_plan: Option<usize>,
+    finished: Vec<bool>,
+    init: bool,
+}
+
+/// A Parallel Hash's shared state (`ParallelHashJoinState`'s build
+/// barrier): the participants still building, whether the build is over,
+/// and the inner rows hashed so far with their hash values.
+#[derive(Default)]
+pub(crate) struct SharedHash {
+    st: Mutex<HashBuild>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct HashBuild {
+    attached: usize,
+    done: bool,
+    rows: Vec<(Row, u32)>,
 }
 
 /// `GatherState` / `GatherMergeState`.
@@ -111,7 +187,7 @@ pub struct Gather {
     /// What workers run, if they can: the plan below and its parallel
     /// scans' shared allocators, in pre-order.
     plan: Option<Arc<Plan>>,
-    pscans: Vec<Arc<ParallelBlocks>>,
+    pscans: Vec<Shared>,
     workers: u32,
     single_copy: bool,
     /// Gather Merge: the sort keys.
@@ -225,20 +301,16 @@ impl Gather {
         else {
             unreachable!()
         };
-        let ok = *workers > 0 && launchable(child);
-        let pscans: Vec<Arc<ParallelBlocks>> = if ok {
-            let scans = seq_scans(child);
-            let mut m = cx.pscans.borrow_mut();
-            (scans.iter())
-                .map(|p| {
-                    let b = Arc::new(ParallelBlocks::default());
-                    m.insert(instr::key(p), b.clone());
-                    b
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let shared = (*workers > 0)
+            .then(|| shared_states(cx.io.cat, child))
+            .flatten();
+        let ok = shared.is_some();
+        let pscans = shared.unwrap_or_default();
+        let mut m = cx.pscans.borrow_mut();
+        for (p, s) in aware_nodes(child).into_iter().zip(&pscans) {
+            m.insert(instr::key(p), s.clone());
+        }
+        drop(m);
         let (key, keys) = match &cx.instr {
             Some(i) => {
                 let mut all = Vec::new();
@@ -527,7 +599,7 @@ fn reserve(count: &AtomicU32, want: u32, max: u32) -> u32 {
 fn setup(
     cx: &ExecCx,
     plan: &Arc<Plan>,
-    pscans: &[Arc<ParallelBlocks>],
+    pscans: &[Shared],
     bound: Option<i64>,
 ) -> Option<Setup> {
     let env = cx.io.env.as_ref()?;
@@ -672,7 +744,7 @@ fn run_worker(
     *cx.params.get_mut() = params;
     cx.ext_params = ext_params;
     cx.instr = timing.map(Instrumentation::new);
-    for (p, b) in seq_scans(&planned.plan).into_iter().zip(pscans) {
+    for (p, b) in aware_nodes(&planned.plan).into_iter().zip(pscans) {
         cx.pscans.get_mut().insert(instr::key(p), b);
     }
     // notices go out at once (the error queue), rows in batches
