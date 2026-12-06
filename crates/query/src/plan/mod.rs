@@ -2742,7 +2742,7 @@ pub(crate) fn securely_promotable(
     security_level(sec, user, e) == 0 || !clauses::contain_leaked_vars(cat, e)
 }
 
-/// A subquery without grouping, set operations, LIMIT, DISTINCT or window
+/// A subquery without grouping, set operations, LIMIT, DISTINCT, ORDER BY or window
 /// functions: one whose quals may also read other relations (LATERAL
 /// references become outer references inside it; stock gets those by
 /// pulling the subquery up).
@@ -2755,7 +2755,9 @@ pub(super) fn subquery_pushdown_safe(sub: &Query) -> bool {
         || sub.limit_count.is_some()
         || sub.limit_offset.is_some()
         || !sub.distinct_clause.is_empty()
-        || sub.has_window_funcs)
+        || sub.has_window_funcs
+        // (nor pulled up: prepjointree.c is_simple_subquery)
+        || !sub.sort_clause.is_empty())
 }
 
 // `pushdown_safety_info.unsafeFlags` bits
@@ -3583,7 +3585,7 @@ fn make_sort_input_target(
             }
         })
         .collect();
-    if q.sort_clause.iter().all(|sc| const_sort_key(q, sc))
+    if q.sort_clause.iter().all(|sc| const_sort_key(cat, q, sc))
         || tlist.len() != q.target_list.len()
         || (0..tlist.len()).any(|i| postpone[i] && opaque(&tlist[i]))
         || !postpone.contains(&true)
@@ -3641,16 +3643,14 @@ fn make_sort_input_target(
     (plan, Some((top, entries)))
 }
 
-/// A sort clause over a constant: its pathkey is redundant
-/// (`get_eclass_for_sort_expr` marks the class `ec_has_const`). Not
-/// under grouping sets, which null the grouped constant (a Var there).
-fn const_sort_key(q: &Query, sc: &SortGroupClause) -> bool {
+/// A sort clause over a constant (as [`const_expr`]: outer references
+/// too): its pathkey is redundant (`get_eclass_for_sort_expr` marks the
+/// class `ec_has_const`). Not under grouping sets, which null the
+/// grouped constant (a Var there).
+fn const_sort_key(cat: &CatalogSnapshot, q: &Query, sc: &SortGroupClause) -> bool {
     q.set_operations.is_none()
         && q.grouping_sets.is_empty()
-        && matches!(
-            cost::strip(&q.target_list[sort_group_col(&q.target_list, sc)].expr),
-            Expr::Const(_)
-        )
+        && const_expr(cat, &q.target_list[sort_group_col(&q.target_list, sc)].expr)
 }
 
 /// A sort key that is a constant as far as this query level goes
@@ -4760,7 +4760,7 @@ impl Planner<'_, '_> {
         }
         let redundant = |sc: &SortGroupClause| {
             q.set_operations.is_none()
-                && (const_sort_key(q, sc)
+                && (const_sort_key(cat, q, sc)
                     || ec_dup.contains(&sc.tle_sort_group_ref)
                     || (!quals.is_empty()
                         && indxpath::sort_pathkeys(
@@ -5052,7 +5052,7 @@ impl Planner<'_, '_> {
             q,
             (all.iter().copied())
                 .filter(|sc| {
-                    !(const_sort_key(q, sc)
+                    !(const_sort_key(cat, q, sc)
                         || (!quals.is_empty()
                             && indxpath::sort_pathkeys(cat, tl, std::slice::from_ref(*sc), &quals)
                                 .is_some_and(|k| k.is_empty())))
