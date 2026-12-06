@@ -3,12 +3,13 @@
 //! dead leaf tuples become DEAD/PLACEHOLDER tuples with chains relinked,
 //! old redirects become placeholders and trailing placeholders go.
 //!
-//! ponytail: a redirect is old once its XID is no longer running (no
-//! snapshot horizon), and empty pages aren't put in a free space map.
+//! A redirect is old once its XID precedes every running transaction and
+//! snapshot (`GlobalVisTestIsRemovableXid`): no scan can still be on its
+//! way there. ponytail: empty pages aren't put in a free space map.
 
 use super::xlog::*;
 use super::*;
-use crate::xact::Transaction;
+use crate::xact::{Transaction, xid_precedes};
 use crate::xlog::REGBUF_STANDARD;
 use std::collections::HashSet;
 
@@ -22,6 +23,10 @@ struct Bulk<'a, 'b> {
     pending: Vec<(Tid, bool)>,
     removed: f64,
     kept: f64,
+    /// The oldest XID still running for someone (`GetOldestNonRemovableTransactionId`):
+    /// redirects as old are removable, newer ones may be moves VACUUM has
+    /// to follow (`myXmin`).
+    horizon: u32,
 }
 
 impl Bulk<'_, '_> {
@@ -41,7 +46,6 @@ impl Bulk<'_, '_> {
     /// `vacuumLeafPage`.
     #[allow(clippy::needless_range_loop)]
     fn leaf_page(&mut self, blk: u32, for_pending: bool) -> Result<()> {
-        let c = self.r.c;
         let p = *self.r.read(blk)?;
         let max = page::max_offset(&p[..]) as usize;
         let mut predecessor = vec![0u16; max + 2];
@@ -72,7 +76,7 @@ impl Bulk<'_, '_> {
                     }
                 }
                 // made by a transaction our snapshot may not see
-                REDIRECT if c.xid_in_progress(dead_xid(lt)) => {
+                REDIRECT if !xid_precedes(dead_xid(lt), self.horizon) => {
                     self.add_pending(dead_pointer(lt));
                 }
                 _ => {}
@@ -184,7 +188,6 @@ impl Bulk<'_, '_> {
 
     /// `vacuumRedirectAndPlaceholder`.
     fn redirects(&mut self, blk: u32) -> Result<()> {
-        let c = self.r.c;
         let p = *self.r.read(blk)?;
         let max = page::max_offset(&p[..]);
         let mut nredir = n_redirection(&p[..]);
@@ -195,7 +198,7 @@ impl Bulk<'_, '_> {
         while i >= 1 && (nredir > 0 || !has_non) {
             let t = item(&p[..], i);
             let mut st = tupstate(t);
-            if st == REDIRECT && (dead_xid(t) == 0 || !c.xid_in_progress(dead_xid(t))) {
+            if st == REDIRECT && (dead_xid(t) == 0 || xid_precedes(dead_xid(t), self.horizon)) {
                 st = PLACEHOLDER;
                 nredir -= 1;
                 if horizon == 0 || horizon < dead_xid(t) {
@@ -229,6 +232,7 @@ impl Bulk<'_, '_> {
 
     /// `spgvacuumpage`.
     fn vacuum_page(&mut self, blk: u32) -> Result<()> {
+        self.r.lock(blk)?;
         let p = self.r.read(blk)?;
         if page::is_new(&p[..]) || is_empty(&p[..]) {
         } else if is_leaf(&p[..]) {
@@ -247,7 +251,7 @@ impl Bulk<'_, '_> {
                 self.r.set_last_used(blk)?;
             }
         }
-        Ok(())
+        self.r.release_except(None)
     }
 
     /// `spgprocesspending`.
@@ -259,6 +263,7 @@ impl Bulk<'_, '_> {
                 continue;
             }
             let blk = self.pending[k].0.0;
+            self.r.lock(blk)?;
             let p = *self.r.read(blk)?;
             if page::is_new(&p[..]) || is_deleted(&p[..]) {
             } else if is_leaf(&p[..]) {
@@ -303,6 +308,7 @@ impl Bulk<'_, '_> {
                     n += 1;
                 }
             }
+            self.r.release_except(None)?;
             k += 1;
         }
         self.pending.clear();
@@ -314,7 +320,7 @@ impl Bulk<'_, '_> {
 /// `dead` heap rows; returns the index tuples left.
 pub fn bulk_delete(x: &Transaction, ix: &SpgIndex, dead: &HashSet<Tid>) -> Result<f64> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut r = Rel::new(&mut pool, c, ix, Fork::Main);
     r.xid = x.xid_if_any().unwrap_or(0);
     r.load_cache()?;
@@ -324,6 +330,7 @@ pub fn bulk_delete(x: &Transaction, ix: &SpgIndex, dead: &HashSet<Tid>) -> Resul
         pending: Vec::new(),
         removed: 0.0,
         kept: 0.0,
+        horizon: c.oldest_nonremovable(Some(x)),
     };
     let mut blk = METAPAGE_BLKNO + 1;
     while blk < b.r.pool.nblocks(&c.smgr, ix.loc, Fork::Main)? {
