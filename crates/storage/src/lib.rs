@@ -425,7 +425,7 @@ impl Cluster {
     /// Write out a relation just rebuilt through the pool and drop its
     /// blocks ([`bufmgr::PoolGuard::bulk_flush`]).
     pub fn bulk_flush(&self, rel: RelFileLocator) -> Result<()> {
-        self.buffers.lock().bulk_flush(&self.smgr, rel, None)
+        self.buffers.write().bulk_flush(&self.smgr, rel, None)
     }
 
     /// `smgrnblocks` of any fork (0 if it doesn't exist).

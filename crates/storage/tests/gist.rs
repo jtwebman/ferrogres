@@ -452,3 +452,270 @@ fn builds_and_scans_match_stock() {
     s.stop();
     let _ = std::fs::remove_dir_all(&ours);
 }
+
+/// Concurrent GiST inserts (splits all the way up, through a small pool)
+/// with scans and VACUUM: writer threads insert and delete points, two
+/// threads scan the whole index over and over (bitmap and ordered by
+/// distance), one VACUUMs heap and index. Every scan must find each
+/// permanent row exactly once (the LSN/NSN interlock: a split under the
+/// scan is followed right, never twice); a stuck thread fails the test.
+/// Afterwards stock's index scans answer like its seqscans.
+#[test]
+fn concurrent_writers() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use storage::Tid;
+    let Some(bin) = bin_dir() else {
+        eprintln!("skipping: stock 19.0 binaries not found");
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = root.join(format!("gist-conc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(Command::new(bin.join("initdb"))
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--no-instructions",
+            "-D",
+        ])
+        .arg(&dir));
+    const PERMANENT: i32 = 300;
+    let s = Stock::at(&bin, dir.clone());
+    s.start();
+    s.psql(&format!(
+        "create table g (p point, id int4);
+         insert into g select point(i % 100, i / 100), i from generate_series(0, {}) i;
+         create index g_p on g using gist (p);
+         checkpoint;",
+        PERMANENT - 1
+    ));
+    let q = |sql: &str| -> u32 { s.psql(sql).trim().parse().unwrap() };
+    let db = q("select oid from pg_database where datname = 'postgres'");
+    let heap = q("select relfilenode from pg_class where relname = 'g'");
+    let rel = q("select relfilenode from pg_class where relname = 'g_p'");
+    s.stop();
+    let hloc = RelFileLocator {
+        spc: storage::smgr::DEFAULT_TABLESPACE,
+        db,
+        rel: heap,
+        backend: None,
+    };
+    let hdesc = Arc::new(vec![
+        attr("p", 600, 16, b'd', b'p'),
+        Attr {
+            name: "id".into(),
+            typid: 23,
+            len: 4,
+            byval: true,
+            align: b'i',
+            storage: b'p',
+        },
+    ]);
+    let ix = Arc::new(gist_index(db, rel, 0, "g_p"));
+    let c = Arc::new(Cluster::open(&dir).unwrap());
+    c.set_shared_buffers(64);
+    let pt = |x: f64, y: f64| Point { x, y };
+    // every point: x in 0..100, y in 0..10_000
+    let all = GeoBox {
+        high: pt(1000.0, 100_000.0),
+        low: pt(-1.0, -1.0),
+    }
+    .datum();
+    // permanent rows' tids
+    let perm: Arc<HashSet<Tid>> = Arc::new({
+        let x = Transaction::start(&c);
+        let snap = x.snapshot();
+        let v = x
+            .scan(hloc, &snap)
+            .unwrap()
+            .map(|r| r.unwrap().tid)
+            .collect();
+        drop(x);
+        v
+    });
+    const THREADS: i32 = 6;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut workers = Vec::new();
+    for t in 0..THREADS {
+        let (c, ix, hdesc, done) = (c.clone(), ix.clone(), hdesc.clone(), done_tx.clone());
+        workers.push(std::thread::spawn(move || {
+            let mut kept = 0;
+            for round in 0..25 {
+                let x = Transaction::start(&c);
+                let mut tids = Vec::new();
+                for k in 0..150 {
+                    let id = 1000 + t * 100_000 + round * 1000 + k;
+                    let p = Point {
+                        x: ((id * 37) % 100) as f64,
+                        y: ((id * 91) % 10_000) as f64,
+                    };
+                    let row = vec![Some(p.datum()), Some(Datum::from_i32(id))];
+                    let tid = heapam::insert(&x, hloc, &hdesc, &row).unwrap();
+                    storage::gist::insert::insert(&x, &ix, &row[..1], tid).unwrap();
+                    tids.push(tid);
+                }
+                x.command_counter_increment().unwrap();
+                // most of them go again (dead entries for VACUUM)
+                for &tid in tids.iter().skip(20) {
+                    heapam::delete(&x, hloc, tid).unwrap().expect("own row");
+                }
+                if round % 4 == 3 {
+                    drop(x);
+                } else {
+                    x.commit().unwrap();
+                    kept += 20;
+                }
+            }
+            done.send(()).unwrap();
+            kept
+        }));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (side_tx, side_rx) = std::sync::mpsc::channel();
+    // sent when a side thread ends, panicking or not (join tells which)
+    struct Done(std::sync::mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let scanners: Vec<_> = [false, true]
+        .into_iter()
+        .map(|ordered| {
+            let (c, ix, stop, perm, all) = (
+                c.clone(),
+                ix.clone(),
+                stop.clone(),
+                perm.clone(),
+                all.clone(),
+            );
+            let done = Done(side_tx.clone());
+            std::thread::spawn(move || {
+                let _done = done;
+                let mut scans = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let orderbys = [OrderBy {
+                        attno: 1,
+                        strategy: 15,
+                        subtype: 600,
+                        arg: Some(Point { x: 50.0, y: 50.0 }.datum()),
+                    }];
+                    let hits = scan::search(
+                        &c,
+                        &ix,
+                        &[ScanKey {
+                            attno: 1,
+                            test: KeyTest::Op {
+                                strategy: 28,
+                                subtype: 603,
+                                arg: all.clone(),
+                            },
+                        }],
+                        if ordered { &orderbys[..] } else { &[] },
+                        if ordered {
+                            Mode::Tuples { want_itup: false }
+                        } else {
+                            Mode::Bitmap
+                        },
+                        None,
+                    )
+                    .unwrap();
+                    // a dead row's tid can come back twice: VACUUM took its
+                    // entry from a page after the scan read it and a writer
+                    // reused the tid (stock's heap fetch sorts that out);
+                    // a permanent row twice means a split was followed twice
+                    let mut seen = HashSet::new();
+                    for h in &hits {
+                        assert!(
+                            seen.insert(h.tid) || !perm.contains(&h.tid),
+                            "{:?} found twice",
+                            h.tid
+                        );
+                    }
+                    let n = perm.iter().filter(|t| seen.contains(t)).count();
+                    assert_eq!(n, perm.len(), "permanent rows found");
+                    scans += 1;
+                }
+                scans
+            })
+        })
+        .collect();
+    let vac = {
+        let (c, ix, stop) = (c.clone(), ix.clone(), stop.clone());
+        let done = Done(side_tx.clone());
+        std::thread::spawn(move || {
+            let _done = done;
+            let mut removed = 0.0;
+            while !stop.load(Ordering::Relaxed) {
+                let x = Transaction::start(&c);
+                let params = storage::vacuumlazy::Params {
+                    index_cleanup: Some(true),
+                    aggressive: false,
+                    freeze: false,
+                    nindexes: 1,
+                    old_rel_pages: 0,
+                    old_rel_tuples: 0.0,
+                };
+                let mut bulk = |gone: &HashSet<Tid>| -> storage::Result<()> {
+                    removed +=
+                        storage::gist::vacuum::vacuum_scan(&c, &ix, Some(gone))?.tuples_removed;
+                    Ok(())
+                };
+                storage::vacuumlazy::vacuum_heap(&x, hloc, &params, &mut bulk).unwrap();
+                x.commit().unwrap();
+            }
+            removed
+        })
+    };
+    for _ in 0..THREADS {
+        (done_rx.recv_timeout(Duration::from_secs(300))).expect("a writer is stuck (deadlock?)");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        (side_rx.recv_timeout(Duration::from_secs(300))).expect("VACUUM or a scan is stuck");
+    }
+    for h in scanners {
+        assert!(h.join().unwrap() > 0);
+    }
+    assert!(vac.join().unwrap() > 0.0, "VACUUM removed nothing");
+    let kept: i32 = workers.into_iter().map(|h| h.join().unwrap()).sum();
+    // at rest no tid is in the index twice (no dead entry VACUUM missed)
+    let hits = scan::search(
+        &c,
+        &ix,
+        &[ScanKey {
+            attno: 1,
+            test: KeyTest::Op {
+                strategy: 28,
+                subtype: 603,
+                arg: all.clone(),
+            },
+        }],
+        &[],
+        Mode::Bitmap,
+        None,
+    )
+    .unwrap();
+    let seen: HashSet<Tid> = hits.iter().map(|h| h.tid).collect();
+    assert_eq!(seen.len(), hits.len(), "a tid twice in the index");
+    c.shutdown().unwrap();
+    drop(c);
+    s.start();
+    assert_eq!(q("select count(*) from g"), (PERMANENT + kept) as u32);
+    for qs in [
+        "select count(*) from g where p <@ box '((-1,-1),(1000,100000))'",
+        "select count(*) from g where p <@ box '((10,100),(40,4000))'",
+    ] {
+        let seq = s.psql(qs);
+        let idx = s.psql(&format!(
+            "set enable_seqscan = off; set enable_bitmapscan = off; {qs}"
+        ));
+        assert_eq!(seq, idx.trim_start_matches("SET\nSET\n"), "{qs}");
+    }
+    s.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

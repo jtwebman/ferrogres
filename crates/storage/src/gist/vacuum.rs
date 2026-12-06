@@ -2,6 +2,11 @@
 //! `gistvacuumpage`): leaf pages, in physical order, lose the entries of
 //! dead heap rows (`PageIndexMultiDelete` + `GistMarkTuplesDeleted`).
 //!
+//! Inserts run meanwhile: each page is locked while it is cleaned, and
+//! the scan goes on to the blocks splits added until there are no more.
+//! (No page is ever reused, so a split moves entries only to later
+//! blocks: nothing to go back for.)
+//!
 //! Not done (ponytail): deleting emptied leaf pages
 //! (`gistvacuum_delete_empty_pages`: they stay), the index FSM, and
 //! GiST's WAL records (pages go as full-page images, like every GiST
@@ -21,24 +26,42 @@ pub struct Stats {
 /// `gistvacuumscan` with `gone` as the callback (`None`: the cleanup
 /// pass's count only).
 pub fn vacuum_scan(c: &Cluster, ix: &GistIndex, gone: Option<&HashSet<Tid>>) -> Result<Stats> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut r = Rel::new(&mut pool, c, ix);
-    let num_pages = r.pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
-    let mut stats = Stats {
-        num_pages,
-        ..Stats::default()
-    };
+    let mut stats = Stats::default();
     let mut buf = new_page();
-    for blk in GIST_ROOT_BLKNO..num_pages {
-        r.pool
-            .get(&c.smgr, c.checksums(), ix.loc, Fork::Main, blk, &mut buf)?;
-        if page::is_new(&buf[..]) {
-            continue;
+    let mut blk = GIST_ROOT_BLKNO;
+    loop {
+        let num_pages = r.pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
+        if blk >= num_pages {
+            stats.num_pages = num_pages;
+            break;
         }
-        let p = r.read(blk)?;
-        if is_deleted(&p[..]) || !is_leaf(&p[..]) {
-            continue;
+        while blk < num_pages {
+            vacuum_page(&mut r, &mut stats, gone, blk, &mut buf)?;
+            blk += 1;
         }
+    }
+    Ok(stats)
+}
+
+/// `gistvacuumpage`: leaf `blk`'s dead entries go, the page locked.
+fn vacuum_page(
+    r: &mut Rel,
+    stats: &mut Stats,
+    gone: Option<&HashSet<Tid>>,
+    blk: u32,
+    buf: &mut Page,
+) -> Result<()> {
+    let (c, ix) = (r.c, r.ix);
+    r.pool
+        .get(&c.smgr, c.checksums(), ix.loc, Fork::Main, blk, buf)?;
+    if page::is_new(&buf[..]) || is_deleted(&buf[..]) || !is_leaf(&buf[..]) {
+        return Ok(());
+    }
+    let p = r.lock(blk)?;
+    // (the root may have split meanwhile, no longer a leaf)
+    if !is_deleted(&p[..]) && is_leaf(&p[..]) {
         let items = page_items(&p[..]);
         let keep: Vec<Vec<u8>> = match gone {
             Some(g) => items
@@ -58,10 +81,11 @@ pub fn vacuum_scan(c: &Cluster, ix: &GistIndex, gone: Option<&HashSet<Tid>>) -> 
             let f = flags(&np[..]);
             set_flags(&mut np[..], f | F_TUPLES_DELETED);
             r.write(blk, &np[..])?;
+            r.log_pages(&[blk])?;
         }
         stats.num_index_tuples += keep.len() as f64;
     }
-    Ok(stats)
+    r.unlock(blk)
 }
 
 /// `gistvacuumcleanup`: after a bulk delete its stats, else a counting

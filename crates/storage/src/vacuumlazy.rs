@@ -1234,7 +1234,7 @@ pub fn should_truncate(out: &Outcome) -> bool {
 /// `count_nondeletable_pages`, then `RelationTruncate`. The new length.
 pub fn truncate(x: &Transaction, rel: RelFileLocator, out: &Outcome) -> Result<u32> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let orig = out.rel_pages;
     if pool.nblocks(&c.smgr, rel, Fork::Main)? != orig {
         return Ok(orig);

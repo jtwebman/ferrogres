@@ -52,7 +52,7 @@ pub fn build(c: &Cluster, ix: &GistIndex, rows: Vec<BuildRow>, opts: Options) ->
         write_tid(&mut t, 0, r.tid);
         tuples.push(t);
     }
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let have = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
     if have > 1 {
         return Err(error!(
@@ -81,7 +81,7 @@ pub fn build(c: &Cluster, ix: &GistIndex, rows: Vec<BuildRow>, opts: Options) ->
 /// An empty index in `fork` of `loc` (`gistbuildempty`; what a build of
 /// an empty table writes).
 pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork) -> Result<()> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     pool.extend(&c.smgr, loc, fork, |p| init_page(p, F_LEAF))?;
     Ok(())
 }

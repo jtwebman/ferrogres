@@ -37,12 +37,14 @@
 //! ([`crate::localbuf`]), never logged nor checkpointed, and need no
 //! lock: a pool takes its session's out of the table while it uses them.
 //!
-//! ponytail: the access methods whose page-lock order isn't audited yet
-//! (hash, gin, gist, spgist, brin writes; sequences) write through
-//! [`Buffers::lock`],
-//! one such writer at a time (the writer lock), concurrently with
-//! [`Buffers::write`] writers, whose pages they never touch. A background
-//! writer is P2-1c.
+//! ponytail: hash, gin and spgist writes, VACUUMs and scans still go
+//! through [`Buffers::lock`], one such writer at a time (the writer lock),
+//! concurrently with [`Buffers::write`] writers, whose pages they never
+//! touch. Their scans hold the lock too: they read several pages without
+//! the AM's concurrency handling (hash bucket pins and cleanup locks, gin
+//! rightlinks and the pending list's cleanup, spgist redirects), so the
+//! lock is what keeps their writers out. `create_database_dir` holds it
+//! while copying. A background writer is P2-1c.
 
 use crate::localbuf::{LocalBuffers, LocalCounters};
 use crate::xlog::{self, Lsn, Record, Wal};

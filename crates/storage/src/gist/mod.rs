@@ -14,16 +14,20 @@
 //! The opclass support functions come in [`GistIndex::ops`]
 //! (`types::gist`).
 //!
-//! WAL: our changed pages go as full-page images (the pool guard);
-//! [`xlog`] replays stock's GiST records.
+//! WAL: each changed page goes as a full-page image before its lock is
+//! let go ([`Rel::log_pages`]); [`xlog`] replays stock's GiST records.
 //!
-//! Not done (ponytail): GiST's own WAL records, NSNs (we write
-//! `GistBuildLSN` during a build and 0 after, so stock never follows our
-//! rightlinks), VACUUM/page deletion/the FSM (new pages always extend the
-//! file), LP_DEAD pruning, the buffering build (`buffering = on` builds by inserts),
-//! and `TOAST_INDEX_HACK` compression of big keys. Writers hold the page
-//! pool's lock for a whole insert, and a scan reads the whole index it
-//! needs under the lock at once, so no concurrent split is ever seen.
+//! Concurrency as stock's (gist/README): writers lock pages one by one
+//! through [`Buffers::write`](crate::bufmgr::Buffers::write) (see
+//! [`insert`]); a split gives its left half as NSN the LSN of its parent's
+//! update and `F_FOLLOW_RIGHT` until then, and scans copy pages unlocked
+//! and follow a rightlink when a page's NSN is past the LSN its parent had
+//! when read. A no-WAL relation's LSNs come from `XLOG_NOOP` records.
+//!
+//! Not done (ponytail): GiST's own WAL records, page deletion and the FSM
+//! (new pages always extend the file, so VACUUM has nothing to backtrack
+//! to), LP_DEAD pruning, the buffering build (`buffering = on` builds by
+//! inserts), and `TOAST_INDEX_HACK` compression of big keys.
 
 pub mod build;
 pub mod insert;
@@ -56,6 +60,8 @@ pub const F_HAS_GARBAGE: u16 = 1 << 4;
 pub const GIST_PAGE_ID: u16 = 0xFF81;
 /// `GistBuildLSN`.
 pub const BUILD_LSN: u64 = 1;
+/// pg_control.h `XLOG_NOOP`.
+const XLOG_NOOP: u8 = 0x20;
 /// `TUPLE_IS_VALID`, `TUPLE_IS_INVALID`.
 const TUPLE_IS_VALID: u16 = 0xffff;
 const TUPLE_IS_INVALID: u16 = 0xfffe;
@@ -341,6 +347,9 @@ pub(crate) struct Rel<'a> {
     prng: u64,
     /// The inserting transaction, for SSI conflict checks.
     pub x: Option<&'a Transaction>,
+    /// Inserting during a build: nothing is logged nor let go until the
+    /// end, and changed pages' LSN is `GistBuildLSN`.
+    pub build: bool,
 }
 
 impl<'a> Rel<'a> {
@@ -351,6 +360,7 @@ impl<'a> Rel<'a> {
             ix,
             prng: 0x9E37_79B9_7F4A_7C15,
             x: None,
+            build: false,
         }
     }
     pub fn read(&self, blk: u32) -> Result<Page> {
@@ -366,6 +376,58 @@ impl<'a> Rel<'a> {
         )?;
         dst.copy_from_slice(p);
         Ok(())
+    }
+    /// `LockBuffer(GIST_EXCLUSIVE)`: block `blk` held for change until
+    /// [`Self::unlock`] (or the guard's end); a copy of it.
+    pub fn lock(&mut self, blk: u32) -> Result<Page> {
+        (self.pool).lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)?;
+        self.read(blk)
+    }
+    /// `LockBuffer(GIST_UNLOCK)` of a block held for change, whose
+    /// changes [`Self::log_pages`] logged (kept until the end in a build).
+    pub fn unlock(&mut self, blk: u32) -> Result<()> {
+        if self.build {
+            return Ok(());
+        }
+        (self.c.buffers).unlock(self.pool, self.ix.loc, Fork::Main, blk)
+    }
+    /// Log blocks `blks` (held, changed) as full-page images and stamp
+    /// their LSN: the smallest of the records' LSNs comes back (what a
+    /// split's left child gets as NSN, so that a scan that read any of
+    /// these pages before sees it as older). A relation without WAL gets
+    /// an `XLOG_NOOP` record's LSN (stock: `gistGetFakeLSN`), as the
+    /// LSN/NSN interlock needs LSNs that grow; a build `GistBuildLSN`.
+    pub fn log_pages(&mut self, blks: &[u32]) -> Result<u64> {
+        use crate::xlog::{self, Record};
+        let (c, loc) = (self.c, self.ix.loc);
+        let fake = if self.build {
+            Some(BUILD_LSN)
+        } else if !self.pool.needs_wal(&c.smgr, loc, Fork::Main) {
+            let r = Record::new(xlog::RM_XLOG_ID, XLOG_NOOP, 0);
+            Some(c.buffers.log(self.pool, &r)?)
+        } else {
+            None
+        };
+        if let Some(lsn) = fake {
+            for &b in blks {
+                let p = (self.pool).page(&c.smgr, c.checksums(), loc, Fork::Main, b)?;
+                xlog::set_page_lsn(&mut p[..], lsn);
+            }
+            return Ok(lsn);
+        }
+        let mut first = 0;
+        for chunk in blks.chunks(xlog::MAX_BLOCKS - 1) {
+            let mut r = Record::new(xlog::RM_XLOG_ID, xlog::XLOG_FPI, 0);
+            for (i, &b) in chunk.iter().enumerate() {
+                let flags = xlog::REGBUF_FORCE_IMAGE | xlog::REGBUF_STANDARD;
+                r.block(i as u8, loc, Fork::Main, b, flags);
+            }
+            let lsn = c.buffers.log(self.pool, &r)?;
+            if first == 0 {
+                first = lsn;
+            }
+        }
+        Ok(first)
     }
     /// `gistNewBuffer`: a new page at the end of the file.
     pub fn alloc(&mut self, f: u16) -> Result<u32> {
