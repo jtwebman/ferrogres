@@ -11,6 +11,7 @@ cluster-conflict-partition
 create-trigger
 ddl-dependency-locking
 deadlock-hard
+deadlock-parallel
 deadlock-simple
 deadlock-soft
 deadlock-soft-2

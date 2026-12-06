@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **211/243** (plancache regressed after P2-42/P2-35 → P2-46), isolation **126/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **211/243** (plancache regressed after P2-42/P2-35 → P2-46), isolation **127/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -1612,7 +1612,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the 4 specs pass under scripts/isolation.sh.
 
 ### P2-38 advisory xact locks taken in a parallel worker are released when the worker exits (deadlock-parallel)
-- status: doing (p2-38)
+- status: done
+- note: exec Node::Gather { before, child } snapshots held advisory locks; when the child runs dry, Transaction::release_advisory_since(before) (lmgr, additive) — like a worker exiting. No separate lock owner (relation locks / deadlock detector untouched). Stock test advisory_lock_in_worker. Gaps (ponytail): Limit stopping early or an error keeps the locks to xact end; worker part cannot conflict with its leader (same owner).
 - deps: P2-31
 - owns: crates/query (Gather / parallel stand-in), crates/storage lmgr (advisory release)
 - do: deadlock-parallel detects and resolves its deadlock but steps finish in a different order: stock runs e1's `lock_excl(1,x)` in a parallel worker, so the worker's advisory xact lock goes away when the worker exits; we run it in the leader and hold it until e1c. Release advisory xact locks taken under a Gather's worker part when that part ends (or run that part as a pseudo-worker with its own lock owner).
@@ -2447,6 +2448,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-38 advisory xact locks from a Gather worker part released when it ends (deadlock-parallel)
 - P2-44 rowtypes_alter: datum version checks in SQL functions (function plan cache), prepared index keys, ranges of composites
 - P2-28 (slice 2) REINDEX / DROP INDEX CONCURRENTLY non-blocking for btree (crashtest 50/50)
 - P1-253 stats: catalog DML counts, VACUUM ring, bulkwrite extends, fastpath_exceeded in pg_stat_io/pg_stat_lock
