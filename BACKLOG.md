@@ -1957,7 +1957,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: an insert reaching a btree page with BTP_INCOMPLETE_SPLIT finishes the split like nbtinsert.c _bt_finish_split / _bt_getstackbuf / _bt_insert_parent instead of "has an incomplete page split; REINDEX it with stock postgres"; stock test built like gin_gist_incomplete_split (cut stock WAL after a leaf split record), stock amcheck bt_index_check passes afterwards.
 
 ### P1-285 partition_join leftovers: LATERAL errors, multi-level partitioning, pull-up of FULL-join subqueries
-- status: doing (p1-285)
+- status: done. LATERAL TABLESAMPLE over partitions plans (each partition's sample reads nestloop params), the 2448 LATERAL query no longer errors, parameterized nestloop drops only clauses its inner path enforces (rinfo_serial), partitionwise joins over PHV-computing scans, fractional and ordered (Merge Append) child-join Appends; partition_join 46 → 40. Leftovers in P1-293.
 - deps: P1-280
 - owns: crates/query/src/plan/
 - done when: the two LATERAL hunks that error (TABLESAMPLE one, 2448) run like stock (errors first: they are failures); then multi-level partitioning RTEs for intermediate partitioned tables (9 partition_join + 6 partition_aggregate hunks), FULL-join subqueries with WHERE not pulled up (6), PHV/COALESCE subquery outputs (5), semi joins / nested IN (3), redundant child Join Filter (4), ordered/fractional child-join Appends (3).
@@ -2827,6 +2827,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-285: partition_join 46→40; LATERAL TABLESAMPLE/2448 errors fixed
 - P1-287: UNION ALL subquery members of appendrels; union passes
 - P2-57 slice 1: temp files, external sort, batched hash joins (real EXPLAIN spill numbers)
 - P1-286: FOR UPDATE checks recurse into subqueries/views
