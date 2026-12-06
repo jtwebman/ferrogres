@@ -73,6 +73,8 @@ const USAGE_SHIFT: u32 = 18;
 const USAGE_ONE: u32 = 1 << USAGE_SHIFT;
 const USAGE_MASK: u32 = 0xF << USAGE_SHIFT;
 const BM_DIRTY: u32 = 1 << 22;
+/// Someone waits for the pins to go ([`Shared::wait_pins`]).
+const BM_PIN_COUNT_WAITER: u32 = 1 << 23;
 
 fn refcount(s: u32) -> u32 {
     s & REFCOUNT_MASK
@@ -446,9 +448,35 @@ impl Shared {
         self.state[i].fetch_add(REFCOUNT_ONE, Ordering::Acquire);
     }
 
-    /// `UnpinBuffer`.
+    /// `UnpinBuffer`, waking a [`Self::wait_pins`] waiter
+    /// (`BM_PIN_COUNT_WAITER`).
     fn unpin(&self, i: usize) {
-        self.state[i].fetch_sub(REFCOUNT_ONE, Ordering::Release);
+        let old = self.state[i].fetch_sub(REFCOUNT_ONE, Ordering::Release);
+        if old & BM_PIN_COUNT_WAITER != 0 {
+            self.state[i].fetch_and(!BM_PIN_COUNT_WAITER, Ordering::Relaxed);
+            self.wake();
+        }
+    }
+
+    /// `LockBufferForCleanup`'s sleep: until `tag`'s frame has at most
+    /// `pins` pins (or is gone from the pool), woken by an unpin.
+    // matches src/backend/storage/buffer/bufmgr.c LockBufferForCleanup
+    fn wait_pins(&self, tag: &Tag, pins: u32) {
+        self.io_waiters.fetch_add(1, Ordering::SeqCst);
+        let mut g = lk(&self.io);
+        // (the flag set under the mutex the unpin's wake takes: no lost
+        // wakeup; the timeout covers a frame reused meanwhile)
+        while let Some(i) = self.mapped(tag) {
+            let s = self.state[i].fetch_or(BM_PIN_COUNT_WAITER, Ordering::SeqCst);
+            if refcount(s) <= pins {
+                break;
+            }
+            g = (self.io_cv.wait_timeout(g, Duration::from_millis(1)))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(g);
+        self.io_waiters.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn dirty(&self, i: usize) -> bool {
@@ -2206,6 +2234,17 @@ impl Buffers {
             sqlstate::INTERNAL_ERROR,
             "no unpinned buffers available"
         ))
+    }
+
+    /// `LockBufferForCleanup`'s wait, holding no lock on the block: until
+    /// at most `pins` pins (ours: [`Self::pin_block`]s) are left on block
+    /// `blk`'s frame. Then lock it and check [`Pool::cleanup_ok`] again
+    /// (someone may have pinned it since). A temporary relation's block
+    /// has no one else's pins.
+    pub(crate) fn wait_for_pins(&self, rel: RelFileLocator, fork: Fork, blk: u32, pins: u32) {
+        if rel.backend.is_none() {
+            self.shared().wait_pins(&(rel, fork, blk), pins);
+        }
     }
 
     /// Whether a shared block's frame is pinned by anyone

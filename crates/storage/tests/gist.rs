@@ -602,6 +602,10 @@ fn concurrent_writers() {
                 let _done = done;
                 let mut scans = 0;
                 while !stop.load(Ordering::Relaxed) {
+                    // a snapshot as stock's scans have: what keeps the
+                    // pages VACUUM deletes under the scan from reuse
+                    let x = Transaction::start(&c);
+                    let _snap = x.snapshot();
                     let orderbys = [OrderBy {
                         attno: 1,
                         strategy: 15,
