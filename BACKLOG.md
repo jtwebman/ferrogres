@@ -1819,7 +1819,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: join regress hunks with `mki8`/`mki4`/`f_immutable_int4` in FROM match (stock folds the call to a Result/Function Call and drops the RTE: prepjointree.c preprocess_function_rtes / inline_function); set-op hashed vs sorted choice accounts for a final ORDER BY (prepunion.c). Low priority: EXPLAIN-only.
 
 ### P1-265 small-hunk sweep F: vacuum regression, create_index, returning, merge, sysviews
-- status: doing (p1-265)
+- status: done (vacuum, create_index pass)
+- note: vacuum.rs stores reltuples=0 for a partitioned table with relhassubclass but no children (do_analyze_rel vac_update_relstats); index_concurrently_swap copies attstattarget. Not fixed: returning (UPDATE target unique-name order after rule rewrite: `foo_1` vs `foo`; joinview UPDATE plan), merge (SubPlan tlist, partitioned MERGE pruning plan), sysviews (Bump "Caller tuples" context) — all plan/structure, no one-liners.
 - deps: none
 - owns: whatever the fixes need (analyze, explain deparse, index build); not planner join/agg files
 - done when: vacuum passes again (regressed after P1-260: ANALYZE of a partitioned table with no partitions left clears relhassubclass but keeps reltuples 2, stock sets 0; analyze.c do_analyze_rel / acquire_inherited_sample_rows); then as many of create_index (1 hunk: index expression attstattarget lost, shows empty not 100), returning (3: UPDATE target alias in EXPLAIN with RETURNING old/new), merge (4), sysviews (1: Bump "Caller tuples" memory context) as fit.
@@ -2588,6 +2589,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-265 vacuum regression fixed, create_index passes (stats target kept by RIC)
 - P1-261 whole-row view refs expand to current columns; alter_table passes
 - P1-262 EXPLAIN SETTINGS/BUFFERS/IO/GENERIC_PLAN/Query Identifier; explain passes
 - P1-263 recursive CTE worktable sizing; with 29 → 22 hunks
