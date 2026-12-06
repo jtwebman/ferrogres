@@ -687,8 +687,15 @@ impl Build<'_> {
                 })));
             }
             JoinNode::Join(j) if j.jointype == JoinType::Inner => {
-                self.flatten(&j.larg, p, pool);
-                self.flatten(&j.rarg, p, pool);
+                // (an empty RESULT entry joins nothing: a FromExpr of the
+                // other side, [`super::pullup`])
+                let empty = |n: &JoinNode| matches!(n, JoinNode::Rel(r) if super::pullup::empty_result(self.q.rte(*r)));
+                if !empty(&j.larg) {
+                    self.flatten(&j.larg, p, pool);
+                }
+                if !empty(&j.rarg) || empty(&j.larg) {
+                    self.flatten(&j.rarg, p, pool);
+                }
                 let mut on = Vec::new();
                 if let Some(q) = j.quals.clone() {
                     conjuncts(q, &mut on);

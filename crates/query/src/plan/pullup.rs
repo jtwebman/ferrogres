@@ -17,9 +17,9 @@
 //!
 //! ponytail: PlaceHolderVars are evaluated at one plain table or RESULT
 //! entry, or a join read only above the join search (no lateral ones),
-//! else the subquery stays a subquery scan, as does one with a WHERE on
-//! the preserved side of an outer join (no FromExpr nodes in our join
-//! tree), and whole-row references.
+//! else the subquery stays a subquery scan, as do whole-row references.
+//! A FromExpr of one item under a join is an inner join with an empty
+//! RESULT entry ([`empty_result`]), which the join search skips.
 
 use super::rels_of;
 use super::sublinks::{and_of, from_node, is_simple, level_varnos, merge_level};
@@ -230,6 +230,15 @@ fn full_join_quals(n: &mut JoinNode) -> Vec<&mut Expr> {
         out.extend(&mut j.quals);
     }
     out
+}
+
+/// A RESULT entry of no columns and no quals: joining it changes nothing.
+pub(super) fn empty_result(rte: &RangeTblEntry) -> bool {
+    matches!(&rte.kind, RteKind::Subquery(sub) if sub.jointree.fromlist.is_empty()
+        && sub.jointree.quals.is_none()
+        && sub.target_list.is_empty()
+        && sub.set_operations.is_none())
+        && rte.eref.aliasname == "*RESULT*"
 }
 
 /// A table whose scan can compute PlaceHolderVars
@@ -480,13 +489,6 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             return keep_result(q, s, sub);
         }
     }
-    if quals && !s.accepts && !empty {
-        let inner_join = matches!(sub.jointree.fromlist.as_slice(),
-            [JoinNode::Join(j)] if j.jointype == JoinType::Inner);
-        if sub.jointree.fromlist.len() < 2 && !inner_join {
-            return;
-        }
-    }
     if empty {
         // the parent join's quals (and ours) move up a level
         let parent_quals = !top && {
@@ -607,7 +609,9 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
                 j.quals = Some(and_of(wq));
             }
             *node_at(q, &s.path) = n;
-        } else if let [JoinNode::Join(j)] = items.as_mut_slice() {
+        } else if let [JoinNode::Join(j)] = items.as_mut_slice()
+            && j.jointype == JoinType::Inner
+        {
             wq.extend(
                 j.quals
                     .take()
@@ -620,6 +624,23 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             );
             j.quals = Some(and_of(wq));
             *node_at(q, &s.path) = items.pop().unwrap();
+        } else {
+            // a FromExpr of one item: an inner join with an empty RESULT
+            // entry, which the join search skips
+            q.rtable.push(RangeTblEntry::new(
+                RteKind::Subquery(Box::new(crate::analyze::empty_query(CmdType::Select))),
+                None,
+                Alias {
+                    aliasname: "*RESULT*".into(),
+                    colnames: Vec::new(),
+                },
+            ));
+            let r = JoinNode::Rel(q.rtable.len());
+            let mut n = from_node(vec![items.pop().unwrap(), r]);
+            if let JoinNode::Join(j) = &mut n {
+                j.quals = Some(and_of(wq));
+            }
+            *node_at(q, &s.path) = n;
         }
         return;
     }
