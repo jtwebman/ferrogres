@@ -3704,7 +3704,16 @@ impl<'a> Solver<'_, 'a> {
                     Some(pw)
                 }
                 (Item::Outer(_), None) => None,
-                (it, _) => self.base_pw(it, 1 << k)?,
+                // (a semi join's RHS of more than one table: its join's)
+                (it, opw) => match (self.base_pw(it, 1 << k)?, it, opw) {
+                    (None, Item::Semi(_), Some(mut pw)) => {
+                        for c in pw.kids.iter_mut().flatten() {
+                            c.mask = 1 << k;
+                        }
+                        Some(pw)
+                    }
+                    (pw, ..) => pw,
+                },
             };
             rels.push(JoinRel {
                 mask: 1 << k,
