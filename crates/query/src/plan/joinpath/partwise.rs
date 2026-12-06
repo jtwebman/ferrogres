@@ -587,11 +587,23 @@ impl Planner<'_, '_> {
             .collect();
         let disabled = picked.iter().map(|p| p.2).sum();
         let children = (picked.into_iter())
-            .map(|(k, p, _)| {
+            .flat_map(|(k, p, _)| {
                 let want: Vec<(usize, i16)> =
                     cols.iter().map(|&a| (k.rti, child_attno(k, a))).collect();
                 if p.layout() == want {
-                    return p;
+                    // a sub-partitioned partition's Append: its children
+                    // (accumulate_append_subpath)
+                    return match p {
+                        Plan::Append {
+                            children,
+                            apprelid: 1..,
+                            merge,
+                            parallel: 0,
+                            prune: None,
+                            ..
+                        } if merge.is_empty() => children,
+                        p => vec![p],
+                    };
                 }
                 let tlist = (want.iter())
                     .map(|&(r, a)| {
@@ -605,11 +617,11 @@ impl Planner<'_, '_> {
                         )
                     })
                     .collect();
-                Plan::Result {
+                vec![Plan::Result {
                     tlist,
                     qual: Vec::new(),
                     child: Some(Box::new(p)),
-                }
+                }]
             })
             .collect();
         let append = Plan::Append {
@@ -1253,7 +1265,17 @@ impl<'s, 'a> Solver<'s, 'a> {
             };
             let kid = &self.kids[k];
             let side = |k: &JoinRel| (k.paths.clone(), Vec::new(), k.relids.clone());
-            let (paths, _) = kid.outer_join_paths(oj, side(kl), side(kr))?;
+            let (mut paths, _) = kid.outer_join_paths(oj, side(kl), side(kr))?;
+            // a child join of sub-partitioned partitions: partitionwise too
+            // ponytail: only of two tables
+            let sub_pw = |k: &JoinRel| -> Result<(Option<Box<PwJoin>>, BTreeSet<usize>)> {
+                let pw = match k.relids.iter().collect::<Vec<_>>()[..] {
+                    [&r] => kid.base_pw(&Item::Rel(r), 0)?,
+                    _ => None,
+                };
+                Ok((pw, k.relids.clone()))
+            };
+            let pw = kid.outer_partitionwise(oj, (sub_pw(kl)?, sub_pw(kr)?), &mut paths)?;
             pj.kids[i] = Some(JoinRel {
                 mask: 0,
                 relids: &kl.relids | &kr.relids,
@@ -1261,7 +1283,7 @@ impl<'s, 'a> Solver<'s, 'a> {
                 paths,
                 partial: Vec::new(),
                 safe: false,
-                pw: None,
+                pw,
             });
         }
         let mut rel = JoinRel {
@@ -1500,10 +1522,19 @@ impl<'s, 'a> Solver<'s, 'a> {
                 ..p.clone()
             }
         } else {
-            // cost_append
+            // cost_append (a child join's own plain Append is flattened
+            // into this one, its per-row charge with it:
+            // accumulate_append_subpath)
+            let cpu = self.est.cp.cpu_tuple_cost * 0.5;
             let rows: f64 = live.iter().map(|(_, p, _)| p.est.rows).sum();
-            let total: f64 = live.iter().map(|(_, p, _)| p.est.total).sum::<f64>()
-                + self.est.cp.cpu_tuple_cost * 0.5 * rows;
+            let own = |p: &Path| match &*p.shape {
+                Shape::PwAppend(kids, _, None) if kids.len() > 1 => cpu * p.est.rows,
+                _ => 0.0,
+            };
+            let total: f64 = (live.iter())
+                .map(|(_, p, _)| p.est.total - own(p))
+                .sum::<f64>()
+                + cpu * rows;
             Path {
                 par_unsafe: true,
                 disabled: live.iter().map(|(_, p, _)| p.disabled).sum(),
