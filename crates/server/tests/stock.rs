@@ -9231,6 +9231,53 @@ fn lock_wait_sees_ddl() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-46: a DDL statement that waited for a lock while another session
+/// committed DDL keeps its own earlier changes (CREATE SCHEMA's schema
+/// under its CREATE TABLE element) and the other session's (a DO block's
+/// DDL commits without dropping the table committed meanwhile).
+#[test]
+fn lock_wait_keeps_own_ddl() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table lk (a int primary key)")),
+        (1, Run("begin")),
+        (1, Run("lock table lk in share row exclusive mode")),
+        (1, Run("create table lk_other1 (x int)")),
+        (
+            0,
+            Blocks("create schema lks create table abc (f1 int references lk)"),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("insert into lks.abc values (null)")),
+        (0, Run("select count(*) from lk_other1")),
+        (1, Run("begin")),
+        (1, Run("lock table lk in share row exclusive mode")),
+        (1, Run("create table lk_other2 (x int)")),
+        (
+            0,
+            Blocks("do $$ begin create table lk_t2 (f int references lk); end $$"),
+        ),
+        (1, Run("commit")),
+        (0, Await),
+        (0, Run("select count(*) from lk_other2")),
+        (1, Run("select count(*) from lk_other2")),
+        (0, Run("select count(*) from lk_t2")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-35: ALTER TABLE ... DETACH PARTITION CONCURRENTLY marks the
 /// partition detach pending and commits, then waits for the parent's
 /// lockers: READ COMMITTED statements from then on skip the partition,
