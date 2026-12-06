@@ -1301,6 +1301,29 @@ impl Guc {
             .collect()
     }
 
+    /// `get_explain_guc_options`: the GUC_EXPLAIN parameters whose value
+    /// differs from the boot value, as (name, SHOW value), by name.
+    // ponytail: by name, not stock's most-recently-changed-first order
+    pub fn explain_options(&self) -> Vec<(String, String)> {
+        let mut ids: Vec<usize> = (0..self.vars.len() + self.custom.len())
+            .filter(|&i| {
+                let (def, var) = (self.def(i), self.var(i));
+                let boot = match &def.kind {
+                    Kind::Bool { boot } => Val::Bool(*boot),
+                    Kind::Int { boot, .. } => Val::Int(*boot),
+                    Kind::Real { boot, .. } => Val::Real(*boot),
+                    Kind::Str { boot } => Val::Str(boot.map(str::to_string)),
+                    Kind::Enum { boot, .. } => Val::Enum(*boot),
+                };
+                def.flags & GUC_EXPLAIN != 0 && var.source != Source::Default && var.val != boot
+            })
+            .collect();
+        ids.sort_by(|&a, &b| name_cmp(self.name(a), self.name(b)));
+        ids.into_iter()
+            .map(|i| (self.name(i).to_string(), self.show_option(i, false)))
+            .collect()
+    }
+
     /// `GetConfigOption`: the raw value, no units or show hook (`None` if
     /// unknown).
     pub fn get(&self, name: &str) -> Option<String> {

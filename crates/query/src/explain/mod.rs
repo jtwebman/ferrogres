@@ -213,10 +213,93 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
     Ok(o)
 }
 
+/// Whether `show_buffer_usage` prints anything (`peek_buffer_usage`).
+fn peek_buffer_usage(out: &Out, u: (i64, i64)) -> bool {
+    out.format != Format::Text || u.0 > 0 || u.1 > 0
+}
+
+/// `show_buffer_usage` of shared hits and reads (see [`Instr::blocks`]).
+// matches src/backend/commands/explain.c show_buffer_usage
+fn show_buffer_usage(out: &mut Out, u: (i64, i64), io_timing: bool) {
+    if out.format == Format::Text {
+        if u.0 > 0 || u.1 > 0 {
+            out.indent_text();
+            out.buf.push_str("Buffers: shared");
+            if u.0 > 0 {
+                out.buf.push_str(&format!(" hit={}", u.0));
+            }
+            if u.1 > 0 {
+                out.buf.push_str(&format!(" read={}", u.1));
+            }
+            out.buf.push('\n');
+        }
+        return;
+    }
+    out.integer("Shared Hit Blocks", None, u.0);
+    out.integer("Shared Read Blocks", None, u.1);
+    for l in [
+        "Shared Dirtied Blocks",
+        "Shared Written Blocks",
+        "Local Hit Blocks",
+        "Local Read Blocks",
+        "Local Dirtied Blocks",
+        "Local Written Blocks",
+        "Temp Read Blocks",
+        "Temp Written Blocks",
+    ] {
+        out.integer(l, None, 0);
+    }
+    if io_timing {
+        for l in [
+            "Shared I/O Read Time",
+            "Shared I/O Write Time",
+            "Local I/O Read Time",
+            "Local I/O Write Time",
+            "Temp I/O Read Time",
+            "Temp I/O Write Time",
+        ] {
+            out.float(l, Some("ms"), 0.0, 3);
+        }
+    }
+}
+
+/// `show_scan_io_usage` / `print_io_usage`.
+// ponytail: there is no read stream; every block fetched counts as one
+// prefetch at distance 1 and each block read as a one-block I/O.
+fn show_scan_io(out: &mut Out, (hits, reads): (i64, i64)) {
+    let n = hits + reads;
+    if n <= 0 {
+        return;
+    }
+    if out.format == Format::Text {
+        out.indent_text();
+        out.buf.push_str("Prefetch: avg=1.00 max=1 capacity=1\n");
+        if reads > 0 {
+            out.indent_text();
+            out.buf.push_str(&format!(
+                "I/O: count={reads} waits=0 size=1.00 in-progress=0.00\n"
+            ));
+        }
+        return;
+    }
+    out.float("Average Prefetch Distance", None, 1.0, 3);
+    out.integer("Max Prefetch Distance", None, 1);
+    out.integer("Prefetch Capacity", None, 1);
+    out.integer("I/O Count", None, reads);
+    out.integer("I/O Waits", None, 0);
+    out.float("Average I/O Size", None, if reads > 0 { 1.0 } else { 0.0 }, 3);
+    out.float("Average I/Os In Progress", None, 0.0, 3);
+}
+
 /// `ExplainQuery`: the plan of `stmt.query` as rows of `QUERY PLAN`.
 pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let opts = options(sql, &stmt.options)?;
     let start = std::time::Instant::now();
+    let blocks = || {
+        let l = ctx.session.stats.borrow();
+        (l.io_hits, l.io_reads)
+    };
+    let plan_b0 = blocks();
     // EXPLAIN [ANALYZE] CREATE TABLE AS / CREATE MATERIALIZED VIEW: the
     // plan of the query; ANALYZE then also creates the relation.
     // ponytail: the query runs twice with ANALYZE (instrumented, then
@@ -286,7 +369,13 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             stmt_len: 0,
         };
         let hooks = crate::EnrHooks(ctx.session);
-        let mut p = crate::prepare_full(sql, &raw, ctx, false, None, None, Some(&hooks))?;
+        // GENERIC_PLAN: `$n` parameters get their types from context
+        // (transformExplainStmt's variable-parameter hooks).
+        let pp = opts.generic.then(|| crate::analyze::ParseParams {
+            types: RefCell::new(Vec::new()),
+            variable: true,
+        });
+        let mut p = crate::prepare_full(sql, &raw, ctx, false, pp.as_ref(), None, Some(&hooks))?;
         if scroll && !crate::portalcmds::supports_backward(&p.plan.plan) {
             let child = std::mem::replace(
                 &mut p.plan.plan,
@@ -304,10 +393,14 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         (std::rc::Rc::new(p), Vec::new())
     };
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let plan_b1 = blocks();
+    let plan_blocks = ((plan_b1.0 - plan_b0.0).max(0), (plan_b1.1 - plan_b0.1).max(0));
+    let io_timing = ctx.guc.guc().bool("track_io_timing");
     let params = Params::from_guc(&ctx.guc.guc());
     let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext.clone());
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
+    let mut ser_blocks = (0i64, 0i64);
     // ExecutorStart checks permissions also for a plain EXPLAIN
     crate::aclchk::check(ctx, &prepared.perms)?;
     if opts.analyze {
@@ -335,6 +428,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                 if opts.serialize {
                     // SERIALIZE: convert the row as the client would get it
                     let t = std::time::Instant::now();
+                    let b0 = cx.blocks();
                     bytes += 6;
                     for (c, v) in cols.iter().zip(row) {
                         bytes += 4;
@@ -344,6 +438,9 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
                         }
                     }
                     ser += t.elapsed();
+                    let b1 = cx.blocks();
+                    ser_blocks.0 += (b1.0 - b0.0).max(0);
+                    ser_blocks.1 += (b1.1 - b0.1).max(0);
                 }
             }
             ser_ms = ser.as_secs_f64() * 1000.0;
@@ -393,19 +490,56 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             ex.out.buf.push_str(&parts.join("\n"));
         }
     }
-    if opts.memory {
-        // ponytail: no memory contexts; plausible fixed sizes
+    // ExplainPrintSettings
+    if opts.settings {
+        let g = ctx.guc.guc();
+        let set = g.explain_options();
+        if opts.format != Format::Text {
+            ex.out.open_group("Settings", Some("Settings"), true);
+            for (n, v) in &set {
+                ex.out.text(n, v);
+            }
+            ex.out.close_group("Settings", true);
+        } else if !set.is_empty() {
+            let v: Vec<String> = set.iter().map(|(n, v)| format!("{n} = '{v}'")).collect();
+            ex.out.text("Settings", &v.join(", "));
+        }
+    }
+    // ExplainPrintPlan: the query id (compute_query_id = on only; `auto`
+    // needs a module that asks for it and `regress` hides it).
+    if opts.verbose && ctx.guc.guc().show_opt("compute_query_id").is_some_and(|v| v == "on") {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        // ponytail: hash of the statement text, not a jumble of its tree
+        // (queryjumblefuncs.c): same text same id, constants not ignored.
+        sql.hash(&mut h);
+        ex.out.integer("Query Identifier", None, (h.finish() as i64) | 1);
+    }
+    // Planning: buffer and/or memory usage
+    let plan_bufs = opts.buffers && peek_buffer_usage(&ex.out, plan_blocks);
+    if plan_bufs || opts.memory {
         ex.out.open_group("Planning", Some("Planning"), true);
-        if ex.out.format == Format::Text {
+        let text = ex.out.format == Format::Text;
+        if text {
             ex.out.indent_text();
             ex.out.buf.push_str("Planning:\n");
             ex.out.indent += 1;
-            ex.out.indent_text();
-            ex.out.buf.push_str("Memory: used=64kB  allocated=128kB\n");
+        }
+        if opts.buffers {
+            show_buffer_usage(&mut ex.out, plan_blocks, io_timing);
+        }
+        if opts.memory {
+            // ponytail: no memory contexts; plausible fixed sizes
+            if text {
+                ex.out.indent_text();
+                ex.out.buf.push_str("Memory: used=64kB  allocated=128kB\n");
+            } else {
+                ex.out.integer("Memory Used", Some("kB"), 64);
+                ex.out.integer("Memory Allocated", Some("kB"), 128);
+            }
+        }
+        if text {
             ex.out.indent -= 1;
-        } else {
-            ex.out.integer("Memory Used", Some("kB"), 64);
-            ex.out.integer("Memory Allocated", Some("kB"), 128);
         }
         ex.out.close_group("Planning", true);
     }
@@ -436,12 +570,20 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             ex.out
                 .buf
                 .push_str(&format!("Serialization: {t}output={kb}kB  format={fmt}\n"));
+            if opts.buffers && peek_buffer_usage(&ex.out, ser_blocks) {
+                ex.out.indent += 1;
+                show_buffer_usage(&mut ex.out, ser_blocks, io_timing);
+                ex.out.indent -= 1;
+            }
         } else {
             if opts.timing {
                 ex.out.float("Time", Some("ms"), ser_ms, 3);
             }
             ex.out.integer("Output Volume", Some("kB"), kb as i64);
             ex.out.text("Format", fmt);
+            if opts.buffers {
+                show_buffer_usage(&mut ex.out, ser_blocks, io_timing);
+            }
         }
         ex.out.close_group("Serialization", true);
     }
@@ -2056,6 +2198,14 @@ impl<'a> Ex<'a> {
             }
         }
         self.show_details(&sh);
+        let blocks = self.stats_of(&sh).map_or((0, 0), |i| i.blocks);
+        if self.opts.io && matches!(p, Plan::SeqScan { .. } | Plan::BitmapHeapScan { .. }) {
+            show_scan_io(&mut self.out, blocks);
+        }
+        if self.opts.buffers {
+            let t = self.ctx.guc.guc().bool("track_io_timing");
+            show_buffer_usage(&mut self.out, blocks, t);
+        }
         if let Plan::NestLoop { params, outer, .. } = p {
             for (id, e) in params {
                 let s = self.referent(e, outer, lvl);
