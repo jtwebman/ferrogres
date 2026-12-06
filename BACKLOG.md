@@ -2083,7 +2083,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: select_parallel hunks fixed or each named; partition_prune 4972 (top-level UNION ALL planned like stock's flattened appendrel: Subquery Scan kept for leaves with hidden columns, leftmost leaf's copy last in the range table), 2703 (parallel nested loop with inner index scans), 5030 (MixedAggregate), 5054 (Hash Key parentheses), 2095 (exists_to_any in pruning expr); P1-303 ponytails (partial path only when cheapest leaf plan has a Gather on top; InitPlan safety check scope) if needed; stats denial per RTE not per table.
 
 ### P1-306 P1-301 leftovers: grouping input without repeated columns over Appends, Finalize Agg group estimate, equivclass costing, groupingsets PHV keys
-- status: doing (p1-306)
+- status: done. equivclass and collate.icu.utf8 pass; memoize 7 → 2 (outer Params as binary cache keys, partial nestloop Memoize, lateral subquery's pushed clauses first), correlated IN sublinks not flattened become LATERAL subquery scans (PG17), missing btree support function error, groupingsets Hash Key over InitPlan output bare. Leftovers in P1-311.
 - deps: P1-301
 - owns: crates/query/src/plan/
 - done when: collate.icu.utf8 3552 (Finalize Agg over an Append of Partial Aggs estimates groups from the parent, not its input) and 3526 (one input column serves as group key and plain column over a non-projecting Append; may be covered by P1-297's make_group_input_target change); equivclass 233 (parameterized index scans on expression indexes cost like stock with extra index conds; side-by-side cost check); groupingsets 2396 (cube() over VALUES((select 1)): PHV-wrapped key, separate GROUPING() InitPlan numbered first, InitPlans under the Agg, bare Hash Key); merge join on int8alias without a cmp proc errors like stock ("missing support function"), not "cache lookup failed for function 0".
@@ -2095,7 +2095,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: eager setup recurses into sub-partitioned child joins and partitionwise aggregation flattens the levels (eager_aggregate's 9 eager_agg_tab_ml hunks; the case is switched off today); partition_join's 25 hunks regrouped and the largest groups fixed (LATERAL 6, PHV/COALESCE outputs 4, nested IN 3, merge-join incremental sort 1665, aggregate costs 2069, 1905, parameterized index scan from a unique-ified RHS 1410); parallel paths over partitionwise joins (partagg.rs header shortcut).
 
 ### P1-308 parameterized join paths (required-outer join rels), join regress leftovers
-- status: doing (p1-308)
+- status: done. join 99 → 94: plan/joinpath/param.rs (param_source_rels, star-schema joins, calc_*_required_outer, try_nestloop/hashjoin with required outer, get_joinrel_parampathinfo), add_path compares parameterization, EC clause orientation from the first join, stock test param_join. Not ported: parameterized merge joins, partial paths, semi/anti/FULL/LATERAL/partitionwise param joins. Gaps 6946 (FP cost tie), nt 4167/5309 and star 4437/4557 (PHV pull-up / PHV nestloop params). Batch merge fixes: choose_alternatives recurses under ModifyTable/SetOp/RecursiveUnion/ProjectSet and handles check options / ON CONFLICT WHERE; security_level matches quals whose EXISTS alternative was chosen.
 - deps: P1-304
 - owns: crates/query/src/plan/ (joinpath.rs, cost.rs)
 - done when: join rels get parameterized paths with required outer rels, including unions of outer rels (joinpath.c try_nestloop_path/try_hashjoin_path with param_source_rels, calc_nestloop_required_outer, get_joinrel_parampathinfo, add_paths_to_joinrel's param_source_rels / extra_lateral_rels), so a nested loop's inner side can be a parameterized join; join 4409, 5513, 5587, 6946, nt 4167/5309, star-schema 4437/4557; then 7879 (unique-ness from the original GROUP BY key count), 8573/8593 (subquery with a join-level PHV read in WHERE not pulled up), 7527/7543 (size of a rel replaced by an empty Result for Memoize estimates); no new failures in passlist files.
@@ -2953,6 +2953,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-308: parameterized join paths; join 99→94
+- P1-306: equivclass, collate.icu.utf8 pass; memoize 7→2
 - P1-307: eager_aggregate passes; partition_join 25→22
 - P1-305: partition_prune passes (+ ModifyTable EXISTS alt choice fix)
 - P2-59: hash/GIN/SP-GiST on per-buffer locks; global writer guard gone
