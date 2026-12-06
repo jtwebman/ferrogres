@@ -423,6 +423,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             semi_unique: RefCell::default(),
             lateral: self.lateral,
             direct: self.direct,
+            const_ecs: self.const_ecs,
             lparams: self.lparams,
             phvs: self.phvs,
             distinct: self.distinct,

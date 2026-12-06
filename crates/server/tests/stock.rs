@@ -12690,7 +12690,11 @@ fn join_tlist() {
 /// still needs a relation outside it, joined later as the outer side).
 #[test]
 fn lateral_partial() {
-    difftest_file("lateral_partial.sql", include_str!("sql/lateral_partial.sql"), 30);
+    difftest_file(
+        "lateral_partial.sql",
+        include_str!("sql/lateral_partial.sql"),
+        30,
+    );
 }
 
 /// `sql/self_join_elim.sql` (P1-233: an inner self-join on a unique key is

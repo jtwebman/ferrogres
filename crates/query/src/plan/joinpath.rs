@@ -175,6 +175,8 @@ pub(super) struct JoinSearch {
     lateral: HashMap<usize, BTreeSet<usize>>,
     /// Those they read directly (`direct_lateral_relids`).
     direct: HashMap<usize, BTreeSet<usize>>,
+    /// The relations of each equivalence class with a constant.
+    const_ecs: Vec<BTreeSet<usize>>,
     /// The relations a clause needs when they aren't the ones it reads
     /// (`required_relids`, see [`Flat::delay`]).
     req: HashMap<usize, BTreeSet<usize>>,
@@ -1630,6 +1632,8 @@ struct Solver<'s, 'a> {
     lateral: &'s HashMap<usize, BTreeSet<usize>>,
     /// Their `direct_lateral_relids`.
     direct: &'s HashMap<usize, BTreeSet<usize>>,
+    /// [`JoinSearch::const_ecs`].
+    const_ecs: &'s [BTreeSet<usize>],
     /// Their scans' parameters.
     lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
     phvs: &'s [JoinPhv],
@@ -3848,6 +3852,9 @@ impl<'a> Solver<'_, 'a> {
             let m = (keys.iter()).fold(0, |m, &k| m | item_mask(self.member_rels(k)));
             pairing.push((NO_CLAUSE, m));
         }
+        for rs in self.const_ecs {
+            pairing.push((NO_CLAUSE, item_mask(rs)));
+        }
         // the items of each direct LATERAL reference: they may be joined
         // whatever else (have_join_order_restriction)
         let mut lat_pairs = Vec::new();
@@ -3861,23 +3868,31 @@ impl<'a> Solver<'_, 'a> {
         }
         let n = rels.len();
         let item_rels: Vec<BTreeSet<usize>> = rels.iter().map(|r| r.relids.clone()).collect();
-        // has_join_restriction's LATERAL test: a base relation reading or
-        // read by another, a join still needing one (lateral_relids)
-        let lat_restricted = |m: u32| {
-            if self.lateral.is_empty() {
-                return false;
-            }
-            if m.count_ones() == 1
-                && let Item::Rel(r) = p.items[m.trailing_zeros() as usize]
-            {
-                return self.lateral.contains_key(&r)
-                    || self.lateral.values().any(|v| v.contains(&r));
-            }
-            let rs: BTreeSet<usize> = (0..n)
+        let items: Vec<&BTreeSet<usize>> = item_rels.iter().collect();
+        let mask_rels = |m: u32| -> BTreeSet<usize> {
+            (0..n)
                 .filter(|&k| m & 1 << k != 0)
                 .flat_map(|k| item_rels[k].iter().copied())
-                .collect();
-            !self.req(&rs).is_empty()
+                .collect()
+        };
+        // has_join_restriction's LATERAL test: a base relation reading or
+        // read by another, a join still needing one (lateral_relids)
+        let lat_restricted = |m: u32| match p.items[m.trailing_zeros() as usize] {
+            _ if self.lateral.is_empty() => false,
+            Item::Rel(r) if m.count_ones() == 1 => {
+                self.lateral.contains_key(&r) || self.lateral.values().any(|v| v.contains(&r))
+            }
+            _ => !self.req(&mask_rels(m)).is_empty(),
+        };
+        // a join PlaceHolderVar's relations: has_join_restriction (part
+        // of its ph_eval_at) and have_join_order_restriction (both in it)
+        let phv_restricted = |m: u32| {
+            let rs = mask_rels(m);
+            (self.phvs.iter()).any(|p| rs.is_subset(&p.3) && rs != p.3)
+        };
+        let phv_pair = |a: u32, b: u32| {
+            let rs = mask_rels(a | b);
+            (self.phvs.iter()).any(|p| rs.is_subset(&p.3))
         };
         let joinclause = |a: u32, b: u32| {
             pairing
@@ -3887,17 +3902,30 @@ impl<'a> Solver<'_, 'a> {
         // has_legal_joinclause
         let legal_joinclause = |m: u32| {
             (0..n).any(|k| {
-                m & 1 << k == 0 && joinclause(m, 1 << k) && join_is_legal(&ojs, m, 1 << k).is_ok()
+                m & 1 << k == 0
+                    && joinclause(m, 1 << k)
+                    && join_is_legal(&ojs, m, 1 << k).is_ok()
+                    && (self.lateral_legal(
+                        &mask_rels(m),
+                        items[k],
+                        m | 1 << k,
+                        &items,
+                        &ojs,
+                        &semis,
+                    ))
+                    .is_some()
             })
         };
         let has_joininfo = |m: u32| {
             pairing.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0)
                 || has_join_restriction(&ojs, m)
                 || lat_restricted(m)
+                || phv_restricted(m)
         };
         let relevant = |a: u32, b: u32| {
             joinclause(a, b)
                 || lat_pairs.iter().any(|&pm| pm & a != 0 && pm & b != 0)
+                || phv_pair(a, b)
                 || have_join_order_restriction(&ojs, a, b)
                     && !legal_joinclause(a)
                     && !legal_joinclause(b)
@@ -4108,6 +4136,86 @@ impl<'a> Solver<'_, 'a> {
         Ok(paths)
     }
 
+    /// `join_is_legal`'s LATERAL checks of joining `a` and `b` (`m`: their
+    /// items; `items`: the relations of each item): references one way
+    /// only, made by a nested loop with the referencer inside; whether
+    /// `b` reads `a` and `a` reads `b`.
+    fn lateral_legal(
+        &self,
+        a: &BTreeSet<usize>,
+        b: &BTreeSet<usize>,
+        m: u32,
+        items: &[&BTreeSet<usize>],
+        ojs: &[SjMask],
+        semis: &[(usize, &SemiJoin, u32)],
+    ) -> Option<(bool, bool)> {
+        if self.lateral.is_empty() {
+            return Some((false, false));
+        }
+        let fwd = !self.req(b).is_disjoint(a);
+        let rev = !self.req(a).is_disjoint(b);
+        if fwd && rev {
+            return None;
+        }
+        // (an indirect reference only: join what it goes through first)
+        let direct = |x: &BTreeSet<usize>, y: &BTreeSet<usize>| {
+            (y.iter())
+                .filter_map(|r| self.direct.get(r))
+                .any(|d| !d.is_disjoint(x))
+        };
+        if fwd && !direct(a, b) || rev && !direct(b, a) {
+            return None;
+        }
+        // a LATERAL reference the join leaves open must be supplyable by
+        // a relation that can join it later: not on the inner side of an
+        // outer join with it, nor reading it (min_join_parameterization)
+        let jrels: BTreeSet<usize> = a | b;
+        let open = self.req(&jrels);
+        if open.is_empty() {
+            return Some((fwd, rev));
+        }
+        let rels_of = |mask: u32| -> BTreeSet<usize> {
+            (items.iter().enumerate())
+                .filter(|&(k, _)| mask & 1 << k != 0)
+                .flat_map(|(_, r)| r.iter().copied())
+                .collect()
+        };
+        let mut plus = m;
+        loop {
+            let before = plus;
+            for sj in ojs {
+                if sj.min_l & plus != 0 {
+                    plus |= sj.min_r;
+                }
+            }
+            for &(k, _, lhs) in semis {
+                if lhs & plus != 0 {
+                    plus |= 1 << k;
+                }
+            }
+            let have = rels_of(plus);
+            for (k, it) in items.iter().enumerate() {
+                if !self.req(it).is_disjoint(&have) {
+                    plus |= 1 << k;
+                }
+            }
+            if plus == before {
+                break;
+            }
+        }
+        if !rels_of(plus).is_disjoint(&open) {
+            return None;
+        }
+        // have_dangerous_phv: a parameter one nested loop can't supply
+        // (a join PlaceHolderVar partly inside the join)
+        let split = (jrels.iter())
+            .filter_map(|r| self.lparams.get(r))
+            .flatten()
+            .map(|(_, e)| phv_varnos(e, self.phvs))
+            .any(|v| !v.is_disjoint(&jrels) && !v.is_subset(&jrels));
+        (!split).then_some((fwd, rev))
+    }
+
     /// `make_join_rel` of `r1` and `r2` (`join_is_legal`: a semi or anti
     /// join's RHS joins only relations having its `min_lefthand`, or, made
     /// unique, any relation). `masks`: the items each clause reads (a semi
@@ -4126,80 +4234,12 @@ impl<'a> Solver<'_, 'a> {
     ) -> Option<(usize, Vec<usize>, eager::Kind)> {
         let (m1, m2) = (rels[r1].mask, rels[r2].mask);
         let m = m1 | m2;
-        // join_is_legal's LATERAL checks: references one way only, then
-        // a nested loop with the referencer inside
-        let lateral = !self.lateral.is_empty();
-        let (fwd, rev) = match lateral {
-            true => (
-                !self.req(&rels[r2].relids).is_disjoint(&rels[r1].relids),
-                !self.req(&rels[r1].relids).is_disjoint(&rels[r2].relids),
-            ),
-            false => (false, false),
-        };
-        if fwd && rev {
-            return None;
-        }
-        // (an indirect reference only: join what it goes through first)
-        let direct = |a: usize, b: usize| {
-            (rels[b].relids.iter())
-                .filter_map(|r| self.direct.get(r))
-                .any(|d| !d.is_disjoint(&rels[a].relids))
-        };
-        if fwd && !direct(r1, r2) || rev && !direct(r2, r1) {
-            return None;
-        }
-        // a LATERAL reference the join leaves open must be supplyable by
-        // a relation that can join it later: not on the inner side of an
-        // outer join with it, nor reading it (min_join_parameterization)
-        let jrels: BTreeSet<usize> = &rels[r1].relids | &rels[r2].relids;
-        let open = self.req(&jrels);
-        if lateral && !open.is_empty() {
-            let items: Vec<&JoinRel> = (rels.iter())
-                .take_while(|r| r.mask.count_ones() == 1)
-                .collect();
-            let rels_of = |mask: u32| -> BTreeSet<usize> {
-                (items.iter())
-                    .filter(|r| r.mask & mask != 0)
-                    .flat_map(|r| r.relids.iter().copied())
-                    .collect()
-            };
-            let mut plus = m;
-            loop {
-                let before = plus;
-                for sj in ojs {
-                    if sj.min_l & plus != 0 {
-                        plus |= sj.min_r;
-                    }
-                }
-                for &(k, _, lhs) in semis {
-                    if lhs & plus != 0 {
-                        plus |= 1 << k;
-                    }
-                }
-                let have = rels_of(plus);
-                for it in &items {
-                    if !self.req(&it.relids).is_disjoint(&have) {
-                        plus |= it.mask;
-                    }
-                }
-                if plus == before {
-                    break;
-                }
-            }
-            if !rels_of(plus).is_disjoint(&open) {
-                return None;
-            }
-            // have_dangerous_phv: a parameter one nested loop can't supply
-            // (a join PlaceHolderVar partly inside the join)
-            let split = (jrels.iter())
-                .filter_map(|r| self.lparams.get(r))
-                .flatten()
-                .map(|(_, e)| phv_varnos(e, self.phvs))
-                .any(|v| !v.is_disjoint(&jrels) && !v.is_subset(&jrels));
-            if split {
-                return None;
-            }
-        }
+        let items: Vec<&BTreeSet<usize>> = (rels.iter())
+            .take_while(|r| r.mask.count_ones() == 1)
+            .map(|r| &r.relids)
+            .collect();
+        let (fwd, rev) =
+            self.lateral_legal(&rels[r1].relids, &rels[r2].relids, m, &items, ojs, semis)?;
         // the semi join this pair does: (LHS, RHS, join, LHS complete)
         let mut special = None;
         for &(k, sj, lhs) in semis {
@@ -4232,8 +4272,7 @@ impl<'a> Solver<'_, 'a> {
         // a semi join's LHS can't read its RHS, nor can its RHS made
         // unique read or be read by the other side
         if let Some((a, b, _, full)) = special
-            && (!full && (fwd || rev)
-                || !self.req(&rels[a].relids).is_disjoint(&rels[b].relids))
+            && (!full && (fwd || rev) || !self.req(&rels[a].relids).is_disjoint(&rels[b].relids))
         {
             return None;
         }
@@ -4810,6 +4849,17 @@ impl Planner<'_, '_> {
                 (es, ec.families.clone(), ec.coll)
             })
             .collect();
+        // (have_relevant_eclass_joinclause counts a class with a constant)
+        let const_ecs: Vec<BTreeSet<usize>> = (b.ecs.0.iter())
+            .filter(|ec| ec.has_const())
+            .map(|ec| {
+                ec.members
+                    .iter()
+                    .flat_map(|m| m.relids.iter().copied())
+                    .collect()
+            })
+            .filter(|r: &BTreeSet<usize>| r.len() > 1)
+            .collect();
         b.base_clauses(&mut top);
         if b.too_big {
             return None;
@@ -4861,6 +4911,7 @@ impl Planner<'_, '_> {
             ecs: b.ecs.0,
             lateral,
             direct,
+            const_ecs,
             req,
         })
     }
@@ -5079,6 +5130,7 @@ impl Planner<'_, '_> {
             ecs,
             lateral,
             direct,
+            const_ecs,
             req,
         } = s;
         self.extract_restriction_or_clauses(&top, &clauses, &lateral);
@@ -5368,6 +5420,7 @@ impl Planner<'_, '_> {
                     semi_unique: RefCell::default(),
                     lateral: &lateral,
                     direct: &direct,
+                    const_ecs: &const_ecs,
                     lparams: &lparams,
                     phvs: &phvs,
                     distinct: &distinct,
