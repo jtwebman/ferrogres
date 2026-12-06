@@ -1458,6 +1458,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: storage::bufmgr is still the P1-9 stand-in (module doc "ponytail: one global lock, no eviction, write-back only at checkpoint"): every dirty page stays in a HashMap until the next checkpoint and pages only read aren't cached, so memory grows with write volume (P2-20 soak: RSS 0.2→2.6 GB) and every read goes to smgr. Replace with upstream's model (buf_init.c, bufmgr.c, freelist.c): shared_buffers fixed array of frames (+ buffer descriptors: tag, state with refcount/usage_count/dirty/valid), a buffer mapping table, ReadBuffer that caches read pages too, pins (refcount) so pinned frames are never evicted, clock-sweep victim selection with usage_count, write-back of dirty victims with WAL flushed up to the page LSN first (XLogFlush before FlushBuffer), checkpoint flushes all dirty buffers (BufferSync), pg_buffercache-like counters / pg_stat_io read/hit/write/eviction if they exist. Keep the global pool lock for now (per-buffer content locks + partitioned mapping lock = P2-1b; background writer = P2-1c), but design the API for them. Keep data files byte-identical and the WAL/full-page-image rules unchanged; local buffers (localbuf.rs) stay as they are.
 - done when: stock tests 0 diffs; crashtest kill cycles pass; a 30-min `scripts/crashtest.sh --soak` keeps memory about flat after warm-up (≈ shared_buffers + per-connection) — then P2-29 can close; pg_stat_io hits/reads plausible.
 
+### P2-1b buffer pool concurrency: per-buffer content locks, partitioned mapping lock, pins in descriptors (multi-connection throughput)
+- status: doing (p2-1b)
+- deps: P2-1a
+- owns: crates/storage (bufmgr.rs, its callers' lock/read API, Cluster::pin table), heapam/nbtree page-lock call sites as needed
+- do: bufmgr.rs is one global Mutex<Pool> (module doc: "ponytail: one global lock (pool and mapping table), and readers copy"), so every page access by every connection serializes, and Cluster::pin is a separate table. Port upstream's model in steps: buffer descriptors with atomic state (refcount, usage_count, flags), BufMappingLock partitions (NUM_BUFFER_PARTITIONS = 128) over the mapping table, per-buffer content LWLock (shared/exclusive: LockBuffer BUFFER_LOCK_SHARE/EXCLUSIVE) so readers stop copying pages, pins in the descriptor (PinBuffer/UnpinBuffer, private refcount) replacing Cluster::pin, clock sweep without a global lock (StrategyGetBuffer with buffer_strategy_lock only for the freelist/nextVictimBuffer). Keep WAL-before-data, checksums, FPI rules, the P1-253 VACUUM ring and pg_stat_io counters. Measure first and after: scripts/bench-pgbench.sh (select-only -S and default tpcb) at -c 1 and -c 8 on ferrogres vs stock.
+- done when: pgbench -S -c 8 throughput clearly above -c 1 (report numbers vs stock in the note); stock tests 0 diffs; crashtest -n 50 passes; buffer_eviction / prune / vacuum stock tests pass.
+
 ### P2-19 isolation suite: harness, baseline, triage (concurrency correctness — priority, human request 2026-12-04)
 - status: done
 - note: scripts/isolation.sh [--check|--save] [port]: one pg_isolation_regress call per spec on a fresh database, 90 s watchdog limited to this run's isolationtester descendants (lead fix), ISOLATION_STOCK=1 for stock; check.sh --isolation. Stock 139/139; ferrogres baseline 14/139 (tests/isolation-passcount.txt). Triage P2-21..26: P2-22 (pg_isolation_test_session_is_blocked/pg_blocking_pids) unblocks 76 specs — do first, then re-triage; P2-23 lost-update class (concurrent writers error 'waiting for it is not supported yet' instead of waiting, no READ COMMITTED recheck); P2-21 SSI missing.
@@ -1605,7 +1612,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the 4 specs pass under scripts/isolation.sh.
 
 ### P2-38 advisory xact locks taken in a parallel worker are released when the worker exits (deadlock-parallel)
-- status: todo
+- status: doing (p2-38)
 - deps: P2-31
 - owns: crates/query (Gather / parallel stand-in), crates/storage lmgr (advisory release)
 - do: deadlock-parallel detects and resolves its deadlock but steps finish in a different order: stock runs e1's `lock_excl(1,x)` in a parallel worker, so the worker's advisory xact lock goes away when the worker exits; we run it in the leader and hold it until e1c. Release advisory xact locks taken under a Gather's worker part when that part ends (or run that part as a pseudo-worker with its own lock owner).
@@ -1667,7 +1674,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stats matches; stock 0 diffs.
 
 ### P2-45 REINDEX CONCURRENTLY of TOAST indexes (phased) + TOAST writes into every ready TOAST index
-- status: todo
+- status: doing (p2-45)
 - deps: P2-28, P2-35
 - owns: crates/query indexcmds.rs (reindex_concurrently TOAST branch), crates/storage or wherever toast_save inserts index entries
 - do: from P2-28 slice 2. TOAST indexes still take the blocking rebuild: the phased path hung reindex-concurrently-toast because an idle session that had only run LOCK kept its snapshot xmin. P2-35 since made idle READ COMMITTED blocks drop their xmin (tcop) — check whether LOCK still takes a snapshot (stock: none, utility.c/PlannedStmtRequiresSnapshot) and fix if so. Then enable the phased path for TOAST and make TOAST inserts write into all ready TOAST indexes (stock toast_save_datum loops over toast indexes; the agent built and reverted this: cache the index list per relation to avoid a pg_index scan per toasted tuple).
