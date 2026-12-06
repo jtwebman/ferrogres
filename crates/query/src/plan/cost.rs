@@ -2121,6 +2121,27 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
             {
                 s
             }
+            [v] => {
+                // a column = an expression of one relation (eqjoinsel
+                // without MCVs): the expression's ndistinct is its
+                // relation's size if small (get_variable_numdistinct)
+                let other = args.iter().map(strip).find(|a| !matches!(a, Expr::Var(_)));
+                let ovs = other.map(|o| o.vars()).unwrap_or_default();
+                let nd2 = match ovs.first() {
+                    Some(o) if ovs.iter().all(|x| x.varno == o.varno) && o.varno != v.varno => {
+                        let fake = Var {
+                            varattno: 1,
+                            vartype: other.unwrap().typ(),
+                            ..(*o).clone()
+                        };
+                        numdistinct(&fake, col(o).map(ColStat::expr))
+                    }
+                    _ => 0.0,
+                };
+                let st = col(v);
+                let nf = if nd2 > 0.0 { super::selfuncs::nullfrac(st) } else { 0.0 };
+                (1.0 - nf) / numdistinct(v, st).max(nd2)
+            }
             vs => {
                 let nd = vs
                     .iter()

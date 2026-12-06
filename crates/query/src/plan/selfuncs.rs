@@ -115,7 +115,7 @@ fn call(f: Builtin, a: &Datum, b: &Datum) -> bool {
     f(&[a.clone(), b.clone()]).is_ok_and(|d| d.as_bool())
 }
 
-fn nullfrac(st: Option<ColStat>) -> f64 {
+pub(super) fn nullfrac(st: Option<ColStat>) -> f64 {
     st.and_then(|s| s.stats).map_or(0.0, |s| s.0)
 }
 
