@@ -4523,6 +4523,70 @@ impl Planner<'_, '_> {
     }
 
     /// The cheapest join plan of `s` (after `prepare_scans`).
+    /// orclauses.c `extract_restriction_or_clauses`: an inner join's OR
+    /// clause whose every arm has a restriction of one table gives that
+    /// table the OR of them as a scan qual (unless it removes almost
+    /// nothing), so it can use an index.
+    /// ponytail: plain tables only, the join clause's selectivity isn't
+    /// corrected for the restriction (stock's `norm_selec` hack), no outer
+    /// joins' clauses.
+    // matches src/backend/optimizer/util/orclauses.c extract_restriction_or_clauses
+    fn extract_restriction_or_clauses(
+        &mut self,
+        top: &Problem,
+        clauses: &[Expr],
+        lateral: &HashMap<usize, BTreeSet<usize>>,
+    ) {
+        let (cat, q) = (self.cat, self.q);
+        let Some(env) = self.g.env else { return };
+        let mut cands = Vec::new();
+        or_candidates(top, &mut cands);
+        let mut found: Vec<(usize, Expr)> = Vec::new();
+        for (c, nullable) in cands {
+            let e = &clauses[c];
+            if !matches!(e, Expr::Bool(b) if b.boolop == parser::ast::BoolExprType::Or) {
+                continue;
+            }
+            let rels = varnos(e);
+            for &r in rels.difference(&nullable) {
+                // join_clause_is_movable_to
+                if lateral.contains_key(&r)
+                    || rels
+                        .iter()
+                        .any(|x| lateral.get(x).is_some_and(|l| l.contains(&r)))
+                    || self.inh.contains_key(&r)
+                {
+                    continue;
+                }
+                let RteKind::Relation { relid, .. } = q.rte(r).kind else {
+                    continue;
+                };
+                let Some(or) = extract_or_clause(cat, e, r) else {
+                    continue;
+                };
+                // consider_new_or_clause
+                let cur = (cat.locator(env.cluster, relid))
+                    .and_then(|l| env.cluster.nblocks(l))
+                    .unwrap_or(0);
+                let tuples = cost::rel_size(cat, relid, cur).1;
+                let col = |v: &Var| {
+                    (v.varno == r && v.varlevelsup == 0).then(|| {
+                        let unique = cost::has_unique_index(cat, relid, v.varattno);
+                        cost::ColStat::of(cat, relid, v.varattno, tuples, unique)
+                    })
+                };
+                if cost::clause_selectivity(cat, &or, &col) > 0.9 {
+                    continue;
+                }
+                found.push((r, or));
+            }
+        }
+        found.sort_by_key(|f| f.0);
+        for (r, or) in found {
+            self.pushed.entry(r).or_default().push(or);
+        }
+    }
+
     pub(super) fn plan_join_search(&mut self, s: JoinSearch) -> Result<Plan> {
         let cat = self.cat;
         let JoinSearch {
@@ -4533,6 +4597,7 @@ impl Planner<'_, '_> {
             lateral,
             req,
         } = s;
+        self.extract_restriction_or_clauses(&top, &clauses, &lateral);
         let phvs = self.join_phvs();
         // the merge-joinable join clauses
         let mut members = Members::default();
@@ -4896,6 +4961,69 @@ impl Planner<'_, '_> {
 }
 
 /// The inner join clauses and outer joins' ON clauses of a problem.
+/// The inner join clauses under `p`, each with the relations it can't
+/// restrict (an outer join's, or a LEFT join's nullable side, below it).
+fn or_candidates(p: &Problem, out: &mut Vec<(usize, BTreeSet<usize>)>) {
+    let mut nullable = BTreeSet::new();
+    for sj in &p.ojs {
+        nullable.extend(&sj.syn_r);
+    }
+    for it in &p.items {
+        match it {
+            Item::Outer(o) => {
+                item_rels(it, &mut nullable);
+                or_candidates(&o.left, out);
+                or_candidates(&o.right, out);
+            }
+            Item::Semi(sj) => {
+                item_rels(it, &mut nullable);
+                or_candidates(&sj.right, out);
+            }
+            Item::Rel(_) => {}
+        }
+    }
+    out.extend(p.clauses.iter().map(|&c| (c, nullable.clone())));
+}
+
+/// orclauses.c `extract_or_clause`: the OR of each arm's restrictions of
+/// relation `r` (a nested OR's own), if every arm has one.
+fn extract_or_clause(cat: &catalog::CatalogSnapshot, e: &Expr, r: usize) -> Option<Expr> {
+    use parser::ast::BoolExprType;
+    let is_or = |e: &Expr| matches!(e, Expr::Bool(b) if b.boolop == BoolExprType::Or);
+    let Expr::Bool(b) = e else { return None };
+    let mut list = Vec::new();
+    for arm in &b.args {
+        let conj: Vec<&Expr> = match arm {
+            Expr::Bool(a) if a.boolop == BoolExprType::And => a.args.iter().collect(),
+            _ => vec![arm],
+        };
+        let mut subs = Vec::new();
+        for c in conj {
+            if is_or(c) {
+                subs.extend(extract_or_clause(cat, c, r));
+            } else if varnos(c) == BTreeSet::from([r])
+                && !func_volatility(cat, c, b'v')
+                && !equivclass::has_sub(c)
+            {
+                // is_safe_restriction_clause_for
+                subs.push(c.clone());
+            }
+        }
+        if subs.is_empty() {
+            return None;
+        }
+        match super::sublinks::and_of(subs) {
+            Expr::Bool(o) if o.boolop == BoolExprType::Or => list.extend(o.args),
+            s => list.push(s),
+        }
+    }
+    Some(Expr::Bool(BoolExpr {
+        boolop: BoolExprType::Or,
+        args: list,
+        location: Loc(-1),
+    }))
+}
+
 fn join_clauses(p: &Problem, inner: &mut Vec<usize>, on: &mut Vec<usize>) {
     inner.extend(&p.clauses);
     for sj in &p.ojs {

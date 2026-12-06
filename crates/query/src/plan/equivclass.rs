@@ -75,7 +75,7 @@ fn level0(e: &Expr) -> BTreeSet<usize> {
         .collect()
 }
 
-fn has_sub(e: &Expr) -> bool {
+pub(super) fn has_sub(e: &Expr) -> bool {
     matches!(e, Expr::SubPlan(_) | Expr::SubLink(_)) || e.children().into_iter().any(has_sub)
 }
 
