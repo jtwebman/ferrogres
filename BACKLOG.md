@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **211/243**, isolation **119/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **211/243** (plancache regressed after P2-42/P2-35 → P2-46), isolation **126/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -1483,7 +1483,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a 30-min `scripts/crashtest.sh --soak` keeps pg_wal bounded (about max_wal_size, logged in soak.txt); crashtest kill cycles still pass (stock recovers our crash every 4th cycle); stock tests for WAL/recovery 0 diffs.
 
 ### P2-28 CREATE/DROP INDEX CONCURRENTLY and REINDEX CONCURRENTLY: real non-blocking builds
-- status: doing (p2-28b: REINDEX/DROP CONCURRENTLY) (slice 1 done: btree CIC; left: REINDEX CONCURRENTLY, DROP INDEX CONCURRENTLY, non-btree CIC, prepared-transactions-cic needs max_prepared_transactions in the isolation harness)
+- status: todo (slices 1+2 done; left: TOAST indexes in REINDEX CONCURRENTLY → P2-45, non-btree CIC/RIC, prepared-transactions-cic needs max_prepared_transactions in the isolation harness)
+- note (slice 2): drop_concurrently (clear indisvalid, wait, index_set_dead incl. predicate-lock transfer, wait, drop under AccessExclusive session lock); reindex_concurrently for table/index/schema: _ccnew copy via clone_index, CIC build+validate, index_concurrently_swap (name, flags, constraints, triggers, comment, parent, pg_depend both ways, pg_statistic), _ccold set dead + dropped. Queries skip dead indexes (lockcmds.rs); WaitForOlderSnapshots visible in pg_blocking_pids. Stock test ric_dic_concurrent_writers; crashtest 50/50. Gaps: non-btree/temp/TOAST keep the blocking path; snapshot wait not in pg_locks/deadlock check; per-index pgstat + attstattarget not copied.
 - note (slice 1): indexcmds.rs DefineIndex concurrent phases (session ShareUpdateExclusive lock across phases, released on error; indisready/indisvalid commits; WaitForLockers; validate_index second heap scan merging missing TIDs; WaitForOlderSnapshots; failure leaves INVALID index). Not-ready indexes block HOT on their columns. Mid-statement commit cancels the after-lock-wait statement retry (also fixes procedures that COMMIT). lmgr: session lock with xact lock held jumps the queue; WaitForLockers skips own session lock. Stock test cic_concurrent_writers; crashtest 50/50. Gaps: WaitForOlderSnapshots polls 10ms, not in pg_locks, waits on VACUUM/safe CIC and idle RC xacts (xmin never advances); statement that read catalogs before phase 1 but locks after phase 2 misses the index (→ P2-42).
 - deps: P2-24
 - owns: crates/query (indexcmds.rs), crates/catalog (indisready/indisvalid/indislive updates), crates/storage (validate_index scan)
@@ -1580,7 +1581,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the 5 specs pass under scripts/isolation.sh; table_locks / lock_wait_introspection stock tests unchanged.
 
 ### P2-33 object and catalog-row locks (LOCKTAG_OBJECT, inplace-update tuple locks) — 7 specs
-- status: todo (items 1+2 done: 5/7 specs; left: intra-grant-inplace perms 7-10 → P2-43, intra-grant-inplace-db)
+- status: done (items 1+2 here; intra-grant-inplace / -db landed with P2-43)
 - note (1+2): lmgr.rs LOCKTAG_OBJECT (pg_locks object rows, objsubid always 0); catalog/objlock.rs: every pg_depend/pg_shdepend insert locks the referenced object (concurrently-dropped errors), composite column types locked; DROP path AccessExclusive on targets + dependents, retry on fresh catalogs after a wait; DROP ROLE/TABLESPACE/OWNED, REASSIGN OWNED, ALTER TABLESPACE lock as stock; pg_get_publication_tables waits and skips dropped tables. DROP OWNED revokes / REASSIGN OWNED moves tablespace grants/ownership (were skipped). heapam inplace_update waits for an updater/locker and refetches (fixed relhasindex lost to concurrent GRANT). Stock test object_lock_waits. Gaps: ALTER COLUMN TYPE skips composite table lock; CREATE OR REPLACE FUNCTION no lock on old fn; DROP after own DDL in xact does not retry; inplace update of a row modified earlier in the same command overwrites (stock errors; ponytail in heapam.rs). intra-grant-inplace-db needs age(xid) + VACUUM updating pg_database.datfrozenxid.
 - deps: —
 - owns: crates/storage/src/lmgr.rs (object lock tags), crates/catalog dependency recording / DROP, crates/query grant / inplace updates
@@ -1596,7 +1597,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: temp-schema-cleanup passes; detach-3/4 get past the cancel (rest is P2-35); a stock test cancelling/terminating another session.
 
 ### P2-35 ALTER TABLE ... DETACH PARTITION CONCURRENTLY two-phase protocol — 4 specs
-- status: doing (p2-35)
+- status: done
+- note: pg_inherits rows carry xmin; mark_inherit_detached (pending flag, upstream errors + FINALIZE hint); detach_partition(expect_pending). Statements whose snapshot sees the pending mark use a cached catalog view omitting pending partitions (CatalogSnapshot::for_snapshot in tcop with_query_ctx; RI checks re-pick with their own snapshot; plans re-planned across views). partcmds.rs: SUE on parent+partition, txn 1 marks + FK check + commits, wait for parent lockers, re-lock, finish; FINALIZE waits for older snapshots. ALTER of pending partition errors; DROP of a partition locks parent AccessExclusive. tcop: idle READ COMMITTED block drops its xmin (no cursor/portal) — fixes CIC/FINALIZE waiting on idle sessions. Stock test detach_partition_concurrently. Gaps (ponytail): all pending detaches hidden together; RR newer than mark does not route into pending partition; bound overlap ignores pending; UPDATE on pending partition skips partition constraint; PL statements keep outer view; DROP partition skips default-partition lock; P2-42 mid-statement catalog refresh does not apply the pending-detach view (restart does).
 - deps: P2-34 (detach-3/4 cancel the detach)
 - owns: crates/query/src/tablecmds.rs (detach), crates/catalog pg_inherits inhdetachpending
 - do: our DETACH CONCURRENTLY is a plain detach under AccessExclusiveLock (other sessions' SELECTs wait behind it; detach-partition-concurrently-1 hangs). Stock: ShareUpdateExclusiveLock on the parent, a first transaction marks pg_inherits.inhdetachpending and commits, WaitForLockersMultiple, a second transaction finishes; queries with a newer snapshot skip the partition; DETACH ... FINALIZE after a cancel. Upstream: tablecmds.c ATExecDetachPartition / DetachPartitionFinalize, partdesc.c (omit detach-pending partitions per snapshot), pg_inherits.c. Specs: detach-partition-concurrently-1..4.
@@ -1642,7 +1644,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the P2-40 TRUNCATE case succeeds like stock (stock test partition_routing_locks updated, DEVIATIONS entry gone); a stock test where a statement waiting on a table lock sees an index/column added by the lock holder; the three stand-ins replaced by the one path.
 
 ### P2-43 heavyweight tuple locks (LOCKTAG_TUPLE) and inplace-update tuple lock (intra-grant-inplace)
-- status: doing (p2-43)
+- status: done
+- note: lmgr TUPLE tag (tuple_lock/holds/unlock, pg_locks tuple rows; RelTag 4th field u8→u16). heapam heap_acquire_tuplock in update/delete/lock waits (stock modes, NOWAIT/SKIP LOCKED on the tuple lock); inplace update holds ExclusiveLock tuple lock through its wait. heapam::update_waiting for catalog updates (wait for lockers; `tuple concurrently updated` only if committed change). GRANT/REVOKE lock_acl_row: re-read latest row. age(xid); VACUUM vac_update_datfrozenxid (unless SKIP_DATABASE_STATS). Stock test tuple_lock_queue; crashtest 20/20; tuplelock-upgrade-no-deadlock passes too. Gaps: datfrozenxid row rewritten even if unchanged, no datminmxid/pg_xact truncation, relfrozenxid never advances; GRANT owner from catalog snapshot; tablespace/column grants skip the row lock; catalog updates always no-key.
 - deps: P2-33
 - owns: crates/storage (heapam.rs row locking / inplace update, lmgr.rs tuple tag), crates/query grant
 - do: from P2-33. intra-grant-inplace perms 7-10 need stock's heavyweight tuple locks: heap_lock_tuple / heap_update queue on LOCKTAG_TUPLE before waiting on the xmax (heapam.c heap_acquire_tuplock), heap_inplace_lock taking it, GRANT/REVOKE waiting for and re-reading a concurrently updated catalog row instead of `tuple concurrently updated`, FOR UPDATE queuing behind it, tuple-lock deadlocks. Also intra-grant-inplace-db: age(xid) and VACUUM updating pg_database.datfrozenxid (vac_update_datfrozenxid).
@@ -1656,11 +1659,26 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: rowtypes_alter's 4 hunks match; stock 0 diffs.
 
 ### P1-253 stats regress file: pg_stat_io / pg_stat_have_stats / pg_stat_lock counters (6 hunks)
-- status: doing (p1-253)
+- status: done
+- note: 4/6 hunks + shdescription; ~1416 needed REINDEX CONCURRENTLY new OID (P2-28 slice 2, same batch). Catalog DML counted in pg_stat_all_tables (queued on Transaction, folded at commit/abort/subxact end); shared catalogs flushed under db 0 (were under session db, never found). SET TABLESPACE / CLUSTER / VACUUM FULL write the new file out and drop its blocks (smgr_bulk_write). bufmgr VACUUM ring (BUFFER_USAGE_LIMIT / vacuum_buffer_usage_limit), pg_stat_io vacuum/bulkwrite/bulkread contexts; BulkInsert extends count as bulkwrite; fastpath_exceeded via stock group hash (max_locks_per_transaction), reset by pg_stat_reset_shared('lock'). Stock test pgstat_io. Gaps (ponytail): no bulkwrite/bulkread rings; fast-path emulation ignores strong-lock transfers.
 - deps: —
 - owns: crates/storage (pgstat counters, bufmgr I/O accounting), crates/query stats functions/views
 - do: regress stats, 6 hunks, all boolean checks that come out the wrong way: pg_stat_have_stats('relation', db, idx) after a drop/rollback (~line 1416), shared-buffer reads not increasing (~1599), vacuum strategy reads/reuses+evictions (~1752), bulkwrite strategy extends (~1779), pg_stat_lock fastpath_exceeded (~2020), and one at ~905. Find what each query in upstream src/test/regress/sql/stats.sql expects and port the missing accounting (pgstat_io.c, pgstat_relation.c, bufmgr.c strategy rings / freelist.c).
 - done when: stats matches; stock 0 diffs.
+
+### P2-45 REINDEX CONCURRENTLY of TOAST indexes (phased) + TOAST writes into every ready TOAST index
+- status: todo
+- deps: P2-28, P2-35
+- owns: crates/query indexcmds.rs (reindex_concurrently TOAST branch), crates/storage or wherever toast_save inserts index entries
+- do: from P2-28 slice 2. TOAST indexes still take the blocking rebuild: the phased path hung reindex-concurrently-toast because an idle session that had only run LOCK kept its snapshot xmin. P2-35 since made idle READ COMMITTED blocks drop their xmin (tcop) — check whether LOCK still takes a snapshot (stock: none, utility.c/PlannedStmtRequiresSnapshot) and fix if so. Then enable the phased path for TOAST and make TOAST inserts write into all ready TOAST indexes (stock toast_save_datum loops over toast indexes; the agent built and reverted this: cache the index list per relation to avoid a pg_index scan per toasted tuple).
+- done when: reindex-concurrently-toast passes with the phased path (writers not blocked as in stock's expected output); crashtest -n 20 passes.
+
+### P2-46 plancache regression: prepared nextval('seq') after the temp sequence is dropped and recreated
+- status: doing (p2-46)
+- deps: —
+- owns: crates/query (plan dependencies / plan_still_valid, prepared statement revalidation)
+- do: found by P2-44. Regress plancache passed at d5280628 (211/243 run) and fails on main after the P2-42 / P2-35 merges: a prepared `nextval('seq')` errors `could not open relation with OID %u` after the temp sequence is dropped and recreated. The sequence OID is a constant in the plan and the plan only tracks relations it checks permissions on (stock: PlannerGlobal.relationOids also collects regclass constants, setrefs.c record_plan_function_dependency / fix_expr_common for OID constants). Bisect d5280628..main to find what changed, then fix the root cause.
+- done when: plancache passes (FERRO_SCHEDULE with test_setup + plancache); stock test for the case.
 
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
@@ -2414,6 +2432,10 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-28 (slice 2) REINDEX / DROP INDEX CONCURRENTLY non-blocking for btree (crashtest 50/50)
+- P1-253 stats: catalog DML counts, VACUUM ring, bulkwrite extends, fastpath_exceeded in pg_stat_io/pg_stat_lock
+- P2-43 heavyweight tuple locks; GRANT re-reads locked catalog rows; age(xid); VACUUM updates datfrozenxid
+- P2-35 DETACH PARTITION CONCURRENTLY + FINALIZE (detach-partition-concurrently-1..4)
 - P2-42 statements see DDL committed while they waited for a relation lock (restart before writing); P2-40 TRUNCATE deviation gone
 - P2-28 (slice 1) btree CREATE INDEX CONCURRENTLY is a real multi-phase non-blocking build (crashtest 50/50)
 - P2-33 (items 1+2) object locks: dependency recording locks referenced objects, DROP waits (5/7 specs)

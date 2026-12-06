@@ -16,6 +16,10 @@ deadlock-soft
 deadlock-soft-2
 delete-abort-savept
 delete-abort-savept-2
+detach-partition-concurrently-1
+detach-partition-concurrently-2
+detach-partition-concurrently-3
+detach-partition-concurrently-4
 drop-index-concurrently-1
 drop-owned-grant
 eval-plan-qual-partition-prune
@@ -46,6 +50,8 @@ insert-conflict-do-update-3
 insert-conflict-do-update-4
 insert-conflict-serializable
 insert-conflict-specconflict
+intra-grant-inplace
+intra-grant-inplace-db
 lock-committed-keyupdate
 lock-committed-update
 lock-nowait
@@ -110,6 +116,7 @@ truncate-conflict
 tuplelock-conflict
 tuplelock-partition
 tuplelock-update
+tuplelock-upgrade-no-deadlock
 two-ids
 type-ddl-locking
 update-conflict-out
