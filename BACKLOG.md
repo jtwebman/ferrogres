@@ -1659,7 +1659,8 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: intra-grant-inplace and intra-grant-inplace-db pass under scripts/isolation.sh.
 
 ### P2-44 rowtypes_alter: datum version check in SQL functions, PL/pgSQL, expanded records, plan cache (wrong results)
-- status: doing (p2-44)
+- status: done
+- note: rowtypes_alter passes. clauses.rs folds I/O casts with immutable output/non-immutable input to a cstring const (EXPLAIN ::cstring); index scans check composite keys against the current rowtype after key eval; rangefuncs uses cmp_support for range subtype compare; expanded_record_identity returns an anonymous record with call-time columns; session SQL-function cache (funccache.c: key fn/argtypes/rettype/coldef/collation, reused while search_path unchanged and plan_still_valid). Gaps (ponytail): index-scan version check only at scan start; identity record does not coerce back to its named type.
 - deps: P2-41
 - owns: crates/query (sqlfunc.rs, plpgsql, expanded records, plan cache revalidation), crates/catalog/src/record.rs
 - do: regress rowtypes_alter, 4 hunks after P2-41: (1) SQL function `rta_func()` returns a pre-ALTER datum `(1,"\\x4649584d45")` instead of `row type of datum tuple was altered after the datum's creation` (CONTEXT SQL function statement 1); (2) PL/pgSQL range-of-composite block errors `comparison of arrays of type %u is not supported yet` instead of the version error at RAISE; (3) expanded_record_field_text after an ALTER inside the same query raises the version error where stock returns the value (stock's expanded record keeps its own descriptor); (4) PREPAREd statement with `$1::rta_type` shows `'...'::text` instead of `'...'::cstring` in EXPLAIN and doesn't raise the version error at EXECUTE. Upstream: heap_datum_version_mismatch_error callers, expandedrecord.c, plancache.c.
@@ -2439,6 +2440,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-44 rowtypes_alter: datum version checks in SQL functions (function plan cache), prepared index keys, ranges of composites
 - P2-28 (slice 2) REINDEX / DROP INDEX CONCURRENTLY non-blocking for btree (crashtest 50/50)
 - P1-253 stats: catalog DML counts, VACUUM ring, bulkwrite extends, fastpath_exceeded in pg_stat_io/pg_stat_lock
 - P2-43 heavyweight tuple locks; GRANT re-reads locked catalog rows; age(xid); VACUUM updates datfrozenxid
