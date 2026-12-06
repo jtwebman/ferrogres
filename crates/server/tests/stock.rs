@@ -11815,6 +11815,14 @@ fn join_removal() {
     difftest_file("join_removal.sql", include_str!("sql/join_removal.sql"), 20);
 }
 
+/// `sql/result_rtes.sql` (P1-268: FROM-less subqueries, single-row VALUES
+/// and constant functions in FROM are RESULT entries, removed where their
+/// one row changes nothing; their PlaceHolderVars move to what stays).
+#[test]
+fn result_rtes() {
+    difftest_file("result_rtes.sql", include_str!("sql/result_rtes.sql"), 30);
+}
+
 /// `sql/self_join_elim.sql` (P1-233: an inner self-join on a unique key is
 /// one scan; not across outer joins, differing row marks, the result
 /// relation or TABLESAMPLE).
