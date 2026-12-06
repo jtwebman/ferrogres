@@ -86,7 +86,7 @@ pub mod xlogrecovery;
 
 pub use control::ControlFile;
 pub use errors::{PgError, Result};
-pub use heap::{Attr, HeapScan, HeapTuple, Tid, TmFailure};
+pub use heap::{Attr, HeapScan, HeapTuple, ParallelBlocks, Tid, TmFailure};
 pub use smgr::{Fork, RelFileLocator, Smgr};
 pub use xact::{CommandId, Snapshot, SubTransactionId, Transaction};
 
@@ -173,6 +173,9 @@ pub struct Cluster {
     pins: std::sync::Mutex<std::collections::HashMap<(RelFileLocator, u32), u32>>,
     /// Running btree VACUUMs' cycle ids ([`nbtree::VacuumCycles`]).
     pub(crate) btree_vacuum: nbtree::VacuumCycles,
+    /// Parallel workers running (bgworker.c `parallel_register_count -
+    /// parallel_terminate_count`), against `max_parallel_workers`.
+    pub parallel_workers: std::sync::atomic::AtomicU32,
 }
 
 impl Cluster {
@@ -204,6 +207,7 @@ impl Cluster {
             dropped_files: Default::default(),
             pins: Default::default(),
             btree_vacuum: Default::default(),
+            parallel_workers: Default::default(),
         })
     }
 

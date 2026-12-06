@@ -594,10 +594,25 @@ pub struct Transaction {
     /// `OldestMemberMXactId` of our backend: the next multixact at our
     /// first row lock, update or delete; we are a member of none older.
     oldest_member: Cell<Option<u32>>,
+    /// A parallel worker's copy of its leader's transaction
+    /// ([`Transaction::parallel_worker`]): it reads, never writes or ends.
+    worker: bool,
+}
+
+/// What a parallel worker's transaction copies of its leader's
+/// (`SerializeTransactionState`, `SerializeComboCIDState`): the xids
+/// that count as current, the command id and the combo cids.
+#[derive(Clone, Debug)]
+pub struct ParallelXact {
+    levels: Vec<Level>,
+    cid: CommandId,
+    combos: Combos,
+    start_time: i64,
+    toast_compression: u8,
 }
 
 /// One level of a transaction (`TransactionStateData`'s xid parts).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Level {
     xid: Option<TransactionId>,
     subid: SubTransactionId,
@@ -662,7 +677,58 @@ impl Transaction {
             sxact: Cell::new(None),
             stable_xid: Cell::new(0),
             oldest_member: Cell::new(None),
+            worker: false,
         }
+    }
+
+    /// The state a parallel worker restores ([`Self::parallel_worker`]).
+    // matches src/backend/access/transam/xact.c SerializeTransactionState
+    pub fn parallel_state(&self) -> ParallelXact {
+        ParallelXact {
+            levels: self.levels.borrow().clone(),
+            cid: self.cid.get(),
+            combos: self.combos.borrow().clone(),
+            start_time: self.start_time.get(),
+            toast_compression: self.toast_compression.get(),
+        }
+    }
+
+    /// A parallel worker's transaction: the leader's xids, command id and
+    /// combo cids, for reading only (no xid, no commit or abort of its own;
+    /// its locks are its own and go when it is dropped).
+    // matches src/backend/access/transam/xact.c StartParallelWorkerTransaction
+    pub fn parallel_worker(cluster: &Arc<Cluster>, p: &ParallelXact) -> Transaction {
+        let mut x = Self::start_at(cluster, p.start_time);
+        *x.levels.get_mut() = p.levels.clone();
+        x.cid.set(p.cid);
+        *x.combos.get_mut() = p.combos.clone();
+        x.toast_compression.set(p.toast_compression);
+        x.worker = true;
+        x
+    }
+
+    /// `IsParallelWorker`.
+    pub fn is_parallel_worker(&self) -> bool {
+        self.worker
+    }
+
+    /// A parallel worker may not write (`AssignTransactionId`,
+    /// `GetCurrentCommandId(true)`).
+    fn check_not_worker(&self, depth: usize) -> Result<()> {
+        if !self.worker {
+            return Ok(());
+        }
+        Err(if self.levels.borrow()[depth].xid.is_some() {
+            error!(
+                sqlstate::INVALID_TRANSACTION_STATE,
+                "cannot modify data in a parallel worker"
+            )
+        } else {
+            error!(
+                sqlstate::INVALID_TRANSACTION_STATE,
+                "cannot assign transaction IDs during a parallel operation"
+            )
+        })
     }
 
     /// `MultiXactIdSetOldestMember`: before an operation that may put our
@@ -751,14 +817,16 @@ impl Transaction {
     /// `GetTopTransactionId`: the top transaction's xid, assigned on first
     /// use.
     pub fn top_xid(&self) -> Result<TransactionId> {
+        self.check_not_worker(0)?;
         self.assign_xid(0)
     }
 
     /// `GetCurrentTransactionId`: the current (sub)transaction's xid,
     /// assigned on first use.
     pub fn xid(&self) -> Result<TransactionId> {
-        self.writes.set(self.writes.get() + 1);
         let depth = self.levels.borrow().len() - 1;
+        self.check_not_worker(depth)?;
+        self.writes.set(self.writes.get() + 1);
         self.assign_xid(depth)
     }
 
@@ -1711,8 +1779,11 @@ pub(crate) fn end_record(
 
 impl Drop for Transaction {
     fn drop(&mut self) {
-        if !self.done.get() {
+        if !self.done.get() && !self.worker {
             let _ = self.finish(false);
+        }
+        if self.worker {
+            self.reset_xmin();
         }
         self.cluster.locks.forget_owner(self.lock_owner);
     }
