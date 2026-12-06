@@ -257,12 +257,22 @@ enum Source {
     Stored(Vec<Query>),
 }
 
-/// One prepared statement of a body.
-struct Prepared {
+/// One planned query of a statement.
+struct Step {
     planned: crate::plan::Planned,
     /// Checked at each run (`ExecCheckPermissions`).
     perms: crate::aclchk::Perms,
     command: CmdType,
+}
+
+/// One prepared statement of a body.
+struct Prepared {
+    /// What the rewriter made of the statement, in execution order
+    /// (`init_execution_state`: one `execution_state` per query); empty
+    /// for a special statement.
+    steps: Vec<Step>,
+    /// Which of `steps` sets the result (`canSetTag`).
+    tag: Option<usize>,
     /// For the final statement: the result columns, compiled over its row.
     result: Option<(Vec<ExprState>, bool, Vec<Oid>)>,
     /// A utility statement or CALL, run through SPI (`ProcessUtility` in
@@ -377,12 +387,8 @@ impl Body {
                         check_retval(&cx, None, self.rettype, cols.as_deref(), self.proc.prokind)?;
                     }
                     let p = Rc::new(Prepared {
-                        planned: crate::plan::plan(
-                            cat,
-                            &crate::analyze::empty_query(CmdType::Select),
-                        )?,
-                        perms: Default::default(),
-                        command: CmdType::Select,
+                        steps: Vec::new(),
+                        tag: None,
                         result: None,
                         special: Some(special),
                         rls_env: None,
@@ -469,15 +475,30 @@ impl Body {
         }
         crate::analyze::collate::assign_query_collations(cat, &mut query);
         let rls = crate::rowsecurity::RlsEnv::of_env(&io.env);
-        crate::rewrite::rewrite(cat, io.sp, io.dt, rls, &mut query)?;
-        let planned = crate::plan::plan(cat, &query)?;
+        // QueryRewrite: rules may make several queries (or none)
+        let (queries, tag) = crate::rewrite::query_rewrite(cat, io.sp, io.dt, rls, query)?;
+        let mut steps = Vec::new();
+        let mut has_rls = false;
+        for q in &queries {
+            if q.utility.is_some() {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "%s is not supported yet", "a utility command made by a rule here"
+                ));
+            }
+            has_rls |= q.has_row_security;
+            steps.push(Step {
+                planned: crate::plan::plan(cat, q)?,
+                perms: crate::aclchk::perms_of(q),
+                command: q.command_type,
+            });
+        }
         let p = Rc::new(Prepared {
-            perms: crate::aclchk::perms_of(&query),
-            planned,
-            command: query.command_type,
-            result,
+            steps,
+            tag,
+            result: result.filter(|_| tag.is_some()),
             special: None,
-            rls_env: query.has_row_security.then_some(rls).flatten(),
+            rls_env: has_rls.then_some(rls).flatten(),
         });
         // (planning may have run the function itself, constant folding)
         let mut stmts = self.stmts.borrow_mut();
@@ -703,7 +724,7 @@ impl SqlFnCall {
             let mut m = s.sql_fns.borrow_mut();
             if let Some((then, sp, b)) = m.0.get_mut(&key) {
                 let rels: Vec<Oid> = (b.stmts.borrow().iter())
-                    .flat_map(|p| p.perms.relids())
+                    .flat_map(|p| p.steps.iter().flat_map(|s| s.perms.relids()))
                     .collect();
                 if *sp == *io.sp
                     && (std::sync::Arc::ptr_eq(then, now) || then.plan_still_valid(now, &rels))
@@ -1034,25 +1055,41 @@ impl SqlFnCall {
                 fresh = false;
                 continue;
             }
-            if !body.readonly {
-                // CommandCounterIncrement, then a new snapshot (READ
-                // COMMITTED) or the old one with the new command id.
-                cx.xact.command_counter_increment().map_err(ctx)?;
-                if !fresh && !cx.xact_snapshot {
-                    snap = cx.xact.snapshot();
-                }
-                fresh = true;
-                snap.curcid = cx.xact.command_id(false);
-            }
             let last = i + 1 == n;
-            let rows = self
-                .run_statement(&p, cx, &io, &snap, &vals, last && !all)
-                .map_err(ctx)?;
-            if last && let Some((exprs, tuple, types)) = &p.result {
+            let mut rows = Vec::new();
+            for (k, step) in p.steps.iter().enumerate() {
+                if !body.readonly {
+                    // CommandCounterIncrement, then a new snapshot (READ
+                    // COMMITTED) or the old one with the new command id.
+                    cx.xact.command_counter_increment().map_err(ctx)?;
+                    if !fresh && !cx.xact_snapshot {
+                        snap = cx.xact.snapshot();
+                    }
+                    fresh = true;
+                    snap.curcid = cx.xact.command_id(false);
+                }
+                let r = self
+                    .run_statement(step, cx, &io, &snap, &vals, last && !all)
+                    .map_err(ctx)?;
+                if p.tag == Some(k) {
+                    rows = r;
+                }
+            }
+            if last
+                && let Some(t) = p.tag
+                && let Some((exprs, tuple, types)) = &p.result
+            {
                 self.last_types.replace(types.clone());
                 let mut res = Vec::with_capacity(rows.len());
                 // The projection evaluates over the statement's row only.
-                let pcx = ExecCx::new(cx.cluster, cx.xact, &snap, io, cx.cancel, &p.planned);
+                let pcx = ExecCx::new(
+                    cx.cluster,
+                    cx.xact,
+                    &snap,
+                    io,
+                    cx.cancel,
+                    &p.steps[t].planned,
+                );
                 for r in rows {
                     let v = exprs
                         .iter()
@@ -1071,7 +1108,7 @@ impl SqlFnCall {
     /// rows (just the first if `first_only`).
     fn run_statement(
         &self,
-        p: &Prepared,
+        p: &Step,
         cx: &ExecCx,
         io: &IoCx,
         snap: &storage::Snapshot,
