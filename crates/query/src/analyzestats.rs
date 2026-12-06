@@ -182,6 +182,7 @@ pub(crate) fn analyze_rel(
     cat: &CatalogSnapshot,
     relid: Oid,
     va_cols: &[String],
+    inh: bool,
 ) -> Result<Analyzed> {
     // do_analyze_rel: index expressions run as the owner in a
     // security-restricted operation
@@ -204,7 +205,7 @@ pub(crate) fn analyze_rel(
     // AnlIndexData: indexes with expressions (their columns' statistics,
     // unless only some columns were named) or a predicate
     let mut indexes = Vec::new();
-    for ind in cat.indexes_of(relid) {
+    for ind in cat.indexes_of(relid).filter(|_| !inh) {
         if ind.indexprs.is_none() && ind.indpred.is_none() {
             continue;
         }
@@ -230,7 +231,12 @@ pub(crate) fn analyze_rel(
     let (ext_entries, ext_rows) =
         crate::extstats_build::entries(cat, relid, &cols, default_target)?;
     let targrows = targrows.max(ext_rows);
-    let (pages, rows, totalrows, deadrows) = acquire_sample_rows(ctx, cat, relid, targrows)?;
+    let (pages, rows, totalrows, deadrows) = if inh {
+        let (rows, total) = acquire_inherited_sample_rows(ctx, cat, relid, targrows)?;
+        (0, rows, total, 0.0)
+    } else {
+        acquire_sample_rows(ctx, cat, relid, targrows)?
+    };
     let mut stats = Vec::new();
     let mut ext = Vec::new();
     let mut warnings = Vec::new();
@@ -253,7 +259,7 @@ pub(crate) fn analyze_rel(
                 s.distinct = nd as f32;
             }
             if s.valid {
-                stats.push(statistic_tuple(c, relid, &s)?);
+                stats.push(statistic_tuple(c, relid, inh, &s)?);
             }
         }
         for (ind, icols) in &indexes {
@@ -266,6 +272,7 @@ pub(crate) fn analyze_rel(
             cat,
             relid,
             &ext_entries,
+            inh,
             &rows,
             totalrows,
             &mut warnings,
@@ -349,7 +356,7 @@ fn compute_index_stats(
             let s = compute(cat, c, &refs, totalindexrows)
                 .unwrap_or_else(|_| compute_trivial_stats(c, &refs));
             if s.valid {
-                out.push(statistic_tuple(c, ind.indexrelid, &s)?);
+                out.push(statistic_tuple(c, ind.indexrelid, false, &s)?);
             }
         }
     }
@@ -411,9 +418,57 @@ fn acquire_sample_rows(
     Ok((pages as i32, rows, seen as f64, dead as f64))
 }
 
-/// The rows `acquire_sample_rows` would count as live (`totalrows`).
-pub(crate) fn count_live_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<f64> {
-    Ok(acquire_sample_rows(ctx, cat, relid, 0)?.2)
+/// `acquire_inherited_sample_rows`: the sample of a table and its
+/// descendants in the parent's column layout, and their live rows.
+// matches src/backend/commands/analyze.c acquire_inherited_sample_rows
+// ponytail: every child is sampled in full (stock splits targrows by
+// relpages), then the union is cut down at random; no foreign children.
+fn acquire_inherited_sample_rows(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    targrows: usize,
+) -> Result<(Rows, f64)> {
+    let pcols = cat.columns(relid);
+    let mut rows: Rows = Vec::new();
+    let mut total = 0.0;
+    for child in cat.find_all_inheritors(relid) {
+        let Some(cr) = cat.rel(child) else { continue };
+        if !matches!(cr.relkind, b'r' | b'm') || crate::tablecmds::others_temp(cat, ctx, child) {
+            continue;
+        }
+        let (_, crows, seen, _) = acquire_sample_rows(ctx, cat, child, targrows)?;
+        total += seen;
+        // the child's columns by name, in the parent's positions
+        let map: Vec<Option<usize>> = pcols
+            .iter()
+            .map(|p| {
+                if p.attisdropped {
+                    return None;
+                }
+                cat.attribute_by_name(child, &p.attname)
+                    .filter(|a| !a.attisdropped)
+                    .map(|a| (a.attnum - 1) as usize)
+            })
+            .collect();
+        rows.extend(crows.into_iter().map(|r| {
+            map.iter()
+                .map(|m| m.and_then(|i| r.get(i).cloned().flatten()))
+                .collect()
+        }));
+    }
+    if rows.len() > targrows {
+        let mut rng = (relid as u64) << 32 | 1;
+        let n = rows.len();
+        for i in 0..targrows {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rows.swap(i, i + (rng % (n - i) as u64) as usize);
+        }
+        rows.truncate(targrows);
+    }
+    Ok((rows, total))
 }
 
 /// The width a value takes in a heap tuple (`VARSIZE_ANY`).
@@ -853,9 +908,9 @@ fn analyze_mcv_list(
 }
 
 /// `build_statistic_tuple`.
-pub(crate) fn statistic_tuple(c: &Col, relid: Oid, s: &Stats) -> Result<Tuple> {
+pub(crate) fn statistic_tuple(c: &Col, relid: Oid, inh: bool, s: &Stats) -> Result<Tuple> {
     let a = c.att;
-    let mut t = empty_statistic(relid, a.attnum, false);
+    let mut t = empty_statistic(relid, a.attnum, inh);
     t[crate::statsimport::STANULLFRAC] = Some(Datum::from_f32(s.nullfrac));
     t[crate::statsimport::STAWIDTH] = Some(Datum::from_i32(s.width));
     t[crate::statsimport::STADISTINCT] = Some(Datum::from_f32(s.distinct));

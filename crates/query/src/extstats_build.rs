@@ -435,6 +435,7 @@ pub(crate) fn build(
     cat: &CatalogSnapshot,
     relid: Oid,
     entries: &[Entry],
+    inh: bool,
     rows: &Rows,
     totalrows: f64,
     warnings: &mut Vec<PgError>,
@@ -512,7 +513,7 @@ pub(crate) fn build(
         let n = d.attnums.len();
         let mut t: Tuple = vec![
             Some(Datum::from_oid(st.oid)),
-            Some(Datum::from_bool(false)),
+            Some(Datum::from_bool(inh)),
             None,
             None,
             None,
@@ -566,7 +567,7 @@ fn expr_stats(
         let s = compute(cat, &col, &vals, d.numrows as f64)
             .unwrap_or_else(|_| compute_trivial_stats(&col, &vals));
         if s.valid {
-            let t = statistic_tuple(&col, 0, &s)?;
+            let t = statistic_tuple(&col, 0, false, &s)?;
             out.push(Some(record::form(&stamp, &desc, &t)?));
         } else {
             out.push(None);
