@@ -3433,7 +3433,13 @@ impl<'a> Solver<'_, 'a> {
                             disabled: *disabled,
                             est: self.est.est(plan, LVL),
                             shape: Rc::new(Shape::Rel(*r, k)),
-                            pathkeys: self.useful(&rels, pks),
+                            // (a subquery scan keeps all its converted
+                            // pathkeys: set_subquery_pathlist doesn't
+                            // truncate_useless_pathkeys)
+                            pathkeys: match plan {
+                                Plan::SubqueryScan { .. } => pks,
+                                _ => self.useful(&rels, pks),
+                            },
                         }
                     })
                     .collect::<Vec<_>>(),
