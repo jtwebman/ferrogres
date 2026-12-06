@@ -353,7 +353,7 @@ impl Cluster {
             backend: None,
             ..rel
         });
-        self.buffers.lock().forget(rel);
+        self.buffers.write().forget(rel);
         self.smgr.unlink(&rel)
     }
 
@@ -1253,7 +1253,7 @@ impl Transaction {
     pub fn copy_storage(&self, src: RelFileLocator, dst: RelFileLocator) -> Result<()> {
         self.log_pending_create()?;
         let c = &self.cluster;
-        c.buffers.lock().copy_rel(&c.smgr, c.checksums(), src, dst)
+        c.buffers.write().copy_rel(&c.smgr, c.checksums(), src, dst)
     }
 
     /// Create the init fork of an unlogged relation (`smgrcreate(...,
@@ -1272,7 +1272,7 @@ impl Transaction {
     pub fn truncate_storage(&self, rel: RelFileLocator) -> Result<()> {
         self.log_pending_create()?;
         let c = &self.cluster;
-        let mut pool = c.buffers.lock();
+        let mut pool = c.buffers.write();
         if pool.needs_wal(&c.smgr, rel, crate::Fork::Main) {
             // RelationTruncate: xl_smgr_truncate {blkno, rlocator, flags},
             // flushed before the files shrink.
@@ -1414,7 +1414,7 @@ impl Transaction {
                 );
                 r.main.u32(db.oid).u32(1).u32(db.tablespace);
                 c.log(&r, true)?;
-                c.buffers.lock().forget_db(db);
+                c.buffers.write().forget_db(db);
                 let path = crate::smgr::db_path(db.tablespace, db.oid);
                 if c.smgr.remove_dir(&path).is_err() {
                     // remove_dbtablespaces: a WARNING, the commit stands.

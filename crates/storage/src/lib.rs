@@ -171,8 +171,8 @@ pub struct Cluster {
     /// page, a row an AFTER trigger is running for), by pin count: such a
     /// page can't be pruned (`ConditionalLockBufferForCleanup` fails).
     pins: std::sync::Mutex<std::collections::HashMap<(RelFileLocator, u32), u32>>,
-    /// Btree inserts vs VACUUM, per index ([`nbtree::VacuumLocks`]).
-    pub(crate) btree_vacuum: nbtree::VacuumLocks,
+    /// Running btree VACUUMs' cycle ids ([`nbtree::VacuumCycles`]).
+    pub(crate) btree_vacuum: nbtree::VacuumCycles,
 }
 
 impl Cluster {
@@ -425,7 +425,7 @@ impl Cluster {
     /// Write out a relation just rebuilt through the pool and drop its
     /// blocks ([`bufmgr::PoolGuard::bulk_flush`]).
     pub fn bulk_flush(&self, rel: RelFileLocator) -> Result<()> {
-        self.buffers.lock().bulk_flush(&self.smgr, rel, None)
+        self.buffers.write().bulk_flush(&self.smgr, rel, None)
     }
 
     /// `smgrnblocks` of any fork (0 if it doesn't exist).

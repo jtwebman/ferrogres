@@ -315,7 +315,15 @@ fn put_anywhere(
     num_pages: u32,
     other: Option<u32>,
     clear_vm: bool,
+    ssi: Option<&Transaction>,
 ) -> Result<Placed> {
+    // heap_insert's CheckForSerializableConflictIn (relation-level SIREAD
+    // locks are all a new tuple can conflict with): after the target page
+    // is locked, before the tuple goes on it, so no scan slips in between.
+    let check = || match ssi {
+        Some(x) => crate::predicate::check_conflict_in(x, &rel, None, None),
+        None => Ok(()),
+    };
     let use_fsm = bi.as_ref().is_none_or(|b| !b.skip_fsm);
     let len = t.len().next_multiple_of(8);
     // nearlyEmptyFreeSpace
@@ -357,6 +365,9 @@ fn put_anywhere(
             page::init(&mut p[..], 0);
         }
         let free = page::heap_free_space(pool.lock_page(&c.smgr, rel, Fork::Main, blk)?);
+        if need <= free {
+            check()?;
+        }
         if need <= free
             && let Some(placed) = put(pool, c, rel, blk, t, xid, clear_vm)?
         {
@@ -428,6 +439,7 @@ fn put_anywhere(
         b.current = Some(blk);
     }
     c.set_target_block(rel, blk);
+    check()?;
     Ok(put(pool, c, rel, blk, t, xid, clear_vm)?.expect("a tuple fits an empty page"))
 }
 
@@ -572,9 +584,6 @@ fn insert_opts(
     )?;
     let c = x.cluster();
     let mut pool = c.buffers.write();
-    // Only relation-level SIREAD locks matter to a new tuple; checked with
-    // the pages locked, so no scan slips in between.
-    crate::predicate::check_conflict_in(x, &rel, None, None)?;
     let at = put_anywhere(
         &mut pool,
         c,
@@ -586,6 +595,7 @@ fn insert_opts(
         1,
         None,
         true,
+        Some(x),
     )?;
     if token != 0 {
         // RelationPutHeapTuple leaves the token in place
@@ -695,6 +705,8 @@ pub fn insert_multi(
         .collect::<Result<Vec<_>>>()?;
     let c = x.cluster();
     let mut pool = c.buffers.write();
+    // heap_multi_insert: checked first only to fail early; the check that
+    // counts is the one at the end, after every page's lock was let go.
     crate::predicate::check_conflict_in(x, &rel, None, None)?;
     let save = x.target_page_free_space(rel);
     let mut out = Vec::with_capacity(tups.len());
@@ -718,6 +730,7 @@ pub fn insert_multi(
             (npages - npages_used).max(1),
             None,
             true,
+            None,
         )?;
         starting_empty = at.tid.1 == 1;
         let blk = at.tid.0;
@@ -739,6 +752,7 @@ pub fn insert_multi(
         // the page is full: let it (and its map page) go
         pool.log_touched()?;
     }
+    crate::predicate::check_conflict_in(x, &rel, None, None)?;
     Ok(out)
 }
 
@@ -1662,6 +1676,7 @@ pub fn update_wait(
                 1,
                 Some(tid.0),
                 false,
+                None,
             )?,
         };
         let new_tid = new_at.tid;

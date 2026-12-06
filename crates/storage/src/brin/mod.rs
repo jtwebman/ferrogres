@@ -424,7 +424,11 @@ fn inconsistent() -> errors::PgError {
     )
 }
 
-/// One operation under the pool lock.
+/// One operation through the pool. Writers lock pages as stock does
+/// (brin_pageops.c, brin_revmap.c): regular pages in block order, then
+/// the revmap page; the metapage before a revmap page being added. Readers
+/// copy one page at a time and start over when a concurrent update moved
+/// the tuple the revmap pointed at.
 struct Op<'a> {
     pool: &'a mut Pool,
     c: &'a Cluster,
@@ -458,6 +462,7 @@ impl<'a> Op<'a> {
         Ok(op)
     }
 
+    /// A copy of block `blk` (the held page if locked here).
     fn read(&mut self, blk: u32) -> Result<Page> {
         let mut p: Page = Box::new([0; BLCKSZ]);
         (self.pool).get(
@@ -469,6 +474,19 @@ impl<'a> Op<'a> {
             &mut p,
         )?;
         Ok(p)
+    }
+
+    /// `LockBuffer(BUFFER_LOCK_EXCLUSIVE)`: block `blk` held for change
+    /// until [`Self::unlock`] (or the guard's end); a copy of it.
+    fn lock(&mut self, blk: u32) -> Result<Page> {
+        (self.pool).lock_page(&self.c.smgr, self.ix.loc, Fork::Main, blk)?;
+        self.read(blk)
+    }
+
+    /// `LockBuffer(BUFFER_LOCK_UNLOCK)` of a block held for change (its
+    /// changes no record covered logged first, as images).
+    fn unlock(&mut self, blk: u32) -> Result<()> {
+        (self.c.buffers).unlock(self.pool, self.ix.loc, Fork::Main, blk)
     }
 
     fn page(&mut self, blk: u32) -> Result<&mut [u8; BLCKSZ]> {
@@ -495,24 +513,37 @@ impl<'a> Op<'a> {
         self.c.buffers.log(self.pool, r).map(|_| ())
     }
 
-    /// `brinGetTupleForHeapBlock`: the range's tuple and where it is.
+    /// `brinGetTupleForHeapBlock`: the range's tuple and where it is. The
+    /// revmap page is read, then the regular page; a tuple moved since
+    /// (a concurrent update) sends us back to the revmap.
     fn get_tuple(&mut self, heap_blk: u32) -> Result<Option<(Tid, Vec<u8>)>> {
         let heap_blk = heap_blk / self.ppr * self.ppr;
         let (map, idx) = revmap_pos(self.ppr, heap_blk);
         if map > self.last_revmap {
             return Ok(None);
         }
-        let Some(tid) = revmap_ptr(&self.read(map)?[..], idx) else {
-            return Ok(None);
-        };
-        let p = self.read(tid.0)?;
-        if is_regular(&p[..]) && tid.1 <= page::max_offset(&p[..]) && item_used(&p[..], tid.1) {
-            let t = nbtree::item(&p[..], tid.1);
-            if tuple_blkno(t) == heap_blk {
-                return Ok(Some((tid, t.to_vec())));
+        let mut prev = None;
+        loop {
+            let Some(tid) = revmap_ptr(&self.read(map)?[..], idx) else {
+                return Ok(None);
+            };
+            if prev == Some(tid) {
+                return Err(inconsistent());
+            }
+            prev = Some(tid);
+            let p = self.read(tid.0)?;
+            if is_regular(&p[..]) {
+                if tid.1 > page::max_offset(&p[..]) {
+                    return Ok(None);
+                }
+                if item_used(&p[..], tid.1) {
+                    let t = nbtree::item(&p[..], tid.1);
+                    if tuple_blkno(t) == heap_blk {
+                        return Ok(Some((tid, t.to_vec())));
+                    }
+                }
             }
         }
-        Err(inconsistent())
     }
 
     /// `revmap_extend_and_get_blkno` (`brinRevmapExtend`).
@@ -524,38 +555,46 @@ impl<'a> Op<'a> {
         Ok(())
     }
 
-    /// `revmap_physical_extend`.
+    /// `revmap_physical_extend`: one more revmap page, with the metapage
+    /// locked first; the block it takes is evacuated first if it holds
+    /// tuples, and the caller tries again.
     fn physical_extend(&mut self) -> Result<()> {
-        let map = self.last_revmap + 1;
+        let m = self.lock(METAPAGE_BLKNO)?;
+        let last = u32_at(&m[..], META + 12);
+        if last != self.last_revmap {
+            // someone else extended it
+            self.last_revmap = last;
+            return self.unlock(METAPAGE_BLKNO);
+        }
+        let map = last + 1;
         if map < self.nblocks()? {
-            let p = self.read(map)?;
-            if !page::is_new(&p[..]) && !is_regular(&p[..]) {
-                return Err(error!(
-                    sqlstate::INDEX_CORRUPTED,
-                    "unexpected page type 0x%04X in BRIN index \"%s\" block %u",
-                    page_type(&p[..]) as u32,
-                    &self.ix.name,
-                    map
-                ));
-            }
-            // brin_start_evacuating_page / brin_evacuate_page
-            if !page::is_new(&p[..]) && (1..=page::max_offset(&p[..])).any(|o| item_used(&p[..], o))
-            {
-                let f = page_flags(&p[..]) | EVACUATE_PAGE;
-                put16(&mut self.page(map)?[..], SPECIAL + 4, f);
-                // MarkBufferDirtyHint: not logged
-                self.pool.skip_wal(self.ix.loc, Fork::Main, map);
-                for off in 1..=page::max_offset(&p[..]) {
-                    if item_used(&p[..], off) {
-                        let t = nbtree::item(&p[..], off).to_vec();
-                        self.doupdate(tuple_blkno(&t), (map, off), &t, &t)?;
-                    }
-                }
-                return Ok(());
-            }
+            self.lock(map)?;
         } else {
-            self.pool
-                .extend(&self.c.smgr, self.ix.loc, Fork::Main, |_| {})?;
+            let (blk, _) = (self.pool).extend(&self.c.smgr, self.ix.loc, Fork::Main, |_| {})?;
+            if blk != map {
+                // extended by someone else since we looked: start over
+                self.pool.unlock_unlogged(self.ix.loc, Fork::Main, blk);
+                return self.unlock(METAPAGE_BLKNO);
+            }
+        }
+        let p = self.read(map)?;
+        if !page::is_new(&p[..]) && !is_regular(&p[..]) {
+            return Err(error!(
+                sqlstate::INDEX_CORRUPTED,
+                "unexpected page type 0x%04X in BRIN index \"%s\" block %u",
+                page_type(&p[..]) as u32,
+                &self.ix.name,
+                map
+            ));
+        }
+        if !page::is_new(&p[..]) && (1..=page::max_offset(&p[..])).any(|o| item_used(&p[..], o)) {
+            // brin_start_evacuating_page
+            let f = page_flags(&p[..]) | EVACUATE_PAGE;
+            put16(&mut self.page(map)?[..], SPECIAL + 4, f);
+            // MarkBufferDirtyHint: not logged
+            self.pool.skip_wal(self.ix.loc, Fork::Main, map);
+            self.unlock(METAPAGE_BLKNO)?;
+            return self.evacuate_page(map);
         }
         page_init(&mut self.page(map)?[..], PAGETYPE_REVMAP);
         set_last_revmap(&mut self.page(METAPAGE_BLKNO)?[..], map);
@@ -575,33 +614,104 @@ impl<'a> Op<'a> {
             map,
             crate::xlog::REGBUF_WILL_INIT,
         );
-        self.log(&r)
+        self.log(&r)?;
+        self.unlock(map)?;
+        self.unlock(METAPAGE_BLKNO)
     }
 
-    /// `brin_getinsertbuffer`: a page with room for `size` bytes (the
-    /// cached target block, else the FSM's choice, else a new page:
-    /// returns true).
-    fn insert_buffer(&mut self, _old: Option<u32>, size: usize) -> Result<(u32, bool)> {
+    /// `brin_evacuate_page`: move every tuple off block `blk` (locked,
+    /// marked for evacuation; let go first), one update at a time.
+    fn evacuate_page(&mut self, blk: u32) -> Result<()> {
+        self.unlock(blk)?;
+        let mut off = 1;
+        loop {
+            let p = self.read(blk)?;
+            // someone may have extended the revmap over it meanwhile
+            if !is_regular(&p[..]) || off > page::max_offset(&p[..]) {
+                return Ok(());
+            }
+            if item_used(&p[..], off) {
+                let t = nbtree::item(&p[..], off).to_vec();
+                if !self.doupdate(tuple_blkno(&t), (blk, off), &t, &t)? {
+                    continue; // retry
+                }
+            }
+            off += 1;
+        }
+    }
+
+    /// `brin_getinsertbuffer`: a block with room for `size` bytes, locked
+    /// (the cached target block, else the FSM's choice, else a new one:
+    /// `true`), and the block `old` (if any) locked too, in block order.
+    /// `None`: `old` is no regular page any more (start over). A new block
+    /// is locked before `old`, a lower one: no one else knows of it yet.
+    fn insert_buffer(&mut self, old: Option<u32>, size: usize) -> Result<Option<(u32, bool)>> {
         let loc = self.ix.loc;
         let n = self.nblocks()?;
         let mut newblk = self.c.target_block(loc).filter(|&b| b < n);
         if newblk.is_none() {
             newblk = crate::freespace::get_page_with_free_space(self.pool, self.c, loc, size)?;
         }
-        while let Some(blk) = newblk {
-            if blk >= n {
-                break;
+        loop {
+            let (blk, extended) = match newblk {
+                Some(b) => (b, false),
+                None => {
+                    let (b, _) = self.pool.extend(&self.c.smgr, loc, Fork::Main, |_| {})?;
+                    (b, true)
+                }
+            };
+            if let Some(o) = old
+                && o < blk
+                && !is_regular(&self.lock(o)?[..])
+            {
+                self.unlock(o)?;
+                if extended {
+                    self.give_up_new(blk)?;
+                }
+                return Ok(None);
             }
-            let free = free_space(&self.read(blk)?[..]);
+            let free = if extended {
+                MAX_ITEM_SIZE
+            } else {
+                free_space(&self.lock(blk)?[..])
+            };
             if free >= size {
                 self.c.set_target_block(loc, blk);
-                return Ok((blk, false));
+                if let Some(o) = old
+                    && o > blk
+                {
+                    self.lock(o)?;
+                }
+                return Ok(Some((blk, extended)));
+            }
+            if extended {
+                self.give_up_new(blk)?;
+                return Err(error!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "index row size %zu exceeds maximum %zu for index \"%s\"",
+                    size,
+                    free,
+                    &self.ix.name
+                ));
+            }
+            if Some(blk) != old {
+                self.unlock(blk)?;
+            }
+            if let Some(o) = old
+                && o <= blk
+            {
+                self.unlock(o)?;
             }
             newblk = crate::freespace::record_and_get(self.pool, self.c, loc, blk, free, size)?;
         }
-        let (blk, _) = self.pool.extend(&self.c.smgr, loc, Fork::Main, |_| {})?;
-        self.c.set_target_block(loc, blk);
-        Ok((blk, true))
+    }
+
+    /// `brin_initialize_empty_new_buffer`: a new block (locked) we won't
+    /// use made an empty regular page, let go and put in the FSM.
+    fn give_up_new(&mut self, blk: u32) -> Result<()> {
+        page_init(&mut self.page(blk)?[..], PAGETYPE_REGULAR);
+        self.unlock(blk)?;
+        self.record_extended(blk)
     }
 
     /// After using an extended page: `RecordPageWithFreeSpace` of what is
@@ -626,11 +736,11 @@ impl<'a> Op<'a> {
         Ok(())
     }
 
-    /// `brin_doinsert`.
+    /// `brin_doinsert`: the regular page, then the revmap page.
     fn doinsert(&mut self, heap_blk: u32, t: &[u8]) -> Result<Tid> {
         self.too_big(t.len())?;
         self.revmap_extend(heap_blk)?;
-        let (blk, extended) = self.insert_buffer(None, t.len())?;
+        let (blk, extended) = self.insert_buffer(None, t.len())?.expect("no old page");
         let p = self.page(blk)?;
         if extended {
             page_init(&mut p[..], PAGETYPE_REGULAR);
@@ -643,6 +753,7 @@ impl<'a> Op<'a> {
         })?;
         let (map, _) = revmap_pos(self.ppr, heap_blk);
         let ppr = self.ppr;
+        self.lock(map)?;
         set_revmap_ptr(&mut self.page(map)?[..], ppr, heap_blk, Some((blk, off)));
         let mut main = Vec::with_capacity(10);
         main.extend_from_slice(&heap_blk.to_le_bytes());
@@ -660,6 +771,8 @@ impl<'a> Op<'a> {
             .extend_from_slice(t);
         r.block(1, self.ix.loc, Fork::Main, map, 0);
         self.log(&r)?;
+        self.unlock(blk)?;
+        self.unlock(map)?;
         if extended {
             self.record_extended(blk)?;
         }
@@ -667,39 +780,70 @@ impl<'a> Op<'a> {
     }
 
     /// `brin_doupdate`: replace `orig` at `old` by `new`; false if `old`
-    /// no longer holds `orig`.
+    /// no longer holds `orig` (or no longer has the room it seemed to).
+    /// The old page (and a new one, in block order), then the revmap page.
     fn doupdate(&mut self, heap_blk: u32, old: Tid, orig: &[u8], new: &[u8]) -> Result<bool> {
         self.too_big(new.len())?;
         self.revmap_extend(heap_blk)?;
+        // the caller's samepage, from a look without the lock
         let op = self.read(old.0)?;
-        if !is_regular(&op[..])
+        let samepage = is_regular(&op[..])
+            && page_flags(&op[..]) & EVACUATE_PAGE == 0
+            && can_samepage(&op[..], orig.len(), new.len());
+        let (newblk, extended) = if samepage {
+            self.lock(old.0)?;
+            (None, false)
+        } else {
+            match self.insert_buffer(Some(old.0), new.len())? {
+                None => return Ok(false),
+                Some((b, _)) if b == old.0 => (None, false),
+                Some((b, e)) => (Some(b), e),
+            }
+        };
+        let op = self.read(old.0)?;
+        let changed = !is_regular(&op[..])
             || old.1 > page::max_offset(&op[..])
             || page::item_id(&op[..], old.1).flags != page::LP_NORMAL
-            || nbtree::item(&op[..], old.1) != orig
+            || nbtree::item(&op[..], old.1) != orig;
+        if changed
+            || (page_flags(&op[..]) & EVACUATE_PAGE == 0
+                && can_samepage(&op[..], orig.len(), new.len()))
         {
-            return Ok(false);
-        }
-        if page_flags(&op[..]) & EVACUATE_PAGE == 0 && can_samepage(&op[..], orig.len(), new.len())
-        {
-            if !overwrite_item(&mut self.page(old.0)?[..], old.1, new) {
-                return Err(error!(
-                    sqlstate::INTERNAL_ERROR,
-                    "failed to replace BRIN tuple"
-                ));
+            if !changed {
+                if !overwrite_item(&mut self.page(old.0)?[..], old.1, new) {
+                    return Err(error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "failed to replace BRIN tuple"
+                    ));
+                }
+                let mut r = self.record(xlog::SAMEPAGE_UPDATE, old.1.to_le_bytes().to_vec());
+                r.block(
+                    0,
+                    self.ix.loc,
+                    Fork::Main,
+                    old.0,
+                    crate::xlog::REGBUF_STANDARD,
+                )
+                .extend_from_slice(new);
+                self.log(&r)?;
             }
-            let mut r = self.record(xlog::SAMEPAGE_UPDATE, old.1.to_le_bytes().to_vec());
-            r.block(
-                0,
-                self.ix.loc,
-                Fork::Main,
-                old.0,
-                crate::xlog::REGBUF_STANDARD,
-            )
-            .extend_from_slice(new);
-            self.log(&r)?;
-            return Ok(true);
+            self.unlock(old.0)?;
+            if let Some(nb) = newblk {
+                if extended {
+                    self.give_up_new(nb)?;
+                } else {
+                    self.unlock(nb)?;
+                }
+            }
+            return Ok(!changed);
         }
-        let (blk, extended) = self.insert_buffer(Some(old.0), new.len())?;
+        let Some(blk) = newblk else {
+            // not the room the caller saw: start over
+            self.unlock(old.0)?;
+            return Ok(false);
+        };
+        let (map, _) = revmap_pos(self.ppr, heap_blk);
+        self.lock(map)?;
         delete_no_compact(&mut self.page(old.0)?[..], old.1)?;
         let p = self.page(blk)?;
         if extended {
@@ -711,7 +855,6 @@ impl<'a> Op<'a> {
                 "failed to add BRIN tuple to new page"
             )
         })?;
-        let (map, _) = revmap_pos(self.ppr, heap_blk);
         let ppr = self.ppr;
         set_revmap_ptr(&mut self.page(map)?[..], ppr, heap_blk, Some((blk, off)));
         let mut main = Vec::with_capacity(14);
@@ -739,49 +882,64 @@ impl<'a> Op<'a> {
             crate::xlog::REGBUF_STANDARD,
         );
         self.log(&r)?;
+        self.unlock(map)?;
+        self.unlock(blk)?;
+        self.unlock(old.0)?;
         if extended {
             self.record_extended(blk)?;
         }
         Ok(true)
     }
 
-    /// `brinRevmapDesummarizeRange`.
+    /// `brinRevmapDesummarizeRange`. ponytail: the regular page is locked
+    /// before the revmap page (stock locks them the other way round, the
+    /// reverse of its updates'), and the pointer checked again under both.
     fn desummarize(&mut self, heap_blk: u32) -> Result<bool> {
         let (map, idx) = revmap_pos(self.ppr, heap_blk);
         if map > self.last_revmap {
             return Ok(true);
         }
-        let Some(tid) = revmap_ptr(&self.read(map)?[..], idx) else {
+        loop {
+            let Some(tid) = revmap_ptr(&self.read(map)?[..], idx) else {
+                return Ok(true);
+            };
+            let p = self.lock(tid.0)?;
+            if !is_regular(&p[..]) {
+                self.unlock(tid.0)?;
+                return Ok(false);
+            }
+            if revmap_ptr(&self.lock(map)?[..], idx) != Some(tid) {
+                self.unlock(map)?;
+                self.unlock(tid.0)?;
+                continue;
+            }
+            if tid.1 > page::max_offset(&p[..]) || !item_used(&p[..], tid.1) {
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "corrupted BRIN index: inconsistent range map"
+                ));
+            }
+            let ppr = self.ppr;
+            set_revmap_ptr(&mut self.page(map)?[..], ppr, heap_blk, None);
+            delete_no_compact(&mut self.page(tid.0)?[..], tid.1)?;
+            let mut main = Vec::with_capacity(10);
+            main.extend_from_slice(&ppr.to_le_bytes());
+            main.extend_from_slice(&heap_blk.to_le_bytes());
+            main.extend_from_slice(&tid.1.to_le_bytes());
+            let mut r = self.record(xlog::DESUMMARIZE, main);
+            r.block(0, self.ix.loc, Fork::Main, map, 0);
+            r.block(
+                1,
+                self.ix.loc,
+                Fork::Main,
+                tid.0,
+                crate::xlog::REGBUF_STANDARD,
+            );
+            self.log(&r)?;
+            self.unlock(map)?;
+            self.unlock(tid.0)?;
             return Ok(true);
-        };
-        let p = self.read(tid.0)?;
-        if !is_regular(&p[..]) {
-            return Ok(false);
         }
-        if tid.1 > page::max_offset(&p[..]) || !item_used(&p[..], tid.1) {
-            return Err(error!(
-                sqlstate::INDEX_CORRUPTED,
-                "corrupted BRIN index: inconsistent range map"
-            ));
-        }
-        let ppr = self.ppr;
-        set_revmap_ptr(&mut self.page(map)?[..], ppr, heap_blk, None);
-        delete_no_compact(&mut self.page(tid.0)?[..], tid.1)?;
-        let mut main = Vec::with_capacity(10);
-        main.extend_from_slice(&ppr.to_le_bytes());
-        main.extend_from_slice(&heap_blk.to_le_bytes());
-        main.extend_from_slice(&tid.1.to_le_bytes());
-        let mut r = self.record(xlog::DESUMMARIZE, main);
-        r.block(0, self.ix.loc, Fork::Main, map, 0);
-        r.block(
-            1,
-            self.ix.loc,
-            Fork::Main,
-            tid.0,
-            crate::xlog::REGBUF_STANDARD,
-        );
-        self.log(&r)?;
-        Ok(true)
     }
 }
 
@@ -793,7 +951,7 @@ fn xid(x: &Transaction) -> u32 {
 /// 0 and an `XLOG_BRIN_CREATE_INDEX` record.
 pub fn create(x: &Transaction, ix: &BrinIndex, ppr: u32) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     if pool.nblocks(&c.smgr, ix.loc, Fork::Main)? != 0 {
         pool.truncate(&c.smgr, ix.loc)?;
     }
@@ -817,7 +975,7 @@ pub fn create(x: &Transaction, ix: &BrinIndex, ppr: u32) -> Result<()> {
 
 /// `brinbuildempty`: the metapage only (logged whole).
 pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork, ppr: u32) -> Result<()> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     pool.extend(&c.smgr, loc, fork, |p| meta_init(p, ppr, CURRENT_VERSION))?;
     Ok(())
 }
@@ -858,13 +1016,13 @@ pub fn stats(c: &Cluster, ix: &BrinIndex) -> Result<(u32, u32)> {
 /// `brinGetTupleForHeapBlock`: the summary tuple of the range holding
 /// `heap_blk` and its TID.
 pub fn get_tuple(c: &Cluster, ix: &BrinIndex, heap_blk: u32) -> Result<Option<(Tid, Vec<u8>)>> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     Op::new(&mut pool, c, ix, 0)?.get_tuple(heap_blk)
 }
 
 /// Every range's tuple, for ranges starting below `nblocks` (a scan).
 pub fn ranges(c: &Cluster, ix: &BrinIndex, nblocks: u32) -> Result<(u32, Vec<Option<Vec<u8>>>)> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.share();
     let mut op = Op::new(&mut pool, c, ix, 0)?;
     let ppr = op.ppr;
     let mut out = Vec::new();
@@ -879,7 +1037,7 @@ pub fn ranges(c: &Cluster, ix: &BrinIndex, nblocks: u32) -> Result<(u32, Vec<Opt
 /// `brin_doinsert`: a new tuple for the range at `heap_blk`.
 pub fn insert_tuple(x: &Transaction, ix: &BrinIndex, heap_blk: u32, t: &[u8]) -> Result<Tid> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     Op::new(&mut pool, c, ix, xid(x))?.doinsert(heap_blk, t)
 }
 
@@ -894,7 +1052,7 @@ pub fn update_tuple(
     new: &[u8],
 ) -> Result<bool> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     Op::new(&mut pool, c, ix, xid(x))?.doupdate(heap_blk, old, orig, new)
 }
 
@@ -902,7 +1060,7 @@ pub fn update_tuple(
 /// to the FSM; the index's relcache invalidation (its `pg_class` update)
 /// forgets the insert target block.
 pub fn finish_build(c: &Cluster, ix: &BrinIndex) -> Result<()> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     if let Some(blk) = c.target_block(ix.loc) {
         let mut op = Op::new(&mut pool, c, ix, 0)?;
         let free = nbtree::free_space(&op.read(blk)?[..]);
@@ -917,7 +1075,7 @@ pub fn finish_build(c: &Cluster, ix: &BrinIndex) -> Result<()> {
 /// its upper levels. (ponytail: an uninitialized page, left by a crash
 /// after extension, isn't initialized here.)
 pub fn vacuum_scan(c: &Cluster, ix: &BrinIndex) -> Result<()> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut op = Op::new(&mut pool, c, ix, 0)?;
     for blk in 0..op.nblocks()? {
         let p = op.read(blk)?;
@@ -931,7 +1089,7 @@ pub fn vacuum_scan(c: &Cluster, ix: &BrinIndex) -> Result<()> {
 /// `brinRevmapDesummarizeRange` (true: done).
 pub fn desummarize(x: &Transaction, ix: &BrinIndex, heap_blk: u32) -> Result<bool> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     Op::new(&mut pool, c, ix, xid(x))?.desummarize(heap_blk)
 }
 

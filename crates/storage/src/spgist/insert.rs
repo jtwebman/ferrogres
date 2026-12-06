@@ -992,7 +992,7 @@ fn rel<'a>(pool: &'a mut Pool, c: &'a Cluster, ix: &'a SpgIndex, fork: Fork, xid
 /// `spgbuildempty`: the init fork of an unlogged index (or a TRUNCATEd
 /// index's new main fork).
 pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork) -> Result<()> {
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     pool.extend(&c.smgr, loc, fork, init_meta)?;
     pool.extend(&c.smgr, loc, fork, |p| init_page(p, SPGIST_LEAF))?;
     pool.extend(&c.smgr, loc, fork, |p| {
@@ -1019,7 +1019,7 @@ fn init(r: &mut Rel, have: u32) -> Result<()> {
 /// when done.
 pub fn build(x: &Transaction, ix: &SpgIndex, rows: Vec<(Tid, Vec<Option<Datum>>)>) -> Result<f64> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     // log_newpage_range(page_std): stale bytes in free space aren't logged
     pool.standard_pages(ix.loc);
     // a REINDEXed or TRUNCATEd index's new file has build_empty's pages

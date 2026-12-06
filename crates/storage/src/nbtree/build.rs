@@ -231,7 +231,8 @@ pub fn build(
         }
     }
     let pages = w.uppershutdown(allequalimage)?;
-    let mut pool = c.buffers.lock();
+    // (a new file no one else reads or writes yet)
+    let mut pool = c.buffers.write();
     let have = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
     for (blk, p) in pages.iter().enumerate() {
         let p = p.as_ref().expect("every block written");

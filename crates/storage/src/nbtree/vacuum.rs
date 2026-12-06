@@ -8,9 +8,11 @@
 //! parents left with no other child) are unlinked, and deleted pages go
 //! to the index's FSM once no snapshot can still reach them.
 //!
-//! The writer holds the pool lock throughout, so there is no concurrent
-//! split to backtrack for (`btpo_cycleid`) and the descent stack stays
-//! valid.
+//! Inserts run meanwhile: pages are locked as stock locks them (one leaf
+//! at a time; deletion locks the leaf, then its parent, or the left
+//! sibling, target and right sibling, then the metapage), and a split of
+//! a page the scan already passed is caught by its cycle id
+//! (`btpo_cycleid`, [`super::VacuumCycles`]) and gone back to.
 
 use super::*;
 use crate::Transaction;
@@ -48,29 +50,21 @@ pub fn bulk_delete(
     dead: &HashSet<Tid>,
     prior: Option<Stats>,
 ) -> Result<Stats> {
-    vacuum_scan(x, ix, Some(dead), prior.unwrap_or_default())
+    let mut cb = |t: Tid| dead.contains(&t);
+    vacuum_scan(x, ix, Some(&mut cb), prior.unwrap_or_default())
 }
 
 /// The heap TIDs of every leaf entry, as `validate_index`'s bulk delete
 /// (index.c `validate_index_callback`, which keeps them all) collects
-/// them. Under the pool lock throughout, like [`bulk_delete`]: no split
-/// moves entries past the scan.
+/// them: a VACUUM scan, so entries a concurrent split moves are not
+/// missed.
 pub fn all_heap_tids(x: &Transaction, ix: &BtIndex) -> Result<HashSet<Tid>> {
-    let c = x.cluster();
-    let _vac = c.btree_vacuum.exclusive(ix.loc);
-    let mut pool = c.buffers.share();
     let mut out = HashSet::new();
-    let n = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
-    let mut p = new_page();
-    for blk in BTREE_METAPAGE + 1..n {
-        pool.get(&c.smgr, c.checksums(), ix.loc, Fork::Main, blk, &mut p)?;
-        if page::is_new(&p[..]) || ignore(&p[..]) || !is_leaf(&p[..]) {
-            continue;
-        }
-        for off in first_data_key(&p[..])..=page::max_offset(&p[..]) {
-            out.extend(heap_tids(item(&p[..], off)));
-        }
-    }
+    let mut cb = |t: Tid| {
+        out.insert(t);
+        false
+    };
+    vacuum_scan(x, ix, Some(&mut cb), Stats::default())?;
     Ok(out)
 }
 
@@ -127,10 +121,10 @@ fn needs_cleanup(x: &Transaction, ix: &BtIndex) -> Result<bool> {
 /// `_bt_set_cleanup_info`.
 fn set_cleanup_info(x: &Transaction, ix: &BtIndex, num_delpages: u32) -> Result<()> {
     let c = x.cluster();
-    let _vac = c.btree_vacuum.exclusive(ix.loc);
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let mut r = rel(x, &mut pool, ix);
-    let (mut mp, _) = r.meta()?;
+    let mut mp = r.lock(BTREE_METAPAGE)?;
+    read_meta(&mp[..], &ix.name)?;
     if u32_at(&mp[..], META + 24) == num_delpages {
         return Ok(());
     }
@@ -174,7 +168,10 @@ fn removable(c: &Cluster, safexid: u64, oldest: crate::TransactionId) -> bool {
 
 /// What a scan keeps (`BTVacState`).
 struct Vac<'d> {
-    dead: Option<&'d HashSet<Tid>>,
+    /// The bulk delete's callback: whether a heap TID goes.
+    dead: Option<&'d mut dyn FnMut(Tid) -> bool>,
+    /// This scan's cycle id.
+    cycleid: u16,
     stats: Stats,
     /// Pages this scan deleted, with their safexids (`pendingpages`).
     pending: Vec<(u32, u64)>,
@@ -185,16 +182,15 @@ struct Vac<'d> {
 fn vacuum_scan(
     x: &Transaction,
     ix: &BtIndex,
-    dead: Option<&HashSet<Tid>>,
+    dead: Option<&mut dyn FnMut(Tid) -> bool>,
     prior: Stats,
 ) -> Result<Stats> {
     let c = x.cluster();
-    // (dropped after the pool: no insert meets a page held here)
-    let _vac = c.btree_vacuum.exclusive(ix.loc);
-    let mut pool = c.buffers.lock();
-    let mut r = rel(x, &mut pool, ix);
+    let cycle = c.btree_vacuum.start(ix)?;
+    let mut pool = c.buffers.write();
     let mut v = Vac {
         dead,
+        cycleid: cycle.id,
         stats: Stats {
             num_index_tuples: 0.0,
             pages_deleted: 0,
@@ -207,15 +203,18 @@ fn vacuum_scan(
     let mut blk = BTREE_METAPAGE + 1;
     let mut num_pages;
     loop {
-        num_pages = r.pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
+        num_pages = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
         if blk >= num_pages {
             break;
         }
         while blk < num_pages {
-            vacuum_page(&mut r, &mut v, blk)?;
+            vacuum_page(&mut rel(x, &mut pool, ix), &mut v, blk)?;
+            // (every page let go)
+            pool.log_touched()?;
             blk += 1;
         }
     }
+    let mut r = rel(x, &mut pool, ix);
     v.stats.num_pages = num_pages;
     // _bt_pendingfsm_finalize
     let oldest = c.oldest_nonremovable(Some(x));
@@ -237,77 +236,112 @@ fn record_free(r: &mut Rel, blk: u32) -> Result<()> {
     crate::freespace::record(r.pool, r.c, r.ix.loc, blk, BLCKSZ - 1)
 }
 
-/// `btvacuumpage`.
-fn vacuum_page(r: &mut Rel, v: &mut Vac, blk: u32) -> Result<()> {
+/// `btvacuumpage`: page `scanblk` (exclusively locked; stock's cleanup
+/// lock), then the pages a split during this scan moved its entries to
+/// that the scan already passed (`backtrack_to`). Every page is let go by
+/// the end.
+fn vacuum_page(r: &mut Rel, v: &mut Vac, scanblk: u32) -> Result<()> {
     let c = r.c;
     let ix = r.ix;
-    let mut raw = new_page();
-    r.pool
-        .get(&c.smgr, c.checksums(), ix.loc, Fork::Main, blk, &mut raw)?;
-    if page::is_new(&raw[..]) || recyclable(c, &raw[..], v.oldest) {
-        record_free(r, blk)?;
-        v.stats.pages_deleted += 1;
-        v.stats.pages_free += 1;
-        return Ok(());
-    }
-    let p = r.read(blk)?;
-    let flags = opaque_flags(&p[..]);
-    if flags & BTP_DELETED != 0 {
-        v.stats.pages_deleted += 1;
-        return Ok(());
-    }
-    if flags & BTP_HALF_DEAD != 0 {
-        return pagedel(r, v, blk);
-    }
-    if !is_leaf(&p[..]) {
-        return Ok(());
-    }
-    let (minoff, maxoff) = (first_data_key(&p[..]), page::max_offset(&p[..]));
-    let mut live = 0usize;
-    if let Some(dead) = v.dead {
-        let mut deletable = Vec::new();
-        let mut updatable: Vec<(u16, Vec<u16>, Vec<Tid>)> = Vec::new();
-        for off in minoff..=maxoff {
-            let it = item(&p[..], off);
-            if !is_posting(it) {
-                if heap_tid(it).is_some_and(|t| dead.contains(&t)) {
-                    deletable.push(off);
-                    v.stats.tuples_removed += 1.0;
-                } else {
-                    live += 1;
+    let mut blk = scanblk;
+    loop {
+        let mut attempt_pagedel = false;
+        let mut backtrack_to = P_NONE;
+        let mut p = new_page();
+        p.copy_from_slice(&r.pool.lock_page(&c.smgr, ix.loc, Fork::Main, blk)?[..]);
+        let new = page::is_new(&p[..]);
+        if !new {
+            // _bt_checkpage
+            read_page(r.pool, c, ix, blk)?;
+        }
+        let flags = if new { 0 } else { opaque_flags(&p[..]) };
+        if blk != scanblk
+            && (new
+                || !is_leaf(&p[..])
+                || flags & (BTP_HALF_DEAD | BTP_DELETED) != 0
+                || cycleid_of(&p[..]) != v.cycleid)
+        {
+            // (a page in an inconsistent state stock only LOGs)
+            return r.unlock(blk);
+        }
+        if new || recyclable(c, &p[..], v.oldest) {
+            record_free(r, blk)?;
+            v.stats.pages_deleted += 1;
+            v.stats.pages_free += 1;
+        } else if flags & BTP_DELETED != 0 {
+            v.stats.pages_deleted += 1;
+        } else if flags & BTP_HALF_DEAD != 0 {
+            attempt_pagedel = true;
+        } else if is_leaf(&p[..]) {
+            if v.cycleid != 0
+                && cycleid_of(&p[..]) == v.cycleid
+                && flags & BTP_SPLIT_END == 0
+                && !is_rightmost(&p[..])
+                && opaque_next(&p[..]) < scanblk
+            {
+                backtrack_to = opaque_next(&p[..]);
+            }
+            // ponytail: a page of this cycle with nothing to delete keeps
+            // its cycle id (stock clears it as a hint); a later VACUUM
+            // with the same id only looks at it again.
+            let (minoff, maxoff) = (first_data_key(&p[..]), page::max_offset(&p[..]));
+            let mut live = 0usize;
+            if let Some(dead) = v.dead.as_mut() {
+                let mut deletable = Vec::new();
+                let mut updatable: Vec<(u16, Vec<u16>, Vec<Tid>)> = Vec::new();
+                for off in minoff..=maxoff {
+                    let it = item(&p[..], off);
+                    if !is_posting(it) {
+                        if heap_tid(it).is_some_and(&mut **dead) {
+                            deletable.push(off);
+                            v.stats.tuples_removed += 1.0;
+                        } else {
+                            live += 1;
+                        }
+                        continue;
+                    }
+                    // btreevacuumposting
+                    let n = nposting(it);
+                    let mut gone: Vec<u16> = Vec::new();
+                    let mut keep: Vec<Tid> = Vec::new();
+                    for k in 0..n {
+                        let t = posting_tid(it, k);
+                        if dead(t) {
+                            gone.push(k as u16);
+                        } else {
+                            keep.push(t);
+                        }
+                    }
+                    v.stats.tuples_removed += gone.len() as f64;
+                    live += keep.len();
+                    if keep.is_empty() {
+                        deletable.push(off);
+                    } else if !gone.is_empty() {
+                        updatable.push((off, gone, keep));
+                    }
                 }
-                continue;
+                if !deletable.is_empty() || !updatable.is_empty() {
+                    delitems_vacuum(r, blk, &p[..], &deletable, &updatable)?;
+                }
+            } else {
+                live = (minoff..=maxoff).count();
             }
-            // btreevacuumposting
-            let n = nposting(it);
-            let gone: Vec<u16> = (0..n)
-                .filter(|&k| dead.contains(&posting_tid(it, k)))
-                .map(|k| k as u16)
-                .collect();
-            let keep: Vec<Tid> = (0..n)
-                .filter(|&k| !gone.contains(&(k as u16)))
-                .map(|k| posting_tid(it, k))
-                .collect();
-            v.stats.tuples_removed += gone.len() as f64;
-            live += keep.len();
-            if keep.is_empty() {
-                deletable.push(off);
-            } else if !gone.is_empty() {
-                updatable.push((off, gone, keep));
+            if minoff > page::max_offset(&r.read(blk)?[..]) {
+                attempt_pagedel = blk == scanblk;
+            } else {
+                v.stats.num_index_tuples += live as f64;
             }
         }
-        if !deletable.is_empty() || !updatable.is_empty() {
-            delitems_vacuum(r, blk, &p[..], &deletable, &updatable)?;
+        if attempt_pagedel {
+            pagedel(r, v, blk)?;
+        } else {
+            r.unlock(blk)?;
         }
-    } else {
-        live = (minoff..=maxoff).count();
+        if backtrack_to == P_NONE {
+            return Ok(());
+        }
+        blk = backtrack_to;
     }
-    if minoff > page::max_offset(&r.read(blk)?[..]) {
-        pagedel(r, v, blk)?;
-    } else {
-        v.stats.num_index_tuples += live as f64;
-    }
-    Ok(())
 }
 
 /// `_bt_delitems_vacuum`, as `btree_xlog_vacuum` replays it.
@@ -366,98 +400,70 @@ fn leftsib_splitflag(r: &Rel, leftsib: u32, target: u32) -> Result<bool> {
     Ok(opaque_next(&p[..]) == target && opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0)
 }
 
-/// `_bt_pagedel`: delete the empty leaf `blk` (and the parents it was
-/// the only child of), then its right sibling if that is empty too.
+/// `_bt_pagedel`: delete the empty leaf `scanblk` (held for change; let
+/// go by the end, like every page locked here) and the parents it was
+/// the only child of, then its right sibling if that is empty too.
 fn pagedel(r: &mut Rel, v: &mut Vac, scanblk: u32) -> Result<()> {
     let mut leafblk = scanblk;
     let mut stack: Option<Vec<(u32, u16)>> = None;
     loop {
         let p = r.read(leafblk)?;
         let flags = opaque_flags(&p[..]);
-        if !is_leaf(&p[..]) || flags & BTP_DELETED != 0 {
-            return Ok(());
-        }
-        if is_rightmost(&p[..])
+        // (a half-dead internal page or a deleted one: stock LOGs it)
+        if !is_leaf(&p[..])
+            || flags & BTP_DELETED != 0
+            || is_rightmost(&p[..])
             || flags & BTP_ROOT != 0
             || first_data_key(&p[..]) <= page::max_offset(&p[..])
             || flags & BTP_INCOMPLETE_SPLIT != 0
         {
-            return Ok(());
+            return r.unlock(leafblk);
         }
         if flags & BTP_HALF_DEAD == 0 {
             let Some(stack) = stack.as_mut() else {
-                // The path to the leaf, by its high key.
-                if leftsib_splitflag(r, opaque_prev(&p[..]), leafblk)? {
+                // The path to the leaf, by its high key, searched with
+                // the leaf let go (then locked again and looked at anew).
+                let hikey = item(&p[..], P_HIKEY).to_vec();
+                let leftsib = opaque_prev(&p[..]);
+                r.unlock(leafblk)?;
+                if leftsib_splitflag(r, leftsib, leafblk)? {
                     return Ok(());
                 }
                 let (_, m) = r.meta()?;
-                let mut key = mkscankey(r.ix, item(&p[..], P_HIKEY), m.allequalimage)?;
+                let mut key = mkscankey(r.ix, &hikey, m.allequalimage)?;
                 key.nextkey = false;
                 key.backward = true;
                 let Some((_, _, s)) = r.search(&key, false)? else {
                     return Ok(());
                 };
                 stack = Some(s);
+                r.lock(leafblk)?;
                 continue;
             };
             if !mark_page_halfdead(r, leafblk, stack)? {
-                return Ok(());
+                return r.unlock(leafblk);
             }
         }
         let mut rightsib_empty = false;
         while opaque_flags(&r.read(leafblk)?[..]) & BTP_HALF_DEAD != 0 {
             if !unlink_halfdead_page(r, v, leafblk, scanblk, &mut rightsib_empty)? {
-                return Ok(());
+                return r.unlock(leafblk);
             }
         }
         let rightsib = opaque_next(&r.read(leafblk)?[..]);
+        r.unlock(leafblk)?;
         if !rightsib_empty {
             return Ok(());
         }
+        r.lock(rightsib)?;
         leafblk = rightsib;
     }
 }
 
-/// `_bt_getstackbuf`: the parent of `child` at `stack[level]` (moved
-/// right if need be) and the offset of its downlink; the entry is updated.
-/// A split of these pages a crash left is finished first.
-fn getstackbuf(
-    r: &mut Rel,
-    stack: &mut [(u32, u16)],
-    level: usize,
-    child: u32,
-) -> Result<Option<(u32, u16)>> {
-    let (mut blk, mut start) = stack[level];
-    loop {
-        let p = r.read(blk)?;
-        if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
-            r.lock(blk)?;
-            r.finish_split(blk, &stack[..level])?;
-            continue;
-        }
-        if !ignore(&p[..]) {
-            let (minoff, maxoff) = (first_data_key(&p[..]), page::max_offset(&p[..]));
-            let start = start.clamp(minoff, maxoff.max(minoff));
-            let found = (start..=maxoff)
-                .chain(minoff..start)
-                .find(|&off| downlink(item(&p[..], off)) == child);
-            if let Some(off) = found {
-                stack[level] = (blk, off);
-                return Ok(Some((blk, off)));
-            }
-        }
-        if is_rightmost(&p[..]) {
-            return Ok(None);
-        }
-        blk = opaque_next(&p[..]);
-        start = P_HIKEY;
-    }
-}
-
-/// `_bt_lock_subtree_parent`: the page and offset of the downlink to
-/// remove for deleting `child` (at depth `level + 1` of `stack`), going up
-/// while a parent has `child` as its only downlink (`topparent` and
-/// `topparentrightsib` follow).
+/// `_bt_lock_subtree_parent`: the page (held for change) and offset of
+/// the downlink to remove for deleting `child` (at depth `level + 1` of
+/// `stack`), going up while a parent has `child` as its only downlink
+/// (`topparent` and `topparentrightsib` follow). The leaf stays locked.
 fn lock_subtree_parent(
     r: &mut Rel,
     child: u32,
@@ -466,14 +472,18 @@ fn lock_subtree_parent(
     topparent: &mut u32,
     topparentrightsib: &mut u32,
 ) -> Result<Option<(u32, u16)>> {
-    let Some((parent, poff)) = getstackbuf(r, stack, level, child)? else {
+    let (blk, start) = stack[level];
+    // _bt_getstackbuf: locked, moved right if need be
+    let Some((parent, poff, p)) = r.getstackbuf(blk, start, child, &stack[..level])? else {
+        // (stock LOGs "failed to re-find parent key")
         return Ok(None);
     };
-    let p = r.read(parent)?;
+    stack[level] = (parent, poff);
     let maxoff = page::max_offset(&p[..]);
     if poff < maxoff {
         return Ok(Some((parent, poff)));
     }
+    r.unlock(parent)?;
     if poff != first_data_key(&p[..]) || is_rightmost(&p[..]) || level == 0 {
         return Ok(None);
     }
@@ -486,10 +496,12 @@ fn lock_subtree_parent(
 }
 
 /// `_bt_mark_page_halfdead`: remove the downlink to the subtree that
-/// holds the leaf and mark the leaf half-dead.
+/// holds the leaf (held for change, and kept) and mark the leaf
+/// half-dead; the parent is locked after the leaf and let go.
 fn mark_page_halfdead(r: &mut Rel, leafblk: u32, stack: &mut [(u32, u16)]) -> Result<bool> {
     let mut lp = r.read(leafblk)?;
     let leafrightsib = opaque_next(&lp[..]);
+    // _bt_rightsib_halfdeadflag
     if opaque_flags(&r.read(leafrightsib)?[..]) & BTP_HALF_DEAD != 0 {
         return Ok(false);
     }
@@ -510,6 +522,7 @@ fn mark_page_halfdead(r: &mut Rel, leafblk: u32, stack: &mut [(u32, u16)]) -> Re
     };
     let mut pp = r.read(pblk)?;
     if downlink(item(&pp[..], poffset + 1)) != topparentrightsib {
+        r.unlock(pblk)?;
         return Ok(false);
     }
     // Inserts that would have gone to the leaf now go to its right
@@ -546,11 +559,16 @@ fn mark_page_halfdead(r: &mut Rel, leafblk: u32, stack: &mut [(u32, u16)]) -> Re
             (1, pblk, std, Vec::new()),
         ],
     )?;
+    r.unlock(pblk)?;
     Ok(true)
 }
 
 /// `_bt_unlink_halfdead_page`: unlink the top page of the half-dead
-/// leaf's subtree from its siblings and mark it deleted.
+/// leaf's subtree from its siblings and mark it deleted. The leaf (held
+/// for change) is let go first; then locked again before the others if
+/// it isn't the target, and they are: the left sibling, the target, the
+/// right sibling, the metapage. The leaf is held at the end (and let go
+/// on `false`).
 fn unlink_halfdead_page(
     r: &mut Rel,
     v: &mut Vac,
@@ -566,29 +584,37 @@ fn unlink_halfdead_page(
     };
     let mut lp = r.read(leafblk)?;
     let top = tid_block(item(&lp[..], P_HIKEY));
-    let (leafleftsib, leafrightsib) = (opaque_prev(&lp[..]), opaque_next(&lp[..]));
+    let (mut leafleftsib, mut leafrightsib) = (opaque_prev(&lp[..]), opaque_next(&lp[..]));
+    r.unlock(leafblk)?;
     let (target, mut leftsib, targetlevel) = if top == INVALID_BLOCK {
         (leafblk, leafleftsib, 0)
     } else {
         let tp = r.read(top)?;
         (top, opaque_prev(&tp[..]), opaque_level(&tp[..]))
     };
+    if target != leafblk {
+        lp = r.lock(leafblk)?;
+        (leafleftsib, leafrightsib) = (opaque_prev(&lp[..]), opaque_next(&lp[..]));
+    }
     let mut lbuf = None;
     if leftsib != P_NONE {
-        let mut l = r.read(leftsib)?;
+        let mut l = r.lock(leftsib)?;
         while opaque_flags(&l[..]) & BTP_DELETED != 0 || opaque_next(&l[..]) != target {
-            if is_rightmost(&l[..])
+            let valid = !(is_rightmost(&l[..])
                 || opaque_flags(&l[..]) & BTP_DELETED != 0
-                || leftsib == opaque_next(&l[..])
-            {
+                || leftsib == opaque_next(&l[..]));
+            r.unlock(leftsib)?;
+            leftsib = opaque_next(&l[..]);
+            if !valid {
+                // (stock LOGs "valid left sibling for deletion target
+                // could not be located")
                 return Ok(false);
             }
-            leftsib = opaque_next(&l[..]);
-            l = r.read(leftsib)?;
+            l = r.lock(leftsib)?;
         }
         lbuf = Some(l);
     }
-    let mut tp = r.read(target)?;
+    let mut tp = r.lock(target)?;
     let tflags = opaque_flags(&tp[..]);
     if is_rightmost(&tp[..]) || tflags & (BTP_ROOT | BTP_DELETED) != 0 {
         return Err(corrupt(
@@ -605,6 +631,16 @@ fn unlink_halfdead_page(
         ));
     }
     let leaftopparent = if target == leafblk {
+        if first_data_key(&tp[..]) <= page::max_offset(&tp[..])
+            || !is_leaf(&tp[..])
+            || tflags & BTP_HALF_DEAD == 0
+        {
+            return Err(corrupt(
+                "target leaf page changed status unexpectedly",
+                target,
+                r.ix,
+            ));
+        }
         INVALID_BLOCK
     } else {
         if first_data_key(&tp[..]) != page::max_offset(&tp[..]) || is_leaf(&tp[..]) {
@@ -620,16 +656,27 @@ fn unlink_halfdead_page(
         }
     };
     let rightsib = opaque_next(&tp[..]);
-    let mut rp = r.read(rightsib)?;
+    let mut rp = r.lock(rightsib)?;
     if opaque_prev(&rp[..]) != target {
+        // (stock LOGs "right sibling's left-link doesn't match")
+        if lbuf.is_some() {
+            r.unlock(leftsib)?;
+        }
+        r.unlock(rightsib)?;
+        if target != leafblk {
+            r.unlock(target)?;
+        }
         return Ok(false);
     }
     *rightsib_empty = first_data_key(&rp[..]) > page::max_offset(&rp[..]);
     let mut meta = None;
     if leftsib == P_NONE && is_rightmost(&rp[..]) {
-        let (mp, m) = r.meta()?;
+        let mp = r.lock(BTREE_METAPAGE)?;
+        let m = read_meta(&mp[..], &r.ix.name)?;
         if m.fastlevel <= targetlevel + 1 {
             meta = Some((mp, m));
+        } else {
+            r.unlock(BTREE_METAPAGE)?;
         }
     }
     let std = |r: &Rel, b: u32| crate::xlog::REGBUF_STANDARD | r.unlogged(b);
@@ -660,6 +707,7 @@ fn unlink_halfdead_page(
     set_cycleid(&mut tp[..], 0);
     r.write(target, &tp[..])?;
     let mut info = XLOG_BTREE_UNLINK_PAGE;
+    let has_meta = meta.is_some();
     if let Some((mut mp, mut m)) = meta {
         (m.fastroot, m.fastlevel) = (rightsib, targetlevel);
         write_meta(&mut mp[..], &m);
@@ -675,6 +723,16 @@ fn unlink_halfdead_page(
     main.extend_from_slice(&safexid.to_le_bytes());
     main.u32(leafleftsib).u32(leafrightsib).u32(leaftopparent);
     r.log(info, main, blocks)?;
+    if has_meta {
+        r.unlock(BTREE_METAPAGE)?;
+    }
+    if leftsib != P_NONE {
+        r.unlock(leftsib)?;
+    }
+    r.unlock(rightsib)?;
+    if target != leafblk {
+        r.unlock(target)?;
+    }
     v.stats.pages_newly_deleted += 1;
     if target <= scanblk {
         v.stats.pages_deleted += 1;
