@@ -5412,7 +5412,9 @@ impl Planner<'_, '_> {
                 relid != 0 && cat.indexes_of(relid).any(|i| i.indpred.is_some())
             })
             .collect();
+        let next_param = Cell::new(nparams);
         let b = Builder {
+            next_param: &next_param,
             partial: &partial_idx,
             cat,
             plans: &plans,
@@ -5434,7 +5436,9 @@ impl Planner<'_, '_> {
         // the cheapest partial path, for partial aggregation
         self.partial = partial.map(|s| b.build(&s));
         self.pw_input = pw_top.map(|(s, keys, colls)| (b.build(&s), keys, colls));
-        Ok(b.build(&best.shape))
+        let plan = b.build(&best.shape);
+        self.g.nparams = next_param.get();
+        Ok(plan)
     }
 }
 
@@ -5789,6 +5793,8 @@ struct Builder<'b> {
     kids: &'b [partwise::Kid],
     /// The relations with a partial index.
     partial: &'b BTreeSet<usize>,
+    /// The next executor parameter.
+    next_param: &'b Cell<usize>,
 }
 
 /// A PlaceHolderVar a join computes: its Var's `(varno, attno)`, its
@@ -5877,6 +5883,71 @@ fn project_extra(child: Plan, extra: Vec<Expr>) -> Plan {
 }
 
 impl Builder<'_> {
+    /// A LATERAL VALUES or function scan `r` under a nested loop: its
+    /// path is parameterized by the outer side, so the join clauses
+    /// movable into it go to its quals (`get_baserel_parampathinfo`,
+    /// `join_clause_is_movable_into`), the outer columns they read as
+    /// parameters (`replace_nestloop_params`). Not a LEFT join's filters.
+    #[allow(clippy::too_many_arguments)]
+    fn push_lateral_quals(
+        &self,
+        inner: &mut Plan,
+        r: usize,
+        outer: &BTreeSet<usize>,
+        jointype: JoinType,
+        joinqual: &mut Vec<Expr>,
+        qual: &mut Vec<Expr>,
+        params: &mut Vec<(usize, Expr)>,
+    ) {
+        let (Plan::ValuesScan { qual: scan, .. } | Plan::FunctionScan { qual: scan, .. }) = inner
+        else {
+            return;
+        };
+        let movable = |c: &Expr| {
+            (c.vars().iter()).all(|v| v.varlevelsup > 0 || v.varno == r || outer.contains(&v.varno))
+                && !func_volatility(self.cat, c, b'v')
+        };
+        let mut lists: Vec<&mut Vec<Expr>> = match jointype {
+            JoinType::Inner => vec![joinqual, qual],
+            JoinType::Left | JoinType::Semi | JoinType::Anti => vec![joinqual],
+            _ => Vec::new(),
+        };
+        for list in lists.iter_mut() {
+            let (moved, kept): (Vec<Expr>, Vec<Expr>) = std::mem::take(&mut **list)
+                .into_iter()
+                .partition(|c| movable(c));
+            **list = kept;
+            for mut c in moved {
+                crate::nodes::read::map_vars(&mut c, 0, &mut |v, depth| {
+                    if v.varlevelsup != 0 || depth != 0 || v.varno == r {
+                        return None;
+                    }
+                    let found = params.iter().find(|(_, e)| {
+                        matches!(e, Expr::Var(x) if (x.varno, x.varattno) == (v.varno, v.varattno))
+                    });
+                    let id = match found {
+                        Some((id, _)) => *id,
+                        None => {
+                            let id = self.next_param.get();
+                            self.next_param.set(id + 1);
+                            params.push((id, Expr::Var(v.clone())));
+                            id
+                        }
+                    };
+                    Some(Expr::Param(Param {
+                        paramkind: ParamKind::Exec,
+                        paramid: id,
+                        paramtype: v.vartype,
+                        paramtypmod: v.vartypmod,
+                        paramcollid: v.varcollid,
+                        location: Loc(-1),
+                    }))
+                });
+                scan.push(c);
+            }
+        }
+    }
+
     fn exprs(&self, ids: &[usize]) -> Vec<Expr> {
         ids.iter().map(|&i| self.clauses[i].clone()).collect()
     }
@@ -6245,20 +6316,8 @@ impl Builder<'_> {
                             inner_unique: *unique,
                         }
                     }
-                    Method::Nest | Method::NestMat | Method::NestParam { .. } => Plan::NestLoop {
-                        jointype: *jointype,
-                        outer: Box::new(outer),
-                        inner: Box::new(if *method == Method::NestMat {
-                            Plan::Material {
-                                child: Box::new(inner),
-                                for_merge: false,
-                            }
-                        } else {
-                            inner
-                        }),
-                        joinqual,
-                        qual,
-                        params: match si.unmemo() {
+                    Method::Nest | Method::NestMat | Method::NestParam { .. } => {
+                        let mut params = match si.unmemo() {
                             Shape::Param(_, pp) => pp.params.clone(),
                             _ => {
                                 // the LATERAL references the outer side supplies
@@ -6270,13 +6329,45 @@ impl Builder<'_> {
                                     .cloned()
                                     .collect()
                             }
-                        },
-                        rows: match method {
-                            Method::NestParam { rows } => Some(*rows),
-                            _ => None,
-                        },
-                        inner_unique: *unique,
-                    },
+                        };
+                        let mut inner = inner;
+                        if *method == Method::Nest
+                            && let Shape::Rel(r, _) = &**si
+                            && self.lparams.contains_key(r)
+                        {
+                            let o = shape_rels(so);
+                            let (jq, q) = (&mut joinqual, &mut qual);
+                            self.push_lateral_quals(
+                                &mut inner,
+                                *r,
+                                &o,
+                                *jointype,
+                                jq,
+                                q,
+                                &mut params,
+                            );
+                        }
+                        Plan::NestLoop {
+                            jointype: *jointype,
+                            outer: Box::new(outer),
+                            inner: Box::new(if *method == Method::NestMat {
+                                Plan::Material {
+                                    child: Box::new(inner),
+                                    for_merge: false,
+                                }
+                            } else {
+                                inner
+                            }),
+                            joinqual,
+                            qual,
+                            params,
+                            rows: match method {
+                                Method::NestParam { rows } => Some(*rows),
+                                _ => None,
+                            },
+                            inner_unique: *unique,
+                        }
+                    }
                 };
                 self.with_phvs(join, &shape_rels(so), &shape_rels(si))
             }
