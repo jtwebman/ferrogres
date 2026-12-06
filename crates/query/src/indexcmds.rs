@@ -1093,7 +1093,11 @@ pub(crate) fn commit_and_restart(
     let s = ctx.session;
     let end = s.xact_end.as_ref().expect("checked by the caller");
     let base = s.catalog_base.borrow().clone();
-    let ddl = base.zip(ours.map(std::sync::Arc::new));
+    // (procedural code, as an index expression's, may have changed them)
+    let ours = ours
+        .map(std::sync::Arc::new)
+        .or_else(|| s.take_changed_catalog());
+    let ddl = base.zip(ours);
     let latest = end.end(ctx.xact, true, ddl, types::datetime::current_timestamp());
     s.stats.borrow_mut().at_eoxact(latest.is_ok());
     let latest = latest?;
@@ -2662,6 +2666,8 @@ pub(crate) fn build_index(
 ) -> Result<CatalogSnapshot> {
     let ind = cat.index(index).unwrap().clone();
     let heap = ind.indrelid;
+    let on_session =
+        (ctx.session.catalog.borrow().as_deref()).is_some_and(|s| std::ptr::eq(s, cat));
     // index_build and friends: index expressions run as the table's owner
     // in a security-restricted operation.
     // matches src/backend/catalog/index.c index_build, index_create
@@ -2803,7 +2809,14 @@ pub(crate) fn build_index(
         .get("autovacuum")
         .and_then(|v| crate::utility::guc_bool(&v))
         .unwrap_or(true);
-    let mut snap = cat.index_update_stats(x, heap, true, stats.heap_tuples, autovacuum)?;
+    // procedural code in the index expressions changed the catalogs the
+    // build ran on (the session's, as in a concurrent build's own
+    // transaction): the stats go on top
+    let changed = on_session
+        .then(|| ctx.session.take_changed_catalog())
+        .flatten();
+    let base = changed.as_deref().unwrap_or(cat);
+    let mut snap = base.index_update_stats(x, heap, true, stats.heap_tuples, autovacuum)?;
     snap = snap.index_update_stats(x, index, false, ntuples, autovacuum)?;
     if stats.broken_hot_chain && !reindex {
         snap = snap.set_index_checkxmin(x, index)?;
@@ -3740,8 +3753,14 @@ fn reindex_concurrently(
     // Phase 2: wait out the writers that may not know the copies, then
     // build each from what a new snapshot sees; writers insert from now on
     wait_all(storage::lmgr::SHARE)?;
+    // ReindexPinRelations: index expressions and predicates run below, so
+    // the session-locked relations stay open (CheckTableNotInUse sees
+    // them; session locks don't conflict with their own holder)
+    let pinned: Vec<Oid> = heaps.iter().chain(&olds).chain(&news).copied().collect();
     for &new in &news {
+        let held = ctx.session.hold_rels(pinned.clone());
         let built = build_index(ctx, &cat, new, false, true)?;
+        drop(held);
         let ready = built.set_index_ready(x, new)?;
         cat = commit_and_restart(ctx, Some(ready))?;
     }
@@ -3749,7 +3768,9 @@ fn reindex_concurrently(
     // add what a reference snapshot sees and each lacks
     wait_all(storage::lmgr::SHARE)?;
     for &new in &news {
+        let held = ctx.session.hold_rels(pinned.clone());
         let limit = validate_index(ctx, &cat, new)?;
+        drop(held);
         cat = commit_and_restart(ctx, None)?;
         x.wait_for_older_snapshots(limit)?;
     }

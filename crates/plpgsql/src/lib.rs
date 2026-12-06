@@ -64,6 +64,8 @@ struct Cached {
 #[derive(Default)]
 pub struct State {
     funcs: HashMap<(Oid, Vec<Oid>, Oid, Oid), Cached>,
+    /// The signatures the validator gave (`comp::compile`), per function.
+    sigs: HashMap<Oid, (catalog::PgProc, String)>,
     /// `unnamed_portal_count` (portalmem.c).
     pub unnamed_portals: u32,
     /// The cursors FOR loops run over (`portalPinned`), innermost last.

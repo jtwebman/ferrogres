@@ -272,7 +272,25 @@ pub fn compile(
     };
     let mut c = Compiler::new(cat, sp, src, props);
     c.check_syntax = for_validator;
-    let r = compile_body(&mut c, p, call, for_validator, is_trigger, is_event_trigger);
+    let mut r = compile_body(&mut c, p, call, for_validator, is_trigger, is_event_trigger);
+    // The validator's compile is cached under the hash key of a plain call
+    // without collation (funccache.c compute_function_hashkey), so such a
+    // call keeps the signature format_procedure gave under CREATE's
+    // search_path (an index build's restricted one would qualify it).
+    if let Ok(f) = &mut r {
+        crate::with_state(session, |st| {
+            if for_validator {
+                st.sigs.insert(p.oid, (p.clone(), f.fn_signature.clone()));
+            } else if let Some(call) = call
+                && call.inputcollid == 0
+                && call.argtypes == p.proargtypes.as_slice()
+                && let Some((q, sig)) = st.sigs.get(&p.oid)
+                && q == p
+            {
+                f.fn_signature = sig.clone();
+            }
+        });
+    }
     let line = c.sc.latest_lineno.get();
     // Stock's validator compile fills the function cache, so a call
     // after CREATE doesn't compile (or warn) again.
