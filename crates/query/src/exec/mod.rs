@@ -565,6 +565,12 @@ pub enum Node {
     RecursiveUnion(Box<RecursiveUnion>),
     /// A node counted by EXPLAIN ANALYZE.
     Instr(Box<instr::InstrNode>),
+    /// A Gather whose worker part the leader runs: `before` are the
+    /// advisory locks held when it started.
+    Gather {
+        before: Vec<(storage::lmgr::RelTag, i32)>,
+        child: Box<Node>,
+    },
 }
 
 /// INTERSECT/EXCEPT over two sorted inputs (`setop_retrieve_sorted`).
@@ -1131,7 +1137,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         // ponytail: no workers yet; the leader runs the parallel plan
         // alone, a parallel scan there returning every row (and a Gather
         // Merge's child is sorted already).
-        Plan::Gather { child, .. } => init(cx, child)?,
+        // matches parallel worker exit: its advisory xact locks go away
+        // (ponytail: no lock-group owner; released when the part runs dry).
+        Plan::Gather { child, .. } => Node::Gather {
+            before: cx.xact.advisory_locks(),
+            child: Box::new(init(cx, child)?),
+        },
         Plan::Sort {
             keys,
             presorted,
@@ -1620,6 +1631,7 @@ impl<'a> Node {
     fn set_bound(&mut self, n: Option<i64>) {
         match self {
             Node::Instr(i) => i.inner.set_bound(n),
+            Node::Gather { child, .. } => child.set_bound(n),
             Node::Sort { sort, .. } => sort.set_bound(n),
             Node::IncSort(s) => s.set_bound(n),
             Node::Result {
@@ -1653,6 +1665,7 @@ impl<'a> Node {
             | Node::Subquery { child, .. } => child.current_tid(),
             Node::Append { children, cur } => children.get(*cur)?.current_tid(),
             Node::Instr(i) => i.inner.current_tid(),
+            Node::Gather { child, .. } => child.current_tid(),
             _ => None,
         }
     }
@@ -1664,6 +1677,7 @@ impl<'a> Node {
             Node::Limit { child, .. } | Node::Subquery { child, .. } => child.locked_tids(),
             Node::Result { child: Some(c), .. } => c.locked_tids(),
             Node::Instr(i) => i.inner.locked_tids(),
+            Node::Gather { child, .. } => child.locked_tids(),
             _ => Vec::new(),
         }
     }
@@ -1796,6 +1810,13 @@ impl<'a> Node {
                 }
             },
             Node::Instr(i) => i.next(cx),
+            Node::Gather { before, child } => {
+                let r = child.next(cx)?;
+                if r.is_none() {
+                    cx.xact.release_advisory_since(before);
+                }
+                Ok(r)
+            }
             Node::NestLoop(n) => n.next(cx),
             Node::HashJoin(n) => n.next(cx),
             Node::MergeJoin(n) => n.next(cx),

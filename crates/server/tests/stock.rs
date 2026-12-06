@@ -8521,6 +8521,42 @@ fn deadlocks() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-38: an advisory xact lock taken inside a parallel worker part (a
+/// parallel-safe alias of pg_advisory_xact_lock, debug_parallel_query) goes
+/// away when the part ends; one taken by the leader stays. Same replies as
+/// stock.
+#[test]
+fn advisory_lock_in_worker() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (
+            0,
+            Run(
+                "create function lock_excl(bigint) returns int language internal as 'pg_advisory_xact_lock_int8' strict parallel safe",
+            ),
+        ),
+        (0, Run("begin")),
+        (1, Run("begin")),
+        (0, Run("set debug_parallel_query = on")),
+        (0, Run("select lock_excl(1)")),
+        (0, Run("set debug_parallel_query = off")),
+        (0, Run("select lock_excl(2)")),
+        (1, Run("select pg_try_advisory_xact_lock(1)")),
+        (1, Run("select pg_try_advisory_xact_lock(2)")),
+        (0, Run("rollback")),
+        (1, Run("rollback")),
+        (0, Run("drop function lock_excl(bigint)")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(a.iter().any(|l| l.contains("t")) && a.iter().any(|l| l.contains("f")), "{}", a.join("\n"));
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// P2-23: concurrent writers wait, then READ COMMITTED rechecks the newest
 /// row version (EvalPlanQual): UPDATE recomputes from it and skips a row
 /// that no longer qualifies, DELETE and SELECT FOR UPDATE follow it, MERGE

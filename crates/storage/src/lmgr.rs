@@ -632,6 +632,16 @@ impl Transaction {
             .collect()
     }
 
+    /// A parallel worker's exit: release the advisory xact locks taken
+    /// since `before` (an [`Transaction::advisory_locks`] snapshot).
+    pub fn release_advisory_since(&self, before: &[(RelTag, i32)]) {
+        for (t, m) in self.advisory_locks() {
+            if !before.contains(&(t, m)) {
+                self.unlock_tag(t, m);
+            }
+        }
+    }
+
     /// Until [`Transaction::take_lock_retry`], a relation lock taken
     /// before the statement writes anything (same command id, same
     /// nesting) asks for the statement to start over if the relation
