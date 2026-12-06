@@ -16,6 +16,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 Decisions that need a human. Agents: add here, then work on something else.
 
+- Q4. zstd page images in WAL (P2-3b). Stock is built with `-Dzstd=enabled`, so a stock server with `wal_compression = zstd` writes full-page images we can't decompress: our crash recovery of its WAL stops with stock's "could not restore image ... compressed with zstd not supported by build" (an error, never a silent skip). pglz and lz4 are done without dependencies (types crate). Options: (a) the `zstd` crate (C libzstd via `cc`/pkg-config: fast, complete, a native build dependency, not WASM-friendly); (b) `ruzstd` (pure Rust decoder only, ~small, WASM-friendly; enough for redo, and for `pg_basebackup`/`COPY` decompression later); (c) write our own zstd frame decoder in the types crate (~1500 lines: FSE/Huffman tables, sequences; no dependency, the most work); (d) leave it unsupported (users who set `wal_compression = zstd` on stock can't have us recover that WAL). Recommendation: (b), or (c) if no new dependencies at all is the rule.
 
 Answered:
 - Q3. ICU collations: (b) implement the Unicode Collation Algorithm in Rust with generated CLDR root tables (no ICU dependency, WASM-friendly), root first, then attributes/tailorings. Tasks P1-244, P1-245.
