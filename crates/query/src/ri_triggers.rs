@@ -938,6 +938,18 @@ pub(crate) fn initial_check(cx: &ExecCx, con: Oid) -> Result<()> {
     let i = info(cat, con)?;
     let (fk_rel, pk_rel) = (i.con.conrelid, i.con.confrelid);
     let fk_names: Vec<(String, Oid)> = i.fk.iter().map(|&a| att(cat, fk_rel, a)).collect();
+    // the planner of the check query opens both tables' indexes (get_relation_info)
+    if let Some(env) = cx.io.env {
+        for rel in [fk_rel, pk_rel] {
+            for ix in cat.indexes_of(rel).filter(|i| i.indislive) {
+                env.xact.lock_relation(
+                    cat.db.oid,
+                    ix.indexrelid,
+                    parser::ast::ACCESS_SHARE_LOCK,
+                )?;
+            }
+        }
+    }
     // No outer join for PERIOD keys (validateForeignKeyConstraint).
     if i.period.is_some() {
         return check_each(cx, &i, &fk_names);

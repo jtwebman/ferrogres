@@ -524,6 +524,8 @@ struct Altered<'a> {
     /// The stored generated columns among `newvals`: their expressions read
     /// the new row, so other changed columns are substituted in.
     gen_attnums: Vec<i16>,
+    /// The lock level the statement took (AlterTableGetLockLevel).
+    lockmode: i32,
     /// SET TABLESPACE: moved in phase 3.
     new_tablespace: Option<Oid>,
     /// Statistics objects ALTER COLUMN TYPE drops and creates again.
@@ -1419,6 +1421,7 @@ fn alter_table_rec(
         verify: Vec::new(),
         verify_fks: Vec::new(),
         gen_attnums: Vec::new(),
+        lockmode: alter_table_lock_level(&stmt.cmds),
         new_tablespace,
         stats_rebuild: Vec::new(),
         rebuild: Default::default(),
@@ -2711,6 +2714,17 @@ fn exec_cmd<'a>(
             }
             let attnum = att.attnum;
             let old = tab.cur.attribute_options(x, relid, attnum, "attoptions")?;
+            // ignore a spuriously passed reserved version (the DEBUG1 message is not sent)
+            let defs: Vec<_> = (defs.into_iter())
+                .filter(|d| d.defnamespace.is_some() || d.defname != "pg_attver")
+                .collect();
+            // transformRelOptions with no valid namespaces (reloptions.c)
+            if !reset && let Some(ns) = defs.iter().find_map(|d| d.defnamespace.as_ref()) {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "unrecognized parameter namespace \"%s\"", ns
+                ));
+            }
             // transformRelOptions, then attribute_reloptions's validation
             // (without the reserved version item)
             let mut items: Vec<String> = (old.iter())
@@ -2838,6 +2852,9 @@ fn exec_cmd<'a>(
             tab.cur = tab.cur.set_reloptions(x, relid, &opts)?;
             // ATExecSetRelOptions: the toast. options go to the TOAST table
             let toast = tab.cur.rel(relid).unwrap().reltoastrelid;
+            if toast != 0 {
+                crate::lockcmds::lock_rel(ctx, toast, tab.lockmode)?;
+            }
             if toast != 0 && defs.iter().any(|d| d.defnamespace.is_some()) {
                 let have = tab.cur.reloptions(x, toast)?;
                 let opts = crate::utility::toast_reloptions(&have, &defs, reset)?;

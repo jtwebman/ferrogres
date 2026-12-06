@@ -1,8 +1,6 @@
 //! LOCK TABLE (src/backend/commands/lockcmds.c `LockTableCommand`,
 //! `LockTableRecurse`, `LockViewRecurse`), and the relation locks other
 //! statements take ([`lock_rel`], [`lock_query`]) through `storage::lmgr`.
-//!
-//! `pg_locks` shows only the locks LOCK TABLE took (`Session::locks`).
 
 use crate::QueryCtx;
 use crate::aclchk::{aclcheck_error, relkind_objtype};
@@ -248,13 +246,6 @@ impl Lock<'_, '_> {
             }
         } else {
             ctx.xact.lock_relation(db, relid, self.mode)?;
-        }
-        let s = ctx.session;
-        let key = (s.xact_gen.get(), ctx.catalog.db.oid, relid, self.mode);
-        let mut l = s.locks.borrow_mut();
-        l.retain(|k| k.0 == key.0);
-        if !l.contains(&key) {
-            l.push(key);
         }
         Ok(())
     }
