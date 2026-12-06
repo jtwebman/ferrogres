@@ -445,6 +445,8 @@ impl Session {
     /// relation lock on a relation changed meanwhile
     /// ([`query::Session::accept_invalidations`]); plan it again and rerun
     /// (stock rebuilds the relcache entry under the running plan).
+    // matches src/backend/utils/cache/plancache.c CheckCachedPlan (lock,
+    // then recheck validity)
     #[allow(clippy::too_many_arguments)]
     fn stream_plan(
         &mut self,

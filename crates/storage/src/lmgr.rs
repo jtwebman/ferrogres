@@ -396,8 +396,11 @@ pub struct LockWait {
     /// granted (`true`: after a wait): the session takes up the catalogs
     /// committed meanwhile. Returns whether the relation itself changed
     /// since the statement read its catalogs.
-    pub accept_invalidations: Option<std::rc::Rc<dyn Fn(Oid, bool) -> Result<bool>>>,
+    pub accept_invalidations: Option<AcceptInvalidations>,
 }
+
+/// [`LockWait::accept_invalidations`]: (relation, waited) -> relation changed.
+pub type AcceptInvalidations = std::rc::Rc<dyn Fn(Oid, bool) -> Result<bool>>;
 
 impl LockWait {
     /// When a wait that starts now runs its deadlock check.

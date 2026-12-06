@@ -645,11 +645,10 @@ impl Session {
     // src/backend/utils/cache/inval.c AcceptInvalidationMessages
     // ponytail: a shared-catalog mutex per new relation lock; a catalog
     // version counter if that ever shows up in profiles.
-    #[allow(clippy::type_complexity)]
     pub fn accept_invalidations(
         &self,
         stmt: Arc<CatalogSnapshot>,
-    ) -> Option<std::rc::Rc<dyn Fn(Oid, bool) -> Result<bool>>> {
+    ) -> Option<storage::lmgr::AcceptInvalidations> {
         let end = self.xact_end.clone()?;
         let (cat, base) = (self.catalog.clone(), self.catalog_base.clone());
         let changed = self.catalog_changed.clone();
