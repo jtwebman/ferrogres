@@ -1788,7 +1788,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
-    let inh = expand_inherited_tables(g.cat, &mut q, g.env)?;
+    let (inh, inh_mid) = expand_inherited_tables(g.cat, &mut q, g.env)?;
     let q = &q;
     let mut p = Planner {
         cat: g.cat,
@@ -1798,6 +1798,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         pushed: HashMap::new(),
         phv_quals: HashMap::new(),
         inh,
+        inh_mid,
         upper_needed: HashMap::new(),
         phv_only: HashSet::new(),
         scan_only: HashSet::new(),
@@ -2452,6 +2453,9 @@ struct Planner<'a, 'g> {
     phv_quals: HashMap<usize, Vec<Expr>>,
     /// The member tables of each inheritance parent (`append_rel_list`).
     inh: HashMap<usize, Vec<InhChild>>,
+    /// A partitioned table's sub-partitioned partitions (at any depth),
+    /// over its columns: range table entries, not scanned.
+    inh_mid: HashMap<usize, Vec<InhChild>>,
     /// Attnums used above each relation's scan (`reltarget`).
     upper_needed: HashMap<usize, AttSet>,
     /// The columns only join PlaceHolderVars read above the scans: the
