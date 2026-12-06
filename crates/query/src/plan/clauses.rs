@@ -1389,6 +1389,13 @@ pub(crate) fn contain_leaked_vars(cat: &CatalogSnapshot, e: &Expr) -> bool {
             leaky(cmp) && has_var(e)
         }
         Expr::CurrentOf(_) => return false,
+        // an initplan: stock's is a Param (its test expression stays)
+        Expr::SubPlan(sp) if crate::explain::is_init_plan(sp) => {
+            return sp
+                .testexpr
+                .as_ref()
+                .is_some_and(|t| contain_leaked_vars(cat, t));
+        }
         // Anything else might call a function on its input.
         _ => return true,
     };

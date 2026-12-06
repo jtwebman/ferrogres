@@ -476,7 +476,10 @@ pub(crate) fn sort_alive(session: &Session) -> bool {
     }
     let g = session.xact_gen.get();
     (session.cursors.borrow().values()).any(|c| {
-        !c.held && c.xact_gen == g && c.portal.node.is_some() && has_sort(&c.portal.prepared.plan.plan)
+        !c.held
+            && c.xact_gen == g
+            && c.portal.node.is_some()
+            && has_sort(&c.portal.prepared.plan.plan)
     })
 }
 

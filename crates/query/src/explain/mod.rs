@@ -3922,7 +3922,7 @@ impl<'a> Estimator<'a> {
     }
 
     /// The subplan's cost as an expression (`cost_subplan`).
-    fn subplan_cost(&self, sp: &'a SubPlan) -> QualCost {
+    pub(crate) fn subplan_cost(&self, sp: &'a SubPlan) -> QualCost {
         if sp.out_col > 0 {
             // a column of a MULTIEXPR subplan: costed by the entry itself
             return QualCost::default();

@@ -1083,8 +1083,7 @@ impl Rel<'_, '_> {
     }
 
     fn qual_cost<'e>(&self, es: impl IntoIterator<Item = &'e Expr>) -> QualCost {
-        // ponytail: SubPlans cost nothing here (EXPLAIN costs them).
-        self.cp.qual_cost(self.cat, es, &|_| QualCost::default())
+        self.cp.qual_cost(self.cat, es, &|sp| sp.cost)
     }
 
     /// `get_relation_info`'s index list (btree indexes only).

@@ -1057,7 +1057,8 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
             for_merge: false,
         };
     }
-    let sp = SubPlan {
+    let mut sp = SubPlan {
+        cost: Default::default(),
         use_hash_table,
         sub_link_type: s.sub_link_type,
         testexpr,
@@ -1075,6 +1076,10 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         typmod: s.typmod,
         collid: s.collid,
     };
+    // (cost_subplan)
+    if let Some(est) = glob_estimator(g) {
+        sp.cost = est.subplan_cost(&sp);
+    }
     let out_col = s.out_col;
     let (typ, typmod, collid) = (s.typ, s.typmod, s.collid);
     if let Some(k) = multi_key {
@@ -1090,18 +1095,26 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
     Ok(())
 }
 
-/// `subplan_is_hashable`: the subquery's rows fit in `hash_mem`
-/// (`EstimateSubplanHashTableSpace`).
-// ponytail: always sized with the second (NULL-keys) table, as for
-// unknownEqFalse = false; only matters right at the memory limit.
-fn subplan_is_hashable(g: &Glob, plan: &Plan, level: usize) -> bool {
-    let Some(env) = g.env else { return false };
+/// An estimator of the finished query levels' plans (with costs only).
+fn glob_estimator<'g>(g: &'g Glob) -> Option<crate::explain::Estimator<'g>> {
+    let env = g.env?;
     let mut est = crate::explain::Estimator::new(g.cat, env.cluster, env.cp);
     est.expr_stats_denied = &env.expr_stats_denied;
     est.ctes = (g.ctes.iter().enumerate())
         .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
         .collect();
     est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+    Some(est)
+}
+
+/// `subplan_is_hashable`: the subquery's rows fit in `hash_mem`
+/// (`EstimateSubplanHashTableSpace`).
+// ponytail: always sized with the second (NULL-keys) table, as for
+// unknownEqFalse = false; only matters right at the memory limit.
+fn subplan_is_hashable(g: &Glob, plan: &Plan, level: usize) -> bool {
+    let Some(est) = glob_estimator(g) else {
+        return false;
+    };
     let e = est.est(plan, level);
     let space = |n: f64| {
         let buckets = (n / 0.9).max(2.0).ceil().log2().ceil().exp2();
@@ -1109,7 +1122,7 @@ fn subplan_is_hashable(g: &Glob, plan: &Plan, level: usize) -> bool {
     };
     let n = e.rows;
     let total = space(n) + space((n / 16.0).max(1.0));
-    total < env.cp.work_mem * 1024.0 * env.cp.hash_mem_multiplier
+    total < est.cp.work_mem * 1024.0 * est.cp.hash_mem_multiplier
 }
 
 /// `testexpr_is_hashable`: one operator or an AND of them, each hashable
@@ -2980,7 +2993,12 @@ fn qual_pushdown_safe(
     barrier: bool,
 ) -> wincond::Pushdown {
     use wincond::Pushdown;
-    if has_subplan(c)
+    // (SubLinks that became initplans are fine: stock's are Params)
+    fn has_correlated_subplan(e: &Expr) -> bool {
+        matches!(e, Expr::SubPlan(sp) if !crate::explain::is_init_plan(sp))
+            || e.children().into_iter().any(has_correlated_subplan)
+    }
+    if has_correlated_subplan(c)
         || has_sublink(c)
         || (s.volatile && cost::func_volatility(cat, c, b'v'))
         || (barrier && clauses::contain_leaked_vars(cat, c))
@@ -6632,6 +6650,7 @@ impl Planner<'_, '_> {
                 RteKind::Subquery(sub) => {
                     self.g
                         .choose_plan_name(&self.q.rte(rti).eref.aliasname, false);
+                    let orig = qual.clone();
                     let (sub, qual, run_conds) = push_into_subquery(
                         self.cat,
                         rti,
@@ -6639,6 +6658,20 @@ impl Planner<'_, '_> {
                         qual,
                         self.q.rte(rti).security_barrier,
                     );
+                    // the InitPlans of pushed quals stay this level's
+                    // (stock pushes their output Params)
+                    let dead = self.g.level_dead.last_mut().expect("level");
+                    for c in orig.iter().filter(|c| !qual.contains(c)) {
+                        walk_expr(c, 0, &mut |e, _| {
+                            if let Expr::SubPlan(sp) = e
+                                && crate::explain::is_init_plan(sp)
+                                && !dead.iter().any(|d| d.plan_id == sp.plan_id)
+                            {
+                                dead.push((**sp).clone());
+                            }
+                            true
+                        });
+                    }
                     self.g.run_conds = run_conds;
                     let (child, pp, level) = plan_child(self.g, &sub)?;
                     self.g.level_subs.last_mut().expect("level").push(level);
@@ -6668,8 +6701,15 @@ impl Planner<'_, '_> {
                         child: Box::new(child),
                         qual,
                         level: Some(level),
+                        // (its whole row as a ROW_MARK_COPY mark is its
+                        // own projection)
                         projects: sub.target_list.iter().any(|t| t.resjunk)
-                            || !sub.row_marks.is_empty(),
+                            || !sub.row_marks.is_empty()
+                            || self.q.target_list.iter().any(|t| {
+                                t.resjunk
+                                    && t.resname.as_deref() == Some("wholerow")
+                                    && t.expr.vars().iter().any(|v| v.varno == rti)
+                            }),
                     };
                     // convert_subquery_pathkeys: a joined subquery's path
                     // keeps its ORDER BY as pathkeys on its output columns

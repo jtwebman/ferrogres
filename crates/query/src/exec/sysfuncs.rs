@@ -120,16 +120,45 @@ fn memory_contexts(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
     #[allow(clippy::type_complexity)]
     let mut ctxs: Vec<(&str, &str, &[i32], i64, i64, i64, i64)> = vec![
         ("TopMemoryContext", "AllocSet", &[1], 97_696, 5, 9_536, 10),
-        ("CacheMemoryContext", "AllocSet", &[1, 2], 524_288, 7, 164_000, 4),
+        (
+            "CacheMemoryContext",
+            "AllocSet",
+            &[1, 2],
+            524_288,
+            7,
+            164_000,
+            4,
+        ),
         ("relation rules", "AllocSet", &[1, 2, 3], 8_192, 4, 1_000, 2),
         ("index info", "AllocSet", &[1, 2, 4], 2_048, 2, 600, 1),
-        ("CatCacheMemoryContext", "AllocSet", &[1, 2, 5], 8_192, 4, 700, 3),
+        (
+            "CatCacheMemoryContext",
+            "AllocSet",
+            &[1, 2, 5],
+            8_192,
+            4,
+            700,
+            3,
+        ),
         ("MessageContext", "AllocSet", &[1, 6], 8_192, 1, 2_000, 0),
         ("ErrorContext", "AllocSet", &[1, 7], 8_192, 1, 7_700, 0),
     ];
     // an open cursor's unbounded sort: its tuples' bump context
-    if cx.io.env.as_ref().is_some_and(|e| crate::portalcmds::sort_alive(e.session)) {
-        ctxs.push(("Caller tuples", "Bump", &[1, 8, 9, 10], 1_056_816, 2, 7_632, 0));
+    if cx
+        .io
+        .env
+        .as_ref()
+        .is_some_and(|e| crate::portalcmds::sort_alive(e.session))
+    {
+        ctxs.push((
+            "Caller tuples",
+            "Bump",
+            &[1, 8, 9, 10],
+            1_056_816,
+            2,
+            7_632,
+            0,
+        ));
     }
     let rows: Vec<_> = ctxs
         .iter()
