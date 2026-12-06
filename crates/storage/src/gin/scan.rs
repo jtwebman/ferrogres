@@ -29,8 +29,17 @@ pub fn entry_tids(c: &Cluster, ix: &GinIndex, key: &Key, ssi: Option<u64>) -> Re
         x: None,
     };
     let lock = |b| crate::predicate::lock_page(c, ssi, &ix.loc, Some(b));
-    let (_, leaf) = rel.scan_leaf(key, ssi.is_some(), &lock)?;
-    let (found, off) = rel.locate_leaf_entry(key, &leaf[..])?;
+    // a key's posting tree stays one: its root's lock does (stock locks
+    // no leaf then); else the leaf, read again after its lock
+    let mut leaf = rel.scan_leaf(key, false, &lock)?.1;
+    let mut found = rel.locate_leaf_entry(key, &leaf[..])?;
+    let tree =
+        |leaf: &Page, (f, off): (bool, u16)| f && is_posting_tree(nbtree::item(&leaf[..], off));
+    if ssi.is_some() && !tree(&leaf, found) {
+        leaf = rel.scan_leaf(key, true, &lock)?.1;
+        found = rel.locate_leaf_entry(key, &leaf[..])?;
+    }
+    let (found, off) = found;
     match found.then(|| nbtree::item(&leaf[..], off)) {
         Some(t) if is_posting_tree(t) => {
             lock(tuple_block(t));
