@@ -1084,6 +1084,34 @@ fn merge_views() {
     }
 }
 
+/// P1-272: `sql/modifytable_explain.sql` (ModifyTable target names after
+/// view and rule rewriting, per-target lines, every member excluded,
+/// MERGE reading the target row by ctid, DO ALSO rule DEFAULTs).
+#[test]
+fn modifytable_explain() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/modifytable_explain.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let opts = difftest::Options::default();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "modifytable_explain.sql",
+        &opts,
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements > 50, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/view_acl.sql` (P1-118: permission checks through nested, barrier
 /// and security_invoker views and rules as their owners, column privileges
 /// on base columns, SQL/PL functions, SECURITY DEFINER, Bind-time view

@@ -2030,8 +2030,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             // ROWID_VARs of a childless Result).
             children.clear();
             let rowid = |name: &str| {
-                (q.target_list.iter())
-                    .position(|t| t.resjunk && t.resname.as_deref() == Some(name))
+                (q.target_list.iter()).position(|t| t.resjunk && t.resname.as_deref() == Some(name))
             };
             if let (Some(oid), Some(ctid)) = (rowid("tableoid"), rowid("ctid")) {
                 if relkind == b'p' {
