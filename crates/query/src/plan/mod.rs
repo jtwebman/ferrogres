@@ -7541,18 +7541,25 @@ impl Planner<'_, '_> {
                         pp.into_iter().map(|(e, id)| (id, e)).collect();
                     // join clauses kept above it read the other relations
                     // as parameters of the nested loop
+                    // (theirs first: get_memoize_path's keys are the
+                    // ppi_clauses' before the lateral_vars)
                     let mut qual = qual;
+                    let mut first = Vec::new();
                     for (id, e) in lateral_params(self.g, qual.iter_mut(), rti) {
-                        match pp.iter().find(|(_, x)| *x == e) {
+                        match pp.iter().position(|(_, x)| *x == e) {
                             // the subquery's parameter for the same Var
-                            Some(&(same, _)) => {
+                            Some(i) => {
+                                let same = pp[i].0;
                                 for c in &mut qual {
                                     renumber_param(c, id, same);
                                 }
+                                first.push(pp.remove(i));
                             }
-                            None => pp.push((id, e)),
+                            None => first.push((id, e)),
                         }
                     }
+                    first.append(&mut pp);
+                    let pp = first;
                     let lone = matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
                     if lone {
                         self.scan_order = self.subquery_order(rti, &sub, &sub.sort_clause);
