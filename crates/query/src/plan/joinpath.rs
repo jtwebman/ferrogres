@@ -1672,6 +1672,9 @@ struct Solver<'s, 'a> {
     /// The join clauses pushed into LATERAL TABLESAMPLE scans (still join
     /// clauses for `have_partkey_equi_join`).
     lat_quals: &'s [Expr],
+    /// Each join relation's first pair of input relations
+    /// ([`super::JoinOrder`]).
+    pairs: &'s RefCell<Vec<(BTreeSet<usize>, BTreeSet<usize>)>>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -4379,6 +4382,10 @@ impl<'a> Solver<'_, 'a> {
                     ),
                 };
                 let relids = rels[r1].relids.union(&rels[r2].relids).copied().collect();
+                // build_joinrel_tlist's order: make_join_rel's rel1 then
+                // rel2, swapped to an outer or semi join's sides
+                (self.pairs.borrow_mut())
+                    .push((rels[pw_l].relids.clone(), rels[pw_r].relids.clone()));
                 // build_join_rel's consider_parallel
                 let safe = rels[r1].safe
                     && rels[r2].safe
@@ -5353,6 +5360,7 @@ impl Planner<'_, '_> {
                 }
             }
         }
+        let pairs = RefCell::new(Vec::new());
         let (best, sorted, nparams) = {
             let g = &*self.g;
             let mut scanrels: HashMap<usize, ScanRel> = (param_scans.iter())
@@ -5471,6 +5479,7 @@ impl Planner<'_, '_> {
                     kid: None,
                     top_pw: RefCell::default(),
                     lat_quals: &lat_quals,
+                    pairs: &pairs,
                 };
                 solver.query = (order.iter())
                     .map(|pk| {
@@ -5520,6 +5529,7 @@ impl Planner<'_, '_> {
                         partwise::Kid::with_map(setup, m, &clauses, &members, &req, lat)
                     }));
                     pvars.borrow_mut().clear();
+                    pairs.borrow_mut().clear();
                     next_param.set(g.nparams);
                     continue;
                 }
@@ -5580,6 +5590,29 @@ impl Planner<'_, '_> {
         };
         kids.append(&mut kids2);
         self.g.nparams = nparams;
+        // (EXPLAIN finds a join's relations by the tables it scans: an
+        // inheritance parent's members' too)
+        let inh = &self.inh;
+        let expand = |s: BTreeSet<usize>| {
+            let mut out = s.clone();
+            let mut todo: Vec<usize> = s.into_iter().collect();
+            while let Some(r) = todo.pop() {
+                for c in inh.get(&r).into_iter().flatten() {
+                    if out.insert(c.rti) {
+                        todo.push(c.rti);
+                    }
+                }
+            }
+            out
+        };
+        let jo = &mut self.join_order;
+        (jo.pairs).extend(
+            pairs
+                .into_inner()
+                .into_iter()
+                .map(|(a, b)| (expand(a), expand(b))),
+        );
+        (jo.phv_at).extend(phvs.iter().map(|p| ((p.0, p.1), p.3.clone())));
         self.presorted = sorted;
         // (check_index_predicates runs for these)
         let partial_idx: BTreeSet<usize> = (srels.iter().copied())

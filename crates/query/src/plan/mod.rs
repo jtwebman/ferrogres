@@ -120,6 +120,17 @@ pub struct Planned {
 /// [`Level::attr_needed`].
 pub type AttrNeeded = HashMap<(usize, i16), Vec<BTreeSet<usize>>>;
 
+/// What orders a join's output columns (relnode.c build_join_rel ->
+/// build_joinrel_tlist, once per join relation): each join relation's
+/// first pair of input relations, as make_join_rel made it (the outer
+/// one first), with their inheritance members' range table indexes; and
+/// the relations each join PlaceHolderVar is evaluated at.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JoinOrder {
+    pub pairs: Vec<(BTreeSet<usize>, BTreeSet<usize>)>,
+    pub phv_at: HashMap<(usize, i16), BTreeSet<usize>>,
+}
+
 /// Attnums in the order they were first added (`reltarget->exprs`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AttSet(Vec<i16>);
@@ -170,6 +181,7 @@ pub struct Level {
     /// Per column read in the join search: the relation sets it is needed
     /// at (`attr_needed`; an empty set: above the join search).
     pub attr_needed: AttrNeeded,
+    pub join_order: JoinOrder,
     /// Range table entries pulled up into a grouping sets query: stock
     /// wraps their outputs in PlaceHolderVars (`REPLACE_WRAP_ALL`).
     pub phv_rels: BTreeSet<usize>,
@@ -316,6 +328,7 @@ struct Glob<'a> {
     last_phv_rels: BTreeSet<usize>,
     /// The finished level's [`Level::attr_needed`].
     last_attr_needed: AttrNeeded,
+    last_join_order: JoinOrder,
     /// Per level being planned: its [`Level::dead_init`].
     level_dead: Vec<Vec<SubPlan>>,
     /// Per level being planned: the levels of its subquery RTEs.
@@ -462,6 +475,7 @@ fn plan_inner<'a>(
         multiexpr: HashMap::new(),
         last_reltarget: HashMap::new(),
         last_attr_needed: HashMap::new(),
+        last_join_order: JoinOrder::default(),
         last_phv_rels: BTreeSet::new(),
         level_dead: Vec::new(),
         level_subs: Vec::new(),
@@ -540,6 +554,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     let reltarget = std::mem::take(&mut g.last_reltarget);
     let phv_rels = std::mem::take(&mut g.last_phv_rels);
     let attr_needed = std::mem::take(&mut g.last_attr_needed);
+    let join_order = std::mem::take(&mut g.last_join_order);
     let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
     // (parents of one table are expanded in range table order, so each
     // takes the first member entry an earlier one didn't)
@@ -585,6 +600,7 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
         ctes,
         reltarget,
         attr_needed,
+        join_order,
         phv_rels,
         dead_init,
         dead: false,
@@ -1937,6 +1953,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         inh_mid,
         upper_needed: HashMap::new(),
         attr_needed: HashMap::new(),
+        join_order: JoinOrder::default(),
         phv_only: HashSet::new(),
         scan_only: HashSet::new(),
         want: None,
@@ -2331,6 +2348,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     p.g.last_reltarget = std::mem::take(&mut p.upper_needed);
     p.g.last_phv_rels = phv_rels;
     p.g.last_attr_needed = std::mem::take(&mut p.attr_needed);
+    p.g.last_join_order = std::mem::take(&mut p.join_order);
     Ok((plan, q.rtable.clone()))
 }
 
@@ -2609,6 +2627,8 @@ struct Planner<'a, 'g> {
     upper_needed: HashMap<usize, AttSet>,
     /// [`Level::attr_needed`].
     attr_needed: AttrNeeded,
+    /// [`Level::join_order`].
+    join_order: JoinOrder,
     /// The columns only join PlaceHolderVars read above the scans: the
     /// join computing them doesn't return them.
     phv_only: HashSet<(usize, i16)>,

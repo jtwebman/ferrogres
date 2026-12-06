@@ -736,6 +736,8 @@ struct Shown<'a> {
     lvl: usize,
     /// The target list of a projection folded into this node.
     proj: Option<(&'a [Expr], &'a Plan, usize)>,
+    /// `proj` is a join's computing PlaceHolderVars: its columns.
+    proj_layout: Option<&'a [(usize, i16)]>,
     /// Quals of projections folded into this node.
     quals: Vec<At<'a>>,
     /// The root of the query level a folded Subquery Scan led into.
@@ -836,6 +838,7 @@ fn shown(p: &Plan, lvl: usize) -> Shown<'_> {
 fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown<'_> {
     let raw = p;
     let mut proj = None;
+    let mut proj_layout = None;
     let mut quals = Vec::new();
     let mut top = None;
     let mut folded = Vec::new();
@@ -888,7 +891,14 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
                 p = child;
             }
             // a join computing PlaceHolderVars
-            Plan::Project { tlist, child, .. } => {
+            Plan::Project {
+                tlist,
+                layout,
+                child,
+            } => {
+                if proj.is_none() {
+                    proj_layout = Some(&layout[..]);
+                }
                 proj.get_or_insert((&tlist[..], &**child, lvl));
                 p = child;
             }
@@ -910,6 +920,7 @@ fn shown_junk(mut p: &Plan, mut lvl: usize, junk: bool, physical: bool) -> Shown
         p,
         lvl,
         proj,
+        proj_layout,
         quals,
         top,
         folded,
@@ -2790,6 +2801,56 @@ impl<'a> Ex<'a> {
         rels(j, &mut out).then_some(out)
     }
 
+    /// The order of a join's columns `keys` (`j`: the tables it scans):
+    /// its relation's target list is built once, from the first pair of
+    /// input relations that made it, the first one's columns, then the
+    /// second's, then the PlaceHolderVars computed there (relnode.c
+    /// build_join_rel, build_joinrel_tlist, add_placeholders_to_joinrel),
+    /// whichever path is chosen. A stable sort of the outer-then-inner
+    /// columns by the side each is on, down through the pairs.
+    fn join_order(&self, lvl: usize, j: &BTreeSet<usize>, keys: &[(usize, i16)]) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..keys.len()).collect();
+        let Some(jo) = self.p.levels.get(lvl).map(|l| &l.join_order) else {
+            return idx;
+        };
+        type Pair = (BTreeSet<usize>, BTreeSet<usize>);
+        let size = |p: &&Pair| p.0.len() + p.1.len();
+        let top = (jo.pairs.iter())
+            .filter(|p| j.iter().all(|r| p.0.contains(r) || p.1.contains(r)))
+            .min_by_key(size);
+        let Some(top) = top else {
+            return idx;
+        };
+        let exact = |s: &BTreeSet<usize>| {
+            (jo.pairs.iter()).find(|p| p.0.len() + p.1.len() == s.len() && p.0.union(&p.1).eq(s))
+        };
+        let path = |k: &(usize, i16)| {
+            let at = jo
+                .phv_at
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| BTreeSet::from([k.0]));
+            let mut out = Vec::new();
+            let mut cur = Some(top);
+            while let Some((a, b)) = cur {
+                if at.is_subset(a) {
+                    out.push(0);
+                    cur = exact(a);
+                } else if at.is_subset(b) {
+                    out.push(1);
+                    cur = exact(b);
+                } else {
+                    out.push(2);
+                    break;
+                }
+            }
+            out
+        };
+        let paths: Vec<Vec<u8>> = keys.iter().map(path).collect();
+        idx.sort_by(|&x, &y| paths[x].cmp(&paths[y]));
+        idx
+    }
+
     /// `show_plan_tlist`.
     fn show_tlist(&mut self, sh: &Shown<'a>, flags: u8) {
         if matches!(sh.p, Plan::Append { .. } | Plan::RecursiveUnion { .. })
@@ -2816,15 +2877,24 @@ impl<'a> Ex<'a> {
             }
             _ => true,
         };
+        // (a join's columns in its relation's order)
+        let order = |keys: &[(usize, i16)]| match &jrels {
+            Some(j) => self.join_order(sh.lvl, j, keys),
+            None => (0..keys.len()).collect(),
+        };
         let items: Vec<String> = match sh.proj {
-            Some((tl, ctx, l)) => tl
-                .iter()
-                .filter(|e| !matches!(e, Expr::Var(v) if !needed_above(v, l)))
-                .map(|e| {
-                    (self.own_column(e, ctx, l, sh.p, prefix))
-                        .unwrap_or_else(|| self.deparse_top(e, ctx, l, prefix))
-                })
-                .collect(),
+            Some((tl, ctx, l)) => match sh.proj_layout {
+                Some(keys) if keys.len() == tl.len() => order(keys),
+                _ => (0..tl.len()).collect(),
+            }
+            .into_iter()
+            .map(|i| &tl[i])
+            .filter(|e| !matches!(e, Expr::Var(v) if !needed_above(v, l)))
+            .map(|e| {
+                (self.own_column(e, ctx, l, sh.p, prefix))
+                    .unwrap_or_else(|| self.deparse_top(e, ctx, l, prefix))
+            })
+            .collect(),
             // the RETURNING list
             None if let Plan::ModifyTable {
                 returning,
@@ -2888,8 +2958,12 @@ impl<'a> Ex<'a> {
                         .map(|s| (cols, s)),
                     _ => None,
                 };
-                let mut cols = (n - k..n)
-                    .chain(0..n - k)
+                let keys = sh.p.layout();
+                let mut cols = match k {
+                    0 if keys.len() == n => order(&keys),
+                    _ => (n - k..n).chain(0..n - k).collect(),
+                }
+                .into_iter()
                     .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
                     .filter(|&i| !partial_passthrough(sh.p, i))
                     .collect::<Vec<_>>();

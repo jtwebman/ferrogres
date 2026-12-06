@@ -741,6 +741,7 @@ impl<'s, 'a> Solver<'s, 'a> {
             pw: self.pw,
             kid: Some(kd),
             top_pw: RefCell::default(),
+            pairs: self.pairs,
         };
         // (its sub-partitioned partitions' positions)
         let sub = kd.sub.iter().map(|k| s.kid(k)).collect();
