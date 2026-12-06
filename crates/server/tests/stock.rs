@@ -3569,6 +3569,66 @@ fn ric_dic_concurrent_writers() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-45: REINDEX TABLE CONCURRENTLY rebuilds a TOAST index in phases
+/// too, blocking no writer: an out-of-line value written once the new
+/// TOAST index is ready (and not committed when it is validated) goes
+/// into it as well, so it reads back through the new index. Same replies
+/// as stock.
+#[test]
+fn ric_toast_concurrent_writers() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    macro_rules! big {
+        ($id:literal) => {
+            concat!(
+                "insert into rt select ",
+                $id,
+                ", string_agg(g::text || random()::text, '') from generate_series(1, 500) g"
+            )
+        };
+    }
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table rt (id int primary key, data text)")),
+        (0, Run(big!(1))),
+        (1, Run("begin")),
+        (1, Run(big!(2))),
+        // waits for session 1 before building the copies
+        (2, Blocks("reindex table concurrently rt")),
+        (3, Run("begin")),
+        (3, Run(big!(3))),
+        (1, Run("commit")),
+        // built and ready; waits for session 3 before validating
+        (2, Pending),
+        (4, Run("begin")),
+        (4, Run(big!(4))),
+        (0, Run(big!(5))),
+        (3, Run("commit")),
+        // validated and swapped; waits for session 4 before the old die
+        (2, Pending),
+        (4, Run("commit")),
+        (2, Await),
+        (0, Run("select id, length(data) > 5000 from rt order by id")),
+        (
+            0,
+            Run(
+                "select count(*), bool_and(i.indisvalid and i.indisready) from pg_index i \
+                 join pg_class c on i.indrelid = c.reltoastrelid where c.relname = 'rt'",
+            ),
+        ),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 5, steps), lock_steps(&ours, 5, steps));
+    assert!(
+        a.iter().filter(|l| l.contains("blocks: true")).count() == 1,
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
 /// `sql/ddl_sweep_g.sql` (P1-241: system-class checks, array type rename,
 /// partition DROP COLUMN ONLY, concurrent detach, view updatability) through
 /// `difftest`, simple and extended protocol: zero differences.
@@ -9800,6 +9860,15 @@ fn table_locks() {
         (1, Blocks("select * from tls.tl2")),
         (0, Run("rollback")),
         (1, Await),
+        // LOCK first in REPEATABLE READ takes no snapshot: the next
+        // statement's is the transaction's (PlannedStmtRequiresSnapshot)
+        (0, Run("begin isolation level repeatable read")),
+        (0, Run("lock table tl in access share mode")),
+        (1, Run("insert into tl values (9, 'rr')")),
+        (0, Run("select a from tl where a = 9")),
+        (1, Run("delete from tl where a = 9")),
+        (0, Run("select a from tl where a = 9")),
+        (0, Run("commit")),
         // DROP TABLE waits for a reader
         (0, Run("create table tld (a int)")),
         (0, Run("begin")),

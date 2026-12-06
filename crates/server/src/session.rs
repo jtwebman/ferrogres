@@ -35,6 +35,9 @@ pub struct Session {
     pub xact: Xact,
     /// `xact_started` in postgres.c: a transaction command is open.
     pub xact_started: bool,
+    /// The running utility statement takes no snapshot
+    /// (`PlannedStmtRequiresSnapshot` false).
+    pub no_snapshot: bool,
     /// Prepared statements by name (the unnamed one under `b""`).
     pub prepared: HashMap<Vec<u8>, tcop::Prepared>,
     pub portals: HashMap<Vec<u8>, tcop::Portal>,
@@ -418,6 +421,7 @@ fn run<S: Read + Write>(
             pid,
         })),
         xact_started: false,
+        no_snapshot: false,
         prepared: HashMap::new(),
         portals: HashMap::new(),
         active_portal: None,
