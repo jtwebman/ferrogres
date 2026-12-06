@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use storage::nbtree::scan::BtScan;
 use storage::nbtree::{self, BtIndex, KeyCol};
 use storage::{Attr, Cluster, Fork, RelFileLocator, Transaction, heapam};
 use types::Datum;
@@ -333,7 +334,7 @@ fn builds_and_inserts_match_stock() {
         .chain((1..=30000).map(|i: i32| (i * 7919) % 3000))
         .collect();
     let want = all_a.iter().filter(|a| (100..=200).contains(*a)).count();
-    use nbtree::scan::{BT_EQUAL, BT_GREATER_EQUAL, BT_LESS_EQUAL, BtScan, ScanKey};
+    use nbtree::scan::{BT_EQUAL, BT_GREATER_EQUAL, BT_LESS_EQUAL, ScanKey};
     let key = |attno, strategy, v: i32| ScanKey {
         attno,
         strategy,
@@ -429,4 +430,243 @@ fn builds_and_inserts_match_stock() {
     s.stop();
     let _ = std::fs::remove_dir_all(&ours);
     let _ = std::fs::remove_dir_all(&theirs);
+}
+
+/// Concurrent writers on one heap and btree through a small pool: eight
+/// threads insert, update (never HOT) and delete their own rows and
+/// update shared ones (locked in id order, so no heavyweight deadlock),
+/// while checkpoints run. A stuck writer fails the test. Afterwards every
+/// visible row is found through the index under its tid, the counts and
+/// the shared rows' sums add up, and stock's amcheck (heapallindexed,
+/// verify_heapam) accepts the files.
+#[test]
+fn concurrent_writers() {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use storage::Tid;
+    use storage::heapam::LockMode;
+    use storage::lmgr::{Wait, WaitPolicy};
+    let Some(bin) = bin_dir() else {
+        eprintln!("skipping: stock 19.0 binaries not found");
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = root.join(format!("nbtree-conc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(Command::new(bin.join("initdb"))
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--no-instructions",
+            "-D",
+        ])
+        .arg(&dir));
+    let s = Stock::at(&bin, dir.clone());
+    s.start();
+    s.psql(
+        "create extension amcheck;
+         create table w (id int4, v int4, pad text);
+         insert into w select i, 0, repeat('x', 100) from generate_series(0, 49) i;
+         create index w_id on w (id);
+         checkpoint;",
+    );
+    let q = |sql: &str| -> u32 { s.psql(sql).trim().parse().unwrap() };
+    let db = q("select oid from pg_database where datname = 'postgres'");
+    let heap = q("select relfilenode from pg_class where relname = 'w'");
+    let hdesc = attrs(&s, "w");
+    let ix = describe(&s, db, "w_id");
+    s.stop();
+    let hloc = RelFileLocator {
+        spc: storage::smgr::DEFAULT_TABLESPACE,
+        db,
+        rel: heap,
+        backend: None,
+    };
+    let c = Arc::new(Cluster::open(&dir).unwrap());
+    c.set_shared_buffers(64);
+    let int = |d: &Option<Datum>| d.as_ref().unwrap().as_i32();
+    // The shared rows (ids below 1000) as stock left them.
+    let shared: Vec<(i32, Tid)> = {
+        let x = Transaction::start(&c);
+        let snap = x.snapshot();
+        let mut v: Vec<_> = (x.scan(hloc, &snap).unwrap())
+            .map(|r| r.unwrap())
+            .map(|r| (int(&r.deform(&c, &hdesc).unwrap()[0]), r.tid))
+            .collect();
+        v.sort();
+        v
+    };
+    let shared = Arc::new(shared);
+    const THREADS: i32 = 8;
+    const ROUNDS: i32 = 60;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut workers = Vec::new();
+    for t in 0..THREADS {
+        let (c, hdesc, bt) = (c.clone(), hdesc.clone(), ix.bt.clone());
+        let (shared, done) = (shared.clone(), done_tx.clone());
+        workers.push(std::thread::spawn(move || {
+            let row = |id: i32, v: i32| {
+                vec![
+                    Some(Datum::from_i32(id)),
+                    Some(Datum::from_i32(v)),
+                    Some(Datum::from_bytes(
+                        format!("{:0>120}", id * 7 + v).into_bytes(),
+                    )),
+                ]
+            };
+            let cancel = AtomicBool::new(false);
+            let w = Wait {
+                cancel: &cancel,
+                lock_timeout: 0,
+                rel: "w",
+            };
+            let index = |x: &Transaction, id: i32, tid| {
+                let key = [Some(Datum::from_i32(id))];
+                nbtree::insert::insert(x, &bt, hloc, &key, tid, false, &|| panic!("unique"))
+                    .unwrap()
+            };
+            // own rows: id -> (tid, v); committed shared increments
+            let mut live: HashMap<i32, (Tid, i32)> = HashMap::new();
+            let mut bumps = 0;
+            let mut next = 1000 + t * 100_000;
+            let mut rng = t as u64 * 2654435761 + 1;
+            let mut rand = |n: usize| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng % n as u64) as usize
+            };
+            for round in 0..ROUNDS {
+                let x = Transaction::start(&c);
+                let mut mine = live.clone();
+                for _ in 0..15 {
+                    let tid = heapam::insert(&x, hloc, &hdesc, &row(next, 0)).unwrap();
+                    index(&x, next, tid);
+                    mine.insert(next, (tid, 0));
+                    next += 1;
+                }
+                x.command_counter_increment().unwrap();
+                let mut ids: Vec<i32> = mine.keys().copied().collect();
+                ids.sort();
+                for _ in 0..8 {
+                    let id = ids[rand(ids.len())];
+                    let Some(&(tid, v)) = mine.get(&id) else {
+                        continue;
+                    };
+                    let new = row(id, v + 1);
+                    let r =
+                        heapam::update_wait(&x, Some(&w), hloc, tid, &hdesc, &new, false, false);
+                    let new = r.unwrap().expect("own row");
+                    index(&x, id, new);
+                    mine.insert(id, (new, v + 1));
+                    x.command_counter_increment().unwrap();
+                }
+                for _ in 0..4 {
+                    let id = ids[rand(ids.len())];
+                    if let Some((tid, _)) = mine.remove(&id) {
+                        heapam::delete(&x, hloc, tid).unwrap().expect("own row");
+                    }
+                }
+                x.command_counter_increment().unwrap();
+                // up to two shared rows, lower id first
+                let (a, b) = (rand(shared.len()), rand(shared.len()));
+                let mut pick = vec![a.min(b), a.max(b)];
+                pick.dedup();
+                let n = pick.len();
+                for i in pick {
+                    let (id, first) = shared[i];
+                    let (cid, mode) = (x.command_id(false), LockMode::NoKeyExclusive);
+                    let tid =
+                        heapam::lock_latest(&x, &w, WaitPolicy::Block, hloc, first, mode, cid)
+                            .unwrap()
+                            .expect("shared rows are only updated");
+                    let old = heapam::read_tuple(&c, hloc, tid).unwrap().unwrap();
+                    let v = int(&old.deform(&c, &hdesc).unwrap()[1]);
+                    x.command_counter_increment().unwrap();
+                    let new = row(id, v + 1);
+                    let new =
+                        heapam::update_wait(&x, Some(&w), hloc, tid, &hdesc, &new, false, false)
+                            .unwrap()
+                            .expect("locked");
+                    index(&x, id, new);
+                    x.command_counter_increment().unwrap();
+                }
+                if round % 7 == 3 {
+                    drop(x); // abort: nothing changes
+                } else {
+                    x.commit().unwrap();
+                    live = mine;
+                    bumps += n;
+                }
+            }
+            done.send(()).unwrap();
+            (live, bumps)
+        }));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let ck = {
+        let (c, stop) = (c.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                c.checkpoint().unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    for _ in 0..THREADS {
+        (done_rx.recv_timeout(Duration::from_secs(300))).expect("a writer is stuck (deadlock?)");
+    }
+    stop.store(true, Ordering::Relaxed);
+    ck.join().unwrap();
+    let (mut want, mut bumps) = (HashMap::new(), 0);
+    for h in workers {
+        let (live, b) = h.join().unwrap();
+        want.extend(live.into_iter().map(|(id, (_, v))| (id, v)));
+        bumps += b;
+    }
+    // Every own row as its thread left it, every shared row once, each
+    // found through the index under its tid.
+    let x = Transaction::start(&c);
+    let snap = x.snapshot();
+    let seen: Vec<(Tid, i32, i32)> = (x.scan(hloc, &snap).unwrap())
+        .map(|r| r.unwrap())
+        .map(|r| {
+            let d = r.deform(&c, &hdesc).unwrap();
+            (r.tid, int(&d[0]), int(&d[1]))
+        })
+        .collect();
+    let in_index: HashSet<(Tid, i32)> = (BtScan::new(&c, &ix.bt, vec![], false))
+        .map(|r| r.unwrap())
+        .map(|(tid, t)| (tid, int(&nbtree::deform(&t, &ix.bt.atts, 1).unwrap()[0])))
+        .collect();
+    for &(tid, id, v) in &seen {
+        assert!(
+            in_index.contains(&(tid, id)),
+            "row {id} at {tid:?} not in the index"
+        );
+        if id >= 1000 {
+            assert_eq!(want.get(&id), Some(&v), "row {id}");
+        }
+    }
+    let own = seen.iter().filter(|r| r.1 >= 1000).count();
+    assert_eq!(own, want.len());
+    let sh: Vec<_> = seen.iter().filter(|r| r.1 < 1000).collect();
+    assert_eq!(sh.len(), shared.len());
+    assert_eq!(sh.iter().map(|r| r.2 as usize).sum::<usize>(), bumps);
+    drop(x);
+    c.shutdown().unwrap();
+    drop(c);
+    s.start();
+    s.psql("select bt_index_check('w_id', true)");
+    assert_eq!(
+        s.psql("select count(*) from verify_heapam('w')").trim(),
+        "0"
+    );
+    let n: usize = s.psql("select count(*) from w").trim().parse().unwrap();
+    assert_eq!(n, want.len() + shared.len());
+    s.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }
