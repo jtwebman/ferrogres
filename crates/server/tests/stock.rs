@@ -10703,6 +10703,117 @@ fn lock_wait_keeps_own_ddl() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// P2-62: cached plans of PL/pgSQL statements, SQL functions, prepared
+/// statements and PL/pgSQL cursors are rechecked after DDL another
+/// session committed (plancache.c CheckCachedPlan: AcquireExecutorLocks,
+/// then replan if invalidated), whether or not the statement waited for
+/// the DDL's lock. Same replies as stock.
+#[test]
+fn cached_plan_revalidation() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let s = |x: String| -> &'static str { Box::leak(x.into_boxed_str()) };
+    let setup = "drop table if exists pc cascade; deallocate all; \
+        create table pc (a int, b int); \
+        insert into pc select g, g from generate_series(1, 2000) g; \
+        create index pc_a on pc (a); analyze pc";
+    let sel = "select pc::text from pc where a = 5";
+    let rec = "select * into r from pc where a = 5; return r::text";
+    // (DDL, PL/pgSQL statements, SQL function / PREPARE / cursor query)
+    let cases: &[(&str, &str, &str)] = &[
+        ("drop index pc_a", rec, sel),
+        (
+            "create unique index pc_b on pc (b)",
+            "insert into pc values (0, -1); return 'ok'",
+            "insert into pc values (0, -1) returning 'ok'",
+        ),
+        ("alter table pc add column c int default 9", rec, sel),
+        (
+            "alter table pc alter column b type text using b::text || 'x'",
+            rec,
+            sel,
+        ),
+        (
+            "drop table pc; create table pc (a int, b text); insert into pc values (5, 'new')",
+            rec,
+            sel,
+        ),
+    ];
+    let mut scenarios: Vec<(String, Vec<(usize, Lk)>)> = Vec::new();
+    for &(ddl, pl, q) in cases {
+        let callers = [
+            (
+                "plpgsql",
+                format!(
+                    "create or replace function pcf() returns text language plpgsql as $f$ declare r record; begin {pl}; end $f$"
+                ),
+                "select pcf()",
+            ),
+            (
+                "sql function",
+                format!(
+                    "create or replace function pcf() returns text language sql as $f$ {q} $f$"
+                ),
+                "select pcf()",
+            ),
+            ("prepare", format!("prepare pcp as {q}"), "execute pcp"),
+            (
+                "plpgsql cursor",
+                format!(
+                    "create or replace function pcf() returns text language plpgsql as $f$ declare c cursor for {q}; r text; begin open c; fetch c into r; close c; return r; end $f$"
+                ),
+                "select pcf()",
+            ),
+        ];
+        for (who, create, call) in callers {
+            if who == "plpgsql cursor" && q.starts_with("insert") {
+                continue;
+            }
+            let create = s(create);
+            for wait in [false, true] {
+                let mut steps = vec![(0, Run(setup)), (0, Run(create)), (0, Run(call))];
+                if wait {
+                    steps.push((1, Run("begin")));
+                }
+                for d in ddl.split("; ") {
+                    steps.push((1, Run(d)));
+                }
+                if wait {
+                    steps.push((0, Blocks(call)));
+                    steps.push((1, Run("commit")));
+                    steps.push((0, Await));
+                } else {
+                    steps.push((0, Run(call)));
+                }
+                steps.push((0, Run(call)));
+                scenarios.push((format!("{who}, {ddl}, wait {wait}"), steps));
+            }
+        }
+    }
+    let (stock, ours) = both(&bin);
+    let mut bad = Vec::new();
+    for (name, steps) in &scenarios {
+        let a = lock_steps(&stock, 2, steps);
+        assert!(
+            a.iter().any(|l| l.contains("blocks: true")) || !name.ends_with("true"),
+            "{}",
+            a.join("\n")
+        );
+        let b = lock_steps(&ours, 2, steps);
+        if a != b {
+            bad.push(format!(
+                "{name}:\n--- stock\n{}\n--- ours\n{}",
+                a.join("\n"),
+                b.join("\n")
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
 /// P2-35: ALTER TABLE ... DETACH PARTITION CONCURRENTLY marks the
 /// partition detach pending and commits, then waits for the parent's
 /// lockers: READ COMMITTED statements from then on skip the partition,

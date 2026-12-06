@@ -38,6 +38,9 @@ pub struct Session {
     /// The running utility statement takes no snapshot
     /// (`PlannedStmtRequiresSnapshot` false).
     pub no_snapshot: bool,
+    /// The running EXECUTE keeps its snapshot when a lock wait restarts it
+    /// (`Some(None)`: none taken yet).
+    pub kept_snapshot: Option<Option<storage::Snapshot>>,
     /// Prepared statements by name (the unnamed one under `b""`).
     pub prepared: HashMap<Vec<u8>, tcop::Prepared>,
     pub portals: HashMap<Vec<u8>, tcop::Portal>,
@@ -422,6 +425,7 @@ fn run<S: Read + Write>(
         })),
         xact_started: false,
         no_snapshot: false,
+        kept_snapshot: None,
         prepared: HashMap::new(),
         portals: HashMap::new(),
         active_portal: None,

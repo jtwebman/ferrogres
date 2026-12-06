@@ -809,6 +809,16 @@ impl Prepared {
         Arc::ptr_eq(then, now) || then.plan_still_valid(now, &self.perms.relids())
     }
 
+    /// `AcquireExecutorLocks`: lock the relations it uses (a lock wait
+    /// that took up committed DDL restarts the statement, P2-42).
+    pub(crate) fn lock(&self, ctx: &QueryCtx) -> Result<()> {
+        let rules = self.rules.before.iter().chain(&self.rules.after);
+        for q in std::iter::once(&self.query).chain(rules.map(|r| &r.0)) {
+            lockcmds::lock_query(ctx, q, None)?;
+        }
+        Ok(())
+    }
+
     /// Still good for the current user and `row_security` setting.
     pub(crate) fn rls_valid(&self, ctx: &QueryCtx) -> bool {
         self.rls_env

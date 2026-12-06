@@ -297,6 +297,8 @@ pub fn plan_execute(
             (Some((c, sp, p)), Some(now))
                 if sp == *ctx.search_path && p.rls_valid(ctx) && p.catalog_valid(&c, now) =>
             {
+                // CheckCachedPlan's AcquireExecutorLocks
+                p.lock(ctx)?;
                 *ent.cache.generic.borrow_mut() = Some((now.clone(), sp, p.clone()));
                 p
             }

@@ -1135,16 +1135,20 @@ impl<'f, 'a> Estate<'f, 'a> {
     fn plan(&mut self, id: ExprId) -> Result<Rc<CachedPlan>> {
         let e = &self.func.exprs[id];
         let cached = e.plan.borrow().clone();
-        if let Some(p) = cached {
-            let fresh = p.plan.catalog_valid(&p.valid_for.borrow(), &self.cat)
-                && p.enrs == self.enrs
-                && p.params
-                    .iter()
-                    .all(|&(d, t)| self.datum_type_info(d).map(|x| x.0).unwrap_or(0) == t);
-            if fresh {
-                *p.valid_for.borrow_mut() = self.cat.clone();
+        if let Some(p) = cached
+            && p.enrs == self.enrs
+            && p.params
+                .iter()
+                .all(|&(d, t)| self.datum_type_info(d).map(|x| x.0).unwrap_or(0) == t)
+        {
+            // (locks its relations: DDL committed while waiting replans)
+            let then = p.valid_for.borrow().clone();
+            if let Some(now) = self.spi.recheck(&p.plan, &then)? {
+                self.cat = now.clone();
+                *p.valid_for.borrow_mut() = now;
                 return Ok(p);
             }
+            self.cat = self.spi.catalog()?;
         }
         let hooks = Hooks {
             es: self,
