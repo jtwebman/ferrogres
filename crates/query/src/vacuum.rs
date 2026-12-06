@@ -754,7 +754,7 @@ fn exec_vacuum_inner(
                 // former one) left them: there is no visibility map to count.
                 let base = cur.as_ref().unwrap_or(cat);
                 let start = crate::pgstat::now();
-                let a = crate::analyzestats::analyze_rel(ctx, base, relid, va_cols)?;
+                let a = crate::analyzestats::analyze_rel(ctx, base, relid, va_cols, false)?;
                 // pgstat_report_analyze
                 if let Some(h) = &ctx.session.stats_hub {
                     let (live, dead) = (ctx.session.stats.borrow()).analyze_counts(
@@ -764,33 +764,27 @@ fn exec_vacuum_inner(
                     );
                     h.report_analyze(cat.db.oid, relid, live, dead, va_cols.is_empty(), start);
                 }
-                if !a.stats.is_empty() {
-                    cur = Some(base.put_statistics(ctx.xact, a.stats)?);
+                let (pages, totalrows) = (a.pages, a.totalrows);
+                store_analyzed(ctx, cat, &mut cur, a, notices)?;
+                set_stats(cat, &mut cur, relid, pages, totalrows as f32, None)?;
+            }
+            // do_analyze_rel's second pass over an inheritance tree
+            if r.relhassubclass && !cat.inheritance_children(relid).is_empty() {
+                let base = cur.as_ref().unwrap_or(cat);
+                let a = crate::analyzestats::analyze_rel(ctx, base, relid, va_cols, true)?;
+                let total = a.totalrows;
+                store_analyzed(ctx, cat, &mut cur, a, notices)?;
+                if r.relkind == b'p' {
+                    // vac_update_relstats(-1, totalrows, 0, 0): the live
+                    // rows of the partitions
+                    set_stats(cat, &mut cur, relid, -1, total as f32, Some((0, 0)))?;
                 }
-                for w in a.warnings {
-                    warning(w, notices);
-                }
-                // statext_store: replaces the object's row
-                for t in a.ext {
-                    cur = Some(cur.as_ref().unwrap_or(cat).put_statext_data(ctx.xact, t)?);
-                }
-                set_stats(cat, &mut cur, relid, a.pages, a.totalrows as f32, None)?;
-            } else if r.relkind == b'p'
+            }
+            if r.relkind == b'p'
                 && let Some(h) = &ctx.session.stats_hub
             {
-                // do_analyze_rel's inh pass of a partitioned table
                 let start = crate::pgstat::now();
                 h.report_analyze(cat.db.oid, relid, 0, 0, va_cols.is_empty(), start);
-                // vac_update_relstats(-1, totalrows, 0, 0): the live rows of
-                // the partitions (no inherited statistics yet)
-                let base = cur.as_ref().unwrap_or(cat);
-                let mut total = 0.0;
-                for l in cat.find_all_inheritors(relid) {
-                    if matches!(cat.rel(l).map(|l| l.relkind), Some(b'r' | b'm')) {
-                        total += crate::analyzestats::count_live_rows(ctx, base, l)?;
-                    }
-                }
-                set_stats(cat, &mut cur, relid, -1, total as f32, Some((0, 0)))?;
             }
         }
     }
@@ -805,6 +799,28 @@ fn exec_vacuum_inner(
             .vac_update_datfrozenxid(ctx.xact)?;
     }
     Ok(cur)
+}
+
+/// Write what one ANALYZE pass found: the column statistics, the
+/// WARNINGs and `statext_store`'s rows.
+fn store_analyzed(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    cur: &mut Option<CatalogSnapshot>,
+    a: crate::analyzestats::Analyzed,
+    notices: &mut Vec<PgError>,
+) -> Result<()> {
+    if !a.stats.is_empty() {
+        let base = cur.as_ref().unwrap_or(cat);
+        *cur = Some(base.put_statistics(ctx.xact, a.stats)?);
+    }
+    for w in a.warnings {
+        warning(w, notices);
+    }
+    for t in a.ext {
+        *cur = Some(cur.as_ref().unwrap_or(cat).put_statext_data(ctx.xact, t)?);
+    }
+    Ok(())
 }
 
 /// `pg_am` OIDs of btree and brin (the others come from storage).
