@@ -2368,8 +2368,7 @@ impl<'a> Solver<'_, 'a> {
     }
 
     /// `get_memoize_path`: a Memoize over inner path `ip` for outer path
-    /// `o`, caching by `keys` (`binary`: compared bytewise). ponytail:
-    /// never for semi or anti joins (no parameterized paths for them).
+    /// `o`, caching by `keys` (`binary`: compared bytewise).
     fn memoize_path(
         &self,
         s: &JoinSides,
@@ -2381,11 +2380,12 @@ impl<'a> Solver<'_, 'a> {
         if !self.en.memoize || o.est.rows < 2.0 || keys.is_empty() {
             return None;
         }
-        if !matches!(
-            s.jointype,
-            JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
-        ) {
-            return None;
+        // (a nested loop semi / anti join stops scanning the inner side
+        // early: its cache entries would stay incomplete)
+        match s.jointype {
+            JoinType::Inner | JoinType::Left | JoinType::UniqueOuter => {}
+            JoinType::Semi | JoinType::Anti if s.unique => {}
+            _ => return None,
         }
         let cat = self.est.cat;
         if keys.iter().any(|k| func_volatility(cat, k, b'v')) {
@@ -3188,7 +3188,11 @@ impl<'a> Solver<'_, 'a> {
             let pps = if !s.grouped_inner
                 && matches!(
                     s.jointype,
-                    JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
+                    JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::UniqueOuter
+                        | JoinType::Semi
+                        | JoinType::Anti
                 ) {
                 self.param_paths(s)
             } else {
