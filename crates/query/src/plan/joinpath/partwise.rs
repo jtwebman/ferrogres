@@ -1115,82 +1115,162 @@ impl<'s, 'a> Solver<'s, 'a> {
             return;
         }
         let width = cheapest(&rel.paths).est.width;
-        let path = self.pw_append_path(
-            &live
-                .iter()
-                .map(|(i, p, _)| (*i, p.clone()))
-                .collect::<Vec<_>>(),
-            rel,
-            width,
-        );
+        let total: Vec<(usize, Path, bool)> = (live.iter())
+            .map(|(i, p, _)| (*i, p.clone(), false))
+            .collect();
+        let path = self.pw_append_path(&total, None, rel, width);
         self.add_path(&mut rel.paths, path);
-        // under a LIMIT, an Append of each child's cheapest path for its
-        // fraction too (add_paths_to_append_rel's startup subpaths,
+        // under a LIMIT, each child's cheapest path for its fraction too
+        // (add_paths_to_append_rel's startup subpaths,
         // get_cheapest_fractional_path)
         let tuple_fraction = match self.limit {
             Some((off, Some(Some(n)))) if !matches!(off, Some(None)) => {
-                n + off.flatten().unwrap_or(0.0)
+                Some(n + off.flatten().unwrap_or(0.0))
             }
-            Some(_) => 0.1,
-            None => return,
+            Some(_) => Some(0.1),
+            None => None,
         };
-        let frac: Vec<(usize, Path)> = (live.iter())
-            .map(|(i, best, paths)| {
-                let f = match tuple_fraction {
-                    t if t >= 1.0 && best.est.rows > 0.0 => t / best.est.rows,
-                    t => t,
-                };
-                let cost = |p: &Path| match f {
-                    f if f <= 0.0 || f >= 1.0 => p.est.total,
-                    f => p.est.startup + f * (p.est.total - p.est.startup),
-                };
-                let pick = (paths.iter()).fold(best, |b, p| {
-                    if (p.disabled, cost(p)) < (b.disabled, cost(b)) {
-                        p
-                    } else {
-                        b
-                    }
-                });
-                (*i, pick.clone())
-            })
-            .collect();
-        if (frac.iter().zip(&live)).any(|((_, f), (_, b, _))| !Rc::ptr_eq(&f.shape, &b.shape)) {
-            let path = self.pw_append_path(&frac, rel, width);
+        let pick = |best: &Path, paths: &mut dyn Iterator<Item = &Path>, t: f64| -> Path {
+            let f = match t {
+                t if t >= 1.0 && best.est.rows > 0.0 => t / best.est.rows,
+                t => t,
+            };
+            let cost = |p: &Path| match f {
+                f if f <= 0.0 || f >= 1.0 => p.est.total,
+                f => p.est.startup + f * (p.est.total - p.est.startup),
+            };
+            let mut b = best.clone();
+            for p in paths {
+                if (p.disabled, cost(p)) < (b.disabled, cost(&b)) {
+                    b = p.clone();
+                }
+            }
+            b
+        };
+        if let Some(t) = tuple_fraction {
+            let frac: Vec<(usize, Path, bool)> = (live.iter())
+                .map(|(i, best, paths)| (*i, pick(best, &mut paths.iter(), t), false))
+                .collect();
+            if (frac.iter().zip(&live)).any(|(f, (_, b, _))| !Rc::ptr_eq(&f.1.shape, &b.shape)) {
+                let path = self.pw_append_path(&frac, None, rel, width);
+                self.add_path(&mut rel.paths, path);
+            }
+        }
+        // generate_orderedappend_paths: a Merge Append on each ordering a
+        // child join has, of each child's cheapest path in that order (the
+        // cheapest total, then for a LIMIT the cheapest fractional), else
+        // its cheapest path sorted
+        if live.len() < 2 {
+            return;
+        }
+        let mut orders: Vec<Vec<Pk>> = Vec::new();
+        for (_, _, paths) in &live {
+            for p in paths.iter() {
+                if !p.pathkeys.is_empty() && !orders.contains(&p.pathkeys) {
+                    orders.push(p.pathkeys.clone());
+                }
+            }
+        }
+        for pk in orders {
+            let sorted = |paths: &[Path]| -> Vec<Path> {
+                (paths.iter())
+                    .filter(|p| contained_in(&pk, &p.pathkeys))
+                    .cloned()
+                    .collect()
+            };
+            let kids: Vec<(usize, Path, bool)> = (live.iter())
+                .map(|(i, best, paths)| match sorted(paths) {
+                    s if s.is_empty() => (*i, best.clone(), true),
+                    s => (*i, cheapest(&s), false),
+                })
+                .collect();
+            let path = self.pw_append_path(&kids, Some(&pk), rel, width);
             self.add_path(&mut rel.paths, path);
+            if let Some(t) = tuple_fraction {
+                let frac: Vec<(usize, Path, bool)> = (live.iter())
+                    .map(|(i, best, paths)| match sorted(paths) {
+                        s if s.is_empty() => (*i, best.clone(), true),
+                        s => (*i, pick(&cheapest(&s), &mut s.iter(), t), false),
+                    })
+                    .collect();
+                if (frac.iter().zip(&kids)).any(|(f, k)| !Rc::ptr_eq(&f.1.shape, &k.1.shape)) {
+                    let path = self.pw_append_path(&frac, Some(&pk), rel, width);
+                    self.add_path(&mut rel.paths, path);
+                }
+            }
         }
     }
 
-    /// An Append of child join paths (`create_append_path`, `cost_append`).
-    fn pw_append_path(&self, live: &[(usize, Path)], rel: &JoinRel, width: i32) -> Path {
-        if let [(_, p)] = live {
+    /// An Append of child join paths (`create_append_path`, `cost_append`);
+    /// with `merge` keys a Merge Append (`create_merge_append_path`,
+    /// `cost_merge_append`), the children flagged sorted first.
+    fn pw_append_path(
+        &self,
+        live: &[(usize, Path, bool)],
+        merge: Option<&[Pk]>,
+        rel: &JoinRel,
+        width: i32,
+    ) -> Path {
+        let shape = |live: &[(usize, Path, bool)]| {
+            Rc::new(Shape::PwAppend(
+                live.iter()
+                    .map(|(i, p, s)| (*i, p.shape.clone(), *s))
+                    .collect(),
+                rel.relids.clone(),
+                merge.map(|k| Rc::new(k.to_vec())),
+            ))
+        };
+        if let Some(keys) = merge {
+            let cp = self.est.cp;
+            let (mut startup, mut total, mut rows, mut disabled) = (0.0, 0.0, 0.0, 0);
+            for (_, p, sort) in live {
+                let e = match sort {
+                    true => cp.sort(p.est, None),
+                    false => p.est,
+                };
+                disabled += p.disabled + (*sort && !self.en.sort) as u32;
+                (startup, total, rows) = (startup + e.startup, total + e.total, rows + e.rows);
+            }
+            let n = (live.len() as f64).max(2.0);
+            let cmp = 2.0 * cp.cpu_operator_cost;
+            let heap = cmp * n * n.log2();
+            let run = rows * cmp * n.log2() + cp.cpu_tuple_cost * 0.5 * rows;
+            return Path {
+                par_unsafe: true,
+                disabled,
+                est: Est {
+                    startup: heap + startup,
+                    total: heap + run + total,
+                    rows,
+                    width,
+                },
+                shape: shape(live),
+                pathkeys: keys.to_vec(),
+            };
+        }
+        if let [(_, p, _)] = live {
             // (setrefs.c removes an Append of one child: it costs nothing)
             Path {
                 par_unsafe: true,
                 est: Est { width, ..p.est },
-                shape: Rc::new(Shape::PwAppend(
-                    vec![(live[0].0, p.shape.clone())],
-                    rel.relids.clone(),
-                )),
+                shape: shape(live),
                 ..p.clone()
             }
         } else {
             // cost_append
-            let rows: f64 = live.iter().map(|(_, p)| p.est.rows).sum();
-            let total: f64 = live.iter().map(|(_, p)| p.est.total).sum::<f64>()
+            let rows: f64 = live.iter().map(|(_, p, _)| p.est.rows).sum();
+            let total: f64 = live.iter().map(|(_, p, _)| p.est.total).sum::<f64>()
                 + self.est.cp.cpu_tuple_cost * 0.5 * rows;
             Path {
                 par_unsafe: true,
-                disabled: live.iter().map(|(_, p)| p.disabled).sum(),
+                disabled: live.iter().map(|(_, p, _)| p.disabled).sum(),
                 est: Est {
                     startup: live[0].1.est.startup,
                     total,
                     rows,
                     width,
                 },
-                shape: Rc::new(Shape::PwAppend(
-                    live.iter().map(|(i, p)| (*i, p.shape.clone())).collect(),
-                    rel.relids.clone(),
-                )),
+                shape: shape(live),
                 pathkeys: Vec::new(),
             }
         }
@@ -1202,11 +1282,12 @@ impl Builder<'_> {
     /// parent join's columns (child 0's, as the parent's).
     pub(super) fn pw_append(
         &self,
-        children: &[(usize, Rc<Shape>)],
+        children: &[(usize, Rc<Shape>, bool)],
         relids: &BTreeSet<usize>,
+        merge: Option<&[Pk]>,
     ) -> Plan {
         let built: Vec<(&Kid, Plan)> = (children.iter())
-            .map(|(i, s)| {
+            .map(|(i, s, sort)| {
                 let kd = &self.kids[*i];
                 let b = Builder {
                     clauses: &kd.clauses,
@@ -1214,7 +1295,12 @@ impl Builder<'_> {
                     lparams: &kd.lparams,
                     ..*self
                 };
-                (kd, b.build(s))
+                let p = b.build(s);
+                let p = match (sort, merge) {
+                    (true, Some(keys)) => b.sort(p, keys),
+                    _ => p,
+                };
+                (kd, p)
             })
             .collect();
         let canon: Vec<(usize, i16)> = (built[0].1.layout().into_iter())
@@ -1245,7 +1331,7 @@ impl Builder<'_> {
         if out.len() == 1 {
             return out.pop().unwrap();
         }
-        Plan::Append {
+        let mut append = Plan::Append {
             children: out,
             apprelid: 0,
             relid: 0,
@@ -1255,6 +1341,21 @@ impl Builder<'_> {
             ordered: false,
             parallel: 0,
             aware: None,
+        };
+        // (the merge keys over the parent join's columns; keys it can't
+        // name sort the plain Append instead)
+        if let Some(keys) = merge {
+            match self.sort(append.clone(), keys) {
+                Plan::Sort {
+                    keys: sk, exprs, ..
+                } if exprs.is_empty() && sk.len() == keys.len() => {
+                    if let Plan::Append { merge, .. } = &mut append {
+                        *merge = sk;
+                    }
+                }
+                sorted => return sorted,
+            }
         }
+        append
     }
 }

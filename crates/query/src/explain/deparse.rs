@@ -177,6 +177,24 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
         | Plan::Unique { child, .. } => out_col(child, i, lvl),
         // hashed DISTINCT
         Plan::Agg { layout, child, .. } if layout.is_empty() => out_col(child, i, lvl),
+        // A partitionwise join's Append (each child projected to the same
+        // parent join columns) returns the parent join's Vars.
+        Plan::Append {
+            children,
+            apprelid: 0,
+            ..
+        } if children.len() > 1
+            && children.iter().all(|c| {
+                matches!((c, &children[0]), (Plan::Project { layout, .. }, Plan::Project { layout: l0, .. }) if layout == l0)
+            }) =>
+        {
+            let (varno, attno) = *p.layout().get(i)?;
+            Some(Col {
+                expr: Cow::Owned(crate::analyze::var(varno, attno, 0, -1, 0)),
+                ctx: p,
+                lvl,
+            })
+        }
         // An inheritance parent's Append returns the parent's columns
         // (set_dummy_tlist_references keeps them as the parent's Vars).
         Plan::Append {

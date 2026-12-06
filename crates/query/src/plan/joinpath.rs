@@ -1235,7 +1235,12 @@ enum Shape {
     Dummy(Rc<Shape>, BTreeSet<usize>),
     /// A partitionwise join: an Append of child joins, each a shape of
     /// its partition position's solver.
-    PwAppend(Vec<(usize, Rc<Shape>)>, BTreeSet<usize>),
+    /// With merge keys a Merge Append (the children flagged sorted first).
+    PwAppend(
+        Vec<(usize, Rc<Shape>, bool)>,
+        BTreeSet<usize>,
+        Option<Rc<Vec<Pk>>>,
+    ),
     /// A Gather over a partial path; with `merge` keys a Gather Merge
     /// (the child sorted on them first if `sort`).
     Gather {
@@ -5525,7 +5530,7 @@ fn shape_rels(s: &Shape) -> BTreeSet<usize> {
         | Shape::Gather { child: c, .. }
         | Shape::PartialAgg { child: c, .. } => shape_rels(c),
         Shape::Join { outer, inner, .. } => &shape_rels(outer) | &shape_rels(inner),
-        Shape::PwAppend(_, r) => r.clone(),
+        Shape::PwAppend(_, r, _) => r.clone(),
     }
 }
 
@@ -5693,7 +5698,9 @@ impl Builder<'_> {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
             Shape::Param(_, pp) => pp.plan.clone(),
-            Shape::PwAppend(children, relids) => self.pw_append(children, relids),
+            Shape::PwAppend(children, relids, merge) => {
+                self.pw_append(children, relids, merge.as_deref().map(|k| &k[..]))
+            }
             Shape::Gather {
                 child,
                 workers,
