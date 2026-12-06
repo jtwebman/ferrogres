@@ -214,6 +214,38 @@ fn problem_rels(p: &Problem, out: &mut BTreeSet<usize>) {
     p.items.iter().for_each(|it| item_rels(it, out));
 }
 
+/// The join scope of each outer, semi or anti join ON clause in `p`
+/// (`ojscope`: the relations of its join's minimal sides).
+fn oj_scopes(p: &Problem, out: &mut HashMap<usize, BTreeSet<usize>>) {
+    fn add(out: &mut HashMap<usize, BTreeSet<usize>>, cs: &[usize], scope: &BTreeSet<usize>) {
+        for &c in cs {
+            out.entry(c).or_default().extend(scope);
+        }
+    }
+    for sj in &p.ojs {
+        add(out, &sj.on, &(&sj.min_l | &sj.min_r));
+    }
+    for it in &p.items {
+        match it {
+            Item::Rel(_) => {}
+            Item::Outer(o) => {
+                let mut scope = BTreeSet::new();
+                problem_rels(&o.left, &mut scope);
+                problem_rels(&o.right, &mut scope);
+                add(out, &o.on, &scope);
+                oj_scopes(&o.left, out);
+                oj_scopes(&o.right, out);
+            }
+            Item::Semi(sj) => {
+                let mut scope = sj.lhs.clone();
+                problem_rels(&sj.right, &mut scope);
+                add(out, &sj.on, &scope);
+                oj_scopes(&sj.right, out);
+            }
+        }
+    }
+}
+
 /// `deconstruct_jointree`'s state.
 struct Build<'c> {
     cat: &'c catalog::CatalogSnapshot,
@@ -4682,6 +4714,146 @@ impl Planner<'_, '_> {
         })
     }
 
+    /// initsplan.c `add_vars_to_targetlist`'s `attr_needed`, which
+    /// `build_joinrel_tlist` keeps a join's output columns by: the final
+    /// target list's columns (and other upper ones') are needed above the
+    /// joins, a join clause's at the relations it requires, an equivalence
+    /// class member's at all the class's relations, an outer join
+    /// clause's at its join's scope
+    /// (`generate_base_implied_equalities_no_const`), a join
+    /// PlaceHolderVar's at where it is evaluated, a LATERAL reference's at
+    /// the relation reading it, a scan qual's at its relation.
+    fn attr_needed(
+        &self,
+        clauses: &[Expr],
+        req: &HashMap<usize, BTreeSet<usize>>,
+        scopes: &HashMap<usize, BTreeSet<usize>>,
+        ecs: &[Ec],
+        phvs: &[JoinPhv],
+    ) -> super::AttrNeeded {
+        let q = self.q;
+        let mut need = super::AttrNeeded::new();
+        let mut add = |e: &Expr, at: &BTreeSet<usize>| {
+            for v in e.vars().into_iter().filter(|v| v.varlevelsup == 0) {
+                need.entry((v.varno, v.varattno))
+                    .or_default()
+                    .push(at.clone());
+            }
+        };
+        let top = BTreeSet::new();
+        // (everything but the FROM items' quals, which are the clauses)
+        let mut upper: Vec<&Expr> = q.target_list.iter().map(|t| &t.expr).collect();
+        upper.extend(q.with_check_options.iter().flat_map(|w| &w.qual));
+        upper.extend(q.returning_list.iter().map(|t| &t.expr));
+        for a in &q.merge_action_list {
+            upper.extend(a.target_list.iter().map(|t| &t.expr));
+            upper.extend(&a.qual);
+        }
+        upper.extend(&q.merge_join_condition);
+        upper.extend(&q.having_qual);
+        if let Some(oc) = &q.on_conflict {
+            upper.extend(oc.arbiter_elems.iter().map(|e| &e.expr));
+            upper.extend(&oc.arbiter_where);
+            upper.extend(oc.set.iter().map(|s| &s.1));
+            upper.extend(&oc.where_clause);
+        }
+        upper.extend(&q.limit_offset);
+        upper.extend(&q.limit_count);
+        for w in &q.window_clause {
+            upper.extend(w.start_offset.iter().chain(&w.end_offset));
+        }
+        for (i, rte) in q.rtable.iter().enumerate() {
+            if let RteKind::Group { exprs } = &rte.kind {
+                upper.extend(exprs);
+            }
+            let here = BTreeSet::from([i + 1]);
+            for e in rte
+                .security_quals
+                .iter()
+                .chain(rte.tablesample.iter().flat_map(|t| t.exprs()))
+            {
+                add(e, &here);
+            }
+            match &rte.kind {
+                RteKind::Function { functions, .. } => {
+                    functions.iter().for_each(|f| add(&f.funcexpr, &here))
+                }
+                RteKind::Values { lists, .. } => lists.iter().flatten().for_each(|e| add(e, &here)),
+                RteKind::TableFunc(tf) => tf.exprs().for_each(|e| add(e, &here)),
+                RteKind::Subquery(sq) => walk_query(sq, 1, &mut |e, depth| {
+                    if let Expr::Var(v) = e
+                        && v.varlevelsup == depth
+                    {
+                        add(
+                            &Expr::Var(Var {
+                                varlevelsup: 0,
+                                ..v.clone()
+                            }),
+                            &here,
+                        );
+                    }
+                    true
+                }),
+                _ => {}
+            }
+        }
+        for e in upper {
+            add(e, &top);
+        }
+        for p in &q.placeholders {
+            let at = if p.eval_at.is_empty() {
+                BTreeSet::from([p.rti])
+            } else {
+                p.eval_at.clone()
+            };
+            add(&p.expr, &at);
+        }
+        for (i, c) in clauses.iter().enumerate() {
+            let mut at = phv_varnos(c, phvs);
+            at.extend(req.get(&i).into_iter().flatten());
+            at.extend(scopes.get(&i).into_iter().flatten());
+            add(c, &at);
+        }
+        // (the quals as written, as distribute_qual_to_rels first sees them)
+        fn quals<'e>(n: &'e JoinNode, out: &mut Vec<&'e Expr>) {
+            if let JoinNode::Join(j) = n {
+                quals(&j.larg, out);
+                quals(&j.rarg, out);
+                out.extend(&j.quals);
+            }
+        }
+        let mut written: Vec<&Expr> = q.jointree.quals.iter().collect();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| quals(n, &mut written));
+        for w in written {
+            let mut cs = Vec::new();
+            conjuncts(w.clone(), &mut cs);
+            for c in &cs {
+                add(c, &phv_varnos(c, phvs));
+            }
+        }
+        for ec in ecs.iter().filter(|ec| !ec.has_const()) {
+            let at: BTreeSet<usize> = ec
+                .members
+                .iter()
+                .flat_map(|m| m.relids.iter().copied())
+                .collect();
+            for m in &ec.members {
+                add(&m.expr, &at);
+            }
+        }
+        for (&r, qs) in &self.pushed {
+            for c in qs {
+                let mut at = phv_varnos(c, phvs);
+                at.insert(r);
+                add(c, &at);
+            }
+        }
+        need
+    }
+
     /// The cheapest join plan of `s` (after `prepare_scans`).
     /// orclauses.c `extract_restriction_or_clauses`: an inner join's OR
     /// clause whose every arm has a restriction of one table gives that
@@ -4759,6 +4931,9 @@ impl Planner<'_, '_> {
         } = s;
         self.extract_restriction_or_clauses(&top, &clauses, &lateral);
         let phvs = self.join_phvs();
+        let mut scopes = HashMap::new();
+        oj_scopes(&top, &mut scopes);
+        self.attr_needed = self.attr_needed(&clauses, &req, &scopes, &ecs, &phvs);
         // the merge-joinable join clauses
         let mut members = Members::default();
         let mut mclause: Vec<Option<MClause>> = clauses
