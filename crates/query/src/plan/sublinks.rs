@@ -377,9 +377,7 @@ fn convert_any(
     nulled: &BTreeSet<usize>,
 ) -> Option<JoinTree> {
     let sub = &s.subselect;
-    if under_not
-        && (!testexpr_not_nullable(cat, q, s, nulled) || !outputs_not_nullable(cat, sub))
-    {
+    if under_not && (!testexpr_not_nullable(cat, q, s, nulled) || !outputs_not_nullable(cat, sub)) {
         return None;
     }
     if !query_level_varnos(sub, 1).is_subset(available) {
@@ -616,7 +614,10 @@ fn values_to_any(cat: &CatalogSnapshot, s: &SubLink) -> Option<Expr> {
         && let [rte] = &v.rtable[..]
         && let RteKind::Values { lists, .. } = &rte.kind
         && lists.len() >= 2
-        && !lists.iter().flatten().any(|e| func_volatility(cat, e, b'v'))
+        && !lists
+            .iter()
+            .flatten()
+            .any(|e| func_volatility(cat, e, b'v'))
     {
         return Some(k.clone());
     }
@@ -635,7 +636,12 @@ fn values_to_any(cat: &CatalogSnapshot, s: &SubLink) -> Option<Expr> {
     let RteKind::Values { lists, .. } = &v.rtable[0].kind else {
         return None;
     };
-    if lists.len() < 2 || lists.iter().flatten().any(|e| func_volatility(cat, e, b'v')) {
+    if lists.len() < 2
+        || lists
+            .iter()
+            .flatten()
+            .any(|e| func_volatility(cat, e, b'v'))
+    {
         return None;
     }
     let rightop = &o.args[1];
@@ -739,7 +745,12 @@ fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
     merge_level(q, &mut sub);
     let tlist = std::mem::take(&mut sub.target_list);
     let rarg = from_node(std::mem::take(&mut sub.jointree.fromlist));
-    let Some(j) = q.jointree.fromlist.iter_mut().find_map(|n| find_semi(n, rti)) else {
+    let Some(j) = q
+        .jointree
+        .fromlist
+        .iter_mut()
+        .find_map(|n| find_semi(n, rti))
+    else {
         return;
     };
     j.rarg = rarg;

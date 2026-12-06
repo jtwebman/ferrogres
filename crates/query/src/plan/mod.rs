@@ -639,7 +639,10 @@ fn outer_selfref(q: &Query, depth: u32) -> bool {
         } => *levelsup >= depth,
         RteKind::Subquery(sq) => outer_selfref(sq, depth + 1),
         _ => false,
-    }) || q.cte_list.iter().any(|c| outer_selfref(&c.query, depth + 1));
+    }) || q
+        .cte_list
+        .iter()
+        .any(|c| outer_selfref(&c.query, depth + 1));
     for e in q.exprs() {
         // (a sublink's own sublinks: in the recursion)
         walk_expr(e, 0, &mut |e, d| {

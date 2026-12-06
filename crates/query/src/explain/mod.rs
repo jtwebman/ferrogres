@@ -2366,9 +2366,7 @@ impl<'a> Ex<'a> {
         if top {
             // (and those of the levels of folded Subquery Scans:
             // clean_up_removed_plan_level keeps their InitPlans)
-            let levels: Vec<usize> = (sh.folded.iter().map(|&(_, l)| l))
-                .chain([lvl])
-                .collect();
+            let levels: Vec<usize> = (sh.folded.iter().map(|&(_, l)| l)).chain([lvl]).collect();
             for &id in levels.iter().flat_map(|&l| &self.p.levels[l].ctes) {
                 if self.printed.insert(usize::MAX - id) {
                     let (name, l) = &self.p.cte_info[id];
