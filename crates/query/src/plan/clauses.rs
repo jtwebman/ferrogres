@@ -28,6 +28,7 @@ use types::{Datum, typoid};
 const BOOLEAN_EQUAL_OPERATOR: Oid = 91;
 const BOOLEAN_NOT_EQUAL_OPERATOR: Oid = 85;
 const RECORDOID: Oid = 2249;
+const CSTRINGOID: Oid = crate::exec::typeio::oid::CSTRING;
 
 /// Fold every expression of `q` and of the queries nested in it.
 pub(crate) fn fold_query(cx: &ExecCx, q: &mut Query) -> Result<()> {
@@ -836,6 +837,19 @@ impl Ece<'_, '_> {
                     }
                     Expr::Const(_) if self.immutable(out) && self.immutable(inp) => {
                         self.evaluate(Expr::CoerceViaIO(c))?
+                    }
+                    // clauses.c T_CoerceViaIO: the output function folds, the
+                    // input function runs at execution on the cstring constant
+                    Expr::Const(k) if self.immutable(out) && k.consttype != CSTRINGOID => {
+                        let to_cstring = Expr::CoerceViaIO(CoerceViaIO {
+                            arg: c.arg.clone(),
+                            resulttype: CSTRINGOID,
+                            resultcollid: 0,
+                            coerceformat: c.coerceformat,
+                            location: c.location,
+                        });
+                        *c.arg = self.evaluate(to_cstring)?;
+                        Expr::CoerceViaIO(c)
                     }
                     _ => Expr::CoerceViaIO(c),
                 }
