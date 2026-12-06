@@ -2017,7 +2017,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: data-modifying CTEs are pulled lazily like stock (run_modify_cte runs them eagerly today; 3 row-order hunks); MATERIALIZED CTE pathkeys passed up (Hash vs Merge Semi Join); the EXPLAIN hunks (Output parens, worktable column order, "*DEPTH*", InitPlan/MERGE SubPlan) fixed; with passes or each leftover is named.
 
 ### P1-295 partially satisfied LATERAL joins (sqljson_jsontable row order)
-- status: todo
+- status: doing (p1-295)
 - deps: none
 - owns: crates/query/src/plan/joinpath.rs (make_join_rel lateral checks)
 - done when: a join may form while a LATERAL rel still needs a rel outside it, like stock (join_is_legal / have_dangerous_phv / lateral_relids handling in joinrels.c); sqljson_jsontable's last hunk passes; no join.out regressions.
