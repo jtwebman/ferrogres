@@ -49,6 +49,8 @@ pub(super) struct Setup {
 
 /// A grouping key: Var, sort/group clause, hash procs, pathkey.
 type Key = (Var, SortGroupClause, Option<(Oid, Oid)>, Option<Pk>);
+/// `eager_shape`'s result: the Finalize shape, the target, the hashing.
+type EagerShape = (super::super::partagg::Shape, Vec<Expr>, Option<AggHash>);
 
 /// A relation's grouping (`RelAggInfo`).
 pub(super) struct AggInfo {
@@ -1144,10 +1146,7 @@ impl Planner<'_, '_> {
     /// relations' target (`RelAggInfo.target`: the group keys, the columns
     /// the projection reads outside aggregates, the states): its shape,
     /// the target over the plain grouping's columns, and its hashing.
-    pub(in crate::plan) fn eager_shape(
-        &self,
-        input: Option<&Plan>,
-    ) -> Result<Option<(super::super::partagg::Shape, Vec<Expr>, Option<AggHash>)>> {
+    pub(in crate::plan) fn eager_shape(&self, input: Option<&Plan>) -> Result<Option<EagerShape>> {
         use super::super::partagg::to_partial;
         use super::super::sort_group_col;
         let q = self.q;

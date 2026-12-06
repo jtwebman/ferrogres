@@ -5388,12 +5388,12 @@ impl Planner<'_, '_> {
         let param_inh = std::mem::take(&mut self.param_inh);
         let empty = super::AttSet::default();
         let mut alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
-        let mut eager_alts: Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)> = Vec::new();
+        type Alt = (Rc<Shape>, Vec<super::indxpath::PathKey>);
+        let mut eager_alts: Vec<Alt> = Vec::new();
         let partial;
         let pw_top;
         // (each child join's grouped paths, as eager_alts)
-        let mut pw_eager: Vec<(usize, Vec<(Rc<Shape>, Vec<super::indxpath::PathKey>)>)> =
-            Vec::new();
+        let mut pw_eager: Vec<(usize, Vec<Alt>)> = Vec::new();
         let mut kids: Vec<partwise::Kid> = Vec::new();
         // (the merged positions' solvers a search wanted: for the next one)
         let mut kids2: Vec<partwise::Kid> = Vec::new();

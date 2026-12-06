@@ -6261,10 +6261,11 @@ impl<'a> Estimator<'a> {
                 (Expr::Var(v), Some(m)) if v.varlevelsup == 0 => match m.get(&v.varno) {
                     Some((p, relid, attmap)) => {
                         let mut rels = self.rels.borrow_mut();
-                        if !rels.contains_key(&(lvl, *p)) {
+                        if let std::collections::hash_map::Entry::Vacant(e) = rels.entry((lvl, *p))
+                        {
                             let t =
                                 (self.cat.rel(*relid)).map_or(0.0, |r| r.reltuples.max(0.0) as f64);
-                            rels.insert((lvl, *p), (t, t, *relid));
+                            e.insert((t, t, *relid));
                             self.inh_rels.borrow_mut().insert((lvl, *p));
                         }
                         let a = (attmap.iter().position(|&x| x == v.varattno))

@@ -8,13 +8,16 @@
 //! its scan projected to the parent's columns, and then its expressions are
 //! translated to the partition's (`adjust_appendrel_attrs`).
 //!
-//! With parallel query, a Parallel Append of the full groupings, or of
-//! Partial Aggs over the partitions' partial scans, is Gathered.
+//! With parallel query, a Parallel Append of the full groupings (also
+//! sorted for the ORDER BY and Gather Merged), or of Partial Aggs over the
+//! partitions' partial scans, is Gathered; each partition's own grouping
+//! may be parallel too (a Gather under its Finalize).
 //!
-//! ponytail: no per-partition parallel groupings (a Gather under each
-//! partition's Finalize), no parallel paths over partitionwise joins or
-//! sub-partitioned tables grouped at mixed levels, no eager aggregation
-//! inside child joins, sub-partitioned child joins grouped like leaves.
+//! Child joins' grouped paths (eager aggregation) are grouped like the
+//! partitions' plain ones.
+//!
+//! ponytail: no parallel paths over partitionwise joins, sub-partitioned
+//! child joins grouped like leaves, no eager aggregation in them.
 
 use super::inherit::{child_attno, translate};
 use super::{PARTIAL_VARNO, Sorted, sort_group_col, sort_key};
@@ -157,12 +160,13 @@ impl super::Planner<'_, '_> {
             return Ok(Vec::new());
         };
         let gc = self.group_clause();
+        let par_ok = self.parallel_groups_ok();
         // a member's candidate groupings (partial ones when not `full`)
         let leaf_cands = |child: &Plan, full: bool| -> Result<Vec<(Plan, Sorted)>> {
             let Some(c) = scan_rti(child).and_then(|r| members.iter().find(|m| m.rti == r)) else {
                 return Ok(Vec::new());
             };
-            let proj = Plan::Project {
+            let proj = |child: &Plan| Plan::Project {
                 tlist: (cols.iter())
                     .map(|&a| {
                         let att = self.cat.attribute(c.relid, child_attno(c, a));
@@ -179,9 +183,13 @@ impl super::Planner<'_, '_> {
                 child: Box::new(child.clone()),
             };
             let mut cands = Vec::new();
-            for (plan, sorted) in
-                self.agg_one(&gc, Some(proj), top_quals.to_vec(), (&[], true), true)?
-            {
+            for (plan, sorted) in self.agg_one(
+                &gc,
+                Some(proj(child)),
+                top_quals.to_vec(),
+                (&[], true),
+                true,
+            )? {
                 let plan = if full {
                     plan
                 } else {
@@ -191,6 +199,30 @@ impl super::Planner<'_, '_> {
                     }
                 };
                 cands.push((plan, sorted));
+            }
+            // the partition's own parallel grouping: Partial Aggs over its
+            // partial scan, Gathered and finalized (create_ordinary_grouping_paths)
+            if full
+                && par_ok
+                && let Some(p) = self.member_partial(rti, c, child)?
+            {
+                let parts =
+                    self.agg_one(&gc, Some(proj(&p)), top_quals.to_vec(), (&[], true), true)?;
+                let parts: Vec<(Plan, Shape)> = parts
+                    .into_iter()
+                    .filter_map(|(p, _)| to_partial(p))
+                    .collect();
+                let hashed = parts.iter().find_map(|(p, _)| match p {
+                    Plan::Agg {
+                        hashed: Some(h), ..
+                    } => Some(h.clone()),
+                    _ => None,
+                });
+                if let Some((_, shape)) = parts.first() {
+                    let best = self.cheapest_plan(parts.iter().map(|p| p.0.clone()).collect());
+                    let workers = crate::explain::partial_workers(&p);
+                    cands.extend(gather_final(best, workers, shape, &gc, hashed));
+                }
             }
             for (p, _) in &mut cands {
                 translate_plan(p, &[(rti, c.clone())]);
@@ -390,6 +422,7 @@ impl super::Planner<'_, '_> {
     /// grouping's input over the parent's columns); `pper`: each
     /// partition's partial Partial Agg, for a Parallel Append of them
     /// gathered and finalized.
+    #[allow(clippy::too_many_arguments)]
     fn pw_agg_paths(
         &self,
         per: Vec<Vec<(Plan, Sorted)>>,
@@ -429,74 +462,14 @@ impl super::Planner<'_, '_> {
         let Some((_, shape)) = template.into_iter().find_map(|(p, _)| to_partial(p)) else {
             return Ok(out);
         };
-        let max = env.par.max_workers_per_gather;
-        // create_append_path: partial children by startup cost, descending
-        // (the estimator memoizes by address: costed in place)
-        let costs: Vec<f64> = pp.iter().map(|c| est.est(c, super::LVL).startup).collect();
-        let mut kids: Vec<(f64, Plan)> = costs.into_iter().zip(pp).collect();
-        kids.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut workers = (kids.iter())
-            .map(|k| crate::explain::partial_workers(&k.1))
-            .max()
-            .unwrap_or(0);
-        if env.par.append {
-            // pg_leftmost_one_pos32(# children) + 1
-            workers = workers
-                .max(u32::BITS - (kids.len() as u32).leading_zeros())
-                .min(max);
-        }
-        let append = Plan::Append {
-            children: kids.into_iter().map(|k| k.1).collect(),
-            apprelid: 0,
-            relid: 0,
-            cols: Vec::new(),
-            exprs: Vec::new(),
-            prune: Vec::new(),
-            merge: Vec::new(),
-            ordered: false,
-            parallel: workers,
-            aware: env.par.append.then_some(0),
-        };
-        let gather = |child: Plan, merge: Vec<SortKey>| Plan::Gather {
-            workers,
-            child: Box::new(child),
-            single_copy: false,
-            invisible: false,
-            merge,
-        };
-        let group = shape.group.clone();
-        if group.is_empty() {
-            out.push((
-                shape.finalize(gather(append, Vec::new()), None),
-                Some(Vec::new()),
-            ));
-            return Ok(out);
-        }
-        let sort = |child: Plan| Plan::Sort {
-            keys: group.clone(),
-            exprs: Vec::new(),
-            presorted: 0,
-            child: Box::new(child),
-        };
-        if !gc.is_empty() && gc.iter().all(|g| g.sortop != 0) {
-            out.push((
-                shape.finalize(gather(sort(append.clone()), group.clone()), None),
-                Some(gc.to_vec()),
-            ));
-            out.push((
-                shape.finalize(sort(gather(append.clone(), Vec::new())), None),
-                Some(gc.to_vec()),
-            ));
-        }
+        let (append, workers) = partial_append(env, &est, pp);
         let hashed = per.iter().flatten().find_map(|(p, _)| match p {
             Plan::Agg {
                 hashed: Some(h), ..
             } => Some(h.clone()),
             _ => None,
         });
-        if let Some(h) = hashed {
-            out.push((shape.finalize(gather(append, Vec::new()), Some(h)), None));
-        }
+        out.extend(gather_final(append, workers, &shape, gc, hashed));
         Ok(out)
     }
 
@@ -557,8 +530,47 @@ impl super::Planner<'_, '_> {
             child: Some(Box::new(child)),
         };
         if full {
-            if let Some(g) = self.parallel_append_gather(&cheapest) {
-                out.push((pass(g), None));
+            // (get_cheapest_parallel_safe_total_inner of each partition)
+            let safe: Option<Vec<Plan>> = (per.iter())
+                .map(|cs| {
+                    let s: Vec<Plan> = (cs.iter())
+                        .filter(|c| super::parallel::plan_safe(self.cat, &c.0))
+                        .map(|c| c.0.clone())
+                        .collect();
+                    (!s.is_empty()).then(|| self.cheapest_plan(s))
+                })
+                .collect();
+            if let Some((app, workers)) = safe.and_then(|s| self.parallel_append(&s)) {
+                let gather = |child: Plan, merge: Vec<SortKey>| Plan::Gather {
+                    workers,
+                    child: Box::new(child),
+                    single_copy: false,
+                    invisible: false,
+                    merge,
+                };
+                // create_ordered_paths: the partial path sorted by the
+                // ORDER BY in the workers, Gather Merged
+                if !q.sort_clause.is_empty()
+                    && q.distinct_clause.is_empty()
+                    && !q.has_window_funcs
+                    && q.sort_clause.iter().all(|sc| sc.sortop != 0)
+                {
+                    let keys = (q.sort_clause.iter())
+                        .map(|sc| {
+                            let col = sort_group_col(&q.target_list, sc);
+                            let coll = q.target_list[col].expr.collation();
+                            sort_key(self.cat, sc, col, Some(coll))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let sort = Plan::Sort {
+                        keys: keys.clone(),
+                        exprs: Vec::new(),
+                        presorted: 0,
+                        child: Box::new(app.clone()),
+                    };
+                    out.push((pass(gather(sort, keys)), Some(q.sort_clause.clone())));
+                }
+                out.push((pass(gather(app, Vec::new())), None));
             }
             out.push((pass(append(cheapest, Vec::new())), None));
             if let Some(s) = sorted.filter(|_| can_sort) {
@@ -632,9 +644,9 @@ impl super::Planner<'_, '_> {
     }
 
     /// add_paths_to_append_rel's Parallel Append of the fully grouped
-    /// partitions' cheapest (non-partial) plans, Gathered
-    /// (`gather_grouping_paths` of the grouped rel's partial path).
-    fn parallel_append_gather(&self, children: &[Plan]) -> Option<Plan> {
+    /// partitions' cheapest (non-partial) plans (the grouped rel's partial
+    /// path), and its workers.
+    fn parallel_append(&self, children: &[Plan]) -> Option<(Plan, u32)> {
         let env = self.g.env?;
         let q = self.q;
         let max = env.par.max_workers_per_gather;
@@ -669,13 +681,7 @@ impl super::Planner<'_, '_> {
             parallel: workers,
             aware: Some(children.len()),
         };
-        Some(Plan::Gather {
-            workers,
-            child: Box::new(append),
-            single_copy: false,
-            invisible: false,
-            merge: Vec::new(),
-        })
+        Some((append, workers))
     }
 
     /// The groupings of sub-partitioned partition `x` (over top table
@@ -791,8 +797,36 @@ impl super::Planner<'_, '_> {
             };
             out.push((shape.finalize(sort, None), Some(gc.to_vec())));
         }
-        if let Some(h) = hashed {
+        if let Some(h) = hashed.clone() {
             out.push((shape.finalize(append(cheapest, Vec::new()), Some(h)), None));
+        }
+        // the partially grouped rel's partial path: a Parallel Append of
+        // the leaves' Partial Aggs over their partial scans, Gathered
+        let members = self.inh.get(&rti).map_or(&[][..], |m| &m[..]);
+        let pp: Option<Vec<Plan>> = self
+            .parallel_groups_ok()
+            .then(|| {
+                (leaves.iter())
+                    .map(|&l| {
+                        let c = scan_rti(l).and_then(|r| members.iter().find(|m| m.rti == r))?;
+                        let p = self.member_partial(rti, c, l).ok()??;
+                        let cands: Vec<Plan> = leaf_cands(&p, false)
+                            .ok()?
+                            .into_iter()
+                            .map(|c| c.0)
+                            .collect();
+                        (!cands.is_empty()).then(|| self.cheapest_plan(cands))
+                    })
+                    .collect()
+            })
+            .flatten();
+        if let (Some(pp), Some(env), Some(est)) = (pp, self.g.env, self.estimator()) {
+            let (mut app, workers) = partial_append(env, &est, pp);
+            if let Plan::Append { relid, cols, .. } = &mut app {
+                *relid = x.relid;
+                *cols = vec![x.rti as i16];
+            }
+            out.extend(gather_final(app, workers, &shape, gc, hashed));
         }
         // (a Finalize Agg's expressions show as over its first input's:
         // the first leaf's)
@@ -800,6 +834,18 @@ impl super::Planner<'_, '_> {
             translate_plan(p, &[(rti, first.clone())]);
         }
         Ok(out)
+    }
+
+    /// Whether a grouping may have partial paths: parallel query on, the
+    /// grouped target parallel safe (`grouped_rel->consider_parallel`),
+    /// partial aggregation possible.
+    fn parallel_groups_ok(&self) -> bool {
+        let q = self.q;
+        let upper = (q.target_list.iter().map(|t| &t.expr)).chain(&q.having_qual);
+        self.g.parallel_ok
+            && self.g.env.is_some_and(|e| e.par.max_workers_per_gather > 0)
+            && super::parallel::safe(self.cat, upper)
+            && self.can_partial_agg()
     }
 
     /// `can_partial_agg` for partitionwise aggregation (no serialization):
@@ -857,6 +903,91 @@ impl Shape {
             })),
         }
     }
+}
+
+/// add_paths_to_append_rel's Parallel Append of partial plans `pp`, and
+/// its workers.
+fn partial_append(
+    env: &super::indxpath::Env,
+    est: &crate::explain::Estimator,
+    pp: Vec<Plan>,
+) -> (Plan, u32) {
+    let max = env.par.max_workers_per_gather;
+    // create_append_path: partial children by startup cost, descending
+    // (the estimator memoizes by address: costed in place)
+    let costs: Vec<f64> = pp.iter().map(|c| est.est(c, super::LVL).startup).collect();
+    let mut kids: Vec<(f64, Plan)> = costs.into_iter().zip(pp).collect();
+    kids.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut workers = (kids.iter())
+        .map(|k| crate::explain::partial_workers(&k.1))
+        .max()
+        .unwrap_or(0);
+    if env.par.append {
+        // pg_leftmost_one_pos32(# children) + 1
+        workers = workers
+            .max(u32::BITS - (kids.len() as u32).leading_zeros())
+            .min(max);
+    }
+    let append = Plan::Append {
+        children: kids.into_iter().map(|k| k.1).collect(),
+        apprelid: 0,
+        relid: 0,
+        cols: Vec::new(),
+        exprs: Vec::new(),
+        prune: Vec::new(),
+        merge: Vec::new(),
+        ordered: false,
+        parallel: workers,
+        aware: env.par.append.then_some(0),
+    };
+    (append, workers)
+}
+
+/// `gather_grouping_paths` of a partially grouped rel whose partial path
+/// is `partial` (on `workers`), then add_paths_to_grouping_rel's Finalize
+/// Aggs over its Gather (Merge): sorted, and hashed when `hashed`.
+fn gather_final(
+    partial: Plan,
+    workers: u32,
+    shape: &Shape,
+    gc: &[SortGroupClause],
+    hashed: Option<AggHash>,
+) -> Vec<(Plan, Sorted)> {
+    let gather = |child: Plan, merge: Vec<SortKey>| Plan::Gather {
+        workers,
+        child: Box::new(child),
+        single_copy: false,
+        invisible: false,
+        merge,
+    };
+    let group = shape.group.clone();
+    if group.is_empty() {
+        return vec![(
+            shape.finalize(gather(partial, Vec::new()), None),
+            Some(Vec::new()),
+        )];
+    }
+    let mut out = Vec::new();
+    let sort = |child: Plan| Plan::Sort {
+        keys: group.clone(),
+        exprs: Vec::new(),
+        presorted: 0,
+        child: Box::new(child),
+    };
+    if !gc.is_empty() && gc.iter().all(|g| g.sortop != 0) {
+        out.push((
+            shape.finalize(gather(sort(partial.clone()), group.clone()), None),
+            Some(gc.to_vec()),
+        ));
+        out.push((
+            shape.finalize(sort(gather(partial.clone(), Vec::new())), None),
+            Some(gc.to_vec()),
+        ));
+    }
+    if let Some(h) = hashed {
+        out.push((shape.finalize(gather(partial, Vec::new()), Some(h)), None));
+    }
+    out
 }
 
 /// `agg_one`'s `Result { Agg }` as the Partial Agg alone (its aggregates'
