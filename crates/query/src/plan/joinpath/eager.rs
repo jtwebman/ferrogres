@@ -56,6 +56,22 @@ pub(super) struct AggInfo {
     useful: bool,
 }
 
+/// How a join relation is made ([`Solver::make_join_rel`]).
+pub(super) enum Kind {
+    Inner,
+    /// A LEFT join of `a` to nullable `b` by `on`.
+    Left { a: usize, b: usize, on: Vec<usize> },
+    /// A semi or anti join of LHS `a` and RHS `b`; `full`: `a` has the
+    /// whole `min_lefthand`; `unique`: the RHS made unique (paths, rows).
+    Semi {
+        a: usize,
+        b: usize,
+        jointype: JoinType,
+        full: bool,
+        unique: Option<(Vec<Path>, f64)>,
+    },
+}
+
 /// A grouped relation: its grouping, rows, paths and the relations its
 /// Partial Agg reads (`apply_agg_at`).
 pub(super) struct Grouped {
@@ -533,9 +549,9 @@ impl Solver<'_, '_> {
         }
     }
 
-    /// `make_grouped_join_rel` for join `j` of `r1` and `r2` (an inner
-    /// join by `restrict`): the grouped join is a grouped input joined to
-    /// the other one, else (if useful) a Partial Agg over `j`'s paths,
+    /// `make_grouped_join_rel` for join `j` of `r1` and `r2` (by
+    /// `restrict`, as `kind`): the grouped join is a grouped input joined
+    /// to the other one, else (if useful) a Partial Agg over `j`'s paths,
     /// made once its level is done ([`Self::grouped_level`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn grouped_join(
@@ -543,10 +559,9 @@ impl Solver<'_, '_> {
         st: &Setup,
         grouped: &mut HashMap<u32, Grouped>,
         rels: &[JoinRel],
-        j: usize,
-        r1: usize,
-        r2: usize,
+        (j, r1, r2): (usize, usize, usize),
         restrict: &[usize],
+        kind: &Kind,
         ojs: &[Sj],
         semis: &[(usize, &SemiJoin, u32)],
     ) {
@@ -558,10 +573,38 @@ impl Solver<'_, '_> {
         };
         let (g1, g2) = (g(r1), g(r2));
         let jm = rels[j].mask;
-        let join_rows = |grows: f64, other: usize| {
-            clamp_row_est(
-                grows * rels[other].rows * self.est.selectivity(&self.exprs(restrict), LVL),
-            )
+        // set_joinrel_size_estimates with grouped input `gi` (never an
+        // outer join's nullable side or a semi join's RHS)
+        let join_rows = |grows: f64, gi: usize| -> Option<f64> {
+            Some(match kind {
+                Kind::Inner => {
+                    let other = if gi == r1 { r2 } else { r1 };
+                    clamp_row_est(
+                        grows * rels[other].rows * self.est.selectivity(&self.exprs(restrict), LVL),
+                    )
+                }
+                Kind::Left { a, b, on } if *a == gi => self.est.join_rows(
+                    JoinType::Left,
+                    grows,
+                    rels[*b].rows,
+                    &self.exprs(on),
+                    &self.exprs(restrict),
+                    &BTreeSet::new(),
+                    0.0,
+                    LVL,
+                ),
+                Kind::Semi { a, b, jointype, .. } if *a == gi => self.est.join_rows(
+                    *jointype,
+                    grows,
+                    rels[*b].rows,
+                    &self.exprs(restrict),
+                    &[],
+                    &rels[*b].relids,
+                    rels[*b].rows,
+                    LVL,
+                ),
+                _ => return None,
+            })
         };
         if !grouped.contains_key(&jm) {
             let order: Vec<usize> = (rels[r1].relids.iter())
@@ -576,10 +619,11 @@ impl Solver<'_, '_> {
                 return;
             }
             let (rows, at) = match (&g1, &g2) {
-                (Some((gr, at)), None) => (join_rows(*gr, r2), at.clone()),
-                (None, Some((gr, at))) => (join_rows(*gr, r1), at.clone()),
-                _ => (info.rows, rels[j].relids.clone()),
+                (Some((gr, at)), None) => (join_rows(*gr, r1), at.clone()),
+                (None, Some((gr, at))) => (join_rows(*gr, r2), at.clone()),
+                _ => (Some(info.rows), rels[j].relids.clone()),
             };
+            let Some(rows) = rows else { return };
             grouped.insert(
                 jm,
                 Grouped {
@@ -599,40 +643,100 @@ impl Solver<'_, '_> {
         if self.is_dummy(&rels[j].paths) {
             return;
         }
-        let grows = grouped[&rels[gi].mask].rows;
+        let Some(rows_here) = join_rows(grouped[&rels[gi].mask].rows, gi) else {
+            return;
+        };
         let gj = grouped.get_mut(&jm).expect("made above");
         if at != gj.at {
             if !at.is_subset(&gj.at) {
                 return;
             }
             gj.at = at;
-            gj.rows = join_rows(grows, other);
+            gj.rows = rows_here;
         }
         let gpaths = grouped[&rels[gi].mask].paths.clone();
         let rows = grouped[&jm].rows;
         let mut list = std::mem::take(&mut grouped.get_mut(&jm).expect("made above").paths);
-        let srels = &rels[gi].relids;
-        let orels = &rels[other].relids;
-        for (outer, orl, inner, irl, ginner) in [
-            (&gpaths[..], srels, &rels[other].paths[..], orels, false),
-            (&rels[other].paths[..], orels, &gpaths[..], srels, true),
-        ] {
+        let grels = &rels[gi].relids;
+        let jrels = &rels[j].relids;
+        // (jointype, other side's paths and relids, grouped side outer?,
+        // join quals, filter quals, cost factors)
+        let mut sides: Vec<(JoinType, &[Path], &BTreeSet<usize>, bool, &[usize], &[usize])> =
+            Vec::new();
+        let (urels, urows) = match kind {
+            Kind::Inner => {
+                let o = (&rels[other].paths[..], &rels[other].relids);
+                sides.push((JoinType::Inner, o.0, o.1, true, restrict, &[]));
+                sides.push((JoinType::Inner, o.0, o.1, false, restrict, &[]));
+                (&rels[r2].relids, rels[r2].rows)
+            }
+            Kind::Left { b, on, .. } => {
+                let o = (&rels[*b].paths[..], &rels[*b].relids);
+                sides.push((JoinType::Left, o.0, o.1, true, on, restrict));
+                sides.push((JoinType::Right, o.0, o.1, false, on, restrict));
+                (&rels[*b].relids, cheapest(&rels[*b].paths).est.rows)
+            }
+            Kind::Semi {
+                b,
+                jointype,
+                full,
+                unique,
+                ..
+            } => {
+                // populate_joinrel_with_paths
+                let o = (&rels[*b].paths[..], &rels[*b].relids);
+                let right = match jointype {
+                    JoinType::Semi => JoinType::RightSemi,
+                    _ => JoinType::RightAnti,
+                };
+                if *full {
+                    sides.push((*jointype, o.0, o.1, true, restrict, &[]));
+                    sides.push((right, o.0, o.1, false, restrict, &[]));
+                }
+                if let Some(u) = unique {
+                    let inner = match full {
+                        true => JoinType::UniqueInner,
+                        false => JoinType::UniqueInnerPartial,
+                    };
+                    sides.push((inner, &u.0, o.1, true, restrict, &[]));
+                    sides.push((JoinType::UniqueOuter, &u.0, o.1, false, restrict, &[]));
+                }
+                (&rels[*b].relids, rels[*b].rows)
+            }
+        };
+        for (jointype, opaths, orels, grouped_outer, quals, filter) in sides {
+            let factors = match kind {
+                Kind::Semi { unique, .. } => {
+                    let inner_rows = match (jointype, unique) {
+                        (JoinType::UniqueInner, Some(u)) => u.1,
+                        _ => urows,
+                    };
+                    let q = self.exprs(quals);
+                    self.est.join_factors(jointype, &q, &[], urels, urows, inner_rows, LVL)
+                }
+                _ => None,
+            };
+            let (outer, orl, inner, irl) = if grouped_outer {
+                (&gpaths[..], grels, opaths, orels)
+            } else {
+                (opaths, orels, &gpaths[..], grels)
+            };
             let s = JoinSides {
-                jointype: JoinType::Inner,
+                jointype,
                 outer,
                 orels: orl,
                 inner,
                 irels: irl,
-                jrels: &rels[j].relids,
-                quals: restrict,
-                filter: &[],
+                jrels,
+                quals,
+                filter,
                 rows,
-                factors: None,
+                factors,
                 unique: false,
                 safe: false,
-                grouped_inner: ginner,
+                grouped_inner: !grouped_outer,
             };
-            let s = self.with_unique(s, &rels[r2].relids, rels[r2].rows);
+            let s = self.with_unique(s, urels, urows);
             self.add_paths(&mut list, &s);
         }
         grouped.get_mut(&jm).expect("made above").paths = list;

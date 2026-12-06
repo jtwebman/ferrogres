@@ -3843,15 +3843,14 @@ impl<'a> Solver<'_, 'a> {
                     r1,
                     r2,
                 );
-                if let (Some(st), Some((j, restrict))) = (eager, made) {
+                if let (Some(st), Some((j, restrict, kind))) = (eager, made) {
                     self.grouped_join(
                         st,
                         &mut grouped,
                         &rels,
-                        j,
-                        r1,
-                        r2,
+                        (j, r1, r2),
                         &restrict,
+                        &kind,
                         &p.ojs,
                         &semis,
                     );
@@ -3900,15 +3899,14 @@ impl<'a> Solver<'_, 'a> {
                                 old,
                                 o,
                             );
-                            if let (Some(st), Some((j, restrict))) = (eager, made) {
+                            if let (Some(st), Some((j, restrict, kind))) = (eager, made) {
                                 self.grouped_join(
                                     st,
                                     &mut grouped,
                                     &rels,
-                                    j,
-                                    old,
-                                    o,
+                                    (j, old, o),
                                     &restrict,
+                                    &kind,
                                     &p.ojs,
                                     &semis,
                                 );
@@ -4006,7 +4004,7 @@ impl<'a> Solver<'_, 'a> {
         (sjs, ojs): (&[Sj], &[SjMask]),
         r1: usize,
         r2: usize,
-    ) -> Option<(usize, Vec<usize>)> {
+    ) -> Option<(usize, Vec<usize>, eager::Kind)> {
         let (m1, m2) = (rels[r1].mask, rels[r2].mask);
         let m = m1 | m2;
         // join_is_legal's LATERAL checks.
@@ -4218,7 +4216,11 @@ impl<'a> Solver<'_, 'a> {
             );
             rels[j].paths = list;
             rels[j].partial = plist;
-            return None;
+            if self.const_false(&sj.on) {
+                return None;
+            }
+            let on = sj.on.clone();
+            return Some((j, restrict, eager::Kind::Left { a, b, on }));
         }
         let Some((a, b, sj, full)) = special else {
             let mut plist = std::mem::take(&mut rels[j].partial);
@@ -4248,7 +4250,7 @@ impl<'a> Solver<'_, 'a> {
             }
             rels[j].paths = list;
             rels[j].partial = plist;
-            return Some((j, restrict));
+            return Some((j, restrict, eager::Kind::Inner));
         };
         // populate_joinrel_with_paths: SEMI / RIGHT SEMI, then the
         // unique-ified RHS inner joined both ways; ANTI / RIGHT ANTI
@@ -4305,7 +4307,18 @@ impl<'a> Solver<'_, 'a> {
             self.add_paths(&mut list, &s);
         }
         rels[j].paths = list;
-        None
+        let jointype = sj.jointype;
+        Some((
+            j,
+            restrict,
+            eager::Kind::Semi {
+                a,
+                b,
+                jointype,
+                full,
+                unique,
+            },
+        ))
     }
 
     /// `create_unique_paths` of a semi join's RHS (`compute_semijoin_info`
