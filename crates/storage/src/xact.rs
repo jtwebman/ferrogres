@@ -1783,6 +1783,8 @@ impl Drop for Transaction {
             let _ = self.finish(false);
         }
         if self.worker {
+            // a worker's exit: its locks go
+            self.release_locks(0);
             self.reset_xmin();
         }
         self.cluster.locks.forget_owner(self.lock_owner);

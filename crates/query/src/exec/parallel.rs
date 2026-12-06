@@ -105,9 +105,6 @@ fn seq_scans(p: &Plan) -> Vec<&Plan> {
 
 /// `GatherState` / `GatherMergeState`.
 pub struct Gather {
-    /// The advisory xact locks held when it started: a worker part's go
-    /// away when it ends (parallel worker exit).
-    before: Vec<(storage::lmgr::RelTag, i32)>,
     /// The leader's copy of the plan below (`None` once a Gather Merge
     /// took it).
     local: Option<Node>,
@@ -251,7 +248,6 @@ impl Gather {
             None => (0, Vec::new()),
         };
         Ok(Gather {
-            before: cx.xact.advisory_locks(),
             local: Some(init(cx, child)?),
             plan: ok.then(|| Arc::new((**child).clone())),
             pscans,
@@ -301,7 +297,6 @@ impl Gather {
             // the workers have ended: wait for their threads
             self.merger = None;
             self.run = None;
-            cx.xact.release_advisory_since(&self.before);
         }
         Ok(r)
     }
