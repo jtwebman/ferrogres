@@ -26,7 +26,9 @@ pub enum Extra {
     },
     Hash {
         buckets: u64,
+        buckets_orig: u64,
         batches: u64,
+        batches_orig: u64,
         kb: u64,
     },
     HashAgg {

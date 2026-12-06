@@ -12585,6 +12585,18 @@ fn parallel_plans() {
     );
 }
 
+/// `sql/parallel_hash.sql` (P1-284: hash join batch counts in EXPLAIN
+/// ANALYZE, private and Parallel Hash; SubPlans of hash keys under the
+/// Hash; select_parallel plan shapes); plans and results, both protocols.
+#[test]
+fn parallel_hash() {
+    difftest_file(
+        "parallel_hash.sql",
+        include_str!("sql/parallel_hash.sql"),
+        40,
+    );
+}
+
 /// `sql/agg_partial.sql` (P1-267: Finalize Agg combining partial states,
 /// shared transition states, count(x) to count(*), useless GROUP BY
 /// columns, partitionwise aggregation); plans and results, both protocols.

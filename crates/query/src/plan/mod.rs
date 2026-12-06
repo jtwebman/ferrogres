@@ -1002,6 +1002,8 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         plan_child(g, &s.subselect)?
     };
     g.nsubplans += 1;
+    // (before the arguments make their own SubPlans)
+    let plan_id = g.nsubplans;
     let ctes = ctes_start..g.ctes.len();
     let mut ids = HashMap::new();
     let mut param_ids = Vec::new();
@@ -1062,7 +1064,7 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         ctes,
         first_col_type: s.subselect.target_list.first().map_or(0, |t| t.expr.typ()),
         plan_name,
-        plan_id: g.nsubplans,
+        plan_id,
         level,
         typ: s.typ,
         typmod: s.typmod,
@@ -2785,7 +2787,7 @@ pub(crate) fn securely_promotable(
     sec.is_empty() || security_level(sec, user, e) == 0 || !clauses::contain_leaked_vars(cat, e)
 }
 
-/// A subquery without grouping, set operations, LIMIT, DISTINCT or window
+/// A subquery without grouping, set operations, LIMIT, DISTINCT, ORDER BY or window
 /// functions: one whose quals may also read other relations (LATERAL
 /// references become outer references inside it; stock gets those by
 /// pulling the subquery up).
@@ -2798,7 +2800,9 @@ pub(super) fn subquery_pushdown_safe(sub: &Query) -> bool {
         || sub.limit_count.is_some()
         || sub.limit_offset.is_some()
         || !sub.distinct_clause.is_empty()
-        || sub.has_window_funcs)
+        || sub.has_window_funcs
+        // (nor pulled up: prepjointree.c is_simple_subquery)
+        || !sub.sort_clause.is_empty())
 }
 
 // `pushdown_safety_info.unsafeFlags` bits
@@ -3540,6 +3544,56 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
 /// columns as target entries (for the Sort and Unique keys).
 type SortInput = (Vec<Expr>, Vec<TargetEntry>);
 
+/// A parallel-safe projection right over a Gather (Merge) goes under it,
+/// so the workers compute it (a ProjectSet's input too).
+// matches pathnode.c apply_projection_to_path
+fn project_below_gather(cat: &CatalogSnapshot, plan: Plan) -> Plan {
+    match plan {
+        Plan::Result {
+            tlist,
+            qual,
+            child: Some(c),
+        } if qual.is_empty()
+            && matches!(*c, Plan::Gather { .. })
+            && parallel::safe(cat, &tlist) =>
+        {
+            let Plan::Gather {
+                child,
+                workers,
+                single_copy,
+                invisible,
+                merge,
+            } = *c
+            else {
+                unreachable!()
+            };
+            Plan::Gather {
+                child: Box::new(Plan::Result {
+                    tlist,
+                    qual,
+                    child: Some(child),
+                }),
+                workers,
+                single_copy,
+                invisible,
+                merge,
+            }
+        }
+        Plan::ProjectSet {
+            srfs,
+            varno,
+            qual,
+            child: Some(c),
+        } => Plan::ProjectSet {
+            srfs,
+            varno,
+            qual,
+            child: Some(Box::new(project_below_gather(cat, *c))),
+        },
+        p => p,
+    }
+}
+
 /// matches planner.c `make_sort_input_target`: with ORDER BY, the
 /// set-returning and volatile columns that aren't sort / group / DISTINCT
 /// keys run after the Sort and Unique (SRFs only if none is a key). The
@@ -3576,7 +3630,7 @@ fn make_sort_input_target(
             }
         })
         .collect();
-    if q.sort_clause.iter().all(|sc| const_sort_key(q, sc))
+    if q.sort_clause.iter().all(|sc| const_sort_key(cat, q, sc))
         || tlist.len() != q.target_list.len()
         || (0..tlist.len()).any(|i| postpone[i] && opaque(&tlist[i]))
         || !postpone.contains(&true)
@@ -3634,16 +3688,14 @@ fn make_sort_input_target(
     (plan, Some((top, entries)))
 }
 
-/// A sort clause over a constant: its pathkey is redundant
-/// (`get_eclass_for_sort_expr` marks the class `ec_has_const`). Not
-/// under grouping sets, which null the grouped constant (a Var there).
-fn const_sort_key(q: &Query, sc: &SortGroupClause) -> bool {
+/// A sort clause over a constant (as [`const_expr`]: outer references
+/// too): its pathkey is redundant (`get_eclass_for_sort_expr` marks the
+/// class `ec_has_const`). Not under grouping sets, which null the
+/// grouped constant (a Var there).
+fn const_sort_key(cat: &CatalogSnapshot, q: &Query, sc: &SortGroupClause) -> bool {
     q.set_operations.is_none()
         && q.grouping_sets.is_empty()
-        && matches!(
-            cost::strip(&q.target_list[sort_group_col(&q.target_list, sc)].expr),
-            Expr::Const(_)
-        )
+        && const_expr(cat, &q.target_list[sort_group_col(&q.target_list, sc)].expr)
 }
 
 /// A sort key that is a constant as far as this query level goes
@@ -4768,7 +4820,7 @@ impl Planner<'_, '_> {
         }
         let redundant = |sc: &SortGroupClause| {
             q.set_operations.is_none()
-                && (const_sort_key(q, sc)
+                && (const_sort_key(cat, q, sc)
                     || ec_dup.contains(&sc.tle_sort_group_ref)
                     || (!quals.is_empty()
                         && indxpath::sort_pathkeys(
@@ -4921,7 +4973,7 @@ impl Planner<'_, '_> {
                     qual: Vec::new(),
                     child: Some(Box::new(plan)),
                 };
-                plan = project_set(cat, proj)?;
+                plan = project_below_gather(cat, project_set(cat, proj)?);
             }
             if !q.row_marks.is_empty() {
                 // create_lockrows_path, under the LIMIT
@@ -5070,7 +5122,7 @@ impl Planner<'_, '_> {
             q,
             (all.iter().copied())
                 .filter(|sc| {
-                    !(const_sort_key(q, sc)
+                    !(const_sort_key(cat, q, sc)
                         || (!quals.is_empty()
                             && indxpath::sort_pathkeys(cat, tl, std::slice::from_ref(*sc), &quals)
                                 .is_some_and(|k| k.is_empty())))
