@@ -1849,7 +1849,7 @@ impl<'a> Ex<'a> {
                 // set_dummy_tlist_references, search_indexed_tlist_for_non_var);
                 // a RESULT relation's is a pulled-up output (a PlaceHolderVar)
                 Some(c)
-                    if let Some(k) = self.const_col(&c)
+                    if let Some(k) = self.setop_const(&c)
                         && !matches!(k.ctx, Plan::Result { child: None, .. })
                         && !through_append(child, k.ctx) =>
                 {
