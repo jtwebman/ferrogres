@@ -118,6 +118,10 @@ pub struct Planned {
 }
 
 /// [`Level::attr_needed`].
+/// Inheritance members by range table index: their parent's index and
+/// table, and its columns' attnums in the member (`translated_vars`).
+pub type InhMembers = HashMap<usize, (usize, storage::Oid, Vec<i16>)>;
+
 pub type AttrNeeded = HashMap<(usize, i16), Vec<BTreeSet<usize>>>;
 
 /// What orders a join's output columns (relnode.c build_join_rel ->
@@ -188,8 +192,9 @@ pub struct Level {
     /// The level's query has grouping sets.
     pub grouping_sets: bool,
     /// The inheritance members scanned (`RELOPT_OTHER_MEMBER_REL`s: never
-    /// a physical target list, `use_physical_tlist`).
-    pub members: BTreeSet<usize>,
+    /// a physical target list, `use_physical_tlist`), each with its
+    /// parent.
+    pub members: InhMembers,
     /// InitPlans of the security quals of relations join removal took
     /// away: stock made them first (`SS_process_sublinks`), so they stay
     /// attached to the level's top node, unused. Also those of quals
@@ -334,7 +339,7 @@ struct Glob<'a> {
     last_attr_needed: AttrNeeded,
     last_join_order: JoinOrder,
     /// The finished level's [`Level::members`].
-    last_members: BTreeSet<usize>,
+    last_members: InhMembers,
     /// Per level being planned: its [`Level::dead_init`].
     level_dead: Vec<Vec<SubPlan>>,
     /// Per level being planned: the levels of its subquery RTEs.
@@ -482,7 +487,7 @@ fn plan_inner<'a>(
         last_reltarget: HashMap::new(),
         last_attr_needed: HashMap::new(),
         last_join_order: JoinOrder::default(),
-        last_members: BTreeSet::new(),
+        last_members: HashMap::new(),
         last_phv_rels: BTreeSet::new(),
         level_dead: Vec::new(),
         level_subs: Vec::new(),
@@ -1358,6 +1363,7 @@ fn glob_estimator<'g>(g: &'g Glob) -> Option<crate::explain::Estimator<'g>> {
         .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
         .collect();
     est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
+    est.members = g.done_levels.iter().map(|l| &l.members).collect();
     Some(est)
 }
 
@@ -2079,6 +2085,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         needed: HashMap::new(),
         pushed: HashMap::new(),
         phv_quals: HashMap::new(),
+        members: (inh.iter())
+            .flat_map(|(&p, cs)| cs.iter().map(move |c| (p, c)))
+            .filter(|(_, c)| !inh.contains_key(&c.rti))
+            .map(|(p, c)| (c.rti, (p, q.rte_relid(p), c.attmap.clone())))
+            .collect(),
         inh,
         inh_mid,
         upper_needed: HashMap::new(),
@@ -2480,10 +2491,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     p.g.last_phv_rels = phv_rels;
     p.g.last_attr_needed = std::mem::take(&mut p.attr_needed);
     p.g.last_join_order = std::mem::take(&mut p.join_order);
-    p.g.last_members = (p.inh.values().flatten())
-        .map(|c| c.rti)
-        .filter(|r| !p.inh.contains_key(r))
-        .collect();
+    p.g.last_members = std::mem::take(&mut p.members);
     Ok((plan, q.rtable.clone()))
 }
 
@@ -2758,6 +2766,8 @@ struct Planner<'a, 'g> {
     /// A partitioned table's sub-partitioned partitions (at any depth),
     /// over its columns: range table entries, not scanned.
     inh_mid: HashMap<usize, Vec<InhChild>>,
+    /// [`Level::members`].
+    members: InhMembers,
     /// Attnums used above each relation's scan (`reltarget`).
     upper_needed: HashMap<usize, AttSet>,
     /// [`Level::attr_needed`].
@@ -4715,14 +4725,72 @@ impl Planner<'_, '_> {
             }
         }
         out.extend(self.partial_agg(&top_quals)?);
+        let mut pw = self.partitionwise_agg(inputs[0].0.as_ref(), &top_quals)?;
+        let eager = self.partially_grouped(eager, &mut pw);
         if !eager.is_empty() && top_quals.is_empty() {
             out.extend(self.eager_finalize(inputs[0].0.as_ref(), eager)?);
         }
-        out.extend(self.partitionwise_agg(inputs[0].0.as_ref(), &top_quals)?);
+        out.extend(pw);
         out = self.prune_grouped(out);
         // the sorted ones first (kept on a tie)
         out.sort_by_key(|c| c.1.is_none());
         Ok(out)
+    }
+
+    /// The partially grouped rel's `add_path` between the grouped paths
+    /// (eager aggregation) and partial partitionwise aggregation's Append
+    /// (`create_partial_grouping_paths` adds those first, then
+    /// `create_partitionwise_grouping_paths` the Append): an unsorted one
+    /// the other beats on cost goes, with what is finalized over it.
+    fn partially_grouped(
+        &self,
+        mut eager: Vec<(Plan, Vec<indxpath::PathKey>)>,
+        pw: &mut Vec<(Plan, Sorted)>,
+    ) -> Vec<(Plan, Vec<indxpath::PathKey>)> {
+        let Some(est) = self.estimator() else {
+            return eager;
+        };
+        // a Finalize Agg's (sorted) plain Append of partial groupings
+        fn append_of(p: &Plan) -> Option<&Plan> {
+            let Plan::Result { child: Some(c), .. } = p else {
+                return None;
+            };
+            let Plan::Agg {
+                split: AggSplit::Final,
+                child,
+                ..
+            } = &**c
+            else {
+                return None;
+            };
+            let a = match &**child {
+                Plan::Sort { child, .. } => child,
+                a => a,
+            };
+            matches!(a, Plan::Append { merge, parallel: 0, .. } if merge.is_empty()).then_some(a)
+        }
+        let cost = |p: &Plan| {
+            let e = est.est(p, LVL);
+            (e.startup, e.total)
+        };
+        let Some(a) = pw.iter().find_map(|(p, _)| append_of(p)).map(cost) else {
+            return eager;
+        };
+        // (compare_path_costs_fuzzily: total, then startup)
+        let beats = |x: (f64, f64), y: (f64, f64)| {
+            x.1 * 1.01 < y.1 || (x.1 <= y.1 * 1.01 && x.0 * 1.01 < y.0)
+        };
+        let unsorted = |e: &(Plan, Vec<indxpath::PathKey>)| e.1.is_empty();
+        let best = (eager.iter())
+            .filter(|e| unsorted(e))
+            .map(|e| cost(&e.0))
+            .reduce(|x, y| if y.1 < x.1 { y } else { x });
+        match best {
+            Some(b) if beats(b, a) => pw.retain(|(p, _)| append_of(p).is_none()),
+            Some(b) if beats(a, b) => eager.retain(|e| !unsorted(e)),
+            _ => {}
+        }
+        eager
     }
 
     /// The grouped rel's `add_path`: grouping plans another one beats on
@@ -5791,6 +5859,8 @@ impl Planner<'_, '_> {
             .collect();
         est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
         est.reltarget_cur = Some(&self.upper_needed);
+        est.members = g.done_levels.iter().map(|l| &l.members).collect();
+        est.members_cur = Some(&self.members);
         Some(est)
     }
 

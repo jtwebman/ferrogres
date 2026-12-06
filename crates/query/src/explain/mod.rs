@@ -1176,6 +1176,10 @@ pub struct Estimator<'a> {
     /// (`LVL`): the attnums used above each scan (`reltarget`).
     pub(crate) reltargets: Vec<&'a HashMap<usize, crate::plan::AttSet>>,
     pub(crate) reltarget_cur: Option<&'a HashMap<usize, crate::plan::AttSet>>,
+    /// Per finished query level, and the current one: its inheritance
+    /// members ([`crate::plan::Level::members`]).
+    pub(crate) members: Vec<&'a crate::plan::InhMembers>,
+    pub(crate) members_cur: Option<&'a crate::plan::InhMembers>,
     /// The planner's `Env::expr_stats_denied`.
     pub(crate) expr_stats_denied: &'a [storage::Oid],
 }
@@ -1198,6 +1202,8 @@ impl<'a> Estimator<'a> {
             pruned_rtis: HashSet::new(),
             reltargets: Vec::new(),
             reltarget_cur: None,
+            members: Vec::new(),
+            members_cur: None,
             expr_stats_denied: &[],
         }
     }
@@ -1349,6 +1355,7 @@ impl<'a> Ex<'a> {
             .collect();
         e.level_ctes = p.levels.iter().map(|l| &l.ctes[..]).collect();
         e.reltargets = p.levels.iter().map(|l| &l.reltarget).collect();
+        e.members = p.levels.iter().map(|l| &l.members).collect();
         e.expr_stats_denied = &p.expr_stats_denied;
         let mut ex = Ex {
             e,
@@ -2737,7 +2744,7 @@ impl<'a> Ex<'a> {
             _ => return None,
         };
         // (an inheritance member: not RELOPT_BASEREL)
-        if (self.p.levels.get(lvl)).is_some_and(|l| l.members.contains(&rti)) {
+        if (self.p.levels.get(lvl)).is_some_and(|l| l.members.contains_key(&rti)) {
             return None;
         }
         let needed = self.reltargets.get(lvl).and_then(|r| r.get(&rti));
@@ -5024,7 +5031,7 @@ impl<'a> Estimator<'a> {
                 };
                 let input = self.est(child, lvl);
                 let cols = keys[..*presorted].iter().map(|k| k.col);
-                let groups = self.groups(child, lvl, cols, input.rows.max(2.0));
+                let groups = self.presorted_groups(child, lvl, cols, input.rows.max(2.0));
                 cp.incremental_sort(input, Some(groups), bound)
             }
             Plan::Sort { child, .. } => cp.sort(self.est(child, lvl), bound),
@@ -6154,6 +6161,60 @@ impl<'a> Estimator<'a> {
         })
     }
 
+    /// The finished level `lvl`'s inheritance members (or the current
+    /// one's).
+    fn members_at(&self, lvl: usize) -> Option<&'a crate::plan::InhMembers> {
+        match lvl {
+            usize::MAX => self.members_cur,
+            _ => self.members.get(lvl).copied(),
+        }
+    }
+
+    /// [`Self::groups`] of an incremental sort's presorted keys
+    /// (`cost_incremental_sort`): a pathkey's class's first member, so an
+    /// inheritance member's column as its parent's (child members aren't
+    /// in `ec_members`).
+    // ponytail: the column's own parent, not the class's first member
+    fn presorted_groups(
+        &self,
+        child: &'a Plan,
+        lvl: usize,
+        cols: impl Iterator<Item = usize>,
+        input_rows: f64,
+    ) -> f64 {
+        let cs: Vec<_> = cols.filter_map(|c| group_col(child, c, lvl)).collect();
+        let members = self.members_at(lvl);
+        let exprs: Vec<Expr> = (cs.iter())
+            .map(|c| match (cost::strip(&c.expr), members) {
+                (Expr::Var(v), Some(m)) if v.varlevelsup == 0 => match m.get(&v.varno) {
+                    Some((p, relid, attmap)) => {
+                        let mut rels = self.rels.borrow_mut();
+                        if !rels.contains_key(&(lvl, *p)) {
+                            let t =
+                                (self.cat.rel(*relid)).map_or(0.0, |r| r.reltuples.max(0.0) as f64);
+                            rels.insert((lvl, *p), (t, t, *relid));
+                            self.inh_rels.borrow_mut().insert((lvl, *p));
+                        }
+                        let a = (attmap.iter().position(|&x| x == v.varattno))
+                            .map_or(v.varattno, |k| k as i16 + 1);
+                        Expr::Var(Var {
+                            varno: *p,
+                            varattno: a,
+                            ..v.clone()
+                        })
+                    }
+                    None => (*c.expr).clone(),
+                },
+                _ => (*c.expr).clone(),
+            })
+            .collect();
+        let refs: Vec<&Expr> = exprs.iter().collect();
+        let rels = self.rels.borrow();
+        cost::num_groups(self.cat, &refs, input_rows, &|v| {
+            self.group_rel(&rels, lvl, v)
+        })
+    }
+
     /// [`Self::groups`] of a Partial Agg's keys (eager aggregation): a key
     /// equal by an inner join clause below to an earlier key of another
     /// relation counts once (`add_unique_group_var`'s `exprs_known_equal`).
@@ -6218,10 +6279,14 @@ impl<'a> Estimator<'a> {
         let cs: Vec<_> = (group.iter())
             .filter_map(|k| group_col(child, k.col, lvl))
             .collect();
+        // (exprs_known_equal ignores child members: inheritance members'
+        // columns never count once)
+        let members = self.members_at(lvl);
+        let member = |v: &Var| members.is_some_and(|m| m.contains_key(&v.varno));
         let mut exprs: Vec<&Expr> = Vec::new();
         for c in &cs {
             let e = &*c.expr;
-            let dup = matches!(cost::strip(e), Expr::Var(v) if exprs.iter().any(|x| {
+            let dup = matches!(cost::strip(e), Expr::Var(v) if !member(v) && exprs.iter().any(|x| {
                 matches!(cost::strip(x), Expr::Var(w) if w.varno != v.varno
                     && equal((w.varno, w.varattno), (v.varno, v.varattno)))
             }));

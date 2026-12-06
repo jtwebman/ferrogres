@@ -1312,7 +1312,8 @@ enum Shape {
         child: Rc<Shape>,
         info: Rc<eager::AggInfo>,
         aggs: Rc<Vec<Aggref>>,
-        sort: bool,
+        /// (its presorted keys: an incremental sort if more than 0)
+        sort: Option<usize>,
         hash: Option<AggHash>,
     },
 }
@@ -2645,9 +2646,11 @@ impl<'a> Solver<'_, 'a> {
         };
         let oe = match &outer_sort {
             Some(k) if outer_presorted > 0 => {
-                let exprs: Vec<&Expr> = (k[..outer_presorted].iter())
-                    .map(|pk| &self.members.0[pk.vars[0]].expr)
+                // (each class's first member: cost_incremental_sort)
+                let owned: Vec<Expr> = (k[..outer_presorted].iter())
+                    .map(|pk| self.first_member(pk))
                     .collect();
+                let exprs: Vec<&Expr> = owned.iter().collect();
                 let rows = o.est.rows.max(2.0);
                 let (groups, _) = self.est.num_groups(&exprs, rows, LVL);
                 cp.incremental_sort(o.est, Some(groups), None)
@@ -5481,6 +5484,8 @@ impl Planner<'_, '_> {
                 .collect();
             est.reltargets = g.done_levels.iter().map(|l| &l.reltarget).collect();
             est.reltarget_cur = Some(&self.upper_needed);
+            est.members = g.done_levels.iter().map(|l| &l.members).collect();
+            est.members_cur = Some(&self.members);
             let hashop: Vec<bool> = clauses.iter().map(|c| hashable_op(cat, c)).collect();
             let pvars = RefCell::default();
             let next_param = Cell::new(g.nparams);
