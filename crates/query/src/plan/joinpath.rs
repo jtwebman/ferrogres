@@ -5797,7 +5797,14 @@ impl Planner<'_, '_> {
                 true => self.pw_setup(&srels, &param_inh, &mut plans, &mut scanrels)?,
                 false => None,
             };
-            let lat = (&lateral, &lparams, &direct, &const_ecs[..], &phvs[..]);
+            let lat = (
+                &lateral,
+                &lparams,
+                &direct,
+                &const_ecs[..],
+                &phvs[..],
+                &lat_quals[..],
+            );
             // (eager aggregation's setup over each position's partitions)
             let with_eager = |mut k: partwise::Kid| {
                 k.set_eager(eager_setup.as_ref());
