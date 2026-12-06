@@ -77,7 +77,7 @@ fn init_page(p: &mut [u8], d: SeqData) {
 /// sequence has it in its init fork too (always logged).
 pub fn fill(x: &Transaction, rel: RelFileLocator, unlogged: bool, d: SeqData) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let forks: &[Fork] = if unlogged {
         &[Fork::Main, Fork::Init]
     } else {
@@ -143,7 +143,7 @@ pub fn update(
     f: impl FnOnce(SeqData, bool) -> Result<SeqChange>,
 ) -> Result<()> {
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mut pool = c.buffers.write();
     let wal = pool.needs_wal(&c.smgr, rel, Fork::Main);
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, 0)?;
     let at = data_at(&p[..], rel)?;
@@ -195,8 +195,8 @@ fn data_at(p: &[u8], rel: RelFileLocator) -> Result<usize> {
 
 /// `read_seq_tuple`.
 pub fn read(c: &Cluster, rel: RelFileLocator) -> Result<SeqData> {
-    let mut pool = c.buffers.lock();
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, 0)?;
+    let mut pool = c.buffers.write();
+    let p = pool.lock_page(&c.smgr, rel, Fork::Main, 0)?;
     let at = data_at(&p[..], rel)?;
     Ok(data(&p[..], at))
 }
