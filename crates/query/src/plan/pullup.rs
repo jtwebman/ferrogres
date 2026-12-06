@@ -1208,7 +1208,10 @@ fn hoist_result_quals(cat: &CatalogSnapshot, q: &mut Query) {
 /// the join tree where joining their one row changes nothing; their
 /// PlaceHolderVars are evaluated at what stays (`remove_result_refs`).
 pub(super) fn remove_useless_result_rtes(cat: &CatalogSnapshot, q: &mut Query) {
-    if q.command_type != CmdType::Select || !q.row_marks.is_empty() || !q.grouping_sets.is_empty() {
+    if !matches!(q.command_type, CmdType::Select | CmdType::Merge)
+        || !q.row_marks.is_empty()
+        || !q.grouping_sets.is_empty()
+    {
         return;
     }
     hoist_result_quals(cat, q);
