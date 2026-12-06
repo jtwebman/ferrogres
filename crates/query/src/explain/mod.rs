@@ -989,24 +989,89 @@ fn ncols(p: &Plan) -> usize {
     }
 }
 
+type Col = (usize, i16);
+
+/// The column pairs inner join clauses under `p` equate.
+fn join_equal_pairs(cat: &CatalogSnapshot, p: &Plan) -> Vec<(Col, Col)> {
+    fn eqs(cat: &CatalogSnapshot, p: &Plan, out: &mut Vec<(Col, Col)>) {
+        let clauses = match p {
+            Plan::HashJoin {
+                jointype: JoinType::Inner,
+                hashclauses: a,
+                joinqual: b,
+                ..
+            }
+            | Plan::MergeJoin {
+                jointype: JoinType::Inner,
+                mergeclauses: a,
+                joinqual: b,
+                ..
+            } => a.iter().chain(b).collect(),
+            Plan::NestLoop {
+                jointype: JoinType::Inner,
+                joinqual,
+                ..
+            } => joinqual.iter().collect(),
+            _ => Vec::new(),
+        };
+        for c in clauses {
+            if let Expr::Op(o) = c
+                && o.args.len() == 2
+                && cat
+                    .oper(o.opno)
+                    .is_some_and(|op| op.oprcanmerge || op.oprcanhash)
+                && let (Expr::Var(a), Expr::Var(b)) =
+                    (cost::strip(&o.args[0]), cost::strip(&o.args[1]))
+            {
+                out.push(((a.varno, a.varattno), (b.varno, b.varattno)));
+            }
+        }
+        for c in plan_children(p) {
+            eqs(cat, c, out);
+        }
+    }
+    let mut out = Vec::new();
+    eqs(cat, p, &mut out);
+    out
+}
+
+/// `a` and `b` are equal by `pairs` (transitively).
+fn join_equal(pairs: &[(Col, Col)], a: Col, b: Col) -> bool {
+    let mut seen = vec![a];
+    let mut i = 0;
+    while i < seen.len() {
+        let x = seen[i];
+        for &(l, r) in pairs {
+            for (from, to) in [(l, r), (r, l)] {
+                if from == x && !seen.contains(&to) {
+                    seen.push(to);
+                }
+            }
+        }
+        i += 1;
+    }
+    seen.contains(&b)
+}
+
 /// Output column `i` of `p` is a Partial Agg's input column passed
 /// through that is no grouping key (stock's partial grouping target has
-/// the keys and the states only).
-fn partial_passthrough(p: &Plan, i: usize) -> bool {
+/// the keys, the columns equal to one, and the states only:
+/// `init_grouping_targets`' `get_expression_sortgroupref`).
+fn partial_passthrough(cat: &CatalogSnapshot, p: &Plan, i: usize) -> bool {
     match p {
         Plan::Hash { child, .. }
         | Plan::Sort { child, .. }
         | Plan::Gather { child, .. }
         | Plan::Material { child, .. }
-        | Plan::Memoize { child, .. } => partial_passthrough(child, i),
+        | Plan::Memoize { child, .. } => partial_passthrough(cat, child, i),
         Plan::NestLoop { outer, inner, .. }
         | Plan::HashJoin { outer, inner, .. }
         | Plan::MergeJoin { outer, inner, .. } => {
             let n = outer.layout().len();
             if i < n {
-                partial_passthrough(outer, i)
+                partial_passthrough(cat, outer, i)
             } else {
-                partial_passthrough(inner, i - n)
+                partial_passthrough(cat, inner, i - n)
             }
         }
         Plan::Agg {
@@ -1014,8 +1079,15 @@ fn partial_passthrough(p: &Plan, i: usize) -> bool {
             group,
             aggs,
             layout,
+            child,
             ..
-        } => i < layout.len() - aggs.len() && !group.iter().any(|k| k.col == i),
+        } => {
+            if i >= layout.len() - aggs.len() || group.iter().any(|k| k.col == i) {
+                return false;
+            }
+            let pairs = join_equal_pairs(cat, child);
+            !(group.iter()).any(|k| join_equal(&pairs, layout[k.col], layout[i]))
+        }
         _ => false,
     }
 }
@@ -3022,7 +3094,7 @@ impl<'a> Ex<'a> {
                 }
                 .into_iter()
                 .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
-                .filter(|&i| !partial_passthrough(sh.p, i))
+                .filter(|&i| !partial_passthrough(self.cat, sh.p, i))
                 .collect::<Vec<_>>();
                 // a CTE or working table scan's small tlist is its
                 // reltarget, in that order (build_path_tlist), a whole-row
@@ -6220,62 +6292,8 @@ impl<'a> Estimator<'a> {
     /// relation counts once (`add_unique_group_var`'s `exprs_known_equal`).
     // ponytail: keeps the earlier key, not the one with fewer distinct values
     fn partial_groups(&self, child: &'a Plan, lvl: usize, group: &[SortKey], rows: f64) -> f64 {
-        type Col = (usize, i16);
-        fn eqs(cat: &CatalogSnapshot, p: &Plan, out: &mut Vec<(Col, Col)>) {
-            let clauses = match p {
-                Plan::HashJoin {
-                    jointype: JoinType::Inner,
-                    hashclauses: a,
-                    joinqual: b,
-                    ..
-                }
-                | Plan::MergeJoin {
-                    jointype: JoinType::Inner,
-                    mergeclauses: a,
-                    joinqual: b,
-                    ..
-                } => a.iter().chain(b).collect(),
-                Plan::NestLoop {
-                    jointype: JoinType::Inner,
-                    joinqual,
-                    ..
-                } => joinqual.iter().collect(),
-                _ => Vec::new(),
-            };
-            for c in clauses {
-                if let Expr::Op(o) = c
-                    && o.args.len() == 2
-                    && cat
-                        .oper(o.opno)
-                        .is_some_and(|op| op.oprcanmerge || op.oprcanhash)
-                    && let (Expr::Var(a), Expr::Var(b)) =
-                        (cost::strip(&o.args[0]), cost::strip(&o.args[1]))
-                {
-                    out.push(((a.varno, a.varattno), (b.varno, b.varattno)));
-                }
-            }
-            for c in plan_children(p) {
-                eqs(cat, c, out);
-            }
-        }
-        let mut pairs = Vec::new();
-        eqs(self.cat, child, &mut pairs);
-        let equal = |a: (usize, i16), b: (usize, i16)| {
-            let mut seen = vec![a];
-            let mut i = 0;
-            while i < seen.len() {
-                let x = seen[i];
-                for &(l, r) in &pairs {
-                    for (from, to) in [(l, r), (r, l)] {
-                        if from == x && !seen.contains(&to) {
-                            seen.push(to);
-                        }
-                    }
-                }
-                i += 1;
-            }
-            seen.contains(&b)
-        };
+        let pairs = join_equal_pairs(self.cat, child);
+        let equal = |a: (usize, i16), b: (usize, i16)| join_equal(&pairs, a, b);
         let cs: Vec<_> = (group.iter())
             .filter_map(|k| group_col(child, k.col, lvl))
             .collect();
