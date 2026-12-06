@@ -2070,6 +2070,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ (selfuncs, inherit.rs, parallel), crates/query/src/ (regex prefix helpers as needed)
 - done when: regex `~`/`~*`/LIKE selectivity uses stock's regex_fixed_prefix / regex_selectivity / prefix_selectivity (inherit 3924), expression-index stats permission on inheritance children mapped to the parent; window queries over inheritance get ordered Appends (inh_scan excludes them; partition_prune 4972 incl. Subquery Scan display); parallel Append over UNION ALL members that are partitioned tables (partition_prune 4389); a sub-partition already in key order gets an ordered Append, not a Merge Append (ponytail in P1-299); equivclass's 4 merge-join hunks with custom alias types if time remains.
 
+### P1-304 join regress round 3 (~111 hunks): join cost/order/parameterized paths, P1-300 leftovers
+- status: doing (p1-304)
+- deps: P1-300
+- owns: crates/query/src/plan/ (joinpath.rs, cost.rs, pullup.rs)
+- done when: join hunks regrouped (P1-290's groups are stale); wrong results/errors first; the join cost/order/parameterized-path group (~35 in P1-290's count) cut substantially; P1-300 leftovers: PHVs evaluated at function scans (virtual_scan function-scan columns; join 9541), lateral PHVs at multi-table joins with params (join 9557), lateral PHVs over inheritance parents (Memoize key incl. the expression), lateral FROM-less subqueries (rehomable RESULT case); no new failures in passlist files.
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57b, slice 2: tuplestore + HashAgg spill) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
 - deps: none
