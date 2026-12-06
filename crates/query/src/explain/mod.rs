@@ -1015,6 +1015,16 @@ fn projection_capable(p: &Plan) -> bool {
     )
 }
 
+/// A Sort's computed keys are its input's columns (prepare_sort_from_pathkeys
+/// adjusts a projection-capable input's tlist in place; a folded projection
+/// counts as its child's).
+fn sort_computes_keys(child: &Plan) -> bool {
+    match child {
+        Plan::Project { child, .. } => projection_capable(child),
+        c => projection_capable(c),
+    }
+}
+
 /// The inner side of hash clause `c` (`outer = inner`).
 pub(crate) fn inner_key(c: &Expr) -> &Expr {
     match c {
@@ -1423,6 +1433,10 @@ pub(crate) struct Ex<'a> {
     /// SubPlans in a hash join's inner hash keys, for its Hash node to
     /// show (stock's Hash evaluates them, and shows them first).
     hash_sps: HashMap<*const Plan, Vec<&'a SubPlan>>,
+    /// The inputs of Sorts computing key expressions, with them: the
+    /// input computes them (createplan.c prepare_sort_from_pathkeys adds
+    /// them to its target list).
+    sort_inputs: HashMap<*const Plan, &'a [Expr]>,
     /// Levels with MIN/MAX InitPlans: their childless `Result` is the
     /// one made for them (`RESULT_TYPE_MINMAX`).
     minmax_levels: HashSet<usize>,
@@ -1441,10 +1455,6 @@ pub(crate) struct Ex<'a> {
     /// Subquery scans setrefs.c removes though their subquery has resjunk
     /// columns (`shown_junk`), found by [`Self::junk_trivial`].
     trivial: HashSet<*const Plan>,
-    /// The input of a Sort computing key expressions, and those: stock's
-    /// input computes them (prepare_sort_from_pathkeys adds them to a
-    /// projection-capable input's target list).
-    sort_input: Option<(*const Plan, &'a [Expr])>,
     /// The outer sides of the nested loops whose inner side is being
     /// shown, innermost last (`find_param_referent`'s ancestors).
     nl_outer: RefCell<Vec<(&'a Plan, usize)>>,
@@ -1535,12 +1545,12 @@ impl<'a> Ex<'a> {
             param_refs: RefCell::default(),
             printed: HashSet::new(),
             hash_sps: HashMap::new(),
+            sort_inputs: HashMap::new(),
             minmax_levels: HashSet::new(),
             cur_window: std::cell::Cell::new(std::ptr::null()),
             win_args: std::cell::Cell::new(false),
             index_exprs: RefCell::default(),
             trivial: HashSet::new(),
-            sort_input: None,
             nl_outer: RefCell::default(),
             windows: HashMap::new(),
             ctx,
@@ -2651,6 +2661,12 @@ impl<'a> Ex<'a> {
             sps.retain(|sp| !keys.iter().any(|k| k.plan_id == sp.plan_id));
             self.hash_sps.insert(&**inner as *const Plan, keys);
         }
+        if let Plan::Sort { exprs, child, .. } = p
+            && !exprs.is_empty()
+            && sort_computes_keys(child)
+        {
+            self.sort_inputs.insert(&**child as *const Plan, exprs);
+        }
         if let Some(keys) = self.hash_sps.remove(&(raw as *const Plan)) {
             sps.extend(keys);
         }
@@ -2791,14 +2807,6 @@ impl<'a> Ex<'a> {
                 if let Some(o) = nl {
                     self.nl_outer.borrow_mut().push((o, lvl));
                 }
-                self.sort_input = match p {
-                    Plan::Sort { exprs, child, .. }
-                        if !exprs.is_empty() && projection_capable(child) =>
-                    {
-                        Some((&**child as *const Plan, &exprs[..]))
-                    }
-                    _ => None,
-                };
                 self.node(c, l, Some(rel), name, top, flags);
                 if nl.is_some() {
                     self.nl_outer.borrow_mut().pop();
@@ -3270,6 +3278,13 @@ impl<'a> Ex<'a> {
                     _ => None,
                 };
                 let keys = sh.p.layout();
+                // (a Sort's computed keys: references to its input's)
+                let extra = match sh.p {
+                    Plan::Sort { exprs, child, .. } if keys.len() == n && sort_computes_keys(child) => {
+                        child.layout().len()..child.layout().len() + exprs.len()
+                    }
+                    _ => 0..0,
+                };
                 let mut cols = match k {
                     0 if keys.len() == n => order(&keys),
                     _ => (n - k..n).chain(0..n - k).collect(),
@@ -3277,6 +3292,7 @@ impl<'a> Ex<'a> {
                 .into_iter()
                 .filter(|&i| rt.is_none_or(|(c, s)| s.contains(&c[i])))
                 .filter(|&i| !partial_passthrough(self.cat, sh.p, i))
+                .chain(extra)
                 .collect::<Vec<_>>();
                 // a CTE or working table scan's small tlist is its
                 // reltarget, in that order (build_path_tlist), a whole-row
@@ -3368,25 +3384,31 @@ impl<'a> Ex<'a> {
             .collect(),
         };
         let mut items = items;
-        // a Sort's computed keys: its input's (prepare_sort_from_pathkeys),
-        // referenced by the Sort
-        if let Some((input, exprs)) = self.sort_input
-            && std::ptr::eq(input, sh.raw)
-        {
-            items.extend(
-                exprs
-                    .iter()
-                    .map(|e| self.deparse(e, sh.p, sh.lvl, prefix, false)),
-            );
-        }
-        if let Plan::Sort { exprs, child, .. } = sh.p
-            && !exprs.is_empty()
-            && projection_capable(child)
-        {
-            items.extend(
-                (exprs.iter())
-                    .map(|e| format!("({})", self.deparse(e, child, sh.lvl, prefix, false))),
-            );
+        if let Some(exprs) = self.sort_inputs.get(&(sh.raw as *const Plan)) {
+            // (over a folded projection: its columns as the expressions
+            // computing them)
+            fn subst(e: &mut Expr, keys: &[(usize, i16)], tl: &[Expr]) {
+                if let Expr::Var(v) = e
+                    && v.varlevelsup == 0
+                    && let Some(i) = keys.iter().position(|k| *k == (v.varno, v.varattno))
+                    && let Some(t) = tl.get(i)
+                {
+                    *e = t.clone();
+                    return;
+                }
+                e.children_mut().into_iter().for_each(|c| subst(c, keys, tl));
+            }
+            for e in exprs.iter() {
+                let keys = sh.proj_layout.map_or_else(|| sh.raw.layout(), |k| k.to_vec());
+                items.push(match sh.proj {
+                    Some((tl, ctx, l)) if keys.len() == tl.len() => {
+                        let mut e = e.clone();
+                        subst(&mut e, &keys, tl);
+                        self.deparse(&e, ctx, l, prefix, false)
+                    }
+                    _ => self.deparse(e, sh.p, sh.lvl, prefix, false),
+                });
+            }
         }
         if !items.is_empty() {
             self.out.list("Output", &items);

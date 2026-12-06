@@ -123,6 +123,10 @@ struct Sj {
     delay_upper: bool,
     /// ON conjuncts evaluated at the join.
     on: Vec<usize>,
+    /// The relations of the lower joins in its LHS it commutes with
+    /// (identity 3, `commute_below_l`): done below them, it isn't
+    /// complete (stock's joinrel lacks its relid) until they are.
+    commute_below: BTreeSet<usize>,
     /// It had ON conjuncts (some may have become constant TRUE in
     /// `reconsider_outer_join_clauses`): they join its sides.
     pairs: bool,
@@ -1087,10 +1091,22 @@ impl Flat<'_> {
             }
         }
         // a lower one in our LHS whose RHS our ON conjuncts read and
-        // aren't strict for can't commute with us (identity 3 needs it)
+        // aren't strict for can't commute with us (identity 3 needs it);
+        // if they read its LHS too, it must be complete below us (our
+        // min_lefthand keeps its ojrelid)
+        let mut commute_below = BTreeSet::new();
         for lo in &l.ojs {
-            if !clause_rels.is_disjoint(&lo.syn_r) && strict_rels.is_disjoint(&lo.min_r) {
+            if clause_rels.is_disjoint(&lo.syn_r) {
+                continue;
+            }
+            if strict_rels.is_disjoint(&lo.min_r) {
                 min_l.extend(&lo.syn_l | &lo.syn_r);
+            } else if clause_rels.is_disjoint(&lo.syn_l) {
+                commute_below.extend(&lo.min_l | &lo.min_r);
+                commute_below.extend(&lo.commute_below);
+            } else {
+                min_l.extend(&lo.min_l | &lo.min_r);
+                min_l.extend(&lo.commute_below);
             }
         }
         // one in our RHS commutes out of it only if its ON conjuncts are
@@ -1126,6 +1142,7 @@ impl Flat<'_> {
             min_r,
             delay_upper: false,
             on,
+            commute_below,
             pairs,
         };
         for p in [l, r] {
