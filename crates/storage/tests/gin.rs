@@ -495,6 +495,7 @@ fn concurrent_writers() {
     let (ixf, ixd) = (Arc::new(ixf), Arc::new(ixd));
     let c = Arc::new(Cluster::open(&dir).unwrap());
     c.set_shared_buffers(64);
+    c.set_stress_jitter(200);
     let row_of = |id: i32| vec![Some(int_array(&[Some(1), Some(id), Some(id % 50)]))];
     let rows = |c: &Arc<Cluster>| -> HashMap<Tid, i32> {
         let x = Transaction::start(c);

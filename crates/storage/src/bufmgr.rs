@@ -48,7 +48,7 @@ use crate::{BLCKSZ, Fork, RelFileLocator, Result, Smgr, page};
 use errors::{error, sqlstate};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
@@ -216,6 +216,10 @@ struct Shared {
     wal: SharedWal,
     checksums: bool,
     smgr: Smgr,
+    /// Stress tests' jitter ([`Buffers::set_jitter`]): the longest sleep
+    /// in µs (0: off), and a counter its coin flips come from.
+    jitter: AtomicU32,
+    jitter_seq: AtomicU64,
 }
 
 /// Relation block I/O done by the pool.
@@ -358,6 +362,8 @@ impl Shared {
             wal,
             checksums,
             smgr,
+            jitter: AtomicU32::new(0),
+            jitter_seq: AtomicU64::new(0),
         }
     }
 
@@ -493,6 +499,24 @@ impl Shared {
 
     fn mapped(&self, tag: &Tag) -> Option<usize> {
         rd(&self.parts[partition(tag)]).get(tag).copied()
+    }
+
+    /// With [`Buffers::set_jitter`] on, one time in four a sleep of up to
+    /// its µs: after a page copy (between reading a page and acting on
+    /// it) and after letting a page go (between two locks).
+    fn jitter(&self) {
+        let max = self.jitter.load(Ordering::Relaxed);
+        if max == 0 {
+            return;
+        }
+        // splitmix64 of a shared counter
+        let mut z = (self.jitter_seq).fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        if z & 3 == 0 {
+            std::thread::sleep(Duration::from_micros((z >> 32) % max as u64 + 1));
+        }
     }
 
     /// Wake whoever waits for a frame that came back.
@@ -895,6 +919,7 @@ impl Shared {
             };
             self.unpin(i);
             if done {
+                self.jitter();
                 return Ok((true, true));
             }
         }
@@ -1910,7 +1935,17 @@ impl Buffers {
         if rel.backend.is_some() || !pool.held.contains_key(&tag) {
             return Ok(());
         }
-        self.log_touched_where(pool, &|t| *t == tag)
+        self.log_touched_where(pool, &|t| *t == tag)?;
+        self.shared().jitter();
+        Ok(())
+    }
+
+    /// Stress tests: sleep up to `max_us` µs now and then after a page
+    /// copy or a page let go ([`Shared::jitter`]), so that concurrent
+    /// writers interleave in the narrow gaps a lock protocol must cover;
+    /// 0 turns it off. Set after the pool's size.
+    pub fn set_jitter(&self, max_us: u32) {
+        self.shared().jitter.store(max_us, Ordering::Relaxed);
     }
 
     /// Run `f` on the WAL, opening it on first use (the folder must have

@@ -197,6 +197,7 @@ fn concurrent_writers() {
     });
     let c = Arc::new(Cluster::open(&dir).unwrap());
     c.set_shared_buffers(64);
+    c.set_stress_jitter(200);
     let rows = |c: &Arc<Cluster>| -> HashMap<Tid, Vec<u8>> {
         let x = Transaction::start(c);
         let snap = x.snapshot();

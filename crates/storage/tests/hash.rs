@@ -88,6 +88,27 @@ fn hashint4(v: i32) -> u32 {
     types::hashfn::hash_bytes(&(v as u32).to_le_bytes())
 }
 
+/// The tuples on the bucket and overflow pages of the index file `path`
+/// (hash.h `HashPageOpaqueData.hasho_flag`: `LH_OVERFLOW_PAGE`,
+/// `LH_BUCKET_PAGE`), lookups or not: what a split left behind in the old
+/// bucket and its cleanup missed is counted too.
+fn file_tuples(path: &Path) -> usize {
+    let f = std::fs::read(path).unwrap();
+    f.chunks(8192)
+        .filter(|p| u16::from_le_bytes([p[8188], p[8189]]) & 3 != 0)
+        .map(|p| {
+            let lower = u16::from_le_bytes([p[12], p[13]]) as usize;
+            (24..lower)
+                .step_by(4)
+                .filter(|&o| {
+                    let lp = u32::from_le_bytes(p[o..o + 4].try_into().unwrap());
+                    (lp >> 15) & 3 != 0 // LP_NORMAL or LP_DEAD
+                })
+                .count()
+        })
+        .sum()
+}
+
 /// The heap rows `search` gives for key `id` (entries of other keys with
 /// the same hash code left out).
 fn index_tids(c: &Cluster, ix: &HashIndex, id: i32, ids: &HashMap<Tid, i32>) -> Vec<Tid> {
@@ -98,23 +119,16 @@ fn index_tids(c: &Cluster, ix: &HashIndex, id: i32, ids: &HashMap<Tid, i32>) -> 
         .collect()
 }
 
-/// Concurrent hash inserts (bucket splits, overflow pages on long
-/// chains of one key, through a small pool) with scans and VACUUM
-/// (bucket cleanups and squeezes): writer threads insert and delete
-/// rows, two threads look up every permanent key over and over, one
-/// VACUUMs heap and index. Every lookup must find its permanent row
-/// exactly once (a squeeze or split cleanup under a scan loses or
-/// doubles rows); a stuck thread fails the test. At rest the index
-/// holds each live row once, and stock's index scans answer like its
-/// seqscans.
-#[test]
-fn concurrent_writers() {
+/// A stopped stock folder `name` with table `h (id int4)` of ids
+/// `0..rows` and its hash index `h_id`: the server, the folder, the heap
+/// and the index.
+fn setup(name: &str, rows: i32) -> Option<(Stock, PathBuf, RelFileLocator, HashIndex)> {
     let Some(bin) = bin_dir() else {
         eprintln!("skipping: stock 19.0 binaries not found");
-        return;
+        return None;
     };
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let dir = root.join(format!("hash-conc-{}", std::process::id()));
+    let dir = root.join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     run(Command::new(bin.join("initdb"))
         .args([
@@ -126,7 +140,6 @@ fn concurrent_writers() {
             "-D",
         ])
         .arg(&dir));
-    const PERMANENT: i32 = 300;
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -144,7 +157,7 @@ fn concurrent_writers() {
          insert into h select i from generate_series(0, {}) i;
          create index h_id on h using hash (id);
          checkpoint;",
-        PERMANENT - 1
+        rows - 1
     ));
     let q = |sql: &str| -> u32 { s.psql(sql).trim().parse().unwrap() };
     let db = q("select oid from pg_database where datname = 'postgres'");
@@ -157,7 +170,107 @@ fn concurrent_writers() {
         rel,
         backend: None,
     };
-    let hloc = loc(heap);
+    let ix = HashIndex {
+        loc: loc(rel),
+        name: "h_id".into(),
+        procid: 450,
+        fillfactor: hash::HASH_DEFAULT_FILLFACTOR,
+    };
+    Some((s, dir, loc(heap), ix))
+}
+
+/// VACUUM passes while one writer keeps splitting buckets (unique keys,
+/// none deleted; stock's sleep-free `hashbulkdelete` loop, with page
+/// jitter). A bucket split after a pass read the metapage is cleaned up
+/// by the pass with the split's masks (`hasho_prevblkno` past its
+/// `maxbucket`: read the metapage again), else the tuples the split
+/// moved stay behind in the old bucket. At rest the index file holds
+/// each row once, and each key is found once.
+#[test]
+fn vacuum_during_splits() {
+    let Some((s, dir, _, ix)) = setup("hash-split", 100) else {
+        return;
+    };
+    let ix = Arc::new(ix);
+    let c = Arc::new(Cluster::open(&dir).unwrap());
+    c.set_shared_buffers(64);
+    c.set_stress_jitter(200);
+    const N: i32 = 60_000;
+    // index entries only: VACUUM gets no dead rows, splits leave garbage
+    let tid = |i: i32| (100_000 + (i / 100) as u32, (i % 100 + 1) as u16);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let writer = {
+        let (c, ix, done) = (c.clone(), ix.clone(), Done(done_tx.clone()));
+        std::thread::spawn(move || {
+            let _done = done;
+            for chunk in 0..N / 1000 {
+                let x = Transaction::start(&c);
+                for i in chunk * 1000..(chunk + 1) * 1000 {
+                    hash::insert::insert(&x, &ix, hashint4(1000 + i), tid(i)).unwrap();
+                }
+                x.commit().unwrap();
+            }
+        })
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let vac = {
+        let (c, ix, stop, done) = (c.clone(), ix.clone(), stop.clone(), Done(done_tx.clone()));
+        std::thread::spawn(move || {
+            let _done = done;
+            let mut passes = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let x = Transaction::start(&c);
+                hash::vacuum::bulk_delete(&x, &ix, &HashSet::new()).unwrap();
+                x.commit().unwrap();
+                passes += 1;
+            }
+            passes
+        })
+    };
+    (done_rx.recv_timeout(Duration::from_secs(120))).expect("the writer is stuck");
+    stop.store(true, Ordering::Relaxed);
+    (done_rx.recv_timeout(Duration::from_secs(60))).expect("VACUUM is stuck");
+    writer.join().unwrap();
+    assert!(vac.join().unwrap() > 0);
+    let x = Transaction::start(&c);
+    hash::vacuum::bulk_delete(&x, &ix, &HashSet::new()).unwrap();
+    x.commit().unwrap();
+    for i in (0..N).step_by(7) {
+        let got = hash::search(&c, &ix, hashint4(1000 + i), None).unwrap();
+        assert_eq!(got.iter().filter(|&&t| t == tid(i)).count(), 1, "key {i}");
+    }
+    c.shutdown().unwrap();
+    drop(c);
+    let path = dir.join(format!("base/{}/{}", ix.loc.db, ix.loc.rel));
+    assert_eq!(file_tuples(&path), 100 + N as usize, "index tuples at rest");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sent when a thread ends, panicking or not (join tells which).
+struct Done(std::sync::mpsc::Sender<()>);
+impl Drop for Done {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Concurrent hash inserts (bucket splits, overflow pages on long
+/// chains of one key, through a small pool) with scans and VACUUM
+/// (bucket cleanups and squeezes): writer threads insert and delete
+/// rows, two threads look up every permanent key over and over, one
+/// VACUUMs heap and index. Every lookup must find its permanent row
+/// exactly once (a squeeze or split cleanup under a scan loses or
+/// doubles rows); a stuck thread fails the test. At rest the index
+/// holds each live row once, and stock's index scans answer like its
+/// seqscans.
+#[test]
+fn concurrent_writers() {
+    const PERMANENT: i32 = 300;
+    let Some((s, dir, hloc, ix)) = setup("hash-conc", PERMANENT) else {
+        return;
+    };
+    let q = |sql: &str| -> u32 { s.psql(sql).trim().parse().unwrap() };
     let hdesc = Arc::new(vec![Attr {
         name: "id".into(),
         typid: 23,
@@ -166,14 +279,10 @@ fn concurrent_writers() {
         align: b'i',
         storage: b'p',
     }]);
-    let ix = Arc::new(HashIndex {
-        loc: loc(rel),
-        name: "h_id".into(),
-        procid: 450,
-        fillfactor: hash::HASH_DEFAULT_FILLFACTOR,
-    });
+    let ix = Arc::new(ix);
     let c = Arc::new(Cluster::open(&dir).unwrap());
     c.set_shared_buffers(64);
+    c.set_stress_jitter(200);
     let rows = |c: &Arc<Cluster>| -> HashMap<Tid, i32> {
         let x = Transaction::start(c);
         let snap = x.snapshot();
@@ -244,13 +353,6 @@ fn concurrent_writers() {
     }
     let stop = Arc::new(AtomicBool::new(false));
     let (side_tx, side_rx) = std::sync::mpsc::channel();
-    // sent when a side thread ends, panicking or not (join tells which)
-    struct Done(std::sync::mpsc::Sender<()>);
-    impl Drop for Done {
-        fn drop(&mut self) {
-            let _ = self.0.send(());
-        }
-    }
     let scanners: Vec<_> = (0..2)
         .map(|_| {
             let (c, ix, stop, perm) = (c.clone(), ix.clone(), stop.clone(), perm.clone());
@@ -330,6 +432,11 @@ fn concurrent_writers() {
     }
     c.shutdown().unwrap();
     drop(c);
+    // and nothing else: the tuples splits moved away are gone from the
+    // old buckets (VACUUM's split cleanup with the masks of the split,
+    // not of an older metapage copy)
+    let path = dir.join(format!("base/{}/{}", ix.loc.db, ix.loc.rel));
+    assert_eq!(file_tuples(&path), live.len(), "index tuples at rest");
     s.start();
     assert_eq!(q("select count(*) from h"), (PERMANENT + kept) as u32);
     let join = "select count(*) from (select i from generate_series(0, 400) i
