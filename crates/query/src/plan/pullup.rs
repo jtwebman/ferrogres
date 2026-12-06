@@ -147,7 +147,10 @@ pub(super) fn pull_up_subqueries(cat: &CatalogSnapshot, q: &mut Query) {
             return;
         };
         tried.insert(s.rti);
+        let n0 = q.rtable.len();
         pull_up_one(cat, q, &s, &mut top_at);
+        // (the RESULT entries made, here or in it)
+        tried.extend((n0 + 1..=q.rtable.len()).filter(|&r| q.rte(r).eref.aliasname == "*RESULT*"));
     }
 }
 
@@ -672,9 +675,31 @@ fn keep_result(q: &mut Query, s: &Slot, sub: Query) {
         }
         Some(level_copy(&result_output(&sub, v.varattno)?, d))
     });
-    map_query_vars(q, 0, &mut |v, d| renumber(v, d, hide, rti));
-    q.rtable[rti - 1].kind = RteKind::Subquery(Box::new(sub));
-    compact_result(q, rti);
+    // the entry is a new `*RESULT*` one at the end (replace_empty_jointree's,
+    // pulled up); the subquery's stays, dead
+    let colnames = q.rtable[rti - 1].eref.colnames.clone();
+    q.rtable.push(RangeTblEntry::new(
+        RteKind::Subquery(Box::new(sub)),
+        None,
+        Alias {
+            aliasname: "*RESULT*".into(),
+            colnames,
+        },
+    ));
+    let new = q.rtable.len();
+    if let RteKind::Subquery(dead) = &mut q.rtable[rti - 1].kind {
+        dead.rtable.clear();
+        dead.jointree = FromExpr::default();
+        dead.target_list.clear();
+    }
+    *node_at(q, &s.path) = JoinNode::Rel(new);
+    map_query_vars(q, 0, &mut |v, d| renumber(v, d, hide, new));
+    for p in &mut q.placeholders {
+        if p.eval_at.remove(&rti) {
+            p.eval_at.insert(new);
+        }
+    }
+    compact_result(q, new);
 }
 
 /// Only the outputs of RESULT entry `rti` still read stay, renumbered (a
