@@ -100,3 +100,23 @@ select * from nsf_r(1) as (a int, b text);
 drop function nsf_r(int);
 drop function nsf_f(int);
 drop type nsf_t;
+
+-- SQL function statements on a table with ALSO / INSTEAD rules (P1-258)
+create table fr_t(f1 serial, data text);
+create table fr_log(f1 int, data text);
+create rule fr_also as on insert to fr_t do also insert into fr_log values (new.f1, new.data);
+create function fr_ins(text) returns setof int as
+$$ insert into fr_t(data) values($1), ($1 || '2') returning f1 $$ language sql;
+select fr_ins('a');
+select * from fr_ins('b') limit 1;
+select * from fr_t order by f1;
+select * from fr_log order by f1;
+create function fr_ins1(text) returns void as $$ insert into fr_t(data) values($1) $$ language sql;
+select fr_ins1('c');
+select count(*) from fr_log;
+create rule fr_inst as on update to fr_t do instead nothing;
+create function fr_upd() returns void as $$ update fr_t set data = 'x'; select 1 $$ language sql;
+select fr_upd();
+select data from fr_t order by f1;
+drop table fr_t, fr_log cascade;
+drop function fr_ins(text), fr_ins1(text), fr_upd();
