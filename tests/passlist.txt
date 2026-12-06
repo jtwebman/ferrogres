@@ -2,6 +2,7 @@ advisory_lock
 alter_column_type
 alter_generic
 alter_operator
+alter_table
 amutils
 arrays
 async
@@ -63,6 +64,7 @@ errors
 euc_kr
 event_trigger
 event_trigger_login
+explain
 expressions
 fast_default
 float4
@@ -151,6 +153,7 @@ psql_crosstab
 psql_pipeline
 publication
 random
+rangefuncs
 rangetypes
 regex
 regproc
@@ -174,6 +177,7 @@ spgist
 sqljson
 sqljson_queryfuncs
 stats
+stats_import
 stats_rewrite
 strings
 subscription
@@ -203,7 +207,6 @@ typed_table
 unicode
 update
 uuid
-vacuum
 vacuum_parallel
 varchar
 without_overlaps

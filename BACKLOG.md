@@ -6,7 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- main: regress **213/243**, isolation **134/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **216/243**, isolation **134/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -1817,6 +1817,24 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - deps: P1-259
 - owns: crates/query/src/planner/inline.rs
 - done when: join regress hunks with `mki8`/`mki4`/`f_immutable_int4` in FROM match (stock folds the call to a Result/Function Call and drops the RTE: prepjointree.c preprocess_function_rtes / inline_function); set-op hashed vs sorted choice accounts for a final ORDER BY (prepunion.c). Low priority: EXPLAIN-only.
+
+### P1-265 small-hunk sweep F: vacuum regression, create_index, returning, merge, sysviews
+- status: doing (p1-265)
+- deps: none
+- owns: whatever the fixes need (analyze, explain deparse, index build); not planner join/agg files
+- done when: vacuum passes again (regressed after P1-260: ANALYZE of a partitioned table with no partitions left clears relhassubclass but keeps reltuples 2, stock sets 0; analyze.c do_analyze_rel / acquire_inherited_sample_rows); then as many of create_index (1 hunk: index expression attstattarget lost, shows empty not 100), returning (3: UPDATE target alias in EXPLAIN with RETURNING old/new), merge (4), sysviews (1: Bump "Caller tuples" memory context) as fit.
+
+### P1-266 join regress (175 hunks): triage, wrong results first, then the biggest plan-shape group
+- status: doing (p1-266)
+- deps: none
+- owns: crates/query/src/planner/ (join paths, inline.rs; P1-264 folds in here)
+- done when: join hunks grouped by cause in a note; any wrong-result hunk fixed; the largest plan-shape group(s) fixed; hunk count down substantially without new failures in passlist files.
+
+### P1-267 aggregate planning regress: aggregates (26), partition_aggregate (35), eager_aggregate (22), groupingsets (15)
+- status: doing (p1-267)
+- deps: none
+- owns: crates/query/src/planner/ grouping/aggregate planning (not join path files)
+- done when: hunks grouped by cause in a note; wrong results fixed first; largest group(s) fixed; hunk counts down without new failures in passlist files.
 
 ### P2-36 NOTICEs/WARNINGs reach the client as they are raised (before a statement blocks)
 - status: done
