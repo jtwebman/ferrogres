@@ -855,10 +855,46 @@ impl Planner<'_, '_> {
             prune,
             merge,
             ordered,
+            cols,
+            exprs,
             ..
         } = *c
         else {
             unreachable!()
+        };
+        // the Merge Append's keys: the target's columns now
+        let moved: Option<Vec<SortKey>> = (merge.iter())
+            .map(|k| {
+                let col = match cols.get(k.col) {
+                    Some(&a) => tlist.iter().position(|t| {
+                        matches!(t, Expr::Var(v) if v.varno == rti && v.varattno == a && v.varlevelsup == 0)
+                    }),
+                    None => {
+                        let e = exprs.get(k.col - cols.len())?;
+                        tlist.iter().position(|t| t == e)
+                    }
+                }?;
+                Some(SortKey { col, ..k.clone() })
+            })
+            .collect();
+        let Some(moved) = moved else {
+            let c = Plan::Append {
+                children,
+                apprelid: rti,
+                relid: self.q.rte_relid(rti),
+                cols,
+                prune,
+                merge,
+                exprs,
+                ordered,
+                parallel: 0,
+                aware: None,
+            };
+            return Plan::Result {
+                tlist,
+                qual,
+                child: Some(Box::new(c)),
+            };
         };
         let children = children
             .into_iter()
@@ -940,8 +976,8 @@ impl Planner<'_, '_> {
             relid: self.q.rte_relid(rti),
             cols: Vec::new(),
             prune,
-            merge,
-            exprs: Vec::new(),
+            merge: moved,
+            exprs: tlist,
             ordered,
             parallel: 0,
             aware: None,

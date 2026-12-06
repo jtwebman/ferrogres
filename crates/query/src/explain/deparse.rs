@@ -195,6 +195,19 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
                 lvl,
             })
         }
+        // a Merge Append's computed sort key (its resjunk column); a
+        // partitioned table's Append with the target pushed into its
+        // members (`cols` empty): the target, over the parent
+        Plan::Append {
+            apprelid,
+            cols,
+            exprs,
+            ..
+        } if *apprelid > 0 && i >= cols.len() && !exprs.is_empty() => Some(Col {
+            expr: Cow::Borrowed(exprs.get(i - cols.len())?),
+            ctx: p,
+            lvl,
+        }),
         // An inheritance parent's Append returns the parent's columns
         // (set_dummy_tlist_references keeps them as the parent's Vars).
         Plan::Append {
@@ -203,12 +216,6 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
             cols,
             ..
         } if *apprelid == 0 || cols.is_empty() => out_col(children.first()?, i, lvl),
-        // a Merge Append's computed sort key (its resjunk column)
-        Plan::Append { cols, exprs, .. } if i >= cols.len() && !exprs.is_empty() => Some(Col {
-            expr: Cow::Borrowed(exprs.get(i - cols.len())?),
-            ctx: p,
-            lvl,
-        }),
         Plan::SetOp { left, .. } => out_col(left, i, lvl),
         Plan::RecursiveUnion { nonrec, .. } => out_col(nonrec, i, lvl),
         _ => {
