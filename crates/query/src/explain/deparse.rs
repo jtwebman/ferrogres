@@ -38,6 +38,14 @@ pub(super) struct Col<'a> {
     pub lvl: usize,
 }
 
+/// `c` is a FROM-less subquery's constant read by `ctx`, a Result or the
+/// trivial SubqueryScan shown as one (a PlaceHolderVar there).
+fn phv_const(ctx: &Plan, c: &Col) -> bool {
+    matches!(ctx, Plan::Result { .. } | Plan::SubqueryScan { .. })
+        && matches!(&*c.expr, Expr::Const(_))
+        && matches!(c.ctx, Plan::Result { child: None, .. })
+}
+
 /// How a Var resolves.
 enum Def<'a> {
     /// A range table entry's column.
@@ -495,10 +503,12 @@ impl<'a> Ex<'a> {
     pub(super) fn deparse_ref(&self, c: &Col<'a>, prefix: bool, showimplicit: bool) -> String {
         let s = self.deparse(&c.expr, c.ctx, c.lvl, prefix, showimplicit);
         let paren = match &*c.expr {
-            Expr::Var(v) => matches!(
-                self.resolve(v.varno, v.varattno, c.ctx, c.lvl),
-                Def::Aggref(..) | Def::Grouping(..)
-            ),
+            Expr::Var(v) => match self.resolve(v.varno, v.varattno, c.ctx, c.lvl) {
+                Def::Aggref(..) | Def::Grouping(..) => true,
+                // the column is the stripped PlaceHolderVar's constant
+                Def::Expr(k) => phv_const(c.ctx, &k),
+                _ => false,
+            },
             // a whole-row Var computed at the scan (plan::wholerow)
             Expr::Row(r) => self.whole_row_var(r, c.ctx, c.lvl).is_none(),
             _ => true,
@@ -763,6 +773,12 @@ impl<'a> Ex<'a> {
             None => self.resolve(varno, attno, ctx, lvl),
         };
         match def {
+            // a FROM-less subquery's constant read by the Result above it
+            // is a PlaceHolderVar there (grouping sets keep it unpulled);
+            // setrefs.c fix_scan_expr strips it
+            Def::Expr(c) if phv_const(ctx, &c) => {
+                buf.push_str(&self.deparse(&c.expr, c.ctx, c.lvl, prefix, false))
+            }
             // get_variable: a reference to a child's computed output
             // column is parenthesized.
             Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, false)),
