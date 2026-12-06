@@ -3495,6 +3495,56 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
 /// columns as target entries (for the Sort and Unique keys).
 type SortInput = (Vec<Expr>, Vec<TargetEntry>);
 
+/// A parallel-safe projection right over a Gather (Merge) goes under it,
+/// so the workers compute it (a ProjectSet's input too).
+// matches pathnode.c apply_projection_to_path
+fn project_below_gather(cat: &CatalogSnapshot, plan: Plan) -> Plan {
+    match plan {
+        Plan::Result {
+            tlist,
+            qual,
+            child: Some(c),
+        } if qual.is_empty()
+            && matches!(*c, Plan::Gather { .. })
+            && parallel::safe(cat, &tlist) =>
+        {
+            let Plan::Gather {
+                child,
+                workers,
+                single_copy,
+                invisible,
+                merge,
+            } = *c
+            else {
+                unreachable!()
+            };
+            Plan::Gather {
+                child: Box::new(Plan::Result {
+                    tlist,
+                    qual,
+                    child: Some(child),
+                }),
+                workers,
+                single_copy,
+                invisible,
+                merge,
+            }
+        }
+        Plan::ProjectSet {
+            srfs,
+            varno,
+            qual,
+            child: Some(c),
+        } => Plan::ProjectSet {
+            srfs,
+            varno,
+            qual,
+            child: Some(Box::new(project_below_gather(cat, *c))),
+        },
+        p => p,
+    }
+}
+
 /// matches planner.c `make_sort_input_target`: with ORDER BY, the
 /// set-returning and volatile columns that aren't sort / group / DISTINCT
 /// keys run after the Sort and Unique (SRFs only if none is a key). The
@@ -4889,7 +4939,7 @@ impl Planner<'_, '_> {
                     qual: Vec::new(),
                     child: Some(Box::new(plan)),
                 };
-                plan = project_set(cat, proj)?;
+                plan = project_below_gather(cat, project_set(cat, proj)?);
             }
             if !q.row_marks.is_empty() {
                 // create_lockrows_path, under the LIMIT
