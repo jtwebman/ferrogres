@@ -261,6 +261,7 @@ impl super::Planner<'_, '_> {
             cols: cols.to_vec(),
             prune: Vec::new(),
             merge: Vec::new(),
+            exprs: Vec::new(),
             ordered: false,
             parallel,
             aware,

@@ -73,3 +73,42 @@ ANALYZE lp;
 EXPLAIN (COSTS OFF) SELECT * FROM lp ORDER BY a LIMIT 5;
 SELECT * FROM lp ORDER BY a LIMIT 5;
 DROP TABLE ma1, ma2, mp, mc1, mc2, rp, lp;
+
+-- P1-299: Merge Append on ORDER BY expressions (members compute the key),
+-- min/max over it, a prefix Merge Append under an Incremental Sort, a
+-- sub-partitioned partition's own Merge Append inside an ordered Append
+CREATE TABLE mx0 (id int PRIMARY KEY, name text);
+CREATE TABLE mx1 (id int PRIMARY KEY) INHERITS (mx0);
+CREATE TABLE mx2 (id int PRIMARY KEY) INHERITS (mx0);
+CREATE INDEX ON mx0 ((1 - id));
+CREATE INDEX ON mx1 ((1 - id));
+INSERT INTO mx1 SELECT g, 'n' || g FROM generate_series(1, 300) g;
+INSERT INTO mx2 SELECT g, 'm' || g FROM generate_series(301, 600) g;
+ANALYZE mx0, mx1, mx2;
+SET enable_seqscan = off;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM mx0 ORDER BY 1 - id;
+SELECT * FROM mx0 ORDER BY 1 - id LIMIT 4;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT min(1 - id) FROM mx0;
+SELECT min(1 - id) FROM mx0;
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT 1 - id AS c FROM (SELECT id FROM mx1 UNION ALL SELECT id * 2 FROM mx1) s ORDER BY c LIMIT 3;
+SELECT 1 - id AS c FROM (SELECT id FROM mx1 UNION ALL SELECT id * 2 FROM mx1) s ORDER BY c LIMIT 3;
+RESET enable_seqscan;
+CREATE TABLE mxp (a int, b int, c int) PARTITION BY RANGE (a);
+CREATE TABLE mxp1 PARTITION OF mxp FOR VALUES FROM (0) TO (100) PARTITION BY LIST (b);
+CREATE TABLE mxp1_1 PARTITION OF mxp1 FOR VALUES IN (1);
+CREATE TABLE mxp1_2 PARTITION OF mxp1 FOR VALUES IN (2);
+CREATE TABLE mxp2 PARTITION OF mxp FOR VALUES FROM (100) TO (200);
+CREATE INDEX ON mxp (a);
+CREATE INDEX ON mxp (a, abs(c));
+INSERT INTO mxp SELECT g % 200, 1 + g % 2, g % 7 - 3 FROM generate_series(1, 4000) g;
+ANALYZE mxp;
+SET enable_sort = off;
+EXPLAIN (COSTS OFF) SELECT * FROM mxp ORDER BY a DESC;
+SELECT * FROM mxp ORDER BY a DESC, b, c LIMIT 5;
+EXPLAIN (COSTS OFF) SELECT * FROM mxp ORDER BY a, b;
+EXPLAIN (COSTS OFF) SELECT c FROM mxp ORDER BY a, abs(c);
+SELECT c FROM mxp WHERE a = 99 ORDER BY a, abs(c), c LIMIT 6;
+RESET enable_sort;
+EXPLAIN (COSTS OFF) SELECT * FROM mxp ORDER BY a, b LIMIT 5;
+DROP TABLE mx0, mx1, mx2, mxp;

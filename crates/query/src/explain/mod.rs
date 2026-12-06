@@ -804,12 +804,20 @@ fn projects_append(tlist: &[Expr], qual: &[Expr], child: &Plan) -> bool {
     if tlist.iter().any(|e| !matches!(e, Expr::Var(_))) && union_all(child) {
         return true;
     }
-    let Plan::Append { apprelid, cols, .. } = child else {
+    let Plan::Append {
+        apprelid,
+        cols,
+        exprs,
+        ..
+    } = child
+    else {
         return false;
     };
+    // (a Merge Append's computed keys pass through too)
     *apprelid > 0
         && !(qual.is_empty()
-            && tlist.len() == cols.len()
+            && tlist.len() == cols.len() + exprs.len()
+            && tlist[cols.len()..] == exprs[..]
             && tlist.iter().zip(cols).all(
                 |(e, &a)| matches!(e, Expr::Var(v) if v.varno == *apprelid && v.varattno == a),
             ))
@@ -1285,7 +1293,8 @@ pub(crate) struct Ex<'a> {
     win_args: std::cell::Cell<bool>,
     /// The indexed expressions of the index-only scan's quals being shown:
     /// stock's INDEX_VAR Vars over a non-Var index column print
-    /// parenthesized (ruleutils.c get_special_variable).
+    /// parenthesized (ruleutils.c get_special_variable), over a relabeled
+    /// column as the bare column.
     index_exprs: RefCell<Vec<*const Expr>>,
     /// Subquery scans setrefs.c removes though their subquery has resjunk
     /// columns (`shown_junk`), found by [`Self::junk_trivial`].
@@ -2953,8 +2962,16 @@ impl<'a> Ex<'a> {
                 ..
             } = sh.p =>
             {
+                // a Merge Append's computed key: a reference to it
+                let keys = match &**c {
+                    Plan::Append { exprs, .. } => &exprs[..],
+                    _ => &[],
+                };
                 (tlist.iter())
-                    .map(|e| self.deparse(e, c, sh.lvl, prefix, false))
+                    .map(|e| match keys.contains(e) {
+                        true => format!("({})", self.deparse(e, c, sh.lvl, prefix, false)),
+                        false => self.deparse(e, c, sh.lvl, prefix, false),
+                    })
                     .collect()
             }
             None if let Plan::Result {
@@ -3509,9 +3526,11 @@ impl<'a> Ex<'a> {
                             Expr::RowCompare(r) => &r.largs,
                             _ => &[],
                         };
+                        // (and a relabeled column: setrefs' indexqual has
+                        // the bare column, fix_indexqual_operand)
                         ix.extend(
                             ops.iter()
-                                .filter(|o| !matches!(cost::strip(o), Expr::Var(_)))
+                                .filter(|o| !matches!(o, Expr::Var(_)))
                                 .map(|o| o as *const Expr),
                         );
                     }

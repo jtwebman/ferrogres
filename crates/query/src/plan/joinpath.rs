@@ -2528,6 +2528,7 @@ impl<'a> Solver<'_, 'a> {
             cols: cols.clone(),
             prune,
             merge: Vec::new(),
+            exprs: Vec::new(),
             ordered: false,
             parallel: 0,
             aware: None,

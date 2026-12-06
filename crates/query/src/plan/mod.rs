@@ -3691,6 +3691,7 @@ fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
             cols: cols.clone(),
             prune: Vec::new(),
             merge: Vec::new(),
+            exprs: Vec::new(),
             ordered: false,
             parallel: 0,
             aware: None,
@@ -6576,6 +6577,7 @@ impl Planner<'_, '_> {
                 cols: keep.iter().map(|&i| out[i]).collect(),
                 prune: prune.clone(),
                 merge: Vec::new(),
+                exprs: Vec::new(),
                 ordered: *ordered,
                 parallel: *parallel,
                 aware: *aware,
@@ -6593,6 +6595,7 @@ impl Planner<'_, '_> {
             cols: out.clone(),
             prune: Vec::new(),
             merge: Vec::new(),
+            exprs: Vec::new(),
             ordered: false,
             parallel: 0,
             aware: None,
@@ -6727,12 +6730,12 @@ impl Planner<'_, '_> {
                 cands[0] = g;
             }
         }
-        // a UNION ALL appendrel in a join search: its Merge Appends on the
-        // keys merge joins could use (generate_orderedappend_paths over
-        // the pathkeys useful for merging)
+        // an appendrel (UNION ALL or inheritance) in a join search: its
+        // Merge Appends on the keys merge joins could use
+        // (generate_orderedappend_paths over the pathkeys useful for
+        // merging)
         if want.is_none()
             && cands.len() == 1
-            && self.union_rel(rti)
             && let Some(jw) = self.join_wants.get(&rti)
         {
             let own = |e: &Expr| matches!(e, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0);
@@ -7615,6 +7618,7 @@ impl Planner<'_, '_> {
                 cols: Vec::new(),
                 prune: Vec::new(),
                 merge,
+                exprs: Vec::new(),
                 ordered: false,
                 parallel: 0,
                 aware: None,
@@ -7692,6 +7696,7 @@ impl Planner<'_, '_> {
                     cols: Vec::new(),
                     prune: Vec::new(),
                     merge: Vec::new(),
+                    exprs: Vec::new(),
                     ordered: false,
                     parallel: 0,
                     aware: None,
@@ -7756,6 +7761,7 @@ impl Planner<'_, '_> {
                         cols: Vec::new(),
                         prune: Vec::new(),
                         merge: keys.clone(),
+                        exprs: Vec::new(),
                         ordered: false,
                         parallel: 0,
                         aware: None,
@@ -8531,6 +8537,34 @@ fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune
         };
         members.iter().find(|c| c.rti == r).map(|c| c.relid)
     }
+    // (a sub-partitioned partition's Merge Append prunes its own leaves)
+    fn push(
+        children: &mut [Plan],
+        prune: &mut Vec<AppendPrune>,
+        members: &[InhChild],
+        pr: &AppendPrune,
+    ) {
+        let parts: Vec<Oid> = (children.iter())
+            .map(|c| match c {
+                Plan::Append { .. } => 0,
+                c => member(c, members).unwrap_or(0),
+            })
+            .collect();
+        if parts.iter().any(|&o| o != 0) {
+            prune.push(AppendPrune {
+                parts,
+                ..pr.clone()
+            });
+        }
+        for c in children {
+            if let Plan::Append {
+                children, prune, ..
+            } = c
+            {
+                push(children, prune, members, pr);
+            }
+        }
+    }
     match p {
         Plan::Append {
             apprelid,
@@ -8538,15 +8572,7 @@ fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune
             prune,
             ..
         } if *apprelid == rti && !prune.iter().any(|g| g.rti == pr.rti) => {
-            let parts: Vec<Oid> = (children.iter())
-                .map(|c| member(c, members).unwrap_or(0))
-                .collect();
-            if parts.iter().any(|&o| o != 0) {
-                prune.push(AppendPrune {
-                    parts,
-                    ..pr.clone()
-                });
-            }
+            push(children, prune, members, pr);
         }
         Plan::Gather { child, .. } => attach_prune(child, rti, members, pr),
         _ => {}
