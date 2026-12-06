@@ -1442,8 +1442,10 @@ fn view_has_instead_trigger(cat: &CatalogSnapshot, view: Oid, cmd: CmdType) -> b
 
 /// The result relation stays a view with INSTEAD OF triggers
 /// (`ApplyRetrieveRule` for it): UPDATE and DELETE read the view through a
-/// new range table entry, and the old row's columns replace the ctid as
-/// the junk columns at the end of the target list.
+/// new range table entry; the target list keeps UPDATE's SET columns and
+/// the old row, the view's whole row (`wholerow`), replaces the ctid
+/// (preptlist.c preprocess_targetlist; ExecGetUpdateNewTuple puts the SET
+/// values over the old row).
 fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
     if q.command_type == CmdType::Insert {
         return;
@@ -1500,20 +1502,29 @@ fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
         .iter_mut()
         .filter_map(|w| w.qual.as_mut()))
     .for_each(to_new);
+    // (the columns whole_row_junk filled in as copies have no location)
+    let plain = |t: &TargetEntry| {
+        matches!(&t.expr, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0
+            && v.varattno == t.resno && v.location.0 < 0)
+    };
+    let delete = q.command_type == CmdType::Delete;
     q.target_list
-        .retain(|t| !(t.resjunk && t.resname.as_deref() == Some("ctid")));
-    for a in cat.columns(view) {
-        let resno = q.target_list.len() as i16 + 1;
-        q.target_list.push(TargetEntry {
-            expr: crate::analyze::var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation),
-            resno,
-            resname: Some("wholerow".into()),
-            ressortgroupref: 0,
-            resorigtbl: 0,
-            resorigcol: 0,
-            resjunk: true,
-        });
-    }
+        .retain(|t| t.resjunk || !(delete || plain(t)));
+    let row = Expr::Row(RowExpr {
+        args: (cat.columns(view).iter())
+            .map(|a| crate::analyze::var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation))
+            .collect(),
+        row_typeid: cat.rel(view).map_or(0, |r| r.reltype),
+        row_format: parser::ast::CoercionForm::ImplicitCast,
+        colnames: Vec::new(),
+        wholerow: Syn(rti, 0, 0),
+        location: Loc(-1),
+    });
+    let ctid = (q.target_list.iter())
+        .position(|t| t.resjunk && t.resname.as_deref() == Some("ctid"))
+        .expect("the row identity");
+    q.target_list[ctid].expr = row;
+    q.target_list[ctid].resname = Some("wholerow".into());
 }
 
 /// Is reloption item `item` (`name=value`) boolean option `name`, set?

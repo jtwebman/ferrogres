@@ -1297,15 +1297,14 @@ fn returning_extras_of(q: &Query) -> Vec<Var> {
 /// After the pull-ups replaced a subquery's Vars in RETURNING and in the
 /// target list, the `n` RETURNING columns of the target list again hold
 /// what the executor reads back: the Vars RETURNING reads now (setrefs.c
-/// matches RETURNING against the subplan's output instead). A view with
-/// INSTEAD OF triggers keeps its old row after them.
-fn refresh_returning_extras(cat: &CatalogSnapshot, q: &mut Query, n: Option<usize>) {
+/// matches RETURNING against the subplan's output instead).
+fn refresh_returning_extras(q: &mut Query, n: Option<usize>) {
     let Some(n) = n else { return };
     let now = returning_extras_of(q);
     if n == 0 && now.is_empty() {
         return;
     }
-    let end = q.target_list.len() - instead_tail(cat, q);
+    let end = q.target_list.len();
     q.target_list.splice(
         end - n..end,
         now.into_iter().map(|v| TargetEntry {
@@ -1321,28 +1320,11 @@ fn refresh_returning_extras(cat: &CatalogSnapshot, q: &mut Query, n: Option<usiz
     renumber_junk(&mut q.target_list);
 }
 
-/// The old row's columns ending the target list of an UPDATE or DELETE
-/// on a view with INSTEAD OF triggers (`instead_target`).
-fn instead_tail(cat: &CatalogSnapshot, q: &Query) -> usize {
-    match q.rte(q.result_relation).kind {
-        RteKind::Relation {
-            relkind: b'v',
-            relid,
-            ..
-        } => cat.columns(relid).len(),
-        _ => 0,
-    }
-}
-
-/// How many RETURNING columns end `q`'s target list (before an INSTEAD
-/// OF view's old row), if they are where [`refresh_returning_extras`]
-/// expects them.
-fn returning_extras_block(cat: &CatalogSnapshot, q: &Query) -> Option<usize> {
+/// How many RETURNING columns end `q`'s target list, if they are where
+/// [`refresh_returning_extras`] expects them.
+fn returning_extras_block(q: &Query) -> Option<usize> {
     let want = returning_extras_of(q);
-    if want.is_empty() {
-        return Some(0);
-    }
-    let end = q.target_list.len().checked_sub(instead_tail(cat, q))?;
+    let end = q.target_list.len();
     let block = q.target_list.get(end.checked_sub(want.len())?..end)?;
     (block.iter().zip(&want))
         .all(|(t, v)| t.resjunk && matches!(&t.expr, Expr::Var(w) if (w.varno, w.varattno) == (v.varno, v.varattno)))
@@ -1375,8 +1357,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let exists = std::mem::take(&mut g.exists);
     let mut q = q.clone();
     wholerow::null_whole_rows(g.cat, &mut q);
-    let extras = returning_extras_block(g.cat, &q);
+    let extras = returning_extras_block(&q);
     plan_ctes(g, &q)?;
+    if q.command_type == CmdType::Merge {
+        merge::merge_join(&mut q);
+    }
     if g.env.is_some() {
         sublinks::pull_up_sublinks(g.cat, &mut q);
     }
@@ -1418,7 +1403,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     {
         f(&mut q)?;
     }
-    refresh_returning_extras(g.cat, &mut q, extras);
+    refresh_returning_extras(&mut q, extras);
     wholerow::scan_whole_rows(g.cat, &mut q);
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
@@ -1466,9 +1451,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     // preprocess_targetlist: UPDATE computes only the columns it sets and
     // DELETE none, then the row's identity (the executor fetches the old
-    // row by its ctid), the other tables' ctids (row marks) and the
-    // columns RETURNING reads of them. Not for INSTEAD OF triggers on a
-    // view, which get the old row whole.
+    // row by its ctid; a view with INSTEAD OF triggers reads its old
+    // row whole), the other tables' ctids (row marks) and the columns
+    // RETURNING reads of them.
     let mut nmarks = 0;
     let mut epq_marks = Vec::new();
     // expand_insert_targetlist: NULL for the columns INSERT doesn't give.
@@ -1501,11 +1486,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         }
         q.target_list.extend(old);
     }
+    // (a view with INSTEAD OF triggers: the rewriter kept the SET columns
+    // and the old row, `instead_target`)
     if matches!(q.command_type, CmdType::Update | CmdType::Delete)
         && matches!(
             q.rte(q.result_relation).kind,
             RteKind::Relation {
-                relkind: b'r' | b'p',
+                relkind: b'r' | b'p' | b'v',
                 ..
             }
         )

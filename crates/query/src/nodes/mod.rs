@@ -1869,22 +1869,20 @@ impl Query {
                 out.extend(&j.quals);
             }
         }
-        let mut out: Vec<&Expr> = self
-            .target_list
-            .iter()
-            .chain(&self.returning_list)
-            .map(|t| &t.expr)
-            .collect();
+        // (subquery_planner's preprocess_expression order, which numbers
+        // the SubPlans)
+        let mut out: Vec<&Expr> = self.target_list.iter().map(|t| &t.expr).collect();
+        out.extend(self.with_check_options.iter().flat_map(|w| &w.qual));
+        out.extend(self.returning_list.iter().map(|t| &t.expr));
         for n in &self.jointree.fromlist {
             join(n, &mut out);
         }
         out.extend(&self.jointree.quals);
-        out.extend(self.with_check_options.iter().flat_map(|w| &w.qual));
-        out.extend(&self.merge_join_condition);
         for a in &self.merge_action_list {
-            out.extend(&a.qual);
             out.extend(a.target_list.iter().map(|t| &t.expr));
+            out.extend(&a.qual);
         }
+        out.extend(&self.merge_join_condition);
         out.extend(&self.having_qual);
         if let Some(oc) = &self.on_conflict {
             out.extend(oc.arbiter_elems.iter().map(|e| &e.expr));
@@ -1924,22 +1922,18 @@ impl Query {
                 out.extend(&mut j.quals);
             }
         }
-        let mut out: Vec<&mut Expr> = self
-            .target_list
-            .iter_mut()
-            .chain(&mut self.returning_list)
-            .map(|t| &mut t.expr)
-            .collect();
+        let mut out: Vec<&mut Expr> = self.target_list.iter_mut().map(|t| &mut t.expr).collect();
+        out.extend(self.with_check_options.iter_mut().flat_map(|w| &mut w.qual));
+        out.extend(self.returning_list.iter_mut().map(|t| &mut t.expr));
         for n in &mut self.jointree.fromlist {
             join(n, &mut out);
         }
         out.extend(&mut self.jointree.quals);
-        out.extend(self.with_check_options.iter_mut().flat_map(|w| &mut w.qual));
-        out.extend(&mut self.merge_join_condition);
         for a in &mut self.merge_action_list {
-            out.extend(&mut a.qual);
             out.extend(a.target_list.iter_mut().map(|t| &mut t.expr));
+            out.extend(&mut a.qual);
         }
+        out.extend(&mut self.merge_join_condition);
         out.extend(&mut self.having_qual);
         if let Some(oc) = &mut self.on_conflict {
             out.extend(oc.arbiter_elems.iter_mut().map(|e| &mut e.expr));

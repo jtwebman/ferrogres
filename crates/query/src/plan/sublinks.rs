@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 
 /// `pull_up_sublinks` on `q`'s WHERE.
 pub(super) fn pull_up_sublinks(cat: &CatalogSnapshot, q: &mut Query) {
-    if matches!(q.command_type, CmdType::Insert | CmdType::Merge)
+    if q.command_type == CmdType::Insert
         || q.set_operations.is_some()
         || q.jointree.fromlist.is_empty()
     {
