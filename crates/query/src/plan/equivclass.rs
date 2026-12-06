@@ -97,7 +97,7 @@ pub(super) fn candidate(cat: &CatalogSnapshot, c: &Expr) -> Option<Vec<Oid>> {
         return None;
     }
     cat.oper(o.opno).filter(|op| op.oprcanmerge)?;
-    if func_volatility(cat, c, b'v') || has_sub(c) {
+    if func_volatility(cat, c, b'v') {
         return None;
     }
     let mut fams: Vec<Oid> = cat
