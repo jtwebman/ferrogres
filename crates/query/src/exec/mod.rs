@@ -26,6 +26,7 @@ pub(crate) mod regproc;
 pub mod sample;
 pub mod seqfuncs;
 pub(crate) mod sort;
+pub(crate) mod spill;
 pub mod sqlfunc;
 pub mod sqljson;
 pub mod statfuncs;

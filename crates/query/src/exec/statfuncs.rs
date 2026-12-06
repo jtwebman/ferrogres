@@ -825,6 +825,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_stat_get_db_tuples_updated" => db!(tuples_updated),
         "pg_stat_get_db_tuples_deleted" => db!(tuples_deleted),
         "pg_stat_get_db_sessions" => db!(sessions),
+        "pg_stat_get_db_temp_files" => db!(temp_files),
+        "pg_stat_get_db_temp_bytes" => db!(temp_bytes),
         "pg_stat_get_db_conflict_tablespace"
         | "pg_stat_get_db_conflict_lock"
         | "pg_stat_get_db_conflict_snapshot"
@@ -834,8 +836,6 @@ pub fn native(prosrc: &str) -> Option<Native> {
         | "pg_stat_get_db_conflict_all"
         | "pg_stat_get_db_deadlocks"
         | "pg_stat_get_db_checksum_failures"
-        | "pg_stat_get_db_temp_files"
-        | "pg_stat_get_db_temp_bytes"
         | "pg_stat_get_db_sessions_abandoned"
         | "pg_stat_get_db_sessions_fatal"
         | "pg_stat_get_db_sessions_killed"

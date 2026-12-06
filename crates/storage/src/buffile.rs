@@ -1,0 +1,327 @@
+//! Temporary files that sorts and hash joins spill to past `work_mem`
+//! (src/backend/storage/file/fd.c temporary files, buffile.c `BufFile`).
+//!
+//! They are not relations, so they don't go through [`crate::smgr`] (as
+//! upstream's buffile.c sits on fd.c, not on smgr/md.c): plain files in
+//! `base/pgsql_tmp` or a temp tablespace's `pgsql_tmp`, named
+//! `pgsql_tmp<pid>.<n>`, buffered a block at a time, written once and then
+//! read back from the start. A file is deleted when its [`BufFile`] drops:
+//! at the end of its use, or when the executor state holding it goes away
+//! after an error (fd.c's resource owner cleanup). Files left by a crash
+//! are swept at server start ([`remove_temp_files`]).
+//!
+//! ponytail: one OS file per BufFile (stock splits at 1GB segments).
+
+use crate::Oid;
+use crate::smgr::{
+    DEFAULT_TABLESPACE, GLOBAL_TABLESPACE, TABLESPACE_VERSION_DIRECTORY, file_error,
+};
+use errors::{PgError, Result, error, sqlstate};
+use std::cell::Cell;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+/// `PG_TEMP_FILES_DIR`, `PG_TEMP_FILE_PREFIX`.
+pub const PG_TEMP_FILES_DIR: &str = "pgsql_tmp";
+pub const PG_TEMP_FILE_PREFIX: &str = "pgsql_tmp";
+
+/// A session's temporary files (fd.c's per-backend state).
+pub struct TempFiles {
+    root: PathBuf,
+    pid: i32,
+    /// `tempFileCounter`.
+    counter: Cell<u64>,
+    /// `temporary_files_size`: bytes in the open temporary files.
+    used: Cell<u64>,
+    /// `temp_file_limit` in kB, -1 for none.
+    limit_kb: Cell<i32>,
+    /// Called with a deleted file's path and size
+    /// (`ReportTemporaryFileUsage`: statistics and `log_temp_files`).
+    on_close: Box<dyn Fn(&str, u64)>,
+}
+
+impl TempFiles {
+    pub fn new(root: impl Into<PathBuf>, pid: i32, on_close: Box<dyn Fn(&str, u64)>) -> Rc<Self> {
+        Rc::new(TempFiles {
+            root: root.into(),
+            pid,
+            counter: Cell::new(0),
+            used: Cell::new(0),
+            limit_kb: Cell::new(-1),
+            on_close,
+        })
+    }
+
+    /// `temp_file_limit` for the writes to come.
+    pub fn set_limit(&self, kb: i32) {
+        self.limit_kb.set(kb);
+    }
+
+    /// Bytes in this session's open temporary files.
+    pub fn used(&self) -> u64 {
+        self.used.get()
+    }
+
+    /// `OpenTemporaryFile` in tablespace `spc` (0: the default one).
+    // matches src/backend/storage/file/fd.c OpenTemporaryFileInTablespace,
+    // TempTablespacePath
+    pub fn create(self: &Rc<Self>, spc: Oid) -> Result<BufFile> {
+        let dir = match spc {
+            0 | DEFAULT_TABLESPACE | GLOBAL_TABLESPACE => format!("base/{PG_TEMP_FILES_DIR}"),
+            _ => format!("pg_tblspc/{spc}/{TABLESPACE_VERSION_DIRECTORY}/{PG_TEMP_FILES_DIR}"),
+        };
+        let n = self.counter.get();
+        self.counter.set(n + 1);
+        let path = format!("{dir}/{PG_TEMP_FILE_PREFIX}{}.{n}", self.pid);
+        let open = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(self.root.join(&path))
+        };
+        let file = open()
+            .or_else(|_| {
+                let _ = fs::create_dir_all(self.root.join(&dir));
+                open()
+            })
+            .map_err(|e| {
+                let (code, m) = file_error(&e);
+                error!(
+                    code,
+                    "could not create temporary file \"%s\": %m",
+                    path.as_str(),
+                    m
+                )
+            })?;
+        Ok(BufFile {
+            space: self.clone(),
+            path,
+            file,
+            size: 0,
+            buf: Vec::with_capacity(crate::BLCKSZ),
+            reader: None,
+        })
+    }
+}
+
+/// A temporary file being written, then read from the start
+/// (`BufFileCreateTemp`).
+pub struct BufFile {
+    space: Rc<TempFiles>,
+    /// Relative to the data folder, as `log_temp_files` prints it.
+    path: String,
+    file: File,
+    /// Bytes on disk (`fileSize`).
+    size: u64,
+    /// Written, not yet on disk.
+    buf: Vec<u8>,
+    /// Set once [`Self::rewind`] switched to reading.
+    reader: Option<BufReader<File>>,
+}
+
+impl BufFile {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Bytes written so far.
+    pub fn len(&self) -> u64 {
+        self.size + self.buf.len() as u64
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// `BufFileWrite`.
+    pub fn write(&mut self, data: &[u8]) -> Result<()> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= crate::BLCKSZ {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// `BufFileDumpBuffer` → `FileWrite`, with its `temp_file_limit` check.
+    // matches src/backend/storage/file/fd.c FileWriteV
+    fn flush(&mut self) -> Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let limit = self.space.limit_kb.get();
+        let total = self.space.used.get() + self.buf.len() as u64;
+        if limit >= 0 && total > limit as u64 * 1024 {
+            return Err(error!(
+                sqlstate::CONFIGURATION_LIMIT_EXCEEDED,
+                "temporary file size exceeds \"temp_file_limit\" (%dkB)", limit
+            ));
+        }
+        self.file
+            .write_all(&self.buf)
+            .map_err(|e| self.io_error("could not write to file \"%s\": %m", &e))?;
+        self.size += self.buf.len() as u64;
+        self.space.used.set(total);
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn io_error(&self, msg: &'static str, e: &io::Error) -> PgError {
+        let (code, m) = file_error(e);
+        PgError::new(
+            errors::Severity::Error,
+            code,
+            msg,
+            errors::args![self.path.as_str(), m],
+        )
+    }
+
+    /// Done writing: read from the start (`BufFileSeek(file, 0, 0, SEEK_SET)`).
+    pub fn rewind(&mut self) -> Result<()> {
+        self.flush()?;
+        let mut f = self
+            .file
+            .try_clone()
+            .map_err(|e| self.io_error("could not read file \"%s\": %m", &e))?;
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| self.io_error("could not read file \"%s\": %m", &e))?;
+        self.reader = Some(BufReader::with_capacity(crate::BLCKSZ, f));
+        Ok(())
+    }
+
+    /// `BufFileReadMaybeEOF`: fill `out`; false if the file ended before
+    /// its first byte.
+    pub fn read(&mut self, out: &mut [u8]) -> Result<bool> {
+        let r = self.reader.as_mut().expect("BufFile read before rewind");
+        let mut got = 0;
+        while got < out.len() {
+            match r.read(&mut out[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(self.io_error("could not read file \"%s\": %m", &e)),
+            }
+        }
+        if got == 0 && !out.is_empty() {
+            return Ok(false);
+        }
+        if got < out.len() {
+            return Err(error!(
+                sqlstate::DATA_CORRUPTED,
+                "could not read from temporary file: read only %zu of %zu bytes",
+                got as u64,
+                out.len() as u64
+            ));
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for BufFile {
+    /// `FileClose` of a temporary file: delete it and report its size.
+    fn drop(&mut self) {
+        self.reader = None;
+        let _ = fs::remove_file(self.space.root.join(&self.path));
+        let used = &self.space.used;
+        used.set(used.get().saturating_sub(self.size));
+        (self.space.on_close)(&self.path, self.size);
+    }
+}
+
+/// `RemovePgTempFiles`: at server start, delete the temporary files left
+/// in `base/pgsql_tmp` and every tablespace's `pgsql_tmp`.
+// matches src/backend/storage/file/fd.c RemovePgTempFiles,
+// RemovePgTempFilesInDir (temporary relation files are not swept here)
+pub fn remove_temp_files(root: &Path) {
+    let mut dirs = vec![root.join("base").join(PG_TEMP_FILES_DIR)];
+    if let Ok(spcs) = fs::read_dir(root.join("pg_tblspc")) {
+        for s in spcs.flatten() {
+            dirs.push(
+                s.path()
+                    .join(TABLESPACE_VERSION_DIRECTORY)
+                    .join(PG_TEMP_FILES_DIR),
+            );
+        }
+    }
+    for d in dirs {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if !e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(PG_TEMP_FILE_PREFIX)
+            {
+                continue;
+            }
+            let p = e.path();
+            let _ = if p.is_dir() {
+                fs::remove_dir_all(&p)
+            } else {
+                fs::remove_file(&p)
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn temp_files_round_trip_limit_and_cleanup() {
+        let root = std::env::temp_dir().join(format!("buffile-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let closed = Rc::new(RefCell::new(Vec::new()));
+        let c = closed.clone();
+        let t = TempFiles::new(
+            &root,
+            42,
+            Box::new(move |p, n| c.borrow_mut().push((p.to_string(), n))),
+        );
+        let mut f = t.create(0).unwrap();
+        assert_eq!(f.path(), "base/pgsql_tmp/pgsql_tmp42.0");
+        let data: Vec<u8> = (0..20000u32).map(|i| i as u8).collect();
+        f.write(&data).unwrap();
+        f.rewind().unwrap();
+        let mut back = vec![0; 20000];
+        assert!(f.read(&mut back).unwrap());
+        assert_eq!(back, data);
+        assert!(!f.read(&mut [0; 4]).unwrap());
+        assert_eq!(t.used(), 20000);
+        drop(f);
+        assert_eq!(t.used(), 0);
+        assert_eq!(
+            *closed.borrow(),
+            [("base/pgsql_tmp/pgsql_tmp42.0".into(), 20000)]
+        );
+        assert!(!root.join("base/pgsql_tmp/pgsql_tmp42.0").exists());
+
+        // temp_file_limit: checked when a block goes to disk
+        t.set_limit(16);
+        let mut f = t.create(0).unwrap();
+        f.write(&data[..8192]).unwrap();
+        f.write(&data[..8192]).unwrap();
+        let e = f.write(&data[..8192]).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "ERROR:  temporary file size exceeds \"temp_file_limit\" (16kB)"
+        );
+        drop(f);
+
+        // leftovers go at startup
+        fs::write(root.join("base/pgsql_tmp/pgsql_tmp9.3"), b"x").unwrap();
+        remove_temp_files(&root);
+        assert_eq!(
+            fs::read_dir(root.join("base/pgsql_tmp")).unwrap().count(),
+            0
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}

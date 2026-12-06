@@ -53,6 +53,7 @@
 
 pub mod bootstrap;
 pub mod brin;
+pub mod buffile;
 pub mod bufmgr;
 pub mod clog;
 pub mod control;
