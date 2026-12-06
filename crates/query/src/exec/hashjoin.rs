@@ -1,18 +1,30 @@
 //! Hash join (src/backend/executor/nodeHashjoin.c, nodeHash.c): the inner
-//! side is read into an in-memory hash table on the inner keys of the
-//! hash clauses, then each outer row probes it.
+//! side is read into a hash table on the inner keys of the hash clauses,
+//! then each outer row probes it.
 //!
 //! The hash functions are the hash support procedures (`HASHSTANDARD_PROC`)
 //! of the join operators' hash opfamilies, combined like
-//! `ExecHashGetHashValue`. A bucket's rows come back newest first, as in
-//! stock's bucket chains, so one outer row's matches have stock's order.
+//! `ExecHashGetHashValue`. Past `hash_mem` (work_mem ×
+//! hash_mem_multiplier) the join runs in batches as stock's does: the
+//! table is sized by `ExecChooseHashTableSize` from the planner's estimate,
+//! rows of later batches go to temporary files (inner while building,
+//! outer while probing), the batch count doubles when the table outgrows
+//! its memory, and each batch is then reloaded and probed in turn. The
+//! memory accounting is stock's (`HJTUPLE_OVERHEAD + t_len` per row, 32kB
+//! chunks), and so are the bucket chains: a chain holds its newest row
+//! first, and rebuilding the table (more batches, more buckets) walks the
+//! chunks as `ExecHashIncreaseNumBatches` does. So EXPLAIN's batch counts
+//! are the real ones and rows come out in stock's order.
 //!
-//! ponytail: one batch, whatever the size (no spilling to disk), and
-//! the hash operators are taken to be strict (NULL keys never match).
-//! RIGHT/FULL joins return the unmatched inner rows in stock's bucket
-//! order (`ExecScanHashTableForUnmatched`), then those with a NULL key.
+//! ponytail: no skew buckets (`ExecHashBuildSkewHash`), the hash operators
+//! are taken to be strict (NULL keys never match), and a Parallel Hash
+//! runs as this private one in the leader, its EXPLAIN numbers replayed
+//! by [`parallel_dims`]. RIGHT/FULL joins return a batch's unmatched
+//! inner rows in stock's bucket order (`ExecScanHashTableForUnmatched`),
+//! those with a NULL key after the first batch's.
 
 use super::expr::{ExprState, Layout, Row, compile, layout_of, qual_n};
+use super::spill::{self, Spill};
 use super::{ExecCx, Node, init};
 use crate::nodes::{Expr, Plan};
 use crate::plan::cost::Params;
@@ -21,6 +33,7 @@ use errors::{Result, error, sqlstate};
 use parser::ast::JoinType;
 use std::collections::HashMap;
 use storage::Oid;
+use storage::buffile::BufFile;
 use types::Support;
 
 const HASH_AM_OID: Oid = 405;
@@ -46,6 +59,148 @@ pub(crate) fn hash_procs(cat: &CatalogSnapshot, opno: Oid) -> Option<(Oid, Oid)>
         })
 }
 
+/// A memory chunk of the table (`HashMemoryChunkData`): its rows and the
+/// bytes they take.
+struct Chunk {
+    ids: Vec<usize>,
+    used: usize,
+    maxlen: usize,
+}
+
+/// The hash table of the current batch (`HashJoinTableData`).
+struct Table {
+    nbuckets: usize,
+    nbuckets_orig: usize,
+    nbuckets_optimal: usize,
+    nbatch: usize,
+    nbatch_orig: usize,
+    space_used: usize,
+    space_allowed: usize,
+    space_peak: usize,
+    grow_enabled: bool,
+    /// Rows hashed in while building (`totalTuples`).
+    total_tuples: usize,
+    /// The rows in the order they were pushed onto their bucket chains,
+    /// with their hash values, `HJTUPLE_OVERHEAD + t_len`, match flags.
+    rows: Vec<Row>,
+    hashes: Vec<u32>,
+    sizes: Vec<usize>,
+    matched: Vec<bool>,
+    /// Hash value → its rows, oldest first (a chain read from its end is
+    /// stock's bucket chain for that hash value).
+    chains: HashMap<u32, Vec<usize>>,
+    /// The chunks, the newest (`hashtable->chunks`) last.
+    chunks: Vec<Chunk>,
+}
+
+impl Table {
+    /// `ExecHashGetBucketAndBatch`'s batch number.
+    fn batch_of(&self, h: u32) -> usize {
+        batch_of(h, self.nbuckets, self.nbatch)
+    }
+
+    /// `dense_alloc` of row `id`.
+    fn dense_alloc(&mut self, id: usize, size: usize) {
+        let size = size.div_ceil(8) * 8;
+        if size > HASH_CHUNK_THRESHOLD {
+            let c = Chunk {
+                ids: vec![id],
+                used: size,
+                maxlen: size,
+            };
+            // after the current chunk, keeping its free space
+            let at = self.chunks.len().saturating_sub(1);
+            self.chunks.insert(at, c);
+            return;
+        }
+        match self.chunks.last_mut() {
+            Some(c) if c.maxlen - c.used >= size => {
+                c.used += size;
+                c.ids.push(id);
+            }
+            _ => self.chunks.push(Chunk {
+                ids: vec![id],
+                used: size,
+                maxlen: HASH_CHUNK_SIZE,
+            }),
+        }
+    }
+
+    /// Put a row into the table (the in-memory half of
+    /// `ExecHashTableInsert`, the copy loop of `ExecHashIncreaseNumBatches`).
+    fn push(&mut self, row: Row, h: u32, size: usize) {
+        let id = self.rows.len();
+        self.dense_alloc(id, size);
+        self.chains.entry(h).or_default().push(id);
+        self.rows.push(row);
+        self.hashes.push(h);
+        self.sizes.push(size);
+        self.matched.push(false);
+    }
+
+    /// The rows in chunk order (newest chunk first, each in allocation
+    /// order), taking them out of the table.
+    fn walk(&mut self) -> Vec<(Row, u32, usize)> {
+        let order: Vec<usize> = (self.chunks.iter().rev())
+            .flat_map(|c| c.ids.iter().copied())
+            .collect();
+        let mut rows: Vec<Option<Row>> = std::mem::take(&mut self.rows)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let out = (order.into_iter())
+            .map(|i| (rows[i].take().unwrap(), self.hashes[i], self.sizes[i]))
+            .collect();
+        self.reset();
+        out
+    }
+
+    /// `ExecHashTableReset`: empty for the next batch.
+    fn reset(&mut self) {
+        self.rows.clear();
+        self.hashes.clear();
+        self.sizes.clear();
+        self.matched.clear();
+        self.chains.clear();
+        self.chunks.clear();
+        self.space_used = 0;
+    }
+
+    /// `ExecHashIncreaseNumBuckets`: relink the chains for the new bucket
+    /// count, walking the chunks (the chunks stay as they are).
+    fn increase_buckets(&mut self) {
+        if self.nbuckets == self.nbuckets_optimal {
+            return;
+        }
+        self.nbuckets = self.nbuckets_optimal;
+        let order: Vec<usize> = (self.chunks.iter().rev())
+            .flat_map(|c| c.ids.iter().copied())
+            .collect();
+        let mut new_id = vec![0; self.rows.len()];
+        for (n, &i) in order.iter().enumerate() {
+            new_id[i] = n;
+        }
+        let mut rows: Vec<Option<Row>> = std::mem::take(&mut self.rows)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let (hashes, sizes) = (
+            std::mem::take(&mut self.hashes),
+            std::mem::take(&mut self.sizes),
+        );
+        self.chains.clear();
+        for &i in &order {
+            self.chains.entry(hashes[i]).or_default().push(new_id[i]);
+            self.rows.push(rows[i].take().unwrap());
+            self.hashes.push(hashes[i]);
+            self.sizes.push(sizes[i]);
+        }
+        for c in &mut self.chunks {
+            c.ids.iter_mut().for_each(|i| *i = new_id[*i]);
+        }
+    }
+}
+
 pub struct HashJoin {
     jointype: JoinType,
     outer: Node,
@@ -60,21 +215,37 @@ pub struct HashJoin {
     qual: Vec<ExprState>,
     outer_width: usize,
     inner_width: usize,
-    /// The inner rows; `table` maps a hash value to its rows (oldest
-    /// first). Rows with a NULL key are kept only to be returned unmatched.
-    rows: Vec<Row>,
-    table: HashMap<u32, Vec<usize>>,
-    matched: Vec<bool>,
-    /// The current outer row, its candidates left (popped from the end)
-    /// and whether it matched.
-    cur: Option<(Row, Vec<usize>, bool)>,
-    /// Per inner row: its hash value (`None`: a NULL key).
-    hashes: Vec<Option<u32>>,
-    /// Returning unmatched inner rows (RIGHT/FULL): the rows in stock's
-    /// scan order, and the next one.
-    tail: Option<(Vec<usize>, usize)>,
     /// The Hash node's estimate: parallel, rows, width, other workers.
     size: (bool, f64, i32, u32),
+    t: Table,
+    /// Inner rows with a NULL key, kept for RIGHT/FULL joins
+    /// (`null_tuple_store`).
+    nulls: Vec<Row>,
+    /// Where batches spill (`None`: no session, one batch).
+    spill: Option<Spill>,
+    /// Per batch: its inner and outer rows (`innerBatchFile`,
+    /// `outerBatchFile`), each with its hash value.
+    inner_files: Vec<Option<BufFile>>,
+    outer_files: Vec<Option<BufFile>>,
+    curbatch: usize,
+    /// `nbatch_outstart`.
+    nbatch_outstart: usize,
+    /// The current outer row, its hash value, how many of its chain's
+    /// rows are left to look at (from the end), and whether it matched.
+    cur: Option<(Row, u32, usize, bool)>,
+    /// Returning the batch's unmatched inner rows (RIGHT/FULL): the rows
+    /// in stock's scan order, and the next one.
+    tail: Option<(Vec<UnmatchedRef>, usize)>,
+    /// Parallel Hash under EXPLAIN ANALYZE: every keyed inner row's hash
+    /// value and size, for [`parallel_dims`].
+    seen: Option<Vec<(u32, usize)>>,
+}
+
+/// A row [`HashJoin`] returns unmatched: in the table, or NULL-keyed.
+#[derive(Clone, Copy)]
+enum UnmatchedRef {
+    Table(usize),
+    Null(usize),
 }
 
 /// `ExecHashGetHashValue`: the combined hash of `keys` over `row`, `None`
@@ -92,6 +263,25 @@ fn hash_value(
         h = h.rotate_left(1) ^ f.call(std::slice::from_ref(&v))?.as_i32() as u32;
     }
     Ok(Some(h))
+}
+
+/// `ExecHashJoinSaveTuple`: append `row` with hash value `h` to a batch
+/// file, made on first use.
+fn save(
+    file: &mut Option<BufFile>,
+    spill: &Spill,
+    h: u32,
+    row: &[Option<types::Datum>],
+) -> Result<()> {
+    if file.is_none() {
+        *file = Some(spill.file()?);
+    }
+    spill::write_row(file.as_mut().unwrap(), &h.to_le_bytes(), row)
+}
+
+/// `ExecHashJoinGetSavedTuple`.
+fn read_saved(file: &mut BufFile) -> Result<Option<(u32, Row)>> {
+    Ok(spill::read_row::<4>(file)?.map(|(h, r)| (u32::from_le_bytes(h), r)))
 }
 
 impl<'a> HashJoin {
@@ -145,6 +335,14 @@ impl<'a> HashJoin {
             outer_keys.push((compile(cat, &op.args[0], &ol)?, f(lf)?));
             inner_keys.push((compile(cat, &op.args[1], &il)?, f(rf)?));
         }
+        // ExecHashTableCreate
+        let spill = Spill::new(cx)?;
+        let cp =
+            (cx.io.env.as_ref()).map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
+        let (nbuckets, mut nbatch, mut space_allowed) = cp.hash_table_dims(size.1, size.2, None);
+        if spill.is_none() {
+            (nbatch, space_allowed) = (1, usize::MAX / 2);
+        }
         Ok(HashJoin {
             jointype: *jointype,
             outer: init(cx, outer)?,
@@ -157,139 +355,347 @@ impl<'a> HashJoin {
             qual: quals(qual, &jl)?,
             outer_width: outer.layout().len(),
             inner_width: inner.layout().len(),
-            rows: Vec::new(),
-            table: HashMap::new(),
-            matched: Vec::new(),
-            cur: None,
-            hashes: Vec::new(),
-            tail: None,
             size,
+            t: Table {
+                nbuckets,
+                nbuckets_orig: nbuckets,
+                nbuckets_optimal: nbuckets,
+                nbatch,
+                nbatch_orig: nbatch,
+                space_used: 0,
+                space_allowed,
+                space_peak: 0,
+                grow_enabled: true,
+                total_tuples: 0,
+                rows: Vec::new(),
+                hashes: Vec::new(),
+                sizes: Vec::new(),
+                matched: Vec::new(),
+                chains: HashMap::new(),
+                chunks: Vec::new(),
+            },
+            nulls: Vec::new(),
+            spill,
+            inner_files: (0..nbatch).map(|_| None).collect(),
+            outer_files: (0..nbatch).map(|_| None).collect(),
+            curbatch: 0,
+            nbatch_outstart: nbatch,
+            cur: None,
+            tail: None,
+            seen: (size.0 && cx.instr.is_some()).then(Vec::new),
         })
     }
 
-    /// `MultiExecHash`: read the inner side into the table.
-    fn build(&mut self, mut inner: Node, cx: &ExecCx<'a>) -> Result<()> {
-        let keep_nulls = matches!(
+    fn fill_inner(&self) -> bool {
+        matches!(
             self.jointype,
             JoinType::Right | JoinType::Full | JoinType::RightAnti
-        );
-        while let Some(r) = inner.next(cx)? {
-            cx.check_cancel()?;
-            let h = hash_value(&self.inner_keys, &r, cx)?;
-            match h {
-                Some(h) => self.table.entry(h).or_default().push(self.rows.len()),
-                None if keep_nulls => {}
-                None => continue,
-            }
-            self.hashes.push(h);
-            self.rows.push(r);
+        )
+    }
+
+    fn fill_outer(&self) -> bool {
+        matches!(
+            self.jointype,
+            JoinType::Left | JoinType::Full | JoinType::Anti
+        )
+    }
+
+    /// `ExecHashTableInsert`: into the table if the row is of the current
+    /// batch (more batches if that overfills it), else into its batch's
+    /// file.
+    // matches src/backend/executor/nodeHash.c ExecHashTableInsert
+    fn insert(&mut self, row: Row, h: u32) -> Result<()> {
+        let b = self.t.batch_of(h);
+        if b != self.curbatch {
+            return save(
+                &mut self.inner_files[b],
+                self.spill.as_ref().unwrap(),
+                h,
+                &row,
+            );
         }
-        self.matched = vec![false; self.rows.len()];
-        if let Some(i) = &cx.instr {
-            let tuples: Vec<(u32, usize)> = (self.hashes.iter().zip(&self.rows))
-                .filter_map(|(h, r)| Some(((*h)?, hash_tuple_size(r))))
-                .collect();
-            let cp = (cx.io.env.as_ref())
-                .map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
-            let (parallel, rows, width, workers) = self.size;
-            let d = if parallel {
-                parallel_dims(&cp, rows, width, workers, &tuples)
-            } else {
-                private_dims(&cp, rows, width, &tuples)
-            };
-            i.with(self.hash_key, |i| {
-                i.extra = super::instr::Extra::Hash {
-                    buckets: d.buckets as u64,
-                    buckets_orig: d.buckets_orig as u64,
-                    batches: d.batches as u64,
-                    batches_orig: d.batches_orig as u64,
-                    kb: d.peak.div_ceil(1024) as u64,
-                }
-            });
+        let size = hash_tuple_size(&row);
+        self.t.push(row, h, size);
+        let t = &mut self.t;
+        if t.nbatch == 1 && t.total_tuples > t.nbuckets_optimal {
+            t.nbuckets_optimal *= 2;
+        }
+        t.space_used += size;
+        t.space_peak = t.space_peak.max(t.space_used);
+        if t.space_used + t.nbuckets_optimal * PTR > t.space_allowed {
+            self.increase_batches()?;
         }
         Ok(())
     }
 
-    /// The inner rows in the order stock looks for unmatched ones: bucket
-    /// by bucket (`hashvalue & (nbuckets - 1)`, nbuckets as
-    /// `ExecChooseHashTableSize` and the growth while loading make it for
-    /// one batch), each bucket's newest first; then the NULL-keyed ones
-    /// (`null_tuple_store`) in input order.
+    /// `ExecHashIncreaseNumBatches`: double the batches (unless doubling
+    /// the memory is cheaper, `ExecHashIncreaseBatchSize`) and move the
+    /// table's rows of later batches out to their files; give up on more
+    /// batches if that moved all or none.
+    // matches src/backend/executor/nodeHash.c ExecHashIncreaseNumBatches,
+    // ExecHashIncreaseBatchSize
+    fn increase_batches(&mut self) -> Result<()> {
+        let t = &mut self.t;
+        if !t.grow_enabled || self.spill.is_none() {
+            return Ok(());
+        }
+        if t.space_allowed <= t.nbatch * 2 * storage::BLCKSZ {
+            t.space_allowed *= 2;
+            return Ok(());
+        }
+        t.nbatch *= 2;
+        self.inner_files.resize_with(t.nbatch, || None);
+        self.outer_files.resize_with(t.nbatch, || None);
+        t.nbuckets = t.nbuckets_optimal;
+        let (used, peak) = (t.space_used, t.space_peak);
+        let all = t.walk();
+        let (ninmemory, mut nfreed) = (all.len(), 0);
+        self.t.space_used = used;
+        self.t.space_peak = peak;
+        for (row, h, size) in all {
+            let b = self.t.batch_of(h);
+            if b == self.curbatch {
+                self.t.push(row, h, size);
+            } else {
+                save(
+                    &mut self.inner_files[b],
+                    self.spill.as_ref().unwrap(),
+                    h,
+                    &row,
+                )?;
+                self.t.space_used -= size;
+                nfreed += 1;
+            }
+        }
+        if nfreed == 0 || nfreed == ninmemory {
+            self.t.grow_enabled = false;
+        }
+        Ok(())
+    }
+
+    /// `MultiExecPrivateHash`: hash the inner side into the table and the
+    /// later batches' files.
+    fn build(&mut self, mut inner: Node, cx: &ExecCx<'a>) -> Result<()> {
+        let keep_nulls = self.fill_inner();
+        while let Some(r) = inner.next(cx)? {
+            cx.check_cancel()?;
+            match hash_value(&self.inner_keys, &r, cx)? {
+                Some(h) => {
+                    if let Some(s) = &mut self.seen {
+                        s.push((h, hash_tuple_size(&r)));
+                    }
+                    self.insert(r, h)?;
+                    self.t.total_tuples += 1;
+                }
+                None if keep_nulls => self.nulls.push(r),
+                None => {}
+            }
+        }
+        self.t.increase_buckets();
+        let t = &mut self.t;
+        t.space_used += t.nbuckets * PTR;
+        t.space_peak = t.space_peak.max(t.space_used);
+        self.nbatch_outstart = t.nbatch;
+        self.report(cx);
+        Ok(())
+    }
+
+    /// EXPLAIN ANALYZE's `Buckets: ... Batches: ... Memory Usage: ...`
+    /// (`ExecHashAccumInstrumentation`), as of now.
+    fn report(&self, cx: &ExecCx<'a>) {
+        let Some(i) = &cx.instr else {
+            return;
+        };
+        let t = &self.t;
+        let d = match &self.seen {
+            Some(seen) => {
+                let cp = (cx.io.env.as_ref())
+                    .map_or_else(Params::default, |e| Params::from_guc(&e.guc.guc()));
+                let (_, rows, width, workers) = self.size;
+                parallel_dims(&cp, rows, width, workers, seen)
+            }
+            None => Dims {
+                buckets: t.nbuckets,
+                buckets_orig: t.nbuckets_orig,
+                batches: t.nbatch,
+                batches_orig: t.nbatch_orig,
+                peak: t.space_peak,
+            },
+        };
+        i.with(self.hash_key, |i| {
+            i.extra = super::instr::Extra::Hash {
+                buckets: d.buckets as u64,
+                buckets_orig: d.buckets_orig as u64,
+                batches: d.batches as u64,
+                batches_orig: d.batches_orig as u64,
+                kb: d.peak.div_ceil(1024) as u64,
+            }
+        });
+    }
+
+    /// `ExecHashJoinNewBatch`: on to the next batch that has work, its
+    /// inner rows loaded into the table; false when none is left.
+    // matches src/backend/executor/nodeHashjoin.c ExecHashJoinNewBatch
+    fn new_batch(&mut self, cx: &ExecCx<'a>) -> Result<bool> {
+        let nbatch = self.t.nbatch;
+        if self.curbatch > 0 {
+            self.outer_files[self.curbatch] = None;
+        }
+        let (fill_outer, fill_inner) = (self.fill_outer(), self.fill_inner());
+        let mut b = self.curbatch + 1;
+        while b < nbatch && (self.outer_files[b].is_none() || self.inner_files[b].is_none()) {
+            let (o, i) = (self.outer_files[b].is_some(), self.inner_files[b].is_some());
+            if (o && fill_outer)
+                || (i && fill_inner)
+                || (i && nbatch != self.t.nbatch_orig)
+                || (o && nbatch != self.nbatch_outstart)
+            {
+                break;
+            }
+            self.inner_files[b] = None;
+            self.outer_files[b] = None;
+            b += 1;
+        }
+        if b >= nbatch {
+            return Ok(false);
+        }
+        self.curbatch = b;
+        self.t.reset();
+        if let Some(mut f) = self.inner_files[b].take() {
+            f.rewind()?;
+            while let Some((h, row)) = read_saved(&mut f)? {
+                cx.check_cancel()?;
+                self.insert(row, h)?;
+            }
+        }
+        if let Some(f) = &mut self.outer_files[b] {
+            f.rewind()?;
+        }
+        self.report(cx);
+        Ok(true)
+    }
+
+    /// `ExecHashJoinOuterGetTuple`: the next outer row of this batch and
+    /// its hash value (`None`: a NULL key, only kept for outer joins).
+    fn next_outer(&mut self, cx: &ExecCx<'a>) -> Result<Option<(Row, Option<u32>)>> {
+        if self.curbatch == 0 {
+            while let Some(r) = self.outer.next(cx)? {
+                match hash_value(&self.outer_keys, &r, cx)? {
+                    Some(h) => return Ok(Some((r, Some(h)))),
+                    None if self.fill_outer() => return Ok(Some((r, None))),
+                    None => {}
+                }
+            }
+            return Ok(None);
+        }
+        match &mut self.outer_files[self.curbatch] {
+            Some(f) => Ok(read_saved(f)?.map(|(h, r)| (r, Some(h)))),
+            None => Ok(None),
+        }
+    }
+
+    /// The batch's inner rows in the order stock looks for unmatched ones:
+    /// bucket by bucket (`hashvalue & (nbuckets - 1)`), each chain newest
+    /// first; after the first batch's, the NULL-keyed ones in input order.
     // matches src/backend/executor/nodeHash.c ExecScanHashTableForUnmatched
-    fn unmatched_order(&self, fill_inner: bool) -> Vec<usize> {
-        if !fill_inner {
+    fn unmatched_order(&self) -> Vec<UnmatchedRef> {
+        if !self.fill_inner() {
             return Vec::new();
         }
-        let nb = (self.rows.len() as u64).next_power_of_two().max(1024) - 1;
-        let mut keyed: Vec<(u64, std::cmp::Reverse<usize>)> = (self.hashes.iter().enumerate())
-            .filter_map(|(i, h)| h.map(|h| (h as u64 & nb, std::cmp::Reverse(i))))
+        let nb = self.t.nbuckets as u64 - 1;
+        let mut keyed: Vec<(u64, std::cmp::Reverse<usize>)> = (self.t.hashes.iter().enumerate())
+            .map(|(i, &h)| (h as u64 & nb, std::cmp::Reverse(i)))
             .collect();
         keyed.sort_unstable();
-        (keyed.into_iter().map(|(_, i)| i.0))
-            .chain((0..self.rows.len()).filter(|&i| self.hashes[i].is_none()))
+        let nulls = if self.curbatch == 0 {
+            self.nulls.len()
+        } else {
+            0
+        };
+        (keyed.into_iter().map(|(_, i)| UnmatchedRef::Table(i.0)))
+            .chain((0..nulls).map(UnmatchedRef::Null))
             .collect()
     }
 
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
-        let fill_inner = matches!(
-            self.jointype,
-            JoinType::Right | JoinType::Full | JoinType::RightAnti
-        );
-        let fill_outer = matches!(
-            self.jointype,
-            JoinType::Left | JoinType::Full | JoinType::Anti
-        );
+        let fill_outer = self.fill_outer();
         if let Some(inner) = self.inner.take() {
             self.build(inner, cx)?;
             // An empty inner side: nothing to join unless outer rows are
             // kept.
-            if self.rows.is_empty() && !fill_outer {
-                self.tail = Some((Vec::new(), 0));
+            if self.t.total_tuples == 0 && self.nulls.is_empty() && !fill_outer {
+                return Ok(None);
             }
         }
         loop {
             if let Some((order, i)) = &mut self.tail {
                 while *i < order.len() {
-                    let j = order[*i];
+                    let u = order[*i];
                     *i += 1;
-                    if fill_inner && !self.matched[j] {
-                        let mut row = vec![None; self.outer_width];
-                        row.extend(self.rows[j].iter().cloned());
-                        if qual_n(&self.qual, &row, cx, 2)? {
-                            return Ok(Some(row));
-                        }
+                    let inner = match u {
+                        UnmatchedRef::Table(j) if !self.t.matched[j] => &self.t.rows[j],
+                        UnmatchedRef::Table(_) => continue,
+                        UnmatchedRef::Null(j) => &self.nulls[j],
+                    };
+                    let mut row = vec![None; self.outer_width];
+                    row.extend(inner.iter().cloned());
+                    if qual_n(&self.qual, &row, cx, 2)? {
+                        return Ok(Some(row));
                     }
                 }
-                return Ok(None);
+                self.tail = None;
+                if !self.new_batch(cx)? {
+                    return Ok(None);
+                }
+                continue;
             }
             if self.cur.is_none() {
-                let Some(r) = self.outer.next(cx)? else {
-                    self.tail = Some((self.unmatched_order(fill_inner), 0));
+                cx.check_cancel()?;
+                let Some((r, h)) = self.next_outer(cx)? else {
+                    // end of the batch
+                    self.tail = Some((self.unmatched_order(), 0));
                     continue;
                 };
-                let cands = match hash_value(&self.outer_keys, &r, cx)? {
-                    Some(h) => self.table.get(&h).cloned().unwrap_or_default(),
-                    None => Vec::new(),
+                let Some(h) = h else {
+                    // a NULL key matches nothing
+                    let mut row = r;
+                    row.extend(std::iter::repeat_n(None, self.inner_width));
+                    if qual_n(&self.qual, &row, cx, 2)? {
+                        return Ok(Some(row));
+                    }
+                    continue;
                 };
-                self.cur = Some((r, cands, false));
+                let b = self.t.batch_of(h);
+                if b != self.curbatch {
+                    save(
+                        &mut self.outer_files[b],
+                        self.spill.as_ref().unwrap(),
+                        h,
+                        &r,
+                    )?;
+                    continue;
+                }
+                let n = self.t.chains.get(&h).map_or(0, |c| c.len());
+                self.cur = Some((r, h, n, false));
             }
-            let (outer, cands, matched) = self.cur.as_mut().unwrap();
-            while let Some(j) = cands.pop() {
-                cx.check_cancel()?;
+            let (outer, h, left, matched) = self.cur.as_mut().unwrap();
+            while *left > 0 {
+                *left -= 1;
+                let j = self.t.chains[h][*left];
                 let mut row = outer.clone();
-                row.extend(self.rows[j].iter().cloned());
+                row.extend(self.t.rows[j].iter().cloned());
                 if qual_n(&self.hashclauses, &row, cx, 0)? && qual_n(&self.joinqual, &row, cx, 1)? {
                     *matched = true;
                     // matches nodeHashjoin.c ExecHashJoinImpl HJ_SCAN_BUCKET
-                    let seen = std::mem::replace(&mut self.matched[j], true);
+                    let seen = std::mem::replace(&mut self.t.matched[j], true);
                     match self.jointype {
                         JoinType::RightSemi if seen => continue,
                         JoinType::Anti => {
-                            cands.clear();
+                            *left = 0;
                             continue;
                         }
                         JoinType::RightAnti => continue,
-                        JoinType::Semi => cands.clear(),
+                        JoinType::Semi => *left = 0,
                         _ => {}
                     }
                     if qual_n(&self.qual, &row, cx, 2)? {
@@ -297,7 +703,7 @@ impl<'a> HashJoin {
                     }
                 }
             }
-            let (outer, _, matched) = self.cur.take().unwrap();
+            let (outer, _, _, matched) = self.cur.take().unwrap();
             if fill_outer && !matched {
                 let mut row = outer;
                 row.extend(std::iter::repeat_n(None, self.inner_width));
@@ -324,18 +730,9 @@ const HASH_CHUNK_SIZE: usize = 32 * 1024;
 const HASH_CHUNK_HEADER_SIZE: usize = 32;
 const HASH_CHUNK_THRESHOLD: usize = HASH_CHUNK_SIZE / 4;
 
-/// `HJTUPLE_OVERHEAD + t_len` of a minimal tuple of `r`, roughly: a
-/// MAXALIGNed header, by-value columns as 8 bytes, others their bytes
-/// (a TOAST pointer 18).
+/// `HJTUPLE_OVERHEAD + t_len` of a minimal tuple of `r`.
 fn hash_tuple_size(r: &[Option<types::Datum>]) -> usize {
-    let data: usize = (r.iter().flatten())
-        .map(|d| match d {
-            types::Datum::ByVal(_) => 8,
-            types::Datum::Toasted(_) => 18,
-            b => b.as_bytes().len(),
-        })
-        .sum();
-    16 + 16 + data
+    16 + super::sort::mintuple_len(r)
 }
 
 /// `ExecHashGetBucketAndBatch`'s batch number.
@@ -344,56 +741,6 @@ fn batch_of(h: u32, nbuckets: usize, nbatch: usize) -> usize {
         h.rotate_right(nbuckets.trailing_zeros()) as usize & (nbatch - 1)
     } else {
         0
-    }
-}
-
-/// The memory accounting of a private hash table's build over the inner
-/// rows' (hash value, size): the batch count grows while batch 0 passes
-/// `space_allowed`, until rebatching moves all or none of its rows.
-/// ponytail: the join itself stays one in-memory batch, and batches past
-/// 0 are taken to fit (they do unless the keys are skewed).
-// matches src/backend/executor/nodeHash.c MultiExecPrivateHash,
-// ExecHashTableInsert, ExecHashIncreaseBatchSize, ExecHashIncreaseNumBatches
-fn private_dims(cp: &Params, rows: f64, width: i32, tuples: &[(u32, usize)]) -> Dims {
-    let (buckets_orig, batches_orig, mut allowed) = cp.hash_table_dims(rows, width, None);
-    let (mut nbuckets, mut optimal, mut nbatch) = (buckets_orig, buckets_orig, batches_orig);
-    let (mut grow, mut used, mut peak) = (true, 0usize, 0usize);
-    let mut mem: Vec<(u32, usize)> = Vec::new();
-    for (total, &(h, size)) in tuples.iter().enumerate() {
-        if batch_of(h, nbuckets, nbatch) != 0 {
-            continue;
-        }
-        mem.push((h, size));
-        if nbatch == 1 && total > optimal {
-            optimal *= 2;
-        }
-        used += size;
-        peak = peak.max(used);
-        if !grow || used + optimal * PTR <= allowed {
-            continue;
-        }
-        if allowed <= nbatch * 2 * storage::BLCKSZ {
-            allowed *= 2;
-            continue;
-        }
-        nbatch *= 2;
-        nbuckets = optimal;
-        let n = mem.len();
-        let (keep, gone): (Vec<_>, Vec<_>) =
-            (mem.into_iter()).partition(|&(h, _)| batch_of(h, nbuckets, nbatch) == 0);
-        used -= gone.iter().map(|g| g.1).sum::<usize>();
-        mem = keep;
-        if gone.is_empty() || gone.len() == n {
-            grow = false;
-        }
-    }
-    nbuckets = nbuckets.max(optimal);
-    Dims {
-        buckets: nbuckets,
-        buckets_orig,
-        batches: nbatch,
-        batches_orig,
-        peak: peak.max(used + nbuckets * PTR),
     }
 }
 
@@ -591,20 +938,12 @@ mod tests {
             .collect();
         let same: Vec<(u32, usize)> = (0..20000).map(|_| (0x1234_5678, 72)).collect();
         // planned right: several batches, no growth
-        let d = private_dims(&p(128.0), 20000.0, 4, &spread);
-        assert!(d.batches_orig > 1 && d.batches == d.batches_orig, "{d:?}");
         let d = parallel_dims(&p(192.0), 20000.0, 4, 2, &spread);
         assert!(d.batches_orig > 1 && d.batches == d.batches_orig, "{d:?}");
         // underestimated: one batch planned, grows
-        let d = private_dims(&p(128.0), 1000.0, 4, &spread);
-        assert!(d.batches_orig == 1 && d.batches > 1, "{d:?}");
         let d = parallel_dims(&p(192.0), 1000.0, 4, 1, &spread);
         assert!(d.batches_orig == 1 && d.batches > 1, "{d:?}");
         // skewed: grows once, then gives up
-        assert_eq!(private_dims(&p(128.0), 2.0, 38, &same).batches, 2);
         assert_eq!(parallel_dims(&p(128.0), 2.0, 38, 1, &same).batches, 4);
-        // fits
-        let d = private_dims(&p(4096.0), 20000.0, 4, &spread);
-        assert_eq!((d.batches_orig, d.batches), (1, 1));
     }
 }

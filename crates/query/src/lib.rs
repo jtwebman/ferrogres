@@ -386,6 +386,9 @@ pub struct Session {
     pub stats_hub: Option<Arc<pgstat::StatsHub>>,
     /// Signals another session (`kill`): set by the server.
     pub signal: Option<SignalHook>,
+    /// The temporary files sorts and hash joins spill to, made on first
+    /// use ([`exec::spill`]).
+    pub(crate) temp_files: RefCell<Option<std::rc::Rc<storage::buffile::TempFiles>>>,
 }
 
 /// What `pg_signal_backend` sends.

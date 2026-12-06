@@ -143,6 +143,8 @@ pub struct DbEntry {
     pub tuples_updated: Counter,
     pub tuples_deleted: Counter,
     pub sessions: Counter,
+    pub temp_files: Counter,
+    pub temp_bytes: Counter,
     pub stat_reset_time: i64,
 }
 
@@ -431,6 +433,15 @@ impl StatsHub {
             .collect();
         v.sort_by_key(|b| b.0);
         v
+    }
+
+    /// `pgstat_report_tempfile`: a temporary file of `size` bytes was
+    /// deleted (counted at once, not at the next flush).
+    pub fn report_tempfile(&self, db: Oid, size: u64) {
+        let mut s = self.store();
+        let e = s.dbs.entry(db).or_default();
+        e.temp_files += 1;
+        e.temp_bytes += size as Counter;
     }
 
     /// `pgstat_report_vacuum`: `live` < 0 if unknown.

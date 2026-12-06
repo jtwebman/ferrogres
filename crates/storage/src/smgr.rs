@@ -20,7 +20,7 @@ pub const DEFAULT_TABLESPACE: Oid = 1663;
 
 /// Major version and catalog version, for `TABLESPACE_VERSION_DIRECTORY`
 /// (src/include/common/relpath.h, catversion.h).
-const TABLESPACE_VERSION_DIRECTORY: &str = "PG_19_202610061";
+pub(crate) const TABLESPACE_VERSION_DIRECTORY: &str = "PG_19_202610061";
 
 /// Relation forks (src/include/common/relpath.h `ForkNumber`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

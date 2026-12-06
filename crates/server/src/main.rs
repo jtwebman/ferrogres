@@ -261,6 +261,8 @@ fn start() -> Result<(), PgError> {
     // Before anything reads or writes the folder (postmaster.c
     // CreateDataDirLockFile after checkDataDir).
     let lock = LockFile::create(&data_dir, &guc)?;
+    // postmaster.c PostmasterMain: "Remove old temporary files."
+    storage::buffile::remove_temp_files(std::path::Path::new(&data_dir));
     let wal = storage::xlog::WalSettings {
         max_wal_size_mb: guc.int("max_wal_size") as u64,
         min_wal_size_mb: guc.int("min_wal_size") as u64,

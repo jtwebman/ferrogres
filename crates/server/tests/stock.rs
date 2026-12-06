@@ -12791,6 +12791,19 @@ fn parallel_hash() {
     );
 }
 
+/// `sql/work_mem_spill.sql` (P2-57: sorts and hash joins past work_mem
+/// spill to temporary files: same rows and order, EXPLAIN ANALYZE sort
+/// methods and batch counts, temp_file_limit, no files left behind);
+/// both protocols.
+#[test]
+fn work_mem_spill() {
+    difftest_file(
+        "work_mem_spill.sql",
+        include_str!("sql/work_mem_spill.sql"),
+        30,
+    );
+}
+
 /// `sql/agg_partial.sql` (P1-267: Finalize Agg combining partial states,
 /// shared transition states, count(x) to count(*), useless GROUP BY
 /// columns, partitionwise aggregation); plans and results, both protocols.
