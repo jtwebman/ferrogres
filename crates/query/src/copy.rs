@@ -1443,6 +1443,7 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
         modified_cols: Default::default(),
         held: Default::default(),
         param_gen: Default::default(),
+        fn_cache: Default::default(),
         initplans: Default::default(),
     }
 }

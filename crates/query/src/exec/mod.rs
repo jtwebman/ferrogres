@@ -95,6 +95,8 @@ pub struct ExecCx<'a> {
     pub(crate) held: RefCell<Vec<Oid>>,
     /// Bumped whenever a `PARAM_EXEC` value is set.
     pub(crate) param_gen: std::cell::Cell<u64>,
+    /// Rows of FunctionScan calls whose arguments never change, by call.
+    pub(crate) fn_cache: RefCell<std::collections::HashMap<usize, Rc<Vec<Row>>>>,
     /// Initplan values (uncorrelated SubPlans: by plan and MULTIEXPR
     /// column) with the [`Self::param_gen`] they were computed at: stock
     /// computes an initplan once, until a parameter changes
@@ -192,6 +194,7 @@ impl<'a> ExecCx<'a> {
             modified_cols: RefCell::new(Vec::new()),
             held: Default::default(),
             param_gen: Default::default(),
+            fn_cache: Default::default(),
             initplans: Default::default(),
             scan_read_only: !plan_writes(&p.plan) && !p.ctes.iter().any(plan_writes),
             epq: Default::default(),
@@ -752,6 +755,12 @@ pub struct ProjectSet {
 pub struct FunctionScan {
     input: Input,
     calls: Vec<(FromCall, usize)>,
+    /// Per call: a key into [`ExecCx::fn_cache`] when its arguments don't
+    /// change between rescans, so later scans replay the first run's rows
+    /// (ExecReScanFunctionScan only re-runs the functions whose parameters
+    /// changed; the others rewind their result store).
+    /// ponytail: collected eagerly, so only in scans where another function does change.
+    fixed: Vec<Option<usize>>,
     ordinality: Option<i64>,
     qual: Vec<ExprState>,
     cur: Option<SetRun>,
@@ -1416,7 +1425,22 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 .as_ref()
                 .map_or(Layout::new(), |c| layout_of(&c.layout()));
             let mut calls = Vec::new();
+            let varies = |e: &crate::nodes::Expr| {
+                let mut v = !e.vars().is_empty();
+                crate::nodes::walk_expr(e, 0, &mut |e, _| {
+                    v |= matches!(
+                        e,
+                        crate::nodes::Expr::Param(_) | crate::nodes::Expr::SubLink(_)
+                    );
+                    true
+                });
+                v
+            };
+            let mixed = child.is_some() || functions.iter().any(|f| varies(&f.funcexpr));
+            let mut fixed = Vec::new();
             for f in functions {
+                let key = &f.funcexpr as *const _ as usize;
+                fixed.push((mixed && !varies(&f.funcexpr)).then_some(key));
                 let call = match &f.funcexpr {
                     crate::nodes::Expr::Const(c) if c.consttype == 25 && !f.coldefs.is_empty() => {
                         // (RteKind::Enr: the call is the table's name)
@@ -1460,6 +1484,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             Node::FunctionScan(Box::new(FunctionScan {
                 input: input(cx, child)?,
                 calls,
+                fixed,
                 ordinality: ordinality.then_some(0),
                 qual: quals(qual, &layout_of(&plan.layout()))?,
                 cur: None,
@@ -1890,8 +1915,23 @@ impl<'a> Node {
                         return Ok(None);
                     };
                     let mut rows = Vec::with_capacity(f.calls.len());
-                    for (c, _) in &f.calls {
+                    for (i, (c, _)) in f.calls.iter().enumerate() {
                         let it: funcs::Rows = match c {
+                            FromCall::Set(s) if f.fixed[i].is_some() => {
+                                let key = f.fixed[i].unwrap();
+                                let hit = cx.fn_cache.borrow().get(&key).cloned();
+                                let rows = match hit {
+                                    Some(r) => r,
+                                    None => {
+                                        let all =
+                                            s.start(&input, cx)?.collect::<Result<Vec<Row>>>()?;
+                                        let r = Rc::new(all);
+                                        cx.fn_cache.borrow_mut().insert(key, r.clone());
+                                        r
+                                    }
+                                };
+                                Box::new((0..rows.len()).map(move |i| Ok(rows[i].clone())))
+                            }
                             FromCall::Set(s) => s.start(&input, cx)?,
                             FromCall::Value(e, expected) => {
                                 let v = e.eval(&input, cx, None)?;
