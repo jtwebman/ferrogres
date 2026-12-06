@@ -24,9 +24,11 @@
 //! and follow a rightlink when a page's NSN is past the LSN its parent had
 //! when read. A no-WAL relation's LSNs come from `XLOG_NOOP` records.
 //!
-//! Not done (ponytail): GiST's own WAL records, page deletion and the FSM
-//! (new pages always extend the file, so VACUUM has nothing to backtrack
-//! to), LP_DEAD pruning, the buffering build (`buffering = on` builds by
+//! VACUUM deletes empty leaves and recycles them through the index's FSM
+//! ([`vacuum`], [`Rel::alloc`]).
+//!
+//! Not done (ponytail): GiST's own WAL records for inserts and splits,
+//! LP_DEAD pruning, the buffering build (`buffering = on` builds by
 //! inserts), and `TOAST_INDEX_HACK` compression of big keys.
 
 pub mod build;
@@ -129,6 +131,33 @@ pub fn is_deleted(p: &[u8]) -> bool {
 }
 pub fn follow_right(p: &[u8]) -> bool {
     flags(p) & F_FOLLOW_RIGHT != 0
+}
+
+/// `GistPageGetDeleteXid`: the next full xid when the page was deleted
+/// (`FirstNormalFullTransactionId` if the page doesn't say).
+pub(crate) fn delete_xid(p: &[u8]) -> u64 {
+    if page::header(p).lower as usize >= page::HEADER_SIZE + 8 {
+        crate::u64_at(p, page::HEADER_SIZE)
+    } else {
+        3
+    }
+}
+
+/// `GistPageSetDeleted`.
+pub(crate) fn set_deleted(p: &mut [u8], xid: u64) {
+    set_flags(p, flags(p) | F_DELETED);
+    page::set_lower(p, (page::HEADER_SIZE + 8) as u16);
+    p[page::HEADER_SIZE..page::HEADER_SIZE + 8].copy_from_slice(&xid.to_le_bytes());
+}
+
+/// `gistPageRecyclable`: never used, or deleted before every snapshot
+/// still running took its xmin (no scan can still follow a downlink to
+/// it).
+// matches src/backend/access/gist/gistutil.c gistPageRecyclable
+pub(crate) fn recyclable(c: &Cluster, p: &[u8]) -> bool {
+    page::is_new(p)
+        || (is_deleted(p)
+            && crate::nbtree::vacuum::removable(c, delete_xid(p), c.oldest_nonremovable(None)))
 }
 
 /// `gistinitpage`.
@@ -429,8 +458,53 @@ impl<'a> Rel<'a> {
         }
         Ok(first)
     }
-    /// `gistNewBuffer`: a new page at the end of the file.
+    /// `gistNewBuffer` + `GISTInitBuffer`: a page initialized with flags
+    /// `f`, held: a recyclable one the index's FSM knows of
+    /// (`GetFreeIndexPage`) if it is free to lock at once
+    /// (`ConditionalLockBuffer`), else a new one at the end of the file.
+    // matches src/backend/access/gist/gistutil.c gistNewBuffer
     pub fn alloc(&mut self, f: u16) -> Result<u32> {
+        let (c, loc) = (self.c, self.ix.loc);
+        // (a build's index is new: nothing in its FSM)
+        while !self.build
+            && let Some(blk) =
+                crate::freespace::get_page_with_free_space(self.pool, c, loc, BLCKSZ / 2)?
+        {
+            // RecordUsedIndexPage
+            crate::freespace::record(self.pool, c, loc, blk, 0)?;
+            // a stale entry for a page of ours in use
+            if self.pool.holds(loc, Fork::Main, blk) {
+                continue;
+            }
+            let Some(lp) = (self.pool).try_lock_page(&c.smgr, loc, Fork::Main, blk)? else {
+                continue;
+            };
+            let mut p = new_page();
+            p.copy_from_slice(&lp[..]);
+            if !page::is_new(&p[..]) {
+                if page::header(&p[..]).special as usize != SPECIAL {
+                    self.unlock(blk)?;
+                    return Err(corrupted(self.ix, blk));
+                }
+                if !recyclable(c, &p[..]) {
+                    self.unlock(blk)?;
+                    continue;
+                }
+                if self.pool.needs_wal(&c.smgr, loc, Fork::Main) {
+                    // gistXLogPageReuse: gistxlogPageReuse {locator, block,
+                    // snapshotConflictHorizon, isCatalogRel}
+                    use crate::xlog::{Put, RM_GIST_ID, Record};
+                    let mut r = Record::new(RM_GIST_ID, xlog::PAGE_REUSE, 0);
+                    r.main.locator(&loc).u32(blk).u64(delete_xid(&p[..]));
+                    r.main.u8(0); // ponytail: isCatalogRel always false
+                    c.buffers.log(self.pool, &r)?;
+                }
+            }
+            let mut np = new_page();
+            init_page(&mut np[..], f);
+            self.write(blk, &np[..])?;
+            return Ok(blk);
+        }
         let (blk, _) = self
             .pool
             .extend(&self.c.smgr, self.ix.loc, Fork::Main, |p| init_page(p, f))?;

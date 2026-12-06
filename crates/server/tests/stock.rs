@@ -5577,7 +5577,9 @@ fn stops_on_disconnect() {
     let pid = srv.child.as_ref().unwrap().id();
     let (mut s, mut r) = srv.connect();
     until_ready(&mut r);
-    F::Query("SELECT i FROM generate_series(1, 1000000000) i".into())
+    // (a target-list SRF: ProjectSet streams; a FROM function scan is
+    // materialized first, ExecMakeTableFunctionResult)
+    F::Query("SELECT generate_series(1, 1000000000) AS i".into())
         .write(&mut s)
         .unwrap();
     // Streaming: rows arrive while the statement is still running.
@@ -12872,6 +12874,18 @@ fn work_mem_spill_store() {
         "work_mem_spill_store.sql",
         include_str!("sql/work_mem_spill_store.sql"),
         20,
+    );
+}
+
+/// `sql/work_mem_spill_more.sql` (P2-57: scroll and WITH HOLD cursor
+/// stores, function scans, lazily read window partitions, sorts inside
+/// aggregates and incremental sorts past work_mem); both protocols.
+#[test]
+fn work_mem_spill_more() {
+    difftest_file(
+        "work_mem_spill_more.sql",
+        include_str!("sql/work_mem_spill_more.sql"),
+        10,
     );
 }
 

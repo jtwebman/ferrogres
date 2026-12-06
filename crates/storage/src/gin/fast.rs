@@ -298,9 +298,17 @@ impl Rel<'_> {
     /// logged with the metapage; counts them into `deleted`. A page to
     /// delete must have no pins (a scan reading the list pins the page
     /// it is on and the next: [`super::scan::pending_rows`]); if one has,
-    /// `false`, the batch let go: the caller lets the metapage go and
-    /// tries again (waiting with the metapage would block the scan).
-    fn shift_list(&mut self, new_head: u32, fill_fsm: bool, deleted: &mut u32) -> Result<bool> {
+    /// that block comes back, the batch let go: the caller lets the
+    /// metapage go, waits for the pins to go and tries again (waiting with
+    /// the metapage would block the scan, which reads it for the head).
+    /// Stock's scans share-lock the page instead of pinning it, so its
+    /// exclusive lock here does the waiting.
+    fn shift_list(
+        &mut self,
+        new_head: u32,
+        fill_fsm: bool,
+        deleted: &mut u32,
+    ) -> Result<Option<u32>> {
         let loc = self.ix.loc;
         let mut mp = self.read(GIN_METAPAGE_BLKNO)?;
         let mut m = read_meta(&mp[..]);
@@ -314,7 +322,7 @@ impl Rel<'_> {
                     for (b, _) in batch {
                         self.unlock(b)?;
                     }
-                    return Ok(false);
+                    return Ok(Some(blk));
                 }
                 heap_tuples += opaque_maxoff(&p[..]) as i64;
                 let next = rightlink(&p[..]);
@@ -351,7 +359,7 @@ impl Rel<'_> {
                 }
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
     /// `ginInsertCleanup`: move the pending list into the entry tree, in
@@ -406,14 +414,13 @@ impl Rel<'_> {
                         maxoff = page::max_offset(&p[..]);
                     }
                     let next = rightlink(&p[..]);
-                    let done = self.shift_list(next, fill_fsm, &mut deleted)?;
+                    let busy = self.shift_list(next, fill_fsm, &mut deleted)?;
                     self.unlock(GIN_METAPAGE_BLKNO)?;
-                    if done {
+                    let Some(busy) = busy else {
                         break next;
-                    }
-                    // ponytail: polls for the scans' pins to go, as
-                    // LockBufferForCleanup would wait
-                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    };
+                    // LockBufferForCleanup's sleep, holding nothing
+                    (self.c.buffers).wait_for_pins(self.ix.loc, Fork::Main, busy, 0);
                 };
                 if next == INVALID_BLOCK || last {
                     break;

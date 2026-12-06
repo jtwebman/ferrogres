@@ -5302,7 +5302,7 @@ impl Planner<'_, '_> {
         if let Some(procs) = procs.filter(|_| hash)
             && (!can_sort || self.g.env.is_some())
         {
-            let (nbuckets, partitions) = match self.estimator() {
+            let (nbuckets, partitions, groups, entry) = match self.estimator() {
                 Some(est) => {
                     let e = est.est(&input, LVL);
                     let ngroups = est.groups(&input, LVL, 0..k, e.rows);
@@ -5311,10 +5311,12 @@ impl Planner<'_, '_> {
                     (
                         cp.hashagg_buckets(entry, ngroups, aggs.len()),
                         cp.hash_agg_set_limits(entry, ngroups).2,
+                        ngroups,
+                        entry,
                     )
                 }
                 // ponytail: without costs, the default group estimate.
-                None => (200, 0),
+                None => (200, 0, 0.0, 0),
             };
             out.push((
                 top(Plan::Agg {
@@ -5325,6 +5327,8 @@ impl Planner<'_, '_> {
                         procs,
                         nbuckets,
                         partitions,
+                        groups,
+                        entry,
                     }),
                     aggs: aggs.clone(),
                     grouping: grouping.clone(),
@@ -5926,7 +5930,7 @@ impl Planner<'_, '_> {
     }
 
     fn hashed_distinct(&self, child: Plan, group: Vec<SortKey>, procs: Vec<(Oid, Oid)>) -> Plan {
-        let (nbuckets, partitions) = match self.estimator() {
+        let (nbuckets, partitions, groups, entry) = match self.estimator() {
             Some(est) => {
                 let e = est.est(&child, LVL);
                 let cols = group.iter().map(|k| k.col);
@@ -5935,10 +5939,12 @@ impl Planner<'_, '_> {
                 (
                     est.cp.hashagg_buckets(entry, ngroups, 0),
                     est.cp.hash_agg_set_limits(entry, ngroups).2,
+                    ngroups,
+                    entry,
                 )
             }
             // ponytail: without costs, the default group estimate.
-            None => (200, 0),
+            None => (200, 0, 0.0, 0),
         };
         Plan::Agg {
             split: crate::nodes::AggSplit::Simple,
@@ -5948,6 +5954,8 @@ impl Planner<'_, '_> {
                 procs,
                 nbuckets,
                 partitions,
+                groups,
+                entry,
             }),
             aggs: Vec::new(),
             grouping: Vec::new(),
@@ -8351,6 +8359,8 @@ impl Planner<'_, '_> {
                         procs,
                         nbuckets: nbuckets.min(cap.min(u32::MAX as usize) as u32),
                         partitions: 0,
+                        groups: 0.0,
+                        entry: 0,
                     }),
                     left: Box::new(left.clone()),
                     right: Box::new(right.clone()),
@@ -8366,6 +8376,8 @@ impl Planner<'_, '_> {
                     procs,
                     nbuckets: 200,
                     partitions: 0,
+                    groups: 0.0,
+                    entry: 0,
                 }),
                 left: Box::new(left.clone()),
                 right: Box::new(right.clone()),

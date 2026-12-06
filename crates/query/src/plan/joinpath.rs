@@ -5115,6 +5115,8 @@ impl<'a> Solver<'_, 'a> {
                 procs: keys.iter().map(|k| k.2.expect("hashable")).collect(),
                 nbuckets: cp.hashagg_buckets(entry, est.rows, 0),
                 partitions: cp.hash_agg_set_limits(entry, est.rows).2,
+                groups: est.rows,
+                entry,
             };
             self.add_path(
                 &mut list,
