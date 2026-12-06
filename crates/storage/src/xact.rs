@@ -1539,6 +1539,16 @@ impl Transaction {
                     "cannot PREPARE a transaction that modified relation mapping"
                 ));
             }
+            // matches src/backend/storage/lmgr/lock.c CheckForSessionAndXactLocks
+            let tags: Vec<crate::lmgr::RelTag> = (self.rel_locks.borrow().iter())
+                .map(|l| l.0)
+                .collect();
+            if c.locks.session_also_holds(self.lock_owner, &tags) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot PREPARE while holding both session-level and transaction-level locks on the same object"
+                ));
+            }
             self.log_pending_create()?;
             let levels = self.levels.borrow();
             let subxids: Vec<TransactionId> = (levels.iter())

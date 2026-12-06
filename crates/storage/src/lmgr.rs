@@ -390,6 +390,19 @@ impl LockTable {
         v
     }
 
+    /// Whether another owner of `owner`'s backend (its session locks)
+    /// holds a lock on any of `tags` (lock.c `CheckForSessionAndXactLocks`).
+    pub(crate) fn session_also_holds(&self, owner: u64, tags: &[RelTag]) -> bool {
+        let others: Vec<u64> = (self.own(owner, 0).into_iter())
+            .filter(|&o| o != owner && o != 0)
+            .collect();
+        let m = self.lock();
+        (tags.iter()).any(|t| {
+            m.get(t)
+                .is_some_and(|e| e.granted.iter().any(|g| others.contains(&g.0)))
+        })
+    }
+
     /// The pid `owner` runs in (0 if not named).
     pub(crate) fn pid_of(&self, owner: u64) -> i32 {
         self.procs().get(&owner).map_or(0, |p| p.0)
