@@ -7,8 +7,6 @@ declare
   ln text;
 begin
   for ln in execute $1 loop
-    -- (a Materialize's tuplestore doesn't spill yet: P2-57's next slice)
-    continue when ln like '%Storage:%';
     ln := regexp_replace(ln, '\m\d+kB', 'NkB', 'g');
     return next ln;
   end loop;
@@ -62,6 +60,14 @@ select explain_filter('explain (analyze, costs off, timing off, summary off, buf
   select * from big join big2 using (id)');
 select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
   select * from big join big3 using (id)');
+-- a merge join's inner Sort sorts for random access: one sorted tape
+set enable_hashjoin = off;
+set enable_mergejoin = on;
+select explain_filter('explain (analyze, costs off, timing off, summary off, buffers off)
+  select * from big join big3 using (id)');
+select count(*), md5(string_agg(big.t || big3.t, ',')) from big join big3 using (id);
+reset enable_hashjoin;
+set enable_mergejoin = off;
 select count(*), md5(string_agg(big.t || big2.t, ',')) from big join big2 using (id);
 select count(*), md5(string_agg(big.t || big3.t, ',')) from big join big3 using (id);
 select count(*), md5(string_agg(big.k || ':' || big2.id, ','))

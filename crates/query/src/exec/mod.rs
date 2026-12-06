@@ -27,7 +27,6 @@ pub mod sample;
 pub mod seqfuncs;
 pub(crate) mod sort;
 pub(crate) mod spill;
-pub(crate) mod tuplestore;
 pub mod sqlfunc;
 pub mod sqljson;
 pub mod statfuncs;
@@ -38,6 +37,7 @@ mod tablefunc;
 pub(crate) mod tidscan;
 pub mod tsfuncs;
 mod tuplehash;
+pub(crate) mod tuplestore;
 pub mod typeio;
 pub mod wait_events;
 pub mod walfuncs;
@@ -84,7 +84,7 @@ pub struct ExecCx<'a> {
     pub cte_params: &'a [Vec<usize>],
     pub ctes: Vec<RefCell<CteState>>,
     /// The working tables of recursive unions.
-    pub worktables: RefCell<Vec<Rc<Vec<Row>>>>,
+    pub worktables: RefCell<Vec<WorkTable>>,
     /// EXPLAIN ANALYZE's per-node statistics.
     pub instr: Option<instr::Instrumentation>,
     /// Where the data-modifying WITH items of the ModifyTable running
@@ -161,11 +161,15 @@ impl Drop for ExecCx<'_> {
     }
 }
 
+/// A recursive union's working table, shared with its scans.
+pub type WorkTable = Rc<RefCell<tuplestore::Tuplestore>>;
+
 /// A materialized WITH query: computed as its scans need rows, once.
 #[derive(Default)]
 pub struct CteState {
     node: Option<Node>,
-    rows: Vec<Row>,
+    /// The rows so far (`cte_table`), once there is one.
+    rows: Option<tuplestore::Tuplestore>,
     done: bool,
 }
 
@@ -319,27 +323,32 @@ impl<'a> ExecCx<'a> {
     fn cte_row(&self, id: usize, pos: usize) -> Result<Option<Row>> {
         let mut st = self.ctes[id].borrow_mut();
         loop {
-            if let Some(r) = st.rows.get(pos) {
-                return Ok(Some(r.clone()));
+            if let Some(t) = &mut st.rows
+                && pos < t.len()
+            {
+                return t.get(pos);
             }
             if st.done {
                 return Ok(None);
             }
-            if let Plan::ModifyTable { .. } = &self.cte_plans[id] {
+            let r = if let Plan::ModifyTable { .. } = &self.cte_plans[id] {
                 drop(st);
                 let r = self.modify_cte_next(id)?;
                 st = self.ctes[id].borrow_mut();
-                match r {
-                    Some(r) => st.rows.push(r),
-                    None => st.done = true,
+                r
+            } else {
+                if st.node.is_none() {
+                    st.node = Some(init(self, &self.cte_plans[id])?);
                 }
-                continue;
-            }
-            if st.node.is_none() {
-                st.node = Some(init(self, &self.cte_plans[id])?);
-            }
-            match st.node.as_mut().unwrap().next(self)? {
-                Some(r) => st.rows.push(r),
+                st.node.as_mut().unwrap().next(self)?
+            };
+            match r {
+                Some(r) => {
+                    if st.rows.is_none() {
+                        st.rows = Some(tuplestore::Tuplestore::new(self)?);
+                    }
+                    st.rows.as_mut().unwrap().put(r)?
+                }
                 None => {
                     st.done = true;
                     st.node = None;
@@ -356,7 +365,7 @@ pub struct ExecState {
     params: RefCell<Vec<Option<Datum>>>,
     ext_params: Vec<Option<Datum>>,
     ctes: Vec<RefCell<CteState>>,
-    worktables: RefCell<Vec<Rc<Vec<Row>>>>,
+    worktables: RefCell<Vec<WorkTable>>,
     /// The relations its nodes hold open (see [`Self::holds`]).
     held: RefCell<Vec<Oid>>,
 }
@@ -580,7 +589,7 @@ pub enum Node {
         qual: Vec<ExprState>,
     },
     WorkTableScan {
-        rows: Rc<Vec<Row>>,
+        rows: WorkTable,
         pos: usize,
         qual: Vec<ExprState>,
     },
@@ -622,14 +631,15 @@ pub struct MergeAppend {
 
 /// `RecursiveUnionState`.
 pub struct RecursiveUnion {
-    wt: usize,
     nonrec: Option<Node>,
     rec_plan: Plan,
     rec_key: usize,
     rec_ctes: std::ops::Range<usize>,
     rec: Option<Node>,
-    /// This round's rows: the next round's working table.
-    intermediate: Vec<Row>,
+    /// The working table its scans read, and this round's rows: the
+    /// next round's working table (`working_table`, `intermediate_table`).
+    work: WorkTable,
+    intermediate: tuplestore::Tuplestore,
     /// UNION: the rows seen so far.
     seen: Option<RowSet>,
 }
@@ -803,8 +813,10 @@ pub struct NestLoop {
     /// A Memoize inner side: its cache keys (on the outer row) and cache.
     /// (`floats`: logical mode's float keys, see [`memoize::normalize`].)
     memo: Option<(Vec<ExprState>, Vec<u8>, memoize::Cache)>,
-    /// The inner side, read once.
-    inner: Vec<Row>,
+    /// The inner side, read once (a Material's tuplestore; stats go to
+    /// `inner_key` when `material`).
+    inner: tuplestore::Tuplestore,
+    material: bool,
     /// The inner side before it is read.
     lazy: Option<Node>,
     inner_width: usize,
@@ -891,7 +903,7 @@ fn epq_scan(cx: &ExecCx, plan: &Plan) -> Result<Option<Node>> {
         }
         let l = layout_of(&plan.layout());
         return Ok(Some(Node::WorkTableScan {
-            rows: Rc::new(rows),
+            rows: Rc::new(RefCell::new(tuplestore::Tuplestore::in_memory(rows))),
             pos: 0,
             qual: (qual.iter())
                 .map(|e| compile(cx.io.cat, e, &l))
@@ -974,7 +986,7 @@ fn epq_scan(cx: &ExecCx, plan: &Plan) -> Result<Option<Node>> {
         }
     }
     Ok(Some(Node::WorkTableScan {
-        rows: Rc::new(rows),
+        rows: Rc::new(RefCell::new(tuplestore::Tuplestore::in_memory(rows))),
         pos: 0,
         qual: (quals.into_iter())
             .map(|e| compile(cx.io.cat, e, &l))
@@ -1135,7 +1147,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             // The inner side is read when the first outer row arrives
             // (stock never runs it for an empty outer side).
             let lazy = if params.is_empty() {
-                Some(init(cx, inner)?)
+                let mut n = init(cx, inner)?;
+                // (ExecInitMaterial clears the flags for what is below it)
+                if !matches!(&**inner, Plan::Material { .. }) {
+                    n.set_random_access();
+                }
+                Some(n)
             } else {
                 None
             };
@@ -1176,7 +1193,8 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     _ => None,
                 },
                 inner_matched: Vec::new(),
-                inner: Vec::new(),
+                inner: tuplestore::Tuplestore::new(cx)?,
+                material: matches!(&**inner, Plan::Material { .. }) && params.is_empty(),
                 lazy,
                 inner_width: inner.layout().len(),
                 outer_width: outer.layout().len(),
@@ -1621,7 +1639,6 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             rec_ctes,
             distinct,
         } => Node::RecursiveUnion(Box::new(RecursiveUnion {
-            wt: *wt,
             nonrec: Some(init(cx, nonrec)?),
             rec_plan: {
                 let copy = (**rec).clone();
@@ -1633,7 +1650,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             rec_key: cx.instr.as_ref().map_or(0, |i| i.resolve(rec)),
             rec_ctes: rec_ctes.clone(),
             rec: None,
-            intermediate: Vec::new(),
+            work: {
+                let w = WorkTable::new(RefCell::new(tuplestore::Tuplestore::new(cx)?));
+                cx.worktables.borrow_mut()[*wt] = w.clone();
+                w
+            },
+            intermediate: tuplestore::Tuplestore::new(cx)?,
             seen: distinct.as_ref().map(|t| RowSet::new(cat, t)).transpose()?,
         })),
         Plan::ModifyTable { .. } => unreachable!("ModifyTable runs through modify::run"),
@@ -1716,6 +1738,17 @@ fn project(tlist: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<Ro
 }
 
 impl<'a> Node {
+    /// `EXEC_FLAG_REWIND`/`EXEC_FLAG_MARK` from a join's inner side: a
+    /// Sort there sorts for random access (`TUPLESORT_RANDOMACCESS`).
+    fn set_random_access(&mut self) {
+        match self {
+            Node::Instr(i) => i.inner.set_random_access(),
+            Node::Sort { sort, .. } => sort.random_access = true,
+            Node::Subquery { child, qual, .. } if qual.is_empty() => child.set_random_access(),
+            _ => {}
+        }
+    }
+
     /// `ExecSetTupleBound`: tell Sorts below that only the first `n` rows
     /// are needed (through nodes that don't drop rows).
     fn set_bound(&mut self, n: Option<i64>) {
@@ -2046,7 +2079,15 @@ impl<'a> Node {
             Node::MergeAppend(m) => m.next(cx),
             Node::SetOp(s) => s.next(cx),
             Node::CteScan { cte, pos, qual: q } => loop {
-                let Some(r) = cx.cte_row(*cte, *pos)? else {
+                let r = cx.cte_row(*cte, *pos)?;
+                if cx.instr.is_some()
+                    && let Some(t) = &mut cx.ctes[*cte].borrow_mut().rows
+                {
+                    // show_ctescan_info: the shared store's
+                    let (disk, bytes) = t.stats();
+                    cx.instr(|i| i.extra = instr::Extra::Storage { disk, bytes });
+                }
+                let Some(r) = r else {
                     return Ok(None);
                 };
                 *pos += 1;
@@ -2055,12 +2096,12 @@ impl<'a> Node {
                 }
             },
             Node::WorkTableScan { rows, pos, qual: q } => loop {
-                let Some(r) = rows.get(*pos) else {
+                let Some(r) = rows.borrow_mut().get(*pos)? else {
                     return Ok(None);
                 };
                 *pos += 1;
-                if qual(q, r, cx)? {
-                    return Ok(Some(r.clone()));
+                if qual(q, &r, cx)? {
+                    return Ok(Some(r));
                 }
             },
             Node::RecursiveUnion(u) => u.next(cx),
@@ -2404,11 +2445,15 @@ impl<'a> RecursiveUnion {
                 }
             } else {
                 if self.rec.is_none() {
-                    if self.intermediate.is_empty() {
+                    if self.intermediate.len() == 0 {
                         return Ok(None);
                     }
-                    cx.worktables.borrow_mut()[self.wt] =
-                        Rc::new(std::mem::take(&mut self.intermediate));
+                    // the intermediate table becomes the working table,
+                    // the old one (cleared) the next intermediate table
+                    let mut w = self.work.borrow_mut();
+                    w.clear();
+                    std::mem::swap(&mut *w, &mut self.intermediate);
+                    drop(w);
                     // WITH queries inside the recursive term read the new
                     // working table.
                     cx.reset_ctes(self.rec_ctes.clone());
@@ -2431,7 +2476,18 @@ impl<'a> RecursiveUnion {
             {
                 continue;
             }
-            self.intermediate.push(r.clone());
+            self.intermediate.put(r.clone())?;
+            if cx.instr.is_some() {
+                // show_recursive_union_info: the larger one's type, the sum
+                let (wd, wb) = self.work.borrow_mut().stats();
+                let (id, ib) = self.intermediate.stats();
+                cx.instr(|i| {
+                    i.extra = instr::Extra::Storage {
+                        disk: if wb > ib { wd } else { id },
+                        bytes: wb + ib,
+                    }
+                });
+            }
             return Ok(Some(r));
         }
     }
@@ -2440,9 +2496,23 @@ impl<'a> RecursiveUnion {
 impl<'a> NestLoop {
     fn load(&mut self, n: &mut Node, cx: &ExecCx<'a>) -> Result<()> {
         while let Some(r) = n.next(cx)? {
-            self.inner.push(r);
+            self.push_inner(r, cx)?;
         }
-        self.inner_matched.resize(self.inner.len(), false);
+        Ok(())
+    }
+
+    /// Keep an inner row (`tuplestore_puttupleslot` of a Material).
+    fn push_inner(&mut self, r: Row, cx: &ExecCx<'a>) -> Result<()> {
+        self.inner.put(r)?;
+        self.inner_matched.push(false);
+        if self.material
+            && let Some(i) = &cx.instr
+        {
+            let (disk, bytes) = self.inner.stats();
+            i.with(self.inner_key, |i| {
+                i.extra = instr::Extra::Storage { disk, bytes }
+            });
+        }
         Ok(())
     }
 
@@ -2464,7 +2534,7 @@ impl<'a> NestLoop {
                     *i += 1;
                     if !self.inner_matched[j] {
                         let mut row = vec![None; self.outer_width];
-                        row.extend(self.inner[j].iter().cloned());
+                        row.extend(self.inner.get(j)?.unwrap());
                         if qual_n(&self.qual, &row, cx, 2)? {
                             return Ok(Some(row));
                         }
@@ -2497,18 +2567,19 @@ impl<'a> NestLoop {
                                     .map(|k| k.eval(&r, cx, None))
                                     .collect::<Result<Vec<_>>>()?;
                                 memoize::normalize(&mut key, floats);
-                                self.inner = match cache.lookup(&key) {
-                                    Some(rows) => rows,
-                                    None => {
-                                        let mut n = init(cx, child)?;
-                                        let mut rows = Vec::new();
-                                        while let Some(ir) = n.next(cx)? {
-                                            rows.push(ir);
+                                self.inner =
+                                    tuplestore::Tuplestore::in_memory(match cache.lookup(&key) {
+                                        Some(rows) => rows,
+                                        None => {
+                                            let mut n = init(cx, child)?;
+                                            let mut rows = Vec::new();
+                                            while let Some(ir) = n.next(cx)? {
+                                                rows.push(ir);
+                                            }
+                                            cache.insert(key, rows.clone());
+                                            rows
                                         }
-                                        cache.insert(key, rows.clone());
-                                        rows
-                                    }
-                                };
+                                    });
                                 if let Some(i) = &cx.instr {
                                     let st = &cache.stats;
                                     i.with(self.inner_key, |i| {
@@ -2530,7 +2601,7 @@ impl<'a> NestLoop {
                                 let mut n = init(cx, p)?;
                                 self.inner.clear();
                                 while let Some(ir) = n.next(cx)? {
-                                    self.inner.push(ir);
+                                    self.inner.put(ir)?;
                                 }
                             }
                             self.inner_matched = vec![false; self.inner.len()];
@@ -2546,7 +2617,6 @@ impl<'a> NestLoop {
                     None => return Ok(None),
                 }
             }
-            let outer = self.cur.as_ref().unwrap();
             loop {
                 // the first pass reads the inner side as it goes, as
                 // stock's rescanned inner (a Material) does
@@ -2554,10 +2624,7 @@ impl<'a> NestLoop {
                     && let Some(n) = &mut self.lazy
                 {
                     match n.next(cx)? {
-                        Some(r) => {
-                            self.inner.push(r);
-                            self.inner_matched.push(false);
-                        }
+                        Some(r) => self.push_inner(r, cx)?,
                         None => self.lazy = None,
                     }
                 }
@@ -2567,8 +2634,8 @@ impl<'a> NestLoop {
                 cx.check_cancel()?;
                 let j = self.pos;
                 self.pos += 1;
-                let mut row = outer.clone();
-                row.extend(self.inner[j].iter().cloned());
+                let mut row = self.cur.clone().unwrap();
+                row.extend(self.inner.get(j)?.unwrap());
                 if qual_n(&self.joinqual, &row, cx, 1)? {
                     self.cur_matched = true;
                     self.inner_matched[j] = true;

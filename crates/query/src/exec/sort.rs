@@ -24,9 +24,10 @@
 //! read. The run boundaries follow stock's, so ties come out in its order
 //! too (as far as [`mintuple_len`] gets the sizes right).
 //!
-//! ponytail: no random access (`TUPLESORT_RANDOMACCESS`: a merge join's
-//! inner Sort or a scroll cursor reports "external merge" where stock
-//! says "external sort"); tapes are one temporary file each.
+//! With random access (`TUPLESORT_RANDOMACCESS`: a merge join's inner
+//! Sort) the runs merge down to one sorted tape read at the end ("external
+//! sort"), as stock's; readers only go forward (a merge join keeps its
+//! own marked rows). ponytail: tapes are one temporary file each.
 
 use super::compare;
 use super::expr::Row;
@@ -536,6 +537,8 @@ enum Out {
     Mem(std::vec::IntoIter<SortTuple>),
     /// `TSS_FINALMERGE`: a heap of each input tape's next tuple.
     Merge(Vec<SortTuple>),
+    /// `TSS_SORTEDONTAPE`: one run on the only input tape.
+    Tape,
 }
 
 /// The tapes of an external sort (logtape.c's `LogicalTape`s, one
@@ -633,6 +636,8 @@ pub struct Tuplesort {
     out: Out,
     /// `tuplesort_updatemax`: the most memory used (bytes).
     max_mem: i64,
+    /// `TUPLESORT_RANDOMACCESS`.
+    pub(crate) random_access: bool,
 }
 
 impl Tuplesort {
@@ -680,6 +685,7 @@ impl Tuplesort {
             tapes: None,
             out: Out::Pending,
             max_mem: 0,
+            random_access: false,
         }
     }
 
@@ -930,7 +936,7 @@ impl Tuplesort {
                 for f in &mut tapes.inputs {
                     f.rewind()?;
                 }
-                if tapes.n_input_runs <= tapes.inputs.len() {
+                if tapes.n_input_runs <= tapes.inputs.len() && !self.random_access {
                     let heap = self.begin_merge(&mut tapes)?;
                     self.out = Out::Merge(heap);
                     self.tapes = Some(tapes);
@@ -955,6 +961,14 @@ impl Tuplesort {
             if tapes.n_input_runs == 0 {
                 // the emptied inputs go (LogicalTapeClose)
                 tapes.inputs.clear();
+                if self.random_access && tapes.n_output_runs <= 1 {
+                    // the result is one run on one tape
+                    tapes.inputs = take(&mut tapes.outputs);
+                    tapes.inputs[0].rewind()?;
+                    self.out = Out::Tape;
+                    self.tapes = Some(tapes);
+                    return Ok(());
+                }
             }
         }
     }
@@ -976,6 +990,10 @@ impl Tuplesort {
         match &mut self.out {
             Out::Pending => Ok(None),
             Out::Mem(it) => Ok(it.next().map(|t| t.row)),
+            Out::Tape => {
+                let tapes = self.tapes.as_mut().unwrap();
+                read_tape(&self.cmp, self.lead, &mut tapes.inputs[0], 0).map(|t| t.map(|t| t.row))
+            }
             Out::Merge(heap) => {
                 if heap.is_empty() {
                     return Ok(None);
@@ -1006,7 +1024,15 @@ impl Tuplesort {
     /// `tuplesort_get_stats`: the method, whether on disk, and kB.
     pub(crate) fn stats(&self) -> (&'static str, bool, u64) {
         match &self.tapes {
-            Some(t) => ("external merge", true, t.blocks * (BLCKSZ as u64 / 1024)),
+            Some(t) => (
+                if matches!(self.out, Out::Tape) {
+                    "external sort"
+                } else {
+                    "external merge"
+                },
+                true,
+                t.blocks * (BLCKSZ as u64 / 1024),
+            ),
             None => (
                 if self.top_n {
                     "top-N heapsort"
@@ -1281,6 +1307,15 @@ mod tests {
                 }
                 let got = s.finish().unwrap();
                 assert_eq!(s.stats().0, "external merge");
+                let spill = super::spill::Spill::for_test(space.clone());
+                let mut r = Tuplesort::with_mem(&keys, 64 * 1024, Some(spill), false);
+                r.random_access = true;
+                for row in &rows {
+                    r.put(row.clone()).unwrap();
+                }
+                assert_eq!(r.finish().unwrap(), got);
+                assert_eq!(r.stats().0, "external sort");
+                drop(r);
                 assert!(space.used() > 0);
                 let mut want = rows.clone();
                 want.sort_by(|a, b| compare(&keys, a, b).unwrap());

@@ -4,13 +4,14 @@
 //! does (EXPLAIN ANALYZE's row counts) and returns stock's row order.
 //!
 //! Mark/restore of the inner side (ExecMarkPos/ExecRestrPos) is done
-//! here for any inner node: the rows read since the mark are kept and
-//! read again after a restore (counted as rows of the inner node, as
-//! stock's re-fetches are). So a Material above the inner side only
-//! shows in EXPLAIN.
+//! here for any inner node: the rows read since the mark are kept in a
+//! tuplestore, trimmed at each mark, and read again after a restore
+//! (counted as rows of the inner node, as stock's re-fetches are). So a
+//! Material above the inner side is this store (its EXPLAIN storage line).
 
 use super::expr::{ExprState, Row, compile, layout_of, qual_n};
-use super::{ExecCx, Node, init};
+use super::tuplestore::Tuplestore;
+use super::{ExecCx, Node, init, instr};
 use crate::nodes::Plan;
 use errors::{Result, error, sqlstate};
 use parser::ast::JoinType;
@@ -78,10 +79,13 @@ pub struct MergeJoin {
     /// A constant FALSE join qual of a RIGHT or FULL join
     /// (`mj_ConstFalseJoin`): no pair compares equal.
     const_false: bool,
-    /// The inner rows from the marked one on (`buf[0]`, once marked) and
-    /// the next one to read again; rows are kept once something is marked.
-    buf: Vec<Row>,
+    /// The inner rows from the marked one (`mark`) on, and the next one
+    /// to read again; rows are kept once something is marked.
+    buf: Tuplestore,
+    mark: usize,
     pos: usize,
+    /// The inner side is a Material: `buf` stands for its tuplestore.
+    material: bool,
     /// The inner node returned its last row (`eof_underlying`): after a
     /// restore runs off the kept rows, don't read it again (a node read
     /// past its end may start over or return garbage).
@@ -98,7 +102,7 @@ impl<'a> MergeJoin {
             strategies,
             joinqual,
             qual,
-            ..
+            inner_unique,
         } = plan
         else {
             unreachable!()
@@ -153,9 +157,19 @@ impl<'a> MergeJoin {
                 .collect::<Result<Vec<_>>>()
         };
         let n = clauses.len();
+        let outer_node = init(cx, outer)?;
+        let mut inner_node = init(cx, inner)?;
+        // the inner side gets EXEC_FLAG_MARK unless skip_mark_restore
+        // (final_cost_mergejoin); a Material takes it for what is below
+        let skip_mark_restore = (matches!(jointype, JoinType::Semi | JoinType::Anti)
+            || inner_unique.is_some())
+            && joinqual.is_empty();
+        if !skip_mark_restore && !matches!(&**inner, Plan::Material { .. }) {
+            inner_node.set_random_access();
+        }
         Ok(MergeJoin {
-            outer: init(cx, outer)?,
-            inner: init(cx, inner)?,
+            outer: outer_node,
+            inner: inner_node,
             inner_key: cx.instr.as_ref().map_or(0, |i| i.resolve(inner)),
             clauses,
             joinqual: quals(joinqual)?,
@@ -181,8 +195,10 @@ impl<'a> MergeJoin {
                     matches!(e, crate::nodes::Expr::Const(k)
                         if !k.value.as_ref().is_some_and(|d| d.as_bool()))
                 }),
-            buf: Vec::new(),
+            buf: Tuplestore::new(cx)?,
+            mark: 0,
             pos: 0,
+            material: matches!(&**inner, Plan::Material { .. }),
             inner_eof: false,
         })
     }
@@ -191,7 +207,7 @@ impl<'a> MergeJoin {
     /// after a restore.
     fn fetch_inner(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         if self.pos < self.buf.len() {
-            let r = self.buf[self.pos].clone();
+            let r = self.buf.get(self.pos)?.unwrap();
             self.pos += 1;
             if let Some(i) = &cx.instr {
                 i.with(self.inner_key, |i| i.ntuples += 1.0);
@@ -204,24 +220,40 @@ impl<'a> MergeJoin {
         }
         let r = self.inner.next(cx)?;
         self.inner_eof = r.is_none();
-        if !self.buf.is_empty()
+        if self.buf.len() > 0
             && let Some(r) = &r
         {
-            self.buf.push(r.clone());
+            self.keep(r.clone(), cx)?;
             self.pos += 1;
         }
         Ok(r)
     }
 
-    /// `ExecMarkPos` on the current inner row (+ `MarkInnerTuple`).
-    fn mark(&mut self) {
-        if self.buf.is_empty() {
-            self.buf.push(self.inner_row.clone().unwrap_or_default());
-            self.pos = 1;
-        } else {
-            self.buf.drain(..self.pos - 1);
-            self.pos = 1;
+    fn keep(&mut self, r: Row, cx: &ExecCx<'a>) -> Result<()> {
+        self.buf.put(r)?;
+        if self.material
+            && let Some(i) = &cx.instr
+        {
+            let (disk, bytes) = self.buf.stats();
+            i.with(self.inner_key, |i| {
+                i.extra = instr::Extra::Storage { disk, bytes }
+            });
         }
+        Ok(())
+    }
+
+    /// `ExecMarkPos` on the current inner row (+ `MarkInnerTuple`); the
+    /// rows before it go (ExecMaterialMarkPos's `tuplestore_trim`).
+    fn mark(&mut self, cx: &ExecCx<'a>) -> Result<()> {
+        if self.buf.len() == 0 {
+            self.keep(self.inner_row.clone().unwrap_or_default(), cx)?;
+            self.mark = 0;
+        } else {
+            self.mark = self.pos - 1;
+            self.buf.trim(self.mark);
+        }
+        self.pos = self.mark + 1;
+        Ok(())
     }
 
     /// `MJEvalOuterValues` / `MJEvalInnerValues`.
@@ -255,7 +287,7 @@ impl<'a> MergeJoin {
 
     /// `MJEvalInnerValues` of the marked row.
     fn eval_marked(&mut self, cx: &ExecCx<'a>) -> Result<()> {
-        let row = self.buf.first().cloned();
+        let row = self.buf.get(self.mark)?;
         let saved = std::mem::replace(&mut self.inner_row, row);
         self.eval(false, cx)?;
         self.inner_row = saved;
@@ -436,8 +468,8 @@ impl<'a> MergeJoin {
                     match self.compare()? {
                         Ordering::Equal => {
                             // ExecRestrPos
-                            self.pos = 1;
-                            self.inner_row = self.buf.first().cloned();
+                            self.pos = self.mark + 1;
+                            self.inner_row = self.buf.get(self.mark)?;
                             self.state = State::JoinTuples;
                         }
                         Ordering::Greater => {
@@ -453,7 +485,7 @@ impl<'a> MergeJoin {
                 }
                 State::SkipTest => match self.compare()? {
                     Ordering::Equal => {
-                        self.mark();
+                        self.mark(cx)?;
                         self.state = State::JoinTuples;
                     }
                     Ordering::Less => self.state = State::SkipOuterAdvance,

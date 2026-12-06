@@ -3114,15 +3114,11 @@ impl<'a> Ex<'a> {
         if !self.opts.analyze {
             return;
         }
-        let Some(i) = self.own_stats(sh) else { return };
-        // ponytail: sized from the row count, not a real tuplestore; it
-        // counts as spilled (tuplestore_get_stats: Disk, in whole blocks)
-        // once that size passes work_mem.
-        let mut kb = 17 + (i.ntuples as u64 * 40) / 1024;
-        let disk = kb > self.ctx.guc.guc().int("work_mem").max(64) as u64;
-        if disk {
-            kb = kb.div_ceil(8) * 8;
-        }
+        let Some(Extra::Storage { disk, bytes }) = self.own_stats(sh).map(|i| i.extra) else {
+            return;
+        };
+        // show_storage_info
+        let kb = (bytes + 1023) / 1024;
         let kind = if disk { "Disk" } else { "Memory" };
         if self.out.format == Format::Text {
             self.out.indent_text();
@@ -3131,7 +3127,7 @@ impl<'a> Ex<'a> {
                 .push_str(&format!("Storage: {kind}  Maximum Storage: {kb}kB\n"));
         } else {
             self.out.text("Storage", kind);
-            self.out.integer("Maximum Storage", Some("kB"), kb as i64);
+            self.out.integer("Maximum Storage", Some("kB"), kb);
         }
     }
 

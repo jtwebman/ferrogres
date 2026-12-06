@@ -32,7 +32,7 @@ const SPARSE: usize = 1024;
 const RECENT: usize = 8;
 
 /// `Tuplestorestate`.
-pub(crate) struct Tuplestore {
+pub struct Tuplestore {
     /// In-memory rows, row `first` first (`TSS_INMEM`).
     mem: VecDeque<Row>,
     /// Rows before this one were trimmed (or are on disk before `disk`'s
@@ -73,6 +73,12 @@ struct Disk {
 /// context (`GenerationGetChunkSpace`).
 fn tuplen(row: &[Option<types::Datum>]) -> i64 {
     maxalign(mintuple_len(row)) as i64 + 8
+}
+
+impl Default for Tuplestore {
+    fn default() -> Self {
+        Tuplestore::in_memory(Vec::new())
+    }
 }
 
 impl Tuplestore {
@@ -184,7 +190,12 @@ impl Tuplestore {
         }
         let trimmed = || error!(sqlstate::INTERNAL_ERROR, "tuplestore row was trimmed");
         match &mut self.disk {
-            None => self.mem.get(i.wrapping_sub(self.first)).cloned().map(Some).ok_or_else(trimmed),
+            None => self
+                .mem
+                .get(i.wrapping_sub(self.first))
+                .cloned()
+                .map(Some)
+                .ok_or_else(trimmed),
             Some(d) if i < d.base => Err(trimmed()),
             Some(d) => d.read(i - d.base).map(Some),
         }

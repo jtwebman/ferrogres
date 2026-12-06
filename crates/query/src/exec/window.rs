@@ -1,7 +1,11 @@
 //! Window functions: src/backend/executor/nodeWindowAgg.c (partitions,
 //! peers, frames, exclusion) and src/backend/utils/adt/windowfuncs.c (the
-//! built-in window functions). A partition is read whole, then every row's
-//! results are computed.
+//! built-in window functions). A partition is read whole into a
+//! tuplestore (`winstate->buffer`, spilling past `work_mem`), then every
+//! row's results are computed into a second one, read out from there.
+//! ponytail: stock reads a partition only as far as the frames need and
+//! trims what they left behind, so a ROWS frame over a big partition
+//! stays in memory there (EXPLAIN's Storage line) and spills here.
 //!
 //! Aggregates over a frame: when the frame keeps its head and grows (the
 //! default frame, and any frame starting UNBOUNDED PRECEDING without
@@ -19,7 +23,8 @@
 
 use super::agg::{AggRun, Call, State};
 use super::expr::{ExprState, Layout, Row, compile};
-use super::{ExecCx, Node, compare};
+use super::tuplestore::Tuplestore;
+use super::{ExecCx, Node, compare, instr};
 use crate::nodes::{Aggref, Loc, SortKey, TargetEntry, WindowClause, WindowFunc};
 use errors::{Result, error, sqlstate};
 use parser::ast::{
@@ -29,6 +34,7 @@ use parser::ast::{
     FRAMEOPTION_ROWS, FRAMEOPTION_START_CURRENT_ROW, FRAMEOPTION_START_OFFSET_PRECEDING,
     FRAMEOPTION_START_UNBOUNDED_PRECEDING, NO_NULLTREATMENT, PARSER_IGNORE_NULLS,
 };
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use types::{Datum, Support};
 
@@ -96,7 +102,10 @@ pub struct WindowNode {
     /// The frame offsets, evaluated on the first call.
     offsets: Option<(Option<Datum>, Option<Datum>)>,
     pending: Option<Row>,
-    out: std::vec::IntoIter<Row>,
+    /// The partition's rows, and its result rows with the next to return.
+    buf: RefCell<Tuplestore>,
+    out: RefCell<Tuplestore>,
+    out_pos: usize,
     done: bool,
     /// `runcondition`, the top window's `qual`, `top_window`.
     run_condition: Vec<ExprState>,
@@ -230,7 +239,9 @@ impl<'a> WindowNode {
             funcs: fs,
             offsets: None,
             pending: None,
-            out: Vec::new().into_iter(),
+            buf: RefCell::new(Tuplestore::new(cx)?),
+            out: RefCell::new(Tuplestore::new(cx)?),
+            out_pos: 0,
             done: false,
             run_condition: Vec::new(),
             qual: Vec::new(),
@@ -286,7 +297,8 @@ impl<'a> WindowNode {
             self.offsets = Some(self.offsets(cx)?);
         }
         loop {
-            if let Some(r) = self.out.next() {
+            if let Some(r) = self.out.get_mut().get(self.out_pos)? {
+                self.out_pos += 1;
                 return Ok(Some(r));
             }
             if self.done {
@@ -302,7 +314,11 @@ impl<'a> WindowNode {
                     }
                 },
             };
-            let mut rows = vec![first];
+            // begin_partition / spool_tuples
+            let buf = self.buf.get_mut();
+            buf.clear();
+            let head = first.clone();
+            buf.put(first)?;
             loop {
                 cx.check_cancel()?;
                 match self.child.next(cx)? {
@@ -310,17 +326,21 @@ impl<'a> WindowNode {
                         self.done = true;
                         break;
                     }
-                    Some(r) if compare(&self.part, &rows[0], &r)? == Ordering::Equal => {
-                        rows.push(r)
-                    }
+                    Some(r) if compare(&self.part, &head, &r)? == Ordering::Equal => buf.put(r)?,
                     Some(r) => {
                         self.pending = Some(r);
                         break;
                     }
                 }
             }
-            let (out, stop) = self.partition(rows, cx)?;
-            self.out = out.into_iter();
+            if cx.instr.is_some() {
+                // show_windowagg_info
+                let (disk, bytes) = buf.stats();
+                cx.instr(|i| i.extra = instr::Extra::Storage { disk, bytes });
+            }
+            self.out.get_mut().clear();
+            self.out_pos = 0;
+            let stop = self.partition(cx)?;
             if stop {
                 // nothing after this can match the run condition
                 self.done = true;
@@ -334,22 +354,27 @@ impl<'a> WindowNode {
     /// condition fails, the functions aren't evaluated for the rest of the
     /// partition: the top window drops those rows, a lower one returns
     /// them with NULLs for the window functions (pass-through modes).
-    fn partition(&self, rows: Vec<Row>, cx: &ExecCx) -> Result<(Vec<Row>, bool)> {
-        let n = rows.len();
+    fn partition(&self, cx: &ExecCx) -> Result<bool> {
+        let n = self.buf.borrow().len();
         let mut group = vec![0; n];
         let mut gstart = vec![0];
-        for i in 1..n {
-            if compare(&self.order, &rows[i - 1], &rows[i])? != Ordering::Equal {
-                gstart.push(i);
+        if !self.order.is_empty() && n > 0 {
+            let mut prev = self.buf.borrow_mut().get(0)?.unwrap();
+            for (i, g) in group.iter_mut().enumerate().skip(1) {
+                let r = self.buf.borrow_mut().get(i)?.unwrap();
+                if compare(&self.order, &prev, &r)? != Ordering::Equal {
+                    gstart.push(i);
+                }
+                *g = gstart.len() - 1;
+                prev = r;
             }
-            group[i] = gstart.len() - 1;
         }
         let mut gend: Vec<usize> = gstart[1..].to_vec();
         gend.push(n);
         let (start, end) = self.offsets.clone().unwrap_or_default();
         let mut p = Part {
             w: self,
-            rows: &rows,
+            rows: &self.buf,
             cx,
             group,
             gstart,
@@ -366,8 +391,8 @@ impl<'a> WindowNode {
         // use_pass_through
         let pass_through = !self.top || !self.part.is_empty();
         let mut run = true;
-        let mut out = Vec::with_capacity(n);
-        for (cur, row) in rows.iter().enumerate() {
+        let mut out = self.out.borrow_mut();
+        for cur in 0..n {
             cx.check_cancel()?;
             let mut v = vec![None; nf];
             if run {
@@ -385,12 +410,12 @@ impl<'a> WindowNode {
             // Frame bounds are kept up to date for every row (their
             // in_range calls can fail even when nothing reads them).
             p.frame(cur)?;
-            let mut r = row.clone();
+            let mut r = p.row(cur)?;
             r.extend(v);
             if run {
                 if !super::expr::qual(&self.run_condition, &r, cx)? {
                     if !pass_through {
-                        return Ok((out, true));
+                        return Ok(true);
                     }
                     if self.top {
                         // WINDOWAGG_PASSTHROUGH_STRICT
@@ -404,9 +429,9 @@ impl<'a> WindowNode {
                     continue;
                 }
             }
-            out.push(r);
+            out.put(r)?;
         }
-        Ok((out, false))
+        Ok(false)
     }
 }
 
@@ -417,7 +442,7 @@ fn plain(code: errors::SqlState, m: &'static str) -> errors::PgError {
 /// One partition being evaluated.
 struct Part<'p, 'c> {
     w: &'p WindowNode,
-    rows: &'p [Row],
+    rows: &'p RefCell<Tuplestore>,
     cx: &'p ExecCx<'c>,
     /// Each row's peer group, and each group's first row and end.
     group: Vec<usize>,
@@ -434,11 +459,16 @@ struct Part<'p, 'c> {
 
 impl Part<'_, '_> {
     fn n(&self) -> usize {
-        self.rows.len()
+        self.rows.borrow().len()
+    }
+
+    /// Row `pos` of the partition.
+    fn row(&self, pos: usize) -> Result<Row> {
+        Ok(self.rows.borrow_mut().get(pos)?.unwrap_or_default())
     }
 
     fn eval(&self, f: usize, arg: usize, pos: usize) -> Result<Option<Datum>> {
-        self.w.funcs[f].args[arg].eval(&self.rows[pos], self.cx, None)
+        self.w.funcs[f].args[arg].eval(&self.row(pos)?, self.cx, None)
     }
 
     /// `[groupheadpos, grouptailpos)` of row `cur`.
@@ -501,7 +531,8 @@ impl Part<'_, '_> {
             let col = self.w.order[0].0.col;
             let offv = self.start.clone().expect("frame offset");
             while self.head < n {
-                let (hv, cv) = (&self.rows[self.head][col], &self.rows[cur][col]);
+                let (hr, cr) = (self.row(self.head)?, self.row(cur)?);
+                let (hv, cv) = (&hr[col], &cr[col]);
                 let ok = match (hv, cv) {
                     (Some(h), Some(c)) => {
                         self.in_range(&self.w.start_fn, h, c, &offv, sub, less)?
@@ -541,7 +572,8 @@ impl Part<'_, '_> {
             let col = self.w.order[0].0.col;
             let offv = self.end.clone().expect("frame offset");
             while self.tail < n {
-                let (tv, cv) = (&self.rows[self.tail][col], &self.rows[cur][col]);
+                let (tr, cr) = (self.row(self.tail)?, self.row(cur)?);
+                let (tv, cv) = (&tr[col], &cr[col]);
                 let inside = match (tv, cv) {
                     (Some(t), Some(c)) => self.in_range(&self.w.end_fn, t, c, &offv, sub, less)?,
                     _ if self.w.nulls_first => tv.is_none(),
@@ -588,7 +620,7 @@ impl Part<'_, '_> {
 
     /// An aggregate's arguments at row `pos`; `None` if FILTERed out.
     fn agg_args(&self, a: &AggRun, pos: usize) -> Result<Option<Row>> {
-        let row = &self.rows[pos];
+        let row = &self.row(pos)?;
         if let Some(f) = &a.filter
             && !f.eval(row, self.cx, None)?.is_some_and(|v| v.as_bool())
         {

@@ -35,6 +35,11 @@ pub enum Extra {
         batches: u64,
         kb: u64,
     },
+    /// `tuplestore_get_stats`: on disk, and the most bytes used.
+    Storage {
+        disk: bool,
+        bytes: i64,
+    },
     /// `MemoizeInstrumentation`.
     Memoize {
         hits: u64,
