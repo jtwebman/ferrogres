@@ -5691,9 +5691,14 @@ impl Planner<'_, '_> {
         let mut occ: Vec<(usize, i16)> = Vec::new();
         // (the uses outside the join PlaceHolderVars)
         let mut non_phv: HashMap<(usize, i16), i64> = HashMap::new();
-        for e in q.exprs() {
+        // (build_base_rel_tlists: the target list; then
+        // find_lateral_references, RTE by RTE; then deconstruct_jointree's
+        // quals; then the rest)
+        // (each use, and whether it is outside the join PlaceHolderVars)
+        let mut uses: Vec<((usize, i16), bool)> = Vec::new();
+        let add = |uses: &mut Vec<_>, e: &Expr| {
             if self.placeholder_expr(e) {
-                continue;
+                return;
             }
             let ret = self.target_returning(e);
             let phv = self.join_placeholder_expr(e);
@@ -5713,28 +5718,53 @@ impl Planner<'_, '_> {
             }
             for v in e.vars() {
                 if !(ret && v.varno == q.result_relation) {
-                    *count.entry((v.varno, v.varattno)).or_default() += 1;
-                    occ.push((v.varno, v.varattno));
-                    if !phv {
-                        *non_phv.entry((v.varno, v.varattno)).or_default() += 1;
-                    }
+                    uses.push(((v.varno, v.varattno), !phv));
                 }
             }
-        }
+        };
+        let all = q.exprs();
+        let head = q.target_list.len()
+            + (q.with_check_options.iter())
+                .map(|w| w.qual.iter().count())
+                .sum::<usize>()
+            + q.returning_list.len();
+        all[..head].iter().for_each(|e| add(&mut uses, e));
+        let mut lat: Vec<&Expr> = Vec::new();
         for rte in &q.rtable {
-            if let RteKind::Subquery(sq) = &rte.kind {
-                walk_query(sq, 1, &mut |e, depth| {
+            let from = lat.len();
+            match &rte.kind {
+                RteKind::Subquery(sq) => walk_query(sq, 1, &mut |e, depth| {
                     if let Expr::Var(v) = e
                         && v.varlevelsup == depth
                     {
-                        *count.entry((v.varno, v.varattno)).or_default() += 1;
                         // (a LATERAL reference is a use outside the join
                         // PlaceHolderVars)
-                        *non_phv.entry((v.varno, v.varattno)).or_default() += 1;
-                        occ.push((v.varno, v.varattno));
+                        uses.push(((v.varno, v.varattno), true));
                     }
                     true
-                });
+                }),
+                RteKind::Function { functions, .. } => {
+                    lat.extend(functions.iter().map(|f| &f.funcexpr))
+                }
+                RteKind::Values { lists, .. } => lat.extend(lists.iter().flatten()),
+                RteKind::TableFunc(tf) => lat.extend(tf.exprs()),
+                _ => {}
+            }
+            lat.extend(rte.tablesample.iter().flat_map(|t| t.exprs()));
+            for e in &lat[from..] {
+                add(&mut uses, e);
+            }
+        }
+        for e in &all[head..] {
+            if !lat.iter().any(|l| std::ptr::eq(*l, *e)) {
+                add(&mut uses, e);
+            }
+        }
+        for (k, outside) in uses {
+            *count.entry(k).or_default() += 1;
+            occ.push(k);
+            if outside {
+                *non_phv.entry(k).or_default() += 1;
             }
         }
         let mut skip: HashMap<(usize, i16), i64> = count.clone();
