@@ -189,7 +189,8 @@ pub struct Level {
     pub grouping_sets: bool,
     /// InitPlans of the security quals of relations join removal took
     /// away: stock made them first (`SS_process_sublinks`), so they stay
-    /// attached to the level's top node, unused.
+    /// attached to the level's top node, unused. Also those of quals
+    /// pushed down into subqueries (attached here, read below).
     pub dead_init: Vec<SubPlan>,
     /// A subquery that no SubqueryScan in its parent's plan reads (never
     /// planned or dummy): its range table is not in stock's flat one,
@@ -2061,7 +2062,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     wholerow::place_join_placeholders(&mut q, g.env.is_some());
     let minmax = planagg::preprocess_minmax_aggregates(g, &q)?;
-    let (inh, inh_mid) = expand_inherited_tables(g.cat, &mut q, g.env)?;
+    let (inh, inh_mid, union_parts) = expand_inherited_tables(g.cat, &mut q, g.env)?;
     let q = &q;
     let mut p = Planner {
         cat: g.cat,
@@ -2096,6 +2097,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         eager_inputs: Vec::new(),
         union_subs: HashMap::new(),
         pw_input: None,
+        union_parts,
     };
     let cat = p.cat;
 
@@ -2813,6 +2815,8 @@ struct Planner<'a, 'g> {
     /// partition key expressions (`partexprs`) and their collations, for
     /// partitionwise aggregation.
     pw_input: Option<(Plan, Vec<Vec<Expr>>, Vec<Oid>)>,
+    /// The partitioned leaves of each UNION ALL appendrel.
+    union_parts: inherit::UnionParts,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their
@@ -2993,17 +2997,22 @@ fn ec_order(cat: &CatalogSnapshot, quals: Vec<Expr>) -> Vec<Expr> {
             && o.args.len() == 2
             && cat.oper(o.opno).is_some_and(|op| op.oprcanmerge)
             && !cost::func_volatility(cat, e, b'v')
-            && !has_sub(e)
+            && !has_sublink(e)
+            && !has_correlated_subplan(e)
     };
-    fn has_sub(e: &Expr) -> bool {
-        matches!(e, Expr::SubPlan(_) | Expr::SubLink(_)) || e.children().into_iter().any(has_sub)
-    }
     let (ec, rest): (Vec<Expr>, Vec<Expr>) = quals.into_iter().partition(is_ec);
     rest.into_iter().chain(ec).collect()
 }
 
 fn has_subplan(e: &Expr) -> bool {
     matches!(e, Expr::SubPlan(_)) || e.children().into_iter().any(has_subplan)
+}
+
+/// clauses.c `contain_subplans` after SS_process_sublinks: SubPlans that
+/// aren't InitPlans (those are a Param there).
+fn has_correlated_subplan(e: &Expr) -> bool {
+    matches!(e, Expr::SubPlan(sp) if !crate::explain::is_init_plan(sp))
+        || e.children().into_iter().any(has_correlated_subplan)
 }
 
 /// `order_qual_clauses`: the order a scan evaluates its quals in, by
@@ -3281,10 +3290,6 @@ fn qual_pushdown_safe(
 ) -> wincond::Pushdown {
     use wincond::Pushdown;
     // (SubLinks that became initplans are fine: stock's are Params)
-    fn has_correlated_subplan(e: &Expr) -> bool {
-        matches!(e, Expr::SubPlan(sp) if !crate::explain::is_init_plan(sp))
-            || e.children().into_iter().any(has_correlated_subplan)
-    }
     if has_correlated_subplan(c)
         || has_sublink(c)
         || (s.volatile && cost::func_volatility(cat, c, b'v'))
@@ -3391,13 +3396,15 @@ fn subquery_push_qual(cat: &CatalogSnapshot, sub: &mut Query, rti: usize, c: &Ex
 
 /// `set_subquery_pathlist`'s qual pushdown: the quals of `qual` safe to
 /// run inside subquery `sub` (range table entry `rti`) go into it; the
-/// others stay on the Subquery Scan.
+/// others stay on the Subquery Scan. The InitPlans of pushed quals go to
+/// `inits`: they stay this level's (stock pushes their Params).
 fn push_into_subquery(
     cat: &CatalogSnapshot,
     rti: usize,
     sub: &Query,
     qual: Vec<Expr>,
     barrier: bool,
+    inits: &mut Vec<SubPlan>,
 ) -> (Query, Vec<Expr>, Vec<(usize, wincond::RunCond)>) {
     let mut sub = sub.clone();
     let mut run_conds = Vec::new();
@@ -3407,7 +3414,18 @@ fn push_into_subquery(
     let mut above = Vec::new();
     for c in qual {
         match qual_pushdown_safe(cat, rti, &sub, &safety, &c, barrier) {
-            wincond::Pushdown::Safe => subquery_push_qual(cat, &mut sub, rti, &c),
+            wincond::Pushdown::Safe => {
+                walk_expr(&c, 0, &mut |e, _| {
+                    if let Expr::SubPlan(sp) = e
+                        && crate::explain::is_init_plan(sp)
+                        && !inits.iter().any(|i| i.plan_id == sp.plan_id)
+                    {
+                        inits.push((**sp).clone());
+                    }
+                    true
+                });
+                subquery_push_qual(cat, &mut sub, rti, &c)
+            }
             wincond::Pushdown::RunCond
                 if !wincond::check_and_push_window_quals(cat, &sub, &c, &mut run_conds) => {}
             _ => above.push(c),
@@ -3561,15 +3579,16 @@ fn is_dummy_plan(p: &Plan) -> bool {
     }
 }
 
-/// A plan whose order comes from a full Sort at its top (under
-/// projections): no sorted path of its own.
-fn fully_sorted_on_top(p: &Plan) -> bool {
+/// A plan whose order comes from a Sort (or Incremental Sort) at its top
+/// (under projections): no sorted path of its own (the sort is
+/// create_merge_append_plan's).
+fn sorted_on_top(p: &Plan) -> bool {
     match p {
         Plan::SubqueryScan { child, .. }
         | Plan::Result {
             child: Some(child), ..
-        } => fully_sorted_on_top(child),
-        Plan::Sort { presorted, .. } => *presorted == 0,
+        } => sorted_on_top(child),
+        Plan::Sort { .. } => true,
         _ => false,
     }
 }
@@ -3580,8 +3599,8 @@ fn fully_sorted_on_top(p: &Plan) -> bool {
 /// createplan.c `is_projection_capable_plan`), and the scan is returned.
 fn unwrap_virtual(p: Plan, tlist: &mut [Expr], qual: &mut [Expr]) -> Plan {
     // (an inheritance parent's members compute them: their Vars differ)
-    let is_virt = matches!(&p, Plan::Append { apprelid, children, prune: None, .. }
-        if *apprelid > 0 && matches!(children.as_slice(),
+    let is_virt = matches!(&p, Plan::Append { apprelid, children, prune, .. }
+        if prune.is_empty() && *apprelid > 0 && matches!(children.as_slice(),
             [Plan::Result { tlist: vt, child: Some(_), .. }]
                 if vt.iter().all(|e| e.vars().iter().all(|v| v.varno == *apprelid))));
     if !is_virt {
@@ -3670,7 +3689,7 @@ fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
             apprelid: *apprelid,
             relid: *relid,
             cols: cols.clone(),
-            prune: None,
+            prune: Vec::new(),
             merge: Vec::new(),
             ordered: false,
             parallel: 0,
@@ -6572,7 +6591,7 @@ impl Planner<'_, '_> {
             // a plain table's scan computing them: no inheritance tree
             relid: 0,
             cols: out.clone(),
-            prune: None,
+            prune: Vec::new(),
             merge: Vec::new(),
             ordered: false,
             parallel: 0,
@@ -6893,6 +6912,7 @@ impl Planner<'_, '_> {
                 let mut scan = self.inh_scan(rti, qual.clone())?;
                 let pr = AppendPrune {
                     relid,
+                    rti,
                     quals: qual,
                     parts: Vec::new(),
                     initial: rt.mutable,
@@ -6925,6 +6945,7 @@ impl Planner<'_, '_> {
                     // CHECK constraints refute, is left out
                     // (relation_excluded_by_constraints of each member)
                     let excl = self.g.env.map(|e| e.enable.constraint_exclusion);
+                    let prune = self.prune_union_parts(rti, &qual)?;
                     let mut keep = Vec::new();
                     for c in &self.inh[&rti] {
                         let Some(mq) = inherit::union_member_quals(self.cat, rti, c, &qual) else {
@@ -6947,7 +6968,21 @@ impl Planner<'_, '_> {
                         let scan = self.inherited_scan(rti, Vec::new())?;
                         return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
                     }
-                    return Ok((self.inh_scan(rti, qual)?, params));
+                    let mut scan = self.inh_scan(rti, qual)?;
+                    // (setrefs.c removes an Append of one member, its pruning too)
+                    if self.inh[&rti].len() > 1 {
+                        for (pr, rtis) in &prune {
+                            let members: Vec<InhChild> = (self.inh[&rti].iter())
+                                .filter(|c| rtis.contains(&c.rti))
+                                .cloned()
+                                .collect();
+                            attach_prune(&mut scan, rti, &members, pr);
+                            if let Some(p) = self.partial.as_mut() {
+                                attach_prune(p, rti, &members, pr);
+                            }
+                        }
+                    }
+                    return Ok((scan, params));
                 }
                 // A partitioned table without partitions, or with ONLY:
                 // nothing to scan (set_rel_size → set_dummy_rel_pathlist).
@@ -7092,28 +7127,14 @@ impl Planner<'_, '_> {
                 RteKind::Subquery(sub) => {
                     self.g
                         .choose_plan_name(&self.q.rte(rti).eref.aliasname, false);
-                    let orig = qual.clone();
                     let (sub, qual, run_conds) = push_into_subquery(
                         self.cat,
                         rti,
                         sub,
                         qual,
                         self.q.rte(rti).security_barrier,
+                        self.g.level_dead.last_mut().expect("level"),
                     );
-                    // the InitPlans of pushed quals stay this level's
-                    // (stock pushes their output Params)
-                    let dead = self.g.level_dead.last_mut().expect("level");
-                    for c in orig.iter().filter(|c| !qual.contains(c)) {
-                        walk_expr(c, 0, &mut |e, _| {
-                            if let Expr::SubPlan(sp) = e
-                                && crate::explain::is_init_plan(sp)
-                                && !dead.iter().any(|d| d.plan_id == sp.plan_id)
-                            {
-                                dead.push((**sp).clone());
-                            }
-                            true
-                        });
-                    }
                     self.g.run_conds = run_conds;
                     let (child, pp, level) = plan_child(self.g, &sub)?;
                     self.g.level_subs.last_mut().expect("level").push(level);
@@ -7399,8 +7420,56 @@ impl Planner<'_, '_> {
             // (is_safe_append_member: one relation, no WHERE).
             let member = !by.appendrel
                 || (matches!(sq.jointree.fromlist.as_slice(), [JoinNode::Rel(_)])
-                    && sq.jointree.quals.is_none());
+                    && sq.jointree.quals.is_none()
+                    && sublinks::is_simple(self.cat, &sq));
             let keys = indxpath::sort_pathkeys(self.cat, &sq.target_list, &clauses, &quals);
+            // An appendrel member's redundant keys (create_merge_append_plan):
+            // the set operation's order over its paths' (the keys up to
+            // the first redundant one), an incremental sort on that prefix.
+            // ponytail: the prefix's order comes from planning the leaf
+            // with the ORDER BY, used if no costlier than the cheapest plan
+            // (stock reads the cheapest path's pathkeys)
+            if by.appendrel
+                && member
+                && simple_setop_leaf(&sq)
+                && keys.as_ref().is_some_and(|k| k.len() < clauses.len())
+            {
+                // (a constant key is redundant too: EC_MUST_BE_REDUNDANT)
+                let n = (0..clauses.len())
+                    .take_while(|&i| {
+                        let e = &sq.target_list[sort_group_col(&sq.target_list, &clauses[i])];
+                        if e.expr.vars().is_empty() {
+                            return false;
+                        }
+                        let ks = indxpath::sort_pathkeys(
+                            self.cat,
+                            &sq.target_list,
+                            &clauses[..=i],
+                            &quals,
+                        );
+                        ks.is_some_and(|ks| ks.len() == i + 1)
+                    })
+                    .count();
+                let mut child = cheap.clone();
+                let mut presorted = 0;
+                if n > 0 && self.incremental_sort() {
+                    sq.sort_clause = clauses;
+                    let p = self.set_op_leaf(&sq, tlist)?;
+                    // (only when it is the cheapest path anyway)
+                    let cands = [p, cheap.clone()];
+                    if !sorted_on_top(&cands[0]) && self.cheapest_index(&cands, tree_disabled) == 0
+                    {
+                        let [p, _] = cands;
+                        (child, presorted) = (p, n);
+                    }
+                }
+                return Ok(Some(Plan::Sort {
+                    keys: by.sort_keys(self.cat)?,
+                    exprs: Vec::new(),
+                    presorted,
+                    child: Box::new(child),
+                }));
+            }
             if member && keys.is_none_or(|k| k.len() < clauses.len()) {
                 return Ok(None);
             }
@@ -7544,7 +7613,7 @@ impl Planner<'_, '_> {
                 apprelid: 0,
                 relid: 0,
                 cols: Vec::new(),
-                prune: None,
+                prune: Vec::new(),
                 merge,
                 ordered: false,
                 parallel: 0,
@@ -7557,7 +7626,7 @@ impl Planner<'_, '_> {
         };
         // add_paths_to_append_rel's all_child_pathkeys: a Merge Append
         // only when some child has a sorted path of its own
-        if sorted.iter().all(fully_sorted_on_top) {
+        if sorted.iter().all(sorted_on_top) {
             return Ok(plain);
         }
         let merged = append(sorted, by.sort_keys(self.cat)?);
@@ -7621,7 +7690,7 @@ impl Planner<'_, '_> {
                     apprelid: 0,
                     relid: 0,
                     cols: Vec::new(),
-                    prune: None,
+                    prune: Vec::new(),
                     merge: Vec::new(),
                     ordered: false,
                     parallel: 0,
@@ -7685,7 +7754,7 @@ impl Planner<'_, '_> {
                         apprelid: 0,
                         relid: 0,
                         cols: Vec::new(),
-                        prune: None,
+                        prune: Vec::new(),
                         merge: keys.clone(),
                         ordered: false,
                         parallel: 0,
@@ -8444,9 +8513,9 @@ fn is_inh_parent(cat: &CatalogSnapshot, k: &RteKind) -> bool {
         if relkind == b'p' || cat.rel(relid).is_some_and(|c| c.relhassubclass))
 }
 
-/// Sets `pr` as the run-time pruning of each Append of parent `rti`'s
-/// `members` in `p` (through a Gather), each child's partition found from
-/// the member table it scans.
+/// Adds `pr` to the run-time pruning of each Append of parent `rti` in
+/// `p` (through a Gather), each child's partition found from the member
+/// table of `members` it scans (0: none, the child stays).
 fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune) {
     fn member(p: &Plan, members: &[InhChild]) -> Option<Oid> {
         let r = match p {
@@ -8468,13 +8537,15 @@ fn attach_prune(p: &mut Plan, rti: usize, members: &[InhChild], pr: &AppendPrune
             children,
             prune,
             ..
-        } if *apprelid == rti && prune.is_none() => {
-            let parts: Option<Vec<Oid>> = children.iter().map(|c| member(c, members)).collect();
-            if let Some(parts) = parts {
-                *prune = Some(Box::new(AppendPrune {
+        } if *apprelid == rti && !prune.iter().any(|g| g.rti == pr.rti) => {
+            let parts: Vec<Oid> = (children.iter())
+                .map(|c| member(c, members).unwrap_or(0))
+                .collect();
+            if parts.iter().any(|&o| o != 0) {
+                prune.push(AppendPrune {
                     parts,
                     ..pr.clone()
-                }));
+                });
             }
         }
         Plan::Gather { child, .. } => attach_prune(child, rti, members, pr),

@@ -68,4 +68,41 @@ SELECT u.f, s.v FROM uo u LEFT JOIN LATERAL (SELECT u.f + 1 AS v UNION ALL SELEC
 SELECT s FROM (SELECT a, t FROM ua1 UNION ALL SELECT a, t FROM ua2) s WHERE a IN (1, 3) ORDER BY 1;
 -- a mixed-type UNION ALL is no appendrel
 SELECT * FROM (SELECT a FROM ua1 UNION ALL SELECT a::bigint FROM ua2) s WHERE a = 6;
+-- P1-289: InitPlan quals push down into subqueries; partitioned leaves
+-- flatten with plan-time and run-time pruning per leaf
+CREATE TABLE upt (a int NOT NULL, b int NOT NULL) PARTITION BY LIST (a);
+CREATE TABLE upt1 PARTITION OF upt FOR VALUES IN (1) PARTITION BY LIST (b);
+CREATE TABLE upt11 PARTITION OF upt1 FOR VALUES IN (1);
+CREATE TABLE upt12 PARTITION OF upt1 FOR VALUES IN (2);
+CREATE TABLE upt2 PARTITION OF upt FOR VALUES IN (2);
+CREATE TABLE upt_empty (a int, b int) PARTITION BY LIST (a);
+INSERT INTO upt VALUES (1, 1), (1, 2), (2, 1), (2, 2);
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT DISTINCT a, b FROM ua1) s WHERE b = (SELECT 5);
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+SELECT * FROM (SELECT * FROM upt WHERE a = 1 UNION ALL SELECT * FROM upt) s WHERE b = (SELECT 1);
+SELECT * FROM (SELECT * FROM upt WHERE a = 1 UNION ALL SELECT * FROM upt) s WHERE b = (SELECT 1) ORDER BY 1, 2;
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT a, b FROM upt UNION ALL SELECT a, b FROM ua1 UNION ALL SELECT * FROM upt_empty) s WHERE a = 2;
+PREPARE upq (int) AS SELECT * FROM (SELECT tableoid::regclass, a, b FROM upt UNION ALL SELECT tableoid::regclass, a, b FROM ua1 UNION ALL SELECT 'upt'::regclass, 2, 2) s WHERE a = $1 AND b = (SELECT 2);
+SET plan_cache_mode = force_generic_plan;
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) EXECUTE upq (2);
+EXECUTE upq (1);
+EXECUTE upq (2);
+RESET plan_cache_mode;
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT a, b FROM ua1 UNION ALL SELECT 1, 1) s WHERE a = random() AND b = (SELECT 1);
+DROP TABLE upt, upt_empty;
+-- top-level UNION ALL ORDER BY: members with repeated or constant keys
+-- sorted (incrementally on the leading ones), volatile leaves stay subqueries
+CREATE TABLE uso (a int, b int, c int);
+INSERT INTO uso SELECT i / 10, i, i % 7 FROM generate_series(1, 5000) i;
+CREATE INDEX ON uso (a, b);
+CREATE INDEX ON uso (c);
+VACUUM ANALYZE uso;
+EXPLAIN (COSTS OFF) SELECT a, b FROM uso UNION ALL SELECT a, a FROM uso ORDER BY a, b;
+EXPLAIN (COSTS OFF) SELECT a, b, a + b AS x FROM uso UNION ALL SELECT 42, 42, c FROM uso ORDER BY a, b;
+EXPLAIN (COSTS OFF) SELECT a, b FROM uso UNION ALL SELECT a, (random() * 0)::int FROM uso ORDER BY a, b;
+SELECT * FROM (SELECT a, b FROM uso UNION ALL SELECT a, a FROM uso ORDER BY a, b) s WHERE a = 3;
+DROP TABLE uso;
+EXPLAIN (COSTS OFF) SELECT a, b FROM ua1 UNION ALL SELECT 42, 42 FROM ua1 ORDER BY a, b;
+EXPLAIN (COSTS OFF) SELECT a, b FROM ua1 UNION ALL SELECT a, (random() * 0)::int FROM ua1 ORDER BY a, b;
+SELECT a, b FROM ua1 UNION ALL SELECT a, a FROM ua1 ORDER BY a, b;
 DROP TABLE ua1, ua2, ua2c, ua3, uo;

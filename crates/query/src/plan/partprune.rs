@@ -135,46 +135,41 @@ pub(crate) fn prune(
     Ok(out)
 }
 
-/// Initial pruning (`ExecDoInitialPruning`): which of the Append's
-/// children (scanning `p.parts`, the parent being `rti`) survive with
-/// the quals' stable functions and external Params evaluated now.
-pub(crate) fn initial_mask(
+/// The Append's children run-time pruning keeps (`groups`: one per
+/// partitioned table, each pruning its own children), None if it prunes
+/// nothing. `explain`: initial pruning only (`ExecDoInitialPruning`),
+/// else also exec-time pruning with the `PARAM_EXEC` values
+/// (`ExecFindMatchingSubPlans` at each (re)scan).
+pub(crate) fn append_mask(
     cx: &crate::exec::ExecCx,
-    p: &AppendPrune,
-    rti: usize,
-) -> Result<Vec<bool>> {
-    mask(cx, p, rti, Target::Initial)
-}
-
-/// Exec-time pruning (`ExecFindMatchingSubPlans` at each (re)scan): which
-/// children survive with the `PARAM_EXEC` values too.
-pub(crate) fn exec_mask(
-    cx: &crate::exec::ExecCx,
-    p: &AppendPrune,
-    rti: usize,
-) -> Result<Vec<bool>> {
-    mask(cx, p, rti, Target::Exec)
-}
-
-fn mask(
-    cx: &crate::exec::ExecCx,
-    p: &AppendPrune,
-    rti: usize,
-    target: Target,
-) -> Result<Vec<bool>> {
+    groups: &[AppendPrune],
+    explain: bool,
+) -> Result<Option<Vec<bool>>> {
     use crate::exec::expr::{Layout, compile};
     let cat = cx.io.cat;
-    let mut eval = |e: &Expr| compile(cat, e, &Layout::new())?.eval(&[], cx, None);
-    let pr = prune(
-        cat,
-        p.relid,
-        rti,
-        &p.quals,
-        target,
-        &mut eval,
-        Some(cx.io.dt),
-    )?;
-    Ok(p.parts.iter().map(|o| pr.leaves.contains(o)).collect())
+    let mut out: Option<Vec<bool>> = None;
+    for p in groups {
+        let target = match (p.exec, p.initial) {
+            (true, _) if !explain => Target::Exec,
+            (_, true) => Target::Initial,
+            _ => continue,
+        };
+        let mut eval = |e: &Expr| compile(cat, e, &Layout::new())?.eval(&[], cx, None);
+        let pr = prune(
+            cat,
+            p.relid,
+            p.rti,
+            &p.quals,
+            target,
+            &mut eval,
+            Some(cx.io.dt),
+        )?;
+        let keep = out.get_or_insert_with(|| vec![true; p.parts.len()]);
+        for (k, o) in keep.iter_mut().zip(&p.parts) {
+            *k &= *o == 0 || pr.leaves.contains(o);
+        }
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
