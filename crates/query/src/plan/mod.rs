@@ -2034,14 +2034,28 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             q.target_list
                 .push(junk(m.rti, -1, tid, format!("ctid{}", i + 1)));
         }
-        // the whole rows of the relations that aren't tables (ROW_MARK_COPY)
+        // the other relations: an unlocked table's ctid (ROW_MARK_REFERENCE),
+        // the whole row of one that isn't a table (ROW_MARK_COPY)
         let mut in_tree = BTreeSet::new();
         q.jointree
             .fromlist
             .iter()
             .for_each(|n| rels_of(n, &mut in_tree));
+        let mut marked: Vec<usize> = q.row_marks.iter().map(|m| m.rti).collect();
         for r in in_tree {
-            if let Some(expr) = copy_mark(cat, &q, r) {
+            if marked.contains(&r) {
+                continue;
+            }
+            if let RteKind::Relation {
+                relkind: b'r' | b'p',
+                ..
+            } = q.rte(r).kind
+            {
+                marked.push(r);
+                let name = format!("ctid{}", marked.len());
+                q.target_list.push(junk(r, -1, tid, name));
+            } else if let Some(expr) = copy_mark(cat, &q, r) {
+                marked.push(r);
                 q.target_list.push(TargetEntry {
                     expr,
                     resname: Some("wholerow".into()),
@@ -2050,11 +2064,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             }
         }
         // expand_inherited_rtentry adds the tableoids after all the ctids
-        for (i, m) in q.row_marks.iter().enumerate() {
-            if is_inh_parent(cat, &q.rtable[m.rti - 1].kind) {
+        for (i, &r) in marked.iter().enumerate() {
+            if is_inh_parent(cat, &q.rtable[r - 1].kind) {
                 let oid = types::typoid::OID;
                 q.target_list
-                    .push(junk(m.rti, -6, oid, format!("tableoid{}", i + 1)));
+                    .push(junk(r, -6, oid, format!("tableoid{}", i + 1)));
             }
         }
         renumber_junk(&mut q.target_list);
@@ -5652,10 +5666,22 @@ impl Planner<'_, '_> {
                         }
                     })
                     .collect();
+                // (an inheritance parent's members aren't found by its ctid)
+                let n = q.row_marks.len();
                 let copies = (q.target_list.iter().enumerate())
                     .filter_map(|(i, t)| match &t.expr {
                         Expr::Row(r) if t.resjunk && t.resname.as_deref() == Some("wholerow") => {
-                            Some((r.wholerow.0, i))
+                            Some((r.wholerow.0, i, true))
+                        }
+                        Expr::Var(v)
+                            if t.resjunk
+                                && (t.resname.as_deref())
+                                    .and_then(|s| s.strip_prefix("ctid"))
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .is_some_and(|k| k > n)
+                                && !is_inh_parent(cat, &q.rte(v.varno).kind) =>
+                        {
+                            Some((v.varno, i, false))
                         }
                         _ => None,
                     })
