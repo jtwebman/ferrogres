@@ -7612,6 +7612,33 @@ impl Planner<'_, '_> {
                 RteKind::Subquery(sub) => {
                     self.g
                         .choose_plan_name(&self.q.rte(rti).eref.aliasname, false);
+                    // a LATERAL subquery's Memoize cache keys: the outer
+                    // sides of the join clauses moved into its path, then
+                    // its lateral references; none if a clause has no
+                    // hashable outer side (paraminfo_get_equal_hashops)
+                    let own = BTreeSet::from([rti]);
+                    let jkeys: Option<Vec<Expr>> = (qual.iter())
+                        .filter(|c| {
+                            c.vars()
+                                .iter()
+                                .any(|v| v.varlevelsup == 0 && v.varno != rti)
+                        })
+                        .map(|c| match c {
+                            Expr::Op(o) if o.args.len() == 2 => {
+                                let (l, r) =
+                                    (joinpath::varnos(&o.args[0]), joinpath::varnos(&o.args[1]));
+                                let outer = if r == own && !l.is_empty() && !l.contains(&rti) {
+                                    &o.args[0]
+                                } else if l == own && !r.is_empty() && !r.contains(&rti) {
+                                    &o.args[1]
+                                } else {
+                                    return None;
+                                };
+                                type_hashable(self.cat, outer.typ()).then(|| outer.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
                     let (sub, qual, run_conds) = push_into_subquery(
                         self.cat,
                         rti,
@@ -7646,6 +7673,17 @@ impl Planner<'_, '_> {
                     }
                     first.append(&mut pp);
                     let pp = first;
+                    if !pp.is_empty() {
+                        let keys = jkeys.map_or(Vec::new(), |mut keys| {
+                            for (_, e) in &pp {
+                                if !keys.contains(e) {
+                                    keys.push(e.clone());
+                                }
+                            }
+                            keys
+                        });
+                        self.phv_keys.insert(rti, keys);
+                    }
                     let lone = matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
                     if lone {
                         self.scan_order = self.subquery_order(rti, &sub, &sub.sort_clause);

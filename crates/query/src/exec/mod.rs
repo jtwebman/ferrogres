@@ -843,6 +843,9 @@ pub struct NestLoop {
     /// A Memoize inner side: its cache keys (on the outer row) and cache.
     /// (`floats`: logical mode's float keys, see [`memoize::normalize`].)
     memo: Option<(Vec<ExprState>, Vec<u8>, memoize::Cache)>,
+    /// `inner_unique`: a Memoize entry is complete after its first row
+    /// (nodeMemoize.c `singlerow`).
+    single_row: bool,
     /// The inner side, read once (a Material's tuplestore; stats go to
     /// `inner_key` when `material`).
     inner: tuplestore::Tuplestore,
@@ -1171,6 +1174,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             joinqual,
             qual,
             params,
+            inner_unique,
             ..
         } => {
             let l = layout_of(&plan.layout());
@@ -1222,6 +1226,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                     )),
                     _ => None,
                 },
+                single_row: inner_unique.is_some(),
                 inner_matched: Vec::new(),
                 inner: tuplestore::Tuplestore::new(cx)?,
                 material: matches!(&**inner, Plan::Material { .. }) && params.is_empty(),
@@ -2630,6 +2635,9 @@ impl<'a> NestLoop {
                                             let mut rows = Vec::new();
                                             while let Some(ir) = n.next(cx)? {
                                                 rows.push(ir);
+                                                if self.single_row {
+                                                    break;
+                                                }
                                             }
                                             cache.insert(key, rows.clone());
                                             rows

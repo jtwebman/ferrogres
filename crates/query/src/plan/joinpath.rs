@@ -184,7 +184,7 @@ pub(super) struct JoinSearch {
     req: HashMap<usize, BTreeSet<usize>>,
 }
 
-fn varnos(e: &Expr) -> BTreeSet<usize> {
+pub(super) fn varnos(e: &Expr) -> BTreeSet<usize> {
     e.vars().iter().map(|v| v.varno).collect()
 }
 
@@ -2303,17 +2303,38 @@ impl<'a> Solver<'_, 'a> {
             JoinType::UniqueInner => return true,
             _ => {}
         }
-        if s.quals.is_empty() && s.filter.is_empty() || s.irels.len() != 1 {
+        if s.irels.len() != 1 {
             return false;
         }
         let r = *s.irels.first().expect("one relation");
+        // (a LATERAL relation's join clauses moved into its scan are still
+        // the join's restriction list)
+        let jr = s.orels | s.irels;
+        let lat: Vec<&Expr> = match self.lateral.contains_key(&r) {
+            true => (self.lat_quals.iter())
+                .filter(|e| {
+                    let v = varnos(e);
+                    v.contains(&r) && v.is_subset(&jr)
+                })
+                .collect(),
+            false => Vec::new(),
+        };
+        if s.quals.is_empty() && s.filter.is_empty() && lat.is_empty() {
+            return false;
+        }
         let Some(d) = self.distinct.get(&r) else {
             return false;
         };
+        let cat = self.est.cat;
         let cols: Vec<JoinCol> = (s.quals.iter())
-            .filter_map(|&c| {
-                self.mclause[c]?;
-                let Expr::Op(op) = &self.clauses[c] else {
+            .filter(|&&c| self.mclause[c].is_some())
+            .map(|&c| &self.clauses[c])
+            .chain(lat.into_iter().filter(|e| {
+                matches!(e, Expr::Op(o) if o.args.len() == 2
+                    && cat.oper(o.opno).is_some_and(|op| op.oprcanmerge))
+            }))
+            .filter_map(|e| {
+                let Expr::Op(op) = e else {
                     return None;
                 };
                 let (l, rr) = (varnos(&op.args[0]), varnos(&op.args[1]));
@@ -2436,10 +2457,13 @@ impl<'a> Solver<'_, 'a> {
         if !self.en.memoize || o.est.rows < 2.0 || keys.is_empty() {
             return None;
         }
+        // (a semi or anti join only with a unique inner side, whose
+        // Memoize then stops at the first row)
         if !matches!(
             s.jointype,
             JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
-        ) {
+        ) && !(s.unique && matches!(s.jointype, JoinType::Semi | JoinType::Anti))
+        {
             return None;
         }
         let cat = self.est.cat;
@@ -3250,8 +3274,9 @@ impl<'a> Solver<'_, 'a> {
                     pathkeys.clone(),
                 );
                 self.add_path(list, p);
-                // (a unique inner side needs a parameterized path)
-                if !s.unique
+                // (a unique inner side needs a parameterized path with
+                // every join clause)
+                if (!s.unique || s.quals.is_empty() && s.filter.is_empty())
                     && let Some(mut mp) = self.memoize_path(s, o, &ci, keys.clone(), true)
                 {
                     if let Shape::Memo(c, m) = &*mp.shape {
@@ -5824,7 +5849,12 @@ impl Planner<'_, '_> {
             }
         }
         let lat_quals: Vec<Expr> = (lateral.keys())
-            .filter(|&&r| matches!(q.rte(r).kind, RteKind::Relation { .. }))
+            .filter(|&&r| {
+                matches!(
+                    q.rte(r).kind,
+                    RteKind::Relation { .. } | RteKind::Subquery(_)
+                )
+            })
             .filter_map(|r| self.pushed.get(r))
             .flatten()
             .filter(|e| varnos(e).len() > 1)
