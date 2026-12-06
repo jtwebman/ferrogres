@@ -2100,6 +2100,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query/src/plan/ (joinpath.rs, cost.rs)
 - done when: join rels get parameterized paths with required outer rels, including unions of outer rels (joinpath.c try_nestloop_path/try_hashjoin_path with param_source_rels, calc_nestloop_required_outer, get_joinrel_parampathinfo, add_paths_to_joinrel's param_source_rels / extra_lateral_rels), so a nested loop's inner side can be a parameterized join; join 4409, 5513, 5587, 6946, nt 4167/5309, star-schema 4437/4557; then 7879 (unique-ness from the original GROUP BY key count), 8573/8593 (subquery with a join-level PHV read in WHERE not pulled up), 7527/7543 (size of a rel replaced by an empty Result for Memoize estimates); no new failures in passlist files.
 
+### P1-309 P1-305 leftovers: ungated UNION ALL flattening, custom btree opclass indexes, select_parallel 1261
+- status: todo
+- deps: P1-305
+- owns: crates/query/src/plan/ (parallel.rs, inherit.rs), crates/storage (btree opclass support)
+- done when: top-level UNION ALL always flattens (flatten_simple_union_all) once the appendrel path has Parallel Append over leaves (partition_prune 4389, select_parallel 1199), LIMIT passed down to leaves (union 1731) and partition_prune runtime is back to ~4 s; CREATE INDEX with a custom btree operator class works (select_parallel 1416, int4_custom_ops); select_parallel 1261 (Result below Gather Merge, scan column order); EXPLAIN ANALYZE lists an index scan's own SubPlan under the scan (2095 gap).
+
 ### P2-57 work_mem-bounded executor: hash joins, sorts, tuplestores, hash aggregates spill to temp files
 - status: doing (p2-57c, slice 3) (slice 2 done: Tuplestore (exec/tuplestore.rs) with temp-file spill for CTE scans incl. lazy DML CTEs, recursive worktables, Material, window partitions; read pointers, mark/restore, random access; random-access external sort ('external sort'); HashAgg spill partitions (EXPLAIN Planned Partitions/Batches/Disk Usage real); Storage lines real incl. never-executed CTE scans; stock test work_mem_spill_store. Next slice: scroll cursor Portal store, function scans via tuplestore, lazy window partition reads with trim, HashAgg by-ref transition state accounting and group limit, hashed grouping sets spilled together (batch counts), sorts inside aggregates and Incremental Sort external) (slice 1 done: storage::buffile temp files (pgsql_tmp, temp_file_limit, swept at start, log_temp_files, pg_stat_database temp counters, pg_ls_tmpdir), external merge sort past work_mem, batched hash joins through temp files with stock's chunk/bucket order; EXPLAIN Sort/Hash numbers real; stock test work_mem_spill. Next slices: tuplestore spill (Material/CTE/WindowAgg; their Storage: Disk is still P1-262's estimate), HashAgg spill, sorts inside aggregates and Incremental Sort, merge join inner. Gaps: 'external merge' vs stock's 'external sort' without random access, no skew buckets, Parallel Hash numbers still replayed, NULL-keyed inner rows of right/full joins in memory, no 1GB tape segments.)
 - deps: none
@@ -2125,7 +2131,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: GiST VACUUM deletes empty leaf pages and recycles them through the FSM (gistvacuum.c gistdeletepage, gistPageRecyclable; new pages reuse FSM pages instead of always extending); GIN pending-list cleanup waits for pinned pages properly (LockBufferForCleanup-style wait, not the 50µs sleep loop); stress tests reliably catch the SP-GiST newly-made-redirect race, the hash split-cleanup race and the GIN parent-lock break (fail rather than hang).
 
 ### P4-6 real parallel workers: Gather/Gather Merge start worker threads
-- status: todo
+- status: doing (p4-6, slice 1)
 - deps: none
 - owns: crates/query/src/exec (Gather, parallel scans, parallel hash), session/worker plumbing
 - done when: Gather launches max_parallel_workers_per_gather worker threads sharing the scan (parallel seq/index/bitmap scan state, Parallel Hash shared table, parallel append), "Workers Launched" real, `CONTEXT: parallel worker` on worker errors, per-worker EXPLAIN ANALYZE stats; select_parallel's 6 worker hunks. Threads, not processes (CLAUDE.md).
