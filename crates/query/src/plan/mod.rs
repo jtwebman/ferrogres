@@ -664,6 +664,43 @@ fn choose_alternatives(est: &crate::explain::Estimator, p: &mut Plan, level: usi
         }
     }
     let rows = est.est(p, level).rows;
+    // an index scan's conditions run once per scan (fix_scan_list's
+    // num_exec 1); its recheck copy (`recheckqual`, `indexqualorig`) is
+    // a qual, the choice EXPLAIN lists the node's SubPlan by: kept as the
+    // other's `alt` when it differs
+    if let Plan::IndexScan { index, .. } = p {
+        fn pick_index(e: &mut Expr, num_exec: f64) {
+            if let Expr::SubPlan(sp) = e
+                && let Some(alt) = sp.alt.take()
+            {
+                let cost = |s: &SubPlan, n: f64| s.cost.startup + n * s.cost.per_tuple;
+                let (once, recheck) = (
+                    cost(&alt, 1.0) <= cost(sp, 1.0),
+                    cost(&alt, num_exec) <= cost(sp, num_exec),
+                );
+                let other = if once {
+                    std::mem::replace(&mut **sp, *alt)
+                } else {
+                    *alt
+                };
+                if once != recheck {
+                    sp.alt = Some(Box::new(other));
+                }
+            }
+            for c in e.children_mut() {
+                pick_index(c, num_exec);
+            }
+        }
+        for (_, e) in &mut index.quals {
+            pick_index(e, rows * 2.0);
+        }
+    }
+    // run-time pruning steps run once per (re)scan (register_partpruneinfo)
+    if let Plan::Append { prune, .. } = p {
+        for e in prune.iter_mut().flat_map(|pr| &mut pr.quals) {
+            pick(e, 1.0);
+        }
+    }
     let (quals, tlists, kids): (Vec<&mut Vec<Expr>>, Vec<&mut Vec<Expr>>, Vec<&mut Plan>) = match p
     {
         Plan::SeqScan { qual, .. }
@@ -1711,6 +1748,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if g.env.is_some() {
         let n0 = q.rtable.len();
         pullup::pull_up_subqueries(g.cat, &mut q);
+        if recursive.is_none() {
+            pullup::flatten_simple_union_all(g.cat, &mut q);
+        }
         if !q.grouping_sets.is_empty() {
             phv_rels.extend(n0 + 1..=q.rtable.len());
         }
@@ -6241,6 +6281,7 @@ impl Planner<'_, '_> {
         let [JoinNode::Rel(rti)] = q.jointree.fromlist.as_slice() else {
             return;
         };
+        self.lone_quals = self.pushed.get(rti).cloned().unwrap_or_default();
         // A grouped or DISTINCT query over one table: its scan paths
         // sorted usefully for the grouping all go up (`input_paths`).
         let grouped = q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some();
@@ -6251,7 +6292,6 @@ impl Planner<'_, '_> {
             && !q.has_window_funcs
             && (grouped || !q.distinct_clause.is_empty())
         {
-            self.lone_quals = self.pushed.get(rti).cloned().unwrap_or_default();
             let w = self.upper_want(&self.lone_quals);
             self.join_wants.insert(*rti, w);
             return;

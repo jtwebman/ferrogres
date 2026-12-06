@@ -437,16 +437,18 @@ impl super::Planner<'_, '_> {
             }
         }
         if can_hash && cheapest {
-            // The cheapest (unsorted) input: everything hashed.
-            let fits = entry * total_groups <= hash_mem || d.rollups.is_empty();
-            if fits && d.rollups.iter().all(|r| r.hashable) {
+            // The cheapest (unsorted) input: everything hashed, but the
+            // first rollup when the input is coincidentally sorted for it
+            // (AGG_MIXED).
+            let unhashed = (presorted && !d.rollups.is_empty()).then(|| d.rollups[0].clone());
+            let rest = &d.rollups[unhashed.is_some() as usize..];
+            let exclude = unhashed.as_ref().map_or(0.0, |r| r.num_groups);
+            let fits = entry * (total_groups - exclude) <= hash_mem || d.rollups.is_empty();
+            if fits && rest.iter().all(|r| r.hashable) {
                 let mut rollups = Vec::new();
                 let mut empty = Vec::new();
-                let sets = (d.unsortable.iter().zip(&d.unsortable_groups)).chain(
-                    d.rollups
-                        .iter()
-                        .flat_map(|r| r.sets.iter().zip(&r.set_groups)),
-                );
+                let sets = (d.unsortable.iter().zip(&d.unsortable_groups))
+                    .chain(rest.iter().flat_map(|r| r.sets.iter().zip(&r.set_groups)));
                 for (s, &g) in sets {
                     if s.is_empty() {
                         empty.push(Vec::new());
@@ -455,7 +457,9 @@ impl super::Planner<'_, '_> {
                     }
                 }
                 if !rollups.is_empty() {
-                    if !empty.is_empty() {
+                    if let Some(r) = unhashed {
+                        rollups.push(r);
+                    } else if !empty.is_empty() {
                         rollups.push(Rollup {
                             clause: Vec::new(),
                             num_groups: empty.len() as f64,

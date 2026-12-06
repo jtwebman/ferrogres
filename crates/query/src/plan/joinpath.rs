@@ -2478,6 +2478,9 @@ impl<'a> Solver<'_, 'a> {
         ecs: &[(Expr, usize)],
         loop_count: f64,
     ) -> Option<(Plan, [f64; 3], u32)> {
+        // the plain Append, or the Parallel Append under a Gather when that
+        // is cheaper (add_path dropped the plain one; its members are in
+        // cost order, so only Result-free ones line up with `ir.members`)
         let Plan::Append {
             children,
             apprelid,
@@ -2485,13 +2488,21 @@ impl<'a> Solver<'_, 'a> {
             prune,
             merge,
             ordered: false,
-            parallel: 0,
+            parallel,
             ..
-        } = self.plan_of(r, 0)
+        } = (self.plans[&r].iter().map(|p| match &p.0 {
+            Plan::Gather { child, .. } => &**child,
+            p => p,
+        }))
+        .find(|p| matches!(p, Plan::Append { ordered: false, .. }))?
         else {
             return None;
         };
-        if *apprelid != r || !merge.is_empty() || children.len() != ir.members.len() {
+        if *apprelid != r
+            || !merge.is_empty()
+            || children.len() != ir.members.len()
+            || *parallel > 0 && children.iter().any(|c| matches!(c, Plan::Result { .. }))
+        {
             return None;
         }
         let mut out = Vec::new();
