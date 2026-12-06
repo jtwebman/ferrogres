@@ -1278,10 +1278,8 @@ struct ParamPath {
     disabled: u32,
     /// The nested loop parameters it reads (`NestLoopParam`s).
     params: Vec<(usize, Expr)>,
-    /// The join clauses it enforces (`ppi_clauses`), and the equivalence
-    /// classes of those that are class-made.
+    /// The join clauses it enforces (`ppi_clauses`).
     clauses: Vec<usize>,
-    ecs: Vec<usize>,
 }
 
 /// A `MemoizePath`'s cache keys and estimates.
@@ -1757,15 +1755,6 @@ impl<'a> Solver<'_, 'a> {
         &self.members.0[v].relids
     }
 
-    /// Class-made clause `c` equates a member of one side with one of the
-    /// other: redundant with any other such clause of its class (stock's
-    /// `parent_ec`), unlike a new member's clause.
-    fn ec_split(&self, c: usize, a: &BTreeSet<usize>, b: &BTreeSet<usize>) -> bool {
-        self.ec.ems.get(&c).is_some_and(|&(x, y)| {
-            let (x, y) = (self.member_rels(x), self.member_rels(y));
-            x.is_subset(a) && y.is_subset(b) || x.is_subset(b) && y.is_subset(a)
-        })
-    }
 
     /// The outer and inner Var of merge clause `c`.
     fn sides(&self, c: usize, outer_is_left: bool) -> (MClause, VarKey, VarKey) {
@@ -2244,7 +2233,6 @@ impl<'a> Solver<'_, 'a> {
                 !self.ec.of.contains_key(c) && v.contains(&r) && v.is_subset(&jr)
             })
             .collect();
-        let mut ecs = Vec::new();
         for k in 0..self.ec.keys.len() {
             let c = self.ec.join_clause(
                 &self.hashop,
@@ -2255,7 +2243,6 @@ impl<'a> Solver<'_, 'a> {
             );
             if let Some(c) = c {
                 clauses.push(c);
-                ecs.push(k);
             }
         }
         let mut params = Vec::new();
@@ -2363,7 +2350,6 @@ impl<'a> Solver<'_, 'a> {
                 disabled,
                 params,
                 clauses,
-                ecs,
             })
         });
         self.ppaths.borrow_mut().insert(key, pp.clone());
@@ -2928,13 +2914,10 @@ impl<'a> Solver<'_, 'a> {
                             pathkeys: Vec::new(),
                         };
                         // create_nestloop_path: the clauses the scan
-                        // enforces leave the join
+                        // enforces leave the join (by rinfo_serial: one
+                        // class-made clause per member pair)
                         let rest: Vec<usize> = (s.quals.iter().copied())
-                            .filter(|c| {
-                                !pp.clauses.contains(c)
-                                    && !(self.ec.of.get(c).is_some_and(|k| pp.ecs.contains(k))
-                                        && self.ec_split(*c, s.orels, s.irels))
-                            })
+                            .filter(|c| !pp.clauses.contains(c))
                             .collect();
                         let s2 = JoinSides { quals: &rest, ..*s };
                         let qc = self
@@ -3209,11 +3192,7 @@ impl<'a> Solver<'_, 'a> {
                         pathkeys: Vec::new(),
                     };
                     let rest: Vec<usize> = (s.quals.iter().copied())
-                        .filter(|c| {
-                            !pp.clauses.contains(c)
-                                && !(self.ec.of.get(c).is_some_and(|k| pp.ecs.contains(k))
-                                    && self.ec_split(*c, s.orels, s.irels))
-                        })
+                        .filter(|c| !pp.clauses.contains(c))
                         .collect();
                     let s2 = JoinSides { quals: &rest, ..*s };
                     let qc = self
