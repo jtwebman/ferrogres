@@ -1627,7 +1627,6 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // row by its ctid; a view with INSTEAD OF triggers reads its old
     // row whole), the other tables' ctids (row marks) and the columns
     // RETURNING reads of them.
-    let mut nmarks = 0;
     let mut epq_marks = Vec::new();
     // expand_insert_targetlist: NULL for the columns INSERT doesn't give.
     if q.command_type == CmdType::Insert
@@ -1697,8 +1696,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .for_each(|n| rels_of(n, &mut in_tree));
         let at = q.target_list.len() - nextra;
         // (preprocess_rowmarks: a table's ctid (ROW_MARK_REFERENCE), the
-        // whole row of another relation (ROW_MARK_COPY), then
-        // expand_inherited_rtentry's tableoids of the parents)
+        // whole row of another relation (ROW_MARK_COPY); named by mark
+        // number like preprocess_targetlist's, see modify_row_layout)
         let marked: Vec<(usize, Option<Expr>)> = (in_tree.into_iter())
             .filter(|&r| r != rti)
             .filter_map(|r| match q.rte(r).kind {
@@ -1727,23 +1726,31 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             .filter(|(_, m)| m.1.is_some() || !is_inh_parent(g.cat, &q.rte(m.0).kind))
             .map(|(i, m)| (m.0, i, m.1.is_some()))
             .collect();
-        let marks: Vec<TargetEntry> = (marked.into_iter())
-            .map(|(r, copy)| match copy {
-                None => junk(r, -1, crate::exec::typeio::oid::TID, "ctid"),
+        let id = |r: usize| marked.iter().position(|m| m.0 == r).unwrap() + 1;
+        // expand_inherited_rtentry's tableoids of the parents go last, after
+        // RETURNING's columns (the target's own row identity among them in
+        // range table order, inherit.rs)
+        let tableoids: Vec<TargetEntry> = (tables.iter())
+            .filter(|&&r| is_inh_parent(g.cat, &q.rte(r).kind))
+            .map(|&r| junk(r, -6, types::typoid::OID, &format!("tableoid{}", id(r))))
+            .collect();
+        let marks: Vec<TargetEntry> = (marked.into_iter().enumerate())
+            .map(|(i, (r, copy))| match copy {
+                None => junk(
+                    r,
+                    -1,
+                    crate::exec::typeio::oid::TID,
+                    &format!("ctid{}", i + 1),
+                ),
                 Some(expr) => TargetEntry {
                     expr,
-                    resname: Some("wholerow".into()),
+                    resname: Some(format!("wholerow{}", i + 1)),
                     ..junk(r, -1, 0, "")
                 },
             })
-            .chain(
-                (tables.iter())
-                    .filter(|&&r| is_inh_parent(g.cat, &q.rte(r).kind))
-                    .map(|&r| junk(r, -6, types::typoid::OID, "tableoid")),
-            )
             .collect();
-        nmarks = marks.len();
         q.target_list.splice(at..at, marks);
+        q.target_list.extend(tableoids);
         renumber_junk(&mut q.target_list);
     }
     // preprocess_rowmarks + preprocess_targetlist: SELECT ... FOR UPDATE
@@ -1860,7 +1867,6 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 _ => copy_mark(g.cat, &q, r).map(|e| (r, e, true)),
             })
             .collect();
-        nmarks = marks.len();
         epq_marks = (marks.iter().enumerate())
             .map(|(i, m)| (m.0, i, m.2))
             .collect();
@@ -2250,6 +2256,12 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
         }
         let mut children = p.inh.remove(&q.result_relation).unwrap_or_default();
+        let nx = crate::analyze::returning_extras(
+            q.result_relation,
+            q.returning_list.iter().map(|t| &t.expr),
+        )
+        .len();
+        let mut row = modify_row_layout(&q.target_list, nx);
         if !children.is_empty()
             && matches!(q.command_type, CmdType::Update | CmdType::Delete)
             && let Plan::Result {
@@ -2272,6 +2284,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             if let (Some(oid), Some(ctid)) = (rowid("tableoid"), rowid("ctid")) {
                 if relkind == b'p' {
                     tlist.remove(oid);
+                    let mut tl = q.target_list.clone();
+                    tl.remove(oid);
+                    row = modify_row_layout(&tl, nx);
                 } else {
                     tlist[oid] = crate::analyze::null_const(26);
                     tlist[ctid] = crate::analyze::null_const(27);
@@ -2289,7 +2304,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     .map(|t| t.resno)
                     .collect(),
             },
-            nmarks,
+            row,
             epq_marks,
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
@@ -3529,6 +3544,37 @@ fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
 }
 
 /// Junk entries are numbered after the columns the command assigns.
+/// Where the executor finds an UPDATE/DELETE's junk columns in `tl`, the
+/// final target list (`nx`: how many columns of other tables RETURNING
+/// reads): the target's row identity is `ctid` / `tableoid` (`wholerow`
+/// for a view with INSTEAD OF triggers), the other relations' marks
+/// `ctid<n>` / `wholerow<n>` (preprocess_targetlist); RETURNING's columns
+/// are the last `nx` unnamed ones (MULTIEXPR SubLinks' come before them).
+fn modify_row_layout(tl: &[TargetEntry], nx: usize) -> crate::nodes::RowLayout {
+    let named = |f: &dyn Fn(&str) -> bool| {
+        (tl.iter()).position(|t| t.resjunk && t.resname.as_deref().is_some_and(f))
+    };
+    let numbered = |n: &str, p: &str| {
+        n.strip_prefix(p)
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let unnamed: Vec<usize> = (tl.iter().enumerate())
+        .filter(|(_, t)| t.resjunk && t.resname.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    crate::nodes::RowLayout {
+        rowid: named(&|n| n == "ctid" || n == "wholerow").unwrap_or(0),
+        tableoid: named(&|n| n == "tableoid"),
+        marks: named(&|n| numbered(n, "ctid") || numbered(n, "wholerow")).unwrap_or(0),
+        extras: unnamed
+            .len()
+            .checked_sub(nx)
+            .and_then(|k| unnamed.get(k))
+            .copied()
+            .unwrap_or(0),
+    }
+}
+
 pub(super) fn renumber_junk(tl: &mut [TargetEntry]) {
     let mut next = (tl.iter().filter(|t| !t.resjunk).map(|t| t.resno)).fold(0, i16::max);
     for t in tl.iter_mut().filter(|t| t.resjunk) {

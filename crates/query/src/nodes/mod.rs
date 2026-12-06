@@ -2629,27 +2629,25 @@ pub enum Plan {
     /// INSERT, UPDATE or DELETE on `relid`, one row per child row. INSERT:
     /// the child row holds the columns `attnums` (others are NULL).
     /// UPDATE: the child row is the new values of the columns `attnums`,
-    /// then the old row's ctid (DELETE: just the ctid; both read the old
-    /// row by it), `nmarks` ctids and RETURNING's columns of other tables.
-    /// `returning` reads the written row as range table entry `rti`.
+    /// then junk columns where `row` says: the old row's ctid (DELETE:
+    /// no new values; both read the old row by it), the other tables'
+    /// marks and RETURNING's columns of them. `returning` reads the
+    /// written row as range table entry `rti`.
     ModifyTable {
         operation: CmdType,
         relid: Oid,
         rti: usize,
         attnums: Vec<i16>,
         returning: Vec<Expr>,
-        /// UPDATE/DELETE: how many row marks of the other relations the
-        /// child row has, before RETURNING's columns of them (MERGE: before
-        /// the target's row identity).
-        nmarks: usize,
+        /// UPDATE/DELETE: where the child row has its junk columns.
+        row: RowLayout,
         /// The marks EvalPlanQual uses: (range table index, position among
         /// the marks, whole row (`ROW_MARK_COPY`) or else a table's ctid
         /// (`ROW_MARK_REFERENCE`)).
         epq_marks: Vec<(usize, usize, bool)>,
         child: Box<Plan>,
         /// UPDATE/DELETE through an inheritance parent: the member tables
-        /// (the parent first); the child row ends with `tableoid` after
-        /// the ctid.
+        /// (the parent first); the child row has their `tableoid`.
         children: Vec<InhChild>,
         /// INSERT ... ON CONFLICT.
         on_conflict: Option<Box<OnConflictPlan>>,
@@ -2733,6 +2731,23 @@ pub struct AppendPrune {
     /// Some quals compare the key with `PARAM_EXEC` values: the executor
     /// prunes again at each (re)scan (`execparamids`).
     pub exec: bool,
+}
+
+/// Where an UPDATE/DELETE child row has its junk columns, read off the
+/// final target list by their names (`plan::modify_row_layout`), so the
+/// planner's order (preprocess_targetlist, expand_inherited_rtentry) is
+/// the one place that decides it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RowLayout {
+    /// The target's ctid (a view with INSTEAD OF triggers: its old row,
+    /// whole).
+    pub rowid: usize,
+    /// An inheritance tree's member's `tableoid`.
+    pub tableoid: Option<usize>,
+    /// The first of the other relations' marks (`epq_marks` count from it).
+    pub marks: usize,
+    /// The first of RETURNING's columns of other tables (in a row).
+    pub extras: usize,
 }
 
 /// A member table of an inheritance parent's scan (an `AppendRelInfo`).
