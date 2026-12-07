@@ -2389,7 +2389,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pg_plan_advice 9/9, pg_overexplain 1/1.
 
 ### P1-345 join/partition_join leftovers from P1-343
-- status: todo
+- status: doing (p1-345)
 - deps: P1-343
 - owns: crates/query/src/plan/ (joinpath, param.rs, equivclass, setrefs/createplan)
 - do: from P1-343: (1) parameterized Append for partitioned partitions (partition_join 2376/2409); (2) scan PHVs make scans output extra columns that a Result projects away (attempt 3e94a95c reverted: extra Result in result_rtes and join 8421); (3) partition_join 834 Merge Append Sort Key shows `t1.a` where stock shows the PHV expr; 939 clause order (stock reuses derived EC clauses: `t3_1.a = t4_1.a`); (4) join 4258, 8626 join order; 1710, 3656/3672 (not PHV); join widths.
