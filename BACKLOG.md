@@ -2178,6 +2178,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P2-62's gaps: a named prepared statement (Parse once, Bind/Execute many) never locks or revalidates its plan, so after concurrent DDL (DROP INDEX, CREATE UNIQUE INDEX, ALTER COLUMN TYPE, ADD COLUMN with SELECT *) the next Execute runs a stale plan (P2-62 saw unreadable files, corrupted line pointers and a unique index bypassed for the PL/pgSQL equivalent). Stock: exec_bind_message → GetCachedPlan → CheckCachedPlan / AcquireExecutorLocks / RevalidateCachedQuery (also result-shape change: `cached plan must not change result type`). Also utility statements restarted after a lock wait keep the first snapshot like stock (CREATE TABLE AS after a rewrite); stale plans release their locks.
 - done when: a stock test drives named statements over the extended protocol through the P2-62 DDL scenarios (with and without lock wait) and matches stock, including `cached plan must not change result type`.
 
+### P1-338 join search: exhaustive search fast enough for 12 items, GEQO-equivalent above; fallback planner duplicate filters
+- status: doing (p1-338)
+- deps: P1-316
+- owns: crates/query/src/plan/joinpath.rs (join search / MAX_ITEMS / fallback)
+- do: from P1-316: problems over 8 items use a fixed-order fallback because our exhaustive search is too slow (11-table star join ~9 s to plan vs 23 ms for a chain; stock's standard_join_search handles 12 in ms). Find why (no have_relevant_joinclause pruning? recomputing paths per subset? clause lists rebuilt per pair?), make it join_search_one_level-shaped, raise to stock's limits (from/join_collapse_limit 8, geqo_threshold 12); above geqo_threshold an approximation (GEQO is random; pick something deterministic, note it in DEVIATIONS if plans differ). The fallback repeats scan filters ((a IS NOT NULL) AND (a IS NOT NULL) ...).
+
 ### P1-333 lateral PHV leftovers from P1-315
 - status: todo
 - deps: P1-315
