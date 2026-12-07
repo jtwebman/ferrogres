@@ -2322,7 +2322,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: from P1-322a: bt_index_check/parent_check, verify_heapam and gin_index_check only check structure (meta, sibling links, line pointer bounds). Port verify_nbtree.c invariants (item order, high keys, downlinks, heapallindexed bloom check, rootdescend, posting lists), verify_heapam.c tuple header/xmin/xmax/toast checks, verify_gin.c. Then use amcheck in stress tests as a corruption detector.
 
 ### P1-337 case mapping in single-byte encodings (LATIN1 etc. with libc ctype)
-- status: doing (p1-337)
+- status: doing (p1-337 done on branch, unmerged: generated 256-entry libc tables for en_US.ISO8859-1, cs_CZ.ISO8859-2, en_US.ISO8859-15 (libc_sb_tables.rs), CaseMode Latin1/2/9 (strlower/upper/title_libc_sb), regex/pg_trgm/citext dispatch; stock test case_mapping_single_byte. Tables keyed by code point because text is stored as UTF-8 (-> P1-346). Gaps: other ISO8859-N ctypes; pg_trgm show_trgm over UTF-8 chars; citext bytewise in single-byte dbs)
 - deps: P1-327
 - owns: crates/types/src/case_mode.rs, scripts/gen-unicode-tables.py
 - do: from P1-327: stock uses strlower_libc_sb when pg_database_encoding_max_length() == 1; we take the UTF-8 path. CaseMode needs the encoding plus 256-entry tables per single-byte ctype (en_US.ISO8859-1 exists on macOS for a dump). Affects lower/upper/initcap, pg_trgm, jsonpath (ponytail notes at CaseMode::libc and pg_trgm is_word).
@@ -2408,6 +2408,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/server/tests/sql/work_mem_spill.sql
 - do: batch-1207g full run: `select count(*), md5(string_agg(big.k || ':' || big2.id, ',')) from big join big2 on big.k = big2.k and big.id < 300` had the right count but a different md5 (row order); passes alone. Likely ANALYZE sampling (big has 40000 rows > 30000 sample, so estimates and the hash join's build side vary per run on either server) or autovacuum re-analyzing mid-test. Confirm with EXPLAIN over repeated runs; then make the plan deterministic (autovacuum_enabled = off on the tables, and either fewer rows than the sample or fixed join sides via settings) without losing what the test checks (spilled hash join output order equals stock's).
 - done when: 20 runs of `cargo test -p server --test stock work_mem_spill` under load pass.
+
+### P1-346 non-UTF-8 database encodings and client_encoding conversion
+- status: todo
+- deps: none
+- owns: crates/wire / crates/server (client encoding conversion on input/output), crates/types (text storage encoding, chr/ascii/length/octet_length per server encoding), crates/catalog (pg_database encoding)
+- do: found by P1-337: the server stores all text as UTF-8 whatever the database encoding is, and does no client_encoding conversion: `SET client_encoding TO 'LATIN1'` still sends UTF-8, `chr(n)` returns code point n in a LATIN1 database (stock: byte n), octet_length counts UTF-8 bytes. Stock: text is stored in the server encoding (mbutils.c pg_server_to_client / pg_client_to_server, pg_do_encoding_conversion, conversion procs in conv/), so on-disk bytes, octet_length, and bytes sent to clients differ for any non-ASCII text in LATIN1/WIN1252/EUC_*/SJIS databases. Design first (text values are Rust Strings in many places; P1-213 ponytail: output drops invalid bytes): decide representation (bytes + encoding tag vs per-db encoding), then slice: (a) client_encoding conversion at the wire boundary for UTF-8 databases (affects every non-UTF-8 client: psql with LATIN1 locale, regress `conversion`/`encoding`?), (b) single-byte server encodings on disk, (c) multibyte non-UTF-8 server encodings.
+- done when: stock test with LATIN1 and EUC_JP databases and LATIN1/SJIS clients: bytes on the wire, on disk (pageinspect), chr/ascii/octet_length/convert_* match stock.
 
 ### P0-10 qfuzz in check.sh once clean
 - status: todo
