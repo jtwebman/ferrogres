@@ -2756,8 +2756,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         let RteKind::Relation { relid, relkind, .. } = q.rte(q.result_relation).kind else {
             unreachable!()
         };
+        // make_modifytable: GetFdwRoutineByRelId (CheckValidResultRel's
+        // errors come at executor start, `fdw::check_result_rels`)
         if relkind == b'f' {
-            return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
+            crate::fdw::routine_by_relid(cat, relid)?;
         }
         let mut children = p.inh.remove(&q.result_relation).unwrap_or_default();
         let nx = crate::analyze::returning_extras(
@@ -2767,7 +2769,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         .len();
         let mut row = modify_row_layout(&q.target_list, nx);
         if !children.is_empty()
-            && matches!(q.command_type, CmdType::Update | CmdType::Delete)
+            && matches!(
+                q.command_type,
+                CmdType::Update | CmdType::Delete | CmdType::Merge
+            )
             && let Plan::Result {
                 tlist,
                 child: Some(c),
@@ -2795,6 +2800,22 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     tlist[oid] = crate::analyze::null_const(26);
                     tlist[ctid] = crate::analyze::null_const(27);
                 }
+            }
+        }
+        // make_modifytable: the foreign members' routines, and its refusal
+        // of MERGE on one
+        for c in children
+            .iter()
+            .filter(|c| cat.rel(c.relid).is_some_and(|r| r.relkind == b'f'))
+        {
+            crate::fdw::routine_by_relid(cat, c.relid)?;
+            if q.command_type == CmdType::Merge {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot execute MERGE on relation \"%s\"",
+                    cat.rel(c.relid).map_or("", |r| r.relname.as_str())
+                )
+                .detail(crate::tablecmds::relkind_detail(b'f'), vec![]));
             }
         }
         plan = Plan::ModifyTable {
@@ -7857,6 +7878,7 @@ impl Planner<'_, '_> {
                     cols: self.scan_cols(rti),
                     qual: Vec::new(),
                     sample: None,
+                    fdw: None,
                 }
             };
             return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
@@ -7946,12 +7968,6 @@ impl Planner<'_, '_> {
         }
         Ok((
             match &self.q.rte(rti).kind {
-                // GetFdwRoutineForRelation (get_relation_info)
-                RteKind::Relation {
-                    relid,
-                    relkind: b'f',
-                    ..
-                } => return Err(crate::foreigncmds::fdw_routine_error(self.cat, *relid)),
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
                     self.inh_scan(rti, qual)?
                 }
@@ -8016,15 +8032,18 @@ impl Planner<'_, '_> {
                         cols,
                         qual: Vec::new(),
                         sample: None,
+                        fdw: None,
                     };
                     dummy(&scan, BTreeSet::from([rti]))
                 }
-                RteKind::Relation { relid, .. } => {
+                RteKind::Relation { relid, relkind, .. } => {
                     let cols = self.scan_cols(rti);
                     let (consider, workers) = self.partial_workers(rti, *relid, &qual);
                     match self.g.env {
+                        // (a foreign table has its wrapper's one path)
                         Some(env)
-                            if self.q.rte(rti).tablesample.is_none()
+                            if *relkind != b'f'
+                                && self.q.rte(rti).tablesample.is_none()
                                 && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
                                     || workers > 0
                                     // a table computing lateral PlaceHolderVars:
@@ -8123,6 +8142,7 @@ impl Planner<'_, '_> {
                                 }
                                 self.q.jointree.fromlist.iter().map(leaves).sum::<usize>() != 1
                             });
+                            let (qual, fdw) = crate::fdw::scan_node(self.cat, *relid, &cols, qual)?;
                             let mut plan = Plan::SeqScan {
                                 parallel: 0,
                                 scanrelid: rti,
@@ -8130,6 +8150,7 @@ impl Planner<'_, '_> {
                                 cols,
                                 qual,
                                 sample,
+                                fdw,
                             };
                             if rescans {
                                 plan = Plan::Material {

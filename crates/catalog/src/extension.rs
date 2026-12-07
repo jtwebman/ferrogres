@@ -218,6 +218,9 @@ impl CatalogSnapshot {
             | PG_CONVERSION
             | PG_AM
             | 3600..=3602
+            // foreigncmds.c: wrappers and servers
+            | 2328
+            | 1417
             | 3764 => true,
             _ => false,
         };

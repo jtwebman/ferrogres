@@ -59,7 +59,7 @@ struct Header {
     matching: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 enum ColSel {
     #[default]
     None,
@@ -68,6 +68,7 @@ enum ColSel {
 }
 
 /// `CopyFormatOptions`.
+#[derive(Clone)]
 struct Opts {
     format: Fmt,
     freeze: bool,
@@ -151,8 +152,11 @@ fn is_set(c: &ColSel) -> bool {
 }
 
 /// `ProcessCopyOptions`.
-fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> {
-    let pos = |e: PgError, d: &DefElem| cx.pos(e, d.location);
+fn process_options(cx: Option<&Cx>, is_from: bool, options: &[DefElem]) -> Result<Opts> {
+    let pos = |e: PgError, d: &DefElem| match cx {
+        Some(cx) => cx.pos(e, d.location),
+        None => e,
+    };
     let conflicting = |d: &DefElem| {
         pos(
             error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options"),
@@ -597,6 +601,11 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
         o.escape = escape.as_bytes()[0];
     }
     Ok(o)
+}
+
+/// `ProcessCopyOptions(NULL, NULL, true, options)`: file_fdw's validator.
+pub(crate) fn check_copy_from_options(options: &[DefElem]) -> Result<()> {
+    process_options(None, true, options).map(|_| ())
 }
 
 /// `defGetCopyHeaderOption`.
@@ -1372,10 +1381,15 @@ impl Where {
 }
 
 fn open_input<'a>(stmt: &CopyStmt, fe: &'a mut dyn Frontend) -> Result<Src<'a>> {
-    let Some(name) = &stmt.filename else {
-        return Ok(Src::Fe(fe));
-    };
-    if stmt.is_program {
+    match &stmt.filename {
+        None => Ok(Src::Fe(fe)),
+        Some(name) => open_source(name, stmt.is_program),
+    }
+}
+
+/// `BeginCopyFrom`'s opening of a file or a program to read.
+fn open_source<'a>(name: &str, is_program: bool) -> Result<Src<'a>> {
+    if is_program {
         return Ok(Src::Prog(spawn_program(name, false)?));
     }
     let f = std::fs::File::open(name).map_err(|e| {
@@ -1481,6 +1495,506 @@ fn relation_check_from(rel: &PgClass, instead: bool) -> Result<()> {
     }
 }
 
+/// The reading half of `CopyFromStateData` (copyfrom.c `BeginCopyFrom`,
+/// copyfromparse.c `NextCopyFrom`): the rows of a COPY FROM source as
+/// rows of the table, the columns not in the file at their defaults.
+/// COPY FROM and file_fdw read through it.
+pub(crate) struct CopyReader<'a> {
+    inp: Input<'a>,
+    o: Opts,
+    attrs: Vec<PgAttribute>,
+    /// The 0-based columns in the data (`attnumlist`).
+    attnums: Vec<usize>,
+    force_notnull: Vec<bool>,
+    force_null: Vec<bool>,
+    convert: Option<Vec<bool>>,
+    defexprs: Vec<Option<ExprState>>,
+    /// The error context (`CopyFromErrorCallback`'s state).
+    wh: Where,
+    pub(crate) num_errors: u64,
+    /// LOG_VERBOSITY VERBOSE notices of soft errors, not yet sent.
+    pub(crate) notices: Vec<PgError>,
+}
+
+/// What [`CopyReader::next`] read.
+pub(crate) enum Next {
+    Row(Row),
+    /// A row ON_ERROR IGNORE skipped.
+    Skipped,
+    Eof,
+}
+
+impl<'a> CopyReader<'a> {
+    /// `BeginCopyFrom` from its parts: reads a binary file's header.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        src: Src<'a>,
+        o: Opts,
+        relname: &str,
+        attrs: Vec<PgAttribute>,
+        attnums: Vec<usize>,
+        force_notnull: Vec<bool>,
+        force_null: Vec<bool>,
+        convert: Option<Vec<bool>>,
+        defexprs: Vec<Option<ExprState>>,
+    ) -> Result<Self> {
+        let binary = o.format == Fmt::Binary;
+        let mut rd = CopyReader {
+            inp: Input {
+                src,
+                buf: Vec::new(),
+                pos: 0,
+                eof: false,
+                eol: Eol::Unknown,
+                line: Vec::new(),
+                lineno: 0,
+                conv: o.conv.filter(|_| !binary),
+                pending: Vec::new(),
+                bytes: 0,
+            },
+            o,
+            attrs,
+            attnums,
+            force_notnull,
+            force_null,
+            convert,
+            defexprs,
+            wh: Where {
+                rel: relname.to_string(),
+                lineno: 0,
+                attname: None,
+                attval: None,
+                line: None,
+                binary,
+            },
+            num_errors: 0,
+            notices: Vec::new(),
+        };
+        if binary {
+            read_bin_header(&mut rd.inp)?;
+        }
+        Ok(rd)
+    }
+
+    /// `NextCopyFrom`.
+    pub(crate) fn next(&mut self, ecx: &ExecCx) -> Result<Next> {
+        let (binary, csv) = (self.o.format == Fmt::Binary, self.o.format == Fmt::Csv);
+        // Header lines.
+        if self.inp.lineno == 0 && self.o.header.lines > 0 {
+            let mut done = false;
+            for _ in 0..self.o.header.lines {
+                self.inp.lineno += 1;
+                self.wh.lineno = self.inp.lineno;
+                if self.inp.read_line(csv, &self.o)? {
+                    done = true;
+                    break;
+                }
+            }
+            self.wh.line = Some(String::from_utf8_lossy(&self.inp.line).into_owned());
+            if self.o.header.matching {
+                let f = if csv {
+                    attrs_csv(&self.inp.line, &self.o, self.attnums.len())?
+                } else {
+                    attrs_text(&self.inp.line, &self.o, self.attnums.len(), false)?
+                };
+                if f.len() != self.attnums.len() {
+                    return Err(error!(
+                        sqlstate::BAD_COPY_FILE_FORMAT,
+                        "wrong number of fields in header line: got %d, expected %d",
+                        f.len(),
+                        self.attnums.len()
+                    ));
+                }
+                for (n, (fld, &i)) in f.into_iter().zip(&self.attnums).enumerate() {
+                    let name = &self.attrs[i].attname;
+                    match fld {
+                        Field::Val(v) if v == name.as_bytes() => {}
+                        Field::Val(v) => {
+                            return Err(error!(
+                                sqlstate::BAD_COPY_FILE_FORMAT,
+                                "column name mismatch in header line field %d: got \"%s\", expected \"%s\"",
+                                n + 1,
+                                String::from_utf8_lossy(&v).into_owned(),
+                                name
+                            ));
+                        }
+                        _ => {
+                            return Err(error!(
+                                sqlstate::BAD_COPY_FILE_FORMAT,
+                                "column name mismatch in header line field %d: got null value (\"%s\"), expected \"%s\"",
+                                n + 1,
+                                &self.o.null_print,
+                                name
+                            ));
+                        }
+                    }
+                }
+            }
+            if done {
+                return Ok(Next::Eof);
+            }
+        }
+        self.inp.lineno += 1;
+        self.wh.lineno = self.inp.lineno;
+        self.wh.attname = None;
+        self.wh.attval = None;
+        self.wh.line = None;
+        if binary {
+            // CopyFromBinaryOneRow
+            let c = self.inp.bin_read(2)?;
+            if c.len() < 2 {
+                return Ok(Next::Eof);
+            }
+            let n = i16::from_be_bytes([c[0], c[1]]);
+            if n == -1 {
+                if !self.inp.bin_read(1)?.is_empty() {
+                    return Err(error!(
+                        sqlstate::BAD_COPY_FILE_FORMAT,
+                        "received copy data after EOF marker"
+                    ));
+                }
+                return Ok(Next::Eof);
+            }
+            if n as usize != self.attnums.len() || n < 0 {
+                return Err(error!(
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "row field count is %d, expected %d",
+                    n as i32,
+                    self.attnums.len()
+                ));
+            }
+        }
+        let done = !binary && self.inp.read_line(csv, &self.o)?;
+        self.wh.lineno = self.inp.lineno;
+        if !binary {
+            self.wh.line = Some(String::from_utf8_lossy(&self.inp.line).into_owned());
+        }
+        if done {
+            self.inp.drain()?;
+            if self.inp.line.is_empty() {
+                return Ok(Next::Eof);
+            }
+        }
+        let fields = if binary {
+            Vec::new()
+        } else if csv {
+            attrs_csv(&self.inp.line, &self.o, self.attnums.len())?
+        } else {
+            attrs_text(&self.inp.line, &self.o, self.attnums.len(), false)?
+        };
+        if !self.attnums.is_empty() && fields.len() > self.attnums.len() {
+            return Err(error!(
+                sqlstate::BAD_COPY_FILE_FORMAT,
+                "extra data after last expected column"
+            ));
+        }
+        // Convert.
+        let mut row: Row = vec![None; self.attrs.len()];
+        let mut fields = fields.into_iter();
+        let mut skip = false;
+        let mut row_erroneous = false;
+        for &m in &self.attnums {
+            let a = &self.attrs[m];
+            let fld = if binary {
+                self.wh.attname = Some(a.attname.clone());
+                read_bin_field(&mut self.inp)?
+            } else {
+                let Some(fld) = fields.next() else {
+                    return Err(error!(
+                        sqlstate::BAD_COPY_FILE_FORMAT,
+                        "missing data for column \"%s\"", &a.attname
+                    ));
+                };
+                fld
+            };
+            if self.convert.as_ref().is_some_and(|c| !c[m]) {
+                continue;
+            }
+            let mut is_default = false;
+            let mut bin: Option<Vec<u8>> = None;
+            let mut string: Option<String> = match fld {
+                Field::Null => None,
+                Field::Default => {
+                    if self.defexprs[m].is_none() {
+                        return Err(error!(
+                            sqlstate::BAD_COPY_FILE_FORMAT,
+                            "unexpected default marker in COPY data"
+                        )
+                        .detail(
+                            "Column \"%s\" has no default value.",
+                            errors::args![a.attname.clone()],
+                        ));
+                    }
+                    is_default = true;
+                    Some(String::new())
+                }
+                Field::Val(v) if binary => {
+                    bin = Some(v);
+                    None
+                }
+                Field::Val(v) => Some(to_utf8(v)?),
+            };
+            if csv {
+                if string.is_none() && self.force_notnull[m] {
+                    string = Some(self.o.null_print.clone());
+                } else if string.as_deref() == Some(self.o.null_print.as_str())
+                    && self.force_null[m]
+                {
+                    string = None;
+                }
+            }
+            self.wh.attname = Some(a.attname.clone());
+            self.wh.attval = string.clone();
+            if is_default {
+                row[m] = self.defexprs[m].as_ref().unwrap().eval(&[], ecx, None)?;
+            } else {
+                let r = match &string {
+                    _ if binary => match &bin {
+                        Some(b) => bin_recv_full(&ecx.io, a.atttypid, a.atttypmod, b).map(Some),
+                        None => typeio::input_null(&ecx.io, a.atttypid).map(|_| None),
+                    },
+                    Some(s) => typeio::input(&ecx.io, a.atttypid, s, a.atttypmod).map(Some),
+                    None => typeio::input_null(&ecx.io, a.atttypid).map(|_| None),
+                };
+                match r {
+                    Ok(d) => row[m] = d,
+                    Err(e) if self.o.on_error == OnError::Stop => return Err(e),
+                    // matches fmgr.c InputFunctionCallSafe: C-language input
+                    // functions (regress.c widget_in) can't report soft errors
+                    Err(e)
+                        if ecx.io.cat.typ(a.atttypid).is_some_and(|t| {
+                            ecx.io.cat.proc(t.typinput).is_some_and(|p| p.prolang == 13)
+                        }) =>
+                    {
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        // matches copyfromparse.c: a domain rejecting NULL
+                        // makes ON_ERROR SET_NULL an error
+                        if self.o.on_error == OnError::SetNull
+                            && typeio::input_null(&ecx.io, a.atttypid).is_err()
+                        {
+                            let io = &ecx.io;
+                            let tn = crate::analyze::format_type_be(io.cat, io.sp, a.atttypid);
+                            let mut e = error!(
+                                sqlstate::NOT_NULL_VIOLATION,
+                                "domain %s does not allow null values",
+                                &tn
+                            )
+                            .detail(
+                                "ON_ERROR SET_NULL cannot be applied because column \"%s\" (domain %s) does not accept null values.",
+                                errors::args![a.attname.clone(), tn],
+                            );
+                            if let Some(t) = io.cat.typ(a.atttypid) {
+                                e.schema =
+                                    io.cat.namespace(t.typnamespace).map(|n| n.nspname.clone());
+                                e.datatype = Some(t.typname.clone());
+                            }
+                            return Err(e);
+                        }
+                        soft_error(
+                            &self.o,
+                            &self.wh,
+                            &mut self.num_errors,
+                            &mut row_erroneous,
+                            &mut self.notices,
+                        );
+                        if self.o.on_error == OnError::Ignore {
+                            skip = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            self.wh.attname = None;
+            self.wh.attval = None;
+        }
+        if skip {
+            self.wh.attname = None;
+            self.wh.attval = None;
+            return Ok(Next::Skipped);
+        }
+        // Defaults for the columns not in the file.
+        for (i, d) in self.defexprs.iter().enumerate() {
+            if let Some(d) = d
+                && !self.attnums.contains(&i)
+            {
+                row[i] = d.eval(&[], ecx, None)?;
+            }
+        }
+        Ok(Next::Row(row))
+    }
+
+    /// CopyFrom's (and fileIterateForeignScan's) REJECT_LIMIT check after a
+    /// skipped row.
+    pub(crate) fn check_reject_limit(&self) -> Result<()> {
+        if self.o.reject_limit > 0 && self.num_errors as i64 > self.o.reject_limit {
+            return Err(error!(
+                sqlstate::INVALID_TEXT_REPRESENTATION,
+                "skipped more than REJECT_LIMIT (%lld) rows due to data type incompatibility",
+                self.o.reject_limit
+            ));
+        }
+        Ok(())
+    }
+
+    /// The error context of the current line (`CopyFromErrorCallback`).
+    pub(crate) fn context(&self) -> Msg {
+        self.wh.context()
+    }
+
+    /// `EndCopyFrom` after file_fdw's scan or sample: the NOTICE of skipped
+    /// rows (fileEndForeignScan: ON_ERROR IGNORE only), and the error of a
+    /// program `cmd` that failed.
+    pub(crate) fn end(&mut self, cmd: &str) -> Result<Option<PgError>> {
+        if let Some(st) = self.wait_program() {
+            return Err(program_failed(cmd, st));
+        }
+        Ok(match self.o.on_error {
+            OnError::Ignore => skipped_notice(&self.o, self.num_errors),
+            _ => None,
+        })
+    }
+
+    /// `ClosePipeFromProgram`'s wait: a program that failed.
+    fn wait_program(&mut self) -> Option<std::process::ExitStatus> {
+        match &mut self.inp.src {
+            Src::Prog(c) => {
+                drop(c.stdout.take());
+                c.wait().ok().filter(|s| !s.success())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// BeginCopyFrom's defaults: the expressions of the columns not in the
+/// list and, with DEFAULT, of those that are; whether one is volatile.
+fn default_exprs(
+    cx: &Cx,
+    ecx: &ExecCx,
+    attrs: &[PgAttribute],
+    attnums: &[usize],
+    o: &Opts,
+) -> Result<(Vec<Option<ExprState>>, bool)> {
+    let empty = Layout::new();
+    let mut defexprs: Vec<Option<ExprState>> = Vec::new();
+    let mut volatile_defexprs = false;
+    for (i, a) in attrs.iter().enumerate() {
+        let listed = attnums.contains(&i);
+        let mut d = None;
+        if !a.attisdropped && (!listed || o.default_print.is_some()) {
+            let e: Option<Expr> = match cx.column_default(a) {
+                Ok(e) => e,
+                Err(_) if listed => None,
+                Err(e) => return Err(e),
+            };
+            // expression_planner folds a coercion of a constant (an
+            // overlong varchar default fails here, even with no rows).
+            // ponytail: only a one-level cast of constants.
+            let folds = matches!(&e, Some(Expr::Func(f))
+                if f.args.iter().all(|x| matches!(x, Expr::Const(_)))
+                    && ecx.io.cat.proc(f.funcid).is_some_and(|p| p.provolatile == b'i'));
+            volatile_defexprs |= e
+                .as_ref()
+                .is_some_and(|e| crate::tablecmds::is_volatile(ecx.io.cat, e));
+            d = e.map(|e| compile(ecx.io.cat, &e, &empty)).transpose()?;
+            if let (true, Some(st)) = (folds, &d) {
+                st.eval(&[], ecx, None)?;
+            }
+        }
+        defexprs.push(d);
+    }
+    Ok((defexprs, volatile_defexprs))
+}
+
+/// BeginCopyFrom's per-column flags: FORCE_NOT_NULL, FORCE_NULL and the
+/// columns to convert (`convert_selectively`, `None`: all).
+type ColFlags = (Vec<bool>, Vec<bool>, Option<Vec<bool>>);
+
+fn col_flags(o: &Opts, attrs: &[PgAttribute], attnums: &[usize]) -> Result<ColFlags> {
+    let force_notnull = force_flags(&o.force_notnull, "FORCE_NOT_NULL", attrs, attnums)?;
+    let force_null = force_flags(&o.force_null, "FORCE_NULL", attrs, attnums)?;
+    let convert: Option<Vec<bool>> = match &o.convert_select {
+        ColSel::None => None,
+        sel => {
+            let mut f = vec![false; attrs.len()];
+            if let ColSel::List(l) = sel {
+                for name in l {
+                    match attnums.iter().find(|&&i| attrs[i].attname == *name) {
+                        Some(&i) => f[i] = true,
+                        None => {
+                            return Err(error!(
+                                sqlstate::INVALID_COLUMN_REFERENCE,
+                                "selected column \"%s\" not referenced by COPY", name
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(f)
+        }
+    };
+    Ok((force_notnull, force_null, convert))
+}
+
+/// `BeginCopyFrom(NULL, rel, NULL, filename, is_program, NULL, NIL,
+/// options)` as file_fdw calls it: every column of `relid` (but generated
+/// ones), the COPY options (`ProcessCopyOptions` without a parse state).
+pub(crate) fn begin_copy_from(
+    ecx: &ExecCx,
+    relid: storage::Oid,
+    filename: &str,
+    is_program: bool,
+    options: &[DefElem],
+) -> Result<CopyReader<'static>> {
+    let cat = ecx.io.cat;
+    let cx = Cx {
+        cat,
+        sp: ecx.io.sp,
+        dt: ecx.io.dt,
+        sql: "",
+        params: None,
+        warnings: Default::default(),
+        opened: Default::default(),
+    };
+    let mut o = process_options(None, true, options)?;
+    if o.encoding.is_none()
+        && let Some(env) = &ecx.io.env
+    {
+        let e = catalog::encoding_by_name(env.guc.guc().str("client_encoding"));
+        if e > 0 && e != 6 && types::mb::supported(catalog::encoding_name(e)) {
+            o.conv = Some(catalog::encoding_name(e));
+        }
+    }
+    let rel = cat.rel(relid).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for relation %u", relid
+        )
+    })?;
+    let attrs = cat.columns(relid);
+    let attnums = get_attnums(attrs, &rel.relname, &[])?;
+    if o.format == Fmt::Binary {
+        for &i in &attnums {
+            bin_support(cat, attrs[i].atttypid, false)?;
+        }
+    }
+    let (force_notnull, force_null, convert) = col_flags(&o, attrs, &attnums)?;
+    let (defexprs, _) = default_exprs(&cx, ecx, attrs, &attnums, &o)?;
+    CopyReader::new(
+        open_source(filename, is_program)?,
+        o,
+        &rel.relname,
+        attrs.to_vec(),
+        attnums,
+        force_notnull,
+        force_null,
+        convert,
+        defexprs,
+    )
+}
+
 fn copy_from(
     cx: &Cx,
     ctx: &QueryCtx,
@@ -1525,7 +2039,11 @@ fn copy_from(
             ));
         }
         // CheckValidResultRel: the wrapper's routine
-        return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
+        return Err(crate::fdw::result_rel_error(
+            cat,
+            relid,
+            crate::nodes::CmdType::Insert,
+        ));
     }
     relation_check_from(rel, instead)?;
     let partitioned = rel.relkind == b'p';
@@ -1560,34 +2078,12 @@ fn copy_from(
         )
         .hint("Use INSERT statements instead.", vec![]));
     }
-    let csv = o.format == Fmt::Csv;
     if binary {
         for &i in &attnums {
             bin_support(cat, attrs[i].atttypid, false)?;
         }
     }
-    let force_notnull = force_flags(&o.force_notnull, "FORCE_NOT_NULL", attrs, &attnums)?;
-    let force_null = force_flags(&o.force_null, "FORCE_NULL", attrs, &attnums)?;
-    let convert: Option<Vec<bool>> = match &o.convert_select {
-        ColSel::None => None,
-        sel => {
-            let mut f = vec![false; attrs.len()];
-            if let ColSel::List(l) = sel {
-                for name in l {
-                    match attnums.iter().find(|&&i| attrs[i].attname == *name) {
-                        Some(&i) => f[i] = true,
-                        None => {
-                            return Err(error!(
-                                sqlstate::INVALID_COLUMN_REFERENCE,
-                                "selected column \"%s\" not referenced by COPY", name
-                            ));
-                        }
-                    }
-                }
-            }
-            Some(f)
-        }
-    };
+    let (force_notnull, force_null, convert) = col_flags(o, attrs, &attnums)?;
     // WHERE
     let layout: Layout = attrs
         .iter()
@@ -1630,36 +2126,8 @@ fn copy_from(
         }
         None => None,
     };
-    // Defaults for columns not in the list, and for the DEFAULT marker.
-    let empty = Layout::new();
-    let mut defexprs: Vec<Option<ExprState>> = Vec::new();
-    let mut volatile_defexprs = false;
-    for (i, a) in attrs.iter().enumerate() {
-        let listed = attnums.contains(&i);
-        let mut d = None;
-        if !a.attisdropped && (!listed || o.default_print.is_some()) {
-            let e: Option<Expr> = match cx.column_default(a) {
-                Ok(e) => e,
-                Err(_) if listed => None,
-                Err(e) => return Err(e),
-            };
-            // expression_planner folds a coercion of a constant (an
-            // overlong varchar default fails here, even with no rows).
-            // ponytail: only a one-level cast of constants.
-            let folds = matches!(&e, Some(Expr::Func(f))
-                if f.args.iter().all(|x| matches!(x, Expr::Const(_)))
-                    && cat.proc(f.funcid).is_some_and(|p| p.provolatile == b'i'));
-            volatile_defexprs |= e
-                .as_ref()
-                .is_some_and(|e| crate::tablecmds::is_volatile(cat, e));
-            d = e.map(|e| compile(cat, &e, &empty)).transpose()?;
-            if let (true, Some(st)) = (folds, &d) {
-                st.eval(&[], &bare_cx(ctx), None)?;
-            }
-        }
-        defexprs.push(d);
-    }
     let ecx = bare_cx(ctx);
+    let (defexprs, volatile_defexprs) = default_exprs(cx, &ecx, attrs, &attnums, o)?;
     let checks = modify_checks(&ecx, rel, attrs)?;
     let gens = if view || partitioned {
         Vec::new()
@@ -1689,18 +2157,17 @@ fn copy_from(
     if stmt.filename.is_none() {
         fe.copy_in_start(binary, attnums.len())?;
     }
-    let mut inp = Input {
-        src: open_input(stmt, fe)?,
-        buf: Vec::new(),
-        pos: 0,
-        eof: false,
-        eol: Eol::Unknown,
-        line: Vec::new(),
-        lineno: 0,
-        conv: o.conv.filter(|_| !binary),
-        pending: Vec::new(),
-        bytes: 0,
-    };
+    let mut rd = CopyReader::new(
+        open_input(stmt, fe)?,
+        o.clone(),
+        &rel.relname,
+        attrs.to_vec(),
+        attnums.clone(),
+        force_notnull,
+        force_null,
+        convert,
+        defexprs,
+    )?;
     let prog = crate::pgstat::Progress::start(
         &ctx.session.stats_hub,
         ctx.session.backend_pid,
@@ -1721,17 +2188,6 @@ fn copy_from(
     );
     let mut excluded = 0i64;
     let mut last_bytes = 0u64;
-    let mut wh = Where {
-        rel: rel.relname.clone(),
-        lineno: 0,
-        attname: None,
-        attval: None,
-        line: None,
-        binary,
-    };
-    if binary {
-        read_bin_header(&mut inp)?;
-    }
     if o.freeze {
         // CopyFrom's checks. ponytail: "prior transaction activity" is
         // only an open cursor (the one registered snapshot a statement
@@ -1757,7 +2213,6 @@ fn copy_from(
         }
     }
     let mut processed = 0u64;
-    let mut num_errors = 0u64;
     // CopyFrom: a BulkInsertState always; the FSM is skipped for storage
     // made in this transaction; rows are buffered for heap_multi_insert
     // (CIM_MULTI) unless a BEFORE/INSTEAD row trigger or a volatile default
@@ -1783,7 +2238,7 @@ fn copy_from(
                 if !indexes.is_empty() {
                     // Stock indexes the rows when it flushes its multi-insert
                     // buffer, where the line is no longer at hand.
-                    wh.line = None;
+                    rd.wh.line = None;
                     crate::indexcmds::insert_entries(&ecx, loc.unwrap(), &indexes, &row, tid)?;
                 }
                 if let Some(rt) = &trigs {
@@ -1818,7 +2273,7 @@ fn copy_from(
                     )?;
                     // CopyMultiInsertBufferFlush: cur_lineno = linenos[i]
                     for ((row, tid), ln) in pend.drain(..).zip(tids).zip(pend_lines.drain(..)) {
-                        wh.lineno = ln;
+                        rd.wh.lineno = ln;
                         after_insert!(row, tid);
                     }
                     pend_bytes = 0;
@@ -1827,255 +2282,19 @@ fn copy_from(
         }
         loop {
             cancel_check(ctx)?;
-            if inp.bytes != last_bytes {
-                last_bytes = inp.bytes;
+            if rd.inp.bytes != last_bytes {
+                last_bytes = rd.inp.bytes;
                 prog.set(0, last_bytes as i64);
             }
-            // Header lines.
-            if inp.lineno == 0 && o.header.lines > 0 {
-                let mut done = false;
-                for _ in 0..o.header.lines {
-                    inp.lineno += 1;
-                    wh.lineno = inp.lineno;
-                    if inp.read_line(csv, o)? {
-                        done = true;
-                        break;
-                    }
-                }
-                wh.line = Some(String::from_utf8_lossy(&inp.line).into_owned());
-                if o.header.matching {
-                    let f = if csv {
-                        attrs_csv(&inp.line, o, attnums.len())?
-                    } else {
-                        attrs_text(&inp.line, o, attnums.len(), false)?
-                    };
-                    if f.len() != attnums.len() {
-                        return Err(error!(
-                            sqlstate::BAD_COPY_FILE_FORMAT,
-                            "wrong number of fields in header line: got %d, expected %d",
-                            f.len(),
-                            attnums.len()
-                        ));
-                    }
-                    for (n, (fld, &i)) in f.into_iter().zip(&attnums).enumerate() {
-                        let name = &attrs[i].attname;
-                        match fld {
-                            Field::Val(v) if v == name.as_bytes() => {}
-                            Field::Val(v) => {
-                                return Err(error!(
-                                    sqlstate::BAD_COPY_FILE_FORMAT,
-                                    "column name mismatch in header line field %d: got \"%s\", expected \"%s\"",
-                                    n + 1,
-                                    String::from_utf8_lossy(&v).into_owned(),
-                                    name
-                                ));
-                            }
-                            _ => {
-                                return Err(error!(
-                                    sqlstate::BAD_COPY_FILE_FORMAT,
-                                    "column name mismatch in header line field %d: got null value (\"%s\"), expected \"%s\"",
-                                    n + 1,
-                                    &o.null_print,
-                                    name
-                                ));
-                            }
-                        }
-                    }
-                }
-                if done {
-                    break;
-                }
-            }
-            inp.lineno += 1;
-            wh.lineno = inp.lineno;
-            wh.attname = None;
-            wh.attval = None;
-            wh.line = None;
-            if binary {
-                // CopyFromBinaryOneRow
-                let c = inp.bin_read(2)?;
-                if c.len() < 2 {
-                    break;
-                }
-                let n = i16::from_be_bytes([c[0], c[1]]);
-                if n == -1 {
-                    if !inp.bin_read(1)?.is_empty() {
-                        return Err(error!(
-                            sqlstate::BAD_COPY_FILE_FORMAT,
-                            "received copy data after EOF marker"
-                        ));
-                    }
-                    break;
-                }
-                if n as usize != attnums.len() || n < 0 {
-                    return Err(error!(
-                        sqlstate::BAD_COPY_FILE_FORMAT,
-                        "row field count is %d, expected %d",
-                        n as i32,
-                        attnums.len()
-                    ));
-                }
-            }
-            let done = !binary && inp.read_line(csv, o)?;
-            wh.lineno = inp.lineno;
-            if !binary {
-                wh.line = Some(String::from_utf8_lossy(&inp.line).into_owned());
-            }
-            if done {
-                inp.drain()?;
-                if inp.line.is_empty() {
-                    break;
-                }
-            }
-            let fields = if binary {
-                Vec::new()
-            } else if csv {
-                attrs_csv(&inp.line, o, attnums.len())?
-            } else {
-                attrs_text(&inp.line, o, attnums.len(), false)?
-            };
-            if !attnums.is_empty() && fields.len() > attnums.len() {
-                return Err(error!(
-                    sqlstate::BAD_COPY_FILE_FORMAT,
-                    "extra data after last expected column"
-                ));
-            }
-            // Convert.
-            let mut row: Row = vec![None; attrs.len()];
-            let mut fields = fields.into_iter();
-            let mut skip = false;
-            let mut row_erroneous = false;
-            for &m in &attnums {
-                let a = &attrs[m];
-                let fld = if binary {
-                    wh.attname = Some(a.attname.clone());
-                    read_bin_field(&mut inp)?
-                } else {
-                    let Some(fld) = fields.next() else {
-                        return Err(error!(
-                            sqlstate::BAD_COPY_FILE_FORMAT,
-                            "missing data for column \"%s\"", &a.attname
-                        ));
-                    };
-                    fld
-                };
-                if convert.as_ref().is_some_and(|c| !c[m]) {
+            let mut row = match rd.next(&ecx)? {
+                Next::Eof => break,
+                Next::Skipped => {
+                    prog.set(6, rd.num_errors as i64);
+                    rd.check_reject_limit()?;
                     continue;
                 }
-                let mut is_default = false;
-                let mut bin: Option<Vec<u8>> = None;
-                let mut string: Option<String> = match fld {
-                    Field::Null => None,
-                    Field::Default => {
-                        if defexprs[m].is_none() {
-                            return Err(error!(
-                                sqlstate::BAD_COPY_FILE_FORMAT,
-                                "unexpected default marker in COPY data"
-                            )
-                            .detail(
-                                "Column \"%s\" has no default value.",
-                                errors::args![a.attname.clone()],
-                            ));
-                        }
-                        is_default = true;
-                        Some(String::new())
-                    }
-                    Field::Val(v) if binary => {
-                        bin = Some(v);
-                        None
-                    }
-                    Field::Val(v) => Some(to_utf8(v)?),
-                };
-                if csv {
-                    if string.is_none() && force_notnull[m] {
-                        string = Some(o.null_print.clone());
-                    } else if string.as_deref() == Some(o.null_print.as_str()) && force_null[m] {
-                        string = None;
-                    }
-                }
-                wh.attname = Some(a.attname.clone());
-                wh.attval = string.clone();
-                if is_default {
-                    row[m] = defexprs[m].as_ref().unwrap().eval(&[], &ecx, None)?;
-                } else {
-                    let r = match &string {
-                        _ if binary => match &bin {
-                            Some(b) => bin_recv_full(&ecx.io, a.atttypid, a.atttypmod, b).map(Some),
-                            None => typeio::input_null(&ecx.io, a.atttypid).map(|_| None),
-                        },
-                        Some(s) => typeio::input(&ecx.io, a.atttypid, s, a.atttypmod).map(Some),
-                        None => typeio::input_null(&ecx.io, a.atttypid).map(|_| None),
-                    };
-                    match r {
-                        Ok(d) => row[m] = d,
-                        Err(e) if o.on_error == OnError::Stop => return Err(e),
-                        // matches fmgr.c InputFunctionCallSafe: C-language input
-                        // functions (regress.c widget_in) can't report soft errors
-                        Err(e)
-                            if ecx.io.cat.typ(a.atttypid).is_some_and(|t| {
-                                ecx.io.cat.proc(t.typinput).is_some_and(|p| p.prolang == 13)
-                            }) =>
-                        {
-                            return Err(e);
-                        }
-                        Err(_) => {
-                            // matches copyfromparse.c: a domain rejecting NULL
-                            // makes ON_ERROR SET_NULL an error
-                            if o.on_error == OnError::SetNull
-                                && typeio::input_null(&ecx.io, a.atttypid).is_err()
-                            {
-                                let io = &ecx.io;
-                                let tn = crate::analyze::format_type_be(io.cat, io.sp, a.atttypid);
-                                let mut e = error!(
-                                    sqlstate::NOT_NULL_VIOLATION,
-                                    "domain %s does not allow null values",
-                                    &tn
-                                )
-                                .detail(
-                                    "ON_ERROR SET_NULL cannot be applied because column \"%s\" (domain %s) does not accept null values.",
-                                    errors::args![a.attname.clone(), tn],
-                                );
-                                if let Some(t) = io.cat.typ(a.atttypid) {
-                                    e.schema =
-                                        io.cat.namespace(t.typnamespace).map(|n| n.nspname.clone());
-                                    e.datatype = Some(t.typname.clone());
-                                }
-                                return Err(e);
-                            }
-                            soft_error(o, &wh, &mut num_errors, &mut row_erroneous, notices);
-                            if o.on_error == OnError::Ignore {
-                                prog.set(6, num_errors as i64);
-                            }
-                            if o.on_error == OnError::Ignore {
-                                skip = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                wh.attname = None;
-                wh.attval = None;
-            }
-            if skip {
-                wh.attname = None;
-                wh.attval = None;
-                if o.reject_limit > 0 && num_errors as i64 > o.reject_limit {
-                    return Err(error!(
-                        sqlstate::INVALID_TEXT_REPRESENTATION,
-                        "skipped more than REJECT_LIMIT (%lld) rows due to data type incompatibility",
-                        o.reject_limit
-                    ));
-                }
-                continue;
-            }
-            // Defaults for the columns not in the file.
-            for (i, d) in defexprs.iter().enumerate() {
-                if let Some(d) = d
-                    && !attnums.contains(&i)
-                {
-                    row[i] = d.eval(&[], &ecx, None)?;
-                }
-            }
+                Next::Row(r) => r,
+            };
             if let Some(w) = &where_expr
                 && !w.eval(&row, &ecx, None)?.is_some_and(|v| v.as_bool())
             {
@@ -2105,14 +2324,14 @@ fn copy_from(
             if let Some(rt) = &trigs {
                 let n0 = ctx.session.notices.borrow().len();
                 let r = rt.before_row(&ecx, BEFORE, INSERT, None, Some(&mut row), None);
-                tag_notices(ctx.session, n0, &wh);
+                tag_notices(ctx.session, n0, &rd.wh);
                 if !r? {
                     continue;
                 }
                 if view {
                     let n0 = ctx.session.notices.borrow().len();
                     let r = rt.before_row(&ecx, INSTEAD, INSERT, None, Some(&mut row), None);
-                    tag_notices(ctx.session, n0, &wh);
+                    tag_notices(ctx.session, n0, &rd.wh);
                     r?;
                     processed += 1;
                     prog.set(2, processed as i64);
@@ -2128,7 +2347,7 @@ fn copy_from(
                 if let Some(rt) = &l.trigs {
                     let n0 = ctx.session.notices.borrow().len();
                     let r = rt.before_row(&ecx, BEFORE, INSERT, None, Some(&mut lrow), None);
-                    tag_notices(ctx.session, n0, &wh);
+                    tag_notices(ctx.session, n0, &rd.wh);
                     if !r? {
                         continue;
                     }
@@ -2141,7 +2360,7 @@ fn copy_from(
                 let tid = heapam::insert(ctx.xact, l.loc, &l.desc, &lrow)?;
                 ecx.stat(|s, n| s.count_insert(leaf, n, 1));
                 if !l.indexes.is_empty() {
-                    wh.line = None;
+                    rd.wh.line = None;
                     crate::indexcmds::insert_entries(&ecx, l.loc, &l.indexes, &lrow, tid)?;
                 }
                 if let Some(rt) = &l.trigs {
@@ -2174,9 +2393,9 @@ fn copy_from(
             }
             if multi {
                 // CopyMultiInsertInfoStore: bufferedBytes counts the input line
-                pend_bytes += if binary { 0 } else { inp.line.len() };
+                pend_bytes += if binary { 0 } else { rd.inp.line.len() };
                 pend.push(row);
-                pend_lines.push(inp.lineno);
+                pend_lines.push(rd.inp.lineno);
                 if pend.len() >= 1000 || pend_bytes >= 65535 {
                     flush!();
                 }
@@ -2185,20 +2404,14 @@ fn copy_from(
             let tid = heapam::insert_bulk(ctx.xact, loc, &desc, &row, &mut bi)?;
             after_insert!(row, tid);
         }
-        wh.line = None;
+        rd.wh.line = None;
         flush!();
         Ok(())
     })();
-    let wait = match inp.src {
-        Src::Prog(mut c) => {
-            drop(c.stdout.take());
-            c.wait().ok().filter(|s| !s.success())
-        }
-        _ => None,
-    };
+    let wait = rd.wait_program();
     if let Err(mut e) = result {
         if e.context.is_none() && e.code != sqlstate::QUERY_CANCELED {
-            e.context = Some(wh.context());
+            e.context = Some(rd.wh.context());
         }
         return Err(e);
     }
@@ -2208,37 +2421,44 @@ fn copy_from(
     if let Some(rt) = &trigs {
         after.add(&ecx, rt, 0, INSERT, None, None, None, (None, None))?;
     }
-    prog.set(0, inp.bytes as i64);
+    prog.set(0, rd.inp.bytes as i64);
     after.fire(&ecx)?;
-    if num_errors > 0 && o.log_verbosity >= 1 {
-        notices.push(match (o.on_error, num_errors) {
-            (OnError::Ignore, 1) => report!(
-                Notice,
-                sqlstate::SUCCESSFUL_COMPLETION,
-                "%llu row was skipped due to data type incompatibility",
-                num_errors
-            ),
-            (OnError::Ignore, _) => report!(
-                Notice,
-                sqlstate::SUCCESSFUL_COMPLETION,
-                "%llu rows were skipped due to data type incompatibility",
-                num_errors
-            ),
-            (_, 1) => report!(
-                Notice,
-                sqlstate::SUCCESSFUL_COMPLETION,
-                "in %llu row, columns were set to null due to data type incompatibility",
-                num_errors
-            ),
-            _ => report!(
-                Notice,
-                sqlstate::SUCCESSFUL_COMPLETION,
-                "in %llu rows, columns were set to null due to data type incompatibility",
-                num_errors
-            ),
-        });
+    notices.append(&mut rd.notices);
+    if let Some(n) = skipped_notice(o, rd.num_errors) {
+        notices.push(n);
     }
     Ok(processed)
+}
+
+/// The NOTICE of rows skipped (or columns set to null) after a COPY FROM
+/// or a file_fdw scan.
+fn skipped_notice(o: &Opts, num_errors: u64) -> Option<PgError> {
+    (num_errors > 0 && o.log_verbosity >= 1).then(|| match (o.on_error, num_errors) {
+        (OnError::Ignore, 1) => report!(
+            Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "%llu row was skipped due to data type incompatibility",
+            num_errors
+        ),
+        (OnError::Ignore, _) => report!(
+            Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "%llu rows were skipped due to data type incompatibility",
+            num_errors
+        ),
+        (_, 1) => report!(
+            Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "in %llu row, columns were set to null due to data type incompatibility",
+            num_errors
+        ),
+        _ => report!(
+            Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "in %llu rows, columns were set to null due to data type incompatibility",
+            num_errors
+        ),
+    })
 }
 
 /// ON_ERROR handling after an input function failed (copyfromparse.c).
@@ -3062,7 +3282,7 @@ pub fn run(
         opened: Default::default(),
     };
     check_file_privs(stmt, ctx)?;
-    let mut o = process_options(&cx, stmt.is_from, &stmt.options)?;
+    let mut o = process_options(Some(&cx), stmt.is_from, &stmt.options)?;
     if o.encoding.is_none() {
         // the file is in the client encoding
         let e = catalog::encoding_by_name(ctx.guc.guc().str("client_encoding"));

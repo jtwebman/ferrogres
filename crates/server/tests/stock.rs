@@ -994,6 +994,50 @@ fn foreign_data() {
     }
 }
 
+/// `sql/file_fdw_scan.sql` (P1-323: Foreign Scans through contrib/file_fdw:
+/// costs from the file size and after ANALYZE, EXPLAIN's wrapper lines, a
+/// foreign table in joins, as a partition and an inheritance child, the
+/// program option, the validator's and the result-relation errors, a
+/// wrapper without a handler) through `difftest`, simple and extended
+/// protocol, each on fresh folders: zero differences.
+#[test]
+fn file_fdw_scan() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../upstream/contrib/file_fdw/data");
+    let data = data.canonicalize().unwrap();
+    let text = include_str!("sql/file_fdw_scan.sql").replace("@DATA@", &data.to_string_lossy());
+    let script = difftest::split::split(&text);
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "file_fdw_scan.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 90, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/foreign_data_psql.sql` (P1-110: the same script with psql's `\dew`,
 /// `\des`, `\deu`, `\det` and `\d` of foreign tables) through psql on fresh
 /// stock and ferrogres folders: identical output.
