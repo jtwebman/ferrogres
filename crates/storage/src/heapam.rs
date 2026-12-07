@@ -722,7 +722,11 @@ fn log_multi_insert_frozen(
     let mut r = Record::new(xlog::RM_HEAP2_ID, info, xid);
     // xl_heap_multi_insert: flags, pad, ntuples, offsets[] unless INIT_PAGE
     r.main
-        .u8(if starting_empty { XLH_INSERT_ALL_FROZEN_SET } else { 0 })
+        .u8(if starting_empty {
+            XLH_INSERT_ALL_FROZEN_SET
+        } else {
+            0
+        })
         .u8(0)
         .u16(on_page.len() as u16);
     if !init {
@@ -810,8 +814,8 @@ pub fn insert_multi(
             if page::heap_free_space(&p[..]) < tups[i].len().next_multiple_of(8) + save {
                 break;
             }
-            let at =
-                put(&mut pool, c, rel, blk, &tups[i], xid, !frozen)?.expect("free space was checked");
+            let at = put(&mut pool, c, rel, blk, &tups[i], xid, !frozen)?
+                .expect("free space was checked");
             if frozen {
                 on_page.push((at.tid.1, i));
             } else {

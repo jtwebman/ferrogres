@@ -1808,7 +1808,14 @@ fn copy_from(
         macro_rules! flush {
             () => {{
                 if !pend.is_empty() {
-                    let tids = heapam::insert_multi(ctx.xact, loc.unwrap(), &desc, &pend, &mut bi, o.freeze)?;
+                    let tids = heapam::insert_multi(
+                        ctx.xact,
+                        loc.unwrap(),
+                        &desc,
+                        &pend,
+                        &mut bi,
+                        o.freeze,
+                    )?;
                     // CopyMultiInsertBufferFlush: cur_lineno = linenos[i]
                     for ((row, tid), ln) in pend.drain(..).zip(tids).zip(pend_lines.drain(..)) {
                         wh.lineno = ln;
