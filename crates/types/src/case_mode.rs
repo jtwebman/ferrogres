@@ -29,6 +29,10 @@ impl CaseMode {
     }
 
     /// The mode of a libc ctype name (`C`/`POSIX` are `ctype_is_c`).
+    // ponytail: pg_database_encoding_max_length() == 1 (e.g. LATIN1 with en_US.ISO8859-1) should use
+    // strlower_libc_sb (tolower/toupper per byte, pg_locale_libc.c); that needs a CaseMode that knows the
+    // encoding and 256-entry tables per single-byte ctype, so those databases get the UTF-8 path.
+    // Same for pg_trgm's is_word and jsonpath .lower().
     pub fn libc(ctype: &str) -> CaseMode {
         if matches!(ctype, "C" | "POSIX") {
             CaseMode::C
@@ -57,6 +61,16 @@ impl CaseMode {
             CaseMode::Libc => libc_convert(s, kind),
             CaseMode::Simple => u::convert(s, kind, false),
             CaseMode::Full => u::convert(s, kind, true),
+        }
+    }
+
+    /// `t_isalnum`: the ctype's alphanumeric test (pg_locale `isw*`).
+    pub fn isalnum(self, c: u32) -> bool {
+        match self {
+            CaseMode::C => c < 128 && (c as u8).is_ascii_alphanumeric(),
+            CaseMode::Libc => libc::iswalnum(c),
+            CaseMode::Simple => u::isalnum(c, true),
+            CaseMode::Full => u::isalnum(c, false),
         }
     }
 

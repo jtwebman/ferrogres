@@ -1,0 +1,61 @@
+-- P2-66: COPY FREEZE freezes rows and sets the visibility map
+BEGIN;
+CREATE TABLE cf66 (a int, b text);
+COPY cf66 FROM :'csv' CSV FREEZE;
+COPY cf66 FROM :'csv' CSV FREEZE;
+SELECT count(*) FROM cf66;
+COMMIT;
+-- TRUNCATE in the transaction
+CREATE TABLE cf66b (a int, b text);
+BEGIN;
+TRUNCATE cf66b;
+COPY cf66b FROM stdin CSV FREEZE;
+1,one
+2,two
+\.
+COMMIT;
+-- errors
+BEGIN;
+CREATE TABLE cf66c (a int);
+DECLARE c66 CURSOR FOR SELECT * FROM cf66c;
+COPY cf66c FROM stdin CSV FREEZE;
+1
+\.
+ROLLBACK;
+BEGIN;
+CREATE TABLE cf66c (a int);
+SAVEPOINT s1;
+COPY cf66c FROM stdin CSV FREEZE;
+1
+\.
+ROLLBACK;
+BEGIN;
+COPY cf66b FROM stdin CSV FREEZE;
+3,three
+\.
+ROLLBACK;
+COPY cf66b FROM stdin CSV FREEZE;
+3,three
+\.
+CREATE TABLE cf66p (a int) PARTITION BY LIST (a);
+CREATE TABLE cf66p1 PARTITION OF cf66p FOR VALUES IN (1);
+BEGIN;
+COPY cf66p FROM stdin CSV FREEZE;
+1
+\.
+ROLLBACK;
+CREATE FOREIGN DATA WRAPPER cf66w;
+CREATE SERVER cf66s FOREIGN DATA WRAPPER cf66w;
+CREATE FOREIGN TABLE cf66f (a int) SERVER cf66s;
+COPY cf66f FROM stdin CSV FREEZE;
+1
+\.
+-- the frozen rows are visible to everyone
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT 1;
+CREATE TABLE cf66d (a int);
+COPY cf66d FROM stdin CSV FREEZE;
+1
+\.
+SELECT * FROM cf66d;
+COMMIT;

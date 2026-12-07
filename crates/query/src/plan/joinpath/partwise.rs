@@ -814,7 +814,7 @@ impl<'s, 'a> Solver<'s, 'a> {
                 [Item::Rel(r)] if sj.right.ojs.is_empty() && sj.right.consts.is_empty() => r,
                 _ => return Ok(None),
             },
-            Item::Outer(_) => return Ok(None),
+            Item::Outer(_) | Item::Sub(_) => return Ok(None),
         };
         let Some(setup) = self.pw else {
             return Ok(None);

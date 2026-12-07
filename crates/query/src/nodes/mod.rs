@@ -785,6 +785,9 @@ pub struct SubPlan {
     /// `useHashTable`: an uncorrelated ANY is answered by probing a hash
     /// table of the subquery's rows.
     pub use_hash_table: bool,
+    /// `unknownEqFalse`: a hashed ANY may return FALSE for UNKNOWN (a
+    /// top-level qual's, or an EXISTS converted to ANY).
+    pub unknown_eq_false: bool,
     /// What it costs once and per evaluation (`cost_subplan`), for the
     /// scan paths' qual costs.
     pub cost: crate::plan::cost::QualCost,
@@ -2237,6 +2240,11 @@ impl AggSets {
 /// `varno` of the columns an [`Plan::Agg`] computes: its group keys
 /// (attno 1..) and then its aggregates (setrefs.c's `OUTER_VAR` role).
 pub const AGG_VARNO: usize = usize::MAX;
+
+/// `varno` of a variable-free grouping-set key's PlaceHolderVar
+/// (var.c `mark_nullable_by_grouping`): an input column of the
+/// [`Plan::Agg`] (attno: the key's position among the group keys).
+pub const GSET_PHV_VARNO: usize = usize::MAX / 2 - 4;
 
 /// How a [`Plan::Agg`] splits aggregation (nodes.h `AggSplit`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

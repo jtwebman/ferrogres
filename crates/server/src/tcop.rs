@@ -978,6 +978,7 @@ impl Session {
                 "on" | "true" | "yes" | "1" | "t" | "y"
             )
         });
+        dt.case_mode = self.catalog.case_mode(100);
         errors::stack::set_max_stack_depth(dt.max_stack_depth_kb);
         dt.stmt_start = self.xact.stmt_start;
         dt.xact_start = self
@@ -1160,7 +1161,8 @@ impl Session {
         f: impl Fn(&query::QueryCtx) -> Result<R, PgError>,
     ) -> Result<R, PgError> {
         loop {
-            let notices = self.notices.len();
+            // (procedural code's RAISE goes to the session's queue)
+            let notices = (self.notices.len(), self.query.notices.borrow().len());
             let arm = !self.xact.did_ddl();
             let r = self.with_query_ctx(|ctx| {
                 if arm {
@@ -1171,7 +1173,8 @@ impl Session {
             if !self.xact.tx().is_ok_and(|t| t.take_lock_retry()) {
                 return r;
             }
-            self.notices.truncate(notices);
+            self.notices.truncate(notices.0);
+            self.query.notices.borrow_mut().truncate(notices.1);
         }
     }
 
@@ -1215,7 +1218,14 @@ impl Session {
             _ => false,
         };
         self.kept_snapshot = keep.then_some(None);
-        let r = self.with_query_ctx_retry(|ctx| query::utility::utility(sql, stmt, ctx));
+        // Procedural code runs once: its RAISEs reach the client before a
+        // lock wait, and its SPI statements recheck their own plans after
+        // one (spi.rs `recheck`); stock never restarts it.
+        let r = if matches!(stmt, Stmt::Do(_) | Stmt::Call(_)) {
+            self.with_query_ctx(|ctx| query::utility::utility(sql, stmt, ctx))
+        } else {
+            self.with_query_ctx_retry(|ctx| query::utility::utility(sql, stmt, ctx))
+        };
         self.kept_snapshot = None;
         self.no_snapshot = false;
         self.query.nonatomic.set(false);

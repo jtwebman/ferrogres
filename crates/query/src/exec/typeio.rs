@@ -227,6 +227,7 @@ fn call_internal(
             f(
                 &FnCx {
                     io: cx,
+                    funcid,
                     argtypes: &argtypes,
                     rettype,
                     variadic: false,

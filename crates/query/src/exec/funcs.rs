@@ -30,6 +30,8 @@ pub struct FnCx<'a, 'b> {
     /// the function returns `record`.
     pub coldefs: &'a [(String, Oid, i32)],
     /// A record-returning function called outside FROM: one composite value.
+    /// The called function (0 where not known).
+    pub funcid: Oid,
     pub scalar: bool,
 }
 
@@ -1959,6 +1961,9 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     if super::super::funccmds::library_stem(lib) == "unaccent" {
         return super::tsfuncs::unaccent_function(&p.prosrc);
     }
+    if super::super::funccmds::library_stem(lib) == "tablefunc" {
+        return super::tablefuncs::native(&p.prosrc);
+    }
     if super::super::funccmds::library_stem(lib) == "hstore" {
         return super::hstorefuncs::native(&p.prosrc);
     }
@@ -1967,6 +1972,18 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     }
     if super::super::funccmds::library_stem(lib) == "isn" {
         return super::isnfuncs::native(&p.prosrc);
+    }
+    if super::super::funccmds::library_stem(lib) == "amcheck" {
+        return super::amcheck::native(&p.prosrc);
+    }
+    if super::super::funccmds::library_stem(lib) == "pageinspect" {
+        return super::pageinspect::native(p);
+    }
+    if super::super::funccmds::library_stem(lib) == "pg_visibility" {
+        return super::pgvisibility::native(&p.prosrc);
+    }
+    if super::super::funccmds::library_stem(lib) == "pgstattuple" {
+        return super::pgstattuple::native(&p.prosrc);
     }
     if !super::super::funccmds::is_regress_library(lib) {
         return None;
@@ -2615,7 +2632,8 @@ fn trgm_function(symbol: &str) -> Option<Native> {
         Ok(g.get(guc).and_then(|v| v.parse().ok()).unwrap_or(boot))
     }
     fn call(cx: &FnCx, a: &[Option<Datum>], symbol: &str) -> Result<Option<Datum>> {
-        let (guc, boot, f) = contrib::trgm_guc_fn(symbol).expect("pg_trgm symbol");
+        let (guc, boot, f) =
+            contrib::trgm_guc_fn(symbol, cx.io.cat.case_mode(100)).expect("pg_trgm symbol");
         let args: Option<Vec<Datum>> = a.iter().cloned().collect();
         let Some(args) = args else { return Ok(None) };
         f(&args, threshold(cx, guc, boot)?).map(Some)

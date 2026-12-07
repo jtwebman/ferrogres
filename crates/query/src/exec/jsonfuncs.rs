@@ -331,6 +331,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "jsonb_populate_record_valid" => Scalar(|cx, a| {
             let c2 = FnCx {
                 io: cx.io,
+                funcid: cx.funcid,
                 argtypes: cx.argtypes,
                 rettype: cx.argtypes[0],
                 variadic: false,

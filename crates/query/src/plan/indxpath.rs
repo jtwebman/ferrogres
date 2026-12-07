@@ -76,6 +76,9 @@ pub struct Enable {
     pub constraint_exclusion: ConstraintExclusion,
     /// `ignore_system_indexes` (`IgnoreSystemIndexes`).
     pub ignore_system_indexes: bool,
+    /// `join_collapse_limit`, `from_collapse_limit`.
+    pub join_collapse_limit: usize,
+    pub from_collapse_limit: usize,
 }
 
 /// `constraint_exclusion`.
@@ -114,6 +117,8 @@ impl Default for Enable {
             min_eager_agg_group_size: 8.0,
             constraint_exclusion: ConstraintExclusion::Partition,
             ignore_system_indexes: false,
+            join_collapse_limit: 8,
+            from_collapse_limit: 8,
         }
     }
 }
@@ -196,6 +201,8 @@ impl<'a> Env<'a> {
                     _ => ConstraintExclusion::Partition,
                 },
                 ignore_system_indexes: g.bool("ignore_system_indexes"),
+                join_collapse_limit: g.int("join_collapse_limit").max(1) as usize,
+                from_collapse_limit: g.int("from_collapse_limit").max(1) as usize,
             },
             par: Parallel {
                 max_workers_per_gather: g.int("max_parallel_workers_per_gather").max(0) as u32,

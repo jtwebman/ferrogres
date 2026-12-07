@@ -1733,13 +1733,20 @@ fn copy_from(
         read_bin_header(&mut inp)?;
     }
     if o.freeze {
-        // CopyFrom's checks. ponytail: rows aren't actually frozen, and
-        // "prior transaction activity" (registered snapshots, open
-        // portals) isn't tested.
+        // CopyFrom's checks. ponytail: "prior transaction activity" is
+        // only an open cursor (the one registered snapshot a statement
+        // can leave behind here); rows that go one at a time (BEFORE ROW
+        // triggers) aren't frozen.
         if partitioned {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "cannot perform COPY FREEZE on a partitioned table"
+            ));
+        }
+        if crate::portalcmds::cursors_hold_snapshot(ctx.session) {
+            return Err(error!(
+                sqlstate::INVALID_TRANSACTION_STATE,
+                "cannot perform COPY FREEZE because of prior transaction activity"
             ));
         }
         if loc.is_none_or(|l| !ctx.xact.storage_made_here(l)) {
@@ -1801,7 +1808,14 @@ fn copy_from(
         macro_rules! flush {
             () => {{
                 if !pend.is_empty() {
-                    let tids = heapam::insert_multi(ctx.xact, loc.unwrap(), &desc, &pend, &mut bi)?;
+                    let tids = heapam::insert_multi(
+                        ctx.xact,
+                        loc.unwrap(),
+                        &desc,
+                        &pend,
+                        &mut bi,
+                        o.freeze,
+                    )?;
                     // CopyMultiInsertBufferFlush: cur_lineno = linenos[i]
                     for ((row, tid), ln) in pend.drain(..).zip(tids).zip(pend_lines.drain(..)) {
                         wh.lineno = ln;

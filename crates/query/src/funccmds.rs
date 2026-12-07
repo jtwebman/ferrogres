@@ -1823,10 +1823,14 @@ fn validate(
                     || crate::contribtrig::lookup(module, &p.prosrc).is_some()
                     || (module == "unaccent" && p.prosrc == "unaccent_dict")
                     || (module == "pg_trgm"
-                        && (p.prosrc == "set_limit" || contrib::trgm_guc_fn(&p.prosrc).is_some()))
+                        && (p.prosrc == "set_limit"
+                            || contrib::trgm_guc_fn(&p.prosrc, types::CaseMode::C).is_some()))
                     || (module == "hstore" && contrib::hstore::is_native(&p.prosrc))
                     || (module == "isn" && contrib::isn::is_native(&p.prosrc))
                     || (module == "ltree" && contrib::ltree::is_native(&p.prosrc))
+                    || (module == "tablefunc"
+                        && crate::exec::tablefuncs::native(&p.prosrc).is_some())
+                    || crate::exec::funcs::c_function(p).is_some()
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,

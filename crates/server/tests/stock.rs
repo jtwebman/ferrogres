@@ -7737,6 +7737,17 @@ fn sublink_join() {
     difftest_file("sublink_join.sql", include_str!("sql/sublink_join.sql"), 50);
 }
 
+/// `sql/qfuzz_planner.sql` (P1-329: qfuzz's planner wrong results, over
+/// its `qf` schema: hashed EXISTS-as-ANY, IN pullup, gating quals under
+/// FULL JOIN, constant grouping-set keys).
+#[test]
+fn qfuzz_planner() {
+    let text = "SET search_path = qf;\n".to_string()
+        + &difftest::qgen::schema_sql()
+        + include_str!("sql/qfuzz_planner.sql");
+    difftest_file("qfuzz_planner.sql", &text, 10);
+}
+
 /// `sql/join_planning.sql` (P1-123: equivalence classes, outer joins
 /// reduced to inner and anti joins, Material over uncorrelated SubPlans).
 #[test]
@@ -13768,6 +13779,84 @@ fn near_pass_167b() {
     );
 }
 
+/// P2-66: COPY FREEZE's eligibility errors and results are stock's, and
+/// the frozen tuples and visibility map bits (`pg_visibility`,
+/// `pageinspect`) are stock's after our server crashes and stock replays
+/// our WAL.
+#[test]
+fn copy_freeze() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let mut outs = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let csv = s.dir.join("cf66.csv");
+        let rows: String = (1..=2000)
+            .map(|i| format!("{i},{}\n", "x".repeat(100)))
+            .collect();
+        std::fs::write(&csv, rows).unwrap();
+        let v = format!("csv={}", csv.display());
+        let out = s.psql(&["-a", "-v", &v, "-f", "copy_freeze.sql"]);
+        assert!(
+            out.contains("cannot perform COPY FREEZE because of prior"),
+            "{out}"
+        );
+        outs.push(out);
+        if !is_stock {
+            // crash: nothing but the WAL has these pages
+            let mut c = s.child.take().unwrap();
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+    }
+    assert!(outs[0] == outs[1], "{}", first_diff(&outs[0], &outs[1]));
+    start_stock_on(&bin, &ours);
+    let mut check = vec![
+        "-c".to_string(),
+        "create extension pg_visibility".into(),
+        "-c".into(),
+        "create extension pageinspect".into(),
+    ];
+    for t in ["cf66", "cf66b"] {
+        for q in [
+            format!(
+                "select '{t}', s.*, (select count(*) from pg_check_frozen('{t}')) \
+                 from pg_visibility_map_summary('{t}') s"
+            ),
+            // (the pages bulk extension left unused past the end differ
+            // even for plain COPY)
+            format!(
+                "select m.* from pg_visibility_map('{t}') m where blkno < \
+                 (select max((ctid::text::point)[0]) from {t}) order by 1"
+            ),
+            format!(
+                "select count(*) filter (where t_infomask & 768 = 768), count(*) \
+                 from generate_series(0, (pg_relation_size('{t}') / 8192)::int - 1) b, \
+                 heap_page_items(get_raw_page('{t}', b))"
+            ),
+            format!(
+                "select count(*) filter (where flags & 4 = 4) from generate_series(0, \
+                 (pg_relation_size('{t}') / 8192)::int - 1) b, page_header(get_raw_page('{t}', b))"
+            ),
+            format!("select count(*) from {t}"),
+            format!(
+                "select b, count(*), min(lp), max(lp) from generate_series(0, \
+                 (pg_relation_size('{t}') / 8192)::int - 1) b, \
+                 heap_page_items(get_raw_page('{t}', b)) group by b order by b"
+            ),
+        ] {
+            check.push("-c".into());
+            check.push(q);
+        }
+    }
+    let check: Vec<&str> = check.iter().map(String::as_str).collect();
+    let (want, got) = (stock.psql(&check), ours.psql(&check));
+    assert!(!want.contains("ERROR") && want.contains("cf66b"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// `sql/sweep_145.sql` (P1-179: generic ALTER FUNCTION/AGGREGATE checks,
 /// COPY FREEZE after a subtransaction TRUNCATE, whole-row CHECK names,
 /// composite domains in SQL functions, hard CHECK errors in
@@ -13851,6 +13940,17 @@ fn lateral_phv_param() {
     difftest_file(
         "lateral_phv_param.sql",
         include_str!("sql/lateral_phv_param.sql"),
+        30,
+    );
+}
+
+/// `sql/collapse_limit.sql` (P1-316: join_collapse_limit and
+/// from_collapse_limit keep sub-joinlists, planned as sub-problems).
+#[test]
+fn collapse_limit() {
+    difftest_file(
+        "collapse_limit.sql",
+        include_str!("sql/collapse_limit.sql"),
         30,
     );
 }

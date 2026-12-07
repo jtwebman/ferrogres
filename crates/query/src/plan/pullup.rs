@@ -648,7 +648,13 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     }
     if top {
         let at = s.path.top;
-        q.jointree.fromlist.splice(at..=at, items);
+        // (a FROM list of its own among others: from_collapse_limit sees
+        // it, deconstruct_recurse)
+        if items.len() > 1 && q.jointree.fromlist.len() > 1 {
+            q.jointree.fromlist[at] = from_node(items);
+        } else {
+            q.jointree.fromlist.splice(at..=at, items);
+        }
         add_top_quals(q, wq, top_at);
         return;
     }

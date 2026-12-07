@@ -179,7 +179,14 @@ fn ddl_sql(rng: &mut Rng) -> Vec<String> {
     } else {
         ""
     };
-    match rng.below(12) {
+    match rng.below(13) {
+        12 => vec![
+            // P2-66: frozen rows, all-visible/all-frozen map bits
+            "BEGIN; TRUNCATE side; COPY side FROM PROGRAM 'awk ''BEGIN{for(i=1;i<=1500;i++) \
+             print (i%500+1) \"\\t\" i \"-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}''' \
+             WITH (FREEZE); COMMIT"
+                .into(),
+        ],
         0 => vec!["CHECKPOINT".into()],
         10 => vec![format!("REINDEX INDEX {conc}docs_k")],
         11 => vec![format!("REINDEX TABLE {conc}{t}")],
@@ -647,6 +654,24 @@ fn stock_check(o: &Opts, run: &Path, t: &Tally) -> Result<String, String> {
         ));
     }
     q(&mut c, "SELECT gin_index_check('docs_tags')").map_err(|e| format!("stock: {e}"))?;
+    // map bits and frozen tuples agree (COPY FREEZE's pages included)
+    q(&mut c, "CREATE EXTENSION pg_visibility").map_err(|e| format!("stock: {e}"))?;
+    for t in ["accounts", "log", "hot", "docs", "side"] {
+        let r = q1(
+            &mut c,
+            &format!(
+                "SELECT (SELECT count(*) FROM pg_check_frozen('{t}')) + \
+                 (SELECT count(*) FROM pg_check_visible('{t}'))"
+            ),
+        )
+        .map_err(|e| format!("stock: {e}"))?;
+        if r[0] != "0" {
+            return Err(format!(
+                "stock: {t}: {} map bits disagree with tuples",
+                r[0]
+            ));
+        }
+    }
     drop(c);
     s.pg_ctl(&["-m", "fast", "-w", "stop"])?;
     s.up = false;

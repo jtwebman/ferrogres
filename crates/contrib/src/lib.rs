@@ -57,7 +57,7 @@ pub fn lookup(
         "_int" => intarray::lookup(symbol),
         "ltree" => ltree::lookup(symbol),
         "isn" => isn::lookup(symbol),
-        "pg_trgm" => pg_trgm::lookup(symbol),
+        "pg_trgm" => pg_trgm::lookup(symbol, mode),
         "fuzzystrmatch" => fuzzystrmatch::lookup(symbol),
         // text search template functions: the dictionaries are
         // types::tsearch::contribdict, called through their templates
@@ -95,6 +95,12 @@ pub fn is_module(module: &str) -> bool {
             | "earthdistance"
             | "hstore"
             | "fuzzystrmatch"
+            | "tablefunc"
+            // page readers: crates/query/src/exec/{pageinspect,pgstat,amcheck}funcs.rs
+            | "pageinspect"
+            | "amcheck"
+            | "pgstattuple"
+            | "pg_visibility"
             // trigger functions and others that run queries live in crates/query
             | "lo"
             | "autoinc"

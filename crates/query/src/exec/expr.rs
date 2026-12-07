@@ -191,6 +191,7 @@ pub struct SubPlanState {
     /// expression with its hash function and the subquery output column
     /// with its.
     hash: Option<Vec<HashKey>>,
+    unknown_eq_false: bool,
 }
 
 /// A hashed ANY key: outer expression, its hash function, subquery column, its hash function.
@@ -242,6 +243,7 @@ pub struct NativeCall {
 /// FunctionScan run these.
 pub struct SetCall {
     pub f: SetImpl,
+    pub funcid: Oid,
     pub strict: bool,
     pub args: Vec<ExprState>,
     pub argtypes: Vec<Oid>,
@@ -337,6 +339,7 @@ impl SetCall {
                 let cx = FnCx {
                     io,
                     argtypes: &self.argtypes,
+                    funcid: self.funcid,
                     rettype: self.rettype,
                     variadic: self.variadic,
                     collation: self.collation,
@@ -415,6 +418,10 @@ impl SetCall {
                 let rf = rf.clone();
                 Box::new(rows.map(move |r| {
                     let r = r?;
+                    // a native's PG_RETURN_NULL: the NULL record itself
+                    if r.len() == 1 && r[0].is_none() && rf.desc.len() != 1 {
+                        return Ok(r);
+                    }
                     if r.len() != rf.desc.len() {
                         return Err(error!(
                             sqlstate::DATATYPE_MISMATCH,
@@ -754,6 +761,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
             );
             return Ok(SetCall {
                 f: SetImpl::Sql(Box::new(call)),
+                funcid: f.funcid,
                 strict: false,
                 args: Vec::new(),
                 argtypes,
@@ -776,6 +784,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
     };
     Ok(SetCall {
         f: set,
+        funcid: f.funcid,
         strict,
         args,
         argtypes,
@@ -1663,6 +1672,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             } else {
                 None
             },
+            unknown_eq_false: sp.unknown_eq_false,
         })),
     })
 }
@@ -1814,6 +1824,7 @@ impl ExprState {
                 let cx = FnCx {
                     io,
                     argtypes: &n.argtypes,
+                    funcid: 0,
                     rettype: n.rettype,
                     variadic: n.variadic,
                     collation: n.collation,
@@ -2665,15 +2676,20 @@ impl SubPlanState {
                         _ => None,
                     };
                 }
+                // matches nodeSubplan.c ExecHashSubPlan: no hashnulls table
+                // when UNKNOWN may be FALSE
                 let Some(h) = h else {
+                    if self.unknown_eq_false {
+                        return Ok(Some(Datum::from_bool(false)));
+                    }
                     // a NULL outer key: NULL unless the subquery is empty
                     let mut it = rows.iter();
                     return self.scan(&mut || Ok(it.next().cloned()), row, cx);
                 };
                 let mut it = table.get(&h).into_iter().flatten().map(|&i| &rows[i]);
                 let r = self.scan(&mut || Ok(it.next().cloned()), row, cx)?;
-                if r.as_ref().is_some_and(|d| d.as_bool()) {
-                    return Ok(r);
+                if r.as_ref().is_some_and(|d| d.as_bool()) || self.unknown_eq_false {
+                    return Ok(r.or(Some(Datum::from_bool(false))));
                 }
                 // not found: NULL if a row with a NULL key could match
                 let mut it = nulls.iter().map(|&i| &rows[i]);

@@ -255,6 +255,7 @@ fn build_minmax_path(
         typmod: target.typmod(),
         collid: agg.aggcollid,
         use_hash_table: false,
+        unknown_eq_false: false,
         cost: Default::default(),
         alt: None,
     }))))
