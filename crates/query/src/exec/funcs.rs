@@ -1319,8 +1319,11 @@ fn set_config(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let env = cx.env()?;
     let superuser = cx.io.cat.authid(env.role).is_some_and(|r| r.rolsuper);
     let mut guc = env.guc.guc();
-    // ponytail: the server's transaction_* check hooks (tcop.rs
-    // check_transaction_setting) don't run here.
+    // matches commands/variable.c check_transaction_*: a query is running,
+    // so FirstSnapshotSet holds
+    if let Some(v) = &value {
+        crate::varcmds::check_transaction_setting(&guc, env.xact.nest_level() > 0, true, &n, v)?;
+    }
     guc.set(
         &n,
         value.as_deref(),

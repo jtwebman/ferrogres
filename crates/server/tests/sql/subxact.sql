@@ -766,3 +766,153 @@ commit;
 select a from sp_x where a >= 10 order by a;
 drop function sp_set();
 drop table sp_keep, sp_new, sp_tmp2, sp_x, sp_loop, sp_ddl;
+-- P2-7b: cursors, transaction_read_only and SET TRANSACTION checks across savepoints
+BEGIN;
+DECLARE c1 CURSOR FOR SELECT 10 / (3 - g) FROM generate_series(1, 5) g;
+DECLARE c2 CURSOR FOR SELECT g FROM generate_series(1, 5) g;
+FETCH 1 FROM c2;
+SAVEPOINT a;
+DECLARE c3 CURSOR FOR SELECT g FROM generate_series(1, 5) g;
+FETCH 1 FROM c2;
+FETCH 5 FROM c1;
+ROLLBACK TO a;
+SELECT name FROM pg_cursors ORDER BY 1;
+FETCH 1 FROM c1;
+FETCH 1 FROM c2;
+FETCH 1 FROM c3;
+ROLLBACK TO a;
+SAVEPOINT b;
+DECLARE c4 CURSOR FOR SELECT g FROM generate_series(1, 5) g;
+RELEASE b;
+SELECT name FROM pg_cursors ORDER BY 1;
+ROLLBACK TO a;
+SELECT name FROM pg_cursors ORDER BY 1;
+CLOSE c1;
+COMMIT;
+-- read only
+BEGIN READ ONLY;
+SAVEPOINT x;
+SET transaction_read_only = on;
+SHOW transaction_read_only;
+ROLLBACK TO x;
+SHOW transaction_read_only;
+COMMIT;
+BEGIN;
+SAVEPOINT x;
+SET TRANSACTION READ ONLY;
+SHOW transaction_read_only;
+RELEASE x;
+SHOW transaction_read_only;
+CREATE TEMP TABLE zz(a int);
+COMMIT;
+BEGIN;
+SAVEPOINT x;
+SET TRANSACTION READ ONLY;
+SAVEPOINT y;
+SHOW transaction_read_only;
+ROLLBACK TO x;
+SHOW transaction_read_only;
+COMMIT;
+-- plpgsql
+DO $$
+DECLARE c refcursor := 'pc'; d refcursor := 'pd'; r int;
+BEGIN
+  OPEN d FOR SELECT 1;
+  BEGIN
+    OPEN c FOR SELECT g FROM generate_series(1,3) g;
+    FETCH c INTO r;
+    RAISE NOTICE 'r=%', r;
+    FETCH d INTO r;
+    PERFORM 1/0;
+  EXCEPTION WHEN division_by_zero THEN
+    RAISE NOTICE 'caught';
+  END;
+  BEGIN
+    FETCH c INTO r;
+    RAISE NOTICE 'r2=%', r;
+  EXCEPTION WHEN others THEN RAISE NOTICE 'err: %', SQLERRM;
+  END;
+  FETCH d INTO r;
+  RAISE NOTICE 'd=%', r;
+  BEGIN
+    OPEN c FOR SELECT 1;
+    RAISE NOTICE 'reopened';
+  EXCEPTION WHEN others THEN RAISE NOTICE 'err2: %', SQLERRM;
+  END;
+END $$;
+DO $$
+DECLARE c refcursor := 'pc'; r int;
+BEGIN
+  OPEN c FOR SELECT 10/(3-g) FROM generate_series(1,5) g;
+  BEGIN
+    LOOP FETCH c INTO r; EXIT WHEN NOT FOUND; RAISE NOTICE '%', r; END LOOP;
+  EXCEPTION WHEN division_by_zero THEN RAISE NOTICE 'caught';
+  END;
+  FETCH c INTO r;
+  RAISE NOTICE 'after %', r;
+END $$;
+CREATE FUNCTION f_open() RETURNS refcursor LANGUAGE plpgsql AS $$
+DECLARE c refcursor := 'fc';
+BEGIN
+  BEGIN
+    OPEN c FOR SELECT 1;
+    RAISE EXCEPTION 'boom';
+  EXCEPTION WHEN others THEN NULL;
+  END;
+  RETURN c;
+END $$;
+BEGIN;
+SELECT f_open();
+SELECT name FROM pg_cursors;
+FETCH ALL FROM fc;
+ROLLBACK;
+DROP FUNCTION f_open();
+BEGIN;
+DO $$ BEGIN
+  BEGIN
+    PERFORM set_config('transaction_read_only','on',true);
+    RAISE NOTICE 'in %', current_setting('transaction_read_only');
+  EXCEPTION WHEN others THEN NULL;
+  END;
+  RAISE NOTICE 'out %', current_setting('transaction_read_only');
+END $$;
+SHOW transaction_read_only;
+CREATE TEMP TABLE t1(a int);
+ROLLBACK;
+BEGIN;
+DO $$ BEGIN
+  BEGIN
+    PERFORM set_config('transaction_read_only','on',true);
+    RAISE EXCEPTION 'x';
+  EXCEPTION WHEN others THEN NULL;
+  END;
+  RAISE NOTICE 'out %', current_setting('transaction_read_only');
+END $$;
+CREATE TEMP TABLE t1(a int);
+ROLLBACK;
+BEGIN;
+SELECT 1;
+DO $$ BEGIN
+  PERFORM set_config('transaction_read_only','off',true);
+END $$;
+SET TRANSACTION READ ONLY;
+DO $$ BEGIN
+  BEGIN
+    PERFORM set_config('transaction_read_only','off',true);
+  EXCEPTION WHEN others THEN RAISE NOTICE '%', SQLERRM;
+  END;
+  PERFORM set_config('transaction_read_only','off',true);
+END $$;
+ROLLBACK;
+BEGIN;
+SAVEPOINT s;
+SELECT set_config('transaction_isolation','serializable',true);
+ROLLBACK;
+BEGIN;
+SELECT set_config('transaction_isolation','serializable',true);
+ROLLBACK;
+BEGIN;
+SELECT set_config('transaction_deferrable','on',true);
+SAVEPOINT s;
+SELECT set_config('transaction_deferrable','on',true);
+ROLLBACK;

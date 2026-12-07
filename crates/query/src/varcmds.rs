@@ -114,8 +114,13 @@ pub fn check_transaction_setting(
                 None
             }
         }
-        "transaction_deferrable" => (sub && parse_bool(v).is_some())
-            .then_some("SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction"),
+        "transaction_deferrable" if parse_bool(v).is_none() => None,
+        "transaction_deferrable" if sub => {
+            Some("SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction")
+        }
+        "transaction_deferrable" if snap => {
+            Some("SET TRANSACTION [NOT] DEFERRABLE must be called before any query")
+        }
         _ => None,
     };
     match msg {
