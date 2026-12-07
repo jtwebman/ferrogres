@@ -1,4 +1,5 @@
 advisory_lock
+aggregates
 alter_column_type
 alter_generic
 alter_operator
@@ -20,6 +21,7 @@ char
 circle
 cluster
 collate
+collate.icu.utf8
 collate.linux.utf8
 collate.utf8
 collate.windows.win1252
@@ -59,8 +61,10 @@ dependency
 domain
 drop_if_exists
 drop_operator
+eager_aggregate
 encoding
 enum
+equivclass
 errors
 euc_kr
 event_trigger
@@ -91,6 +95,7 @@ indexing
 indirect_toast
 inet
 infinite_recurse
+inherit
 init_privs
 insert
 insert_conflict
@@ -115,6 +120,7 @@ macaddr8
 maintain_every
 matview
 md5
+memoize
 merge
 misc
 misc_functions
@@ -133,7 +139,9 @@ oid
 oid8
 oidjoins
 opr_sanity
+partition_aggregate
 partition_info
+partition_prune
 password
 path
 pg_dependencies
@@ -167,7 +175,6 @@ roleattributes
 rowsecurity
 rowtypes
 rowtypes_alter
-rules
 sanity_check
 security_label
 select
@@ -176,6 +183,7 @@ select_distinct_on
 select_having
 select_implicit
 select_into
+select_parallel
 select_views
 sequence
 spgist

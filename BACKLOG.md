@@ -6,8 +6,7 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 ## Resume here (lead handoff 2026-12-05)
 
-- RESUME (2026-12-06, usage limit): batch-1206w (P1-144+P1-313, P1-311) checks done: clippy ok, isolation 139/139, FULL regress 237/243 (build/regress/55629/passed.txt), stock 327/328 with only shared_ddl_no_stall (latency test, ran under heavy load) failing: rerun it alone, then merge `git merge --no-ff batch-1206w` on main, save passlist if count > 229. Ready to merge next (batch-1206x): p1-310 (partition_join 22→14), p2-62 (cached plan revalidation, data-corruption fixes), p1-312 (join 94→86; new task: join_collapse_limit/from_collapse_limit support). Stopped mid-task (resume from branch, worktree agent-<id>): P1-314 (p1-314, agent-a85edde54dad4a72e, was in final stock run), P1-315 (p1-315, agent-a36036ae8f3bae125), P4-6 slice 3 (p4-6c, agent-a0af5ee1275dc1ddc), P2-63 (p2-63, agent-a3d6214244538e958).
-- main: regress **229/243**, isolation **139/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
+- main: regress **237/243**, isolation **139/139** (tests/isolation-passcount.txt), stock binary ~270 tests all green. Next regress run: `scripts/check.sh --regress`, then `scripts/ferro-regress.sh --save` if the count rose.
 - No agents in flight (P2-24, P2-32, P2-26 merged). Stock harness hang P1-252 fixed (271 tests, ~10 min at 4 threads).
 - Next priorities (user: correctness, concurrency, durability first; P2-40 leaf partition locks (data loss) first; EXPLAIN-only hunks rank lower; byte-identical plans not a goal for speed work, see plan.md Decisions): P2-28 non-blocking CONCURRENTLY builds, P2-33 object locks (DROP vs in-use objects), P2-35 DETACH CONCURRENTLY, P2-21 (b)/(c) SSI index types + DEFERRABLE, P1-250 (array hash partition wrong result), P2-1b buffer content locks / partitioned mapping (multi-connection throughput), P2-38. Then a first pgbench sanity run vs stock (the agreed bar for a trial on a non-critical workload: isolation suite, crash/soak harness, pgbench sanity).
 - Merge hygiene learned this session: delete `target/` of merged agents' worktrees (disk filled once); clear orphaned shm segments (ipcs, nattch 0, dead creator) after crashes; `ddl_sweep` timing flake is fixed (difftest masks VERBOSE timings); rerun other single stock failures alone before believing them.
@@ -2114,7 +2113,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: partition_join's LATERAL hunks (lateral refs carried through PHVs over partitioned rels; P1-300 did plain tables); 2549 (extra Materialize above a LATERAL subquery in DELETE), 1710 (Result under Sort), 1905 (outer-join reordering with an empty rel), 834 (Merge Append on a PHV expression), 781/939 (parameterized index scan through a PHV in a child join), 3656, multi-level TABLESAMPLE; partitioned parents' column widths as the children's weighted average (set_append_rel_size); parallel paths over partitionwise joins.
 
 ### P1-311 subselect (9), memoize (2), groupingsets (1) leftovers after P1-306/P1-308
-- status: doing (p1-311)
+- status: done. memoize passes, subselect 9 → 5, join 94 → 92: EC join clause orientation in parameterized scans, clauses moved into LATERAL inner joins, Memoize over LATERAL subqueries (keys: join clause outer sides then lateral refs) and unique semi/anti inners, views keep FOR UPDATE (row marks stored/read/deparsed: was a silent locking bug), VERBOSE Sort on computed keys, UNION ALL member quals in LATERAL subqueries (ponytail: security-qual hack). Leftovers in P1-314.
 - deps: P1-306, P1-308
 - owns: crates/query/src/plan/ (sublinks.rs, pullup.rs, gsets.rs), crates/query/src/explain
 - done when: subselect, memoize and groupingsets pass: memoize 688 (subquery whose only outer ref is unused is still lateral → Memoize), 722 (Join Filter on the inner semi join); groupingsets 2396 (VALUES/RESULT entries pulled up under grouping sets, InitPlans under the Agg, GROUPING() InitPlan numbered first); de-duplicated semi join Group Key `(t1.b)` parens; subselect's remaining hunks. Also int8alias merge join error (planner must pick the merge join stock picks).
@@ -2139,7 +2138,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock test where a PL/pgSQL function runs a cached statement, another session alters the table (drop index used by the plan, add column with SELECT *, ALTER COLUMN TYPE) and commits, and the next call matches stock; isolation and plpgsql/plancache regress not worse.
 
 ### P1-313 shared-catalog changes that other databases miss (P1-144 gaps)
-- status: doing (p1-313)
+- status: done. Transaction::note_shared_catalogs flag (procedure COMMIT via Catalogs::commit_as, nested utility statements flag themselves), changes_shared_catalogs covers tablespace/subscription/ALTER ... SET/RENAME/OWNER, superuser DML on the reread shared catalogs flags (catalog::is_reread_shared). Stock test shared_ddl_gaps. Skipped: WAL fsync out from under the map lock (needs storage commit split).
 - deps: P1-144
 - owns: crates/query (changes_shared_catalogs, procedure COMMIT end hook), crates/server/src/main.rs (Catalogs), storage Transaction end hook if needed
 - done when: a CREATE ROLE / ALTER ROLE committed by COMMIT inside a procedure, GRANT/REVOKE ON TABLESPACE, and superuser DML on shared catalogs (UPDATE pg_authid ...) are seen by sessions in other databases right after commit (stock test, two databases); optionally the commit WAL fsync moved out from under the Catalogs map lock (hook between WAL flush and commit visibility) if that keeps the ordering guarantee.
@@ -2614,7 +2613,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-144 catalog snapshot reload under the global Catalogs mutex
-- status: doing (p1-144)
+- status: done. Shared-catalog commits reread only shared catalogs (CatalogSnapshot::reread_shared) before the commit outside the map lock (a `committing` lock serializes catalog-changing commits); new snapshots installed before the map lock is released, so a lock waiter ending at that commit sees them; first loads outside the lock with a generation check. Stock test shared_ddl_no_stall (worst probe 0.3-1.3 s → ~25 ms under load). Gap: commit WAL fsync still under the map lock.
 - deps: P1-140
 - owns: crates/server/src/main.rs (Catalogs), crates/catalog (snapshot load/merge)
 - do: a commit that changes shared catalogs (CREATE/ALTER DATABASE, roles) clears every cached catalog snapshot, and the next `Catalogs::get` reloads the whole snapshot while holding the map mutex; DDL merges also run under it (100–300 ms waits for all sessions under the regress schedule, found by P1-140). Reread only the shared catalogs on such commits, and/or load outside the lock with a generation check.
@@ -2992,6 +2991,9 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-311: memoize passes; views keep FOR UPDATE
+- P1-313: shared-catalog changes reach other databases
+- P1-144: no catalog-reload stalls on shared DDL
 - P2-61: isolation 139/139
 - P1-309: UNION ALL flattening, custom btree opclasses
 - P4-6 slices 1-2: real parallel workers; select_parallel passes
