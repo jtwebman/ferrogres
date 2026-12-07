@@ -1678,18 +1678,18 @@ fn clone_index(
         .rows
         .constraint
         .iter()
-        .find(|c| c.conindid == parent_index && matches!(c.contype, b'p' | b'u'));
+        .find(|c| c.conindid == parent_index && matches!(c.contype, b'p' | b'u' | b'x'));
     let colnames: Vec<String> = pcols.iter().map(|a| a.attname.clone()).collect();
     let nsp = crel.relnamespace;
     let name = match pcon {
         Some(c) if c.contype == b'p' => {
             choose_relation_name(cat, &crel.relname, "", "pkey", nsp, true)
         }
-        Some(_) => choose_relation_name(
+        Some(c) => choose_relation_name(
             cat,
             &crel.relname,
             &index_name_addition(&colnames),
-            "key",
+            if c.contype == b'x' { "excl" } else { "key" },
             nsp,
             true,
         ),
