@@ -869,10 +869,8 @@ pub(crate) fn join_effect(
                 if !ok {
                     deny = true;
                 } else if restrict {
-                    let unique = matches!(
-                        jt,
-                        J::UniqueInner | J::UniqueOuter | J::UniqueInnerPartial
-                    );
+                    let unique =
+                        matches!(jt, J::UniqueInner | J::UniqueOuter | J::UniqueInnerPartial);
                     let non_unique = matches!(jt, J::Semi | J::RightSemi);
                     if unique || non_unique {
                         if (e.tag == Tag::SemijoinUnique) != unique {
@@ -1022,6 +1020,9 @@ struct Walk {
     joins: Vec<(Tag, Target)>,
     /// Relations not under a Gather.
     no_gather: Vec<Rid>,
+    /// Gather and Gather Merge nodes: whether it merges, and the
+    /// relations beneath.
+    gathers: Vec<(bool, Vec<Rid>)>,
 }
 
 struct Gen<'a> {
@@ -1117,7 +1118,21 @@ impl Gen<'_> {
                 kids.push(i);
                 Some(Jt::Join(kids))
             }
-            Plan::Gather { child, .. } => self.tree(child, lvl, true),
+            Plan::Gather {
+                child,
+                single_copy,
+                merge,
+                ..
+            } => {
+                let t = self.tree(child, lvl, true);
+                // (single copy Gathers come from debug_parallel_query)
+                if !single_copy && let Some(t) = &t {
+                    let mut rs = Vec::new();
+                    flatten(t, &mut rs);
+                    self.w.gathers.push((!merge.is_empty(), rs));
+                }
+                t
+            }
             Plan::SubqueryScan { child, level, .. } => {
                 self.level(child, level.unwrap_or(lvl), gathered);
                 None
@@ -1211,6 +1226,24 @@ fn generate(w: &Walk) -> String {
                 .collect(),
         );
     }
+    for (tag, merge) in [(Tag::Gather, false), (Tag::GatherMerge, true)] {
+        line(
+            tag,
+            (w.gathers.iter())
+                .filter(|g| g.0 == merge)
+                .map(|g| match &g.1[..] {
+                    [r] => r.to_string(),
+                    rs => format!(
+                        "({})",
+                        rs.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                })
+                .collect(),
+        );
+    }
     line(
         Tag::NoGather,
         w.no_gather.iter().map(ToString::to_string).collect(),
@@ -1258,6 +1291,11 @@ pub(crate) fn explain(
             })
     };
     walker.w.no_gather.sort_by_key(pos);
+    walker
+        .w
+        .gathers
+        .iter_mut()
+        .for_each(|g| g.1.sort_by_key(pos));
     let generated = generate(&walker.w);
     let mut feedback = None;
     if let Some(s) = supplied(ctx, sql)

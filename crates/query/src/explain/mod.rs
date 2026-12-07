@@ -625,14 +625,13 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         match lib.as_str() {
             "pg_overexplain" => ex.overexplain_plan(&prepared, sql),
             "pg_plan_advice" => {
-                let (fb, generated) =
-                    crate::plan_advice::explain(
-                        ctx,
-                        &prepared.plan,
-                        sql,
-                        opts.plan_advice,
-                        matches!(inner, parser::ast::Stmt::Execute(_)),
-                    );
+                let (fb, generated) = crate::plan_advice::explain(
+                    ctx,
+                    &prepared.plan,
+                    sql,
+                    opts.plan_advice,
+                    matches!(inner, parser::ast::Stmt::Execute(_)),
+                );
                 if let Some(fb) = fb {
                     text_multiline(&mut ex.out, "Supplied Plan Advice", &fb);
                 }
