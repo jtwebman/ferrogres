@@ -993,16 +993,21 @@ fn column_size(cx: &FnCx, a: &[Option<Datum>], stored: bool) -> Result<Option<Da
     let Some(d) = &a[0] else { return Ok(None) };
     // text is stored in the database encoding (P1-346b)
     let enc = cx.io.cat.encoding();
-    let len = match cx.io.cat.base_type(cx.argtypes[0]) {
-        25 | 1042 | 1043 | 114 | 142 if types::mb::stored_differently(enc) => {
-            types::mb::to_server(enc, d.as_bytes())?.len()
-        }
-        _ => d.as_bytes().len(),
-    };
     let n = match (cx.io.cat.typ(cx.argtypes[0]).map_or(-1, |t| t.typlen), d) {
         (-1, Datum::Toasted(t)) => t.size as usize,
-        (-1, _) if stored && types::varlena::can_make_short(len) => 1 + len,
-        (-1, _) => 4 + len,
+        (-1, d) => {
+            let len = match cx.io.cat.base_type(cx.argtypes[0]) {
+                25 | 1042 | 1043 | 114 | 142 if types::mb::stored_differently(enc) => {
+                    types::mb::to_server(enc, d.as_bytes())?.len()
+                }
+                _ => d.as_bytes().len(),
+            };
+            if stored && types::varlena::can_make_short(len) {
+                1 + len
+            } else {
+                4 + len
+            }
+        }
         (-2, d) => d.as_bytes().len() + 1,
         (len, _) => len as usize,
     };
